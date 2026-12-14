@@ -1,0 +1,518 @@
+//! Zero-copy flat SoA slab definitions shared identically between 18-core CPU threads,
+//! Apple Silicon Metal GPU (`MTLStorageModeShared`), and Stage 4 Cinch FFI.
+
+use rayon::prelude::*;
+use std::ffi::CString;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+pub const TOK_VAR: u8 = 0;
+pub const TOK_CON: u8 = 1;
+pub const TOK_OP: u8 = 2;
+pub const TOK_INT: u8 = 3;
+pub const TOK_FLOAT: u8 = 4;
+pub const TOK_STR: u8 = 5;
+pub const TOK_CHAR: u8 = 6;
+pub const TOK_WORD: u8 = 7;
+pub const TOK_PUNCT: u8 = 8;
+pub const TOK_ATTR: u8 = 9;
+pub const TOK_INNER_ATTR: u8 = 10;
+pub const TOK_COLON: u8 = 11;
+pub const TOK_QUAL_SLASH: u8 = 12;
+pub const TOK_PROJ_DOT: u8 = 13;
+pub const TOK_OPTIC_DOT: u8 = 14;
+pub const TOK_LARROW_OPT: u8 = 15;
+pub const TOK_PRIM_FRAG: u8 = 16;
+pub const TOK_TICK_NAME: u8 = 17;
+pub const TOK_TICK_TYPE: u8 = 18;
+pub const TOK_EOF: u8 = 19;
+
+pub const FLAG_LINE_START: u8 = 1;
+pub const FLAG_COL0: u8 = 2;
+pub const FLAG_OPEN_DELIM: u8 = 4;
+pub const FLAG_CLOSE_DELIM: u8 = 8;
+
+/// `SliceDesc.flags`: bit 31 = slice starts mid-line, bit 30 = CPU-outlier pre-lexed slice, bits 0..29 = initial column / outlier index.
+pub const SLICE_FLAG_MIDLINE: u32 = 1u32 << 31;
+pub const SLICE_FLAG_CPU_OUTLIER: u32 = 1u32 << 30;
+pub const CPU_OUTLIER_THRESHOLD: usize = 8192;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SliceDesc {
+    pub start_off: u32,
+    pub end_off: u32,
+    pub mod_id: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModuleSpan {
+    pub slice_start: u32,
+    pub slice_count: u32,
+    pub mod_id: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeclEntry {
+    pub mod_id: u32,
+    pub tok_start: u32,
+    pub tok_len: u32,
+    pub decl_kind: u32,
+    pub content_hash: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileEntry {
+    pub mod_id: u32,
+    pub mod_name: String,
+    pub path: PathBuf,
+    pub start_off: u32,
+    pub len: u32,
+}
+
+/// Page-aligned anonymous mmap buffer (16 KiB Apple Silicon page-aligned,
+/// zero single-threaded memset, directly wrappable via Metal `newBufferWithBytesNoCopy`).
+pub struct MmapSlab {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for MmapSlab {}
+unsafe impl Sync for MmapSlab {}
+
+impl MmapSlab {
+    pub fn alloc_zeroed_pages(min_bytes: usize) -> Result<Self, String> {
+        let page = 16384usize;
+        let len = ((min_bytes.max(1) + page - 1) / page) * page;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!("mmap({len}) failed"));
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            len,
+        })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for MmapSlab {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+pub struct SourceSlab {
+    /// Page-aligned contiguous source bytes of all modules (16-byte aligned per file).
+    pub bytes: MmapSlab,
+    pub used_bytes: usize,
+    pub files: Vec<FileEntry>,
+    pub slices: Vec<SliceDesc>,
+    pub modules: Vec<ModuleSpan>,
+}
+
+/// Target slice size (~2 KiB) for line-aligned parallel work distribution.
+pub const TARGET_SLICE_BYTES: usize = 2048;
+
+/// Parse `seed/prelude/package.toml` module list in exact manifest order (zero serial `stat` syscalls!).
+pub fn discover_stdlib_modules(prelude_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let manifest_path = prelude_dir.join("package.toml");
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+    let mut out = Vec::with_capacity(550);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("path") && !trimmed.contains("path =") && !trimmed.contains("path=") {
+            continue;
+        }
+        if let Some(idx) = line.find("path") {
+            let rest = &line[idx + 4..];
+            if let Some(q1) = rest.find('"') {
+                let rest2 = &rest[q1 + 1..];
+                if let Some(q2) = rest2.find('"') {
+                    let rel = &rest2[..q2];
+                    if rel.ends_with(".cinch") {
+                        let name = if rel == "prelude.cinch" {
+                            "prelude".to_owned()
+                        } else {
+                            rel.trim_end_matches(".cinch").to_owned()
+                        };
+                        out.push((name, prelude_dir.join(rel)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Split an oversized single line (> 4 KiB, e.g. generated Huffman tables) into ~2 KiB
+/// mid-line slices at whitespace boundaries outside string/char literals and `--` comments.
+fn push_line_or_split_long(
+    bytes: &[u8],
+    mod_id: u32,
+    cur: usize,
+    next: usize,
+    out: &mut Vec<SliceDesc>,
+) {
+    if next - cur <= TARGET_SLICE_BYTES * 2 {
+        out.push(SliceDesc {
+            start_off: cur as u32,
+            end_off: next as u32,
+            mod_id,
+            flags: 0,
+        });
+        return;
+    }
+    // Walk `[cur, next)` tracking quotes and `--` comments; split at spaces every ~2 KiB.
+    let mut seg_start = cur;
+    let mut line_origin = cur;
+    let mut p = cur;
+    let mut in_str = false;
+    let mut in_char = false;
+    let mut in_line_comment = false;
+    while p < next {
+        let b = bytes[p];
+        if b == b'\n' {
+            let prev_line_origin = line_origin;
+            line_origin = p + 1;
+            in_str = false;
+            in_char = false;
+            in_line_comment = false;
+            p += 1;
+            if p - seg_start >= TARGET_SLICE_BYTES {
+                let flags = if seg_start == prev_line_origin || (seg_start > 0 && bytes[seg_start - 1] == b'\n') {
+                    0
+                } else {
+                    SLICE_FLAG_MIDLINE | (seg_start.saturating_sub(prev_line_origin).min(0x3fff_ffff) as u32)
+                };
+                out.push(SliceDesc {
+                    start_off: seg_start as u32,
+                    end_off: p as u32,
+                    mod_id,
+                    flags,
+                });
+                seg_start = p;
+            }
+            continue;
+        }
+        if in_line_comment {
+            p += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && p + 1 < next {
+                p += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            p += 1;
+            continue;
+        }
+        if in_char {
+            if b == b'\\' && p + 1 < next {
+                p += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_char = false;
+            }
+            p += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            p += 1;
+        } else if b == b'\'' && p + 2 < next && (bytes[p + 1] == b'\\' || bytes[p + 2] == b'\'') {
+            in_char = true;
+            p += 1;
+        } else if b == b'-' && p + 1 < next && bytes[p + 1] == b'-' {
+            in_line_comment = true;
+            p += 2;
+        } else if (b == b' ' || b == b'\t') && p - seg_start >= TARGET_SLICE_BYTES {
+            let split_at = p + 1;
+            let flags = if seg_start == cur || bytes[seg_start - 1] == b'\n' {
+                0
+            } else {
+                SLICE_FLAG_MIDLINE | (seg_start.saturating_sub(line_origin).min(0x3fff_ffff) as u32)
+            };
+            out.push(SliceDesc {
+                start_off: seg_start as u32,
+                end_off: split_at as u32,
+                mod_id,
+                flags,
+            });
+            seg_start = split_at;
+            p = split_at;
+        } else {
+            p += 1;
+        }
+    }
+    if seg_start < next {
+        let flags = if seg_start == cur || seg_start == line_origin || bytes[seg_start - 1] == b'\n' {
+            0
+        } else {
+            SLICE_FLAG_MIDLINE | (seg_start.saturating_sub(line_origin).min(0x3fff_ffff) as u32)
+        };
+        out.push(SliceDesc {
+            start_off: seg_start as u32,
+            end_off: next as u32,
+            mod_id,
+            flags,
+        });
+    }
+}
+
+/// Fast scan for `{-` block comments; splits files (and giant single-line tables!) into ~2 KiB slices!
+fn slice_file_bytes(
+    bytes: &[u8],
+    mod_id: u32,
+    start: usize,
+    len: usize,
+) -> Vec<SliceDesc> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = start + len;
+    if len <= TARGET_SLICE_BYTES {
+        return vec![SliceDesc {
+            start_off: start as u32,
+            end_off: end as u32,
+            mod_id,
+            flags: 0,
+        }];
+    }
+
+    // Quick scan for `{-` (99.4% of stdlib files have none!).
+    let slice = &bytes[start..end];
+    let has_bc = slice.windows(2).any(|w| w[0] == b'{' && w[1] == b'-');
+
+    let mut out = Vec::with_capacity(len / TARGET_SLICE_BYTES + 2);
+    if !has_bc {
+        let mut cur = start;
+        while cur < end {
+            let target = (cur + TARGET_SLICE_BYTES).min(end);
+            let next = if target >= end {
+                end
+            } else {
+                let mut p = target;
+                while p < end && bytes[p] != b'\n' {
+                    p += 1;
+                }
+                if p < end { p + 1 } else { end }
+            };
+            push_line_or_split_long(bytes, mod_id, cur, next, &mut out);
+            cur = next;
+        }
+        return out;
+    }
+
+    // Block-comment-aware slicing: track nesting depth and split at depth == 0 newlines!
+    let mut cur = start;
+    let mut depth: i32 = 0;
+    let mut p = start;
+    let mut in_str = false;
+    while p < end {
+        let b = bytes[p];
+        if depth > 0 {
+            if b == b'{' && p + 1 < end && bytes[p + 1] == b'-' {
+                depth += 1;
+                p += 2;
+                continue;
+            } else if b == b'-' && p + 1 < end && bytes[p + 1] == b'}' {
+                depth -= 1;
+                p += 2;
+                continue;
+            }
+            p += 1;
+            continue;
+        }
+        if in_str {
+            if b == b'\\' && p + 1 < end {
+                p += 2;
+                continue;
+            }
+            if b == b'"' || b == b'\n' {
+                in_str = false;
+            }
+            p += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            p += 1;
+        } else if b == b'-' && p + 1 < end && bytes[p + 1] == b'-' {
+            p += 2;
+            while p < end && bytes[p] != b'\n' {
+                p += 1;
+            }
+        } else if b == b'{' && p + 1 < end && bytes[p + 1] == b'-' {
+            depth += 1;
+            p += 2;
+        } else if b == b'\n' {
+            p += 1;
+            if p - cur >= TARGET_SLICE_BYTES {
+                push_line_or_split_long(bytes, mod_id, cur, p, &mut out);
+                cur = p;
+            }
+        } else {
+            p += 1;
+        }
+    }
+    if cur < end {
+        push_line_or_split_long(bytes, mod_id, cur, end, &mut out);
+    }
+    out
+}
+
+/// Ultra-fast 18-core SINGLE-PASS parallel ingest directly into ONE page-aligned virtual `MmapSlab`:
+/// Reserves virtual address space once (zero physical RAM until touched!), then in ONE parallel pass
+/// across all 18 cores: `open` -> `fstat` -> lock-free `AtomicUsize` bump -> `pread` -> `close` -> slice!
+/// Preserves exact deterministic manifest `mod_id` ordering in `files` and `modules`.
+pub fn ingest_source_slab(module_paths: &[(String, PathBuf)]) -> Result<SourceSlab, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Reserve generous virtual address space (64 MiB min, or 256 KiB/file); macOS faults ONLY written pages!
+    let reserve_bytes = (module_paths.len() * 131_072).max(64 * 1024 * 1024);
+    let bytes = MmapSlab::alloc_zeroed_pages(reserve_bytes)?;
+    let base_addr = bytes.as_ptr() as usize;
+    let bump = AtomicUsize::new(0);
+
+    // Single parallel pass: open + fstat + bump-alloc + pread + close!
+    let per_file: Result<Vec<Option<(String, PathBuf, u32, u32)>>, String> = module_paths
+        .par_iter()
+        .map(|(name, path)| {
+            let cpath = CString::new(path.as_os_str().as_bytes())
+                .map_err(|e| format!("invalid path {}: {e}", path.display()))?;
+            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
+            if fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(None);
+                }
+                return Err(format!("open {}: {err}", path.display()));
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(fd) };
+                return Err(format!("fstat {}: {err}", path.display()));
+            }
+            let len = st.st_size as usize;
+            let slot_bytes = (len + 1 + 15) & !15;
+            let start = bump.fetch_add(slot_bytes, Ordering::Relaxed);
+            if start + slot_bytes > reserve_bytes {
+                unsafe { libc::close(fd) };
+                return Err("SourceSlab virtual reservation exceeded".into());
+            }
+            let mut done = 0usize;
+            while done < len {
+                let n = unsafe {
+                    libc::pread(
+                        fd,
+                        (base_addr + start + done) as *mut libc::c_void,
+                        len - done,
+                        done as libc::off_t,
+                    )
+                };
+                if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe { libc::close(fd) };
+                    return Err(format!("pread {}: {err}", path.display()));
+                }
+                if n == 0 {
+                    break;
+                }
+                done += n as usize;
+            }
+            unsafe {
+                *((base_addr + start + len) as *mut u8) = b'\n';
+                libc::close(fd);
+            }
+            Ok(Some((name.clone(), path.clone(), start as u32, len as u32)))
+        })
+        .collect();
+
+    let total_bytes = bump.load(Ordering::Relaxed);
+    let files: Vec<FileEntry> = per_file?
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(idx, (name, path, start_off, len))| FileEntry {
+            mod_id: idx as u32,
+            mod_name: name,
+            path,
+            start_off,
+            len,
+        })
+        .collect();
+
+    // Parallel block-comment-safe 2 KiB slicing (in deterministic mod_id order)
+    let slice_ref = bytes.as_slice();
+    let per_mod_slices: Vec<Vec<SliceDesc>> = files
+        .par_iter()
+        .map(|f| slice_file_bytes(slice_ref, f.mod_id, f.start_off as usize, f.len as usize))
+        .collect();
+
+    let total_slices: usize = per_mod_slices.iter().map(|v| v.len()).sum();
+    let mut slices = Vec::with_capacity(total_slices);
+    let mut modules = Vec::with_capacity(files.len());
+    for (idx, ms) in per_mod_slices.into_iter().enumerate() {
+        let s_start = slices.len() as u32;
+        let s_count = ms.len() as u32;
+        slices.extend(ms);
+        modules.push(ModuleSpan {
+            slice_start: s_start,
+            slice_count: s_count,
+            mod_id: idx as u32,
+            pad: 0,
+        });
+    }
+
+    Ok(SourceSlab {
+        bytes,
+        used_bytes: total_bytes,
+        files,
+        slices,
+        modules,
+    })
+}
