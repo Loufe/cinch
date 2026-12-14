@@ -26,7 +26,7 @@ export macro-binding, method-scopes, module-order, module-visibility, name-quali
 export orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat, rename-pats
 export rename-predicate, rename-proof-bounds, rename-type, resolve-tactic-plan, resolve-use, scope-index
 export select-phase, short-name, source-effect-name, stage-type-name, type-name, validate-modules
-export vector-alternative, view-index, visible-lookup
+export vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash
 
 data Binding = {
   name: String,
@@ -147,6 +147,7 @@ data Visible = {
   lexical: LexicalScope,
   homes: List (String, LexicalScope),
   caller: CallerScopes,
+  scopes: HashMap String Scoped,
 
 }
 binding-index: List Binding -> HashMap String Binding
@@ -156,10 +157,16 @@ binding-index entries = case entries of
 
 visible-lookup: String -> Visible -> Option Binding
 visible-lookup name entries = case entries of
-  Visible (LexicalScope origin captured order index bindings) homes caller -> hash-map-lookup name index
+  Visible (LexicalScope origin captured order index bindings) homes caller scopes -> hash-map-lookup name index
 
 visible-order: Visible -> List Binding
-visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller -> order
+visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller scopes -> order
+
+visible-origin: Visible -> String
+visible-origin entries = case entries of Visible (LexicalScope origin _ _ _ _) _ _ _ -> origin
+
+visible-scopes: Visible -> HashMap String Scoped
+visible-scopes entries = case entries of Visible _ _ _ scopes -> scopes
 
 kernel-bindings: List (String, String) -> List Binding
 kernel-bindings entries = case entries of
@@ -210,6 +217,10 @@ collect-own-bindings home ds acc = case ds of
   d : rest -> case d of
     DImport s path mods alias members hidden args -> collect-own-bindings home rest acc
     DExport s text items -> collect-own-bindings home rest acc
+    DMeta s mdecl -> case mdecl of
+      MetaFnSig _ name _ -> collect-own-bindings home rest (add-own home name acc)
+      MetaFnEq _ name _ _ -> collect-own-bindings home rest (add-own home name acc)
+      other -> collect-own-bindings home rest acc
     DGeneratedGroup s owner macro-name template -> collect-own-bindings home rest (collect-own-bindings home (decls-of template) acc)
     DMacroBinding s name -> collect-own-bindings home rest (add-macro home name acc)
     DInstance s only name params class-app members -> collect-own-bindings home rest (add-own home name acc)
@@ -250,6 +261,7 @@ declares-macros declarations = case declarations of
   [] -> False
   (DMacroBinding s name) : rest -> True
   (DMeta _ _) : rest -> True
+  (DGeneratedGroup _ _ _ inner) : rest -> declares-macros (decls-of inner) || declares-macros rest
   other : rest -> declares-macros rest
 
 -- A resolved method already names its binding; re-deriving the symbol from
@@ -411,6 +423,106 @@ waiting-modules modules waiting ordinal = case array-get modules ordinal of
   Some m -> case hash-map-lookup ordinal waiting of
     Some count | count > 0 -> m : (waiting-modules modules waiting (ordinal + 1))
     other -> waiting-modules modules waiting (ordinal + 1)
+
+json-field: String -> Json -> Json
+json-field wanted doc = case doc of
+  JObj key value rest -> if wanted == key then value else json-field wanted rest
+  other -> JNull
+
+last-dot-seg: String -> String
+last-dot-seg s = last-part (string-split-on "." s)
+
+json-ctor-bindings: Json -> HashMap String Binding -> List Binding
+json-ctor-bindings ctors surface-index = case ctors of
+  JArr (JStr cid) rest ->
+    let more = json-ctor-bindings rest surface-index in
+    (case hash-map-lookup (last-dot-seg cid) surface-index of
+      Some cb -> if cb.symbol == interface-global cid then cb : more else more
+      other -> more)
+  JArr row rest ->
+    let more = json-ctor-bindings rest surface-index in
+    case json-field "private" row of
+      JBool True -> more
+      other -> case (json-field "name" row, json-field "symbol" row) of
+        (JStr cname, JStr csym) ->
+          (case hash-map-lookup cname surface-index of
+            Some cb -> if cb.symbol == interface-global csym then cb : more else more
+            other -> more)
+        other -> more
+  other -> []
+
+source-ctor-bindings: List (String, TypeExpr) -> HashMap String Binding -> List Binding
+source-ctor-bindings ctors surface-index = case ctors of
+  [] -> []
+  (csym, _) : rest ->
+    let more = source-ctor-bindings rest surface-index in
+    (case hash-map-lookup (last-dot-seg csym) surface-index of
+      Some cb -> if cb.symbol == csym then cb : more else more
+      other -> more)
+
+#[diverges]
+data-exported-constructors: String -> List Decl -> HashMap String Binding -> List Binding
+data-exported-constructors symbol ds surface-index = case ds of
+  [] -> []
+  d : rest -> case d of
+    DExternal sp dsym category scheme mdoc ->
+      if (category == "type" || category == "data") && dsym == symbol then
+        json-ctor-bindings (json-field "ctors" mdoc) surface-index
+          <> json-ctor-bindings (json-field "constructors" mdoc) surface-index
+      else data-exported-constructors symbol rest surface-index
+    DData sp dsym params ctors ->
+      if dsym == symbol then source-ctor-bindings ctors surface-index
+      else data-exported-constructors symbol rest surface-index
+    DGeneratedGroup sp owner tag inner ->
+      data-exported-constructors symbol (decls-of inner <> rest) surface-index
+    other -> data-exported-constructors symbol rest surface-index
+
+member-implicit-ctors: List (String, Option String) -> List Decl -> HashMap String Binding -> List Binding
+member-implicit-ctors members body surface-index = case members of
+  [] -> []
+  (name, alias) : rest -> case alias of
+    None ->
+      let ctors = case hash-map-lookup name surface-index of
+            Some (Binding bname bowner symbol) -> data-exported-constructors symbol body surface-index
+            None -> [] in
+      ctors <> member-implicit-ctors rest body surface-index
+    Some renamed -> member-implicit-ctors rest body surface-index
+
+collect-implicit-ctors: List Decl -> HashMap String Scoped -> List Binding
+collect-implicit-ctors ds done = case ds of
+  [] -> []
+  d : rest -> case d of
+    DImport sp path mods None members [] args ->
+      let is-stage = case mods of ["stage"] -> True; other -> False in
+      let here = if is-stage then [] else case (members, hash-map-lookup path done) of
+            (first : more, Some (Scoped shome surface body sbindings)) -> member-implicit-ctors members body (binding-index surface)
+            other -> [] in
+      here <> collect-implicit-ctors rest done
+    other -> collect-implicit-ctors rest done
+
+count-distinct-ctor-symbols: List Binding -> HashMap String String -> HashMap String Bool -> HashMap String Bool
+count-distinct-ctor-symbols xs seen ambig = case xs of
+  [] -> ambig
+  (Binding name _ sym) : rest -> case hash-map-lookup name seen of
+    None -> count-distinct-ctor-symbols rest (hash-map-insert name sym seen) ambig
+    Some prev ->
+      let next-ambig = if prev == sym then ambig else hash-map-insert name True ambig in
+      count-distinct-ctor-symbols rest seen next-ambig
+
+filter-implicit-ctors: List Binding -> HashMap String Bool -> HashMap String Binding -> HashMap String Bool -> List Binding
+filter-implicit-ctors xs ambig taken seen = case xs of
+  [] -> []
+  (Binding name owner sym) : rest ->
+    let b = Binding name owner sym in
+    let keep = not (referenced name ambig) && (case hash-map-lookup name taken of None -> True; Some _ -> False) && not (referenced name seen) in
+    if keep then b : filter-implicit-ctors rest ambig taken (hash-map-insert name True seen)
+    else filter-implicit-ctors rest ambig taken seen
+
+unambiguous-implicit-ctors: List Binding -> List Binding -> List Binding -> List Binding
+unambiguous-implicit-ctors declared bare raw =
+  let ambig = count-distinct-ctor-symbols raw hash-map-empty hash-map-empty in
+  let taken = binding-index (declared <> bare) in
+  filter-implicit-ctors raw ambig taken hash-map-empty
 
 select-members: Span -> String -> List (String, Option String) -> HashMap String Binding -> HashMap String Scoped -> (List Binding, List Diagnostic)
 select-members sp path members surface done = case members of
@@ -606,6 +718,7 @@ module-visibility m done base checked =
   let declared = own-bindings home (module-decls m) (shared-signatures home (module-decls m) checked) in
   let (views, errors) = import-views (module-decls m) done in
   let (bare, clashes) = bare-imports views [] hash-map-empty in
+  let implicit-ctors = unambiguous-implicit-ctors declared bare (collect-implicit-ctors (module-decls m) done) in
   let qualified = qualified-imports views in
   let parent-bindings = case nested-parent-of m of
         Some parent -> case hash-map-lookup parent done of
@@ -616,7 +729,7 @@ module-visibility m done base checked =
         Some (Scoped n surface body bindings) -> surface
         None -> base in
   let implicit-mutation = if mutation-requested (module-decls m) then mutation-api-bindings done checked else [] in
-  let visible = declared <> qualify home declared <> bare <> qualified <> parent-bindings <> prelude-bindings <> implicit-mutation <> kernel-bindings builtin-bindings in
+  let visible = declared <> qualify home declared <> bare <> implicit-ctors <> qualified <> parent-bindings <> prelude-bindings <> implicit-mutation <> kernel-bindings builtin-bindings in
   (declared, visible, views, errors <> clashes <> qualified-duplicates (m.span) qualified hash-map-empty)
 
 hide-mutation-selectors: List Decl -> List Binding -> List Binding
@@ -664,12 +777,61 @@ c-scalar-name name = if name == "SizeT" then "Usize" else if not (string-starts-
   else if name == "CSize" then "Usize" else if name == "CSsize" then "Isize"
   else if name == "CFloat" then "F32" else if name == "CDouble" then "F64"
   else if name == "CVoid" then "Unit" else name
+split-symbol-slash: String -> Option (String, String)
+split-symbol-slash sym =
+  if not (string-contains "/" sym) then None
+  else case reverse (string-split-on "/" sym) of
+    mem : rev-mod -> Some (string-join "/" (reverse rev-mod), mem)
+    [] -> None
+
+split-symbol-dot: String -> Option (String, String)
+split-symbol-dot sym =
+  if not (string-contains "." sym) then None
+  else case reverse (string-split-on "." sym) of
+    mem : rev-mod -> Some (string-join "." (reverse rev-mod), mem)
+    [] -> None
+
+lookup-owned-binding: String -> String -> List Binding -> Option Binding
+lookup-owned-binding mod-part mem-part xs = case xs of
+  [] -> None
+  b : rest ->
+    if b.name == mem-part && (b.owner == mod-part || b.symbol == global-name mod-part mem-part) then Some b
+    else lookup-owned-binding mod-part mem-part rest
+
+lookup-qualified-type-symbol: Visible -> String -> String -> Option String
+lookup-qualified-type-symbol visible mod-part mem-part =
+  if mod-part == visible-origin visible then
+    case lookup-owned-binding mod-part mem-part (visible-order visible) of
+      Some b -> Some (b.symbol)
+      None -> (case visible-lookup mem-part visible of
+        Some b -> Some (b.symbol)
+        None -> None)
+  else case hash-map-lookup mod-part (visible-scopes visible) of
+    Some (Scoped _ surface _ _) -> case lookup-binding mem-part surface of
+      Some b -> Some (b.symbol)
+      None -> None
+    None -> case visible-lookup mem-part visible of
+      Some b ->
+        if b.owner == mod-part || b.symbol == global-name mod-part mem-part then Some (b.symbol)
+        else None
+      None -> None
+
 -- Type variables and dependent binders remain local. Only names in the
 -- module's visible global surface are rewritten here; the checker owns
 -- kind checking and unknown type diagnostics.
 type-name: Visible -> List String -> String -> String
 type-name visible locals name = if has-name name locals then name else case visible-lookup name visible of
-  None -> if has-name (annotation-type-local name) locals then name else c-scalar-name name
+  None ->
+    if has-name (annotation-type-local name) locals then name
+    else case split-symbol-dot name of
+      Some (mod-part, mem-part) -> (case lookup-qualified-type-symbol visible mod-part mem-part of
+        Some s -> s
+        None -> c-scalar-name name)
+      None -> case split-symbol-slash name of
+        Some (mod-part, mem-part) -> (case lookup-qualified-type-symbol visible mod-part mem-part of
+          Some s -> s
+          None -> c-scalar-name name)
+        None -> c-scalar-name name
   Some b -> if has-name (annotation-type-local name) locals then name else b.symbol
 
 -- A term annotation can shadow a type name while the same spelling
@@ -725,16 +887,16 @@ rename-proof-bounds visible locals syntax = case syntax of
 -- supply the missing type or index, even if it has the expected kind.
 insertion-only-name: Visible -> List String -> String -> Bool
 insertion-only-name visible locals name = case visible of
-  Visible definition homes (CallerScope insertion captured parent) -> (case visible-lookup name visible of
+  Visible definition homes (CallerScope insertion captured parent) scopes -> (case visible-lookup name visible of
     Some binding -> False
-    None -> case visible-lookup name (Visible insertion homes parent) of
+    None -> case visible-lookup name (Visible insertion homes parent scopes) of
       Some binding -> not (has-name name locals || has-name (annotation-type-local name) locals || opaque-name-reserved name)
       None -> False)
   other -> False
 
 scope-diagnostic: Visible -> String -> String
 scope-diagnostic visible message = case visible of
-  Visible (LexicalScope origin True order index aliases) homes caller -> message <> " (not bound in captured source scope " <> origin <> ")"
+  Visible (LexicalScope origin True order index aliases) homes caller scopes -> message <> " (not bound in captured source scope " <> origin <> ")"
   other -> message
 
 rename-type: Visible -> List String -> TypeExpr -> TypeExpr
@@ -764,6 +926,7 @@ rename-type visible locals t = case t of
   TUsageArrow s usage arrow -> TUsageArrow s usage (rename-type visible locals arrow)
   TEvidenceField s name ty -> TEvidenceField s name (rename-type visible locals ty)
   TUnpackField s enabled ty -> rename-type visible locals ty
+  TAttrField s attr ty -> rename-type visible locals ty
   TMultishotOp s ty -> TMultishotOp s (rename-type visible locals ty)
   TRow s labels tail -> TRow s (rename-cell-effects visible locals labels) tail
   TTuple s args -> TTuple s (rename-type visible locals args)
@@ -827,7 +990,7 @@ captured-name name aliases = case aliases of
 resolve-use: Span -> Bool -> Visible -> List String -> String -> (String, List Diagnostic)
 resolve-use sp constructor visible locals name = if has-name name locals && not constructor then (name, [])
   else case visible of
-    Visible (LexicalScope origin captured order index aliases) homes caller -> (case (constructor, captured-name name aliases) of
+    Visible (LexicalScope origin captured order index aliases) homes caller scopes -> (case (constructor, captured-name name aliases) of
       (False, Some key) -> (key, [])
       other -> resolve-global-use sp constructor visible name)
 

@@ -32,6 +32,13 @@ fn run(source: &str, artifact: bool) -> (Option<i32>, String) {
 }
 
 fn exits(source: &str, code: i32) {
+    if common::external_frontend::configured().expect("valid compiler selector").is_some() {
+        let dir = tempfile::tempdir().expect("project dir");
+        std::fs::write(dir.path().join("Main.cinch"), source).unwrap();
+        let actual = common::run_executable(dir.path(), "Main.cinch").expect("run Main.cinch");
+        assert_eq!(actual, code);
+        return;
+    }
     for artifact in [true, false] {
         let (status, stderr) = run(source, artifact);
         assert_eq!(status, Some(code), "artifact={artifact}: {stderr}");

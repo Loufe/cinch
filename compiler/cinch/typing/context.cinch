@@ -7,7 +7,7 @@ import cinch/promote (PromotedFn)
 import cinch/target (TargetProfile)
 import cinch/usage (UsageShape, usage-fields-for, usage-shape-closed, UsageConstructor, usage-constructor-claims, usage-constructor-key, usage-constructor-agrees)
 import cinch/index
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEShare, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CMemoScope, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPrimitive, CProved, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-closed, core-data-constructors, core-data-kind, core-data-name, core-data-params, core-effect-closed, core-effects, core-type, evidence-type, handler-kind, handler-operation-scheme, handler-parts, handler-resumption-count-for, mutable-borrow, recursive-function-ids, recursive-functions, runtime-term-children, scope-parameters, task-body-parts)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CMemoScope, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CUse, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-closed, core-data-constructors, core-data-kind, core-data-name, core-data-params, core-effect-closed, core-effects, core-type, evidence-type, handler-kind, handler-operation-scheme, handler-parts, handler-resumption-count-for, mutable-borrow, recursive-function-ids, recursive-functions, runtime-term-children, scope-parameters, task-body-parts)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, copy-out-type, core-builtin-constructor-value, memo-demand-type, opening-value-types, scope-region-closed, task-parts, task-type, thunk-function-parts)
 import cinch/core/total (make-proof-scope, pattern-type, with-checked-body-bindings)
 import cinch/core/grind/simplex (core-alternative-covers, pattern-result, with-guarded-bindings, with-proof-core-sources)
@@ -19,7 +19,7 @@ import cinch/body-contract
 import cinch/guarded
 import cinch/kinds
 import cinch/proof (Proposition)
-import cinch/nominal (interface-global, global-data-string-string)
+import cinch/nominal (interface-global, global-data-core-option, global-data-string-string)
 import cinch/builtin (array-type-name, cell-type-name)
 import text/lex (Span)
 import text/scan (string-starts-with)
@@ -455,6 +455,7 @@ evidence-types context scope evidence = case evidence of
   CEBoxed sp carrier -> wf context scope (evidence-type evidence) && boxed-marker-carrier carrier
   CENonempty sp carrier -> wf context scope (evidence-type evidence) && nonempty-marker-carrier carrier
   CEShare sp carrier -> wf context scope (evidence-type evidence) && share-marker-carrier carrier
+  CEProperty sp ty -> wf context scope ty
   CEGiven sp ty symbol -> wf context scope ty
   CEInstance sp ty symbol actuals args -> wf context scope ty && actual-types context scope actuals && evidence-types context scope args
   CEArgument sp first rest -> evidence-types context scope first && evidence-types context scope rest
@@ -547,9 +548,14 @@ mathematical: UType -> Bool
 mathematical ty = type-is "Int" ty || type-is "Nat" ty
 comparable: UType -> Bool
 comparable ty = integer-carrier ty || wide-carrier ty || type-is "Bool" ty || type-is "Unit" ty || type-is "Char" ty || string-type ty
+io-type-parts: UType -> Bool
+io-type-parts ty = case ty of
+  UApp (UCon "b.Io" (KFun KRegion KType)) _ -> True
+  other -> False
+
 primitive-types: UType -> String -> CoreTerm -> Bool
 primitive-types ty name arguments = case arguments of
-  CArgumentsEnd sp -> type-is "Bool" ty && has name ["decision-true", "decision-false"]
+  CArgumentsEnd sp -> (type-is "Bool" ty && has name ["decision-true", "decision-false"]) || (name == "conc-region" && io-type-parts ty)
   CArgument sp first (CArgumentsEnd end) ->
     if name == "thunk-delay" then (case thunk-function-parts (core-type first) of
       Some (row, result) -> (case later-parts ty of
@@ -576,11 +582,27 @@ primitive-types ty name arguments = case arguments of
     "par-both" -> par-both-type ty first second
     "par-tabulate" -> par-tabulate-type ty first second
     "par-map" -> par-map-type ty first second
+    "conc-run-blocking" -> io-type-parts (core-type first) && (case deferral-parts (core-type second) of Some (_, a) -> equal-type ty a; None -> False)
     _ -> let carrier = core-type first in
       equal-type carrier (core-type second) && (if has name ["+", "-", "*", "/"] then mathematical carrier && equal-type ty carrier
         else if has name ["<", "<=", ">", ">="] then (integer-carrier carrier || float-carrier carrier) && type-is "Bool" ty
         else if has name ["==", "/="] then (comparable carrier || float-carrier carrier) && type-is "Bool" ty
         else False)
+  CArgument sp rterm (CArgument a1 arg1 (CArgument a2 arg2 (CArgumentsEnd end))) ->
+    if not (io-type-parts (core-type rterm)) then False
+    else if name == "conc-timeout" then
+      type-is "Nat" (core-type arg1) && (case deferral-parts (core-type arg2) of
+        Some (_, a) -> equal-type ty (UApp (UCon global-data-core-option (KFun KType KType)) a)
+        None -> False)
+    else if name == "conc-race" then
+      (case (deferral-parts (core-type arg1), deferral-parts (core-type arg2)) of
+        (Some (_, a), Some (_, b)) -> equal-type ty a && equal-type ty b
+        other -> False)
+    else if name == "conc-with-background" || name == "conc-run-blocking-with-cancel" then
+      (case (deferral-parts (core-type arg1), deferral-parts (core-type arg2)) of
+        (Some (_, u), Some (_, a)) -> type-is "Unit" u && equal-type ty a
+        other -> False)
+    else False
   other -> False
 -- `parBoth f g` = `(f (), g ())`, so the result is the pair of the two
 -- callbacks' results and each callback is a one-shot thunk over Unit.
@@ -1039,7 +1061,57 @@ use-count-list interrupted id terms = case terms of
 use-count-once: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count-once interrupted id callback = case callback of
   CLambda sp ty p body -> if task-id-present id (task-pattern-ids p) then Some (0, 0) else use-count interrupted id body
+  CPrimitive _ _ op (CArgument _ cb (CArgumentsEnd _)) | op == "thunk-delay" -> use-count-once interrupted id cb
   other -> use-count interrupted id callback
+context-of-interruptions: UseInterruptions -> Option TypingContext
+context-of-interruptions policy = case policy of
+  ResumingContext context _ -> Some context
+  CountingPlace _ inner -> context-of-interruptions inner
+  other -> None
+#[diverges]
+flatten-use-call: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
+flatten-use-call term args = case term of
+  CApply _ _ f x -> flatten-use-call f (x : args)
+  CApplyEff _ _ _ f x -> flatten-use-call f (x : args)
+  CErasedApply _ _ _ f _ -> flatten-use-call f args
+  CPolyElim _ _ f _ -> flatten-use-call f args
+  CQualElim _ _ f _ -> flatten-use-call f args
+  CDischarge _ _ _ _ f -> flatten-use-call f args
+  CProved _ _ _ f -> flatten-use-call f args
+  CRefine _ _ _ f -> flatten-use-call f args
+  CRefineProof _ _ _ f -> flatten-use-call f args
+  CForget _ _ f -> flatten-use-call f args
+  CCast _ _ f -> flatten-use-call f args
+  other -> (term, args)
+#[diverges]
+scheme-one-shot-arg-flags: UType -> List Bool
+scheme-one-shot-arg-flags ty = case ty of
+  UProofFun _ _ rest -> scheme-one-shot-arg-flags rest
+  UUsageArrow UsageZero (UFun _ rest) -> scheme-one-shot-arg-flags rest
+  UUsageArrow UsageZero (UFunEff _ _ rest) -> scheme-one-shot-arg-flags rest
+  UUsageArrow UsageZero (UPi _ _ _ _ rest) -> scheme-one-shot-arg-flags rest
+  UUsageArrow usage arrow ->
+    let is-one = case usage of UsageOne -> True; other -> False in
+    (case arrow of
+      UFun _ rest -> is-one : scheme-one-shot-arg-flags rest
+      UFunEff _ _ rest -> is-one : scheme-one-shot-arg-flags rest
+      UPi _ _ _ _ rest -> is-one : scheme-one-shot-arg-flags rest
+      other -> [])
+  UFun _ rest -> False : scheme-one-shot-arg-flags rest
+  UFunEff _ _ rest -> False : scheme-one-shot-arg-flags rest
+  UPi _ _ _ _ rest -> False : scheme-one-shot-arg-flags rest
+  other -> []
+#[diverges]
+use-count-concurrent-args: UseInterruptions -> Nat -> List CoreTerm -> List Bool -> Option (Nat, Nat)
+use-count-concurrent-args interrupted id args flags = case (args, flags) of
+  ([], _) -> Some (0, 0)
+  (arg : rest, is-one : frest) ->
+    let first-uses = case (is-one, arg) of
+          (True, CPrimitive _ _ op _) | op == "thunk-delay" -> use-count-once interrupted id arg
+          other -> use-count interrupted id arg in
+    use-count-after interrupted arg first-uses (use-count-concurrent-args interrupted id rest frest)
+  (arg : rest, []) ->
+    use-count-after interrupted arg (use-count interrupted id arg) (use-count-concurrent-args interrupted id rest [])
 #[diverges]
 use-count: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count interrupted id term = case interrupted of
@@ -1062,6 +1134,36 @@ use-count-term interrupted id term = case term of
     use-count-choice (Some (0, 0)) (use-count-once interrupted id callback)
   CSpawn sp ty token callback ->
     use-count-after interrupted token (use-count interrupted id token) (use-count-once interrupted id callback)
+  CPrimitive sp ty op (CArgument _ r (CArgument _ body (CArgumentsEnd _))) | op == "conc-run-blocking" ->
+    use-count-after interrupted r (use-count interrupted id r) (use-count-once interrupted id body)
+  CPrimitive sp ty op (CArgument _ r (CArgument _ ms (CArgument _ body (CArgumentsEnd _)))) | op == "conc-timeout" ->
+    use-count-after interrupted r (use-count interrupted id r) (use-count-after interrupted ms (use-count interrupted id ms) (use-count-once interrupted id body))
+  CPrimitive sp ty op (CArgument _ r (CArgument _ a (CArgument _ b (CArgumentsEnd _)))) | (op == "conc-race" || op == "conc-with-background" || op == "conc-run-blocking-with-cancel") ->
+    use-count-after interrupted r (use-count interrupted id r) (use-count-sequence (use-count-once interrupted id a) (use-count-once interrupted id b))
+  CApply _ _ _ _ ->
+    let (head, args) = flatten-use-call term [] in
+    let callee-opt = case head of CUse _ _ n _ _ -> Some n; CQualifiedUse _ _ n _ _ _ -> Some n; other -> None in
+    (case (callee-opt, context-of-interruptions interrupted) of
+      (Some callee, Some ctx) -> (case hash-map-lookup callee ((ctx.globals).index) of
+        Some g ->
+          let sc = global-scheme g in
+          if scheme-has-concurrent-req (scheme-requirements sc) then
+            use-count-concurrent-args interrupted id args (scheme-one-shot-arg-flags (scheme-body sc))
+          else use-count-list interrupted id (runtime-term-children term)
+        None -> use-count-list interrupted id (runtime-term-children term))
+      other -> use-count-list interrupted id (runtime-term-children term))
+  CApplyEff _ _ _ _ _ ->
+    let (head, args) = flatten-use-call term [] in
+    let callee-opt = case head of CUse _ _ n _ _ -> Some n; CQualifiedUse _ _ n _ _ _ -> Some n; other -> None in
+    (case (callee-opt, context-of-interruptions interrupted) of
+      (Some callee, Some ctx) -> (case hash-map-lookup callee ((ctx.globals).index) of
+        Some g ->
+          let sc = global-scheme g in
+          if scheme-has-concurrent-req (scheme-requirements sc) then
+            use-count-concurrent-args interrupted id args (scheme-one-shot-arg-flags (scheme-body sc))
+          else use-count-list interrupted id (runtime-term-children term)
+        None -> use-count-list interrupted id (runtime-term-children term))
+      other -> use-count-list interrupted id (runtime-term-children term))
   -- A parallel callback runs inside its call and is dropped before the
   -- call returns, so its body is a one-shot frame: a `%1` capture used
   -- once there moves into it, and a second branch using the same value is
@@ -1247,8 +1349,7 @@ pattern-usage-error: TypingContext -> Span -> UType -> CorePattern -> CoreTerm -
 pattern-usage-error context sp function pattern body = case function of
   UUsageArrow usage arrow ->
     let site = case pattern of CPVar at ty id name -> at; CPErasedValue at ty id name -> at; CPWild at ty -> at; CPAs at ty id name inner -> at; other -> sp in
-    if (case usage of UsageMany -> True; other -> False) then (if task-shareable context [] 64 (pattern-type pattern) then None
-      else Some (site, usage-message usage <> usage-detail (pattern-use-count context pattern body))) else
+    if (case usage of UsageMany -> True; other -> False) then None else
     let count = pattern-use-count context pattern body in
     if not (use-count-fits usage count) then Some (site, usage-message usage <> usage-detail count)
     else (case pattern of
@@ -1263,9 +1364,15 @@ task-arrow-output: UType -> UType
 task-arrow-output ty = case ty of UFun domain output -> output; UFunEff domain row output -> output; UPi id name domain row output -> output; other -> UError
 task-forwarder-type: UType -> Bool
 task-forwarder-type ty = task-handle-type (task-arrow-output (task-arrow-output ty))
+scheme-has-concurrent-req: List Requirement -> Bool
+scheme-has-concurrent-req reqs = case reqs of
+  [] -> False
+  r : rest -> (case r.ty of UApp (UCon name _) _ -> name == "Concurrent" || name == "ParSafe"; other -> False) || scheme-has-concurrent-req rest
+
 task-source-forwarder: CoreDefinition -> Bool
 task-source-forwarder definition =
-  case (opening-value-types (definition.openings), definition.givens, definition.clauses) of
+  if scheme-has-concurrent-req (scheme-requirements (definition.scheme)) then False
+  else case (opening-value-types (definition.openings), definition.givens, definition.clauses) of
     ([], [], [CoreClause sp [CPVar token-at token-ty token-id token-name, CPVar body-at body-ty body-id body-name] (CSpawn spawn-at result (CLocal token-use scope key scope-name []) (CLocal body-use callback body-key callback-name []))]) ->
       token-id == key && body-id == body-key && token-id /= body-id
         && task-forwarder-type (scheme-body (definition.scheme)) && checked-spawn result (CLocal token-use scope key scope-name []) (CLocal body-use callback body-key callback-name [])

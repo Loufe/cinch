@@ -15,7 +15,7 @@ import text/show (int-to-string, nat-to-string)
 import text/scan (string-starts-with, string-join, string-drop)
 import data/bytes (bytes-len, bytes-get)
 import data/string (string-slice, string-from-u64)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CChar, CDischarge, CErasedApply, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPrimitive, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRefine, CString, CSymbol, CTuple, CUnit, CUse, CoreEffect, CoreGiven, CorePattern, CoreTerm, core-effects, core-type)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CENeeded, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CorePattern, CoreTerm, core-effects, core-type, recursive-functions)
 import cinch/core/ops (ProofScope, abstract-term, call-operand-writes, core-mutable-writes, map-term-types, memo-demand-type, normalize-pattern-types, normalize-term-types, normalized-fallthrough-writes, scope-region-closed, stable-index-source, term-aborts-uninhabited)
 import cinch/core/total (erasable-value-argument, volatile-borrow-index)
 import cinch/core/grind/poly (facts-after-writes, required-body)
@@ -48,7 +48,7 @@ import cinch/infer/type-conv (domains, later-or-clocked-inner, result-type)
 import cinch/infer/promoted (parameters)
 import cinch/infer/imports (LocalStep, MemoLocal, StrictPatternStep, StrictValueStep, arrow-parts, bind-pattern, check-borrow-binding, checked-literal, duplicate-names, env-givens, env-inventory, find-local-id, invalidate-proof-bindings, live-proof-env-after-writes, numeric-operands, pair-types, pattern-fields, pattern-names, positive, proof-branch, proof-env-invalidatable, proof-facts, reify-argument, relocate-local-index-term, spine-list, step-span, step-value, term-error, tuple-type, types-coverage-apart)
 
-export MatrixComplete, MatrixIncomplete, MixedFieldBinders, PatternCoverage, application-spine, applied-core, apply-checked-erased-value, arrow-row-of, bind-group-values, bind-local-term, check-contextual-float-literal, check-contextual-literal, check-discard, checked-float-literal, constructor-pattern, contains-meta, coverage-refusal, decision-syntax-head, defaults, discharge-call, disproved-predicate, emit-sing-eq-bool, ensure-coverage, env-metas, erased-argument-domain, expr-at, fresh-tuple-elements, has-kernel-evidence, hint-application-result, index-let-binding, law-domain-text, let-binding, let-chain-mentions, let-result-escapes, local-step-terms, materialize-dependent, materialize-dependent-view, matrix-coverage, memo-allocation-terms, memo-demand-term, memo-links, method-arrow-at, missing-obligation, mixed-field-error, obligation-text, par-method-head, par-method-head?, par-spelling-of, parallel-callback-literal, parallel-callback-refusal, parallel-safe-row, prepend-proof-facts, proof-abort-narrowing, proof-case-env, proof-case-rest-env, proof-env-after-term, proof-env-after-writes, proof-let-env, reify-bisim-argument, relocate-local-index, schedule-memo-steps, stale-evidence-message, stale-proof-message, strict-syntactic-value, strict-value-pure, strict-value-scheme, utype-contains-bisim, wildcard
+export MatrixComplete, MatrixIncomplete, MixedFieldBinders, PatternCoverage, application-spine, applied-core, apply-checked-erased-value, arrow-row-of, bind-group-values, bind-local-term, check-contextual-float-literal, check-contextual-literal, check-discard, checked-float-literal, constructor-pattern, contains-meta, coverage-refusal, decision-syntax-head, defaults, discharge-call, disproved-predicate, emit-sing-eq-bool, ensure-coverage, env-metas, erased-argument-domain, expr-at, fresh-tuple-elements, has-kernel-evidence, hint-application-result, index-let-binding, law-domain-text, let-binding, let-chain-mentions, let-result-escapes, local-step-terms, materialize-dependent, materialize-dependent-view, matrix-coverage, memo-allocation-terms, memo-demand-term, memo-links, method-arrow-at, missing-obligation, mixed-field-error, obligation-text, par-method-head, par-method-head?, par-spelling-of, parallel-callback-literal, parallel-callback-refusal, parallel-safe-row, prepend-proof-facts, proof-abort-narrowing, proof-case-env, proof-case-rest-env, proof-env-after-term, proof-env-after-writes, proof-let-env, reify-bisim-argument, relocate-local-index, schedule-memo-steps, stale-evidence-message, stale-proof-message, strict-syntactic-value, strict-value-pure, strict-value-scheme, term-has-needed, utype-contains-bisim, wildcard
 
 checked-float-literal: Span -> UType -> String -> Store -> (CoreTerm, Store)
 checked-float-literal sp carrier raw st = case normalize st carrier of
@@ -660,9 +660,68 @@ strict-value-fields fields = case fields of
 strict-value-pure: CoreTerm -> Store -> Bool
 strict-value-pure value st = case normalize st (core-effects value) of URow UEnd -> True; other -> False
 
+#[diverges]
+evidence-has-needed: CoreEvidence -> Bool
+evidence-has-needed ev = case ev of
+  CENeeded _ _ _ -> True
+  CEInstance _ _ _ _ args -> evidence-has-needed args
+  CEArgument _ first rest -> evidence-has-needed first || evidence-has-needed rest
+  other -> False
+
+evidences-have-needed: List CoreEvidence -> Bool
+evidences-have-needed evs = case evs of
+  [] -> False
+  e : rest -> evidence-has-needed e || evidences-have-needed rest
+
+#[diverges]
+terms-have-needed: List CoreTerm -> Bool
+terms-have-needed ts = case ts of
+  [] -> False
+  t : rest -> term-has-needed t || terms-have-needed rest
+
+#[diverges]
+term-has-needed: CoreTerm -> Bool
+term-has-needed term = case term of
+  CQualifiedUse _ _ _ _ _ evs -> evidences-have-needed evs
+  CMethod _ _ _ _ _ _ evs -> evidences-have-needed evs
+  CQualElim _ _ body evs -> evidences-have-needed evs || term-has-needed body
+  CScope _ _ _ ev cb -> evidence-has-needed ev || term-has-needed cb
+  CApply _ _ f x -> term-has-needed f || term-has-needed x
+  CApplyEff _ _ _ f x -> term-has-needed f || term-has-needed x
+  CLambda _ _ _ b -> term-has-needed b
+  CLet _ _ _ _ _ rhs body -> term-has-needed rhs || term-has-needed body
+  CRecursiveFunctions _ _ members body -> terms-have-needed (body : recursive-functions members)
+  CRecursiveValues _ _ _ members body -> terms-have-needed (body : recursive-functions members)
+  CIf _ _ c a b -> term-has-needed c || term-has-needed a || term-has-needed b
+  CCase _ _ scrut alts -> term-has-needed scrut || term-has-needed alts
+  CAlternative _ _ body rest -> term-has-needed body || term-has-needed rest
+  CGuard _ _ g body -> term-has-needed g || term-has-needed body
+  CTuple _ _ fs -> term-has-needed fs
+  CArgument _ first rest -> term-has-needed first || term-has-needed rest
+  CPrimitive _ _ _ args -> term-has-needed args
+  CPolyIntro _ _ _ body -> term-has-needed body
+  CPolyElim _ _ body _ -> term-has-needed body
+  CQualIntro _ _ _ body -> term-has-needed body
+  CMemoScope _ _ _ body -> term-has-needed body
+  CWith _ _ _ val body -> term-has-needed val || term-has-needed body
+  CHandle _ _ _ _ body h -> term-has-needed body || term-has-needed h
+  CHandler _ _ ret ops -> term-has-needed ret || term-has-needed ops
+  CHandlerOperation _ _ _ _ cls rest -> term-has-needed cls || term-has-needed rest
+  CSpawn _ _ tok body -> term-has-needed tok || term-has-needed body
+  CJoin _ _ tok h -> term-has-needed tok || term-has-needed h
+  CErasedApply _ _ _ f _ -> term-has-needed f
+  CDischarge _ _ _ _ b -> term-has-needed b
+  CProved _ _ _ b -> term-has-needed b
+  CRefine _ _ _ b -> term-has-needed b
+  CRefineProof _ _ _ b -> term-has-needed b
+  CRequire _ _ b -> term-has-needed b
+  CForget _ _ b -> term-has-needed b
+  CCast _ _ b -> term-has-needed b
+  other -> False
+
 -- | Generalize only a pure syntactic value, preserving all variables of a single evaluated mutable allocation.
 strict-value-scheme: Bool -> Nat -> List CheckedBinding -> CoreTerm -> Store -> (Scheme, List (Nat, UType))
-strict-value-scheme eligible level env value st = if eligible && strict-value-pure value st then
+strict-value-scheme eligible level env value st = if eligible && strict-value-pure value st && not (term-has-needed value) then
   generalize-with level (\u -> env-metas env st) (core-type value) st
   else (mono (normalize st (core-type value)), [])
 -- An evaluated RHS is monomorphic. Its unsolved dictionaries can depend

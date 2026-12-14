@@ -366,12 +366,21 @@ fn sources(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), Stri
 // Inventory headers only to choose source inputs. Program parsing, checking,
 // diagnostics and code generation remain the selected compiler's work.
 fn project_module_root(dir: &Path, entry: &Path, path: &Path) -> String {
-    if path == entry {
+    if path == entry && path.file_name().and_then(|s| s.to_str()) != Some("main.cinch") {
         return "Main".to_string();
     }
     let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
     let stripped = rel
         .strip_prefix("./").unwrap_or(&rel);
+    let stripped = if let Some(after_vendor) = stripped.strip_prefix("vendor/") {
+        if let Some((_, rest)) = after_vendor.split_once('/') {
+            rest
+        } else {
+            after_vendor
+        }
+    } else {
+        stripped
+    };
     let stripped = stripped
         .strip_prefix("seed/prelude/")
         .or_else(|| stripped.strip_prefix("prelude/"))
@@ -379,7 +388,7 @@ fn project_module_root(dir: &Path, entry: &Path, path: &Path) -> String {
         .or_else(|| stripped.strip_prefix("compiler/"))
         .unwrap_or(stripped);
     let stem = stripped.strip_suffix(".cinch").unwrap_or(stripped);
-    if stem.is_empty() || stem == "main" {
+    if stem.is_empty() {
         "Main".to_string()
     } else {
         stem.to_string()
@@ -571,7 +580,14 @@ fn resolve_prelude_sources(
     if !prelude_root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut provided: BTreeSet<String> = iface_modules.clone();
+    // Stage 3 evaluates `meta/*` rules from source rather than cached `base.cpk`
+    // interfaces, so keep `meta/*` (derivers, attribute rules, `meta/compiler`,
+    // `meta/derive`, `meta/ast`) eligible for source loading.
+    let mut provided: BTreeSet<String> = iface_modules
+        .iter()
+        .filter(|m| !m.starts_with("meta/"))
+        .cloned()
+        .collect();
     let mut queue: Vec<String> = Vec::new();
     for path in project_files {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;

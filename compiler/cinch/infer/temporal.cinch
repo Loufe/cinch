@@ -1,7 +1,7 @@
 
 import cinch/ast
 import cinch/kinds (kind-declarations)
-import cinch/type/syntax (KFun, KRegion, KType, Kind, Store, UFunEff, UType, add-error, store-error-count)
+import cinch/type/syntax (KFun, KRegion, KRow, KType, Kind, Store, UFunEff, UType, add-error, store-error-count)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (kind-equal, normalize, store-errors)
 import cinch/type (Scheme, add-diagnostics, append-intrinsic-origins, append-proof-goals, map-scheme-types, mono, scheme-body, scheme-params, scheme-requirements, store-clear-errors, store-collect-goals, with-families-and-promoted)
@@ -28,6 +28,7 @@ import cinch/usage (UsageShape, usage-equal, read-share-usage-shape)
 import cinch/export-type (export-global)
 import cinch/typing/context (TypingContext, close-typing-context-with-indexes, closure-refusal, with-typing-promoted, with-typing-proof-lemmas, with-typing-type-families)
 import cinch/typing (checked-definition-error)
+import cinch/task-capture (task-capture-module-error)
 import cinch/dictionary (check-instance-coherence)
 import cinch/nominal (interface-global, resolved-text, resolved-nominals)
 import cinch/document
@@ -573,12 +574,15 @@ check-core-closed: TypingContext -> List CoreDefinition -> Store -> Store
 check-core-closed globals definitions st = check-core-closed-tuned default-tuning globals definitions st
 check-core-closed-tuned: CompileTuning -> TypingContext -> List CoreDefinition -> Store -> Store
 check-core-closed-tuned tuning globals definitions st =
+  let with-capture = case task-capture-module-error globals definitions of
+        Some (sp, message) -> add-error sp message st
+        None -> st in
   let total = list-length definitions in
-  if total <= 1 then apply-core-errors (check-core-batch globals definitions []) st
+  if total <= 1 then apply-core-errors (check-core-batch globals definitions []) with-capture
   else
     let chunks = chunk-list (tuning-chunk-size tuning total) definitions in
     let batches = parMap (\batch -> check-core-batch globals batch []) chunks in
-    apply-core-errors (flatten-lists batches) st
+    apply-core-errors (flatten-lists batches) with-capture
 check-field-globals: TypingContext -> List CoreDictionaryField -> Store -> Store
 check-field-globals globals fields st = case fields of [] -> st; field : rest -> check-field-globals globals rest (check-core-closed globals [field.field-definition] st)
 check-instance-globals: TypingContext -> List CoreInstance -> Store -> Store
@@ -975,7 +979,7 @@ prepare-source-declarations-with authority imports initial prior-classes unkinde
   let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals plans base instance-kinds instance-store in
   let (runtime-kinds, runtime-store) = if initial then imported-runtime-class-kinds ordered-classes nominal-kinds nominal-store else (nominal-kinds, nominal-store) in
   let (family-kinds, family-store) = collect-family-metadata base runtime-kinds runtime-store in
-  let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : class-kinds ordered-classes family-kinds hash-map-empty [] else prior-classes in
+  let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : ("Direct", KFun KRow KType) : ("Concurrent", KFun KRow KType) : ("ParSafe", KFun KRow KType) : ("Runtime", KFun KRegion KType) : class-kinds ordered-classes family-kinds hash-map-empty [] else prior-classes in
   let classes = source-class-kinds ds family-kinds imported-classes in
   let aliases-checked = validate-refinements family-kinds base family-store in
   let (class-kinds, class-store) = collect-source-classes base classes family-kinds aliases-checked in

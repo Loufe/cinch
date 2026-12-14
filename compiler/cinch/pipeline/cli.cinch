@@ -668,11 +668,20 @@ emit-meta-notes notes = case notes of
   note : rest -> case ioWrite (string-to-bytes (note <> "\n")) of
     _ -> emit-meta-notes rest
 
+load-manifest-into-snaps: forall r. String -> HashMap String Bytes -> [IO r] HashMap String Bytes
+load-manifest-into-snaps source acc =
+  case fs-read (path-from-string "package.toml") of
+    Ok bytes -> hash-map-insert "__cinch_package_toml__" bytes acc
+    Err _ -> case try-read-snapshot-dirs (load-snapshot-dirs source) "package.toml" of
+      Some bytes -> hash-map-insert "__cinch_package_toml__" bytes acc
+      None -> acc
+
 expand-meta-io: forall r. String -> Program -> [IO r] Result (List Diagnostic) Program
 expand-meta-io source prog =
   if not (has-meta-work prog) then Ok prog
   else
-    let snaps = load-snapshot-files source (collect-snapshot-paths prog) hash-map-empty in
+    let snaps0 = load-manifest-into-snaps source hash-map-empty in
+    let snaps = load-snapshot-files source (collect-snapshot-paths prog) snaps0 in
     case run-meta-program prog snaps of
       (updated, notes, errors) -> case emit-meta-notes notes of
         _ -> case errors of
@@ -1588,7 +1597,9 @@ emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug rec
         Err _ -> hash-map-empty
         Ok initial-bytes -> case parse-for-tuning tuning source initial-bytes headers of
           Parsed initial-prog [] ->
-            if has-meta-work initial-prog then load-snapshot-files source (collect-snapshot-paths initial-prog) hash-map-empty
+            if has-meta-work initial-prog then
+              let snaps0 = load-manifest-into-snaps source hash-map-empty in
+              load-snapshot-files source (collect-snapshot-paths initial-prog) snaps0
             else hash-map-empty
           _ -> hash-map-empty in
   let scope = tuning-lowering-scope tuning in

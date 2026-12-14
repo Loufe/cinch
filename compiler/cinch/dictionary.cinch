@@ -1,17 +1,19 @@
 -- Scope-checked lexical dictionary evidence. Instance selection is a
 -- separate step: a display instance target is never executable evidence.
 
-import cinch/type/syntax (KFun, KRegion, KType, Kind, Quant, Store, UApp, UArg, UCon, UError, UFun, UFunEff, UMeta, UProofFun, USigma, UTuple, UType, add-error, store-error-count, type-text)
+import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType, add-error, effect-head, store-error-count, type-text)
 import cinch/type/pretty (enter-level, restore-level)
 import cinch/type/subst (free-metas, kind-equal, normalize, type-kind, unify, unify-kind, valid-app-arg-kind, valid-type)
 import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, default-numbers-for, finish-numbers, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, open-qualified, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type)
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/instance (scheme-equivalent)
 import cinch/export-type (diagnostic-member-name, export-global)
 import cinch/nominal (interface-global, global-data-core-list, global-data-fromlist-fromlist)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import text/lex (Span)
+import text/scan (string-starts-with)
+import data/string (pack, unpack)
 
 export resolve-dictionary-definition, resolve-dictionary-term
 export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term, check-instance-coherence
@@ -128,6 +130,10 @@ choose-given context allowed sp wanted candidates st = case candidates of
           UMeta id KType -> let defaulted = default-numbers-for carrier st in
             checked-share-marker sp (normalize defaulted carrier) defaulted
           other -> checked-share-marker sp carrier st)
+      UApp (UCon name (KFun KRow KType)) row | (name == "Direct" || name == "Concurrent" || name == "ParSafe") ->
+        checked-row-property allowed sp name row norm st
+      UApp (UCon "Runtime" (KFun KRegion KType)) reg ->
+        (CEProperty sp norm, st)
       other -> choose-instance context allowed sp wanted st)
   candidate : rest -> case find-given (candidate.symbol) allowed of
     None -> fail-evidence sp wanted "dictionary evidence refers to an out-of-scope binder" st
@@ -156,6 +162,100 @@ checked-share-marker: Span -> UType -> Store -> (CoreEvidence, Store)
 checked-share-marker sp carrier st = if share-marker-carrier carrier then (CEShare sp carrier, st)
   else fail-evidence sp (UApp (UCon "Share" (KFun KType KType)) carrier)
     (string-concat "no Share evidence for " (type-text carrier)) st
+
+str-in: String -> List String -> Bool
+str-in target xs = case xs of
+  [] -> False
+  x : rest -> x == target || str-in target rest
+
+row-class-implies: String -> String -> Bool
+row-class-implies have want =
+  if want == "Direct" then have == "Direct" || have == "Concurrent" || have == "ParSafe"
+  else if want == "Concurrent" then have == "Concurrent" || have == "ParSafe"
+  else have == "ParSafe"
+
+same-row-target: UType -> UType -> Bool
+same-row-target a b = case (a, b) of
+  (URigid id1 _ _ KRow, URigid id2 _ _ KRow) -> id1 == id2
+  (UBound id1 _ KRow, UBound id2 _ KRow) -> id1 == id2
+  (URow UEnd, URow UEnd) -> True
+  other -> False
+
+given-proves-row-property: List CoreGiven -> String -> UType -> Bool
+given-proves-row-property allowed want row = case allowed of
+  [] -> False
+  given : rest -> case given.ty of
+    UApp (UCon have (KFun KRow KType)) grow ->
+      if row-class-implies have want && same-row-target grow row then True
+      else given-proves-row-property rest want row
+    other -> given-proves-row-property rest want row
+
+last-dot-part: List Char -> List Char -> String
+last-dot-part cs acc = case cs of
+  [] -> pack (reverse-chars acc [])
+  c : rest -> if c == '.' then last-dot-part rest [] else last-dot-part rest (c : acc)
+
+reverse-chars: List Char -> List Char -> List Char
+reverse-chars cs acc = case cs of
+  [] -> acc
+  c : rest -> reverse-chars rest (c : acc)
+
+row-label-head-and-arg: UType -> (String, Option UType)
+row-label-head-and-arg label = case label of
+  UCon name _ -> (name, None)
+  UApp (UCon name _) arg -> (name, Some arg)
+  UApp f _ -> row-label-head-and-arg f
+  other -> ("", None)
+
+check-row-label: String -> UType -> Option String
+check-row-label cls label =
+  let (head, arg-opt) = row-label-head-and-arg label in
+  let short = last-dot-part (unpack head) [] in
+  if cls == "ParSafe" then
+    let ok = str-in short ["Ask", "Read", "Reader"] in
+    if not ok then Some (string-concat-all ["effect `", head, "` is not `ParSafe`: order-dependent effects are forbidden in pure parallel combinators"])
+    else case arg-opt of
+      Some arg -> if kind-equal (type-kind arg) KType && not (share-marker-carrier arg) then Some (string-concat-all ["effect `", head, "` carries non-`Share` payload and is not `ParSafe`"]) else None
+      None -> None
+  else if cls == "Concurrent" then
+    if str-in short ["Throw", "Fail", "Abort", "Yield", "NonDet", "Choice"] then
+      Some (string-concat-all ["effect `", head, "` is not `Concurrent`: aborting or multishot effects cannot cross fiber boundaries"])
+    else if str-in short ["Mut", "ThreadAffine", "Global", "Foreign", "Blocking", "State", "Writer"] || string-starts-with "State" short || string-starts-with "Mut" short then
+      Some (string-concat-all ["effect `", head, "` is not `Concurrent`: thread-affine, unsynchronized state, or raw blocking cannot cross concurrent fibers"])
+    else case arg-opt of
+      Some arg -> if kind-equal (type-kind arg) KType && not (share-marker-carrier arg) then Some (string-concat-all ["effect `", head, "` carries non-`Share` payload and is not `Concurrent`"]) else None
+      None -> None
+  else if str-in short ["Throw", "Fail", "Abort", "Yield", "NonDet", "Choice"] then
+    Some (string-concat-all ["effect `", head, "` is not `Direct`: aborting or multishot effects cannot run directly"])
+  else None
+
+#[diverges]
+check-row-labels: String -> UType -> Option String
+check-row-labels cls labels = case labels of
+  UEnd -> None
+  UArg label rest -> case check-row-label cls label of
+    Some err -> Some err
+    None -> check-row-labels cls rest
+  other -> Some (string-concat-all ["malformed effect row for `", cls, "`"])
+
+#[diverges]
+check-row-property-tree: List CoreGiven -> String -> UType -> Option String
+check-row-property-tree allowed cls row =
+  if given-proves-row-property allowed cls row then None
+  else case row of
+    URow labels -> check-row-labels cls labels
+    URowJoin a b -> (case check-row-property-tree allowed cls a of
+      Some err -> Some err
+      None -> check-row-property-tree allowed cls b)
+    URigid id name level KRow -> Some (string-concat-all ["effect row `", name, "` is not known to be `", cls, "`; add a `", cls, " ", name, " =>` constraint"])
+    UBound id name KRow -> Some (string-concat-all ["effect row `", name, "` is not known to be `", cls, "`; add a `", cls, " ", name, " =>` constraint"])
+    UMeta id KRow -> Some (string-concat-all ["unresolved effect row for `", cls, "`"])
+    other -> Some (string-concat-all ["`", cls, "` requires an effect row, got `", type-text row, "`"])
+
+checked-row-property: List CoreGiven -> Span -> String -> UType -> UType -> Store -> (CoreEvidence, Store)
+checked-row-property allowed sp cls row wanted st = case check-row-property-tree allowed cls row of
+  None -> (CEProperty sp wanted, st)
+  Some msg -> fail-evidence sp wanted msg st
 #[diverges]
 resolve-evidence: Resolution -> List CoreGiven -> CoreEvidence -> Store -> (CoreEvidence, Store)
 resolve-evidence context allowed evidence st = case evidence of
@@ -174,6 +274,7 @@ resolve-evidence context allowed evidence st = case evidence of
   CEBoxed sp carrier -> checked-boxed-marker sp (normalize st carrier) st
   CENonempty sp carrier -> checked-nonempty-marker sp (normalize st carrier) st
   CEShare sp carrier -> checked-share-marker sp (normalize st carrier) st
+  CEProperty sp ty -> (CEProperty sp (normalize st ty), st)
   CEInstance sp ty name actuals args -> check-instance context allowed sp ty name actuals args st
   other -> fail-evidence (Span 0 0 1 1) UError "dictionary argument spine is not an evidence value" st
 resolve-evidences: Resolution -> List CoreGiven -> List CoreEvidence -> Store -> (List CoreEvidence, Store)
@@ -220,9 +321,12 @@ resolve-term context scope term st = case term of
   CJoin sp ty token handles -> (case resolve-term context scope token st of (found, ready) -> case resolve-term context scope handles ready of (out, done) -> (CJoin sp ty found out, done))
   CMemoScope sp ty region body -> (case resolve-term context scope body st of
     (checked, done) -> (CMemoScope sp ty region checked, done))
-  CScope sp ty region evidence callback -> (case resolve-evidence context scope evidence st of
-    (supplied, ready) -> case resolve-term context scope callback ready of
-      (body, done) -> (CScope sp ty region supplied body, done))
+  CScope sp ty region evidence callback -> (case evidence of
+    CEArgumentsEnd _ -> (case resolve-term context scope callback st of
+      (body, done) -> (CScope sp ty region evidence body, done))
+    other -> (case resolve-evidence context scope evidence st of
+      (supplied, ready) -> case resolve-term context scope callback ready of
+        (body, done) -> (CScope sp ty region supplied body, done)))
   CWith sp ty given value body ->
     if string-length (given.symbol) == 0 || (case find-given (given.symbol) scope of Some old -> True; None -> False) then
       (CError sp, add-error sp "capability scope has an empty or duplicate binder symbol" st)
@@ -411,9 +515,16 @@ missing-instance wanted heads = case heads of
 #[diverges]
 select-instance-head: Resolution -> List CoreGiven -> Span -> UType -> List (String, Scheme) -> Store -> (CoreEvidence, Store)
 select-instance-head context allowed sp wanted heads st = case heads of
-  [first] -> case instance-matches context allowed sp wanted heads st of
-    [(evidence, done)] -> (evidence, done)
-    other -> fail-evidence sp wanted (string-concat "dictionary instance resolution failed: no applicable instance for " (diagnostic-dictionary (normalize st wanted))) st
+  [(name, sc)] -> case open-qualified False sc st of
+    (head, requirements, pairs, opened) ->
+      let trial = unify sp wanted head opened in
+      if clean trial && valid-goal (context.classes) (normalize trial head) && instance-parameters-scoped (instance-types pairs trial) wanted trial then
+        let resolved = default-instance-literals (instance-types pairs trial) trial in
+        case instance-arguments (descend-resolution context) allowed sp (map-requirements (normalize resolved) requirements) resolved of
+          (args, done) ->
+            if clean done then (CEInstance sp (normalize done wanted) name (instance-types pairs done) args, done)
+            else (CENeeded sp (normalize done wanted) allowed, done)
+      else fail-evidence sp wanted (string-concat "dictionary instance resolution failed: no applicable instance for " (diagnostic-dictionary (normalize st wanted))) st
   [] -> (case context of Resolution kinds (InstanceInventory factories guarded caps) deferred fuel -> fail-evidence sp wanted (missing-instance (normalize st wanted) guarded) st)
   other -> fail-evidence sp wanted "ambiguous implicit dictionary instances" st
 #[diverges]

@@ -337,6 +337,8 @@ builtin-bindings: List (String, String)
 builtin-bindings =
   [ ("newIO", "b.newIO"), ("Runtime.newIO", "b.newIO")
   , ("withScope", "b.withScope"), ("spawn", "b.spawn"), ("joinAllOrCancel", "b.joinAllOrCancel")
+  , ("with-background", "b.with-background"), ("timeout", "b.timeout"), ("race", "b.race")
+  , ("run-blocking", "b.run-blocking"), ("run-blocking-with-cancel", "b.run-blocking-with-cancel")
   , ("parBoth", "b.parBoth"), ("parTabulate", "b.parTabulate"), ("parMap", "b.parMap")
   -- The parallel interface's visible surface
   -- (`design/parallelism-as-a-value.md`). The class is declared after the
@@ -561,6 +563,11 @@ builtin-declarations =
   , task-rule "withScope" "WithScope" 1 False
   , task-rule "spawn" "Spawn" 2 False
   , task-rule "joinAllOrCancel" "JoinAllOrCancel" 2 True
+  , task-rule "with-background" "WithBackground" 2 False
+  , task-rule "timeout" "Timeout" 2 False
+  , task-rule "race" "Race" 2 False
+  , task-rule "run-blocking" "RunBlocking" 1 False
+  , task-rule "run-blocking-with-cancel" "RunBlockingWithCancel" 2 False
   , par-rule "parBoth" "ParBoth" "forall (a: Type) (b: Type) (e1: Row) (e2: Row). (Unit -> [..e1] a) -> [..e2] (Unit -> [..e2] b) -> [..e1] (a, b)"
   , par-rule "parTabulate" "ParTabulate" "forall (a: Type) (e: Row). Nat -> (Nat -> [..e] a) -> [..e] Array a"
   , par-rule "parMap" "ParMap" "forall (a: Type) (b: Type) (e: Row). (a -> [..e] b) -> Array a -> [..e] Array b"
@@ -603,22 +610,22 @@ mvar-plan symbol = if runtime-abi-int < 10 then None else
   case symbol of
   "cinch.runtime.mvarNew" -> Some (0, "forall a. a -> [MVar] MVarCell a")
   "cinch.runtime.mvarNewEmpty" -> Some (1, "forall a. Unit -> [MVar] MVarCell a")
-  "cinch.runtime.mvarTake" -> Some (2, "forall a. MVarCell a -> [MVar, Diverge] a")
-  "cinch.runtime.mvarPut" -> Some (3, "forall a. MVarCell a -> a -> [MVar, Diverge] Unit")
-  "cinch.runtime.mvarRead" -> Some (4, "forall a. MVarCell a -> [MVar, Diverge] a")
-  "cinch.runtime.mvarSwap" -> Some (5, "forall a. MVarCell a -> a -> [MVar, Diverge] a")
+  "cinch.runtime.mvarTake" -> Some (2, "forall a. MVarCell a -> [MVar] a")
+  "cinch.runtime.mvarPut" -> Some (3, "forall a. MVarCell a -> a -> [MVar] Unit")
+  "cinch.runtime.mvarRead" -> Some (4, "forall a. MVarCell a -> [MVar] a")
+  "cinch.runtime.mvarSwap" -> Some (5, "forall a. MVarCell a -> a -> [MVar] a")
   "cinch.runtime.mvarTryTake" -> Some (6, "forall a. MVarCell a -> [MVar] Option a")
   "cinch.runtime.mvarTryPut" -> Some (7, "forall a. MVarCell a -> a -> [MVar] Bool")
   "cinch.runtime.mvarTryRead" -> Some (8, "forall a. MVarCell a -> [MVar] Option a")
   "cinch.runtime.mvarIsEmpty" -> Some (9, "forall a. MVarCell a -> [MVar] Bool")
-  "cinch.runtime.mvarTakeOrCancel" -> Some (10, "forall a. MVarCell a -> [MVar, Diverge] Option a")
-  "cinch.runtime.mvarPutOrCancel" -> Some (11, "forall a. MVarCell a -> a -> [MVar, Diverge] Bool")
-  "cinch.runtime.mvarReadOrCancel" -> Some (12, "forall a. MVarCell a -> [MVar, Diverge] Option a")
-  "cinch.runtime.mvarSwapOrCancel" -> Some (13, "forall a. MVarCell a -> a -> [MVar, Diverge] Option a")
+  "cinch.runtime.mvarTakeOrCancel" -> Some (10, "forall a. MVarCell a -> [MVar] Option a")
+  "cinch.runtime.mvarPutOrCancel" -> Some (11, "forall a. MVarCell a -> a -> [MVar] Bool")
+  "cinch.runtime.mvarReadOrCancel" -> Some (12, "forall a. MVarCell a -> [MVar] Option a")
+  "cinch.runtime.mvarSwapOrCancel" -> Some (13, "forall a. MVarCell a -> a -> [MVar] Option a")
   "cinch.runtime.rwlockNew" -> Some (14, "forall a. a -> [MVar] RwLockCell a")
-  "cinch.runtime.rwlockRead" -> Some (15, "forall a. RwLockCell a -> [MVar, Diverge] a")
-  "cinch.runtime.rwlockWrite" -> Some (16, "forall a. RwLockCell a -> a -> [MVar, Diverge] Unit")
-  "cinch.runtime.rwlockSwap" -> Some (17, "forall a. RwLockCell a -> a -> [MVar, Diverge] a")
+  "cinch.runtime.rwlockRead" -> Some (15, "forall a. RwLockCell a -> [MVar] a")
+  "cinch.runtime.rwlockWrite" -> Some (16, "forall a. RwLockCell a -> a -> [MVar] Unit")
+  "cinch.runtime.rwlockSwap" -> Some (17, "forall a. RwLockCell a -> a -> [MVar] a")
   "cinch.runtime.rwlockTryRead" -> Some (18, "forall a. RwLockCell a -> [MVar] Option a")
   "cinch.runtime.rwlockTryWrite" -> Some (19, "forall a. RwLockCell a -> a -> [MVar] Bool")
   "cinch.runtime.atomicNew" -> Some (20, "I64 -> [MVar] AtomicCell")
@@ -636,15 +643,15 @@ mvar-plan symbol = if runtime-abi-int < 10 then None else
   "cinch.runtime.channelClose" -> Some (32, "forall a. ChannelCell a -> [Channel] Unit")
   "cinch.runtime.channelLen" -> Some (33, "forall a. ChannelCell a -> [Channel] I64")
   "cinch.runtime.channelIsClosed" -> Some (34, "forall a. ChannelCell a -> [Channel] Bool")
-  "cinch.runtime.channelSend" -> Some (35, "forall a. ChannelCell a -> a %1 -> [Channel, Diverge] Option a")
-  "cinch.runtime.channelRecv" -> Some (36, "forall a. ChannelCell a -> [Channel, Diverge] Option a")
+  "cinch.runtime.channelSend" -> Some (35, "forall a. ChannelCell a -> a %1 -> [Channel] Option a")
+  "cinch.runtime.channelRecv" -> Some (36, "forall a. ChannelCell a -> [Channel] Option a")
   "cinch.runtime.selectAddRecv" -> Some (37, "forall a. SelectCell -> ChannelCell a -> [Channel] I64")
   "cinch.runtime.selectAddSend" -> Some (38, "forall a. SelectCell -> ChannelCell a -> a %1 -> [Channel] I64")
   "cinch.runtime.selectTakeRecv" -> Some (39, "forall a. SelectCell -> I64 -> ChannelCell a -> [Channel] Option a")
   "cinch.runtime.selectTakeSend" -> Some (40, "forall a. SelectCell -> I64 -> ChannelCell a -> [Channel] Option a")
   "cinch.runtime.selectTakeSendMust" -> Some (41, "forall a. SelectCell -> I64 -> ChannelCell a -> [Channel] a")
   "cinch.runtime.selectNew" -> Some (42, "Unit -> [Channel] SelectCell")
-  "cinch.runtime.selectWait" -> Some (43, "SelectCell -> I64 -> I64 -> [Channel, Diverge] I64")
+  "cinch.runtime.selectWait" -> Some (43, "SelectCell -> I64 -> I64 -> [Channel] I64")
   "cinch.runtime.selectTryWait" -> Some (44, "SelectCell -> [Channel] I64")
   _ -> None
 

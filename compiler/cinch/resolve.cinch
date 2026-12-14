@@ -27,7 +27,7 @@ import cinch/resolve/scope (macro-binding, method-scopes, module-order, module-v
 import cinch/resolve/scope (orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat, rename-pats)
 import cinch/resolve/scope (rename-predicate, rename-proof-bounds, rename-type, resolve-tactic-plan, resolve-use, scope-index)
 import cinch/resolve/scope (select-phase, short-name, source-effect-name, stage-type-name, type-name, validate-modules)
-import cinch/resolve/scope (vector-alternative, view-index, visible-lookup)
+import cinch/resolve/scope (vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash)
 
 export MacroNamespaces, lookup-macro, macro-namespaces, mutation-source-spelling
 export prepare-admitted-resolution, render-cycle, resolve-admitted-signature-overlays
@@ -45,7 +45,7 @@ build-scope all-sources m done base earlier checked =
   let lexical = LexicalScope home False visible indexed [] in
   let has-macro = declares-macros (module-decls m) in
   let homes = (home, lexical) : earlier in
-  let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller) (module-decls m) in
+  let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller done) (module-decls m) in
   (Scoped home (hide-mutation-selectors body surface) body visible, if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
 data MacroNamespaces = {
   field0: HashMap String (List Binding),
@@ -195,6 +195,7 @@ record-layout-requests: List (String, TypeExpr) -> List (String, Bool)
 record-layout-requests fields = case fields of
   [] -> []
   (name, TUnpackField at enabled ty) : rest -> (name, enabled) : (record-layout-requests rest)
+  (name, TAttrField at attr ty) : rest -> record-layout-requests ((name, ty) : rest)
   field : rest -> record-layout-requests rest
 
 rename-record-fields: Bool -> Visible -> List String -> List (String, TypeExpr) -> List (String, TypeExpr)
@@ -337,6 +338,36 @@ rename-syntax-island visible locals sp fn-name tag-var parts-list holes =
               let holes-list = EList sp (expr-spine sp renamed-holes) in
               (EApp sp (EApp sp renamed-tag parts-list) holes-list, tag-errs <> hole-errs)
 
+is-con-member-name: String -> Bool
+is-con-member-name s = case unpack s of
+  c : _ -> let code = char-code c in code >= 65 && code <= 90
+  [] -> False
+
+resolve-quote-ref: Span -> Visible -> String -> (Expr, List Diagnostic)
+resolve-quote-ref sp visible sym =
+  let origin = visible-origin visible in
+  let scopes = visible-scopes visible in
+  case split-symbol-slash sym of
+    None -> case visible-lookup sym visible of
+      Some b ->
+        if is-con-member-name sym then (ECon sp (b.symbol) (EArgsEnd sp), [])
+        else (EVar sp (b.symbol), [])
+      None ->
+        (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not in scope in `", origin, "`"]))
+    Some (target-mod, member) ->
+      let is-con = is-con-member-name member in
+      if target-mod == origin then
+        case visible-lookup member visible of
+          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          None -> (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not defined in `", target-mod, "`"]))
+      else case hash-map-lookup target-mod scopes of
+        Some (Scoped _ surface _ _) -> case lookup-binding member surface of
+          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          None ->
+            (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not exported from `", target-mod, "` and so is not visible in `", origin, "`"]))
+        None ->
+          (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not exported from `", target-mod, "` and so is not visible in `", origin, "`"]))
+
 #[diverges]
 rename-expr: Visible -> List String -> Expr -> (Expr, List Diagnostic)
 rename-expr visible locals e = case e of
@@ -391,16 +422,19 @@ rename-expr visible locals e = case e of
   EApp s f a -> case try-resolve-syntax-island e of
     Some (fn-name, tag-var, parts-list, holes) ->
       rename-syntax-island visible locals s fn-name tag-var parts-list holes
-    None -> if builtin-decision-use visible locals f then
-        (case rename-expr visible locals f of (head, errors) -> case rename-decision-syntax visible locals a of (argument, more) -> (EApp s head argument, errors <> more))
-      else (case rename-expr visible locals f of
-        (head, errors) -> case rename-expr visible locals a of
-          (arg, more) -> (case head of
-            EVar at name | (name == "b.ignore") -> (ELet s (EBinding s "#discard" arg (EBindingsEnd s)) (EUnit s), errors <> more)
-            EVar at name | (name == "b.Proof.search") -> (case arg of
-              ELitStr sp plan -> (EApp s head (ELitStr sp (resolve-tactic-plan sp visible locals plan)), errors <> more)
-              other -> (EApp s head arg, errors <> more))
-            other -> (EApp s head arg, errors <> more)))
+    None -> case (f, a) of
+      (EVar _ "__cinch_quoteref__", ELitStr _ sym) -> resolve-quote-ref s visible sym
+      other ->
+        if builtin-decision-use visible locals f then
+          (case rename-expr visible locals f of (head, errors) -> case rename-decision-syntax visible locals a of (argument, more) -> (EApp s head argument, errors <> more))
+        else (case rename-expr visible locals f of
+          (head, errors) -> case rename-expr visible locals a of
+            (arg, more) -> (case head of
+              EVar at name | (name == "b.ignore") -> (ELet s (EBinding s "#discard" arg (EBindingsEnd s)) (EUnit s), errors <> more)
+              EVar at name | (name == "b.Proof.search") -> (case arg of
+                ELitStr sp plan -> (EApp s head (ELitStr sp (resolve-tactic-plan sp visible locals plan)), errors <> more)
+                other -> (EApp s head arg, errors <> more))
+              other -> (EApp s head arg, errors <> more)))
   EBin s op a b -> case rename-expr visible locals a of
     (left, errors) -> case rename-expr visible locals b of
       (right, more) ->
@@ -468,23 +502,23 @@ rename-expr visible locals e = case e of
   ESyntaxReference s key (LiteralSpelling name) -> if has-name key locals then (EVar s key, [])
     else (e, fail s (cat ["captured local `", name, "` is not in scope"]))
   ESyntaxCaptureUnder s key (LiteralSpelling name) body -> if not (has-name key locals) then (e, fail s (cat ["captured local `", name, "` is not in scope"])) else (case visible of
-    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) ->
+    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes ->
       let extended = LexicalScope origin True order index ((name, key) : aliases) in
-      rename-expr (Visible extended homes remaining) (without-spelling name names) body
+      rename-expr (Visible extended homes remaining scopes) (without-spelling name names) body
     other -> (e, fail s "Syntax.captureUnder outside its expansion"))
   ESyntaxNamed s home spelling fields -> (e, fail s "unexpanded syntax constructor")
   EDefinitionName s home spelling -> (case visible of
-    Visible lexical homes (CallerScope previous names parent) -> (case visible-lookup spelling visible of
+    Visible lexical homes (CallerScope previous names parent) scopes -> (case visible-lookup spelling visible of
       Some binding | not (macro-binding binding) -> (EVar s (binding.symbol), [])
       other -> (e, fail s (cat ["name `", spelling, "` is not bound in captured source scope ", home])))
     other -> (e, fail s "macro definition reference outside its expansion"))
   ETemplateScope s home body -> (case visible of
-    Visible lexical homes caller -> case find-home home homes of
-      Some definition -> rename-expr (Visible definition homes (CallerScope lexical locals caller)) [] body
+    Visible lexical homes caller scopes -> case find-home home homes of
+      Some definition -> rename-expr (Visible definition homes (CallerScope lexical locals caller) scopes) [] body
       None -> (e, fail s (cat ["macro definition module is unavailable: ", home])))
   EArgumentScope s body -> (case visible of
-    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) ->
-      rename-expr (Visible (LexicalScope origin True order index aliases) homes remaining) names body
+    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes ->
+      rename-expr (Visible (LexicalScope origin True order index aliases) homes remaining scopes) names body
     other -> (e, fail s "macro argument outside its expansion"))
   ESplice s expression -> (e, fail s "a splice is only meaningful inside a quotation")
   EOptic s seg rest -> case optic-field-proj (EVar s "__optic_arg") (EOptic s seg rest) of
@@ -567,7 +601,7 @@ reserved-primitive-message name = if name == c-scalar-name name then name <> " i
   else "a C ABI scalar cannot be redefined (builtin type " <> name <> ")"
 structural-class-head: TypeExpr -> Bool
 structural-class-head ty = case ty of
-  TName s name -> name == "Copy" || name == "Share" || name == "Kernel" || name == "Boxed"
+  TName s name -> has-name name ["Copy", "Share", "Kernel", "Boxed", "Direct", "Concurrent", "ParSafe", "Runtime"]
   TApp s head args -> structural-class-head head
   other -> False
 -- Generated names belong to the destination module. Their templates see
@@ -623,7 +657,7 @@ rename-decl home visible declarations methods d = case d of
     else ([DCodata s (global-name home name) (rename-params visible [] params)
       (rename-record-fields False visible (parameter-names params) observations)], [])
   DClass s name params members ->
-    if name == "Copy" || name == "Share" || name == "Kernel" || name == "Boxed" then ([], fail s "Copy, Share, Kernel and Boxed are compiler-known classes and cannot be declared") else
+    if has-name name ["Copy", "Share", "Kernel", "Boxed", "Direct", "Concurrent", "ParSafe", "Runtime"] then ([], fail s "Copy, Share, Kernel, Boxed, Direct, Concurrent, ParSafe and Runtime are compiler-known classes and cannot be declared") else
       case rename-class-members home name visible (parameter-names params) (decls-of members) of
         (renamed, errors) -> ([DClass s (defining-symbol home name visible) (rename-params visible [] params) (decl-spine s renamed)], errors)
   DRefine s name params binder predicate -> if has-name name ["TVar", "MVarCell", "AtomicCell", "RwLockCell", "ChannelCell", "SelectCell"] then ([], fail s ("the builtin kernel " <> name <> " carrier cannot be redefined as a refinement")) else
@@ -676,14 +710,21 @@ rename-decl home visible declarations methods d = case d of
     if owner == "__cinch_meta_attr__" then
       rename-decls home visible (decls-of template)
     else (case visible of
-      Visible insertion homes caller -> case find-home owner homes of
+      Visible insertion homes caller scopes -> case find-home owner homes of
         None -> ([], fail s (cat ["macro definition module is unavailable: ", owner]))
         Some (LexicalScope origin captured order index aliases) ->
           let group = decls-of template in
           let raw-declared = own-bindings home group [] in
           let declared = raw-declared <> qualify home raw-declared in
-          let scoped = LexicalScope origin captured (declared <> order) (extend-generated declared index) aliases in
-          rename-decls home (Visible scoped homes (CallerScope insertion [] caller)) group)
+          if macro-name == "meta-rule" then
+            let (ins-order, ins-index, ins-aliases) = case insertion of LexicalScope _ _ iord iidx ials -> (iord, iidx, ials) in
+            let combined = declared <> order <> ins-order in
+            let merged-index = extend-generated (declared <> order) ins-index in
+            let scoped = LexicalScope home False combined merged-index (aliases <> ins-aliases) in
+            rename-decls home (Visible scoped homes NoCaller scopes) group
+          else
+            let scoped = LexicalScope origin captured (declared <> order) (extend-generated declared index) aliases in
+            rename-decls home (Visible scoped homes (CallerScope insertion [] caller) scopes) group)
   DMacroBinding s name -> ([], [])
   DMacro s body -> ([], fail s "a macro declaration requires compile-time expansion")
   DStage s body -> ([], fail s "a stage declaration requires compile-time checking")

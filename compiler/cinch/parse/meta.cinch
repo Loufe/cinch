@@ -194,16 +194,43 @@ meta-lattice sp toks src = case meta-name toks of
     PBad -> PBad
   PBad -> PBad
 
+-- Split a `meta attr` payload token stream before a top-level `on`
+-- target clause (stopping at a layout separator) so `parse-type` never
+-- consumes `on` as a type argument (`meta attr tag: String on Type, Field`).
+split-type-before-on: Nat -> List LToken -> List LToken -> (List LToken, List LToken)
+split-type-before-on depth toks acc = case toks of
+  [] -> (reverse acc, [])
+  t : rest -> case lt-token t of
+    TPunct p ->
+      if p == "(" || p == "{" || p == "[" then
+        if lt-virtual t && p == "{" then (reverse acc, toks)
+        else split-type-before-on (depth + 1) rest (t : acc)
+      else if p == ")" || p == "}" || p == "]" then
+        if depth == 0 then (reverse acc, toks)
+        else split-type-before-on (saturating-sub depth 1) rest (t : acc)
+      else if depth == 0 && p == ";" then (reverse acc, toks)
+      else split-type-before-on depth rest (t : acc)
+    TVar w | depth == 0 && w == "on" -> (reverse acc, toks)
+    _ -> split-type-before-on depth rest (t : acc)
+
+meta-attr-payload-end: List LToken -> Bool
+meta-attr-payload-end toks = case toks of
+  [] -> True
+  [t] -> case lt-token t of TEOF -> True; _ -> False
+  _ -> False
+
 -- `meta attr name (params) [: Payload] [on Targets]`.
 meta-attr: Span -> List LToken -> Bytes -> Ps Decl
 meta-attr sp toks src = case parse-value-name toks of
   POk name rest1 -> case parse-meta-params rest1 src [] of
     POk params rest2 -> case rest2 of
-      colon : rest3 | is-colon-t (lt-token colon) -> case parse-type rest3 src of
-        POk payload rest4 -> case parse-attr-targets rest4 [] of
-          POk targets tail -> POk (DMeta sp (MetaAttr sp name params (Some payload) targets)) tail
-          PBad -> PBad
-        PBad -> PBad
+      colon : rest3 | is-colon-t (lt-token colon) ->
+        let (payload-toks, after-payload) = split-type-before-on 0 rest3 [] in
+        case parse-type payload-toks src of
+          POk payload rem | meta-attr-payload-end rem -> case parse-attr-targets after-payload [] of
+            POk targets tail -> POk (DMeta sp (MetaAttr sp name params (Some payload) targets)) tail
+            PBad -> PBad
+          _ -> PBad
       other -> case parse-attr-targets other [] of
         POk targets tail -> POk (DMeta sp (MetaAttr sp name params None targets)) tail
         PBad -> PBad

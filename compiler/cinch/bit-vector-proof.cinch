@@ -2,6 +2,7 @@
 -- Keys are opaque, exact lexical AND carrier identities supplied by checked Core.
 -- This module cannot manufacture source or ABI authority from a printed name.
 import cinch/document (Json, JStr, JNum, JArr, JArrEnd, canonical-json)
+import data/bool (not)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (int-div, int-rem)
 import data/list (reverse)
@@ -18,7 +19,7 @@ export BvAmount, BvLiteral, BvLimited
 export BvCertificate, BvCertificateData, BvVariableBit, BvBit, BvDiagramNode, BvNode
 export prove-equality, check-equality, certificate-to-json, read-certificate, constant-value
 export BvCompare, BvEqual, BvUnsignedLess, BvSignedLess, BvComparison, BvResize, BvSelect, expression-width
-export expression-key
+export expression-key, find-falsifying-assignment
 export BvPack, BvPoison
 
 data BvExpr
@@ -627,3 +628,233 @@ read-certificate value = case value of
       (Some actual, Some mapping, Some diagram, Some first, Some second) -> Some (BvCertificateData actual mapping diagram first second)
       other -> None
   other -> None
+
+-- Concrete counterexample extraction & independent validation on arbitrary-width
+-- LSB-first bit vectors.
+build-bv-node-map: List BvDiagramNode -> HashMap Nat BvDiagramNode -> HashMap Nat BvDiagramNode
+build-bv-node-map nodes acc = case nodes of
+  [] -> acc
+  n@(BvNode id _ _ _) : rest -> build-bv-node-map rest (hash-map-insert id n acc)
+
+#[diverges]
+walk-bv-bdd-to-zero: Nat -> HashMap Nat BvDiagramNode -> Nat -> List (Nat, Bool) -> Option (List (Nat, Bool))
+walk-bv-bdd-to-zero fuel nodes id acc =
+  if id == 0 then Some acc
+  else if id == 1 || fuel == 0 then None
+  else case hash-map-lookup id nodes of
+    None -> None
+    Some (BvNode _ rank low high) ->
+      if low /= 1 then case walk-bv-bdd-to-zero (saturating-sub fuel 1) nodes low ((rank, False) : acc) of
+        Some res -> Some res
+        None -> if high /= 1 then walk-bv-bdd-to-zero (saturating-sub fuel 1) nodes high ((rank, True) : acc) else None
+      else if high /= 1 then walk-bv-bdd-to-zero (saturating-sub fuel 1) nodes high ((rank, True) : acc)
+      else None
+
+lookup-rank-bool: Nat -> List (Nat, Bool) -> Bool
+lookup-rank-bool rank pairs = case pairs of
+  [] -> False
+  (r, b) : rest -> if r == rank then b else lookup-rank-bool rank rest
+
+build-bit-assign-map: Nat -> List BvVariableBit -> List (Nat, Bool) -> HashMap String Nat -> HashMap String Nat
+build-bit-assign-map rank vars pairs acc = case vars of
+  [] -> acc
+  BvBit width key bit : rest ->
+    let val = if lookup-rank-bool rank pairs then 1 else 0 in
+    build-bit-assign-map (rank + 1) rest pairs (hash-map-insert (bit-key width key bit) val acc)
+
+collect-unique-var-widths: List BvVariableBit -> HashMap String Nat -> List (String, Nat) -> List (String, Nat)
+collect-unique-var-widths vars seen acc = case vars of
+  [] -> reverse acc
+  BvBit width key _ : rest -> case hash-map-lookup key seen of
+    Some _ -> collect-unique-var-widths rest seen acc
+    None -> collect-unique-var-widths rest (hash-map-insert key width seen) ((key, width) : acc)
+
+extract-var-bits: Nat -> Nat -> String -> Nat -> HashMap String Nat -> List Bool
+extract-var-bits bit width key limit bit-map =
+  if bit >= limit then []
+  else
+    let b = (case hash-map-lookup (bit-key width key bit) bit-map of Some v -> v /= 0; None -> False) in
+    b : extract-var-bits (bit + 1) width key limit bit-map
+
+build-var-bit-values: List (String, Nat) -> HashMap String Nat -> List (String, Nat, List Bool) -> List (String, Nat, List Bool)
+build-var-bit-values vars bit-map acc = case vars of
+  [] -> reverse acc
+  (key, width) : rest ->
+    let bs = extract-var-bits 0 width key width bit-map in
+    build-var-bit-values rest bit-map ((key, width, bs) : acc)
+
+lookup-var-bits: String -> List (String, Nat, List Bool) -> Option (List Bool)
+lookup-var-bits key xs = case xs of
+  [] -> None
+  (k, _, bs) : rest -> if k == key then Some bs else lookup-var-bits key rest
+
+bv-zeros-bool: Nat -> List Bool
+bv-zeros-bool w = if w == 0 then [] else False : bv-zeros-bool (saturating-sub w 1)
+
+bv-const-bool: Nat -> Int -> List Bool
+bv-const-bool w value =
+  if w == 0 then []
+  else
+    let r = int-rem value 2 in
+    let bit = if r < 0 then r + 2 else r in
+    let q = int-div (value - bit) 2 in
+    (bit /= 0) : bv-const-bool (saturating-sub w 1) q
+
+bv-zip-bool: (Bool -> Bool -> Bool) -> List Bool -> List Bool -> List Bool
+bv-zip-bool f a b = case (a, b) of
+  (x : rx, y : ry) -> f x y : bv-zip-bool f rx ry
+  _ -> []
+
+bv-add-bool: Bool -> List Bool -> List Bool -> List Bool
+bv-add-bool carry a b = case (a, b) of
+  (x : rx, y : ry) ->
+    let sum = (x /= y) /= carry in
+    let next-carry = (x && y) || (carry && (x /= y)) in
+    sum : bv-add-bool next-carry rx ry
+  _ -> []
+
+bv-drop-bool: Nat -> List Bool -> List Bool
+bv-drop-bool n xs = if n == 0 then xs else case xs of [] -> []; _ : r -> bv-drop-bool (saturating-sub n 1) r
+
+bv-take-bool: Nat -> List Bool -> List Bool
+bv-take-bool n xs = if n == 0 then [] else case xs of [] -> []; h : r -> h : bv-take-bool (saturating-sub n 1) r
+
+bv-repeat-bool: Nat -> Bool -> List Bool
+bv-repeat-bool n b = if n == 0 then [] else b : bv-repeat-bool (saturating-sub n 1) b
+
+bv-last-bool: List Bool -> Bool -> Bool
+bv-last-bool xs fb = case xs of [] -> fb; [x] -> x; _ : r -> bv-last-bool r fb
+
+bv-mul-step: List Bool -> List Bool -> List Bool -> List Bool
+bv-mul-step lhs rhs acc = case rhs of
+  [] -> acc
+  bit : rest ->
+    let added = if bit then bv-add-bool False acc lhs else acc in
+    let shifted = case reverse lhs of [] -> []; _ -> bv-take-bool (size lhs) (False : lhs) in
+    bv-mul-step shifted rest added
+
+bv-eq-bool: List Bool -> List Bool -> Bool
+bv-eq-bool a b = case (a, b) of
+  ([], []) -> True
+  (x : rx, y : ry) -> (x == y) && bv-eq-bool rx ry
+  _ -> False
+
+bv-ult-bool: List Bool -> List Bool -> Bool -> Bool
+bv-ult-bool a b acc = case (a, b) of
+  ([], []) -> acc
+  (x : rx, y : ry) ->
+    let next = if x /= y then y else acc in
+    bv-ult-bool rx ry next
+  _ -> acc
+
+bv-bits-to-nat: List Bool -> Nat -> Nat -> Nat
+bv-bits-to-nat bs place acc = case bs of
+  [] -> acc
+  b : rest -> bv-bits-to-nat rest (place * 2) (if b then acc + place else acc)
+
+bv-apply-shift: BvShiftOp -> Nat -> Nat -> List Bool -> List Bool
+bv-apply-shift op width amt bits = case op of
+  BvShl ->
+    if amt >= width then bv-zeros-bool width
+    else bv-take-bool width (bv-zeros-bool amt <> bits)
+  BvLshr ->
+    if amt >= width then bv-zeros-bool width
+    else bv-drop-bool amt bits <> bv-zeros-bool amt
+  BvAshr ->
+    let s = bv-last-bool bits False in
+    if amt >= width then bv-repeat-bool width s
+    else bv-drop-bool amt bits <> bv-repeat-bool amt s
+  BvRol ->
+    if width == 0 then []
+    else
+      let eff = int-rem (nat-to-int amt) (nat-to-int width) in
+      let k = if 0 <= eff then nat-from-int eff else 0 in
+      if k == 0 then bits else bv-drop-bool (saturating-sub width k) bits <> bv-take-bool (saturating-sub width k) bits
+  BvRor ->
+    if width == 0 then []
+    else
+      let eff = int-rem (nat-to-int amt) (nat-to-int width) in
+      let k = if 0 <= eff then nat-from-int eff else 0 in
+      if k == 0 then bits else bv-drop-bool k bits <> bv-take-bool k bits
+
+bv-resize-bool: Nat -> Bool -> List Bool -> List Bool
+bv-resize-bool width signed bits =
+  if width <= size bits then bv-take-bool width bits
+  else
+    let fill = if signed then bv-last-bool bits False else False in
+    bits <> bv-repeat-bool (saturating-sub width (size bits)) fill
+
+#[diverges]
+eval-bv-expr: List (String, Nat, List Bool) -> BvExpr -> Option (List Bool)
+eval-bv-expr env expr = case expr of
+  BvVariable width key -> case lookup-var-bits key env of
+    Some bs -> Some (bv-resize-bool width False bs)
+    None -> Some (bv-zeros-bool width)
+  BvConstant width bits -> Some (bv-const-bool width bits)
+  BvNot _ inner -> case eval-bv-expr env inner of
+    Some bs -> Some (bv-map-not bs)
+    None -> None
+  BvBinary width op l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+    (Some a, Some b) -> Some (case op of
+      BvAnd -> bv-zip-bool (\x y -> x && y) a b
+      BvOr -> bv-zip-bool (\x y -> x || y) a b
+      BvXor -> bv-zip-bool (\x y -> x /= y) a b
+      BvAdd -> bv-add-bool False a b
+      BvSub -> bv-add-bool True a (bv-map-not b)
+      BvMul -> bv-mul-step a b (bv-zeros-bool width))
+    _ -> None
+  BvShift width op v amt -> case eval-bv-expr env v of
+    None -> None
+    Some vbits -> case amt of
+      BvLiteral n -> Some (bv-apply-shift op width n vbits)
+      BvLimited mask src -> case eval-bv-expr env src of
+        Some abits -> Some (bv-apply-shift op width (bv-bits-to-nat (bv-take-bool mask abits) 1 0) vbits)
+        None -> None
+  BvComparison cmp l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+    (Some a, Some b) -> Some [case cmp of
+      BvEqual -> bv-eq-bool a b
+      BvUnsignedLess -> bv-ult-bool a b False
+      BvSignedLess ->
+        let sa = bv-last-bool a False in
+        let sb = bv-last-bool b False in
+        if sa /= sb then sa else bv-ult-bool a b False]
+    _ -> None
+  BvResize width signed v -> case eval-bv-expr env v of
+    Some bs -> Some (bv-resize-bool width signed bs)
+    None -> None
+  BvSelect _ c y n -> case eval-bv-expr env c of
+    Some [True] -> eval-bv-expr env y
+    Some [False] -> eval-bv-expr env n
+    _ -> None
+  BvPack _ _ xs -> eval-bv-pack env xs
+  BvPoison _ -> None
+
+bv-map-not: List Bool -> List Bool
+bv-map-not bs = case bs of [] -> []; b : r -> not b : bv-map-not r
+
+#[diverges]
+eval-bv-pack: List (String, Nat, List Bool) -> List BvExpr -> Option (List Bool)
+eval-bv-pack env xs = case xs of
+  [] -> Some []
+  h : t -> case (eval-bv-expr env h, eval-bv-pack env t) of
+    (Some hb, Some tb) -> Some (hb <> tb)
+    _ -> None
+
+find-falsifying-assignment: Nat -> BvExpr -> Option (List (String, Nat, List Bool))
+find-falsifying-assignment fuel goal = case derive-diagram fuel goal (BvConstant 1 1) of
+  None -> None
+  Some (BvCertificateData width variables nodes left _) -> case left of
+    [root] ->
+      if root == 1 || width /= 1 then None
+      else
+        let node-map = build-bv-node-map nodes hash-map-empty in
+        case walk-bv-bdd-to-zero fuel node-map root [] of
+          None -> None
+          Some pairs ->
+            let bit-map = build-bit-assign-map 0 variables pairs hash-map-empty in
+            let uniq = collect-unique-var-widths variables hash-map-empty [] in
+            let out-list = build-var-bit-values uniq bit-map [] in
+            case eval-bv-expr out-list goal of
+              Some [False] -> Some out-list
+              _ -> None
+    _ -> None

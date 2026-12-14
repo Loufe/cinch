@@ -34,7 +34,7 @@ import cinch/elaboration (zero)
 import cinch/infer/context (ParsedImport, QualifiedImport, TypeContext, abstract-refinement-ids, apply-refinement-types, bad, builtin-index-measure, bv-fn-kind, byte-length-binding, cached-import-scheme, canonical-identity, check-usage-arrow, checked-class-type, checked-source-index, checked-typed-source-index, compile-type-expr-to-pexpr, constant-index, constructor-id-member, context-aliases, context-checked-bodies, context-identity-observation, context-kind, context-total-observation, context-type-families, ctor-has-type-universe-field, expect-declared, expect-type, field, filter-quants-not-in-forall, find-refinement, function-type, has-ctor-named, implicit-row-regions, index-number, inferred-data-parameters, inferred-forall-parameters, is-codata-carrier, is-nat-kind, is-nonzero-name, is-promoted-cons-name, is-promoted-length-call, is-promoted-value-utype, is-type-family-in, known-observation-input-type, latent-regions, layout-lookup-field, layout-min-nat, layout-parse-repr-items, literal-type, local-types, local-value-names, lookup-bisim-val-sig, lookup-bv-index-sig, lookup-local, lookup-promoted-ctor, lookup-promoted-fn-in, lookup-promoted-rejection, math-carrier, next-bound-id, param-carrier-locals, parse-promoted-data-kind, pdk-arity, pdk-ctor-kind, pdk-text, predicate-arithmetic-input, predicate-base-carrier, predicate-carrier, predicate-comparison-carrier, predicate-index-value, predicate-math-carrier, predicate-syntax-in, promoted-ctor-ok-for-pdk, proof-domain, prop-contains-bisim, pure-constructor-arrow, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, record-proposition-type, reduced-fits-pdk, region-names, region-parameters, reject-byte-application, requirement-free-parameters, runtime-constructors-complete, source-index-view, source-type-application, string-length-binding, symbolic-effect-name, wrap-prop-forall)
 import cinch/infer/type-conv (abstract-predicate-carrier, apply-index-spine, atomic-kind, constructor-operand-carrier, context-enter-alias, convert-not-null, convert-structural, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, primitive, primitive-kinds, record-or-codata-field-of, refinement-application, refinement-free-names, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, zip-domains-args)
 
-export carrier-kind, constructor-scheme, convert, convert-args-pdk, convert-effect, convert-index, convert-predicate, convert-promoted, imported-scheme, instantiate-refinement, kind-of, make-scheme, parameters, scheme-body-from, unfold-refinement
+export carrier-kind, constructor-scheme, convert, convert-args-pdk, convert-effect, convert-index, convert-predicate, convert-promoted, imported-scheme, instantiate-refinement, kind-of, make-explicit-scheme, make-scheme, parameters, scheme-body-from, unfold-refinement
 
 #[diverges]
 kind-of: Bool -> TypeContext -> List (String, UType) -> TypeExpr -> Store -> (Kind, Store)
@@ -418,12 +418,29 @@ convert-refined external kinds locals sp predicate syntax st =
         TName at name -> if has name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite"] then TApp at predicate (TArg at (TName at "#result") (TArgsEnd at)) else predicate
         other -> predicate in
   convert-refined-predicate external kinds locals sp applied syntax st
+first-some-str: Option String -> Option String -> Option String
+first-some-str a b = case a of Some _ -> a; None -> b
+
+#[diverges]
+refinement-shadowed-non-value: List (String, UType) -> TypeExpr -> Option String
+refinement-shadowed-non-value locals syntax = case syntax of
+  TName _ name -> case lookup-local name locals of
+    Some ty -> (case value-carrier (type-kind ty) of None -> Some name; Some _ -> None)
+    None -> None
+  TInfix _ _ first second -> first-some-str (refinement-shadowed-non-value locals first) (refinement-shadowed-non-value locals second)
+  TNegate _ input -> refinement-shadowed-non-value locals input
+  TApp _ _ arguments -> refinement-shadowed-non-value locals arguments
+  TArg _ first rest -> first-some-str (refinement-shadowed-non-value locals first) (refinement-shadowed-non-value locals rest)
+  _ -> None
+
 #[diverges]
 convert-refined-predicate: Bool -> TypeContext -> List (String, UType) -> Span -> TypeExpr -> TypeExpr -> Store -> (UType, Store)
 convert-refined-predicate external kinds locals sp predicate syntax st = case convert external kinds locals syntax st of
   (carrier, checked) -> case fresh-for-types (carrier : (local-types locals)) (expect-type sp carrier checked) of
     (id, prepared) -> case refinement-free-names kinds locals predicate of
-      [] -> finish-refinement external kinds locals sp id "#result" carrier predicate prepared
+      [] -> (case refinement-shadowed-non-value locals predicate of
+        Some shadowed -> bad sp ("refinement binder `" <> shadowed <> "` shadows an enclosing type or index variable") prepared
+        None -> finish-refinement external kinds locals sp id "#result" carrier predicate prepared)
       [name] -> finish-refinement external kinds ((name, UBound id name (value-kind carrier)) : locals) sp id name carrier predicate prepared
       other -> bad sp "refinement predicate has more than one unbound value name" prepared
 #[diverges]
@@ -1099,6 +1116,7 @@ collect-using-free-vars kinds ty bound acc = case ty of
   TBoundsEnd _ -> acc
   TEvidenceField _ _ t -> collect-using-free-vars kinds t bound acc
   TUnpackField _ _ t -> collect-using-free-vars kinds t bound acc
+  TAttrField _ _ t -> collect-using-free-vars kinds t bound acc
   TVia _ base _ -> collect-using-free-vars kinds base bound acc
   TMultishotOp _ t -> collect-using-free-vars kinds t bound acc
   _ -> acc
@@ -1134,8 +1152,8 @@ make-implicit-params sp names = case names of
   name : rest -> TypeParam sp name None False : make-implicit-params sp rest
 
 #[diverges]
-make-scheme: Bool -> List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
-make-scheme external classes kinds inherited ty st = case ty of
+make-explicit-scheme: Bool -> List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
+make-explicit-scheme external classes kinds inherited ty st = case ty of
   TForall s binders body ->
     let raw-ps = forall-params-of binders in
     let clocals = param-carrier-locals kinds raw-ps in
@@ -1159,6 +1177,27 @@ make-scheme external classes kinds inherited ty st = case ty of
             (quant-next inherited) (quant-names inherited) st of
               (local, checked) -> scheme-body-from-with False classes kinds clocals (implicit-row-regions (inherited <> local) (latent-regions ty)) ty checked
   other -> scheme-body-from external classes kinds (case inherited of [] -> implicit-row-regions [] (latent-regions ty); more -> inherited) ty st
+
+#[diverges]
+make-scheme: Bool -> List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
+make-scheme external classes kinds inherited ty st = case ty of
+  TForall _ _ _ -> make-explicit-scheme external classes kinds inherited ty st
+  TUsing _ _ _ -> make-explicit-scheme external classes kinds inherited ty st
+  other -> case (external, inherited) of
+    (False, []) ->
+      let region-bound = collect-all-binder-names ty (latent-regions ty) in
+      let raw-vars = reverse-vars (collect-using-free-vars kinds ty region-bound []) [] in
+      case raw-vars of
+        [] -> scheme-body-from False classes kinds (implicit-row-regions [] (latent-regions ty)) ty st
+        _ ->
+          let s = type-expr-span ty in
+          let raw-ps = make-implicit-params s raw-vars in
+          let clocals = param-carrier-locals kinds raw-ps in
+          case parameters False kinds []
+            (inferred-forall-parameters kinds [] (region-parameters raw-ps (region-names ty)) ty)
+            0 [] st of
+              (local, checked) -> scheme-body-from-with False classes kinds clocals (implicit-row-regions local (latent-regions ty)) ty checked
+    _ -> make-explicit-scheme external classes kinds inherited ty st
 
 #[diverges]
 scheme-body-from: Bool -> List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
@@ -1698,7 +1737,7 @@ convert-predicate external kinds locals syntax st = case syntax of
        if math-carrier carrier then (case convert-predicate-index external kinds locals carrier a st of
          (left, sa) -> case convert-predicate-index external kinds locals carrier b sa of
            (right, sb) -> let out = UCompare op left right in (out, if valid-type out then sb else add-error s "ill-sorted proof predicate" sb))
-       else bad s (string-concat-all ["proof predicate needs checked mathematical carriers: numeric index comparison received `", display-type-text carrier, "`"]) st)
+       else bad s (string-concat-all ["type mismatch: proof predicate needs checked mathematical carriers: numeric index comparison received `", display-type-text carrier, "`"]) st)
     else bad s "unsupported proof predicate operator" st
   other -> bad (type-expr-span syntax) "proof predicate needs checked arithmetic" st
 #[diverges]

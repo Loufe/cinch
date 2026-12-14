@@ -5,7 +5,7 @@ import cinch/elaboration (checked-name, checked-scheme, checked-role, checked-co
 import cinch/body-contract (ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
 import cinch/total (TotalFunction, TotalTerm, TotalArguments, total-identity, total-term, total-parameters, total-result, term-node, argument-node, LocalTerm, NumberTerm, PrimitiveTerm, NextArgument, NoArguments)
 import cinch/object (RuntimeUnit, LentContract, object-unit, object-variant, object-dictionary, object-family, object-conditional-unit, object-string-layout, object-constructor-layout, llvm-object-symbol, llvm-data-bytes)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, OrdinarySlot, PackedField, ProductSlot, RecordSlot, TransparentData, UnboxedData, UniformData, UnpackedRecord, ValueData, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-params, core-effects, core-type, evidence-type, handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-is-evidence, handler-parts, map-recursive-functions, mutable-borrow, recursive-box-slots, recursive-functions, recursive-member-use)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, OrdinarySlot, PackedField, ProductSlot, RecordSlot, TransparentData, UnboxedData, UniformData, UnpackedRecord, ValueData, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-params, core-effects, core-type, evidence-type, handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-is-evidence, handler-parts, map-recursive-functions, mutable-borrow, recursive-box-slots, recursive-functions, recursive-member-use)
 import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier, handler-strip-evidence, map-term-types, opening-value-types, string-length-function, unique)
 import cinch/core/total (core-float-literal-word)
 import cinch/core/grind/simplex (core-alternative-covers, erased-pattern)
@@ -1760,13 +1760,18 @@ indirect-spine definitions locals w sp callee-term args result-ty =
   case expression definitions locals w callee-term of
     (callee, function) -> apply-terms-class definitions locals callee function args ret-class
 scope-expression: List CoreDefinition -> List Local -> Writer -> Span -> CoreEvidence -> CoreTerm -> (Writer, String)
-scope-expression definitions locals w sp evidence callback = case evidences definitions locals w [evidence] of
-  (supplied, [capability]) -> (case expression definitions locals supplied callback of
+scope-expression definitions locals w sp evidence callback = case evidence of
+  CEArgumentsEnd _ -> (case expression definitions locals w callback of
     (ready, closure) -> case call ready "@cinch_scope_open" [] of
       (opened, scope) -> case apply-one opened closure scope of
-        (called, result) -> case call called "@cinch_scope_close" [scope] of
-          (closed, ignored) -> (count-op False (evidence-type evidence) capability closed, result))
-  other -> unsupported w sp "scope requires one checked Io capability"
+        (called, result) -> call called "@cinch_scope_close" [scope] |> (\pair -> case pair of (closed, ignored) -> (closed, result)))
+  other -> case evidences definitions locals w [evidence] of
+    (supplied, [capability]) -> (case expression definitions locals supplied callback of
+      (ready, closure) -> case call ready "@cinch_scope_open" [] of
+        (opened, scope) -> case apply-one opened closure scope of
+          (called, result) -> case call called "@cinch_scope_close" [scope] of
+            (closed, ignored) -> (count-op False (evidence-type evidence) capability closed, result))
+    other -> unsupported w sp "scope requires one checked Io capability"
 task-join-success: Writer -> Span -> UType -> List String -> (Writer, String)
 task-join-success w sp ty values = case task-result-types ty of
   Some (error, payload) -> (case (task-tuple-types payload, data-declaration (global-data-core-result) (writer-program w)) of
@@ -3460,6 +3465,7 @@ evidence-value definitions locals w evidence = case evidence of
   CEBoxed sp carrier -> if boxed-marker-carrier carrier && not (is-value-type (w.context) carrier) then (w, "0") else unsupported w sp "invalid structural Boxed marker"
   CENonempty sp carrier -> if nonempty-marker-carrier carrier then (w, "0") else unsupported w sp "invalid structural Nonempty marker"
   CEShare sp carrier -> if share-marker-carrier carrier then (w, "0") else unsupported w sp "invalid structural Share marker"
+  CEProperty sp ty -> (w, "0")
   CEGiven sp ty symbol -> (case known-self symbol locals of
     Some (KnownSelf name owner classes context) -> case instance-named owner ((writer-program w).instances) of
       Some factory -> if has-strict-values w factory (factory.fields) then unsupported w sp "materializing self evidence with strict value fields needs initialization dependencies" else

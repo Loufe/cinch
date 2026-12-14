@@ -25,6 +25,7 @@ import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
 import cinch/bit-vector-proof
+import cinch/core/bv (bv-compare-static, bv-flip-rel, bv-order-rel)
 import text/parse (Parsed)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgumentsEnd, CEInstance, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CTuple, CUnit, CUse, CWith, CoreEffect, CorePattern, CoreTerm, contract-equal, core-effects, core-type, effect-proper-value, mutable-borrow, scheme-index-scope, term-children, type-index-scope)
 import cinch/core/ops (CBBoolean, CBBuffer, CBCallable, CBClosure, CBComparison, CBCondition, CBConstruct, CBEquality, CBFrame, CBLAllocation, CBLEvent, CBLInput, CBLNumber, CBLWord, CBNumber, CBPromotedWord, CBWord, CBWorld, CoreByteEquality, CoreBytesLeaf, CoreBytesValue, CoreBytesWorld, CoreClause, CoreDefinition, CoreObservationFrame, ProofScope, TotalCoreIndex, TotalCoreSources, alternative-covers-using, body-call-key, body-key-binding, bool-type, byte-length-function, call-operand-writes, child-writes, core-byte-zero-index, core-bytes-remove-local, core-definition-has-proof-todo, core-mutable-writes, core-observations-without, core-proof-acyclic, core-proof-definition-scope, core-proof-runtime-arity, core-type-spine-values, decision-constant, float-pred-prop, goals-body-facts, guard-fallthrough-writes, is-refinement, map-term-types, nat-type, numeric-carrier-view, opening-value-types, prove-goals, recursive-value-writes, scheme-concludes-prop, scope-bodies, scope-entry, scope-index-valid, scope-local, scope-remove, scope-value, scoped-branch-writes, stable-index-source, string-length-function, structural-core-actual-pairs, subst-arithmetic-checked, subst-proposition-checked, term-aborts-uninhabited, total-core-has, with-proof-effects)
@@ -3630,42 +3631,44 @@ core-bytes-index-call fuel gamma facts value world = case (gamma.core-sources, u
 core-bv-promoted-number: ProofScope -> List Proposition -> UType -> BvExpr -> UType -> Arithmetic -> Option BvExpr
 core-bv-promoted-number gamma facts carrier word actual number =
   if not (nat-type actual || body-types-equal actual (UCon "Int" KType)) then None else case number of
-    AInteger value -> if integer-literal-valid carrier value then
-      Some (BvComparison BvEqual word (BvConstant (expression-width word) value))
-      else Some (BvConstant 1 0)
-    other -> if core-bv-number-in-carrier gamma facts carrier number then
-      Some (BvComparison BvEqual word (core-bv-number gamma facts (expression-width word) number))
-      else None
+    AInteger value -> if integer-literal-valid carrier value then Some (BvComparison BvEqual word (BvConstant (expression-width word) value)) else Some (BvConstant 1 0)
+    other -> if core-bv-number-in-carrier gamma facts carrier number then Some (BvComparison BvEqual word (core-bv-number gamma facts (expression-width word) number)) else None
 -- Scheduling only. This shape grants no equation, certificate or body.
 core-bv-equal-values: ProofScope -> List Proposition -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
-core-bv-equal-values gamma facts first second = if not (body-types-equal (core-bytes-value-type first) (core-bytes-value-type second)) then None else
-  case (first, second) of
-    (CBNumber carrier (AInteger a), CBNumber actual (AInteger b)) -> Some (BvConstant 1 (if a == b then 1 else 0))
-    (CBConstruct ty name fields, CBConstruct actual other values) -> if name /= other then Some (BvConstant 1 0) else core-bv-equal-fields gamma facts fields values
-    (CBPromotedWord carrier a, CBPromotedWord actual b) ->
-      let width = 1 + (if expression-width a > expression-width b then expression-width a else expression-width b) in
-      Some (BvComparison BvEqual (BvResize width (integer-literal-valid carrier (-1)) a)
-        (BvResize width (integer-literal-valid actual (-1)) b))
-    (CBPromotedWord carrier word, CBNumber actual number) -> core-bv-promoted-number gamma facts carrier word actual number
-    (CBNumber actual number, CBPromotedWord carrier word) -> core-bv-promoted-number gamma facts carrier word actual number
-    other -> case (core-bv-value gamma facts first, core-bv-value gamma facts second) of
-      (Some a, Some b) -> if expression-width a == expression-width b then Some (BvComparison BvEqual a b) else None
-      other -> None
+core-bv-equal-values gamma facts first second = if not (body-types-equal (core-bytes-value-type first) (core-bytes-value-type second)) then None else case (first, second) of
+  (CBNumber carrier (AInteger a), CBNumber actual (AInteger b)) -> Some (BvConstant 1 (if a == b then 1 else 0))
+  (CBConstruct ty name fields, CBConstruct actual other values) -> if name /= other then Some (BvConstant 1 0) else core-bv-equal-fields gamma facts fields values
+  (CBPromotedWord carrier a, CBPromotedWord actual b) ->
+    let width = 1 + (if expression-width a > expression-width b then expression-width a else expression-width b) in
+    Some (BvComparison BvEqual (BvResize width (integer-literal-valid carrier (-1)) a) (BvResize width (integer-literal-valid actual (-1)) b))
+  (CBPromotedWord carrier word, CBNumber actual number) -> core-bv-promoted-number gamma facts carrier word actual number
+  (CBNumber actual number, CBPromotedWord carrier word) -> core-bv-promoted-number gamma facts carrier word actual number
+  other -> case (core-bv-value gamma facts first, core-bv-value gamma facts second) of (Some a, Some b) -> if expression-width a == expression-width b then Some (BvComparison BvEqual a b) else None; other -> None
 core-bv-equal-fields: ProofScope -> List Proposition -> List CoreBytesValue -> List CoreBytesValue -> Option BvExpr
 core-bv-equal-fields gamma facts first second = case (first, second) of
   ([], []) -> Some (BvConstant 1 1)
-  (a : rest, b : more) -> case (core-bv-equal-values gamma facts a b, core-bv-equal-fields gamma facts rest more) of
-    (Some head, Some tail) -> Some (BvBinary 1 BvAnd head tail)
-    other -> None
+  (a : rest, b : more) -> case (core-bv-equal-values gamma facts a b, core-bv-equal-fields gamma facts rest more) of (Some head, Some tail) -> Some (BvBinary 1 BvAnd head tail); other -> None
   other -> None
+core-bv-compare-values: ProofScope -> List Proposition -> String -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
+core-bv-compare-values gamma facts rel first second =
+  if rel == "Eq" || rel == "==" then core-bv-equal-values gamma facts first second
+  else if rel == "/=" then (case core-bv-equal-values gamma facts first second of Some eq -> Some (BvNot 1 eq); None -> None)
+  else case bv-compare-static rel first second of
+    Some out -> Some out
+    None -> case (first, second) of
+      (CBPromotedWord ca wa, CBNumber _ num) | core-bv-number-in-carrier gamma facts ca num ->
+        let (sa, w) = (integer-literal-valid ca (-1), 2 + (if expression-width wa > 64 then expression-width wa else 64)) in
+        bv-order-rel rel True (BvResize w sa wa) (BvResize w sa (core-bv-number gamma facts (expression-width wa) num))
+      (CBNumber _ num, CBPromotedWord cb wb) | core-bv-number-in-carrier gamma facts cb num ->
+        let (sb, w) = (integer-literal-valid cb (-1), 2 + (if expression-width wb > 64 then expression-width wb else 64)) in
+        bv-order-rel (bv-flip-rel rel) True (BvResize w sb wb) (BvResize w sb (core-bv-number gamma facts (expression-width wb) num))
+      other -> None
 #[diverges]
 core-bv-proposition: Nat -> ProofScope -> List Proposition -> UType -> CoreBytesWorld -> Option (BvExpr, CoreBytesWorld)
 core-bv-proposition fuel gamma facts predicate world = if fuel == 0 then None else case predicate of
   UPropLit flag -> Some (BvConstant 1 (if flag then 1 else 0), world)
   UCompare relation first second -> case core-bytes-index fuel gamma facts first world of
-    Some (a, after) -> case core-bytes-index fuel gamma facts second after of
-      Some (b, done) -> if relation == "Eq" || relation == "==" then (case core-bv-equal-values gamma facts a b of Some result -> Some (result, done); None -> None) else None
-      None -> None
+    Some (a, after) -> case core-bytes-index fuel gamma facts second after of Some (b, done) -> (case core-bv-compare-values gamma facts relation a b of Some r -> Some (r, done); None -> None); None -> None
     None -> None
   UPropNot input -> case core-bv-proposition (fuel - 1) gamma facts input world of Some (result, done) -> Some (BvNot 1 result, done); None -> None
   UPropAnd first second -> core-bv-propositions fuel gamma facts BvAnd first second world
@@ -3678,14 +3681,10 @@ core-bv-propositions fuel gamma facts operation first second world = if fuel == 
 core-bv-premises: ProofScope -> List Proposition -> List (Nat, UType) -> CoreBytesWorld -> BvExpr -> Option (BvExpr, CoreBytesWorld)
 core-bv-premises gamma facts premises world acc = case premises of
   [] -> Some (acc, world)
-  (id, predicate) : rest -> case core-bv-proposition 512 gamma facts predicate world of
-    Some (value, after) -> core-bv-premises gamma facts rest after (BvBinary 1 BvAnd acc value)
-    None -> core-bv-premises gamma facts rest world acc
+  (id, predicate) : rest -> case core-bv-proposition 512 gamma facts predicate world of Some (v, after) -> core-bv-premises gamma facts rest after (BvBinary 1 BvAnd acc v); None -> core-bv-premises gamma facts rest world acc
 core-bv-goal: ProofScope -> List Proposition -> UType -> Option BvExpr
 core-bv-goal gamma facts expected = case core-bv-premises gamma facts (gamma.proofs) (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
-  Some (premises, world) -> case core-bv-proposition 512 gamma facts expected world of
-    Some (goal, CBWorld next ledger roots False) -> Some (BvBinary 1 BvOr (BvNot 1 premises) goal)
-    other -> None
+  Some (premises, world) -> case core-bv-proposition 512 gamma facts expected world of Some (goal, CBWorld next ledger roots False) -> Some (BvBinary 1 BvOr (BvNot 1 premises) goal); other -> None
   None -> None
 core-bv-premises-vacuous: ProofScope -> List Proposition -> UType -> Bool
 core-bv-premises-vacuous gamma facts expected = case expected of
@@ -3693,21 +3692,18 @@ core-bv-premises-vacuous gamma facts expected = case expected of
   other -> case gamma.proofs of
     [] -> False
     _ : _ -> case core-bv-premises gamma facts (gamma.proofs) (core-bytes-observed-world gamma) (core-bv-read-premises (core-bytes-word-equalities gamma facts)) of
-      Some (premises, _) -> case prove-equality 2000000 premises (BvConstant 1 0) of
-        Some certificate -> check-equality 2000000 premises (BvConstant 1 0) certificate
-        None -> False
+      Some (premises, _) -> case prove-equality 2000000 premises (BvConstant 1 0) of Some c -> check-equality 2000000 premises (BvConstant 1 0) c; None -> False
       None -> False
 prove-bv-erased-goal: Span -> ProofScope -> List Proposition -> UType -> Option CoreTerm
-prove-bv-erased-goal sp gamma facts expected = if not (valid-type expected && kind-equal (type-kind expected) KProp) then None else
-  let scope = core-bytes-proof-scope gamma facts in
-  let live = core-bytes-live-facts scope facts in
-  if core-bv-premises-vacuous scope live expected then None else
-  case core-bv-goal scope live expected of
-    Some goal -> case prove-equality 2000000 goal (BvConstant 1 1) of
-      Some certificate -> if check-equality 2000000 goal (BvConstant 1 1) certificate then
-        Some (CProofComb sp expected "bv_decide" (CArgument sp (CString sp (UCon "String" KType) (canonical-json (certificate-to-json certificate))) (CArgumentsEnd sp))) else None
+prove-bv-erased-goal sp gamma facts expected =
+  if not (valid-type expected && kind-equal (type-kind expected) KProp) then None
+  else let scope = core-bytes-proof-scope gamma facts in let live = core-bytes-live-facts scope facts in
+    if core-bv-premises-vacuous scope live expected then None
+    else case core-bv-goal scope live expected of
+      Some goal -> case prove-equality 2000000 goal (BvConstant 1 1) of
+        Some certificate -> if check-equality 2000000 goal (BvConstant 1 1) certificate then Some (CProofComb sp expected "bv_decide" (CArgument sp (CString sp (UCon "String" KType) (canonical-json (certificate-to-json certificate))) (CArgumentsEnd sp))) else None
+        None -> None
       None -> None
-    None -> None
 -- Failure-only observation of the same projection and certificate route.
 core-bv-replay: ProofScope -> List Proposition -> UType -> String -> Bool
 core-bv-replay gamma facts expected text = let scope = core-bytes-proof-scope gamma facts in case (core-bv-goal scope (core-bytes-live-facts scope facts) expected, parse-json "bv_decide certificate" (string-to-bytes text)) of

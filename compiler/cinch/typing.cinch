@@ -4,7 +4,7 @@ import cinch/type/pretty (display-type-text)
 import cinch/type/subst (borrow-type-parts, kind-equal, refinement-view, type-kind, union-effects)
 import cinch/type (Scheme, arrow-shape, clocked-later-parts, deferral-parts, erased-value-arrow, lazy-parts, mono, number-literal-carrier, scheme-body, scheme-params, scheme-requirements, sing-type-parts, substitute-bound, uquals-list)
 import cinch/index
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params, core-effects, core-type, evidence-type, handler-body-allowed, handler-clause-type, handler-escapes-k, handler-operation-scheme, handler-parts, handler-performs, handler-residual, handler-resumption-safe-for, memo-residual, mutable-borrow, recursive-box-slots, recursive-captures, recursive-function-ids, recursive-functions, runtime-term-children, scope-callback-parts, scope-parameters, state-residual, task-body-parts, term-children)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params, core-effects, core-type, evidence-type, handler-body-allowed, handler-clause-type, handler-escapes-k, handler-operation-scheme, handler-parts, handler-performs, handler-residual, handler-resumption-safe-for, memo-residual, mutable-borrow, recursive-box-slots, recursive-captures, recursive-function-ids, recursive-functions, runtime-term-children, scope-callback-parts, scope-parameters, state-residual, task-body-parts, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, core-mutable-writes, guard-fallthrough-writes, opening-value-types, recursive-value-writes, row-has-multishot-effect, row-has-unhandled-abort-effect, scope-region-closed, scope-value, scoped-branch-writes, task-join-result, task-parts, task-result-type, term-aborts-uninhabited, with-proof-effects)
 import cinch/core/total (erasable-value-argument, make-proof-scope, volatile-borrow-index, with-checked-body-bindings)
 import cinch/core/grind/poly (facts-after-writes, forgotten-tuple-fields, reflexive-equality, required-body, writes-move-nothing)
@@ -48,7 +48,6 @@ checked-application context scope gamma facts ty row f x =
   let before-argument = if invalidate then core-mutable-writes f else [] in
   let before-call = if invalidate then before-argument <> core-mutable-writes x else [] in
   not (erased-value-arrow (core-type f))
-    && (case core-type f of UUsageArrow UsageMany arrow -> task-shareable context [] 64 (core-type x); other -> True)
     && checked-term context scope gamma facts f
     && checked-term context scope (proof-after-writes gamma before-argument) (facts-after-writes gamma facts before-argument) x
     && (let call-gamma = proof-after-writes gamma before-call in
@@ -547,26 +546,30 @@ affine-thunk ty = case clocked-later-parts (task-base ty) of
   None -> case deferral-parts (task-base ty) of Some parts -> True; None -> False
 thunk-use-error: Span -> String -> Option (Span, String)
 thunk-use-error sp detail = Some (sp, string-concat "multiplicity %aff: a thunk must be used at most once" detail)
-task-bound-error: Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
-task-bound-error sp id ty body =
+task-bound-error-with: Bool -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
+task-bound-error-with allow-many sp id ty body =
   if task-handle-type ty then (case use-count Uninterrupted id body of
     Some (1, 1) -> None
     Some (0, 0) -> task-drop-error sp
     other -> task-use-error sp)
-  else if affine-thunk ty then (case use-count MayInterrupt id body of
+  else if not allow-many && affine-thunk ty then (case use-count MayInterrupt id body of
     Some (low, high) -> if high <= 1 then None else thunk-use-error sp (usage-detail (Some (low, high)))
     None -> thunk-use-error sp (usage-detail None))
   else None
-task-pattern-use-error: CorePattern -> CoreTerm -> Option (Span, String)
-task-pattern-use-error p body = case p of
-  CPVar sp ty id name -> task-bound-error sp id ty body
+task-bound-error: Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
+task-bound-error = task-bound-error-with False
+task-pattern-use-error-with: Bool -> CorePattern -> CoreTerm -> Option (Span, String)
+task-pattern-use-error-with allow-many p body = case p of
+  CPVar sp ty id name -> task-bound-error-with allow-many sp id ty body
   CPWild sp ty -> if task-handle-type ty then task-drop-error sp else None
-  CPAs sp ty id name inner -> if affine-thunk ty && (case inner of CPWild at carrier -> False; other -> True) then thunk-use-error sp ""
-    else first-task-error (task-bound-error sp id ty body) (task-pattern-use-error inner body)
-  CPConstructor sp ty name actuals constructor fields -> task-pattern-use-error fields body
-  CPTuple sp ty fields -> task-pattern-use-error fields body
-  CPField sp first rest -> first-task-error (task-pattern-use-error first body) (task-pattern-use-error rest body)
+  CPAs sp ty id name inner -> if not allow-many && affine-thunk ty && (case inner of CPWild at carrier -> False; other -> True) then thunk-use-error sp ""
+    else first-task-error (task-bound-error-with allow-many sp id ty body) (task-pattern-use-error-with allow-many inner body)
+  CPConstructor sp ty name actuals constructor fields -> task-pattern-use-error-with allow-many fields body
+  CPTuple sp ty fields -> task-pattern-use-error-with allow-many fields body
+  CPField sp first rest -> first-task-error (task-pattern-use-error-with allow-many first body) (task-pattern-use-error-with allow-many rest body)
   other -> None
+task-pattern-use-error: CorePattern -> CoreTerm -> Option (Span, String)
+task-pattern-use-error = task-pattern-use-error-with False
 task-traces-merge: TaskTrace -> TaskTrace -> TaskTrace
 task-traces-merge a b = TaskTrace (first-task-error (a.trace-error) (b.trace-error)) (a.trace-regions <> b.trace-regions) (a.trace-shared && b.trace-shared)
 #[diverges]
@@ -740,14 +743,13 @@ task-callable context env scopes spawning site callback = case callback of
       if task-free-holds-memo free || task-evidence-holds-memo captured-evidence then
         Some (sp, "a thread-shared memo cell cannot cross a task boundary")
       else if task-free-holds-mut free || task-types-hold-mut captured-evidence then Some (sp, "an exclusive `Mut` borrow cannot cross a task boundary")
-      else require-task (task-free-transfer context env body free && task-types-property context True [] 64 captured-evidence)
-        sp "a task capture crosses the task boundary without shareable evidence") in
-    let task-failure = first-task-error (task-pattern-use-error p body) (first-task-error (inside.trace-error) capture-error) in
+      else None) in
+    let allow-many = case ty of UUsageArrow UsageMany _ -> True; other -> False in
+    let task-failure = first-task-error (task-pattern-use-error-with allow-many p body) (first-task-error (inside.trace-error) capture-error) in
     let failure = first-task-error (pattern-usage-error context sp ty p body) task-failure in
     TaskTrace failure (inside.trace-regions) (inside.trace-shared)
   other -> let checked = task-trace context env scopes False callback in
-    let capture-error = require-task (not spawning || checked.trace-shared) site "a task callback crosses the task boundary without shareable evidence" in
-    let failure = first-task-error (checked.trace-error) capture-error in
+    let failure = checked.trace-error in
     task-result-trace context (case scope-callback-parts (core-type callback) of Some (owner, region, row, result) -> result; None -> case task-body-parts (core-type callback) of Some (error, value, row) -> task-result-type error value; None -> UError)
       (TaskTrace failure (checked.trace-regions <> task-regions (core-type callback)) (checked.trace-shared))
 knot-region-name: UType -> Option String
@@ -850,7 +852,8 @@ task-trace context env scopes consuming term =
     CLambda sp ty p body -> let free = task-free (task-pattern-ids p) body in
       let inside = task-trace context (task-pattern-env p [] False (transfer-parameter ty) env) scopes True body in
       let escape = require-task (task-free-scopes env free) sp "region escape: a closure captures a value from a structured scope" in
-      let task-failure = first-task-error (task-pattern-use-error p body) (first-task-error escape (inside.trace-error)) in
+      let allow-many = case ty of UUsageArrow UsageMany _ -> True; other -> False in
+      let task-failure = first-task-error (task-pattern-use-error-with allow-many p body) (first-task-error escape (inside.trace-error)) in
       let failure = first-task-error (pattern-usage-error context sp ty p body) task-failure in
       TaskTrace failure (task-free-regions env free <> task-active-regions scopes (task-capture-types (task-free-evidence [] body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] body))
     CLet sp ty id name sc rhs body -> let value = task-trace context env scopes True rhs in
@@ -974,11 +977,16 @@ task-pattern-transfers owned p = case p of
   CPVar sp ty id name -> task-id-present id owned
   CPAs sp ty id name (CPWild at carrier) -> task-id-present id owned
   other -> False
-task-pattern-error: TypingContext -> List TaskLocal -> List Nat -> List CorePattern -> CoreTerm -> Option (Span, String)
-task-pattern-error context env owned patterns body = case patterns of
+task-pattern-error: TypingContext -> List TaskLocal -> List Nat -> Nat -> UType -> List CorePattern -> CoreTerm -> Option (Span, String)
+task-pattern-error context env owned skip function patterns body = case patterns of
   [] -> (task-trace context env [] True body).trace-error
-  p : rest -> first-task-error (task-pattern-use-error p body)
-    (task-pattern-error context (task-pattern-env p [] False (task-pattern-transfers owned p) env) owned rest body)
+  p : rest ->
+    let (next-skip, cur-fn, allow-many) = if skip > 0 then (skip - 1, function, False)
+          else let am = case function of UUsageArrow UsageMany _ -> True; other -> False in
+            let next-fn = case pattern-result function p of Some r -> r; None -> UError in
+            (0, next-fn, am) in
+    first-task-error (task-pattern-use-error-with allow-many p body)
+      (task-pattern-error context (task-pattern-env p [] False (task-pattern-transfers owned p) env) owned next-skip cur-fn rest body)
 task-definition-safe: TypingContext -> CoreDefinition -> Bool
 task-definition-safe context d = case task-definition-error context d of None -> True; Some error -> False
 task-definition-error: TypingContext -> CoreDefinition -> Option (Span, String)
@@ -1394,7 +1402,7 @@ task-clauses-error context prefix declared clauses = case clauses of
   [] -> None
   (CoreClause sp patterns body) : rest -> let bound = prefix <> patterns in
     let failure = (if task-code-present context body || task-patterns-present bound then
-      task-pattern-error context [] (task-transfer-patterns declared patterns) bound body else None) in
+      task-pattern-error context [] (task-transfer-patterns declared patterns) (list-length prefix) declared bound body else None) in
     case failure of Some error -> failure; None -> task-clauses-error context prefix declared rest
 task-patterns-present: List CorePattern -> Bool
 task-patterns-present patterns = case patterns of [] -> False; p : rest -> task-scoped-type (pattern-type p) || affine-thunk (pattern-type p) || task-patterns-present rest
@@ -1403,7 +1411,9 @@ checked-scope: TypingContext -> TypeScope -> ProofScope -> List Proposition -> U
 checked-scope context scope gamma facts expected region evidence callback = case (region, scope-callback-parts (core-type callback)) of
   (URigid id name level KRegion, Some (owner, bound, row, result)) -> equal-type region bound && equal-type expected result
     && scope-region-closed region expected && scope-region-closed region row
-    && evidence-types context scope evidence && equal-type (evidence-type evidence) (UApp (UCon "b.Io" (KFun KRegion KType)) owner)
+    && (case evidence of
+      CEArgumentsEnd _ -> True
+      other -> evidence-types context scope evidence && equal-type (evidence-type evidence) (UApp (UCon "b.Io" (KFun KRegion KType)) owner))
     && (case add-rigid-kind id KRegion scope of Some opened -> checked-term context opened gamma facts callback; None -> False)
   other -> False
 #[diverges]

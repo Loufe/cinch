@@ -63,7 +63,7 @@ import cinch/elaboration (source-method-symbol, starts-with-i-dot)
 import cinch/elaboration (zero)
 import cinch/infer/context (TypeContext, byte-length-binding, checked-class-type, context-aliases, context-kind, context-total-observation, ctor-has-type-universe-field, field, filter-quants-not-in-forall, inferred-data-parameters, inferred-forall-parameters, inferred-owner-parameters, literal-type, lookup-kind, predicate-base-carrier, proof-context, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, region-names, region-parameters, root-name, runtime-constructors-complete)
 import cinch/infer/type-conv (domains, primitive-kinds, record-storage-name, result-type)
-import cinch/infer/promoted (constructor-scheme, imported-scheme, make-scheme, parameters, scheme-body-from)
+import cinch/infer/promoted (constructor-scheme, imported-scheme, make-explicit-scheme, make-scheme, parameters, scheme-body-from)
 import cinch/infer/imports (bind-arrow-pattern, context-with-source-class, contract-text, declared-cited-law, duplicate-names, env-inventory, indexed, law-input-type, live-proof-env-after-writes, mapped-local, opened-locals, positive, proof-env-invalidatable, source-method)
 import cinch/infer/singleton (MatrixComplete, MatrixIncomplete, MixedFieldBinders, constructor-pattern, contains-meta, coverage-refusal, defaults, matrix-coverage, mixed-field-error, prepend-proof-facts, wildcard)
 import cinch/infer/record (conditional-erasure, par-syntax-name)
@@ -206,14 +206,23 @@ check-positive kinds sp syntax constructor group index args st = case args of
        else add-error (constructor-field-span sp index syntax) (string-concat-all
          ["recursive field is negative or needs checked nested positivity evidence (field ",
            nat-to-string (index + 1), " of constructor `", diagnostic-member-name constructor, "`)"]) st)
+result-type-args: UType -> List UType -> List UType
+result-type-args ty acc = case ty of
+  UApp head arg -> result-type-args head (arg : acc)
+  other -> acc
+
 constructor-result-parameters: List Quant -> List UType -> Bool
 constructor-result-parameters parameters arguments = case (parameters, arguments) of
   ([], []) -> True
   (parameter : rest, argument : tail) ->
     (case parameter.kind of
       KValue carrier -> True
+      KRow -> case argument of
+        UBound id _ kind -> id == parameter.id && kind-equal kind (parameter.kind)
+        URow (UArg (UBound id _ KRow) UEnd) -> id == parameter.id && kind-equal KRow (parameter.kind)
+        other -> False
       other -> case argument of
-        UBound id name kind -> id == parameter.id && kind-equal kind (parameter.kind)
+        UBound id _ kind -> id == parameter.id && kind-equal kind (parameter.kind)
         other -> False) && constructor-result-parameters rest tail
   other -> False
 register-ctors: TypeContext -> String -> List String -> List Quant -> List (String, TypeExpr) -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
@@ -223,12 +232,12 @@ register-ctors kinds owner group qs cs env st = case cs of
     if ctor-has-type-universe-field ty then register-ctors kinds owner group qs rest env st
     else
       let eff-qs = filter-quants-not-in-forall ty qs in
-      case make-scheme False [] kinds eff-qs ty st of
+      case make-explicit-scheme False [] kinds eff-qs ty st of
         (raw, ss) ->
           let sc = constructor-scheme eff-qs raw in
           let result = result-type (scheme-body sc) in
-          let shape = valid-type result && kind-equal (type-kind result) KType && (case root-name result of Some actual -> actual == owner; None -> False) in
-          let sr = if not shape then add-error (type-expr-span ty) "constructor must return its saturated declaring family" ss else ss in
+          let shape = valid-type result && kind-equal (type-kind result) KType && (case root-name result of Some actual -> actual == owner; None -> False) && constructor-result-parameters qs (result-type-args result []) in
+          let sr = if not shape then add-error (type-expr-span ty) ("constructor " <> diagnostic-member-name name <> " must return " <> diagnostic-member-name owner <> " applied to its parameters") ss else ss in
           let constructor = if string-starts-with "#codata:" name then owner else name in
           let sp = check-positive kinds (type-expr-span ty) ty constructor group 0 (domains (scheme-body sc)) sr in
           case add-binding (type-expr-span ty) name sc "constructor" env sp of (e, se) -> register-ctors kinds owner group qs rest e se
@@ -431,7 +440,7 @@ checked-imported-default sp classes kinds families env description member import
               else (None, add-error sp "imported default is not closed at its defining method scheme" done)
 source-instance-scheme: Span -> List (String, Kind) -> TypeContext -> List TypeParam -> TypeExpr -> Store -> (Scheme, Store)
 source-instance-scheme sp classes kinds ps head-type st = case parameters False kinds [] ps 0 [] st of
-  (qs, prepared) -> case make-scheme False classes kinds qs head-type prepared of
+  (qs, prepared) -> case make-explicit-scheme False classes kinds qs head-type prepared of
     (sc, checked) -> if checked-class-type classes (scheme-body sc) && contract-scheme-closed sc then (sc, checked)
       else (sc, add-error sp "source instance needs a closed saturated signature target" checked)
 unwrap-multishot-op: TypeExpr -> TypeExpr

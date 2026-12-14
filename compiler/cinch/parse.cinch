@@ -170,7 +170,7 @@ default-module-name: String -> String
 default-module-name name =
   if name == "" || string-starts-with "<" name || string-starts-with "/" name then "Main"
   else case string-index-of "/" name of
-    None -> "Main"
+    None -> if name == "main.cinch" then "main" else "Main"
     Some _ ->
       let n = string-length name in
       if n > 6 && string-drop (parse-nat-to-u64 (n - 6)) name == ".cinch" then
@@ -234,6 +234,15 @@ last-path-segment parts fallback = case parts of
 path-basename: String -> String
 path-basename p = last-path-segment (string-split-on "/" p) p
 
+strip-vendor-src: String -> String
+strip-vendor-src s =
+  let after-v = strip-prefix-if "vendor/" s in
+  let after-pkg = case string-index-of "/" after-v of
+        Some idx -> string-drop (wrapping-add-u64 idx 1) after-v
+        None -> after-v in
+  if string-starts-with "src/" after-pkg then strip-prefix-if "src/" after-pkg
+  else after-pkg
+
 source-section-module-name: String -> String -> String
 source-section-module-name entry-base raw =
   let trimmed = strip-prefix-if "./" (string-strip raw) in
@@ -241,17 +250,19 @@ source-section-module-name entry-base raw =
         string-starts-with "seed/prelude/" trimmed
           || string-starts-with "prelude/" trimmed
           || string-starts-with "src/" trimmed
-          || string-starts-with "compiler/" trimmed in
-  if not has-lib-prefix && entry-base /= "" && path-basename trimmed == entry-base then "Main"
+          || string-starts-with "compiler/" trimmed
+          || string-starts-with "vendor/" trimmed in
+  if not has-lib-prefix && entry-base /= "" && path-basename trimmed == entry-base then (if entry-base == "main.cinch" then "main" else "Main")
   else
     let no-root =
           if string-starts-with "seed/prelude/" trimmed then strip-prefix-if "seed/prelude/" trimmed
           else if string-starts-with "prelude/" trimmed then strip-prefix-if "prelude/" trimmed
           else if string-starts-with "src/" trimmed then strip-prefix-if "src/" trimmed
           else if string-starts-with "compiler/" trimmed then strip-prefix-if "compiler/" trimmed
+          else if string-starts-with "vendor/" trimmed then strip-vendor-src trimmed
           else trimmed in
     let base = strip-suffix-if ".cinch" no-root in
-    if base == "" || base == "main" || string-starts-with "<" base || string-starts-with "/" base then "Main"
+    if base == "" || string-starts-with "<" base || string-starts-with "/" base then "Main"
     else base
 
 has-source-header-at: Bytes -> Nat -> Bool
@@ -901,6 +912,7 @@ derive-collect-free-tvars fuel ty bound =
       btvs <> derive-collect-free-tvars (fuel - 1) body bound
     TEvidenceField _ _ inner -> derive-collect-free-tvars (fuel - 1) inner bound
     TUnpackField _ _ inner -> derive-collect-free-tvars (fuel - 1) inner bound
+    TAttrField _ _ inner -> derive-collect-free-tvars (fuel - 1) inner bound
     TVia _ base _ -> derive-collect-free-tvars (fuel - 1) base bound
     _ -> []
 
@@ -1655,72 +1667,24 @@ unwrap-derive-and-json d = case d of
 
 expand-module-deriving: String -> List Decl -> List Decl
 expand-module-deriving mod-name ds =
-  let transparent-names = derive-collect-transparent ds in
-  let init-st = DeriveExpandState False False False False None in
-  case expand-decls-deriving mod-name transparent-names ds init-st [] of
-    (out-ds, st) -> case st.first-span of
-      None -> out-ds
-      Some sp ->
-        let imp-gen = if st.need-generic then [DImport sp "data/generic" [] (Some derive-generic-alias) [] [] []] else [] in
-        let imp-json = if st.need-json then
-              [ DImport sp "text/json/types" [] (Some derive-json-types-alias) [] [] []
-              , DImport sp "text/json/generic" [] (Some derive-json-generic-alias) [] [] []
-              ] else [] in
-        let imp-show = if st.need-show then [DImport sp "text/show" [] (Some derive-show-alias) [] [] []] else [] in
-        let imp-str = if st.need-string then [DImport sp "data/string" [] (Some derive-string-alias) [] [] []] else [] in
-        imp-gen <> imp-json <> imp-show <> imp-str <> out-ds
+  expand-decls-deriving ds []
 
-expand-decls-deriving: String -> List String -> List Decl -> DeriveExpandState -> List Decl -> (List Decl, DeriveExpandState)
-expand-decls-deriving mod-name transparent ds st acc = case ds of
-  [] -> (reverse acc, st)
+expand-decls-deriving: List Decl -> List Decl -> List Decl
+expand-decls-deriving ds acc = case ds of
+  [] -> reverse acc
   d : rest -> case d of
     DGeneratedGroup sp owner _ _ | owner == derive-marker-owner || owner == json-marker-owner ->
       case unwrap-derive-and-json d of
         (classes, jraws, inner) ->
-          case parse-json-attr-raws jraws default-json-derive-options of
-            Err jmsg ->
-              expand-decls-deriving mod-name transparent rest st ((DUnmodeled sp jmsg) : inner : acc)
-            Ok jopts ->
-              case classes of
-                [] -> expand-decls-deriving mod-name transparent rest st (inner : acc)
-                _ ->
-                  let tname = (case inner of DData _ n _ _ -> n; DRecord _ n _ _ -> n; _ -> "") in
-                  let is-nt = derive-str-in tname transparent in
-                  case derive-shape-from-decl inner is-nt of
-                    Err msg ->
-                      expand-decls-deriving mod-name transparent rest st ((DUnmodeled sp msg) : inner : acc)
-                    Ok shape ->
-                      let st1 = DeriveExpandState st.need-generic st.need-json st.need-show st.need-string
-                            (case st.first-span of None -> Some sp; Some s -> Some s) in
-                      case expand-shape-classes mod-name shape jopts classes st1 [] of
-                        (gen-ds, st2) ->
-                          expand-decls-deriving mod-name transparent rest st2 ((reverse gen-ds) <> (inner : acc))
-    _ -> expand-decls-deriving mod-name transparent rest st (d : acc)
-
-expand-shape-classes: String -> DeriveShape -> JsonDeriveOptions -> List String -> DeriveExpandState -> List Decl -> (List Decl, DeriveExpandState)
-expand-shape-classes mod-name shape jopts classes st acc-ds = case classes of
-  [] -> (acc-ds, st)
-  cls : rest ->
-    let kind = derive-classify cls in
-    if kind == "Generic" then
-      let st1 = DeriveExpandState (st.need-generic || mod-name /= "data/generic") st.need-json st.need-show st.need-string st.first-span in
-      expand-shape-classes mod-name shape jopts rest st1 (acc-ds <> [derive-expand-generic mod-name shape])
-    else if kind == "ToJSON" then
-      let st1 = DeriveExpandState st.need-generic True st.need-show st.need-string st.first-span in
-      expand-shape-classes mod-name shape jopts rest st1 (acc-ds <> [derive-expand-to-json shape jopts])
-    else if kind == "FromJSON" then
-      let st1 = DeriveExpandState st.need-generic True st.need-show True st.first-span in
-      expand-shape-classes mod-name shape jopts rest st1 (acc-ds <> [derive-expand-from-json shape jopts])
-    else if kind == "Eq" then
-      expand-shape-classes mod-name shape jopts rest st (acc-ds <> [derive-expand-eq shape])
-    else if kind == "Show" then
-      let st1 = DeriveExpandState st.need-generic st.need-json True True st.first-span in
-      expand-shape-classes mod-name shape jopts rest st1 (acc-ds <> [derive-expand-show shape])
-    else
-      let req = case shape of
-            MkDeriveShape tname _ _ _ _ sp ->
-              DGeneratedGroup sp "__cinch_derive_req__" (tname <> ":" <> cls) (decl-spine sp [derive-expand-anyclass shape cls]) in
-      expand-shape-classes mod-name shape jopts rest st (acc-ds <> [req])
+          let is-type-decl = (case inner of DData _ _ _ _ -> True; DRecord _ _ _ _ -> True; _ -> False) in
+          if not is-type-decl then
+            expand-decls-deriving rest (inner : acc)
+          else
+            let tname = (case inner of DData _ n _ _ -> n; DRecord _ n _ _ -> n; _ -> "") in
+            let attr-stubs = map (\jraw -> DGeneratedGroup sp "__cinch_attr__" (tname <> ":json:" <> jraw) (decl-spine sp [])) jraws in
+            let req-stubs = map (\cls -> DGeneratedGroup sp "__cinch_derive_req__" (tname <> ":" <> cls) (decl-spine sp [])) classes in
+            expand-decls-deriving rest ((reverse req-stubs) <> (reverse attr-stubs) <> (inner : acc))
+    _ -> expand-decls-deriving rest (d : acc)
 
 -- Parse generated declaration source text for `Syntax.parseDeclarations`.
 indent-stage-lines: List String -> String

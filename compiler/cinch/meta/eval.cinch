@@ -2,7 +2,7 @@
 -- template quotation evaluator.
 
 import algebra/semigroup ((<>))
-import cinch/ast (DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAnn, EApp, EAlt, EAltsEnd, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EIf, ELam, ELet, ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module, OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord, PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls)
+import cinch/ast (DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAnn, EApp, EAlt, EAltsEnd, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet, ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module, OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord, PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls)
 import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-field, meta-val-render, normalize-table-name, table-insert-row, table-rows)
 import data/bool (not)
 import data/char (char-code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
@@ -62,12 +62,14 @@ collect-fn-mods ms acc = case ms of
 insert-fn-clauses: String -> String -> List (List Pat, Expr) -> HashMap String (String, List (List Pat, Expr)) -> HashMap String (String, List (List Pat, Expr))
 insert-fn-clauses mname name clauses acc =
   let qname = mname <> "." <> name in
+  let sname = mname <> "/" <> name in
   let existing = case hash-map-lookup name acc of
         Some (prev-m, cs) | prev-m == mname -> cs
         _ -> [] in
   let acc1 = hash-map-insert name (mname, existing <> clauses) acc in
   let qexisting = case hash-map-lookup qname acc1 of Some (_, cs) -> cs; None -> [] in
-  hash-map-insert qname (mname, qexisting <> clauses) acc1
+  let combined = qexisting <> clauses in
+  hash-map-insert sname (mname, combined) (hash-map-insert qname (mname, combined) acc1)
 
 #[diverges]
 collect-fn-decls: String -> List Decl -> HashMap String (String, List (List Pat, Expr)) -> HashMap String (String, List (List Pat, Expr))
@@ -95,6 +97,13 @@ fn-lookup raw (MetaFnEnv fns) = case hash-map-lookup raw fns of
   None ->
     let unqual = last-qual-seg raw in
     if unqual == raw then None else hash-map-lookup unqual fns
+
+fn-lookup-in: String -> String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
+fn-lookup-in site-mod raw env@(MetaFnEnv fns) =
+  if has-slash-or-dot raw then fn-lookup raw env
+  else case hash-map-lookup (site-mod <> "." <> raw) fns of
+    Some cs -> Some cs
+    None -> fn-lookup raw env
 
 last-qual-seg: String -> String
 last-qual-seg s = last-str (string-split-on "/" (last-dot-seg s)) s
@@ -350,7 +359,7 @@ eval-var fuel st env raw =
             let bv = MVBuiltin unqual [] in
             if is-zero-arg-builtin unqual then apply-builtin fuel st unqual []
             else (bv, st)
-          else case fn-lookup name (st.eval-fns) of
+          else case fn-lookup-in ((st.eval-site).site-module) name (st.eval-fns) of
             Some (orig, [([], body)]) ->
               let fn-st = MetaEvalState (st.eval-fns) (st.eval-tables) (MetaSiteCtx orig ((st.eval-site).site-span)) in
               case eval-meta-expr fuel fn-st [] body of
@@ -439,9 +448,20 @@ eval-alts: Nat -> MetaEvalState -> List (String, MetaVal) -> MetaVal -> Expr -> 
 eval-alts fuel st env sv alts = case alts of
   EAltsEnd _ -> (MVUnit, st)
   EAlt _ pat body rest -> case match-pat pat sv env of
-    Some e1 -> eval-meta-expr fuel st e1 body
+    Some e1 -> (case eval-guarded-body fuel st e1 body of
+      (Some res, s1) -> (res, s1)
+      (None, s1) -> eval-alts fuel s1 env sv rest)
     None -> eval-alts fuel st env sv rest
   _ -> (MVUnit, st)
+
+#[diverges]
+eval-guarded-body: Nat -> MetaEvalState -> List (String, MetaVal) -> Expr -> (Option MetaVal, MetaEvalState)
+eval-guarded-body fuel st env body = case body of
+  EGuarded _ guard rhs -> case eval-meta-expr fuel st env guard of
+    (MVBool True, s1) -> eval-guarded-body fuel s1 env rhs
+    (MVBool False, s1) -> (None, s1)
+    _ -> (None, st)
+  _ -> case eval-meta-expr fuel st env body of (v, s1) -> (Some v, s1)
 
 #[diverges]
 eval-let-bindings: Nat -> MetaEvalState -> List (String, MetaVal) -> Expr -> Expr -> (MetaVal, MetaEvalState)
@@ -559,7 +579,9 @@ eval-clo-clauses: Nat -> MetaEvalState -> List MetaVal -> List (List Pat, Expr) 
 eval-clo-clauses fuel st args clauses = case clauses of
   [] -> (MVUnit, st)
   (ps, body) : rest -> case match-pat-list ps args [] of
-    Some env1 -> eval-meta-expr fuel st env1 body
+    Some env1 -> (case eval-guarded-body fuel st env1 body of
+      (Some res, s1) -> (res, s1)
+      (None, s1) -> eval-clo-clauses fuel s1 args rest)
     None -> eval-clo-clauses fuel st args rest
 
 -- ---------------------------------------------------------------------------
@@ -580,26 +602,28 @@ builtin-arity name =
   else if is-zero-arg-builtin name then Some 0
   else if name == "intern" || name == "sym-name" || name == "sym-to-name" || name == "symbol-name" || name == "name-to-sym"
     || name == "module-path" || name == "module-path-name" || name == "type-expr-text"
-    || name == "quoteInt" || name == "quoteBool" || name == "quoteString" || name == "eval"
+    || name == "quoteInt" || name == "quoteBool" || name == "quoteString" || name == "quoteRef" || name == "eval"
     || name == "kebab-case" || name == "pascal-case" || name == "show" || name == "int-to-string"
-    || name == "nat-to-string" || name == "string-from-nat" || name == "string-concat-all"
+    || name == "nat-to-string" || name == "string-from-nat" || name == "string-from-int" || name == "string-concat-all"
     || name == "pack" || name == "unpack" || name == "is-ascii-digit"
     || name == "is-ascii-upper" || name == "is-ascii-lower" || name == "is-ascii-alpha-numeric"
     || name == "to-lower-ascii" || name == "to-upper-ascii" || name == "not" || name == "is-some"
-    || name == "is-none" || name == "list-length" || name == "length" || name == "reverse"
+    || name == "is-none" || name == "is-empty" || name == "list-length" || name == "length" || name == "reverse"
     || name == "fst" || name == "snd" || name == "array-from-list" || name == "to-list"
-    || name == "count" || name == "any?" || name == "none?"
+    || name == "count" || name == "any?" || name == "none?" || name == "results" || name == "option-to-list"
     || name == "decl.here" || name == "decl/here" || name == "hide.symbol" || name == "hide/symbol"
   then Some 1
-  else if name == "string-concat" || name == "string-has-prefix" || name == "string-starts-with"
-    || name == "string-ends-with" || name == "eq-char" || name == "map" || name == "filter"
+  else if name == "string-concat" || name == "string-join" || name == "string-has-prefix" || name == "string-starts-with"
+    || name == "string-ends-with" || name == "eq-char" || name == "has-attr" || name == "has-attr-in"
+    || name == "map" || name == "map-option" || name == "map-result" || name == "filter"
     || name == "find" || name == "any" || name == "all" || name == "partition" || name == "drop"
     || name == "take" || name == "nth" || name == "zip" || name == "append-list" || name == "sort-by"
-    || name == "diag.note" || name == "diag/note" || name == "diag.notes" || name == "diag/notes"
+    || name == "diag.notes" || name == "diag/notes"
     || name == "diag.path" || name == "diag/path" || name == "diag.for-symbol" || name == "diag/for-symbol"
   then Some 2
-  else if name == "foldl" || name == "foldr" || name == "zip-with"
+  else if name == "foldl" || name == "foldr" || name == "zip-with" || name == "attr-keyed"
     || name == "decl.in" || name == "decl/in"
+    || name == "diag.note" || name == "diag/note"
     || name == "diag.error" || name == "diag/error"
     || name == "diag.warning" || name == "diag/warning"
     || name == "diag.warn" || name == "diag/warn"
@@ -662,9 +686,13 @@ apply-builtin fuel st name args =
   else if name == "quoteString" then case args of
     [MVString s] -> (MVExprAst (escape-cinch-string s), st)
     _ -> (MVExprAst "\"\"", st)
+  else if name == "quoteRef" then case args of
+    [MVSymbol s] -> (MVExprAst ("(__cinch_quoteref__ " <> escape-cinch-string s <> ")"), st)
+    [MVString s] -> (MVExprAst ("(__cinch_quoteref__ " <> escape-cinch-string s <> ")"), st)
+    _ -> (MVExprAst "()", st)
   else if name == "kebab-case" then case args of [MVString s] -> (MVString (kebab-case-str s), st); _ -> (MVString "", st)
   else if name == "pascal-case" then case args of [MVString s] -> (MVString (pascal-case-str s), st); _ -> (MVString "", st)
-  else if name == "show" || name == "int-to-string" || name == "nat-to-string" || name == "string-from-nat" then case args of
+  else if name == "show" || name == "int-to-string" || name == "nat-to-string" || name == "string-from-nat" || name == "string-from-int" then case args of
     [v] -> (MVString (meta-val-render v), st)
     _ -> (MVString "", st)
   else if name == "pack" then case args of
@@ -683,6 +711,17 @@ apply-builtin fuel st name args =
   else if name == "not" then case args of [MVBool b] -> (MVBool (not b), st); _ -> (MVBool False, st)
   else if name == "is-some" then case args of [MVOption (Some _)] -> (MVBool True, st); _ -> (MVBool False, st)
   else if name == "is-none" then case args of [MVOption None] -> (MVBool True, st); _ -> (MVBool False, st)
+  else if name == "is-empty" then case args of
+    [MVList []] -> (MVBool True, st)
+    [MVList (_ : _)] -> (MVBool False, st)
+    [MVString s] -> (MVBool (s == ""), st)
+    _ -> (MVBool False, st)
+  else if name == "map-option" then case args of
+    [fnv, MVOption (Some x)] ->
+      let (y, s1) = apply-meta-val fuel st fnv x in
+      (MVOption (Some y), s1)
+    [_, MVOption None] -> (MVOption None, st)
+    _ -> (MVOption None, st)
   else if name == "fst" then case args of [MVTuple [a, _]] -> (a, st); _ -> (MVUnit, st)
   else if name == "snd" then case args of [MVTuple [_, b]] -> (b, st); _ -> (MVUnit, st)
   else if name == "reverse" then case args of [MVList xs] -> (MVList (reverse xs), st); _ -> (MVList [], st)
@@ -693,9 +732,31 @@ apply-builtin fuel st name args =
   else if name == "array-from-list" then case args of [MVList xs] -> (MVList xs, st); _ -> (MVList [], st)
   else if name == "to-list" then case args of [v] -> (v, st); _ -> (MVList [], st)
   else if name == "count" then case args of [MVList xs] -> (MVNat (len-vals xs), st); _ -> (MVNat 0, st)
-  else if name == "any?" then case args of [MVList (_ : _)] -> (MVBool True, st); _ -> (MVBool False, st)
-  else if name == "none?" then case args of [MVList []] -> (MVBool True, st); _ -> (MVBool False, st)
+  else if name == "any?" then case args of
+    [MVList (_ : _)] -> (MVBool True, st)
+    [MVOption (Some _)] -> (MVBool True, st)
+    _ -> (MVBool False, st)
+  else if name == "none?" then case args of
+    [MVList []] -> (MVBool True, st)
+    [MVOption None] -> (MVBool True, st)
+    _ -> (MVBool False, st)
+  else if name == "option-to-list" then case args of
+    [MVOption (Some v)] -> (MVList [v], st)
+    _ -> (MVList [], st)
+  else if name == "results" then case args of
+    [MVList xs] -> (MVList (filter-ok-results xs), st)
+    _ -> (MVList [], st)
+  else if name == "map-result" then case args of
+    [fnv, MVCon c [x]] | last-qual-seg c == "Ok" ->
+      let (y, s1) = apply-meta-val fuel st fnv x in
+      (MVCon "Ok" [y], s1)
+    [_, other] -> (other, st)
+    _ -> (MVUnit, st)
   else if name == "string-concat" then case args of [MVString a, MVString b] -> (MVString (a <> b), st); _ -> (MVString "", st)
+  else if name == "string-join" then case args of
+    [MVList xs, MVString sep] -> (MVString (string-join sep (map meta-val-render xs)), st)
+    [MVString sep, MVList xs] -> (MVString (string-join sep (map meta-val-render xs)), st)
+    _ -> (MVString "", st)
   else if name == "string-has-prefix" || name == "string-starts-with" then case args of [MVString p, MVString s] -> (MVBool (string-starts-with p s), st); _ -> (MVBool False, st)
   else if name == "string-ends-with" then case args of [MVString suf, MVString s] -> (MVBool (string-ends-with-check suf s), st); _ -> (MVBool False, st)
   else if name == "drop" then case args of [MVInt n, MVList xs] -> (MVList (drop (safe-int-nat n) xs), st); [MVNat n, MVList xs] -> (MVList (drop n xs), st); _ -> (MVList [], st)
@@ -772,12 +833,71 @@ apply-builtin fuel st name args =
     [_, d] -> (d, st)
     _ -> (MVUnit, st)
   else if name == "diag.for-symbol" || name == "diag/for-symbol" then case args of
+    [sym, MVRecord fs] -> (MVRecord (set-rec-field "target" sym fs), st)
     [_, d] -> (d, st)
     _ -> (MVUnit, st)
   else if name == "diag.fix" || name == "diag/fix" then case args of
     [_, _, _, d] -> (d, st)
     _ -> (MVUnit, st)
+  else if name == "has-attr-in" then case args of
+    [MVList attrs, MVString key] -> (MVBool (any-attr-matches attrs key), st)
+    _ -> (MVBool False, st)
+  else if name == "has-attr" then case args of
+    [sym, MVString key] ->
+      let tgt = meta-val-render sym in
+      (MVBool (has-attr-for-symbol tgt key (table-rows "meta/attrs" (st.eval-tables))), st)
+    _ -> (MVBool False, st)
+  else if name == "attr-keyed" then case args of
+    [MVList attrs, MVString aname, MVString key] -> (find-attr-keyed attrs aname key, st)
+    _ -> (MVOption None, st)
   else (MVUnit, st)
+
+attr-matches-key: MetaVal -> String -> Bool
+attr-matches-key v key = case v of
+  MVRecord fs ->
+    let aname = case meta-val-field "name" fs of Some (MVString s) -> s; _ -> "" in
+    let aargs = case meta-val-field "args" fs of Some (MVList xs) -> xs; _ -> [] in
+    aname == key || attr-flag-matches aname aargs key
+  _ -> False
+
+attr-flag-matches: String -> List MetaVal -> String -> Bool
+attr-flag-matches aname args key = case args of
+  [] -> False
+  MVCon c [MVString flag] : rest | last-qual-seg c == "AttrFlag" ->
+    (aname <> "-" <> flag == key) || attr-flag-matches aname rest key
+  _ : rest -> attr-flag-matches aname rest key
+
+any-attr-matches: List MetaVal -> String -> Bool
+any-attr-matches attrs key = case attrs of
+  [] -> False
+  a : rest -> attr-matches-key a key || any-attr-matches rest key
+
+has-attr-for-symbol: String -> String -> List (List (String, MetaVal)) -> Bool
+has-attr-for-symbol tgt key rows = case rows of
+  [] -> False
+  row : rest ->
+    let rtgt = case meta-val-field "target" row of Some x -> meta-val-render x; None -> "" in
+    (rtgt == tgt && attr-matches-key (MVRecord row) key) || has-attr-for-symbol tgt key rest
+
+find-attr-keyed: List MetaVal -> String -> String -> MetaVal
+find-attr-keyed attrs aname key = case attrs of
+  [] -> MVOption None
+  MVRecord fs : rest ->
+    let rn = case meta-val-field "name" fs of Some (MVString s) -> s; _ -> "" in
+    if rn == aname then
+      let aargs = case meta-val-field "args" fs of Some (MVList xs) -> xs; _ -> [] in
+      case find-keyed-arg aargs key of
+        Some v -> MVOption (Some v)
+        None -> find-attr-keyed rest aname key
+    else find-attr-keyed rest aname key
+  _ : rest -> find-attr-keyed rest aname key
+
+find-keyed-arg: List MetaVal -> String -> Option MetaVal
+find-keyed-arg args key = case args of
+  [] -> None
+  MVCon c [MVString k, v] : rest | last-qual-seg c == "AttrKeyed" ->
+    if k == key then Some v else find-keyed-arg rest key
+  _ : rest -> find-keyed-arg rest key
 
 make-diag-row: String -> MetaVal -> MetaVal -> MetaVal -> MetaVal
 make-diag-row sev code sp msg =
@@ -838,6 +958,13 @@ meta-map fuel st fnv xs acc = case xs of
   x : rest ->
     let (y, s1) = apply-meta-val fuel st fnv x in
     meta-map fuel s1 fnv rest (y : acc)
+
+filter-ok-results: List MetaVal -> List MetaVal
+filter-ok-results xs = case xs of
+  [] -> []
+  x : rest -> case x of
+    MVCon c [v] | last-qual-seg c == "Ok" -> v : filter-ok-results rest
+    _ -> filter-ok-results rest
 
 #[diverges]
 meta-filter: Nat -> MetaEvalState -> MetaVal -> List MetaVal -> List MetaVal -> (List MetaVal, MetaEvalState)
@@ -1123,7 +1250,13 @@ classify-quote-result origin kind base-col text =
     if base-col == 0 && not (string-starts-with "data " trimmed) then MVTypeExpr trimmed
     else MVTypeDeclAst origin trimmed
   else if kind == "quote-value" then
-    if base-col == 0 then MVExprAst trimmed else MVValueDeclAst origin trimmed
+    if base-col == 0
+      || string-starts-with "case " trimmed
+      || string-starts-with "if " trimmed
+      || string-starts-with "let " trimmed
+      || string-starts-with "do " trimmed
+    then MVExprAst trimmed
+    else MVValueDeclAst origin trimmed
   else if kind == "quote-instance" then MVInstanceDeclAst origin trimmed
   else MVDeclAst origin trimmed
 
@@ -1155,7 +1288,7 @@ render-quote-items fuel st env items acc cur-indent = case items of
       render-quote-items fuel st env rest (frag : acc) next-ind
     ESplice _ inner ->
       let (v, s1) = eval-meta-expr fuel st env inner in
-      let rendered = render-expr-splice v in
+      let rendered = indent-splice-rest cur-indent (render-expr-splice v) in
       render-quote-items fuel s1 env rest (rendered : acc) cur-indent
     EApp _ (EVar _ slot-var) (ESplice _ inner) ->
       let slot = if string-starts-with "#" slot-var then string-drop 1 slot-var else slot-var in
@@ -1172,6 +1305,15 @@ last-line-indent frag prev =
   case lines of
     [single] -> prev
     _ -> leading-spaces (last-str lines "")
+
+indent-splice-rest: String -> String -> String
+indent-splice-rest indent s =
+  if indent == "" then s
+  else case string-split-on "\n" s of
+    [] -> ""
+    first : rest -> case rest of
+      [] -> first
+      _ -> string-join ("\n" <> indent) (first : rest)
 
 leading-spaces: String -> String
 leading-spaces s = pack (take-space-chars (unpack s))

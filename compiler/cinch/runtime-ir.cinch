@@ -44,7 +44,7 @@ import cinch/runtime-ir/array (call-fastcc, class-llvm, class-method-slots, defa
 import cinch/runtime-ir/expr (closure, demand-worker, request-demand, worker)
 import cinch/runtime-ir/workers (workers)
 import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned)
-import cinch/runtime-ir/family-spec (specialize-family-layout)
+import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
 export LssStats, discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned, emit-runtime-library-artifact-for-profile, emit-runtime-library-artifact-for-profile-tuned, emit-runtime-library-artifact-for-profile-tuned-with-source, emit-runtime-library-artifact-for-target, emit-runtime-library-artifact-with-object, emit-runtime-library-artifact-with-object-mode, emit-runtime-library-object-with-object, emit-runtime-library-object-with-object-mode, emit-runtime-program, emit-runtime-program-counting, emit-runtime-program-counting-mode, emit-runtime-program-for-profile, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-source, emit-runtime-program-for-profile-tuned-with-stats, emit-runtime-program-for-target, emit-runtime-program-mode, emit-runtime-program-with-object, emit-runtime-program-with-object-mode, emit-runtime-test-harness-for-profile-tuned, lss-stats-summary, runtime-library-default-roots, runtime-library-unit-roots
 
@@ -593,6 +593,7 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let wasm = is-wasm-arch (caps.caps-arch) in
   let typed = checked.elaboration in
   let datas = elaboration-data typed in
+  let layout-errors = family-layout-errors (elaboration-classes typed) (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
   let (spec-instances, raw-core) = specialize-family-layout datas (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
   let inst-defs = instance-definitions spec-instances in
   let raw-definitions = raw-core <> inst-defs in
@@ -611,13 +612,14 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let append-stats = (\res -> case res of
         Err e -> Err e
         Ok (ir, nc, em, ru, ems) -> Ok (ir, nc, em, ru, lss-stats, ems)) in
-  case runtime-entry (elaboration-core typed) None of
-    Err errors -> Err errors
-    Ok None -> (case exports of
+  case (layout-errors, runtime-entry (elaboration-core typed) None) of
+    (e : more, _) -> Err (map (\pair -> case pair of (sp, msg) -> Diagnostic "bootstrap.runtime-ir" sp msg) (e : more))
+    ([], Err errors) -> Err errors
+    ([], Ok None) -> (case exports of
       [] -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry has no main definition"]
       other -> case settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names of
         (settled, next-cache, emitted-n, reused-n) -> append-stats (finish-runtime-program-with-source header debug concurrent info definitions exports settled next-cache emitted-n reused-n ""))
-    Ok (Some d) -> case entry-mode d of
+    ([], Ok (Some d)) -> case entry-mode d of
       None -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "runtime entry must be main :: Int or Unit -> Int, optionally effectful, without external evidence"]
       Some mode -> let name = d.name in
         let (alloc-init, is-pool, hook-roots) = resolve-global-alloc-init (checked.surface.modules) definitions name in
@@ -999,9 +1001,12 @@ test-worker-roots ts = case ts of
 
 emit-runtime-test-harness-for-profile-tuned: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (List Diagnostic) (String, List DiscoveredTest)
 emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclaim checked provider =
-  case discover-tests checked of
-    Err errors -> Err errors
-    Ok tests ->
+  let typed = checked.elaboration in
+  let layout-errors = family-layout-errors (elaboration-classes typed) (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
+  case (layout-errors, discover-tests checked) of
+    (e : more, _) -> Err (map (\pair -> case pair of (sp, msg) -> Diagnostic "bootstrap.runtime-ir" sp msg) (e : more))
+    ([], Err errors) -> Err errors
+    ([], Ok tests) ->
       let header = target-ir-header profile in
       let caps = target-caps-of-profile profile in
       let wasm = is-wasm-arch (caps.caps-arch) in
@@ -1553,9 +1558,12 @@ bench-harness-entry wasm32 need-clock-decl benches defs reclaim = cat [
 
 emit-runtime-bench-harness-for-profile-tuned: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (List Diagnostic) (String, List DiscoveredBench)
 emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug reclaim checked provider =
-  case discover-benchmarks profile checked of
-    Err errors -> Err errors
-    Ok benches ->
+  let typed = checked.elaboration in
+  let layout-errors = family-layout-errors (elaboration-classes typed) (elaboration-type-families typed) (elaboration-promoted-fns typed) (elaboration-instances typed) (elaboration-core typed) in
+  case (layout-errors, discover-benchmarks profile checked) of
+    (e : more, _) -> Err (map (\pair -> case pair of (sp, msg) -> Diagnostic "bootstrap.runtime-ir" sp msg) (e : more))
+    ([], Err errors) -> Err errors
+    ([], Ok benches) ->
       let header = target-ir-header profile in
       let caps = target-caps-of-profile profile in
       let wasm = is-wasm-arch (caps.caps-arch) in
