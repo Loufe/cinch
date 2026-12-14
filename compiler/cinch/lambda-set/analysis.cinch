@@ -14,14 +14,17 @@ import cinch/object (LssTarget, LssUnitSummary, RuntimeObject, RuntimeUnit, obje
 import cinch/partial-eval/domain (pe-arg-list, pe-base, pe-bool-ty, pe-has-usage-arrow, pe-method-op, pe-named, pe-parse-int, pe-rebuild-spine, pe-spine, pe-unit-ty)
 import cinch/partial-eval/online (pe-pat-fields-list)
 import cinch/partial-eval/spec (pe-all-var-or-wild, pe-all-word-types, pe-in-string-set, pe-is-word-type, pe-nat-in)
+import algebra/monoid (Monoid, mempty)
+import algebra/semigroup
+import category/foldable (all, elem)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length)
+import data/list (drop, is-empty, list-length, map, replicate, take)
 import data/nat (nat-from-int)
 import data/string (string-concat-all)
+import relation/eq (Eq, (==), (/=))
 import text/show (nat-to-string)
 import text/scan (string-starts-with)
 import text/lex (Span)
-import algebra/semigroup
 
 export LssCtorKnown, LssCtorSet, LssCtorTop, LssCtx, LssDefInfo, LssDictKnown, LssDictSet, LssDictTop
 export LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssLamTop, LssSingleCtor, LssState, LssStats
@@ -106,6 +109,12 @@ lss-stats-add a b = LssStats
   (a.st-contified + b.st-contified)
   (a.st-remaining-apply + b.st-remaining-apply)
 
+instance Semigroup_LssStats: Semigroup LssStats
+  (<>) a b = lss-stats-add a b
+
+instance Monoid_LssStats: Monoid LssStats
+  mempty = lss-empty-stats
+
 lss-stats-summary: LssStats -> String
 lss-stats-summary st = string-concat-all
   [ "lss stats: devirt=", nat-to-string (st.st-devirt-calls)
@@ -166,9 +175,7 @@ lss-is-bot v = case (v.lams, v.ctors, v.dicts) of
   other -> False
 
 lss-all-bot: List LssVal -> Bool
-lss-all-bot xs = case xs of
-  [] -> True
-  first : rest -> lss-is-bot first && lss-all-bot rest
+lss-all-bot = all lss-is-bot
 
 lss-has-known: LssVal -> Bool
 lss-has-known v =
@@ -201,55 +208,62 @@ lss-env-set id val env =
 lss-lam-eq: LssLam -> LssLam -> Bool
 lss-lam-eq a b = a.fn-name == b.fn-name && a.env-len == b.env-len
 
+instance Eq_LssLam: Eq LssLam
+  (==) a b = lss-lam-eq a b
+  (/=) a b = not (lss-lam-eq a b)
+
 lss-lam-in: LssLam -> List LssLam -> Bool
-lss-lam-in x xs = case xs of
-  [] -> False
-  first : rest -> lss-lam-eq x first || lss-lam-in x rest
+lss-lam-in = elem
 
 lss-lam-list-eq: List LssLam -> List LssLam -> Bool
-lss-lam-list-eq a b = case (a, b) of
-  ([], []) -> True
-  (x : xs, y : ys) -> lss-lam-eq x y && lss-lam-list-eq xs ys
-  other -> False
+lss-lam-list-eq a b = a == b
 
 lss-nat-list-eq: List Nat -> List Nat -> Bool
-lss-nat-list-eq a b = case (a, b) of
-  ([], []) -> True
-  (x : xs, y : ys) -> x == y && lss-nat-list-eq xs ys
-  other -> False
+lss-nat-list-eq a b = a == b
 
 lss-lamset-eq: LssLamSet -> LssLamSet -> Bool
 lss-lamset-eq a b = case (a, b) of
   (LssLamTop, LssLamTop) -> True
-  (LssLamKnown xs, LssLamKnown ys) -> lss-lam-list-eq xs ys
-  (LssLamOpen xs, LssLamOpen ys) -> lss-lam-list-eq xs ys
-  other -> False
+  (LssLamKnown xs, LssLamKnown ys) -> xs == ys
+  (LssLamOpen xs, LssLamOpen ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssLamSet: Eq LssLamSet
+  (==) a b = lss-lamset-eq a b
+  (/=) a b = not (lss-lamset-eq a b)
 
 lss-ctorset-eq: LssCtorSet -> LssCtorSet -> Bool
 lss-ctorset-eq a b = case (a, b) of
   (LssCtorTop, LssCtorTop) -> True
-  (LssCtorKnown xs, LssCtorKnown ys) -> lss-nat-list-eq xs ys
-  other -> False
+  (LssCtorKnown xs, LssCtorKnown ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssCtorSet: Eq LssCtorSet
+  (==) a b = lss-ctorset-eq a b
+  (/=) a b = not (lss-ctorset-eq a b)
 
 lss-str-list-eq: List String -> List String -> Bool
-lss-str-list-eq a b = case (a, b) of
-  ([], []) -> True
-  (x : xs, y : ys) -> x == y && lss-str-list-eq xs ys
-  other -> False
+lss-str-list-eq a b = a == b
 
 lss-dictset-eq: LssDictSet -> LssDictSet -> Bool
 lss-dictset-eq a b = case (a, b) of
   (LssDictTop, LssDictTop) -> True
-  (LssDictKnown xs, LssDictKnown ys) -> lss-str-list-eq xs ys
-  other -> False
+  (LssDictKnown xs, LssDictKnown ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssDictSet: Eq LssDictSet
+  (==) a b = lss-dictset-eq a b
+  (/=) a b = not (lss-dictset-eq a b)
 
 lss-val-eq: LssVal -> LssVal -> Bool
-lss-val-eq a b = lss-lamset-eq (a.lams) (b.lams) && lss-ctorset-eq (a.ctors) (b.ctors) && lss-dictset-eq (a.dicts) (b.dicts)
+lss-val-eq a b = a.lams == b.lams && a.ctors == b.ctors && a.dicts == b.dicts
+
+instance Eq_LssVal: Eq LssVal
+  (==) a b = lss-val-eq a b
+  (/=) a b = not (lss-val-eq a b)
 
 lss-str-in: String -> List String -> Bool
-lss-str-in x xs = case xs of
-  [] -> False
-  first : rest -> x == first || lss-str-in x rest
+lss-str-in = elem
 
 lss-merge-strs: List String -> List String -> Option (List String)
 lss-merge-strs acc xs = case xs of
@@ -270,10 +284,7 @@ lss-join-dicts a b = case (a, b) of
     None -> LssDictTop
 
 lss-vals-eq: List LssVal -> List LssVal -> Bool
-lss-vals-eq a b = case (a, b) of
-  ([], []) -> True
-  (x : xs, y : ys) -> lss-val-eq x y && lss-vals-eq xs ys
-  other -> False
+lss-vals-eq a b = a == b
 
 lss-merge-lams: List LssLam -> List LssLam -> Option (List LssLam)
 lss-merge-lams acc xs = case xs of
@@ -326,8 +337,32 @@ lss-join a b =
   else if lss-is-bot b then a
   else LssVal (lss-join-lams (a.lams) (b.lams)) (lss-join-ctors (a.ctors) (b.ctors)) (lss-join-dicts (a.dicts) (b.dicts))
 
+instance Semigroup_LssLamSet: Semigroup LssLamSet
+  (<>) a b = lss-join-lams a b
+
+instance Monoid_LssLamSet: Monoid LssLamSet
+  mempty = LssLamKnown []
+
+instance Semigroup_LssCtorSet: Semigroup LssCtorSet
+  (<>) a b = lss-join-ctors a b
+
+instance Monoid_LssCtorSet: Monoid LssCtorSet
+  mempty = LssCtorKnown []
+
+instance Semigroup_LssDictSet: Semigroup LssDictSet
+  (<>) a b = lss-join-dicts a b
+
+instance Monoid_LssDictSet: Monoid LssDictSet
+  mempty = LssDictKnown []
+
+instance Semigroup_LssVal: Semigroup LssVal
+  (<>) a b = lss-join a b
+
+instance Monoid_LssVal: Monoid LssVal
+  mempty = lss-bot
+
 lss-replicate-val: Nat -> LssVal -> List LssVal
-lss-replicate-val n v = if n == 0 then [] else v : (lss-replicate-val (n - 1) v)
+lss-replicate-val = replicate
 
 lss-join-lists: List LssVal -> List LssVal -> List LssVal
 lss-join-lists xs ys = case (xs, ys) of
@@ -345,19 +380,13 @@ lss-join-slice offset incoming existing = case existing of
       v : vs -> (lss-join cur v) : (lss-join-slice 0 vs rest)
 
 lss-take-vals: Nat -> List LssVal -> List LssVal
-lss-take-vals n xs = if n == 0 then [] else case xs of
-  [] -> []
-  first : rest -> first : (lss-take-vals (n - 1) rest)
+lss-take-vals = take
 
 lss-drop-vals: Nat -> List LssVal -> List LssVal
-lss-drop-vals n xs = if n == 0 then xs else case xs of
-  [] -> []
-  _ : rest -> lss-drop-vals (n - 1) rest
+lss-drop-vals = drop
 
 lss-pat-types: List CorePattern -> List UType
-lss-pat-types ps = case ps of
-  [] -> []
-  first : rest -> (lss-pat-type first) : (lss-pat-types rest)
+lss-pat-types = map lss-pat-type
 
 lss-pat-type: CorePattern -> UType
 lss-pat-type p = case p of
@@ -1270,18 +1299,10 @@ lss-is-fun-ty ty = case pe-base ty of
   other -> False
 
 lss-take-terms: Nat -> List CoreTerm -> List CoreTerm
-lss-take-terms n xs =
-  if n == 0 then []
-  else case xs of
-    [] -> []
-    first : rest -> first : lss-take-terms (n - 1) rest
+lss-take-terms = take
 
 lss-drop-terms: Nat -> List CoreTerm -> List CoreTerm
-lss-drop-terms n xs =
-  if n == 0 then xs
-  else case xs of
-    [] -> []
-    _ : rest -> lss-drop-terms (n - 1) rest
+lss-drop-terms = drop
 
 lss-rebuild-curried-call: Span -> CoreTerm -> Nat -> List CoreTerm -> Option CoreTerm
 lss-rebuild-curried-call sp head-use total-arity call-args =
@@ -1432,14 +1453,10 @@ lss-filter-excluded targets ex = case targets of
     else first : lss-filter-excluded rest ex
 
 lss-all-in-closed-web: HashMap String Bool -> List LssLam -> Bool
-lss-all-in-closed-web keys ts = case ts of
-  [] -> True
-  lam : rest ->
-    pe-in-string-set (lss-tkey (lam.fn-name) (lam.env-len)) keys
-      && lss-all-in-closed-web keys rest
+lss-all-in-closed-web keys = all (\lam -> pe-in-string-set (lss-tkey (lam: LssLam).fn-name (lam: LssLam).env-len) keys)
 
 lss-list-null: forall a. List a -> Bool
-lss-list-null xs = case xs of [] -> True; other -> False
+lss-list-null = is-empty
 
 lss-tkey: String -> Nat -> String
 lss-tkey fname elen = string-concat fname (string-concat "|" (nat-to-string elen))

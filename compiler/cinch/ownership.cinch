@@ -17,9 +17,12 @@
 --   5. Static thread-locality (`program-uses-concurrency`) and nullary enum
 --      detection (`is-immortal-enum-data`).
 
-import data/list
+import category/foldable (all, any, elem, foldr)
+import data/list hiding (foldr)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import text/scan (string-starts-with)
+import cinch/soa/table (any-flag)
+import cinch/core/arena (CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPField, CPInt, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-constructors, core-data-layout, core-type, runtime-term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/grind/simplex (erased-pattern)
@@ -34,6 +37,7 @@ export compute-frame-borrows, compute-consumed-params, same-bool-maps, frame-let
 export compute-arena-phases, same-arena-phases
 export program-uses-concurrency, is-immortal-enum-data, is-non-arena-leaf-type
 export compute-returns-unique, term-is-unique-alloc
+export CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts
 
 -- Cross-object `lent` borrow summaries indexed by `cinch/object`:
 -- `imported-fns` maps canonical `interface-global` value symbols to their
@@ -49,9 +53,7 @@ empty-imported-borrows: ImportedBorrows
 empty-imported-borrows = ImportedBorrows hash-map-empty hash-map-empty hash-map-empty
 
 any-true-flag: List Bool -> Bool
-any-true-flag xs = case xs of
-  [] -> False
-  b : rest -> b || any-true-flag rest
+any-true-flag = any-flag
 
 split-non-escape-with-lent: List Bool -> Option (List Bool) -> Nat -> (List Bool, List Bool)
 split-non-escape-with-lent ne lent-opt idx = case ne of
@@ -72,11 +74,7 @@ imported-frame-masks name n-args imported =
           (if any-true-flag bm then Some bm else None, if any-true-flag cm then Some cm else None)
 
 drop-bools: Nat -> List Bool -> List Bool
-drop-bools n xs =
-  if n == 0 then xs
-  else case xs of
-    [] -> []
-    b : rest -> drop-bools (n - 1) rest
+drop-bools = drop
 
 evidence-arg-count: CoreEvidence -> Nat
 evidence-arg-count ev = case ev of
@@ -139,31 +137,22 @@ same-str: String -> String -> Bool
 same-str a b = a == b
 
 has-id: Nat -> List Nat -> Bool
-has-id needle xs = case xs of
-  [] -> False
-  x : rest -> if x == needle then True else has-id needle rest
+has-id = elem
 
 add-id: Nat -> List Nat -> List Nat
 add-id x xs = if has-id x xs then xs else x : xs
 
 lookup-pair: Nat -> List (Nat, Nat) -> Option Nat
-lookup-pair needle pairs = case pairs of
-  [] -> None
-  (k, v) : rest -> if k == needle then Some v else lookup-pair needle rest
+lookup-pair = lookup
 
 rep-bool: Nat -> Bool -> List Bool
-rep-bool n v = if n == 0 then [] else v : (rep-bool (n - 1) v)
+rep-bool = replicate
 
 any-true: List Bool -> Bool
-any-true xs = case xs of
-  [] -> False
-  b : rest -> b || any-true rest
+any-true = any-flag
 
 same-bools: List Bool -> List Bool -> Bool
-same-bools left right = case (left, right) of
-  ([], []) -> True
-  (a : arest, b : brest) -> (if a then b else not b) && same-bools arest brest
-  other -> False
+same-bools left right = left == right
 
 clear-at: List Bool -> Nat -> List Bool
 clear-at mask idx = case mask of
@@ -176,26 +165,18 @@ clear-indices mask idxs = case idxs of
   idx : rest -> clear-indices (clear-at mask idx) rest
 
 same-bool-maps: List CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
-same-bool-maps definitions left right = case definitions of
-  [] -> True
-  d : rest ->
-    let name = d.name in
-    let ok = (case (hash-map-lookup name left, hash-map-lookup name right) of
-          (None, None) -> True
-          (Some a, Some b) -> same-bools a b
-          other -> False) in
-    ok && same-bool-maps rest left right
+same-bool-maps definitions left right =
+  all (\d -> case (hash-map-lookup (d: CoreDefinition).name left, hash-map-lookup (d: CoreDefinition).name right) of
+    (None, None) -> True
+    (Some a, Some b) -> a == b
+    _ -> False) definitions
 
 same-arena-phases: List CoreDefinition -> HashMap String Bool -> HashMap String Bool -> Bool
-same-arena-phases definitions left right = case definitions of
-  [] -> True
-  d : rest ->
-    let name = d.name in
-    let ok = (case (hash-map-lookup name left, hash-map-lookup name right) of
-          (None, None) -> True
-          (Some a, Some b) -> if a then b else not b
-          other -> False) in
-    ok && same-arena-phases rest left right
+same-arena-phases definitions left right =
+  all (\d -> case (hash-map-lookup (d: CoreDefinition).name left, hash-map-lookup (d: CoreDefinition).name right) of
+    (None, None) -> True
+    (Some a, Some b) -> a == b
+    _ -> False) definitions
 
 -- Unwrap call spine (shared across analyses).
 call-head: CoreTerm -> CoreTerm
@@ -255,9 +236,7 @@ handler-ops-use-id needle ops = case ops of
   other -> False
 
 terms-use-id: Nat -> List CoreTerm -> Bool
-terms-use-id needle terms = case terms of
-  [] -> False
-  t : rest -> term-uses-id needle t || terms-use-id needle rest
+terms-use-id needle = any (term-uses-id needle)
 
 args-chain-uses-id: Nat -> CoreTerm -> Bool
 args-chain-uses-id needle chain = case chain of
@@ -464,9 +443,7 @@ collect-reuse-params-alts ret-ty pids alts acc = case alts of
   other -> acc
 
 own-runtime-params: List CorePattern -> List CorePattern
-own-runtime-params pats = case pats of
-  [] -> []
-  p : rest -> if erased-pattern p then own-runtime-params rest else p : (own-runtime-params rest)
+own-runtime-params = foldr (\p acc -> if erased-pattern p then acc else p : acc) []
 
 param-var-pairs: List CorePattern -> Nat -> List (Nat, Nat) -> List (Nat, Nat)
 param-var-pairs pats idx acc = case pats of
@@ -497,48 +474,45 @@ collect-reuse-clauses clauses acc = case clauses of
 -- =========================================================================
 
 is-readonly-builtin-name: String -> Bool
-is-readonly-builtin-name name =
-  same-str name "cinch.runtime.bytesLen"
-  || same-str name "cinch.runtime.bytesLenI64"
-  || same-str name "cinch.runtime.bytesGet"
-  || same-str name "cinch.runtime.bytesGetU8"
-  || same-str name "cinch.runtime.bytesGetU8At"
-  || same-str name "cinch.runtime.bytesLoadLe32"
-  || same-str name "cinch.runtime.bytesLoadLe32At"
-  || same-str name "cinch.runtime.bytesLoadLe64"
-  || same-str name "cinch.runtime.bytesLoadLe64At"
-  || same-str name "cinch.runtime.bytesCompare"
-  || same-str name "cinch.runtime.bytesEq"
-  || same-str name "cinch.runtime.bytesData"
-  || same-str name "cinch.runtime.utf8Validate"
-  || same-str name "cinch.runtime.utf8CountChars"
-  || same-str name "cinch.runtime.natAdd"
-  || same-str name "cinch.runtime.natSub"
-  || same-str name "cinch.runtime.natMul"
-  || same-str name "cinch.runtime.natDiv"
-  || same-str name "cinch.runtime.natRem"
-  || same-str name "cinch.runtime.natCmp"
-  || same-str name "cinch.runtime.natToI64"
-  || same-str name "cinch.runtime.intAdd"
-  || same-str name "cinch.runtime.intSub"
-  || same-str name "cinch.runtime.intMul"
-  || same-str name "cinch.runtime.intDiv"
-  || same-str name "cinch.runtime.intRem"
-  || same-str name "cinch.runtime.intNeg"
-  || same-str name "cinch.runtime.intCmp"
-  || same-str name "cinch.runtime.intToI64"
-  || same-str name "cinch.runtime.arrayLen"
-  || same-str name "cinch.runtime.arrayGet"
+is-readonly-builtin-name name = case name of
+  "cinch.runtime.bytesLen" -> True
+  "cinch.runtime.bytesLenI64" -> True
+  "cinch.runtime.bytesGet" -> True
+  "cinch.runtime.bytesGetU8" -> True
+  "cinch.runtime.bytesGetU8At" -> True
+  "cinch.runtime.bytesLoadLe32" -> True
+  "cinch.runtime.bytesLoadLe32At" -> True
+  "cinch.runtime.bytesLoadLe64" -> True
+  "cinch.runtime.bytesLoadLe64At" -> True
+  "cinch.runtime.bytesCompare" -> True
+  "cinch.runtime.bytesEq" -> True
+  "cinch.runtime.bytesData" -> True
+  "cinch.runtime.utf8Validate" -> True
+  "cinch.runtime.utf8CountChars" -> True
+  "cinch.runtime.natAdd" -> True
+  "cinch.runtime.natSub" -> True
+  "cinch.runtime.natMul" -> True
+  "cinch.runtime.natDiv" -> True
+  "cinch.runtime.natRem" -> True
+  "cinch.runtime.natCmp" -> True
+  "cinch.runtime.natToI64" -> True
+  "cinch.runtime.intAdd" -> True
+  "cinch.runtime.intSub" -> True
+  "cinch.runtime.intMul" -> True
+  "cinch.runtime.intDiv" -> True
+  "cinch.runtime.intRem" -> True
+  "cinch.runtime.intNeg" -> True
+  "cinch.runtime.intCmp" -> True
+  "cinch.runtime.intToI64" -> True
+  "cinch.runtime.arrayLen" -> True
+  "cinch.runtime.arrayGet" -> True
+  _ -> False
 
 filter-pid: Nat -> List (Nat, Nat) -> List (Nat, Nat)
-filter-pid needle pids = case pids of
-  [] -> []
-  (id, idx) : rest -> if id == needle then filter-pid needle rest else (id, idx) : filter-pid needle rest
+filter-pid needle = foldr (\(id, idx) acc -> if id == needle then acc else (id, idx) : acc) []
 
 filter-pattern-pids: CorePattern -> List (Nat, Nat) -> List (Nat, Nat)
-filter-pattern-pids pat pids = case pids of
-  [] -> []
-  (id, idx) : rest -> if pattern-binds-id id pat then filter-pattern-pids pat rest else (id, idx) : filter-pattern-pids pat rest
+filter-pattern-pids pat = foldr (\(id, idx) acc -> if pattern-binds-id id pat then acc else (id, idx) : acc) []
 
 filter-rec-pids: CoreTerm -> List (Nat, Nat) -> List (Nat, Nat)
 filter-rec-pids members pids = case members of
@@ -1562,27 +1536,19 @@ term-uses-concurrency term = case term of
 
 #[diverges]
 terms-use-concurrency: List CoreTerm -> Bool
-terms-use-concurrency terms = case terms of
-  [] -> False
-  t : rest -> term-uses-concurrency t || terms-use-concurrency rest
+terms-use-concurrency terms = any term-uses-concurrency terms
 
 clauses-use-concurrency: List CoreClause -> Bool
-clauses-use-concurrency clauses = case clauses of
-  [] -> False
-  (CoreClause sp pats body) : rest -> term-uses-concurrency body || clauses-use-concurrency rest
+clauses-use-concurrency = any (\(CoreClause _ _ body) -> term-uses-concurrency body)
 
 -- | True if any definition in the program uses parallel or concurrent primitives.
 -- When False, every reference count in the module is statically thread-local
 -- (never shared/negative), so RC helpers skip atomic loads and MT branches.
 program-uses-concurrency: List CoreDefinition -> Bool
-program-uses-concurrency defs = case defs of
-  [] -> False
-  d : rest -> clauses-use-concurrency (d.clauses) || program-uses-concurrency rest
+program-uses-concurrency = any (\d -> clauses-use-concurrency (d: CoreDefinition).clauses)
 
 all-nullary-ctors: List CoreConstructor -> Bool
-all-nullary-ctors cs = case cs of
-  [] -> True
-  c : rest -> (case core-constructor-fields c of [] -> all-nullary-ctors rest; other -> False)
+all-nullary-ctors = all (\c -> is-empty (core-constructor-fields c))
 
 -- | True when a `CoreData` has only 0-arity constructors (uniform layout),
 -- meaning every runtime value of this type is a static `RC_IMMORTAL` nullary
@@ -1645,10 +1611,7 @@ app-is-unique-alloc ret-uniq term =
     other -> False
 
 clauses-return-unique: HashMap String Bool -> List CoreClause -> Bool
-clauses-return-unique ret-uniq clauses = case clauses of
-  [] -> True
-  (CoreClause sp pats body) : rest ->
-    term-is-unique-alloc ret-uniq [] body && clauses-return-unique ret-uniq rest
+clauses-return-unique ret-uniq = all (\(CoreClause _ _ body) -> term-is-unique-alloc ret-uniq [] body)
 
 init-returns-unique: List CoreDefinition -> List CoreDefinition -> HashMap String Bool -> (List CoreDefinition, HashMap String Bool)
 init-returns-unique defs active out = case defs of

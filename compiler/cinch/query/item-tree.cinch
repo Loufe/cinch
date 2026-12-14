@@ -21,8 +21,10 @@
 --     `ItemTree`, invalidating downstream dependents cleanly.
 
 import algebra/semigroup
+import category/foldable (foldr)
 import cinch/ast
 import cinch/ast/codec (source-identity-type, source-clauses-document, source-identity-expr, source-law-document)
+import cinch/ast/soa (AstArena, ast-arena-empty, ast-flatten-expr, ast-flatten-type, ast-arena-content-hash, ast-expr-content-hash, ast-type-content-hash)
 import cinch/document (Json, JObj, JObjEnd, JArr, JArrEnd, JStr, JNum, JBool, JNull)
 import cinch/interface (fnv-json-value, u64-decimal)
 import cinch/query/types (ItemVisibility, VisOpaque, VisTransparent)
@@ -36,6 +38,7 @@ import text/lex (Span)
 
 export ItemHeader, BodyEntry, ItemTree, BodyMap, SourceMap, ModuleProjection
 export project-module, item-tree-hash, item-body-hash, body-map-hash-of, source-map-lookup
+export AstArena, ast-arena-empty, ast-flatten-expr, ast-flatten-type, ast-arena-content-hash, ast-expr-content-hash, ast-type-content-hash
 
 data ItemHeader = {
   item-name: String,
@@ -73,36 +76,26 @@ data ModuleProjection = {
 
 }
 encode-named-types: List (String, TypeExpr) -> Json
-encode-named-types pairs = case pairs of
-  [] -> JArrEnd
-  (n, ty) : rest -> JArr (JObj "name" (JStr n) (JObj "type" (source-identity-type ty) JObjEnd)) (encode-named-types rest)
+encode-named-types = foldr (\(n, ty) acc -> JArr (JObj "name" (JStr n) (JObj "type" (source-identity-type ty) JObjEnd)) acc) JArrEnd
 
 encode-type-family-eqs: List TypeFamilyEq -> Json
-encode-type-family-eqs eqs = case eqs of
-  [] -> JArrEnd
-  eq : rest -> JArr (JObj "lhs" (source-identity-type (eq.field2)) (JObj "rhs" (source-identity-type (eq.field3)) JObjEnd)) (encode-type-family-eqs rest)
+encode-type-family-eqs = foldr (\eq acc -> JArr (JObj "lhs" (source-identity-type (eq: TypeFamilyEq).field2) (JObj "rhs" (source-identity-type (eq: TypeFamilyEq).field3) JObjEnd)) acc) JArrEnd
 
 encode-export-items: List ExportItem -> Json
-encode-export-items items = case items of
-  [] -> JArrEnd
-  item : rest ->
-    let tag = case item of
-          ExportName _ n -> JObj "name" (encode-string-list n) JObjEnd
-          ExportModule _ m -> JObj "module" (JStr m) JObjEnd
-          _ -> JStr "other" in
-    JArr tag (encode-export-items rest)
+encode-export-items = foldr (\item acc ->
+  let tag = case item of
+        ExportName _ n -> JObj "name" (encode-string-list n) JObjEnd
+        ExportModule _ m -> JObj "module" (JStr m) JObjEnd
+        _ -> JStr "other"
+  in JArr tag acc) JArrEnd
 
 encode-import-members: List (String, Option String) -> Json
-encode-import-members ms = case ms of
-  [] -> JArrEnd
-  (n, alias) : rest ->
-    let a = case alias of Some s -> JStr s; None -> JNull in
-    JArr (JObj "name" (JStr n) (JObj "as" a JObjEnd)) (encode-import-members rest)
+encode-import-members = foldr (\(n, alias) acc ->
+  let a = case alias of Some s -> JStr s; None -> JNull
+  in JArr (JObj "name" (JStr n) (JObj "as" a JObjEnd)) acc) JArrEnd
 
 encode-string-list: List String -> Json
-encode-string-list xs = case xs of
-  [] -> JArrEnd
-  x : rest -> JArr (JStr x) (encode-string-list rest)
+encode-string-list = foldr (\x acc -> JArr (JStr x) acc) JArrEnd
 
 encode-opt-expr: Option Expr -> Json
 encode-opt-expr oe = case oe of
@@ -128,9 +121,7 @@ encode-contract-clauses cs = case cs of
     JArr j (encode-contract-clauses rest)
 
 encode-expr-list: List Expr -> Json
-encode-expr-list es = case es of
-  [] -> JArrEnd
-  e : rest -> JArr (source-identity-expr e) (encode-expr-list rest)
+encode-expr-list = foldr (\e acc -> JArr (source-identity-expr e) acc) JArrEnd
 
 -- | Canonical span-free JSON of a declaration's full content (used for
 -- `VisTransparent` items and `DSig` / `DFun` bodies).
