@@ -9,6 +9,7 @@ import cinch/type/syntax (UApp, UCon, UType)
 import cinch/export-type (export-global)
 import cinch/core/ops (CoreDefinition)
 import cinch/driver (link-and-report, link-only-and-report)
+import cinch/instantiate (emit-with-on-demand-instantiation)
 import cinch/ir (emit-checked-diagnostics, emit-checked-program)
 import cinch/runtime-ir/post-pass (check-runtime-entry)
 import cinch/runtime-ir (emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-stats, LssStats, lss-stats-summary, emit-runtime-program-for-profile-cached)
@@ -706,12 +707,12 @@ emit-object-client-using-tuned tuning inlining debug reclaim profile mode interf
         Ok view -> case check src view of
           Err message -> write-failure ir message pipeline-check-refused
           Ok checked -> case mode of
-            IrOnly -> write-runtime-module ir (emit-target-program-tuned tuning profile inlining debug reclaim checked (Some provider))
+            IrOnly -> write-runtime-module ir (emit-with-on-demand-instantiation view (\next-view -> check src next-view) (\c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider)) checked)
             other -> let admitted = unshadowed-interfaces (view.modules) interfaces in
               let entry = path-stem (path-from-string source) in
               let exported = export-interfaces-aliased-hashed checked admitted src in
               case serialize-exported-hashed checked profile entry admitted [] exported of
-                done -> after-object-client-hashed-tuned tuning profile inlining debug reclaim (case mode of EmitWithInterfaces -> True; other -> False) admitted provider checked entry exported ir
+                done -> after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim (case mode of EmitWithInterfaces -> True; other -> False) admitted provider view (\next-view -> check src next-view) checked entry exported ir
       Parsed program errors -> write-failure ir (render-bundle (Bundle source src errors)) pipeline-parse-failed
 
 checked-object-bytes-with-snapshots: HashMap String Bytes -> TargetProfile -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Bytes -> Result (String, Int) (Program, CheckedProgram)
@@ -738,13 +739,17 @@ after-object-client-tuned tuning profile inlining debug reclaim publish admitted
   after-object-client-hashed-tuned tuning profile inlining debug reclaim publish admitted provider checked entry hashed ir
 after-object-client-hashed-tuned: forall r. CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> List LoadedInterface -> RuntimeObject -> CheckedProgram -> String -> Result String (List (String, String, Json)) -> Path -> [IO r] Int
 after-object-client-hashed-tuned tuning profile inlining debug reclaim publish admitted provider checked entry exported ir =
+  after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish admitted provider (checked.surface) (\_ -> Ok checked) checked entry exported ir
+after-object-client-hashed-tuned-with-view: forall r. CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> List LoadedInterface -> RuntimeObject -> Program -> (Program -> Result String CheckedProgram) -> CheckedProgram -> String -> Result String (List (String, String, Json)) -> Path -> [IO r] Int
+after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish admitted provider view recheck checked entry exported ir =
+  let emit-ir = \c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider) in
   case write-proof-cache-entries profile (checked-proof-cache-entries checked) of
     _ ->
-      if not publish then write-runtime-module ir (emit-target-program-tuned tuning profile inlining debug reclaim checked (Some provider))
+      if not publish then write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked)
       else case exported of
         Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
         Ok rows -> case write-interface-output-hashed ir (Ok rows) of
-          0 -> case write-runtime-module ir (emit-target-program-tuned tuning profile inlining debug reclaim checked (Some provider)) of
+          0 -> case write-runtime-module ir (emit-with-on-demand-instantiation view recheck emit-ir checked) of
             0 -> (case fs-write (build-manifest-path ir)
                 (canonical-bytes (attach-specialization-sites (elaboration-repr-sites (checked.elaboration)) (build-generated-manifest-hashed (checked.generated) (checked-primitive-rows checked) (checked-temporal-rows checked) entry (manifest-target profile) admitted rows))) of
               Ok written -> pipeline-ok
@@ -1535,7 +1540,7 @@ data QueryClientCtx = {
   qcc-provider: RuntimeObject,
   qcc-snapshots: HashMap String Bytes,
   qcc-source: String,
-  qcc-checked-slot: MVar (Option CheckedProgram),
+  qcc-checked-slot: MVar (Option (Program, CheckedProgram)),
   qcc-emitted-slot: MVar (Option Bytes),
   qcc-err-slot: MVar (Option (String, Int)),
 }
@@ -1553,23 +1558,26 @@ run-qcc-check ctx src deps =
       let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, status)) in
       Err msg
     Ok (view, checked) ->
-      let _ = mvar-swap (ctx.qcc-checked-slot) (Some checked) in
+      let _ = mvar-swap (ctx.qcc-checked-slot) (Some (view, checked)) in
       Ok "checked"
 
 run-qcc-emit: QueryClientCtx -> LoweringScope -> String -> [MVar] Result String String
 run-qcc-emit ctx sc src =
+  let src-bytes = string-to-bytes src in
   let checked-res = case mvar-swap (ctx.qcc-checked-slot) None of
-        Some c -> Ok c
+        Some pair -> Ok pair
         None ->
-          case run-qcc-check-bytes ctx (string-to-bytes src) of
+          case run-qcc-check-bytes ctx src-bytes of
             Err (msg, status) ->
               let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, status)) in
               Err msg
-            Ok (view, c) -> Ok c in
+            Ok pair -> Ok pair in
   case checked-res of
     Err msg -> Err msg
-    Ok checked ->
-      case emit-target-program-tuned (ctx.qcc-tuning) (ctx.qcc-profile) (ctx.qcc-inlining) (ctx.qcc-debug) (ctx.qcc-reclaim) checked (Some (ctx.qcc-provider)) of
+    Ok (view, checked) ->
+      let recheck = \next-view -> check-object-client-tuned (ctx.qcc-tuning) (ctx.qcc-profile) src-bytes next-view (ctx.qcc-admitted) in
+      let emit-ir = \c -> emit-target-program-tuned (ctx.qcc-tuning) (ctx.qcc-profile) (ctx.qcc-inlining) (ctx.qcc-debug) (ctx.qcc-reclaim) c (Some (ctx.qcc-provider)) in
+      case emit-with-on-demand-instantiation view recheck emit-ir checked of
         Err errors ->
           let msg = render-diagnostics errors in
           let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, pipeline-emit-refused)) in
@@ -1604,7 +1612,7 @@ emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug rec
           _ -> hash-map-empty in
   let scope = tuning-lowering-scope tuning in
   let cache-path = path-to-string ir <> ".query-cache.json" in
-  let checked-slot = mvar-new (None: Option CheckedProgram) in
+  let checked-slot = mvar-new (None: Option (Program, CheckedProgram)) in
   let emitted-slot = mvar-new (None: Option Bytes) in
   let err-slot = mvar-new (None: Option (String, Int)) in
   let ctx = QueryClientCtx tuning profile inlining debug reclaim admitted headers provider snapshots source checked-slot emitted-slot err-slot in
@@ -1628,7 +1636,9 @@ emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug rec
                   case run-qcc-check-bytes ctx src-bytes of
                     Err (msg, status) -> (failure-output msg status, False)
                     Ok (view, checked) ->
-                      case emit-target-program-tuned tuning profile inlining debug reclaim checked (Some provider) of
+                      let recheck = \next-view -> check-object-client-tuned tuning profile src-bytes next-view admitted in
+                      let emit-ir = \c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider) in
+                      case emit-with-on-demand-instantiation view recheck emit-ir checked of
                         Err errors -> (failure-output (render-diagnostics errors) pipeline-emit-refused, False)
                         Ok ir-text -> (RuntimeOutput (string-to-bytes ir-text) (string-to-bytes "") pipeline-ok, False)
     Err msg ->

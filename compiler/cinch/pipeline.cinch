@@ -8,6 +8,7 @@ import cinch/type (scheme-params)
 import cinch/runtime-ir (runtime-library-unit-roots)
 import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned, discover-tests, emit-runtime-test-harness-for-profile-tuned, discover-benchmarks, emit-runtime-bench-harness-for-profile-tuned)
 import cinch/runtime-ir/discovery (DiscoveredTest)
+import cinch/instantiate (emit-with-on-demand-instantiation)
 import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-source)
 import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-strategy, tuning-is-latency, tuning-is-release)
 import cinch/test-runner (TestCliConfig, config-list-only, config-no-run, config-leak-check, config-clang, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
@@ -516,13 +517,16 @@ compile-source-library-object-roots-tuned tuning inlining profile requested mani
                     Err message -> write-failure ir message pipeline-check-refused
                     Ok view -> (case check-object-client-tuned tuning profile bytes view admitted of
                       Err message -> write-failure ir message pipeline-check-refused
-                      Ok checked -> prepare-library-object-tuned tuning profile inlining requested checked interfaces bytes provider document provider-code ir object abi)
+                      Ok checked -> prepare-library-object-tuned-with-view tuning profile inlining requested view (\next-view -> check-object-client-tuned tuning profile bytes next-view admitted) checked interfaces bytes provider document provider-code ir object abi)
                   Parsed program errors -> write-failure ir (render-bundle (Bundle source bytes errors)) pipeline-parse-failed
 prepare-library-object: forall r. TargetProfile -> Bool -> List (String, List Nat) -> CheckedProgram -> List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
 prepare-library-object profile inlining requested checked interfaces source provider document provider-code ir object abi =
   prepare-library-object-tuned default-tuning profile inlining requested checked interfaces source provider document provider-code ir object abi
 prepare-library-object-tuned: forall r. CompileTuning -> TargetProfile -> Bool -> List (String, List Nat) -> CheckedProgram -> List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
-prepare-library-object-tuned tuning profile inlining requested checked interfaces source provider document provider-code ir object abi = case runtime-library-unit-roots checked requested of
+prepare-library-object-tuned tuning profile inlining requested checked interfaces source provider document provider-code ir object abi =
+  prepare-library-object-tuned-with-view tuning profile inlining requested (checked.surface) (\_ -> Ok checked) checked interfaces source provider document provider-code ir object abi
+prepare-library-object-tuned-with-view: forall r. CompileTuning -> TargetProfile -> Bool -> List (String, List Nat) -> Program -> (Program -> Result String CheckedProgram) -> CheckedProgram -> List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
+prepare-library-object-tuned-with-view tuning profile inlining requested view recheck checked interfaces source provider document provider-code ir object abi = case runtime-library-unit-roots checked requested of
   Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
   Ok roots -> case export-object-interfaces checked interfaces source of
     Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
@@ -530,7 +534,7 @@ prepare-library-object-tuned tuning profile inlining requested checked interface
       Err message -> Err message
       Ok provider-rows -> object-interface-closure exported provider-rows) of
       Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-      Ok closure -> case emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining checked (Some provider) roots of
+      Ok closure -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
         Err errors -> write-failure ir (render-diagnostics errors) pipeline-emit-refused
         Ok (text, units, facts) -> if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused else
           case index-object-output-units units provider hash-map-empty of
