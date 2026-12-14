@@ -1,13 +1,15 @@
 
 import text/lex (Span)
+import category/foldable (all, find, foldl, foldr)
 import cinch/document
 import cinch/index
 import data/hash-map (hash-map-empty)
+import data/list (lookup, zip-with)
 import cinch/promote
 import cinch/structural
 import cinch/structural-document
 import algebra/semigroup
-import cinch/type/syntax (Cell, CellLeaf, CellRun, CellStore, EmptyCells, ErrorLog, KFun, KRow, KType, KValue, Kind, MismatchError, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, cell, cell-fork, cell-tree-level, contains-id, find-cell, kind-is-ground, largest-id, mathematical-carrier, max-cell-level, merge-ids, prepend-error, promoted-ctor-name, promoted-str-name, put-cell, readable-identities, same-tag, tree, type-all-ids, type-application, type-text)
+import cinch/type/syntax (Cell, CellStore, ErrorLog, KFun, KRow, KType, KValue, Kind, MismatchError, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, cell, cells-max-level, contains-id, empty-cells, find-cell, kind-is-ground, largest-id, lower-cell-level, mathematical-carrier, max-cell-level, merge-ids, prepend-error, promoted-ctor-name, promoted-str-name, push-cell, put-cell, readable-identities, same-tag, tree, type-all-ids, type-application, type-text)
 
 export app-head-name, apply-app-spine, arrow-constructor, arrow-constructor-kind, display-type-text, empty-store, enter-level, fresh-id, function-pi, kind-result-carrier, known-metas, lookup-active-repr, lookup-type-family, lower, mismatch, opaque-carrier, patterns-apart, pi-level, promoted-arity-of, promoted-fn-kind, push-cell, repr-type-key, reserve-type-ids, restore-level, shared-rigids, split-args-at, store-active-reprs, strip-str-prefix, thunk-kind, unwrap-app-spine, utypes-to-pvals
 
@@ -120,27 +122,27 @@ promoted-fn-kind arity returns-idx =
   else KFun KType (promoted-fn-kind (arity - 1) returns-idx)
 
 empty-store: String -> Store
-empty-store label = Store label 0 0 EmptyCells (ErrorLog 0 [] False "" [] []) [] False 0 [] [] 0 [] hash-map-empty
+empty-store label = Store label 0 0 empty-cells (ErrorLog 0 [] False "" [] []) [] False 0 [] [] 0 [] hash-map-empty
+
 store-active-reprs: Store -> List (String, String)
-store-active-reprs st = case st of
-  Store _ _ _ _ (ErrorLog _ _ _ _ _ reprs) _ _ _ _ _ _ _ _ -> reprs
+store-active-reprs st = st.errors.active-reprs
+
 enter-level: Store -> Store
-enter-level st = case st of Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next (level + 1) cells errors numbers in-law depth fams proms epoch origins fam-map
+enter-level st = Store { ..st, level = st.level + 1 }
+
 restore-level: Nat -> Store -> Store
-restore-level level st = case st of Store label next old cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map
+restore-level lvl st = Store { ..st, level = lvl }
+
 add-mismatch-error: Span -> UType -> UType -> Store -> Store
-add-mismatch-error sp a b st = case st of
-  Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next level cells (prepend-error (MismatchError label sp a b) errors) numbers in-law depth fams proms epoch origins fam-map
+add-mismatch-error sp a b st =
+  Store { ..st, errors = prepend-error (MismatchError st.label sp a b) st.errors }
 
 known-metas: List Nat -> Store -> Bool
-known-metas ids st = case ids of [] -> True; id : rest -> (case find-cell id st of Some cell -> known-metas rest st; None -> False)
-fresh-id: Store -> (Nat, Store)
-fresh-id st = case st of Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> (next, Store label (next + 1) level cells errors numbers in-law depth fams proms epoch origins fam-map)
+known-metas ids st = all (\id -> case find-cell id st of Some _ -> True; None -> False) ids
 
-push-cell: Cell -> CellStore -> CellStore
-push-cell current cells = case cells of
-  CellRun n left (CellRun m right rest) | n == m -> CellRun (n + m + 1) (cell-fork current left right) rest
-  other -> CellRun 1 (CellLeaf current) cells
+fresh-id: Store -> (Nat, Store)
+fresh-id st = (st.next, Store { ..st, next = st.next + 1 })
+
 arrow-constructor-kind: Kind
 arrow-constructor-kind = KFun KType (KFun KType KType)
 arrow-constructor: UType
@@ -205,9 +207,7 @@ uarg-to-pvals proms spine = case spine of
   other -> PVEnd
 
 utypes-to-pvals: List PromotedFn -> List UType -> PValList UType
-utypes-to-pvals proms xs = case xs of
-  [] -> PVEnd
-  h : rest -> PVArg (utype-to-pval proms h) (utypes-to-pvals proms rest)
+utypes-to-pvals proms = foldr (\h acc -> PVArg (utype-to-pval proms h) acc) PVEnd
 
 kind-result-carrier: Kind -> UType
 kind-result-carrier k = case k of
@@ -216,9 +216,7 @@ kind-result-carrier k = case k of
   other -> UCon "Nat" KType
 
 lookup-type-family: String -> List TypeFamilyRuleSet -> Option TypeFamilyRuleSet
-lookup-type-family name fams = case fams of
-  [] -> None
-  first : rest -> if same-tag name (first.identity) then Some first else lookup-type-family name rest
+lookup-type-family name = find (\f -> same-tag name f.identity)
 
 is-type-family-head: List TypeFamilyRuleSet -> UType -> Bool
 is-type-family-head fams ty = case ty of
@@ -232,9 +230,7 @@ unwrap-app-spine ty acc = case ty of
   other -> (ty, acc)
 
 apply-app-spine: UType -> List UType -> UType
-apply-app-spine head args = case args of
-  [] -> head
-  x : rest -> apply-app-spine (type-application head x) rest
+apply-app-spine = foldl type-application
 
 split-args-at: Nat -> List UType -> (UType, List UType)
 split-args-at n args =
@@ -342,21 +338,17 @@ lists-apart-b budget fams pv1 xs pv2 ys =
     [] -> False
 
 lower: Nat -> List Nat -> Store -> Store
-lower level ids st = case ids of
-  [] -> st
-  id : rest -> case find-cell id st of
-    Some (Cell n lev k solution) -> lower level rest (if lev > level then put-cell (Cell n level k solution) st else st)
-    None -> lower level rest st
+lower limit ids st = foldl (\acc id -> lower-cell-level id limit acc) st ids
 
 lookup-active-repr: String -> List (String, String) -> Option String
-lookup-active-repr key pairs = case pairs of
-  [] -> None
-  (k, inst) : rest -> if same-tag k key then Some inst else lookup-active-repr key rest
+lookup-active-repr = lookup
 
 mismatch: Span -> UType -> UType -> Store -> Store
 mismatch sp a b st = add-mismatch-error sp a b st
+
 display-type-text: UType -> String
 display-type-text ty = readable-identities (type-text ty)
+
 -- Source globals encode the defining module and member separately. Interface
 -- globals encode their complete identity in one run. Render both with the
 -- same spelling, retaining qualification when a message names two owners.
@@ -365,25 +357,21 @@ function-pi ty = let fresh = largest-id (type-all-ids ty) + 1 in case ty of
   UFun domain result -> UPi fresh "_" domain (URow UEnd) result
   UFunEff domain row result -> UPi fresh "_" domain row result
   other -> ty
+
 reserve-type-ids: UType -> UType -> Store -> Store
-reserve-type-ids first second st = case st of
-  Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
-    let highest = largest-id (merge-ids (type-all-ids first) (type-all-ids second)) in
-    Store label (if next > highest then next else highest + 1) level cells errors numbers in-law depth fams proms epoch origins fam-map
-cells-level: CellStore -> Nat
-cells-level cells = case cells of
-  EmptyCells -> 0
-  CellRun size tree rest -> max-cell-level (cell-tree-level tree) (cells-level rest)
+reserve-type-ids first second st =
+  let highest = largest-id (merge-ids (type-all-ids first) (type-all-ids second))
+  in Store { ..st, next = if st.next > highest then st.next else highest + 1 }
+
 pi-level: Store -> Nat
-pi-level st = case st of Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> let highest = cells-level cells in (if level > highest then level else highest) + 1
+pi-level st =
+  let highest = cells-max-level st.cells
+  in (if st.level > highest then st.level else highest) + 1
+
 -- Two polytypes are equal when their binders agree in number and kind
 -- and their bodies unify over one shared set of rigid variables, opened
 -- one level deeper than every existing metavariable: `bind-other`'s
 -- escape check then refuses any older metavariable that would capture
 -- one (design/rank-n-polymorphism.md section 3). Polytypes are invariant.
 shared-rigids: List Quant -> List (Nat, UType) -> List (Nat, UType)
-shared-rigids rs pairs = case rs of
-  r : rest -> case pairs of
-    (id, rigid) : more -> (r.id, rigid) : (shared-rigids rest more)
-    [] -> []
-  [] -> []
+shared-rigids = zip-with (\r (_, rigid) -> (r.id, rigid))

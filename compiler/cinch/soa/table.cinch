@@ -1,0 +1,338 @@
+-- | Structure-of-Arrays span columns (`SpanTable`), pure COW bit-packed sets
+-- (`DenseBitSet`), and shared polymorphic collection combinators.
+--
+-- Layer: L0 (Foundation).
+--
+-- Design notes:
+--   * `SpanTable` splits `Span { start, end, line, col }` into four parallel
+--     unboxed `ArrayList U64` columns so node traversals that don't inspect
+--     source positions never pull span data into L1 cache, and zero `Span`
+--     heap blocks are allocated per node.
+--   * `DenseBitSet` packs 64 boolean flags / integer IDs per unboxed `U64`
+--     word inside an `ArrayList U64` with O(1) test/set/clear and word-wise
+--     union/intersection/popcount, replacing `List Nat` / `List Bool` masks.
+--   * Shared polymorphic combinators (`index-by`, `foldl-with-index`,
+--     `lookup-or`, `all-satisfy`, `any-satisfy`, `zip-or-masks`) eliminate
+--     bespoke monomorphic list loops duplicated across compiler modules.
+
+import algebra/monoid (Monoid, mempty, mconcat)
+import algebra/semigroup (Semigroup, (<>))
+import category/foldable (Foldable, foldl, foldr, any, all, elem, find)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-with-capacity, arraylist-length,
+  arraylist-get, arraylist-set, arraylist-push, arraylist-foldl
+)
+import cinch/soa/index (
+  OptIdx, NoIdx, SomeIdx, opt-idx-none-sentinel,
+  nat-to-u64-clamped, u64-to-nat-clamped
+)
+import data/hash (Hash)
+import data/hash-map (
+  HashMap, hash-map-empty, hash-map-insert, hash-map-lookup,
+  hash-map-insert-nat, hash-map-lookup-nat
+)
+import data/list (List, Nil, Cons, reverse)
+import data/machine (
+  wrapping-add-u64, wrapping-sub-u64,
+  wrapping-shl-u64, wrapping-shr-u64, wrapping-u64-to-u32,
+  bit-and-u64, bit-or-u64, bit-not-u64,
+  eq-u64, ne-u64, lt-u64, le-u64, gt-u64,
+  count-ones-u64, u32-to-u64
+)
+import data/option (Option, None, Some)
+import function/combinators (($), (|>))
+import relation/eq (Eq)
+import text/lex (Span, span-start, span-end, span-line, span-col)
+
+export SpanTable, span-table-empty, span-table-with-capacity, span-table-len
+export span-table-push, span-table-get, span-table-get-or, span-table-start, span-table-end
+export DenseBitSet, bitset-empty, bitset-singleton, bitset-test, bitset-set, bitset-clear
+export bitset-union, bitset-intersect, bitset-count, bitset-is-empty, bitset-from-foldable
+export SlotIndex, slot-index-empty, slot-index-lookup, slot-index-insert
+export index-by, index-by-into, lookup-or, foldl-with-index, any-flag, or-flag-lists
+
+-- ------------------------------------------------------------------
+-- SpanTable: 4 parallel unboxed ArrayList U64 columns
+-- ------------------------------------------------------------------
+
+data SpanTable = {
+  starts: ArrayList U64,
+  ends: ArrayList U64,
+  lines: ArrayList U64,
+  cols: ArrayList U64,
+}
+
+span-table-empty: SpanTable
+span-table-empty = SpanTable {
+  starts = arraylist-empty,
+  ends = arraylist-empty,
+  lines = arraylist-empty,
+  cols = arraylist-empty,
+}
+
+span-table-with-capacity: U64 -> SpanTable
+span-table-with-capacity cap = SpanTable {
+  starts = arraylist-with-capacity cap,
+  ends = arraylist-with-capacity cap,
+  lines = arraylist-with-capacity cap,
+  cols = arraylist-with-capacity cap,
+}
+
+span-table-len: SpanTable -> U64
+span-table-len tbl = arraylist-length tbl.starts
+
+-- | Append one `Span` across the four parallel columns in amortized O(1).
+span-table-push: SpanTable %1 -> Span -> (SpanTable, U64)
+span-table-push tbl sp = case tbl of
+  SpanTable ss es ls cs ->
+    let
+      idx = arraylist-length ss
+      next = SpanTable {
+        starts = arraylist-push ss (span-start sp),
+        ends = arraylist-push es (span-end sp),
+        lines = arraylist-push ls (span-line sp),
+        cols = arraylist-push cs (span-col sp),
+      }
+    in (next, idx)
+
+-- | Read back a `Span` at dense index `idx` in O(1).
+span-table-get: SpanTable -> U64 -> Option Span
+span-table-get tbl idx =
+  case arraylist-get tbl.starts idx of
+    None -> None
+    Some s -> case arraylist-get tbl.ends idx of
+      None -> None
+      Some e -> case arraylist-get tbl.lines idx of
+        None -> None
+        Some l -> case arraylist-get tbl.cols idx of
+          None -> None
+          Some c -> Some (Span s e l c)
+
+span-table-get-or: SpanTable -> U64 -> Span -> Span
+span-table-get-or tbl idx fallback = case span-table-get tbl idx of
+  Some sp -> sp
+  None -> fallback
+
+span-table-start: SpanTable -> U64 -> Option U64
+span-table-start tbl idx = arraylist-get tbl.starts idx
+
+span-table-end: SpanTable -> U64 -> Option U64
+span-table-end tbl idx = arraylist-get tbl.ends idx
+
+-- ------------------------------------------------------------------
+-- DenseBitSet: pure COW word-packed bitset over ArrayList U64
+-- ------------------------------------------------------------------
+
+data DenseBitSet = {
+  words: ArrayList U64,
+}
+
+word-index: U64 -> U64
+word-index bit = wrapping-shr-u64 bit 6
+
+bit-mask: U64 -> U64
+bit-mask bit = wrapping-shl-u64 1 (wrapping-u64-to-u32 (bit-and-u64 bit 63))
+
+bitset-empty: DenseBitSet
+bitset-empty = DenseBitSet { words = arraylist-empty }
+
+bitset-singleton: U64 -> DenseBitSet
+bitset-singleton bit = bitset-set bitset-empty bit
+
+#[diverges]
+pad-zero-words: ArrayList U64 -> U64 -> ArrayList U64
+pad-zero-words ws target =
+  if lt-u64 (arraylist-length ws) target then
+    pad-zero-words (arraylist-push ws 0) target
+  else ws
+
+bitset-test: DenseBitSet -> U64 -> Bool
+bitset-test bs bit =
+  let wi = word-index bit
+  in case arraylist-get bs.words wi of
+    None -> False
+    Some w -> ne-u64 (bit-and-u64 w (bit-mask bit)) 0
+
+bitset-set: DenseBitSet -> U64 -> DenseBitSet
+bitset-set bs bit =
+  let
+    wi = word-index bit
+    padded = pad-zero-words bs.words (wrapping-add-u64 wi 1)
+    old = case arraylist-get padded wi of Some w -> w; None -> 0
+    updated = bit-or-u64 old (bit-mask bit)
+    next = case arraylist-set padded wi updated of Some ws -> ws; None -> padded
+  in DenseBitSet { words = next }
+
+bitset-clear: DenseBitSet -> U64 -> DenseBitSet
+bitset-clear bs bit =
+  let wi = word-index bit
+  in case arraylist-get bs.words wi of
+    None -> bs
+    Some old ->
+      let
+        updated = bit-and-u64 old (bit-not-u64 (bit-mask bit))
+        next = case arraylist-set bs.words wi updated of Some ws -> ws; None -> bs.words
+      in DenseBitSet { words = next }
+
+word-at: ArrayList U64 -> U64 -> U64
+word-at ws i = case arraylist-get ws i of
+  Some w -> w
+  None -> 0
+
+#[diverges]
+bitset-union-loop: ArrayList U64 -> ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> ArrayList U64
+bitset-union-loop aw bw acc i n =
+  if lt-u64 i n then
+    let w = bit-or-u64 (word-at aw i) (word-at bw i)
+    in bitset-union-loop aw bw (arraylist-push acc w) (wrapping-add-u64 i 1) n
+  else acc
+
+bitset-union: DenseBitSet -> DenseBitSet -> DenseBitSet
+bitset-union a b =
+  let
+    na = arraylist-length a.words
+    nb = arraylist-length b.words
+    n = if gt-u64 na nb then na else nb
+  in DenseBitSet { words = bitset-union-loop a.words b.words (arraylist-with-capacity n) 0 n }
+
+#[diverges]
+bitset-intersect-loop: ArrayList U64 -> ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> ArrayList U64
+bitset-intersect-loop aw bw acc i n =
+  if lt-u64 i n then
+    let w = bit-and-u64 (word-at aw i) (word-at bw i)
+    in bitset-intersect-loop aw bw (arraylist-push acc w) (wrapping-add-u64 i 1) n
+  else acc
+
+bitset-intersect: DenseBitSet -> DenseBitSet -> DenseBitSet
+bitset-intersect a b =
+  let
+    na = arraylist-length a.words
+    nb = arraylist-length b.words
+    n = if lt-u64 na nb then na else nb
+  in DenseBitSet { words = bitset-intersect-loop a.words b.words (arraylist-with-capacity n) 0 n }
+
+bitset-count: DenseBitSet -> U64
+bitset-count bs =
+  arraylist-foldl (\acc w -> wrapping-add-u64 acc (u32-to-u64 (count-ones-u64 w))) 0 bs.words
+
+bitset-is-empty: DenseBitSet -> Bool
+bitset-is-empty bs = eq-u64 (bitset-count bs) 0
+
+bitset-from-foldable: forall f. (fold: Foldable f) => f U64 -> DenseBitSet
+bitset-from-foldable xs = foldl bitset-set bitset-empty xs
+
+instance Semigroup_DenseBitSet: Semigroup DenseBitSet
+  (<>) a b = bitset-union a b
+
+instance Monoid_DenseBitSet: Monoid DenseBitSet
+  mempty = bitset-empty
+  mconcat xs = foldl bitset-union bitset-empty xs
+
+#[diverges]
+bitset-eq-loop: ArrayList U64 -> ArrayList U64 -> U64 -> U64 -> Bool
+bitset-eq-loop aw bw i n =
+  if lt-u64 i n then
+    if eq-u64 (word-at aw i) (word-at bw i) then bitset-eq-loop aw bw (wrapping-add-u64 i 1) n
+    else False
+  else True
+
+instance Eq_DenseBitSet: Eq DenseBitSet
+  (==) a b =
+    let
+      na = arraylist-length a.words
+      nb = arraylist-length b.words
+      n = if gt-u64 na nb then na else nb
+    in bitset-eq-loop a.words b.words 0 n
+  (/=) a b = not (a == b)
+
+-- ------------------------------------------------------------------
+-- SlotIndex: O(1) dense Nat -> SoA slot index with sparse HashMap spillover
+-- ------------------------------------------------------------------
+
+data SlotIndex = {
+  dense: ArrayList U64,
+  overflow: HashMap Nat U64,
+}
+
+slot-dense-limit: U64
+slot-dense-limit = 4096
+
+slot-dense-max-gap: U64
+slot-dense-max-gap = 64
+
+slot-index-empty: SlotIndex
+slot-index-empty = SlotIndex {
+  dense = arraylist-empty,
+  overflow = hash-map-empty,
+}
+
+#[diverges]
+pad-absent-slots: ArrayList U64 -> U64 -> ArrayList U64
+pad-absent-slots xs target =
+  if lt-u64 (arraylist-length xs) target then
+    pad-absent-slots (arraylist-push xs opt-idx-none-sentinel) target
+  else xs
+
+slot-index-lookup: Nat -> SlotIndex -> Option U64
+slot-index-lookup key idx =
+  let raw = nat-to-u64-clamped key
+  in if lt-u64 raw (arraylist-length idx.dense) then
+    case arraylist-get idx.dense raw of
+      Some slot | ne-u64 slot opt-idx-none-sentinel -> Some slot
+      _ -> hash-map-lookup-nat key idx.overflow
+  else hash-map-lookup-nat key idx.overflow
+
+slot-index-insert: Nat -> U64 -> SlotIndex -> SlotIndex
+slot-index-insert key slot idx =
+  let
+    raw = nat-to-u64-clamped key
+    len = arraylist-length idx.dense
+  in if lt-u64 raw slot-dense-limit && le-u64 raw (wrapping-add-u64 len slot-dense-max-gap) then
+    let
+      next-dense =
+        if eq-u64 raw len then arraylist-push idx.dense slot
+        else if lt-u64 raw len then
+          case arraylist-set idx.dense raw slot of
+            Some updated -> updated
+            None -> idx.dense
+        else
+          let padded = pad-absent-slots idx.dense raw
+          in arraylist-push padded slot
+    in SlotIndex { ..idx, dense = next-dense }
+  else SlotIndex { ..idx, overflow = hash-map-insert-nat key slot idx.overflow }
+
+-- ------------------------------------------------------------------
+-- Shared polymorphic collection combinators
+-- ------------------------------------------------------------------
+
+-- | Build a `HashMap k v` from any `Foldable` collection by projecting keys.
+-- Preserves first-entry-wins shadowing semantics via right fold (matching
+-- `List` shadowing across resolution & elaboration).
+index-by: forall f k v. (fold: Foldable f, h: Hash k, e: Eq k) => (v -> k) -> f v -> HashMap k v
+index-by key-of xs = index-by-into key-of xs hash-map-empty
+
+index-by-into: forall f k v. (fold: Foldable f, h: Hash k, e: Eq k) => (v -> k) -> f v -> HashMap k v -> HashMap k v
+index-by-into key-of xs base = foldr (\v acc -> hash-map-insert (key-of v) v acc) base xs
+
+-- | HashMap lookup with an explicit default value.
+lookup-or: forall k v. (h: Hash k, e: Eq k) => v -> k -> HashMap k v -> v
+lookup-or fallback key m = case hash-map-lookup key m of
+  Some v -> v
+  None -> fallback
+
+-- | Left fold with a 0-based `U64` element index over any `Foldable`.
+foldl-with-index: forall f a b. (fold: Foldable f) => (b -> U64 -> a -> b) -> b -> f a -> b
+foldl-with-index step init xs =
+  let (res, _) = foldl (\(acc, idx) x -> (step acc idx x, wrapping-add-u64 idx 1)) (init, 0) xs
+  in res
+
+-- | True when any boolean in a `Foldable` container is `True`.
+any-flag: forall f. (fold: Foldable f) => f Bool -> Bool
+any-flag = any (\b -> b)
+
+-- | Elementwise logical OR of two boolean masks, retaining any trailing suffix.
+or-flag-lists: List Bool -> List Bool -> List Bool
+or-flag-lists xs ys = case (xs, ys) of
+  (Cons a rest-a, Cons b rest-b) -> Cons (a || b) (or-flag-lists rest-a rest-b)
+  (Nil, rest) -> rest
+  (rest, Nil) -> rest

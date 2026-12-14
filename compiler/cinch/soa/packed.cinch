@@ -1,0 +1,89 @@
+-- | Verified `Represent` instances for zero-allocation packed SoA words.
+--
+-- Layer: L0 (Foundation).
+--
+-- Connects `OptIdx` and `NodeHeader` from `cinch/soa/index` to single raw
+-- `U64` carriers via `Represent`, with explicit law signatures and `via`
+-- helpers so callers get clean ADT pattern matching with zero heap blocks.
+
+import cinch/soa/index (
+  OptIdx, NoIdx, SomeIdx, opt-idx-none-sentinel,
+  OptIdxStep, OptStepNone, OptStepSome, unpack-opt-idx,
+  NodeHeader, MkNodeHeader, HeaderStep, HStep,
+  pack-node-header, unpack-node-header
+)
+import data/option (Option, None, Some)
+
+export PackedOptIdx, PackedNodeHeader
+export packed-opt-is-some, packed-opt-to-option, packed-opt-from-option
+export packed-header-make, packed-header-tag, packed-header-flags, packed-header-arity, packed-header-aux
+
+repack-opt: U64 -> U64
+repack-opt w = case unpack-opt-idx w of
+  OptStepNone -> opt-idx-none-sentinel
+  OptStepSome x -> x
+
+signature OptIdxLaws p
+  law none-sec: Eq (unpack-opt-idx opt-idx-none-sentinel) OptStepNone
+  law some-sec: (w: U64) -> Eq (unpack-opt-idx w) (OptStepSome w)
+  law ret-view: (w: U64) -> Eq (repack-opt w) w
+
+named instance PackedOptIdx: Represent OptIdx U64
+  NoIdx = opt-idx-none-sentinel
+  SomeIdx w = w
+  view w = case unpack-opt-idx w of
+    OptStepNone -> NoIdx
+    OptStepSome x -> SomeIdx x
+  justify NoIdx = OptIdxLaws/none-sec
+  justify SomeIdx w = OptIdxLaws/some-sec w
+  justify view w = OptIdxLaws/ret-view w
+
+packed-opt-is-some: OptIdx via PackedOptIdx -> Bool
+packed-opt-is-some o = with (OptIdx via PackedOptIdx) in case o of
+  NoIdx -> False
+  SomeIdx _ -> True
+
+packed-opt-to-option: OptIdx via PackedOptIdx -> Option U64
+packed-opt-to-option o = with (OptIdx via PackedOptIdx) in case o of
+  NoIdx -> None
+  SomeIdx w -> Some w
+
+packed-opt-from-option: Option U64 -> OptIdx via PackedOptIdx
+packed-opt-from-option o = with (OptIdx via PackedOptIdx) in case o of
+  None -> NoIdx
+  Some w -> SomeIdx w
+
+repack-header: U64 -> U64
+repack-header w = case unpack-node-header w of
+  HStep tag flags arity aux -> pack-node-header tag flags arity aux
+
+signature NodeHeaderLaws p
+  law header-sec: (t: U8) -> (f: U8) -> (a: U16) -> (x: U32) -> Eq (unpack-node-header (pack-node-header t f a x)) (HStep t f a x)
+  law header-ret: (w: U64) -> Eq (repack-header w) w
+
+named instance PackedNodeHeader: Represent NodeHeader U64
+  MkNodeHeader tag flags arity aux = pack-node-header tag flags arity aux
+  view w = case unpack-node-header w of
+    HStep tag flags arity aux -> MkNodeHeader tag flags arity aux
+  justify MkNodeHeader tag flags arity aux = NodeHeaderLaws/header-sec tag flags arity aux
+  justify view w = NodeHeaderLaws/header-ret w
+
+packed-header-make: U8 -> U8 -> U16 -> U32 -> NodeHeader via PackedNodeHeader
+packed-header-make tag flags arity aux =
+  with (NodeHeader via PackedNodeHeader) in MkNodeHeader tag flags arity aux
+
+packed-header-tag: NodeHeader via PackedNodeHeader -> U8
+packed-header-tag h = with (NodeHeader via PackedNodeHeader) in case h of
+  MkNodeHeader tag _ _ _ -> tag
+
+packed-header-flags: NodeHeader via PackedNodeHeader -> U8
+packed-header-flags h = with (NodeHeader via PackedNodeHeader) in case h of
+  MkNodeHeader _ flags _ _ -> flags
+
+packed-header-arity: NodeHeader via PackedNodeHeader -> U16
+packed-header-arity h = with (NodeHeader via PackedNodeHeader) in case h of
+  MkNodeHeader _ _ arity _ -> arity
+
+packed-header-aux: NodeHeader via PackedNodeHeader -> U32
+packed-header-aux h = with (NodeHeader via PackedNodeHeader) in case h of
+  MkNodeHeader _ _ _ aux -> aux
