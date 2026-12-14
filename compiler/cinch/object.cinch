@@ -23,7 +23,7 @@ import data/path (path-from-string)
 import effect/fs (fs-read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
 
-export RuntimeObject, RuntimeUnit, LentContract, parse-runtime-object, read-runtime-object
+export RuntimeObject, RuntimeUnit, LentContract, parse-runtime-object, read-runtime-object, extend-runtime-object
 export read-runtime-object-document, read-runtime-object-mode, admit-runtime-object-mode
 export read-runtime-object-client-mode, admit-runtime-object-client-mode
 export read-runtime-object-publication
@@ -689,15 +689,56 @@ index-lent-methods dicts-doc units-map instances families =
     (keys, accums) -> finalize-lent-table keys accums hash-map-empty
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
-index-dictionaries rows = case rows of
-  JObj key value rest -> hash-map-insert key value (index-dictionaries rest)
-  other -> hash-map-empty
+index-dictionaries rows = merge-dictionaries rows hash-map-empty
+merge-dictionaries: Json -> HashMap String Json -> HashMap String Json
+merge-dictionaries rows acc = case rows of
+  JObj key value rest -> hash-map-insert key value (merge-dictionaries rest acc)
+  other -> acc
 index-families: Json -> HashMap String Json
-index-families rows = case rows of
+index-families rows = merge-families rows hash-map-empty
+merge-families: Json -> HashMap String Json -> HashMap String Json
+merge-families rows acc = case rows of
   JArr row rest -> (case (field "class" row, field "declared_methods" row) of
-    (JStr name, JNum count) -> hash-map-insert name row (index-families rest)
-    other -> hash-map-empty)
-  other -> hash-map-empty
+    (JStr name, JNum count) -> hash-map-insert name row (merge-families rest acc)
+    other -> merge-families rest acc)
+  other -> acc
+merge-json-objects: Json -> Json -> Json
+merge-json-objects newer older = case newer of
+  JObj key value rest -> JObj key value (merge-json-objects rest older)
+  other -> older
+
+-- Incrementally extend a pre-loaded `RuntimeObject` (e.g. the pinned base
+-- library) with topologically ordered module `(LoadedInterface, delta)` layers
+-- in O(|delta|) time, avoiding re-decoding all ~20k base units per module.
+extend-runtime-object: RuntimeObject -> List (LoadedInterface, Json) -> Result String RuntimeObject
+extend-runtime-object base layers = case layers of
+  [] -> Ok base
+  (iface, delta) : rest ->
+    let
+      exports1 = exported-symbols [iface] (base.exports)
+      instances1 = exported-instances [iface] (base.instances)
+      units-doc = field "units" delta
+      dicts-doc = field "dictionaries" delta
+      families1 = merge-families (field "method_families" delta) (base.families)
+      dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
+      ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
+    in case units units-doc (base.units) of
+      Err message -> Err message
+      Ok units1 ->
+        let
+          lent-fns1 = case collect-lent-fns units-doc units1 exports1 ([], hash-map-empty) of
+            (keys, accums) -> finalize-lent-table keys accums (base.lent-fns)
+          lent-methods1 = case collect-lent-methods dicts-doc units1 instances1 families1 ([], hash-map-empty) of
+            (keys, accums) -> finalize-lent-table keys accums (base.lent-methods)
+          non-esc1 = case collect-non-esc-fns units-doc units1 exports1 ([], hash-map-empty) of
+            (keys, accums) -> finalize-lent-table keys accums (base.non-escape-fns)
+          exp-units1 = collect-exported-units units-doc units1 exports1 (base.exported-unit-list)
+        in case index-lss-summaries units-doc units1 exports1 (base.lss-summaries) of
+          Err message -> Err message
+          Ok lss1 ->
+            extend-runtime-object
+              (RuntimeObject units1 exports1 instances1 dicts1 families1 ctors1 lent-fns1 lent-methods1 non-esc1 lss1 exp-units1)
+              rest
 -- The contracts the object carries, as the documents it already parsed:
 -- canonicalising each one and parsing it back derived nothing the document
 -- does not state, and the load derives its identity from the document

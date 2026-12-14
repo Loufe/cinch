@@ -20,7 +20,7 @@ import cinch/package-write (encode-object-package)
 import cinch/parse (parse-program-with-index-tuned)
 import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (InterfaceInputs, read-validated-interfaces, read-interface-inputs, interface-package-file)
-import cinch/host (compiler-epoch)
+import cinch/epoch (compiler-epoch)
 import cinch/object (PackedClient, read-packed-client, packed-client-key, admit-packed-client)
 import cinch/contracts (interface-fixity-headers)
 import cinch/resolve (resolve-program-with, resolve-admitted-signature-overlays)
@@ -72,7 +72,7 @@ export compile-requested-library-object, compile-requested-library-object-tuned,
 export compile-source-library-object, compile-source-library-object-at
 export compile-source-library-object-at-tuned, compile-source-library-object-roots
 export compile-source-library-object-roots-tuned, complete-build-interfaces, dead-strip-flags
-export emit-source-interfaces, emit-target-program, ensure-mutation-tests, expand-object-interfaces
+export emit-source-interfaces, emit-target-program, emit-served-library-object-tuned, ensure-mutation-tests, expand-object-interfaces
 export filter-surviving-verdicts, find-first-existing-file, finish-native-build, finish-native-build-tuned
 export index-object-output-units, initial-verdicts-for-mutants, keep-old-families, latest-family-rows
 export link-object-client, link-object-client-tuned, link-source-with-object, link-source-with-object-tuned
@@ -519,6 +519,43 @@ compile-source-library-object-roots-tuned tuning inlining profile requested mani
                       Err message -> write-failure ir message pipeline-check-refused
                       Ok checked -> prepare-library-object-tuned-with-view tuning profile inlining requested view (\next-view -> check-object-client-tuned tuning profile bytes next-view admitted) checked interfaces bytes provider document provider-code ir object abi)
                   Parsed program errors -> write-failure ir (render-bundle (Bundle source bytes errors)) pipeline-parse-failed
+check-served-export-collisions: List (String, Json) -> HashMap String LoadedInterface -> Result String Unit
+check-served-export-collisions rows indexed = case rows of
+  [] -> Ok ()
+  (name, doc) : rest -> case hash-map-lookup name indexed of
+    Some existing ->
+      if existing.hash == interface-hash doc then check-served-export-collisions rest indexed
+      else Err "object source disagrees with an admitted interface identity"
+    None -> check-served-export-collisions rest indexed
+
+-- Fast in-memory path for `--serve-object` (`object == "-"`): checks exported
+-- interfaces directly against `admitted.indexed` and skips rebuilding the
+-- provider manifest closure, emitting identical `unit.ll` and `layer.cpk`.
+emit-served-library-object-tuned: forall r.
+  CompileTuning -> TargetProfile -> Bool -> List (String, List Nat) ->
+  Program -> (Program -> Result String CheckedProgram) -> CheckedProgram ->
+  ValidatedInterfaces -> Bytes -> RuntimeObject -> Path -> Path -> [IO r] Int
+emit-served-library-object-tuned tuning profile inlining requested view recheck checked admitted source provider ir abi =
+  let interfaces = admitted.interfaces-members in
+  case runtime-library-unit-roots checked requested of
+    Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+    Ok roots -> case export-object-interfaces checked interfaces source of
+      Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
+      Ok exported -> case check-served-export-collisions exported (admitted.indexed) of
+        Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+        Ok _ -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
+          Err errors -> write-failure ir (render-diagnostics errors) pipeline-emit-refused
+          Ok (text, units, facts) ->
+            if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
+              write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
+            else case index-object-output-units units provider hash-map-empty of
+              None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
+              Some indexed -> case object-conditional-methods exported indexed JObjEnd of
+                Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+                Ok rows -> case fs-write ir (string-to-bytes text) of
+                  Err _ -> pipeline-write-failed
+                  Ok _ -> publish-library-package (map object-package-row exported) (JObj "facts" (object-set "dictionaries" rows facts) (JObj "units" units JObjEnd)) ir abi
+
 prepare-library-object: forall r. TargetProfile -> Bool -> List (String, List Nat) -> CheckedProgram -> List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
 prepare-library-object profile inlining requested checked interfaces source provider document provider-code ir object abi =
   prepare-library-object-tuned default-tuning profile inlining requested checked interfaces source provider document provider-code ir object abi

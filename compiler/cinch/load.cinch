@@ -22,7 +22,7 @@ import data/bytes (bytes-compare, bytes-get, bytes-len)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
 import cinch/document
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
 import data/string (string-from-bytes, string-to-bytes, string-length, utf8-valid-from)
 import text/parse (ParseOutcome, Parsed, Failed)
 import text/lex (Span, bytes-slice)
@@ -34,6 +34,7 @@ export LoadedInterface, nominal-owner
 export loaded-identities, loaded-names
 export load-interface, load-interface-set, validate-interface-set
 export ValidatedInterfaces, load-validated-interfaces, validated-interface-sources-match, validated-interface-references-match, known-contract-end, canonical-interface-validation
+export BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, load-packed-contract
 export load-referenced-object-interfaces
 export load-interface-from-contract, load-interface-set-from-contracts
 export load-validated-package-contracts
@@ -1938,6 +1939,34 @@ canonical-interface-validation checked = case checked of
     if ordered then Ok checked else case verify-interface-contracts members (InterfaceIndex members by-name (law-exporters members)) closures of
       Err message -> Err message
       Ok unit -> Ok (ValidatedInterfaces members by-name closures True)
+
+data BaseInterfaceContext = {
+  base-validated: ValidatedInterfaces,
+  base-exporters: HashMap String (List String),
+  base-laws: HashMap String String,
+}
+prepare-base-interface-context: ValidatedInterfaces -> Result String BaseInterfaceContext
+prepare-base-interface-context admitted = case canonical-interface-validation admitted of
+  Err message -> Err message
+  Ok canonical -> let ms = canonical.interfaces-members in Ok (BaseInterfaceContext canonical (native-public-exporters ms hash-map-empty) (law-exporters ms))
+extend-validated-interfaces: BaseInterfaceContext -> List LoadedInterface -> Result String ValidatedInterfaces
+extend-validated-interfaces base added = case added of
+  [] -> Ok (base.base-validated)
+  _ -> let bv = base.base-validated in case unique-interface-table added (bv.indexed) of
+    None -> Err "duplicate interface module in resolved context"
+    Some indexed1 ->
+      let members1 = bv.interfaces-members <> added in
+      let laws1 = if hash-map-is-empty (law-names added hash-map-empty) then base.base-laws else law-exporters members1 in
+      let ix1 = InterfaceIndex members1 indexed1 laws1 in
+      case verify-set added ix1 of
+        Err m -> Err m
+        Ok _ -> let closures1 = index-closures added ix1 (bv.closures) in case verify-nominal-set added ix1 closures1 hash-map-empty of
+          Err m -> Err m
+          Ok _ -> case verify-native-set-with (native-public-exporters added (base.base-exporters)) added closures1 of
+            Err m -> Err m
+            Ok _ -> case verify-body-set added ix1 closures1 (BodyAdmissions hash-map-empty hash-map-empty) of
+              Err m -> Err m
+              Ok _ -> Ok (ValidatedInterfaces members1 indexed1 closures1 True)
 
 unique-interface-table: List LoadedInterface -> HashMap String LoadedInterface -> Option (HashMap String LoadedInterface)
 unique-interface-table loaded seen = case loaded of

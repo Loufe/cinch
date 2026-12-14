@@ -12,8 +12,9 @@ use crate::sys;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -310,6 +311,9 @@ fn compute_backend_key(
 pub struct Base {
     pub runtime: PathBuf,
     pub object: PathBuf,
+    pub object_sha: String,
+    pub interface_package: PathBuf,
+    pub interface_package_sha: String,
     pub target: String,
     pub manifest: Json,
     pub rows: BTreeMap<String, Row>,
@@ -335,10 +339,9 @@ impl Base {
             .map(|r| (r.0.clone(), r))
             .collect();
         let target = text(field(&p.configuration, "target")?)?.to_owned();
-        let identity = hash(&array([
-            field(&p.configuration, "object_sha256")?.clone(),
-            field(&p.configuration, "metadata_sha256")?.clone(),
-        ]));
+        let object_sha = text(field(&p.configuration, "object_sha256")?)?.to_owned();
+        let meta_sha = text(field(&p.configuration, "metadata_sha256")?)?.to_owned();
+        let identity = hash(&array([s(&object_sha), s(&meta_sha)]));
         let target_tag = &sha256::digest(target.as_bytes())[..12];
         let stub = out.join(format!("provider-stub-{target_tag}.o"));
         if !stub.is_file() {
@@ -365,6 +368,9 @@ impl Base {
         Ok(Self {
             runtime: p.runtime.clone(),
             object: p.object.clone(),
+            object_sha,
+            interface_package: p.interface_package.clone(),
+            interface_package_sha: meta_sha,
             target,
             manifest,
             rows,
@@ -421,6 +427,9 @@ impl Base {
         Ok(Self {
             runtime: runtime.to_path_buf(),
             object: object.to_path_buf(),
+            object_sha,
+            interface_package: interface_package.to_path_buf(),
+            interface_package_sha: meta_sha,
             target: target.to_owned(),
             manifest,
             rows,
@@ -532,6 +541,267 @@ pub fn delta_of(
         ),
     );
     Ok(delta)
+}
+
+/// Compute `delta` directly against `base_manifest` and upstream `dep_deltas`
+/// without cloning or merging the full 20k-unit base manifest JSON.
+fn delta_of_from_layers(
+    module: &str,
+    identity: &str,
+    produced: &Json,
+    base_manifest: &Json,
+    dep_deltas: &[&Json],
+) -> Result<Json, String> {
+    let facts = field(produced, "facts")?;
+    let mut delta = json::obj([
+        ("module", s(module)),
+        ("iface_hash", s(identity)),
+        ("units", field(produced, "units")?.clone()),
+    ]);
+    for name in MAPS {
+        let base_map = map(field(base_manifest, name)?)?;
+        let added = facts
+            .get(name)
+            .and_then(Json::as_object)
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(|(k, v)| {
+                let prev = dep_deltas
+                    .iter()
+                    .rev()
+                    .find_map(|d| d.get(name).and_then(Json::as_object).and_then(|m| m.get(*k)))
+                    .or_else(|| base_map.get(*k));
+                prev != Some(*v)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        set(&mut delta, name, Json::Object(added));
+    }
+    let mut known = list(field(base_manifest, "method_families")?)?.clone();
+    for dep in dep_deltas {
+        let new = list(field(dep, "method_families")?)?;
+        if !new.is_empty() {
+            known.retain(|old| !new.iter().any(|r| r.get("class") == old.get("class")));
+            known.splice(0..0, new.iter().cloned());
+        }
+    }
+    set(
+        &mut delta,
+        "method_families",
+        array(
+            facts
+                .get("method_families")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|v| !known.contains(v))
+                .cloned(),
+        ),
+    );
+    Ok(delta)
+}
+
+struct ServeWorker {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    started: Instant,
+}
+
+impl ServeWorker {
+    fn spawn(config: &Config, objects_config: &Path) -> Result<Option<Self>, String> {
+        let mut cmd = Command::new(&config.compiler);
+        cmd.arg("--serve-object");
+        if let Some(ref triple) = config.target_triple {
+            cmd.args(["--target", triple]);
+        }
+        cmd.args([
+            "--interfaces",
+            &path_str(&config.base.interface_package),
+            "--objects",
+            &path_str(objects_config),
+        ]);
+        cmd.current_dir(&config.out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in &config.env {
+            cmd.env(k, v);
+        }
+        let started = Instant::now();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        };
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        };
+        let mut stdout = BufReader::new(stdout_pipe);
+        let mut line = String::new();
+        match stdout.read_line(&mut line) {
+            Ok(n) if n > 0 && line.trim() == "ready" => Ok(Some(Self {
+                child,
+                stdin,
+                stdout,
+                started,
+            })),
+            _ => {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                Ok(None)
+            }
+        }
+    }
+
+    fn run_request(&mut self, request_json: &[u8]) -> Result<i32, String> {
+        self.stdin
+            .write_all(request_json)
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("serve-object write failed: {e}"))?;
+        let mut reply = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut reply)
+            .map_err(|e| format!("serve-object read failed: {e}"))?;
+        if n == 0 {
+            return Err("serve-object worker exited unexpectedly".into());
+        }
+        let doc = json::parse(&reply).map_err(|e| format!("serve-object bad reply: {e}"))?;
+        let status = doc
+            .get("status")
+            .and_then(|v| match v {
+                Json::Int(i) => Some(*i as i32),
+                _ => None,
+            })
+            .ok_or_else(|| format!("serve-object reply missing status: {}", reply.trim()))?;
+        Ok(status)
+    }
+
+    fn shutdown(mut self) -> sys::ProcUsage {
+        let _ = self.stdin.write_all(b"quit\n");
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        drop(self.stdout);
+        sys::wait_child_measured(self.child, self.started).unwrap_or_default()
+    }
+}
+
+struct ServePoolState {
+    supported: Option<bool>,
+    idle: Vec<ServeWorker>,
+    reaped_usage: sys::ProcUsage,
+}
+
+struct ServeObjectPool {
+    config: Arc<Config>,
+    objects_config: PathBuf,
+    state: Mutex<ServePoolState>,
+}
+
+impl ServeObjectPool {
+    fn new(config: Arc<Config>) -> Result<Arc<Self>, String> {
+        let disabled = std::env::var("CINCH_SERVE_OBJECT")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let objects_config = config.out.join("serve-base-objects.json");
+        if !disabled {
+            write_json_atomic(
+                &objects_config,
+                &json::obj([
+                    ("schema", n(1)),
+                    ("target", s(&config.base.target)),
+                    ("object", s(path_str(&config.base.object))),
+                    ("metadata", s(path_str(&config.base.interface_package))),
+                    ("object_sha256", s(&config.base.object_sha)),
+                    ("metadata_sha256", s(&config.base.interface_package_sha)),
+                ]),
+            )?;
+        }
+        Ok(Arc::new(Self {
+            config,
+            objects_config,
+            state: Mutex::new(ServePoolState {
+                supported: if disabled { Some(false) } else { None },
+                idle: Vec::new(),
+                reaped_usage: sys::ProcUsage::default(),
+            }),
+        }))
+    }
+
+    fn checkout(&self) -> Result<Option<ServeWorker>, String> {
+        let need_spawn = {
+            let mut st = self.state.lock().map_err(|e| e.to_string())?;
+            if st.supported == Some(false) {
+                return Ok(None);
+            }
+            if let Some(worker) = st.idle.pop() {
+                return Ok(Some(worker));
+            }
+            if st.supported.is_none() {
+                // Probe once under lock so parallel threads don't all probe an N-1 compiler.
+                let probed = ServeWorker::spawn(&self.config, &self.objects_config)?;
+                if probed.is_some() {
+                    st.supported = Some(true);
+                    return Ok(probed);
+                } else {
+                    st.supported = Some(false);
+                    return Ok(None);
+                }
+            }
+            true
+        };
+        if need_spawn {
+            ServeWorker::spawn(&self.config, &self.objects_config)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn checkin(&self, worker: ServeWorker) {
+        if let Ok(mut st) = self.state.lock() {
+            st.idle.push(worker);
+        } else {
+            let _ = worker.shutdown();
+        }
+    }
+
+    fn record_dead(&self, worker: ServeWorker) {
+        let u = worker.shutdown();
+        if let Ok(mut st) = self.state.lock() {
+            merge_usage(&mut st.reaped_usage, &u);
+        }
+    }
+
+    fn shutdown(&self) -> sys::ProcUsage {
+        let (workers, mut usage) = match self.state.lock() {
+            Ok(mut st) => {
+                let ws = std::mem::take(&mut st.idle);
+                let u = std::mem::take(&mut st.reaped_usage);
+                (ws, u)
+            }
+            Err(_) => return sys::ProcUsage::default(),
+        };
+        for w in workers {
+            let u = w.shutdown();
+            merge_usage(&mut usage, &u);
+        }
+        usage
+    }
 }
 
 fn layer(module: &str, file: &Path) -> Result<(Row, Json), String> {
@@ -961,6 +1231,7 @@ enum Front {
 fn build_one(
     config: &Config,
     cache_dir: &Path,
+    serve_pool: &ServeObjectPool,
     module: &str,
     roots: &[Json],
     built: &BTreeMap<String, Arc<Built>>,
@@ -1046,7 +1317,8 @@ fn build_one(
         }
     }
 
-    // 3. Compile fresh frontend (`--emit-object`).
+    // 3. Compile fresh frontend (prefer persistent `--serve-object` worker pool,
+    //    falling back transparently to per-module `--emit-object`).
     remove(&stamp)?;
     if let Some(bk_str) = bk {
         remove(&directory.join(objects_list_filename(bk_str)))?;
@@ -1057,12 +1329,7 @@ fn build_one(
         io(fs::create_dir_all(parent))?;
     }
     io(fs::write(&source_path, &config.graph.sources[module]))?;
-    let previous = provider(config, &directory, &config.graph.closure[module], built)?;
-    let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
-    if let Some(ref triple) = config.target_triple {
-        argv.extend(["--target".into(), triple.clone()]);
-    }
-    if !roots.is_empty() {
+    let requests_path = if !roots.is_empty() {
         let requests = directory.join("roots.json");
         write_json_atomic(
             &requests,
@@ -1073,38 +1340,109 @@ fn build_one(
                 ("methods", array([])),
             ]),
         )?;
-        argv.extend(["--object-roots".into(), path_str(&requests)]);
-    }
-    argv.extend([
-        "--interfaces".into(),
-        path_str(&directory.join("provider.cpk")),
-        "--objects".into(),
-        path_str(&directory.join("objects.json")),
-        source,
-        "unit.ll".into(),
-        "-".into(),
-        "layer.cpk".into(),
-    ]);
+        Some(requests)
+    } else {
+        None
+    };
+
     let started = Instant::now();
-    let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
-    if code != 0 {
-        return Ok(Front::Refused(
-            fs::read_to_string(directory.join("unit.ll.diagnostics"))
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(log),
-        ));
-    }
-    let (row, metadata) = layer(module, &packed)?;
-    let delta = delta_of(module, &row.1, &metadata, &previous)?;
+    let served = if let Some(mut worker) = serve_pool.checkout()? {
+        let layers_json = array(config.graph.closure[module].iter().map(|dep| {
+            let dep_dir = config.out.join("modules").join(module_dir_name(dep));
+            json::obj([
+                ("cpk", s(path_str(&dep_dir.join("layer.cpk")))),
+                ("delta", s(path_str(&dep_dir.join("delta.json")))),
+                ("key", s(&built[dep].layer_sha256)),
+            ])
+        }));
+        let req = json::obj([
+            ("name", s(&source)),
+            ("source", s(path_str(&source_path))),
+            ("ir", s(path_str(&local_ir))),
+            ("abi", s(path_str(&packed))),
+            (
+                "roots",
+                s(requests_path.as_ref().map(|p| path_str(p)).unwrap_or_default()),
+            ),
+            ("layers", layers_json),
+        ]);
+        match worker.run_request(&pack_interfaces::canonical(&req)) {
+            Ok(code) => {
+                serve_pool.checkin(worker);
+                Some(code)
+            }
+            Err(_) => {
+                serve_pool.record_dead(worker);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (delta, usage) = if let Some(code) = served {
+        if code != 0 {
+            return Ok(Front::Refused(
+                fs::read_to_string(directory.join("unit.ll.diagnostics"))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("serve-object exited with status {code}")),
+            ));
+        }
+        let (row, metadata) = layer(module, &packed)?;
+        let dep_deltas: Vec<&Json> = config.graph.closure[module]
+            .iter()
+            .map(|dep| &built[dep].delta)
+            .collect();
+        let delta = delta_of_from_layers(
+            module,
+            &row.1,
+            &metadata,
+            &config.base.manifest,
+            &dep_deltas,
+        )?;
+        (delta, sys::ProcUsage::default())
+    } else {
+        let previous = provider(config, &directory, &config.graph.closure[module], built)?;
+        let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
+        if let Some(ref triple) = config.target_triple {
+            argv.extend(["--target".into(), triple.clone()]);
+        }
+        if let Some(ref requests) = requests_path {
+            argv.extend(["--object-roots".into(), path_str(requests)]);
+        }
+        argv.extend([
+            "--interfaces".into(),
+            path_str(&directory.join("provider.cpk")),
+            "--objects".into(),
+            path_str(&directory.join("objects.json")),
+            source,
+            "unit.ll".into(),
+            "-".into(),
+            "layer.cpk".into(),
+        ]);
+        let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
+        if code != 0 {
+            return Ok(Front::Refused(
+                fs::read_to_string(directory.join("unit.ll.diagnostics"))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(log),
+            ));
+        }
+        let (row, metadata) = layer(module, &packed)?;
+        let delta = delta_of(module, &row.1, &metadata, &previous)?;
+        if !config.keep {
+            remove(&directory.join("provider.cpk"))?;
+        }
+        (delta, usage)
+    };
+    let (row, _) = layer(module, &packed)?;
     let ir_sha256 = io(sha256::file_hash(&local_ir))?;
     let layer_sha256 = io(sha256::file_hash(&packed))?;
     let (shards, objects) = slice_ir_for_backend(module, &local_ir, &directory, bk)?;
     write_json_atomic(&saved, &delta)?;
     io(fs::write(&ir_sha_file, format!("{ir_sha256}\n")))?;
-    if !config.keep {
-        remove(&directory.join("provider.cpk"))?;
-    }
     // Always write the frontend stamp & publish frontend artifacts (independent of backend/PGO).
     io(fs::write(stamp, &key))?;
     let result = Built {
@@ -1357,6 +1695,7 @@ pub fn sweep_orphaned_module_dirs(out: &Path, graph: &Graph) -> usize {
 
 struct Builder {
     config: Arc<Config>,
+    serve_pool: Arc<ServeObjectPool>,
     pinned_roots: BTreeMap<String, Vec<Json>>,
     roots: BTreeMap<String, Vec<Json>>,
     pruned_modules: BTreeSet<String>,
@@ -1611,6 +1950,7 @@ impl Builder {
                         running += 1;
                         let config = self.config.clone();
                         let cache_dir = self.cache.directory.clone();
+                        let serve_pool = self.serve_pool.clone();
                         let weight = weights.get(name).copied().unwrap_or(0);
                         let name = name.clone();
                         let built = self.config.graph.closure[&name]
@@ -1620,7 +1960,8 @@ impl Builder {
                         let roots = self.roots.get(&name).cloned().unwrap_or_default();
                         let tx = self.tx.clone();
                         self.pool.submit_priority(PRIORITY_FRONTEND, weight, move || {
-                            let result = build_one(&config, &cache_dir, &name, &roots, &built);
+                            let result =
+                                build_one(&config, &cache_dir, &serve_pool, &name, &roots, &built);
                             let _ = tx.send(Event::Front(name, result));
                         });
                     }
@@ -2105,8 +2446,10 @@ pub fn run_pass(
         link_flags: opts.link_flags.clone(),
     });
     let (tx, rx) = mpsc::channel();
+    let serve_pool = ServeObjectPool::new(config.clone())?;
     let mut builder = Builder {
         config,
+        serve_pool,
         pinned_roots,
         roots,
         pruned_modules: BTreeSet::new(),
@@ -2128,7 +2471,10 @@ pub fn run_pass(
         link_usage: sys::ProcUsage::default(),
         cache,
     };
-    builder.run()?;
+    let run_res = builder.run();
+    let serve_usage = builder.serve_pool.shutdown();
+    merge_usage(&mut builder.frontend_usage, &serve_usage);
+    run_res?;
     let executable = opts
         .output_bin
         .clone()

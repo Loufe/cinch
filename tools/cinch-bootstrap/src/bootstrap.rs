@@ -919,17 +919,14 @@ impl BootstrapContext {
             );
         }
         let epoch = sha256::digest(epoch_inputs.join("\n").as_bytes());
-        let host_bytes = files.get("cinch/host.cinch").unwrap().clone();
-        let updated_host = replace_once_bytes(
-            &host_bytes,
-            b"export host-triple, host-os, host-arch, host-libc\n",
-            b"export host-triple, host-os, host-arch, host-libc, compiler-epoch\n",
+        // Emit `compiler-epoch` in its own leaf module `cinch/epoch` rather than
+        // injecting it into `cinch/host`, so editing any compiler file only
+        // invalidates the 3 pipeline/query-cache modules that read `compiler-epoch`
+        // instead of all ~147 modules that transitively import `cinch/host`.
+        let epoch_cinch = format!(
+            "export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = \"{epoch}\"\n"
         );
-        let mut updated_host = updated_host;
-        updated_host.extend_from_slice(
-            format!("compiler-epoch: String\ncompiler-epoch = \"{epoch}\"\n").as_bytes(),
-        );
-        files.insert("cinch/host.cinch".into(), updated_host);
+        files.insert("cinch/epoch.cinch".into(), epoch_cinch.into_bytes());
         Ok(files)
     }
 

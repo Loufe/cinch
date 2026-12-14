@@ -1,0 +1,204 @@
+-- | Persistent `--serve-object` worker loop for `module-build`.
+--
+-- Loads and validates the pinned base library (`base.cpk` + `objects.json`)
+-- ONCE at startup, caches decoded upstream `layer.cpk` + `delta.json` modules
+-- in memory across requests, and compiles each requested module in an isolated
+-- per-request phase arena with bit-for-bit parity against `--emit-object`.
+
+import algebra/semigroup
+import category/foldable (foldl)
+import cinch/ast (Module, module-name-index)
+import cinch/contracts (interface-fixity-header, interface-fixity-headers)
+import cinch/document (Json, JObj, JArr, JArrEnd, JStr, JNull, parse-json)
+import cinch/inputs (read-validated-interfaces)
+import cinch/load (LoadedInterface, BaseInterfaceContext, prepare-base-interface-context, extend-validated-interfaces, load-packed-contract)
+import cinch/object (RuntimeObject, read-runtime-object-client-mode, extend-runtime-object, read-object-unit-roots)
+import cinch/package (read-package-documents, package-contract)
+import cinch/parallel (CompileTuning)
+import cinch/pipeline (emit-served-library-object-tuned)
+import cinch/pipeline/cli (
+  arena-new, arena-leave, phase-arena-first-chunk,
+  check-object-client-tuned, effective-inlining, parse-for-tuning,
+  provider-matches-profile, read-stdin-line, replace-object-package,
+  target-and-meta-view-io, write-failure,
+  pipeline-ok, pipeline-bad-args, pipeline-read-failed, pipeline-parse-failed,
+  pipeline-check-refused, pipeline-emit-refused, pipeline-write-failed,
+  pipeline-interface-failed
+)
+import cinch/target (TargetProfile)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (map)
+import data/path (path-from-string)
+import data/string (string-to-bytes, string-length)
+import effect/fs (fs-read)
+import text/parse (Bundle, Failed, Parsed, render-bundle)
+import text/show (int-to-string)
+
+export serve-object-worker-tuned
+
+data CachedLayer = {
+  layer-iface: LoadedInterface,
+  layer-fixity: Module,
+  layer-delta: Json,
+}
+
+data LayerRef = {
+  ref-cpk: String,
+  ref-delta: String,
+  ref-key: String,
+}
+
+data ServeObjectRequest = {
+  req-name: String,
+  req-source: String,
+  req-ir: String,
+  req-abi: String,
+  req-roots: String,
+  req-layers: List LayerRef,
+}
+
+data ServeObjectBase = {
+  base-ctx: BaseInterfaceContext,
+  base-provider: RuntimeObject,
+  base-fixities: HashMap String Module,
+  base-tuning: CompileTuning,
+  base-inlining: Bool,
+  base-profile: TargetProfile,
+}
+
+json-field: String -> Json -> Json
+json-field key doc = case doc of
+  JObj k v rest -> if k == key then v else json-field key rest
+  _ -> JNull
+
+parse-layer-refs: Json -> Option (List LayerRef)
+parse-layer-refs arr = case arr of
+  JArrEnd -> Some []
+  JArr row rest ->
+    case (json-field "cpk" row, json-field "delta" row, json-field "key" row) of
+      (JStr cpk, JStr delta, JStr key) -> case parse-layer-refs rest of
+        Some more -> Some (LayerRef cpk delta key : more)
+        None -> None
+      _ -> None
+  _ -> None
+
+parse-serve-request: String -> Result String ServeObjectRequest
+parse-serve-request line = case parse-json "<serve-object>" (string-to-bytes line) of
+  Parsed doc [] ->
+    let roots = case json-field "roots" doc of JStr r -> r; _ -> "" in
+    case (json-field "name" doc, json-field "source" doc, json-field "ir" doc, json-field "abi" doc, parse-layer-refs (json-field "layers" doc)) of
+      (JStr name, JStr src, JStr ir, JStr abi, Some layers) -> Ok (ServeObjectRequest name src ir abi roots layers)
+      _ -> Err "malformed serve-object request"
+  _ -> Err "invalid JSON in serve-object request"
+
+load-single-layer: forall r. LayerRef -> [IO r] Result String CachedLayer
+load-single-layer ref = case read-package-documents (ref.ref-cpk) of
+  Err msg -> Err ("cannot read layer package: " <> msg)
+  Ok [single] ->
+    let (name, hash, payload) = package-contract single in
+    case load-packed-contract name hash payload of
+      Err msg -> Err ("invalid layer contract: " <> msg)
+      Ok iface -> case fs-read (path-from-string (ref.ref-delta)) of
+        Err _ -> Err ("cannot read layer delta: " <> ref.ref-delta)
+        Ok delta-bytes -> case parse-json (ref.ref-delta) delta-bytes of
+          Parsed delta-doc [] -> Ok (CachedLayer iface (interface-fixity-header iface) delta-doc)
+          _ -> Err ("invalid JSON in layer delta: " <> ref.ref-delta)
+  Ok _ -> Err ("layer package must contain a single module: " <> ref.ref-cpk)
+
+load-request-layers: forall r.
+  List LayerRef ->
+  HashMap String CachedLayer ->
+  [IO r] Result String (List CachedLayer, HashMap String CachedLayer)
+load-request-layers refs cache = case refs of
+  [] -> Ok ([], cache)
+  ref : rest -> case hash-map-lookup (ref.ref-key) cache of
+    Some cached -> case load-request-layers rest cache of
+      Err msg -> Err msg
+      Ok (more, cache1) -> Ok (cached : more, cache1)
+    None -> case load-single-layer ref of
+      Err msg -> Err msg
+      Ok loaded ->
+        let cache1 = hash-map-insert (ref.ref-key) loaded cache in
+        case load-request-layers rest cache1 of
+          Err msg -> Err msg
+          Ok (more, cache2) -> Ok (loaded : more, cache2)
+
+run-served-module: forall r. ServeObjectBase -> ServeObjectRequest -> List CachedLayer -> [IO r] Int
+run-served-module base req layers =
+  let
+    ir = path-from-string (req.req-ir)
+    abi = path-from-string (req.req-abi)
+    name = req.req-name
+    source = req.req-source
+    tuning = base.base-tuning
+    profile = base.base-profile
+    inlining = base.base-inlining
+  in case replace-object-package abi (string-to-bytes "") of
+    Err _ -> pipeline-write-failed
+    Ok _ ->
+      let
+        added-ifaces = map (\l -> (l: CachedLayer).layer-iface) layers
+        added-pairs = map (\l -> ((l: CachedLayer).layer-iface, (l: CachedLayer).layer-delta)) layers
+        fixities = foldl (\m l -> let f = (l: CachedLayer).layer-fixity in hash-map-insert (f.name) f m) (base.base-fixities) layers
+      in case extend-validated-interfaces (base.base-ctx) added-ifaces of
+        Err msg -> write-failure ir ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
+        Ok admitted -> case extend-runtime-object (base.base-provider) added-pairs of
+          Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
+          Ok provider ->
+            let roots-res =
+                  if string-length (req.req-roots) == 0 then Ok []
+                  else read-object-unit-roots (req.req-roots) in
+            case roots-res of
+              Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-emit-refused
+              Ok requested -> case fs-read (path-from-string source) of
+                Err _ -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
+                Ok bytes -> case parse-for-tuning tuning name bytes fixities of
+                  Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
+                  Parsed program [] -> case target-and-meta-view-io name profile bytes program of
+                    Err msg -> write-failure ir msg pipeline-check-refused
+                    Ok view -> case check-object-client-tuned tuning profile bytes view admitted of
+                      Err msg -> write-failure ir msg pipeline-check-refused
+                      Ok checked ->
+                        emit-served-library-object-tuned tuning profile inlining requested view
+                          (\next-view -> check-object-client-tuned tuning profile bytes next-view admitted)
+                          checked admitted bytes provider ir abi
+                  Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
+
+#[diverges]
+serve-object-loop: forall r. Bytes -> Bytes -> ServeObjectBase -> HashMap String CachedLayer -> [IO r] Int
+serve-object-loop newline cr base cache = case read-stdin-line newline cr [] of
+  None -> pipeline-ok
+  Some line ->
+    if string-length line == 0 || line == "quit" then pipeline-ok
+    else case parse-serve-request line of
+      Err _ -> case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string pipeline-bad-args <> "}\n")) of
+        _ -> serve-object-loop newline cr base cache
+      Ok req -> case load-request-layers (req.req-layers) cache of
+        Err msg ->
+          let status = write-failure (path-from-string (req.req-ir)) ("bootstrap.interfaces: " <> msg) pipeline-interface-failed in
+          case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n")) of
+            _ -> serve-object-loop newline cr base cache
+        Ok (layers, next-cache) ->
+          let arena = arena-new phase-arena-first-chunk in
+          let status = run-served-module base req layers in
+          case arena-leave arena of
+            _ -> case ioWrite (string-to-bytes ("{\"status\":" <> int-to-string status <> "}\n")) of
+              _ -> serve-object-loop newline cr base next-cache
+
+serve-object-worker-tuned: forall r. CompileTuning -> Bool -> TargetProfile -> String -> String -> [IO r] Int
+serve-object-worker-tuned tuning inlining profile manifest configuration =
+  case read-validated-interfaces manifest of
+    Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+    Ok admitted -> case prepare-base-interface-context admitted of
+      Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.interfaces: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+      Ok base-ctx -> case read-runtime-object-client-mode True (base-ctx.base-validated) configuration of
+        Err msg -> case ioWrite (string-to-bytes ("error: bootstrap.object: " <> msg <> "\n")) of _ -> pipeline-interface-failed
+        Ok (provider, doc, _, _) ->
+          if not (provider-matches-profile doc profile) then
+            case ioWrite (string-to-bytes "error: bootstrap.object: runtime object target mismatch\n") of _ -> pipeline-interface-failed
+          else
+            let
+              fixities = module-name-index (interface-fixity-headers ((base-ctx.base-validated).interfaces-members))
+              base = ServeObjectBase base-ctx provider fixities tuning (effective-inlining tuning inlining) profile
+            in case ioWrite (string-to-bytes "ready\n") of
+              _ -> serve-object-loop (string-to-bytes "\n") (string-to-bytes "\r") base hash-map-empty

@@ -24,7 +24,8 @@ import cinch/report (render-diagnostic)
 import cinch/parallel (CompileStrategy, Latency, Throughput, Release, CompileTuning, tuning-with-proof-cache, parse-compile-strategy, parse-nat-word, apply-worker-budget)
 import cinch/pipeline/cli (PipelineMode, TypesOnly, CheckOnly, BodiesOnly, EmitCore, IrOnly, EmitOnly, EmitWithInterfaces, InterfacesOnly, ObjectOnly, CompileOnly, CompileAndRun, compile-source-profile-mode-tuned, compile-manifest-profile-mode-tuned, compile-source-with-object, compile-source-with-object-interfaces, four-words, pipeline-bad-args)
 import cinch/pipeline (compile-source-library-object)
-import cinch/pipeline/cli (ServeIr, ServeStream, compile-object-profile-mode-tuned, compile-object-lss-stats-tuned, compile-source-lss-stats-tuned, report-target-refusal)
+import cinch/pipeline/cli (ServeIr, ServeStream, ServeObject, compile-object-profile-mode-tuned, compile-object-lss-stats-tuned, compile-source-lss-stats-tuned, report-target-refusal)
+import cinch/pipeline/serve-object (serve-object-worker-tuned)
 import cinch/pipeline (link-source-with-object-tuned, compile-source-library-object-at-tuned, compile-requested-library-object-tuned, test-source-with-object-tuned, test-source-standalone-tuned, bench-source-with-object-tuned, bench-source-standalone-tuned, verify-codegen-source-tuned, mutate-source-tuned)
 import cinch/test-runner (parse-test-cli-args)
 import cinch/bench-runner (parse-bench-cli-args)
@@ -103,6 +104,7 @@ pipeline-specs =
   , FlagSpec "emit-ir-only"
   , FlagSpec "serve-ir"
   , FlagSpec "serve-stream"
+  , FlagSpec "serve-object"
   , FlagSpec "emit-ir"
   , FlagSpec "emit-ir-with-interfaces"
   , FlagSpec "emit-object"
@@ -215,7 +217,9 @@ data Subcommand
 
 split-cli: List String -> List String -> Option TargetProfile -> Option (List String, Option TargetProfile, Subcommand)
 split-cli ws acc check-plat = case ws of
-  [] -> None
+  [] -> case acc of
+    [] -> None
+    _ -> Some (reverse acc, check-plat, SubNone [])
   w : rest -> case w of
     "-j" -> case rest of
       count : more -> split-cli more (count : "--jobs" : acc) check-plat
@@ -294,6 +298,7 @@ apply-option opt opts = case opt-name opt of
   "emit-ir-only" -> set-mode IrOnly opts
   "serve-ir" -> set-mode ServeIr opts
   "serve-stream" -> set-mode ServeStream opts
+  "serve-object" -> set-mode ServeObject opts
   "emit-ir" -> set-mode EmitOnly opts
   "emit-ir-with-interfaces" -> set-mode EmitWithInterfaces opts
   "emit-object" -> set-mode ObjectOnly opts
@@ -811,6 +816,12 @@ run-selected tuning mode manifest object-config wanted debug reclaim inlining ls
       case wanted of
         Err message -> report-target-refusal (path-from-string ir) message
         Ok profile -> compile-source-library-object-at-tuned tuning inlining profile contracts provider source (path-from-string ir) (path-from-string object) (path-from-string abi)
+    _ -> pipeline-bad-args
+  ServeObject -> case (debug, reclaim, manifest, object-config, ws) of
+    (False, True, Some contracts, Some provider, []) ->
+      case wanted of
+        Err _ -> pipeline-bad-args
+        Ok profile -> serve-object-worker-tuned tuning inlining profile contracts provider
     _ -> pipeline-bad-args
   IrOnly -> case ws of
     [source, ir] -> run-source tuning mode manifest object-config wanted debug reclaim inlining lss-stats source ir ir ir

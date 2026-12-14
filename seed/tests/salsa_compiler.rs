@@ -59,9 +59,14 @@ fn project(tag: &str, main_src: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("cinch")).expect("create cinch module directory");
     std::fs::write(
         dir.join("cinch/host.cinch"),
-        "export host-triple, host-os, host-arch, host-libc, compiler-epoch\nhost-triple: String\nhost-triple = \"x86_64-unknown-linux-gnu\"\nhost-os: String\nhost-os = \"linux\"\nhost-arch: String\nhost-arch = \"x86_64\"\nhost-libc: String\nhost-libc = \"glibc\"\ncompiler-epoch: String\ncompiler-epoch = \"test-epoch\"\n",
+        "export host-triple, host-os, host-arch, host-libc\nhost-triple: String\nhost-triple = \"x86_64-unknown-linux-gnu\"\nhost-os: String\nhost-os = \"linux\"\nhost-arch: String\nhost-arch = \"x86_64\"\nhost-libc: String\nhost-libc = \"glibc\"\n",
     )
-    .expect("write Cinch.Host.cinch");
+    .expect("write cinch/host.cinch");
+    std::fs::write(
+        dir.join("cinch/epoch.cinch"),
+        "export compiler-epoch\ncompiler-epoch: String\ncompiler-epoch = \"test-epoch\"\n",
+    )
+    .expect("write cinch/epoch.cinch");
 
     copy_tree(&compiler_dir.join("cinch"), &dir.join("cinch"));
 

@@ -215,14 +215,9 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
 
     let epoch_input = format!("{}\n{}", source_hash(&files), py_json_dumps_sorted(&lock));
     let epoch = format!("{:x}", Sha256::digest(epoch_input.as_bytes()));
-    let host = files.get("Cinch.Host.cinch").expect("Cinch.Host.cinch").clone();
-    let host = format!(
-        "{}  compiler-epoch :: String\n  compiler-epoch = \"{epoch}\"\n",
-        host.replace(
-            "  export host-triple, host-os, host-arch, host-libc\n",
-            "  export host-triple, host-os, host-arch, host-libc, compiler-epoch\n",
-        )
+    files.insert(
+        "cinch/epoch.cinch".into(),
+        format!("export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = \"{epoch}\"\n"),
     );
-    files.insert("Cinch.Host.cinch".into(), host);
     files
 }
