@@ -8998,8 +8998,8 @@ impl Unifier {
             }
             (Ty::Fun(a1, m1, e1, b1), Ty::Fun(a2, m2, e2, b2)) => {
                 unify_mults(*m1, *m2)?;
-                self.unify_rows(e1, e2)?;
                 self.unify(a1, a2)?;
+                self.unify_rows(e1, e2)?;
                 self.unify(b1, b2)
             }
             (Ty::Thunk { eff: e1, inner: i1 }, Ty::Thunk { eff: e2, inner: i2 }) => {
@@ -9211,8 +9211,12 @@ impl Unifier {
         c2: &Ty,
     ) -> std::result::Result<(), String> {
         unify_mults(m1, m2)?;
-        self.unify_rows(e1, e2)?;
+        // A mismatched domain decides this constraint before row matching can
+        // commit label-argument metas.  Keep seed and Stage 3 in the same
+        // order; see Kovacs, "Efficient Evaluation with Controlled Definition
+        // Unfolding" (WITS 2024).
         self.unify(d1, d2)?;
+        self.unify_rows(e1, e2)?;
         let mut fresh = format!("$pi{}", self.subst.len());
         while self.zonk(c1).mentions_idx(&fresh) || self.zonk(c2).mentions_idx(&fresh) || fresh == v1 || fresh == v2 { fresh.push('$'); }
         self.unify(
@@ -9563,6 +9567,25 @@ mod tests {
         u.unify(&Ty::Adt("List".into(), vec![m.clone()]), &Ty::Adt("List".into(), vec![Ty::Int]))
             .unwrap();
         assert_eq!(u.zonk(&m), Ty::Int);
+    }
+
+    #[test]
+    fn failed_function_domain_does_not_constrain_effect_label_types() {
+        let mut u = Unifier::new();
+        let label_ty = u.fresh();
+        let left = Ty::fun_eff(
+            Ty::Bool,
+            EffRow::closed(vec![EffLabel::with_ty("Throw", label_ty.clone())]),
+            Ty::Unit,
+        );
+        let right = Ty::fun_eff(
+            Ty::Int,
+            EffRow::closed(vec![EffLabel::with_ty("Throw", Ty::Int)]),
+            Ty::Unit,
+        );
+
+        assert!(u.unify(&left, &right).is_err());
+        assert_eq!(u.zonk(&label_ty), label_ty);
     }
 
     #[test]

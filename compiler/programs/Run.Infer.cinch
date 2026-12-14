@@ -7,9 +7,9 @@ import cinch/check (check-program)
 import cinch/infer/context (field)
 import cinch/infer/imports (positive)
 import cinch/infer (elaborate-program)
-import cinch/type/syntax (Kind, KType, KFun, UType, UCon, UBound, Quant, value-kind, UFun)
+import cinch/type/syntax (Kind, KEffect, KType, KFun, UType, UArg, UCon, UBound, UEnd, UFun, UFunEff, UMeta, URow, Quant, value-kind)
 import cinch/type/pretty (empty-store, enter-level)
-import cinch/type/subst (fresh-meta, unify, store-errors, kind-equal)
+import cinch/type/subst (fresh-meta, normalize, unify, store-errors, kind-equal)
 import cinch/type (scheme-params, scheme-arity, Scheme, MkScheme, open-scheme)
 import cinch/resolve (resolve-program)
 import cinch/report (Diagnostic, render-diagnostics)
@@ -170,6 +170,19 @@ kernel-invariants =
   let wrong-kind = unify sp constructor (UCon "Int" KType) s2 in
   has-diagnostic "escapes" (store-errors escaping) && has-diagnostic "kind mismatch" (store-errors wrong-kind)
 
+-- A rejected arrow domain must leave the effect label's type hole unsolved.
+-- This is the self-hosted counterpart of the seed regression and preserves
+-- the speculative-unification discipline described by Kovacs (WITS 2024).
+failed-domain-keeps-effect-meta: Bool
+failed-domain-keeps-effect-meta =
+  let sp = Span 0 0 1 1 in
+  let (label, initial) = fresh-meta KType (empty-store "failed-domain") in
+  let thrown ty = UApp (UCon "Throw" (KFun KType KEffect)) ty in
+  let left = UFunEff (UCon "Bool" KType) (URow (UArg (thrown label) UEnd)) (UCon "Unit" KType) in
+  let right = UFunEff (UCon "Int" KType) (URow (UArg (thrown (UCon "Int" KType)) UEnd)) (UCon "Unit" KType) in
+  let rejected = unify sp left right initial in
+  case normalize rejected label of UMeta id KType -> list-length (store-errors rejected) > 0; other -> False
+
 malformed-spine-refused: Bool
 malformed-spine-refused =
   let sp = Span 0 0 1 1 in
@@ -192,5 +205,5 @@ main unit = with (io = newIO ()) in
     Err error -> 255
     Ok _ -> let first = check-results positives 1 in
       if first == 0 then let second = check-results negatives 101 in
-        if second == 0 then if scopes-ok then if kernel-invariants && malformed-spine-refused then if parameter-carriers-ok then 0 else 203 else 202 else 201 else second
+        if second == 0 then if scopes-ok then if kernel-invariants && malformed-spine-refused && failed-domain-keeps-effect-meta then if parameter-carriers-ok then 0 else 203 else 202 else 201 else second
       else first
