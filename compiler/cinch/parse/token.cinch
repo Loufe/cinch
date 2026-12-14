@@ -4,11 +4,12 @@ import cinch/report
 import text/lex (Span, span-start, span-end, span-line, span-col, Token, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
 import text/parse (ParseError, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
+import category/foldable (all, elem, foldr)
 import data/array
 import data/bool
 import data/bytes
 import data/char
-import data/list
+import data/list hiding (foldr)
 import data/machine (max-bound-u64, eq-u64, lt-u64, checked-u64-to-i64, wrapping-i64-to-u64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
@@ -16,8 +17,8 @@ import data/string
 import text/show (nat-to-string)
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-size)
-import cinch/parse/type (is-punct-t, op-name-of)
-import cinch/parse/type (sp-of, with-dots)
+import cinch/parse/token-soa (TokenTable, token-table-from-list, scan-fixities-soa, split-top-level-module-ranges-soa)
+import cinch/parse/type (is-punct-t, op-name-of, sp-of, with-dots)
 
 export Fix, LocalFunction, LocalMemo, LocalSignature, LocalStrict, LocalSyntax, PTBench, PTBenchOnly, PTErr
 export PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples, PTOSerial, PTOShouldFail, PTOTag
@@ -27,7 +28,7 @@ export consume-to-close, drop-toks, exported-fixities, field-attribute-tail, hot
 export indexed-exported-fixities, indexed-module-scope-fixes, is-boundary-tok, is-close-tok, is-eof-t
 export is-open-tok, is-word-t, list-end-span, list-start-span, lookup-fix, module-fix-errors
 export module-scope-fixes, name-seen, op-expr-of, parse-check-mutations-body, profile-attribute, run-span
-export scan-fixities, slice-src, split-top-level-module-ranges, str-nat, strip-attr-parens
+export scan-fixities, scan-fixities-table, slice-src, split-top-level-module-ranges, split-top-level-module-ranges-table, str-nat, strip-attr-parens
 export strip-attr-quotes, take-bal, take-term-region, test-attribute
 
 data Fix = {
@@ -99,11 +100,7 @@ list-end-span ts = case ts of
   [] -> Span 0 0 1 1
 
 drop-toks: List LToken -> Nat -> List LToken
-drop-toks ts n =
-  if n == 0 then ts
-  else case ts of
-    [] -> []
-    t : rest -> drop-toks rest (n - 1)
+drop-toks ts n = drop n ts
 
 parse-tok-nat-to-u64: Nat -> U64
 parse-tok-nat-to-u64 n = case checked-nat-to-i64 n of
@@ -169,41 +166,16 @@ upper-at s i = case string-char-at s i of
 -- ------------------------------------------------------------------
 
 assoc-word: String -> String
-assoc-word w =
-  if w == "infix" then "none"
-  else if w == "infixl" then "left"
-  else "right"
+assoc-word w = case w of
+  "infix" -> "none"
+  "infixl" -> "left"
+  _ -> "right"
+
+scan-fixities-table: TokenTable -> List (String, Fix)
+scan-fixities-table tbl = map (\(op, assoc, prec) -> (op, Fix assoc prec)) (scan-fixities-soa tbl)
 
 scan-fixities: List LToken -> List (String, Fix)
-scan-fixities toks = case toks of
-  t : rest -> case lt-token t of
-    TWord w ->
-      if w == "infix" || w == "infixl" || w == "infixr"
-      then case rest of
-        p : rest2 -> case lt-token p of
-          TInt n -> append-pairs (fix-entries (assoc-word w) (str-nat n) rest2) (scan-fixities rest2)
-          _ -> scan-fixities rest
-        [] -> scan-fixities rest
-      else scan-fixities rest
-    _ -> scan-fixities rest
-  [] -> []
-
-fix-entries: String -> Nat -> List LToken -> List (String, Fix)
-fix-entries assoc prec toks = case toks of
-  t : rest -> case op-name-of (lt-token t) of
-    Some o -> (o, Fix assoc prec) : (fix-entries-tail assoc prec rest)
-    None -> []
-  [] -> []
-
-fix-entries-tail: String -> Nat -> List LToken -> List (String, Fix)
-fix-entries-tail assoc prec toks = case toks of
-  t : rest -> if is-punct-t (lt-token t) "," then fix-entries assoc prec rest else []
-  [] -> []
-
-append-pairs: List (String, Fix) -> List (String, Fix) -> List (String, Fix)
-append-pairs xs ys = case xs of
-  [] -> ys
-  p : rest -> p : (append-pairs rest ys)
+scan-fixities toks = scan-fixities-table (token-table-from-list toks)
 
 lookup-fix: String -> List (String, Fix) -> Fix
 lookup-fix op fix =
@@ -211,62 +183,48 @@ lookup-fix op fix =
   else case find-fix op fix of
     Some f -> f
     None -> case find-fix "$bootstrap-checked-prelude" fix of
-      Some marker -> Fix "undeclared" 0
+      Some _ -> Fix "undeclared" 0
       None -> case prelude-fix op of
         Fix assoc prec ->
           if assoc == "undeclared" then
             case find-fix "$bootstrap-header" fix of
-              Some marker -> Fix "left" 5
+              Some _ -> Fix "left" 5
               None -> Fix assoc prec
           else Fix assoc prec
 
 find-fix: String -> List (String, Fix) -> Option Fix
-find-fix name entries = case entries of
-  [] -> None
-  (op, fix) : rest -> if name == op then Some fix else find-fix name rest
+find-fix = lookup
 
 name-seen: String -> List String -> Bool
-name-seen name seen = case seen of
-  [] -> False
-  previous : rest -> name == previous || name-seen name rest
+name-seen = elem
 
 declared-fixes: List Decl -> List (String, Fix)
-declared-fixes ds = case ds of
-  [] -> []
-  d : rest -> case d of
-    DFixity s assoc prec ops -> named-fixes ops (Fix (assoc-word assoc) prec) <> declared-fixes rest
-    other -> declared-fixes rest
+declared-fixes = foldr (\d acc -> case d of
+  DFixity _ assoc prec ops -> named-fixes ops (Fix (assoc-word assoc) prec) <> acc
+  _ -> acc) []
 
 named-fixes: List String -> Fix -> List (String, Fix)
-named-fixes names fix = case names of
-  [] -> []
-  name : rest -> (name, fix) : (named-fixes rest fix)
+named-fixes names fix = map (\name -> (name, fix)) names
 
 operator-decl-leaf: Decl -> List String
 operator-decl-leaf d = case d of
-  DEffect s name params ops -> operator-fields ops
-  DSig s name ty -> if is-operator-name name then [name] else []
-  DExternal s name kind scheme metadata -> if is-operator-name name then [name] else []
-  DFun s name clauses -> if is-operator-name name then [name] else []
-  DForeign s direction abi symbol name ty -> if direction == "import" && is-operator-name name then [name] else []
-  other -> []
+  DEffect _ _ _ ops -> operator-fields ops
+  DSig _ name _ -> if is-operator-name name then [name] else []
+  DExternal _ name _ _ _ -> if is-operator-name name then [name] else []
+  DFun _ name _ -> if is-operator-name name then [name] else []
+  DForeign _ direction _ _ name _ -> if direction == "import" && is-operator-name name then [name] else []
+  _ -> []
 
 operator-decl-leaves: List Decl -> List String
-operator-decl-leaves ds = case ds of
-  [] -> []
-  d : rest -> operator-decl-leaf d <> operator-decl-leaves rest
+operator-decl-leaves = foldr (\d acc -> operator-decl-leaf d <> acc) []
 
 operator-declarations: List Decl -> List String
-operator-declarations ds = case ds of
-  [] -> []
-  d : rest -> (case d of
-    DClass s name params members -> operator-decl-leaves (decls-of members)
-    other -> operator-decl-leaf other) <> operator-declarations rest
+operator-declarations = foldr (\d acc -> (case d of
+  DClass _ _ _ members -> operator-decl-leaves (decls-of members)
+  other -> operator-decl-leaf other) <> acc) []
 
 operator-fields: List (String, TypeExpr) -> List String
-operator-fields fields = case fields of
-  [] -> []
-  (name, ty) : rest -> (if is-operator-name name then [name] else []) <> operator-fields rest
+operator-fields = foldr (\(name, _) acc -> if is-operator-name name then name : acc else acc) []
 
 owned-fixes: Module -> List (String, Fix)
 owned-fixes m = declared-fixes (module-decls m) <> named-fixes (operator-declarations (module-decls m)) (Fix "undeclared" 0)
@@ -312,13 +270,11 @@ prelude-fixes = named-fixes ["*", "/", "%"] (Fix "left" 9) <> named-fixes ["+", 
   <> named-fixes ["&&"] (Fix "right" 2) <> named-fixes ["||"] (Fix "right" 1) <> named-fixes ["|>"] (Fix "left" 1)
 
 select-fixes: List (String, Option String) -> List (String, Fix) -> List (String, Fix)
-select-fixes members surface = case members of
-  [] -> []
-  (name, alias) : rest -> case find-fix name surface of
-    None -> select-fixes rest surface
-    Some fix ->
-      let renamed-name = case alias of None -> name; Some renamed -> renamed in
-      (renamed-name, fix) : (select-fixes rest surface)
+select-fixes members surface = foldr (\(name, alias) acc -> case find-fix name surface of
+  None -> acc
+  Some fix ->
+    let renamed-name = case alias of None -> name; Some renamed -> renamed
+    in (renamed-name, fix) : acc) [] members
 
 -- Fixity resolution walks the import graph from every module. A module's
 -- exported fixities are cached once computed, unless the walk below it
@@ -349,10 +305,7 @@ import-selected-fixes fuel d modules seen cache =
 -- must nest by whatever declaration remains in scope, not by the one the
 -- import left out.
 without-fixes: List String -> List (String, Fix) -> List (String, Fix)
-without-fixes hidden surface = case surface of
-  [] -> []
-  (name, fix) : rest -> if name-seen name hidden then without-fixes hidden rest
-    else (name, fix) : (without-fixes hidden rest)
+without-fixes hidden = foldr (\(name, fix) acc -> if name-seen name hidden then acc else (name, fix) : acc) []
 
 #[decreases(fuel)]
 import-bare-fixes: Nat -> Decl -> HashMap String Module -> List String -> HashMap String (List (String, Fix)) -> FixWalk
@@ -414,9 +367,7 @@ imported-fixes fuel ds modules seen cache =
         FixWalk f2 c2 cut2 -> FixWalk (f1 <> f2) c2 (cut1 || cut2)
 
 fix-export-items: List Decl -> List ExportItem
-fix-export-items ds = case ds of
-  [] -> []
-  d : rest -> (case d of DExport s text items -> items; other -> []) <> fix-export-items rest
+fix-export-items = foldr (\d acc -> case d of DExport _ _ items -> items <> acc; _ -> acc) []
 
 import-qualifier: String -> Option String -> String
 import-qualifier path alias = case alias of
@@ -503,18 +454,15 @@ indexed-exported-fixities name modules names = case exported-operators names of
   [] -> []
   wanted -> exported-fixity-facts wanted ((module-fixes (fix-walk-fuel modules) name modules [] hash-map-empty).fixes)
 exported-operators: List String -> List String
-exported-operators names = case names of
-  [] -> []
-  name : rest -> if is-operator-name name then name : (exported-operators rest) else exported-operators rest
+exported-operators = foldr (\name acc -> if is-operator-name name then name : acc else acc) []
+
 exported-fixity-facts: List String -> List (String, Fix) -> List (String, String, Nat)
-exported-fixity-facts names facts = case names of
-  [] -> []
-  name : rest -> case find-fix name facts of
-    Some (Fix association precedence) ->
-      if association == "left" || association == "right" || association == "none" then
-        (name, association, precedence) : (exported-fixity-facts rest facts)
-      else exported-fixity-facts rest facts
-    None -> exported-fixity-facts rest facts
+exported-fixity-facts names facts = foldr (\name acc -> case find-fix name facts of
+  Some (Fix association precedence) ->
+    if association == "left" || association == "right" || association == "none" then
+      (name, association, precedence) : acc
+    else acc
+  None -> acc) [] names
 
 duplicate-fixes: Span -> List (String, Fix) -> List (String, Fix) -> List ParseError
 duplicate-fixes sp incoming seen = case incoming of
@@ -533,40 +481,46 @@ fix-conflict sp name current seen = case seen of
     else fix-conflict sp name current rest
 
 module-fix-errors: List Module -> List ParseError
-module-fix-errors modules = case modules of
-  [] -> []
-  m : rest -> duplicate-fixes (m.span) (declared-fixes (module-decls m)) []
-    <> owner-fix-errors (module-decls m) (operator-declarations (module-decls m)) <> module-fix-errors rest
+module-fix-errors = foldr (\m acc ->
+  let ds = module-decls m
+  in duplicate-fixes (m: Module).span (declared-fixes ds) []
+    <> owner-fix-errors ds (operator-declarations ds) <> acc) []
 
 owner-fix-errors: List Decl -> List String -> List ParseError
-owner-fix-errors ds declared = case ds of
-  [] -> []
-  d : rest -> (case d of
-    DFixity s assoc prec ops -> owner-op-errors s ops declared
-    other -> []) <> owner-fix-errors rest declared
+owner-fix-errors ds declared = foldr (\d acc -> (case d of
+  DFixity s _ _ ops -> owner-op-errors s ops declared
+  _ -> []) <> acc) [] ds
 
 owner-op-errors: Span -> List String -> List String -> List ParseError
-owner-op-errors sp ops declared = case ops of
-  [] -> []
-  op : rest -> (if name-seen op declared then [] else [EFail sp (string-concat-all ["only the module declaring operator `", op, "` may declare its fixity; an importer must inherit it"])])
-    <> owner-op-errors sp rest declared
+owner-op-errors sp ops declared = foldr (\op acc ->
+  if name-seen op declared then acc
+  else EFail sp (string-concat-all ["only the module declaring operator `", op, "` may declare its fixity; an importer must inherit it"]) : acc) [] ops
 
 -- Prelude is implicitly imported. Its fixities are part of that
 -- surface even when the current source declares none of its own.
 -- Local declarations above take precedence over these defaults.
 prelude-fix: String -> Fix
-prelude-fix op =
-  if op == "*" || op == "/" || op == "%" then Fix "left" 9
-  else if op == "+" || op == "-" then Fix "left" 8
-  else if op == "<<" || op == ">>" then Fix "left" 7
-  else if op == "&" then Fix "left" 6
-  else if op == "^" then Fix "left" 5
-  else if op == ":" then Fix "right" 5
-  else if op == "|" then Fix "left" 4
-  else if op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">=" then Fix "none" 3
-  else if op == "&&" then Fix "right" 2
-  else if op == "||" then Fix "right" 1
-  else Fix "undeclared" 0
+prelude-fix op = case op of
+  "*" -> Fix "left" 9
+  "/" -> Fix "left" 9
+  "%" -> Fix "left" 9
+  "+" -> Fix "left" 8
+  "-" -> Fix "left" 8
+  "<<" -> Fix "left" 7
+  ">>" -> Fix "left" 7
+  "&" -> Fix "left" 6
+  "^" -> Fix "left" 5
+  ":" -> Fix "right" 5
+  "|" -> Fix "left" 4
+  "==" -> Fix "none" 3
+  "/=" -> Fix "none" 3
+  "<" -> Fix "none" 3
+  "<=" -> Fix "none" 3
+  ">" -> Fix "none" 3
+  ">=" -> Fix "none" 3
+  "&&" -> Fix "right" 2
+  "||" -> Fix "right" 1
+  _ -> Fix "undeclared" 0
 
 -- ------------------------------------------------------------------
 -- Generic token-run consumption (recovery and unmodeled capture).
@@ -657,49 +611,13 @@ skip-bal toks depth = case toks of
 
 -- Interface schemes are types, not declarations interpolated into source.
 -- Require the entire token stream so an unsupported suffix cannot vanish.
-split-module-body-end: List LToken -> Nat -> Nat -> Option (Nat, List LToken)
-split-module-body-end toks src-len depth = case toks of
-  [] -> None
-  t : rest -> case lt-token t of
-    TEOF -> None
-    TPunct p ->
-      if p == "{" then split-module-body-end rest src-len (depth + 1)
-      else if p == "}" then
-        if depth <= 1 then
-          let finish = case rest of next : more -> parse-tok-u64-to-nat (span-start (sp-of next)); [] -> src-len in
-          Some (finish, rest)
-        else split-module-body-end rest src-len (depth - 1)
-      else split-module-body-end rest src-len depth
-    other -> split-module-body-end rest src-len depth
-
-split-module-header-end: List LToken -> Nat -> Option (Nat, List LToken)
-split-module-header-end toks src-len = case toks of
-  [] -> None
-  t : rest -> case lt-token t of
-    TEOF -> None
-    TPunct p | (p == "{") -> split-module-body-end rest src-len 1
-    other -> split-module-header-end rest src-len
-
-#[decreases(fuel)]
-split-top-level-module-ranges-f: Nat -> List LToken -> Nat -> List (Nat, Nat, Nat) -> Option (List (Nat, Nat, Nat))
-split-top-level-module-ranges-f fuel toks src-len acc =
-  if fuel == 0 then None
-  else case toks of
-    [] -> Some (reverse acc)
-    t : rest -> case lt-token t of
-      TEOF -> Some (reverse acc)
-      TPunct p | (p == ";") -> split-top-level-module-ranges-f (fuel - 1) rest src-len acc
-      other ->
-        let sp = sp-of t in
-        if is-word-t (lt-token t) "module" && eq-u64 (span-col sp) 1 then
-          case split-module-header-end rest src-len of
-            Some (finish, more) -> split-top-level-module-ranges-f (fuel - 1) more src-len ((parse-tok-u64-to-nat (span-start sp), finish, parse-tok-u64-to-nat (span-line sp)) : acc)
-            None -> None
-        else None
+split-top-level-module-ranges-table: TokenTable -> Nat -> Option (List (Nat, Nat, Nat))
+split-top-level-module-ranges-table = split-top-level-module-ranges-soa
 
 split-top-level-module-ranges: List LToken -> Nat -> List (Nat, Nat, Nat) -> Option (List (Nat, Nat, Nat))
-split-top-level-module-ranges toks src-len acc =
-  split-top-level-module-ranges-f (list-length toks + 1) toks src-len acc
+split-top-level-module-ranges toks src-len acc = case split-top-level-module-ranges-soa (token-table-from-list toks) src-len of
+  Some ranges -> Some (reverse acc <> ranges)
+  None -> None
 
 parse-pool-size-digits: List Char -> Nat -> (Nat, List Char)
 parse-pool-size-digits chars acc = case chars of
@@ -1189,9 +1107,17 @@ test-attribute text =
         else None
 
 is-compile-fail-category: String -> Bool
-is-compile-fail-category w =
-  w == "type" || w == "effect" || w == "ownership" || w == "refinement"
-  || w == "proof" || w == "model" || w == "law" || w == "no_alloc" || w == "jpl"
+is-compile-fail-category w = case w of
+  "type" -> True
+  "effect" -> True
+  "ownership" -> True
+  "refinement" -> True
+  "proof" -> True
+  "model" -> True
+  "law" -> True
+  "no_alloc" -> True
+  "jpl" -> True
+  _ -> False
 
 parse-compile-fail-contains: String -> Option String
 parse-compile-fail-contains raw =
@@ -1245,14 +1171,10 @@ is-ident-char-code c =
   (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95
 
 is-valid-ident-chars: List Char -> Bool
-is-valid-ident-chars cs = case cs of
-  [] -> True
-  ch : rest -> is-ident-char-code (char-code ch) && is-valid-ident-chars rest
+is-valid-ident-chars = all (\ch -> is-ident-char-code (char-code ch))
 
 is-valid-ident-segs: List String -> Bool
-is-valid-ident-segs segs = case segs of
-  [] -> True
-  seg : rest -> string-length seg > 0 && is-valid-ident-chars (unpack seg) && is-valid-ident-segs rest
+is-valid-ident-segs = all (\seg -> string-length seg > 0 && is-valid-ident-chars (unpack seg))
 
 is-valid-mutator-ident-path: String -> Bool
 is-valid-mutator-ident-path s =
