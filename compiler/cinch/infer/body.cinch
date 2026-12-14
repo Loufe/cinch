@@ -34,13 +34,14 @@ import data/array
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
 import cinch/mutation-core (defining-identity)
 import cinch/native-mutation (native-materialized-value-contracts)
-import cinch/elaboration (CheckedBinding, DataFamilyInfo)
-import cinch/elaboration (MkBindingIndex, MkBindingTrie, MkBodyBinding)
+import category/foldable (any, foldl)
+import cinch/elaboration (BindingTable, CheckedBinding, DataFamilyInfo)
+import cinch/elaboration (MkBodyBinding)
 import cinch/elaboration (MkBodyContext, MkCheckedBinding)
 import cinch/elaboration (MkForeignBinding)
-import cinch/elaboration (MkRegNode, MkRegistrationMissing)
 import cinch/elaboration (MkSyntaxBinding, PDKArg, PDKEnd)
 import cinch/elaboration (PDKType, PromotedCtorInfo, PromotedDataKind)
+import cinch/elaboration (binding-table-empty, binding-table-extend, binding-table-push)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role)
 import cinch/elaboration (core-value-identity)
@@ -53,7 +54,7 @@ import cinch/infer/promoted (convert, convert-index, convert-promoted, imported-
 import cinch/infer/imports (context-add-alias, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-add-promoted-rejection, context-data-families, context-promoted-fns, context-set-data-families, context-set-type-families, contract-text, indexed)
 import cinch/infer/proof (array-or-ad-canonical, bind-family-pat-vars, closed-imported-kind, collect-pat-var-names-list, find-data-param-kinds, foreign-defining-owner, has-any-pdk, imported-kinds, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, param-data-kinds-of, register-nominal-kind, rewrite-wildcards-list, source-effect-kind, upsert-data-family, upsert-type-family)
 
-export NominalStep, add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-refinements, check-imported-value, checked-imported-classes, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, collect-nominal-rows, context-add-total, context-native-transitions, context-with-import-indexes, context-with-native-transitions, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, imported-runtime-class-kinds, indexed-clauses, insert-binding-trie, json-length, json-rows, method-slot-valid, native-transition-instance, prepare-import-syntax, prepare-instance-syntax, prepare-interface-nominal-plan, qualify-foreign-type, reg-trie-insert, register-foreign, register-imported-core-value, register-total-value, reverse-prepend, source-instance-nominals, source-native-transition-contracts, split-body-context, stage-generated-context, typed-class
+export NominalStep, add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-refinements, check-imported-value, checked-imported-classes, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, collect-nominal-rows, context-add-total, context-native-transitions, context-with-import-indexes, context-with-native-transitions, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, imported-runtime-class-kinds, indexed-clauses, json-length, json-rows, method-slot-valid, native-transition-instance, prepare-import-syntax, prepare-instance-syntax, prepare-interface-nominal-plan, qualify-foreign-type, register-foreign, register-imported-core-value, register-total-value, reverse-prepend, source-instance-nominals, source-native-transition-contracts, split-body-context, stage-generated-context, typed-class
 
 ctor-field-pdks: TypeContext -> TypeExpr -> PromotedDataKind
 ctor-field-pdks kinds ty = case ty of
@@ -471,53 +472,17 @@ collect-family-metadata ds kinds st =
 -- tree gives the binding at that position. The entry seals what is below
 -- it: `invalidate-proof-bindings` stops there and every other walk either
 -- stops or reads, so the tree built at the seal is the list.
-#[diverges]
-reg-trie-insert: Nat -> CheckedBinding -> CheckedBinding -> CheckedBinding
-reg-trie-insert key binding trie = case trie of
-  MkRegNode value zero one -> if key == 0 then MkRegNode binding zero one
-    else if key % 2 == 0 then MkRegNode value (reg-trie-insert (key / 2) binding zero) one
-    else MkRegNode value zero (reg-trie-insert (key / 2) binding one)
-  other -> if key == 0 then MkRegNode binding MkRegistrationMissing MkRegistrationMissing
-    else if key % 2 == 0 then MkRegNode MkRegistrationMissing (reg-trie-insert (key / 2) binding MkRegistrationMissing) MkRegistrationMissing
-    else MkRegNode MkRegistrationMissing MkRegistrationMissing (reg-trie-insert (key / 2) binding MkRegistrationMissing)
-#[diverges]
-binding-tree: Nat -> List CheckedBinding -> (CheckedBinding, List CheckedBinding)
-binding-tree count env =
-  if count <= 1 then (case env of
-    b : rest -> (b, rest)
-    -- An empty environment has an empty name index, so nothing asks.
-    [] -> (MkSyntaxBinding "", []))
-  else let half = count / 2 in
-    (case binding-tree half env of
-      (left, after) -> (case binding-tree (half + count % 2) after of
-        (right, remaining) -> (MkBindingIndex half left right, remaining)))
-binding-count: List CheckedBinding -> Nat -> Nat
-binding-count env count = case env of [] -> count; b : rest -> binding-count rest (count + 1)
-binding-index: List CheckedBinding -> CheckedBinding
-binding-index env = case binding-tree (binding-count env 0) env of (index, remaining) -> index
 reverse-prepend: List CheckedBinding -> List CheckedBinding -> List CheckedBinding
-reverse-prepend rev acc = case rev of
-  [] -> acc
-  b : rest -> reverse-prepend rest (b : acc)
-insert-binding-trie: List CheckedBinding -> HashMap String Nat -> Nat -> CheckedBinding -> (HashMap String Nat, CheckedBinding)
-insert-binding-trie bindings names count trie = case bindings of
-  [] -> (names, MkBindingTrie count trie)
-  b : rest ->
-    let key = checked-name b in
-    let next-names = if key == "" then names else hash-map-insert key count names in
-    insert-binding-trie rest next-names (count + 1) (reg-trie-insert count b trie)
-split-body-context: List CheckedBinding -> List CheckedBinding -> (List CheckedBinding, Option (HashMap String Nat, (Nat, (CheckedBinding, List CheckedBinding))))
+reverse-prepend rev acc = foldl (\xs b -> b : xs) acc rev
+
+split-body-context: List CheckedBinding -> List CheckedBinding -> (List CheckedBinding, Option (BindingTable, List CheckedBinding))
 split-body-context env prefix-rev = case env of
   [] -> (prefix-rev, None)
-  (MkBodyContext ctx names index cache) : rest -> (case index of
-    MkBindingTrie count trie -> (prefix-rev, Some (names, (count, (trie, rest))))
-    other -> (reverse-prepend rest prefix-rev, None))
+  (MkBodyContext _ _ table _) : rest -> (prefix-rev, Some (table, rest))
   b : rest -> split-body-context rest (b : prefix-rev)
+
 prefix-has-body-binding: List CheckedBinding -> Bool
-prefix-has-body-binding bindings = case bindings of
-  [] -> False
-  (MkBodyBinding _) : rest -> True
-  other : rest -> prefix-has-body-binding rest
+prefix-has-body-binding = any (\b -> case b of MkBodyBinding _ -> True; _ -> False)
 add-binding: Span -> String -> Scheme -> String -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 add-binding sp name sc role env st = case lookup-binding name env of
   Some prior -> (env, add-error sp (if role == "value" && checked-role prior == "value" then

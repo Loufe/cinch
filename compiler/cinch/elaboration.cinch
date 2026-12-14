@@ -36,21 +36,31 @@ import cinch/report (Diagnostic)
 import cinch/document
 import text/lex (Span)
 import algebra/semigroup
+import category/foldable (Foldable, all, any, elem, foldl, foldr)
+import cinch/soa/table (index-by)
 import data/array
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-length, arraylist-get, arraylist-push
+)
+import data/hash-map (
+  HashMap, hash-map-empty, hash-map-insert, hash-map-lookup,
+  hash-map-insert-str, hash-map-lookup-str
+)
 import cinch/target (TargetProfile)
 import cinch/mutation-core (CheckedMutationLaw, MutationGlobal, defining-identity)
 import cinch/closed-mutation (ClosedMutationQuote)
 import cinch/native-primitive (checked-native-primitive)
 
-export CheckedBinding, CheckedRewrite, ConditionalOrigin, ConstructorFamilies, DataFamilyInfo, Elaboration
-export EnvCache, FamilyContext, FamilyIndex, ImportedMethod, MkBindingIndex, MkBindingTrie, MkBodyBinding
+export BindingTable, CheckedBinding, CheckedRewrite, ConditionalOrigin, ConstructorFamilies, DataFamilyInfo, Elaboration
+export EnvCache, FamilyContext, FamilyIndex, ImportedMethod, MkBodyBinding
 export MkBodyContext, MkBvContext, MkCapabilityBinding, MkCheckedBinding, MkCheckedBodies
 export MkConditionalBinding, MkErasedBinding, MkForeignBinding, MkForeignExport, MkGivenBinding
 export MkIntrinsicBinding, MkLocalBinding, MkMemoBinding, MkMethodBinding, MkOverloadBinding, MkProofBinding
-export MkProofDefinition, MkRefinedLocal, MkRegNode, MkRegistrationLookup, MkRegistrationMissing
+export MkProofDefinition, MkRefinedLocal, MkRegistrationLookup
 export MkSimpLemma, MkSyntaxBinding, MkValueBinding, MutationState, PDKArg, PDKData, PDKEnd, PDKList, PDKNat
-export PDKString, PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind, SourceMethod, TemporalRow
+export PDKString, PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind, SealedBinding, SourceMethod, TemporalRow
+export binding-table-empty, binding-table-extend, binding-table-from-list, binding-table-len
+export binding-table-lookup, binding-table-push, binding-table-slots
 export checked-body-binding, checked-c-export, checked-c-exports, checked-conditional-target
 export checked-foreign-plan, checked-guarded-binding, checked-intrinsic-symbol, checked-method-matches
 export checked-name, checked-primitive-implementation, checked-role, checked-scheme, conditional-role
@@ -132,6 +142,40 @@ data ConditionalOrigin
   | SourceMethod: Bool -> ConditionalOrigin
 conditional-role: ConditionalOrigin -> String
 conditional-role origin = case origin of ImportedMethod -> "external"; SourceMethod flag -> "value"
+-- | Non-recursive payload stored densely inside a flat SoA `BindingTable`.
+-- Keeping `SealedBinding` non-recursive eliminates the nested binary tries
+-- (`MkBindingIndex`/`MkBindingTrie`/`MkRegNode`) previously needed to satisfy
+-- strict positivity, giving O(1) `ArrayList` indexing and O(1) COW appends.
+data SealedBinding
+  | SBChecked: String -> Scheme -> String -> SealedBinding
+  | SBForeignExport: String -> ForeignPlan -> SealedBinding
+  | SBForeign: String -> Scheme -> ForeignPlan -> SealedBinding
+  | SBBody: BodyBinding -> SealedBinding
+  | SBCheckedBodies: ProofScope -> SealedBinding
+  | SBProofDefinition: CoreDefinition -> SealedBinding
+  | SBMethod: String -> Scheme -> String -> Nat -> SealedBinding
+  | SBConditional: ConditionalOrigin -> String -> String -> Nat -> String -> UType -> Scheme -> Option GuardedBinding -> SealedBinding
+  | SBGiven: String -> UType -> String -> SealedBinding
+  | SBLocal: String -> Scheme -> Nat -> Nat -> SealedBinding
+  | SBRefinedLocal: String -> UType -> UType -> Nat -> Nat -> SealedBinding
+  | SBMemo: String -> UType -> Nat -> SealedBinding
+  | SBValue: String -> Scheme -> Nat -> Nat -> UType -> SealedBinding
+  | SBIntrinsic: String -> Scheme -> String -> SealedBinding
+  | SBProof: Span -> Option Span -> Proposition -> SealedBinding
+  | SBErased: String -> UType -> Nat -> Span -> Option Span -> SealedBinding
+  | SBOverload: String -> List String -> SealedBinding
+  | SBSyntax: String -> SealedBinding
+  | SBCapability: String -> SealedBinding
+  | SBBvContext: Nat -> List SpecDef -> List SpecRecordDef -> List (String, String) -> SealedBinding
+  | SBSimpLemma: String -> Bool -> Scheme -> SealedBinding
+
+-- | Flat Structure-of-Arrays binding index: O(1) string-hash slot table paired
+-- with a contiguous COW `ArrayList SealedBinding` column (100% `Share`-safe).
+data BindingTable = {
+  slots: HashMap String U64,
+  entries: ArrayList SealedBinding,
+}
+
 data CheckedBinding
   | MkCheckedBinding: String -> Scheme -> String -> CheckedBinding
   | MkForeignExport: String -> ForeignPlan -> CheckedBinding
@@ -139,27 +183,11 @@ data CheckedBinding
   | MkBodyBinding: BodyBinding -> CheckedBinding
   | MkCheckedBodies: ProofScope -> CheckedBinding
   | MkProofDefinition: CoreDefinition -> CheckedBinding
-  -- The module environment's cache entry: the checked body contracts, the
-  -- position of each name's first binding in the rest of the list, the
-  -- rest of the list as a balanced tree, and the projections above. A
-  -- binding cannot live in the map directly: a recursive occurrence nested
-  -- inside another type constructor is outside the positivity discipline.
-  -- So the map gives a position and the tree, which is built from this
-  -- family's own constructor, turns the position into the binding in a
-  -- number of steps logarithmic in the module rather than linear in it.
-  | MkBodyContext: BodyBindings -> HashMap String Nat -> CheckedBinding -> EnvCache -> CheckedBinding
-  -- An interior node of that tree: the number of bindings under the left
-  -- branch, then the two branches. A leaf is the binding itself. A node
-  -- lives only under a cache entry and is never an element of an
-  -- environment.
-  | MkBindingIndex: Nat -> CheckedBinding -> CheckedBinding -> CheckedBinding
-  | MkBindingTrie: Nat -> CheckedBinding -> CheckedBinding
-  -- Temporary lookup boundary used only while adding a declaration's
-  -- bindings. Pure algebraic data (name -> slot index + binary trie over
-  -- slots) so `CheckedBinding` and `Elaboration` satisfy `Share`.
-  | MkRegistrationLookup: HashMap String Nat -> CheckedBinding -> CheckedBinding
-  | MkRegNode: CheckedBinding -> CheckedBinding -> CheckedBinding -> CheckedBinding
-  | MkRegistrationMissing: CheckedBinding
+  -- Module environment seal: checked body contracts, name->slot index,
+  -- flat SoA `BindingTable`, and cached environment projections.
+  | MkBodyContext: BodyBindings -> HashMap String U64 -> BindingTable -> EnvCache -> CheckedBinding
+  -- Registration lookup boundary backed directly by a flat SoA `BindingTable`.
+  | MkRegistrationLookup: BindingTable -> CheckedBinding
   | MkMethodBinding: String -> Scheme -> String -> Nat -> CheckedBinding
   | MkConditionalBinding: ConditionalOrigin -> String -> String -> Nat -> String -> UType -> Scheme -> Option GuardedBinding -> CheckedBinding
   | MkGivenBinding: String -> UType -> String -> CheckedBinding
@@ -177,12 +205,103 @@ data CheckedBinding
   | MkCapabilityBinding: String -> CheckedBinding
   | MkBvContext: Nat -> List SpecDef -> List SpecRecordDef -> List (String, String) -> CheckedBinding
   | MkSimpLemma: String -> Bool -> Scheme -> CheckedBinding
+
+seal-binding: CheckedBinding -> Option SealedBinding
+seal-binding b = case b of
+  MkCheckedBinding n sc r -> Some (SBChecked n sc r)
+  MkForeignExport n p -> Some (SBForeignExport n p)
+  MkForeignBinding n sc p -> Some (SBForeign n sc p)
+  MkBodyBinding body -> Some (SBBody body)
+  MkCheckedBodies ctx -> Some (SBCheckedBodies ctx)
+  MkProofDefinition def -> Some (SBProofDefinition def)
+  MkMethodBinding n sc o sl -> Some (SBMethod n sc o sl)
+  MkConditionalBinding orig n o sl d h sc g -> Some (SBConditional orig n o sl d h sc g)
+  MkGivenBinding n ty sym -> Some (SBGiven n ty sym)
+  MkLocalBinding n sc id lev -> Some (SBLocal n sc id lev)
+  MkRefinedLocal n orig ref id lev -> Some (SBRefinedLocal n orig ref id lev)
+  MkMemoBinding n ty id -> Some (SBMemo n ty id)
+  MkValueBinding n sc id lev val -> Some (SBValue n sc id lev val)
+  MkIntrinsicBinding n sc sym -> Some (SBIntrinsic n sc sym)
+  MkProofBinding orig inv claim -> Some (SBProof orig inv claim)
+  MkErasedBinding n pred id orig inv -> Some (SBErased n pred id orig inv)
+  MkOverloadBinding n cs -> Some (SBOverload n cs)
+  MkSyntaxBinding n -> Some (SBSyntax n)
+  MkCapabilityBinding n -> Some (SBCapability n)
+  MkBvContext wb defs recs cache -> Some (SBBvContext wb defs recs cache)
+  MkSimpLemma n is-simp sc -> Some (SBSimpLemma n is-simp sc)
+  MkBodyContext _ _ _ _ -> None
+  MkRegistrationLookup _ -> None
+
+unseal-binding: SealedBinding -> CheckedBinding
+unseal-binding sb = case sb of
+  SBChecked n sc r -> MkCheckedBinding n sc r
+  SBForeignExport n p -> MkForeignExport n p
+  SBForeign n sc p -> MkForeignBinding n sc p
+  SBBody body -> MkBodyBinding body
+  SBCheckedBodies ctx -> MkCheckedBodies ctx
+  SBProofDefinition def -> MkProofDefinition def
+  SBMethod n sc o sl -> MkMethodBinding n sc o sl
+  SBConditional orig n o sl d h sc g -> MkConditionalBinding orig n o sl d h sc g
+  SBGiven n ty sym -> MkGivenBinding n ty sym
+  SBLocal n sc id lev -> MkLocalBinding n sc id lev
+  SBRefinedLocal n orig ref id lev -> MkRefinedLocal n orig ref id lev
+  SBMemo n ty id -> MkMemoBinding n ty id
+  SBValue n sc id lev val -> MkValueBinding n sc id lev val
+  SBIntrinsic n sc sym -> MkIntrinsicBinding n sc sym
+  SBProof orig inv claim -> MkProofBinding orig inv claim
+  SBErased n pred id orig inv -> MkErasedBinding n pred id orig inv
+  SBOverload n cs -> MkOverloadBinding n cs
+  SBSyntax n -> MkSyntaxBinding n
+  SBCapability n -> MkCapabilityBinding n
+  SBBvContext wb defs recs cache -> MkBvContext wb defs recs cache
+  SBSimpLemma n is-simp sc -> MkSimpLemma n is-simp sc
+
+binding-table-empty: BindingTable
+binding-table-empty = BindingTable {
+  slots = hash-map-empty,
+  entries = arraylist-empty,
+}
+
+binding-table-len: BindingTable -> U64
+binding-table-len tbl = arraylist-length tbl.entries
+
+binding-table-slots: BindingTable -> HashMap String U64
+binding-table-slots tbl = tbl.slots
+
+-- | Amortized O(1) COW push of a binding into the flat SoA `BindingTable`.
+-- Later pushes shadow earlier bindings of the same name.
+binding-table-push: CheckedBinding -> BindingTable -> BindingTable
+binding-table-push b tbl = case seal-binding b of
+  None -> tbl
+  Some sb ->
+    let
+      slot = arraylist-length tbl.entries
+      key = checked-name b
+      next-slots = if key == "" then tbl.slots else hash-map-insert-str key slot tbl.slots
+    in BindingTable { slots = next-slots, entries = arraylist-push tbl.entries sb }
+
+-- | Append a list of bindings (oldest-first) into an existing `BindingTable`.
+binding-table-extend: List CheckedBinding -> BindingTable -> BindingTable
+binding-table-extend bs tbl = foldl (\acc b -> binding-table-push b acc) tbl bs
+
+-- | Index a front-most-shadows binding list into a flat `BindingTable`.
+binding-table-from-list: List CheckedBinding -> BindingTable
+binding-table-from-list bs = foldr binding-table-push binding-table-empty bs
+
+-- | O(1) lookup: one string hash probe + one contiguous array read.
+binding-table-lookup: String -> BindingTable -> Option CheckedBinding
+binding-table-lookup name tbl = case hash-map-lookup-str name tbl.slots of
+  None -> None
+  Some slot -> case arraylist-get tbl.entries slot of
+    None -> None
+    Some sb -> Some (unseal-binding sb)
+
 checked-name: CheckedBinding -> String
-checked-name b = case b of MkProofDefinition definition -> definition.name; MkCheckedBodies context -> ""; MkBodyContext context names index cache -> ""; MkBindingIndex half left right -> ""; MkBindingTrie count trie -> ""; MkRegistrationLookup names trie -> ""; MkRegNode value zero one -> ""; MkRegistrationMissing -> ""; MkBodyBinding binding -> binding-name binding; MkCheckedBinding name sc role -> name; MkForeignExport name plan -> ""; MkForeignBinding name sc plan -> name; MkMethodBinding name sc owner slot -> name; MkConditionalBinding origin name owner slot dictionary head sc guarded -> name; MkGivenBinding name ty symbol -> name; MkLocalBinding name sc id level -> name; MkRefinedLocal name orig ref id level -> name; MkMemoBinding name ty id -> name; MkValueBinding name sc id level value -> name; MkIntrinsicBinding name sc symbol -> name; MkProofBinding origin invalidated claim -> ""; MkErasedBinding name predicate id origin invalidated -> name; MkOverloadBinding name candidates -> name; MkSyntaxBinding name -> name; MkCapabilityBinding name -> ""; MkBvContext wb defs recs cache -> ""; MkSimpLemma name is-simp sc -> ""
+checked-name b = case b of MkProofDefinition definition -> definition.name; MkCheckedBodies context -> ""; MkBodyContext context names table cache -> ""; MkRegistrationLookup table -> ""; MkBodyBinding binding -> binding-name binding; MkCheckedBinding name sc role -> name; MkForeignExport name plan -> ""; MkForeignBinding name sc plan -> name; MkMethodBinding name sc owner slot -> name; MkConditionalBinding origin name owner slot dictionary head sc guarded -> name; MkGivenBinding name ty symbol -> name; MkLocalBinding name sc id level -> name; MkRefinedLocal name orig ref id level -> name; MkMemoBinding name ty id -> name; MkValueBinding name sc id level value -> name; MkIntrinsicBinding name sc symbol -> name; MkProofBinding origin invalidated claim -> ""; MkErasedBinding name predicate id origin invalidated -> name; MkOverloadBinding name candidates -> name; MkSyntaxBinding name -> name; MkCapabilityBinding name -> ""; MkBvContext wb defs recs cache -> ""; MkSimpLemma name is-simp sc -> ""
 checked-scheme: CheckedBinding -> Scheme
-checked-scheme b = case b of MkProofDefinition definition -> definition.scheme; MkCheckedBodies context -> mono UError; MkBodyContext context names index cache -> mono UError; MkBindingIndex half left right -> mono UError; MkBindingTrie count trie -> mono UError; MkRegistrationLookup names trie -> mono UError; MkRegNode value zero one -> mono UError; MkRegistrationMissing -> mono UError; MkBodyBinding binding -> binding-scheme binding; MkCheckedBinding name sc role -> sc; MkForeignExport name plan -> mono UError; MkForeignBinding name sc plan -> sc; MkMethodBinding name sc owner slot -> sc; MkConditionalBinding origin name owner slot dictionary head sc guarded -> sc; MkGivenBinding name ty symbol -> mono ty; MkLocalBinding name sc id level -> sc; MkRefinedLocal name orig ref id level -> mono ref; MkMemoBinding name ty id -> mono ty; MkValueBinding name sc id level value -> sc; MkIntrinsicBinding name sc symbol -> sc; MkProofBinding origin invalidated claim -> mono UError; MkErasedBinding name predicate id origin invalidated -> mono predicate; MkOverloadBinding name candidates -> mono UError; MkSyntaxBinding name -> mono UError; MkCapabilityBinding name -> mono UError; MkBvContext wb defs recs cache -> mono UError; MkSimpLemma name is-simp sc -> sc
+checked-scheme b = case b of MkProofDefinition definition -> definition.scheme; MkCheckedBodies context -> mono UError; MkBodyContext context names table cache -> mono UError; MkRegistrationLookup table -> mono UError; MkBodyBinding binding -> binding-scheme binding; MkCheckedBinding name sc role -> sc; MkForeignExport name plan -> mono UError; MkForeignBinding name sc plan -> sc; MkMethodBinding name sc owner slot -> sc; MkConditionalBinding origin name owner slot dictionary head sc guarded -> sc; MkGivenBinding name ty symbol -> mono ty; MkLocalBinding name sc id level -> sc; MkRefinedLocal name orig ref id level -> mono ref; MkMemoBinding name ty id -> mono ty; MkValueBinding name sc id level value -> sc; MkIntrinsicBinding name sc symbol -> sc; MkProofBinding origin invalidated claim -> mono UError; MkErasedBinding name predicate id origin invalidated -> mono predicate; MkOverloadBinding name candidates -> mono UError; MkSyntaxBinding name -> mono UError; MkCapabilityBinding name -> mono UError; MkBvContext wb defs recs cache -> mono UError; MkSimpLemma name is-simp sc -> sc
 checked-role: CheckedBinding -> String
-checked-role b = case b of MkProofDefinition definition -> "closed-proof"; MkCheckedBodies context -> "checked-bodies"; MkBodyContext context names index cache -> "body-context"; MkBindingIndex half left right -> "binding-index"; MkBindingTrie count trie -> "binding-trie"; MkRegistrationLookup names trie -> "registration-lookup"; MkRegNode value zero one -> "registration-node"; MkRegistrationMissing -> "registration-missing"; MkBodyBinding binding -> binding-role binding; MkCheckedBinding name sc role -> role; MkForeignExport name plan -> "foreign-export"; MkForeignBinding name sc plan -> "foreign"; MkMethodBinding name sc owner slot -> "method"; MkConditionalBinding origin name owner slot dictionary head sc guarded -> conditional-role origin; MkGivenBinding name ty symbol -> "dictionary"; MkLocalBinding name sc id level -> "local"; MkRefinedLocal name orig ref id level -> "local"; MkMemoBinding name ty id -> "local"; MkValueBinding name sc id level value -> "local"; MkIntrinsicBinding name sc symbol -> "intrinsic"; MkProofBinding origin invalidated claim -> "proof"; MkErasedBinding name predicate id origin invalidated -> "erased-proof"; MkOverloadBinding name candidates -> "overload"; MkSyntaxBinding name -> "builtin-syntax"; MkCapabilityBinding name -> "capability"; MkBvContext wb defs recs cache -> "bv-context"; MkSimpLemma name is-simp sc -> "simp-lemma"
+checked-role b = case b of MkProofDefinition definition -> "closed-proof"; MkCheckedBodies context -> "checked-bodies"; MkBodyContext context names table cache -> "body-context"; MkRegistrationLookup table -> "registration-lookup"; MkBodyBinding binding -> binding-role binding; MkCheckedBinding name sc role -> role; MkForeignExport name plan -> "foreign-export"; MkForeignBinding name sc plan -> "foreign"; MkMethodBinding name sc owner slot -> "method"; MkConditionalBinding origin name owner slot dictionary head sc guarded -> conditional-role origin; MkGivenBinding name ty symbol -> "dictionary"; MkLocalBinding name sc id level -> "local"; MkRefinedLocal name orig ref id level -> "local"; MkMemoBinding name ty id -> "local"; MkValueBinding name sc id level value -> "local"; MkIntrinsicBinding name sc symbol -> "intrinsic"; MkProofBinding origin invalidated claim -> "proof"; MkErasedBinding name predicate id origin invalidated -> "erased-proof"; MkOverloadBinding name candidates -> "overload"; MkSyntaxBinding name -> "builtin-syntax"; MkCapabilityBinding name -> "capability"; MkBvContext wb defs recs cache -> "bv-context"; MkSimpLemma name is-simp sc -> "simp-lemma"
 -- Retain the declaring instance/slot for backend authorization. This
 -- does not introduce a source binding for the private implementation.
 checked-conditional-target: CheckedBinding -> Option (String, String, Nat)
@@ -332,10 +451,8 @@ closed-elaboration-definitions: Option TargetProfile -> List TypeFamilyRuleSet -
 closed-elaboration-definitions profile families promoted bodies guards effects datas primitives definitions =
   closed-elaboration-definitions-with-sources families promoted bodies guards effects (total-core-sources-with-declarations profile definitions datas primitives) definitions
 closed-elaboration-definitions-with-sources: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> TotalCoreSources -> List CoreDefinition -> Bool
-closed-elaboration-definitions-with-sources families promoted bodies guards effects sources definitions = case definitions of
-  [] -> True
-  definition : rest -> core-definition-checked-contracts-closed-with-sources families promoted bodies guards effects sources definition
-    && closed-elaboration-definitions-with-sources families promoted bodies guards effects sources rest
+closed-elaboration-definitions-with-sources families promoted bodies guards effects sources =
+  all (core-definition-checked-contracts-closed-with-sources families promoted bodies guards effects sources)
 
 -- Portable AST/interface representation retains explicit assumptions.
 -- This is distinct from the strict proof/body authority above.
@@ -346,10 +463,8 @@ elaboration-typed-contracts-representable result = case elaboration-core-sources
       (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (Some sources) (result.source-core)
   None -> False
 represented-elaboration-definitions: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> Option TotalCoreSources -> List CoreDefinition -> Bool
-represented-elaboration-definitions families promoted bodies guards effects sources definitions = case definitions of
-  [] -> True
-  definition : rest -> core-definition-typed-contracts-closed families promoted bodies guards effects sources definition
-    && represented-elaboration-definitions families promoted bodies guards effects sources rest
+represented-elaboration-definitions families promoted bodies guards effects sources =
+  all (core-definition-typed-contracts-closed families promoted bodies guards effects sources)
 
 -- Only a successful elaboration exposes its defining declarations.
 -- Interface provenance comes from these resolved, checked definitions.
@@ -383,37 +498,22 @@ elaboration-promoted-fns e = case e.errors of [] -> (e.fams).pfs; other -> []
 
 zero: Span
 zero = Span 0 0 1 1
+
 has: String -> List String -> Bool
-has name names = case names of [] -> False; n : rest -> name == n || has name rest
+has = elem
+
 primitive-type: String -> UType
 primitive-type name = UCon (if name == "()" then "Unit" else name) KType
+
 lookup-binding: String -> List CheckedBinding -> Option CheckedBinding
 lookup-binding name env = case env of
   [] -> None
-  (MkRegistrationLookup names trie) : rest -> (case hash-map-lookup name names of
-    None -> None
-    Some slot -> case reg-trie-lookup slot trie of
-      MkRegistrationMissing -> None
-      found -> Some found)
-  b : rest -> if name == checked-name b then Some b else case b of
-    MkBodyContext context names index cache -> (case hash-map-lookup name names of
-      None -> None
-      Some position -> binding-at index position)
-    other -> lookup-binding name rest
-reg-trie-lookup: Nat -> CheckedBinding -> CheckedBinding
-reg-trie-lookup key trie = case trie of
-  MkRegNode value zero one -> if key == 0 then value else if key % 2 == 0 then reg-trie-lookup (key / 2) zero else reg-trie-lookup (key / 2) one
-  other -> MkRegistrationMissing
-binding-at: CheckedBinding -> Nat -> Option CheckedBinding
-binding-at index position = case index of
-  MkBindingIndex half left right -> if half <= position then binding-at right (position - half) else binding-at left position
-  MkBindingTrie count trie -> (case reg-trie-lookup position trie of
-    MkRegistrationMissing -> None
-    found -> Some found)
-  leaf -> if position == 0 then Some leaf else None
--- The balanced tree over the first `count` bindings of `env`, and the
--- bindings after them. Splitting the count rather than the list keeps the
--- build one pass.
+  (MkRegistrationLookup table) : _ -> binding-table-lookup name table
+  b : rest ->
+    if name == checked-name b then Some b
+    else case b of
+      MkBodyContext _ _ table _ -> binding-table-lookup name table
+      other -> lookup-binding name rest
 source-class-default-symbol: CoreClass -> CoreClassMethod -> String
 source-class-default-symbol description member = string-concat-all ["#class-default:", description.name, ":", class-method-name member]
 source-class-default-clauses: CoreClass -> CoreClassMethod -> List Decl -> Option (List (List Pat, Expr))
@@ -503,9 +603,8 @@ widening-result-matches sp input output result = if same-type result output then
   other -> False
 -- | Preserve every scalar operand and the exact result nominal in its checked arrow spine.
 scalar-intrinsic-arrows: List ScalarShape -> UType -> UType
-scalar-intrinsic-arrows arguments result = case arguments of
-  [] -> result
-  first : rest -> UFun (primitive-type (first.shape-name)) (scalar-intrinsic-arrows rest result)
+scalar-intrinsic-arrows arguments result =
+  foldr (\first acc -> UFun (primitive-type (first: ScalarShape).shape-name) acc) result arguments
 -- | Admit a pure canonical scalar intrinsic only after checking its complete nominal scheme and ABI metadata.
 env-body-context: List CheckedBinding -> BodyBindings
 env-body-context env = case env of
@@ -525,9 +624,7 @@ family-ctors name (ConstructorFamilies table) = hash-map-lookup name table
 -- constructor's fixed indices. Branch checking still performs the actual
 -- unification; its local equalities cannot justify dropping other branches.
 has-definition: String -> List Decl -> Bool
-has-definition name ds = case ds of
-  [] -> False
-  d : rest -> case definition-name d of Some n -> name == n || has-definition name rest; None -> has-definition name rest
+has-definition name = any (\d -> case definition-name d of Some n -> name == n; None -> False)
 definition-name: Decl -> Option String
 definition-name d = case d of DFun s name cs -> Some name; other -> None
 declaration-clauses: String -> Decl -> List (List Pat, Expr)
@@ -576,10 +673,7 @@ guarded-annotation syntax = case syntax of
   TUsing sp bounds body -> proof-bounds-present bounds
   other -> False
 guarded-members: List Decl -> Bool
-guarded-members declarations = case declarations of
-  (DSig sp name syntax) : rest -> guarded-annotation syntax || guarded-members rest
-  other : rest -> guarded-members rest
-  [] -> False
+guarded-members = any (\d -> case d of DSig _ _ syntax -> guarded-annotation syntax; _ -> False)
 source-method-symbol: String -> String -> String
 source-method-symbol identity member = interface-global (string-concat-all [identity, ".", member])
 -- Conditional implementations are ordinary private functions. There is

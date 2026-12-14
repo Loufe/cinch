@@ -10,11 +10,15 @@ import cinch/contracts (PreparedExternals)
 import text/lex (Span)
 import text/scan (string-starts-with, string-ends-with, string-contains, string-drop, string-take, string-strip, string-split-on, string-join)
 import cinch/document
+import category/foldable (elem, find, foldl, foldr)
+import cinch/soa/table (index-by, index-by-into)
 import data/array (array-from-list, array-get)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (map)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
 import algebra/semigroup
+import relation/eq (Eq)
 
 export Binding, BindingRows, CallerScope, CallerScopes, LexicalScope, NoCaller, PreparedDeclarations, Scoped, View, Visible
 export annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former
@@ -34,6 +38,10 @@ data Binding = {
   symbol: String,
 
 }
+
+instance Eq_Binding: Eq Binding
+  (==) a b = a.name == b.name && a.owner == b.owner && a.symbol == b.symbol
+  (/=) a b = not (a == b)
 -- Imported path, visible qualifier, alias-only, selected surface.
 data View = {
   s: Span,
@@ -67,9 +75,7 @@ fail: Span -> String -> List Diagnostic
 fail sp text = [Diagnostic "bootstrap.resolve" sp text]
 
 has-name: String -> List String -> Bool
-has-name name names = case names of
-  [] -> False
-  n : rest -> name == n || has-name name rest
+has-name = elem
 
 resolve-tactic-lemma-item: Span -> Visible -> List String -> String -> String
 resolve-tactic-lemma-item sp visible locals raw =
@@ -82,9 +88,7 @@ resolve-tactic-lemma-item sp visible locals raw =
   if rev then "<-" <> resolved else resolved
 
 resolve-tactic-lemma-items: Span -> Visible -> List String -> List String -> List String
-resolve-tactic-lemma-items sp visible locals items = case items of
-  [] -> []
-  first : rest -> (resolve-tactic-lemma-item sp visible locals first) : (resolve-tactic-lemma-items sp visible locals rest)
+resolve-tactic-lemma-items sp visible locals = map (resolve-tactic-lemma-item sp visible locals)
 
 resolve-nat-to-u64: Nat -> U64
 resolve-nat-to-u64 n = case checked-nat-to-i64 n of
@@ -110,9 +114,7 @@ resolve-tactic-step sp visible locals raw =
   else s
 
 resolve-tactic-steps: Span -> Visible -> List String -> List String -> List String
-resolve-tactic-steps sp visible locals steps = case steps of
-  [] -> []
-  first : rest -> (resolve-tactic-step sp visible locals first) : (resolve-tactic-steps sp visible locals rest)
+resolve-tactic-steps sp visible locals = map (resolve-tactic-step sp visible locals)
 
 resolve-tactic-plan: Span -> Visible -> List String -> String -> String
 resolve-tactic-plan sp visible locals plan =
@@ -123,10 +125,7 @@ resolve-tactic-plan sp visible locals plan =
     string-join " " (resolve-tactic-steps sp visible locals (string-split-on " " plan))
 
 lookup-binding: String -> List Binding -> Option Binding
-lookup-binding name entries = case entries of
-  [] -> None
-  b : rest -> case b of
-    Binding visible owner symbol -> if name == visible then Some b else lookup-binding name rest
+lookup-binding name = find (\(Binding visible _ _) -> name == visible)
 
 -- A module's visible surface during renaming: the ordered list the passes
 -- carry for shadowing order, and a name index so reaching a binding is one
@@ -151,9 +150,7 @@ data Visible = {
 
 }
 binding-index: List Binding -> HashMap String Binding
-binding-index entries = case entries of
-  [] -> hash-map-empty
-  binding : rest -> hash-map-insert (binding.name) binding (binding-index rest)
+binding-index = index-by (\(Binding n _ _) -> n)
 
 visible-lookup: String -> Visible -> Option Binding
 visible-lookup name entries = case entries of
@@ -169,14 +166,10 @@ visible-scopes: Visible -> HashMap String Scoped
 visible-scopes entries = case entries of Visible _ _ _ scopes -> scopes
 
 kernel-bindings: List (String, String) -> List Binding
-kernel-bindings entries = case entries of
-  [] -> []
-  (name, symbol) : rest -> (Binding name "<builtin>" symbol) : (kernel-bindings rest)
+kernel-bindings = map (\(name, symbol) -> Binding name "<builtin>" symbol)
 
 scope-index: List Scoped -> HashMap String Scoped -> HashMap String Scoped
-scope-index scopes indexed = case scopes of
-  [] -> indexed
-  scope : rest -> scope-index rest (hash-map-insert (scope.name) scope indexed)
+scope-index scopes indexed = foldl (\acc sc -> hash-map-insert (sc: Scoped).name sc acc) indexed scopes
 
 -- The identity spelling (cinch/nominal.encode-identity): plain
 -- identifier characters are themselves and everything else, including the
@@ -197,9 +190,7 @@ short-chars chars acc = case chars of
   c : rest -> if char-code c == 46 || char-code c == 47 then short-chars rest [] else short-chars rest (c : acc)
 
 qualify: String -> List Binding -> List Binding
-qualify prefix entries = case entries of
-  [] -> []
-  (Binding name owner symbol) : rest -> (Binding (cat [prefix, "/", name]) owner symbol) : (qualify prefix rest)
+qualify prefix = map (\(Binding name owner symbol) -> Binding (cat [prefix, "/", name]) owner symbol)
 
 -- A module's signature and equations name the same binding. Duplicate
 -- declarations stay in the body for the checker to diagnose.
@@ -252,9 +243,7 @@ same-declaration left right = left.symbol == right.symbol
   && (not (macro-binding left) || left.owner == right.owner)
 
 select-phase: Bool -> List Binding -> List Binding
-select-phase macros bindings = case bindings of
-  [] -> []
-  first : rest -> if macro-binding first == macros then first : (select-phase macros rest) else select-phase macros rest
+select-phase macros = foldr (\b acc -> if macro-binding b == macros then b : acc else acc) []
 
 #[diverges]
 declares-macros: List Decl -> Bool

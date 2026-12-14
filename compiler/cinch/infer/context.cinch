@@ -33,8 +33,11 @@ import text/lex (Span)
 import text/parse (Parsed)
 import algebra/semigroup
 import algebra/monoid (Monoid, mempty)
+import category/foldable (any, foldr)
+import cinch/soa/table (index-by-into)
 import data/array
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (map, lookup)
 import cinch/elaboration (CheckedBinding)
 import cinch/elaboration (FamilyContext, FamilyIndex, MkBodyBinding)
 import cinch/elaboration (MkBodyContext, MkCheckedBodies)
@@ -82,31 +85,23 @@ empty-family-context = FamilyContext [] [] [] [] [] [] empty-family-index
 starts-with-dollar-under: String -> Bool
 starts-with-dollar-under s = ge-i64 (string-compare s "$_") 0 && lt-i64 (string-compare s "$`") 0
 index-tfs-list: List TypeFamilyRuleSet -> HashMap String TypeFamilyRuleSet -> HashMap String TypeFamilyRuleSet
-index-tfs-list xs acc = case xs of
-  [] -> acc
-  fs : rest -> hash-map-insert (fs.identity) fs (index-tfs-list rest acc)
+index-tfs-list = index-by-into (\fs -> (fs: TypeFamilyRuleSet).identity)
+
 index-pcs-list: List PromotedCtorInfo -> HashMap String PromotedCtorInfo -> HashMap String PromotedCtorInfo
-index-pcs-list xs acc = case xs of
-  [] -> acc
-  info : rest -> hash-map-insert (info.ctor-symbol) info (index-pcs-list rest acc)
+index-pcs-list = index-by-into (\info -> (info: PromotedCtorInfo).ctor-symbol)
+
 index-pks-list: List (String, List (Option PromotedDataKind)) -> HashMap String (List (Option PromotedDataKind)) -> HashMap String (List (Option PromotedDataKind))
-index-pks-list xs acc = case xs of
-  [] -> acc
-  (key, pdks) : rest ->
-    let next = index-pks-list rest acc in
-    let canon = canonical-identity key in
-    hash-map-insert key pdks (if canon == key then next else hash-map-insert canon pdks next)
+index-pks-list xs acc = foldr (\(key, pdks) next ->
+  let canon = canonical-identity key
+  in hash-map-insert key pdks (if canon == key then next else hash-map-insert canon pdks next)) acc xs
+
 index-pfs-list: List PromotedFn -> HashMap String PromotedFn -> HashMap String PromotedFn
-index-pfs-list xs acc = case xs of
-  [] -> acc
-  fn : rest -> hash-map-insert (fn.fn-identity) fn (index-pfs-list rest acc)
+index-pfs-list = index-by-into (\fn -> (fn: PromotedFn).fn-identity)
+
 index-prs-list: List (String, String) -> HashMap String String -> HashMap String String
-index-prs-list xs acc = case xs of
-  [] -> acc
-  (k, msg) : rest ->
-    let next = index-prs-list rest acc in
-    let canon = canonical-identity k in
-    hash-map-insert k msg (if canon == k then next else hash-map-insert canon msg next)
+index-prs-list xs acc = foldr (\(k, msg) next ->
+  let canon = canonical-identity k
+  in hash-map-insert k msg (if canon == k then next else hash-map-insert canon msg next)) acc xs
 merge-family-contexts: FamilyContext -> FamilyContext -> FamilyContext
 merge-family-contexts a b =
   let bi = b.findex in
@@ -143,10 +138,7 @@ data TypeContext = {
 }
 -- | Remove authority when a source or imported header claims an existing primitive identity.
 revoke-payload: String -> List PayloadCertificate -> List PayloadCertificate
-revoke-payload name entries = case entries of
-  [] -> []
-  (PayloadCertificate owner kind) : rest -> if name == owner then revoke-payload name rest
-    else (PayloadCertificate owner kind) : (revoke-payload name rest)
+revoke-payload name = foldr (\entry acc -> case entry of PayloadCertificate owner _ -> if name == owner then acc else entry : acc) []
 
 -- | Read the nominal identity introduced by an alias-bearing type declaration.
 context-kind: String -> TypeContext -> Option Kind
@@ -180,7 +172,7 @@ field: String -> Json -> Json
 field name doc = case doc of JObj key value rest -> if name == key then value else field name rest; other -> JNull
 
 parameter-names-for-check: List TypeParam -> List String
-parameter-names-for-check ps = case ps of [] -> []; p : rest -> (p.name) : (parameter-names-for-check rest)
+parameter-names-for-check = map (\p -> (p: TypeParam).name)
 
 literal-type: TypeContext -> String -> UType
 literal-type kinds name = if name == "String" then
@@ -190,9 +182,10 @@ literal-type kinds name = if name == "String" then
   else primitive-type name
 -- | Install canonical primitive headers and their compiler-owned evidence together.
 lookup-kind: String -> List (String, Kind) -> Option Kind
-lookup-kind name rows = case rows of [] -> None; (n, k) : rest -> if name == n then Some k else lookup-kind name rest
+lookup-kind = lookup
+
 lookup-local: String -> List (String, UType) -> Option UType
-lookup-local name locals = case locals of [] -> None; (n, ty) : rest -> if name == n then Some ty else lookup-local name rest
+lookup-local = lookup
 
 -- Term locals are available to dependent index conversion, but they do
 -- not shadow a separately bound type constructor in an annotation.
@@ -209,9 +202,7 @@ is-list-type-name name = name == "List" || name == "data/core.List" || name == g
 is-scalar-carrier-name: String -> Bool
 is-scalar-carrier-name name = has name ["Nat", "Int", "I8", "I16", "I32", "I64", "I128", "U8", "U16", "U32", "U64", "U128", "Isize", "Usize", "F32", "F64", "Char", "Bytes", "Symbol", "Unit", "()", "String", "data/string.String"] || name == global-data-string-string
 is-type-family-in: String -> List TypeFamilyRuleSet -> Bool
-is-type-family-in name fams = case fams of
-  [] -> False
-  fs : rest -> name == fs.identity || is-type-family-in name rest
+is-type-family-in name = any (\fs -> name == (fs: TypeFamilyRuleSet).identity)
 is-promoted-data-type: TypeContext -> String -> Bool
 is-promoted-data-type kinds name =
   if is-scalar-carrier-name name || has name ["Type", "Prop", "Region", "Effect", "Row", "Ref", "Mut", "Thunk", "Lazy", "Later", "Copy", "Kernel", "Boxed", "Share", "Nonempty", "Direct", "Concurrent", "ParSafe", "Runtime", "Array", "Sing", "Same", "b.Io", "b.Scope", "b.Task", "b.Dec", "(->)"]

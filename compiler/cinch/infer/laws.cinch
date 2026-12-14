@@ -42,9 +42,10 @@ import cinch/elaboration (EnvCache, MkBodyBinding)
 import cinch/elaboration (MkBodyContext, MkCheckedBinding, MkCheckedBodies)
 import cinch/elaboration (MkConditionalBinding, MkErasedBinding, MkForeignBinding)
 import cinch/elaboration (MkIntrinsicBinding, MkLocalBinding, MkProofBinding)
-import cinch/elaboration (MkProofDefinition, MkRefinedLocal, MkRegistrationMissing, MkSimpLemma)
+import cinch/elaboration (MkProofDefinition, MkRefinedLocal, MkSimpLemma)
 import cinch/elaboration (MkValueBinding)
 import cinch/elaboration (SourceMethod)
+import cinch/elaboration (binding-table-empty, binding-table-extend, binding-table-slots)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-primitive-implementation, checked-scheme)
 import cinch/elaboration (env-body-context)
@@ -61,7 +62,7 @@ import cinch/infer/pattern (refl-failure, snapshot-proof-goal)
 import cinch/infer/bisim (first-guard-error)
 import cinch/infer/expr (erased-argument-checked)
 import cinch/infer/proof (context-add-identity, identity-scheme, imported-kinds, structural-type-names)
-import cinch/infer/body (NominalStep, add-binding, context-add-total, decl-has-hint, indexed-clauses, insert-binding-trie, reverse-prepend, split-body-context, typed-class)
+import cinch/infer/body (NominalStep, add-binding, context-add-total, decl-has-hint, indexed-clauses, reverse-prepend, split-body-context, typed-class)
 import cinch/infer/alloc (DataGraph, bind-value-parameters, check-definition-with-annotations, check-native-binding-contracts, checked-imported-default, checked-member-annotation, class-member-names, data-neighbors, inherited-default-clauses, instance-member-errors, is-multishot-op, member-annotation)
 
 export BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, add-families, cache-body-context, check-body-work-batch, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, codata-cycle-member, collect-clauses-proof-todos, collect-defs-proof-todos, data-graph, env-body-bindings, extend-external-families, families-of, first-recursive-reference, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, native-source-headers, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-native-proof-type-children, source-publish-group, source-run-store, source-unit-declarations
@@ -120,16 +121,15 @@ cache-body-context env st =
   else case checked-prefix-body-context env of
     None -> (env, add-error zero "conflicting body contracts in proof context" st)
     Some context ->
-      let cache = env-cache env in
-      case split-body-context env [] of
-        (prefix-rev, prior) -> case prior of
-          None -> (case insert-binding-trie prefix-rev hash-map-empty 0 MkRegistrationMissing of
-            (names, index) -> ((MkBodyContext context names index cache) : env, st))
-          Some (prev-names, (prev-count, (prev-trie, rest))) ->
-            (case prefix-rev of
-              [] -> (env, st)
-              other -> (case insert-binding-trie prefix-rev prev-names prev-count prev-trie of
-                (names, index) -> ((MkBodyContext context names index cache) : reverse-prepend prefix-rev rest, st)))
+      let cache = env-cache env
+      in case split-body-context env [] of
+        (prefix-rev, None) ->
+          let table = binding-table-extend prefix-rev binding-table-empty
+          in ((MkBodyContext context (binding-table-slots table) table cache) : env, st)
+        ([], Some _) -> (env, st)
+        (prefix-rev, Some (prev-table, rest)) ->
+          let table = binding-table-extend prefix-rev prev-table
+          in ((MkBodyContext context (binding-table-slots table) table cache) : reverse-prepend prefix-rev rest, st)
 -- The marker seals module declarations. A lexical environment still uses
 -- the ordinary walks so every proof keeps its identity and write history.
 contains-lexical-binding: List CheckedBinding -> Bool

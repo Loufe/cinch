@@ -42,14 +42,16 @@ import algebra/semigroup
 import data/array
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/target (TargetProfile)
-import cinch/elaboration (CheckedBinding, ConstructorFamilies)
+import cinch/soa/table (index-by)
+import cinch/elaboration (BindingTable, CheckedBinding, ConstructorFamilies)
 import cinch/elaboration (MkBodyBinding)
 import cinch/elaboration (MkCapabilityBinding, MkCheckedBinding)
 import cinch/elaboration (MkConditionalBinding, MkForeignBinding, MkForeignExport)
 import cinch/elaboration (MkIntrinsicBinding, MkMethodBinding, MkOverloadBinding)
-import cinch/elaboration (MkRegistrationLookup, MkRegistrationMissing)
+import cinch/elaboration (MkRegistrationLookup)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (SourceMethod)
+import cinch/elaboration (binding-table-empty, binding-table-from-list, binding-table-push)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role, checked-scheme)
 import cinch/elaboration (core-value-identity)
@@ -70,7 +72,7 @@ import cinch/infer/record (conditional-erasure, par-syntax-name)
 import cinch/infer/pattern (body-covers, guarded-field-names, patterns-names, take-types, task-syntax-name)
 import cinch/infer/expr (check-required)
 import cinch/infer/proof (array-import-binding, array-or-ad-canonical, array-quantifiers-match, bind-requirements, check-mvar-kernel-scheme, class-signature-types, context-add-byte-observation, context-mvar-observation, imported-kinds, imported-observation-scheme, kernel-canonical-type, kind-arrow, normalize-patterns, pattern-vars-to-quants, register-imported-array, register-imported-mvar, type-names, unsupported-decl, unsupported-import)
-import cinch/infer/body (add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-value, collect-nominal-rows, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, json-length, method-slot-valid, qualify-foreign-type, reg-trie-insert, register-foreign, register-imported-core-value, register-total-value, stage-generated-context, typed-class)
+import cinch/infer/body (add-binding, applied-family, byte-length-body, check-defining-foreign-scheme, check-imported-constructor, check-imported-contract, check-imported-foreign-scheme, check-imported-value, collect-nominal-rows, core-value-scheme, decl-has-hint, decl-trust-contract, erase-intrinsic-param-guards, foreign-opaque-names, imported-foreign-row, imported-foreign-value, json-length, method-slot-valid, qualify-foreign-type, register-foreign, register-imported-core-value, register-total-value, stage-generated-context, typed-class)
 
 export DataGraph, bind-value-parameters, check-definition-with-annotations, check-native-binding-contracts, checked-data, checked-data-declaration, checked-export-declarations, checked-imported-default, checked-member-annotation, class-member-names, closed-conditional-scheme, collect-source-classes, conditional-precondition, data-neighbors, find-core-definition, index-foreign-declarations, inherited-default-clauses, instance-member-errors, is-multishot-op, law-assumption-identity, member-annotation, register, register-with-verify, registration-index, scalar-interface-contract-matches, source-class-kinds, source-default-definitions, wrapped-interface-present
 
@@ -469,7 +471,7 @@ register-with-verify: (Option TargetProfile, Nat, Bool, String, List SpecDef, Li
 register-with-verify vcfg all rows classes kinds ds env st =
   -- Small scopes cost less to scan than to index. Limit the size probe to
   -- the cutoff so a wide declaration list is not traversed twice.
-  if registration-wide ds 512 then register-indexed vcfg all rows classes kinds ds env (reg-trie-index env) st
+  if registration-wide ds 512 then register-indexed vcfg all rows classes kinds ds env (binding-table-from-list env) st
   else register-linear vcfg all rows classes kinds ds env st
 registration-wide: List Decl -> Nat -> Bool
 registration-wide ds remaining = if remaining == 0 then True else case ds of
@@ -482,37 +484,29 @@ register-linear vcfg all rows classes kinds ds env st = case ds of
     (more, checked) -> register-linear vcfg all rows classes kinds rest more checked
 
 registration-index: List CheckedBinding -> HashMap String CheckedBinding
-registration-index env = case env of
-  [] -> hash-map-empty
-  binding : rest -> hash-map-insert (checked-name binding) binding (registration-index rest)
-reg-trie-add: CheckedBinding -> (Nat, HashMap String Nat, CheckedBinding) -> (Nat, HashMap String Nat, CheckedBinding)
-reg-trie-add binding state = case state of
-  (next, names, trie) -> (next + 1, hash-map-insert (checked-name binding) next names, reg-trie-insert next binding trie)
-reg-trie-index: List CheckedBinding -> (Nat, HashMap String Nat, CheckedBinding)
-reg-trie-index env = case env of
-  [] -> (0, hash-map-empty, MkRegistrationMissing)
-  binding : rest -> reg-trie-add binding (reg-trie-index rest)
+registration-index = index-by checked-name
+
 -- The registration routines prepend their new bindings. Move only this
--- prefix into the index and return the list in its original order.
-index-new-bindings: List CheckedBinding -> (Nat, HashMap String Nat, CheckedBinding) -> (List CheckedBinding, (Nat, HashMap String Nat, CheckedBinding))
-index-new-bindings env index = case env of
-  [] -> ([], (0, hash-map-empty, MkRegistrationMissing))
-  (MkRegistrationLookup names trie) : rest -> (rest, index)
-  binding : rest -> case index-new-bindings rest index of
-    (more, previous) -> (binding : more, reg-trie-add binding previous)
-register-indexed: (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> TypeContext -> List Decl -> List CheckedBinding -> (Nat, HashMap String Nat, CheckedBinding) -> Store -> (List CheckedBinding, Store)
-register-indexed vcfg all rows classes kinds ds env index st = case ds of
+-- prefix into the flat SoA `BindingTable` and return the list in its original order.
+index-new-bindings: List CheckedBinding -> BindingTable -> (List CheckedBinding, BindingTable)
+index-new-bindings env table = case env of
+  [] -> ([], binding-table-empty)
+  (MkRegistrationLookup _) : rest -> (rest, table)
+  binding : rest -> case index-new-bindings rest table of
+    (more, previous) -> (binding : more, binding-table-push binding previous)
+
+register-indexed: (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> TypeContext -> List Decl -> List CheckedBinding -> BindingTable -> Store -> (List CheckedBinding, Store)
+register-indexed vcfg all rows classes kinds ds env table st = case ds of
   [] -> (env, st)
-  (DFun sp name clauses) : rest -> register-indexed vcfg all rows classes kinds rest env index st
+  (DFun sp name clauses) : rest -> register-indexed vcfg all rows classes kinds rest env table st
   (DClass sp name parameters members) : rest ->
     -- Defining methods may replace kernel placeholders anywhere in the
     -- environment, so give this operation the actual list and reindex it.
     (case register-declaration vcfg all rows classes kinds (DClass sp name parameters members) env st of
-      (more, checked) -> register-indexed vcfg all rows classes kinds rest more (reg-trie-index more) checked)
-  d : rest -> case index of
-    (next, names, trie) -> case register-declaration vcfg all rows classes kinds d ((MkRegistrationLookup names trie) : env) st of
-      (added, checked) -> case index-new-bindings added index of
-        (more, updated) -> register-indexed vcfg all rows classes kinds rest more updated checked
+      (more, checked) -> register-indexed vcfg all rows classes kinds rest more (binding-table-from-list more) checked)
+  d : rest -> case register-declaration vcfg all rows classes kinds d ((MkRegistrationLookup table) : env) st of
+    (added, checked) -> case index-new-bindings added table of
+      (more, updated) -> register-indexed vcfg all rows classes kinds rest more updated checked
 
 register-declaration: (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> TypeContext -> Decl -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 register-declaration vcfg all rows classes kinds d env st =
