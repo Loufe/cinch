@@ -75,6 +75,51 @@ pub fn artifact_entry_for_roots(
     text.into_bytes()
 }
 
+pub fn provider_entry_for_roots(
+    repo_root: &Path,
+    prelude_pkg: &Path,
+    roots: &[u8],
+) -> Result<Vec<u8>, String> {
+    let roots_text = std::str::from_utf8(roots).map_err(|e| format!("roots UTF-8: {e}"))?;
+    let roots_doc = json::parse_unique(roots_text).map_err(|e| e.0)?;
+    let pkg_text = fs::read_to_string(prelude_pkg)
+        .map_err(|e| format!("read {}: {e}", prelude_pkg.display()))?;
+    let package = toml::parse(&pkg_text)
+        .map_err(|e| format!("parse {}: {e}", prelude_pkg.display()))?;
+    let mut base_mods = BTreeSet::new();
+    for module in package
+        .get("modules")
+        .and_then(Json::as_array)
+        .ok_or("base package has no modules")?
+    {
+        let path = module.get_str("path").ok_or("base module has no path")?;
+        let name = module
+            .get_str("name")
+            .unwrap_or_else(|| path.strip_suffix(".cinch").unwrap_or(path));
+        base_mods.insert(name.to_owned());
+    }
+    let mut compiler_sources = BTreeMap::new();
+    let comp_cinch_dir = repo_root.join("compiler/cinch");
+    if comp_cinch_dir.is_dir() {
+        for path in sys::walk_files(&comp_cinch_dir)
+            .map_err(|e| format!("walk {}: {e}", comp_cinch_dir.display()))?
+        {
+            if path.extension().and_then(|s| s.to_str()) == Some("cinch") {
+                if let Ok(bytes) = fs::read(&path) {
+                    compiler_sources.insert(path.to_string_lossy().into_owned(), bytes);
+                }
+            }
+        }
+    }
+    let comp_main = repo_root.join("compiler/Main.cinch");
+    if comp_main.is_file() {
+        if let Ok(bytes) = fs::read(&comp_main) {
+            compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
+        }
+    }
+    Ok(artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources))
+}
+
 fn valid_artifact_entry_bytes(entry_bytes: &[u8], allowed: &BTreeSet<&str>) -> bool {
     if entry_bytes == ARTIFACT_ENTRY {
         return true;
@@ -870,18 +915,20 @@ pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     let roots_path = ctx.root.join("compiler/pins/library-object-roots.json");
     let roots = fs::read(&roots_path)
         .map_err(|e| format!("read {}: {e}", roots_path.display()))?;
-    let inputs = json::obj([
-        ("protocol", Json::Int(3)),
-        ("host", ctx.host.clone()),
-        ("producer", lock.clone()),
-        ("roots_sha256", Json::Str(sha256::digest(&roots))),
-        ("entry_sha256", Json::Str(sha256::digest(ENTRY))),
-    ]);
     let snapshot = if let Some(ref custom) = ctx.override_library_snapshot {
         custom.clone()
     } else {
         source_snapshot(ctx, &lock)?
     };
+    let prelude_pkg = crate::bootstrap::seed_source_root(&snapshot).join("prelude/package.toml");
+    let entry_bytes = provider_entry_for_roots(&ctx.root, &prelude_pkg, &roots)?;
+    let inputs = json::obj([
+        ("protocol", Json::Int(3)),
+        ("host", ctx.host.clone()),
+        ("producer", lock.clone()),
+        ("roots_sha256", Json::Str(sha256::digest(&roots))),
+        ("entry_sha256", Json::Str(sha256::digest(&entry_bytes))),
+    ]);
     let dir_id = sha256::digest(&canonical(&inputs));
     let directory = ctx.build.join("library-provider").join(dir_id);
     fs::create_dir_all(&directory).map_err(|e| format!("create {}: {e}", directory.display()))?;
@@ -895,7 +942,7 @@ pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     if !provider_cached(&directory, &inputs) {
         flock_file(&guard, LOCK_EX).map_err(|e| format!("flock {}: {e}", lock_path.display()))?;
         if !provider_cached(&directory, &inputs) {
-            build_provider(ctx, &directory, &inputs, &snapshot, &lock, &roots)?;
+            build_provider(ctx, &directory, &inputs, &snapshot, &lock, &roots, &entry_bytes)?;
         }
     }
     provider_artifacts(&directory, &inputs)
@@ -908,6 +955,7 @@ fn build_provider(
     snapshot: &Path,
     lock: &Json,
     roots: &[u8],
+    entry_bytes: &[u8],
 ) -> Result<(), String> {
     let log = directory.join("build.log");
     let toolchain_doc = json::obj([
@@ -979,7 +1027,7 @@ fn build_provider(
     let library = directory.join("library");
     fs::create_dir_all(&library).map_err(|e| format!("create {}: {e}", library.display()))?;
     let source = library.join("CinchBaseObject.cinch");
-    fs::write(&source, ENTRY).map_err(|e| format!("write {}: {e}", source.display()))?;
+    fs::write(&source, entry_bytes).map_err(|e| format!("write {}: {e}", source.display()))?;
     let requested = directory.join("roots.json");
     fs::write(&requested, roots).map_err(|e| format!("write {}: {e}", requested.display()))?;
     let producer = directory.join("cinch");
@@ -995,7 +1043,12 @@ fn build_provider(
         "-o".into(),
         directory.join("library.o").to_string_lossy().into_owned(),
     ];
-    let code = ctx.run_cmd(&emit_cmd, &library, &log, true, None)?;
+    let mut emit_env = BTreeMap::new();
+    emit_env.insert(
+        "CINCH_BASE".to_string(),
+        seed_root.join("prelude").to_string_lossy().into_owned(),
+    );
+    let code = ctx.run_cmd(&emit_cmd, &library, &log, true, Some(&emit_env))?;
     if code != 0 {
         return Err(format!(
             "library object did not emit (exit {code}): {}",

@@ -609,12 +609,18 @@ impl BootstrapContext {
             let source_sha = lock.get_str("source_sha256")?.to_string();
             let roots_path = self.root.join("compiler/pins/library-object-roots.json");
             let roots = fs::read(&roots_path).ok()?;
+            let entry_bytes = bootstrap_objects::provider_entry_for_roots(
+                &self.root,
+                &self.root.join("seed/prelude/package.toml"),
+                &roots,
+            )
+            .unwrap_or_else(|_| bootstrap_objects::ENTRY.to_vec());
             let inputs = json::obj([
                 ("protocol", Json::Int(3)),
                 ("host", self.host.clone()),
                 ("producer", lock),
                 ("roots_sha256", Json::Str(sha256::digest(&roots))),
-                ("entry_sha256", Json::Str(sha256::digest(bootstrap_objects::ENTRY))),
+                ("entry_sha256", Json::Str(sha256::digest(&entry_bytes))),
             ]);
             let dir_id = sha256::digest(inputs.to_canonical().as_bytes());
             Some((source_sha, dir_id))

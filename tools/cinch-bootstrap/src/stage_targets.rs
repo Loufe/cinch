@@ -546,14 +546,12 @@ pub fn test_target_inputs(
     let roots = native.join("roots.json");
     let current = identity.get_str("kind") == Some("current-base-artifact");
     let entry_owned;
-    let entry: &[u8] = if current {
-        let p = native.join("library/CinchBaseObject.cinch");
-        if p.is_file() {
-            entry_owned = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            &entry_owned
-        } else {
-            bootstrap_objects::ARTIFACT_ENTRY
-        }
+    let p = native.join("library/CinchBaseObject.cinch");
+    let entry: &[u8] = if p.is_file() {
+        entry_owned = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        &entry_owned
+    } else if current {
+        bootstrap_objects::ARTIFACT_ENTRY
     } else {
         bootstrap_objects::ENTRY
     };
