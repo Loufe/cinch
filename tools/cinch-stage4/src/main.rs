@@ -1,4 +1,5 @@
 use cinch_stage4::ast_slab::*;
+use cinch_stage4::check::check_and_lower_all;
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
 use cinch_stage4::metal_gpu::MetalFrontendEngine;
 use cinch_stage4::parser::parse_all_decls_parallel;
@@ -31,7 +32,12 @@ fn main() {
     let t_parse = Instant::now();
     let ast = parse_all_decls_parallel(&cpu);
     let ast_total_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
-    let end_to_end_p12_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms;
+
+    // 3. Phase 3: 18-core header-first resolver, HM + ownership/effect checker & flat CoreSlab!
+    let t_check = Instant::now();
+    let (hdr, core) = check_and_lower_all(&slab, &cpu, &ast);
+    let check_total_ms = t_check.elapsed().as_secs_f64() * 1000.0;
+    let end_to_end_p123_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms;
 
     // Optional `--gpu-bench` flag to run GPU parity check & benchmark
     let run_gpu = std::env::args().any(|a| a == "--gpu-bench");
@@ -76,7 +82,21 @@ fn main() {
         "18-core SoA parse:   {:6.2} ms  (parse={:.2}, rebase+merge={:.2})",
         ast_total_ms, ast.parse_ms, ast.merge_ms
     );
-    println!("Phase 1+2 subtotal:  {:6.2} ms  (budget: 70.00 ms)", end_to_end_p12_ms);
+    println!(
+        "18-core check+Core:  {:6.2} ms  (wave0_hdr={:.2}, wave1_check={:.2}, merge={:.2})",
+        check_total_ms, core.header_ms, core.check_ms, core.merge_ms
+    );
+    println!(
+        "CoreSlab output:     {} global defs, {} types, {} fns -> {} Core nodes (resolved={} unifs={} own_err={})",
+        hdr.defs.len(),
+        hdr.global_types.tag.len(),
+        core.fns.len(),
+        core.tag.len(),
+        core.total_resolved_refs,
+        core.total_unifications,
+        core.ownership_violations
+    );
+    println!("Phase 1+2+3 total:   {:6.2} ms  (budget: 70.00 ms)", end_to_end_p123_ms);
 
     if run_gpu {
         let engine = MetalFrontendEngine::new().expect("init Metal GPU frontend");
