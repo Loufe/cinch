@@ -230,6 +230,7 @@ fn self_hosted_stage4_full_pipeline_all_6_pillars_zero_leaks() {
         "cinch/stage4/effects.cinch",
         "cinch/stage4/match_spec.cinch",
         "cinch/stage4/verify.cinch",
+        "cinch/stage4/rewrite.cinch",
         "cinch/stage4/aarch64.cinch",
         "cinch/stage4/x86_64.cinch",
         "cinch/stage4/macho.cinch",
@@ -242,10 +243,13 @@ fn self_hosted_stage4_full_pipeline_all_6_pillars_zero_leaks() {
     let main_src = r#"
 import data/bool (not)
 import data/bytes (bytes-len, bytes-load-le32, bytes-load-le64)
-import data/machine (eq-u32, eq-u64)
+import data/list (List)
+import data/machine (eq-u8, eq-u32, eq-u64)
 import data/option (Option, None, Some)
+import relation/eq (Eq)
 import cinch/stage4/slab (
-  ir-slab-empty, ir-slab-emit, ir-op-param, ir-op-const-i64, ir-op-add, ir-op-ret,
+  IrInstId, ir-slab-empty, ir-slab-emit, ir-slab-op,
+  ir-op-param, ir-op-const-i64, ir-op-mov, ir-op-add, ir-op-sub, ir-op-mul, ir-op-ret,
   code-slab-word-count
 )
 import cinch/stage4/classes (
@@ -266,9 +270,13 @@ import cinch/stage4/match_spec (
   PatWild, PatCtor, MatchOk, NonExhaustiveTag, RedundantArmIdx
 )
 import cinch/stage4/verify (
-  BvVar, BvConst, BvAnd, BvProved, BvCounterexample, prove-bv-eq-zero,
+  BvVar, BvConst, BvNot, BvAnd, BvProved, BvCounterexample, prove-bv-eq-zero,
   NoAlloc, FipReuse, VerifyOk, VerifyFailed, verify-alloc-budget, verify-totality-flags,
-  check-machine-bfs-i64
+  check-machine-bfs-i64, check-machine-bfs-poly
+)
+import cinch/stage4/rewrite (
+  rewrite-slab-empty, rewrite-slab-add-idempotent, rewrite-slab-add-const,
+  rewrite-slab-lookup-idempotent, rewrite-slab-lookup-const, simplify-ir-slab
 )
 import cinch/stage4/macho (
   macho-magic64, dyld-chained-ptr-bind, dyld-chained-import-word,
@@ -296,6 +304,32 @@ ctr-inv s = s <= 5
 
 ctr-measure: Int -> Int
 ctr-measure s = 5 - s
+
+data WalState = {
+  wal-appended: Int,
+  wal-durable: Int,
+}
+
+instance Eq_WalState: Eq WalState
+  (==) a b = a.wal-appended == b.wal-appended && a.wal-durable == b.wal-durable
+  (/=) a b = not (a == b)
+
+wal-inv: WalState -> Bool
+wal-inv s = s.wal-durable <= s.wal-appended && s.wal-appended <= 3
+
+wal-steps-ok: WalState -> List WalState
+wal-steps-ok s =
+  let
+    s-app = if s.wal-appended < 3 then WalState (s.wal-appended + 1) s.wal-durable else s
+    s-fsync = if s.wal-durable < s.wal-appended then WalState s.wal-appended (s.wal-durable + 1) else s
+  in [s-app, s-fsync]
+
+wal-steps-bad: WalState -> List WalState
+wal-steps-bad s =
+  let
+    s-app = if s.wal-appended < 3 then WalState (s.wal-appended + 1) s.wal-durable else s
+    s-fsync = WalState s.wal-appended (s.wal-durable + 1) -- broken guard: durable exceeds appended!
+  in [s-app, s-fsync]
 
 main: Int
 main =
@@ -346,6 +380,32 @@ main =
     ok-mach-good = eq-u64 rep-good.explored-states 6 && not rep-good.capped && rep-good.invariant-ok && rep-good.refinement-ok
     rep-bad = check-machine-bfs-i64 0 ctr-step-bad ctr-inv ctr-measure 32
     ok-mach-bad = not rep-bad.invariant-ok && rep-bad.counterexample == 6
+    -- Polymorphic multi-field record `WalState` BFS (exact 10 reachable states, broken fsync caught!)
+    wal-good = check-machine-bfs-poly (WalState 0 0) wal-steps-ok wal-inv 64
+    ok-wal-good = eq-u64 wal-good.poly-explored-states 10 && not wal-good.poly-capped && wal-good.poly-invariant-ok
+    wal-bad = check-machine-bfs-poly (WalState 0 0) wal-steps-bad wal-inv 64
+    ok-wal-bad = not wal-bad.poly-invariant-ok
+
+    -- 4B. Self-hosted `#[rewrite]` rule table + IrSlab algebraic simplification (`x + 0`, `x * 1`, `x - x`)!
+    (rw1, _) = rewrite-slab-add-idempotent rewrite-slab-empty 9001
+    (rw2, _) = rewrite-slab-add-const rw1 9002 0
+    ok-rw-idx =
+      rewrite-slab-lookup-idempotent rw2 9001 &&
+      (case rewrite-slab-lookup-const rw2 9002 of Some v -> eq-u64 v 0; None -> False)
+    ir-rw0 = ir-slab-empty 8
+    ir-rw1 = ir-slab-emit ir-rw0 ir-op-param 1 0 0 0
+    ir-rw2 = ir-slab-emit ir-rw1 ir-op-const-i64 1 1 0 0
+    ir-rw3 = ir-slab-emit ir-rw2 ir-op-add 1 2 0 1      -- v2 = v0 + 0 -> mov v0!
+    ir-rw4 = ir-slab-emit ir-rw3 ir-op-const-i64 1 3 1 0
+    ir-rw5 = ir-slab-emit ir-rw4 ir-op-mul 1 4 2 3      -- v4 = v2 * 1 -> mov v2!
+    ir-rw6 = ir-slab-emit ir-rw5 ir-op-sub 1 5 0 0      -- v5 = v0 - v0 -> const 0!
+    ir-rw7 = ir-slab-emit ir-rw6 ir-op-ret 1 0 4 0
+    rw-res = simplify-ir-slab ir-rw7
+    ok-rw-ir =
+      eq-u64 rw-res.rw-applied 3 &&
+      eq-u8 (ir-slab-op rw-res.rw-ir (IrInstId 2)) ir-op-mov &&
+      eq-u8 (ir-slab-op rw-res.rw-ir (IrInstId 4)) ir-op-mov &&
+      eq-u8 (ir-slab-op rw-res.rw-ir (IrInstId 5)) ir-op-const-i64
 
     -- 5. Dynamic Mach-O LC_DYLD_CHAINED_FIXUPS & Dynamic ELF64 DT_RELA builders
     mh = build-macho64-header 11 1024
@@ -364,17 +424,19 @@ main =
     ir2 = ir-slab-emit ir1 ir-op-const-i64 1 1 7 0
     ir3 = ir-slab-emit ir2 ir-op-add 1 2 0 1
     ir4 = ir-slab-emit ir3 ir-op-ret 1 0 2 0
-    pipe = run-self-hosted-stage4 cs7 row-throw 1 effect-row-pure m-ok NoAlloc 0 bv-good ir4
+    pipe = run-self-hosted-stage4 cs7 row-throw 1 effect-row-pure m-ok NoAlloc 0 bv-good rw2 ir-rw7
     ok-pipe =
       pipe.coherence-ok && pipe.effects-ok && pipe.match-ok &&
       pipe.alloc-ok && pipe.bv-proof-ok &&
-      eq-u64 (code-slab-word-count pipe.arm64-code) 5 &&
+      eq-u64 pipe.rewrite-rules 2 && eq-u64 pipe.rewrites-applied 3 &&
+      eq-u64 (code-slab-word-count pipe.arm64-code) 8 &&
       bytes-len pipe.elf-image > 128
   in
     if ok-tf && ok-rep && ok-res && ok-bad-fd && ok-bad-ov && ok-bad-tf &&
        ok-eff-abort && ok-eff-open && ok-eff-bad &&
        ok-miss && ok-red && ok-spec &&
        ok-bv-bad && ok-tot-ok && ok-tot-bad && ok-mach-good && ok-mach-bad &&
+       ok-wal-good && ok-wal-bad && ok-rw-idx && ok-rw-ir &&
        ok-dyn && ok-pipe
     then 0
     else 1

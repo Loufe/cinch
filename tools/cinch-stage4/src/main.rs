@@ -14,6 +14,7 @@ use cinch_stage4::match_spec::analyze_matches_and_specialize;
 #[cfg(target_os = "macos")]
 use cinch_stage4::metal_gpu::MetalFrontendEngine;
 use cinch_stage4::parser::{fnv1a, parse_all_decls_parallel};
+use cinch_stage4::rewrite::extract_and_apply_rewrites;
 use cinch_stage4::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab_with_slice_size,
     init_stage4_threads, CPU_SLICE_BYTES, TARGET_SLICE_BYTES,
@@ -129,12 +130,12 @@ fn main() {
     );
     elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
     let eslab = check_and_lower_effects(&cpu, &ast, &hdr, &mut core);
+    let rwslab = extract_and_apply_rewrites(&cpu, &ast, &hdr, &mut core);
     let sem_total_ms = t_sem.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. Flat SoA IrSlab + CFG 64-bit bitvector liveness / Perceus RC / DCE + Parallel Verification!
+    // 4. Flat SoA IrSlab + CFG 64-bit bitvector liveness / Perceus RC / DCE
     let t_ir = Instant::now();
     let ir = lower_and_analyze_ir(&core);
-    let vslab = verify_program_parallel(&cpu, &ast, &hdr, &core, &ir);
     let ir_total_ms = t_ir.elapsed().as_secs_f64() * 1000.0;
 
     let frontend_ir_ms =
@@ -242,17 +243,16 @@ fn main() {
         mslab.specializations.len()
     );
     println!(
-        "Multi-core IrSlab+V: {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2}, verify={:.2})",
-        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms, vslab.total_ms
+        "  Rewrite/Simplify:  {} #[rewrite] rules -> {} user + {} algebraic rewrites ({:.2}+{:.2} ms)",
+        rwslab.rules_indexed,
+        rwslab.user_rewrites_applied,
+        rwslab.algebraic_rewrites_applied,
+        rwslab.extract_ms,
+        rwslab.apply_ms
     );
     println!(
-        "  Verify receipts:   {} proofs ({} bv_decide), {} machines, {} total, {} fip/alloc, {} errors",
-        vslab.proofs_verified,
-        vslab.bv_obligations_checked,
-        vslab.machines_checked,
-        vslab.total_fns_checked,
-        vslab.fip_alloc_fns_checked,
-        vslab.errors.len()
+        "Multi-core IrSlab:   {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2})",
+        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms
     );
     println!(
         "IrSlab output:       {} fns -> {} IR insts (rc_dups={} rc_drops={} dce_eliminated={})",
@@ -263,14 +263,33 @@ fn main() {
         ir.total_dce_removed
     );
 
-    // 5. Target-specific native codegen + in-process linker + JIT!
+    // 5. Overlap Parallel Verification (`bv_decide` + `machine` BFS + `#[fip]`/`#[alloc]`)
+    //    with Target-Specific Native Codegen + In-Process Linker/JIT!
+    let print_verify = |vslab: &cinch_stage4::verify::VerifySlab| {
+        println!(
+            "Parallel Verify:     {:6.2} ms  ({} proofs, {} bv_decide: {} proved_live + {} cache_hits; {} machines: {} states / {} trans; {} fip/alloc)",
+            vslab.total_ms,
+            vslab.proofs_verified,
+            vslab.bv_obligations_checked,
+            vslab.bv_proved_live,
+            vslab.bv_cache_hits,
+            vslab.machines_checked,
+            vslab.machines_explored_states,
+            vslab.machines_explored_transitions,
+            vslab.fip_alloc_fns_checked
+        );
+    };
     match target {
         TargetKind::MacosArm64 => {
             let t_cg = Instant::now();
-            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let (code, vslab) = rayon::join(
+                || compile_aarch64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            );
             let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&vslab);
             println!(
-                "Direct AArch64 CG:   {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
+                "Direct AArch64 CG+V: {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,
@@ -313,10 +332,14 @@ fn main() {
         }
         TargetKind::LinuxX86_64 => {
             let t_cg = Instant::now();
-            let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+            let (code, vslab) = rayon::join(
+                || compile_x86_64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            );
             let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&vslab);
             println!(
-                "Direct x86_64 CG:    {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB x86_64 ({} calls resolved)",
+                "Direct x86_64 CG+V:  {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB x86_64 ({} calls resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,
@@ -350,10 +373,14 @@ fn main() {
         }
         TargetKind::LinuxArm64 => {
             let t_cg = Instant::now();
-            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let (code, vslab) = rayon::join(
+                || compile_aarch64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            );
             let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&vslab);
             println!(
-                "Direct AArch64 CG:   {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
+                "Direct AArch64 CG+V: {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,

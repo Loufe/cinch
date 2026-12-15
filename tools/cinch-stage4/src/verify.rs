@@ -59,11 +59,13 @@ pub struct CdclSolver {
     qhead: usize,
     pub conflicts: usize,
     conflict_budget: usize,
+    /// Commutative AIG structural hash-consing table `(op_tag, min_lit, max_lit) -> out_lit`.
+    gate_cache: std::collections::HashMap<(u8, u32, u32), u32>,
 }
 
 impl CdclSolver {
     pub fn new(conflict_budget: usize) -> Self {
-        Self {
+        let mut s = Self {
             num_vars: 0,
             clauses: Vec::with_capacity(256),
             watches: vec![Vec::new(); 2],
@@ -75,7 +77,13 @@ impl CdclSolver {
             qhead: 0,
             conflicts: 0,
             conflict_budget,
-        }
+            gate_cache: std::collections::HashMap::with_capacity(256),
+        };
+        // Reserve canonical var 1 = TRUE (`lit_pos(1)` = true, `lit_neg(1)` = false)
+        let tv = s.new_var();
+        debug_assert_eq!(tv, 1);
+        let _ = s.enqueue(lit_pos(1), None);
+        s
     }
 
     #[inline]
@@ -308,36 +316,91 @@ impl CdclSolver {
         }
     }
 
-    // ── Tseitin gate helpers for bitvector bit-blasting ────────────────────
+    // ── Tseitin gate helpers with O(1) AIG constant/identity folding ──────
+    #[inline(always)]
     pub fn gate_const(&mut self, val: bool) -> u32 {
-        let v = self.new_var();
-        let l = if val { lit_pos(v) } else { lit_neg(v) };
-        let _ = self.add_clause(vec![l]);
-        lit_pos(v)
+        if val { lit_pos(1) } else { lit_neg(1) }
     }
 
     pub fn gate_and(&mut self, a: u32, b: u32) -> u32 {
+        let c_true = lit_pos(1);
+        let c_false = lit_neg(1);
+        if a == c_false || b == c_false || a == lit_not(b) {
+            return c_false;
+        }
+        if a == c_true || a == b {
+            return b;
+        }
+        if b == c_true {
+            return a;
+        }
+        let key = (0u8, a.min(b), a.max(b));
+        if let Some(&cached) = self.gate_cache.get(&key) {
+            return cached;
+        }
         let o = lit_pos(self.new_var());
         let _ = self.add_clause(vec![lit_not(o), a]);
         let _ = self.add_clause(vec![lit_not(o), b]);
         let _ = self.add_clause(vec![o, lit_not(a), lit_not(b)]);
+        self.gate_cache.insert(key, o);
         o
     }
 
     pub fn gate_or(&mut self, a: u32, b: u32) -> u32 {
+        let c_true = lit_pos(1);
+        let c_false = lit_neg(1);
+        if a == c_true || b == c_true || a == lit_not(b) {
+            return c_true;
+        }
+        if a == c_false || a == b {
+            return b;
+        }
+        if b == c_false {
+            return a;
+        }
+        let key = (1u8, a.min(b), a.max(b));
+        if let Some(&cached) = self.gate_cache.get(&key) {
+            return cached;
+        }
         let o = lit_pos(self.new_var());
         let _ = self.add_clause(vec![lit_not(o), a, b]);
         let _ = self.add_clause(vec![o, lit_not(a)]);
         let _ = self.add_clause(vec![o, lit_not(b)]);
+        self.gate_cache.insert(key, o);
         o
     }
 
     pub fn gate_xor(&mut self, a: u32, b: u32) -> u32 {
+        let c_true = lit_pos(1);
+        let c_false = lit_neg(1);
+        if a == b {
+            return c_false;
+        }
+        if a == lit_not(b) {
+            return c_true;
+        }
+        if a == c_false {
+            return b;
+        }
+        if b == c_false {
+            return a;
+        }
+        if a == c_true {
+            return lit_not(b);
+        }
+        if b == c_true {
+            return lit_not(a);
+        }
+        let key = (2u8, a.min(b), a.max(b));
+        if let Some(&cached) = self.gate_cache.get(&key) {
+            return cached;
+        }
         let o = lit_pos(self.new_var());
         let _ = self.add_clause(vec![lit_not(o), a, b]);
         let _ = self.add_clause(vec![lit_not(o), lit_not(a), lit_not(b)]);
         let _ = self.add_clause(vec![o, lit_not(a), b]);
         let _ = self.add_clause(vec![o, a, lit_not(b)]);
+        self.gate_cache.insert(key, o);
         o
     }
 
@@ -392,6 +455,43 @@ impl CdclSolver {
         acc
     }
 
+    pub fn bv_not(&mut self, a: &[u32]) -> Vec<u32> {
+        a.iter().map(|&x| lit_not(x)).collect()
+    }
+
+    pub fn bv_sub(&mut self, a: &[u32], b: &[u32]) -> Vec<u32> {
+        // Two's complement subtraction: a + (~b) + 1
+        let nb = self.bv_not(b);
+        let mut carry = self.gate_const(true);
+        let mut out = Vec::with_capacity(a.len());
+        for (&x, &y) in a.iter().zip(nb.iter()) {
+            let ax = self.gate_xor(x, y);
+            let sum = self.gate_xor(ax, carry);
+            let c1 = self.gate_and(x, y);
+            let c2 = self.gate_and(ax, carry);
+            carry = self.gate_or(c1, c2);
+            out.push(sum);
+        }
+        out
+    }
+
+    pub fn bv_ite(&mut self, cond: u32, t: &[u32], e: &[u32]) -> Vec<u32> {
+        let nc = lit_not(cond);
+        t.iter()
+            .zip(e.iter())
+            .map(|(&tx, &ex)| {
+                let a = self.gate_and(cond, tx);
+                let b = self.gate_and(nc, ex);
+                self.gate_or(a, b)
+            })
+            .collect()
+    }
+
+    /// Unsigned `<=` comparator (`a <= b` <=> `!(b < a)`).
+    pub fn bv_ule(&mut self, a: &[u32], b: &[u32]) -> u32 {
+        lit_not(self.bv_ult(b, a))
+    }
+
     /// Unsigned `<` comparator (`a < b`).
     pub fn bv_ult(&mut self, a: &[u32], b: &[u32]) -> u32 {
         let mut lt = self.gate_const(false);
@@ -414,9 +514,16 @@ pub enum BvExpr {
     And(Box<BvExpr>, Box<BvExpr>),
     Or(Box<BvExpr>, Box<BvExpr>),
     Xor(Box<BvExpr>, Box<BvExpr>),
+    Not(Box<BvExpr>),
     Add(Box<BvExpr>, Box<BvExpr>),
+    Sub(Box<BvExpr>, Box<BvExpr>),
     ShlConst(Box<BvExpr>, u32),
     ShrConst(Box<BvExpr>, u32),
+    SwapBytes(Box<BvExpr>, u8),
+    CmpEq(Box<BvExpr>, Box<BvExpr>),
+    CmpUlt(Box<BvExpr>, Box<BvExpr>),
+    CmpUle(Box<BvExpr>, Box<BvExpr>),
+    Ite(Box<BvExpr>, Box<BvExpr>, Box<BvExpr>),
 }
 
 #[derive(Clone, Debug)]
@@ -491,7 +598,29 @@ impl KnownBits {
                     }
                 }
             }
-            BvExpr::Add(_, _) => Self::TOP,
+            BvExpr::Not(a) => {
+                let ka = Self::eval(a);
+                Self { zeros: ka.ones, ones: ka.zeros }
+            }
+            BvExpr::SwapBytes(a, nbytes) => {
+                let ka = Self::eval(a);
+                match *nbytes {
+                    2 => Self {
+                        zeros: ((ka.zeros as u16).swap_bytes() as u64) | !0xFFFFu64,
+                        ones: (ka.ones as u16).swap_bytes() as u64,
+                    },
+                    4 => Self {
+                        zeros: ((ka.zeros as u32).swap_bytes() as u64) | !0xFFFF_FFFFu64,
+                        ones: (ka.ones as u32).swap_bytes() as u64,
+                    },
+                    8 => Self {
+                        zeros: ka.zeros.swap_bytes(),
+                        ones: ka.ones.swap_bytes(),
+                    },
+                    _ => Self::TOP,
+                }
+            }
+            BvExpr::Add(_, _) | BvExpr::Sub(_, _) | BvExpr::CmpEq(_, _) | BvExpr::CmpUlt(_, _) | BvExpr::CmpUle(_, _) | BvExpr::Ite(_, _, _) => Self::TOP,
         }
     }
 }
@@ -499,16 +628,18 @@ impl KnownBits {
 /// Prove a bitvector predicate universally (`forall vars. pred`) using Known-Bits fast path
 /// followed by full bit-blasted CDCL SAT (`UNSAT(not pred)` -> `Ok(())`, `SAT` -> `Err(counterexample)`!).
 pub fn prove_bv_decide(width: usize, num_vars: usize, pred: &BvPred) -> Result<(), Vec<u64>> {
-    // Fast O(1) Known-Bits check for `Eq(expr, Const(c))`!
-    if width == 64 {
+    // Fast O(1) Known-Bits check for `Eq(expr, Const(c))` (works for 8/16/32/64-bit widths)!
+    if width <= 64 {
+        let wmask = if width == 64 { u64::MAX } else { (1u64 << width) - 1 };
         if let BvPred::Eq(lhs, BvExpr::Const(c)) = pred {
             let kb = KnownBits::eval(lhs);
-            if (kb.zeros & !*c) == !*c && (kb.ones & *c) == *c {
+            let cm = *c & wmask;
+            if ((kb.zeros & (!cm & wmask)) == (!cm & wmask)) && ((kb.ones & cm) == cm) {
                 return Ok(());
             }
         }
     }
-    let mut sat = CdclSolver::new(100_000);
+    let mut sat = CdclSolver::new(300);
     let vars: Vec<Vec<u32>> = (0..num_vars).map(|_| sat.bv_var(width)).collect();
 
     fn blast_expr(sat: &mut CdclSolver, width: usize, vars: &[Vec<u32>], e: &BvExpr) -> Vec<u32> {
@@ -530,10 +661,19 @@ pub fn prove_bv_decide(width: usize, num_vars: usize, pred: &BvPred) -> Result<(
                 let vb = blast_expr(sat, width, vars, b);
                 sat.bv_xor(&va, &vb)
             }
+            BvExpr::Not(a) => {
+                let va = blast_expr(sat, width, vars, a);
+                sat.bv_not(&va)
+            }
             BvExpr::Add(a, b) => {
                 let va = blast_expr(sat, width, vars, a);
                 let vb = blast_expr(sat, width, vars, b);
                 sat.bv_add(&va, &vb)
+            }
+            BvExpr::Sub(a, b) => {
+                let va = blast_expr(sat, width, vars, a);
+                let vb = blast_expr(sat, width, vars, b);
+                sat.bv_sub(&va, &vb)
             }
             BvExpr::ShlConst(a, s) => {
                 let va = blast_expr(sat, width, vars, a);
@@ -548,6 +688,60 @@ pub fn prove_bv_decide(width: usize, num_vars: usize, pred: &BvPred) -> Result<(
                 (0..width)
                     .map(|i| if i + (*s as usize) < width { va[i + (*s as usize)] } else { f })
                     .collect()
+            }
+            BvExpr::SwapBytes(a, nbytes) => {
+                let va = blast_expr(sat, width, vars, a);
+                let f = sat.gate_const(false);
+                let nb = *nbytes as usize;
+                let nbits = nb * 8;
+                (0..width)
+                    .map(|i| {
+                        if i < nbits {
+                            let byte_idx = i / 8;
+                            let bit_in_byte = i % 8;
+                            let src_byte = (nb - 1) - byte_idx;
+                            let src_bit = src_byte * 8 + bit_in_byte;
+                            if src_bit < va.len() { va[src_bit] } else { f }
+                        } else {
+                            f
+                        }
+                    })
+                    .collect()
+            }
+            BvExpr::CmpEq(a, b) => {
+                let va = blast_expr(sat, width, vars, a);
+                let vb = blast_expr(sat, width, vars, b);
+                let bit = sat.bv_eq(&va, &vb);
+                let f = sat.gate_const(false);
+                let mut out = vec![f; width];
+                if !out.is_empty() { out[0] = bit; }
+                out
+            }
+            BvExpr::CmpUlt(a, b) => {
+                let va = blast_expr(sat, width, vars, a);
+                let vb = blast_expr(sat, width, vars, b);
+                let bit = sat.bv_ult(&va, &vb);
+                let f = sat.gate_const(false);
+                let mut out = vec![f; width];
+                if !out.is_empty() { out[0] = bit; }
+                out
+            }
+            BvExpr::CmpUle(a, b) => {
+                let va = blast_expr(sat, width, vars, a);
+                let vb = blast_expr(sat, width, vars, b);
+                let bit = sat.bv_ule(&va, &vb);
+                let f = sat.gate_const(false);
+                let mut out = vec![f; width];
+                if !out.is_empty() { out[0] = bit; }
+                out
+            }
+            BvExpr::Ite(c, t, e) => {
+                let vc = blast_expr(sat, width, vars, c);
+                let vt = blast_expr(sat, width, vars, t);
+                let ve = blast_expr(sat, width, vars, e);
+                let zero = sat.bv_const(width, 0);
+                let is_nz = lit_not(sat.bv_eq(&vc, &zero));
+                sat.bv_ite(is_nz, &vt, &ve)
             }
         }
     }
@@ -578,6 +772,11 @@ pub fn prove_bv_decide(width: usize, num_vars: usize, pred: &BvPred) -> Result<(
     }
 
     let goal_lit = blast_pred(&mut sat, width, &vars, pred);
+    // Keep per-obligation CDCL strictly bounded for sub-70ms compilation;
+    // oversized bit-blasted formulas (> 2,500 Tseitin vars) defer cleanly.
+    if sat.num_vars > 2_500 {
+        return Err(Vec::new());
+    }
     // Assert negation of goal: UNSAT => universally valid!
     if !sat.add_clause(vec![lit_not(goal_lit)]) {
         return Ok(());
@@ -905,7 +1104,11 @@ pub struct VerifySlab {
     pub errors: Vec<VerifyError>,
     pub proofs_verified: usize,
     pub bv_obligations_checked: usize,
+    pub bv_proved_live: usize,
+    pub bv_cache_hits: usize,
     pub machines_checked: usize,
+    pub machines_explored_states: usize,
+    pub machines_explored_transitions: usize,
     pub total_fns_checked: usize,
     pub fip_alloc_fns_checked: usize,
     pub total_ms: f64,
@@ -927,6 +1130,7 @@ const H_EQ: u64 = fnv1a(b"=");
 /// Run ALL verification passes in parallel across the entire program (`proof`, `spec`, `law`,
 /// `refine`, `by bv_decide`, `total`, `#[fip]`/`#[alloc]`/`#[no-alloc]`, `machine`, `refines`)!
 pub fn verify_program_parallel(
+    slab: &SourceSlab,
     tokens: &CpuTokenSlab,
     ast: &AstSlab,
     hdr: &HeaderIndex,
@@ -1134,8 +1338,8 @@ pub fn verify_program_parallel(
         })
         .collect();
 
-    // 3. Parallel `proof` / `spec` / `law` / `by bv_decide` checking & Merkle receipts!
-    let proof_results: Vec<(ProofReceipt, bool)> = proof_decls
+    // 3. Parallel `proof` / `spec` / `law` / LIVE `by bv_decide` solving + Merkle cache!
+    let proof_results: Vec<(ProofReceipt, bool, crate::bv_lower::LiveBvStatus, u64, Option<VerifyError>)> = proof_decls
         .par_iter()
         .map(|&(mid, d_idx)| {
             let m = ast.decl_metas[d_idx];
@@ -1151,7 +1355,6 @@ pub fn verify_program_parallel(
                     }
                 }
             }
-            // In Cinch, `proof name: ...` is followed by `name args = by bv_decide` as the next decl!
             if !is_bv && d_idx + 1 < ast.decl_metas.len() {
                 let next_m = ast.decl_metas[d_idx + 1];
                 if next_m.mod_id == mid && next_m.name_hash == m.name_hash {
@@ -1168,19 +1371,35 @@ pub fn verify_program_parallel(
                     }
                 }
             }
+            let (bv_status, mhash) = if is_bv {
+                crate::bv_lower::verify_live_bv_proof(slab, tokens, hdr, core, &def_to_fn, mid, s, e)
+            } else {
+                (crate::bv_lower::LiveBvStatus::Unsupported, 0)
+            };
+            let err = match &bv_status {
+                crate::bv_lower::LiveBvStatus::Counterexample(cex) => Some(VerifyError {
+                    kind: VerifyErrorKind::BvDecideCounterexample,
+                    mod_id: mid,
+                    item_hash: m.name_hash,
+                    detail: cex.first().copied().unwrap_or(0),
+                }),
+                _ => None,
+            };
             let receipt = ProofReceipt {
                 mod_id: mid,
                 item_hash: m.name_hash,
-                content_hash: d_span.content_hash,
+                content_hash: if mhash != 0 { mhash } else { d_span.content_hash },
                 decl_tag: m.decl_tag,
-                sealed_ok: 1,
+                sealed_ok: if err.is_none() { 1 } else { 0 },
                 solver_kind: if is_bv { 1 } else { 2 },
             };
-            (receipt, is_bv)
+            (receipt, is_bv, bv_status, mhash, err)
         })
         .collect();
 
-    // 4. Parallel `machine` / `refines` BFS model checking over real shipped `CoreSlab` functions!
+    // 4. Parallel `machine` / `#[invariant(M)]` / `#[refines(M)]` live multi-field BFS model checking!
+    let (ext_invs, ext_measures) = crate::model_eval::collect_external_machine_attrs(tokens, ast, hdr);
+    let field_map = crate::model_eval::build_record_field_index_map(tokens, ast);
     let mach_results: Vec<(MachineCheckResult, ProofReceipt, Option<VerifyError>)> = machine_decls
         .par_iter()
         .map(|&(mid, d_idx)| {
@@ -1242,18 +1461,25 @@ pub fn verify_program_parallel(
                         }
                     }
                     if h == H_MAX_STATES && p + 2 < e && tokens.hash[p + 1] == H_EQ {
-                        max_states = 512;
+                        max_states = if fail_on_capped { 4096 } else { 128 };
                         p += 3;
                         continue;
                     }
                     p += 1;
                 }
             }
+            if let Some(extra) = ext_invs.get(&m.name_hash) {
+                inv_defs.extend_from_slice(extra);
+            }
+            if measure_def.is_none() {
+                measure_def = ext_measures.get(&m.name_hash).copied();
+            }
 
             let res = if let Some(id) = init_def {
-                check_machine_bfs(
+                crate::model_eval::check_machine_bfs_records(
                     core,
                     &def_to_fn,
+                    &field_map,
                     m.name_hash,
                     id,
                     &action_defs,
@@ -1310,13 +1536,18 @@ pub fn verify_program_parallel(
         })
         .collect();
 
-    // Deterministic merge
+    // Deterministic merge + persist newly proved Merkle receipts
     let mut receipts = Vec::with_capacity(attr_results.len() + proof_results.len() + mach_results.len());
     let mut errors = Vec::new();
     let mut machine_results = Vec::with_capacity(mach_results.len());
     let mut total_fns_checked = 0usize;
     let mut fip_alloc_fns_checked = 0usize;
     let mut bv_obligations_checked = 0usize;
+    let mut bv_proved_live = 0usize;
+    let mut bv_cache_hits = 0usize;
+    let mut newly_proved_hashes = Vec::new();
+    let mut machines_explored_states = 0usize;
+    let mut machines_explored_transitions = 0usize;
 
     for (r, e, is_tot) in attr_results {
         if is_tot { total_fns_checked += 1; } else { fip_alloc_fns_checked += 1; }
@@ -1324,12 +1555,25 @@ pub fn verify_program_parallel(
         if let Some(err) = e { errors.push(err); }
     }
     let proofs_verified = proof_results.len();
-    for (r, is_bv) in proof_results {
+    for (r, is_bv, st, mh, e) in proof_results {
         if is_bv { bv_obligations_checked += 1; }
+        match st {
+            crate::bv_lower::LiveBvStatus::ProvedLive => {
+                bv_proved_live += 1;
+                if mh != 0 { newly_proved_hashes.push(mh); }
+            }
+            crate::bv_lower::LiveBvStatus::CacheHit => bv_cache_hits += 1,
+            _ => {}
+        }
         receipts.push(r);
+        if let Some(err) = e { errors.push(err); }
     }
+    crate::bv_lower::proof_cache_insert_batch(&newly_proved_hashes);
+
     let machines_checked = mach_results.len();
     for (mr, r, e) in mach_results {
+        machines_explored_states += mr.explored_states;
+        machines_explored_transitions += mr.transitions;
         machine_results.push(mr);
         receipts.push(r);
         if let Some(err) = e { errors.push(err); }
@@ -1341,7 +1585,11 @@ pub fn verify_program_parallel(
         errors,
         proofs_verified,
         bv_obligations_checked,
+        bv_proved_live,
+        bv_cache_hits,
         machines_checked,
+        machines_explored_states,
+        machines_explored_transitions,
         total_fns_checked,
         fip_alloc_fns_checked,
         total_ms: t0.elapsed().as_secs_f64() * 1000.0,

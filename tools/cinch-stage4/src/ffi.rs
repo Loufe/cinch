@@ -13,6 +13,7 @@ use crate::ir_slab::lower_and_analyze_ir;
 use crate::macho_link::{build_macho_arm64_image, write_macho_executable, JitSlab};
 use crate::match_spec::analyze_matches_and_specialize;
 use crate::parser::{fnv1a, parse_all_decls_parallel};
+use crate::rewrite::extract_and_apply_rewrites;
 use crate::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab, init_stage4_threads,
 };
@@ -75,6 +76,7 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     );
     elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
     let _eslab = check_and_lower_effects(&tok, &ast, &hdr, &mut core);
+    let _rwslab = extract_and_apply_rewrites(&tok, &ast, &hdr, &mut core);
     let ir = lower_and_analyze_ir(&core);
 
     let (fns_count, code_bytes, binary_bytes) = {
@@ -82,7 +84,7 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
         {
             let (code, _vslab) = rayon::join(
                 || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
             );
             let bin_bytes = if !out_bin_path.is_null() {
                 if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
@@ -103,7 +105,7 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
         {
             let (code, _vslab) = rayon::join(
                 || compile_x86_64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
             );
             let (img, st) = build_elf64_x86_64_image(&code.bytes, None);
             let bin_bytes = if !out_bin_path.is_null() {
@@ -124,7 +126,7 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
         {
             let (code, _vslab) = rayon::join(
                 || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
             );
             let (img, st) = build_elf64_aarch64_image(&code.words, None);
             let bin_bytes = if !out_bin_path.is_null() {

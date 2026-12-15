@@ -750,7 +750,7 @@ impl<'a> BodyChecker<'a> {
                     return (c, ty);
                 }
                 let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, 0);
+                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, tok);
                 (c, fv)
             }
             AST_EXPR_CON => {
@@ -783,7 +783,7 @@ impl<'a> BodyChecker<'a> {
                     return (c, ty);
                 }
                 let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, 0);
+                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, tok);
                 (c, fv)
             }
             AST_EXPR_APP => {

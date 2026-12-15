@@ -7,6 +7,7 @@
 -- Mirrors `tools/cinch-stage4/src/verify.rs` with span-free Merkle `ProofReceipt`s.
 
 import data/bool (not)
+import category/foldable (foldl)
 import data/list (List, Nil, Cons)
 import data/machine (
   eq-u8, eq-u64, ne-u64, lt-u64, le-u64,
@@ -14,19 +15,21 @@ import data/machine (
   bit-and-u64, bit-or-u64, bit-xor-u64, bit-not-u64
 )
 import data/option (Option, None, Some)
+import relation/eq (Eq)
 import cinch/soa/index (u64-to-nat-clamped)
 import cinch/stage4/slab (
   IrInstId, IrSlab, ir-slab-len, ir-slab-op
 )
 
-export KnownBits, kb-top, kb-exact, kb-and, kb-or, kb-xor
-export BvTerm, BvVar, BvConst, BvAnd, BvOr, BvXor, BvShl, BvShr
+export KnownBits, kb-top, kb-exact, kb-not, kb-and, kb-or, kb-xor
+export BvTerm, BvVar, BvConst, BvNot, BvAnd, BvOr, BvXor, BvShl, BvShr
 export BvProofResult, BvProved, BvCounterexample
 export prove-bv-eq-zero
 export AllocConstraint, NoAlloc, FipReuse, AllocBudget
 export VerifyStatus, VerifyOk, VerifyFailed
 export verify-alloc-budget, verify-totality-flags
 export MachineReport, check-machine-bfs-i64
+export PolyMachineReport, check-machine-bfs-poly
 
 -- ------------------------------------------------------------------
 -- 1. 64-bit Known-Bits Bitvector Prover (`by bv_decide` fast domain)
@@ -42,6 +45,9 @@ kb-top = KnownBits 0 0
 
 kb-exact: U64 -> KnownBits
 kb-exact v = KnownBits (bit-not-u64 v) v
+
+kb-not: KnownBits -> KnownBits
+kb-not a = KnownBits a.kb-ones a.kb-zeros
 
 kb-and: KnownBits -> KnownBits -> KnownBits
 kb-and a b = KnownBits (bit-or-u64 a.kb-zeros b.kb-zeros) (bit-and-u64 a.kb-ones b.kb-ones)
@@ -59,6 +65,7 @@ kb-xor a b =
 data BvTerm
   | BvVar: U8 -> BvTerm
   | BvConst: U64 -> BvTerm
+  | BvNot: BvTerm -> BvTerm
   | BvAnd: BvTerm -> BvTerm -> BvTerm
   | BvOr: BvTerm -> BvTerm -> BvTerm
   | BvXor: BvTerm -> BvTerm -> BvTerm
@@ -69,6 +76,7 @@ eval-kb: BvTerm -> KnownBits
 eval-kb term = case term of
   BvVar _ -> kb-top
   BvConst v -> kb-exact v
+  BvNot a -> kb-not (eval-kb a)
   BvAnd a b -> kb-and (eval-kb a) (eval-kb b)
   BvOr a b -> kb-or (eval-kb a) (eval-kb b)
   BvXor a b -> kb-xor (eval-kb a) (eval-kb b)
@@ -192,3 +200,70 @@ bfs-loop fuel step inv measure max-states queue visited n-vis n-trans capped inv
 check-machine-bfs-i64: Int -> (Int -> Int) -> (Int -> Bool) -> (Int -> Int) -> U64 -> MachineReport
 check-machine-bfs-i64 init-st step inv measure max-states =
   bfs-loop (u64-to-nat-clamped max-states + 1) step inv measure max-states [init-st] [init-st] 1 0 False True True 0
+
+-- ------------------------------------------------------------------
+-- 4. Polymorphic Multi-Field Record / Multi-Action BFS Model Checker
+--    (works directly over any `Eq s => s` state record, e.g. `WalState`!)
+-- ------------------------------------------------------------------
+
+data PolyMachineReport s = {
+  poly-explored-states: U64,
+  poly-transitions: U64,
+  poly-capped: Bool,
+  poly-invariant-ok: Bool,
+  poly-counterexample: Option s,
+}
+
+data PolyBfsAcc s = {
+  acc-queue: List s,
+  acc-visited: List s,
+  acc-n-vis: U64,
+  acc-n-trans: U64,
+  acc-capped: Bool,
+}
+
+poly-contains: Eq s => s -> List s -> Bool
+poly-contains x xs = foldl (\acc y -> acc || x == y) False xs
+
+poly-append: List s -> s -> List s
+poly-append xs v = case xs of
+  [] -> [v]
+  y : rest -> y : poly-append rest v
+
+poly-enqueue-succs: Eq s => U64 -> PolyBfsAcc s -> List s -> PolyBfsAcc s
+poly-enqueue-succs max-states acc succs =
+  foldl (\a nxt ->
+    let next-trans = wrapping-add-u64 a.acc-n-trans 1 in
+    if poly-contains nxt a.acc-visited then
+      PolyBfsAcc a.acc-queue a.acc-visited a.acc-n-vis next-trans a.acc-capped
+    else if not (lt-u64 a.acc-n-vis max-states) then
+      PolyBfsAcc a.acc-queue a.acc-visited a.acc-n-vis next-trans True
+    else
+      PolyBfsAcc (poly-append a.acc-queue nxt) (nxt : a.acc-visited)
+        (wrapping-add-u64 a.acc-n-vis 1) next-trans a.acc-capped
+  ) acc succs
+
+poly-bfs-loop:
+  Eq s =>
+  Nat ->
+  (s -> List s) -> (s -> Bool) ->
+  U64 -> PolyBfsAcc s -> Bool -> Option s ->
+  PolyMachineReport s
+poly-bfs-loop fuel steps inv max-states acc inv-ok cex =
+  if fuel == 0 then
+    PolyMachineReport acc.acc-n-vis acc.acc-n-trans acc.acc-capped inv-ok cex
+  else case acc.acc-queue of
+    [] -> PolyMachineReport acc.acc-n-vis acc.acc-n-trans acc.acc-capped inv-ok cex
+    st : rest ->
+      let
+        st-inv = inv st
+        next-inv-ok = inv-ok && st-inv
+        next-cex = if not st-inv && inv-ok then Some st else cex
+        base-acc = PolyBfsAcc rest acc.acc-visited acc.acc-n-vis acc.acc-n-trans acc.acc-capped
+        next-acc = poly-enqueue-succs max-states base-acc (steps st)
+      in poly-bfs-loop (fuel - 1) steps inv max-states next-acc next-inv-ok next-cex
+
+check-machine-bfs-poly: Eq s => s -> (s -> List s) -> (s -> Bool) -> U64 -> PolyMachineReport s
+check-machine-bfs-poly init-st steps inv max-states =
+  let init-acc = PolyBfsAcc [init-st] [init-st] 1 0 False in
+  poly-bfs-loop (u64-to-nat-clamped max-states + 1) steps inv max-states init-acc True None

@@ -1,5 +1,6 @@
 pub mod aarch64;
 pub mod ast_slab;
+pub mod bv_lower;
 pub mod check;
 pub mod classes;
 pub mod core_slab;
@@ -11,7 +12,9 @@ pub mod ir_slab;
 pub mod macho_link;
 pub mod match_spec;
 pub mod metal_gpu;
+pub mod model_eval;
 pub mod parser;
+pub mod rewrite;
 pub mod runtime_abi;
 pub mod slab;
 pub mod type_slab;
@@ -471,7 +474,7 @@ machine BoundedCounter
         let a = parser::parse_all_decls_parallel(&t);
         let (h, c) = check::check_and_lower_all(&s, &t, &a);
         let ir = ir_slab::lower_and_analyze_ir(&c);
-        let vs = verify::verify_program_parallel(&t, &a, &h, &c, &ir);
+        let vs = verify::verify_program_parallel(&s, &t, &a, &h, &c, &ir);
         assert_eq!(vs.errors.len(), 0, "valid program should have 0 verification errors: {:?}", vs.errors);
         assert_eq!(vs.machine_results.len(), 1);
         assert_eq!(vs.machine_results[0].explored_states, 6); // states 0, 1, 2, 3, 4, 5!
@@ -504,7 +507,7 @@ machine BrokenCounter
         let ba = parser::parse_all_decls_parallel(&bt);
         let (bh, bc) = check::check_and_lower_all(&bs, &bt, &ba);
         let bir = ir_slab::lower_and_analyze_ir(&bc);
-        let bvs = verify::verify_program_parallel(&bt, &ba, &bh, &bc, &bir);
+        let bvs = verify::verify_program_parallel(&bs, &bt, &ba, &bh, &bc, &bir);
         assert!(bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::NonTerminatingTotal));
         assert!(bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::MachineInvariantViolation && e.detail == 6));
     }
@@ -681,5 +684,145 @@ machine BrokenCounter
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             let _ = st;
         }
+    }
+
+    #[test]
+    fn stage4_rewrite_rules_and_algebraic_simplification_jit_e2e() {
+        let src = "\
+align32 : Int -> Int
+align32 n = n + 31
+
+#[rewrite]
+proof align-idem: (n: Int) -> align32 (align32 n) == align32 n
+align-idem n = by bv_decide
+
+calc : Int -> Int
+calc x = align32 (align32 x) + (x - x) + (x * 0) + (0 + (-(-x)) * 1)
+";
+        let s = slab::ingest_memory_modules(&[("rw", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut c) = check::check_and_lower_all(&s, &t, &a);
+        let rw = rewrite::extract_and_apply_rewrites(&t, &a, &h, &mut c);
+        assert_eq!(rw.rules_indexed, 1, "expected 1 #[rewrite] rule indexed");
+        assert!(rw.user_rewrites_applied >= 1, "expected align32 (align32 x) -> align32 x rewrite");
+        assert!(rw.algebraic_rewrites_applied >= 3, "expected algebraic simplifications (x-x, x*0, -(-x), *1, +0)");
+
+        // JIT-compile & execute rewritten `calc(10)`:
+        // align32(10) + 0 + 0 + 10 = (10 + 31) + 10 = 51!
+        let ir = ir_slab::lower_and_analyze_ir(&c);
+        let ch = parser::fnv1a(b"calc");
+        #[cfg(target_os = "macos")]
+        {
+            let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
+            let off = code.fns.iter().find(|f| f.name_hash == ch).unwrap().word_offset;
+            let jit = macho_link::JitSlab::from_words(&code.words).unwrap();
+            assert_eq!(unsafe { jit.fn1_i64(off)(10) }, 51);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let code = x86_64::compile_x86_64_parallel(&ir, h.defs.len());
+            let off = code.fns.iter().find(|f| f.name_hash == ch).unwrap().byte_offset;
+            let jit = elf_link::LinuxJitSlab::from_bytes(&code.bytes).unwrap();
+            assert_eq!(unsafe { jit.fn1_i64(off)(10) }, 51);
+        }
+    }
+
+    #[test]
+    fn stage4_live_cinch_bv_decide_helper_inlining_and_mutation_counterexample() {
+        let good = "\
+align32 : U32 -> U32
+align32 n = bit-and-u32 (wrapping-add-u32 n 31) 4294967264
+
+proof align32-aligned: (n: U32) -> bit-and-u32 (align32 n) 31 == 0
+align32-aligned n = by bv_decide
+
+proof align32-idem: (n: U32) -> align32 (align32 n) == align32 n
+align32-idem n = by bv_decide
+";
+        let s = slab::ingest_memory_modules(&[("bv_live", good)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir(&c);
+        let vs = verify::verify_program_parallel(&s, &t, &a, &h, &c, &ir);
+        assert_eq!(vs.errors.len(), 0, "valid live bv_decide proofs failed: {:?}", vs.errors);
+        assert_eq!(vs.bv_proved_live + vs.bv_cache_hits, 2, "expected both Cinch proofs proved/cached live!");
+
+        // Negative mutation: flip bit 0 in align32's mask (`4294967264` -> `4294967265`) -> MUST fail with counterexample!
+        let broken = "\
+align32 : U32 -> U32
+align32 n = bit-and-u32 (wrapping-add-u32 n 31) 4294967265
+
+proof align32-aligned: (n: U32) -> bit-and-u32 (align32 n) 31 == 0
+align32-aligned n = by bv_decide
+";
+        let bs = slab::ingest_memory_modules(&[("bv_bad", broken)]).unwrap();
+        let bt = cpu_lex::lex_and_split_cpu(&bs);
+        let ba = parser::parse_all_decls_parallel(&bt);
+        let (bh, bc) = check::check_and_lower_all(&bs, &bt, &ba);
+        let bir = ir_slab::lower_and_analyze_ir(&bc);
+        let bvs = verify::verify_program_parallel(&bs, &bt, &ba, &bh, &bc, &bir);
+        assert!(
+            bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::BvDecideCounterexample),
+            "mutated Cinch align32 mask MUST fail live bv_decide with counterexample!"
+        );
+    }
+
+    #[test]
+    fn stage4_multifield_record_machine_and_external_invariant_bfs_with_mutation() {
+        let good = "\
+data WalState = {
+  appended: Int,
+  durable: Int,
+}
+
+wal-init : WalState
+wal-init = WalState { appended = 0, durable = 0 }
+
+wal-append : WalState -> WalState
+wal-append s =
+  if s.appended < 3 then WalState { appended = s.appended + 1, durable = s.durable }
+  else s
+
+wal-fsync : WalState -> WalState
+wal-fsync s =
+  if s.durable < s.appended then WalState { appended = s.appended, durable = s.durable + 1 }
+  else s
+
+machine MiniWal
+  state = WalState
+  init = wal-init
+  actions = [wal-append, wal-fsync]
+  max_states = 64
+
+#[invariant(MiniWal)]
+wal-safe : WalState -> Int
+wal-safe s = if s.durable <= s.appended then 1 else 0
+";
+        let s = slab::ingest_memory_modules(&[("wal_ok", good)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir(&c);
+        let vs = verify::verify_program_parallel(&s, &t, &a, &h, &c, &ir);
+        assert_eq!(vs.errors.len(), 0, "valid multi-field MiniWal failed: {:?}", vs.errors);
+        assert_eq!(vs.machine_results.len(), 1);
+        // Reachable (appended, durable) pairs with 0 <= durable <= appended <= 3: 1+2+3+4 = 10 states!
+        assert_eq!(vs.machine_results[0].explored_states, 10, "expected exact 10 reachable (appended, durable) states!");
+        assert!(!vs.machine_results[0].capped);
+
+        // Negative mutation: break `wal-fsync` to allow `durable = s.appended + 1` -> MUST violate `#[invariant(MiniWal)]`!
+        let bad = good.replace("durable = s.durable + 1", "durable = s.appended + 1").replace("if s.durable < s.appended", "if s.durable <= s.appended");
+        let bs = slab::ingest_memory_modules(&[("wal_bad", &bad)]).unwrap();
+        let bt = cpu_lex::lex_and_split_cpu(&bs);
+        let ba = parser::parse_all_decls_parallel(&bt);
+        let (bh, bc) = check::check_and_lower_all(&bs, &bt, &ba);
+        let bir = ir_slab::lower_and_analyze_ir(&bc);
+        let bvs = verify::verify_program_parallel(&bs, &bt, &ba, &bh, &bc, &bir);
+        assert!(
+            bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::MachineInvariantViolation),
+            "broken multi-field WalState fsync guard MUST fail BFS invariant!"
+        );
     }
 }
