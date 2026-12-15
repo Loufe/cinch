@@ -22,7 +22,7 @@ import cinch/prim-verify/types (NOr, NVar, NXor, NatMap, PrimParamSpec, SBool, S
 import cinch/prim-verify/types (g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp, g-bv-mask, g-bv-pair, g-intern, g-ite, g-not, g-or)
 import cinch/prim-verify/types (g-var, graph-has-fp, graph-node, ir-words, join-str, lookup-spec-def, nat-u32, nat-u64, nm-delete)
 import cinch/prim-verify/types (nm-empty, nm-insert, nm-lookup, nm2-insert, nm2-lookup, nm3-insert, nm3-lookup, param-spec-fp)
-import cinch/prim-verify/types (param-spec-name, param-spec-width, parse-ir-u128, parse-llvm-type, resolve-operand, same)
+import cinch/prim-verify/types (param-spec-name, param-spec-width, parse-ir-u128, parse-llvm-type, resolve-operand)
 import cinch/prim-verify/types (serialize-sem, strip-module-prefix, sv-poison, sv-val)
 import cinch/prim-verify/sem-graph (has-cfg-lines, lookup-block-idx, lookup-nat-str, lower-ir-line, lower-ir-lines, split-ir-blocks)
 import cinch/prim-verify/sem-graph (strip-percent)
@@ -40,7 +40,7 @@ upsert-reach: String -> Nat -> List (String, Nat) -> SemGraph -> (List (String, 
 upsert-reach lbl cond xs g = case xs of
   Nil -> (Cons (lbl, cond) Nil, g)
   Cons (k, old) rest ->
-    if same k lbl then
+    if k == lbl then
       let (merged, g1) = g-or old cond g in
       (Cons (k, merged) rest, g1)
     else case upsert-reach lbl cond rest g of
@@ -50,7 +50,7 @@ add-edge-cond: String -> String -> Nat -> List (String, List (String, Nat)) -> L
 add-edge-cond dst src cond xs = case xs of
   Nil -> Cons (dst, Cons (src, cond) Nil) Nil
   Cons (k, es) rest ->
-    if same k dst then Cons (k, Cons (src, cond) es) rest
+    if k == dst then Cons (k, Cons (src, cond) es) rest
     else Cons (k, es) (add-edge-cond dst src cond rest)
 
 lookup-edges: String -> List (String, List (String, Nat)) -> List (String, Nat)
@@ -227,24 +227,24 @@ unroll-app e acc = case e of
 lookup-spec-var: String -> List (String, Nat, SemType) -> Option (Nat, SemType)
 lookup-spec-var nm binds = case binds of
   Nil -> None
-  Cons (k, id, ty) rest -> if same nm k then Some (id, ty) else lookup-spec-var nm rest
+  Cons (k, id, ty) rest -> if nm == k then Some (id, ty) else lookup-spec-var nm rest
 
 -- Lower a Cinch `spec` expression into `SemGraph`.
 spec-width-tag: Nat -> String -> Option (Nat, Bool)
-spec-width-tag word-bits tag =
-  if same tag "i8" then Some (8, True)
-  else if same tag "i16" then Some (16, True)
-  else if same tag "i32" then Some (32, True)
-  else if same tag "i64" then Some (64, True)
-  else if same tag "i128" then Some (128, True)
-  else if same tag "u8" then Some (8, False)
-  else if same tag "u16" then Some (16, False)
-  else if same tag "u32" then Some (32, False)
-  else if same tag "u64" then Some (64, False)
-  else if same tag "u128" then Some (128, False)
-  else if same tag "usize" then Some (word-bits, False)
-  else if same tag "isize" then Some (word-bits, True)
-  else None
+spec-width-tag word-bits tag = case tag of
+  "i8" -> Some (8, True)
+  "i16" -> Some (16, True)
+  "i32" -> Some (32, True)
+  "i64" -> Some (64, True)
+  "i128" -> Some (128, True)
+  "u8" -> Some (8, False)
+  "u16" -> Some (16, False)
+  "u32" -> Some (32, False)
+  "u64" -> Some (64, False)
+  "u128" -> Some (128, False)
+  "usize" -> Some (word-bits, False)
+  "isize" -> Some (word-bits, True)
+  _ -> None
 
 spec-conv-parts: Nat -> String -> Option (Nat, Bool, Nat, Bool)
 spec-conv-parts word-bits fn =
@@ -274,7 +274,7 @@ lower-spec-args-defs word-bits defs fuel binds pnames args acc g = case (pnames,
     case lower-spec-expr-defs word-bits defs fuel binds (SBv 32) arg g of
       Err err -> Err err
       Ok (v, ty, g1) ->
-        let next-acc = if same pname "_" then acc else Cons (pname, v, ty) acc in
+        let next-acc = if pname == "_" then acc else Cons (pname, v, ty) acc in
         lower-spec-args-defs word-bits defs fuel binds prest arest next-acc g1
   other -> Err "spec function arity mismatch"
 
@@ -303,9 +303,9 @@ lower-spec-expr-defs word-bits defs fuel binds expected e g = case e of
             else Err (string-concat "unbound variable in prim spec: " name)
   ECon sp name args ->
     let short = strip-module-prefix name in
-    if same short "True" then
+    if short == "True" then
       let (v, g1) = g-bool True g in Ok (v, SBool, g1)
-    else if same short "False" then
+    else if short == "False" then
       let (v, g1) = g-bool False g in Ok (v, SBool, g1)
     else Err (string-concat "unsupported constructor in prim spec: " name)
   ELitInt sp digits ->
@@ -356,13 +356,13 @@ lower-spec-let-defs word-bits defs fuel binds expected bs body g = case bs of
 #[diverges]
 lower-spec-binop-defs: Nat -> List SpecDef -> Nat -> List (String, Nat, SemType) -> SemType -> String -> Expr -> Expr -> SemGraph -> Result String (Nat, SemType, SemGraph)
 lower-spec-binop-defs word-bits defs fuel binds expected op a b g =
-  if same op "&&" || same op "||" then
+  if op == "&&" || op == "||" then
     case lower-spec-expr-defs word-bits defs fuel binds SBool a g of
       Err err -> Err err
       Ok (va, ta, g1) -> case lower-spec-expr-defs word-bits defs fuel binds SBool b g1 of
         Err err -> Err err
         Ok (vb, tb, g2) ->
-          let (res, g3) = if same op "&&" then g-and va vb g2 else g-or va vb g2 in
+          let (res, g3) = if op == "&&" then g-and va vb g2 else g-or va vb g2 in
           Ok (res, SBool, g3)
   else
     case lower-spec-expr-defs word-bits defs fuel binds expected a g of
@@ -371,20 +371,22 @@ lower-spec-binop-defs word-bits defs fuel binds expected op a b g =
         Err err -> Err err
         Ok (vb, tb, g2) -> case ta of
           SBv w ->
-            if same op "+" then let (r, g3) = g-bv-bin "add" w va vb g2 in Ok (r, SBv w, g3)
-            else if same op "-" then let (r, g3) = g-bv-bin "sub" w va vb g2 in Ok (r, SBv w, g3)
-            else if same op "*" then let (r, g3) = g-bv-bin "mul" w va vb g2 in Ok (r, SBv w, g3)
-            else if same op "==" then let (r, g3) = g-bv-cmp "eq" w va vb g2 in Ok (r, SBool, g3)
-            else if same op "/=" then let (r, g3) = g-bv-cmp "ne" w va vb g2 in Ok (r, SBool, g3)
-            else if same op "<" then let (r, g3) = g-bv-cmp "ult" w va vb g2 in Ok (r, SBool, g3)
-            else if same op "<=" then let (r, g3) = g-bv-cmp "ule" w va vb g2 in Ok (r, SBool, g3)
-            else if same op ">" then let (r, g3) = g-bv-cmp "ugt" w va vb g2 in Ok (r, SBool, g3)
-            else if same op ">=" then let (r, g3) = g-bv-cmp "uge" w va vb g2 in Ok (r, SBool, g3)
-            else Err (string-concat "unsupported binary operator in prim spec: " op)
+            (case op of
+              "+" -> let (r, g3) = g-bv-bin "add" w va vb g2 in Ok (r, SBv w, g3)
+              "-" -> let (r, g3) = g-bv-bin "sub" w va vb g2 in Ok (r, SBv w, g3)
+              "*" -> let (r, g3) = g-bv-bin "mul" w va vb g2 in Ok (r, SBv w, g3)
+              "==" -> let (r, g3) = g-bv-cmp "eq" w va vb g2 in Ok (r, SBool, g3)
+              "/=" -> let (r, g3) = g-bv-cmp "ne" w va vb g2 in Ok (r, SBool, g3)
+              "<" -> let (r, g3) = g-bv-cmp "ult" w va vb g2 in Ok (r, SBool, g3)
+              "<=" -> let (r, g3) = g-bv-cmp "ule" w va vb g2 in Ok (r, SBool, g3)
+              ">" -> let (r, g3) = g-bv-cmp "ugt" w va vb g2 in Ok (r, SBool, g3)
+              ">=" -> let (r, g3) = g-bv-cmp "uge" w va vb g2 in Ok (r, SBool, g3)
+              _ -> Err (string-concat "unsupported binary operator in prim spec: " op))
           SBool ->
-            if same op "==" then let (r, g3) = g-intern (NEqBool va vb) g2 in Ok (r, SBool, g3)
-            else if same op "/=" then let (r, g3) = g-intern (NXor va vb) g2 in Ok (r, SBool, g3)
-            else Err (string-concat "unsupported bool operator in prim spec: " op)
+            (case op of
+              "==" -> let (r, g3) = g-intern (NEqBool va vb) g2 in Ok (r, SBool, g3)
+              "/=" -> let (r, g3) = g-intern (NXor va vb) g2 in Ok (r, SBool, g3)
+              _ -> Err (string-concat "unsupported bool operator in prim spec: " op))
           other -> Err "unsupported operand type in prim spec"
 
 infer-op-signed: String -> Bool
@@ -412,7 +414,7 @@ unfold-spec-fn-call word-bits defs fuel binds expected raw-fn fn args g =
 lower-spec-call-defs: Nat -> List SpecDef -> Nat -> List (String, Nat, SemType) -> SemType -> String -> String -> List Expr -> SemGraph -> Result String (Nat, SemType, SemGraph)
 lower-spec-call-defs word-bits defs fuel binds expected raw-fn fn args g = case args of
   Cons a Nil ->
-    if same fn "not" then
+    if fn == "not" then
       case lower-spec-expr-defs word-bits defs fuel binds SBool a g of
         Err err -> Err err
         Ok (va, ta, g1) -> let (r, g2) = g-not va g1 in Ok (r, SBool, g2)
@@ -623,12 +625,13 @@ lower-refinement-pred env pred g = case refinement-view pred of
                       else if w2 < w then g-bv-cast (if sg2 then "sext" else "zext") w2 w nb g3
                       else (nb, g3) in
                 let cmp-op =
-                      if same rel "==" then "eq"
-                      else if same rel "/=" then "ne"
-                      else if same rel "<" then (if sg then "slt" else "ult")
-                      else if same rel "<=" then (if sg then "sle" else "ule")
-                      else if same rel ">" then (if sg then "sgt" else "ugt")
-                      else (if sg then "sge" else "uge") in
+                      case rel of
+                        "==" -> "eq"
+                        "/=" -> "ne"
+                        "<" -> if sg then "slt" else "ult"
+                        "<=" -> if sg then "sle" else "ule"
+                        ">" -> if sg then "sgt" else "ugt"
+                        _ -> if sg then "sge" else "uge" in
                 Some (g-bv-cmp cmp-op w na2 nb2 g4)
               None -> None)
           None -> None)
@@ -638,7 +641,7 @@ lower-refinement-pred env pred g = case refinement-view pred of
 lookup-fp-var: String -> List (String, Nat, SemType, Bool) -> Option (Nat, Nat)
 lookup-fp-var nm env = case env of
   Nil -> None
-  Cons (k, nid, SFp w, sg) rest -> if same nm k then Some (nid, w) else lookup-fp-var nm rest
+  Cons (k, nid, SFp w, sg) rest -> if nm == k then Some (nid, w) else lookup-fp-var nm rest
   Cons other rest -> lookup-fp-var nm rest
 
 #[diverges]
@@ -661,10 +664,11 @@ extract-int-const-utype u = case refinement-view u of
   UIndexMath op a b ->
     case (extract-int-const-utype a, extract-int-const-utype b) of
       (Some x, Some y) ->
-        if same op "+" then Some (x + y)
-        else if same op "-" then Some (x - y)
-        else if same op "*" then Some (x * y)
-        else None
+        case op of
+          "+" -> Some (x + y)
+          "-" -> Some (x - y)
+          "*" -> Some (x * y)
+          _ -> None
       other -> None
   other -> None
 
@@ -696,12 +700,13 @@ lower-fp-compare env rel a b g =
         None -> None
         Some (nb, g2) ->
           let fpred =
-                if same rel "==" then "oeq"
-                else if same rel "/=" then "one"
-                else if same rel "<" then "olt"
-                else if same rel "<=" then "ole"
-                else if same rel ">" then "ogt"
-                else "oge" in
+                case rel of
+                  "==" -> "oeq"
+                  "/=" -> "one"
+                  "<" -> "olt"
+                  "<=" -> "ole"
+                  ">" -> "ogt"
+                  _ -> "oge" in
           Some (g-intern (NFpCmp fpred w na nb) g2)
 
 extract-const-u128: Nat -> SemGraph -> (U64, U64)
@@ -712,7 +717,7 @@ extract-const-u128 id g = case graph-node id g of
 lookup-ref-var: String -> List (String, Nat, SemType, Bool) -> Option (Nat, Nat, Bool)
 lookup-ref-var nm env = case env of
   Nil -> None
-  Cons (k, nid, SBv w, sg) rest -> if same nm k then Some (nid, w, sg) else lookup-ref-var nm rest
+  Cons (k, nid, SBv w, sg) rest -> if nm == k then Some (nid, w, sg) else lookup-ref-var nm rest
   Cons other rest -> lookup-ref-var nm rest
 
 #[diverges]
@@ -827,37 +832,38 @@ smt-expr id g = case graph-node id g of
     NEqBool a b -> string-concat-all ["(= ", smt-expr a g, " ", smt-expr b g, ")"]
     NIte c t e -> string-concat-all ["(ite ", smt-expr c g, " ", smt-expr t g, " ", smt-expr e g, ")"]
     NBvBin op w a b ->
-      if same op "shuffle16" then smt-shuffle16-lanes 15 (smt-expr a g) (smt-expr b g)
-      else if same op "crc32c_8" then smt-crc32c-expr 8 (smt-expr a g) (smt-expr b g)
-      else if same op "crc32c_32" then smt-crc32c-expr 32 (smt-expr a g) (smt-expr b g)
-      else if same op "crc32c_64" then smt-crc32c-expr 64 (smt-expr a g) (smt-expr b g)
+      if op == "shuffle16" then smt-shuffle16-lanes 15 (smt-expr a g) (smt-expr b g)
+      else if op == "crc32c_8" then smt-crc32c-expr 8 (smt-expr a g) (smt-expr b g)
+      else if op == "crc32c_32" then smt-crc32c-expr 32 (smt-expr a g) (smt-expr b g)
+      else if op == "crc32c_64" then smt-crc32c-expr 64 (smt-expr a g) (smt-expr b g)
       else
         let smt-op =
-              if same op "add" then "bvadd"
-              else if same op "sub" then "bvsub"
-              else if same op "mul" then "bvmul"
-              else if same op "udiv" then "bvudiv"
-              else if same op "sdiv" then "bvsdiv"
-              else if same op "urem" then "bvurem"
-              else if same op "srem" then "bvsrem"
-              else if same op "shl" then "bvshl"
-              else if same op "lshr" then "bvlshr"
-              else if same op "ashr" then "bvashr"
-              else if same op "and" then "bvand"
-              else if same op "or" then "bvor"
-              else if same op "xor" then "bvxor"
-              else op in
+              case op of
+                "add" -> "bvadd"
+                "sub" -> "bvsub"
+                "mul" -> "bvmul"
+                "udiv" -> "bvudiv"
+                "sdiv" -> "bvsdiv"
+                "urem" -> "bvurem"
+                "srem" -> "bvsrem"
+                "shl" -> "bvshl"
+                "lshr" -> "bvlshr"
+                "ashr" -> "bvashr"
+                "and" -> "bvand"
+                "or" -> "bvor"
+                "xor" -> "bvxor"
+                _ -> op in
         string-concat-all ["(", smt-op, " ", smt-expr a g, " ", smt-expr b g, ")"]
     NBvCmp op w a b ->
-      if same op "eq" then string-concat-all ["(= ", smt-expr a g, " ", smt-expr b g, ")"]
-      else if same op "ne" then string-concat-all ["(not (= ", smt-expr a g, " ", smt-expr b g, "))"]
+      if op == "eq" then string-concat-all ["(= ", smt-expr a g, " ", smt-expr b g, ")"]
+      else if op == "ne" then string-concat-all ["(not (= ", smt-expr a g, " ", smt-expr b g, "))"]
       else string-concat-all ["(bv", op, " ", smt-expr a g, " ", smt-expr b g, ")"]
     NBvCast op fw tw a ->
-      if same op "zext" && tw > fw then
+      if op == "zext" && tw > fw then
         string-concat-all ["((_ zero_extend ", nat-to-string (saturating-sub tw fw), ") ", smt-expr a g, ")"]
-      else if same op "sext" && tw > fw then
+      else if op == "sext" && tw > fw then
         string-concat-all ["((_ sign_extend ", nat-to-string (saturating-sub tw fw), ") ", smt-expr a g, ")"]
-      else if same op "trunc" && tw < fw then
+      else if op == "trunc" && tw < fw then
         string-concat-all ["((_ extract ", nat-to-string (saturating-sub tw 1), " 0) ", smt-expr a g, ")"]
       else smt-expr a g
     NBvExtract hi lo a ->
@@ -866,17 +872,18 @@ smt-expr id g = case graph-node id g of
       string-concat-all ["(concat ", smt-expr hi g, " ", smt-expr lo g, ")"]
     NFpBin op w a b ->
       let fop =
-            if same op "fadd" then "fp.add RNE"
-            else if same op "fsub" then "fp.sub RNE"
-            else if same op "fmul" then "fp.mul RNE"
-            else if same op "fdiv" then "fp.div RNE"
-            else "fp.rem" in
+            case op of
+              "fadd" -> "fp.add RNE"
+              "fsub" -> "fp.sub RNE"
+              "fmul" -> "fp.mul RNE"
+              "fdiv" -> "fp.div RNE"
+              _ -> "fp.rem" in
       string-concat-all ["(", fop, " ", smt-expr a g, " ", smt-expr b g, ")"]
     NFpUn op w a ->
       if string-starts-with "@llvm.fabs." op then string-concat-all ["(fp.abs ", smt-expr a g, ")"]
       else string-concat-all ["(fp.neg ", smt-expr a g, ")"]
     NFpPred op w a ->
-      if same op "isNaN" then string-concat-all ["(fp.isNaN ", smt-expr a g, ")"]
+      if op == "isNaN" then string-concat-all ["(fp.isNaN ", smt-expr a g, ")"]
       else string-concat-all ["(and (not (fp.isNaN ", smt-expr a g, ")) (not (fp.isInfinite ", smt-expr a g, ")))"]
     other -> serialize-sem id g
 

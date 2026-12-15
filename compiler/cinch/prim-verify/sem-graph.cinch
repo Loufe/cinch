@@ -4,6 +4,7 @@ import cinch/document
 import data/bool
 import data/int
 import data/list (any, find, find-index, lookup, map, reverse)
+import category/traversable (traverse)
 import data/machine
 import data/nat (saturating-sub)
 import data/option (Option, None, Some, map-option)
@@ -14,7 +15,7 @@ import cinch/prim-verify/types (LlvmEnv, MkLlvmEnv, MkSemPair, MkSemVal, MkSemVe
 import cinch/prim-verify/types (NBvUn, NEqBool, NFpBin, NFpCast, NFpCmp, NFpUn, NXor, SBool, SBv, SFp, SVec, SemGraph, SemType, SemVal)
 import cinch/prim-verify/types (env-lookup, g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp, g-bv-concat, g-bv-extract, g-bv-mask)
 import cinch/prim-verify/types (g-bv-pair, g-bv-smin, g-intern, g-ite, g-or, has-str, ir-words, join-str, nat-u64, parse-llvm-type)
-import cinch/prim-verify/types (parse-nat-str, resolve-operand, same, sem-type-width, strip-ir-comment, strip-ir-flags, sv-poison)
+import cinch/prim-verify/types (parse-nat-str, resolve-operand, sem-type-width, strip-ir-comment, strip-ir-flags, sv-poison)
 import cinch/prim-verify/types (sv-type, sv-val)
 
 export extract-quoted-two, has-cfg-lines, last-nonempty, lookup-block-idx, lookup-nat-str
@@ -25,11 +26,11 @@ arith-overflow-poison op w nsw nuw a b res g =
   let (p0, g0) = g-bool False g in
   let (p1, g1) =
         if nuw then
-          (if same op "add" then
+          (if op == "add" then
             let (ov, ga) = g-bv-cmp "ult" w res a g0 in g-or p0 ov ga
-          else if same op "sub" then
+          else if op == "sub" then
             let (ov, ga) = g-bv-cmp "ult" w a b g0 in g-or p0 ov ga
-          else if same op "mul" && w <= 64 then
+          else if op == "mul" && w <= 64 then
             let w2 = w * 2 in
             let (za, g2) = g-bv-cast "zext" w w2 a g0 in
             let (zb, g3) = g-bv-cast "zext" w w2 b g2 in
@@ -39,7 +40,7 @@ arith-overflow-poison op w nsw nuw a b res g =
           else (p0, g0))
         else (p0, g0) in
   if nsw then
-    if same op "add" then
+    if op == "add" then
       let (zero, g2) = g-bv w 0 g1 in
       let (a-neg, g3) = g-bv-cmp "slt" w a zero g2 in
       let (b-neg, g4) = g-bv-cmp "slt" w b zero g3 in
@@ -48,7 +49,7 @@ arith-overflow-poison op w nsw nuw a b res g =
       let (diff-out, g7) = g-intern (NXor a-neg r-neg) g6 in
       let (ov, g8) = g-and same-in diff-out g7 in
       g-or p1 ov g8
-    else if same op "sub" then
+    else if op == "sub" then
       let (zero, g2) = g-bv w 0 g1 in
       let (a-neg, g3) = g-bv-cmp "slt" w a zero g2 in
       let (b-neg, g4) = g-bv-cmp "slt" w b zero g3 in
@@ -57,7 +58,7 @@ arith-overflow-poison op w nsw nuw a b res g =
       let (diff-out, g7) = g-intern (NXor a-neg r-neg) g6 in
       let (ov, g8) = g-and diff-in diff-out g7 in
       g-or p1 ov g8
-    else if same op "mul" && w <= 64 then
+    else if op == "mul" && w <= 64 then
       let w2 = w * 2 in
       let (sa, g2) = g-bv-cast "sext" w w2 a g1 in
       let (sb, g3) = g-bv-cast "sext" w w2 b g2 in
@@ -78,7 +79,7 @@ shift-result op w nsw nuw exact a b base-p g =
   let (w-const, g2) = g-bv w (nat-u64 w) g1 in
   let (oob, g3) = g-bv-cmp "uge" w b w-const g2 in
   let (p0, g4) = g-or base-p oob g3 in
-  if same op "shl" then
+  if op == "shl" then
     let (p1, g5) = if nuw then shift-round-trip-poison "lshr" w res b a p0 g4 else (p0, g4) in
     let (p2, g6) = if nsw then shift-round-trip-poison "ashr" w res b a p1 g5 else (p1, g5) in
     (res, p2, g6)
@@ -153,13 +154,13 @@ lower-binop lhs op args env =
                                   Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes ew) binds) ub g3 ret))
                             other -> Err (string-concat "non-vector operand to vector binop " op)
                         SBool ->
-                          if same op "and" then
+                          if op == "and" then
                             let (res, g4) = g-and (sv-val va) (sv-val vb) g3 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
-                          else if same op "or" then
+                          else if op == "or" then
                             let (res, g4) = g-or (sv-val va) (sv-val vb) g3 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
-                          else if same op "xor" then
+                          else if op == "xor" then
                             let (res, g4) = g-intern (NXor (sv-val va) (sv-val vb)) g3 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p SBool) binds) ub g4 ret)
                           else Err (string-concat "unsupported i1 binop " op)
@@ -237,7 +238,7 @@ cast-vec-lanes op fw tw lanes g = case lanes of
   Cons (lv, lp) rest ->
     let (cv, g1) =
           if fw == 1 && tw > 1 then
-            let (one, ga) = if same op "sext" then g-bv-mask tw g else g-bv tw 1 g in
+            let (one, ga) = if op == "sext" then g-bv-mask tw g else g-bv tw 1 g in
             let (zero, gb) = g-bv tw 0 ga in
             g-ite lv one zero gb
           else if fw > 1 && tw == 1 then
@@ -255,7 +256,7 @@ icmp-vec-lanes pred ew la lb g = case (la, lb) of
     let (p, g1) = g-or pa pb g in
     let (c, g2) =
           if ew == 1 then
-            if same pred "eq" then g-intern (NEqBool va vb) g1 else g-intern (NXor va vb) g1
+            if pred == "eq" then g-intern (NEqBool va vb) g1 else g-intern (NXor va vb) g1
           else g-bv-cmp pred ew va vb g1 in
     (case icmp-vec-lanes pred ew ra rb g2 of
       Err e -> Err e
@@ -278,7 +279,7 @@ get-lane-at idx lanes = case lanes of
 
 parse-shuffle-mask: String -> Nat -> Option (List Nat)
 parse-shuffle-mask tok count =
-  if same tok "zeroinitializer" then Some (repeat-nat count 0)
+  if tok == "zeroinitializer" then Some (repeat-nat count 0)
   else if string-starts-with "<" tok && string-ends-with ">" tok && string-length tok > 2 then
     let inner = string-slice tok 1 (saturating-sub (string-length tok) 1) in
     parse-shuffle-items (string-split-on "~" inner)
@@ -288,34 +289,24 @@ repeat-nat: Nat -> Nat -> List Nat
 repeat-nat n x = if n == 0 then Nil else Cons x (repeat-nat (saturating-sub n 1) x)
 
 parse-shuffle-items: List String -> Option (List Nat)
-parse-shuffle-items items = case items of
-  Nil -> Some Nil
-  Cons raw rest ->
-    let parts = string-split-on "_" raw in
-    case last-nonempty parts of
-      Some num-str ->
-        (case parse-nat-str num-str of
-          Some idx -> (case parse-shuffle-items rest of Some more -> Some (Cons idx more); None -> None)
-          None -> None)
-      None -> None
+parse-shuffle-items items = traverse (\raw ->
+  case last-nonempty (string-split-on "_" raw) of
+    Some num-str -> parse-nat-str num-str
+    None -> None) items
 
 last-nonempty: List String -> Option String
 last-nonempty xs = find (\s -> string-length s > 0) (reverse xs)
 
 gather-shuffle-lanes: List Nat -> List (Nat, Nat) -> Result String (List (Nat, Nat))
-gather-shuffle-lanes idxs pool = case idxs of
-  Nil -> Ok Nil
-  Cons i rest -> case get-lane-at i pool of
-    None -> Err "shufflevector index out of bounds"
-    Some lp -> case gather-shuffle-lanes rest pool of
-      Err e -> Err e
-      Ok more -> Ok (Cons lp more)
+gather-shuffle-lanes idxs pool = traverse (\i -> case get-lane-at i pool of
+  None -> Err "shufflevector index out of bounds"
+  Some lp -> Ok lp) idxs
 
 lower-cast: String -> String -> List String -> LlvmEnv -> Result String LlvmEnv
 lower-cast lhs op args env =
   let (nsw, nuw, exact, rest) = strip-ir-flags args in
   case rest of
-    Cons src-ty-tok (Cons val-tok (Cons to-kw (Cons dst-ty-tok Nil))) | same to-kw "to" ->
+    Cons src-ty-tok (Cons val-tok (Cons to-kw (Cons dst-ty-tok Nil))) | to-kw == "to" ->
       case (parse-llvm-type src-ty-tok, parse-llvm-type dst-ty-tok) of
         (Some src-ty, Some dst-ty) ->
           case resolve-operand val-tok src-ty env of
@@ -326,7 +317,7 @@ lower-cast lhs op args env =
                   let p = sv-poison v in
                   (case (src-ty, dst-ty) of
                     (SBool, SBv tw) ->
-                      let (one, g2) = if same op "sext" then g-bv-mask tw g1 else g-bv tw 1 g1 in
+                      let (one, g2) = if op == "sext" then g-bv-mask tw g1 else g-bv tw 1 g1 in
                       let (zero, g3) = g-bv tw 0 g2 in
                       let (res, g4) = g-ite (sv-val v) one zero g3 in
                       Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p dst-ty) binds) ub g4 ret)
@@ -338,10 +329,10 @@ lower-cast lhs op args env =
                     (SBv fw, SBv tw) ->
                       let (res, g2) = g-bv-cast op fw tw (sv-val v) g1 in
                       Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p dst-ty) binds) ub g2 ret)
-                    (SBv fw, SVec count ew) | same op "bitcast" && count * ew == fw ->
+                    (SBv fw, SVec count ew) | op == "bitcast" && count * ew == fw ->
                       let (lanes, g2) = slice-bv-to-lanes (sv-val v) p count ew 0 g1 in
                       Ok (MkLlvmEnv (Cons (lhs, MkSemVec lanes ew) binds) ub g2 ret)
-                    (SVec count ew, SBv tw) | same op "bitcast" && count * ew == tw ->
+                    (SVec count ew, SBv tw) | op == "bitcast" && count * ew == tw ->
                       (case v of
                         MkSemVec lanes vew ->
                           (case pack-lanes-to-bv lanes ew g1 of
@@ -383,7 +374,7 @@ lower-icmp lhs args env =
                           let (res, g4) = g-bv-cmp pred w (sv-val va) (sv-val vb) g3 in
                           Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
                         SBool ->
-                          let (res, g4) = if same pred "eq" then g-intern (NEqBool (sv-val va) (sv-val vb)) g3
+                          let (res, g4) = if pred == "eq" then g-intern (NEqBool (sv-val va) (sv-val vb)) g3
                                 else g-intern (NXor (sv-val va) (sv-val vb)) g3 in
                           Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p SBool) binds) ub g4 ret)
                         SVec count ew ->
@@ -474,7 +465,7 @@ lower-intrinsic-call lhs args env =
                 MkLlvmEnv binds ub g0 ret ->
                   let (res, g2) = g-intern (NFpUn fn-tok w (sv-val va)) g1 in
                   Ok (MkLlvmEnv (Cons (lhs, MkSemVal res (sv-poison va) (SFp w)) binds) ub g2 ret)
-        Some (SVec n ew) | n == 16 && ew == 8 && same fn-tok "@llvm.aarch64.crypto.aesmc" && same aty-tok rty-tok ->
+        Some (SVec n ew) | n == 16 && ew == 8 && fn-tok == "@llvm.aarch64.crypto.aesmc" && aty-tok == rty-tok ->
           case resolve-operand a-tok (SVec n ew) env of
             Err e -> Err e
             Ok (MkSemVec lanes _, g1) -> case env of
@@ -506,10 +497,10 @@ lower-intrinsic-call lhs args env =
                         let (z-poison, g6) = g-and (sv-val vz) is-z g5 in
                         let (p, g7) = g-or (sv-poison va) z-poison g6 in
                         Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p (SBv w)) binds) ub g7 ret)
-          else if same fn-tok "@llvm.x86.sse42.crc32.32.8" || same fn-tok "@llvm.x86.sse42.crc32.32.32" || same fn-tok "@llvm.x86.sse42.crc32.64.64" || same fn-tok "@llvm.aarch64.crc32cb" || same fn-tok "@llvm.aarch64.crc32cw" || same fn-tok "@llvm.aarch64.crc32cx" then
+          else if fn-tok == "@llvm.x86.sse42.crc32.32.8" || fn-tok == "@llvm.x86.sse42.crc32.32.32" || fn-tok == "@llvm.x86.sse42.crc32.64.64" || fn-tok == "@llvm.aarch64.crc32cb" || fn-tok == "@llvm.aarch64.crc32cw" || fn-tok == "@llvm.aarch64.crc32cx" then
             let dbits =
-                  if same fn-tok "@llvm.x86.sse42.crc32.32.8" || same fn-tok "@llvm.aarch64.crc32cb" then 8
-                  else if same fn-tok "@llvm.x86.sse42.crc32.32.32" || same fn-tok "@llvm.aarch64.crc32cw" then 32
+                  if fn-tok == "@llvm.x86.sse42.crc32.32.8" || fn-tok == "@llvm.aarch64.crc32cb" then 8
+                  else if fn-tok == "@llvm.x86.sse42.crc32.32.32" || fn-tok == "@llvm.aarch64.crc32cw" then 32
                   else 64 in
             (case (parse-llvm-type aty-tok, parse-llvm-type bty-tok) of
               (Some aty, Some bty) ->
@@ -572,11 +563,11 @@ lower-intrinsic-call lhs args env =
                           (case bin-vec-intrinsic-lanes name ew la lb g2 of
                             Err e -> Err e
                             Ok (lanes, g3) -> Ok (MkLlvmEnv (Cons (lhs, MkSemVec lanes ew) binds) ub g3 ret))
-                        (None, MkSemVec la _, MkSemVec lb _) | same fn-tok "@llvm.x86.ssse3.pshuf.b.128" && n == 16 && ew == 8 ->
+                        (None, MkSemVec la _, MkSemVec lb _) | fn-tok == "@llvm.x86.ssse3.pshuf.b.128" && n == 16 && ew == 8 ->
                           lower-shuffle16-sem lhs True n ew la lb binds ub g2 ret
-                        (None, MkSemVec la _, MkSemVec lb _) | same fn-tok "@llvm.aarch64.neon.tbl1.v16i8" && n == 16 && ew == 8 ->
+                        (None, MkSemVec la _, MkSemVec lb _) | fn-tok == "@llvm.aarch64.neon.tbl1.v16i8" && n == 16 && ew == 8 ->
                           lower-shuffle16-sem lhs False n ew la lb binds ub g2 ret
-                        (None, MkSemVec la _, MkSemVec lb _) | same fn-tok "@llvm.aarch64.crypto.aese" && n == 16 && ew == 8 && same aty-tok rty-tok && same bty-tok rty-tok ->
+                        (None, MkSemVec la _, MkSemVec lb _) | fn-tok == "@llvm.aarch64.crypto.aese" && n == 16 && ew == 8 && aty-tok == rty-tok && bty-tok == rty-tok ->
                           case pack-vec128 la g2 of
                             Err e -> Err e
                             Ok (a, ap, g3) -> case pack-vec128 lb g3 of
@@ -602,7 +593,7 @@ lower-intrinsic-call lhs args env =
                       Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p (SFp w)) binds) ub g4 ret)
         other -> Err (string-concat "unsupported intrinsic " fn-tok)
     -- Overflow intrinsic: call { iN, i1 } @llvm.<op>.with.overflow.iN(iN %a, iN %b)
-    Cons ty1 (Cons ty2 (Cons fn-tok (Cons aty-tok (Cons a-tok (Cons bty-tok (Cons b-tok Nil)))))) | same ty2 "i1" && string-starts-with "@llvm." fn-tok ->
+    Cons ty1 (Cons ty2 (Cons fn-tok (Cons aty-tok (Cons a-tok (Cons bty-tok (Cons b-tok Nil)))))) | ty2 == "i1" && string-starts-with "@llvm." fn-tok ->
       case parse-llvm-type ty1 of
         Some (SBv w) ->
           case resolve-operand a-tok (SBv w) env of
@@ -672,7 +663,7 @@ lower-ir-line: List String -> LlvmEnv -> Result String LlvmEnv
 lower-ir-line ws env = case ws of
   Nil -> Ok env
   Cons head (Cons second rest) ->
-    if same head "ret" then
+    if head == "ret" then
       (case rest of
         Cons val-tok Nil ->
           case parse-llvm-type second of
@@ -683,18 +674,18 @@ lower-ir-line ws env = case ws of
                 Ok (v, g1) -> case env of
                   MkLlvmEnv binds ub g0 ret -> Ok (MkLlvmEnv binds ub g1 (Some v))
         other -> Err "malformed LLVM ret")
-    else if same second "=" then
+    else if second == "=" then
       (case rest of
         Cons op op-args ->
           if has-str op ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "frem"] then
             lower-binop head op op-args env
           else if has-str op ["zext", "sext", "trunc", "bitcast", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp"] then
             lower-cast head op op-args env
-          else if same op "icmp" then
+          else if op == "icmp" then
             lower-icmp head op-args env
-          else if same op "select" then
+          else if op == "select" then
             lower-select head op-args env
-          else if same op "freeze" then
+          else if op == "freeze" then
             (case op-args of
               Cons ty-tok (Cons val-tok Nil) ->
                 (case parse-llvm-type ty-tok of
@@ -706,7 +697,7 @@ lower-ir-line ws env = case ws of
                         Ok (MkLlvmEnv (Cons (head, MkSemVal (sv-val v) clean-p ty) binds) ub g2 ret))
                   None -> Err (string-concat "unsupported freeze type " ty-tok))
               other -> Err "malformed LLVM freeze")
-          else if same op "fneg" then
+          else if op == "fneg" then
             (case strip-ir-flags op-args of
               (nsw, nuw, exact, Cons ty-tok (Cons val-tok Nil)) ->
                 (case parse-llvm-type ty-tok of
@@ -718,7 +709,7 @@ lower-ir-line ws env = case ws of
                         Ok (MkLlvmEnv (Cons (head, MkSemVal res (sv-poison v) (SFp w)) binds) ub g2 ret))
                   other -> Err "unsupported fneg type")
               other -> Err "malformed LLVM fneg")
-          else if same op "fcmp" then
+          else if op == "fcmp" then
             (case strip-ir-flags op-args of
               (nsw, nuw, exact, Cons pred (Cons ty-tok (Cons a-tok (Cons b-tok Nil)))) ->
                 (case parse-llvm-type ty-tok of
@@ -734,18 +725,18 @@ lower-ir-line ws env = case ws of
                             Ok (MkLlvmEnv (Cons (head, MkSemVal res p SBool) binds) ub g4 ret)))
                   other -> Err "unsupported fcmp type")
               other -> Err "malformed LLVM fcmp")
-          else if same op "extractvalue" then
+          else if op == "extractvalue" then
             (case op-args of
               Cons ty1 (Cons ty2 (Cons agg-tok (Cons idx-tok Nil))) ->
                 case env of
                   MkLlvmEnv binds ub g0 ret ->
                     (case env-lookup agg-tok binds of
                       Some (MkSemPair first second) ->
-                        let chosen = if same idx-tok "0" then first else second in
+                        let chosen = if idx-tok == "0" then first else second in
                         Ok (MkLlvmEnv (Cons (head, chosen) binds) ub g0 ret)
                       other -> Err (string-concat "unresolved aggregate in extractvalue " agg-tok))
               other -> Err "malformed LLVM extractvalue")
-          else if same op "insertelement" then
+          else if op == "insertelement" then
             (case op-args of
               Cons vty-tok (Cons v-tok (Cons ety-tok (Cons e-tok (Cons ity-tok (Cons idx-tok Nil))))) ->
                 (case (parse-llvm-type vty-tok, parse-llvm-type ety-tok, parse-nat-str idx-tok) of
@@ -764,7 +755,7 @@ lower-ir-line ws env = case ws of
                       Ok other -> Err "insertelement expects vector operand")
                   other -> Err "malformed LLVM insertelement types")
               other -> Err "malformed LLVM insertelement")
-          else if same op "extractelement" then
+          else if op == "extractelement" then
             (case op-args of
               Cons vty-tok (Cons v-tok (Cons ity-tok (Cons idx-tok Nil))) ->
                 (case (parse-llvm-type vty-tok, parse-nat-str idx-tok) of
@@ -782,7 +773,7 @@ lower-ir-line ws env = case ws of
                       Ok other -> Err "extractelement expects vector operand")
                   other -> Err "malformed LLVM extractelement types")
               other -> Err "malformed LLVM extractelement")
-          else if same op "shufflevector" then
+          else if op == "shufflevector" then
             (case op-args of
               Cons vty1 (Cons v1-tok (Cons vty2 (Cons v2-tok (Cons mty-tok (Cons mask-tok Nil))))) ->
                 (case (parse-llvm-type vty1, parse-llvm-type mty-tok) of
@@ -805,7 +796,7 @@ lower-ir-line ws env = case ws of
                       Ok other -> Err "shufflevector expects vector lhs")
                   other -> Err "malformed LLVM shufflevector types")
               other -> Err "malformed LLVM shufflevector")
-          else if same op "call" then
+          else if op == "call" then
             lower-intrinsic-call head op-args env
           else Err (string-concat "unsupported LLVM instruction in verifier: " op)
         other -> Err "malformed LLVM assignment")
@@ -858,7 +849,7 @@ g-aes-mix-columns src col acc g =
 
 g-aes-core: String -> Nat -> SemGraph -> (Nat, SemGraph)
 g-aes-core op state g =
-  if same op "aes-enc-core" then
+  if op == "aes-enc-core" then
     let (shifted, g1) = g-intern (NBvUn "aes-enc-last-core" 128 state) g in
     g-aes-mix-columns shifted 0 shifted g1
   else g-intern (NBvUn op 128 state) g
@@ -970,9 +961,9 @@ is-arm-crc-operands: Nat -> String -> String -> Bool
 is-arm-crc-operands dbits cons ops-str =
   case split-comma-stripped ops-str of
     Cons o0 (Cons o1 (Cons o2 Nil)) ->
-      let d-ok = same o0 "$0" || same o0 "${0:w}" in
-      let a-ok = same o1 "$1" || same o1 "${1:w}" || (same cons "=r,0,r" && (same o1 "$0" || same o1 "${0:w}")) in
-      let b-ok = if dbits == 64 then same o2 "$2" || same o2 "${2:x}" else same o2 "$2" || same o2 "${2:w}" in
+      let d-ok = o0 == "$0" || o0 == "${0:w}" in
+      let a-ok = o1 == "$1" || o1 == "${1:w}" || (cons == "=r,0,r" && (o1 == "$0" || o1 == "${0:w}")) in
+      let b-ok = if dbits == 64 then o2 == "$2" || o2 == "${2:x}" else o2 == "$2" || o2 == "${2:w}" in
       d-ok && a-ok && b-ok
     other -> False
 
@@ -1006,7 +997,7 @@ lower-crypto-asm-line raw env =
                             Ok (vb, g2) ->
                               case rty of
                                 SVec out-n out-ew ->
-                                  if string-starts-with "pclmulqdq " tpl && same cons "=x,0,x" then
+                                  if string-starts-with "pclmulqdq " tpl && cons == "=x,0,x" then
                                     let imm-part = case string-split-on "," (string-slice tpl 10 (string-length tpl)) of
                                           Cons h _ -> string-strip h
                                           Nil -> "" in
@@ -1026,7 +1017,7 @@ lower-crypto-asm-line raw env =
                                             Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
                                           other -> Err "pclmulqdq lane out of range")
                                       other -> Err (string-concat "unsupported pclmulqdq template: " tpl))
-                                  else if same tpl "pmull $0.1q, $1.1d, $2.1d" && same cons "=w,w,w" then
+                                  else if tpl == "pmull $0.1q, $1.1d, $2.1d" && cons == "=w,w,w" then
                                     (case (va, vb) of
                                       (MkSemVec (Cons (a-val, a-p) _) _, MkSemVec (Cons (b-val, b-p) _) _) ->
                                         let (prod, g3) = g-intern (NBvBin "clmul" 128 a-val b-val) g2 in
@@ -1034,32 +1025,34 @@ lower-crypto-asm-line raw env =
                                         let (out-lanes, g5) = unpack-vec128-loop prod p out-ew 0 out-n g4 in
                                         Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g5 ret)
                                       other -> Err "pmull expects <1 x i64> vector operands")
-                                  else if ((not is-intel && ((same tpl "pshufb $2, $0" && same cons "=x,0,x") || (same tpl "vpshufb $2, $1, $0" && same cons "=x,x,x")))
-                                           || (is-intel && ((same tpl "pshufb $0, $2" && same cons "=x,0,x") || (same tpl "vpshufb $0, $1, $2" && same cons "=x,x,x")))) then
+                                  else if ((not is-intel && ((tpl == "pshufb $2, $0" && cons == "=x,0,x") || (tpl == "vpshufb $2, $1, $0" && cons == "=x,x,x")))
+                                           || (is-intel && ((tpl == "pshufb $0, $2" && cons == "=x,0,x") || (tpl == "vpshufb $0, $1, $2" && cons == "=x,x,x")))) then
                                     (case (va, vb) of
                                       (MkSemVec la _, MkSemVec lb _) ->
                                         lower-shuffle16-sem lhs True out-n out-ew la lb binds ub g2 ret
                                       other -> Err "pshufb expects 128-bit vector operands")
-                                  else if (same tpl "tbl $0.16b, {$1.16b}, $2.16b" || same tpl "tbl $0.16b, { $1.16b }, $2.16b") && (same cons "=w,w,w" || same cons "=&w,w,w") then
+                                  else if (tpl == "tbl $0.16b, {$1.16b}, $2.16b" || tpl == "tbl $0.16b, { $1.16b }, $2.16b") && (cons == "=w,w,w" || cons == "=&w,w,w") then
                                     (case (va, vb) of
                                       (MkSemVec la _, MkSemVec lb _) ->
                                         lower-shuffle16-sem lhs False out-n out-ew la lb binds ub g2 ret
                                       other -> Err "tbl expects 128-bit vector operands")
                                   else
                                     let x86-aes =
-                                          if same tpl "aesenc $2, $0" then Some "aes-enc-core"
-                                          else if same tpl "aesenclast $2, $0" then Some "aes-enc-last-core"
-                                          else if same tpl "aesdec $2, $0" then Some "aes-dec-core"
-                                          else if same tpl "aesdeclast $2, $0" then Some "aes-dec-last-core"
-                                          else None in
+                                          case tpl of
+                                            "aesenc $2, $0" -> Some "aes-enc-core"
+                                            "aesenclast $2, $0" -> Some "aes-enc-last-core"
+                                            "aesdec $2, $0" -> Some "aes-dec-core"
+                                            "aesdeclast $2, $0" -> Some "aes-dec-last-core"
+                                            _ -> None in
                                     let arm-aes =
-                                          if same tpl "aese $0.16b, $2.16b\\0Aaesmc $0.16b, $0.16b" then Some "aes-enc-core"
-                                          else if same tpl "aese $0.16b, $2.16b" then Some "aes-enc-last-core"
-                                          else if same tpl "aesd $0.16b, $2.16b\\0Aaesimc $0.16b, $0.16b" then Some "aes-dec-core"
-                                          else if same tpl "aesd $0.16b, $2.16b" then Some "aes-dec-last-core"
-                                          else None in
+                                          case tpl of
+                                            "aese $0.16b, $2.16b\\0Aaesmc $0.16b, $0.16b" -> Some "aes-enc-core"
+                                            "aese $0.16b, $2.16b" -> Some "aes-enc-last-core"
+                                            "aesd $0.16b, $2.16b\\0Aaesimc $0.16b, $0.16b" -> Some "aes-dec-core"
+                                            "aesd $0.16b, $2.16b" -> Some "aes-dec-last-core"
+                                            _ -> None in
                                     (case (x86-aes, arm-aes, va, vb) of
-                                      (Some op-nm, _, MkSemVec la _, MkSemVec lb _) | same cons "=x,0,x" ->
+                                      (Some op-nm, _, MkSemVec la _, MkSemVec lb _) | cons == "=x,0,x" ->
                                         (case pack-vec128 la g2 of
                                           Err e -> Err e
                                           Ok (s-bits, sp, g3) ->
@@ -1071,7 +1064,7 @@ lower-crypto-asm-line raw env =
                                                 let (p, g7) = g-or sp kp g6 in
                                                 let (out-lanes, g8) = unpack-vec128-loop out p out-ew 0 out-n g7 in
                                                 Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
-                                      (_, Some op-nm, MkSemVec la _, MkSemVec lb _) | same cons "=w,0,w" ->
+                                      (_, Some op-nm, MkSemVec la _, MkSemVec lb _) | cons == "=w,0,w" ->
                                         (case pack-vec128 la g2 of
                                           Err e -> Err e
                                           Ok (s-bits, sp, g3) ->
@@ -1085,23 +1078,25 @@ lower-crypto-asm-line raw env =
                                                 Ok (MkLlvmEnv (Cons (lhs, MkSemVec out-lanes out-ew) binds) ub g8 ret)))
                                       other -> Err (string-concat-all ["inline `asm` call `", tpl, "` requires an ISA semantics plugin"]))
                                 SBv ret-w | ret-w == 32 || ret-w == 64 ->
-                                  let x86-cons = same cons "=r,0,r" || same cons "=r,0,q" || same cons "=r,0,rm" || same cons "=r,0,qm" in
+                                  let x86-cons = cons == "=r,0,r" || cons == "=r,0,q" || cons == "=r,0,rm" || cons == "=r,0,qm" in
                                   let x86-crc =
                                         if not x86-cons then None
                                         else if not is-intel then
-                                          if same tpl "crc32b $2, $0" then Some 8
-                                          else if same tpl "crc32l $2, $0" then Some 32
-                                          else if same tpl "crc32q $2, $0" then Some 64
-                                          else None
+                                          (case tpl of
+                                            "crc32b $2, $0" -> Some 8
+                                            "crc32l $2, $0" -> Some 32
+                                            "crc32q $2, $0" -> Some 64
+                                            _ -> None)
                                         else
-                                          if same tpl "crc32b $0, $2" then Some 8
-                                          else if same tpl "crc32l $0, $2" then Some 32
-                                          else if same tpl "crc32q $0, $2" then Some 64
-                                          else if same tpl "crc32 $0, $2" then
-                                            let dw = sem-type-width t2 in
-                                            if dw == 8 || dw == 32 || dw == 64 then Some dw else None
-                                          else None in
-                                  let arm-cons = same cons "=r,r,r" || same cons "=r,0,r" in
+                                          (case tpl of
+                                            "crc32b $0, $2" -> Some 8
+                                            "crc32l $0, $2" -> Some 32
+                                            "crc32q $0, $2" -> Some 64
+                                            "crc32 $0, $2" ->
+                                              let dw = sem-type-width t2 in
+                                              if dw == 8 || dw == 32 || dw == 64 then Some dw else None
+                                            _ -> None) in
+                                  let arm-cons = cons == "=r,r,r" || cons == "=r,0,r" in
                                   let arm-crc =
                                         if not arm-cons then None
                                         else if string-starts-with "crc32cb " tpl && is-arm-crc-operands 8 cons (string-slice tpl 8 (string-length tpl)) then Some 8
@@ -1139,7 +1134,7 @@ is-cfg-line line =
   if string-length t == 0 then False
   else if string-ends-with ":" t then True
   else case ir-words t of
-    Cons w rest -> same w "br" || has-str "phi" rest
+    Cons w rest -> w == "br" || has-str "phi" rest
     Nil -> False
 
 has-cfg-lines: List String -> Bool

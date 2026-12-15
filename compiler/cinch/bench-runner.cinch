@@ -39,7 +39,7 @@ import function/combinators (const, ($))
 import data/machine (eq-u64, gt-u64, le-u64, lt-i64, gt-i64, div-u64, saturating-sub-u64, wrapping-add-u64, wrapping-u64-to-i64, wrapping-i64-to-u64, wrapping-u64-to-u32, wrapping-shl-u64, wrapping-shr-u64, bit-or-u64, checked-u64-to-i64, checked-add-u64, checked-mul-u64, max-bound-u64, u32-to-nat, u64-to-f64, flt-f64, fle-f64, fgt-f64, div-f64, mul-f64, i64-to-f64, round-f64, saturating-f64-to-u64, abs-f64)
 import data/nat (nat-add, nat-mul, nat-div, nat-rem, nat-to-i64, nat-to-int, nat-from-int, checked-nat-from-i64, checked-nat-to-i64, saturating-sub)
 import data/path (Path, path-from-string, path-to-string, path-is-absolute)
-import data/string (unpack, pack, string-compare, string-concat, string-concat-all, string-length, string-to-bytes, string-from-bytes, string-from-u64)
+import data/string (unpack, pack, string-concat, string-concat-all, string-length, string-to-bytes, string-from-bytes, string-from-u64)
 import effect/benchmark
   ( Throughput, ThroughputNone, ThroughputBytes, ThroughputElements
   , BenchConfig, MkBenchConfig
@@ -360,30 +360,32 @@ lex-filter-loop-f fuel cs acc =
     else if is-ident-code code then
       case read-ident-chars (Cons ch rest) Nil of
         (word, after) ->
-          if string-compare word "and" == 0 then lex-filter-loop-f (fuel - 1) after (Cons BFTAnd acc)
-          else if string-compare word "or" == 0 then lex-filter-loop-f (fuel - 1) after (Cons BFTOr acc)
-          else if string-compare word "not" == 0 then lex-filter-loop-f (fuel - 1) after (Cons BFTNot acc)
-          else case skip-spaces after of
-            Cons open more | char-code open == 40 ->
-              case read-pred-arg more 0 Nil of
-                Err msg -> Err msg
-                Ok (arg, tail) -> lex-filter-loop-f (fuel - 1) tail (Cons (BFTPred word arg) acc)
-            other -> Err ("expected `(` after predicate `" <> word <> "` in filter expression")
+          case word of
+            "and" -> lex-filter-loop-f (fuel - 1) after (Cons BFTAnd acc)
+            "or" -> lex-filter-loop-f (fuel - 1) after (Cons BFTOr acc)
+            "not" -> lex-filter-loop-f (fuel - 1) after (Cons BFTNot acc)
+            _ -> case skip-spaces after of
+              Cons open more | char-code open == 40 ->
+                case read-pred-arg more 0 Nil of
+                  Err msg -> Err msg
+                  Ok (arg, tail) -> lex-filter-loop-f (fuel - 1) tail (Cons (BFTPred word arg) acc)
+              other -> Err ("expected `(` after predicate `" <> word <> "` in filter expression")
     else Err ("unexpected character in filter expression")
 
 lex-filter-loop: List Char -> List BenchFilterTok -> Result String (List BenchFilterTok)
 lex-filter-loop cs acc = lex-filter-loop-f (list-length cs + 1) cs acc
 
 parse-filter-pred: String -> String -> Result String BenchFilterExpr
-parse-filter-pred name arg =
-  if string-compare name "all" == 0 then Ok BFEAll
-  else if string-compare name "none" == 0 then Ok BFENone
-  else if string-compare name "bench" == 0 || string-compare name "name" == 0 then Ok (BFEBench arg)
-  else if string-compare name "group" == 0 then Ok (BFEGroup arg)
-  else if string-compare name "module" == 0 then Ok (BFEModule arg)
-  else if string-compare name "tag" == 0 then Ok (BFETag arg)
-  else if string-compare name "ignored" == 0 then Ok BFEIgnored
-  else Err ("unknown filter predicate `" <> name <> "`")
+parse-filter-pred name arg = case name of
+  "all" -> Ok BFEAll
+  "none" -> Ok BFENone
+  "bench" -> Ok (BFEBench arg)
+  "name" -> Ok (BFEBench arg)
+  "group" -> Ok (BFEGroup arg)
+  "module" -> Ok (BFEModule arg)
+  "tag" -> Ok (BFETag arg)
+  "ignored" -> Ok BFEIgnored
+  _ -> Err ("unknown filter predicate `" <> name <> "`")
 
 #[decreases(fuel)]
 parse-filter-atom-f: Nat -> List BenchFilterTok -> Result String (BenchFilterExpr, List BenchFilterTok)
@@ -461,7 +463,7 @@ parse-all-filter-exprs raws acc = case raws of
 
 pattern-matches: String -> String -> Bool
 pattern-matches pat subject =
-  if string-starts-with "=" pat then string-compare (string-drop 1 pat) subject == 0
+  if string-starts-with "=" pat then string-drop 1 pat == subject
   else string-contains pat subject
 
 any-tag-matches: String -> List String -> Bool
@@ -506,7 +508,7 @@ matches-pos-loop exact pats b = case pats of
   Cons p rest ->
     let nm = bench-display-name b in
     let grp = case bench-spec-group (bench-spec b) of Some g -> g; None -> "" in
-    let hit = if exact then (string-compare p nm == 0 || (string-length grp > 0 && string-compare p grp == 0))
+    let hit = if exact then (p == nm || (string-length grp > 0 && p == grp))
               else (string-contains p nm || (string-length grp > 0 && string-contains p grp)) in
     hit || matches-pos-loop exact rest b
 
@@ -666,12 +668,10 @@ resolve-default-throughput sp = case bench-spec-throughput-bytes sp of
     None -> ThroughputNone
 
 parse-throughput-pair: String -> String -> BenchSpec -> Throughput
-parse-throughput-pair kind val-s sp =
-  if string-compare kind "bytes" == 0 then
-    case parse-u64-word val-s of Some n | gt-u64 n 0 -> ThroughputBytes n; other -> resolve-default-throughput sp
-  else if string-compare kind "elements" == 0 then
-    case parse-u64-word val-s of Some n | gt-u64 n 0 -> ThroughputElements n; other -> resolve-default-throughput sp
-  else resolve-default-throughput sp
+parse-throughput-pair kind val-s sp = case kind of
+  "bytes" -> case parse-u64-word val-s of Some n | gt-u64 n 0 -> ThroughputBytes n; other -> resolve-default-throughput sp
+  "elements" -> case parse-u64-word val-s of Some n | gt-u64 n 0 -> ThroughputElements n; other -> resolve-default-throughput sp
+  _ -> resolve-default-throughput sp
 
 data ActiveRecord
   | NoActiveRecord: ActiveRecord
@@ -704,7 +704,7 @@ parse-protocol-lines b bcfg lines cur acc = case lines of
                 other -> parse-protocol-lines b bcfg rest cur acc
             other -> parse-protocol-lines b bcfg rest cur acc
         NoActiveRecord -> parse-protocol-lines b bcfg rest cur acc
-    else if string-compare line "CINCH_BENCH_END" == 0 then
+    else if line == "CINCH_BENCH_END" then
       case cur of
         InRecord nm gp pm tp ss ->
           let ordered = reverse ss in
@@ -795,7 +795,7 @@ save-baseline-file cfg name outcomes =
 
 json-field: String -> Json -> Option Json
 json-field wanted doc = case doc of
-  JObj k v rest -> if string-compare k wanted == 0 then Some v else json-field wanted rest
+  JObj k v rest -> if k == wanted then Some v else json-field wanted rest
   other -> None
 
 int-to-u64-clamped: Int -> U64

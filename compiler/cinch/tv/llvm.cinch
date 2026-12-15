@@ -54,7 +54,7 @@ import cinch/prim-verify/sem-graph (lower-ir-line)
 import cinch/prim-verify/types (parse-llvm-type, parse-nat-str)
 import cinch/prim-verify/llvm-sem (parse-phi-pairs)
 import cinch/prim-verify/sat (run-obligations-cached)
-import cinch/prim-verify/types (same, strip-module-prefix, sv-poison, sv-type, sv-val)
+import cinch/prim-verify/types (strip-module-prefix, sv-poison, sv-type, sv-val)
 import cinch/prim-verify/sem-graph (split-ir-blocks)
 import cinch/prim-verify (tv-vector-graph-ops, tv-vector-typed-abi)
 import cinch/prim-verify (verify-vector-memory-raw)
@@ -170,13 +170,13 @@ tv-source-emission-instructions block lines = case lines of
     else tv-source-emission-instructions block rest
 tv-source-emission-audit: String -> SourceEmission -> String -> List TvReport
 tv-source-emission-audit prefix emission ir =
-  if not (same (source-emission-ir emission) ir) then [MkTvReport prefix "source-emission" "rejected" "emitter-owned event transport belongs to different actual IR bytes"]
+  if not ((source-emission-ir emission) == ir) then [MkTvReport prefix "source-emission" "rejected" "emitter-owned event transport belongs to different actual IR bytes"]
   else if not (source-emission-counts-match emission (tv-source-emission-instructions "entry" (string-split-on "\n" ir))) then
     [MkTvReport prefix "source-emission" "rejected" "actual emitted RC decisions and consumed RC instructions disagree"]
   else [MkTvReport prefix "source-emission" "verified" "actual emitter RC decisions match exact consumed instructions; this is not a physical lease certificate"]
 
 tv-source-rejected: List TvReport -> Bool
-tv-source-rejected reports = case reports of Nil -> False; Cons report rest -> same (tv-report-status report) "rejected" || tv-source-rejected rest
+tv-source-rejected reports = case reports of Nil -> False; Cons report rest -> (tv-report-status report) == "rejected" || tv-source-rejected rest
 tv-source-vector-context: CoreSourceEvent -> String -> PrimitiveFragment -> Result String VectorContext
 tv-source-vector-context event features fragment = case core-event-profile event of
   None -> Err "Source vector payload has no selected target profile"
@@ -185,7 +185,7 @@ tv-source-vector-context event features fragment = case core-event-profile event
     let streaming = scalable && string-contains "+sme" features in
     let payload = sha256-hex (canonical-bytes (tv-assert-node "actual-selected-vector-payload"
           [tv-source-event-document event, tv-source-profile-document profile, JStr features, JStr fragment.text])) in
-    Ok (VectorContext profile.word-size (same profile.endian "little") profile.triple (target-ir-header profile)
+    Ok (VectorContext profile.word-size (profile.endian == "little") profile.triple (target-ir-header profile)
       payload (if streaming then StreamingVl else OrdinaryVl) streaming True vector-raw-memory-identity)
 tv-source-raw-vector: Nat -> Nat -> CoreSourceEvent -> List TvValue -> String -> PrimitiveFragment -> TvMemory -> SemGraph -> Option (Result String (TvValue, TvMemory, SemGraph))
 tv-source-raw-vector bits reach event values features fragment memory graph =
@@ -208,7 +208,7 @@ tv-source-mask-effect reach base count key memory = case memory of
 tv-source-loop-shape: CoreDefinition -> Bool
 tv-source-loop-shape definition =
   let (arguments, result) = tv-source-signature (scheme-body definition.scheme) in
-  let scalar name ty = case refinement-view ty of UCon actual _ -> same (strip-module-prefix actual) name; other -> False in
+  let scalar name ty = case refinement-view ty of UCon actual _ -> (strip-module-prefix actual) == name; other -> False in
   scalar "Unit" result && (case arguments of
     [address, remaining, key] -> scalar "I64" address && scalar "U32" remaining && scalar "U32" key
     [address, remaining, wide, key] -> scalar "I64" address && scalar "U32" remaining && scalar "U128" wide && scalar "U32" key
@@ -248,7 +248,7 @@ tv-source-event-document event = case core-event-definition event of
 #[diverges]
 tv-source-reference-names: CoreTerm -> Result String (List String)
 tv-source-reference-names term = case term of
-  CUse _ _ name role _ -> if same role "constructor" || same role "foreign" || same role "intrinsic" then Ok Nil else Ok [name]
+  CUse _ _ name role _ -> if role == "constructor" || role == "foreign" || role == "intrinsic" then Ok Nil else Ok [name]
   CMethod _ _ _ _ _ _ _ -> Ok Nil
   other -> tv-source-reference-children (runtime-term-children term)
 #[diverges]
@@ -273,12 +273,12 @@ tv-source-runtime-sort: UType -> Option String
 tv-source-runtime-sort ty = case refinement-view ty of
   URefine _ _ carrier _ -> tv-source-runtime-sort carrier
   URequire _ body -> tv-source-runtime-sort body
-  UCon name _ -> if same name "Nat" || same name "Bytes" || same name "I64" || same name "U8" || same name "Unit" then Some name else None
+  UCon name _ -> if name == "Nat" || name == "Bytes" || name == "I64" || name == "U8" || name == "Unit" then Some name else None
   other -> None
 tv-source-runtime-arguments: List UType -> List String -> Bool
 tv-source-runtime-arguments actual expected = case (actual, expected) of
   (Nil, Nil) -> True
-  (Cons ty rest, Cons name more) -> (case tv-source-runtime-sort ty of Some found -> same found name && tv-source-runtime-arguments rest more; None -> False)
+  (Cons ty rest, Cons name more) -> (case tv-source-runtime-sort ty of Some found -> found == name && tv-source-runtime-arguments rest more; None -> False)
   other -> False
 #[diverges]
 tv-source-runtime-pure: UType -> Bool
@@ -319,7 +319,7 @@ tv-source-run-lines bits reach result bindings lines memory graph1 =
               None -> if tv-source-natural-type result then tv-source-runtime-value "NatWord" (sv-val value) poststate graph10
                 else if tv-source-bytes-type result then tv-source-runtime-value "BytesWord" (sv-val value) poststate graph10
                 else case refinement-view result of
-                  UCon name _ | same (strip-module-prefix name) "Unit" -> let (zero, graph11) = g-bv 64 0 graph10 in Ok (TvScalar zero (SBv 64), poststate, graph11)
+                  UCon name _ | (strip-module-prefix name) == "Unit" -> let (zero, graph11) = g-bv 64 0 graph10 in Ok (TvScalar zero (SBv 64), poststate, graph11)
                   other -> Err "Source selected primitive result has no checked scalar ABI"
             other -> Err "Source selected payload safety did not receive a checked certificate"
 
@@ -404,29 +404,29 @@ tv-lower-scalar-call word-bits base args g =
           case tv-coerce-bv vb tb (SBv w) g1 of
             Err e -> Err e
             Ok (b, g2) ->
-              if same kind "add" || same kind "sub" || same kind "mul" || same kind "and" || same kind "or" || same kind "xor" then
+              if kind == "add" || kind == "sub" || kind == "mul" || kind == "and" || kind == "or" || kind == "xor" then
                 let (r, g3) = g-bv-bin kind w a b g2 in
                 let out-ty = if w == 128 then SBv 128 else SBv 64 in
                 (case tv-coerce-bv r (SBv w) out-ty g3 of Err e -> Err e; Ok (rv, g4) -> Ok (rv, out-ty, g4))
-              else if same kind "shl" || same kind "shr" then
+              else if kind == "shl" || kind == "shr" then
                 let (mconst, g3) = g-bv w (nat-u64 (saturating-sub w 1)) g2 in
                 let (masked, g4) = g-bv-bin "and" w b mconst g3 in
-                let sop = if same kind "shl" then "shl" else if sg then "ashr" else "lshr" in
+                let sop = if kind == "shl" then "shl" else if sg then "ashr" else "lshr" in
                 let (r, g5) = g-bv-bin sop w a masked g4 in
                 let out-ty = if w == 128 then SBv 128 else SBv 64 in
                 (case tv-coerce-bv r (SBv w) out-ty g5 of Err e -> Err e; Ok (rv, g6) -> Ok (rv, out-ty, g6))
-              else if same kind "rotl" || same kind "rotr" then
-                let rop = if same kind "rotl" then "fshl" else "fshr" in
+              else if kind == "rotl" || kind == "rotr" then
+                let rop = if kind == "rotl" then "fshl" else "fshr" in
                 let (r, g3) = g-intern (NBvTri rop w a a b) g2 in
                 let out-ty = if w == 128 then SBv 128 else SBv 64 in
                 (case tv-coerce-bv r (SBv w) out-ty g3 of Err e -> Err e; Ok (rv, g4) -> Ok (rv, out-ty, g4))
               else
                 let cmp-op =
-                      if same kind "eq" then "eq"
-                      else if same kind "ne" then "ne"
-                      else if same kind "lt" then (if sg then "slt" else "ult")
-                      else if same kind "le" then (if sg then "sle" else "ule")
-                      else if same kind "gt" then (if sg then "sgt" else "ugt")
+                      if kind == "eq" then "eq"
+                      else if kind == "ne" then "ne"
+                      else if kind == "lt" then (if sg then "slt" else "ult")
+                      else if kind == "le" then (if sg then "sle" else "ule")
+                      else if kind == "gt" then (if sg then "sgt" else "ugt")
                       else if sg then "sge" else "uge" in
                 let (c, g3) = g-bv-cmp cmp-op w a b g2 in
                 (case tv-coerce-bv c SBool (SBv 64) g3 of Err e -> Err e; Ok (rv, g4) -> Ok (rv, SBv 64, g4))
@@ -464,16 +464,16 @@ tv-lower-core-binop word-bits arg-ty op pa pb g =
             Err e -> Err e
             Ok (b, g2) ->
               let out-ty = if w == 128 then SBv 128 else SBv 64 in
-              if same op "+" then let (r, g3) = g-bv-bin "add" w a b g2 in Ok (r, out-ty, g3)
-              else if same op "-" then let (r, g3) = g-bv-bin "sub" w a b g2 in Ok (r, out-ty, g3)
-              else if same op "*" then let (r, g3) = g-bv-bin "mul" w a b g2 in Ok (r, out-ty, g3)
-              else if same op "==" || same op "/=" || same op "<" || same op "<=" || same op ">" || same op ">=" then
+              if op == "+" then let (r, g3) = g-bv-bin "add" w a b g2 in Ok (r, out-ty, g3)
+              else if op == "-" then let (r, g3) = g-bv-bin "sub" w a b g2 in Ok (r, out-ty, g3)
+              else if op == "*" then let (r, g3) = g-bv-bin "mul" w a b g2 in Ok (r, out-ty, g3)
+              else if op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">=" then
                 let cmp-op =
-                      if same op "==" then "eq"
-                      else if same op "/=" then "ne"
-                      else if same op "<" then (if sg then "slt" else "ult")
-                      else if same op "<=" then (if sg then "sle" else "ule")
-                      else if same op ">" then (if sg then "sgt" else "ugt")
+                      if op == "==" then "eq"
+                      else if op == "/=" then "ne"
+                      else if op == "<" then (if sg then "slt" else "ult")
+                      else if op == "<=" then (if sg then "sle" else "ule")
+                      else if op == ">" then (if sg then "sgt" else "ugt")
                       else if sg then "sge" else "uge" in
                 let (c, g3) = g-bv-cmp cmp-op w a b g2 in
                 (case tv-coerce-bv c SBool (SBv 64) g3 of Err e -> Err e; Ok (rv, g4) -> Ok (rv, SBv 64, g4))
@@ -512,8 +512,8 @@ tv-lower-core-term word-bits env tm g = case tm of
       None -> Err (string-concat "unbound local in Core TV: " nm)
   CUse sp ty nm role actuals ->
     let short = strip-module-prefix nm in
-    if same short "True" then let (v, g1) = g-bv 64 1 g in Ok (v, SBv 64, g1)
-    else if same short "False" then let (v, g1) = g-bv 64 0 g in Ok (v, SBv 64, g1)
+    if short == "True" then let (v, g1) = g-bv 64 1 g in Ok (v, SBv 64, g1)
+    else if short == "False" then let (v, g1) = g-bv 64 0 g in Ok (v, SBv 64, g1)
     else Err (string-concat "unsupported bare global in Core TV: " nm)
   CLet sp ty lid nm sch rhs body ->
     case tv-lower-core-term word-bits env rhs g of
@@ -591,7 +591,7 @@ tv-find-core-def: String -> List CoreDefinition -> Option CoreDefinition
 tv-find-core-def tgt-nm defs = case defs of
   Nil -> None
   Cons d rest ->
-    if same (tv-display-name d.name) tgt-nm || same (strip-module-prefix (tv-display-name d.name)) tgt-nm then Some d
+    if (tv-display-name d.name) == tgt-nm || (strip-module-prefix (tv-display-name d.name)) == tgt-nm then Some d
     else tv-find-core-def tgt-nm rest
 
 tv-memory-initial: TvMemory -> TvMemory
@@ -617,7 +617,7 @@ tv-memory-with-source cursor memory = case cursor of
 tv-data: String -> List CoreData -> Option CoreData
 tv-data name datas = case datas of
   Nil -> None
-  Cons d rest -> if same name (core-data-name d) then Some d else tv-data name rest
+  Cons d rest -> if name == (core-data-name d) then Some d else tv-data name rest
 
 #[diverges]
 tv-type-data: UType -> List CoreData -> Option CoreData
@@ -629,7 +629,7 @@ tv-type-data ty datas = case refinement-view ty of
 tv-nullary: String -> List NicheCtor -> Option Int
 tv-nullary name ctors = case ctors of
   Nil -> None
-  Cons (NicheNullary ctor sentinel) rest -> if same name ctor then Some sentinel else tv-nullary name rest
+  Cons (NicheNullary ctor sentinel) rest -> if name == ctor then Some sentinel else tv-nullary name rest
   Cons _ rest -> tv-nullary name rest
 
 tv-constructor-data: String -> List CoreData -> Option CoreData
@@ -683,7 +683,7 @@ tv-rich-ite cond th el g = case (th, el) of
   (TvScalar t tty, TvScalar e ety) -> case tv-coerce-bv e ety tty g of
     Err reason -> Err reason
     Ok (ev, g1) -> let (v, g2) = g-ite cond t ev g1 in Ok (TvScalar v tty, g2)
-  (TvPod tn ts ta tf, TvPod en es ea ef) | same tn en && ts == es && ta == ea ->
+  (TvPod tn ts ta tf, TvPod en es ea ef) | tn == en && ts == es && ta == ea ->
     case tv-rich-ite-fields cond tf ef g of
       Err reason -> Err reason
       Ok (fields, g1) -> Ok (TvPod tn ts ta fields, g1)
@@ -784,11 +784,11 @@ tv-rich-bind word-bits datas pat value env g = case pat of
   CPErasedValue _ _ _ _ -> Ok (env, g)
   CPAs _ _ id _ inner -> tv-rich-bind word-bits datas inner value (Cons (id, value) env) g
   CPTuple _ _ fields -> case value of
-    TvConstruct name values | same name "#tuple" -> tv-rich-bind-value-fields word-bits datas fields values env g
+    TvConstruct name values | name == "#tuple" -> tv-rich-bind-value-fields word-bits datas fields values env g
     other -> Err "Core TV tuple pattern representation mismatch"
   CPConstructor _ _ name _ _ fields -> case value of
     TvConstruct actual values ->
-      if same actual name then tv-rich-bind-value-fields word-bits datas fields values env g
+      if actual == name then tv-rich-bind-value-fields word-bits datas fields values env g
       else Err "Core TV boxed constructor mismatch"
     TvPod owner _ _ values -> case tv-data owner datas of
       Some d | tv-constructor-in name (core-data-constructors d) -> case core-data-layout d of
@@ -836,7 +836,7 @@ tv-rich-pattern-cond word-bits datas pat value g = case pat of
   CPProof _ _ _ _ -> Ok (g-bool True g)
   CPErasedValue _ _ _ _ -> Ok (g-bool True g)
   CPTuple _ _ fields -> case value of
-    TvConstruct name values | same name "#tuple" -> tv-rich-value-fields-cond word-bits datas fields values g
+    TvConstruct name values | name == "#tuple" -> tv-rich-value-fields-cond word-bits datas fields values g
     other -> Err "Core TV tuple condition representation mismatch"
   CPInt _ ty digits ->
     if tv-source-natural-type ty then (case (value, parse-ir-u128 digits) of
@@ -851,7 +851,7 @@ tv-rich-pattern-cond word-bits datas pat value g = case pat of
       other -> Err "Core TV integer pattern on non-scalar"
   CPConstructor _ ty name _ _ fields -> case value of
     TvConstruct actual values ->
-      if same actual name then tv-rich-value-fields-cond word-bits datas fields values g
+      if actual == name then tv-rich-value-fields-cond word-bits datas fields values g
       else Ok (g-bool False g)
     TvPod owner _ _ values -> case tv-data owner datas of
       Some d | tv-constructor-in name (core-data-constructors d) -> case core-data-layout d of
@@ -860,7 +860,7 @@ tv-rich-pattern-cond word-bits datas pat value g = case pat of
       other -> Ok (g-bool False g)
     TvScalar n sty ->
       let short = strip-module-prefix name in
-      let sentinel = if same short "True" then Some 1 else if same short "False" then Some 0 else
+      let sentinel = if short == "True" then Some 1 else if short == "False" then Some 0 else
             case tv-type-data ty datas of
               Some d -> case core-data-layout d of NicheData _ ctors -> tv-nullary name ctors; other -> None
               None -> None in
@@ -925,7 +925,7 @@ tv-arrow-count ty = case refinement-view ty of
 tv-constructor-arity: String -> List CoreConstructor -> Option Nat
 tv-constructor-arity name constructors = case constructors of
   Nil -> None
-  Cons constructor rest -> if same name (constructor.constructor-name) then Some (tv-arrow-count (scheme-body (constructor.constructor-scheme))) else tv-constructor-arity name rest
+  Cons constructor rest -> if name == (constructor.constructor-name) then Some (tv-arrow-count (scheme-body (constructor.constructor-scheme))) else tv-constructor-arity name rest
 tv-call-arity: TvSourceCursor -> String -> List CoreData -> List CoreDefinition -> Option Nat
 tv-call-arity cursor name datas defs = case tv-constructor-data name datas of
   Some declaration -> tv-constructor-arity name (core-data-constructors declaration)
@@ -962,7 +962,7 @@ tv-rich-last-enum-pattern datas pattern value = case (pattern, value) of
     Some declaration -> case core-data-layout declaration of
       NicheData _ constructors -> tv-only-nullaries constructors
       other -> False
-    None -> case refinement-view ty of UCon name _ -> same (strip-module-prefix name) "Bool"; other -> False
+    None -> case refinement-view ty of UCon name _ -> (strip-module-prefix name) == "Bool"; other -> False
   other -> False
 
 tv-stack-allocate: String -> TvSlotLayout -> TvStack -> TvStack
@@ -1150,7 +1150,7 @@ tv-llvm-regular-or-call word-bits reach line state = case state of
 tv-llvm-return-value: String -> TvLlvm -> Result String (SemVal, TvLlvm)
 tv-llvm-return-value line state = case state of
   TvLlvm (MkLlvmEnv _ _ g _) _ _ ->
-    if same line "ret void" then
+    if line == "ret void" then
       let (zero, g1) = g-bv 64 0 g in
       let (clean, g2) = g-bool False g1 in Ok (MkSemVal zero clean (SBv 64), tv-llvm-graph g2 state)
     else if string-starts-with "ret {" line then tv-llvm-pair (tv-call-value line) state
@@ -1279,7 +1279,7 @@ tv-llvm-block-lines-active word-bits label idx blocks lines reach reaches edges 
     if string-starts-with "ret " line then case tv-llvm-return line reach state of
       Err reason -> Err reason
       Ok next -> Ok (next, reaches, edges)
-    else if same line "unreachable" then case state of
+    else if line == "unreachable" then case state of
       TvLlvm (MkLlvmEnv binds ub g ret) stack mem ->
         let (ub1, g1) = g-or ub reach g in Ok (TvLlvm (MkLlvmEnv binds ub1 g1 ret) stack mem, reaches, edges)
     else if string-starts-with "switch " line then tv-llvm-switch label idx blocks line reach reaches edges exits state
@@ -1342,7 +1342,7 @@ tv-assert-natural value = JStr (nat-to-string value)
 tv-assert-exact-def: String -> List CoreDefinition -> Option CoreDefinition
 tv-assert-exact-def name defs = case defs of
   Nil -> None
-  Cons d rest -> if same d.name name then Some d else tv-assert-exact-def name rest
+  Cons d rest -> if d.name == name then Some d else tv-assert-exact-def name rest
 
 tv-assert-receipts: String -> List TrustReceipt -> List TrustReceipt
 tv-assert-receipts authority receipts = case receipts of

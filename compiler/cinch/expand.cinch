@@ -17,11 +17,11 @@ import cinch/parse/type (Ps, POk, PBad)
 import cinch/parse (parse-tree-term, parse-tree-value-fields)
 import cinch/report (Diagnostic)
 import text/lex (Span, span-start, LToken, Token, lt-span, lt-token, TPunct, TVar, TCon, TOp, TInt, TFloat, TWord, TTickName, TTickType)
-import data/machine (eq-u64)
 import data/string (empty-string, string-to-bytes, string-char-at, string-from-u64)
 import algebra/semigroup
 import data/char (is-ascii-upper, is-ascii-lower, is-ascii-digit)
-import data/list (list-length, foldr)
+import data/list (list-length, foldr, find-map, lookup, concat-map, elem)
+import data/option (from-option)
 
 max-nat: Nat -> Nat -> Nat
 max-nat a b = if a > b then a else b
@@ -171,15 +171,9 @@ definition-name-of declaration = case declaration of
 -- same name, so a caller passes the module's whole list and the
 -- definition behind the signature is what answers.
 macro-parameters: String -> List Decl -> List String
-macro-parameters name declarations = case declarations of
-  [] -> []
-  first : rest -> case first of
-    DMacro s body -> if definition-name-of body == name then
-      (case body of
-        DFun at n clauses -> first-clause-parameters clauses
-        other -> macro-parameters name rest)
-      else macro-parameters name rest
-    other -> macro-parameters name rest
+macro-parameters name declarations = from-option [] (find-map (\d -> case d of
+  DMacro s (DFun at n clauses) -> if n == name then Some (first-clause-parameters clauses) else None
+  other -> None) declarations)
 
 first-clause-parameters: List (List Pat, Expr) -> List String
 first-clause-parameters clauses = case clauses of
@@ -187,9 +181,7 @@ first-clause-parameters clauses = case clauses of
   (patterns, body) : rest -> pattern-names-of patterns
 
 pattern-names-of: List Pat -> List String
-pattern-names-of ps = case ps of
-  [] -> []
-  p : rest -> pat-name-list p <> pattern-names-of rest
+pattern-names-of ps = concat-map pat-name-list ps
 
 pat-name-list: Pat -> List String
 pat-name-list p = case p of
@@ -205,10 +197,9 @@ syntax-template-of: String -> (String -> Bool) -> String -> List Decl -> Option 
 syntax-template-of home available name declarations = macro-body home available name (macro-signature name declarations) declarations
 
 macro-signature: String -> List Decl -> Option TypeExpr
-macro-signature name declarations = case declarations of
-  [] -> None
-  (DMacro site (DSig at declared ty)) : rest -> if declared == name then Some ty else macro-signature name rest
-  other : rest -> macro-signature name rest
+macro-signature name declarations = find-map (\d -> case d of
+  DMacro site (DSig at declared ty) -> if declared == name then Some ty else None
+  other -> None) declarations
 
 stage-parameters: String -> TypeExpr -> List Pat -> Option (List (String, String))
 stage-parameters expected ty patterns = case (ty, patterns) of
@@ -452,9 +443,7 @@ hygiene-source-token changes (MacroToken site virtual token) =
     (MOp old, Some name) -> MOp name
     other -> token)
 spelling-at: U64 -> List (U64, String) -> Option String
-spelling-at position changes = case changes of
-  [] -> None
-  (at, name) : rest -> if eq-u64 position at then Some name else spelling-at position rest
+spelling-at position changes = lookup position changes
 
 pattern-spellings: Pat -> List (U64, String) -> List (U64, String)
 pattern-spellings pattern changes = case pattern of
@@ -585,9 +574,7 @@ syntax-inputs wanted ty patterns = case ty of
   other -> []
 
 syntax-input: String -> List String -> Bool
-syntax-input name inputs = case inputs of
-  [] -> False
-  first : rest -> name == first || syntax-input name rest
+syntax-input name inputs = elem name inputs
 
 -- These stage operations construct scoped code directly. Their result is
 -- an ordinary term which the resolver and type checker visit at insertion.
@@ -597,9 +584,7 @@ data SyntaxHandle
   | SyntaxHandle: String -> BindingSpelling -> SyntaxHandle
   | SyntaxCode: Expr -> SyntaxHandle
 find-syntax-local: String -> List (String, SyntaxHandle) -> Option SyntaxHandle
-find-syntax-local name bindings = case bindings of
-  [] -> None
-  (local, binding-value) : rest -> if local == name then Some binding-value else find-syntax-local name rest
+find-syntax-local name bindings = lookup name bindings
 
 find-handle: String -> List (String, SyntaxHandle) -> Option SyntaxHandle
 find-handle name bindings = case find-syntax-local name bindings of
@@ -706,9 +691,7 @@ internal-name: String -> Nat -> String
 internal-name base serial = cat ["#", base, "$", nat-to-string serial]
 
 lookup-rename: String -> List (String, String) -> Option String
-lookup-rename name renames = case renames of
-  [] -> None
-  (spelling, renamed) : rest -> if spelling == name then Some renamed else lookup-rename name rest
+lookup-rename name renames = lookup name renames
 
 -- Rename every binder this template introduces. `serial` threads the
 -- fresh counter so two binders of one spelling never share an internal
@@ -1179,6 +1162,4 @@ fill-syntax-splice s expression groups fix = case expression of
   other -> Ok (ESplice s expression)
 
 take-group: String -> List (String, List LToken) -> Option (List LToken)
-take-group name groups = case groups of
-  [] -> None
-  (spelling, tokens) : rest -> if spelling == name then Some tokens else take-group name rest
+take-group name groups = lookup name groups

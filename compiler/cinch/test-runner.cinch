@@ -26,11 +26,11 @@ import data/bool
 import data/bytes (bytes-len)
 import data/char (char-code, char-from-code)
 import data/int (int-from-i64)
-import data/list (reverse, map, split-at, any, concat-map)
+import data/list (reverse, map, split-at, any, concat-map, list-length)
 import data/machine (eq-u64, gt-u64, max-bound-u64, wrapping-i64-to-u64, wrapping-add-u64, div-u64, saturating-sub-u64, wrapping-u64-to-i64, wrapping-u64-to-u32, wrapping-shr-u64, checked-u64-to-i64, u32-to-nat)
 import data/nat (nat-add, nat-mul, nat-to-int, checked-nat-to-i64, checked-nat-from-i64)
 import data/path (Path, path-from-string, path-to-string, path-is-absolute)
-import data/string (unpack, pack, string-compare, string-concat, string-concat-all, string-length, string-to-bytes, string-from-bytes, string-from-u64)
+import data/string (unpack, pack, string-concat, string-concat-all, string-length, string-to-bytes, string-from-bytes, string-from-u64)
 import effect/clock (clock-monotonic-ns)
 import effect/fs (fs-write)
 import effect/process (Command, command, command-with-env, Child, Stream, Stdout, Stderr, process-spawn, child-close-stdin, child-read, child-wait, child-close)
@@ -162,30 +162,30 @@ config-partition c = case c of MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo 
 -- ------------------------------------------------------------------
 
 parse-output-policy: String -> Option OutputPolicy
-parse-output-policy s =
-  if string-compare s "never" == 0 then Some OutNever
-  else if string-compare s "immediate" == 0 then Some OutImmediate
-  else if string-compare s "final" == 0 then Some OutFinal
-  else if string-compare s "immediate-final" == 0 then Some OutImmediateFinal
-  else None
+parse-output-policy s = case s of
+  "never" -> Some OutNever
+  "immediate" -> Some OutImmediate
+  "final" -> Some OutFinal
+  "immediate-final" -> Some OutImmediateFinal
+  other -> None
 
 parse-status-level: String -> Option StatusLevel
-parse-status-level s =
-  if string-compare s "none" == 0 then Some StatusNone
-  else if string-compare s "fail" == 0 then Some StatusFail
-  else if string-compare s "retry" == 0 then Some StatusRetry
-  else if string-compare s "slow" == 0 then Some StatusSlow
-  else if string-compare s "pass" == 0 then Some StatusPass
-  else if string-compare s "skip" == 0 then Some StatusSkip
-  else if string-compare s "all" == 0 then Some StatusAll
-  else None
+parse-status-level s = case s of
+  "none" -> Some StatusNone
+  "fail" -> Some StatusFail
+  "retry" -> Some StatusRetry
+  "slow" -> Some StatusSlow
+  "pass" -> Some StatusPass
+  "skip" -> Some StatusSkip
+  "all" -> Some StatusAll
+  other -> None
 
 parse-run-ignored: String -> Option RunIgnoredMode
-parse-run-ignored s =
-  if string-compare s "default" == 0 then Some IgnoredDefault
-  else if string-compare s "all" == 0 then Some IgnoredAll
-  else if string-compare s "only" == 0 then Some IgnoredOnly
-  else None
+parse-run-ignored s = case s of
+  "default" -> Some IgnoredDefault
+  "all" -> Some IgnoredAll
+  "only" -> Some IgnoredOnly
+  other -> None
 
 tr-nat-to-u64: Nat -> U64
 tr-nat-to-u64 n = case checked-nat-to-i64 n of
@@ -203,10 +203,10 @@ parse-partition s =
         None -> None
         Some slash ->
           case (parse-nat-word (string-take slash rhs), parse-nat-word (string-drop (wrapping-add-u64 slash 1) rhs)) of
-            (Some idx, Some total) | idx >= 1 && idx <= total ->
-              if string-compare kind "count" == 0 then Some (PartCount idx total)
-              else if string-compare kind "hash" == 0 then Some (PartHash idx total)
-              else None
+            (Some idx, Some total) | idx >= 1 && idx <= total -> case kind of
+              "count" -> Some (PartCount idx total)
+              "hash" -> Some (PartHash idx total)
+              other -> None
             other -> None
 
 -- Parse test CLI options; returns `(TestCliConfig, runtime, prefix, source)`.
@@ -221,132 +221,148 @@ parse-test-cli-loop-f fuel cfg pos ws =
         Cons runtime (Cons prefix (Cons source filters)) ->
           Ok (MkTestCliConfig j ex lo lj nr lc cl (reverse fe) (pf <> filters) ri tmo st rt mf so fo sl col fm ju js pt, runtime, prefix, source)
         other -> Err "usage: cinch test [OPTIONS...] RUNTIME PREFIX SOURCE [FILTER...]"
-      Cons flag rest ->
-        if string-compare flag "--" == 0 then
+      Cons flag rest -> case flag of
+        "--" ->
           parse-test-cli-loop-f (fuel - 1) cfg (reverse rest <> pos) Nil
-        else if string-compare flag "-j" == 0 || string-compare flag "--jobs" == 0 || string-compare flag "--test-threads" == 0 then
+        "-j" ->
           (case rest of
             Cons n more -> case parse-nat-word n of
               Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig k ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
               other -> Err ("invalid worker count for " <> flag <> ": " <> n)
             Nil -> Err (flag <> " requires a positive integer"))
-        else if string-compare flag "--serial" == 0 then
+        "--jobs" ->
+          (case rest of
+            Cons n more -> case parse-nat-word n of
+              Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig k ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
+              other -> Err ("invalid worker count for " <> flag <> ": " <> n)
+            Nil -> Err (flag <> " requires a positive integer"))
+        "--test-threads" ->
+          (case rest of
+            Cons n more -> case parse-nat-word n of
+              Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig k ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
+              other -> Err ("invalid worker count for " <> flag <> ": " <> n)
+            Nil -> Err (flag <> " requires a positive integer"))
+        "--serial" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig 1 ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--exact" == 0 then
+        "--exact" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j True lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--list" == 0 then
+        "--list" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex True lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--list-json" == 0 then
+        "--list-json" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex True True nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--no-run" == 0 then
+        "--no-run" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj True lc cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--leak-check" == 0 then
+        "--leak-check" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr True cl fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--clang" == 0 then
+        "--clang" ->
           (case rest of
             Cons p more | string-length p > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc p fe pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
             other -> Err "--clang requires a path")
-        else if string-compare flag "-E" == 0 || string-compare flag "--filter-expr" == 0 then
+        "-E" ->
           (case rest of
             Cons expr more -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl (Cons expr fe) pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
             Nil -> Err (flag <> " requires a filter expression"))
-        else if string-compare flag "--run-ignored" == 0 then
+        "--filter-expr" ->
+          (case rest of
+            Cons expr more -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl (Cons expr fe) pf ri tmo st rt mf so fo sl col fm ju js pt) pos more
+            Nil -> Err (flag <> " requires a filter expression"))
+        "--run-ignored" ->
           (case rest of
             Cons mode more -> case parse-run-ignored mode of
               Some m -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf m tmo st rt mf so fo sl col fm ju js pt) pos more
               None -> Err ("--run-ignored expects default, all, or only (got `" <> mode <> "`)")
             Nil -> Err "--run-ignored requires default, all, or only")
-        else if string-compare flag "--ignored" == 0 then
+        "--ignored" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf IgnoredOnly tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--include-ignored" == 0 then
+        "--include-ignored" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf IgnoredAll tmo st rt mf so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--timeout" == 0 then
+        "--timeout" ->
           (case rest of
             Cons n more -> case parse-nat-word n of
               Some ms | ms > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri (Some ms) st rt mf so fo sl col fm ju js pt) pos more
               other -> Err ("--timeout expects a positive millisecond count (got `" <> n <> "`)")
             Nil -> Err "--timeout requires a millisecond count")
-        else if string-compare flag "--slow-timeout" == 0 then
+        "--slow-timeout" ->
           (case rest of
             Cons n more -> case parse-nat-word n of
               Some ms | ms > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo ms rt mf so fo sl col fm ju js pt) pos more
               other -> Err ("--slow-timeout expects a positive millisecond count (got `" <> n <> "`)")
             Nil -> Err "--slow-timeout requires a millisecond count")
-        else if string-compare flag "--retries" == 0 then
+        "--retries" ->
           (case rest of
             Cons n more -> case parse-nat-word n of
               Some k -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st k mf so fo sl col fm ju js pt) pos more
               None -> Err ("--retries expects a natural number (got `" <> n <> "`)")
             Nil -> Err "--retries requires a count")
-        else if string-compare flag "--fail-fast" == 0 then
+        "--fail-fast" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt (Some 1) so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--no-fail-fast" == 0 then
+        "--no-fail-fast" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt None so fo sl col fm ju js pt) pos rest
-        else if string-compare flag "--max-fail" == 0 then
+        "--max-fail" ->
           (case rest of
             Cons n more -> case parse-nat-word n of
               Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt (Some k) so fo sl col fm ju js pt) pos more
               other -> Err ("--max-fail expects a positive integer (got `" <> n <> "`)")
             Nil -> Err "--max-fail requires a positive integer")
-        else if string-compare flag "--nocapture" == 0 || string-compare flag "--no-capture" == 0 then
+        "--nocapture" ->
           parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf OutImmediate OutImmediate sl col fm ju js pt) pos rest
-        else if string-compare flag "--success-output" == 0 then
+        "--no-capture" ->
+          parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf OutImmediate OutImmediate sl col fm ju js pt) pos rest
+        "--success-output" ->
           (case rest of
             Cons v more -> case parse-output-policy v of
               Some p -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf p fo sl col fm ju js pt) pos more
               None -> Err ("--success-output expects never, immediate, final, or immediate-final (got `" <> v <> "`)")
             Nil -> Err "--success-output requires a value")
-        else if string-compare flag "--failure-output" == 0 then
+        "--failure-output" ->
           (case rest of
             Cons v more -> case parse-output-policy v of
               Some p -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so p sl col fm ju js pt) pos more
               None -> Err ("--failure-output expects never, immediate, final, or immediate-final (got `" <> v <> "`)")
             Nil -> Err "--failure-output requires a value")
-        else if string-compare flag "--status-level" == 0 then
+        "--status-level" ->
           (case rest of
             Cons v more -> case parse-status-level v of
               Some lv -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo lv col fm ju js pt) pos more
               None -> Err ("--status-level expects none, fail, retry, slow, pass, skip, or all (got `" <> v <> "`)")
             Nil -> Err "--status-level requires a value")
-        else if string-compare flag "--color" == 0 then
+        "--color" ->
           (case rest of
-            Cons v more ->
-              if string-compare v "always" == 0 || string-compare v "auto" == 0 then
-                parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl True fm ju js pt) pos more
-              else if string-compare v "never" == 0 then
-                parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl False fm ju js pt) pos more
-              else Err ("--color expects auto, always, or never (got `" <> v <> "`)")
+            Cons v more -> case v of
+              "always" -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl True fm ju js pt) pos more
+              "auto" -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl True fm ju js pt) pos more
+              "never" -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl False fm ju js pt) pos more
+              other -> Err ("--color expects auto, always, or never (got `" <> v <> "`)")
             Nil -> Err "--color requires auto, always, or never")
-        else if string-compare flag "--format" == 0 then
+        "--format" ->
           (case rest of
-            Cons v more ->
-              if string-compare v "human" == 0 then
-                parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col FormatHuman ju js pt) pos more
-              else if string-compare v "json" == 0 then
-                parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col FormatJson ju js pt) pos more
-              else Err ("--format expects human or json (got `" <> v <> "`)")
+            Cons v more -> case v of
+              "human" -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col FormatHuman ju js pt) pos more
+              "json" -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col FormatJson ju js pt) pos more
+              other -> Err ("--format expects human or json (got `" <> v <> "`)")
             Nil -> Err "--format requires human or json")
-        else if string-compare flag "--junit" == 0 then
+        "--junit" ->
           (case rest of
             Cons p more | string-length p > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm (Some p) js pt) pos more
             other -> Err "--junit requires an output path")
-        else if string-compare flag "--json-report" == 0 then
+        "--json-report" ->
           (case rest of
             Cons p more | string-length p > 0 -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju (Some p) pt) pos more
             other -> Err "--json-report requires an output path")
-        else if string-compare flag "--partition" == 0 then
+        "--partition" ->
           (case rest of
             Cons v more -> case parse-partition v of
               Some part -> parse-test-cli-loop-f (fuel - 1) (MkTestCliConfig j ex lo lj nr lc cl fe pf ri tmo st rt mf so fo sl col fm ju js (Some part)) pos more
               None -> Err ("--partition expects count:i/n or hash:i/n with 1 <= i <= n (got `" <> v <> "`)")
             Nil -> Err "--partition requires count:i/n or hash:i/n")
-        else if string-starts-with "-" flag then
-          Err ("unknown test option: " <> flag)
-        else
-          parse-test-cli-loop-f (fuel - 1) cfg (Cons flag pos) rest
+        other ->
+          if string-starts-with "-" flag then
+            Err ("unknown test option: " <> flag)
+          else
+            parse-test-cli-loop-f (fuel - 1) cfg (Cons flag pos) rest
 
 parse-test-cli-loop: TestCliConfig -> List String -> List String -> Result String (TestCliConfig, String, String, String)
-parse-test-cli-loop cfg pos ws = parse-test-cli-loop-f (list-count ws + 1) cfg pos ws
+parse-test-cli-loop cfg pos ws = parse-test-cli-loop-f (list-length ws + 1) cfg pos ws
 
 parse-test-cli-args: Nat -> List String -> Result String (TestCliConfig, String, String, String)
 parse-test-cli-args default-jobs words =
@@ -446,19 +462,20 @@ lex-filter-loop-f fuel cs acc =
                 Err msg -> Err msg
                 Ok (arg, tail) -> lex-filter-loop-f (fuel - 1) tail (Cons (FTPred word (strip-quotes arg)) acc))
             other ->
-              if string-compare word "and" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons FTAnd acc)
-              else if string-compare word "or" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons FTOr acc)
-              else if string-compare word "not" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons FTNot acc)
-              else if string-compare word "all" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "all" "") acc)
-              else if string-compare word "none" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "none" "") acc)
-              else if string-compare word "ignored" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "ignored" "") acc)
-              else if string-compare word "should_fail" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "should_fail" "") acc)
-              else if string-compare word "serial" == 0 then lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "serial" "") acc)
-              else Err ("unexpected identifier `" <> word <> "` in filter expression (expected predicate like test(...), module(...), tag(...))")
+              case word of
+                "and" -> lex-filter-loop-f (fuel - 1) after-word (Cons FTAnd acc)
+                "or" -> lex-filter-loop-f (fuel - 1) after-word (Cons FTOr acc)
+                "not" -> lex-filter-loop-f (fuel - 1) after-word (Cons FTNot acc)
+                "all" -> lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "all" "") acc)
+                "none" -> lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "none" "") acc)
+                "ignored" -> lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "ignored" "") acc)
+                "should_fail" -> lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "should_fail" "") acc)
+                "serial" -> lex-filter-loop-f (fuel - 1) after-word (Cons (FTPred "serial" "") acc)
+                other -> Err ("unexpected identifier `" <> word <> "` in filter expression (expected predicate like test(...), module(...), tag(...))")
     else Err "unexpected character in filter expression"
 
 lex-filter-loop: List Char -> List FilterTok -> Result String (List FilterTok)
-lex-filter-loop cs acc = lex-filter-loop-f (list-count cs + 1) cs acc
+lex-filter-loop cs acc = lex-filter-loop-f (list-length cs + 1) cs acc
 
 #[decreases(fuel)]
 parse-filter-atom-f: Nat -> List FilterTok -> Result String (FilterExpr, List FilterTok)
@@ -469,16 +486,18 @@ parse-filter-atom-f fuel ts =
       Err msg -> Err msg
       Ok (e, Cons FTRParen tail) -> Ok (e, tail)
       Ok (e, other) -> Err "expected `)` in filter expression"
-    Cons (FTPred name arg) rest ->
-      if string-compare name "all" == 0 then Ok (FEAll, rest)
-      else if string-compare name "none" == 0 then Ok (FENone, rest)
-      else if string-compare name "ignored" == 0 then Ok (FEIgnored, rest)
-      else if string-compare name "should_fail" == 0 then Ok (FEShouldFail, rest)
-      else if string-compare name "serial" == 0 then Ok (FESerial, rest)
-      else if string-compare name "test" == 0 then Ok (FETest arg, rest)
-      else if string-compare name "module" == 0 || string-compare name "package" == 0 then Ok (FEModule arg, rest)
-      else if string-compare name "tag" == 0 || string-compare name "group" == 0 then Ok (FETag arg, rest)
-      else Err ("unknown filter predicate `" <> name <> "(...)`")
+    Cons (FTPred name arg) rest -> case name of
+      "all" -> Ok (FEAll, rest)
+      "none" -> Ok (FENone, rest)
+      "ignored" -> Ok (FEIgnored, rest)
+      "should_fail" -> Ok (FEShouldFail, rest)
+      "serial" -> Ok (FESerial, rest)
+      "test" -> Ok (FETest arg, rest)
+      "module" -> Ok (FEModule arg, rest)
+      "package" -> Ok (FEModule arg, rest)
+      "tag" -> Ok (FETag arg, rest)
+      "group" -> Ok (FETag arg, rest)
+      other -> Err ("unknown filter predicate `" <> name <> "(...)`")
     other -> Err "expected predicate or `(` in filter expression"
 
 #[decreases(fuel)]
@@ -546,7 +565,7 @@ parse-filter-or-f fuel ts =
     Ok (lhs, rest) -> parse-filter-or-tail-f (fuel - 1) lhs rest
 
 parse-filter-or: List FilterTok -> Result String (FilterExpr, List FilterTok)
-parse-filter-or ts = parse-filter-or-f (list-count ts * 8 + 8) ts
+parse-filter-or ts = parse-filter-or-f (list-length ts * 8 + 8) ts
 
 parse-filter-expr: String -> Result String FilterExpr
 parse-filter-expr raw = case lex-filter-loop (unpack raw) Nil of
@@ -568,7 +587,7 @@ pattern-matches: String -> String -> Bool
 pattern-matches pat haystack =
   let n = string-length pat in
   if n == 0 then True
-  else if string-starts-with "=" pat then string-compare (string-drop 1 pat) haystack == 0
+  else if string-starts-with "=" pat then (string-drop 1 pat) == haystack
   else if string-starts-with "^" pat then string-starts-with (string-drop 1 pat) haystack
   else if n >= 1 && string-ends-with "$" pat then string-ends-with (string-take (tr-nat-to-u64 (n - 1)) pat) haystack
   else string-contains pat haystack
@@ -621,7 +640,7 @@ any-pos-filter-matches-nonempty exact filters t = any (\f -> pos-filter-matches 
 
 pos-filter-matches: Bool -> String -> DiscoveredTest -> Bool
 pos-filter-matches exact f t =
-  if exact then string-compare f (test-display-name t) == 0
+  if exact then f == (test-display-name t)
   else string-contains f (test-display-name t)
 
 -- Deterministic hash for `--partition hash:i/n` (FNV-1a 32-bit in pure Nat).
@@ -779,16 +798,11 @@ list-tests-output cfg all-tests =
     Ok exprs ->
       let selected = filter-discovered-tests cfg exprs all-tests 0 in
       if config-list-json cfg then
-        case string-from-bytes (canonical-bytes (JObj "tests" (test-list-json selected) (JObj "count" (JNum (nat-to-int (list-count selected))) JObjEnd))) of
+        case string-from-bytes (canonical-bytes (JObj "tests" (test-list-json selected) (JObj "count" (JNum (nat-to-int (list-length selected))) JObjEnd))) of
           Some s -> Ok (s <> "\n")
           None -> Ok "{}\n"
       else
-        Ok (render-list-lines selected <> nat-to-string (list-count selected) <> " tests\n")
-
-list-count: forall a. List a -> Nat
-list-count xs = case xs of
-  Nil -> 0
-  Cons _ rest -> 1 + list-count rest
+        Ok (render-list-lines selected <> nat-to-string (list-length selected) <> " tests\n")
 
 -- ------------------------------------------------------------------
 -- Isolated process-per-test execution & wave-parallel scheduler
@@ -1083,7 +1097,7 @@ run-waves-f fuel exe-path cfg wave-size remaining fails acc =
 
 run-waves: forall r. Path -> TestCliConfig -> Nat -> List DiscoveredTest -> Nat -> List TestResult -> [IO r] (List TestResult, Nat)
 run-waves exe-path cfg wave-size remaining fails acc =
-  run-waves-f (list-count remaining + 1) exe-path cfg wave-size remaining fails acc
+  run-waves-f (list-length remaining + 1) exe-path cfg wave-size remaining fails acc
 
 partition-runnable: RunIgnoredMode -> List DiscoveredTest -> (List DiscoveredTest, List DiscoveredTest, List TestResult)
 partition-runnable mode ts = case ts of
@@ -1309,7 +1323,7 @@ run-test-suite cfg executable compile-ms all-tests =
     Ok exprs ->
       let selected = filter-discovered-tests cfg exprs all-tests 0 in
       let (pars, sers, skips) = partition-runnable (config-run-ignored cfg) selected in
-      let total-selected = list-count selected in
+      let total-selected = list-length selected in
       let header = case config-format cfg of
             FormatJson -> ""
             FormatHuman ->
@@ -1371,7 +1385,7 @@ mutation-waves-f fuel executable cfg width cases =
 
 mutation-waves: forall r. Path -> TestCliConfig -> Nat -> List (Nat, DiscoveredTest) -> [IO r] List (Nat, TestResult)
 mutation-waves executable cfg width cases =
-  mutation-waves-f (list-count cases + 1) executable cfg width cases
+  mutation-waves-f (list-length cases + 1) executable cfg width cases
 
 mutation-status: Nat -> List (Nat, TestResult) -> String -> String
 mutation-status ident results prior = case results of
@@ -1395,7 +1409,7 @@ mutation-statuses ids results = map (\ident -> (ident, mutation-status ident res
 run-mutation-suite: forall r. TestCliConfig -> Path -> List Nat -> List DiscoveredTest -> [IO r] List (Nat, String)
 run-mutation-suite cfg executable ids tests =
   let (parallel, serial, skipped) = partition-runnable (config-run-ignored cfg) tests in
-  if list-count parallel + list-count serial == 0 then map (\ident -> (ident, "error")) ids
+  if list-length parallel + list-length serial == 0 then map (\ident -> (ident, "error")) ids
   else case mutation-waves executable cfg (config-jobs cfg) (mutation-cases ids parallel) of
     parallel-results -> case mutation-waves executable cfg 1 (mutation-cases ids serial) of
       serial-results -> mutation-statuses ids (parallel-results <> serial-results)

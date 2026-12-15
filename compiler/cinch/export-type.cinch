@@ -10,7 +10,8 @@ import cinch/ast
 import cinch/index
 import cinch/total (total-identity, total-source-projection)
 import cinch/structural (structural-identity)
-import data/list (any, elem, foldl, reverse)
+import data/list (any, elem, foldl, reverse, lookup, map-accum)
+import category/traversable (sequence)
 import data/string
 import text/scan (string-starts-with, string-drop)
 import text/show (nat-to-string, int-to-string)
@@ -22,10 +23,9 @@ export export-resolved-value-scheme, export-equation-display
 export diagnostic-member-name
 
 join: List (Result String String) -> Result String String
-join parts = case parts of
-  [] -> Ok ""
-  (Err error) : rest -> Err error
-  (Ok first) : rest -> case join rest of Err error -> Err error; Ok more -> Ok (string-concat first more)
+join parts = case sequence parts of
+  Err error -> Err error
+  Ok strs -> Ok (string-concat-all strs)
 -- The whole identity, or a refusal. The grammar is cinch/nominal's
 -- `decode-identity`; a spelling is an identity only when it decodes
 -- completely and canonically, so a trailing character or an escape that
@@ -187,11 +187,9 @@ constructor-tuple scope items = case items of
     other -> join [Ok ", ", constructor-tuple scope rest]]
   other -> Err "invalid constructor tuple"
 constructor-quantifiers: List (Nat, String) -> List Quant -> (List String, List (Nat, String))
-constructor-quantifiers scope quants = case quants of
-  [] -> ([], scope)
-  q : rest -> let name = source-binder (fresh-name "q" (list-length scope)) (q.name) scope in
-    case constructor-quantifiers ((q.id, name) : scope) rest of
-      (names, bound) -> (name : names, bound)
+constructor-quantifiers scope quants =
+  let (bound, names) = map-accum (\sc q -> let name = source-binder (fresh-name "q" (list-length sc)) ((q: Quant).name) sc in ((q.id, name) : sc, name)) scope quants in
+  (names, bound)
 ordinary-fields: List (Nat, String) -> UType -> Result String (List String)
 ordinary-fields scope ty = case ty of
   UFun domain result -> prepend-field (constructor-type scope domain) (ordinary-fields scope result)
@@ -522,9 +520,9 @@ equation-display-in scope names ty syntax = case syntax of
   LawProposition body -> Err "equality method display needs a checked equation"
 
 equation-name: List (String, String) -> String -> Result String String
-equation-name names name = case names of
-  [] -> export-global name
-  (source, actual) : rest -> if source == name then Ok actual else equation-name rest name
+equation-name names name = case lookup name names of
+  Some actual -> Ok actual
+  None -> export-global name
 
 equation-operand: List (Nat, String) -> List (String, String) -> Expr -> Result String String
 equation-operand scope names expression = case expression of

@@ -2,7 +2,7 @@
 import cinch/index
 import cinch/type/syntax (UEnd, UFun, UFunEff, UIndex, UPi, URow, UType, integer-literal-valid)
 import cinch/type (arrow-shape, mono, substitute-bound)
-import cinch/promote (PromotedFn, PVal, PVNat, PVBool, PVSymAdd, PVSymSub, PVSymMul, PVOpaque, PValList, PVArg, PVEnd, eval-promoted-call)
+import cinch/promote (PromotedFn, PVal, PVNat, PVBool, PVSymAdd, PVSymSub, PVSymMul, PVOpaque, PValList, PVArg, PVEnd, eval-promoted-call, pval-list-from-list)
 import cinch/proof
 import cinch/math-tactics
 import cinch/simp
@@ -19,7 +19,9 @@ import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
 import cinch/bit-vector-proof
-import data/list (all, any, elem, foldl, lookup, map, zip)
+import data/list (all, any, elem, filter-map, fold-m, foldl, lookup, map, zip)
+import category/traversable (traverse)
+import function/combinators (fst, snd)
 import data/option (is-some)
 import cinch/core/ops (ProofScope)
 import cinch/core/total (GBitSet, GJAxiom, GJCongr, GJEval, GJHyp, GJInj, GJLinear, GMap, GNApp, GNAtom, GNBin, GNConst, GNCtor, GrindFact, GrindGraph, GrindJust, GrindNode, gbs-empty, gm-empty, gm-lookup, gm-lookup-u64, gm-set, gm-set-u64, gm-u64-of-int, grind-find, grind-find-node-id, grind-int-list-eq, grind-is-ctor-name, grind-merge, grind-node-of, grind-rank-of, grind-rfind-byte)
@@ -605,31 +607,27 @@ grind-pval-to-arith v = case v of
   PVOpaque t -> Some t
   other -> None
 
+grind-const-arg: GrindGraph -> Int -> Option (PVal UType, (Int, Int))
+grind-const-arg gg a = case grind-class-const gg (grind-find gg a) of
+  Some (c, nc) -> Some (PVNat c, (a, nc))
+  None -> None
 grind-const-args: GrindGraph -> List Int -> Option (PValList UType, List (Int, Int))
-grind-const-args gg args = case args of
-  [] -> Some (PVEnd, [])
-  a : rest -> case grind-class-const gg (grind-find gg a) of
-    Some (c, nc) -> (case grind-const-args gg rest of
-      Some (pvals, pairs) -> Some (PVArg (PVNat c) pvals, (a, nc) : pairs)
-      None -> None)
-    None -> None
+grind-const-args gg args = case traverse (grind-const-arg gg) args of
+  Some entries -> Some (pval-list-from-list (map fst entries), map snd entries)
+  None -> None
 
+grind-sym-arg: GrindGraph -> Int -> Option (PVal Arithmetic, Option (Int, Int))
+grind-sym-arg gg a =
+  let rep = grind-find gg a in
+  case grind-class-const gg rep of
+    Some (c, nc) -> Some (PVNat c, Some (a, nc))
+    None -> case grind-term-of gg rep of
+      Some t -> Some (grind-arith-to-pval t, if a == rep then None else Some (a, rep))
+      None -> None
 grind-sym-args: GrindGraph -> List Int -> Option (PValList Arithmetic, List (Int, Int))
-grind-sym-args gg args = case args of
-  [] -> Some (PVEnd, [])
-  a : rest ->
-    let rep = grind-find gg a in
-    case grind-class-const gg rep of
-      Some (c, nc) -> (case grind-sym-args gg rest of
-        Some (pvals, pairs) -> Some (PVArg (PVNat c) pvals, (a, nc) : pairs)
-        None -> None)
-      None -> case grind-term-of gg rep of
-        Some t -> (case grind-sym-args gg rest of
-          Some (pvals, pairs) ->
-            let next-pairs = if a == rep then pairs else (a, rep) : pairs in
-            Some (PVArg (grind-arith-to-pval t) pvals, next-pairs)
-          None -> None)
-        None -> None
+grind-sym-args gg args = case traverse (grind-sym-arg gg) args of
+  Some entries -> Some (pval-list-from-list (map fst entries), filter-map snd entries)
+  None -> None
 
 
 grind-core-reduction-args: UType -> PValList UType -> Option (List UType)
@@ -770,18 +768,20 @@ grind-gpoly-insert-term mono coeff terms =
         None -> None
         Some more -> Some ((m, c) : more)
 
+grind-gpoly-add-term: GPoly -> (GMono, Int) -> Option GPoly
+grind-gpoly-add-term acc (m, c) =
+  if gmono-is-empty m then
+    (case grind-safe-add (acc.gp-const) c of
+      None -> None
+      Some nc -> Some (GPoly nc (acc.gp-terms) (acc.gp-vars) (acc.gp-witness)))
+  else
+    (case grind-gpoly-insert-term m c (acc.gp-terms) of
+      None -> None
+      Some nt -> Some (GPoly (acc.gp-const) nt (gbs-of-mono-acc m (acc.gp-vars)) (acc.gp-witness)))
 grind-gpoly-add-terms: List (GMono, Int) -> GPoly -> Option GPoly
-grind-gpoly-add-terms ts acc = case ts of
-  [] -> if list-length (acc.gp-terms) > 24 then None else Some acc
-  (m, c) : rest ->
-    if gmono-is-empty m then
-      (case grind-safe-add (acc.gp-const) c of
-        None -> None
-        Some nc -> grind-gpoly-add-terms rest (GPoly nc (acc.gp-terms) (acc.gp-vars) (acc.gp-witness)))
-    else
-      (case grind-gpoly-insert-term m c (acc.gp-terms) of
-        None -> None
-        Some nt -> grind-gpoly-add-terms rest (GPoly (acc.gp-const) nt (gbs-of-mono-acc m (acc.gp-vars)) (acc.gp-witness)))
+grind-gpoly-add-terms ts acc = case fold-m grind-gpoly-add-term acc ts of
+  Some result -> if list-length (result.gp-terms) > 24 then None else Some result
+  None -> None
 
 grind-gpoly-add: GPoly -> GPoly -> Option GPoly
 grind-gpoly-add a b = case grind-safe-add (a.gp-const) (b.gp-const) of
@@ -791,13 +791,8 @@ grind-gpoly-add a b = case grind-safe-add (a.gp-const) (b.gp-const) of
     grind-gpoly-add-terms (b.gp-terms) (GPoly nc (a.gp-terms) (a.gp-vars) w)
 
 grind-gpoly-scale-terms: Int -> List (GMono, Int) -> Option (List (GMono, Int))
-grind-gpoly-scale-terms s terms = case terms of
-  [] -> Some []
-  (m, c) : rest -> case grind-safe-mul c s of
-    None -> None
-    Some nc -> case grind-gpoly-scale-terms s rest of
-      None -> None
-      Some more -> Some ((m, nc) : more)
+grind-gpoly-scale-terms s terms =
+  traverse (\(m, c) -> case grind-safe-mul c s of None -> None; Some nc -> Some (m, nc)) terms
 
 grind-gpoly-scale: Int -> GPoly -> Option GPoly
 grind-gpoly-scale s p =
@@ -813,14 +808,16 @@ grind-gpoly-sub a b = case grind-gpoly-scale (-1) b of
   None -> None
   Some nb -> grind-gpoly-add a nb
 
-grind-gpoly-mul-const-terms: Int -> List (GMono, Int) -> GPoly -> Option GPoly
-grind-gpoly-mul-const-terms s terms acc = case terms of
-  [] -> if list-length (acc.gp-terms) > 24 then None else Some acc
-  (m, c) : rest -> case grind-safe-mul s c of
+grind-gpoly-mul-const-term: Int -> GPoly -> (GMono, Int) -> Option GPoly
+grind-gpoly-mul-const-term s acc (m, c) = case grind-safe-mul s c of
+  None -> None
+  Some nc -> case grind-gpoly-insert-term m nc (acc.gp-terms) of
     None -> None
-    Some nc -> case grind-gpoly-insert-term m nc (acc.gp-terms) of
-      None -> None
-      Some nt -> grind-gpoly-mul-const-terms s rest (GPoly (acc.gp-const) nt (gbs-of-mono-acc m (acc.gp-vars)) (acc.gp-witness))
+    Some nt -> Some (GPoly (acc.gp-const) nt (gbs-of-mono-acc m (acc.gp-vars)) (acc.gp-witness))
+grind-gpoly-mul-const-terms: Int -> List (GMono, Int) -> GPoly -> Option GPoly
+grind-gpoly-mul-const-terms s terms acc = case fold-m (grind-gpoly-mul-const-term s) acc terms of
+  Some result -> if list-length (result.gp-terms) > 24 then None else Some result
+  None -> None
 
 grind-count-var-strip-list: Int -> List Int -> (Int, List Int)
 grind-count-var-strip-list v mono = case mono of

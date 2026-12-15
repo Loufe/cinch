@@ -10,7 +10,7 @@ import cinch/nominal (interface-global, global-data-core-cons)
 import cinch/core/syntax (CApply, CCast, CForget, CLocal, CPAs, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CUse, CorePattern, CoreTerm, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, core-proof-runtime-arity, scheme-concludes-prop, total-core-has)
 import cinch/core/grind/poly (structural-core-spine)
-import data/list (all, any, filter-map, foldl, lookup, nth)
+import data/list (all, any, filter-map, fold-m, foldl, lookup, nth)
 import data/option (from-option)
 import data/string (string-join)
 
@@ -123,10 +123,6 @@ sg-bucket-push key g m = hash-map-insert key (g : sg-bucket-get key m) m
 data SctState
   | SctState: HashMap Nat (List SizeGraph) -> HashMap Nat (List SizeGraph) -> HashMap Nat (List SizeGraph) -> List SizeGraph -> Nat -> SctState
 
-data SctStep
-  | SctStepOk: SctState -> SctStep
-  | SctStepFail: SctResult -> SctStep
-
 sct-arities-valid: List Nat -> Bool
 sct-arities-valid arities = all (\a -> a <= 32) arities
 
@@ -139,46 +135,34 @@ sct-graph-fits arities g = case g of
     (Some ea, Some eb) -> ea == sa && eb == da
     other -> False
 
-sct-insert-graph: SizeGraph -> SctState -> SctStep
+sct-insert-graph: SizeGraph -> SctState -> Result SctResult SctState
 sct-insert-graph g st = case st of
   SctState seen by-caller by-callee work count ->
-    if not (sg-valid-self g) then SctStepFail (SctNonTerminating g)
+    if not (sg-valid-self g) then Err (SctNonTerminating g)
     else
       let h = sg-hash g in
       let bucket = sg-bucket-get h seen in
-      if sg-list-has g bucket then SctStepOk st
-      else if count >= 512 then SctStepFail SctClosureLimit
+      if sg-list-has g bucket then Ok st
+      else if count >= 512 then Err SctClosureLimit
       else case g of
         SizeGraph c k _ _ _ ->
-          SctStepOk (SctState (hash-map-insert h (g : bucket) seen) (sg-bucket-push c g by-caller) (sg-bucket-push k g by-callee) (g : work) (count + 1))
+          Ok (SctState (hash-map-insert h (g : bucket) seen) (sg-bucket-push c g by-caller) (sg-bucket-push k g by-callee) (g : work) (count + 1))
 
-sct-seed: List Nat -> List SizeGraph -> SctState -> SctStep
-sct-seed arities calls st = case calls of
-  [] -> SctStepOk st
-  g : rest ->
-    if not (sct-graph-fits arities g) then SctStepFail (SctNonTerminating g)
-    else case sct-insert-graph g st of
-      SctStepFail err -> SctStepFail err
-      SctStepOk next -> sct-seed arities rest next
+sct-seed: List Nat -> List SizeGraph -> SctState -> Result SctResult SctState
+sct-seed arities calls st = fold-m (\acc g ->
+    if not (sct-graph-fits arities g) then Err (SctNonTerminating g) else sct-insert-graph g acc
+  ) st calls
 
-sct-push-comp: Option SizeGraph -> SctState -> SctStep
+sct-push-comp: Option SizeGraph -> SctState -> Result SctResult SctState
 sct-push-comp comp-opt st = case comp-opt of
-  None -> SctStepOk st
+  None -> Ok st
   Some comp -> sct-insert-graph comp st
 
-sct-compose-forward: SizeGraph -> List SizeGraph -> SctState -> SctStep
-sct-compose-forward g nexts st = case nexts of
-  [] -> SctStepOk st
-  next : rest -> case sct-push-comp (sg-compose g next) st of
-    SctStepFail err -> SctStepFail err
-    SctStepOk next-st -> sct-compose-forward g rest next-st
+sct-compose-forward: SizeGraph -> List SizeGraph -> SctState -> Result SctResult SctState
+sct-compose-forward g nexts st = fold-m (\acc next -> sct-push-comp (sg-compose g next) acc) st nexts
 
-sct-compose-backward: List SizeGraph -> SizeGraph -> SctState -> SctStep
-sct-compose-backward prevs g st = case prevs of
-  [] -> SctStepOk st
-  prev : rest -> case sct-push-comp (sg-compose prev g) st of
-    SctStepFail err -> SctStepFail err
-    SctStepOk next-st -> sct-compose-backward rest g next-st
+sct-compose-backward: List SizeGraph -> SizeGraph -> SctState -> Result SctResult SctState
+sct-compose-backward prevs g st = fold-m (\acc prev -> sct-push-comp (sg-compose prev g) acc) st prevs
 
 #[diverges]
 sct-loop: SctState -> SctResult
@@ -192,10 +176,10 @@ sct-loop st = case st of
           let nexts = sg-bucket-get k by-caller in
           let prevs = sg-bucket-get c by-callee in
           (case sct-compose-forward g nexts base of
-            SctStepFail err -> err
-            SctStepOk st1 -> case sct-compose-backward prevs g st1 of
-              SctStepFail err -> err
-              SctStepOk st2 -> sct-loop st2)
+            Err err -> err
+            Ok st1 -> case sct-compose-backward prevs g st1 of
+              Err err -> err
+              Ok st2 -> sct-loop st2)
 
 sct-verify-witness: List Nat -> List SizeGraph -> SctResult
 sct-verify-witness arities calls = case calls of
@@ -203,8 +187,8 @@ sct-verify-witness arities calls = case calls of
   _ : _ ->
     if not (sct-arities-valid arities) then SctArityLimit
     else case sct-seed arities calls (SctState hash-map-empty hash-map-empty hash-map-empty [] 0) of
-      SctStepFail err -> err
-      SctStepOk st -> sct-loop st
+      Err err -> err
+      Ok st -> sct-loop st
 
 sct-verify: List Nat -> List SizeGraph -> Bool
 sct-verify arities calls = case sct-verify-witness arities calls of

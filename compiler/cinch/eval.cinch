@@ -46,6 +46,8 @@
 
 
 import data/non-zero (non-zero)
+import data/list (find-map, filter-map, concat-map, lookup, foldl)
+import algebra/semigroup
 import text/lex (Span)
 import cinch/ast
 import cinch/report
@@ -110,15 +112,10 @@ args-to-list a = case a of
   VArg v rest -> v : (args-to-list rest)
   other -> []
 
-values-append: List Value -> List Value -> List Value
-values-append xs ys = case xs of
-  [] -> ys
-  x : rest -> x : (values-append rest ys)
-
 -- Append one argument to a collected spine (a function under
 -- application gains one argument at a time).
 arg-push: Value -> Value -> Value
-arg-push a v = args-from-list (values-append (args-to-list a) ([v]))
+arg-push a v = args-from-list (args-to-list a <> [v])
 
 -- The environment: a spine of bindings, searched from the front, so a
 -- later binding shadows an earlier one. `env-merge` splices a spine of
@@ -666,36 +663,19 @@ ty-arity t = case t of
   TFun s a b -> 1 + ty-arity b
   other -> 0
 
-arities-append: List (String, Nat) -> List (String, Nat) -> List (String, Nat)
-arities-append xs ys = case xs of
-  [] -> ys
-  x : rest -> x : (arities-append rest ys)
-
 decl-sig-arities: List Decl -> List (String, Nat)
-decl-sig-arities ds = case ds of
-  [] -> []
-  d : rest -> case d of
-    DSig s n t -> (n, ty-arity t) : (decl-sig-arities rest)
-    other -> decl-sig-arities rest
+decl-sig-arities ds = filter-map (\d -> case d of DSig s n t -> Some (n, ty-arity t); other -> None) ds
 
 -- Every signature's arity in the program, collected before any body runs
 -- (so the registry agrees with the checker's, which is built the same
 -- way).
 sig-arities: List Module -> List (String, Nat)
-sig-arities ms = case ms of
-  [] -> []
-  m : rest -> arities-append (decl-sig-arities (module-decls m)) (sig-arities rest)
-
-arity-lookup: String -> List (String, Nat) -> Option Nat
-arity-lookup name arities = case arities of
-  [] -> None
-  a : rest -> case a of
-    (n, k) -> if n == name then Some k else arity-lookup name rest
+sig-arities ms = concat-map (\m -> decl-sig-arities (module-decls m)) ms
 
 -- A function's declared arity: its signature's arrow count, or, absent a
 -- signature, the parameter count of its first clause.
 fun-arity: String -> List (List Pat, Expr) -> List (String, Nat) -> Nat
-fun-arity name clauses arities = case arity-lookup name arities of
+fun-arity name clauses arities = case lookup name arities of
   Some n -> n
   None -> case clauses of
     [] -> 0
@@ -703,23 +683,16 @@ fun-arity name clauses arities = case arity-lookup name arities of
       (pats, body) -> list-length pats
 
 ctor-binds: List (String, TypeExpr) -> Value -> Value
-ctor-binds cs env = case cs of
-  [] -> env
-  c : rest -> case c of
-    (name, t) -> ctor-binds rest (VBind name (VCon name VArgsEnd) env)
+ctor-binds cs env = foldl (\acc (name, t) -> VBind name (VCon name VArgsEnd) acc) env cs
 
 globals-decls: List Decl -> List (String, Nat) -> Value -> Value
-globals-decls ds arities env = case ds of
-  [] -> env
-  d : rest -> case d of
-    DFun s n clauses -> globals-decls rest arities (VBind n (VFun n (fun-arity n clauses arities) clauses VArgsEnd) env)
-    DData s n params ctors -> globals-decls rest arities (ctor-binds ctors env)
-    other -> globals-decls rest arities env
+globals-decls ds arities env = foldl (\acc d -> case d of
+    DFun s n clauses -> VBind n (VFun n (fun-arity n clauses arities) clauses VArgsEnd) acc
+    DData s n params ctors -> ctor-binds ctors acc
+    other -> acc) env ds
 
 globals-modules: List Module -> List (String, Nat) -> Value -> Value
-globals-modules ms arities env = case ms of
-  [] -> env
-  m : rest -> globals-modules rest arities (globals-decls (module-decls m) arities env)
+globals-modules ms arities env = foldl (\acc m -> globals-decls (module-decls m) arities acc) env ms
 
 -- The program-wide value environment: every top-level function as a
 -- value (so recursion, including mutual recursion, resolves) and every
@@ -737,11 +710,6 @@ globals-of p = case p of
 -- (`DClass`, `DInstance`, `DForeign`, ...) declare names the interpreter
 -- does not bind, so a use of one is refused as an unbound variable at the
 -- use site instead of at the declaration.
-diags-append: List Diagnostic -> List Diagnostic -> List Diagnostic
-diags-append xs ys = case xs of
-  [] -> ys
-  x : rest -> x : (diags-append rest ys)
-
 decl-unmodeleds: Decl -> List Diagnostic
 decl-unmodeleds d = case d of
   DOpaque s name params kind -> [Diagnostic rung s "opaque declarations require checked nominal elaboration"]
@@ -777,28 +745,18 @@ decl-unmodeleds d = case d of
   other -> []
 
 decls-unmodeleds: List Decl -> List Diagnostic
-decls-unmodeleds ds = case ds of
-  [] -> []
-  d : rest -> diags-append (decl-unmodeleds d) (decls-unmodeleds rest)
+decls-unmodeleds ds = concat-map decl-unmodeleds ds
 
 modules-unmodeleds: List Module -> List Diagnostic
-modules-unmodeleds ms = case ms of
-  [] -> []
-  m : rest -> diags-append (decls-unmodeleds (module-decls m)) (modules-unmodeleds rest)
+modules-unmodeleds ms = concat-map (\m -> decls-unmodeleds (module-decls m)) ms
 
 find-fun-in-decls: List Decl -> String -> Option (String, List (List Pat, Expr))
-find-fun-in-decls ds name = case ds of
-  [] -> None
-  d : rest -> case d of
-    DFun s n clauses -> if n == name then Some (n, clauses) else find-fun-in-decls rest name
-    other -> find-fun-in-decls rest name
+find-fun-in-decls ds name = find-map (\d -> case d of
+  DFun s n clauses -> if n == name then Some (n, clauses) else None
+  other -> None) ds
 
 main-fun: List Module -> Option (String, List (List Pat, Expr))
-main-fun ms = case ms of
-  [] -> None
-  m : rest -> case find-fun-in-decls (module-decls m) "main" of
-    None -> main-fun rest
-    Some f -> Some f
+main-fun ms = find-map (\m -> find-fun-in-decls (module-decls m) "main") ms
 
 -- Evaluate `main` in the program's top-level environment. `main` must
 -- take no parameters (the ladder's programs answer an exit code from a

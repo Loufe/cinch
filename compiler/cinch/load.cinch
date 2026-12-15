@@ -19,6 +19,7 @@ import cinch/parse/type (parse-scheme)
 import cinch/nominal (interface-global, raw-interface-global, resolved-entry-valid, resolved-text, resolved-nominals, resolved-measures, nominal-entry-valid)
 import cinch/mutation-wire (native-module-valid, native-defining-identity)
 import data/bytes (bytes-compare, bytes-get, bytes-len)
+import data/list (elem)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
 import cinch/document
@@ -577,7 +578,7 @@ array-length value = case value of JArr v rest -> 1 + array-length rest; other -
 parameters-valid: Json -> Json -> List String -> Bool
 parameters-valid parameters names seen = case parameters of
   JArr p rest -> case names of
-    JArr (JStr name) more -> name == text (field "name" p) && not (member name seen)
+    JArr (JStr name) more -> name == text (field "name" p) && not (elem name seen)
       && string-length name > 0 && string-length (text (field "kind" p)) > 0
       && (case field "implicit" p of JBool b -> True; other -> False)
       && parameters-valid rest more (name : seen)
@@ -594,7 +595,7 @@ ctors-valid bodies rows seen-public seen-private = case rows of
     let name = text (field "name" row) in
     let symbol = text (field "symbol" row) in
     let is-private = ctor-private row in
-    let unique-ok = if is-private then not (member symbol seen-private) else not (member name seen-public) in
+    let unique-ok = if is-private then not (elem symbol seen-private) else not (elem name seen-public) in
     let next-public = if is-private then seen-public else name : seen-public in
     let next-private = if is-private then symbol : seen-private else seen-private in
     string-length name > 0 && unique-ok
@@ -610,7 +611,7 @@ ctors-valid bodies rows seen-public seen-private = case rows of
 
 record-labels-valid: Json -> List String -> Bool
 record-labels-valid rows seen = case rows of
-  JArr (JStr label) rest -> string-length label > 0 && not (member label seen) && record-labels-valid rest (label : seen)
+  JArr (JStr label) rest -> string-length label > 0 && not (elem label seen) && record-labels-valid rest (label : seen)
   JArrEnd -> True
   other -> False
 record-contract-valid: Json -> Bool
@@ -626,7 +627,7 @@ type-row-valid: Option PackedBodyTable -> Json -> Bool
 type-row-valid bodies row =
   let kind = text (field "kind" row) in
   string-length (text (field "identity" row)) > 0
-  && member kind ["data", "record", "codata", "opaque", "refinement", "signature", "type_family", "effect"]
+  && elem kind ["data", "record", "codata", "opaque", "refinement", "signature", "type_family", "effect"]
   && parameters-valid (field "parameters" row) (field "params" row) []
   && ctors-valid bodies (field "ctors" row) [] [] && strings-p (field "fields" row)
   && ownership-header-valid row
@@ -681,7 +682,7 @@ compare-documents canonical a b = compare-documents-d 65536 canonical a b
 ownership-header-valid: Json -> Bool
 ownership-header-valid row = if not (has-field "ownership" row) then True else
   let definition = field "ownership" row in
-  member (text (field "kind" row)) ["data", "record"] && nominal-entry-valid definition
+  elem (text (field "kind" row)) ["data", "record"] && nominal-entry-valid definition
     && text (field "kind" definition) == "data" && has-field "usage" definition
     && text (field "identity" row) == text (field "identity" definition)
     && same-contract (field "parameters" row) (field "parameters" definition)
@@ -723,7 +724,7 @@ methods-valid: Option PackedBodyTable -> Json -> List String -> Bool
 methods-valid bodies rows seen = case rows of
   JArr row rest ->
     let name = text (field "name" row) in
-    string-length name > 0 && not (member name seen)
+    string-length name > 0 && not (elem name seen)
     && string-length (text (field "scheme" row)) > 0 && strings-p (field "exports" row)
     && nat-p (field "slot" row) && number (field "slot" row) == list-length seen
     && resolved-entry-valid row && measure-bodies-valid bodies (resolved-measures row)
@@ -743,7 +744,7 @@ class-laws-valid: Json -> List String -> Bool
 class-laws-valid rows seen = case rows of
   JArr row rest ->
     let name = text (field "name" row) in
-    string-length name > 0 && not (member name seen) && has-field "syntax" row && law-fields-valid row
+    string-length name > 0 && not (elem name seen) && has-field "syntax" row && law-fields-valid row
     && (case field "syntax" row of
       JNull -> True
       syntax -> (case portable-law-syntax (Span 0 0 1 1) (\name -> Some name) syntax of
@@ -779,8 +780,8 @@ instance-methods-valid bodies rows methods slots names = case rows of
   JArr row rest ->
     let slot = number (field "slot" row) in
     let name = text (field "name" row) in
-    nat-p (field "slot" row) && not (member-slot slot slots)
-    && string-length name > 0 && not (member name names)
+    nat-p (field "slot" row) && not (elem slot slots)
+    && string-length name > 0 && not (elem name names)
     && string-length (text (field "scheme" row)) > 0
     && conditional-contract-valid bodies slot methods row
     && instance-methods-valid bodies rest methods (slot : slots) (name : names)
@@ -791,7 +792,7 @@ method-body-declaration parameters result = case parameters of [] -> result; fir
 method-bodies-valid: Option PackedBodyTable -> Json -> Json -> List Nat -> List String -> Bool
 method-bodies-valid bodies rows methods slots names = case rows of
   JArr row rest -> let slot = number (field "slot" row) in let identity = text (field "implementation" row) in
-    nat-p (field "slot" row) && not (member-slot slot slots) && string-length identity > 0 && not (member identity names)
+    nat-p (field "slot" row) && not (elem slot slots) && string-length identity > 0 && not (elem identity names)
     && (case conditional-slot slot methods of Some actual -> actual == identity; None -> False)
     && resolved-entry-valid row && (case (field "nominals" (field "resolved" row), field "measures" (field "resolved" row)) of (JArrEnd, JArrEnd) -> True; other -> False)
     && (case check-total-function-with-package bodies (field "total_body" row) identity of
@@ -807,8 +808,6 @@ optional-method-bodies-valid bodies row = if not (has-field "method_bodies" row)
     (JArrEnd, JArrEnd, resolved) -> method-bodies-valid bodies (field "method_bodies" row) (field "methods" row) [] []
     other -> False)
   other -> False
-member-slot: Nat -> List Nat -> Bool
-member-slot slot slots = case slots of [] -> False; first : rest -> slot == first || member-slot slot rest
 instance-row-valid: Option PackedBodyTable -> Json -> Bool
 instance-row-valid bodies row =
   string-length (text (field "class" row)) > 0 && string-length (text (field "target" row)) > 0
@@ -888,9 +887,6 @@ distinct-row-names key rows seen = case rows of
 
 name-recorded: String -> HashMap String () -> Bool
 name-recorded name seen = case hash-map-lookup name seen of Some present -> True; None -> False
-
-member: String -> List String -> Bool
-member name names = case names of [] -> False; n : rest -> name == n || member name rest
 
 -- These tables remain intact in loaded-contract. Their detailed
 -- interpretation belongs to kind checking, coherence and ABI lowering.
@@ -1562,7 +1558,7 @@ law-global-present name reachable ix = case ix of
     Some owner -> name-in owner reachable
 
 law-global: ModuleClosure -> InterfaceIndex -> String -> Option String
-law-global reachable ix name = if law-kernel-name name || member name ["True", "False"]
+law-global reachable ix name = if law-kernel-name name || elem name ["True", "False"]
   || law-global-present name reachable ix then Some name else None
 law-kernel-name: String -> Bool
 law-kernel-name name =

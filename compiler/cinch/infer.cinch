@@ -54,7 +54,8 @@ import cinch/elaboration (TemporalRow)
 import cinch/elaboration (contexts)
 import cinch/elaboration (env-body-context)
 import cinch/elaboration (env-guarded-bindings)
-import data/list (any, elem, filter, find, foldl, foldr)
+import data/list (any, elem, filter, find, find-map, foldl, foldr)
+import category/traversable (traverse)
 import cinch/elaboration (mutation-global-bindings, native-primitive-definitions)
 import cinch/elaboration (primitive-type)
 import cinch/elaboration (source-primitive-bindings)
@@ -368,15 +369,10 @@ check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = foldl (\st 
 -- ------------------------------------------------------------------
 
 decl-explicit-alloc-bound: String -> List Decl -> Option Nat
-decl-explicit-alloc-bound wanted decls = case decls of
-  [] -> None
-  (DInlineHint sp name (Ok h)) : rest ->
-    if name == wanted then
-      case parse-alloc-bounded-hint h of
-        Some k -> Some k
-        None -> decl-explicit-alloc-bound wanted rest
-    else decl-explicit-alloc-bound wanted rest
-  other : rest -> decl-explicit-alloc-bound wanted rest
+decl-explicit-alloc-bound wanted decls =
+  find-map (\d -> case d of
+      DInlineHint sp name (Ok h) -> if name == wanted then parse-alloc-bounded-hint h else None
+      other -> None) decls
 
 decl-is-in-place-or-no-alloc: String -> List Decl -> Bool
 decl-is-in-place-or-no-alloc wanted decls = any (\d -> case d of
@@ -831,11 +827,9 @@ collect-hook-global-alloc all-ds ds ha hf hr st = case ds of
   other : rest -> collect-hook-global-alloc all-ds rest ha hf hr st
 
 find-main-def: List CoreDefinition -> Option (Span, String)
-find-main-def defs = case defs of
-  [] -> None
-  (CoreDefinition sp name _ _ _ _ _) : rest ->
-    if name == "main" || ends-with-text name ".main" then Some (sp, name)
-    else find-main-def rest
+find-main-def defs =
+  find-map (\d -> case d of
+      CoreDefinition sp name _ _ _ _ _ -> if name == "main" || ends-with-text name ".main" then Some (sp, name) else None) defs
 
 check-global-allocator-rules: List Decl -> List CoreDefinition -> Store -> Store
 check-global-allocator-rules ds defs st =
@@ -1175,12 +1169,8 @@ collect-pred-clauses wanted ds = case ds of
   other : rest -> collect-pred-clauses wanted rest
 
 plain-var-param-names: List Pat -> Option (List String)
-plain-var-param-names pats = case pats of
-  [] -> Some []
-  (PVar _ pname) : rest -> case plain-var-param-names rest of
-    Some more -> Some (pname : more)
-    None -> None
-  other : _ -> None
+plain-var-param-names pats =
+  traverse (\p -> case p of PVar _ pname -> Some pname; other -> None) pats
 
 recurrence-attr-loop: String -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List Decl -> List (Span, String, String) -> List CoreDefinition -> List TemporalRow -> Store -> (List TemporalRow, Store)
 recurrence-attr-loop home classes kinds families env declarations pending core rows st = case store-errors st of

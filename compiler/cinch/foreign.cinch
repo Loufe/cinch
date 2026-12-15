@@ -18,6 +18,7 @@ import cinch/document
 import data/nat (nat-to-int)
 import data/char (is-ascii-alpha-numeric, is-ascii-digit)
 import category/foldable (all)
+import data/list (filter-map, find, elem)
 import text/show (nat-to-string)
 import text/scan (string-contains, string-split-on, string-starts-with, string-ends-with, string-strip, string-words, string-unwords)
 import algebra/semigroup
@@ -68,23 +69,15 @@ foreign-primitive-proof plan = case plan of
   ForeignPlan boundary (Some (body, identity, trust, selection, proof-fact, receipts)) -> proof-fact
   other -> None
 extract-cache-entries: List TrustReceipt -> List (String, String, String)
-extract-cache-entries rs = case rs of
-  [] -> []
-  r : rest ->
-    let p = receipt-evidence-payload r in
-    if string-length p > 0 then (receipt-goal-hash r, receipt-prover-id r, p) : (extract-cache-entries rest)
-    else extract-cache-entries rest
+extract-cache-entries rs = filter-map (\r ->
+  let p = receipt-evidence-payload r in
+  if string-length p > 0 then Some (receipt-goal-hash r, receipt-prover-id r, p) else None) rs
 foreign-primitive-cache-entries: ForeignPlan -> List (String, String, String)
 foreign-primitive-cache-entries plan = case plan of
   ForeignPlan boundary (Some (body, identity, trust, selection, proof-fact, receipts)) -> extract-cache-entries receipts
   other -> []
 nonempty-ir-lines: List String -> List (List String)
-nonempty-ir-lines lines = case lines of
-  [] -> []
-  line : rest -> let words = ir-line-words line in
-    case words of
-      [] -> nonempty-ir-lines rest
-      first : more -> words : (nonempty-ir-lines rest)
+nonempty-ir-lines lines = filter-map (\line -> case ir-line-words line of [] -> None; words -> Some words) lines
 i64-cmp-total-name: String -> Option String
 i64-cmp-total-name pred =
   case pred of
@@ -118,7 +111,7 @@ foreign-llvm-type parameter =
       else string-concat "i" (nat-to-string (parameter.width * 8))
     other -> string-concat "i" (nat-to-string (parameter.width * 8))
 has: String -> List String -> Bool
-has name names = case names of [] -> False; first : rest -> name == first || has name rest
+has name names = elem name names
 -- Pointer and scalar sizes follow the target profile's pointer/word width
 -- (32-bit -> 4 bytes on wasm32/32-bit targets; 64-bit -> 8 bytes on 64-bit targets).
 ptr-byte-width: Nat -> Nat
@@ -137,9 +130,9 @@ scalar name = scalar-for 64 name
 head-name: UType -> Option String
 head-name ty = case ty of UCon name kind -> Some name; UApp head argument -> head-name head; other -> None
 lookup-aggregate: String -> List (String, Nat, Nat) -> Option (Nat, Nat)
-lookup-aggregate name entries = case entries of
-  [] -> None
-  (n, sz, al) : rest -> if n == name then Some (sz, al) else lookup-aggregate name rest
+lookup-aggregate name entries = case find (\(n, sz, al) -> n == name) entries of
+  Some (n, sz, al) -> Some (sz, al)
+  None -> None
 parameter-for: Nat -> List String -> List (String, Nat, Nat) -> UType -> Result String ForeignParameter
 parameter-for word-bits abstracts aggregates ty =
   let pb = ptr-byte-width word-bits in
@@ -156,7 +149,7 @@ parameter-for word-bits abstracts aggregates ty =
       else (case head-name ty of Some owner -> if has owner abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err "aggregate or higher-order type has no supported C representation"; None -> Err "foreign carrier is not a recorded C representation")
     other -> Err "refined, polymorphic, proof and function values cannot be assumed to have a C representation"
 region-quantifiers: List Quant -> Bool
-region-quantifiers qs = case qs of [] -> True; q : rest -> kind-equal (q.kind) KRegion && region-quantifiers rest
+region-quantifiers qs = all (\q -> kind-equal (q.kind) KRegion) qs
 closed-labels: UType -> Bool
 closed-labels labels = case labels of UEnd -> True; UArg label rest -> kind-equal (type-kind label) KEffect && valid-type label && closed-labels rest; other -> False
 closed-row: UType -> Bool

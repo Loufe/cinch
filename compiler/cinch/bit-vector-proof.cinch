@@ -5,7 +5,7 @@ import cinch/document (Json, JStr, JNum, JArr, JArrEnd, canonical-json)
 import data/bool (not)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (int-div, int-rem)
-import data/list (reverse)
+import data/list (all, list-length, reverse, zip)
 import data/machine (lt-i64)
 import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import data/string (string-compare, string-concat-all, string-length)
@@ -485,24 +485,22 @@ compile-pack variables values state = case values of
     Some (bits, after) -> case compile-pack variables rest after of Some (more, done) -> Some (bits <> more, done); None -> None
     None -> None
 
-same-roots: List Nat -> List Nat -> Bool
-same-roots left right = case (left, right) of
-  ([], []) -> True
-  (first : rest, second : more) -> first == second && same-roots rest more
-  other -> False
+variable-bit-eq: (BvVariableBit, BvVariableBit) -> Bool
+variable-bit-eq pair = case pair of
+  (BvBit width key bit, BvBit actual other index) -> width == actual && key == other && bit == index
+
 same-variables: List BvVariableBit -> List BvVariableBit -> Bool
-same-variables left right = case (left, right) of
-  ([], []) -> True
-  (BvBit width key bit : rest, BvBit actual other index : more) -> width == actual && key == other && bit == index && same-variables rest more
-  other -> False
+same-variables left right = list-length left == list-length right && all variable-bit-eq (zip left right)
+
+diagram-node-eq: (BvDiagramNode, BvDiagramNode) -> Bool
+diagram-node-eq pair = case pair of
+  (BvNode id rank low high, BvNode actual variable no yes) -> id == actual && rank == variable && low == no && high == yes
+
 same-nodes: List BvDiagramNode -> List BvDiagramNode -> Bool
-same-nodes left right = case (left, right) of
-  ([], []) -> True
-  (BvNode id rank low high : rest, BvNode actual variable no yes : more) -> id == actual && rank == variable && low == no && high == yes && same-nodes rest more
-  other -> False
+same-nodes left right = list-length left == list-length right && all diagram-node-eq (zip left right)
 same-certificate: BvCertificate -> BvCertificate -> Bool
 same-certificate (BvCertificateData width variables nodes left right) (BvCertificateData actual mapping diagram first second) =
-  width == actual && same-variables variables mapping && same-nodes nodes diagram && same-roots left first && same-roots right second
+  width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
 
 derive-diagram: Nat -> BvExpr -> BvExpr -> Option BvCertificate
 derive-diagram fuel left right = case collect fuel [] left of
@@ -553,14 +551,14 @@ valid-certificate fuel (BvCertificateData width variables nodes left right) = if
   case valid-mapping fuel 0 hash-map-empty variables of
     Some (count, remaining) -> case valid-nodes remaining 2 count hash-map-empty hash-map-empty nodes of
       Some (next, more) -> case valid-roots more width next left of
-        Some last -> case valid-roots last width next right of Some unused -> same-roots left right; None -> False
+        Some last -> case valid-roots last width next right of Some unused -> left == right; None -> False
         None -> False
       None -> False
     None -> False
 
 prove-equality: Nat -> BvExpr -> BvExpr -> Option BvCertificate
 prove-equality fuel left right = case derive-diagram fuel left right of
-  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if same-roots first second then Some certificate else None
+  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
   None -> None
 -- Replay is deliberately from fresh state and the actual derived expressions,
 -- not from certificate nodes or claimed roots. Exact deterministic comparison

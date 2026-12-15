@@ -37,7 +37,7 @@ import cinch/temporal-mc/types (mc-finite-sum, mc-freeze-run, mc-given, mc-initi
 import cinch/temporal-mc/types (mc-match-patterns, mc-native-mode, mc-native-result, mc-native-scalar-arguments)
 import cinch/temporal-mc/types (mc-native-scalar-result, mc-native-session, mc-pattern-arity, mc-prepend-fields, mc-ready-field)
 import cinch/temporal-mc/types (mc-root-givens, mc-run-primitive, mc-store-dictionary, mc-strict-fields, mc-strict-slot, mc-value-eq)
-import cinch/temporal-mc/types (nats-disjoint, pack-list-val, same, short-ident, split-at-nat, unmangle-dash, unpack-list-val)
+import cinch/temporal-mc/types (nats-disjoint, pack-list-val, short-ident, split-at-nat, unmangle-dash, unpack-list-val)
 
 export canonicalize-symmetry, collect-action-footprints, collect-action-named-footprints, collect-por-pairs
 export count-por-pairs, expand-actions, mc-apply-native-in, mc-apply-one, mc-eval-def, mc-eval-native-def
@@ -153,7 +153,7 @@ mc-eval-use ctx self ty name role args fuel = mc-finish-run (mc-eval-use-in mc-n
 #[diverges]
 mc-eval-use-in: McNativeSession -> McContext -> McValue -> UType -> String -> String -> List UType -> McValue -> List McValue -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-eval-use-in session ctx scope ty name role actuals dictionaries args fuel =
-  if same role "constructor" then
+  if role == "constructor" then
     if mc-native-mode scope && (case dictionaries of McFieldsEnd -> False; other -> True) then Err "native constructor with runtime dictionary fields is unsupported" else
     let arity = scheme-arity (mono ty) in
     if list-length args < arity then Ok (mc-callable scope ty name role dictionaries args, fuel, session)
@@ -223,85 +223,86 @@ mc-finite-product3 ctx self f xs ys zs fuel = case xs of
 mc-eval-external-use: McContext -> Option (String, CoreInstance) -> String -> String -> UType -> List McValue -> Nat -> Result String (McValue, Nat)
 mc-eval-external-use ctx self name role ty args fuel =
   let short = unmangle-dash (short-ident name) in
-  if same short "saturating-sub" then (case args of
-    [McInt a, McInt b] -> Ok (McInt (if a >= b then int-sub a b else 0), fuel)
-    Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
-    [x] -> Ok (McCallable name role ty (mc-fields-from-list [x]), fuel)
-    other -> Err "invalid arguments to saturating-sub")
-  else if same short "nat-to-int" || same short "nat-from-int" || same short "fin-to-nat" then (case args of
-    [McInt a] -> Ok (McInt a, fuel)
-    Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
-    other -> Err (cat ["invalid argument to `", short, "`"]))
-  else if same short "not" then (case args of
-    [McBool b] -> Ok (McBool (not b), fuel)
-    Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
-    other -> Err "invalid argument to `not`")
-  else if same short "finite-map" then (case args of
-    [f, xs-val] -> case unpack-list-val xs-val of
-      Err msg -> Err msg
-      Ok xs -> case mc-finite-map ctx self f xs fuel of
+  case short of
+    "saturating-sub" -> (case args of
+      [McInt a, McInt b] -> Ok (McInt (if a >= b then int-sub a b else 0), fuel)
+      Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
+      [x] -> Ok (McCallable name role ty (mc-fields-from-list [x]), fuel)
+      other -> Err "invalid arguments to saturating-sub")
+    w | elem w ["nat-to-int", "nat-from-int", "fin-to-nat"] -> (case args of
+      [McInt a] -> Ok (McInt a, fuel)
+      Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
+      other -> Err (cat ["invalid argument to `", short, "`"]))
+    "not" -> (case args of
+      [McBool b] -> Ok (McBool (not b), fuel)
+      Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
+      other -> Err "invalid argument to `not`")
+    "finite-map" -> (case args of
+      [f, xs-val] -> case unpack-list-val xs-val of
         Err msg -> Err msg
-        Ok (ys, rem) -> Ok (pack-list-val ys, rem)
-    other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `finite-map`")
-  else if same short "finite-product" then (case args of
-    [f, xs-val, ys-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val) of
-      (Ok xs, Ok ys) -> case mc-finite-product ctx self f xs ys fuel of
+        Ok xs -> case mc-finite-map ctx self f xs fuel of
+          Err msg -> Err msg
+          Ok (ys, rem) -> Ok (pack-list-val ys, rem)
+      other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `finite-map`")
+    "finite-product" -> (case args of
+      [f, xs-val, ys-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val) of
+        (Ok xs, Ok ys) -> case mc-finite-product ctx self f xs ys fuel of
+          Err msg -> Err msg
+          Ok (out, rem) -> Ok (pack-list-val out, rem)
+        other -> Err "invalid list argument to `finite-product`"
+      other | list-length args < 3 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `finite-product`")
+    "finite-product3" -> (case args of
+      [f, xs-val, ys-val, zs-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val, unpack-list-val zs-val) of
+        (Ok xs, Ok ys, Ok zs) -> case mc-finite-product3 ctx self f xs ys zs fuel of
+          Err msg -> Err msg
+          Ok (out, rem) -> Ok (pack-list-val out, rem)
+        other -> Err "invalid list argument to `finite-product3`"
+      other | list-length args < 4 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `finite-product3`")
+    "finite-sum" -> (case args of
+      [xss-val] -> case unpack-list-val xss-val of
         Err msg -> Err msg
-        Ok (out, rem) -> Ok (pack-list-val out, rem)
-      other -> Err "invalid list argument to `finite-product`"
-    other | list-length args < 3 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `finite-product`")
-  else if same short "finite-product3" then (case args of
-    [f, xs-val, ys-val, zs-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val, unpack-list-val zs-val) of
-      (Ok xs, Ok ys, Ok zs) -> case mc-finite-product3 ctx self f xs ys zs fuel of
-        Err msg -> Err msg
-        Ok (out, rem) -> Ok (pack-list-val out, rem)
-      other -> Err "invalid list argument to `finite-product3`"
-    other | list-length args < 4 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `finite-product3`")
-  else if same short "finite-sum" then (case args of
-    [xss-val] -> case unpack-list-val xss-val of
-      Err msg -> Err msg
-      Ok xss -> case mc-finite-sum xss of
-        Err msg -> Err msg
-        Ok flat -> Ok (pack-list-val flat, fuel)
-    Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
-    other -> Err "invalid arguments to `finite-sum`")
-  else if same short "finite-range" then (case args of
-    [McInt lo, McInt hi] -> Ok (pack-list-val (int-range-values lo hi), fuel)
-    other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `finite-range`")
-  else if same short "string-concat" || same short "string$2dconcat" then (case args of
-    [McString a, McString b] -> Ok (McString (string-concat a b), fuel)
-    other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `string-concat`")
-  else if same short "string-compare" || same short "string$2dcompare" then (case args of
-    [McString a, McString b] ->
-      let cmp = string-compare a b in
-      Ok (McInt (if cmp < 0 then 0 - 1 else if cmp > 0 then 1 else 0), fuel)
-    other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `string-compare`")
-  else if same short "nat-cmp" || same short "nat$2dcmp" then (case args of
-    [McInt a, McInt b] ->
-      Ok (McInt (if a < b then 0 - 1 else if a > b then 1 else 0), fuel)
-    other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
-    other -> Err "invalid arguments to `nat-cmp`")
-  else case args of
-    [McInt a] -> case mc-eval-machine-unary short a of
-      Some v -> Ok (v, fuel)
-      None -> case mc-eval-machine-binary short a 0 of
-        Some _ -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+        Ok xss -> case mc-finite-sum xss of
+          Err msg -> Err msg
+          Ok flat -> Ok (pack-list-val flat, fuel)
+      Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
+      other -> Err "invalid arguments to `finite-sum`")
+    "finite-range" -> (case args of
+      [McInt lo, McInt hi] -> Ok (pack-list-val (int-range-values lo hi), fuel)
+      other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `finite-range`")
+    w | elem w ["string-concat", "string$2dconcat"] -> (case args of
+      [McString a, McString b] -> Ok (McString (string-concat a b), fuel)
+      other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `string-concat`")
+    w | elem w ["string-compare", "string$2dcompare"] -> (case args of
+      [McString a, McString b] ->
+        let cmp = string-compare a b in
+        Ok (McInt (if cmp < 0 then 0 - 1 else if cmp > 0 then 1 else 0), fuel)
+      other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `string-compare`")
+    w | elem w ["nat-cmp", "nat$2dcmp"] -> (case args of
+      [McInt a, McInt b] ->
+        Ok (McInt (if a < b then 0 - 1 else if a > b then 1 else 0), fuel)
+      other | list-length args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+      other -> Err "invalid arguments to `nat-cmp`")
+    other -> case args of
+      [McInt a] -> case mc-eval-machine-unary short a of
+        Some v -> Ok (v, fuel)
+        None -> case mc-eval-machine-binary short a 0 of
+          Some _ -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
+          None -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
+      [McInt a, McInt b] -> case mc-eval-machine-binary short a b of
+        Some v -> Ok (v, fuel)
         None -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
-    [McInt a, McInt b] -> case mc-eval-machine-binary short a b of
-      Some v -> Ok (v, fuel)
-      None -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
-    Nil -> case mc-eval-machine-unary short 0 of
-      Some _ -> Ok (McCallable name role ty McFieldsEnd, fuel)
-      None -> case mc-eval-machine-binary short 0 0 of
+      Nil -> case mc-eval-machine-unary short 0 of
         Some _ -> Ok (McCallable name role ty McFieldsEnd, fuel)
-        None -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
-    other -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
+        None -> case mc-eval-machine-binary short 0 0 of
+          Some _ -> Ok (McCallable name role ty McFieldsEnd, fuel)
+          None -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
+      other -> Err (cat ["definition `", short, "` is unavailable in temporal model checking"])
 
 #[diverges]
 mc-apply-one: McContext -> Option (String, CoreInstance) -> McValue -> McValue -> Nat -> Result String (McValue, Nat)
@@ -433,44 +434,44 @@ mc-legacy-method ctx method mname arguments values fuel = case ctx of
     other -> mc-eval-builtin-method mname values fuel
 
 normalize-mc-method-op: String -> String
-normalize-mc-method-op s =
-  if same s "$3d$3d" then "=="
-  else if same s "$2f$3d" then "/="
-  else if same s "$3c" then "<"
-  else if same s "$3c$3d" then "<="
-  else if same s "$3e" then ">"
-  else if same s "$3e$3d" then ">="
-  else if same s "$2b" then "+"
-  else if same s "$2d" then "-"
-  else if same s "$2a" then "*"
-  else if same s "$3c$3e" then "<>"
-  else s
+normalize-mc-method-op s = case s of
+  "$3d$3d" -> "=="
+  "$2f$3d" -> "/="
+  "$3c" -> "<"
+  "$3c$3d" -> "<="
+  "$3e" -> ">"
+  "$3e$3d" -> ">="
+  "$2b" -> "+"
+  "$2d" -> "-"
+  "$2a" -> "*"
+  "$3c$3e" -> "<>"
+  other -> s
 
 mc-eval-builtin-method: String -> List McValue -> Nat -> Result String (McValue, Nat)
 mc-eval-builtin-method mname vals fuel =
   let short = normalize-mc-method-op (short-ident mname) in
   case vals of
     [McInt a, McInt b] -> mc-eval-num-op short a b fuel
-    [McBool a, McBool b] ->
-      if same short "==" then Ok (McBool (a == b), fuel)
-      else if same short "/=" then Ok (McBool (a /= b), fuel)
-      else Err (cat ["unsupported Bool method `", short, "` in temporal model checker"])
-    [a, b] ->
-      if same short "==" then Ok (McBool (mc-value-eq a b), fuel)
-      else if same short "/=" then Ok (McBool (not (mc-value-eq a b)), fuel)
-      else if same short "<>" then (case (a, b) of
+    [McBool a, McBool b] -> case short of
+      "==" -> Ok (McBool (a == b), fuel)
+      "/=" -> Ok (McBool (a /= b), fuel)
+      other -> Err (cat ["unsupported Bool method `", short, "` in temporal model checker"])
+    [a, b] -> case short of
+      "==" -> Ok (McBool (mc-value-eq a b), fuel)
+      "/=" -> Ok (McBool (not (mc-value-eq a b)), fuel)
+      "<>" -> (case (a, b) of
         (McString sa, McString sb) -> Ok (McString (string-concat sa sb), fuel)
         other -> (case (unpack-list-val a, unpack-list-val b) of
           (Ok la, Ok lb) -> Ok (pack-list-val (la <> lb), fuel)
           other -> Err "unsupported `<>` operands in Core evaluator"))
-      else Err (cat ["unsupported method `", short, "` in temporal model checker"])
-    [McInt a] ->
-      if same short "negate" then Ok (McInt (int-neg a), fuel)
-      else if same short "from-list" || same short "from$2dlist" then Ok (McInt a, fuel)
-      else Err (cat ["unsupported unary method `", short, "` in temporal model checker"])
-    [v] ->
-      if same short "from-list" || same short "from$2dlist" then Ok (v, fuel)
-      else Err (cat ["unsupported unary method `", short, "` in temporal model checker"])
+      other -> Err (cat ["unsupported method `", short, "` in temporal model checker"])
+    [McInt a] -> case short of
+      "negate" -> Ok (McInt (int-neg a), fuel)
+      w | elem w ["from-list", "from$2dlist"] -> Ok (McInt a, fuel)
+      other -> Err (cat ["unsupported unary method `", short, "` in temporal model checker"])
+    [v] -> case short of
+      w | elem w ["from-list", "from$2dlist"] -> Ok (v, fuel)
+      other -> Err (cat ["unsupported unary method `", short, "` in temporal model checker"])
     other -> Err (cat ["unsupported method `", short, "` in temporal model checker"])
 
 #[diverges]
@@ -686,7 +687,7 @@ render-mc-value v = render-mc-value-with hash-map-empty v
 -- ------------------------------------------------------------------ symmetry reduction & soundness
 
 find-core-data: String -> List CoreData -> Option CoreData
-find-core-data wanted datas = find (\dt -> same (core-data-name dt) wanted || same (short-ident (core-data-name dt)) (short-ident wanted)) datas
+find-core-data wanted datas = find (\dt -> core-data-name dt == wanted || short-ident (core-data-name dt) == short-ident wanted) datas
 
 nullary-ctor-names: List CoreConstructor -> Option (List String)
 nullary-ctor-names ctors = case ctors of
@@ -706,12 +707,12 @@ scheme-is-class-for cls wanted ty = case ty of
   UFun a b -> scheme-is-class-for cls wanted b
   UFunEff a row b -> scheme-is-class-for cls wanted b
   UApp (UCon cname _) arg ->
-    (same (short-ident cname) cls || ends-with-dot cname cls) && utype-mentions wanted arg
+    (short-ident cname == cls || ends-with-dot cname cls) && utype-mentions wanted arg
   other -> False
 
 utype-mentions: String -> UType -> Bool
 utype-mentions wanted ty = case ty of
-  UCon name _ -> same name wanted || same (short-ident name) (short-ident wanted)
+  UCon name _ -> name == wanted || short-ident name == short-ident wanted
   UApp f x -> utype-mentions wanted f || utype-mentions wanted x
   other -> False
 
@@ -790,7 +791,7 @@ utype-head-name ty = case ty of
 
 utype-same-head: UType -> UType -> Bool
 utype-same-head a b = case (utype-head-name a, utype-head-name b) of
-  (Some n1, Some n2) -> same n1 n2 || same (short-ident n1) (short-ident n2)
+  (Some n1, Some n2) -> n1 == n2 || short-ident n1 == short-ident n2
   other -> False
 
 find-finite-instance: UType -> List CoreInstance -> Option CoreInstance
@@ -799,7 +800,7 @@ find-finite-instance wanted instances = find (\inst -> scheme-matches-finite wan
 scheme-matches-finite: UType -> UType -> Bool
 scheme-matches-finite wanted ty = case ty of
   UApp (UCon cname _) arg ->
-    (same (short-ident cname) "Finite" || ends-with-dot cname "Finite") && utype-same-head wanted arg
+    (short-ident cname == "Finite" || ends-with-dot cname "Finite") && utype-same-head wanted arg
   other -> False
 
 try-enumerate-finite-instance: McContext -> UType -> Result String (Option (List McValue))
@@ -830,14 +831,14 @@ enumerate-domain ctx ty datas =
 
 enumerate-builtin-domain: McContext -> UType -> List CoreData -> Result String (List McValue)
 enumerate-builtin-domain ctx ty datas = case ty of
-  UCon name _ | same name "Bool" -> Ok [McBool False, McBool True]
-  UCon name _ | same name "Unit" -> Ok [McUnit]
+  UCon name _ | name == "Bool" -> Ok [McBool False, McBool True]
+  UCon name _ | name == "Unit" -> Ok [McUnit]
   UCon name _ -> case find-core-data name datas of
     Some dt -> case nullary-ctor-names (core-data-constructors dt) of
       Some ctors -> Ok (make-nullary-values ctors)
       None -> Err (cat ["temporal machine action parameter type `", short-ident name, "` has no finite enumerable domain (use `Bool`, a finite enum `data`, `Fin n`, `InRange 0 2 Nat`, or implement `data/finite.Finite`)"])
     None -> Err (cat ["temporal machine action parameter type `", short-ident name, "` has no finite enumerable domain"])
-  UApp (UCon name _) inner | ends-with-dot name "Option" || same (short-ident name) "Option" ->
+  UApp (UCon name _) inner | ends-with-dot name "Option" || short-ident name == "Option" ->
     (case enumerate-domain ctx inner datas of
       Err msg -> Err msg
       Ok vals ->
@@ -858,7 +859,7 @@ enumerate-builtin-domain ctx ty datas = case ty of
   other -> Err (cat ["temporal machine action parameter type `", type-text ty, "` has no finite enumerable domain (use `Bool`, a finite enum `data`, `Fin n`, `InRange 0 2 Nat`, or implement `data/finite.Finite`)"])
 
 is-nat-type: UType -> Bool
-is-nat-type ty = case ty of UCon name _ -> same name "Nat"; other -> False
+is-nat-type ty = case ty of UCon name _ -> name == "Nat"; other -> False
 
 make-nullary-values: List String -> List McValue
 make-nullary-values ctors = map (\c -> McNominal c McFieldsEnd) ctors
@@ -903,22 +904,22 @@ min-opt-int cur v = case cur of
   Some old -> Some (if v < old then v else old)
 
 apply-var-cmp: String -> Int -> Option Int -> Option Int -> (Option Int, Option Int)
-apply-var-cmp op k lo hi =
-  if same op ">=" then (max-opt-int lo k, hi)
-  else if same op ">" then (max-opt-int lo (int-add k 1), hi)
-  else if same op "<=" then (lo, min-opt-int hi k)
-  else if same op "<" then (lo, min-opt-int hi (int-sub k 1))
-  else if same op "==" then (max-opt-int lo k, min-opt-int hi k)
-  else (lo, hi)
+apply-var-cmp op k lo hi = case op of
+  ">=" -> (max-opt-int lo k, hi)
+  ">" -> (max-opt-int lo (int-add k 1), hi)
+  "<=" -> (lo, min-opt-int hi k)
+  "<" -> (lo, min-opt-int hi (int-sub k 1))
+  "==" -> (max-opt-int lo k, min-opt-int hi k)
+  other -> (lo, hi)
 
 apply-const-cmp: String -> Int -> Option Int -> Option Int -> (Option Int, Option Int)
-apply-const-cmp op k lo hi =
-  if same op "<=" then (max-opt-int lo k, hi)
-  else if same op "<" then (max-opt-int lo (int-add k 1), hi)
-  else if same op ">=" then (lo, min-opt-int hi k)
-  else if same op ">" then (lo, min-opt-int hi (int-sub k 1))
-  else if same op "==" then (max-opt-int lo k, min-opt-int hi k)
-  else (lo, hi)
+apply-const-cmp op k lo hi = case op of
+  "<=" -> (max-opt-int lo k, hi)
+  "<" -> (max-opt-int lo (int-add k 1), hi)
+  ">=" -> (lo, min-opt-int hi k)
+  ">" -> (lo, min-opt-int hi (int-sub k 1))
+  "==" -> (max-opt-int lo k, min-opt-int hi k)
+  other -> (lo, hi)
 
 enumerate-tuple-spine: McContext -> UType -> List CoreData -> Result String (List McValue)
 enumerate-tuple-spine ctx spine datas = case enumerate-tuple-lists ctx spine datas of
@@ -992,8 +993,8 @@ find-var-in-fields wanted fields idx = case fields of
 -- Unwrap `Some (...)` or `Cons ...` constructor wrapper to inspect the state constructor.
 record-ctor-args: String -> CoreTerm -> Option (List CoreTerm)
 record-ctor-args state-ctor term = case collect-app-spine term Nil of
-  (CUse _ _ cname role _, args) | same role "constructor" ->
-    if same cname state-ctor || same (short-ident cname) (short-ident state-ctor) then Some args
+  (CUse _ _ cname role _, args) | role == "constructor" ->
+    if cname == state-ctor || short-ident cname == short-ident state-ctor then Some args
     else None
   other -> None
 

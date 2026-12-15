@@ -37,7 +37,7 @@ export McOutcome, McQualified, McRecur, McRecursive, McRefinesReport, McReturnDi
 export McReturnOption, McScope, McStable, McString, McStringBuffer, McTuple, McUnit, McValue, McVerdictRow
 export MkCheckedMachineContract, MkCheckedMachineInput, MkCheckedRefinesInput, MkExploredMachine
 export MkMcActionInput, MkMcContext, MkMcOutcome, MkMcVerdictRow, MkReadyAction, ReadyAction, add-nat-unique
-export cat, ctx-record-fields, display-ident, ends-with-dot, has-str, int-range-values, mc-append-fields
+export cat, ctx-record-fields, display-ident, ends-with-dot, int-range-values, mc-append-fields
 export mc-callable, mc-checked-stdlib-runtime, mc-diag, mc-dictionaries, mc-env-lookup, mc-erased-fun-type
 export mc-eval-ctor, mc-eval-machine-binary, mc-eval-machine-unary, mc-eval-num-op, mc-eval-prim
 export mc-exact-equal, mc-fields-from-list, mc-fields-to-list, mc-find-def, mc-finish-run, mc-finite-sum
@@ -46,7 +46,7 @@ export mc-native-mode, mc-native-result, mc-native-scalar-arguments, mc-native-s
 export mc-native-session, mc-outcome-errors, mc-outcome-verdicts, mc-pattern-arity, mc-prepend-fields
 export mc-ready-field, mc-root-givens, mc-run-primitive, mc-store-dictionary, mc-strict-fields
 export mc-strict-slot, mc-value-eq, mc-verdict-assumptions, mc-verdict-formula, mc-verdict-kind
-export mc-verdict-name, mc-verdict-result, mc-verdict-subject, nats-disjoint, pack-list-val, same
+export mc-verdict-name, mc-verdict-result, mc-verdict-subject, nats-disjoint, pack-list-val
 export short-ident, split-at-nat, unmangle-dash, unpack-list-val
 
 data McContext
@@ -255,17 +255,11 @@ data ExploredMachine
 
 -- ------------------------------------------------------------------ helpers
 
-same: String -> String -> Bool
-same a b = a == b
-
 cat: List String -> String
 cat parts = string-concat-all parts
 
 mc-diag: Span -> String -> Diagnostic
 mc-diag sp msg = Diagnostic { rung = "cinch.temporal.mc", span = sp, message = msg }
-
-has-str: String -> List String -> Bool
-has-str x xs = elem x xs
 
 has-nat: Nat -> List Nat -> Bool
 has-nat x xs = elem x xs
@@ -299,7 +293,7 @@ short-ident-from text idx start =
     else short-ident-from text (idx + 1) start
 
 ends-with-dot: String -> String -> Bool
-ends-with-dot text suffix = same text suffix || same (short-ident text) suffix
+ends-with-dot text suffix = text == suffix || short-ident text == suffix
 
 #[diverges]
 string-contains-at: String -> String -> Nat -> Nat -> Bool
@@ -340,7 +334,7 @@ mc-env-lookup wanted env = case env of
   other -> None
 
 mc-find-def: String -> List CoreDefinition -> Option CoreDefinition
-mc-find-def name defs = find (\d -> same (d.name) name) defs
+mc-find-def name defs = find (\d -> (d.name) == name) defs
 
 mc-native-mode: McValue -> Bool
 mc-native-mode env = case env of
@@ -363,7 +357,7 @@ mc-initial-scope strict self locals = McScope strict locals (case self of
 mc-canonical-name: String -> String
 mc-canonical-name name = case export-global name of Ok identity -> identity; Err error -> name
 mc-same-identity: String -> String -> Bool
-mc-same-identity first second = same (mc-canonical-name first) (mc-canonical-name second)
+mc-same-identity first second = mc-canonical-name first == mc-canonical-name second
 mc-bool-constructor: String -> Bool -> Bool
 mc-bool-constructor name truth = if truth then name == "True" || name == "b.True" || name == "b.Yes" else name == "False" || name == "b.False" || name == "b.No"
 mc-string-constructor: UType -> String -> Bool
@@ -372,13 +366,13 @@ mc-string-constructor ty name = mc-canonical-name name == "data/string.StrBuf"
 
 mc-match-text: McNativeSession -> String -> McValue -> McValue -> Nat -> McMatch
 mc-match-text session text value env fuel =
-  if not (mc-native-mode env) then (case value of McString actual -> if same text actual then McMatchOk env fuel else McMatchFail fuel; other -> McMatchFail fuel)
+  if not (mc-native-mode env) then (case value of McString actual -> if text == actual then McMatchOk env fuel else McMatchFail fuel; other -> McMatchFail fuel)
   else if not (mc-string-value value) then McMatchFail fuel else case mc-freeze-value session value fuel of
     Err error -> McMatchErr error
     Ok (McString actual, rem) ->
       let cost = if mc-native-mode env then string-byte-length text + string-byte-length actual + 1 else 0 in
       if cost > rem then McMatchErr "checked String pattern exhausted evaluation fuel"
-      else if same text actual then McMatchOk env (rem - cost) else McMatchFail (rem - cost)
+      else if text == actual then McMatchOk env (rem - cost) else McMatchFail (rem - cost)
     Ok other -> McMatchFail fuel
 mc-match-pattern: McNativeSession -> CorePattern -> McValue -> McValue -> Nat -> McMatch
 mc-match-pattern session pat val env fuel =
@@ -395,7 +389,7 @@ mc-match-pattern session pat val env fuel =
     CPString sp ty text -> mc-match-text session text val env rem
     CPSymbol sp ty text -> mc-match-text session text val env rem
     CPChar sp ty text -> case val of
-      McChar c -> if same text (char-string c) then McMatchOk env rem else McMatchFail rem
+      McChar c -> if text == char-string c then McMatchOk env rem else McMatchFail rem
       other -> McMatchFail rem
     CPTuple sp ty fields -> case val of
       McTuple vals -> mc-match-fields session fields vals env rem
@@ -412,7 +406,7 @@ mc-match-pattern session pat val env fuel =
       McStringBuffer buffer -> if mc-native-mode env && mc-string-constructor res name then
         mc-match-fields session fields (McField buffer McFieldsEnd) env rem else McMatchFail rem
       McNominal cname vals -> if mc-same-identity name cname
-        || (not (mc-native-mode env) && same (short-ident name) (short-ident cname)) then
+        || (not (mc-native-mode env) && short-ident name == short-ident cname) then
           mc-match-fields session fields vals env rem else McMatchFail rem
       other -> McMatchFail rem
     other -> McMatchErr "unsupported pattern in checked Core evaluator"
@@ -663,155 +657,259 @@ mc-to-i32: Int -> I32
 mc-to-i32 x = wrapping-i64-to-i32 (mc-int-to-i64-wrap x)
 
 mc-eval-machine-unary: String -> Int -> Option McValue
-mc-eval-machine-unary op a =
-  if same op "u8-to-u16" || same op "u8-to-u32" || same op "u8-to-u64" || same op "u8-to-i16" || same op "u8-to-i32" || same op "u8-to-i64" || same op "u8-to-nat" then
+mc-eval-machine-unary op a = case op of
+  w | elem w ["u8-to-u16", "u8-to-u32", "u8-to-u64", "u8-to-i16", "u8-to-i32", "u8-to-i64", "u8-to-nat"] ->
     Some (McInt (int-from-i64 (u8-to-i64 (mc-to-u8 a))))
-  else if same op "u16-to-u32" || same op "u16-to-u64" || same op "u16-to-i32" || same op "u16-to-i64" || same op "u16-to-nat" then
+  w | elem w ["u16-to-u32", "u16-to-u64", "u16-to-i32", "u16-to-i64", "u16-to-nat"] ->
     Some (McInt (int-from-i64 (u16-to-i64 (mc-to-u16 a))))
-  else if same op "u32-to-u64" || same op "u32-to-i64" || same op "u32-to-nat" then
+  w | elem w ["u32-to-u64", "u32-to-i64", "u32-to-nat"] ->
     Some (McInt (int-from-i64 (u32-to-i64 (mc-to-u32 a))))
-  else if same op "i16-to-i32" || same op "i16-to-i64" then
+  w | elem w ["i16-to-i32", "i16-to-i64"] ->
     Some (McInt (int-from-i64 (i16-to-i64 (mc-to-i16 a))))
-  else if same op "i32-to-i64" then
+  "i32-to-i64" ->
     Some (McInt (int-from-i64 (i32-to-i64 (mc-to-i32 a))))
-  else if same op "wrapping-u64-to-u8" || same op "wrapping-u32-to-u8" || same op "wrapping-i64-to-u8" || same op "wrapping-i32-to-u8" then
+  w | elem w ["wrapping-u64-to-u8", "wrapping-u32-to-u8", "wrapping-i64-to-u8", "wrapping-i32-to-u8"] ->
     Some (McInt (int-from-i64 (u8-to-i64 (mc-to-u8 a))))
-  else if same op "wrapping-u64-to-u32" || same op "wrapping-i64-to-u32" || same op "wrapping-i32-to-u32" then
+  w | elem w ["wrapping-u64-to-u32", "wrapping-i64-to-u32", "wrapping-i32-to-u32"] ->
     Some (McInt (int-from-i64 (u32-to-i64 (mc-to-u32 a))))
-  else if same op "wrapping-u64-to-i64" then
+  "wrapping-u64-to-i64" ->
     Some (McInt (int-from-i64 (mc-int-to-i64-wrap a)))
-  else if same op "wrapping-i64-to-u64" then
+  "wrapping-i64-to-u64" ->
     Some (McInt (mc-from-u64 (mc-to-u64 a)))
-  else if same op "wrapping-i64-to-i32" || same op "wrapping-u32-to-i32" then
+  w | elem w ["wrapping-i64-to-i32", "wrapping-u32-to-i32"] ->
     Some (McInt (int-from-i64 (i32-to-i64 (mc-to-i32 a))))
-  else if same op "bit-not-u8" then
+  "bit-not-u8" ->
     Some (McInt (int-from-i64 (u8-to-i64 (bit-not-u8 (mc-to-u8 a)))))
-  else if same op "bit-not-u32" then
+  "bit-not-u32" ->
     Some (McInt (int-from-i64 (u32-to-i64 (bit-not-u32 (mc-to-u32 a)))))
-  else if same op "bit-not-u64" then
+  "bit-not-u64" ->
     Some (McInt (mc-from-u64 (bit-not-u64 (mc-to-u64 a))))
-  else None
+  other -> None
 
 mc-eval-machine-binary: String -> Int -> Int -> Option McValue
-mc-eval-machine-binary op a b =
-  -- U8
-  if same op "eq-u8" then Some (McBool (eq-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "ne-u8" then Some (McBool (ne-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "lt-u8" then Some (McBool (lt-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "le-u8" then Some (McBool (le-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "gt-u8" then Some (McBool (gt-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "ge-u8" then Some (McBool (ge-u8 (mc-to-u8 a) (mc-to-u8 b)))
-  else if same op "bit-and-u8" then Some (McInt (int-from-i64 (u8-to-i64 (bit-and-u8 (mc-to-u8 a) (mc-to-u8 b)))))
-  else if same op "bit-or-u8" then Some (McInt (int-from-i64 (u8-to-i64 (bit-or-u8 (mc-to-u8 a) (mc-to-u8 b)))))
-  else if same op "bit-xor-u8" then Some (McInt (int-from-i64 (u8-to-i64 (bit-xor-u8 (mc-to-u8 a) (mc-to-u8 b)))))
-  else if same op "wrapping-add-u8" then Some (McInt (int-from-i64 (u8-to-i64 (wrapping-add-u8 (mc-to-u8 a) (mc-to-u8 b)))))
-  else if same op "wrapping-sub-u8" then Some (McInt (int-from-i64 (u8-to-i64 (wrapping-sub-u8 (mc-to-u8 a) (mc-to-u8 b)))))
-  else if same op "wrapping-shl-u8" then Some (McInt (int-from-i64 (u8-to-i64 (wrapping-shl-u8 (mc-to-u8 a) (mc-to-u32 b)))))
-  else if same op "wrapping-shr-u8" then Some (McInt (int-from-i64 (u8-to-i64 (wrapping-shr-u8 (mc-to-u8 a) (mc-to-u32 b)))))
+mc-eval-machine-binary op a b = case op of
+  "eq-u8" ->
+    Some (McBool (eq-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "ne-u8" ->
+    Some (McBool (ne-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "lt-u8" ->
+    Some (McBool (lt-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "le-u8" ->
+    Some (McBool (le-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "gt-u8" ->
+    Some (McBool (gt-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "ge-u8" ->
+    Some (McBool (ge-u8 (mc-to-u8 a) (mc-to-u8 b)))
+  "bit-and-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (bit-and-u8 (mc-to-u8 a) (mc-to-u8 b)))))
+  "bit-or-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (bit-or-u8 (mc-to-u8 a) (mc-to-u8 b)))))
+  "bit-xor-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (bit-xor-u8 (mc-to-u8 a) (mc-to-u8 b)))))
+  "wrapping-add-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (wrapping-add-u8 (mc-to-u8 a) (mc-to-u8 b)))))
+  "wrapping-sub-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (wrapping-sub-u8 (mc-to-u8 a) (mc-to-u8 b)))))
+  "wrapping-shl-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (wrapping-shl-u8 (mc-to-u8 a) (mc-to-u32 b)))))
+  "wrapping-shr-u8" ->
+    Some (McInt (int-from-i64 (u8-to-i64 (wrapping-shr-u8 (mc-to-u8 a) (mc-to-u32 b)))))
   -- U16
-  else if same op "eq-u16" then Some (McBool (eq-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "ne-u16" then Some (McBool (ne-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "lt-u16" then Some (McBool (lt-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "le-u16" then Some (McBool (le-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "gt-u16" then Some (McBool (gt-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "ge-u16" then Some (McBool (ge-u16 (mc-to-u16 a) (mc-to-u16 b)))
-  else if same op "bit-and-u16" then Some (McInt (int-from-i64 (u16-to-i64 (bit-and-u16 (mc-to-u16 a) (mc-to-u16 b)))))
-  else if same op "bit-or-u16" then Some (McInt (int-from-i64 (u16-to-i64 (bit-or-u16 (mc-to-u16 a) (mc-to-u16 b)))))
-  else if same op "bit-xor-u16" then Some (McInt (int-from-i64 (u16-to-i64 (bit-xor-u16 (mc-to-u16 a) (mc-to-u16 b)))))
-  else if same op "wrapping-add-u16" then Some (McInt (int-from-i64 (u16-to-i64 (wrapping-add-u16 (mc-to-u16 a) (mc-to-u16 b)))))
-  else if same op "wrapping-sub-u16" then Some (McInt (int-from-i64 (u16-to-i64 (wrapping-sub-u16 (mc-to-u16 a) (mc-to-u16 b)))))
-  else if same op "wrapping-shl-u16" then Some (McInt (int-from-i64 (u16-to-i64 (wrapping-shl-u16 (mc-to-u16 a) (mc-to-u32 b)))))
-  else if same op "wrapping-shr-u16" then Some (McInt (int-from-i64 (u16-to-i64 (wrapping-shr-u16 (mc-to-u16 a) (mc-to-u32 b)))))
+  "eq-u16" ->
+    Some (McBool (eq-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "ne-u16" ->
+    Some (McBool (ne-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "lt-u16" ->
+    Some (McBool (lt-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "le-u16" ->
+    Some (McBool (le-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "gt-u16" ->
+    Some (McBool (gt-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "ge-u16" ->
+    Some (McBool (ge-u16 (mc-to-u16 a) (mc-to-u16 b)))
+  "bit-and-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (bit-and-u16 (mc-to-u16 a) (mc-to-u16 b)))))
+  "bit-or-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (bit-or-u16 (mc-to-u16 a) (mc-to-u16 b)))))
+  "bit-xor-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (bit-xor-u16 (mc-to-u16 a) (mc-to-u16 b)))))
+  "wrapping-add-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (wrapping-add-u16 (mc-to-u16 a) (mc-to-u16 b)))))
+  "wrapping-sub-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (wrapping-sub-u16 (mc-to-u16 a) (mc-to-u16 b)))))
+  "wrapping-shl-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (wrapping-shl-u16 (mc-to-u16 a) (mc-to-u32 b)))))
+  "wrapping-shr-u16" ->
+    Some (McInt (int-from-i64 (u16-to-i64 (wrapping-shr-u16 (mc-to-u16 a) (mc-to-u32 b)))))
   -- U32
-  else if same op "eq-u32" then Some (McBool (eq-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "ne-u32" then Some (McBool (ne-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "lt-u32" then Some (McBool (lt-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "le-u32" then Some (McBool (le-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "gt-u32" then Some (McBool (gt-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "ge-u32" then Some (McBool (ge-u32 (mc-to-u32 a) (mc-to-u32 b)))
-  else if same op "bit-and-u32" then Some (McInt (int-from-i64 (u32-to-i64 (bit-and-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "bit-or-u32" then Some (McInt (int-from-i64 (u32-to-i64 (bit-or-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "bit-xor-u32" then Some (McInt (int-from-i64 (u32-to-i64 (bit-xor-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "wrapping-add-u32" then Some (McInt (int-from-i64 (u32-to-i64 (wrapping-add-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "wrapping-sub-u32" then Some (McInt (int-from-i64 (u32-to-i64 (wrapping-sub-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "wrapping-shl-u32" then Some (McInt (int-from-i64 (u32-to-i64 (wrapping-shl-u32 (mc-to-u32 a) (mc-to-u32 b)))))
-  else if same op "wrapping-shr-u32" then Some (McInt (int-from-i64 (u32-to-i64 (wrapping-shr-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "eq-u32" ->
+    Some (McBool (eq-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "ne-u32" ->
+    Some (McBool (ne-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "lt-u32" ->
+    Some (McBool (lt-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "le-u32" ->
+    Some (McBool (le-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "gt-u32" ->
+    Some (McBool (gt-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "ge-u32" ->
+    Some (McBool (ge-u32 (mc-to-u32 a) (mc-to-u32 b)))
+  "bit-and-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (bit-and-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "bit-or-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (bit-or-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "bit-xor-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (bit-xor-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "wrapping-add-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (wrapping-add-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "wrapping-sub-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (wrapping-sub-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "wrapping-shl-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (wrapping-shl-u32 (mc-to-u32 a) (mc-to-u32 b)))))
+  "wrapping-shr-u32" ->
+    Some (McInt (int-from-i64 (u32-to-i64 (wrapping-shr-u32 (mc-to-u32 a) (mc-to-u32 b)))))
   -- U64
-  else if same op "eq-u64" then Some (McBool (eq-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "ne-u64" then Some (McBool (ne-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "lt-u64" then Some (McBool (lt-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "le-u64" then Some (McBool (le-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "gt-u64" then Some (McBool (gt-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "ge-u64" then Some (McBool (ge-u64 (mc-to-u64 a) (mc-to-u64 b)))
-  else if same op "bit-and-u64" then Some (McInt (mc-from-u64 (bit-and-u64 (mc-to-u64 a) (mc-to-u64 b))))
-  else if same op "bit-or-u64" then Some (McInt (mc-from-u64 (bit-or-u64 (mc-to-u64 a) (mc-to-u64 b))))
-  else if same op "bit-xor-u64" then Some (McInt (mc-from-u64 (bit-xor-u64 (mc-to-u64 a) (mc-to-u64 b))))
-  else if same op "wrapping-add-u64" then Some (McInt (mc-from-u64 (wrapping-add-u64 (mc-to-u64 a) (mc-to-u64 b))))
-  else if same op "wrapping-sub-u64" then Some (McInt (mc-from-u64 (wrapping-sub-u64 (mc-to-u64 a) (mc-to-u64 b))))
-  else if same op "wrapping-shl-u64" then Some (McInt (mc-from-u64 (wrapping-shl-u64 (mc-to-u64 a) (mc-to-u32 b))))
-  else if same op "wrapping-shr-u64" then Some (McInt (mc-from-u64 (wrapping-shr-u64 (mc-to-u64 a) (mc-to-u32 b))))
+  "eq-u64" ->
+    Some (McBool (eq-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "ne-u64" ->
+    Some (McBool (ne-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "lt-u64" ->
+    Some (McBool (lt-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "le-u64" ->
+    Some (McBool (le-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "gt-u64" ->
+    Some (McBool (gt-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "ge-u64" ->
+    Some (McBool (ge-u64 (mc-to-u64 a) (mc-to-u64 b)))
+  "bit-and-u64" ->
+    Some (McInt (mc-from-u64 (bit-and-u64 (mc-to-u64 a) (mc-to-u64 b))))
+  "bit-or-u64" ->
+    Some (McInt (mc-from-u64 (bit-or-u64 (mc-to-u64 a) (mc-to-u64 b))))
+  "bit-xor-u64" ->
+    Some (McInt (mc-from-u64 (bit-xor-u64 (mc-to-u64 a) (mc-to-u64 b))))
+  "wrapping-add-u64" ->
+    Some (McInt (mc-from-u64 (wrapping-add-u64 (mc-to-u64 a) (mc-to-u64 b))))
+  "wrapping-sub-u64" ->
+    Some (McInt (mc-from-u64 (wrapping-sub-u64 (mc-to-u64 a) (mc-to-u64 b))))
+  "wrapping-shl-u64" ->
+    Some (McInt (mc-from-u64 (wrapping-shl-u64 (mc-to-u64 a) (mc-to-u32 b))))
+  "wrapping-shr-u64" ->
+    Some (McInt (mc-from-u64 (wrapping-shr-u64 (mc-to-u64 a) (mc-to-u32 b))))
   -- I16
-  else if same op "eq-i16" then Some (McBool (eq-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "ne-i16" then Some (McBool (ne-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "lt-i16" then Some (McBool (lt-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "le-i16" then Some (McBool (le-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "gt-i16" then Some (McBool (gt-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "ge-i16" then Some (McBool (ge-i16 (mc-to-i16 a) (mc-to-i16 b)))
-  else if same op "wrapping-add-i16" then Some (McInt (int-from-i64 (i16-to-i64 (wrapping-add-i16 (mc-to-i16 a) (mc-to-i16 b)))))
-  else if same op "wrapping-sub-i16" then Some (McInt (int-from-i64 (i16-to-i64 (wrapping-sub-i16 (mc-to-i16 a) (mc-to-i16 b)))))
+  "eq-i16" ->
+    Some (McBool (eq-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "ne-i16" ->
+    Some (McBool (ne-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "lt-i16" ->
+    Some (McBool (lt-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "le-i16" ->
+    Some (McBool (le-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "gt-i16" ->
+    Some (McBool (gt-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "ge-i16" ->
+    Some (McBool (ge-i16 (mc-to-i16 a) (mc-to-i16 b)))
+  "wrapping-add-i16" ->
+    Some (McInt (int-from-i64 (i16-to-i64 (wrapping-add-i16 (mc-to-i16 a) (mc-to-i16 b)))))
+  "wrapping-sub-i16" ->
+    Some (McInt (int-from-i64 (i16-to-i64 (wrapping-sub-i16 (mc-to-i16 a) (mc-to-i16 b)))))
   -- I32
-  else if same op "eq-i32" then Some (McBool (eq-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "ne-i32" then Some (McBool (ne-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "lt-i32" then Some (McBool (lt-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "le-i32" then Some (McBool (le-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "gt-i32" then Some (McBool (gt-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "ge-i32" then Some (McBool (ge-i32 (mc-to-i32 a) (mc-to-i32 b)))
-  else if same op "bit-and-i32" then Some (McInt (int-from-i64 (i32-to-i64 (bit-and-i32 (mc-to-i32 a) (mc-to-i32 b)))))
-  else if same op "bit-or-i32" then Some (McInt (int-from-i64 (i32-to-i64 (bit-or-i32 (mc-to-i32 a) (mc-to-i32 b)))))
-  else if same op "bit-xor-i32" then Some (McInt (int-from-i64 (i32-to-i64 (bit-xor-i32 (mc-to-i32 a) (mc-to-i32 b)))))
-  else if same op "wrapping-add-i32" then Some (McInt (int-from-i64 (i32-to-i64 (wrapping-add-i32 (mc-to-i32 a) (mc-to-i32 b)))))
-  else if same op "wrapping-sub-i32" then Some (McInt (int-from-i64 (i32-to-i64 (wrapping-sub-i32 (mc-to-i32 a) (mc-to-i32 b)))))
-  else if same op "wrapping-shl-i32" then Some (McInt (int-from-i64 (i32-to-i64 (wrapping-shl-i32 (mc-to-i32 a) (mc-to-u32 b)))))
-  else if same op "wrapping-shr-i32" then Some (McInt (int-from-i64 (i32-to-i64 (wrapping-shr-i32 (mc-to-i32 a) (mc-to-u32 b)))))
+  "eq-i32" ->
+    Some (McBool (eq-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "ne-i32" ->
+    Some (McBool (ne-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "lt-i32" ->
+    Some (McBool (lt-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "le-i32" ->
+    Some (McBool (le-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "gt-i32" ->
+    Some (McBool (gt-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "ge-i32" ->
+    Some (McBool (ge-i32 (mc-to-i32 a) (mc-to-i32 b)))
+  "bit-and-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (bit-and-i32 (mc-to-i32 a) (mc-to-i32 b)))))
+  "bit-or-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (bit-or-i32 (mc-to-i32 a) (mc-to-i32 b)))))
+  "bit-xor-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (bit-xor-i32 (mc-to-i32 a) (mc-to-i32 b)))))
+  "wrapping-add-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (wrapping-add-i32 (mc-to-i32 a) (mc-to-i32 b)))))
+  "wrapping-sub-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (wrapping-sub-i32 (mc-to-i32 a) (mc-to-i32 b)))))
+  "wrapping-shl-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (wrapping-shl-i32 (mc-to-i32 a) (mc-to-u32 b)))))
+  "wrapping-shr-i32" ->
+    Some (McInt (int-from-i64 (i32-to-i64 (wrapping-shr-i32 (mc-to-i32 a) (mc-to-u32 b)))))
   -- I64
-  else if same op "eq-i64" then Some (McBool (eq-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "ne-i64" then Some (McBool (ne-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "lt-i64" then Some (McBool (lt-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "le-i64" then Some (McBool (le-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "gt-i64" then Some (McBool (gt-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "ge-i64" then Some (McBool (ge-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
-  else if same op "bit-and-i64" then Some (McInt (int-from-i64 (bit-and-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
-  else if same op "bit-or-i64" then Some (McInt (int-from-i64 (bit-or-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
-  else if same op "bit-xor-i64" then Some (McInt (int-from-i64 (bit-xor-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
-  else if same op "wrapping-add-i64" then Some (McInt (int-from-i64 (wrapping-add-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
-  else if same op "wrapping-sub-i64" then Some (McInt (int-from-i64 (wrapping-sub-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
-  else if same op "wrapping-shl-i64" then Some (McInt (int-from-i64 (wrapping-shl-i64 (mc-int-to-i64-wrap a) (mc-to-u32 b))))
-  else if same op "wrapping-shr-i64" then Some (McInt (int-from-i64 (wrapping-shr-i64 (mc-int-to-i64-wrap a) (mc-to-u32 b))))
+  "eq-i64" ->
+    Some (McBool (eq-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "ne-i64" ->
+    Some (McBool (ne-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "lt-i64" ->
+    Some (McBool (lt-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "le-i64" ->
+    Some (McBool (le-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "gt-i64" ->
+    Some (McBool (gt-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "ge-i64" ->
+    Some (McBool (ge-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b)))
+  "bit-and-i64" ->
+    Some (McInt (int-from-i64 (bit-and-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
+  "bit-or-i64" ->
+    Some (McInt (int-from-i64 (bit-or-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
+  "bit-xor-i64" ->
+    Some (McInt (int-from-i64 (bit-xor-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
+  "wrapping-add-i64" ->
+    Some (McInt (int-from-i64 (wrapping-add-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
+  "wrapping-sub-i64" ->
+    Some (McInt (int-from-i64 (wrapping-sub-i64 (mc-int-to-i64-wrap a) (mc-int-to-i64-wrap b))))
+  "wrapping-shl-i64" ->
+    Some (McInt (int-from-i64 (wrapping-shl-i64 (mc-int-to-i64-wrap a) (mc-to-u32 b))))
+  "wrapping-shr-i64" ->
+    Some (McInt (int-from-i64 (wrapping-shr-i64 (mc-int-to-i64-wrap a) (mc-to-u32 b))))
   -- Nat / Int
-  else if same op "nat-add" || same op "int-add" then Some (McInt (int-add a b))
-  else if same op "nat-sub" || same op "int-sub" then Some (McInt (int-sub a b))
-  else if same op "nat-mul" || same op "int-mul" then Some (McInt (int-mul a b))
-  else if same op "nat-eq" || same op "int-eq" then Some (McBool (a == b))
-  else if same op "nat-ne" || same op "int-ne" then Some (McBool (a /= b))
-  else if same op "nat-lt" || same op "int-lt" then Some (McBool (a < b))
-  else if same op "nat-le" || same op "int-le" then Some (McBool (a <= b))
-  else if same op "nat-gt" || same op "int-gt" then Some (McBool (a > b))
-  else if same op "nat-ge" || same op "int-ge" then Some (McBool (a >= b))
-  else if same op "int-cmp" then Some (McInt (if a < b then 0 - 1 else if a > b then 1 else 0))
-  else None
+  w | elem w ["nat-add", "int-add"] ->
+    Some (McInt (int-add a b))
+  w | elem w ["nat-sub", "int-sub"] ->
+    Some (McInt (int-sub a b))
+  w | elem w ["nat-mul", "int-mul"] ->
+    Some (McInt (int-mul a b))
+  w | elem w ["nat-eq", "int-eq"] ->
+    Some (McBool (a == b))
+  w | elem w ["nat-ne", "int-ne"] ->
+    Some (McBool (a /= b))
+  w | elem w ["nat-lt", "int-lt"] ->
+    Some (McBool (a < b))
+  w | elem w ["nat-le", "int-le"] ->
+    Some (McBool (a <= b))
+  w | elem w ["nat-gt", "int-gt"] ->
+    Some (McBool (a > b))
+  w | elem w ["nat-ge", "int-ge"] ->
+    Some (McBool (a >= b))
+  "int-cmp" ->
+    Some (McInt (if a < b then 0 - 1 else if a > b then 1 else 0))
+  other -> None
 
 mc-eval-num-op: String -> Int -> Int -> Nat -> Result String (McValue, Nat)
-mc-eval-num-op op a b fuel =
-  if same op "+" then Ok (McInt (int-add a b), fuel)
-  else if same op "-" then Ok (McInt (int-sub a b), fuel)
-  else if same op "*" then Ok (McInt (int-mul a b), fuel)
-  else if same op "==" then Ok (McBool (a == b), fuel)
-  else if same op "/=" then Ok (McBool (a /= b), fuel)
-  else if same op "<" then Ok (McBool (a < b), fuel)
-  else if same op "<=" then Ok (McBool (a <= b), fuel)
-  else if same op ">" then Ok (McBool (a > b), fuel)
-  else if same op ">=" then Ok (McBool (a >= b), fuel)
-  else Err (cat ["unsupported numeric primitive `", op, "` in temporal model checker"])
+mc-eval-num-op op a b fuel = case op of
+  "+" ->
+    Ok (McInt (int-add a b), fuel)
+  "-" ->
+    Ok (McInt (int-sub a b), fuel)
+  "*" ->
+    Ok (McInt (int-mul a b), fuel)
+  "==" ->
+    Ok (McBool (a == b), fuel)
+  "/=" ->
+    Ok (McBool (a /= b), fuel)
+  "<" ->
+    Ok (McBool (a < b), fuel)
+  "<=" ->
+    Ok (McBool (a <= b), fuel)
+  ">" ->
+    Ok (McBool (a > b), fuel)
+  ">=" ->
+    Ok (McBool (a >= b), fuel)
+  other -> Err (cat ["unsupported numeric primitive `", op, "` in temporal model checker"])
 
 -- Canonical checked primitive identities are the only native fast paths.
 -- Source function names, including operators, never grant semantics here.
@@ -951,7 +1049,7 @@ mc-equal-string session a b fuel = case mc-freeze-value session a fuel of
   Ok (McString x, rem) -> case mc-freeze-value session b rem of
     Err error -> Err error
     Ok (McString y, done) -> let cost = string-length x + string-length y + 1 in
-      if cost >= done then Err "native String equality exhausted evaluation fuel" else Ok (same x y, done - cost)
+      if cost >= done then Err "native String equality exhausted evaluation fuel" else Ok (x == y, done - cost)
     Ok other -> Err "native String equation has incompatible checked carriers"
   Ok other -> Err "native String equation has incompatible checked carriers"
 mc-equal-in: McNativeSession -> McValue -> McValue -> Nat -> Result String (Bool, Nat)
@@ -1061,8 +1159,8 @@ mc-runtime-primitive session operation values fuel = case values of
   other -> mc-primitive-result session (mc-eval-prim operation values fuel)
 mc-byte-wide-size: String -> Option Nat
 mc-byte-wide-size operation =
-  if has-str operation ["cinch.runtime.bytesLoadLe32", "cinch.runtime.bytesLoadLe32At", "cinch.runtime.bytesStoreLe32", "cinch.runtime.bytesStoreLe32At"] then Some 4
-  else if has-str operation ["cinch.runtime.bytesLoadLe64", "cinch.runtime.bytesLoadLe64At", "cinch.runtime.bytesStoreLe64", "cinch.runtime.bytesStoreLe64At"] then Some 8 else None
+  if elem operation ["cinch.runtime.bytesLoadLe32", "cinch.runtime.bytesLoadLe32At", "cinch.runtime.bytesStoreLe32", "cinch.runtime.bytesStoreLe32At"] then Some 4
+  else if elem operation ["cinch.runtime.bytesLoadLe64", "cinch.runtime.bytesLoadLe64At", "cinch.runtime.bytesStoreLe64", "cinch.runtime.bytesStoreLe64At"] then Some 8 else None
 mc-byte-word: Nat -> List Nat -> Int
 mc-byte-word count bytes = if count == 0 then 0 else case bytes of
   first : rest -> int-add (nat-to-int first) (int-mul 256 (mc-byte-word (count - 1) rest))
@@ -1071,14 +1169,14 @@ mc-word-bytes: Nat -> Nat -> List Nat
 mc-word-bytes count value = if count == 0 then [] else nat-rem value 256 : mc-word-bytes (count - 1) (nat-div value 256)
 mc-byte-wide-read: McNativeSession -> String -> McValue -> Int -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-byte-wide-read session operation value index fuel = case (mc-byte-wide-size operation, mc-byte-buffer session value) of
-  (Some count, Ok buffer) -> if not (has-str operation ["cinch.runtime.bytesLoadLe32", "cinch.runtime.bytesLoadLe32At", "cinch.runtime.bytesLoadLe64", "cinch.runtime.bytesLoadLe64At"]) then Err "byte store used as a read" else
+  (Some count, Ok buffer) -> if not (elem operation ["cinch.runtime.bytesLoadLe32", "cinch.runtime.bytesLoadLe32At", "cinch.runtime.bytesLoadLe64", "cinch.runtime.bytesLoadLe64At"]) then Err "byte store used as a read" else
     if index < 0 || int-add index (nat-to-int count) > nat-to-int (buffer.size) then Err "checked wide byte read is out of bounds" else
     let cost = nat-from-int index + count + 1 in if cost >= fuel then Err "native wide byte read exhausted fuel" else
     Ok (McInt (mc-byte-word count (mc-byte-drop (nat-from-int index) (buffer.contents))), fuel - cost, session)
   other -> Err ("unsupported native checked primitive: " <> operation)
 mc-byte-wide-write: McNativeSession -> String -> Nat -> Int -> Int -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-byte-wide-write session operation id index value fuel = case (mc-byte-wide-size operation, hash-map-lookup id (session.buffers)) of
-  (Some count, Some buffer) -> if not (has-str operation ["cinch.runtime.bytesStoreLe32", "cinch.runtime.bytesStoreLe32At", "cinch.runtime.bytesStoreLe64", "cinch.runtime.bytesStoreLe64At"]) then Err "byte load used as a store" else
+  (Some count, Some buffer) -> if not (elem operation ["cinch.runtime.bytesStoreLe32", "cinch.runtime.bytesStoreLe32At", "cinch.runtime.bytesStoreLe64", "cinch.runtime.bytesStoreLe64At"]) then Err "byte load used as a store" else
     if index < 0 || int-add index (nat-to-int count) > nat-to-int (buffer.size) then Err "checked wide byte write is out of bounds" else
     let cost = nat-from-int index + count + 1 in if cost >= fuel then Err "native wide byte write exhausted fuel" else
     let unsigned = mc-unsigned (count * 8) value in
@@ -1089,28 +1187,28 @@ mc-byte-wide-write session operation id index value fuel = case (mc-byte-wide-si
   other -> Err ("unsupported native checked primitive: " <> operation)
 
 mc-eval-prim: String -> List McValue -> Nat -> Result String (McValue, Nat)
-mc-eval-prim op vals fuel = if same op "mutation-equation-equal" then (case vals of
+mc-eval-prim op vals fuel = if op == "mutation-equation-equal" then (case vals of
     [a, b] -> Ok (McBool (mc-exact-equal a b), fuel)
     other -> Err "malformed checked mutation equation predicate")
   else mc-eval-ordinary-prim op vals fuel
 mc-eval-ordinary-prim: String -> List McValue -> Nat -> Result String (McValue, Nat)
 mc-eval-ordinary-prim op vals fuel = case vals of
-  Nil ->
-    if same op "decision-true" then Ok (McBool True, fuel)
-    else if same op "decision-false" then Ok (McBool False, fuel)
-    else Err (cat ["unsupported nullary primitive `", op, "` in temporal model checker"])
-  [McInt a] ->
-    if same op "negate" then Ok (McInt (int-neg a), fuel)
-    else if same op "copy-out" then Ok (McInt a, fuel)
-    else Err (cat ["unsupported unary primitive `", op, "` in temporal model checker"])
+  Nil -> case op of
+    "decision-true" -> Ok (McBool True, fuel)
+    "decision-false" -> Ok (McBool False, fuel)
+    other -> Err (cat ["unsupported nullary primitive `", op, "` in temporal model checker"])
+  [McInt a] -> case op of
+    "negate" -> Ok (McInt (int-neg a), fuel)
+    "copy-out" -> Ok (McInt a, fuel)
+    other -> Err (cat ["unsupported unary primitive `", op, "` in temporal model checker"])
   [v] ->
-    if same op "copy-out" then Ok (v, fuel)
+    if op == "copy-out" then Ok (v, fuel)
     else Err (cat ["unsupported unary primitive `", op, "` in temporal model checker"])
   [McInt a, McInt b] -> mc-eval-num-op op a b fuel
-  [McBool a, McBool b] ->
-    if same op "==" then Ok (McBool (a == b), fuel)
-    else if same op "/=" then Ok (McBool (a /= b), fuel)
-    else Err (cat ["unsupported boolean primitive `", op, "` in temporal model checker"])
+  [McBool a, McBool b] -> case op of
+    "==" -> Ok (McBool (a == b), fuel)
+    "/=" -> Ok (McBool (a /= b), fuel)
+    other -> Err (cat ["unsupported boolean primitive `", op, "` in temporal model checker"])
   other -> Err (cat ["unsupported primitive `", op, "` in temporal model checker"])
 
 mc-store-dictionary: McNativeSession -> Nat -> McDictionaryObject -> McNativeSession
@@ -1129,7 +1227,7 @@ mc-strict-fields factory fields = filter (\field -> mc-strict-slot factory (fiel
 mc-definition-dependencies: CoreInstance -> CoreDefinition -> List String -> Nat -> Result String (List Nat, Nat)
 mc-definition-dependencies factory definition seen fuel =
   if fuel == 0 then Err "dictionary dependency analysis exhausted evaluation fuel"
-  else if has-str (definition.name) seen then Ok ([], fuel - 1) else
+  else if elem (definition.name) seen then Ok ([], fuel - 1) else
   let (captured, own-givens) = split-at-nat (list-length (scheme-requirements (factory.scheme))) (definition.givens) in case own-givens of
     self : rest -> mc-clause-dependencies factory (self.symbol) ((definition.name) : seen) (definition.clauses) (fuel - 1)
     [] -> Err "checked dictionary method lacks its defining self evidence"
@@ -1209,7 +1307,7 @@ mc-exact-equal: McValue -> McValue -> Bool
 mc-exact-equal a b = case (a, b) of
   (McInt x, McInt y) -> x == y
   (McBool x, McBool y) -> x == y
-  (McString x, McString y) -> same x y
+  (McString x, McString y) -> x == y
   (McChar x, McChar y) -> eq-char x y
   (McUnit, McUnit) -> True
   (McTuple x, McTuple y) -> mc-exact-equal x y
@@ -1225,12 +1323,12 @@ mc-value-eq: McValue -> McValue -> Bool
 mc-value-eq a b = case (a, b) of
   (McInt x, McInt y) -> x == y
   (McBool x, McBool y) -> x == y
-  (McString x, McString y) -> same x y
+  (McString x, McString y) -> x == y
   (McChar x, McChar y) -> eq-char x y
   (McUnit, McUnit) -> True
   (McTuple x, McTuple y) -> mc-fields-eq x y
   (McNominal n1 f1, McNominal n2 f2) ->
-    (same n1 n2 || same (short-ident n1) (short-ident n2)) && mc-fields-eq f1 f2
+    (n1 == n2 || short-ident n1 == short-ident n2) && mc-fields-eq f1 f2
   other -> False
 
 mc-fields-eq: McValue -> McValue -> Bool

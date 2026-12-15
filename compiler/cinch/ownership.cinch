@@ -20,6 +20,7 @@
 import category/foldable (all, any, elem, foldr)
 import data/list hiding (foldr)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import function/combinators (identity)
 import text/scan (string-starts-with)
 import cinch/soa/table (any-flag)
 import cinch/core/arena (CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts)
@@ -71,7 +72,7 @@ imported-frame-masks name n-args imported =
       let lent-opt = lookup-exact-mask name n-args (imported.imported-fns) in
       case split-non-escape-with-lent ne lent-opt 0 of
         (bm, cm) ->
-          (if any-true-flag bm then Some bm else None, if any-true-flag cm then Some cm else None)
+          (if any-true bm then Some bm else None, if any-true cm then Some cm else None)
 
 drop-bools: Nat -> List Bool -> List Bool
 drop-bools = drop
@@ -84,19 +85,19 @@ evidence-arg-count ev = case ev of
 hashmap-mono-suffix-global: List CoreEvidence -> Option String
 hashmap-mono-suffix-global evidence = case evidence of
   [CEInstance _ _ h _ _, CEInstance _ _ e _ _] ->
-    if (same-str h "i.data$2fstring$2eHash_String" && same-str e "i.data$2fstring$2eEq_String")
-       || (same-str h "i.data$2fstring$2eEq_String" && same-str e "i.data$2fstring$2eHash_String") then Some "$2dstr"
-    else if (same-str h "i.data$2fnat$2eHash_Nat" && same-str e "i.data$2fnat$2eEq_Nat")
-       || (same-str h "i.data$2fnat$2eEq_Nat" && same-str e "i.data$2fnat$2eHash_Nat") then Some "$2dnat"
+    if (h == "i.data$2fstring$2eHash_String" && e == "i.data$2fstring$2eEq_String")
+       || (h == "i.data$2fstring$2eEq_String" && e == "i.data$2fstring$2eHash_String") then Some "$2dstr"
+    else if (h == "i.data$2fnat$2eHash_Nat" && e == "i.data$2fnat$2eEq_Nat")
+       || (h == "i.data$2fnat$2eEq_Nat" && e == "i.data$2fnat$2eHash_Nat") then Some "$2dnat"
     else None
   other -> None
 
 hashmap-mono-borrow-key: String -> Nat -> List CoreEvidence -> Option String
 hashmap-mono-borrow-key name argc evidence =
   let prefix-opt =
-        if same-str name "i.data$2fhash$2dmap$2ehash$2dmap$2dlookup" && argc == 2 then Some name
-        else if same-str name "i.data$2fhash$2dmap$2ehash$2dmap$2dinsert" && argc == 3 then Some name
-        else if same-str name "i.data$2fhash$2dmap$2ehash$2dmap$2ddelete" && argc == 2 then Some name
+        if name == "i.data$2fhash$2dmap$2ehash$2dmap$2dlookup" && argc == 2 then Some name
+        else if name == "i.data$2fhash$2dmap$2ehash$2dmap$2dinsert" && argc == 3 then Some name
+        else if name == "i.data$2fhash$2dmap$2ehash$2dmap$2ddelete" && argc == 2 then Some name
         else None in
   case prefix-opt of
     None -> None
@@ -117,9 +118,9 @@ lookup-ev-mask key n-ev n-args table = case hash-map-lookup key table of
 -- Resolve a Core call head against imported cross-object `lent` masks.
 lookup-imported-call-mask: CoreTerm -> Nat -> ImportedBorrows -> Option (List Bool)
 lookup-imported-call-mask h n-args imported = case h of
-  CUse sp ty name role actuals | not (same-str role "foreign") && not (same-str role "constructor") ->
+  CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
     lookup-exact-mask name n-args (imported.imported-fns)
-  CQualifiedUse sp ty name role actuals evidence | not (same-str role "foreign") && not (same-str role "constructor") ->
+  CQualifiedUse sp ty name role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
     (case hashmap-mono-borrow-key name n-args evidence of
       Some mono-key -> (case lookup-exact-mask mono-key n-args (imported.imported-fns) of
         Some m -> Some m
@@ -331,7 +332,7 @@ arm-has-reuse-alloc arity term =
     CDischarge sp ty ev _ body -> arm-has-reuse-alloc arity body
     CTuple sp ty fields -> tuple-arg-count fields == arity
     other -> case call-head term of
-      CUse sp ty name role actuals | same-str role "constructor" ->
+      CUse sp ty name role actuals | role == "constructor" ->
         list-length (call-args term []) == arity
       other -> False
 
@@ -344,7 +345,7 @@ type-head-name ty = case base-type ty of
 
 same-type-head: UType -> UType -> Bool
 same-type-head a b = case (type-head-name a, type-head-name b) of
-  (Some x, Some y) -> same-str x y
+  (Some x, Some y) -> x == y
   other -> False
 
 -- Check whether a decision-tree arm body has at least one branch where
@@ -406,7 +407,7 @@ collect-reuse-params-term: UType -> List (Nat, Nat) -> CoreTerm -> List Nat -> L
 collect-reuse-params-term ret-ty pids term acc = case term of
   CCase sp ty scrut alts ->
     let acc1 = (case unwrap-var-id scrut of
-          Some sid -> (case lookup-pair sid pids of
+          Some sid -> (case lookup sid pids of
             Some idx ->
               if same-type-head (core-type scrut) ret-ty && case-has-reusable-arm sid alts
               then add-id idx acc else acc
@@ -416,7 +417,7 @@ collect-reuse-params-term ret-ty pids term acc = case term of
   CLet sp ty id name sc rhs body ->
     let acc1 = collect-reuse-params-term ret-ty pids rhs acc in
     let pids2 = (case unwrap-var-id rhs of
-          Some src -> (case lookup-pair src pids of
+          Some src -> (case lookup src pids of
             Some idx -> (id, idx) : pids
             None -> pids)
           None -> pids) in
@@ -534,7 +535,7 @@ filter-rec-pids members pids = case members of
 #[diverges]
 frame-borrow-term: List (Nat, Nat) -> HashMap String (List Bool) -> Bool -> CoreTerm -> List Nat -> List Nat
 frame-borrow-term pids fborrows in-case-scrut term unsafe = case term of
-  CLocal sp ty id name actuals -> (case lookup-pair id pids of
+  CLocal sp ty id name actuals -> (case lookup id pids of
     Some idx -> add-id idx unsafe
     None -> unsafe)
   CForget sp ty inner -> frame-borrow-term pids fborrows in-case-scrut inner unsafe
@@ -559,7 +560,7 @@ frame-borrow-term pids fborrows in-case-scrut term unsafe = case term of
   CCase sp ty scrut alts ->
     case unwrap-var-id scrut of
       Some sid ->
-        let u0 = (case lookup-pair sid pids of
+        let u0 = (case lookup sid pids of
               Some idx | not (alts-no-alias-pattern alts) -> add-id idx unsafe
               other -> unsafe) in
         frame-borrow-alts pids fborrows alts u0
@@ -600,7 +601,7 @@ frame-borrow-app pids fborrows in-case-scrut term unsafe =
   let args = call-args term [] in
   let n-args = list-length args in
   case h of
-    CUse sp ty name role actuals | not in-case-scrut && not (same-str role "foreign") && not (same-str role "constructor") ->
+    CUse sp ty name role actuals | not in-case-scrut && not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         frame-borrow-readonly-args pids fborrows args unsafe
       else (case hash-map-lookup name fborrows of
@@ -736,7 +737,7 @@ compute-frame-borrows definitions borrows owned-only =
 #[diverges]
 escape-term: List (Nat, Nat) -> List Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> Bool -> Bool -> CoreTerm -> List Nat -> List Nat
 escape-term pids singles borrows consumed imported in-tail in-case-scrut term escaped = case term of
-  CLocal sp ty id name actuals -> (case lookup-pair id pids of
+  CLocal sp ty id name actuals -> (case lookup id pids of
     Some idx -> add-id idx escaped
     None -> escaped)
   CForget sp ty inner -> escape-term pids singles borrows consumed imported in-tail in-case-scrut inner escaped
@@ -759,8 +760,8 @@ escape-term pids singles borrows consumed imported in-tail in-case-scrut term es
   CCase sp ty scrut alts ->
     case unwrap-var-id scrut of
       Some sid ->
-        let scrut-p = lookup-pair sid pids in
-        let scrut-s = has-id sid singles in
+        let scrut-p = lookup sid pids in
+        let scrut-s = elem sid singles in
         escape-alts pids singles borrows consumed imported in-tail scrut-p scrut-s alts escaped
       None ->
         let e1 = escape-term pids singles borrows consumed imported False True scrut escaped in
@@ -807,7 +808,7 @@ escape-app pids singles borrows consumed imported in-tail in-case-scrut term esc
   let args = call-args term [] in
   let n-args = list-length args in
   case h of
-    CUse sp ty name role actuals | not (same-str role "foreign") && not (same-str role "constructor") ->
+    CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         escape-readonly-args pids singles borrows consumed imported args escaped
       else
@@ -829,7 +830,7 @@ escape-app pids singles borrows consumed imported in-tail in-case-scrut term esc
       escape-list pids singles borrows consumed imported False args escaped
     other ->
       case unwrap-var-id h of
-        Some sid | not in-tail && has-id sid singles ->
+        Some sid | not in-tail && elem sid singles ->
           escape-list pids singles borrows consumed imported False args escaped
         other2 ->
           let e1 = escape-term pids singles borrows consumed imported False False h escaped in
@@ -869,7 +870,7 @@ escape-call-args-at pids singles borrows consumed imported args bmask cmask idx 
     let is-consumed = mask-flag cmask idx in
     let e1 = (case unwrap-var-id a of
           Some id ->
-            if is-borrowed || (is-consumed && has-id id singles) then escaped
+            if is-borrowed || (is-consumed && elem id singles) then escaped
             else escape-term pids singles borrows consumed imported False False a escaped
           None -> escape-term pids singles borrows consumed imported False False a escaped) in
     escape-call-args-at pids singles borrows consumed imported rest bmask cmask (idx + 1) e1
@@ -899,7 +900,7 @@ escape-clauses clauses borrows consumed imported escaped = case clauses of
 consumed-eligible: CoreDefinition -> Option Nat
 consumed-eligible d =
   let name = d.name in
-  if same-str name "main" || same-str name "Main.main" then None
+  if name == "main" || name == "Main.main" then None
   else case (d.givens, d.openings, d.clauses) of
     ([], [], (CoreClause sp pats body) : rest) ->
       let n = list-length (own-runtime-params pats) in
@@ -911,7 +912,7 @@ init-consumed defs acc = case defs of
   [] -> ([], acc)
   d : rest -> case init-consumed rest acc of
     (elig, m) -> case consumed-eligible d of
-      Some arity -> ((d, arity) : elig, hash-map-insert (d.name) (rep-bool arity True) m)
+      Some arity -> ((d, arity) : elig, hash-map-insert (d.name) (replicate arity True) m)
       None -> (elig, m)
 
 consumed-batch: HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> List (CoreDefinition, Nat) -> List (String, List Bool) -> (List (String, List Bool), List (CoreDefinition, Nat))
@@ -1071,7 +1072,7 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
   let args = call-args term [] in
   let n-args = list-length args in
   case h of
-    CUse sp ty name role actuals | not (same-str role "foreign") && not (same-str role "constructor") ->
+    CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
       -- Tail call cannot pass a stack frame pointer (D104: musttail/self-loop overwrites frame).
       if in-tail && terms-use-id needle args then 0
       else if is-readonly-builtin-name name then
@@ -1085,7 +1086,7 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
               Some cm | list-length cm == n-args -> Some cm
               other -> imp-c) in
         frame-use-call-args needle borrows consumed imported args bmask cmask 0
-    CQualifiedUse sp ty name role actuals evidence | not (same-str role "foreign") && not (same-str role "constructor") ->
+    CQualifiedUse sp ty name role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
       if in-tail && terms-use-id needle args then 0
       else frame-use-call-args needle borrows consumed imported args None None 0
     CMethod sp ty name owner slot actuals evidence ->
@@ -1183,38 +1184,38 @@ base-type ty = case refinement-view ty of
 is-non-arena-leaf-type: UType -> Bool
 is-non-arena-leaf-type ty = case base-type ty of
   UCon name KType ->
-    same-str name "Int" || same-str name "Nat" || same-str name "Bool"
-    || same-str name "Char" || same-str name "Unit" || same-str name "String"
-    || same-str name "Bytes" || same-str name "I64" || same-str name "U64"
-    || same-str name "I32" || same-str name "U32" || same-str name "I16"
-    || same-str name "U16" || same-str name "I8" || same-str name "U8"
-    || same-str name "F64" || same-str name "F32" || same-str name "Symbol"
+    name == "Int" || name == "Nat" || name == "Bool"
+    || name == "Char" || name == "Unit" || name == "String"
+    || name == "Bytes" || name == "I64" || name == "U64"
+    || name == "I32" || name == "U32" || name == "I16"
+    || name == "U16" || name == "I8" || name == "U8"
+    || name == "F64" || name == "F32" || name == "Symbol"
   other -> False
 
 is-pure-non-escaping-builtin: String -> Bool
 is-pure-non-escaping-builtin name =
   is-readonly-builtin-name name
-  || same-str name "cinch.runtime.bytesNew"
-  || same-str name "cinch.runtime.bytesSet"
-  || same-str name "cinch.runtime.bytesFromData"
-  || same-str name "cinch.runtime.natFromI64"
-  || same-str name "cinch.runtime.intFromNat"
-  || same-str name "cinch.runtime.symIntern"
-  || same-str name "cinch.runtime.textF64ToDecimal"
-  || same-str name "cinch.runtime.textNatToDecimal"
-  || same-str name "cinch.runtime.textIntToDecimal"
-  || same-str name "cinch.runtime.textF64FromDecimal"
-  || same-str name "cinch.prim.eqI64"
-  || same-str name "cinch.prim.neI64"
+  || name == "cinch.runtime.bytesNew"
+  || name == "cinch.runtime.bytesSet"
+  || name == "cinch.runtime.bytesFromData"
+  || name == "cinch.runtime.natFromI64"
+  || name == "cinch.runtime.intFromNat"
+  || name == "cinch.runtime.symIntern"
+  || name == "cinch.runtime.textF64ToDecimal"
+  || name == "cinch.runtime.textNatToDecimal"
+  || name == "cinch.runtime.textIntToDecimal"
+  || name == "cinch.runtime.textF64FromDecimal"
+  || name == "cinch.prim.eqI64"
+  || name == "cinch.prim.neI64"
 
 is-pure-prim-op: String -> Bool
 is-pure-prim-op op =
-  same-str op "+" || same-str op "-" || same-str op "*" || same-str op "/"
-  || same-str op "negate" || same-str op "==" || same-str op "/="
-  || same-str op "<" || same-str op "<=" || same-str op ">" || same-str op ">="
-  || same-str op "&&" || same-str op "||"
-  || same-str op "decision-true" || same-str op "decision-false"
-  || same-str op "#closure-is" || same-str op "#closure-is-fn" || same-str op "#closure-env"
+  op == "+" || op == "-" || op == "*" || op == "/"
+  || op == "negate" || op == "==" || op == "/="
+  || op == "<" || op == "<=" || op == ">" || op == ">="
+  || op == "&&" || op == "||"
+  || op == "decision-true" || op == "decision-false"
+  || op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env"
 
 is-empty-effect-row: UType -> Bool
 is-empty-effect-row row = case row of
@@ -1260,12 +1261,12 @@ term-non-escaping safe term = case term of
   CSymbol sp ty t -> True
   CUnit sp ty -> True
   CUse sp ty name role actuals ->
-    if same-str role "constructor" then True
-    else if same-str role "foreign" then False
+    if role == "constructor" then True
+    else if role == "foreign" then False
     else if is-pure-non-escaping-builtin name then True
     else (case hash-map-lookup name safe of Some True -> True; other -> False)
   CQualifiedUse sp ty name role actuals ev ->
-    not (same-str role "foreign") && is-pure-closed-method ty ev
+    not (role == "foreign") && is-pure-closed-method ty ev
   CMethod sp ty name owner slot actuals ev ->
     is-pure-closed-method ty ev
   CSpawn sp ty tok body -> False
@@ -1304,12 +1305,12 @@ app-non-escaping safe term =
   let args = call-args term [] in
   (case h of
     CUse sp ty name role actuals ->
-      if same-str role "constructor" then True
-      else if same-str role "foreign" then False
+      if role == "constructor" then True
+      else if role == "foreign" then False
       else if is-pure-non-escaping-builtin name then True
       else (case hash-map-lookup name safe of Some True -> True; other -> False)
     CQualifiedUse sp ty name role actuals ev ->
-      not (same-str role "foreign") && is-pure-closed-method ty ev
+      not (role == "foreign") && is-pure-closed-method ty ev
     CMethod sp ty name owner slot actuals ev ->
       is-pure-closed-method ty ev
     other -> False) && terms-non-escaping safe args
@@ -1371,7 +1372,7 @@ non-escaping-fixpoint fuel defs safe =
 #[diverges]
 term-calls-alloc-loop: HashMap String Bool -> CoreTerm -> Bool
 term-calls-alloc-loop alloc-loops term = case term of
-  CUse sp ty name role actuals | not (same-str role "foreign") && not (same-str role "constructor") ->
+  CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
     (case hash-map-lookup name alloc-loops of Some True -> True; other -> False)
   other -> terms-call-alloc-loop alloc-loops (runtime-term-children term)
 
@@ -1391,7 +1392,7 @@ term-allocates-ctor: CoreTerm -> Bool
 term-allocates-ctor term = case term of
   CTuple sp ty fields -> True
   CApply sp ty f x -> (case call-head term of
-    CUse at cty name role actuals | same-str role "constructor" -> True
+    CUse at cty name role actuals | role == "constructor" -> True
     other -> term-allocates-ctor f || term-allocates-ctor x)
   other -> terms-allocate-ctor (runtime-term-children term)
 
@@ -1431,21 +1432,19 @@ own-pattern-type pat = case pat of
 
 -- Check that a function has no higher-order function parameters.
 has-function-param: List CorePattern -> Bool
-has-function-param pats = case pats of
-  [] -> False
-  p : rest ->
-    let is-fn = (case base-type (own-pattern-type p) of
-          UFun a b -> True
-          UFunEff a r b -> True
-          UPi id n a r b -> True
-          UUsageArrow u a -> True
-          other -> False) in
-    is-fn || has-function-param rest
+has-function-param pats = any is-fn-param pats
+  where
+    is-fn-param p = case base-type (own-pattern-type p) of
+      UFun a b -> True
+      UFunEff a r b -> True
+      UPi id n a r b -> True
+      UUsageArrow u a -> True
+      other -> False
 
 #[diverges]
 term-calls-self: String -> CoreTerm -> Bool
 term-calls-self self term = case term of
-  CUse sp ty name role actuals -> same-str name self
+  CUse sp ty name role actuals -> name == self
   other -> terms-call-self self (runtime-term-children term)
 
 #[diverges]
@@ -1474,7 +1473,7 @@ select-arena-phases defs tail-groups safe alloc-loops out = case defs of
     let name = d.name in
     let in-tail-group = (case hash-map-lookup name tail-groups of Some g -> True; None -> False) in
     let is-safe = (case hash-map-lookup name safe of Some True -> True; other -> False) in
-    let ok = not (same-str name "main" || same-str name "Main.main")
+    let ok = not (name == "main" || name == "Main.main")
           && not in-tail-group
           && is-safe
           && (case (d.givens, d.openings, d.clauses) of
@@ -1493,29 +1492,29 @@ select-arena-phases defs tail-groups safe alloc-loops out = case defs of
 
 is-concurrency-name: String -> Bool
 is-concurrency-name name =
-  same-str name "par-both" || same-str name "par-tabulate" || same-str name "par-map" || same-str name "par-workers"
-  || same-str name "cinch.runtime.mvarNew" || same-str name "cinch.runtime.mvarNewEmpty"
-  || same-str name "cinch.runtime.mvarTake" || same-str name "cinch.runtime.mvarPut"
-  || same-str name "cinch.runtime.mvarRead" || same-str name "cinch.runtime.mvarTryTake"
-  || same-str name "cinch.runtime.mvarTryPut" || same-str name "cinch.runtime.mvarTryRead"
-  || same-str name "cinch.runtime.mvarSwap" || same-str name "cinch.runtime.mvarIsEmpty"
-  || same-str name "cinch.runtime.rwlockNew" || same-str name "cinch.runtime.rwlockRead"
-  || same-str name "cinch.runtime.rwlockWrite" || same-str name "cinch.runtime.rwlockTryRead"
-  || same-str name "cinch.runtime.rwlockTryWrite"
-  || same-str name "cinch.runtime.atomicNew" || same-str name "cinch.runtime.atomicLoad"
-  || same-str name "cinch.runtime.atomicStore" || same-str name "cinch.runtime.atomicSwap"
-  || same-str name "cinch.runtime.atomicFetchAdd" || same-str name "cinch.runtime.atomicFetchSub"
-  || same-str name "cinch.runtime.atomicFetchAnd" || same-str name "cinch.runtime.atomicFetchOr"
-  || same-str name "cinch.runtime.atomicFetchXor" || same-str name "cinch.runtime.atomicCas"
-  || same-str name "cinch.runtime.atomicFence"
-  || same-str name "cinch.runtime.channelNew" || same-str name "cinch.runtime.channelClose"
-  || same-str name "cinch.runtime.channelLen" || same-str name "cinch.runtime.channelIsClosed"
-  || same-str name "cinch.runtime.channelSend" || same-str name "cinch.runtime.channelRecv"
-  || same-str name "cinch.runtime.selectNew" || same-str name "cinch.runtime.selectAddRecv"
-  || same-str name "cinch.runtime.selectAddSend" || same-str name "cinch.runtime.selectWait"
-  || same-str name "cinch.runtime.selectTryWait" || same-str name "cinch.runtime.selectTakeRecv"
-  || same-str name "cinch.runtime.selectTakeSend" || same-str name "cinch.runtime.selectTakeSendMust"
-  || same-str name "cinch.runtime.stmPublish" || same-str name "cinch.runtime.stmState"
+  name == "par-both" || name == "par-tabulate" || name == "par-map" || name == "par-workers"
+  || name == "cinch.runtime.mvarNew" || name == "cinch.runtime.mvarNewEmpty"
+  || name == "cinch.runtime.mvarTake" || name == "cinch.runtime.mvarPut"
+  || name == "cinch.runtime.mvarRead" || name == "cinch.runtime.mvarTryTake"
+  || name == "cinch.runtime.mvarTryPut" || name == "cinch.runtime.mvarTryRead"
+  || name == "cinch.runtime.mvarSwap" || name == "cinch.runtime.mvarIsEmpty"
+  || name == "cinch.runtime.rwlockNew" || name == "cinch.runtime.rwlockRead"
+  || name == "cinch.runtime.rwlockWrite" || name == "cinch.runtime.rwlockTryRead"
+  || name == "cinch.runtime.rwlockTryWrite"
+  || name == "cinch.runtime.atomicNew" || name == "cinch.runtime.atomicLoad"
+  || name == "cinch.runtime.atomicStore" || name == "cinch.runtime.atomicSwap"
+  || name == "cinch.runtime.atomicFetchAdd" || name == "cinch.runtime.atomicFetchSub"
+  || name == "cinch.runtime.atomicFetchAnd" || name == "cinch.runtime.atomicFetchOr"
+  || name == "cinch.runtime.atomicFetchXor" || name == "cinch.runtime.atomicCas"
+  || name == "cinch.runtime.atomicFence"
+  || name == "cinch.runtime.channelNew" || name == "cinch.runtime.channelClose"
+  || name == "cinch.runtime.channelLen" || name == "cinch.runtime.channelIsClosed"
+  || name == "cinch.runtime.channelSend" || name == "cinch.runtime.channelRecv"
+  || name == "cinch.runtime.selectNew" || name == "cinch.runtime.selectAddRecv"
+  || name == "cinch.runtime.selectAddSend" || name == "cinch.runtime.selectWait"
+  || name == "cinch.runtime.selectTryWait" || name == "cinch.runtime.selectTakeRecv"
+  || name == "cinch.runtime.selectTakeSend" || name == "cinch.runtime.selectTakeSendMust"
+  || name == "cinch.runtime.stmPublish" || name == "cinch.runtime.stmState"
   || string-starts-with "i.effect$2fchannel$2e" name || string-starts-with "effect/channel." name
   || string-starts-with "i.effect$2fconcurrent$2fmvar$2e" name || string-starts-with "effect/concurrent/mvar." name
   || string-starts-with "i.effect$2fconcurrent$2frwlock$2e" name || string-starts-with "effect/concurrent/rwlock." name
@@ -1568,7 +1567,7 @@ is-immortal-enum-data d = case core-data-layout d of
 -- heap block (`rc == 1`, never a static nullary block or shared alias).
 term-is-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
 term-is-unique-alloc ret-uniq uniq-locals term = case term of
-  CLocal sp ty id name actuals -> has-id id uniq-locals
+  CLocal sp ty id name actuals -> elem id uniq-locals
   CForget sp ty inner -> term-is-unique-alloc ret-uniq uniq-locals inner
   CCast sp ty inner -> term-is-unique-alloc ret-uniq uniq-locals inner
   CRequire sp ty body -> term-is-unique-alloc ret-uniq uniq-locals body
@@ -1603,7 +1602,7 @@ app-is-unique-alloc ret-uniq term =
   let args = call-args term [] in
   case call-head term of
     CUse sp ty name role actuals ->
-      if same-str role "constructor" then
+      if role == "constructor" then
         (case args of [] -> False; first : rest -> True)
       else (case hash-map-lookup name ret-uniq of
         Some True -> True

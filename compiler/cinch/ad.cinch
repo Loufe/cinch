@@ -24,6 +24,9 @@ import cinch/ad/types (mk-unwrap-opt-arr, nat-str, open-ad-scope, pats-to-cpfiel
 import cinch/ad/types (state-add-def, state-add-memo, state-lookup-memo, strip-wrappers, term-mentions-ad, term-uses-any-id)
 import cinch/ad/types (ty-array, ty-array-f32, ty-array-f64, ty-array-i32, ty-f32, ty-f64, ty-i64, ty-nat, ty-option, ty-pair)
 import cinch/ad/types (ty-tuple-of, ty-unit, type-list-key, uarg-to-utype-list, unpack-jvp-pair, unwrap-core-app, zero-span)
+import data/list (any, filter, filter-map, find, foldl, lookup, map, map-accum, unzip, zip3)
+import data/option (from-option, is-some)
+import function/combinators (identity)
 
 export lower-ad-program, lower-ad-program-with-source
 
@@ -452,11 +455,7 @@ jvp-array-op ctx env sp name actuals args out-ty st =
 -- or simple non-recursive wrappers are inlined directly; recursive functions generate
 -- memoized `f$jvp_N` companion CoreDefinitions!
 has-closure-arg: AdCtx -> List CoreTerm -> Bool
-has-closure-arg ctx args = case args of
-  [] -> False
-  a : rest -> case ad-type-of ctx (core-type a) of
-    AdClosure -> True
-    other -> has-closure-arg ctx rest
+has-closure-arg ctx args = any (\a -> case ad-type-of ctx (core-type a) of AdClosure -> True; other -> False) args
 
 #[diverges]
 jvp-user-call: AdCtx -> List JvpBinding -> Span -> CoreDefinition -> List UType -> List CoreTerm -> UType -> AdType -> AdState -> (CoreTerm, AdState)
@@ -501,21 +500,13 @@ data VjpVar = {
 
 }
 vjp-var-ids: List VjpVar -> List Nat
-vjp-var-ids vs = case vs of
-  [] -> []
-  (VjpVar id _ _ _) : rest -> id : (vjp-var-ids rest)
+vjp-var-ids vs = map (\v -> v.var-id) vs
 
 vjp-lookup-var: Nat -> List VjpVar -> Option VjpVar
-vjp-lookup-var id vs = case vs of
-  [] -> None
-  v : rest -> if v.var-id == id then Some v else vjp-lookup-var id rest
+vjp-lookup-var id vs = find (\v -> v.var-id == id) vs
 
 filter-active-vars: List Nat -> List VjpVar -> List VjpVar
-filter-active-vars ids env = case env of
-  [] -> []
-  v : rest ->
-    let more = filter-active-vars ids rest in
-    if has-nat (v.var-id) ids then v : more else more
+filter-active-vars ids env = filter (\v -> has-nat (v.var-id) ids) env
 
 -- Forward pass bindings (stored in reverse order during construction, then wrapped outside-in)
 data FwdBind
@@ -556,13 +547,12 @@ data VjpFwd = {
 
 }
 wrap-fwd-binds: Span -> List FwdBind -> CoreTerm -> CoreTerm
-wrap-fwd-binds sp rev-binds body = case rev-binds of
-  [] -> body
-  b : rest ->
-    let next = case b of
-          FwdLet id name ty rhs -> CLet sp (core-type body) id name (mono ty) rhs body
-          FwdCase scrut pat -> CCase sp (core-type body) scrut (CAlternative sp pat body (CAlternativesEnd sp))
-    in wrap-fwd-binds sp rest next
+wrap-fwd-binds sp rev-binds body = foldl (wrap-fwd-bind sp) body rev-binds
+
+wrap-fwd-bind: Span -> CoreTerm -> FwdBind -> CoreTerm
+wrap-fwd-bind sp next b = case b of
+  FwdLet id name ty rhs -> CLet sp (core-type next) id name (mono ty) rhs next
+  FwdCase scrut pat -> CCase sp (core-type next) scrut (CAlternative sp pat next (CAlternativesEnd sp))
 
 -- Cotangent accumulator entry during reverse sweep
 data CotEntry = {
@@ -573,10 +563,7 @@ data CotEntry = {
 
 }
 cot-lookup: Nat -> List CotEntry -> Option CotEntry
-cot-lookup id cots = case cots of
-  [] -> None
-  c : rest -> case c of
-    CotEntry cid _ _ _ -> if cid == id then Some c else cot-lookup id rest
+cot-lookup id cots = find (\c -> case c of CotEntry cid _ _ _ -> cid == id) cots
 
 cot-replace: Nat -> AdType -> UType -> CoreTerm -> List CotEntry -> List CotEntry
 cot-replace id adty uty val cots = case cots of
@@ -719,15 +706,16 @@ vjp-make-pb-expr ctx sp body out-ty out-ad extra-env out-vars st =
                   let pair-res = wrap-fwd-binds sp fwds (mk-pair sp pr pb-lam) in
                   (pair-res, pb-ty, s4)
 
+collect-var-cots-step: Span -> List CotEntry -> AdState -> VjpVar -> (AdState, CoreTerm)
+collect-var-cots-step sp cots st v = case v of
+  VjpVar id name adty uty -> case cot-lookup id cots of
+    Some (CotEntry _ _ _ c) -> (st, c)
+    None -> case ad-zero sp adty uty (Some (CLocal sp uty id name [])) st of
+      (t1, s1) -> (s1, t1)
+
 collect-var-cots: Span -> List VjpVar -> List CotEntry -> AdState -> (List CoreTerm, AdState)
-collect-var-cots sp vars cots st = case vars of
-  [] -> ([], st)
-  (VjpVar id name adty uty) : rest ->
-    let (t1, s1) = case cot-lookup id cots of
-          Some (CotEntry _ _ _ c) -> (c, st)
-          None -> ad-zero sp adty uty (Some (CLocal sp uty id name [])) st
-    in case collect-var-cots sp rest cots s1 of
-      (more, s2) -> (t1 : more, s2)
+collect-var-cots sp vars cots st = case map-accum (collect-var-cots-step sp cots) st vars of
+  (final, terms) -> (terms, final)
 
 #[diverges]
 vjp-branch-if: AdCtx -> Span -> UType -> AdType -> CoreTerm -> CoreTerm -> CoreTerm -> List VjpVar -> List FwdBind -> List RevStep -> List VjpVar -> AdState -> VjpFwd
@@ -787,19 +775,16 @@ vjp-case ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st =
         other -> vjp-case-multi ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st
     other -> vjp-case-multi ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st
 
+collect-pat-vjp-var: (CorePattern, UType, AdType) -> Option VjpVar
+collect-pat-vjp-var triple = case triple of
+  (CPVar _ _ id name, t, a) -> if ad-is-active a then Some (VjpVar id name a t) else None
+  other -> None
+
 collect-pat-vjp-vars: List CorePattern -> List UType -> List AdType -> List VjpVar
-collect-pat-vjp-vars ps tys ads = case (ps, tys, ads) of
-  ((CPVar _ _ id name) : pr, t : tr, a : ar) ->
-    let more = collect-pat-vjp-vars pr tr ar in
-    if ad-is-active a then (VjpVar id name a t) : more else more
-  (_ : pr, _ : tr, _ : ar) -> collect-pat-vjp-vars pr tr ar
-  other -> []
+collect-pat-vjp-vars ps tys ads = filter-map collect-pat-vjp-var (zip3 ps tys ads)
 
 pat-id-names: List CorePattern -> List (Nat, String)
-pat-id-names ps = case ps of
-  [] -> []
-  (CPVar _ _ id name) : rest -> (id, name) : (pat-id-names rest)
-  _ : rest -> (0, "_") : (pat-id-names rest)
+pat-id-names ps = map (\p -> case p of CPVar _ _ id name -> (id, name); other -> (0, "_")) ps
 
 -- Multi-branch `CCase` (e.g. `Option`, `FloatMode`, `Bool`) using per-branch pullback closures.
 #[diverges]
@@ -907,17 +892,11 @@ wrap-option-none-pb sp out-ty elem fvs all-out-vars sid pair-b st =
             (CCase sp (ty-pair out-ty new-pb-ty) pair-b (CAlternative sp pat res-pair (CAlternativesEnd sp)), s4)
 
 place-opt-cot: Nat -> CoreTerm -> List VjpVar -> List CoreTerm -> List VjpVar -> List CoreTerm
-place-opt-cot sid opt-val fvs fv-terms all-vars = case all-vars of
-  [] -> []
-  v : rest ->
-    let more = place-opt-cot sid opt-val fvs fv-terms rest in
-    if v.var-id == sid then opt-val : more
-    else (find-fv-term (v.var-id) fvs fv-terms opt-val) : more
+place-opt-cot sid opt-val fvs fv-terms all-vars =
+  map (\v -> if v.var-id == sid then opt-val else find-fv-term (v.var-id) fvs fv-terms opt-val) all-vars
 
 find-fv-term: Nat -> List VjpVar -> List CoreTerm -> CoreTerm -> CoreTerm
-find-fv-term id fvs ts fallback = case (fvs, ts) of
-  (v : vr, t : tr) -> if v.var-id == id then t else find-fv-term id vr tr fallback
-  other -> fallback
+find-fv-term id fvs ts fallback = from-option fallback (lookup id (zip (map (\v -> v.var-id) fvs) ts))
 
 -- Application in VJP forward mode
 #[diverges]
@@ -1148,10 +1127,12 @@ build-vjp-param-vars ctx pats acts = case (pats, acts) of
 -- ---------------------------------------------------------------------------
 
 emit-rev-sweep: AdCtx -> Span -> List RevStep -> List CotEntry -> List FwdBind -> AdState -> (List CotEntry, List FwdBind, AdState)
-emit-rev-sweep ctx sp steps cots binds st = case steps of
-  [] -> (cots, binds, st)
-  step : rest -> case emit-rev-step ctx sp step cots binds st of
-    (cots1, binds1, s1) -> emit-rev-sweep ctx sp rest cots1 binds1 s1
+emit-rev-sweep ctx sp steps cots binds st =
+  foldl (emit-rev-sweep-step ctx sp) (cots, binds, st) steps
+
+emit-rev-sweep-step: AdCtx -> Span -> (List CotEntry, List FwdBind, AdState) -> RevStep -> (List CotEntry, List FwdBind, AdState)
+emit-rev-sweep-step ctx sp acc step = case acc of
+  (cots, binds, st) -> emit-rev-step ctx sp step cots binds st
 
 emit-rev-step: AdCtx -> Span -> RevStep -> List CotEntry -> List FwdBind -> AdState -> (List CotEntry, List FwdBind, AdState)
 emit-rev-step ctx sp step cots binds st = case step of
@@ -1338,11 +1319,7 @@ emit-rev-step ctx sp step cots binds st = case step of
       acc-cot ctx sp ov ad-s (prec-ty p) (mk-arr-reduce sp p dy (CInt sp ty-i64 "10")) cots binds st
 
 any-field-in-cots: List (Nat, String) -> List CotEntry -> Bool
-any-field-in-cots fs cots = case fs of
-  [] -> False
-  (id, _) : rest ->
-    if id /= 0 && (case cot-lookup id cots of Some _ -> True; None -> False) then True
-    else any-field-in-cots rest cots
+any-field-in-cots fs cots = any (\pair -> case pair of (id, _) -> id /= 0 && is-some (cot-lookup id cots)) fs
 
 gather-field-cots: Span -> List (Nat, String) -> List AdType -> List UType -> List CoreTerm -> List CotEntry -> AdState -> (List CoreTerm, AdState)
 gather-field-cots sp fids ads tys svars cots st = case (fids, ads, tys, svars) of
@@ -1451,17 +1428,12 @@ lower-vjp2-call ctx sp fn x dy a-ty b-ty st =
                 let full-body = wrap-fwd-binds sp fwds rev-body in
                 (CLet sp (ty-pair rb ra) xid "$vjp_x" (mono ra) x (CLet sp (ty-pair rb ra) dyid "$vjp_dy" (mono rb) dy full-body), s5)
 
-lookup-lam-env: Nat -> List (Nat, CoreTerm) -> Option CoreTerm
-lookup-lam-env id env = case env of
-  [] -> None
-  (k, v) : rest -> if k == id then Some v else lookup-lam-env id rest
-
 #[diverges]
 resolve-local-fn-go: Nat -> List (Nat, CoreTerm) -> CoreTerm -> AdState -> (CoreTerm, AdState)
 resolve-local-fn-go fuel lenv fn st =
   if fuel == 0 then (fn, st)
   else case strip-wrappers fn of
-    CLocal _ _ id _ _ -> case lookup-lam-env id lenv of
+    CLocal _ _ id _ _ -> case lookup id lenv of
       Some target-fn -> case alpha-term [] target-fn st of
         (fresh-fn, s1) -> resolve-local-fn-go (fuel - 1) lenv fresh-fn s1
       None -> (fn, st)
@@ -1613,28 +1585,28 @@ rewrite-clause-once ctx cl st = case cl of
   CoreClause sp pats body -> case rewrite-term-once ctx [] body st of
     (b1, ch, s1) -> (CoreClause sp pats b1, ch, s1)
 
+rewrite-clauses-once-step: AdCtx -> AdState -> CoreClause -> (AdState, (CoreClause, Bool))
+rewrite-clauses-once-step ctx st c = case rewrite-clause-once ctx c st of
+  (c1, ch1, s1) -> (s1, (c1, ch1))
+
 rewrite-clauses-once: AdCtx -> List CoreClause -> AdState -> (List CoreClause, Bool, AdState)
-rewrite-clauses-once ctx cs st = case cs of
-  [] -> ([], False, st)
-  c : rest -> case rewrite-clause-once ctx c st of
-    (c1, ch1, s1) -> case rewrite-clauses-once ctx rest s1 of
-      (r1, ch2, s2) -> (c1 : r1, ch1 || ch2, s2)
+rewrite-clauses-once ctx cs st = case map-accum (rewrite-clauses-once-step ctx) st cs of
+  (final, pairs) -> case unzip pairs of (clauses, changes) -> (clauses, any identity changes, final)
+
+rewrite-defs-once-step: AdCtx -> AdState -> CoreDefinition -> (AdState, (CoreDefinition, Bool))
+rewrite-defs-once-step ctx st d =
+  if is-ad-wrapper-name (d.name) then (st, (d, False))
+  else case d of
+    CoreDefinition sp name sc openings givens priv clauses ->
+      case rewrite-clauses-once ctx clauses (open-ad-scope "ad-rewrite" d st) of
+        (cs1, ch1, s1) ->
+          let residual = CoreDefinition sp name sc openings givens priv cs1 in
+          let closed = close-ad-scope residual (if ch1 then note-ad-rewrite d residual s1 else s1) in
+          (closed, (residual, ch1))
 
 rewrite-defs-once: AdCtx -> List CoreDefinition -> AdState -> (List CoreDefinition, Bool, AdState)
-rewrite-defs-once ctx ds st = case ds of
-  [] -> ([], False, st)
-  d : rest ->
-    if is-ad-wrapper-name (d.name) then
-      case rewrite-defs-once ctx rest st of
-        (r1, ch, s1) -> (d : r1, ch, s1)
-    else case d of
-      CoreDefinition sp name sc openings givens priv clauses ->
-        case rewrite-clauses-once ctx clauses (open-ad-scope "ad-rewrite" d st) of
-          (cs1, ch1, s1) ->
-            let residual = CoreDefinition sp name sc openings givens priv cs1 in
-            let closed = close-ad-scope residual (if ch1 then note-ad-rewrite d residual s1 else s1) in
-            case rewrite-defs-once ctx rest closed of
-              (r1, ch2, s2) -> (residual : r1, ch1 || ch2, s2)
+rewrite-defs-once ctx ds st = case map-accum (rewrite-defs-once-step ctx) st ds of
+  (final, pairs) -> case unzip pairs of (defs, changes) -> (defs, any identity changes, final)
 
 lower-ad-loop: Nat -> List CoreData -> List TypeFamilyRuleSet -> List PromotedFn -> List String -> List CoreDefinition -> AdState -> (List CoreDefinition, AdState)
 lower-ad-loop fuel datas fams proms syms defs st =

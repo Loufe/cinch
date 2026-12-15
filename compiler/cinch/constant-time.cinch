@@ -58,8 +58,6 @@ data CtModule
 
 semantics-id: String
 semantics-id = "cinch-llvm-control-address-dependency@1"
-same: String -> String -> Bool
-same a b = string-compare a b == 0
 contains: String -> List String -> Bool
 contains x xs = elem x xs
 unique: String -> List String -> List String
@@ -73,7 +71,7 @@ any-bool xs = any identity xs
 flags-equal: List Bool -> List Bool -> Bool
 flags-equal xs ys = case (xs, ys) of (Nil, Nil) -> True; (Cons x xt, Cons y yt) -> x == y && flags-equal xt yt; other -> False
 context-equal: CtContext -> CtContext -> Bool
-context-equal x y = case (x, y) of (MkCtContext a p, MkCtContext b q) -> same a b && flags-equal p q
+context-equal x y = case (x, y) of (MkCtContext a p, MkCtContext b q) -> a == b && flags-equal p q
 list-json: forall a. (a -> Json) -> List a -> Json
 list-json f xs = case xs of Nil -> JArrEnd; Cons h t -> JArr (f h) (list-json f t)
 type-json: CtType -> Json
@@ -145,11 +143,11 @@ symbol prefix token =
   if not (string-starts-with prefix token) || string-length token <= 1 then Err "expected LLVM identifier"
   else let value = string-slice token 1 (string-length token) in
     if string-starts-with "\"" value then
-      if string-length value < 2 || not (same (string-slice value (string-length value - 1) (string-length value)) "\"") then Err "unterminated identifier"
+      if string-length value < 2 || not ((string-slice value (string-length value - 1) (string-length value)) == "\"") then Err "unterminated identifier"
       else Ok (string-slice value 1 (string-length value - 1))
     else Ok value
 expect: String -> List String -> Result String (List String)
-expect token ts = case ts of Cons h t -> if same h token then Ok t else Err (string-concat-all ["expected LLVM token ", token]); Nil -> Err "missing LLVM token"
+expect token ts = case ts of Cons h t -> if h == token then Ok t else Err (string-concat-all ["expected LLVM token ", token]); Nil -> Err "missing LLVM token"
 decimal-loop: List Char -> Nat -> Result String Nat
 decimal-loop cs acc = case cs of
   Nil -> Ok acc
@@ -163,18 +161,18 @@ parse-type-f fuel ts =
   else case ts of
     Nil -> Err "missing LLVM type"
     Cons token rest ->
-      if same token "void" then Ok (CTVoid, rest)
-      else if same token "ptr" then Ok (CTPointer, rest)
-      else if same token "<" || same token "[" then case rest of
+      if token == "void" then Ok (CTVoid, rest)
+      else if token == "ptr" then Ok (CTPointer, rest)
+      else if token == "<" || token == "[" then case rest of
         Cons amount (Cons "x" tail) -> case decimal amount of
           Err e -> Err e
           Ok n -> if n == 0 then Err "empty vector/array unsupported" else case parse-type-f (fuel - 1) tail of
             Err e -> Err e
-            Ok (element, after) -> case expect (if same token "<" then ">" else "]") after of
+            Ok (element, after) -> case expect (if token == "<" then ">" else "]") after of
               Err e -> Err e
-              Ok final -> Ok (if same token "<" then CTVector n element else CTArray n element, final)
+              Ok final -> Ok (if token == "<" then CTVector n element else CTArray n element, final)
         other -> Err "invalid vector/array type"
-      else if same token "{" then case parse-fields-f (fuel - 1) rest of Err e -> Err e; Ok (fields, tail) -> Ok (struct-type fields, tail)
+      else if token == "{" then case parse-fields-f (fuel - 1) rest of Err e -> Err e; Ok (fields, tail) -> Ok (struct-type fields, tail)
       else if string-starts-with "i" token && 1 <= string-length token then case decimal (string-slice token 1 (string-length token)) of
         Ok n -> if n == 0 || n > 128 then Err "unsupported integer width" else Ok (CTInt n, rest)
         Err e -> Err e
@@ -204,12 +202,12 @@ parse-value-f fuel ty ts =
     Nil -> Err "missing LLVM operand"
     Cons token rest ->
       if string-starts-with "%" token then case symbol "%" token of Err e -> Err e; Ok name -> Ok (CtOperand ty (Some name), rest)
-      else if same token "<" then case ty of
+      else if token == "<" then case ty of
         CTVector n element -> case vector-constant-f (fuel - 1) n element rest of Err e -> Err e; Ok after -> Ok (CtOperand ty None, after)
         other -> Err "vector constant type mismatch"
       else if contains token ["poison", "undef", "zeroinitializer"] && not (type-equal ty CTVoid) then Ok (CtOperand ty None, rest)
       else if contains token ["true", "false"] && type-equal ty (CTInt 1) then Ok (CtOperand ty None, rest)
-      else if same token "null" && type-equal ty CTPointer then Ok (CtOperand ty None, rest)
+      else if token == "null" && type-equal ty CTPointer then Ok (CtOperand ty None, rest)
       else case ty of
         CTInt width -> let number = if string-starts-with "-" token && 1 <= string-length token then string-slice token 1 (string-length token) else token in
           case decimal number of Err e -> Err e; Ok n -> Ok (CtOperand ty None, rest)
@@ -306,7 +304,7 @@ instruction block ts = case ts of
 finish-inst: String -> String -> CtType -> String -> List CtOperand -> String -> CtAbi -> List String -> List String -> List String -> Result String CtInst
 finish-inst block result ty op args callee abi labels phi rest =
   if count rest /= 0 then Err "unsupported LLVM instruction suffix"
-  else if (not (same result "") && type-equal ty CTVoid) || (same result "" && not (type-equal ty CTVoid) && not (same op "call")) then Err "LLVM result/void mismatch"
+  else if (not (result == "") && type-equal ty CTVoid) || (result == "" && not (type-equal ty CTVoid) && not (op == "call")) then Err "LLVM result/void mismatch"
   else Ok (CtInst result ty op args callee abi labels phi block)
 instruction-op: String -> String -> List String -> Result String CtInst
 instruction-op block result ts = case ts of
@@ -319,7 +317,7 @@ instruction-plain block result op ts =
     Ok (ty, rest) -> if not (integer-type ty) then Err "noninteger register operation" else case parse-value ty rest of
       Err e -> Err e
       Ok (a, tail) -> case expect "," tail of Err e -> Err e; Ok after -> case parse-value ty after of Err e -> Err e; Ok (b, final) -> finish-inst block result ty "register" [a, b] "" empty-abi Nil Nil final
-  else if same op "icmp" then case ts of
+  else if op == "icmp" then case ts of
     Cons pred rest -> if not (contains pred ["eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle"]) then Err "unsupported comparison" else case parse-type rest of
       Err e -> Err e
       Ok (ty, tail) -> if not (integer-type ty || type-equal ty CTPointer) then Err "comparison type" else case parse-value ty tail of
@@ -337,7 +335,7 @@ instruction-plain block result op ts =
       Ok tail -> case parse-type tail of
         Err e -> Err e
         Ok (ty, final) -> if not (valid-cast op (operand-type a) ty) then Err "invalid LLVM cast" else finish-inst block result ty "register" [a] "" empty-abi Nil Nil final
-  else if same op "select" then case parse-typed-value ts of
+  else if op == "select" then case parse-typed-value ts of
     Err e -> Err e
     Ok (condition, rest) -> case comma-value rest of
       Err e -> Err e
@@ -346,41 +344,41 @@ instruction-plain block result op ts =
         Ok (b, final) -> if not (select-condition (operand-type condition) (operand-type a) && type-equal (operand-type a) (operand-type b)) then Err "select types" else finish-inst block result (operand-type a) "select" [condition, a, b] "" empty-abi Nil Nil final
   else if contains op ["insertelement", "extractelement", "shufflevector"] then vector-inst block result op ts
   else if contains op ["insertvalue", "extractvalue"] then aggregate-inst block result op ts
-  else if same op "load" then case parse-type ts of
+  else if op == "load" then case parse-type ts of
     Err e -> Err e
     Ok (ty, rest) -> case comma-value rest of Err e -> Err e; Ok (pointer, tail) -> if not (type-equal (operand-type pointer) CTPointer) then Err "load pointer type" else case alignment tail of Err e -> Err e; Ok final -> finish-inst block result ty "load" [pointer] "" empty-abi Nil Nil final
-  else if same op "store" then case parse-typed-value ts of
+  else if op == "store" then case parse-typed-value ts of
     Err e -> Err e
     Ok (value, rest) -> case comma-value rest of Err e -> Err e; Ok (pointer, tail) -> if not (type-equal (operand-type pointer) CTPointer) then Err "store pointer type" else case alignment tail of Err e -> Err e; Ok final -> finish-inst block result CTVoid "store" [value, pointer] "" empty-abi Nil Nil final
-  else if same op "getelementptr" then let input = case ts of Cons "inbounds" rest -> rest; other -> ts in case parse-type input of
+  else if op == "getelementptr" then let input = case ts of Cons "inbounds" rest -> rest; other -> ts in case parse-type input of
     Err e -> Err e
     Ok (element, rest) -> case comma-value rest of Err e -> Err e; Ok (pointer, tail) -> if not (type-equal (operand-type pointer) CTPointer) then Err "GEP pointer type" else case gep-indices tail of Err e -> Err e; Ok args -> finish-inst block result CTPointer "address" (Cons pointer args) "" empty-abi Nil Nil Nil
-  else if same op "alloca" then case parse-type ts of
+  else if op == "alloca" then case parse-type ts of
     Err e -> Err e
     Ok (element, rest) -> case rest of
       Cons "," (Cons "align" tail) -> case alignment rest of Err e -> Err e; Ok final -> finish-inst block result CTPointer "address" Nil "" empty-abi Nil Nil final
       Cons "," tail -> case parse-typed-value tail of Err e -> Err e; Ok (amount, after) -> if not (scalar-integer (operand-type amount)) then Err "alloca count type" else case alignment after of Err e -> Err e; Ok final -> finish-inst block result CTPointer "address" [amount] "" empty-abi Nil Nil final
       Nil -> finish-inst block result CTPointer "address" Nil "" empty-abi Nil Nil Nil
       other -> Err "alloca suffix"
-  else if same op "br" then branch-inst block result ts
-  else if same op "phi" then case parse-type ts of Err e -> Err e; Ok (ty, rest) -> case phi-inputs ty rest of Err e -> Err e; Ok (args, labels) -> finish-inst block result ty "phi" args "" empty-abi Nil labels Nil
-  else if same op "ret" then case ts of
+  else if op == "br" then branch-inst block result ts
+  else if op == "phi" then case parse-type ts of Err e -> Err e; Ok (ty, rest) -> case phi-inputs ty rest of Err e -> Err e; Ok (args, labels) -> finish-inst block result ty "phi" args "" empty-abi Nil labels Nil
+  else if op == "ret" then case ts of
     Cons "void" rest -> finish-inst block result CTVoid "return" Nil "" empty-abi Nil Nil rest
     other -> case parse-typed-value ts of Err e -> Err e; Ok (arg, rest) -> finish-inst block result CTVoid "return" [arg] "" empty-abi Nil Nil rest
-  else if same op "call" then let (cc, rest) = convention ts in case parse-type rest of
+  else if op == "call" then let (cc, rest) = convention ts in case parse-type rest of
     Err e -> Err e
     Ok (ty, tail) -> case tail of
       Cons name (Cons "(" after) -> case symbol "@" name of Err e -> Err e; Ok callee -> case parse-args after of Err e -> Err e; Ok (args, final) -> finish-inst block result ty "call" args callee (MkCtAbi ty (operand-types args) cc) Nil Nil final
       other -> Err "indirect or malformed call"
   else Err (string-concat-all ["unsupported LLVM instruction ", op])
 valid-cast: String -> CtType -> CtType -> Bool
-valid-cast op a b =
-  if same op "bitcast" then same-bits a b
-  else if same op "ptrtoint" then type-equal a CTPointer && scalar-integer b
-  else if same op "inttoptr" then scalar-integer a && type-equal b CTPointer
-  else case (a, b) of
-    (CTInt x, CTInt y) -> if same op "trunc" then x > y else x < y
-    (CTVector n (CTInt x), CTVector m (CTInt y)) -> n == m && (if same op "trunc" then x > y else x < y)
+valid-cast op a b = case op of
+  "bitcast" -> same-bits a b
+  "ptrtoint" -> type-equal a CTPointer && scalar-integer b
+  "inttoptr" -> scalar-integer a && type-equal b CTPointer
+  other -> case (a, b) of
+    (CTInt x, CTInt y) -> if op == "trunc" then x > y else x < y
+    (CTVector n (CTInt x), CTVector m (CTInt y)) -> n == m && (if op == "trunc" then x > y else x < y)
     other -> False
 #[decreases(fuel)]
 gep-indices-f: Nat -> List String -> Result String (List CtOperand)
@@ -400,10 +398,10 @@ vector-inst block result op ts = case parse-typed-value ts of
     Err e -> Err e
     Ok (b, tail) -> case operand-type a of
       CTVector n element ->
-        if same op "extractelement" then if not (scalar-integer (operand-type b)) then Err "extractelement index" else finish-inst block result element "register" [a, b] "" empty-abi Nil Nil tail
+        if op == "extractelement" then if not (scalar-integer (operand-type b)) then Err "extractelement index" else finish-inst block result element "register" [a, b] "" empty-abi Nil Nil tail
         else case comma-value tail of
           Err e -> Err e
-          Ok (c, final) -> if same op "insertelement" then
+          Ok (c, final) -> if op == "insertelement" then
             if not (type-equal (operand-type b) element && scalar-integer (operand-type c)) then Err "insertelement types" else finish-inst block result (operand-type a) "register" [a, b, c] "" empty-abi Nil Nil final
             else if not (type-equal (operand-type a) (operand-type b)) then Err "shuffle vector types" else case c of
               CtOperand (CTVector amount (CTInt 32)) None -> finish-inst block result (CTVector amount element) "register" [a, b, c] "" empty-abi Nil Nil final
@@ -504,16 +502,17 @@ module-loop-f fuel lines triple layout functions declarations =
       Ok (Cons "target" (Cons kind (Cons "=" (Cons value Nil)))) ->
         if not (string-starts-with "\"" value) || string-length value < 2 then Err "invalid target/layout" else
           let raw = string-slice value 1 (string-length value - 1) in
-          if same kind "triple" then module-loop-f (fuel - 1) rest raw layout functions declarations
-          else if same kind "datalayout" then module-loop-f (fuel - 1) rest triple raw functions declarations
-          else Err "unknown target declaration"
+          case kind of
+            "triple" -> module-loop-f (fuel - 1) rest raw layout functions declarations
+            "datalayout" -> module-loop-f (fuel - 1) rest triple raw functions declarations
+            other -> Err "unknown target declaration"
       Ok (Cons "define" tail) -> case header tail of
         Err e -> Err e
         Ok (name, abi, params) -> if has-function name functions then Err "duplicate function" else case function-body name abi params rest "entry" Nil ["entry"] False of
           Err e -> Err e
           Ok (function, after) -> module-loop-f (fuel - 1) after triple layout (Cons function functions) declarations
       Ok (Cons "declare" tail) -> case header tail of Err e -> Err e; Ok (name, abi, params) -> if has-abi name declarations then Err "duplicate declaration" else module-loop-f (fuel - 1) rest triple layout functions (Cons (name, abi) declarations)
-      Ok (Cons first tail) -> if same first "source_filename" || same first "attributes" || string-starts-with "!" first then module-loop-f (fuel - 1) rest triple layout functions declarations else Err "unsupported LLVM module declaration"
+      Ok (Cons first tail) -> if first == "source_filename" || first == "attributes" || string-starts-with "!" first then module-loop-f (fuel - 1) rest triple layout functions declarations else Err "unsupported LLVM module declaration"
 
 module-loop: List String -> String -> String -> List CtFunction -> List (String, CtAbi) -> Result String CtModule
 module-loop lines triple layout functions declarations =
@@ -523,26 +522,26 @@ parse-module ir root = case rooted-source ir root of
   Err e -> Err e
   Ok selected -> module-loop (string-split-on "\n" selected) "" "" Nil Nil
 has-function: String -> List CtFunction -> Bool
-has-function name fs = any (\f -> case f of CtFunction n abi ps body blocks -> same name n) fs
+has-function name fs = any (\f -> case f of CtFunction n abi ps body blocks -> name == n) fs
 find-function: String -> List CtFunction -> Result String CtFunction
-find-function name fs = case fs of Nil -> Err "missing actual callee body"; Cons f rest -> case f of CtFunction n abi ps body blocks -> if same name n then Ok f else find-function name rest
+find-function name fs = case fs of Nil -> Err "missing actual callee body"; Cons f rest -> case f of CtFunction n abi ps body blocks -> if name == n then Ok f else find-function name rest
 has-abi: String -> List (String, CtAbi) -> Bool
-has-abi name xs = any (\pair -> case pair of (n, a) -> same name n) xs
+has-abi name xs = any (\pair -> case pair of (n, a) -> name == n) xs
 find-abi: String -> List (String, CtAbi) -> Result String CtAbi
-find-abi name xs = case xs of Nil -> Err "missing declaration ABI"; Cons (n, a) rest -> if same name n then Ok a else find-abi name rest
+find-abi name xs = case xs of Nil -> Err "missing declaration ABI"; Cons (n, a) rest -> if name == n then Ok a else find-abi name rest
 lookup-type: String -> List (String, CtType) -> Result String CtType
-lookup-type name xs = case xs of Nil -> Err "undefined SSA value"; Cons (n, ty) rest -> if same n name then Ok ty else lookup-type name rest
+lookup-type name xs = case xs of Nil -> Err "undefined SSA value"; Cons (n, ty) rest -> if n == name then Ok ty else lookup-type name rest
 parameter-types: List String -> List CtType -> Result String (List (String, CtType))
 parameter-types names types = case (names, types) of
   (Nil, Nil) -> Ok Nil
   (Cons n ns, Cons ty ts) -> case parameter-types ns ts of Err e -> Err e; Ok rest -> if has-type n rest then Err "duplicate parameter" else Ok (Cons (n, ty) rest)
   other -> Err "parameter ABI arity"
 has-type: String -> List (String, CtType) -> Bool
-has-type n xs = any (\pair -> case pair of (name, ty) -> same n name) xs
+has-type n xs = any (\pair -> case pair of (name, ty) -> n == name) xs
 collect-types: List CtInst -> List (String, CtType) -> Result String (List (String, CtType))
 collect-types body types = case body of
   Nil -> Ok types
-  Cons (CtInst result ty op args callee abi labels phi block) rest -> if same result "" then collect-types rest types else if has-type result types then Err "duplicate SSA value" else collect-types rest (Cons (result, ty) types)
+  Cons (CtInst result ty op args callee abi labels phi block) rest -> if result == "" then collect-types rest types else if has-type result types then Err "duplicate SSA value" else collect-types rest (Cons (result, ty) types)
 check-operands: List CtOperand -> List (String, CtType) -> Result String Unit
 check-operands args types = case args of
   Nil -> Ok ()
@@ -552,7 +551,7 @@ check-operands args types = case args of
 instruction-block: CtInst -> String
 instruction-block inst = case inst of CtInst r ty op args name abi labels phi block -> block
 predecessor: String -> String -> List CtInst -> Bool
-predecessor from destination body = case body of Nil -> False; Cons (CtInst r ty op args name abi labels phi block) rest -> (same block from && contains destination labels) || predecessor from destination rest
+predecessor from destination body = case body of Nil -> False; Cons (CtInst r ty op args name abi labels phi block) rest -> (block == from && contains destination labels) || predecessor from destination rest
 predecessors: String -> List String -> List CtInst -> List String
 predecessors destination blocks body = case blocks of Nil -> Nil; Cons b rest -> if predecessor b destination body then Cons b (predecessors destination rest body) else predecessors destination rest body
 same-set: List String -> List String -> Bool
@@ -569,10 +568,10 @@ check-structure remaining whole blocks types result terminated nonphi = case rem
       if contains block terminated then Err "instruction after terminator"
       else if not (subset labels blocks) then Err "unknown branch target"
       else if count phi /= 0 && (not (unique-list phi) || not (same-set phi (predecessors block blocks whole)) || contains block nonphi) then Err "phi predecessor/order mismatch"
-      else if same op "return" && not (type-equal result (case args of Nil -> CTVoid; Cons a tail -> operand-type a)) then Err "return ABI mismatch"
+      else if op == "return" && not (type-equal result (case args of Nil -> CTVoid; Cons a tail -> operand-type a)) then Err "return ABI mismatch"
       else case check-operands args types of
         Err e -> Err e
-        Ok done -> check-structure rest whole blocks types result (if same op "branch" || same op "return" then unique block terminated else terminated) (if count phi == 0 then unique block nonphi else nonphi)
+        Ok done -> check-structure rest whole blocks types result (if op == "branch" || op == "return" then unique block terminated else terminated) (if count phi == 0 then unique block nonphi else nonphi)
 -- Dominance is checked by path exclusion. A definition block dominates a use
 -- iff no CFG path from entry to use avoids it. Phi uses occur on their edges.
 label-budget: List CtInst -> Nat
@@ -586,15 +585,15 @@ reaches-without-f fuel entry destination avoid body pending visited =
   if fuel == 0 then False
   else case pending of
     Nil -> False
-    Cons block rest -> if same block avoid || contains block visited then reaches-without-f (fuel - 1) entry destination avoid body rest visited else if same block destination then True else reaches-without-f (fuel - 1) entry destination avoid body (successor-labels block body <> rest) (Cons block visited)
+    Cons block rest -> if block == avoid || contains block visited then reaches-without-f (fuel - 1) entry destination avoid body rest visited else if block == destination then True else reaches-without-f (fuel - 1) entry destination avoid body (successor-labels block body <> rest) (Cons block visited)
 
 reaches-without: String -> String -> String -> List CtInst -> List String -> List String -> Bool
 reaches-without entry destination avoid body pending visited =
   reaches-without-f (count pending + label-budget body + 1) entry destination avoid body pending visited
 successor-labels: String -> List CtInst -> List String
-successor-labels block body = case body of Nil -> Nil; Cons (CtInst r ty op args name abi labels phi b) rest -> if same b block then labels <> successor-labels block rest else successor-labels block rest
+successor-labels block body = case body of Nil -> Nil; Cons (CtInst r ty op args name abi labels phi b) rest -> if b == block then labels <> successor-labels block rest else successor-labels block rest
 definition-block: String -> List CtInst -> Option String
-definition-block name body = case body of Nil -> None; Cons (CtInst r ty op args callee abi labels phi block) rest -> if same r name then Some block else definition-block name rest
+definition-block name body = case body of Nil -> None; Cons (CtInst r ty op args callee abi labels phi block) rest -> if r == name then Some block else definition-block name rest
 dominance-args: List CtOperand -> List String -> String -> String -> List CtInst -> List String -> Result String Unit
 dominance-args args phi block entry body available = case args of
   Nil -> Ok ()
@@ -603,11 +602,11 @@ dominance-args args phi block entry body available = case args of
       None -> dominance-args rest nextphi block entry body available
       Some name -> case definition-block name body of
         None -> dominance-args rest nextphi block entry body available
-        Some defined -> if reaches-without entry use defined body [entry] Nil || (count phi == 0 && same defined use && not (contains name available)) then Err "non-dominating SSA use" else dominance-args rest nextphi block entry body available
+        Some defined -> if reaches-without entry use defined body [entry] Nil || (count phi == 0 && defined == use && not (contains name available)) then Err "non-dominating SSA use" else dominance-args rest nextphi block entry body available
 dominance: List CtInst -> List CtInst -> String -> List String -> Result String Unit
 dominance remaining whole entry available = case remaining of
   Nil -> Ok ()
-  Cons (CtInst r ty op args name abi labels phi block) rest -> case dominance-args args phi block entry whole available of Err e -> Err e; Ok done -> dominance rest whole entry (if same r "" then available else unique r available)
+  Cons (CtInst r ty op args name abi labels phi block) rest -> case dominance-args args phi block entry whole available of Err e -> Err e; Ok done -> dominance rest whole entry (if r == "" then available else unique r available)
 reachable-blocks: String -> List String -> List CtInst -> Bool
 reachable-blocks entry blocks body = case blocks of Nil -> True; Cons b rest -> reaches-without entry b "" body [entry] Nil && reachable-blocks entry rest body
 validate-function: CtFunction -> Result String Unit
@@ -626,9 +625,9 @@ validate-functions: List CtFunction -> Result String Unit
 validate-functions fs = case fs of Nil -> Ok (); Cons f rest -> case validate-function f of Err e -> Err e; Ok done -> validate-functions rest
 
 lookup-value: String -> List (String, Bool) -> Result String Bool
-lookup-value name values = case values of Nil -> Err "missing dependency fact"; Cons (n, value) rest -> if same name n then Ok value else lookup-value name rest
+lookup-value name values = case values of Nil -> Err "missing dependency fact"; Cons (n, value) rest -> if name == n then Ok value else lookup-value name rest
 put-value: String -> Bool -> List (String, Bool) -> List (String, Bool)
-put-value name value values = case values of Nil -> [(name, value)]; Cons (n, old) rest -> if same name n then Cons (n, old || value) rest else Cons (n, old) (put-value name value rest)
+put-value name value values = case values of Nil -> [(name, value)]; Cons (n, old) rest -> if name == n then Cons (n, old || value) rest else Cons (n, old) (put-value name value rest)
 arg-secrets: List CtOperand -> List (String, Bool) -> Result String (List Bool)
 arg-secrets args values = case args of
   Nil -> Ok Nil
@@ -641,7 +640,7 @@ parameter-values names flags = case (names, flags) of
   (Cons n ns, Cons f fs) -> case parameter-values ns fs of Err e -> Err e; Ok rest -> Ok (Cons (n, f) rest)
   other -> Err "parameter policy/ABI arity mismatch"
 initial-values: List CtInst -> List (String, Bool) -> List (String, Bool)
-initial-values body values = case body of Nil -> values; Cons (CtInst r ty op args name abi labels phi block) rest -> initial-values rest (if same r "" then values else Cons (r, False) values)
+initial-values body values = case body of Nil -> values; Cons (CtInst r ty op args name abi labels phi block) rest -> initial-values rest (if r == "" then values else Cons (r, False) values)
 initial: CtContext -> CtFunction -> Result String CtDerivation
 initial context function = case (context, function) of (MkCtContext name flags, CtFunction n abi params body blocks) -> case parameter-values params flags of Err e -> Err e; Ok values -> Ok (MkCtDerivation context (initial-values body values) False)
 find-facts: CtContext -> List CtDerivation -> Result String CtDerivation
@@ -651,7 +650,7 @@ has-facts context facts = case facts of Nil -> False; Cons (MkCtDerivation c vs 
 put-facts: CtDerivation -> List CtDerivation -> List CtDerivation
 put-facts claim facts = case claim of MkCtDerivation context values ret -> case facts of Nil -> [claim]; Cons old rest -> case old of MkCtDerivation c vs r -> if context-equal c context then Cons claim rest else Cons old (put-facts claim rest)
 find-intrinsic: String -> List CtIntrinsic -> Result String CtIntrinsic
-find-intrinsic name xs = case xs of Nil -> Err "no explicit intrinsic assumption"; Cons x rest -> case x of MkCtIntrinsic n abi behavior -> if same name n then Ok x else find-intrinsic name rest
+find-intrinsic name xs = case xs of Nil -> Err "no explicit intrinsic assumption"; Cons x rest -> case x of MkCtIntrinsic n abi behavior -> if name == n then Ok x else find-intrinsic name rest
 repeat-type: Nat -> CtType -> List CtType
 repeat-type n ty = if n == 0 then Nil else Cons ty (repeat-type (n - 1) ty)
 intrinsic-type: String -> Option CtType
@@ -703,7 +702,7 @@ bindings: CtPolicy -> CtModule -> Result String String
 bindings policy graph = case (policy, graph) of
   (MkCtPolicy root flags triple layout assumptions latency lowering, CtModule actual actual-layout functions declarations) ->
     if not latency || not lowering then Err "explicit target/lowering assumptions required"
-    else if same actual "" || same actual-layout "" || not (same triple actual && same layout actual-layout) then Err "target/layout policy mismatch"
+    else if actual == "" || actual-layout == "" || not (triple == actual && layout == actual-layout) then Err "target/layout policy mismatch"
     else if duplicate-intrinsics assumptions Nil then Err "duplicate intrinsic policy"
     else case validate-functions functions of Err e -> Err e; Ok done -> case validate-declarations functions declarations of Err e -> Err e; Ok done -> Ok (hash-json (JArr (JStr actual) (JArr (JStr actual-layout) (JArr (functions-json functions) (JArr (abis-json declarations) JArrEnd)))))
 
@@ -714,10 +713,10 @@ produce-body body policy graph facts values returns = case body of
   Cons (CtInst result ty op args name abi labels phi block) rest -> case arg-secrets args values of
     Err e -> Err e
     Ok secrets -> let inferred = any-bool secrets in
-      let outcome = if same op "load" then Ok (True, facts) else if same op "call" then produce-call policy graph name abi secrets facts else Ok (inferred, facts) in
+      let outcome = if op == "load" then Ok (True, facts) else if op == "call" then produce-call policy graph name abi secrets facts else Ok (inferred, facts) in
       case outcome of
         Err e -> Err e
-        Ok (secret, nextfacts) -> produce-body rest policy graph nextfacts (if same result "" then values else put-value result secret values) (returns || (same op "return" && secret))
+        Ok (secret, nextfacts) -> produce-body rest policy graph nextfacts (if result == "" then values else put-value result secret values) (returns || (op == "return" && secret))
 produce-call: CtPolicy -> CtModule -> String -> CtAbi -> List Bool -> List CtDerivation -> Result String (Bool, List CtDerivation)
 produce-call policy graph name abi secrets facts = case graph of
   CtModule triple layout functions declarations ->
@@ -763,7 +762,7 @@ direct-contexts body values functions = case body of
   Nil -> Ok Nil
   Cons (CtInst r ty op args name abi labels phi block) rest -> case direct-contexts rest values functions of
     Err e -> Err e
-    Ok contexts -> if same op "call" && has-function name functions then (case arg-secrets args values of Err e -> Err e; Ok flags -> Ok (Cons (MkCtContext name flags) contexts)) else Ok contexts
+    Ok contexts -> if op == "call" && has-function name functions then (case arg-secrets args values of Err e -> Err e; Ok flags -> Ok (Cons (MkCtContext name flags) contexts)) else Ok contexts
 has-context: CtContext -> List CtContext -> Bool
 has-context context contexts = any (\c -> context-equal context c) contexts
 
@@ -816,13 +815,14 @@ parameter-facts names flags values = case (names, flags) of
 at-flag: Nat -> List Bool -> Result String Bool
 at-flag index flags = case flags of Nil -> Err "missing operand dependency"; Cons h t -> if index == 0 then Ok h else at-flag (index - 1) t
 checked-required: String -> List Bool -> String -> CtAbi -> Bool -> CtPolicy -> CtModule -> List CtDerivation -> Result String Bool
-checked-required op secrets name abi returns policy graph facts =
-  if same op "load" then case at-flag 0 secrets of Err e -> Err e; Ok s -> if s then Err "secret-dependent load address" else Ok True
-  else if same op "store" then case at-flag 1 secrets of Err e -> Err e; Ok s -> if s then Err "secret-dependent store address" else Ok (any-bool secrets)
-  else if same op "address" || same op "branch" then if any-bool secrets then Err (if same op "address" then "secret-dependent address/allocation" else "secret-dependent branch") else Ok False
-  else if same op "return" then if any-bool secrets && not returns then Err "forged return dependency" else Ok (any-bool secrets)
-  else if same op "select" then case at-flag 0 secrets of Err e -> Err e; Ok condition -> if condition then Err "secret select requires a stronger backend lowering contract" else Ok (any-bool secrets)
-  else if same op "call" then case graph of
+checked-required op secrets name abi returns policy graph facts = case op of
+  "load" -> case at-flag 0 secrets of Err e -> Err e; Ok s -> if s then Err "secret-dependent load address" else Ok True
+  "store" -> case at-flag 1 secrets of Err e -> Err e; Ok s -> if s then Err "secret-dependent store address" else Ok (any-bool secrets)
+  "address" -> if any-bool secrets then Err "secret-dependent address/allocation" else Ok False
+  "branch" -> if any-bool secrets then Err "secret-dependent branch" else Ok False
+  "return" -> if any-bool secrets && not returns then Err "forged return dependency" else Ok (any-bool secrets)
+  "select" -> case at-flag 0 secrets of Err e -> Err e; Ok condition -> if condition then Err "secret select requires a stronger backend lowering contract" else Ok (any-bool secrets)
+  "call" -> case graph of
     CtModule triple layout functions declarations ->
       if has-function name functions then case find-function name functions of
         Err e -> Err e
@@ -831,7 +831,7 @@ checked-required op secrets name abi returns policy graph facts =
         Err e -> Err e
         Ok PublicMemoryTrace -> if any-bool secrets then Err "secret-dependent intrinsic memory trace" else Ok False
         Ok FixedLatencyRegisters -> Ok (any-bool secrets)
-  else Ok (any-bool secrets)
+  other -> Ok (any-bool secrets)
 replay-body: List CtInst -> List (String, Bool) -> Bool -> CtPolicy -> CtModule -> List CtDerivation -> Result String Unit
 replay-body body values returns policy graph facts = case body of
   Nil -> Ok ()
@@ -839,7 +839,7 @@ replay-body body values returns policy graph facts = case body of
     Err e -> Err e
     Ok secrets -> case checked-required op secrets name abi returns policy graph facts of
       Err e -> Err e
-      Ok required -> if same result "" then replay-body rest values returns policy graph facts else case lookup-value result values of
+      Ok required -> if result == "" then replay-body rest values returns policy graph facts else case lookup-value result values of
         Err e -> Err e
         Ok actual -> if required && not actual then Err "forged SSA dependency" else replay-body rest values returns policy graph facts
 replay-facts: List CtDerivation -> CtPolicy -> CtModule -> List CtDerivation -> List CtContext -> Result String Unit
@@ -865,7 +865,7 @@ verify-constant-time-certificate ir policy certificate = case parse-module ir (p
     Err e -> Err e
     Ok expected -> case certificate of
       MkCtCertificate sem body ph abi facts ->
-        if not (same sem semantics-id && same body (hash-text ir) && same ph (hash-json (policy-json policy)) && same abi expected) then Err "constant-time certificate body/policy/ABI/layout binding mismatch"
+        if not (sem == semantics-id && body == (hash-text ir) && ph == (hash-json (policy-json policy)) && abi == expected) then Err "constant-time certificate body/policy/ABI/layout binding mismatch"
         else case (policy, graph) of
           (MkCtPolicy root flags triple layout assumptions latency lowering, CtModule mt ml functions declarations) -> case closure [MkCtContext root flags] Nil facts functions of
             Err e -> Err e
@@ -882,11 +882,11 @@ raw-name ts = case ts of
 raw-body: List String -> List String -> Result String (List String, List String)
 raw-body lines reversed = case lines of
   Nil -> Err "unterminated function"
-  Cons line rest -> if same (string-strip line) "}" then Ok (reverse reversed, rest) else raw-body rest (Cons line reversed)
+  Cons line rest -> if (string-strip line) == "}" then Ok (reverse reversed, rest) else raw-body rest (Cons line reversed)
 raw-has-function: String -> List (String, String, List String) -> Bool
-raw-has-function name functions = any (\f -> case f of (n, header, body) -> same name n) functions
+raw-has-function name functions = any (\f -> case f of (n, header, body) -> name == n) functions
 raw-has-declaration: String -> List (String, String) -> Bool
-raw-has-declaration name declarations = any (\pair -> case pair of (n, header) -> same name n) declarations
+raw-has-declaration name declarations = any (\pair -> case pair of (n, header) -> name == n) declarations
 #[decreases(fuel)]
 raw-module-f: Nat -> List String -> List String -> List String -> List (String, String, List String) -> List (String, String) -> Result String (List String, List (String, String, List String), List (String, String))
 raw-module-f fuel lines preamble targets functions declarations =
@@ -895,7 +895,7 @@ raw-module-f fuel lines preamble targets functions declarations =
     Nil -> Ok (reverse preamble, functions, declarations)
     Cons line rest ->
       let stripped = string-strip line in
-      if same stripped "" || string-starts-with ";" stripped || string-starts-with "@" stripped || string-starts-with "%" stripped || string-starts-with "!" stripped || string-starts-with "source_filename " stripped || string-starts-with "attributes " stripped then raw-module-f (fuel - 1) rest preamble targets functions declarations
+      if stripped == "" || string-starts-with ";" stripped || string-starts-with "@" stripped || string-starts-with "%" stripped || string-starts-with "!" stripped || string-starts-with "source_filename " stripped || string-starts-with "attributes " stripped then raw-module-f (fuel - 1) rest preamble targets functions declarations
       else case lex line of
         Err e -> Err e
         Ok (Cons "target" (Cons kind tail)) ->
@@ -918,13 +918,13 @@ raw-module lines preamble targets functions declarations =
 raw-find-function: String -> List (String, String, List String) -> Result String (String, List String)
 raw-find-function name functions = case functions of
   Nil -> Err "missing actual root/callee body"
-  Cons (n, header, body) rest -> if same n name then Ok (header, body) else raw-find-function name rest
+  Cons (n, header, body) rest -> if n == name then Ok (header, body) else raw-find-function name rest
 raw-find-declaration: String -> List (String, String) -> Result String String
-raw-find-declaration name declarations = case declarations of Nil -> Err "missing actual body/declaration"; Cons (n, header) rest -> if same n name then Ok header else raw-find-declaration name rest
+raw-find-declaration name declarations = case declarations of Nil -> Err "missing actual body/declaration"; Cons (n, header) rest -> if n == name then Ok header else raw-find-declaration name rest
 raw-call: List String -> Result String (List String)
 raw-call ts = case ts of
   Cons name (Cons "=" rest) -> raw-call rest
-  Cons modifier rest -> if contains modifier ["tail", "musttail", "notail"] then raw-call rest else if same modifier "call" then (case raw-name rest of Err e -> Err e; Ok callee -> Ok [callee]) else Ok Nil
+  Cons modifier rest -> if contains modifier ["tail", "musttail", "notail"] then raw-call rest else if modifier == "call" then (case raw-name rest of Err e -> Err e; Ok callee -> Ok [callee]) else Ok Nil
   Nil -> Ok Nil
 raw-calls: List String -> Result String (List String)
 raw-calls body = case body of
@@ -1008,7 +1008,7 @@ aggregate-inst: String -> String -> String -> List String -> Result String CtIns
 aggregate-inst block result op tokens = case parse-typed-value tokens of
   Err e -> Err e
   Ok (aggregate, rest) ->
-    if same op "insertvalue" then case comma-value rest of
+    if op == "insertvalue" then case comma-value rest of
       Err e -> Err e
       Ok (value, after) -> case aggregate-indices after of
         Err e -> Err e
