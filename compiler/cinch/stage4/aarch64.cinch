@@ -1,0 +1,262 @@
+-- | Pure Apple Silicon AArch64 (ARMv8-A A64) 32-bit instruction encoder and
+-- flat `IrSlab -> CodeSlab` dev-mode emitter in self-hosted Cinch.
+--
+-- Every opcode bit pattern matches `tools/cinch-stage4/src/aarch64.rs`
+-- bit-for-bit, writing directly into copy-on-write `PackedCol CodeWordId U32`.
+
+import data/machine (
+  eq-u8, eq-u32, ne-u32, lt-u32, lt-u64,
+  wrapping-add-u32, wrapping-add-u64, wrapping-sub-u32,
+  wrapping-shl-u32, wrapping-shr-u32, wrapping-shl-u64, wrapping-shr-u64,
+  bit-and-u32, bit-or-u32, bit-xor-u32,
+  u32-to-u64, wrapping-u64-to-u32
+)
+import cinch/stage4/slab (
+  IrInstId, CodeWordId, IrSlab, CodeSlab,
+  ir-slab-len, ir-slab-op, ir-slab-dst, ir-slab-src-a, ir-slab-src-b,
+  ir-op-nop, ir-op-const-i64, ir-op-param, ir-op-mov, ir-op-add, ir-op-sub,
+  ir-op-mul, ir-op-sdiv, ir-op-neg, ir-op-cmp-eq, ir-op-cmp-lt, ir-op-ret,
+  code-slab-empty, code-slab-push-word
+)
+
+export reg-x0, reg-x9, reg-x16, reg-x29, reg-x30, reg-sp, reg-xzr
+export cond-eq, cond-ne, cond-ge, cond-lt, cond-gt, cond-le
+export enc-nop, enc-ret, enc-mov-reg, enc-mov-sp, enc-movz, enc-movn, enc-movk
+export enc-add-reg, enc-sub-reg, enc-mul, enc-sdiv, enc-msub, enc-cmp-reg, enc-cset
+export enc-b, enc-bl, enc-cbz, enc-svc
+export emit-imm64, emit-leaf-ir-slab
+
+-- ------------------------------------------------------------------
+-- ARM64 registers & condition codes
+-- ------------------------------------------------------------------
+
+reg-x0: U32
+reg-x0 = 0
+
+reg-x9: U32
+reg-x9 = 9
+
+reg-x16: U32
+reg-x16 = 16
+
+reg-x29: U32
+reg-x29 = 29
+
+reg-x30: U32
+reg-x30 = 30
+
+reg-sp: U32
+reg-sp = 31
+
+reg-xzr: U32
+reg-xzr = 31
+
+cond-eq: U32
+cond-eq = 0
+
+cond-ne: U32
+cond-ne = 1
+
+cond-ge: U32
+cond-ge = 10
+
+cond-lt: U32
+cond-lt = 11
+
+cond-gt: U32
+cond-gt = 12
+
+cond-le: U32
+cond-le = 13
+
+-- ------------------------------------------------------------------
+-- Bit-exact ARMv8-A A64 32-bit instruction encoders
+-- ------------------------------------------------------------------
+
+mask5: U32 -> U32
+mask5 r = bit-and-u32 r 31
+
+or3: U32 -> U32 -> U32 -> U32
+or3 a b c = bit-or-u32 (bit-or-u32 a b) c
+
+or4: U32 -> U32 -> U32 -> U32 -> U32
+or4 a b c d = bit-or-u32 (or3 a b c) d
+
+enc-nop: U32
+enc-nop = 3573751839 -- 0xd503201f
+
+enc-ret: U32
+enc-ret = 3596551104 -- 0xd65f03c0
+
+enc-mov-reg: U32 -> U32 -> U32
+enc-mov-reg rd rm =
+  -- ORR Xd, XZR, Xm = 0xaa0003e0 | (rm << 16) | rd
+  or3 2852127712 (wrapping-shl-u32 (mask5 rm) 16) (mask5 rd)
+
+enc-mov-sp: U32 -> U32 -> U32
+enc-mov-sp rd rn =
+  -- ADD Xd/SP, Xn/SP, #0 = 0x91000000 | (rn << 5) | rd
+  or3 2432696320 (wrapping-shl-u32 (mask5 rn) 5) (mask5 rd)
+
+enc-movz: U32 -> U32 -> U32 -> U32
+enc-movz rd imm16 shift =
+  let
+    hw = bit-and-u32 (wrapping-shr-u32 shift 4) 3
+    imm = bit-and-u32 imm16 65535
+  in
+    -- 0xd2800000 | (hw << 21) | (imm << 5) | rd
+    or4 3531603968 (wrapping-shl-u32 hw 21) (wrapping-shl-u32 imm 5) (mask5 rd)
+
+enc-movn: U32 -> U32 -> U32 -> U32
+enc-movn rd imm16 shift =
+  let
+    hw = bit-and-u32 (wrapping-shr-u32 shift 4) 3
+    imm = bit-and-u32 imm16 65535
+  in
+    -- 0x92800000 | (hw << 21) | (imm << 5) | rd
+    or4 2457862144 (wrapping-shl-u32 hw 21) (wrapping-shl-u32 imm 5) (mask5 rd)
+
+enc-movk: U32 -> U32 -> U32 -> U32
+enc-movk rd imm16 shift =
+  let
+    hw = bit-and-u32 (wrapping-shr-u32 shift 4) 3
+    imm = bit-and-u32 imm16 65535
+  in
+    -- 0xf2800000 | (hw << 21) | (imm << 5) | rd
+    or4 4068474880 (wrapping-shl-u32 hw 21) (wrapping-shl-u32 imm 5) (mask5 rd)
+
+enc-add-reg: U32 -> U32 -> U32 -> U32
+enc-add-reg rd rn rm =
+  -- 0x8b000000 | (rm << 16) | (rn << 5) | rd
+  or4 2332033024 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 rn) 5) (mask5 rd)
+
+enc-sub-reg: U32 -> U32 -> U32 -> U32
+enc-sub-reg rd rn rm =
+  -- 0xcb000000 | (rm << 16) | (rn << 5) | rd
+  or4 3405774848 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 rn) 5) (mask5 rd)
+
+enc-mul: U32 -> U32 -> U32 -> U32
+enc-mul rd rn rm =
+  -- MADD Xd, Xn, Xm, XZR = 0x9b007c00 | (rm << 16) | (rn << 5) | rd
+  or4 2600500224 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 rn) 5) (mask5 rd)
+
+enc-sdiv: U32 -> U32 -> U32 -> U32
+enc-sdiv rd rn rm =
+  -- 0x9ac00c00 | (rm << 16) | (rn << 5) | rd
+  or4 2596277248 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 rn) 5) (mask5 rd)
+
+enc-msub: U32 -> U32 -> U32 -> U32 -> U32
+enc-msub rd rn rm ra =
+  -- 0x9b008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd
+  bit-or-u32
+    (or4 2600501248 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 ra) 10) (wrapping-shl-u32 (mask5 rn) 5))
+    (mask5 rd)
+
+enc-cmp-reg: U32 -> U32 -> U32
+enc-cmp-reg rn rm =
+  -- SUBS XZR, Xn, Xm = 0xeb00001f | (rm << 16) | (rn << 5)
+  or3 3942645791 (wrapping-shl-u32 (mask5 rm) 16) (wrapping-shl-u32 (mask5 rn) 5)
+
+enc-cset: U32 -> U32 -> U32
+enc-cset rd cond =
+  let inv = bit-and-u32 (bit-xor-u32 cond 1) 15 in
+  -- CSINC Xd, XZR, XZR, inv = 0x9a9f07e0 | (inv << 12) | rd
+  or3 2594113504 (wrapping-shl-u32 inv 12) (mask5 rd)
+
+enc-b: U32 -> U32
+enc-b imm26 =
+  -- 0x14000000 | (imm26 & 0x03ffffff)
+  bit-or-u32 335544320 (bit-and-u32 imm26 67108863)
+
+enc-bl: U32 -> U32
+enc-bl imm26 =
+  -- 0x94000000 | (imm26 & 0x03ffffff)
+  bit-or-u32 2483027968 (bit-and-u32 imm26 67108863)
+
+enc-cbz: U32 -> U32 -> U32
+enc-cbz rt imm19 =
+  -- 0xb4000000 | ((imm19 & 0x7ffff) << 5) | rt
+  or3 3019898880 (wrapping-shl-u32 (bit-and-u32 imm19 524287) 5) (mask5 rt)
+
+enc-svc: U32 -> U32
+enc-svc imm16 =
+  -- 0xd4000001 | ((imm16 & 0xffff) << 5)
+  bit-or-u32 3556769793 (wrapping-shl-u32 (bit-and-u32 imm16 65535) 5)
+
+-- ------------------------------------------------------------------
+-- Multi-word 64-bit immediate materialization & leaf `IrSlab -> CodeSlab`
+-- ------------------------------------------------------------------
+
+emit-imm64: CodeSlab -> U32 -> U64 -> CodeSlab
+emit-imm64 slab rd val =
+  let
+    p0 = bit-and-u32 (wrapping-u64-to-u32 val) 65535
+    p1 = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 val 16)) 65535
+    p2 = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 val 32)) 65535
+    p3 = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 val 48)) 65535
+    s0 = code-slab-push-word slab (enc-movz rd p0 0)
+    s1 = if ne-u32 p1 0 then code-slab-push-word s0 (enc-movk rd p1 16) else s0
+    s2 = if ne-u32 p2 0 then code-slab-push-word s1 (enc-movk rd p2 32) else s1
+  in
+    if ne-u32 p3 0 then code-slab-push-word s2 (enc-movk rd p3 48) else s2
+
+vreg-to-phys: U32 -> U32
+vreg-to-phys v = wrapping-add-u32 reg-x9 (bit-and-u32 v 7)
+
+emit-leaf-inst: IrSlab -> U64 -> CodeSlab -> CodeSlab
+emit-leaf-inst ir idx acc =
+  let
+    iid = IrInstId idx
+    op = ir-slab-op ir iid
+    d = ir-slab-dst ir iid
+    a = ir-slab-src-a ir iid
+    b = ir-slab-src-b ir iid
+    rd = vreg-to-phys d
+    ra = vreg-to-phys a
+    rb = vreg-to-phys b
+  in
+    if eq-u8 op ir-op-nop then acc
+    else if eq-u8 op ir-op-const-i64 then
+      let val = wrapping-add-u64 (u32-to-u64 a) (wrapping-shl-u64-by32 b) in
+      emit-imm64 acc rd val
+    else if eq-u8 op ir-op-param then
+      code-slab-push-word acc (enc-mov-reg rd (bit-and-u32 a 7))
+    else if eq-u8 op ir-op-mov then
+      code-slab-push-word acc (enc-mov-reg rd ra)
+    else if eq-u8 op ir-op-add then
+      code-slab-push-word acc (enc-add-reg rd ra rb)
+    else if eq-u8 op ir-op-sub then
+      code-slab-push-word acc (enc-sub-reg rd ra rb)
+    else if eq-u8 op ir-op-mul then
+      code-slab-push-word acc (enc-mul rd ra rb)
+    else if eq-u8 op ir-op-sdiv then
+      code-slab-push-word acc (enc-sdiv rd ra rb)
+    else if eq-u8 op ir-op-neg then
+      code-slab-push-word acc (enc-sub-reg rd reg-xzr ra)
+    else if eq-u8 op ir-op-cmp-eq then
+      let s1 = code-slab-push-word acc (enc-cmp-reg ra rb) in
+      code-slab-push-word s1 (enc-cset rd cond-eq)
+    else if eq-u8 op ir-op-cmp-lt then
+      let s1 = code-slab-push-word acc (enc-cmp-reg ra rb) in
+      code-slab-push-word s1 (enc-cset rd cond-lt)
+    else if eq-u8 op ir-op-ret then
+      let s1 = code-slab-push-word acc (enc-mov-reg reg-x0 ra) in
+      code-slab-push-word s1 enc-ret
+    else acc
+
+wrapping-shl-u64-by32: U32 -> U64
+wrapping-shl-u64-by32 hi =
+  wrapping-shl-u64 (u32-to-u64 hi) 32
+
+emit-leaf-loop: IrSlab -> U64 -> U64 -> CodeSlab -> CodeSlab
+emit-leaf-loop ir i n acc =
+  if lt-u64 i n then
+    emit-leaf-loop ir (wrapping-add-u64 i 1) n (emit-leaf-inst ir i acc)
+  else acc
+
+-- | Lower an entire flat `IrSlab` leaf function directly into a flat COW
+-- `CodeSlab` of native Apple Silicon ARM64 machine-code words.
+emit-leaf-ir-slab: IrSlab -> CodeSlab
+emit-leaf-ir-slab ir =
+  let n = ir-slab-len ir in
+  emit-leaf-loop ir 0 n (code-slab-empty (wrapping-add-u64 n 8))

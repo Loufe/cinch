@@ -18,6 +18,8 @@ usage:
                                    artifact for the host and print its directory
   cinch build <file.cinch> [-o <out>] [--rebuild]
   cinch run <file.cinch> [args...] [--rebuild] compile and run; exit code is the program's
+  cinch stage4 <dir> [--emit-macho <out>] [--gpu-bench]
+                                   run the single-process 18-core + Metal GPU SoA Stage 4 compiler
   cinch cxx <bindings.json> --out-dir <dir>  generate C++ bindings
   cinch cxx build <bindings.json> --out-dir <dir> [--godot-cpp <dir>]
                                    build native exports and classes
@@ -238,6 +240,28 @@ fn main() {
             exit(0);
         }
         Some("pkg") => exit(cinch::pkg::cli(&args[1..])),
+        Some("stage4") => {
+            let candidates = [
+                std::path::PathBuf::from("tools/cinch-stage4/target/release/cinch-stage4"),
+                std::path::PathBuf::from("build/cinch-stage4"),
+            ];
+            let Some(bin) = candidates.into_iter().find(|p| p.is_file()) else {
+                eprintln!(
+                    "cinch stage4: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4)"
+                );
+                exit(1);
+            };
+            let status = std::process::Command::new(&bin)
+                .args(&args[1..])
+                .status();
+            match status {
+                Ok(st) => exit(st.code().unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("cinch stage4: failed to launch {}: {e}", bin.display());
+                    exit(1);
+                }
+            }
+        }
         Some("test") | Some("meta") => {
             if args.first().map(|s| s.as_str()) == Some("meta") {
                 match args.get(1).map(|s| s.as_str()) {
