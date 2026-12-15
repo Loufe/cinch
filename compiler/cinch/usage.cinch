@@ -14,14 +14,22 @@ import cinch/export-type (export-global, export-parameters)
 import cinch/document
 import text/parse (ParseOutcome, Parsed)
 import text/lex/token (Span)
+import text/scan (string-drop, string-starts-with)
 import algebra/semigroup
 import effect/sequencing (ResultSequencing, OptionSequencing)
 import relation/eq (Eq)
 
 export UsageShape (..), Eq_UsageShape, usage-single-field, usage-fields-for, read-usage-shape, usage-fields-json, usage-fields-json-with-nominals
 export export-share-usage-shape, read-share-usage-shape
+export mult-usage-key, export-mult-usage-shape, read-mult-usage-shape, source-mult-usage-shape
 export usage-equal, usage-shape-closed, prepare-usage-shape, usage-json-references
 export UsageConstructor (..), usage-constructor-claims, usage-constructor-key, usage-constructor-agrees
+
+mult-usage-key: String -> String
+mult-usage-key symbol = "#mult:" <> symbol
+
+is-mult-usage-owner: String -> Bool
+is-mult-usage-owner owner = string-starts-with "#mult:" owner
 
 -- | A validated field table supplies no source constructor names, descriptors, tags or bodies.
 data UsageShape = {
@@ -34,7 +42,7 @@ data UsageShape = {
 -- an explicitly unboxed ABI even when its constructor is private.
 usage-single-field: UsageShape -> Option UType
 usage-single-field shape = case shape of
-  UsageShape owner params [(constructor, [payload])] | constructor /= "#share" -> Some payload
+  UsageShape owner params [(constructor, [payload])] | not (is-mult-usage-owner owner) && constructor /= "#share" -> Some payload
   other -> None
 
 -- | Read a structural JSON member while preserving missing values as absence.
@@ -307,9 +315,11 @@ actual-pairs params actuals = case (params, actuals) of
 -- | Instantiate checked private fields solely for structural task-property and provenance walks.
 usage-fields-for: UsageShape -> List UType -> Option (List UType)
 usage-fields-for shape actuals = case shape of
-  UsageShape owner params fields -> (case actual-pairs params actuals of
-    Some pairs -> Some (instantiate-fields pairs (all-fields fields))
-    None -> None)
+  UsageShape owner params fields ->
+    if is-mult-usage-owner owner then None
+    else (case actual-pairs params actuals of
+      Some pairs -> Some (instantiate-fields pairs (all-fields fields))
+      None -> None)
 
 -- | Preserve every field while substituting definition-site binders with checked actual arguments.
 instantiate-fields: List (Nat, UType) -> List UType -> List UType
@@ -318,9 +328,14 @@ instantiate-fields pairs fields = map (substitute-bound pairs) fields
 -- | Recheck field scope and owner roles whenever a later Core typing context is closed.
 usage-shape-closed: KindIndex -> UsageShape -> Bool
 usage-shape-closed kinds shape = case shape of
-  UsageShape owner params fields -> (case kind-at owner kinds of
-    Some actual -> kind-equal actual (kind-arrow params) && closed-fields kinds params (all-fields fields)
-    None -> False)
+  UsageShape owner params fields ->
+    if is-mult-usage-owner owner then
+      (case (params, fields, kind-at (string-drop 6 owner) kinds) of
+        ([], [(m, [])], Some _) -> m == "%1" || m == "%aff"
+        other -> False)
+    else (case kind-at owner kinds of
+      Some actual -> kind-equal actual (kind-arrow params) && closed-fields kinds params (all-fields fields)
+      None -> False)
 
 -- | Validate every field as a scheme under the complete definition-site Type and Region scope.
 closed-fields: KindIndex -> List Quant -> List UType -> Bool
@@ -361,8 +376,10 @@ usage-constructor-claims: UsageShape -> List (String, UsageConstructor)
 usage-constructor-claims (UsageShape owner params constructors) =
   usage-constructor-claims-go owner params constructors
 usage-constructor-claims-go: String -> List Quant -> List (String, List UType) -> List (String, UsageConstructor)
-usage-constructor-claims-go owner params constructors = filter-map (\pair -> case pair of
-  (name, fields) -> if name == "#share" then None else Some (name, UsageConstructor owner params fields)) constructors
+usage-constructor-claims-go owner params constructors =
+  if is-mult-usage-owner owner then []
+  else filter-map (\pair -> case pair of
+    (name, fields) -> if name == "#share" then None else Some (name, UsageConstructor owner params fields)) constructors
 
 all-type-quants: List Quant -> Bool
 all-type-quants qs = all (\q -> kind-equal ((q: Quant).kind) KType) qs
@@ -386,6 +403,26 @@ read-share-usage-shape kinds row = case export-share-usage-shape row of
       Some (UsageShape symbol params fields)
     else None
   None -> None
+
+source-mult-usage-shape: String -> String -> Option UsageShape
+source-mult-usage-shape symbol mult =
+  if mult == "%1" || mult == "%aff" then Some (UsageShape (mult-usage-key symbol) [] [(mult, [])])
+  else None
+
+export-mult-usage-shape: Json -> Option UsageShape
+export-mult-usage-shape row = case (field "mult" row, field "identity" row) of
+  (JStr mult, JStr identity) | mult == "%1" || mult == "%aff" ->
+    source-mult-usage-shape (interface-global identity) mult
+  other -> None
+
+read-mult-usage-shape: (String -> Option Kind) -> Json -> Option UsageShape
+read-mult-usage-shape kinds row = case (field "mult" row, field "identity" row) of
+  (JStr mult, JStr identity) | mult == "%1" || mult == "%aff" ->
+    let symbol = interface-global identity in
+    (case kinds symbol of
+      Some _ -> source-mult-usage-shape symbol mult
+      None -> None)
+  other -> None
 
 usage-constructor-key: String -> Option String
 usage-constructor-key name = case export-global name of

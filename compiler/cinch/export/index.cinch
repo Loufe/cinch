@@ -1,7 +1,7 @@
 
 import cinch/builtin (total-primitive)
 import algebra/semigroup
-import cinch/ast (Decl, TypeExpr, decl-name, DClass, DInstance, DExternal, DRefine, DRecord, DCodata, DLaw, DCapability, DInlineHint, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, decls-of, TName, TApp, TArg, TArgsEnd)
+import cinch/ast (Decl, TypeExpr, decl-name, DClass, DInstance, DExternal, DRefine, DRecord, DCodata, DLaw, DCapability, DDataMult, DInlineHint, DMutateAttr, MkMutateAttrSpec, MutatePluginKind, decls-of, TName, TApp, TArg, TArgsEnd)
 import cinch/ast/codec (source-clauses-document, source-law-document, portable-law-syntax, qualify-default-clauses)
 import cinch/elaboration (guarded-members, source-method-symbol, source-conditional-head, Elaboration, elaboration-bindings, elaboration-core, elaboration-data, elaboration-effects, elaboration-classes, elaboration-declarations, CheckedBinding, checked-name, checked-scheme, checked-role, checked-method-matches, checked-body-binding, checked-foreign-plan, checked-intrinsic-symbol, source-class-default-symbol, source-class-default-clauses, portable-default-export-lookup)
 import cinch/unpack (unpacked-abi)
@@ -22,7 +22,7 @@ import cinch/foreign (foreign-display-scheme, foreign-primitive-assumptions, pri
 import cinch/export-nominal
 import cinch/load (contract-intrinsic, LoadedInterface, loaded-entry, nominal-owner)
 import cinch/typing/context (data-is-structurally-share)
-import cinch/usage (UsageShape, export-share-usage-shape)
+import cinch/usage (UsageShape, export-mult-usage-shape, export-share-usage-shape, source-mult-usage-shape)
 import cinch/document
 import data/nat (nat-to-int)
 import data/array
@@ -31,11 +31,11 @@ import data/list (sort-by)
 import data/ordering (Ordering, LT, EQ, GT)
 
 export ExportIndex (..), abstract-type-row, append, binding-index, constructor-present, core-def-index
-export data-index, equation-method-present, field, find-binding, foreign-drop-prefix, guarded-instances
+export data-index, declared-type-mult-opt, equation-method-present, field, find-binding, foreign-drop-prefix, guarded-instances
 export has-symbol, imported-refinement-type, indexed-binding, insert-row, insert-string, instance-rows
 export is-safety-fact-hint, layouts, loaded-share-usage, mutator-symbol-index, native-declaration-name, native-decls-by-home
 export resolved-value-scheme, row-kind, safety-hint-index, set-field, signature-rows, sort-list, sort-rows
-export strings, text, type-row, unboxed-layouts, value-row
+export source-mult-usage, strings, text, type-row, unboxed-layouts, value-row, with-type-mult
 
 field: String -> Json -> Json
 field name doc = case doc of JObj key value rest -> if name == key then value else field name rest; other -> JNull
@@ -312,6 +312,11 @@ abstract-type-row name exposure nominal = JObj "name" (JStr name)
   (JObj "identity" (field "identity" nominal) (JObj "kind" (field "kind" nominal)
     (JObj "params" (field "params" nominal) (JObj "parameters" (field "parameters" nominal)
       (JObj "ctors" JArrEnd (JObj "fields" JArrEnd (JObj "exposure" (JStr exposure) (JObj "refinement" (field "refinement" nominal) JObjEnd))))))))
+
+with-type-mult: Option String -> Json -> Json
+with-type-mult mult-opt row = case mult-opt of
+  Some m | m == "%1" || m == "%aff" -> set-field "mult" (JStr m) row
+  _ -> row
 -- Interface value arity counts source arrows, dictionaries and hidden
 -- value parameters. Proof arrows remain in this contract even though
 -- executable Core erases their runtime slots.
@@ -514,12 +519,40 @@ is-capability-decl owner declarations = any (\d -> case d of
   DCapability sp name -> name == owner
   other -> False) declarations
 
+declared-type-mult-opt: String -> List Decl -> Option String
+declared-type-mult-opt owner declarations = case declarations of
+  [] -> None
+  (DDataMult _ name mult) : rest ->
+    if name == owner && (mult == "%1" || mult == "%aff") then Some mult else declared-type-mult-opt owner rest
+  (DExternal _ name "type" _ metadata) : rest ->
+    let m = text (field "mult" metadata) in
+    if name == owner && (m == "%1" || m == "%aff") then Some m else declared-type-mult-opt owner rest
+  _ : rest -> declared-type-mult-opt owner rest
+
+source-mult-usage: List Decl -> HashMap String UsageShape -> HashMap String UsageShape
+source-mult-usage declarations acc = case declarations of
+  [] -> acc
+  (DDataMult _ name mult) : rest ->
+    let next = case source-mult-usage-shape name mult of
+          Some shape -> hash-map-insert (shape.name) shape acc
+          None -> acc in
+    source-mult-usage rest next
+  (DExternal _ name "type" _ metadata) : rest ->
+    let next = case source-mult-usage-shape name (text (field "mult" metadata)) of
+          Some shape -> hash-map-insert (shape.name) shape acc
+          None -> acc in
+    source-mult-usage rest next
+  _ : rest -> source-mult-usage rest acc
+
 collect-share-type-rows: Json -> HashMap String UsageShape -> HashMap String UsageShape
 collect-share-type-rows rows acc = case rows of
   JArr row rest ->
-    let next = (case export-share-usage-shape row of
+    let acc1 = (case export-share-usage-shape row of
           Some shape -> hash-map-insert (shape.name) shape acc
-          None -> acc) in
+          None -> acc)
+        next = (case export-mult-usage-shape row of
+          Some mshape -> hash-map-insert (mshape.name) mshape acc1
+          None -> acc1) in
     collect-share-type-rows rest next
   other -> acc
 loaded-share-usage: List LoadedInterface -> HashMap String UsageShape -> HashMap String UsageShape
@@ -532,17 +565,19 @@ type-row typed interfaces share-usage references surface name declaration =
       constructors = core-data-constructors declaration
       is-cap = is-capability-decl owner declarations
       exposure = surface-exposure name surface
+      mult-opt = declared-type-mult-opt owner declarations
+      all-share-usage = source-mult-usage declarations share-usage
   in case export-global owner of
     Err error -> Err error
     Ok identity -> case imported-codata-row interfaces identity of
       Some row -> Ok (set-field "name" (JStr name) row)
       None -> case codata-label-contract owner declarations of
-        Some labels -> build-type-row name "codata" is-cap False exposure labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
+        Some labels -> build-type-row name "codata" is-cap False exposure mult-opt labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
         None ->
-          let is-share = data-is-structurally-share (elaboration-data typed) share-usage declaration in
+          let is-share = (case mult-opt of Some _ -> False; None -> data-is-structurally-share (elaboration-data typed) all-share-usage declaration) in
           case record-label-contract owner declarations of
-            Some labels -> build-type-row name "record" is-cap is-share exposure labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
-            None -> build-type-row name "data" is-cap is-share exposure JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+            Some labels -> build-type-row name "record" is-cap is-share exposure mult-opt labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+            None -> build-type-row name "data" is-cap is-share exposure mult-opt JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
 -- What the module wrote for this type: `full` for `T (..)` and for a
 -- name the export list does not narrow, `abstract` for a plain `T`. A
 -- re-export keeps the declaring row's answer, so a `(..)` item cannot
@@ -553,16 +588,17 @@ surface-exposure name rows = case rows of
   other -> "full"
 exposure-spelling: String -> String
 exposure-spelling spelling = if spelling == "abstract" then "abstract" else "full"
-build-type-row: String -> String -> Bool -> Bool -> String -> Json -> Result String Json -> Result String Json -> Result String Json
-build-type-row name kind is-cap is-share exposure labels nominal constructors = case (nominal, constructors) of
+build-type-row: String -> String -> Bool -> Bool -> String -> Option String -> Json -> Result String Json -> Result String Json -> Result String Json
+build-type-row name kind is-cap is-share exposure mult-opt labels nominal constructors = case (nominal, constructors) of
     (Ok nominal, Ok constructors) ->
       let tail = case field "usage" nominal of JArr first rest -> JObj "ownership" nominal JObjEnd; other -> JObjEnd in
       let tail2 = if is-cap then JObj "capability" (JBool True) tail else tail
           tail3 = if is-share then JObj "share" (JBool True) tail2 else tail2
+          tail4 = (case mult-opt of Some m | m == "%1" || m == "%aff" -> JObj "mult" (JStr m) tail3; _ -> tail3)
       in Ok (JObj "name" (JStr name)
       (JObj "identity" (field "identity" nominal) (JObj "kind" (JStr kind)
         (JObj "params" (field "params" nominal) (JObj "parameters" (field "parameters" nominal)
-          (JObj "ctors" constructors (JObj "fields" labels (JObj "exposure" (JStr exposure) (JObj "refinement" JNull tail3)))))))))
+          (JObj "ctors" constructors (JObj "fields" labels (JObj "exposure" (JStr exposure) (JObj "refinement" JNull tail4)))))))))
     (Err error, other) -> Err error
     (other, Err error) -> Err error
 constructor-present: String -> List CoreData -> Bool

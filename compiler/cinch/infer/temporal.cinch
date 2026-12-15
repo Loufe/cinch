@@ -24,7 +24,7 @@ import cinch/instance
 import cinch/global
 import cinch/contracts (declaration-references, ImportedClasses, imported-classes, referenced, materialize-native-instance-extension, materialize-native-proof-extension, restore-external)
 import cinch/load (InterfaceSet, interface-set-body, interface-set-has-body)
-import cinch/usage (UsageShape, usage-equal, read-share-usage-shape)
+import cinch/usage (UsageShape, usage-equal, read-mult-usage-shape, read-share-usage-shape, source-mult-usage-shape)
 import cinch/export-type (export-global)
 import cinch/typing/context (TypingContext, append-typing-forwarders, close-typing-context-with-indexes, closure-refusal, with-typing-promoted, with-typing-proof-lemmas, with-typing-type-families)
 import cinch/typing (checked-definition-error)
@@ -637,18 +637,22 @@ collect-usage nominals distinct read declarations kinds st =
         other -> check nominals))
     None -> check nominals) in
   case result of (UsageRows memo index shapes, checked) -> (reverse shapes, checked)
+insert-opt-usage-shape: Option UsageShape -> UsageRows -> UsageRows
+insert-opt-usage-shape opt usage = case opt of
+  None -> usage
+  Some shape -> case usage of
+    UsageRows memo index shapes ->
+      let name = shape.name in
+      (case hash-map-lookup name index of
+        Some prior -> usage
+        None -> UsageRows memo (hash-map-insert name shape index) (shape : shapes))
+
 collect-share-usage-rows: (String -> Option Kind) -> Json -> UsageRows -> UsageRows
 collect-share-usage-rows kinds rows usage = case rows of
   JArr row rest ->
-    let next-usage = (case read-share-usage-shape kinds row of
-          None -> usage
-          Some shape -> case usage of
-            UsageRows memo index shapes ->
-              let name = shape.name in
-              (case hash-map-lookup name index of
-                Some prior -> usage
-                None -> UsageRows memo (hash-map-insert name shape index) (shape : shapes))) in
-    collect-share-usage-rows kinds rest next-usage
+    let u1 = insert-opt-usage-shape (read-share-usage-shape kinds row) usage
+        u2 = insert-opt-usage-shape (read-mult-usage-shape kinds row) u1
+    in collect-share-usage-rows kinds rest u2
   other -> usage
 collect-usage-from: (String -> Json -> List Json) -> ((String -> Option Kind) -> Json -> Result String UsageShape) -> List Decl -> (String -> Option Kind) -> UsageRows -> Store -> (UsageRows, Store)
 collect-usage-from nominals read declarations kinds usage st = case declarations of
@@ -656,8 +660,14 @@ collect-usage-from nominals read declarations kinds usage st = case declarations
   (DInterface sp name hash metadata) : rest -> (case collect-usage-rows True sp read kinds (nominals name metadata) usage st of
     (more, checked) -> collect-usage-from nominals read rest kinds (collect-share-usage-rows kinds (field "types" (field "exports" metadata)) more) checked)
   (DExternal sp name category syntax metadata) : rest ->
-    let rows = (if category == "type" && has-json-field "ownership" metadata then [field "ownership" metadata] else []) <> json-rows (resolved-nominals metadata) in
-    (case collect-usage-rows False sp read kinds rows usage st of (more, checked) -> collect-usage-from nominals read rest kinds more checked)
+    let rows = (if category == "type" && has-json-field "ownership" metadata then [field "ownership" metadata] else []) <> json-rows (resolved-nominals metadata)
+        with-mult = (if category == "type" && (case kinds name of Some _ -> True; None -> False) then
+          (case field "mult" metadata of JStr m -> insert-opt-usage-shape (source-mult-usage-shape name m) usage; _ -> usage)
+          else usage)
+    in (case collect-usage-rows False sp read kinds rows with-mult st of (more, checked) -> collect-usage-from nominals read rest kinds more checked)
+  (DDataMult sp name mult) : rest ->
+    let next-usage = if (case kinds name of Some _ -> True; None -> False) then insert-opt-usage-shape (source-mult-usage-shape name mult) usage else usage in
+    collect-usage-from nominals read rest kinds next-usage st
   other : rest -> collect-usage-from nominals read rest kinds usage st
 -- | Carry genuine private-field facts through the same final Core context used for every task and instance check.
 check-global-core: TypeContext -> List CheckedBinding -> List CoreInstance -> List CoreData -> List CoreDefinition -> List UsageShape -> Store -> Store

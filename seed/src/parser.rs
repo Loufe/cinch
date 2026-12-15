@@ -1309,7 +1309,14 @@ impl<'a> Parser<'a> {
             Tok::Infix | Tok::Infixl | Tok::Infixr => Ok(Decl::Fixity(self.parse_fixity()?)),
             Tok::Codata => Ok(Decl::Codata(self.parse_codata()?)),
             Tok::Effect => Ok(Decl::Effect(self.parse_effect_decl()?)),
-            Tok::Opaque => Ok(Decl::OpaqueType(self.parse_opaque_type()?)),
+            Tok::Opaque => {
+                if matches!(self.peek_tok_at(1), Some(Tok::Data)) {
+                    let span = self.bump().span;
+                    Ok(Decl::Data(self.parse_data_with_opaque(true, Some(span))?))
+                } else {
+                    Ok(Decl::OpaqueType(self.parse_opaque_type()?))
+                }
+            }
             Tok::TypeKw => {
                 if matches!(self.peek_tok_at(1), Some(Tok::VarId(s)) if s == "family") {
                     Ok(Decl::TypeFamily(self.parse_type_family()?))
@@ -2371,6 +2378,10 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn parse_sig_item(&mut self) -> Result<SigItem> {
         if self.at(&Tok::Opaque) {
+            if matches!(self.peek_tok_at(1), Some(Tok::Data)) {
+                let span = self.bump().span;
+                return Ok(SigItem::Member(Decl::Data(self.parse_data_with_opaque(true, Some(span))?)));
+            }
             return Ok(SigItem::Member(Decl::OpaqueType(self.parse_opaque_type()?)));
         }
         if self.at(&Tok::Data) {
@@ -2406,6 +2417,7 @@ impl<'a> Parser<'a> {
             };
             return Ok(SigItem::Member(Decl::OpaqueType(OpaqueTypeDecl {
                 name,
+                mult: None,
                 params,
                 kind,
                 span: tspan,
@@ -2541,11 +2553,29 @@ impl<'a> Parser<'a> {
     fn parse_opaque_type(&mut self) -> Result<OpaqueTypeDecl> {
         let span = self.expect(&Tok::Opaque, "`opaque`")?.span;
         self.expect(&Tok::TypeKw, "`type` after `opaque`")?;
+        let mult = self.parse_type_decl_mult("opaque type")?;
         let name = self.parse_ctor_name("an opaque type name")?;
         let params = self.parse_params()?;
         self.expect_tight_colon("`:` before opaque type kind")?;
         let kind = self.parse_type()?;
-        Ok(OpaqueTypeDecl { name, params, kind, span })
+        Ok(OpaqueTypeDecl { name, mult, params, kind, span })
+    }
+
+    fn parse_type_decl_mult(&mut self, what: &str) -> Result<Option<Name>> {
+        if let Some(m) = mult_name(self.peek_tok()) {
+            let tok = self.bump();
+            if m == "%0" {
+                return Err(Error::at(
+                    tok.span,
+                    format!(
+                        "runtime `{what}` declarations cannot have erased multiplicity `%0`; use `prop` for erased compile-time propositions"
+                    ),
+                ));
+            }
+            Ok(Some(Name::new(m, tok.span)))
+        } else {
+            Ok(None)
+        }
     }
 
     #[crate::grows_stack]
@@ -3160,7 +3190,14 @@ impl<'a> Parser<'a> {
 
     #[crate::grows_stack]
     fn parse_data(&mut self) -> Result<DataDecl> {
-        let span = self.expect(&Tok::Data, "`data`")?.span;
+        self.parse_data_with_opaque(false, None)
+    }
+
+    #[crate::grows_stack]
+    fn parse_data_with_opaque(&mut self, opaque: bool, outer_span: Option<Span>) -> Result<DataDecl> {
+        let dspan = self.expect(&Tok::Data, "`data`")?.span;
+        let span = outer_span.unwrap_or(dspan);
+        let mult = self.parse_type_decl_mult(if opaque { "opaque data" } else { "data" })?;
         let name = self.parse_ctor_name("a data type name")?;
         let params = self.parse_params()?;
         let kind = if self.at(&Tok::Colon) {
@@ -3174,6 +3211,14 @@ impl<'a> Parser<'a> {
                     rk.span(),
                     "a `data` declaration result kind must be `Type` or `Prop`",
                 ));
+            }
+            if let Some(m) = &mult {
+                if matches!(&rk, Type::Con(p, _) if p.parts().as_slice() == ["Prop"]) && m.text != "%many" {
+                    return Err(Error::at(
+                        m.span,
+                        "a `Prop` data declaration is erased and cannot declare a runtime multiplicity (`%1` or `%aff`)",
+                    ));
+                }
             }
             Some(rk)
         } else if matches!(self.peek_tok(), Tok::Op(s) if s == ":") {
@@ -3209,7 +3254,7 @@ impl<'a> Parser<'a> {
             DataBody::Ctors(Vec::new())
         };
         self.parse_trailing_deriving(&mut deriving)?;
-        Ok(DataDecl { name, params, kind, body, deriving, span })
+        Ok(DataDecl { name, mult, opaque, params, kind, body, deriving, span })
     }
 
     /// `type Alias params [: Kind] = Type`

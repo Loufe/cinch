@@ -185,6 +185,8 @@ pub(crate) fn lower(program: &mut Program,
             let mut names: Vec<String> = slots.iter().map(|slot| format!("$dictionary-value{slot}")).collect();
             names.append(&mut f.params); f.params = names;
             for (i, _) in &mut f.meta.linear { *i += count; }
+            for i in &mut f.meta.unique_params { *i += count; }
+            for i in &mut f.meta.immortal_params { *i += count; }
             for i in &mut f.meta.pure_arrows { *i += count; }
             for (i, _) in &mut f.meta.dicts { *i += count; }
             let mut params = vec![Default::default(); count]; params.append(&mut f.meta.contract.params); f.meta.contract.params = params;

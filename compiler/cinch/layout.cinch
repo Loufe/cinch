@@ -14,7 +14,7 @@ import cinch/usage (UsageShape, usage-single-field)
 import cinch/document
 import algebra/semigroup
 import data/char (char-code)
-import data/list (reverse, elem, any, find, elem-index, filter, filter-map)
+import data/list (all, reverse, elem, any, find, elem-index, filter, filter-map, map)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (nat-from-int, nat-div, nat-rem, checked-div, checked-rem, nat-to-int, checked-nat-to-i64)
 import data/string (string-length, unpack)
@@ -1301,6 +1301,44 @@ unpack-owners ds = case ds of
   (DUnpackFields sp owner reqs) : rest -> owner : (unpack-owners rest)
   other : rest -> unpack-owners rest
 
+mult-type-owners: List Decl -> List String
+mult-type-owners ds = case ds of
+  [] -> []
+  (DDataMult _ owner mult) : rest ->
+    if mult == "%1" || mult == "%aff" then owner : (mult-type-owners rest) else mult-type-owners rest
+  _ : rest -> mult-type-owners rest
+
+auto-unbox-mult-go: Nat -> List Decl -> List String -> List Request -> List String -> List CoreData -> List UsageShape -> List Request
+auto-unbox-mult-go word-bits ds mults layouts unpacks datas shapes = case ds of
+  [] -> layouts
+  (DData sp name [] _) : rest ->
+    let more = auto-unbox-mult-go word-bits rest mults layouts unpacks datas shapes in
+    if not (elem name mults) || is-builtin-data-name name || elem name unpacks || (case requested name more of Some _ -> True; None -> False) then more
+    else (case data-for name datas of
+      Some d -> (case (core-data-layout d, core-data-params d) of
+        (UniformData, []) -> (case physical-layout word-bits more [] datas shapes [] d of
+          Ok _ -> (Request sp name "unboxed" [] None) : more
+          Err _ -> more)
+        _ -> more)
+      None -> more)
+  (DRecord sp name [] fields) : rest ->
+    let more = auto-unbox-mult-go word-bits rest mults layouts unpacks datas shapes in
+    if not (elem name mults) || is-builtin-data-name name || elem name unpacks || (case requested name more of Some _ -> True; None -> False) then more
+    else (case data-for name datas of
+      Some d -> (case (core-data-layout d, core-data-params d) of
+        (UniformData, []) -> (case physical-layout word-bits more [] datas shapes [] d of
+          Ok _ -> (Request sp name "unboxed" (map (\(fn, _) -> fn) fields) None) : more
+          Err _ -> more)
+        _ -> more)
+      None -> more)
+  _ : rest -> auto-unbox-mult-go word-bits rest mults layouts unpacks datas shapes
+
+auto-unbox-mult-requests: Nat -> List Decl -> List Request -> List String -> List CoreData -> List UsageShape -> List Request
+auto-unbox-mult-requests word-bits ds layouts unpacks datas shapes =
+  case mult-type-owners ds of
+    [] -> layouts
+    mults -> auto-unbox-mult-go word-bits ds mults layouts unpacks datas shapes
+
 auto-niche-candidates: List Decl -> List Request -> List CoreData -> List String -> List String -> List String
 auto-niche-candidates ds layouts datas exported unpacks = case ds of
   [] -> []
@@ -1347,9 +1385,10 @@ check-layouts word-bits ds datas shapes st = check-layouts-for word-bits ds data
 
 check-layouts-for: Nat -> List Decl -> List CoreData -> List UsageShape -> Store -> (List CoreData, Store)
 check-layouts-for word-bits ds datas shapes st =
-  let layouts = requests ds
+  let layouts0 = requests ds
       exported = source-exported-symbols ds []
       unpacks = unpack-owners ds
+      layouts = auto-unbox-mult-requests word-bits ds layouts0 unpacks datas shapes
       autos = auto-niche-candidates ds layouts datas exported unpacks
   in case (layouts, autos) of
     ([], []) -> (datas, st)

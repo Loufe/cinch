@@ -3536,6 +3536,22 @@ fn finalize_fn(
     };
     let body = lower(&body, cx);
     cx.finish()?;
+    {
+        let mut tu = std::collections::BTreeSet::new();
+        for (new_l, orig_l) in &cx.orig {
+            if let Some(ty) = cx.ck.local_tys.get(orig_l) {
+                if cx.ck.is_unique_ty(ty) {
+                    if new_l.0 < params.len() && !meta.unique_params.contains(&new_l.0) {
+                        meta.unique_params.push(new_l.0);
+                    }
+                    tu.insert(new_l.0);
+                }
+            }
+        }
+        if !tu.is_empty() {
+            cx.ck.type_unique_locals_acc.borrow_mut().insert(id.0.to_string(), tu);
+        }
+    }
     if let Some((def_sp, ref tree)) = span_tree {
         let mut per_eid = Vec::new();
         flatten_spans_for_core_facts(&body, Some(tree), def_sp, &mut per_eid);
@@ -4910,6 +4926,89 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         cx.refuse(format!(
                             "unboxed value type cannot occupy uniform-word runtime container ({what}; `Boxed` required) — wrap it explicitly in `Box`"
                         ));
+                    }
+                }
+            }
+            if let Some(elem_ty) = tys.first() {
+                if matches!(v.first(), Some(Class::Obj | Class::TObj)) && cx.ck.is_deep_unique_ty(elem_ty) {
+                    let is_rt_chan_new = cx
+                        .ck
+                        .fns
+                        .iter()
+                        .find(|f| f.id == *g)
+                        .and_then(|f| f.prim)
+                        .is_some_and(|p| matches!(p, PrimOp::Channel { op: crate::sync_prim::ChannelOp::New, .. }));
+                    if is_rt_chan_new {
+                        let unit_name = format!("$channelNewUnique${:?}", v[0]);
+                        let uid = GlobalId(unit_name.into());
+                        let mut extra = cx.extra_fns.borrow_mut();
+                        if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
+                            let prim = PrimOp::Channel {
+                                op: crate::sync_prim::ChannelOp::NewUnique,
+                                classes: [v[0], Class::Raw],
+                            };
+                            extra.push(FnDef {
+                                id: uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body: C::App(Box::new(C::Prim(prim)), vec![C::Var(LocalId(0))]),
+                                prim: Some(prim),
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        return C::Global(uid, Vec::new());
+                    }
+                    if g.0.as_str() == "effect/channel.channel-new" {
+                        let unit_name = format!("$stdlibChannelNewUnique${:?}", v[0]);
+                        let uid = GlobalId(unit_name.into());
+                        let mut extra = cx.extra_fns.borrow_mut();
+                        if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
+                            let prim = PrimOp::Channel {
+                                op: crate::sync_prim::ChannelOp::NewUnique,
+                                classes: [v[0], Class::Raw],
+                            };
+                            let prim_uid = GlobalId(format!("$channelNewUniquePrim${:?}", v[0]).into());
+                            extra.push(FnDef {
+                                id: prim_uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body: C::App(Box::new(C::Prim(prim)), vec![C::Var(LocalId(0))]),
+                                prim: Some(prim),
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                            let to_i64 = GlobalId("effect/channel.u64-to-rt-i64".into());
+                            let mk_chan = GlobalId("effect/channel.MkChannel".into());
+                            let i64_cap = C::App(Box::new(C::Global(to_i64, Vec::new())), vec![C::Var(LocalId(0))]);
+                            let cell = C::App(Box::new(C::Global(prim_uid, Vec::new())), vec![i64_cap]);
+                            let body = C::App(Box::new(C::Ctor(mk_chan, vec![v[0]])), vec![C::Var(LocalId(0)), cell]);
+                            extra.push(FnDef {
+                                id: uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body,
+                                prim: None,
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        return C::Global(uid, Vec::new());
                     }
                 }
             }
@@ -8283,6 +8382,20 @@ struct Checker {
     /// design, section 2): a record of delayed observations, built only by
     /// its observed construction form and eliminated only by observation.
     codata_types: HashSet<(String, String)>,
+    /// Declared base multiplicity (`%1` or `%aff`) of nominal types by `(module, type name)`.
+    type_mults: HashMap<(String, String), Mult>,
+    /// Modules declaring at least one `opaque data`, whose default export surface hides private constructors.
+    opaque_data_modules: HashSet<String>,
+    /// Module-private constructors introduced by `opaque data`, keyed by `(module, ctor_name)`.
+    opaque_data_ctors: HashSet<(String, String)>,
+    /// Monomorphic single-constructor `%1`/`%aff` wrappers eligible for automatic headerless unboxing.
+    auto_unbox_candidates: Vec<(String, String, ast::Span)>,
+    /// Per lowered unit, local IDs whose static type is `%1` or `%aff`.
+    #[snap(skip)]
+    type_unique_locals_acc: RefCell< std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> >,
+    /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
+    #[snap(skip)]
+    deep_unique_spawn_closures_acc: RefCell<std::collections::BTreeSet<String>>,
     /// Effect operations by `(module, name)`, for the dispatch gate.
     effect_ops: HashMap<(String, String), ()>,
     /// Continuation closures currently being elaborated (usage counting).
@@ -9428,6 +9541,12 @@ impl Checker {
             family_instances_emitted: HashSet::new(),
             effect_bindings: HashMap::new(),
             codata_types: HashSet::new(),
+            type_mults: HashMap::new(),
+            opaque_data_modules: HashSet::new(),
+            opaque_data_ctors: HashSet::new(),
+            auto_unbox_candidates: Vec::new(),
+            type_unique_locals_acc: RefCell::new(Default::default()),
+            deep_unique_spawn_closures_acc: RefCell::new(Default::default()),
             effect_ops: HashMap::new(),
             conts: Vec::new(),
             cont_depth: 0,
@@ -13851,6 +13970,14 @@ impl Checker {
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(T, HashMap<LocalId, UseNode>)> {
         let first_local = self.next_local;
+        self.isolate_from(first_local, f)
+    }
+
+    fn isolate_from<T>(
+        &mut self,
+        first_local: usize,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, HashMap<LocalId, UseNode>)> {
         let saved_cancel = self.branch_has_cancel_checkpoint;
         let saved = std::mem::take(&mut self.uses);
         self.uses_stack.push(saved);
@@ -13919,12 +14046,32 @@ impl Checker {
             // its annotation says (concurrency specification, section 2):
             // its multiplicity cannot be relaxed to dropping.
             let handle = ob.mult != Some(Mult::Zero) && crate::types::mentions_task(&t);
+            let intrinsic = if ob.mult == Some(Mult::Zero) {
+                Mult::Zero
+            } else {
+                self.type_mult(&t)
+            };
+            if let Some(explicit) = ob.mult {
+                if !matches!(explicit, Mult::Zero | Mult::Flex)
+                    && !explicit.at_least_as_strict_as(intrinsic)
+                {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "multiplicity {explicit} cannot weaken {} type `{t}` (intrinsic multiplicity is {intrinsic})",
+                            if intrinsic == Mult::One { "linear" } else { "affine" },
+                        ),
+                    ));
+                }
+            }
             let mult = if handle {
                 Mult::One
             } else {
                 match ob.mult {
-                    Some(m) if m != Mult::Flex => m,
-                    _ => default_mult(&t),
+                    Some(m) if m != Mult::Flex => {
+                        if m == Mult::Zero { Mult::Zero } else { m.join_runtime(intrinsic) }
+                    }
+                    _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
             match mult {
@@ -13960,6 +14107,9 @@ impl Checker {
                             },
                         ));
                     }
+                    if let Some(node) = self.uses.get(l) {
+                        self.check_record_linear_fields(node, &t, &ob.name, ob.span)?;
+                    }
                 }
                 Mult::Aff => {
                     if c.max > 1 {
@@ -13973,6 +14123,67 @@ impl Checker {
                         ));
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn check_record_linear_fields(
+        &self,
+        node: &UseNode,
+        ty: &Ty,
+        path_label: &str,
+        span: ast::Span,
+    ) -> Result<()> {
+        if !(node.occ == Count::ZERO && !node.kids.is_empty()) {
+            return Ok(());
+        }
+        let mut cur = self.uni.zonk(ty);
+        while let Ty::Via(inner, _) = cur {
+            cur = self.uni.zonk(&inner);
+        }
+        if let Some(rv) = self.refine_view(&cur) {
+            if let Some(base) = rv.base {
+                cur = self.uni.zonk(&base);
+            }
+        }
+        let Ty::Adt(name, args) = &cur else {
+            return Ok(());
+        };
+        let Ok(info) = self.lookup_known_type(name) else {
+            return Ok(());
+        };
+        let (Some(field_names), [(cname, _)]) = (&info.fields, info.ctors.as_slice()) else {
+            return Ok(());
+        };
+        let Ok(ctor) = self.ctor_of_type(&info, cname) else {
+            return Ok(());
+        };
+        let Ok(parts) = self.ctor_parts(&ctor, args) else {
+            return Ok(());
+        };
+        for (idx, (_, fty, erased)) in parts.fields.iter().enumerate() {
+            if *erased || self.type_mult(fty) != Mult::One {
+                continue;
+            }
+            let Some(fname) = field_names.get(idx) else {
+                continue;
+            };
+            let kid_opt = node.kids.iter().find(|(k, _)| k == fname).map(|(_, v)| v);
+            let kc = kid_opt.map(|k| k.consumptions()).unwrap_or(Count::ZERO);
+            let full = format!("{path_label}.{fname}");
+            if kc.min != 1 || kc.max != 1 {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "multiplicity %1: linear field `{full}` must be used exactly once on every path, but is {}",
+                        kc.describe()
+                    ),
+                ));
+            }
+            if let Some(kid) = kid_opt {
+                self.check_record_linear_fields(kid, fty, &full, span)?;
             }
         }
         Ok(())
@@ -14326,9 +14537,20 @@ impl Checker {
         }
     }
 
-    /// A parameter position that may receive a task handle must consume
-    /// it exactly once (concurrency specification, section 2): a sink
-    /// that could drop the handle would silently detach execution.
+    pub(crate) fn ecore_head_is_ctor(mut e: &ECore) -> bool {
+        loop {
+            match e {
+                ECore::Ctor(..) => return true,
+                ECore::App(f, _) => e = f,
+                ECore::At(_, inner) | ECore::WithRepr { body: inner, .. } => e = inner,
+                _ => return false,
+            }
+        }
+    }
+
+    /// A parameter position that may receive a `%1` linear resource (or
+    /// `Task` handle) by value must declare `%1` explicitly so signatures
+    /// never silently consume linear resources.
     fn check_handle_param(&self, dom: &Ty, m: Mult, span: ast::Span) -> Result<()> {
         if matches!(m, Mult::One | Mult::Flex) {
             return Ok(());
@@ -14342,22 +14564,233 @@ impl Checker {
                 ),
             ));
         }
+        if self.type_mult(&t) == Mult::One {
+            return Err(Error::at(
+                span,
+                format!(
+                    "multiplicity %1: linear value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `%1`, or borrow with `Ref` / `Mut`)"
+                ),
+            ));
+        }
         Ok(())
     }
 
-    /// The effective multiplicity of a binder: its declared class, or the
-    /// type-directed default once the type is determined. A task handle
-    /// is always exactly-once (concurrency specification, section 2).
+    /// The effective multiplicity of a binder: its declared class joined with
+    /// the structural intrinsic multiplicity `type_mult(τ)`.
     fn effective_mult(&self, l: LocalId) -> Option<Mult> {
         let ob = self.obligations.get(&l)?;
         let t = self.uni.zonk(&ob.ty);
-        if crate::types::mentions_task(&t) {
-            return Some(Mult::One);
+        if ob.mult == Some(Mult::Zero) {
+            return Some(Mult::Zero);
         }
+        let intrinsic = self.type_mult(&t);
         Some(match ob.mult {
-            Some(m) if m != Mult::Flex => m,
-            _ => default_mult(&t),
+            Some(m) if m != Mult::Flex => m.join_runtime(intrinsic),
+            _ => intrinsic,
         })
+    }
+
+    /// Structural intrinsic runtime multiplicity `type_mult(τ)` over the
+    /// strictness lattice `%many < %aff < %1`.
+    pub(crate) fn type_mult(&self, ty: &Ty) -> Mult {
+        self.type_mult_walk(ty, &mut Vec::new(), 64)
+    }
+
+    #[crate::grows_stack]
+    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> Mult {
+        if fuel == 0 {
+            return default_mult(ty);
+        }
+        let ty = self.uni.zonk(ty);
+        if seen.contains(&ty) {
+            return Mult::Many;
+        }
+        match &ty {
+            Ty::Via(inner, _) => self.type_mult_walk(inner, seen, fuel - 1),
+            Ty::Thunk { .. } | Ty::Later { clock: Some(_), .. } => Mult::Many,
+            Ty::Later { clock: None, inner } => {
+                Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1))
+            }
+            Ty::Mut(_, _) | Ty::Ref(_, _) => Mult::Many,
+            Ty::Tuple(items) => items.iter().fold(Mult::Many, |acc, item| {
+                acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+            }),
+            Ty::Sigma { dom, cod, .. } => self
+                .type_mult_walk(dom, seen, fuel - 1)
+                .join_runtime(self.type_mult_walk(cod, seen, fuel - 1)),
+            Ty::Adt(name, args) => {
+                if name == "Task" {
+                    return Mult::One;
+                }
+                if matches!(
+                    name.as_str(),
+                    "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "AtomicCell" | "SelectCell" | "Scope"
+                ) {
+                    return Mult::Many;
+                }
+                if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
+                    return args.iter().fold(Mult::Many, |acc, arg| {
+                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                    });
+                }
+                let Ok(info) = self.lookup_known_type(name) else {
+                    return args.iter().fold(default_mult(&ty), |acc, arg| {
+                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                    });
+                };
+                let mut m = self
+                    .type_mults
+                    .get(&(info.module.clone(), info.name.clone()))
+                    .copied()
+                    .unwrap_or(if info.name == "Task" { Mult::One } else { Mult::Many });
+                if let Some(r) = &info.refine {
+                    let map: HashMap<String, Ty> = r
+                        .params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    let base = Self::subst_ty(&r.base, &map);
+                    seen.push(ty.clone());
+                    let inner = self.type_mult_walk(&base, seen, fuel - 1);
+                    seen.pop();
+                    return m.join_runtime(inner);
+                }
+                if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
+                    || info.ctors.is_empty()
+                {
+                    for (i, arg) in args.iter().enumerate() {
+                        if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
+                            m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
+                        }
+                    }
+                    return m;
+                }
+                seen.push(ty.clone());
+                for (cname, _) in &info.ctors {
+                    let Ok(ctor) = self.ctor_of_type(&info, cname) else { continue };
+                    let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
+                    for (_, field, erased) in &parts.fields {
+                        if !*erased {
+                            m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
+                            if m == Mult::One {
+                                seen.pop();
+                                return Mult::One;
+                            }
+                        }
+                    }
+                }
+                seen.pop();
+                m
+            }
+            _ => {
+                if crate::types::mentions_task(&ty) {
+                    Mult::One
+                } else {
+                    Mult::Many
+                }
+            }
+        }
+    }
+
+    /// True when values of `ty` are statically unique (`%1` or `%aff`) and
+    /// never shared across Perceus aliases.
+    pub(crate) fn is_unique_ty(&self, ty: &Ty) -> bool {
+        let ty = self.uni.zonk(ty);
+        !matches!(ty, Ty::Thunk { .. } | Ty::Later { .. } | Ty::Ref(..) | Ty::Mut(..))
+            && matches!(self.type_mult(&ty), Mult::One | Mult::Aff)
+    }
+
+    /// True when `ty` is `DeepUnique` (§7): statically unique (`%1` or `%aff`)
+    /// AND transitively free of any `%many` heap-allocated `Obj`/`TObj` fields,
+    /// so cross-task transfers can bypass `cinch_mark_mt` completely.
+    pub(crate) fn is_deep_unique_ty(&self, ty: &Ty) -> bool {
+        let ty = self.uni.zonk(ty);
+        self.is_unique_ty(&ty) && self.deep_unique_subfields_ok(&ty, &mut Vec::new(), 64)
+    }
+
+    #[crate::grows_stack]
+    fn deep_unique_subfields_ok(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> bool {
+        if fuel == 0 {
+            return false;
+        }
+        let ty = self.uni.zonk(ty);
+        if seen.contains(&ty) {
+            return true;
+        }
+        match &ty {
+            Ty::Via(inner, _) => self.deep_unique_subfields_ok(inner, seen, fuel - 1),
+            Ty::Int | Ty::Nat => false, // arbitrary-precision limbs may be heap `TObj`
+            Ty::Bool | Ty::Unit | Ty::Sym | Ty::Prim(_) | Ty::Ptr { .. } | Ty::Region(_)
+            | Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) | Ty::Row(_) => true,
+            Ty::Tuple(items) => {
+                self.is_unique_ty(&ty)
+                    && items.iter().all(|i| self.deep_unique_subfields_ok(i, seen, fuel - 1))
+            }
+            Ty::Sigma { dom, cod, .. } => {
+                self.is_unique_ty(&ty)
+                    && self.deep_unique_subfields_ok(dom, seen, fuel - 1)
+                    && self.deep_unique_subfields_ok(cod, seen, fuel - 1)
+            }
+            Ty::Adt(name, args) => {
+                if name == "Task" {
+                    return false;
+                }
+                let Ok(info) = self.lookup_known_type(name) else {
+                    return false;
+                };
+                if let Some(r) = &info.refine {
+                    let map: HashMap<String, Ty> = r
+                        .params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    let base = Self::subst_ty(&r.base, &map);
+                    return self.deep_unique_subfields_ok(&base, seen, fuel - 1);
+                }
+                // Check if this ADT is an unboxed scalar/value or a unique nominal:
+                let key = (info.module.clone(), info.name.clone());
+                let unboxed_word = info.ctors.len() == 1
+                    && self.unboxed_ctors.contains_key(&fn_id(&info.module, &info.ctors[0].0));
+                if !unboxed_word && !self.is_unique_ty(&ty) {
+                    // A `%many` ADT is only allowed inside a `DeepUnique` subgraph if
+                    // every constructor is nullary (immediate odd tag, zero heap blocks)
+                    // or it is an unboxed scalar wrapper.
+                    let all_nullary = !info.ctors.is_empty()
+                        && info.ctors.iter().all(|(cn, _)| {
+                            self.ctor_of_type(&info, cn)
+                                .ok()
+                                .and_then(|c| self.ctor_parts(&c, args).ok())
+                                .is_some_and(|p| p.fields.iter().all(|(_, _, er)| *er))
+                        });
+                    return all_nullary;
+                }
+                if self.codata_types.contains(&key) || info.ctors.is_empty() {
+                    return info.opaque && args.is_empty() && matches!(self.type_mults.get(&key), Some(Mult::One | Mult::Aff));
+                }
+                seen.push(ty.clone());
+                for (cname, _) in &info.ctors {
+                    let Ok(ctor) = self.ctor_of_type(&info, cname) else {
+                        seen.pop();
+                        return false;
+                    };
+                    let Ok(parts) = self.ctor_parts(&ctor, args) else {
+                        seen.pop();
+                        return false;
+                    };
+                    for (_, field, erased) in &parts.fields {
+                        if !*erased && !self.deep_unique_subfields_ok(field, seen, fuel - 1) {
+                            seen.pop();
+                            return false;
+                        }
+                    }
+                }
+                seen.pop();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Can a value retain a closure whose captured regions are absent
@@ -14519,9 +14952,20 @@ impl Checker {
                 // is reached from both sides whether the handle is shared
                 // or moved (another copy of it may stay behind), so both
                 // need the value's type to be safe to share.
-                if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "AtomicCell" | "SelectCell") {
+                if name == "ChannelCell" {
+                    return usage == StructuralUsage::Copy
+                        || args.iter().all(|a| {
+                            self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Share)
+                                || (self.is_unique_ty(a)
+                                    && self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Transfer))
+                        });
+                }
+                if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "AtomicCell" | "SelectCell") {
                     return usage == StructuralUsage::Copy
                         || args.iter().all(|a| self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Share));
+                }
+                if name == "Task" && !transferring {
+                    return false;
                 }
                 if seen.iter().any(|(n, a)| n == name && a == args) {
                     return true;
@@ -14531,6 +14975,14 @@ impl Checker {
                     Ok(i) => i,
                     Err(_) => return transferring,
                 };
+                if !transferring
+                    && matches!(
+                        self.type_mults.get(&(info.module.clone(), info.name.clone())),
+                        Some(Mult::One | Mult::Aff)
+                    )
+                {
+                    return false;
+                }
                 // `data/string.String` wraps a module-private immutable `Bytes`
                 // buffer (`StrBuf: Bytes -> String`): no operation mutates it,
                 // so it is `Share` (design/parallel-evaluation.md section 2.4).
@@ -16036,12 +16488,16 @@ impl Checker {
     }
 
     fn lookup_value(&self, module: Option<&str>, name: &str) -> Result<ValueInfo> {
+        let visible_here = |v: &ValueInfo| -> bool {
+            v.module == self.current_module
+                || !self.opaque_data_ctors.contains(&(v.module.clone(), v.name.clone()))
+        };
         if let Some(m) = module {
             for (dm, dn) in self.scope_qual_candidates(m, name) {
                 if let Some(v) = self
                     .values
                     .get(&dn)
-                    .and_then(|vs| vs.iter().find(|v| v.module == dm))
+                    .and_then(|vs| vs.iter().find(|v| v.module == dm && visible_here(v)))
                 {
                     return Ok(v.clone());
                 }
@@ -16052,6 +16508,7 @@ impl Checker {
             return self
                 .qualified
                 .get(&(m.to_string(), name.to_string()))
+                .filter(|v| visible_here(v))
                 .cloned()
                 .ok_or_else(|| Error::plain(format!("unknown name {m}/{name}")));
         }
@@ -16059,7 +16516,7 @@ impl Checker {
             if let Some(v) = self
                 .values
                 .get(&dn)
-                .and_then(|vs| vs.iter().find(|v| v.module == dm))
+                .and_then(|vs| vs.iter().find(|v| v.module == dm && visible_here(v)))
             {
                 return Ok(v.clone());
             }
@@ -18584,11 +19041,32 @@ impl Checker {
     /// semantics (laziness and reclamation specification, section 2): a
     /// `Later` value is consumed by `force` and may not be bound `%many`,
     /// which would make it a duplicable thunk in disguise.
-    fn check_later_mult(&self, arg_ty: &Ty, m: Mult, span: ast::Span) -> Result<()> {
+    fn check_later_mult(&self, arg_ty: &Ty, explicit: bool, m: Mult, span: ast::Span) -> Result<()> {
         if matches!(arg_ty, Ty::Later { .. }) && m == Mult::Many {
             return Err(Error::at(
                 span,
                 "a Later-typed parameter must be used at most once: %many would give Later unrestricted-thunk semantics, which the laziness specification forbids (annotate %aff or %1)",
+            ));
+        }
+        if matches!(arg_ty, Ty::Prp(_) | Ty::Sort(_)) || m == Mult::Zero {
+            return Ok(());
+        }
+        let intrinsic = self.type_mult(arg_ty);
+        if !explicit && intrinsic == Mult::One && !crate::types::mentions_task(arg_ty) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "parameter of linear (%1) type `{arg_ty}` must be annotated `%1` (`{arg_ty} %1 -> ...`), or borrowed with `Ref` / `Mut`"
+                ),
+            ));
+        }
+        if explicit && !m.at_least_as_strict_as(intrinsic) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "parameter of {} ({intrinsic}) type `{arg_ty}` cannot be annotated `{m}`",
+                    if intrinsic == Mult::One { "linear" } else { "affine" }
+                ),
             ));
         }
         Ok(())
@@ -23230,9 +23708,18 @@ impl Checker {
                 let m = match mult {
                     Some(n) => Mult::parse(&n.text)
                         .ok_or_else(|| Error::at(n.span, format!("unknown multiplicity {}", n.text)))?,
-                    None => default_mult(&arg_ty),
+                    None => {
+                        let tm = self.type_mult(&arg_ty);
+                        if tm == Mult::Aff {
+                            Mult::Aff
+                        } else if crate::types::mentions_task(&arg_ty) {
+                            Mult::One
+                        } else {
+                            default_mult(&arg_ty)
+                        }
+                    }
                 };
-                self.check_later_mult(&arg_ty, m, *span)?;
+                self.check_later_mult(&arg_ty, mult.is_some(), m, *span)?;
                 let (eff, res_inner) = match res.as_ref() {
                     ast::Type::Comp(e, inner, _) => (self.conv_row(e, vars)?, inner.as_ref()),
                     other => (EffRow::pure(), other),
@@ -23406,9 +23893,18 @@ impl Checker {
                     Some(n) => Mult::parse(&n.text).ok_or_else(|| {
                         Error::at(n.span, format!("unknown multiplicity {}", n.text))
                     })?,
-                    None => default_mult(&dom),
+                    None => {
+                        let tm = self.type_mult(&dom);
+                        if tm == Mult::Aff {
+                            Mult::Aff
+                        } else if crate::types::mentions_task(&dom) {
+                            Mult::One
+                        } else {
+                            default_mult(&dom)
+                        }
+                    }
                 };
-                self.check_later_mult(&dom, m, *span)?;
+                self.check_later_mult(&dom, mult.is_some(), m, *span)?;
                 if vars.contains(&name.text) {
                     return Err(Error::at(name.span, format!("duplicate binder {}", name.text)));
                 }

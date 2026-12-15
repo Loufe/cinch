@@ -104,6 +104,7 @@ fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
             ownership: None,
             capability: false,
             share: false,
+            mult: None,
             open_scope: None,
             name: "Box".into(), identity: identity.clone(),
             params: parameters.iter().map(|p| p.name.clone()).collect(), parameters: parameters.clone(),

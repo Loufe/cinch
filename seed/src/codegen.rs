@@ -674,6 +674,7 @@ fn emit_module_cow(
         && matches!(profile.arch.as_str(), "x86_64" | "aarch64");
     let tail_groups = OnceCell::new();
     let mut reg = Registry::build(program, (profile.word_size / 8) as usize, tail_conv, &tail_groups)?;
+    reg.coop_tasks = cx.coop_tasks;
     // An apply stub's prefix data holds the tail twin's address as an
     // absolute integer, and Mach-O cannot encode an absolute address in a
     // code section: the assembler emits it as a text relocation, which the
@@ -1152,6 +1153,7 @@ fn emit_module_cow(
         "declare i64 @cinch_scope_open()",
         "declare i64 @cinch_scope_close(i64)",
         "declare i64 @cinch_task_spawn(i64, i64)",
+        "declare i64 @cinch_task_spawn_unique(i64, i64)",
         "declare i64 @cinch_task_join_all_or_cancel(i64, i64, i64, i64)",
         "declare i64 @cinch_task_poll_cancel()",
         "declare i64 @cinch_io_write(i64)",
@@ -1167,6 +1169,7 @@ fn emit_module_cow(
         "declare i64 @cinch_coop_scope_open()",
         "declare i64 @cinch_coop_scope_close(i64)",
         "declare i64 @cinch_coop_task_spawn(i64, i64)",
+        "declare i64 @cinch_coop_task_spawn_unique(i64, i64)",
         "declare i64 @cinch_coop_task_join_all_or_cancel(i64, i64, i64, i64)",
         "declare i64 @cinch_coop_task_poll_cancel()",
         "declare i64 @cinch_coop_io_sleep(i64)",
@@ -2345,6 +2348,10 @@ struct Registry {
     frame_receivers: BTreeSet<String>,
     /// Per unit, `Core::Release` block locals statically proven unique (`rc == 1`).
     unique_releases: BTreeMap<String, BTreeSet<usize>>,
+    /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
+    deep_unique_spawn_closures: BTreeSet<String>,
+    /// True when targeting the single-threaded cooperative task backend (Wasm).
+    coop_tasks: bool,
     /// External units imported from `.cpk` package objects without local definitions.
     external_units: HashSet<String>,
     /// True when emitting a linkable object file whose callers live outside
@@ -2892,6 +2899,7 @@ impl Registry {
         reg.frame_received = !p.stack.receives_frame.is_empty();
         reg.frame_receivers = p.stack.receives_frame.clone();
         reg.unique_releases = p.unique_releases.clone();
+        reg.deep_unique_spawn_closures = p.deep_unique_spawn_closures.clone();
         let mut fn_definitions: HashMap<&str, &FnDef> = HashMap::new();
         for f in &p.fns {
             if fn_definitions.insert(f.id.0.as_str(), f).is_some() {
@@ -14008,6 +14016,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         case_ctors: HashMap::new(),
         token_ctors: HashMap::new(),
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
+        deep_unique_lam_locals: HashSet::new(),
         trmc: None,
     };
     for i in 0..f.arity() {
@@ -14453,6 +14462,8 @@ struct CoreEmitter<'a, 'b> {
     token_ctors: HashMap<LocalId, (usize, Vec<Class>)>,
     /// Locals statically known to hold an immortal nullary-enum static block.
     immortal: HashSet<LocalId>,
+    /// Locals bound to a `DeepUnique`-capture `spawn` closure (`Core::Lam`).
+    deep_unique_lam_locals: HashSet<LocalId>,
     /// Destination-passing Tail Recursion Modulo Cons (TRMC) state:
     /// `(root_slot :: alloca i64, hole_slot :: alloca ptr)`.
     trmc: Option<(String, String)>,
@@ -15562,6 +15573,17 @@ impl CoreEmitter<'_, '_> {
         }
         let slot = self.slot(x);
         self.b.line(&format!("store {ty} {v}, ptr {slot}"));
+        match e {
+            Core::Lam { fn_id, .. }
+                if self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str()) =>
+            {
+                self.deep_unique_lam_locals.insert(x);
+            }
+            Core::Var(y) if self.deep_unique_lam_locals.contains(y) => {
+                self.deep_unique_lam_locals.insert(x);
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -16921,6 +16943,23 @@ impl CoreEmitter<'_, '_> {
         }
         if let Core::Prim(op @ (PrimOp::ViewProxyNew { .. } | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. })) = f {
             return self.emit_view_proxy_op(*op, args);
+        }
+        let is_spawn_op = matches!(f, Core::Prim(PrimOp::Conc(ConcOp::Spawn)))
+            || matches!(f, Core::Global(gid, _) if gid.0.as_str() == "cinch.runtime.spawn");
+        if is_spawn_op && args.len() == 2 {
+            let is_deep_unique_clos = match &args[1] {
+                Core::Lam { fn_id, .. } => {
+                    self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str())
+                }
+                Core::Var(x) => self.deep_unique_lam_locals.contains(x),
+                _ => false,
+            };
+            if is_deep_unique_clos {
+                let scope = self.emit_expr(&args[0])?;
+                let clos = self.emit_expr(&args[1])?;
+                let sym = task_runtime_symbol(self.reg.coop_tasks, "task_spawn_unique");
+                return Ok(rt_call(self.b, &sym, &[format!("i64 {scope}"), format!("i64 {clos}")]));
+            }
         }
         // A saturated zero-field constructor application is the block, not a
         // call to the constructor's unit. The saturation test is exact: a

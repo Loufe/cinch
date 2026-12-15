@@ -70,7 +70,7 @@ fn next_select_start(n: usize) -> usize {
     })
 }
 
-/// One owned ABI word with its scan format (`SCAN_RAW`, `SCAN_OBJ`, `SCAN_TOBJ`).
+/// One owned ABI word with its scan format (`SCAN_RAW`, `SCAN_OBJ`, `SCAN_TOBJ`, `SCAN_UNIQUE`).
 /// Stored inside channels and select arms; `Drop` releases counted values.
 struct Value {
     word: i64,
@@ -79,7 +79,10 @@ struct Value {
 
 impl Value {
     unsafe fn owned(word: i64, format: i64) -> Self {
-        if format != block::SCAN_RAW as i64 && rc::reclaiming() {
+        if format != block::SCAN_RAW as i64
+            && format != block::SCAN_UNIQUE as i64
+            && rc::reclaiming()
+        {
             unsafe { rc::cinch_mark_mt(word) };
         }
         Self { word, format }
@@ -479,7 +482,7 @@ fn wait_for_token(token: &SelectToken, mode: i64, deadline: Option<Instant>) -> 
 /// and payload scan code `format`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_channel_new(capacity: i64, format: i64) -> i64 {
-    if !(block::SCAN_RAW as i64..=block::SCAN_TOBJ as i64).contains(&format) {
+    if !(block::SCAN_RAW as i64..=block::SCAN_UNIQUE as i64).contains(&format) {
         abi::panic_exit(b"compiler bug: invalid Channel value format");
     }
     let cap = if capacity <= 0 { 0 } else { capacity as usize };

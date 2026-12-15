@@ -278,7 +278,7 @@ pub fn configured() -> Result<Option<Frontend>, String> {
 
 fn validate_interfaces(path: &Path) -> Result<BTreeSet<String>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read external interfaces: {e}"))?;
-    if bytes.starts_with(b"CINCHPK1") {
+    if bytes.starts_with(b"CINCHPK1") || bytes.starts_with(b"CINCHPK4") {
         let names = packed_interface_names(&bytes).ok_or("invalid external packed interface directory")?;
         validate_base_module_names(names.iter().copied())?;
         return Ok(names.into_iter().map(str::to_owned).collect());

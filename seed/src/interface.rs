@@ -656,6 +656,8 @@ pub struct TypeExport {
     /// True when the compiler structurally proved the type is `Share` (all
     /// constructor fields are `Share` across its transitive type closure).
     pub share: bool,
+    /// Intrinsic declared base multiplicity (`Some("%1" | "%aff")`, `None` for `%many`).
+    pub mult: Option<String>,
     /// M1.3c Area 4: `Some("Local" | "Package" | "World")` when declared via `open data`.
     pub open_scope: Option<String>,
 }
@@ -1635,6 +1637,11 @@ impl Iface {
                             row.insert("share".into(), JsonValue::Bool(true));
                         }
                     }
+                    if let (JsonValue::Obj(row), Some(m)) = (&mut value, &t.mult) {
+                        if m == "%1" || m == "%aff" {
+                            row.insert("mult".into(), m.into());
+                        }
+                    }
                     if let (JsonValue::Obj(row), Some(os)) = (&mut value, &t.open_scope) {
                         row.insert("open_scope".into(), os.into());
                     }
@@ -2160,6 +2167,16 @@ impl Iface {
                 share: match o.get("share") {
                     Some(v) => v.as_bool()?,
                     None => false,
+                },
+                mult: match o.get("mult") {
+                    Some(JsonValue::Null) | None => None,
+                    Some(v) => {
+                        let s = v.as_str()?;
+                        if !matches!(s, "%1" | "%aff" | "%many") {
+                            return Err(ParseError("invalid type multiplicity".into()));
+                        }
+                        if s == "%many" { None } else { Some(s.to_string()) }
+                    }
                 },
                 open_scope: match o.get("open_scope") {
                     Some(JsonValue::Null) | None => None,
@@ -4182,6 +4199,7 @@ mod tests {
             ownership: None,
             capability: false,
             share: false,
+            mult: None,
             open_scope: None,
             name: "Tree".into(),
             identity: "Main.Tree".into(),
@@ -4400,6 +4418,7 @@ mod tests {
             refinement: None,
             capability: false,
             share: true,
+            mult: None,
             open_scope: None,
         });
         let text = iface.to_json();
@@ -4432,6 +4451,7 @@ mod tests {
             kind: "data".into(), ctors: vec![], ownership: Some(proof), fields: vec![], exposure: "full".into(), refinement: None,
             capability: false,
             share: false,
+            mult: None,
             open_scope: None,
         });
         let text = iface.to_json();

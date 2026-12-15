@@ -27,8 +27,8 @@ import cinch/parse/pattern (expect-word-t, parse-value-name, record-field-label)
 import cinch/parse/expr (at-boundary)
 import text/scan (string-strip)
 
-export parse-codata, parse-data-decl, parse-extend, parse-open-data, parse-opaque
-export parse-pipe-ctors, parse-refinement-decl, parse-type-alias
+export parse-codata, parse-data-decl, parse-extend, parse-open-data, parse-opaque, parse-opaque-data-decl
+export parse-optional-type-mult, parse-pipe-ctors, parse-refinement-decl, parse-type-alias
 
 -- ------------------------------------------------------------------
 -- Shared helpers.
@@ -244,23 +244,66 @@ is-close-tok: Token -> Bool
 is-close-tok k = is-punct-t k ")" || is-punct-t k "]" || is-punct-t k "}"
 
 -- ------------------------------------------------------------------
--- `data`.
+-- `data` and `opaque data`.
 -- ------------------------------------------------------------------
 
--- `data Name params [: Kind] [deriving (...)] = Ctor { fields }
--- [deriving ...]`, `= { fields }`, `| C ...`, or empty. The three bodies
--- are one declaration form in this surface; the record body's optional
--- constructor name distinguishes `= Ctor { ... }` from `= { ... }`.
-parse-data-decl: Span -> List LToken -> Bytes -> Ps Decl
-parse-data-decl sp toks src = case parse-ctor-name toks of
-  POk name rest1 -> case parse-params rest1 src [] of
-    POk params rest2 -> case parse-kind-annotation rest2 src of
-      POk _kind rest3 -> case parse-deriving-clauses rest3 [] of
-        POk pre-derives rest4 -> data-body sp name params pre-derives rest4 src
+parse-optional-type-mult: List LToken -> (Option String, List LToken)
+parse-optional-type-mult toks = case toks of
+  t : rest -> case lt-token t of
+    TPunct p | p == "%0" || p == "%1" || p == "%aff" || p == "%many" -> (Some p, rest)
+    _ -> (None, toks)
+  [] -> (None, [])
+
+is-prop-kind-ann: Option TypeExpr -> Bool
+is-prop-kind-ann kopt = case kopt of
+  Some (TName _ "Prop") -> True
+  _ -> False
+
+decl-ctor-names: Decl -> List String
+decl-ctor-names d = case d of
+  DData _ _ _ ctors -> map fst ctors
+  DRecord _ name _ _ -> [name]
+  DGeneratedGroup _ _ _ inner -> decl-ctor-names inner
+  DDecl _ first _ -> decl-ctor-names first
+  _ -> []
+
+attach-data-sidecars: Span -> String -> Option String -> Option TypeExpr -> Bool -> Decl -> Decl
+attach-data-sidecars sp name mult-opt kind-opt is-opaque primary =
+  if (case mult-opt of Some "%0" -> True; _ -> False) then
+    DUnmodeled sp "runtime `data` declarations cannot have erased multiplicity `%0`; use `prop` for erased compile-time propositions"
+  else if is-prop-kind-ann kind-opt && (case mult-opt of Some "%1" -> True; Some "%aff" -> True; _ -> False) then
+    DUnmodeled sp "a `Prop` data declaration is erased and cannot declare a runtime multiplicity (`%1` or `%aff`)"
+  else
+    let s1 = case mult-opt of
+          Some m | m == "%1" || m == "%aff" -> [DDataMult sp name m]
+          _ -> []
+        s2 = if is-opaque then [DOpaqueData sp name (decl-ctor-names primary)] else []
+    in case s1 <> s2 of
+      [] -> primary
+      extras -> decl-spine sp (primary : extras)
+
+-- `data [%1 | %aff | %many] Name params [: Kind] [deriving (...)] = Ctor { fields }
+-- [deriving ...]`, `= { fields }`, `| C ...`, or empty.
+parse-data-decl-mode: Bool -> Span -> List LToken -> Bytes -> Ps Decl
+parse-data-decl-mode is-opaque sp toks src =
+  let (mult-opt, toks0) = parse-optional-type-mult toks in
+  case parse-ctor-name toks0 of
+    POk name rest1 -> case parse-params rest1 src [] of
+      POk params rest2 -> case parse-kind-annotation rest2 src of
+        POk kind-opt rest3 -> case parse-deriving-clauses rest3 [] of
+          POk pre-derives rest4 -> case data-body sp name params pre-derives rest4 src of
+            POk primary tail -> POk (attach-data-sidecars sp name mult-opt kind-opt is-opaque primary) tail
+            PBad -> PBad
+          PBad -> PBad
         PBad -> PBad
       PBad -> PBad
     PBad -> PBad
-  PBad -> PBad
+
+parse-data-decl: Span -> List LToken -> Bytes -> Ps Decl
+parse-data-decl = parse-data-decl-mode False
+
+parse-opaque-data-decl: Span -> List LToken -> Bytes -> Ps Decl
+parse-opaque-data-decl = parse-data-decl-mode True
 
 -- `: Type` or `: Prop` after a declaration header: the result kind. The
 -- kind itself is checked later; the parser only consumes it.
@@ -410,18 +453,29 @@ parse-codata sp toks src = case parse-ctor-name toks of
     PBad -> PBad
   PBad -> PBad
 
--- `opaque type Name params: Kind`.
+-- `opaque type [%1 | %aff | %many] Name params: Kind` or `opaque data ...`.
 parse-opaque: Span -> List LToken -> Bytes -> Ps Decl
 parse-opaque sp toks src = case toks of
-  w : rest | is-word-t (lt-token w) "type" -> case parse-ctor-name rest of
-    POk name more -> case parse-params more src [] of
-      POk params after -> case after of
-        colon : input | is-colon-t (lt-token colon) -> case parse-type input src of
-          POk kind tail -> POk (DOpaque sp name params kind) tail
-          PBad -> PBad
-        other -> PBad
+  w : rest | is-word-t (lt-token w) "data" -> parse-opaque-data-decl sp rest src
+  w : rest | is-word-t (lt-token w) "type" ->
+    let (mult-opt, rest0) = parse-optional-type-mult rest in
+    case parse-ctor-name rest0 of
+      POk name more -> case parse-params more src [] of
+        POk params after -> case after of
+          colon : input | is-colon-t (lt-token colon) -> case parse-type input src of
+            POk kind tail ->
+              if (case mult-opt of Some "%0" -> True; _ -> False) then
+                POk (DUnmodeled sp "runtime `opaque type` declarations cannot have erased multiplicity `%0`; use `prop` for erased compile-time propositions") tail
+              else if is-prop-kind-ann (Some kind) && (case mult-opt of Some "%1" -> True; Some "%aff" -> True; _ -> False) then
+                POk (DUnmodeled sp "a `Prop` opaque type declaration is erased and cannot declare a runtime multiplicity (`%1` or `%aff`)") tail
+              else case mult-opt of
+                Some m | m == "%1" || m == "%aff" ->
+                  POk (decl-spine sp [DOpaque sp name params kind, DDataMult sp name m]) tail
+                _ -> POk (DOpaque sp name params kind) tail
+            PBad -> PBad
+          other -> PBad
+        PBad -> PBad
       PBad -> PBad
-    PBad -> PBad
   other -> PBad
   [] -> PBad
 

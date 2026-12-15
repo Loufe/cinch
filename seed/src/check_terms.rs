@@ -2681,7 +2681,7 @@ impl Checker {
                             } else if self.ev_writes.len() > writes_before_arg_call {
                                 callee_wrote = true;
                             }
-                            if !apply_erased {
+                            if !apply_erased && !Self::ecore_head_is_ctor(&core) {
                                 self.check_handle_param(&dom, m, a.span())?;
                             }
                             Ok((c, *dom, *cod, eff))
@@ -2721,6 +2721,9 @@ impl Checker {
                                 entry_writes.extend(self.ev_writes.drain(writes_before_arg_call..));
                             } else if self.ev_writes.len() > writes_before_arg_call {
                                 callee_wrote = true;
+                            }
+                            if !apply_erased && !Self::ecore_head_is_ctor(&core) {
+                                self.check_handle_param(&dom, mult, a.span())?;
                             }
                             let subst = reading.ok_or_else(|| Error::at(
                                 a.span(), "this argument has no index reading (this function's result type mentions its argument)",
@@ -20091,6 +20094,7 @@ impl Checker {
                         branch_weights.push(weights.clone());
                         continue;
                     }
+                    let arm_first_local = self.next_local;
                     let fields: Vec<LocalId> = (0..arity).map(|_| self.fresh_local()).collect();
                     if let ECore::Var(l) = &col0 {
                         for f in &fields {
@@ -20309,7 +20313,7 @@ impl Checker {
                             }
                         }
                     }
-                    let (core, m) = self.isolate(|s| {
+                    let (core, m) = self.isolate_from(arm_first_local, |s| {
                         s.compile_rows(
                             branch_rows,
                             branch_cols,
@@ -21008,9 +21012,18 @@ impl Checker {
         for (index, (column, ty)) in cols.iter().zip(types).enumerate() {
             let ECore::Var(local) = column else { continue };
             for row in &mut *rows {
-                if let ast::Pat::Var(name, _) = &row.pats[index] {
-                    let ty = self.uni.zonk(ty);
-                    self.bind_syntax_local(&mut row.env, name, *local, Scheme::mono(ty), None, name.span)?;
+                match &row.pats[index] {
+                    ast::Pat::Var(name, _) => {
+                        let ty = self.uni.zonk(ty);
+                        self.bind_syntax_local(&mut row.env, name, *local, Scheme::mono(ty), None, name.span)?;
+                    }
+                    ast::Pat::Wild(wspan) => {
+                        let ty = self.uni.zonk(ty);
+                        if !matches!(ty, Ty::Ref(..) | Ty::Mut(..)) && self.type_mult(&ty) == Mult::One {
+                            self.register_obligation(*local, "_", None, ty, *wspan);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -21335,6 +21348,17 @@ impl Checker {
                         // never through an import, and an abstractly
                         // exported type keeps its constructor at home.
                         self.ctor_export_gate(&v.module, last, span)?;
+                        if v.module != self.current_module
+                            && self.opaque_data_ctors.contains(&(v.module.clone(), last.to_string()))
+                        {
+                            return Err(Error::at(
+                                span,
+                                format!(
+                                    "constructor {} is not exported by {}",
+                                    last, v.module
+                                ),
+                            ));
+                        }
                         let mut v = v;
                         v.name = last.to_string();
                         self.check_symbol_not_hidden(&v.module, &v.name, "constructor", span)?;

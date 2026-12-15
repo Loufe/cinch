@@ -1807,6 +1807,14 @@ pub unsafe extern "C" fn cinch_task_spawn(scope: i64, closure: i64) -> i64 {
     scope.spawn(closure)
 }
 
+/// Spawn a body closure whose counted captures are all statically `DeepUnique`
+/// (`%1`/`%aff` with zero `%many` heap descendants), bypassing `cinch_mark_mt`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_task_spawn_unique(scope: i64, closure: i64) -> i64 {
+    let scope = unsafe { &*(scope as *const std::sync::Arc<crate::task::Scope>) };
+    scope.spawn_unique(closure)
+}
+
 /// `joinAllOrCancel` over the `n` handles at `handles`: wait for every
 /// member, then hand the results over as `crate::task::join_failed` and
 /// `crate::task::join_succeeded` describe (a negative return is a

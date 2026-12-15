@@ -6,6 +6,7 @@ import cinch/type (Requirement, Scheme, arrow-shape, borrow-regions, boxed-marke
 import cinch/promote (PromotedFn)
 import cinch/target (TargetProfile)
 import cinch/usage (UsageShape, usage-fields-for, usage-shape-closed, UsageConstructor, usage-constructor-claims, usage-constructor-key, usage-constructor-agrees)
+import cinch/typing/mult (declared-nominal-mult, structural-type-is-restricted, structural-type-is-unique-resource, structural-type-mult, usage-has-type-mults)
 import cinch/index
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CMemoScope, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CUse, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-closed, core-data-constructors, core-data-kind, core-data-name, core-data-params, core-effect-closed, core-effects, core-type, evidence-type, handler-kind, handler-operation-scheme, handler-parts, handler-resumption-count-for, mutable-borrow, recursive-function-ids, recursive-functions, runtime-term-children, scope-parameters, task-body-parts)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, copy-out-type, core-builtin-constructor-value, memo-demand-type, opening-value-types, scope-region-closed, task-parts, task-type, thunk-function-parts)
@@ -47,6 +48,7 @@ export type-is, typing-definition-contracts-closed, typing-fixed-array-elem, typ
 export typing-ptr-pointee, usage-detail, use-count, use-count-after, wf, with-copy-givens, with-share-givens, scoped-share
 export with-typing-core-sources, with-typing-promoted, with-typing-proof-lemmas, with-typing-type-families
 export data-is-structurally-share, append-typing-forwarders
+export alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-is-unique, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits
 
 data TypingContext = {
   kinds: KindIndex,
@@ -111,6 +113,14 @@ typing-definition-contracts-closed context definition = case context of
       (context-body-context context) (context-guarded-bodies context) effects (globals.definitions) definition
 context-task-forwarder: TypingContext -> String -> Bool
 context-task-forwarder context name = case context of TypingContext kinds globals effects datas forwarders usage copies families promoted lemmas dmap smap -> has name forwarders
+context-has-type-mults: TypingContext -> Bool
+context-has-type-mults context = usage-has-type-mults (context.usage)
+context-type-mult: TypingContext -> UType -> ArrowUsage
+context-type-mult context ty = structural-type-mult (context.data-map) (context.usage) [] 64 ty
+context-type-is-restricted: TypingContext -> UType -> Bool
+context-type-is-restricted context ty = structural-type-is-restricted (context.data-map) (context.usage) ty
+context-type-is-unique: TypingContext -> UType -> Bool
+context-type-is-unique context ty = structural-type-is-unique-resource (context.data-map) (context.usage) ty
 -- Only checked nominal Copy dictionaries introduce an assumption. Keep it
 -- lexical so another definition or the supplier of a with cannot use it.
 with-copy-givens: TypingContext -> List CoreGiven -> TypingContext
@@ -351,7 +361,10 @@ index-checked-usage: KindIndex -> List UsageShape -> HashMap String UsageShape -
 index-checked-usage kinds rows indexed = case rows of
   [] -> Some indexed
   first : rest -> let name = first.name in case hash-map-lookup name indexed of
-    None | usage-shape-closed kinds first -> index-checked-usage kinds rest (hash-map-insert name first indexed)
+    None | usage-shape-closed kinds first ->
+      let next0 = hash-map-insert name first indexed
+          next = if string-starts-with "#mult:" name then hash-map-insert "#mult" first next0 else next0
+      in index-checked-usage kinds rest next
     other -> None
 
 usage-schemes-closed: List UsageShape -> List CoreGlobal -> List CoreData -> Bool
@@ -676,12 +689,15 @@ copyable-tuple context seen fuel fields = case fields of
 #[diverges]
 copyable-data: TypingContext -> List UType -> Nat -> UType -> Bool
 copyable-data context seen fuel ty = if task-seen-type ty seen then True else case task-type-spine ty [] of
-  (UCon name kind, args) -> (case hash-map-lookup name (context.data-map) of
-    Some d -> (case core-data-constructors d of
-      [] -> copyable-usage context name args (ty : seen) fuel
-      constructors -> list-length args == list-length (core-data-params d)
-        && copyable-constructors context (ty : seen) fuel (task-actuals (core-data-params d) args) constructors)
-    None -> copyable-usage context name args (ty : seen) fuel)
+  (UCon name kind, args) ->
+    (case declared-nominal-mult (context.usage) name of
+      UsageMany -> (case hash-map-lookup name (context.data-map) of
+        Some d -> (case core-data-constructors d of
+          [] -> copyable-usage context name args (ty : seen) fuel
+          constructors -> list-length args == list-length (core-data-params d)
+            && copyable-constructors context (ty : seen) fuel (task-actuals (core-data-params d) args) constructors)
+        None -> copyable-usage context name args (ty : seen) fuel)
+      _ -> False)
   other -> False
 -- | Apply the ordinary Copy walk to hidden fields without making their constructors callable.
 #[diverges]
@@ -759,6 +775,10 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped
   -- `copyable-type` (design/parallel-evaluation.md section 2.3: an
   -- immutable `Array` is `Share` iff every element is).
   UApp (UCon name kind) element -> if name == "b.Io" then Some seen
+    else if name == "ChannelCell" && kind-equal kind (KFun KType KType) then
+      (case task-shareable-walk context seen (fuel - 1) element of
+        Some seen1 -> Some seen1
+        None -> if context-type-is-unique context element && task-transfer-safe context [] (fuel - 1) element then Some seen else None)
     else if (array-type-name name || cell-type-name name || shareable-stdlib-unary name) && kind-equal kind (KFun KType KType) then task-shareable-walk context seen (fuel - 1) element
     else task-data-walk context True seen fuel ty
   UApp (UApp (UCon name kind) owner) region -> if name == "b.Scope" then Some seen
@@ -813,7 +833,9 @@ task-types-walk context sharing seen fuel types = case types of
 #[diverges]
 task-data-walk: TypingContext -> Bool -> List UType -> Nat -> UType -> Option (List UType)
 task-data-walk context sharing seen fuel ty = if fuel == 0 then None else if task-seen-type ty seen then Some seen else case task-type-spine ty [] of
-  (UCon name kind, args) -> if sharing && (case hash-map-lookup name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
+  (UCon name kind, args) ->
+    if sharing && (case declared-nominal-mult (context.usage) name of UsageMany -> False; _ -> True) then None
+    else if sharing && (case hash-map-lookup name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
     (case hash-map-lookup name (context.data-map) of
       None -> task-usage-walk context name args sharing (ty : seen) (fuel - 1)
       Some d -> if list-length args == list-length (core-data-params d) then (case core-data-constructors d of
@@ -885,7 +907,8 @@ share-summary-data-walk datas usage seen fuel ty =
   else if task-seen-type ty seen then Some seen
   else case task-type-spine ty [] of
     (UCon name kind, args) ->
-      (case hash-map-lookup name datas of
+      if (case declared-nominal-mult usage name of UsageMany -> False; _ -> True) then None
+      else (case hash-map-lookup name datas of
         None -> share-summary-usage datas usage name args (ty : seen) (fuel - 1)
         Some d ->
           if list-length args == list-length (core-data-params d) then
@@ -939,7 +962,7 @@ share-summary-ctors datas usage seen fuel param-bounds ctors = case ctors of
 data-is-structurally-share: List CoreData -> HashMap String UsageShape -> CoreData -> Bool
 data-is-structurally-share datas usage d =
   let params = core-data-params d in
-  if not (share-all-type-quants params) then False
+  if not (share-all-type-quants params) || (case declared-nominal-mult usage (core-data-name d) of UsageMany -> False; _ -> True) then False
   else case core-data-constructors d of
     [] -> (case hash-map-lookup (core-data-name d) usage of Some _ -> True; None -> False)
     ctors ->
@@ -1357,6 +1380,37 @@ usage-message usage = case usage of
   UsageOne -> "multiplicity %1: the argument must be used exactly once on every path"
   UsageAffine -> "multiplicity %aff: the argument must be used at most once on every path"
   UsageMany -> "multiplicity %many: the argument needs structural Share evidence"
+check-linear-record-slots: TypingContext -> UseInterruptions -> Span -> Nat -> CoreTerm -> Nat -> List UType -> Option (Span, String)
+check-linear-record-slots context policy sp id body idx fields = case fields of
+  [] -> None
+  fty : rest ->
+    let next = check-linear-record-slots context policy sp id body (idx + 1) rest in
+    case context-type-mult context fty of
+      UsageOne ->
+        let fcount = use-count (CountingPlace [idx] policy) id body in
+        if use-count-fits UsageOne fcount then next
+        else Some (sp, "multiplicity %1: linear record field must be used exactly once on every path" <> usage-detail fcount)
+      _ -> next
+
+record-linear-fields-error: TypingContext -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
+record-linear-fields-error context sp id ty body =
+  if not (context-has-type-mults context) then None
+  else case projected-places id [body] of
+    [] -> None
+    _ ->
+      let base = task-base ty in
+      case task-type-spine base [] of
+        (UCon name _, args) -> (case hash-map-lookup name (context.data-map) of
+          Some d | list-length args == list-length (core-data-params d) ->
+            case core-data-constructors d of
+              [ctor] ->
+                let pairs = task-actuals (core-data-params d) args
+                    fields = map (substitute-bound pairs) (core-constructor-fields ctor)
+                in check-linear-record-slots context (ResumingContext context empty-row) sp id body 0 fields
+              _ -> None
+          _ -> None)
+        _ -> None
+
 pattern-usage-error: TypingContext -> Span -> UType -> CorePattern -> CoreTerm -> Option (Span, String)
 pattern-usage-error context sp function pattern body = case function of
   UUsageArrow usage arrow ->
@@ -1365,7 +1419,10 @@ pattern-usage-error context sp function pattern body = case function of
     let count = pattern-use-count context pattern body in
     if not (use-count-fits usage count) then Some (site, usage-message usage <> usage-detail count)
     else (case pattern of
-      CPVar at ty id name -> alias-usage-error context usage id body
+      CPVar at ty id name ->
+        (case (case usage of UsageOne -> record-linear-fields-error context at id ty body; _ -> None) of
+          Some err -> Some err
+          None -> alias-usage-error context usage id body)
       CPErasedValue at ty id name -> alias-usage-error context usage id body
       CPAs at ty id name (CPWild inner carrier) -> alias-usage-error context usage id body
       other -> None)
@@ -1404,7 +1461,13 @@ task-transfer-safe context seen fuel ty = if fuel == 0 then False else
         UArg first rest -> task-transfer-safe context seen remaining first && task-transfer-safe context seen fuel rest
         other -> if task-seen-type base seen then True else
           (case task-type-spine base [] of
-            (UCon name kind, args) -> if cell-type-name name then task-types-property context True [] remaining args else if array-type-name name then task-transfer-types context seen remaining [] args else
+            (UCon name kind, args) ->
+              if name == "ChannelCell" then
+                (case args of
+                  [elem-ty] -> task-shareable context [] remaining elem-ty || (context-type-is-unique context elem-ty && task-transfer-safe context seen remaining elem-ty)
+                  _ -> False)
+              else if cell-type-name name then task-types-property context True [] remaining args
+              else if array-type-name name then task-transfer-types context seen remaining [] args else
               (case hash-map-lookup name (context.data-map) of
                 Some d -> list-length args == list-length (core-data-params d) && (case core-data-constructors d of
                   [] -> task-usage-transfer context name args (base : seen) remaining

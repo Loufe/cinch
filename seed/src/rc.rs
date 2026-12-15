@@ -3525,9 +3525,15 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
     let mut returns_unique: HashSet<String> = program
         .fns
         .iter()
-        .filter(|f| body_available(f) && f.repr.result == Some(Class::Obj))
+        .filter(|f| {
+            (body_available(f) && f.repr.result == Some(Class::Obj))
+                || (matches!(f.repr.result, Some(Class::Obj | Class::TObj))
+                    && program.type_returns_unique.contains(f.id.0.as_str()))
+        })
         .map(|f| f.id.0.to_string())
+        .chain(program.type_returns_unique.iter().cloned())
         .collect();
+    let fixed_returns_unique: HashSet<String> = program.type_returns_unique.iter().cloned().collect();
 
     let mut unique_params: HashMap<String, Vec<bool>> = HashMap::new();
     let mut fixed_unique_params: HashMap<String, Vec<bool>> = HashMap::new();
@@ -3540,13 +3546,13 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         let mut mask = vec![false; f.arity()];
         let mut fixed = vec![false; f.arity()];
         for i in 0..f.arity() {
-            let is_obj = f.repr.params.get(i).copied() == Some(Class::Obj);
+            let cls = f.repr.params.get(i).copied();
             let is_bor = borrowed.and_then(|m| m.get(i)).copied().unwrap_or(false);
-            if is_obj && !is_bor {
-                if f.meta.unique_params.contains(&i) {
+            if !is_bor {
+                if f.meta.unique_params.contains(&i) && matches!(cls, Some(Class::Obj | Class::TObj)) {
                     mask[i] = true;
                     fixed[i] = true;
-                } else if internal {
+                } else if internal && cls == Some(Class::Obj) {
                     mask[i] = true;
                 }
             }
@@ -3724,12 +3730,22 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
+    let type_unique_by_unit = &program.type_unique_locals;
     let seed_locals = |f: &FnDef, aliased: &HashSet<usize>, up: &HashMap<String, Vec<bool>>| -> HashSet<usize> {
         let mut s = HashSet::new();
         if let Some(mask) = up.get(f.id.0.as_str()) {
             for (i, &u) in mask.iter().enumerate() {
                 if u && !aliased.contains(&i) {
                     s.insert(i);
+                }
+            }
+        }
+        if let Some(tu) = type_unique_by_unit.get(f.id.0.as_str()) {
+            let borrowed = program.borrowed.get(f.id.0.as_str());
+            for &id in tu {
+                let is_bor = id < f.arity() && borrowed.and_then(|m| m.get(id)).copied().unwrap_or(false);
+                if !is_bor && !aliased.contains(&id) {
+                    s.insert(id);
                 }
             }
         }
@@ -3745,6 +3761,7 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             let aliased = &aliased_by_unit[f.id.0.as_str()];
             let mut locals = seed_locals(f, aliased, &unique_params);
             if returns_unique.contains(f.id.0.as_str())
+                && !fixed_returns_unique.contains(f.id.0.as_str())
                 && !is_unique_expr(&f.body, &locals, aliased, &returns_unique, &non_nullary_ctors, &arities)
             {
                 returns_unique.remove(f.id.0.as_str());
@@ -3760,7 +3777,78 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
-    // Final pass: collect statically-unique `Core::Release` blocks per unit.
+    // Final pass: collect statically-unique `Core::Release` blocks per unit,
+    // and elide redundant `EnsureUnique` COW checks on statically-unique locals.
+    #[crate::grows_stack]
+    fn elide_ensure_unique(
+        e: &mut Core,
+        unique_locals: &mut HashSet<usize>,
+        aliased: &HashSet<usize>,
+        returns_unique: &HashSet<String>,
+        non_nullary_ctors: &HashSet<&str>,
+        arities: &HashMap<&str, usize>,
+        ensure_unique_units: &HashSet<String>,
+    ) {
+        match e {
+            Core::Let(x, c, v, body) => {
+                elide_ensure_unique(v, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                let inserted = matches!(*c, Class::Obj | Class::TObj)
+                    && !aliased.contains(&x.0)
+                    && is_unique_expr(v, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
+                    && unique_locals.insert(x.0);
+                elide_ensure_unique(body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                if inserted {
+                    unique_locals.remove(&x.0);
+                }
+            }
+            Core::App(h, args) => {
+                for a in args.iter_mut() {
+                    elide_ensure_unique(a, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                }
+                let is_eu = match &**h {
+                    Core::Prim(
+                        crate::core::PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique)
+                        | crate::core::PrimOp::Array { op: crate::arrays::ArrayOp::EnsureUnique, .. },
+                    ) => args.len() == 1,
+                    Core::Prim(crate::core::PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique, .. }) => args.len() == 4,
+                    Core::Global(g, _) if ensure_unique_units.contains(g.0.as_str()) => !args.is_empty(),
+                    _ => false,
+                };
+                if is_eu {
+                    let arg_uniq = matches!(&args[0], Core::Var(v) if unique_locals.contains(&v.0));
+                    let rest_pure = args[1..].iter().all(|a| matches!(a, Core::Var(_) | Core::Int(_) | Core::Unit));
+                    if arg_uniq && rest_pure {
+                        let first = args.swap_remove(0);
+                        *e = first;
+                        return;
+                    }
+                }
+                elide_ensure_unique(h, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+            }
+            _ => {
+                for child in crate::core::child_slots(e) {
+                    elide_ensure_unique(child, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                }
+            }
+        }
+    }
+
+    let ensure_unique_units: HashSet<String> = program
+        .fns
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.prim,
+                Some(
+                    crate::core::PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique)
+                    | crate::core::PrimOp::Array { op: crate::arrays::ArrayOp::EnsureUnique, .. }
+                    | crate::core::PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique, .. }
+                )
+            )
+        })
+        .map(|f| f.id.0.to_string())
+        .collect();
+
     let mut dummy_changed = false;
     for f in &program.fns {
         if !body_available(f) {
@@ -3776,6 +3864,18 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         if !rec.is_empty() {
             program.unique_releases.insert(f.id.0.to_string(), rec);
         }
+    }
+    let receives_frame = program.stack.receives_frame.clone();
+    for f in &mut program.fns {
+        if !body_available(f) || receives_frame.contains(f.id.0.as_str()) {
+            continue;
+        }
+        let aliased = &aliased_by_unit[f.id.0.as_str()];
+        let mut locals = seed_locals(f, aliased, &unique_params);
+        elide_ensure_unique(
+            &mut f.body, &mut locals, aliased, &returns_unique, &non_nullary_ctors, &arities,
+            &ensure_unique_units,
+        );
     }
 }
 

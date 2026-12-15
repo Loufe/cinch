@@ -252,12 +252,26 @@ impl Scope {
     /// The closure's reference moves to the task, whose apply stub
     /// consumes it.
     pub fn spawn(self: &Arc<Scope>, closure: i64) -> i64 {
+        self.spawn_with_mark(closure, true)
+    }
+
+    /// Spawn `closure` when every counted capture of `closure` is statically
+    /// `DeepUnique` (`%1`/`%aff` with zero `%many` heap descendants): skips
+    /// `cinch_mark_mt(closure)` so the transferred subgraph keeps single-owner
+    /// non-atomic reference counts on the receiving fiber.
+    pub fn spawn_unique(self: &Arc<Scope>, closure: i64) -> i64 {
+        self.spawn_with_mark(closure, false)
+    }
+
+    fn spawn_with_mark(self: &Arc<Scope>, closure: i64, mark_closure: bool) -> i64 {
         // Everything the body reaches may now be counted from two threads
-        // at once: make it atomic while only this context can reach it.
-        // Queueing the task below publishes the marks to the body.
+        // at once unless all captures are `DeepUnique` move transfers.
+        // Queueing the task below publishes any marks to the body.
         if crate::rc::reclaiming() {
             unsafe {
-                crate::rc::cinch_mark_mt(closure);
+                if mark_closure {
+                    crate::rc::cinch_mark_mt(closure);
+                }
                 crate::arena::mark_mt_all_active();
             }
         }

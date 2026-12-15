@@ -496,6 +496,13 @@ pub unsafe extern "C" fn cinch_coop_task_spawn(scope: i64, closure: i64) -> i64 
     scope.spawn(closure)
 }
 
+/// Spawn a body closure whose counted captures are all statically `DeepUnique`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_coop_task_spawn_unique(scope: i64, closure: i64) -> i64 {
+    let scope = unsafe { &*(scope as *const Arc<CoopScope>) };
+    scope.spawn(closure)
+}
+
 /// `joinAllOrCancel` over the `n` handles at `handles`: the hand-over of
 /// `cinch_task_join_all_or_cancel` (a negative return is a failure, with
 /// its `Err` block in `out[0]`).

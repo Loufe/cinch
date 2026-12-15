@@ -1729,6 +1729,8 @@ pub enum DataBody {
 #[derive(crate::StackClone, Debug)]
 pub struct DataDecl {
     pub name: Name,
+    pub mult: Option<Name>,
+    pub opaque: bool,
     pub params: Vec<TypeBinder>,
     /// Optional explicit kind (`data Foo a: Prop`).
     pub kind: Option<Type>,
@@ -2044,6 +2046,7 @@ pub struct PrimDecl {
 #[derive(crate::StackClone, Debug)]
 pub struct OpaqueTypeDecl {
     pub name: Name,
+    pub mult: Option<Name>,
     pub params: Vec<TypeBinder>,
     pub kind: Type,
     pub span: Span,

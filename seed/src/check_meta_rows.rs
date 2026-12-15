@@ -281,6 +281,8 @@ impl Checker {
         self.meta_state.row_types.insert(nominal_identity(module, name));
         Some(ast::Decl::Data(ast::DataDecl {
             name: name.clone(),
+            mult: None,
+            opaque: false,
             params: Vec::new(),
             kind: None,
             body: ast::DataBody::Record { ctor: None, fields: fields.to_vec() },

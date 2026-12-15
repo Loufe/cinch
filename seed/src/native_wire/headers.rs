@@ -241,12 +241,24 @@ impl Encoder<'_> {
                 let def = self.named(&data.name);
                 let params = self.params(&data.params)?;
                 let kind = self.optional_type(&data.kind)?;
+                let has_mods = data.mult.is_some() || data.opaque;
+                let mult_j = match &data.mult {
+                    Some(m) => { self.at(m.span); J::from(m.text.as_str()) }
+                    None => J::Null,
+                };
                 match &data.body {
-                    ast::DataBody::Ctors(ctors) =>
-                        node("DData", [def, params, kind, self.constructors(ctors)?, self.deriving(&data.deriving)?]),
+                    ast::DataBody::Ctors(ctors) => if has_mods {
+                        node("DData", [def, params, kind, self.constructors(ctors)?, self.deriving(&data.deriving)?, mult_j, data.opaque.into()])
+                    } else {
+                        node("DData", [def, params, kind, self.constructors(ctors)?, self.deriving(&data.deriving)?])
+                    },
                     ast::DataBody::Record { ctor, fields } => {
                         let ctor = match ctor { Some(c) => self.named(c), None => J::Null };
-                        node("DRecord", [def, params, kind, ctor, self.fields(fields)?, self.deriving(&data.deriving)?])
+                        if has_mods {
+                            node("DRecord", [def, params, kind, ctor, self.fields(fields)?, self.deriving(&data.deriving)?, mult_j, data.opaque.into()])
+                        } else {
+                            node("DRecord", [def, params, kind, ctor, self.fields(fields)?, self.deriving(&data.deriving)?])
+                        }
                     }
                 }
             }
@@ -302,7 +314,12 @@ impl Encoder<'_> {
                 self.at(opaque.span);
                 let def = self.named(&opaque.name);
                 let params = self.params(&opaque.params)?;
-                node("DOpaque", [def, params, self.ty(&opaque.kind)?])
+                if let Some(m) = &opaque.mult {
+                    self.at(m.span);
+                    node("DOpaque", [def, params, self.ty(&opaque.kind)?, J::from(m.text.as_str())])
+                } else {
+                    node("DOpaque", [def, params, self.ty(&opaque.kind)?])
+                }
             }
             Decl::Effect(effect) => {
                 self.at(effect.span);
@@ -524,8 +541,13 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
             type_syntax(body)?;
         }
         ("DData", [def, params, kind, ctors, deriving])
+        | ("DData", [def, params, kind, ctors, deriving, _, _])
         | ("DOpenData", [def, _, params, kind, ctors, deriving]) => {
             if let ("DOpenData", [_, scope, ..]) = parts(value)? { open_scope(scope)?; }
+            if let ("DData", [_, _, _, _, _, mult, opaque]) = parts(value)? {
+                optional_text(mult)?;
+                boolean(opaque)?;
+            }
             deriving_syntax(deriving)?;
             define("type-definition", def)?;
             params_syntax(params)?;
@@ -536,7 +558,12 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
             raw(text(target)?)?;
             constructors_syntax(ctors, define)?;
         }
-        ("DRecord", [def, params, kind, ctor, fields, deriving]) => {
+        ("DRecord", [def, params, kind, ctor, fields, deriving])
+        | ("DRecord", [def, params, kind, ctor, fields, deriving, _, _]) => {
+            if let ("DRecord", [_, _, _, _, _, _, mult, opaque]) = parts(value)? {
+                optional_text(mult)?;
+                boolean(opaque)?;
+            }
             deriving_syntax(deriving)?;
             define("type-definition", def)?;
             params_syntax(params)?;
@@ -590,6 +617,7 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
             type_syntax(rhs)?;
         }
         ("DOpaque", [def, params, kind]) => { define("type-definition", def)?; params_syntax(params)?; type_syntax(kind)?; }
+        ("DOpaque", [def, params, kind, mult]) => { define("type-definition", def)?; params_syntax(params)?; type_syntax(kind)?; optional_text(mult)?; }
         ("DEffect", [def, params, kinds_given, ops]) => {
             define("effect", def)?;
             let kinds_given = boolean(kinds_given)?;
@@ -891,7 +919,24 @@ impl Decoder<'_> {
                 let kind = self.optional_type(kind)?;
                 let ctors = self.constructors(home, ctors)?;
                 let deriving = self.deriving(deriving)?;
-                Decl::Data(ast::DataDecl { name, params, kind, body: ast::DataBody::Ctors(ctors), deriving, span })
+                Decl::Data(ast::DataDecl { name, mult: None, opaque: false, params, kind, body: ast::DataBody::Ctors(ctors), deriving, span })
+            }
+            ("DData", [def, params, kind, ctors, deriving, mult, opaque]) => {
+                let span = self.span()?;
+                let name = self.definition(home, def)?;
+                let params = self.params(params)?;
+                let kind = self.optional_type(kind)?;
+                let mult = match mult {
+                    J::Null => None,
+                    m => {
+                        let mspan = self.span()?;
+                        Some(Name::new(text(m)?, mspan))
+                    }
+                };
+                let opaque = boolean(opaque)?;
+                let ctors = self.constructors(home, ctors)?;
+                let deriving = self.deriving(deriving)?;
+                Decl::Data(ast::DataDecl { name, mult, opaque, params, kind, body: ast::DataBody::Ctors(ctors), deriving, span })
             }
             ("DRecord", [def, params, kind, ctor, fields, deriving]) => {
                 let span = self.span()?;
@@ -901,7 +946,25 @@ impl Decoder<'_> {
                 let ctor = match ctor { J::Null => None, c => Some(self.definition(home, c)?) };
                 let fields = self.fields(fields)?;
                 let deriving = self.deriving(deriving)?;
-                Decl::Data(ast::DataDecl { name, params, kind, body: ast::DataBody::Record { ctor, fields }, deriving, span })
+                Decl::Data(ast::DataDecl { name, mult: None, opaque: false, params, kind, body: ast::DataBody::Record { ctor, fields }, deriving, span })
+            }
+            ("DRecord", [def, params, kind, ctor, fields, deriving, mult, opaque]) => {
+                let span = self.span()?;
+                let name = self.definition(home, def)?;
+                let params = self.params(params)?;
+                let kind = self.optional_type(kind)?;
+                let mult = match mult {
+                    J::Null => None,
+                    m => {
+                        let mspan = self.span()?;
+                        Some(Name::new(text(m)?, mspan))
+                    }
+                };
+                let opaque = boolean(opaque)?;
+                let ctor = match ctor { J::Null => None, c => Some(self.definition(home, c)?) };
+                let fields = self.fields(fields)?;
+                let deriving = self.deriving(deriving)?;
+                Decl::Data(ast::DataDecl { name, mult, opaque, params, kind, body: ast::DataBody::Record { ctor, fields }, deriving, span })
             }
             ("DOpenData", [def, scope, params, kind, ctors, deriving]) => {
                 let span = self.span()?;
@@ -955,7 +1018,21 @@ impl Decoder<'_> {
                 let span = self.span()?;
                 let name = self.definition(home, def)?;
                 let params = self.params(params)?;
-                Decl::OpaqueType(ast::OpaqueTypeDecl { name, params, kind: self.ty(kind)?, span })
+                Decl::OpaqueType(ast::OpaqueTypeDecl { name, mult: None, params, kind: self.ty(kind)?, span })
+            }
+            ("DOpaque", [def, params, kind, mult]) => {
+                let span = self.span()?;
+                let name = self.definition(home, def)?;
+                let params = self.params(params)?;
+                let kind = self.ty(kind)?;
+                let mult = match mult {
+                    J::Null => None,
+                    m => {
+                        let mspan = self.span()?;
+                        Some(Name::new(text(m)?, mspan))
+                    }
+                };
+                Decl::OpaqueType(ast::OpaqueTypeDecl { name, mult, params, kind, span })
             }
             ("DEffect", [def, params, kinds_given, ops]) => {
                 let span = self.span()?;

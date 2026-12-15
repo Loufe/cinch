@@ -67,12 +67,16 @@ fn read_words(data: &[u8], start_word: u32, count: u32) -> Result<Vec<u32>, Stri
 }
 
 fn packed_sections(data: &[u8]) -> Result<[&[u8]; 9], String> {
-    if data.len() < FLAT_HEADER_SIZE || &data[..8] != STRUCTURED_ABI_MAGIC {
+    let valid_magic = data.len() >= FLAT_HEADER_SIZE
+        && (&data[..8] == b"CINCHPK1" || &data[..8] == b"CINCHPK4");
+    if !valid_magic {
         return Err("invalid packed interface header".into());
     }
     let total_len = read_u32(data, 8)? as usize;
     let format = read_u32(data, 12)?;
-    if total_len != data.len() || format != 1 {
+    let valid_format = (&data[..8] == b"CINCHPK1" && format == 1)
+        || (&data[..8] == b"CINCHPK4" && format == 4);
+    if total_len != data.len() || !valid_format {
         return Err("invalid packed interface length".into());
     }
     let mut sections: [&[u8]; 9] = [&[]; 9];

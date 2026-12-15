@@ -1455,10 +1455,10 @@ fn build_one(
     if let Some(diagnostics) = requested {
         // Checked and published, but its code calls library variants the
         // library object lacks: dependents compile against its package
-        // while the requests are gathered. Write `delta.json` so dependents
-        // using `serve_pool` can load its layer delta, while leaving `stamp`,
-        // `ir.sha256`, and the shared cache unpublished so the next build
-        // compiles it again against the grown library.
+        // while the requests are gathered. Write `delta.json` so `--serve-object`
+        // dependents can read this module's layer delta, while omitting IR,
+        // `key` stamp, and shared-cache publication so the next build compiles
+        // it again against the grown library.
         write_json_atomic(&saved, &delta)?;
         let layer_sha256 = io(sha256::file_hash(&packed))?;
         return Ok(Front::Partial(

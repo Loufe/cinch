@@ -303,9 +303,12 @@ pub const fn shape_prefix_words(kind: u8) -> u64 {
 
 // Scan codes. Each payload word a release visits has a `SCAN_BITS` code:
 // `SCAN_RAW` is never touched, `SCAN_OBJ` is a counted pointer (or 0, or
-// an immortal block, both skipped), and `SCAN_TOBJ` is an immediate when
-// its low bit is 1 and a counted pointer otherwise. Code 3 is invalid. A
-// shaped block's counted fields read as `SCAN_TOBJ`: the release tests
+// an immortal block, both skipped), `SCAN_TOBJ` is an immediate when its
+// low bit is 1 and a counted pointer otherwise, and `SCAN_UNIQUE` is a
+// counted (`TObj`-compatible) value whose entire reachable subgraph is
+// `DeepUnique` (`%1`/`%aff` with zero `%many` heap descendants) so cross-task
+// transfer skips `cinch_mark_mt` while buffer teardown still drops unread items.
+// A shaped block's counted fields read as `SCAN_TOBJ`: the release tests
 // every counted word for an immediate, which is all the distinction ever
 // bought there. The fixed kinds' codes are `fixed_scan_code`'s; an array's
 // is its element format; a transactional cell's is its format word.
@@ -315,11 +318,12 @@ pub const SCAN_BITS: u32 = 2;
 pub const SCAN_RAW: u64 = 0;
 pub const SCAN_OBJ: u64 = 1;
 pub const SCAN_TOBJ: u64 = 2;
+pub const SCAN_UNIQUE: u64 = 3;
 /// The mask of one code.
 pub const SCAN_CODE_MASK: u64 = field_mask(SCAN_BITS);
 
 const _: () = assert!(SCAN_RAW == 0, "a zero map scans nothing");
-const _: () = assert!(SCAN_TOBJ <= SCAN_CODE_MASK && SCAN_OBJ <= SCAN_CODE_MASK);
+const _: () = assert!(SCAN_UNIQUE <= SCAN_CODE_MASK && SCAN_TOBJ <= SCAN_CODE_MASK && SCAN_OBJ <= SCAN_CODE_MASK);
 const _: () = assert!(64 % SCAN_BITS == 0);
 
 /// `code` placed at `slot` of a map word.

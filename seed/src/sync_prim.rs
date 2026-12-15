@@ -159,6 +159,7 @@ impl RwLockOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ChannelOp {
     New,
+    NewUnique,
     Close,
     Len,
     IsClosed,
@@ -189,6 +190,7 @@ impl ChannelOp {
     pub fn name(self) -> &'static str {
         match self {
             Self::New => "channelNew",
+            Self::NewUnique => "channelNewUnique",
             Self::Close => "channelClose",
             Self::Len => "channelLen",
             Self::IsClosed => "channelIsClosed",
@@ -231,7 +233,7 @@ impl ChannelOp {
         let sel = Ty::Adt("SelectCell".into(), vec![]);
         let option = Ty::Adt(crate::known::OPTION.into(), vec![a.clone()]);
         match self {
-            New => (vec![i64t], cell),
+            New | NewUnique => (vec![i64t], cell),
             Close => (vec![cell], Ty::Unit),
             Len => (vec![cell], i64t),
             IsClosed => (vec![cell], Ty::Bool),

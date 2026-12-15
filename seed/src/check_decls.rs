@@ -5488,35 +5488,50 @@ impl Checker {
         let entry = self.declared_surface_names.entry(module.to_string()).or_default();
         for (_, d) in flat {
             match d {
-                ast::Decl::Data(data) => match &data.body {
-                    ast::DataBody::Ctors(ctors) => {
-                        if !reserved_data_type_name(&data.name.text) {
-                            entry.insert(data.name.text.clone());
-                            for c in ctors {
-                                entry.insert(c.name.text.clone());
+                ast::Decl::Data(data) => {
+                    if data.opaque {
+                        self.opaque_data_modules.insert(module.to_string());
+                    }
+                    match &data.body {
+                        ast::DataBody::Ctors(ctors) => {
+                            if !reserved_data_type_name(&data.name.text) {
+                                entry.insert(data.name.text.clone());
+                                for c in ctors {
+                                    if data.opaque {
+                                        self.opaque_data_ctors.insert((module.to_string(), c.name.text.clone()));
+                                    } else {
+                                        entry.insert(c.name.text.clone());
+                                    }
+                                }
                             }
-                            let declared: Vec<String> = ctors.iter().map(|c| c.name.text.clone()).collect();
+                            let declared: Vec<String> = if data.opaque {
+                                Vec::new()
+                            } else {
+                                ctors.iter().map(|c| c.name.text.clone()).collect()
+                            };
                             self.declared_type_names.entry(module.to_string()).or_default()
                                 .insert(data.name.text.clone());
                             self.declared_type_ctors.insert((module.to_string(), data.name.text.clone()), declared);
                         }
-                    }
-                    ast::DataBody::Record { ctor, .. } => {
-                        if !reserved_data_type_name(&data.name.text) {
-                            entry.insert(data.name.text.clone());
-                            let ctor_name = ctor.as_ref().unwrap_or(&data.name);
-                            entry.insert(ctor_name.text.clone());
-                            self.declared_type_names.entry(module.to_string()).or_default()
-                                .insert(data.name.text.clone());
-                            // A record declares one constructor: the explicit
-                            // `MkR` when written, else the type's own name.
-                            self.declared_type_ctors.insert(
-                                (module.to_string(), data.name.text.clone()),
-                                vec![ctor_name.text.clone()],
-                            );
+                        ast::DataBody::Record { ctor, .. } => {
+                            if !reserved_data_type_name(&data.name.text) {
+                                entry.insert(data.name.text.clone());
+                                let ctor_name = ctor.as_ref().unwrap_or(&data.name);
+                                if data.opaque {
+                                    self.opaque_data_ctors.insert((module.to_string(), ctor_name.text.clone()));
+                                } else {
+                                    entry.insert(ctor_name.text.clone());
+                                }
+                                self.declared_type_names.entry(module.to_string()).or_default()
+                                    .insert(data.name.text.clone());
+                                self.declared_type_ctors.insert(
+                                    (module.to_string(), data.name.text.clone()),
+                                    if data.opaque { Vec::new() } else { vec![ctor_name.text.clone()] },
+                                );
+                            }
                         }
                     }
-                },
+                }
                 ast::Decl::OpenData(od) => {
                     entry.insert(od.name.text.clone());
                     for c in &od.ctors {
@@ -5651,6 +5666,13 @@ impl Checker {
                 ast::Decl::Data(data) => {
                     if data.is_prop() {
                         self.prop_data_types.insert(format!("{module}.{}", data.name.text));
+                    }
+                    if let Some(mname) = &data.mult {
+                        if let Some(m) = Mult::parse(&mname.text) {
+                            if matches!(m, Mult::One | Mult::Aff) {
+                                self.type_mults.insert((module.to_string(), data.name.text.clone()), m);
+                            }
+                        }
                     }
                     match &data.body {
                         ast::DataBody::Ctors(ctors) => {
@@ -5902,6 +5924,13 @@ impl Checker {
                     self.types.entry(o.name.text.clone()).or_default().push(tk.clone());
                     self.qualified_types
                         .insert((module.to_string(), o.name.text.clone()), tk);
+                    if let Some(mname) = &o.mult {
+                        if let Some(m) = Mult::parse(&mname.text) {
+                            if matches!(m, Mult::One | Mult::Aff) {
+                                self.type_mults.insert((module.to_string(), o.name.text.clone()), m);
+                            }
+                        }
+                    }
                 }
                 ast::Decl::Codata(rec) => {
                     let set = self.validate_attr_site(decl_attrs, AttrSite::TypeDecl)?;
@@ -9029,6 +9058,18 @@ impl Checker {
                                 span: data.name.span,
                             },
                         );
+                    } else if matches!(
+                        self.type_mults.get(&(module.clone(), data.name.text.clone())),
+                        Some(Mult::One | Mult::Aff)
+                    ) && ctors_ast.len() == 1
+                        && params.is_empty()
+                        && !data.is_prop()
+                    {
+                        self.auto_unbox_candidates.push((
+                            module.clone(),
+                            data.name.text.clone(),
+                            data.name.span,
+                        ));
                     } else if auto_niche_eligible
                         && (ctors_ast.len() >= 2
                             || (ctors_ast.len() == 1 && params.is_empty() && auto_niche_max_arity >= 2))
@@ -9272,6 +9313,20 @@ impl Checker {
                             entry.ctors = vec![(ctor_name.text.clone(), 0)];
                             entry.fields = Some(fnames);
                             entry.field_erased = field_erased;
+                            if set.repr.is_none()
+                                && params.is_empty()
+                                && !data.is_prop()
+                                && matches!(
+                                    self.type_mults.get(&(module.clone(), data.name.text.clone())),
+                                    Some(Mult::One | Mult::Aff)
+                                )
+                            {
+                                self.auto_unbox_candidates.push((
+                                    module.clone(),
+                                    data.name.text.clone(),
+                                    data.name.span,
+                                ));
+                            }
                         }
                     }
                 }
@@ -14630,6 +14685,17 @@ impl Checker {
                 .entry(inst.id.clone())
                 .or_insert_with(|| inst.methods.clone());
         }
+        for ty in &iface.exports.types {
+            if let Some(ms) = &ty.mult {
+                if let Some(m) = Mult::parse(ms) {
+                    if matches!(m, Mult::One | Mult::Aff) {
+                        if let Some((owner_mod, owner_name)) = ty.identity.rsplit_once('.') {
+                            self.type_mults.insert((owner_mod.to_string(), owner_name.to_string()), m);
+                        }
+                    }
+                }
+            }
+        }
         let mut register = |gid: GlobalId, facts: &[String]| {
             let has_diverges = facts.iter().any(|f| f == "diverges" || f.starts_with("diverges="));
             if has_diverges {
@@ -19513,9 +19579,27 @@ impl Checker {
         // once the body's performed effects are known.
         let mut meta = crate::core::FnMeta::default();
         for (i, position) in value_positions.iter().copied().enumerate() {
+            if called_through_scheme
+                && mults[i] != Mult::Zero
+                && !matches!(doms[i], Ty::Prp(_) | Ty::Sort(_))
+                && self.type_mult(&doms[i]) == Mult::One
+                && !matches!(mults[i], Mult::One | Mult::Flex)
+                && !crate::types::mentions_task(&doms[i])
+            {
+                return Err(Error::at(
+                    eqs[0].span,
+                    format!(
+                        "parameter of linear (%1) type `{}` must be annotated `%1` (`{} %1 -> ...`), or borrowed with `Ref` / `Mut`",
+                        doms[i], doms[i]
+                    ),
+                ));
+            }
             if let Some(pos) = position {
                 if matches!(mults[i], Mult::One | Mult::Aff) {
                     meta.linear.push((pos, mults[i]));
+                }
+                if self.is_unique_ty(&doms[i]) {
+                    meta.unique_params.push(pos);
                 }
                 if pure_arrow_ty(&doms[i]) {
                     meta.pure_arrows.push(pos);
@@ -23765,6 +23849,28 @@ impl Checker {
                             own: vec![k],
                         });
                     }
+                    let capture_prefix = h.capture_prefix;
+                    let deep_unique_captures = capture_prefix > 0 && {
+                        let mut has_counted = false;
+                        let mut all_ok = true;
+                        for cap_l in &h.params[..capture_prefix] {
+                            let cls = crate::repr::repr_of(
+                                &self.local_tys.get(cap_l).cloned().unwrap_or(Ty::Unit),
+                                &unit_tparams,
+                                self,
+                                &mut |_| {},
+                            );
+                            if matches!(cls, Class::Obj | Class::TObj) {
+                                has_counted = true;
+                                if !self.local_tys.get(cap_l).is_some_and(|t| self.is_deep_unique_ty(t)) {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        has_counted && all_ok
+                    };
+                    let hid_str = h.id.0.to_string();
                     let result = h.result.as_ref().map(|ty| crate::repr::repr_of(&self.uni.zonk(ty), &unit_tparams, self, &mut |_| {}));
                     let (mut unit, inferred_result) = if h.extra.is_empty() {
                         let inf = if result.is_none() { cx.expr_class(&h.body) } else { None };
@@ -23776,6 +23882,9 @@ impl Checker {
                         done.extend(unit_cx.extra_fns.borrow_mut().drain(..));
                         (f, inf)
                     };
+                    if deep_unique_captures {
+                        self.deep_unique_spawn_closures_acc.borrow_mut().insert(hid_str);
+                    }
                     if result.is_some() {
                         unit.repr.result = result;
                     } else if let Some(inf) = inferred_result.filter(|c| c.is_val() || c.is_param() || *c == Class::Wide) {
@@ -27026,7 +27135,25 @@ impl Checker {
         };
         let (plans, foreigns) = self.build_abi_maps();
         let global_allocator = self.resolve_global_allocator()?;
+        let mut type_returns_unique = std::collections::BTreeSet::new();
+        for ((m, n), sc) in &self.top_schemes {
+            let mut cur = &sc.ty;
+            loop {
+                match cur {
+                    Ty::Forall(inner) => cur = &inner.ty,
+                    Ty::Qual(_, body) => cur = body,
+                    Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => cur = cod,
+                    _ => break,
+                }
+            }
+            if self.is_unique_ty(cur) {
+                type_returns_unique.insert(format!("{m}.{n}"));
+            }
+        }
         let mut program = Program::from_functions(self.fns);
+        program.type_unique_locals = self.type_unique_locals_acc.into_inner();
+        program.type_returns_unique = type_returns_unique;
+        program.deep_unique_spawn_closures = self.deep_unique_spawn_closures_acc.into_inner();
         program.total_bodies = total_bodies;
         program.instances = self.instance_defs;
         program.main = main_exit;
@@ -36867,6 +36994,73 @@ impl Checker {
                 self.unboxed_ctors.insert(fn_id(&m, &kind.ctors[0].0), payload.1.clone());
             }
         }
+        let candidates = self.auto_unbox_candidates.clone();
+        for (m, n, _span) in candidates {
+            let key = (m.clone(), n.clone());
+            if self.layout_recipes.contains_key(&key)
+                || self.type_layouts.contains_key(&key)
+                || self.unpacked_records.contains_key(&fn_id(&m, &n))
+            {
+                continue;
+            }
+            let Some(kind) = self.types.get(&n).and_then(|ts| ts.iter().find(|t| t.module == m)).cloned() else {
+                continue;
+            };
+            if kind.ctors.len() != 1 || kind.arity != 0 {
+                continue;
+            }
+            let cname = kind.ctors[0].0.clone();
+            let Some(v) = self.qualified.get(&(m.clone(), cname.clone())).cloned() else {
+                continue;
+            };
+            let ValueKind::Ctor { field_tys, field_erased, field_binders, .. } = &v.kind else {
+                continue;
+            };
+            let non_erased: Vec<(usize, &Ty)> = field_tys
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !field_erased[*i])
+                .collect();
+            if non_erased.len() != 1 {
+                continue;
+            }
+            let (fidx, fty) = non_erased[0];
+            let fty = self.uni.zonk(fty);
+            let fixed_word = match &fty {
+                Ty::Bool | Ty::Unit | Ty::Int | Ty::Nat | Ty::Bytes | Ty::Sym | Ty::Ptr { .. } => true,
+                Ty::Prim(s) => !s.is_wide(),
+                _ => false,
+            };
+            if !fixed_word {
+                continue;
+            }
+            let Ok((size, align)) = self.field_size_align(&fty, ast::Span::new(1, 1), &mut Vec::new()) else {
+                continue;
+            };
+            let fname = kind
+                .fields
+                .as_ref()
+                .and_then(|fs| fs.get(fidx))
+                .cloned()
+                .unwrap_or_else(|| field_binders[fidx].clone());
+            self.unboxed_ctors.insert(fn_id(&m, &cname), fty);
+            self.type_layouts.insert(
+                key,
+                crate::interface::AbiLayout {
+                    name: n.clone(),
+                    repr: "unboxed".to_string(),
+                    size,
+                    align,
+                    fields: vec![crate::interface::AbiField {
+                        name: fname,
+                        offset: 0,
+                        size,
+                        align,
+                    }],
+                    discriminant: None,
+                },
+            );
+        }
         let candidates = self.auto_niche_candidates.clone();
         for (m, n, span) in candidates {
             if self.try_auto_niche(&m, &n, span, &mut Vec::new()).is_none() {
@@ -40034,12 +40228,16 @@ impl Checker {
                             // `private: true` so downstream compilers can
                             // reason about layout, Share, and exhaustiveness
                             // while surface resolution keeps them hidden.
-                            let exported_aliases: Vec<&str> = aliases
-                                .get(&(d.module.as_str(), cname.as_str()))
-                                .into_iter()
-                                .flatten()
-                                .copied()
-                                .collect();
+                            let exported_aliases: Vec<&str> = if self.opaque_data_ctors.contains(&(d.module.clone(), cname.clone())) {
+                                Vec::new()
+                            } else {
+                                aliases
+                                    .get(&(d.module.as_str(), cname.as_str()))
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
+                                    .collect()
+                            };
                             if exported_aliases.is_empty() {
                                 if !codata {
                                     ctors.push(CtorExport {
@@ -40110,6 +40308,13 @@ impl Checker {
                     })),
                     capability: self.is_user_capability(&self.signature_key(&d.module, &d.name)),
                     share: false,
+                    mult: self
+                        .type_mults
+                        .get(&(d.module.clone(), d.name.clone()))
+                        .copied()
+                        .and_then(Mult::spelling)
+                        .filter(|s| matches!(*s, "%1" | "%aff"))
+                        .map(str::to_string),
                     open_scope: self.open_type_scopes.get(&format!("{}.{}", d.module, d.name)).map(|s| match s {
                         ast::OpenScope::Local => "Local".to_string(),
                         ast::OpenScope::Package => "Package".to_string(),
@@ -40172,6 +40377,7 @@ impl Checker {
                     refinement: None,
                     capability: false,
                     share: false,
+                    mult: None,
                     open_scope: None,
                 });
             } else if let Some(ta) = self
@@ -40184,7 +40390,7 @@ impl Checker {
                         parameters: contract.parameters, kind: contract.kind, refinement: contract.refinement,
                         ctors: Vec::new(), fields: Vec::new(), ownership: None,
                         exposure: exposure_of(d),
-                        capability: false, share: false, open_scope: None,
+                        capability: false, share: false, mult: None, open_scope: None,
                     });
                 }
                 let expanded = self
@@ -41939,6 +42145,15 @@ fn check_program_multi_full_prepared_core(
                         _ => continue,
                     };
                     c.open_type_scopes.entry(t.identity.clone()).or_insert(scope);
+                }
+                if let Some(mult_s) = &t.mult {
+                    if let Some(m) = Mult::parse(mult_s) {
+                        if matches!(m, Mult::One | Mult::Aff) {
+                            if let Some((owner_mod, owner_name)) = t.identity.rsplit_once('.') {
+                                c.type_mults.insert((owner_mod.to_string(), owner_name.to_string()), m);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -44420,10 +44635,27 @@ impl Checker {
                 seen.insert(n, v.target.clone());
             }
         }
-        // The export surface (empty items: the declared names, as before).
+        // The export surface (empty items: the declared names, as before,
+        // filtering out module-private `opaque data` constructors).
         let items = match self.module_exports.get(module) {
             Some(items) if !items.is_empty() => items.clone(),
-            _ => return Ok(()),
+            _ => {
+                if self.opaque_data_modules.contains(module) {
+                    let mut surface: HashMap<String, SurfaceName> = HashMap::new();
+                    for n in self.declared_names(module) {
+                        if self.opaque_data_ctors.contains(&(module.to_string(), n.clone()))
+                            && !self.types.get(&n).is_some_and(|ts| ts.iter().any(|t| t.module == module))
+                        {
+                            continue;
+                        }
+                        if let Some(d) = self.declared_surface_def(module, &n) {
+                            surface.insert(n, d);
+                        }
+                    }
+                    self.module_surface.insert(module.to_string(), surface);
+                }
+                return Ok(());
+            }
         };
         let mut surface: HashMap<String, SurfaceName> = HashMap::new();
         for item in &items {
@@ -44684,8 +44916,12 @@ impl Checker {
     }
 
     fn declared_name_rows(&self) -> impl Iterator<Item = (&str, &str)> {
-        let values = self.values.iter().flat_map(|(name, rows)| {
-            rows.iter().map(move |row| (row.module.as_str(), name.as_str()))
+        let values = self.values.iter().flat_map(move |(name, rows)| {
+            rows.iter().filter_map(move |row| {
+                (!self.opaque_data_ctors.contains(&(row.module.clone(), name.clone()))
+                    || self.types.get(name).is_some_and(|ts| ts.iter().any(|t| t.module == row.module)))
+                .then_some((row.module.as_str(), name.as_str()))
+            })
         });
         let types = self.types.iter().flat_map(|(name, rows)| {
             rows.iter().map(move |row| (row.module.as_str(), name.as_str()))
@@ -48572,6 +48808,8 @@ impl Checker {
                 // kinds, layout, duplicates and private-name authority.
                 let mut declarations = vec![ast::Decl::Data(ast::DataDecl {
                     name,
+                    mult: None,
+                    opaque: false,
                     params: Vec::new(),
                     kind: None,
                     body: ast::DataBody::Record { ctor: None, fields },
@@ -49092,6 +49330,8 @@ impl Checker {
             }
             decls.push(ast::Decl::Data(ast::DataDecl {
                 name: ast::Name::new(&tname, sp),
+                mult: None,
+                opaque: false,
                 params: Vec::new(),
                 kind: None,
                 body: ast::DataBody::Record { ctor: None, fields },

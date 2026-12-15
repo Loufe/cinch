@@ -242,11 +242,11 @@ wrapper-decl-cap fuel cap-site repr-opt toks src fix acc =
         POk d tail -> (case unwrap-derive-decl d of
           DData sp name params constructors ->
             let with-repr = case repr-opt of Some (rs, r) -> (DWrapperLayout rs name r []) : acc; None -> acc in
-            decls-loop-f (fuel - 1) tail src fix (d : (DCapability cap-site name) : with-repr)
+            decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DCapability cap-site name) : with-repr))
           DRecord sp name params fields ->
             let with-repr = case repr-opt of Some (rs, r) -> (DWrapperLayout rs name r (map fst fields)) : acc; None -> acc in
-            decls-loop-f (fuel - 1) tail src fix (d : (DCapability cap-site name) : with-repr)
-          other -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled cap-site "`#[capability]` attaches to a `data` or `record` declaration") : acc))
+            decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DCapability cap-site name) : with-repr))
+          other -> decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DUnmodeled cap-site "`#[capability]` attaches to a `data` or `record` declaration") : acc)))
         PBad -> PBad)
     [] -> PBad
 
@@ -285,11 +285,11 @@ finalize-wrapper-decl: Nat -> Span -> String -> Decl -> List LToken -> Bytes -> 
 finalize-wrapper-decl fuel site repr d tail src fix acc =
   if fuel == 0 then PBad
   else case unwrap-derive-decl d of
-    DData sp name params constructors -> decls-loop-f (fuel - 1) tail src fix (d : (DWrapperLayout site name repr []) : acc)
+    DData sp name params constructors -> decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DWrapperLayout site name repr []) : acc))
     DRecord sp name params fields ->
-      if repr == "niche" then decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site "repr(niche) applies only to data declarations") : acc)
-      else decls-loop-f (fuel - 1) tail src fix (d : ((DWrapperLayout site name repr (map fst fields)) : acc))
-    other -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site ("repr(" <> repr <> ") requires a data or record declaration")) : acc)
+      if repr == "niche" then decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DUnmodeled site "repr(niche) applies only to data declarations") : acc))
+      else decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DWrapperLayout site name repr (map fst fields)) : acc))
+    other -> decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DUnmodeled site ("repr(" <> repr <> ") requires a data or record declaration")) : acc))
 
 parse-static-nat: List Char -> Nat -> Option Nat
 parse-static-nat digits n = case digits of
@@ -645,6 +645,12 @@ try-parse-prop-data toks src = case toks of
       PBad -> PBad)
   other -> PBad
 
+prepend-flat-decl: Decl -> List Decl -> List Decl
+prepend-flat-decl d acc = case d of
+  DDecl _ first rest -> prepend-flat-decl rest (prepend-flat-decl first acc)
+  DDeclsEnd _ -> acc
+  other -> other : acc
+
 #[decreases(fuel)]
 decl-step: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
 decl-step fuel toks src fix acc =
@@ -654,7 +660,7 @@ decl-step fuel toks src fix acc =
     PBad -> case try-parse-prop-data toks src of
       POk extra rest -> decls-loop-f (fuel - 1) rest src fix (extra <> acc)
       PBad -> case parse-decl-recover-f (fuel - 1) toks src fix of
-        POk d rest -> decls-loop-f (fuel - 1) rest src fix (d : acc)
+        POk d rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl d acc)
         PBad -> POk (reverse acc) toks
 
 parse-decl-recover: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
@@ -1487,7 +1493,13 @@ unwrap-derive-decl: Decl -> Decl
 unwrap-derive-decl d = case d of
   DGeneratedGroup _ owner _ inner | owner == derive-marker-owner || owner == json-marker-owner ->
     unwrap-derive-decl inner
+  DDecl _ first _ -> unwrap-derive-decl first
   _ -> d
+
+map-primary-decl: (Decl -> Decl) -> Decl -> Decl
+map-primary-decl f d = case d of
+  DDecl sp first rest -> DDecl sp (f first) rest
+  other -> f other
 
 derive-attribute: String -> Option (Result String (List String))
 derive-attribute text =
@@ -1584,13 +1596,13 @@ finish-derive-attr-decl fuel site res jattrs repr-opt has-cap toks src fix acc =
               let has-classes = (case classes of [] -> False; _ -> True) in
               let has-js = (case ok-js of [] -> False; _ -> True) in
               if is-type-decl then
-                let wrapped = wrap-json-list ok-js (wrap-derive-decl site classes d) in
-                decls-loop-f (fuel - 1) tail src fix (wrapped : with-cap)
+                let wrapped = map-primary-decl (\p -> wrap-json-list ok-js (wrap-derive-decl site classes p)) d in
+                decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl wrapped with-cap)
               else if has-classes then
-                decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site "`#[derive(...)]` attaches to a `data` or `record` declaration") : with-cap)
+                decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DUnmodeled site "`#[derive(...)]` attaches to a `data` or `record` declaration") : with-cap))
               else if has-js then
-                decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site "`#[json(...)]` attaches to a `data` or `record` declaration or to a record field") : with-cap)
-              else decls-loop-f (fuel - 1) tail src fix (d : with-cap)
+                decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d ((DUnmodeled site "`#[json(...)]` attaches to a `data` or `record` declaration or to a record field") : with-cap))
+              else decls-loop-f (fuel - 1) tail src fix (prepend-flat-decl d with-cap)
     PBad -> PBad
 
 -- ------------------------------------------------------------------

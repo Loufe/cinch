@@ -476,6 +476,39 @@ pub fn project_interfaces(dir: &Path, entry: &str) -> Result<Vec<cinch::interfac
     let name = Path::new(entry).file_stem().expect("fixture entry name");
     let mut path = dir.join("build").join(name);
     path.as_mut_os_string().push(".cpk");
+    if let Ok(bytes) = std::fs::read(&path) {
+        if bytes.starts_with(b"CINCHPK4") {
+            let packed = cpk::PackedInterfaces::open(&bytes)?;
+            return packed
+                .documents()?
+                .into_iter()
+                .map(|(_, _, mut doc)| {
+                    if let Some(obj) = doc.as_object_mut() {
+                        if obj.get("schema").and_then(|v| v.as_u64()) == Some(10) {
+                            obj.insert(
+                                "schema".into(),
+                                serde_json::json!(cinch::interface::SCHEMA_VERSION),
+                            );
+                            obj.remove("provenance");
+                            if let Some(exports) = obj.get_mut("exports").and_then(|v| v.as_object_mut()) {
+                                exports.remove("native_module");
+                                exports.remove("quoted_totals");
+                            }
+                        }
+                        obj.entry("sealed")
+                            .or_insert_with(|| serde_json::json!({ "schema": 1, "rows": [] }));
+                        for arr_key in ["meta_schemas", "meta_facts", "meta_rules", "open_variants"] {
+                            obj.entry(arr_key).or_insert_with(|| serde_json::json!([]));
+                        }
+                        obj.entry("call_summary")
+                            .or_insert_with(|| serde_json::json!({ "summary_digest": "" }));
+                    }
+                    cinch::interface::Iface::from_json(&cpk::canonical(&doc))
+                        .map_err(|e| e.to_string())
+                })
+                .collect();
+        }
+    }
     cinch::interface::read_package(&path)
         .map(|rows| rows.into_iter().map(|(iface, _)| iface).collect())
         .map_err(|error| error.to_string())

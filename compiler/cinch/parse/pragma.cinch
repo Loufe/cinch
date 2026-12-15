@@ -14,7 +14,7 @@ import data/option (Option, None, Some)
 import data/string
 import algebra/semigroup
 import cinch/parse/data (parse-codata, parse-data-decl, parse-extend, parse-open-data
-  , parse-refinement-decl, parse-type-alias)
+  , parse-opaque-data-decl, parse-optional-type-mult, parse-refinement-decl, parse-type-alias)
 import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-deriving-arg-start, is-punct-t, join-dots)
 import cinch/parse/type (parse-bounds, parse-enclosed-param, parse-params, parse-path, parse-type)
 import cinch/parse/type (parse-type-atom, parse-type-infix, sp-of, starts-type-atom)
@@ -650,18 +650,31 @@ parse-record toks src = case toks of
 
 parse-opaque: List LToken -> Bytes -> Ps Decl
 parse-opaque toks src = case toks of
+  start : kw : tail | is-word-t (lt-token kw) "data" -> parse-opaque-data-decl (sp-of start) tail src
   start : rest -> case expect-word-t rest "type" of
-    POk ignored tail -> case parse-ctor-name tail of
-      POk name more -> case parse-params more src [] of
-        POk params after -> case after of
-          colon : input -> if is-colon-t (lt-token colon) then
-            (case parse-type input src of
-              POk kind done -> POk (DOpaque (sp-of start) name params kind) done
-              PBad -> PBad)
-            else PBad
-          [] -> PBad
+    POk ignored tail ->
+      let (mult-opt, tail0) = parse-optional-type-mult tail in
+      case parse-ctor-name tail0 of
+        POk name more -> case parse-params more src [] of
+          POk params after -> case after of
+            colon : input -> if is-colon-t (lt-token colon) then
+              (case parse-type input src of
+                POk kind done ->
+                  let sp = sp-of start
+                      is-prop = (case kind of TName _ "Prop" -> True; _ -> False)
+                  in if (case mult-opt of Some "%0" -> True; _ -> False) then
+                    POk (DUnmodeled sp "runtime `opaque type` declarations cannot have erased multiplicity `%0`; use `prop` for erased compile-time propositions") done
+                  else if is-prop && (case mult-opt of Some "%1" -> True; Some "%aff" -> True; _ -> False) then
+                    POk (DUnmodeled sp "a `Prop` opaque type declaration is erased and cannot declare a runtime multiplicity (`%1` or `%aff`)") done
+                  else case mult-opt of
+                    Some m | m == "%1" || m == "%aff" ->
+                      POk (decl-spine sp [DOpaque sp name params kind, DDataMult sp name m]) done
+                    _ -> POk (DOpaque sp name params kind) done
+                PBad -> PBad)
+              else PBad
+            [] -> PBad
+          PBad -> PBad
         PBad -> PBad
-      PBad -> PBad
     PBad -> PBad
   [] -> PBad
 

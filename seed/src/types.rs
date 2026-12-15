@@ -362,6 +362,27 @@ impl Mult {
             _ => None,
         }
     }
+
+    /// Strictness join over runtime value multiplicities (`%many < %aff < %1`).
+    pub fn join_runtime(self, other: Mult) -> Mult {
+        if self == Mult::One || other == Mult::One {
+            Mult::One
+        } else if self == Mult::Aff || other == Mult::Aff {
+            Mult::Aff
+        } else {
+            Mult::Many
+        }
+    }
+
+    /// True when explicit runtime multiplicity `self` is at least as strict as
+    /// intrinsic type multiplicity `required` (`%many < %aff < %1`).
+    pub fn at_least_as_strict_as(self, required: Mult) -> bool {
+        match required {
+            Mult::One => self == Mult::One,
+            Mult::Aff => matches!(self, Mult::One | Mult::Aff),
+            _ => true,
+        }
+    }
 }
 
 impl fmt::Display for Mult {
