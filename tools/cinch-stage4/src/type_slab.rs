@@ -203,8 +203,8 @@ impl LocalCellStore {
     /// Resolve a `tid` (either global `TypeSlab` id or `LOCAL_TYPE_BIT | idx`) through union-find.
     #[inline]
     pub fn resolve(&mut self, mut tid: u32) -> u32 {
-        let mut hops = 0;
-        while hops < 32 && (tid & LOCAL_TYPE_BIT) != 0 {
+        let mut hops = 0u32;
+        while hops < 65_536 && (tid & LOCAL_TYPE_BIT) != 0 {
             let idx = (tid & !LOCAL_TYPE_BIT) as usize;
             if idx >= self.local_tag.len() || self.local_tag[idx] != TY_META {
                 break;
@@ -223,10 +223,11 @@ impl LocalCellStore {
     }
 
     /// Fast HM unification with union-find path compression (returns false on concrete mismatch).
-    pub fn unify(&mut self, global: &TypeSlab, a: u32, b: u32, depth: u8) -> bool {
-        if depth > 24 {
-            return true;
-        }
+    pub fn unify(&mut self, global: &TypeSlab, a: u32, b: u32, depth: u32) -> bool {
+        assert!(
+            depth <= 65_536,
+            "stage4 type_slab: unification recursion exceeded 65,536 frames (occurs-check cycle)"
+        );
         let ra = self.resolve(a);
         let rb = self.resolve(b);
         if ra == rb || ra == TID_ANY || rb == TID_ANY || ra == NO_TYPE || rb == NO_TYPE {

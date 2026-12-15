@@ -1,0 +1,459 @@
+-- | Complete Standalone Apple Silicon ARM64 Dynamic Mach-O Linker &
+-- Hardware `CC_SHA256` Ad-Hoc `LC_CODE_SIGNATURE` Builder in Pure Self-Hosted Cinch.
+--
+-- Emits kernel-executable, PIE-clean macOS ARM64 binaries linking ONLY
+-- `/usr/lib/libSystem.B.dylib` via `LC_DYLD_CHAINED_FIXUPS`, with ZERO
+-- `clang`, ZERO `ld64`, and ZERO `codesign` subprocesses!
+
+-- ── Mach-O Constants ────────────────────────────────────────────────────────
+
+mo-page-size : Int
+mo-page-size = 0x4000
+mo-cs-page : Int
+mo-cs-page = 0x1000
+mo-text-vmaddr : Int
+mo-text-vmaddr = 0x100000000
+
+mo-put-str16 : Int -> Int -> Int -> Int
+mo-put-str16 img off ro-s =
+  let
+    b = str-to-buf ro-s
+    n = sh-min (buf-len b) 16
+    _ = mo-copy-bytes img off b 0 n
+    _ = buf-free b
+  in 0
+
+mo-copy-bytes : Int -> Int -> Int -> Int -> Int -> Int
+mo-copy-bytes dst dst-off src src-off n =
+  if n <= 0 then 0
+  else
+    let
+      _ = buf-set-u8 dst dst-off (buf-get-u8 src src-off)
+    in mo-copy-bytes dst (dst-off + 1) src (src-off + 1) (n - 1)
+
+mo-copy-loop : Int -> Int -> Int -> Int -> Int -> Int
+mo-copy-loop dst dst-off src src-off len =
+  if len >= 8 then
+    let
+      _ = buf-set-u64 dst dst-off (buf-get-u64 src src-off)
+    in mo-copy-loop dst (dst-off + 8) src (src-off + 8) (len - 8)
+  else if len > 0 then
+    let
+      _ = buf-set-u8 dst dst-off (buf-get-u8 src src-off)
+    in mo-copy-loop dst (dst-off + 1) src (src-off + 1) (len - 1)
+  else 0
+
+-- ── Relocation Patching Helpers ─────────────────────────────────────────────
+
+patch-adrp-add : Int -> Int -> Int -> Int -> Int -> Int
+patch-adrp-add wbuf widx text-off tgt-va rd-word-idx =
+  let
+    pc = mo-text-vmaddr + text-off + shl-u64 widx 2
+    pc-page = band-u64 pc (bnot-u64 0xfff)
+    tgt-page = band-u64 tgt-va (bnot-u64 0xfff)
+    page-delta = (tgt-page - pc-page) / 4096
+    page-off = band-u64 tgt-va 0xfff
+    rd = band-u64 (u32v-get wbuf rd-word-idx) 31
+    _ = u32v-set wbuf widx (a64-adrp rd page-delta)
+  in u32v-set wbuf (widx + 1) (a64-add-imm rd rd page-off)
+
+patch-user-relocs : CgState -> RtEmitter -> Int -> Int -> Int -> Int -> Int -> Int
+patch-user-relocs cg re tw text-off rt-base rodata-off i =
+  if i >= u32v-len cg.cg-rel-w then 0
+  else
+    let
+      k = buf-get-u8 cg.cg-rel-k i
+      w = 16 + u32v-get cg.cg-rel-w i
+      t = u32v-get cg.cg-rel-t i
+      _ = if k == rl-bl26-rt && t >= 0 && t < rt-count then
+        let tgt = rt-base + u32v-get re.re-offs t
+        in u32v-set tw w (a64-bl (tgt - w))
+      else if k == rl-rodata-adrp-add then
+        patch-adrp-add tw w text-off (mo-text-vmaddr + rodata-off + t) w
+      else if k == rl-fn-adrp-add && t >= 0 && t < u32v-len cg.cg-fn-off then
+        let tgt-w = 16 + u32v-get cg.cg-fn-off t
+        in patch-adrp-add tw w text-off (mo-text-vmaddr + text-off + shl-u64 tgt-w 2) (w + 1)
+      else 0
+    in patch-user-relocs cg re tw text-off rt-base rodata-off (i + 1)
+
+patch-rt-relocs : RtEmitter -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr i =
+  if i >= u32v-len re.re-rel-w then 0
+  else
+    let
+      k = buf-get-u8 re.re-rel-k i
+      w = rt-base + u32v-get re.re-rel-w i
+      t = u32v-get re.re-rel-t i
+      _ = if k == rl-bl26-extern then
+        let tgt = stubs-w + t * 3
+        in u32v-set tw w (a64-bl (tgt - w))
+      else if k == rl-data-adrp-add then
+        patch-adrp-add tw w text-off (data-vmaddr + t) w
+      else 0
+    in patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr (i + 1)
+
+-- ── Build `LC_DYLD_CHAINED_FIXUPS` Payload (20 libSystem.B.dylib imports) ───
+
+add-sym-entry : Int -> Int -> Int -> Int
+add-sym-entry fixups sym-pool ro-name =
+  let
+    name-off = buf-len sym-pool
+    _ = buf-push-u8 sym-pool 95 -- '_'
+    _ = buf-push-str sym-pool ro-name
+    _ = buf-push-u8 sym-pool 0
+    entry = bor-u64 (shl-u64 (band-u64 name-off 0x7fffff) 9) 1
+  in buf-push-u32 fixups entry
+
+build-chained-fixups : Int -> Int
+build-chained-fixups data-const-off =
+  let
+    fx = buf-resize-zero (buf-new 512) 32
+    -- dyld_chained_starts_in_image (5 segments: PAGEZERO, TEXT, DATA_CONST, DATA, LINKEDIT)
+    _ = buf-push-u32 fx 5
+    _ = buf-push-u32 fx 0
+    _ = buf-push-u32 fx 0
+    _ = buf-push-u32 fx 24
+    _ = buf-push-u32 fx 0
+    _ = buf-push-u32 fx 0
+    -- dyld_chained_starts_in_segment for __DATA_CONST
+    _ = buf-push-u32 fx 24
+    _ = buf-push-u16 fx mo-page-size
+    _ = buf-push-u16 fx 2
+    _ = buf-push-u64 fx data-const-off
+    _ = buf-push-u32 fx 0
+    _ = buf-push-u16 fx 1
+    _ = buf-push-u16 fx 0
+    imp-off = buf-len fx
+    sp = buf-new 256
+    _ = buf-push-u8 sp 0
+    _ = add-sym-entry fx sp "exit"
+    _ = add-sym-entry fx sp "malloc"
+    _ = add-sym-entry fx sp "calloc"
+    _ = add-sym-entry fx sp "realloc"
+    _ = add-sym-entry fx sp "free"
+    _ = add-sym-entry fx sp "memcpy"
+    _ = add-sym-entry fx sp "memset"
+    _ = add-sym-entry fx sp "memcmp"
+    _ = add-sym-entry fx sp "strlen"
+    _ = add-sym-entry fx sp "open"
+    _ = add-sym-entry fx sp "fstat"
+    _ = add-sym-entry fx sp "read"
+    _ = add-sym-entry fx sp "write"
+    _ = add-sym-entry fx sp "close"
+    _ = add-sym-entry fx sp "chmod"
+    _ = add-sym-entry fx sp "rename"
+    _ = add-sym-entry fx sp "CC_SHA256"
+    _ = add-sym-entry fx sp "clock_gettime"
+    _ = add-sym-entry fx sp "pthread_create"
+    _ = add-sym-entry fx sp "pthread_join"
+    sym-off = buf-len fx
+    _ = buf-push-buf fx sp 0 (buf-len sp)
+    _ = buf-free sp
+    _ = pad-rodata-8 fx
+    -- Patch header
+    _ = buf-set-u32 fx 0 0
+    _ = buf-set-u32 fx 4 32
+    _ = buf-set-u32 fx 8 imp-off
+    _ = buf-set-u32 fx 12 sym-off
+    _ = buf-set-u32 fx 16 ext-count
+    _ = buf-set-u32 fx 20 1
+    _ = buf-set-u32 fx 24 0
+  in fx
+
+-- ── Emit 3-Word ARM64 `__stubs` + `__got` Chained Bind Words ────────────────
+
+emit-stubs-and-got : Int -> Int -> Int -> Int -> Int -> Int
+emit-stubs-and-got img stubs-off dc-off dc-vmaddr i =
+  if i >= ext-count then 0
+  else
+    let
+      soff = stubs-off + i * 12
+      spc = mo-text-vmaddr + soff
+      gva = dc-vmaddr + shl-u64 i 3
+      pdelta = (band-u64 gva (bnot-u64 0xfff) - band-u64 spc (bnot-u64 0xfff)) / 4096
+      poff = band-u64 gva 0xfff
+      _ = buf-set-u32 img soff (a64-adrp r-x16 pdelta)
+      _ = buf-set-u32 img (soff + 4) (a64-ldr-uoff r-x16 r-x16 poff)
+      _ = buf-set-u32 img (soff + 8) (a64-br r-x16)
+      next-stride = if i + 1 < ext-count then 2 else 0
+      bind-w = bor-u64 (bor-u64 (shl-u64 1 63) (shl-u64 next-stride 51)) i
+      _ = buf-set-u64 img (dc-off + shl-u64 i 3) bind-w
+    in emit-stubs-and-got img stubs-off dc-off dc-vmaddr (i + 1)
+
+-- ── Sign All 4 KiB Pages via Apple Silicon Hardware `CC_SHA256` ─────────────
+
+sign-pages-loop : Int -> Int -> Int -> Int -> Int -> Int
+sign-pages-loop img codesig-off h-base slot n-slots =
+  if slot >= n-slots then 0
+  else
+    let
+      p-start = shl-u64 slot 12
+      p-end = sh-min (p-start + mo-cs-page) codesig-off
+      _ = crypto-sha256-page img p-start (p-end - p-start) img (h-base + shl-u64 slot 5)
+    in sign-pages-loop img codesig-off h-base (slot + 1) n-slots
+
+-- ── Top-Level Standalone Mach-O Image Builder ───────────────────────────────
+
+build-selfhost-macho : CgState -> Int -> Int
+build-selfhost-macho cg entry-word-off =
+  let
+    re = emit-selfhost-runtime 0
+    -- Assemble combined `__text`: [_start (16 words)] + [user words] + [runtime words]
+    tw = buf-new (buf-len cg.cg-words + buf-len re.re-words + 128)
+    _ = u32v-push tw (a64-adrp r-x9 0)
+    _ = u32v-push tw (a64-add-imm r-x9 r-x9 0)
+    _ = u32v-push tw (a64-str-uoff r-x0 r-x9 0)
+    _ = u32v-push tw (a64-str-uoff r-x1 r-x9 8)
+    _ = u32v-push tw (a64-bl (16 + entry-word-off - 4))
+    _ = u32v-push tw (a64-bl 0) -- patched to ext-exit stub below!
+    _ = u32v-push tw a64-ret
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = u32v-push tw a64-nop
+    _ = buf-push-buf tw cg.cg-words 0 (buf-len cg.cg-words)
+    rt-base = u32v-len tw
+    _ = buf-push-buf tw re.re-words 0 (buf-len re.re-words)
+    stubs-w = u32v-len tw
+
+    -- Load command layout sizes (exact 5-segment Mach-O, 12 load commands)
+    --   72 + 312 + 152 + 152 + 72 + 16 + 16 + 32 + 24 + 24 + 56 + 16 = 944 bytes!
+    ncmds = 12
+    sizeofcmds = 944
+    text-off = sh-align-up (32 + sizeofcmds) 16
+    stubs-off = text-off + buf-len tw
+    stub-bytes = ext-count * 12
+    rodata-off = sh-align-up (stubs-off + stub-bytes) 8
+    rodata-len = sh-max (buf-len cg.cg-rodata) 8
+    text-seg-sz = sh-align-up (rodata-off + rodata-len) mo-page-size
+
+    dc-off = text-seg-sz
+    dc-vmaddr = mo-text-vmaddr + dc-off
+    dc-seg-sz = mo-page-size
+    got-sz = shl-u64 ext-count 3
+
+    data-off = dc-off + dc-seg-sz
+    data-vmaddr = mo-text-vmaddr + data-off
+    data-seg-sz = mo-page-size
+
+    -- Patch ALL relocations in `tw` now that exact VM addresses are known!
+    _ = patch-adrp-add tw 0 text-off data-vmaddr 0
+    _ = u32v-set tw 5 (a64-bl (stubs-w + ext-exit * 3 - 5))
+    _ = patch-user-relocs cg re tw text-off rt-base rodata-off 0
+    _ = patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr 0
+
+    fx = build-chained-fixups dc-off
+    fx-len = buf-len fx
+    le-off = data-off + data-seg-sz
+    le-vmaddr = mo-text-vmaddr + le-off
+    fx-off = le-off
+    exp-off = fx-off + fx-len
+    codesig-off = sh-align-up (exp-off + 8) 16
+
+    -- Ad-hoc CodeDirectory (ident = "cinch.selfhost\0" -> 15 bytes)
+    ident-str = "cinch.selfhost"
+    ident-b = str-to-buf ident-str
+    ident-len = buf-len ident-b
+    n-slots = (codesig-off + mo-cs-page - 1) / mo-cs-page
+    cd-ident-off = 88
+    cd-hash-off = cd-ident-off + ident-len + 1
+    cd-len = cd-hash-off + shl-u64 n-slots 5
+    sb-len = 20 + cd-len
+    total-sz = sh-align-up (codesig-off + sb-len) 16
+    le-file-sz = total-sz - le-off
+    le-vm-sz = sh-align-up le-file-sz mo-page-size
+
+    img = buf-resize-zero (buf-new total-sz) total-sz
+
+    -- mach_header_64
+    _ = buf-set-u32 img 0 0xfeedfacf
+    _ = buf-set-u32 img 4 0x0100000c
+    _ = buf-set-u32 img 8 0
+    _ = buf-set-u32 img 12 2
+    _ = buf-set-u32 img 16 ncmds
+    _ = buf-set-u32 img 20 sizeofcmds
+    _ = buf-set-u32 img 24 0x00200085
+    _ = buf-set-u32 img 28 0
+
+    -- 1. __PAGEZERO (32..104)
+    _ = buf-set-u32 img 32 0x19
+    _ = buf-set-u32 img 36 72
+    _ = mo-put-str16 img 40 "__PAGEZERO"
+    _ = buf-set-u64 img 64 mo-text-vmaddr
+
+    -- 2. __TEXT (104..416)
+    _ = buf-set-u32 img 104 0x19
+    _ = buf-set-u32 img 108 312
+    _ = mo-put-str16 img 112 "__TEXT"
+    _ = buf-set-u64 img 128 mo-text-vmaddr
+    _ = buf-set-u64 img 136 text-seg-sz
+    _ = buf-set-u64 img 144 0
+    _ = buf-set-u64 img 152 text-seg-sz
+    _ = buf-set-u32 img 160 5
+    _ = buf-set-u32 img 164 5
+    _ = buf-set-u32 img 168 3
+    -- __text (176..256)
+    _ = mo-put-str16 img 176 "__text"
+    _ = mo-put-str16 img 192 "__TEXT"
+    _ = buf-set-u64 img 208 (mo-text-vmaddr + text-off)
+    _ = buf-set-u64 img 216 (buf-len tw)
+    _ = buf-set-u32 img 224 text-off
+    _ = buf-set-u32 img 228 2
+    _ = buf-set-u32 img 240 0x80000400
+    -- __stubs (256..336)
+    _ = mo-put-str16 img 256 "__stubs"
+    _ = mo-put-str16 img 272 "__TEXT"
+    _ = buf-set-u64 img 288 (mo-text-vmaddr + stubs-off)
+    _ = buf-set-u64 img 296 stub-bytes
+    _ = buf-set-u32 img 304 stubs-off
+    _ = buf-set-u32 img 308 2
+    _ = buf-set-u32 img 320 0x80000408
+    _ = buf-set-u32 img 328 12
+    -- __const (336..416)
+    _ = mo-put-str16 img 336 "__const"
+    _ = mo-put-str16 img 352 "__TEXT"
+    _ = buf-set-u64 img 368 (mo-text-vmaddr + rodata-off)
+    _ = buf-set-u64 img 376 (buf-len cg.cg-rodata)
+    _ = buf-set-u32 img 384 rodata-off
+    _ = buf-set-u32 img 388 3
+
+    -- 3. __DATA_CONST (416..568)
+    _ = buf-set-u32 img 416 0x19
+    _ = buf-set-u32 img 420 152
+    _ = mo-put-str16 img 424 "__DATA_CONST"
+    _ = buf-set-u64 img 440 dc-vmaddr
+    _ = buf-set-u64 img 448 dc-seg-sz
+    _ = buf-set-u64 img 456 dc-off
+    _ = buf-set-u64 img 464 dc-seg-sz
+    _ = buf-set-u32 img 472 3
+    _ = buf-set-u32 img 476 3
+    _ = buf-set-u32 img 480 1
+    _ = buf-set-u32 img 484 0x10
+    _ = mo-put-str16 img 488 "__got"
+    _ = mo-put-str16 img 504 "__DATA_CONST"
+    _ = buf-set-u64 img 520 dc-vmaddr
+    _ = buf-set-u64 img 528 got-sz
+    _ = buf-set-u32 img 536 dc-off
+    _ = buf-set-u32 img 540 3
+    _ = buf-set-u32 img 552 6
+
+    -- 4. __DATA (568..720)
+    _ = buf-set-u32 img 568 0x19
+    _ = buf-set-u32 img 572 152
+    _ = mo-put-str16 img 576 "__DATA"
+    _ = buf-set-u64 img 592 data-vmaddr
+    _ = buf-set-u64 img 600 data-seg-sz
+    _ = buf-set-u64 img 608 data-off
+    _ = buf-set-u64 img 616 data-seg-sz
+    _ = buf-set-u32 img 624 3
+    _ = buf-set-u32 img 628 3
+    _ = buf-set-u32 img 632 1
+    _ = mo-put-str16 img 640 "__data"
+    _ = mo-put-str16 img 656 "__DATA"
+    _ = buf-set-u64 img 672 data-vmaddr
+    _ = buf-set-u64 img 680 64
+    _ = buf-set-u32 img 688 data-off
+    _ = buf-set-u32 img 692 3
+
+    -- 5. __LINKEDIT (720..792)
+    _ = buf-set-u32 img 720 0x19
+    _ = buf-set-u32 img 724 72
+    _ = mo-put-str16 img 728 "__LINKEDIT"
+    _ = buf-set-u64 img 744 le-vmaddr
+    _ = buf-set-u64 img 752 le-vm-sz
+    _ = buf-set-u64 img 760 le-off
+    _ = buf-set-u64 img 768 le-file-sz
+    _ = buf-set-u32 img 776 1
+    _ = buf-set-u32 img 780 1
+
+    -- 6. LC_DYLD_CHAINED_FIXUPS (792..808)
+    _ = buf-set-u32 img 792 0x80000034
+    _ = buf-set-u32 img 796 16
+    _ = buf-set-u32 img 800 fx-off
+    _ = buf-set-u32 img 804 fx-len
+
+    -- 7. LC_DYLD_EXPORTS_TRIE (808..824)
+    _ = buf-set-u32 img 808 0x80000033
+    _ = buf-set-u32 img 812 16
+    _ = buf-set-u32 img 816 exp-off
+    _ = buf-set-u32 img 820 8
+
+    -- 8. LC_LOAD_DYLINKER (824..856)
+    _ = buf-set-u32 img 824 0x0e
+    _ = buf-set-u32 img 828 32
+    _ = buf-set-u32 img 832 12
+    _ = mo-put-str16 img 836 "/usr/lib/dyld"
+
+    -- 9. LC_BUILD_VERSION (856..880)
+    _ = buf-set-u32 img 856 0x32
+    _ = buf-set-u32 img 860 24
+    _ = buf-set-u32 img 864 1
+    _ = buf-set-u32 img 868 0x000e0000
+    _ = buf-set-u32 img 872 0x000e0000
+    _ = buf-set-u32 img 876 0
+
+    -- 10. LC_MAIN (880..904)
+    _ = buf-set-u32 img 880 0x80000028
+    _ = buf-set-u32 img 884 24
+    _ = buf-set-u64 img 888 text-off
+    _ = buf-set-u64 img 896 0
+
+    -- 11. LC_LOAD_DYLIB "/usr/lib/libSystem.B.dylib" (904..960, 56 bytes)
+    _ = buf-set-u32 img 904 0x0c
+    _ = buf-set-u32 img 908 56
+    _ = buf-set-u32 img 912 24
+    _ = buf-set-u32 img 916 2
+    _ = buf-set-u32 img 920 0x00010000
+    _ = buf-set-u32 img 924 0x00010000
+    lib-b = str-to-buf "/usr/lib/libSystem.B.dylib"
+    _ = mo-copy-bytes img 928 lib-b 0 (buf-len lib-b)
+    _ = buf-free lib-b
+
+    -- 12. LC_CODE_SIGNATURE (960..976)
+    _ = buf-set-u32 img 960 0x1d
+    _ = buf-set-u32 img 964 16
+    _ = buf-set-u32 img 968 codesig-off
+    _ = buf-set-u32 img 972 sb-len
+
+    -- Copy __text, emit __stubs + __got, copy __const + __LINKEDIT
+    _ = mo-copy-loop img text-off tw 0 (buf-len tw)
+    _ = emit-stubs-and-got img stubs-off dc-off dc-vmaddr 0
+    _ = mo-copy-loop img rodata-off cg.cg-rodata 0 (buf-len cg.cg-rodata)
+    _ = mo-copy-loop img fx-off fx 0 fx-len
+
+    -- Ad-hoc CodeDirectory (big-endian!) + hardware CC_SHA256 page hashes
+    _ = buf-set-u32-be img codesig-off 0xfade0cc0
+    _ = buf-set-u32-be img (codesig-off + 4) sb-len
+    _ = buf-set-u32-be img (codesig-off + 8) 1
+    _ = buf-set-u32-be img (codesig-off + 12) 0
+    _ = buf-set-u32-be img (codesig-off + 16) 20
+    cd = codesig-off + 20
+    _ = buf-set-u32-be img cd 0xfade0c02
+    _ = buf-set-u32-be img (cd + 4) cd-len
+    _ = buf-set-u32-be img (cd + 8) 0x00020400
+    _ = buf-set-u32-be img (cd + 12) 0x00020002
+    _ = buf-set-u32-be img (cd + 16) cd-hash-off
+    _ = buf-set-u32-be img (cd + 20) cd-ident-off
+    _ = buf-set-u32-be img (cd + 24) 0
+    _ = buf-set-u32-be img (cd + 28) n-slots
+    _ = buf-set-u32-be img (cd + 32) codesig-off
+    _ = buf-set-u8 img (cd + 36) 32
+    _ = buf-set-u8 img (cd + 37) 2
+    _ = buf-set-u8 img (cd + 38) 0
+    _ = buf-set-u8 img (cd + 39) 12
+    -- execSegLimit (u64 big-endian at cd + 72) & execSegFlags (cd + 80)
+    _ = buf-set-u32-be img (cd + 72) (shr-u64 text-seg-sz 32)
+    _ = buf-set-u32-be img (cd + 76) (band-u64 text-seg-sz 0xffffffff)
+    _ = buf-set-u32-be img (cd + 80) 0
+    _ = buf-set-u32-be img (cd + 84) 1
+    _ = mo-copy-bytes img (cd + cd-ident-off) ident-b 0 ident-len
+    _ = buf-free ident-b
+    _ = sign-pages-loop img codesig-off (cd + cd-hash-off) 0 n-slots
+    _ = buf-free tw
+    _ = buf-free fx
+  in img

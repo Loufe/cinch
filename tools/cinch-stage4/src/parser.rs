@@ -1161,7 +1161,7 @@ impl<'a> DeclParser<'a> {
                 lhs = self.chunk.push_node(AST_EXPR_ANN, 0, lhs, ty, ctok);
                 continue;
             }
-            if self.peek_kind() != TOK_OP {
+            if self.peek_kind() != TOK_OP && self.peek_kind() != TOK_QUAL_SLASH {
                 break;
             }
             let h = self.peek_hash();
@@ -1446,22 +1446,41 @@ impl<'a> DeclParser<'a> {
             if self.eat_op(H_EQ) {
                 if is_block_let {
                     // Multi-line offside `let` block: stop RHS at next binding (`col <= block_col`) or `in`!
+                    // Track nested `if/else` and `let/in` so `else` or inner `in` at `col == block_col` does not truncate the RHS.
                     let rhs_start = self.pos;
                     let mut scan = rhs_start;
                     let mut depth = 0i32;
+                    let mut if_depth = 0i32;
+                    let mut let_depth = 0i32;
                     while scan < self.end {
                         let fl = unsafe { *self.flags.get_unchecked(scan) };
                         let h = unsafe { *self.hash.get_unchecked(scan) };
                         let k = unsafe { *self.kind.get_unchecked(scan) };
                         if depth == 0 {
-                            if scan > rhs_start && (fl & FLAG_LINE_START) != 0 && unsafe { *self.col.get_unchecked(scan) } <= block_col {
-                                break;
-                            }
-                            if k == TOK_VAR && h == H_IN {
+                            if k == TOK_WORD && h == H_IN && let_depth == 0 {
                                 break;
                             }
                             if k == TOK_PUNCT && (h == H_SEMI || h == H_RPAREN || h == H_RBRACK || h == H_RBRACE) {
                                 break;
+                            }
+                            if scan > rhs_start
+                                && (fl & FLAG_LINE_START) != 0
+                                && unsafe { *self.col.get_unchecked(scan) } <= block_col
+                                && if_depth == 0
+                                && let_depth == 0
+                            {
+                                break;
+                            }
+                            if k == TOK_WORD {
+                                if h == H_IF {
+                                    if_depth += 1;
+                                } else if h == H_ELSE && if_depth > 0 {
+                                    if_depth -= 1;
+                                } else if h == H_LET {
+                                    let_depth += 1;
+                                } else if h == H_IN && let_depth > 0 {
+                                    let_depth -= 1;
+                                }
                             }
                         }
                         if (fl & FLAG_OPEN_DELIM) != 0 {
@@ -1531,18 +1550,34 @@ impl<'a> DeclParser<'a> {
                     let rhs_start = self.pos;
                     let mut scan = rhs_start;
                     let mut depth = 0i32;
+                    let mut if_depth = 0i32;
+                    let mut let_depth = 0i32;
                     while scan < self.end {
                         let fl = unsafe { *self.flags.get_unchecked(scan) };
-                        if depth == 0 && (fl & FLAG_LINE_START) != 0 && scan > rhs_start {
-                            if unsafe { *self.col.get_unchecked(scan) } <= alt_col {
-                                break;
-                            }
-                        }
+                        let h = unsafe { *self.hash.get_unchecked(scan) };
+                        let k = unsafe { *self.kind.get_unchecked(scan) };
                         if depth == 0 {
-                            let h = unsafe { *self.hash.get_unchecked(scan) };
-                            let k = unsafe { *self.kind.get_unchecked(scan) };
                             if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || h == H_SEMI) {
                                 break;
+                            }
+                            if k == TOK_WORD && h == H_IN && let_depth == 0 {
+                                break;
+                            }
+                            if (fl & FLAG_LINE_START) != 0 && scan > rhs_start && if_depth == 0 && let_depth == 0 {
+                                if unsafe { *self.col.get_unchecked(scan) } <= alt_col {
+                                    break;
+                                }
+                            }
+                            if k == TOK_WORD {
+                                if h == H_IF {
+                                    if_depth += 1;
+                                } else if h == H_ELSE && if_depth > 0 {
+                                    if_depth -= 1;
+                                } else if h == H_LET {
+                                    let_depth += 1;
+                                } else if h == H_IN && let_depth > 0 {
+                                    let_depth -= 1;
+                                }
                             }
                         }
                         if (fl & FLAG_OPEN_DELIM) != 0 {

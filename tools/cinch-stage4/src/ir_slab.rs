@@ -221,12 +221,16 @@ impl<'a> FnLowerer<'a> {
         l
     }
 
-    fn lower_node(&mut self, node: u32, depth: u16, in_tail: bool) -> u32 {
-        if node == NO_CORE || depth > 200 || (node as usize) >= self.core.tag.len() {
+    fn lower_node(&mut self, node: u32, depth: u32, in_tail: bool) -> u32 {
+        if node == NO_CORE || (node as usize) >= self.core.tag.len() {
             let v = self.alloc_vreg();
             self.chunk.emit(IR_CONST_I64, CT_UNIT, v, 0, 0);
             return v;
         }
+        assert!(
+            depth <= 1_000_000,
+            "stage4 ir_slab: Core lowering recursion exceeded 1,000,000 frames (cycle in CoreSlab node {node})"
+        );
         let idx = node as usize;
         let tag = self.core.tag[idx];
         let rep = self.core.rep[idx];
@@ -273,7 +277,12 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_GLOBAL => {
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_GLOBAL_ADDR, rep, v, a, 0);
+                if aux == 1 {
+                    self.is_leaf = false;
+                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, a, 0);
+                } else {
+                    self.chunk.emit(IR_GLOBAL_ADDR, rep, v, a, 0);
+                }
                 v
             }
             CORE_CTOR => {
@@ -392,17 +401,17 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_APP => {
                 // Flatten multi-argument curried application spine `(((head a0) a1) ... a_{k-1})`!
+                // Dynamic Vec (no arbitrary fixed-size cap on constructor fields or call args!).
                 let mut head = node;
-                let mut args_rev = [NO_CORE; 32];
-                let mut argc = 0usize;
-                while argc < 32
+                let mut args_rev: Vec<u32> = Vec::with_capacity(8);
+                while head != NO_CORE
                     && (head as usize) < self.core.tag.len()
                     && self.core.tag[head as usize] == CORE_APP
                 {
-                    args_rev[argc] = self.core.data_b[head as usize];
+                    args_rev.push(self.core.data_b[head as usize]);
                     head = self.core.data_a[head as usize];
-                    argc += 1;
                 }
+                let argc = args_rev.len();
 
                 // Case 1: Saturated constructor application `Cons h t`, `Some x`, `Rec a0..aN`!
                 if head != NO_CORE
@@ -410,9 +419,9 @@ impl<'a> FnLowerer<'a> {
                     && self.core.tag[head as usize] == CORE_CTOR
                 {
                     let ctor_tag = self.core.data_a[head as usize];
-                    let mut arg_vregs = [NO_VREG; 32];
+                    let mut arg_vregs: Vec<u32> = Vec::with_capacity(argc);
                     for k in 0..argc {
-                        arg_vregs[k] = self.lower_node(args_rev[argc - 1 - k], depth + 1, false);
+                        arg_vregs.push(self.lower_node(args_rev[argc - 1 - k], depth + 1, false));
                     }
                     self.is_leaf = false;
                     let obj = self.alloc_vreg();
@@ -429,19 +438,24 @@ impl<'a> FnLowerer<'a> {
                     && self.core.tag[head as usize] == CORE_GLOBAL
                 {
                     let target = self.core.data_a[head as usize];
-                    let mut arg_vregs = [NO_VREG; 32];
+                    let mut arg_vregs: Vec<u32> = Vec::with_capacity(argc);
                     for k in 0..argc {
-                        arg_vregs[k] = self.lower_node(args_rev[argc - 1 - k], depth + 1, false);
+                        arg_vregs.push(self.lower_node(args_rev[argc - 1 - k], depth + 1, false));
                     }
 
                     // Self-tail-call optimization: O(1) stack tight loop back to `IR_LABEL(0)`!
+                    // Copy into fresh temps first so swapped arguments (e.g. `f b a`) never clobber!
                     if in_tail && target == self.fn_def_id && argc == self.fn_arity && argc > 0 && argc <= self.slot_to_vreg.len() {
                         self.has_branches = true;
+                        let mut tmps: Vec<u32> = Vec::with_capacity(argc);
+                        for k in 0..argc {
+                            let tv = self.alloc_vreg();
+                            self.chunk.emit(IR_MOV, CT_I64, tv, arg_vregs[k], NO_VREG);
+                            tmps.push(tv);
+                        }
                         for k in 0..argc {
                             let pv = self.slot_to_vreg[k];
-                            if pv != arg_vregs[k] {
-                                self.chunk.emit(IR_MOV, CT_I64, pv, arg_vregs[k], NO_VREG);
-                            }
+                            self.chunk.emit(IR_MOV, CT_I64, pv, tmps[k], NO_VREG);
                         }
                         self.chunk.emit(IR_BR, CT_UNIT, 0, NO_VREG, NO_VREG);
                         return NO_VREG;
@@ -483,15 +497,28 @@ impl<'a> FnLowerer<'a> {
                 v
             }
             CORE_LET => {
-                let val_v = self.lower_node(a, depth + 1, false);
-                let slot = aux as usize;
-                if slot >= self.slot_to_vreg.len() {
-                    self.slot_to_vreg.resize(slot + 1, NO_VREG);
+                // Flatten long `let` chains iteratively so 200+ sequential bindings use O(1) stack!
+                let mut cur = node;
+                let mut saved: Vec<(usize, u32)> = Vec::new();
+                while cur != NO_CORE
+                    && (cur as usize) < self.core.tag.len()
+                    && self.core.tag[cur as usize] == CORE_LET
+                {
+                    let ca = self.core.data_a[cur as usize];
+                    let cb = self.core.data_b[cur as usize];
+                    let cslot = self.core.aux[cur as usize] as usize;
+                    let val_v = self.lower_node(ca, depth + 1, false);
+                    if cslot >= self.slot_to_vreg.len() {
+                        self.slot_to_vreg.resize(cslot + 1, NO_VREG);
+                    }
+                    saved.push((cslot, self.slot_to_vreg[cslot]));
+                    self.slot_to_vreg[cslot] = val_v;
+                    cur = cb;
                 }
-                let old = self.slot_to_vreg[slot];
-                self.slot_to_vreg[slot] = val_v;
-                let res = self.lower_node(b, depth + 1, in_tail);
-                self.slot_to_vreg[slot] = old;
+                let res = self.lower_node(cur, depth + 1, in_tail);
+                for (cslot, old) in saved.into_iter().rev() {
+                    self.slot_to_vreg[cslot] = old;
+                }
                 res
             }
             CORE_IF => {
@@ -613,23 +640,22 @@ impl<'a> FnLowerer<'a> {
             CORE_PROJ => {
                 let vb = self.lower_node(a, depth + 1, false);
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_LOAD_FIELD, rep, v, vb, b & 0xff);
+                self.chunk.emit(IR_LOAD_FIELD, rep, v, vb, b);
                 v
             }
             CORE_CLOSURE => {
                 self.is_leaf = false;
                 let ncaps = aux as usize;
-                let mut cap_vregs = [NO_VREG; 16];
-                let nc = ncaps.min(16);
-                for k in 0..nc {
+                let mut cap_vregs: Vec<u32> = Vec::with_capacity(ncaps);
+                for k in 0..ncaps {
                     let cn = self.core.extra[b as usize + k];
-                    cap_vregs[k] = self.lower_node(cn, depth + 1, false);
+                    cap_vregs.push(self.lower_node(cn, depth + 1, false));
                 }
                 let vfn = self.alloc_vreg();
                 self.chunk.emit(IR_GLOBAL_ADDR, CT_PTR, vfn, a, 0);
                 let clos = self.alloc_vreg();
-                self.chunk.emit(IR_ALLOC_CLOSURE, CT_CLOSURE, clos, vfn, nc as u32);
-                for k in 0..nc {
+                self.chunk.emit(IR_ALLOC_CLOSURE, CT_CLOSURE, clos, vfn, ncaps as u32);
+                for k in 0..ncaps {
                     self.chunk.emit(IR_STORE_FIELD, CT_UNIT, clos, cap_vregs[k], (2 + k) as u32);
                 }
                 clos

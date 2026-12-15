@@ -1,0 +1,222 @@
+-- | Self-Hosted Cinch Native Compiler CLI (`cinch-selfhost`).
+--
+-- Usage:
+--   cinch-selfhost build <file.cinch | dir>... -o <out_exe>
+--
+-- Reads `.cinch` files (or discovers modules from `<dir>/package.toml`),
+-- runs the pure-Cinch flat-SoA Lexer -> Parser -> AArch64 Codegen -> Mach-O+SHA256 Linker,
+-- writes a kernel-executable signed arm64 binary atomically, and reports timing in us/ms!
+
+-- ── Path & `package.toml` Manifest Discovery ────────────────────────────────
+
+join-path : Int -> Int -> Int
+join-path dir rel =
+  let
+    out = buf-new (buf-len dir + buf-len rel + 4)
+    _ = buf-push-buf out dir 0 (buf-len dir)
+    _ = if buf-len dir > 0 && buf-get-u8 dir (buf-len dir - 1) /= 47 then
+      buf-push-u8 out 47 -- '/'
+    else 0
+    _ = buf-push-buf out rel 0 (buf-len rel)
+  in out
+
+ends-with-cinch : Int -> Bool
+ends-with-cinch p =
+  let n = buf-len p
+  in n >= 6
+     && buf-get-u8 p (n - 6) == 46  -- '.'
+     && buf-get-u8 p (n - 5) == 99  -- 'c'
+     && buf-get-u8 p (n - 4) == 105 -- 'i'
+     && buf-get-u8 p (n - 3) == 110 -- 'n'
+     && buf-get-u8 p (n - 2) == 99  -- 'c'
+     && buf-get-u8 p (n - 1) == 104 -- 'h'
+
+-- Append a single `.cinch` source file into `src-buf` and record `(mod_start, mod_end)`!
+ingest-one-file : Int -> Int -> Int -> Int -> Int
+ingest-one-file path src-buf mod-starts mod-ends =
+  let
+    fdata = fs-read-file path
+  in if fdata == 0 then
+    let
+      _ = io-eprint-buf (str-to-buf "error: failed to read file: ")
+      _ = io-eprint-buf path
+      _ = io-eprint-buf (str-to-buf "\n")
+    in -1
+  else
+    let
+      s0 = buf-len src-buf
+      _ = buf-push-buf src-buf fdata 0 (buf-len fdata)
+      _ = buf-push-u8 src-buf 10
+      s1 = buf-len src-buf
+      _ = u32v-push mod-starts s0
+      _ = u32v-push mod-ends s1
+      _ = buf-free fdata
+    in 0
+
+-- Scan `package.toml` for every `path = "<rel>"` entry and ingest each module!
+find-quote : Int -> Int -> Int -> Int
+find-quote buf pos end =
+  if pos >= end then -1
+  else if buf-get-u8 buf pos == 34 then pos
+  else find-quote buf (pos + 1) end
+
+ingest-manifest-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+ingest-manifest-loop dir mbuf pos end src-buf mod-starts mod-ends =
+  if pos + 7 >= end then 0
+  else if buf-get-u8 mbuf pos == 112       -- 'p'
+       && buf-get-u8 mbuf (pos + 1) == 97  -- 'a'
+       && buf-get-u8 mbuf (pos + 2) == 116 -- 't'
+       && buf-get-u8 mbuf (pos + 3) == 104 -- 'h'
+       then
+    let
+      q0 = find-quote mbuf (pos + 4) end
+    in if q0 < 0 then 0
+    else
+      let q1 = find-quote mbuf (q0 + 1) end
+      in if q1 < 0 then 0
+      else
+        let
+          rel = buf-new (q1 - q0)
+          _ = buf-push-buf rel mbuf (q0 + 1) (q1 - q0 - 1)
+          full = join-path dir rel
+          _ = ingest-one-file full src-buf mod-starts mod-ends
+          _ = buf-free rel
+          _ = buf-free full
+        in ingest-manifest-loop dir mbuf (q1 + 1) end src-buf mod-starts mod-ends
+  else
+    ingest-manifest-loop dir mbuf (pos + 1) end src-buf mod-starts mod-ends
+
+ingest-input : Int -> Int -> Int -> Int -> Int
+ingest-input arg src-buf mod-starts mod-ends =
+  if ends-with-cinch arg then
+    ingest-one-file arg src-buf mod-starts mod-ends
+  else
+    let
+      mname = str-to-buf "package.toml"
+      mpath = join-path arg mname
+      mbuf = fs-read-file mpath
+      _ = buf-free mname
+      _ = buf-free mpath
+    in if mbuf == 0 then
+      ingest-one-file arg src-buf mod-starts mod-ends
+    else
+      let
+        _ = ingest-manifest-loop arg mbuf 0 (buf-len mbuf) src-buf mod-starts mod-ends
+        _ = buf-free mbuf
+      in 0
+
+-- ── CLI Argument Parser (`build <inputs...> -o <out>`) ──────────────────────
+
+parse-cli-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int
+parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
+  if i >= argc then 0
+  else
+    let
+      arg = cli-argv i
+      flag-o = str-to-buf "-o"
+      flag-out = str-to-buf "--out"
+      is-o = buf-eq arg flag-o || buf-eq arg flag-out
+      _ = buf-free flag-o
+      _ = buf-free flag-out
+    in if is-o && i + 1 < argc then
+      let
+        next-out = cli-argv (i + 1)
+        _ = buf-set-u64 out-slot 0 next-out
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+    else
+      let
+        _ = ingest-input arg src-buf mod-starts mod-ends
+        _ = buf-free arg
+      in parse-cli-loop (i + 1) argc src-buf mod-starts mod-ends out-slot
+
+lex-all-mods : TokSlab -> Int -> Int -> Int -> Int -> Int
+lex-all-mods ts mod-starts mod-ends i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get mod-starts i
+      s1 = u32v-get mod-ends i
+      _ = lex-module-into ts s0 s1
+    in lex-all-mods ts mod-starts mod-ends (i + 1) n
+
+-- ── Entry Point ─────────────────────────────────────────────────────────────
+
+main : Int
+main =
+  let
+    t0 = time-now-ns
+    argc = cli-argc
+  in if argc < 2 then
+    let _ = io-eprint-buf (str-to-buf "usage: cinch-selfhost build <file.cinch | dir>... -o <out_exe>\n")
+    in 2
+  else
+    let
+      arg1 = cli-argv 1
+      cmd-build = str-to-buf "build"
+      start-i = if buf-eq arg1 cmd-build then 2 else 1
+      _ = buf-free arg1
+      _ = buf-free cmd-build
+      src-buf = buf-new 65536
+      mod-starts = buf-new 256
+      mod-ends = buf-new 256
+      out-slot = buf-resize-zero (buf-new 8) 8
+      _ = parse-cli-loop start-i argc src-buf mod-starts mod-ends out-slot
+      out-ptr = buf-get-u64 out-slot 0
+      out-path = if out-ptr /= 0 then out-ptr else str-to-buf "a.out"
+      n-mods = u32v-len mod-starts
+    in if n-mods == 0 then
+      let _ = io-eprint-buf (str-to-buf "error: no input .cinch files\n")
+      in 1
+    else
+      let
+        t-ing = time-now-ns
+        ts = tok-slab-new src-buf
+        _ = lex-all-mods ts mod-starts mod-ends 0 n-mods
+        t-lex = time-now-ns
+        kw = kw-hashes-new 0
+        oh = op-hashes-new 0
+        aslab = parse-all-decls ts kw oh
+        t-parse = time-now-ns
+        cg = compile-ast-to-arm64 ts aslab oh
+        t-cg = time-now-ns
+        main-did = fm-get cg.cg-fn-map (sh-hash-str "main")
+      in if main-did < 0 then
+        let _ = io-eprint-buf (str-to-buf "error: missing `main` entrypoint\n")
+        in 1
+      else
+        let
+          main-w = u32v-get cg.cg-fn-off main-did
+          img = build-selfhost-macho cg main-w
+          t-link = time-now-ns
+          rc = fs-write-exec out-path img
+          t-end = time-now-ns
+          total-us = (t-end - t0) / 1000
+          ing-us = (t-ing - t0) / 1000
+          lex-us = (t-lex - t-ing) / 1000
+          parse-us = (t-parse - t-lex) / 1000
+          cg-us = (t-cg - t-parse) / 1000
+          link-us = (t-link - t-cg) / 1000
+          wr-us = (t-end - t-link) / 1000
+          _ = io-print-buf (str-to-buf "selfhost built ")
+          _ = io-print-buf out-path
+          _ = io-print-buf (str-to-buf " | mods=")
+          _ = io-print-int n-mods
+          _ = io-print-buf (str-to-buf "total_us=")
+          _ = io-print-int total-us
+          _ = io-print-buf (str-to-buf "ingest_us=")
+          _ = io-print-int ing-us
+          _ = io-print-buf (str-to-buf "lex_us=")
+          _ = io-print-int lex-us
+          _ = io-print-buf (str-to-buf "parse_us=")
+          _ = io-print-int parse-us
+          _ = io-print-buf (str-to-buf "codegen_us=")
+          _ = io-print-int cg-us
+          _ = io-print-buf (str-to-buf "link_us=")
+          _ = io-print-int link-us
+          _ = io-print-buf (str-to-buf "write_us=")
+          _ = io-print-int wr-us
+          _ = io-print-buf (str-to-buf "bytes=")
+          _ = io-print-int (buf-len img)
+          _ = buf-free img
+        in if rc == 0 then 0 else 1

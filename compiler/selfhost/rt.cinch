@@ -1,0 +1,255 @@
+-- | Flat SoA Arena Primitives, Open-Addressed `FlatMap` (`U64 -> U64`), and
+-- Shared Constants for the Self-Hosted Cinch Native Compiler.
+
+-- ── Common Helpers ──────────────────────────────────────────────────────────
+
+sh-align-up : Int -> Int -> Int
+sh-align-up v a = band-u64 (v + a - 1) (bnot-u64 (a - 1))
+
+sh-max : Int -> Int -> Int
+sh-max a b = if a > b then a else b
+
+sh-min : Int -> Int -> Int
+sh-min a b = if a < b then a else b
+
+-- ── Dense Flat Typed Columns over `ByteBuf` (2-inst inline ARM64 access!) ───
+
+u32v-len : Int -> Int
+u32v-len b = shr-u64 (buf-len b) 2
+
+u32v-get : Int -> Int -> Int
+u32v-get b i = buf-get-u32 b (shl-u64 i 2)
+
+u32v-set : Int -> Int -> Int -> Int
+u32v-set b i v = buf-set-u32 b (shl-u64 i 2) v
+
+u32v-push : Int -> Int -> Int
+u32v-push b v =
+  let
+    idx = u32v-len b
+    _ = buf-push-u32 b v
+  in idx
+
+u64v-len : Int -> Int
+u64v-len b = shr-u64 (buf-len b) 3
+
+u64v-get : Int -> Int -> Int
+u64v-get b i = buf-get-u64 b (shl-u64 i 3)
+
+u64v-set : Int -> Int -> Int -> Int
+u64v-set b i v = buf-set-u64 b (shl-u64 i 3) v
+
+u64v-push : Int -> Int -> Int
+u64v-push b v =
+  let
+    idx = u64v-len b
+    _ = buf-push-u64 b v
+  in idx
+
+-- ── Open-Addressed Linear-Probing `FlatMap` (`U64 -> U64`, power-of-2 cap) ──
+-- Stores parallel `keys` (`U64Vec`, 0 = empty) and `vals` (`U64Vec`).
+-- Sentinel `-1` (`0xffffffffffffffff`) means not found.
+
+data FlatMap = {
+  fm-keys: Int,
+  fm-vals: Int,
+  fm-mask: Int,
+}
+
+fm-not-found : Int
+fm-not-found = -1
+
+fm-next-pow2 : Int -> Int -> Int
+fm-next-pow2 cur target =
+  if cur >= target then cur else fm-next-pow2 (shl-u64 cur 1) target
+
+fm-new : Int -> FlatMap
+fm-new expected =
+  let
+    cap = fm-next-pow2 16 (shl-u64 expected 1)
+    ks = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
+    vs = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
+  in FlatMap ks vs (cap - 1)
+
+fm-clean-key : Int -> Int
+fm-clean-key k = if k == 0 then 1 else k
+
+fm-insert-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int
+fm-insert-loop ks vs mask key val idx =
+  let
+    cur = u64v-get ks idx
+  in if cur == 0 || cur == key then
+    let
+      _ = u64v-set ks idx key
+      _ = u64v-set vs idx val
+    in 0
+  else
+    fm-insert-loop ks vs mask key val (band-u64 (idx + 1) mask)
+
+fm-insert : FlatMap -> Int -> Int -> Int
+fm-insert m k v =
+  let
+    ck = fm-clean-key k
+    idx = band-u64 ck m.fm-mask
+  in fm-insert-loop m.fm-keys m.fm-vals m.fm-mask ck v idx
+
+fm-get-loop : Int -> Int -> Int -> Int -> Int -> Int
+fm-get-loop ks vs mask key idx =
+  let
+    cur = u64v-get ks idx
+  in if cur == key then u64v-get vs idx
+  else if cur == 0 then -1
+  else fm-get-loop ks vs mask key (band-u64 (idx + 1) mask)
+
+fm-get : FlatMap -> Int -> Int
+fm-get m k =
+  let
+    ck = fm-clean-key k
+    idx = band-u64 ck m.fm-mask
+  in fm-get-loop m.fm-keys m.fm-vals m.fm-mask ck idx
+
+-- ── FNV-1a Hash Helper for Static Strings ───────────────────────────────────
+
+sh-hash-str : Int -> Int
+sh-hash-str ro-s =
+  let
+    b = str-to-buf ro-s
+    h = buf-fnv1a b 0 (buf-len b)
+    _ = buf-free b
+  in h
+
+-- ── Token Kind Constants (exact parity with `tools/cinch-stage4/src/slab.rs`) ─
+
+tk-eof : Int
+tk-eof = 0
+tk-word : Int
+tk-word = 1
+tk-con : Int
+tk-con = 2
+tk-int : Int
+tk-int = 3
+tk-float : Int
+tk-float = 4
+tk-str : Int
+tk-str = 5
+tk-char : Int
+tk-char = 6
+tk-op : Int
+tk-op = 7
+tk-punct : Int
+tk-punct = 8
+tk-colon : Int
+tk-colon = 9
+
+-- Token flags
+fl-col0 : Int
+fl-col0 = 1
+fl-line-start : Int
+fl-line-start = 2
+fl-open-delim : Int
+fl-open-delim = 4
+fl-close-delim : Int
+fl-close-delim = 8
+
+-- ── Built-in Runtime Helper IDs (exact parity with `runtime_abi.rs`) ────────
+
+rt-alloc-ctor : Int
+rt-alloc-ctor = 0
+rt-alloc-closure : Int
+rt-alloc-closure = 1
+rt-rc-dup : Int
+rt-rc-dup = 2
+rt-rc-drop : Int
+rt-rc-drop = 3
+rt-buf-new : Int
+rt-buf-new = 4
+rt-buf-len : Int
+rt-buf-len = 5
+rt-buf-data : Int
+rt-buf-data = 6
+rt-buf-push-u8 : Int
+rt-buf-push-u8 = 7
+rt-buf-push-u16 : Int
+rt-buf-push-u16 = 8
+rt-buf-push-u32 : Int
+rt-buf-push-u32 = 9
+rt-buf-push-u64 : Int
+rt-buf-push-u64 = 10
+rt-buf-push-u32-be : Int
+rt-buf-push-u32-be = 11
+rt-buf-push-u64-be : Int
+rt-buf-push-u64-be = 12
+rt-buf-push-zeros : Int
+rt-buf-push-zeros = 13
+rt-buf-push-buf : Int
+rt-buf-push-buf = 14
+rt-buf-get-u8 : Int
+rt-buf-get-u8 = 15
+rt-buf-get-u32 : Int
+rt-buf-get-u32 = 16
+rt-buf-get-u64 : Int
+rt-buf-get-u64 = 17
+rt-buf-set-u8 : Int
+rt-buf-set-u8 = 18
+rt-buf-set-u32 : Int
+rt-buf-set-u32 = 19
+rt-buf-set-u64 : Int
+rt-buf-set-u64 = 20
+rt-buf-set-u32-be : Int
+rt-buf-set-u32-be = 21
+rt-buf-free : Int
+rt-buf-free = 22
+rt-buf-eq : Int
+rt-buf-eq = 23
+rt-buf-slice-eq : Int
+rt-buf-slice-eq = 24
+rt-buf-fnv1a : Int
+rt-buf-fnv1a = 25
+rt-str-to-buf : Int
+rt-str-to-buf = 26
+rt-buf-push-str : Int
+rt-buf-push-str = 27
+rt-cli-argc : Int
+rt-cli-argc = 28
+rt-cli-argv : Int
+rt-cli-argv = 29
+rt-fs-read-file : Int
+rt-fs-read-file = 30
+rt-fs-write-file : Int
+rt-fs-write-file = 31
+rt-fs-write-exec : Int
+rt-fs-write-exec = 32
+rt-io-print-buf : Int
+rt-io-print-buf = 33
+rt-io-eprint-buf : Int
+rt-io-eprint-buf = 34
+rt-io-print-int : Int
+rt-io-print-int = 35
+rt-sha256-page : Int
+rt-sha256-page = 36
+rt-time-now-ns : Int
+rt-time-now-ns = 37
+rt-par-for : Int
+rt-par-for = 38
+rt-sys-exit : Int
+rt-sys-exit = 39
+rt-buf-set-len : Int
+rt-buf-set-len = 40
+rt-buf-resize-zero : Int
+rt-buf-resize-zero = 41
+rt-count : Int
+rt-count = 42
+
+-- Relocation kinds
+rl-bl26-def : Int
+rl-bl26-def = 1
+rl-bl26-rt : Int
+rl-bl26-rt = 3
+rl-rodata-adrp-add : Int
+rl-rodata-adrp-add = 4
+rl-fn-adrp-add : Int
+rl-fn-adrp-add = 5
+rl-bl26-extern : Int
+rl-bl26-extern = 6
+rl-data-adrp-add : Int
+rl-data-adrp-add = 7

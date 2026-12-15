@@ -1,7 +1,7 @@
 use crate::*;
 use cinch_bootstrap::sys;
 use std::{collections::{BTreeMap,BTreeSet},fs,path::Path};
-const TOP_DIRS:&[&str]=&["cinch","evidence","notes","patches","pins","programs","proposals","repros","seed","status-ui"];
+const TOP_DIRS:&[&str]=&["cinch","evidence","notes","patches","pins","programs","proposals","repros","seed","selfhost","status-ui"];
 const TOP_FILES:&[&str]=&["AGENTS.md","README.md","CHECKPOINT.md","CONFORMANCE.md","progress.json"];
 const CATEGORIES:&[&str]=&["stdlib","current","native","runtime","other"];
 const SKIP:&[&str]=&[".git",".jj","node_modules","target","build","dist",".astro",".devenv",".direnv","result"];
@@ -39,7 +39,7 @@ fn parse_cinch_imports_and_facade(text:&str)->(BTreeSet<String>,bool){
 }
 fn cinch_sources(compiler:&Path)->Result<Vec<std::path::PathBuf>>{
  let mut found=Vec::new();
- let mut pending=vec![compiler.join("cinch")];
+ let mut pending=vec![compiler.join("cinch"),compiler.join("selfhost")];
  while let Some(directory)=pending.pop(){
   if !directory.is_dir(){continue;}
   for entry in entries(&directory)?{

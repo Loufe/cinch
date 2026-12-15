@@ -100,7 +100,7 @@ impl<'a> RtAsm<'a> {
     }
 
     fn prologue(&mut self, frame_bytes: i32, save_pairs: usize) {
-        if frame_bytes <= 512 {
+        if frame_bytes <= 504 {
             self.push(enc_stp_pre(X29, X30, SP, -frame_bytes));
         } else {
             self.push(enc_sub_imm(SP, SP, frame_bytes as u32));
@@ -123,7 +123,7 @@ impl<'a> RtAsm<'a> {
             self.push(enc_ldr_uoff(r1, SP, off));
             self.push(enc_ldr_uoff(r1 + 1, SP, off + 8));
         }
-        if frame_bytes <= 512 {
+        if frame_bytes <= 504 {
             self.push(enc_ldp_post(X29, X30, SP, frame_bytes));
         } else {
             self.push(enc_ldr_uoff(X29, SP, 0));

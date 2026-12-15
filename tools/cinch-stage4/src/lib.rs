@@ -14,6 +14,7 @@ pub mod match_spec;
 pub mod metal_gpu;
 pub mod model_eval;
 pub mod parser;
+pub mod regalloc;
 pub mod rewrite;
 pub mod rt_emit;
 pub mod runtime_abi;
@@ -952,6 +953,196 @@ main =
             0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
         ];
         assert_eq!(&sha_bytes[..], &expected_sha[..], "hardware CC_SHA256 mismatch!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn stage4_selfhost_s1_s2_s3_ragreedy_sub100ms_fixed_point_and_e2e_user_compile() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .expect("canonical repo root");
+        let selfhost_dir = repo_root.join("compiler/selfhost");
+        assert!(selfhost_dir.join("package.toml").exists(), "missing compiler/selfhost/package.toml");
+
+        let tmp_dir = std::env::temp_dir().join("cinch-stage4-selfhost-fixpoint-test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let s1_path = tmp_dir.join("cinch-s1");
+        let s2_path = tmp_dir.join("cinch-s2");
+        let s3_path = tmp_dir.join("cinch-s3");
+
+        // Stage 0 -> Stage 1 (Rust Stage 4 RAGreedy compiles pure-Cinch compiler/selfhost -> S1)
+        let mod_order = [
+            "rt.cinch",
+            "lex.cinch",
+            "ast.cinch",
+            "arm64.cinch",
+            "regalloc.cinch",
+            "codegen.cinch",
+            "macho.cinch",
+            "main.cinch",
+        ];
+        let mod_paths: Vec<(String, std::path::PathBuf)> = mod_order
+            .iter()
+            .map(|m| (m.trim_end_matches(".cinch").to_owned(), selfhost_dir.join(m)))
+            .collect();
+        let s = slab::ingest_source_slab_with_slice_size(&mod_paths, slab::CPU_SLICE_BYTES)
+            .expect("ingest selfhost");
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0, "parse errors in compiler/selfhost");
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
+        let main_h = parser::fnv1a(b"main");
+        let main_fn = code.fns.iter().find(|f| f.name_hash == main_h).expect("selfhost main");
+        let (img_s1, st_s1) = macho_link::build_standalone_macho_arm64(
+            &code,
+            &ir.rodata,
+            main_fn.word_offset,
+            "cinch.selfhost",
+        );
+        let _ = macho_link::write_macho_image(&img_s1, st_s1, &s1_path).expect("write S1");
+
+        // Stage 1 -> Stage 2 (pure-Cinch S1 compiles compiler/selfhost -> S2)
+        let out_s1 = std::process::Command::new(&s1_path)
+            .arg("build")
+            .arg(&selfhost_dir)
+            .arg("-o")
+            .arg(&s2_path)
+            .output()
+            .expect("exec S1");
+        assert!(
+            out_s1.status.success(),
+            "S1 -> S2 failed: status={:?} stdout={} stderr={}",
+            out_s1.status,
+            String::from_utf8_lossy(&out_s1.stdout),
+            String::from_utf8_lossy(&out_s1.stderr)
+        );
+
+        // Stage 2 -> Stage 3 (pure-Cinch S2 compiled by S1 compiles compiler/selfhost -> S3)
+        let t_s2 = std::time::Instant::now();
+        let out_s2 = std::process::Command::new(&s2_path)
+            .arg("build")
+            .arg(&selfhost_dir)
+            .arg("-o")
+            .arg(&s3_path)
+            .output()
+            .expect("exec S2");
+        let s2_wall_ms = t_s2.elapsed().as_secs_f64() * 1000.0;
+        let s2_stdout = String::from_utf8_lossy(&out_s2.stdout);
+        assert!(
+            out_s2.status.success(),
+            "S2 -> S3 failed: status={:?} stdout={s2_stdout} stderr={}",
+            out_s2.status,
+            String::from_utf8_lossy(&out_s2.stderr)
+        );
+
+        // Parse internal compiler `total_us=...` reported by S2 itself and assert sub-100ms!
+        let total_us: u64 = s2_stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("total_us=").and_then(|v| v.trim().parse().ok()))
+            .expect("S2 should report total_us=");
+        eprintln!(
+            "selfhost S2->S3 RAGreedy fixed point: internal={:.2}ms wall={:.2}ms",
+            total_us as f64 / 1000.0,
+            s2_wall_ms
+        );
+        assert!(
+            total_us < 100_000,
+            "S2 -> S3 self-compilation exceeded 100ms budget: {total_us} us"
+        );
+
+        // Bit-for-bit deterministic fixed point: bytes(S2) == bytes(S3)!
+        let bytes_s2 = std::fs::read(&s2_path).expect("read S2");
+        let bytes_s3 = std::fs::read(&s3_path).expect("read S3");
+        assert_eq!(bytes_s2.len(), bytes_s3.len(), "S2/S3 byte length mismatch");
+        assert_eq!(bytes_s2, bytes_s3, "S2 != S3: self-hosting fixed point diverged!");
+
+        // Prove S3 compiles & executes a real full-language Cinch user program!
+        let user_src = "\
+data Tree =
+  | Leaf : Int -> Tree
+  | Node : Tree -> Int -> Tree -> Tree
+
+data Pair = {
+  p-a: Int,
+  p-b: Int,
+}
+
+sum5 : Int -> Int -> Int -> Int -> Int -> Int
+sum5 a b c d e = a + b * 2 + c * 3 + d * 4 + e * 5
+
+loop-sum : Int -> Int -> Int
+loop-sum n acc =
+  if n <= 0 then acc
+  else loop-sum (n - 1) (acc + n)
+
+tree-sum : Tree -> Int
+tree-sum t =
+  case t of
+    Leaf x -> x
+    Node l v r -> tree-sum l + v + tree-sum r
+
+make-adder : Int -> Int -> Int
+make-adder base = \\x -> base + x
+
+main : Int
+main =
+  let
+    s5 = sum5 1 2 3 4 5
+    tco = loop-sum 1000000 0
+    tr = Node (Leaf 10) 20 (Node (Leaf 30) 40 (Leaf 50))
+    ts = tree-sum tr
+    pr = Pair { p-a = 100, p-b = 23 }
+    pv = pr.p-a + pr.p-b
+    add7 = make-adder 7
+    cl = add7 35
+    src = str-to-buf \"abc\"
+    dig = buf-resize-zero (buf-new 32) 32
+    _ = crypto-sha256-page src 0 (buf-len src) dig 0
+    d0 = buf-get-u32 dig 0
+    _ = io-print-int s5
+    _ = io-print-int tco
+    _ = io-print-int ts
+    _ = io-print-int pv
+    _ = io-print-int cl
+    _ = io-print-int d0
+    _ = io-print-int (cli-argc)
+  in if s5 == 55 && tco == 500000500000 && ts == 150 && pv == 123 && cl == 42 && d0 == 0xbf1678ba then 0 else 1
+";
+        let user_src_path = tmp_dir.join("user_e2e.cinch");
+        let user_exe_path = tmp_dir.join("user_e2e_bin");
+        std::fs::write(&user_src_path, user_src).unwrap();
+
+        let out_s3 = std::process::Command::new(&s3_path)
+            .arg("build")
+            .arg(&user_src_path)
+            .arg("-o")
+            .arg(&user_exe_path)
+            .output()
+            .expect("exec S3");
+        assert!(
+            out_s3.status.success(),
+            "S3 user build failed: {}",
+            String::from_utf8_lossy(&out_s3.stderr)
+        );
+
+        let user_run = std::process::Command::new(&user_exe_path)
+            .arg("alpha")
+            .arg("beta")
+            .output()
+            .expect("exec S3-built user binary");
+        let user_out = String::from_utf8_lossy(&user_run.stdout);
+        assert_eq!(user_run.status.code(), Some(0), "user binary failed; stdout={user_out}");
+        let lines: Vec<&str> = user_out.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["55", "500000500000", "150", "123", "42", "3205920954", "3"]
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

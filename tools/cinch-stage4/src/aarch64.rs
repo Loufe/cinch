@@ -5,6 +5,7 @@
 //! `bl <imm26>` direct-call relocations in parallel — ZERO LLVM, ZERO Clang!
 
 use crate::ir_slab::*;
+use crate::regalloc::{allocate_greedy_aarch64, VRegLoc};
 use crate::runtime_abi::{
     RT_ALLOC_CLOSURE, RT_ALLOC_CTOR, RT_BUF_DATA, RT_BUF_GET_U32, RT_BUF_GET_U64, RT_BUF_GET_U8,
     RT_BUF_LEN, RT_BUF_SET_U32, RT_BUF_SET_U32_BE, RT_BUF_SET_U64, RT_BUF_SET_U8, RT_RC_DROP,
@@ -15,10 +16,10 @@ use std::time::Instant;
 
 // ── AArch64 register indices ────────────────────────────────────────────────
 const X0: u32 = 0;
-const X9: u32 = 9;
 const X11: u32 = 11;
 const X12: u32 = 12;
 const X16: u32 = 16; // scratch
+const X17: u32 = 17; // large-offset address scratch
 const X29: u32 = 29; // FP
 const X30: u32 = 30; // LR
 const SP: u32 = 31;
@@ -463,35 +464,34 @@ fn emit_fn_aarch64(
                 ))
     });
     let is_leaf = fm.is_leaf != 0 && !has_rt_call;
-    let num_vregs = fm.vreg_count as usize;
 
-    // AAPCS64 register discipline:
-    // - Leaf functions use caller-saved `x9..x15` (7 fast regs, ZERO callee-save spill!).
-    // - Non-leaf functions use callee-saved `x19..x26` (8 regs surviving every `bl` call!),
-    //   saving/restoring ONLY the pairs actually used (`save_pairs`) in prologue/epilogue!
-    let reg_base: u32 = if is_leaf { X9 } else { 19 };
-    let reg_count: u32 = if is_leaf { 7 } else { 8 };
-    let used_callee_regs = if is_leaf { 0 } else { num_vregs.min(reg_count as usize) };
-    let save_pairs = (used_callee_regs + 1) / 2; // pairs of 16 bytes
-    let spill_vregs = num_vregs.saturating_sub(reg_count as usize);
-    let need_frame = !is_leaf || spill_vregs > 0;
-    let spill_base_off: u32 = 16 + (save_pairs as u32) * 16;
-    let frame_bytes: i32 = if need_frame {
-        let raw = (spill_base_off as usize) + spill_vregs * 8;
-        ((raw + 15) & !15).min(32752) as i32
+    // LLVM `RAGreedy`-style priority-queue register allocation + stack-slot coloring:
+    // - Non-call-crossing ranges prefer caller-saved `x9, x10, x13, x14, x15` (0 prologue cost).
+    // - Call-crossing ranges allocate from callee-saved `x19..x28` (saved only for used pairs).
+    // - Small constants rematerialize inline (`movz`/`movn`, 0 stack traffic).
+    // - Spilled intervals are graph-colored onto shared stack slots (no frame cap!).
+    let plan = allocate_greedy_aarch64(ir, fm);
+    let locs = &plan.locs;
+    let save_pairs = plan.used_callee_pair_count;
+    let spill_slots = plan.num_spill_slots as usize;
+    let need_frame = !is_leaf || save_pairs > 0 || spill_slots > 0;
+    let spill_base_off: u64 = 16 + (save_pairs as u64) * 16;
+    let frame_bytes: i64 = if need_frame {
+        let raw = (spill_base_off as usize) + spill_slots * 8;
+        ((raw + 15) & !15) as i64
     } else {
         0
     };
 
     if need_frame {
-        if frame_bytes <= 512 {
-            out.push(enc_stp_pre(X29, X30, SP, -frame_bytes));
+        if frame_bytes <= 504 {
+            out.push(enc_stp_pre(X29, X30, SP, -(frame_bytes as i32)));
         } else if frame_bytes <= 4080 {
             out.push(enc_sub_imm(SP, SP, frame_bytes as u32));
             out.push(enc_str_uoff(X29, SP, 0));
             out.push(enc_str_uoff(X30, SP, 8));
         } else {
-            emit_imm64(out, X16, frame_bytes as i64);
+            emit_imm64(out, X16, frame_bytes);
             out.push(enc_sub_sp_reg(X16));
             out.push(enc_str_uoff(X29, SP, 0));
             out.push(enc_str_uoff(X30, SP, 8));
@@ -506,28 +506,82 @@ fn emit_fn_aarch64(
         }
     }
 
-    // Helper: load vreg `v` into physical register `scratch` (returns actual reg holding `v`)
+    // Arbitrary-offset stack load/store (zero 32 KiB cutoff!).
     #[inline(always)]
-    fn load_vreg(v: u32, scratch: u32, reg_base: u32, reg_count: u32, spill_base: u32, out: &mut Vec<u32>) -> u32 {
-        if v < reg_count {
-            reg_base + v
+    fn emit_ldr_sp(rt: u32, off: u64, out: &mut Vec<u32>) {
+        if off <= 32760 {
+            out.push(enc_ldr_uoff(rt, SP, off as u32));
         } else {
-            let off = spill_base + ((v - reg_count).min(4000) * 8);
-            out.push(enc_ldr_uoff(scratch, SP, off));
-            scratch
+            emit_imm64(out, X17, off as i64);
+            // ADD X17, SP, X17, UXTX
+            out.push(0x8b20_63e0 | (X17 << 16) | (SP << 5) | X17);
+            out.push(enc_ldr_uoff(rt, X17, 0));
         }
     }
 
     #[inline(always)]
-    fn dst_reg(v: u32, reg_base: u32, reg_count: u32) -> u32 {
-        if v < reg_count { reg_base + v } else { X16 }
+    fn emit_str_sp(rt: u32, off: u64, out: &mut Vec<u32>) {
+        if off <= 32760 {
+            out.push(enc_str_uoff(rt, SP, off as u32));
+        } else {
+            emit_imm64(out, X17, off as i64);
+            out.push(0x8b20_63e0 | (X17 << 16) | (SP << 5) | X17);
+            out.push(enc_str_uoff(rt, X17, 0));
+        }
     }
 
     #[inline(always)]
-    fn store_dst(v: u32, reg: u32, reg_count: u32, spill_base: u32, out: &mut Vec<u32>) {
-        if v >= reg_count {
-            let off = spill_base + ((v - reg_count).min(4000) * 8);
-            out.push(enc_str_uoff(reg, SP, off));
+    fn emit_ldr_field(rt: u32, base: u32, byte_off: u64, out: &mut Vec<u32>) {
+        if byte_off <= 32760 {
+            out.push(enc_ldr_uoff(rt, base, byte_off as u32));
+        } else {
+            emit_imm64(out, X17, byte_off as i64);
+            out.push(enc_ldr_x_reg(rt, base, X17));
+        }
+    }
+
+    #[inline(always)]
+    fn emit_str_field(rt: u32, base: u32, byte_off: u64, out: &mut Vec<u32>) {
+        if byte_off <= 32760 {
+            out.push(enc_str_uoff(rt, base, byte_off as u32));
+        } else {
+            emit_imm64(out, X17, byte_off as i64);
+            out.push(enc_str_x_reg(rt, base, X17));
+        }
+    }
+
+    // Helper: load vreg `v` into physical register `scratch` (returns actual reg holding `v`)
+    #[inline(always)]
+    fn load_vreg(v: u32, scratch: u32, locs: &[VRegLoc], spill_base: u64, out: &mut Vec<u32>) -> u32 {
+        match locs.get(v as usize).copied().unwrap_or(VRegLoc::Dead) {
+            VRegLoc::Reg(r) => r as u32,
+            VRegLoc::Remat(val) => {
+                emit_imm64(out, scratch, val);
+                scratch
+            }
+            VRegLoc::Spill(slot) => {
+                emit_ldr_sp(scratch, spill_base + (slot as u64) * 8, out);
+                scratch
+            }
+            VRegLoc::Dead => {
+                out.push(enc_movz(scratch, 0, 0));
+                scratch
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn dst_reg(v: u32, locs: &[VRegLoc]) -> u32 {
+        match locs.get(v as usize).copied().unwrap_or(VRegLoc::Dead) {
+            VRegLoc::Reg(r) => r as u32,
+            _ => X16,
+        }
+    }
+
+    #[inline(always)]
+    fn store_dst(v: u32, reg: u32, locs: &[VRegLoc], spill_base: u64, out: &mut Vec<u32>) {
+        if let Some(VRegLoc::Spill(slot)) = locs.get(v as usize).copied() {
+            emit_str_sp(reg, spill_base + (slot as u64) * 8, out);
         }
     }
 
@@ -545,51 +599,62 @@ fn emit_fn_aarch64(
 
         match op {
             IR_CONST_I64 | IR_CONST_F64 => {
-                let imm = (sa as u64 | ((sb as u64) << 32)) as i64;
-                let rd = dst_reg(dst, reg_base, reg_count);
-                emit_imm64(out, rd, imm);
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                match locs.get(dst as usize).copied().unwrap_or(VRegLoc::Dead) {
+                    VRegLoc::Dead | VRegLoc::Remat(_) => {}
+                    _ => {
+                        let imm = (sa as u64 | ((sb as u64) << 32)) as i64;
+                        let rd = dst_reg(dst, locs);
+                        emit_imm64(out, rd, imm);
+                        store_dst(dst, rd, locs, spill_base_off, out);
+                    }
+                }
             }
             IR_CONST_STR => {
-                let rd = dst_reg(dst, reg_base, reg_count);
-                let widx = out.len() as u32;
-                out.push(enc_adrp(rd, 0));
-                out.push(enc_add_imm(rd, rd, 0));
-                relocs.push(CodeReloc {
-                    word_idx: widx,
-                    target_id: sa,
-                    kind: RELOC_RODATA_ADRP_ADD,
-                });
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    let widx = out.len() as u32;
+                    out.push(enc_adrp(rd, 0));
+                    out.push(enc_add_imm(rd, rd, 0));
+                    relocs.push(CodeReloc {
+                        word_idx: widx,
+                        target_id: sa,
+                        kind: RELOC_RODATA_ADRP_ADD,
+                    });
+                    store_dst(dst, rd, locs, spill_base_off, out);
+                }
             }
             IR_PARAM => {
-                let rd = dst_reg(dst, reg_base, reg_count);
-                let preg = sa.min(7); // ARM64 AAPCS64 integer args in x0..x7
-                if rd != preg {
-                    out.push(enc_mov_reg(rd, preg));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    let preg = sa.min(7); // ARM64 AAPCS64 integer args in x0..x7
+                    if rd != preg {
+                        out.push(enc_mov_reg(rd, preg));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_ARG => {
                 let arg_reg = dst.min(7);
-                let rs = load_vreg(sa, arg_reg, reg_base, reg_count, spill_base_off, out);
+                let rs = load_vreg(sa, arg_reg, locs, spill_base_off, out);
                 if rs != arg_reg {
                     out.push(enc_mov_reg(arg_reg, rs));
                 }
             }
             IR_MOV => {
-                let rs = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != rs {
-                    out.push(enc_mov_reg(rd, rs));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    let rs = load_vreg(sa, rd, locs, spill_base_off, out);
+                    if rd != rs {
+                        out.push(enc_mov_reg(rd, rs));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
             | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR => {
-                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ra = load_vreg(sa, X16, locs, spill_base_off, out);
+                let rb = load_vreg(sb, X12, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 match op {
                     IR_ADD => out.push(enc_add_reg(rd, ra, rb)),
                     IR_SUB => out.push(enc_sub_reg(rd, ra, rb)),
@@ -611,32 +676,32 @@ fn emit_fn_aarch64(
                     IR_SHR => out.push(enc_lsrv(rd, ra, rb)),
                     _ => {}
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_NEG => {
-                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ra = load_vreg(sa, X16, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 out.push(enc_sub_reg(rd, XZR, ra));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_NOT => {
-                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ra = load_vreg(sa, X16, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 out.push(enc_cmp_imm(ra, 0));
                 out.push(enc_cset(rd, COND_EQ));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_BNOT => {
-                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ra = load_vreg(sa, X16, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 out.push(enc_mvn(rd, ra));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_CMP_EQ | IR_CMP_NE | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE
             | IR_CMP_ULT | IR_CMP_ULE | IR_CMP_UGT | IR_CMP_UGE => {
-                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ra = load_vreg(sa, X16, locs, spill_base_off, out);
+                let rb = load_vreg(sb, X12, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 out.push(enc_cmp_reg(ra, rb));
                 let cond = match op {
                     IR_CMP_EQ => COND_EQ,
@@ -651,11 +716,11 @@ fn emit_fn_aarch64(
                     _ => COND_HS,
                 };
                 out.push(enc_cset(rd, cond));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_CALL_DIRECT => {
                 if sb != NO_VREG {
-                    let ra = load_vreg(sb, X0, reg_base, reg_count, spill_base_off, out);
+                    let ra = load_vreg(sb, X0, locs, spill_base_off, out);
                     if ra != X0 {
                         out.push(enc_mov_reg(X0, ra));
                     }
@@ -669,14 +734,15 @@ fn emit_fn_aarch64(
                         kind: RELOC_BL26_DEF,
                     });
                 }
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_CALL_DIRECT_N => {
-                // Arguments x0..x(argc-1) already loaded by preceding `IR_ARG` instructions!
                 let widx = out.len() as u32;
                 out.push(enc_bl(0));
                 if sa != u32::MAX {
@@ -686,79 +752,95 @@ fn emit_fn_aarch64(
                         kind: RELOC_BL26_DEF,
                     });
                 }
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_CALL_INDIRECT => {
                 if sb != NO_VREG {
-                    let ra = load_vreg(sb, X0, reg_base, reg_count, spill_base_off, out);
+                    let ra = load_vreg(sb, X0, locs, spill_base_off, out);
                     if ra != X0 {
                         out.push(enc_mov_reg(X0, ra));
                     }
                 }
-                let rf = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rf = load_vreg(sa, X16, locs, spill_base_off, out);
                 out.push(enc_blr(rf));
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_CALL_INDIRECT_N => {
-                let rf = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rf = load_vreg(sa, X16, locs, spill_base_off, out);
                 out.push(enc_blr(rf));
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_CALL_RT => {
                 let rt_id = sa as u16;
-                let rd = dst_reg(dst, reg_base, reg_count);
-                // Inline 1–3 instruction fast paths for hot SoA `ByteBuf` loads & stores!
+                let dst_dead = matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead));
+                let rd = dst_reg(dst, locs);
                 match rt_id {
                     RT_BUF_LEN => {
-                        out.push(enc_ldr_uoff(rd, X0, 8));
+                        if !dst_dead {
+                            out.push(enc_ldr_uoff(rd, X0, 8));
+                        }
                     }
                     RT_BUF_DATA => {
-                        out.push(enc_ldr_uoff(rd, X0, 0));
+                        if !dst_dead {
+                            out.push(enc_ldr_uoff(rd, X0, 0));
+                        }
                     }
                     RT_BUF_GET_U8 => {
-                        out.push(enc_ldr_uoff(X16, X0, 0));
-                        out.push(enc_ldrb_reg(rd, X16, 1));
+                        if !dst_dead {
+                            out.push(enc_ldr_uoff(X16, X0, 0));
+                            out.push(enc_ldrb_reg(rd, X16, 1));
+                        }
                     }
                     RT_BUF_GET_U32 => {
-                        out.push(enc_ldr_uoff(X16, X0, 0));
-                        out.push(enc_ldr_w_reg(rd, X16, 1));
+                        if !dst_dead {
+                            out.push(enc_ldr_uoff(X16, X0, 0));
+                            out.push(enc_ldr_w_reg(rd, X16, 1));
+                        }
                     }
                     RT_BUF_GET_U64 => {
-                        out.push(enc_ldr_uoff(X16, X0, 0));
-                        out.push(enc_ldr_x_reg(rd, X16, 1));
+                        if !dst_dead {
+                            out.push(enc_ldr_uoff(X16, X0, 0));
+                            out.push(enc_ldr_x_reg(rd, X16, 1));
+                        }
                     }
                     RT_BUF_SET_U8 => {
                         out.push(enc_ldr_uoff(X16, X0, 0));
                         out.push(enc_strb_reg(2, X16, 1));
-                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                        if !dst_dead && rd != X0 { out.push(enc_mov_reg(rd, X0)); }
                     }
                     RT_BUF_SET_U32 => {
                         out.push(enc_ldr_uoff(X16, X0, 0));
                         out.push(enc_str_w_reg(2, X16, 1));
-                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                        if !dst_dead && rd != X0 { out.push(enc_mov_reg(rd, X0)); }
                     }
                     RT_BUF_SET_U64 => {
                         out.push(enc_ldr_uoff(X16, X0, 0));
                         out.push(enc_str_x_reg(2, X16, 1));
-                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                        if !dst_dead && rd != X0 { out.push(enc_mov_reg(rd, X0)); }
                     }
                     RT_BUF_SET_U32_BE => {
                         out.push(enc_rev32(X11, 2));
                         out.push(enc_ldr_uoff(X16, X0, 0));
                         out.push(enc_str_w_reg(X11, X16, 1));
-                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                        if !dst_dead && rd != X0 { out.push(enc_mov_reg(rd, X0)); }
                     }
                     _ => {
                         let widx = out.len() as u32;
@@ -768,17 +850,19 @@ fn emit_fn_aarch64(
                             target_id: sa,
                             kind: RELOC_BL26_RT,
                         });
-                        if rd != X0 {
+                        if !dst_dead && rd != X0 {
                             out.push(enc_mov_reg(rd, X0));
                         }
                     }
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_ALLOC_OBJ => {
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let rd = dst_reg(dst, locs);
                 if sb == 0 {
-                    emit_imm64(out, rd, sa as i64);
+                    if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                        emit_imm64(out, rd, sa as i64);
+                    }
                 } else {
                     emit_imm64(out, X0, (sb as i64) * 8);
                     emit_imm64(out, 1, sa as i64);
@@ -790,14 +874,14 @@ fn emit_fn_aarch64(
                         target_id: RT_ALLOC_CTOR as u32,
                         kind: RELOC_BL26_RT,
                     });
-                    if rd != X0 {
+                    if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) && rd != X0 {
                         out.push(enc_mov_reg(rd, X0));
                     }
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_ALLOC_CLOSURE => {
-                let rf = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                let rf = load_vreg(sa, X0, locs, spill_base_off, out);
                 if rf != X0 {
                     out.push(enc_mov_reg(X0, rf));
                 }
@@ -811,28 +895,28 @@ fn emit_fn_aarch64(
                     target_id: RT_ALLOC_CLOSURE as u32,
                     kind: RELOC_BL26_RT,
                 });
-                let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                    store_dst(dst, rd, locs, spill_base_off, out);
                 }
-                store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_LOAD_TAG => {
-                // Inline 5-instruction fast Perceus tag load (ZERO call overhead!):
-                //   if ro < 4096 { rd = ro } else { rd = *(u64*)(ro - 8) & 0xffffff }
-                let ro = load_vreg(sa, X12, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
+                let ro = load_vreg(sa, X12, locs, spill_base_off, out);
+                let rd = dst_reg(dst, locs);
                 if rd != ro {
                     out.push(enc_mov_reg(rd, ro));
                 }
-                out.push(enc_cmp_imm_lsl12(ro, 1)); // cmp ro, #4096
-                out.push(enc_b_cond(COND_LO, 3));   // b.lo +3 words (skip ldur+and)
+                out.push(enc_cmp_imm_lsl12(ro, 1));
+                out.push(enc_b_cond(COND_LO, 3));
                 out.push(enc_ldur(rd, ro, -8));
                 out.push(enc_and_mask24(rd, rd));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                store_dst(dst, rd, locs, spill_base_off, out);
             }
             IR_RC_DUP => {
-                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                let ro = load_vreg(sa, X0, locs, spill_base_off, out);
                 if ro != X0 {
                     out.push(enc_mov_reg(X0, ro));
                 }
@@ -845,7 +929,7 @@ fn emit_fn_aarch64(
                 });
             }
             IR_RC_DROP => {
-                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                let ro = load_vreg(sa, X0, locs, spill_base_off, out);
                 if ro != X0 {
                     out.push(enc_mov_reg(X0, ro));
                 }
@@ -858,27 +942,31 @@ fn emit_fn_aarch64(
                 });
             }
             IR_LOAD_FIELD => {
-                let ro = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
-                let rd = dst_reg(dst, reg_base, reg_count);
-                out.push(enc_ldr_uoff(rd, ro, (sb & 0xff) * 8));
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let ro = load_vreg(sa, X16, locs, spill_base_off, out);
+                    let rd = dst_reg(dst, locs);
+                    emit_ldr_field(rd, ro, (sb as u64) * 8, out);
+                    store_dst(dst, rd, locs, spill_base_off, out);
+                }
             }
             IR_STORE_FIELD => {
-                let ro = load_vreg(dst, X16, reg_base, reg_count, spill_base_off, out);
-                let rv = load_vreg(sa, X12, reg_base, reg_count, spill_base_off, out);
-                out.push(enc_str_uoff(rv, ro, (sb & 0xff) * 8));
+                let ro = load_vreg(dst, X16, locs, spill_base_off, out);
+                let rv = load_vreg(sa, X12, locs, spill_base_off, out);
+                emit_str_field(rv, ro, (sb as u64) * 8, out);
             }
             IR_GLOBAL_ADDR => {
-                let rd = dst_reg(dst, reg_base, reg_count);
-                let widx = out.len() as u32;
-                out.push(enc_nop());
-                out.push(enc_adr(rd, 0));
-                relocs.push(CodeReloc {
-                    word_idx: widx,
-                    target_id: sa,
-                    kind: RELOC_FN_ADRP_ADD,
-                });
-                store_dst(dst, rd, reg_count, spill_base_off, out);
+                if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
+                    let rd = dst_reg(dst, locs);
+                    let widx = out.len() as u32;
+                    out.push(enc_nop());
+                    out.push(enc_adr(rd, 0));
+                    relocs.push(CodeReloc {
+                        word_idx: widx,
+                        target_id: sa,
+                        kind: RELOC_FN_ADRP_ADD,
+                    });
+                    store_dst(dst, rd, locs, spill_base_off, out);
+                }
             }
             IR_LABEL => {
                 let lid = dst as usize;
@@ -893,14 +981,14 @@ fn emit_fn_aarch64(
                 fixups.push((widx, dst, false));
             }
             IR_BR_IF_ZERO => {
-                let rc = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rc = load_vreg(sa, X16, locs, spill_base_off, out);
                 let widx = out.len() as u32;
                 out.push(enc_cbz(rc, 0));
                 fixups.push((widx, dst, true));
             }
             IR_RET => {
                 if sa != NO_VREG {
-                    let rv = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                    let rv = load_vreg(sa, X0, locs, spill_base_off, out);
                     if rv != X0 {
                         out.push(enc_mov_reg(X0, rv));
                     }
@@ -915,8 +1003,8 @@ fn emit_fn_aarch64(
                         out.push(enc_ldr_uoff(r1, SP, off));
                         out.push(enc_ldr_uoff(r2, SP, off + 8));
                     }
-                    if frame_bytes <= 512 {
-                        out.push(enc_ldp_post(X29, X30, SP, frame_bytes));
+                    if frame_bytes <= 504 {
+                        out.push(enc_ldp_post(X29, X30, SP, frame_bytes as i32));
                     } else if frame_bytes <= 4080 {
                         out.push(enc_ldr_uoff(X29, SP, 0));
                         out.push(enc_ldr_uoff(X30, SP, 8));
@@ -924,7 +1012,7 @@ fn emit_fn_aarch64(
                     } else {
                         out.push(enc_ldr_uoff(X29, SP, 0));
                         out.push(enc_ldr_uoff(X30, SP, 8));
-                        emit_imm64(out, X16, frame_bytes as i64);
+                        emit_imm64(out, X16, frame_bytes);
                         out.push(enc_add_sp_reg(X16));
                     }
                 }

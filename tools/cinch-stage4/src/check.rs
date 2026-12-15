@@ -146,8 +146,8 @@ pub struct HeaderIndex {
 /// Count arrow parameters in a parsed AST type (handles `forall ... => a -> b -> Ret`).
 fn count_ast_type_arrows(ast: &AstSlab, mut node: u32) -> u16 {
     let mut n: u16 = 0;
-    let mut hops = 0u8;
-    while node != NO_NODE && hops < 32 && (node as usize) < ast.tag.len() {
+    let mut hops = 0u32;
+    while node != NO_NODE && hops < 65_536 && (node as usize) < ast.tag.len() {
         hops += 1;
         match ast.tag[node as usize] {
             AST_TY_FORALL | AST_TY_USING => node = ast.data_b[node as usize],
@@ -183,11 +183,15 @@ fn lower_ast_type(
     tokens: &CpuTokenSlab,
     tslab: &mut TypeSlab,
     node: u32,
-    depth: u8,
+    depth: u32,
 ) -> u32 {
-    if node == NO_NODE || depth > 32 || (node as usize) >= ast.tag.len() {
+    if node == NO_NODE || (node as usize) >= ast.tag.len() {
         return TID_ANY;
     }
+    assert!(
+        depth <= 65_536,
+        "stage4 check: AST type recursion exceeded 65,536 frames (cycle at AST node {node})"
+    );
     let idx = node as usize;
     let tag = ast.tag[idx];
     let a = ast.data_a[idx];
@@ -788,11 +792,15 @@ impl<'a> BodyChecker<'a> {
         mult: u8,
         scrut_slot: u16,
         extracts: &mut Vec<(u16, u16, u16)>,
-        depth: u8,
+        depth: u32,
     ) {
-        if pat_node == NO_NODE || depth > 16 || (pat_node as usize) >= self.ast.tag.len() {
+        if pat_node == NO_NODE || (pat_node as usize) >= self.ast.tag.len() {
             return;
         }
+        assert!(
+            depth <= 65_536,
+            "stage4 check: pattern extraction recursion exceeded 65,536 frames (cycle at AST node {pat_node})"
+        );
         let idx = pat_node as usize;
         let tag = self.ast.tag[idx];
         let a = self.ast.data_a[idx];
@@ -854,10 +862,14 @@ impl<'a> BodyChecker<'a> {
         body
     }
 
-    fn bind_pattern(&mut self, pat_node: u32, expected_ty: u32, mult: u8, depth: u8) {
-        if pat_node == NO_NODE || depth > 16 || (pat_node as usize) >= self.ast.tag.len() {
+    fn bind_pattern(&mut self, pat_node: u32, expected_ty: u32, mult: u8, depth: u32) {
+        if pat_node == NO_NODE || (pat_node as usize) >= self.ast.tag.len() {
             return;
         }
+        assert!(
+            depth <= 65_536,
+            "stage4 check: pattern binding recursion exceeded 65,536 frames (cycle at AST node {pat_node})"
+        );
         let idx = pat_node as usize;
         let tag = self.ast.tag[idx];
         let a = self.ast.data_a[idx];
@@ -915,11 +927,15 @@ impl<'a> BodyChecker<'a> {
         self.locals.truncate(mark);
     }
 
-    fn check_expr(&mut self, node: u32, depth: u8) -> (u32, u32) {
-        if node == NO_NODE || depth > 200 || (node as usize) >= self.ast.tag.len() {
+    fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
+        if node == NO_NODE || (node as usize) >= self.ast.tag.len() {
             let c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
             return (c, TID_UNIT);
         }
+        assert!(
+            depth <= 1_000_000,
+            "stage4 check: expression checking recursion exceeded 1,000,000 frames (cycle at AST node {node})"
+        );
         let idx = node as usize;
         let tag = self.ast.tag[idx];
         let a = self.ast.data_a[idx];
@@ -1010,7 +1026,14 @@ impl<'a> BodyChecker<'a> {
                     let rep = self.cells.core_rep(&self.hdr.global_types, ty);
                     self.chunk.resolved_refs += 1;
                     self.is_leaf = false;
-                    let c = self.chunk.push(CORE_GLOBAL, rep, 0, def_id, 0);
+                    let is_thunk = if info.arity == 0
+                        && matches!(info.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let c = self.chunk.push(CORE_GLOBAL, rep, is_thunk, def_id, 0);
                     return (c, ty);
                 }
                 let fv = self.cells.fresh_var();
@@ -1544,8 +1567,8 @@ impl<'a> BodyChecker<'a> {
 
     #[inline]
     fn instantiate_scheme(&mut self, mut tid: u32) -> u32 {
-        let mut hops = 0;
-        while hops < 8 && (tid as usize) < self.hdr.global_types.tag.len() {
+        let mut hops = 0u32;
+        while hops < 65_536 && (tid as usize) < self.hdr.global_types.tag.len() {
             if self.hdr.global_types.tag[tid as usize] == TY_FORALL {
                 tid = self.hdr.global_types.data_b[tid as usize];
                 hops += 1;

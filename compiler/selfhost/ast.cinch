@@ -1,0 +1,901 @@
+-- | Flat Structure-of-Arrays (SoA) Recursive-Descent Cinch Parser in Pure Self-Hosted Cinch.
+--
+-- Uses a single 8-byte mutable cursor `ByteBuf` (2-instruction inline ARM64 load/store)
+-- so recursive parsing allocates ZERO `(NodeId, pos)` tuples on the heap!
+
+-- ── AST Node Tags ───────────────────────────────────────────────────────────
+
+n-none : Int
+n-none = 0
+n-unit : Int
+n-unit = 1
+n-int : Int
+n-int = 2
+n-char : Int
+n-char = 3
+n-str : Int
+n-str = 4
+n-var : Int
+n-var = 5
+n-con : Int
+n-con = 6
+n-app : Int
+n-app = 7
+n-binop : Int
+n-binop = 8
+n-neg : Int
+n-neg = 9
+n-let : Int
+n-let = 10
+n-if : Int
+n-if = 11
+n-case : Int
+n-case = 12
+n-lam : Int
+n-lam = 13
+n-tuple : Int
+n-tuple = 14
+n-list : Int
+n-list = 15
+n-record : Int
+n-record = 16
+n-proj : Int
+n-proj = 17
+
+p-wild : Int
+p-wild = 30
+p-var : Int
+p-var = 31
+p-lit : Int
+p-lit = 32
+p-con : Int
+p-con = 33
+p-tuple : Int
+p-tuple = 34
+
+dk-skip : Int
+dk-skip = 0
+dk-val-def : Int
+dk-val-def = 1
+dk-data : Int
+dk-data = 2
+dk-record : Int
+dk-record = 3
+
+-- ── Precomputed Keyword & Operator FNV-1a Hashes ────────────────────────────
+
+data KwHashes = {
+  kw-data: Int,
+  kw-import: Int,
+  kw-export: Int,
+  kw-module: Int,
+  kw-type: Int,
+  kw-signature: Int,
+  kw-instance: Int,
+  kw-effect: Int,
+  kw-foreign: Int,
+  kw-infix: Int,
+  kw-infixl: Int,
+  kw-infixr: Int,
+  kw-proof: Int,
+  kw-spec: Int,
+  kw-law: Int,
+  kw-machine: Int,
+  kw-refines: Int,
+  kw-where: Int,
+  kw-let: Int,
+  kw-in: Int,
+  kw-if: Int,
+  kw-then: Int,
+  kw-else: Int,
+  kw-case: Int,
+  kw-of: Int,
+  kw-do: Int,
+  kw-eq: Int,
+  kw-arrow: Int,
+  kw-pipe: Int,
+  kw-dot: Int,
+  kw-dotdot: Int,
+  kw-minus: Int,
+  kw-wild: Int,
+  kw-lparen: Int,
+  kw-rparen: Int,
+  kw-lbrack: Int,
+  kw-rbrack: Int,
+  kw-lbrace: Int,
+  kw-rbrace: Int,
+  kw-comma: Int,
+  kw-semi: Int,
+  kw-bslash: Int,
+}
+
+kw-hashes-new : Int -> KwHashes
+kw-hashes-new _ =
+  KwHashes
+    (sh-hash-str "data")
+    (sh-hash-str "import")
+    (sh-hash-str "export")
+    (sh-hash-str "module")
+    (sh-hash-str "type")
+    (sh-hash-str "signature")
+    (sh-hash-str "instance")
+    (sh-hash-str "effect")
+    (sh-hash-str "foreign")
+    (sh-hash-str "infix")
+    (sh-hash-str "infixl")
+    (sh-hash-str "infixr")
+    (sh-hash-str "proof")
+    (sh-hash-str "spec")
+    (sh-hash-str "law")
+    (sh-hash-str "machine")
+    (sh-hash-str "refines")
+    (sh-hash-str "where")
+    (sh-hash-str "let")
+    (sh-hash-str "in")
+    (sh-hash-str "if")
+    (sh-hash-str "then")
+    (sh-hash-str "else")
+    (sh-hash-str "case")
+    (sh-hash-str "of")
+    (sh-hash-str "do")
+    (sh-hash-str "=")
+    (sh-hash-str "->")
+    (sh-hash-str "|")
+    (sh-hash-str ".")
+    (sh-hash-str "..")
+    (sh-hash-str "-")
+    (sh-hash-str "_")
+    (sh-hash-str "(")
+    (sh-hash-str ")")
+    (sh-hash-str "[")
+    (sh-hash-str "]")
+    (sh-hash-str "{")
+    (sh-hash-str "}")
+    (sh-hash-str ",")
+    (sh-hash-str ";")
+    (sh-hash-str "\\")
+
+-- ── Operator Precedence Table ───────────────────────────────────────────────
+
+data OpHashes = {
+  oh-or: Int,
+  oh-and: Int,
+  oh-eq: Int,
+  oh-neq: Int,
+  oh-lt: Int,
+  oh-le: Int,
+  oh-gt: Int,
+  oh-ge: Int,
+  oh-add: Int,
+  oh-sub: Int,
+  oh-mul: Int,
+  oh-div: Int,
+  oh-mod: Int,
+  oh-cons: Int,
+  oh-dollar: Int,
+}
+
+op-hashes-new : Int -> OpHashes
+op-hashes-new _ =
+  OpHashes
+    (sh-hash-str "||")
+    (sh-hash-str "&&")
+    (sh-hash-str "==")
+    (sh-hash-str "/=")
+    (sh-hash-str "<")
+    (sh-hash-str "<=")
+    (sh-hash-str ">")
+    (sh-hash-str ">=")
+    (sh-hash-str "+")
+    (sh-hash-str "-")
+    (sh-hash-str "*")
+    (sh-hash-str "/")
+    (sh-hash-str "%")
+    (sh-hash-str "::")
+    (sh-hash-str "$")
+
+op-prec : OpHashes -> Int -> Int
+op-prec oh h =
+  if h == oh.oh-dollar then 1
+  else if h == oh.oh-or then 2
+  else if h == oh.oh-and then 3
+  else if h == oh.oh-eq || h == oh.oh-neq || h == oh.oh-lt || h == oh.oh-le || h == oh.oh-gt || h == oh.oh-ge then 4
+  else if h == oh.oh-cons then 5
+  else if h == oh.oh-add || h == oh.oh-sub then 6
+  else if h == oh.oh-mul || h == oh.oh-div || h == oh.oh-mod then 7
+  else 0
+
+op-is-right : OpHashes -> Int -> Bool
+op-is-right oh h = h == oh.oh-dollar || h == oh.oh-cons
+
+-- ── Flat SoA `AstSlab` & Zero-Alloc Parser State ────────────────────────────
+
+data AstSlab = {
+  as-tag: Int,        -- ByteBuf (U8 per node; node 0 reserved as n-none)
+  as-a: Int,          -- ByteBuf (U32 per node)
+  as-b: Int,          -- ByteBuf (U32 per node)
+  as-tok: Int,        -- ByteBuf (U32 per node)
+  as-extra: Int,      -- ByteBuf (U32 pool)
+  as-dkind: Int,      -- ByteBuf (U8 per decl)
+  as-dname: Int,      -- ByteBuf (U64 per decl)
+  as-droot: Int,      -- ByteBuf (U32 per decl)
+  as-darity: Int,     -- ByteBuf (U32 per decl)
+  as-dbody: Int,      -- ByteBuf (U32 per decl)
+}
+
+ast-slab-new : Int -> AstSlab
+ast-slab-new est-nodes =
+  let
+    n = sh-max est-nodes 1024
+    tg = buf-new n
+    aa = buf-new (shl-u64 n 2)
+    bb = buf-new (shl-u64 n 2)
+    tk = buf-new (shl-u64 n 2)
+    ex = buf-new (shl-u64 n 2)
+    -- Reserve node 0 as `n-none`
+    _ = buf-push-u8 tg 0
+    _ = buf-push-u32 aa 0
+    _ = buf-push-u32 bb 0
+    _ = buf-push-u32 tk 0
+    dk = buf-new 1024
+    dn = buf-new 8192
+    dr = buf-new 4096
+    da = buf-new 4096
+    db = buf-new 4096
+  in AstSlab tg aa bb tk ex dk dn dr da db
+
+ast-push : AstSlab -> Int -> Int -> Int -> Int -> Int
+ast-push aslab tag a b tok =
+  let
+    id = buf-len aslab.as-tag
+    _ = buf-push-u8 aslab.as-tag tag
+    _ = buf-push-u32 aslab.as-a a
+    _ = buf-push-u32 aslab.as-b b
+    _ = buf-push-u32 aslab.as-tok tok
+  in id
+
+ast-push-decl : AstSlab -> Int -> Int -> Int -> Int -> Int -> Int
+ast-push-decl aslab dkind dname droot darity dbody =
+  let
+    idx = buf-len aslab.as-dkind
+    _ = buf-push-u8 aslab.as-dkind dkind
+    _ = buf-push-u64 aslab.as-dname dname
+    _ = buf-push-u32 aslab.as-droot droot
+    _ = buf-push-u32 aslab.as-darity darity
+    _ = buf-push-u32 aslab.as-dbody dbody
+  in idx
+
+data Parser = {
+  ps-ts: TokSlab,
+  ps-as: AstSlab,
+  ps-kw: KwHashes,
+  ps-oh: OpHashes,
+  ps-pos: Int,     -- 16-byte ByteBuf: [0]=cur_pos, [8]=decl_end
+}
+
+ps-new : TokSlab -> AstSlab -> KwHashes -> OpHashes -> Parser
+ps-new ts aslab kw oh =
+  let cur = buf-resize-zero (buf-new 16) 16
+  in Parser ts aslab kw oh cur
+
+ps-pos : Parser -> Int
+ps-pos p = buf-get-u64 p.ps-pos 0
+
+ps-end : Parser -> Int
+ps-end p = buf-get-u64 p.ps-pos 8
+
+ps-set-pos : Parser -> Int -> Int
+ps-set-pos p v = buf-set-u64 p.ps-pos 0 v
+
+ps-set-range : Parser -> Int -> Int -> Int
+ps-set-range p s e =
+  let
+    _ = buf-set-u64 p.ps-pos 0 s
+    _ = buf-set-u64 p.ps-pos 8 e
+  in 0
+
+ps-at-end : Parser -> Bool
+ps-at-end p = ps-pos p >= ps-end p
+
+ps-kind : Parser -> Int
+ps-kind p =
+  let i = ps-pos p
+  in if i >= ps-end p then tk-eof else buf-get-u8 p.ps-ts.ts-kind i
+
+ps-flags : Parser -> Int
+ps-flags p =
+  let i = ps-pos p
+  in if i >= ps-end p then 0 else buf-get-u8 p.ps-ts.ts-flags i
+
+ps-col : Parser -> Int
+ps-col p =
+  let i = ps-pos p
+  in if i >= ps-end p then 0 else u32v-get p.ps-ts.ts-col i
+
+ps-hash : Parser -> Int
+ps-hash p =
+  let i = ps-pos p
+  in if i >= ps-end p then 0 else u64v-get p.ps-ts.ts-hash i
+
+ps-bump : Parser -> Int
+ps-bump p =
+  let
+    i = ps-pos p
+    _ = ps-set-pos p (i + 1)
+  in i
+
+ps-is-word : Parser -> Int -> Bool
+ps-is-word p h = ps-kind p == tk-word && ps-hash p == h
+
+ps-is-op : Parser -> Int -> Bool
+ps-is-op p h = ps-kind p == tk-op && ps-hash p == h
+
+ps-is-punct : Parser -> Int -> Bool
+ps-is-punct p h = ps-kind p == tk-punct && ps-hash p == h
+
+ps-eat-word : Parser -> Int -> Bool
+ps-eat-word p h =
+  if ps-is-word p h then
+    let _ = ps-bump p in True
+  else False
+
+ps-eat-op : Parser -> Int -> Bool
+ps-eat-op p h =
+  if ps-is-op p h then
+    let _ = ps-bump p in True
+  else False
+
+ps-eat-punct : Parser -> Int -> Bool
+ps-eat-punct p h =
+  if ps-is-punct p h then
+    let _ = ps-bump p in True
+  else False
+
+-- Copy a temporary U32Vec into `as-extra` and free it, returning `extra_start`.
+commit-extra : AstSlab -> Int -> Int
+commit-extra aslab tmp =
+  let
+    es = u32v-len aslab.as-extra
+    _ = buf-push-buf aslab.as-extra tmp 0 (buf-len tmp)
+    _ = buf-free tmp
+  in es
+
+-- ── Pattern Parser ──────────────────────────────────────────────────────────
+
+parse-pat-tuple-items : Parser -> Int -> Int
+parse-pat-tuple-items p tmp =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-rparen then 0
+  else
+    let
+      sub = parse-pat p
+      _ = u32v-push tmp sub
+      _ = ps-eat-punct p p.ps-kw.kw-comma
+    in parse-pat-tuple-items p tmp
+
+parse-pat-atom : Parser -> Int
+parse-pat-atom p =
+  let
+    k = ps-kind p
+    h = ps-hash p
+    kw = p.ps-kw
+  in if k == tk-word then
+    let t = ps-bump p
+    in if h == kw.kw-wild then ast-push p.ps-as p-wild 0 0 t
+    else ast-push p.ps-as p-var 0 0 t
+  else if k == tk-con then
+    let t = ps-bump p
+    in ast-push p.ps-as p-con 0 0 t
+  else if k == tk-int || k == tk-char then
+    let t = ps-bump p
+    in ast-push p.ps-as p-lit 0 0 t
+  else if k == tk-op && h == kw.kw-minus then
+    let
+      _ = ps-bump p
+      t = ps-bump p
+    in ast-push p.ps-as p-lit 1 0 t
+  else if k == tk-punct && h == kw.kw-lparen then
+    let
+      _ = ps-bump p
+    in if ps-eat-punct p kw.kw-rparen then
+      ast-push p.ps-as p-wild 0 0 0
+    else
+      let
+        first = parse-pat p
+      in if ps-eat-punct p kw.kw-comma then
+        let
+          tmp = buf-new 32
+          _ = u32v-push tmp first
+          _ = parse-pat-tuple-items p tmp
+          _ = ps-eat-punct p kw.kw-rparen
+          cnt = u32v-len tmp
+          es = commit-extra p.ps-as tmp
+        in ast-push p.ps-as p-tuple es cnt 0
+      else
+        let _ = ps-eat-punct p kw.kw-rparen
+        in first
+  else n-none
+
+pat-arg-starts : Parser -> Bool
+pat-arg-starts p =
+  let
+    k = ps-kind p
+    h = ps-hash p
+    kw = p.ps-kw
+  in if k == tk-word then
+    h /= kw.kw-in && h /= kw.kw-then && h /= kw.kw-else && h /= kw.kw-of && h /= kw.kw-where
+  else k == tk-con || k == tk-int || k == tk-char || (k == tk-punct && h == kw.kw-lparen)
+
+parse-pat-con-args : Parser -> Int -> Int
+parse-pat-con-args p tmp =
+  if ps-at-end p || not (pat-arg-starts p) then 0
+  else
+    let
+      sub = parse-pat-atom p
+      _ = u32v-push tmp sub
+    in parse-pat-con-args p tmp
+
+parse-pat : Parser -> Int
+parse-pat p =
+  let
+    k = ps-kind p
+    kw = p.ps-kw
+  in if k == tk-con then
+    let
+      ctok = ps-bump p
+      tmp = buf-new 32
+      _ = parse-pat-con-args p tmp
+      cnt = u32v-len tmp
+      es = commit-extra p.ps-as tmp
+    in ast-push p.ps-as p-con es cnt ctok
+  else parse-pat-atom p
+
+-- ── Expression Parser ───────────────────────────────────────────────────────
+
+is-expr-stop-word : KwHashes -> Int -> Bool
+is-expr-stop-word kw h =
+  h == kw.kw-in || h == kw.kw-then || h == kw.kw-else || h == kw.kw-of || h == kw.kw-where
+
+can-start-atom : Parser -> Bool
+can-start-atom p =
+  let
+    k = ps-kind p
+    h = ps-hash p
+    kw = p.ps-kw
+  in if k == tk-word then
+    not (is-expr-stop-word kw h)
+      && h /= kw.kw-let && h /= kw.kw-if && h /= kw.kw-case && h /= kw.kw-do
+  else if k == tk-con || k == tk-int || k == tk-char || k == tk-str then True
+  else if k == tk-punct then
+    h == kw.kw-lparen || h == kw.kw-lbrack || h == kw.kw-lbrace
+  else False
+
+parse-record-inits : Parser -> Int -> Int
+parse-record-inits p tmp =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-rbrace then 0
+  else
+    let
+      _ = ps-eat-punct p p.ps-kw.kw-comma
+      _ = ps-eat-punct p p.ps-kw.kw-semi
+    in if ps-at-end p || ps-is-punct p p.ps-kw.kw-rbrace then 0
+    else
+      let
+        ftok = ps-bump p
+        _ = ps-eat-op p p.ps-kw.kw-eq
+        val = parse-expr p 0
+        _ = u32v-push tmp ftok
+        _ = u32v-push tmp val
+        _ = ps-eat-punct p p.ps-kw.kw-comma
+      in parse-record-inits p tmp
+
+parse-tuple-rest : Parser -> Int -> Int
+parse-tuple-rest p tmp =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-rparen then 0
+  else
+    let
+      e = parse-expr p 0
+      _ = u32v-push tmp e
+      _ = ps-eat-punct p p.ps-kw.kw-comma
+    in parse-tuple-rest p tmp
+
+parse-list-items : Parser -> Int -> Int
+parse-list-items p tmp =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-rbrack then 0
+  else
+    let
+      e = parse-expr p 0
+      _ = u32v-push tmp e
+      _ = ps-eat-punct p p.ps-kw.kw-comma
+    in parse-list-items p tmp
+
+parse-let-binds : Parser -> Int -> Int -> Int
+parse-let-binds p tmp min-col =
+  if ps-at-end p || ps-is-word p p.ps-kw.kw-in then 0
+  else if band-u64 (ps-flags p) fl-line-start /= 0 && ps-col p < min-col then 0
+  else
+    let
+      _ = ps-eat-punct p p.ps-kw.kw-semi
+    in if ps-at-end p || ps-is-word p p.ps-kw.kw-in then 0
+    else
+      let
+        pat = parse-pat p
+        _ = ps-eat-op p p.ps-kw.kw-eq
+        rhs = parse-expr p 0
+        _ = u32v-push tmp pat
+        _ = u32v-push tmp rhs
+        _ = ps-eat-punct p p.ps-kw.kw-semi
+      in parse-let-binds p tmp min-col
+
+parse-case-alts : Parser -> Int -> Int -> Int
+parse-case-alts p tmp min-col =
+  if ps-at-end p then 0
+  else if band-u64 (ps-flags p) fl-line-start /= 0 && ps-col p < min-col then 0
+  else if ps-is-punct p p.ps-kw.kw-rparen || ps-is-punct p p.ps-kw.kw-rbrack || ps-is-punct p p.ps-kw.kw-rbrace || ps-is-punct p p.ps-kw.kw-comma then 0
+  else if ps-is-word p p.ps-kw.kw-in || ps-is-word p p.ps-kw.kw-then || ps-is-word p p.ps-kw.kw-else then 0
+  else
+    let
+      _ = ps-eat-punct p p.ps-kw.kw-semi
+      _ = ps-eat-op p p.ps-kw.kw-pipe
+    in if ps-at-end p then 0
+    else if band-u64 (ps-flags p) fl-line-start /= 0 && ps-col p < min-col then 0
+    else
+      let
+        pat = parse-pat p
+        _ = ps-eat-op p p.ps-kw.kw-arrow
+        rhs = parse-expr p 0
+        _ = u32v-push tmp pat
+        _ = u32v-push tmp rhs
+      in parse-case-alts p tmp min-col
+
+parse-lam-params : Parser -> Int -> Int
+parse-lam-params p tmp =
+  if ps-at-end p || ps-is-op p p.ps-kw.kw-arrow then 0
+  else
+    let
+      pat = parse-pat-atom p
+      _ = u32v-push tmp pat
+    in parse-lam-params p tmp
+
+wrap-lam-nodes : AstSlab -> Int -> Int -> Int -> Int
+wrap-lam-nodes aslab tmp idx body =
+  if idx < 0 then body
+  else
+    let
+      pat = u32v-get tmp idx
+      next-b = ast-push aslab n-lam pat body 0
+    in wrap-lam-nodes aslab tmp (idx - 1) next-b
+
+parse-postfix-proj : Parser -> Int -> Int
+parse-postfix-proj p lhs =
+  if not (ps-at-end p) && ps-is-op p p.ps-kw.kw-dot && band-u64 (ps-flags p) fl-line-start == 0 then
+    let
+      _ = ps-bump p
+      ftok = ps-bump p
+      next = ast-push p.ps-as n-proj lhs 0 ftok
+    in parse-postfix-proj p next
+  else lhs
+
+parse-atom : Parser -> Int
+parse-atom p =
+  let
+    k = ps-kind p
+    h = ps-hash p
+    kw = p.ps-kw
+  in if k == tk-int then
+    let t = ps-bump p in ast-push p.ps-as n-int 0 0 t
+  else if k == tk-char then
+    let t = ps-bump p in ast-push p.ps-as n-char 0 0 t
+  else if k == tk-str then
+    let t = ps-bump p in ast-push p.ps-as n-str 0 0 t
+  else if k == tk-con then
+    let
+      ctok = ps-bump p
+    in if ps-is-punct p kw.kw-lbrace && band-u64 (ps-flags p) fl-line-start == 0 then
+      let
+        _ = ps-bump p
+        tmp = buf-new 64
+        _ = parse-record-inits p tmp
+        _ = ps-eat-punct p kw.kw-rbrace
+        cnt = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+      in ast-push p.ps-as n-record es cnt ctok
+    else
+      parse-postfix-proj p (ast-push p.ps-as n-con 0 0 ctok)
+  else if k == tk-word then
+    if h == kw.kw-let then
+      let
+        _ = ps-bump p
+        bcol = ps-col p
+        tmp = buf-new 64
+        _ = parse-let-binds p tmp bcol
+        _ = ps-eat-word p kw.kw-in
+        body = parse-expr p 0
+        _ = u32v-push tmp body
+        cnt = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+      in ast-push p.ps-as n-let es cnt 0
+    else if h == kw.kw-if then
+      let
+        _ = ps-bump p
+        c = parse-expr p 0
+        _ = ps-eat-word p kw.kw-then
+        t = parse-expr p 0
+        _ = ps-eat-word p kw.kw-else
+        e = parse-expr p 0
+        tmp = buf-new 16
+        _ = u32v-push tmp c
+        _ = u32v-push tmp t
+        _ = u32v-push tmp e
+        es = commit-extra p.ps-as tmp
+      in ast-push p.ps-as n-if es 3 0
+    else if h == kw.kw-case then
+      let
+        _ = ps-bump p
+        scrut = parse-expr p 0
+        _ = ps-eat-word p kw.kw-of
+        acol = ps-col p
+        tmp = buf-new 64
+        _ = u32v-push tmp scrut
+        _ = parse-case-alts p tmp acol
+        cnt = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+      in ast-push p.ps-as n-case es cnt 0
+    else
+      let
+        t = ps-bump p
+        base = ast-push p.ps-as n-var 0 0 t
+      in parse-postfix-proj p base
+  else if k == tk-punct && h == kw.kw-bslash then
+    let
+      _ = ps-bump p
+      tmp = buf-new 32
+      _ = parse-lam-params p tmp
+      _ = ps-eat-op p kw.kw-arrow
+      body = parse-expr p 0
+      cnt = u32v-len tmp
+      res = wrap-lam-nodes p.ps-as tmp (cnt - 1) body
+      _ = buf-free tmp
+    in res
+  else if k == tk-punct && h == kw.kw-lparen then
+    let
+      _ = ps-bump p
+    in if ps-eat-punct p kw.kw-rparen then
+      ast-push p.ps-as n-unit 0 0 0
+    else
+      let
+        first = parse-expr p 0
+      in if ps-eat-punct p kw.kw-comma then
+        let
+          tmp = buf-new 32
+          _ = u32v-push tmp first
+          _ = parse-tuple-rest p tmp
+          _ = ps-eat-punct p kw.kw-rparen
+          cnt = u32v-len tmp
+          es = commit-extra p.ps-as tmp
+        in parse-postfix-proj p (ast-push p.ps-as n-tuple es cnt 0)
+      else
+        let _ = ps-eat-punct p kw.kw-rparen
+        in parse-postfix-proj p first
+  else if k == tk-punct && h == kw.kw-lbrack then
+    let
+      _ = ps-bump p
+      tmp = buf-new 32
+      _ = parse-list-items p tmp
+      _ = ps-eat-punct p kw.kw-rbrack
+      cnt = u32v-len tmp
+      es = commit-extra p.ps-as tmp
+    in ast-push p.ps-as n-list es cnt 0
+  else if k == tk-punct && h == kw.kw-lbrace then
+    let
+      _ = ps-bump p
+      tmp = buf-new 64
+      _ = parse-record-inits p tmp
+      _ = ps-eat-punct p kw.kw-rbrace
+      cnt = u32v-len tmp
+      es = commit-extra p.ps-as tmp
+    in ast-push p.ps-as n-record es cnt 0
+  else if k == tk-op && h == kw.kw-minus then
+    let
+      t = ps-bump p
+      inner = parse-app p
+    in ast-push p.ps-as n-neg inner 0 t
+  else n-none
+
+parse-app-loop : Parser -> Int -> Int -> Int
+parse-app-loop p lhs min-col =
+  if ps-at-end p then lhs
+  else if band-u64 (ps-flags p) fl-line-start /= 0 && ps-col p <= min-col then lhs
+  else if not (can-start-atom p) then lhs
+  else
+    let
+      arg = parse-atom p
+    in if arg == n-none then lhs
+    else
+      let next = ast-push p.ps-as n-app lhs arg 0
+      in parse-app-loop p next min-col
+
+parse-app : Parser -> Int
+parse-app p =
+  let
+    start-col = ps-col p
+    head = parse-atom p
+  in if head == n-none then n-none
+  else parse-app-loop p head start-col
+
+parse-binop-loop : Parser -> Int -> Int -> Int
+parse-binop-loop p lhs min-prec =
+  if ps-at-end p || ps-kind p /= tk-op then lhs
+  else
+    let
+      h = ps-hash p
+      prec = op-prec p.ps-oh h
+    in if prec < min-prec || prec == 0 then lhs
+    else
+      let
+        otok = ps-bump p
+        next-min = if op-is-right p.ps-oh h then prec else prec + 1
+        rhs = parse-expr p next-min
+        node = ast-push p.ps-as n-binop lhs rhs otok
+      in parse-binop-loop p node min-prec
+
+parse-expr : Parser -> Int -> Int
+parse-expr p min-prec =
+  let
+    lhs = parse-app p
+  in if lhs == n-none then n-none
+  else parse-binop-loop p lhs min-prec
+
+-- ── Top-Level Declaration Parser ────────────────────────────────────────────
+
+skip-until-eq-or-lbrace : Parser -> Int
+skip-until-eq-or-lbrace p =
+  if ps-at-end p then 0
+  else if ps-eat-op p p.ps-kw.kw-eq then 1
+  else if ps-is-punct p p.ps-kw.kw-lbrace || ps-is-op p p.ps-kw.kw-pipe then 2
+  else
+    let _ = ps-bump p
+    in skip-until-eq-or-lbrace p
+
+skip-field-type : Parser -> Int
+skip-field-type p =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-comma || ps-is-punct p p.ps-kw.kw-rbrace || ps-is-punct p p.ps-kw.kw-semi then 0
+  else
+    let _ = ps-bump p
+    in skip-field-type p
+
+parse-record-fields : Parser -> Int -> Int
+parse-record-fields p tmp =
+  if ps-at-end p || ps-is-punct p p.ps-kw.kw-rbrace then 0
+  else
+    let
+      _ = ps-eat-punct p p.ps-kw.kw-comma
+      _ = ps-eat-punct p p.ps-kw.kw-semi
+    in if ps-at-end p || ps-is-punct p p.ps-kw.kw-rbrace then 0
+    else
+      let
+        ftok = ps-bump p
+        _ = if ps-kind p == tk-colon then
+          let
+            _ = ps-bump p
+            _ = skip-field-type p
+          in 0
+        else 0
+        _ = u32v-push tmp ftok
+        _ = ps-eat-punct p p.ps-kw.kw-comma
+      in parse-record-fields p tmp
+
+count-ctor-arrows : Parser -> Int -> Int -> Int
+count-ctor-arrows p depth acc =
+  if ps-at-end p then acc
+  else if depth == 0 && ps-is-op p p.ps-kw.kw-pipe then acc
+  else
+    let
+      fl = ps-flags p
+      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
+           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
+           else depth
+      na = if depth == 0 && ps-is-op p p.ps-kw.kw-arrow then acc + 1 else acc
+      _ = ps-bump p
+    in count-ctor-arrows p nd na
+
+parse-data-ctors : Parser -> Int -> Int
+parse-data-ctors p tmp =
+  if ps-at-end p then 0
+  else
+    let _ = ps-eat-op p p.ps-kw.kw-pipe
+    in if ps-at-end p then 0
+    else if ps-kind p == tk-con then
+      let
+        ctok = ps-bump p
+        arity = if ps-kind p == tk-colon then
+          let _ = ps-bump p in count-ctor-arrows p 0 0
+        else
+          count-ctor-arrows p 0 0
+        _ = u32v-push tmp ctok
+        _ = u32v-push tmp arity
+      in parse-data-ctors p tmp
+    else
+      let _ = ps-bump p in parse-data-ctors p tmp
+
+parse-fn-params : Parser -> Int -> Int
+parse-fn-params p tmp =
+  if ps-at-end p || ps-is-op p p.ps-kw.kw-eq then 0
+  else
+    let
+      pat = parse-pat-atom p
+    in if pat == n-none then 0
+    else
+      let _ = u32v-push tmp pat
+      in parse-fn-params p tmp
+
+parse-one-decl : Parser -> Int -> Int -> Int
+parse-one-decl p s e =
+  let
+    _ = ps-set-range p s e
+    k = ps-kind p
+    h = ps-hash p
+    kw = p.ps-kw
+  in if k == tk-eof then 0
+  else if k == tk-word && h == kw.kw-data then
+    let
+      _ = ps-bump p
+      ntok = ps-bump p
+      nh = u64v-get p.ps-ts.ts-hash ntok
+      _ = skip-until-eq-or-lbrace p
+    in if ps-eat-punct p kw.kw-lbrace then
+      let
+        tmp = buf-new 64
+        _ = parse-record-fields p tmp
+        cnt = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+      in ast-push-decl p.ps-as dk-record nh es cnt ntok
+    else
+      let
+        tmp = buf-new 64
+        _ = parse-data-ctors p tmp
+        cnt = shr-u64 (u32v-len tmp) 1
+        es = commit-extra p.ps-as tmp
+      in ast-push-decl p.ps-as dk-data nh es cnt ntok
+  else if k == tk-word && (
+      h == kw.kw-import || h == kw.kw-export || h == kw.kw-module || h == kw.kw-type
+      || h == kw.kw-signature || h == kw.kw-instance || h == kw.kw-effect || h == kw.kw-foreign
+      || h == kw.kw-infix || h == kw.kw-infixl || h == kw.kw-infixr || h == kw.kw-proof
+      || h == kw.kw-spec || h == kw.kw-law || h == kw.kw-machine || h == kw.kw-refines) then
+    0
+  else if k == tk-word then
+    -- Check if type signature `name : ...` vs value/function def `name p0 p1 = body`
+    if s + 1 < e && buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-colon then
+      0
+    else
+      let
+        ntok = ps-bump p
+        nh = u64v-get p.ps-ts.ts-hash ntok
+        tmp = buf-new 32
+        _ = parse-fn-params p tmp
+        arity = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+        has-eq = ps-eat-op p kw.kw-eq
+      in if has-eq then
+        let body = parse-expr p 0
+        in ast-push-decl p.ps-as dk-val-def nh es arity body
+      else 0
+  else 0
+
+parse-all-decls-loop : Parser -> Int -> Int -> Int
+parse-all-decls-loop p i n =
+  if i >= n then 0
+  else
+    let
+      s = u32v-get p.ps-ts.ts-decl-start i
+      e = u32v-get p.ps-ts.ts-decl-end i
+      _ = parse-one-decl p s e
+    in parse-all-decls-loop p (i + 1) n
+
+parse-all-decls : TokSlab -> KwHashes -> OpHashes -> AstSlab
+parse-all-decls ts kw oh =
+  let
+    aslab = ast-slab-new (tok-count ts)
+    p = ps-new ts aslab kw oh
+    n = u32v-len ts.ts-decl-start
+    _ = parse-all-decls-loop p 0 n
+    _ = buf-free p.ps-pos
+  in aslab
