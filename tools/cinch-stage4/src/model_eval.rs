@@ -307,6 +307,24 @@ pub fn check_machine_bfs_records(
     measure_def: Option<u32>,
     max_states: usize,
 ) -> crate::verify::MachineCheckResult {
+    // When `CINCH_GPU_BFS=1` (and no refinement measure needs per-edge checks), dispatch
+    // directly to the zero-copy Metal (macOS) / Vulkan+Rayon (Linux) GPU BFS engine!
+    if measure_def.is_none() && std::env::var("CINCH_GPU_BFS").ok().as_deref() == Some("1") {
+        if let Some(prog) = crate::gpu_bfs::try_compile_machine_gpu(
+            core,
+            def_to_fn,
+            field_map,
+            machine_hash,
+            init_def,
+            action_defs,
+            inv_defs,
+        ) {
+            if let Ok(stats) = crate::gpu_bfs::run_machine_bfs_gpu(&prog, max_states) {
+                return stats.result;
+            }
+        }
+    }
+
     let mut visited: HashSet<EvalVal> = HashSet::with_capacity(max_states.min(1024));
     let mut queue: VecDeque<EvalVal> = VecDeque::with_capacity(max_states.min(256));
     let mut fuel = 150_000usize;
