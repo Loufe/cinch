@@ -5,13 +5,15 @@
 //! ZERO `ld64`, ZERO `clang`, ZERO `codesign` subprocesses — emits kernel-executable
 //! macOS ARM64 Mach-O binaries and live `MAP_JIT` executable slabs directly in memory!
 
-use crate::aarch64::{
-    emit_imm64, enc_bl, enc_mov_reg, enc_movz, enc_nop, enc_ret, enc_svc, CodeSlab,
-};
+#[cfg(target_os = "macos")]
+use crate::aarch64::{emit_imm64, enc_mov_reg};
+use crate::aarch64::{enc_bl, enc_movz, enc_nop, enc_ret, enc_svc, CodeSlab};
 use rayon::prelude::*;
+#[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -80,17 +82,20 @@ fn sha256_hardware(_data: &[u8]) -> [u8; 32] {
 
 /// Executable `MAP_JIT` memory slab holding compiled ARM64 machine code directly in RAM!
 /// Zero disk I/O, zero `ld64`, zero code signing, sub-millisecond edit-to-run!
+#[cfg(target_os = "macos")]
 pub struct JitSlab {
     ptr: *mut u8,
     byte_len: usize,
     pub load_ms: f64,
 }
 
+#[cfg(target_os = "macos")]
 unsafe impl Send for JitSlab {}
+#[cfg(target_os = "macos")]
 unsafe impl Sync for JitSlab {}
 
+#[cfg(target_os = "macos")]
 impl JitSlab {
-    #[cfg(target_os = "macos")]
     pub fn from_words(words: &[u32]) -> Result<Self, String> {
         let t0 = Instant::now();
         let raw_bytes = (words.len() * 4).max(16);
@@ -153,6 +158,7 @@ impl JitSlab {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for JitSlab {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.byte_len > 0 {
@@ -598,6 +604,7 @@ pub fn clonefile_patch_macho(
 
 /// Self-test: compile a tiny arithmetic Cinch expression to ARM64 words, run it via
 /// BOTH in-process `MAP_JIT` AND a real standalone ad-hoc signed Mach-O executable on macOS!
+#[cfg(target_os = "macos")]
 pub fn verify_native_execution_smoke() -> Result<(i64, i32, f64, f64), String> {
     // Emit a real ARM64 function `fn(x0, x1) -> (x0 * 3 + x1) - 5` + wrapper `entry() -> fn(14, 5) == 42`!
     let mut words = Vec::new();

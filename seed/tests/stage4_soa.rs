@@ -110,3 +110,107 @@ main =
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(0), "stage4_soa program must exit 0");
 }
+
+#[test]
+fn self_hosted_stage4_x86_64_and_elf64_builder_zero_leaks() {
+    let root = repo_root();
+    let dir = std::env::temp_dir().join(format!("cinch-stage4-linux-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+    for rel in [
+        "cinch/soa/index.cinch",
+        "cinch/soa/storable.cinch",
+        "cinch/stage4/slab.cinch",
+        "cinch/stage4/x86_64.cinch",
+        "cinch/stage4/elf.cinch",
+    ] {
+        copy_compiler_module(&root, &dir, rel);
+    }
+
+    let main_src = r#"
+import data/bytes (bytes-len, bytes-get-u8, bytes-load-le32, bytes-load-le64)
+import data/machine (eq-u8, eq-u32, eq-u64)
+import cinch/stage4/slab (
+  ir-slab-empty, ir-slab-emit, ir-slab-len,
+  ir-op-param, ir-op-const-i64, ir-op-add, ir-op-mul, ir-op-ret
+)
+import cinch/stage4/x86_64 (
+  CodeByteId, x86-slab-len, x86-slab-byte-at, x86-slab-bytes,
+  emit-leaf-ir-slab-x86
+)
+import cinch/stage4/elf (
+  elf-em-amd64, elf-em-aarch64, build-elf64-image
+)
+
+byte-at: Bytes -> Nat -> U8
+byte-at bs i = if i < bytes-len bs then bytes-get-u8 bs i else 0
+
+u32-at: Bytes -> Nat -> U32
+u32-at bs i = if i + 4 <= bytes-len bs then bytes-load-le32 bs i else 0
+
+u64-at: Bytes -> Nat -> U64
+u64-at bs i = if i + 8 <= bytes-len bs then bytes-load-le64 bs i else 0
+
+-- Lower `fn(x) = (x + 5) * 3` into SysV AMD64 x86_64 machine bytes via the
+-- self-hosted COW PackedCol encoder, wrap in a 128-byte Linux ELF64 executable
+-- image, and verify exact ELF64 headers + x86_64 opcodes with zero RC leaks!
+main: Int
+main =
+  let
+    ir0 = ir-slab-empty 16
+    ir1 = ir-slab-emit ir0 ir-op-param 1 0 0 0
+    ir2 = ir-slab-emit ir1 ir-op-const-i64 1 1 5 0
+    ir3 = ir-slab-emit ir2 ir-op-add 1 2 0 1
+    ir4 = ir-slab-emit ir3 ir-op-const-i64 1 3 3 0
+    ir5 = ir-slab-emit ir4 ir-op-mul 1 4 2 3
+    ir6 = ir-slab-emit ir5 ir-op-ret 1 0 4 0
+    code = emit-leaf-ir-slab-x86 ir6
+    ok-ir = eq-u64 (ir-slab-len ir6) 6
+    ok-len = eq-u64 (x86-slab-len code) 32
+    -- mov r8, rdi = 49 89 f8; ...; ret = c3
+    ok-b0 = eq-u8 (x86-slab-byte-at code (CodeByteId 0)) 73
+    ok-b1 = eq-u8 (x86-slab-byte-at code (CodeByteId 1)) 137
+    ok-b2 = eq-u8 (x86-slab-byte-at code (CodeByteId 2)) 248
+    ok-ret = eq-u8 (x86-slab-byte-at code (CodeByteId 31)) 195
+    raw = x86-slab-bytes code
+    elf-x86 = build-elf64-image elf-em-amd64 raw
+    elf-arm = build-elf64-image elf-em-aarch64 raw
+    ok-elf-len = bytes-len elf-x86 == 160 && bytes-len elf-arm == 160
+    ok-magic =
+      eq-u8 (byte-at elf-x86 0) 127 &&
+      eq-u8 (byte-at elf-x86 1) 69 &&
+      eq-u8 (byte-at elf-x86 2) 76 &&
+      eq-u8 (byte-at elf-x86 3) 70 &&
+      eq-u8 (byte-at elf-x86 4) 2
+    ok-mach =
+      eq-u8 (byte-at elf-x86 18) 62 &&
+      eq-u8 (byte-at elf-arm 18) 183
+    ok-entry = eq-u64 (u64-at elf-x86 24) 4194432 -- 0x00400080
+    ok-phdr = eq-u32 (u32-at elf-x86 64) 1 && eq-u32 (u32-at elf-x86 68) 5
+    ok-payload =
+      eq-u8 (byte-at elf-x86 128) 73 &&
+      eq-u8 (byte-at elf-x86 159) 195
+  in
+    if ok-ir && ok-len && ok-b0 && ok-b1 && ok-b2 && ok-ret &&
+       ok-elf-len && ok-magic && ok-mach && ok-entry && ok-phdr && ok-payload
+    then 0
+    else 1
+"#;
+    std::fs::write(dir.join("Main.cinch"), main_src).expect("write Main.cinch");
+
+    let exe = common::build_executable(&dir, "Main.cinch", "stage4_linux_app")
+        .unwrap_or_else(|e| panic!("stage4_soa linux build failed:\n{e}"));
+    let out = Command::new(&exe)
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .expect("run stage4_linux_app");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("leaked=0") || !stderr.contains("leaked="),
+        "stage4_soa linux: expected zero leaks, got stderr:\n{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(0), "stage4_linux_app must exit 0");
+}

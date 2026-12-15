@@ -7,16 +7,25 @@
 //! - Zero-copy `SharedBuf<T>` owning `MTLStorageModeShared` buffers directly (no CPU↔GPU copy!)
 //! - Single `MTLCommandBuffer` + single `MTLComputeCommandEncoder` chained via `memoryBarrierWithScope:`
 
+#[cfg(target_os = "macos")]
 use crate::cpu_lex::scan_slice_cpu;
+#[cfg(target_os = "macos")]
 use crate::slab::{
     DeclEntry, ModuleSpan, SliceDesc, SourceSlab, CPU_OUTLIER_THRESHOLD, SLICE_FLAG_CPU_OUTLIER,
 };
+#[cfg(target_os = "macos")]
 use std::ffi::{c_void, CStr};
+#[cfg(target_os = "macos")]
 use std::marker::PhantomData;
+#[cfg(target_os = "macos")]
 use std::ops::Deref;
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::ptr::null_mut;
+#[cfg(target_os = "macos")]
 use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::time::Instant;
 
 #[cfg(target_os = "macos")]

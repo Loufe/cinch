@@ -1,15 +1,16 @@
 use std::env;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=shaders/stage4_frontend.metal");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let air_path = out_dir.join("stage4_frontend.air");
     let metallib_path = out_dir.join("stage4_frontend.metallib");
 
     #[cfg(target_os = "macos")]
     {
+        let air_path = out_dir.join("stage4_frontend.air");
         let compiled = Command::new("xcrun")
             .args([
                 "-sdk",

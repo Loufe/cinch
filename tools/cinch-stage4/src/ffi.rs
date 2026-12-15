@@ -1,15 +1,19 @@
-//! C-ABI FFI surface for embedding the Stage 4 single-process 18-core + Metal GPU
-//! compiler engine into both the self-hosted Cinch compiler and the Rust seed.
+//! Cross-platform C-ABI FFI surface for embedding the Stage 4 single-process multi-core +
+//! GPU compiler engine into both the self-hosted Cinch compiler and the Rust seed
+//! (supports macOS arm64 Mach-O/`MAP_JIT`, Linux x86_64 ELF64/JIT, and Linux aarch64 ELF64/JIT).
 
 use crate::aarch64::compile_aarch64_parallel;
 use crate::check::check_and_lower_all;
 use crate::cpu_lex::lex_and_split_cpu;
+use crate::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
 use crate::ir_slab::lower_and_analyze_ir;
+#[cfg(target_os = "macos")]
 use crate::macho_link::{build_macho_arm64_image, write_macho_executable, JitSlab};
 use crate::parser::{fnv1a, parse_all_decls_parallel};
 use crate::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab, init_stage4_threads,
 };
+use crate::x86_64::compile_x86_64_parallel;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::Path;
@@ -25,20 +29,20 @@ pub struct Stage4BuildStats {
     pub core_nodes: u32,
     pub ir_insts: u32,
     pub fns: u32,
-    pub arm64_bytes: u32,
-    pub macho_bytes: u32,
+    pub code_bytes: u32,
+    pub binary_bytes: u32,
     pub parse_errors: u32,
     pub ownership_errors: u32,
     pub total_ms_x100: u32, // milliseconds * 100 (fixed-point 0.01 ms precision)
 }
 
 /// Compile an entire Cinch package/stdlib directory from disk through all 5 Stage 4 phases
-/// into a signed Apple Silicon ARM64 Mach-O image (optionally writing to `out_macho_path`).
+/// into the host's native executable format (macOS arm64 Mach-O or Linux ELF64 x86_64/aarch64).
 /// Returns `0` on success, non-zero on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_stage4_compile_dir(
     dir_path: *const c_char,
-    out_macho_path: *const c_char,
+    out_bin_path: *const c_char,
     out_stats: *mut Stage4BuildStats,
 ) -> i32 {
     if dir_path.is_null() {
@@ -62,21 +66,82 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     let ast = parse_all_decls_parallel(&tok);
     let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
     let ir = lower_and_analyze_ir(&core);
-    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
 
-    let macho_bytes = if !out_macho_path.is_null() {
-        if let Ok(out_s) = CStr::from_ptr(out_macho_path).to_str() {
-            match write_macho_executable(&code, None, Path::new(out_s), "cinch.stage4") {
-                Ok(st) => st.total_bytes,
-                Err(_) => return -5,
-            }
-        } else {
-            return -6;
+    let (fns_count, code_bytes, binary_bytes) = {
+        #[cfg(target_os = "macos")]
+        {
+            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let bin_bytes = if !out_bin_path.is_null() {
+                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
+                    match write_macho_executable(&code, None, Path::new(out_s), "cinch.stage4") {
+                        Ok(st) => st.total_bytes,
+                        Err(_) => return -5,
+                    }
+                } else {
+                    return -6;
+                }
+            } else {
+                let (img, _) = build_macho_arm64_image(&code.words, None, "cinch.stage4");
+                img.len()
+            };
+            (code.fns.len(), code.words.len() * 4, bin_bytes)
         }
-    } else {
-        let (img, _) = build_macho_arm64_image(&code.words, None, "cinch.stage4");
-        img.len()
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+            let (img, st) = build_elf64_x86_64_image(&code.bytes, None);
+            let bin_bytes = if !out_bin_path.is_null() {
+                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
+                    match write_elf_executable(&img, st, Path::new(out_s)) {
+                        Ok(ws) => ws.total_bytes,
+                        Err(_) => return -5,
+                    }
+                } else {
+                    return -6;
+                }
+            } else {
+                img.len()
+            };
+            (code.fns.len(), code.bytes.len(), bin_bytes)
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let (img, st) = build_elf64_aarch64_image(&code.words, None);
+            let bin_bytes = if !out_bin_path.is_null() {
+                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
+                    match write_elf_executable(&img, st, Path::new(out_s)) {
+                        Ok(ws) => ws.total_bytes,
+                        Err(_) => return -5,
+                    }
+                } else {
+                    return -6;
+                }
+            } else {
+                img.len()
+            };
+            (code.fns.len(), code.words.len() * 4, bin_bytes)
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "aarch64")
+        )))]
+        {
+            let _ = out_bin_path;
+            let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+            let (img, _) = build_elf64_x86_64_image(&code.bytes, None);
+            (code.fns.len(), code.bytes.len(), img.len())
+        }
     };
+
+    let _ = (
+        compile_aarch64_parallel as fn(&_, usize) -> _,
+        compile_x86_64_parallel as fn(&_, usize) -> _,
+        build_elf64_aarch64_image as fn(&[u32], Option<u32>) -> _,
+        build_elf64_x86_64_image as fn(&[u8], Option<u32>) -> _,
+        write_elf_executable as fn(&_, _, &Path) -> _,
+    );
 
     if !out_stats.is_null() {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -87,9 +152,9 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
             ast_nodes: ast.tag.len() as u32,
             core_nodes: core.tag.len() as u32,
             ir_insts: ir.op.len() as u32,
-            fns: code.fns.len() as u32,
-            arm64_bytes: (code.words.len() * 4) as u32,
-            macho_bytes: macho_bytes as u32,
+            fns: fns_count as u32,
+            code_bytes: code_bytes as u32,
+            binary_bytes: binary_bytes as u32,
             parse_errors: ast.error_count as u32,
             ownership_errors: core.ownership_violations as u32,
             total_ms_x100: (ms * 100.0) as u32,
@@ -99,7 +164,8 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
 }
 
 /// Compile a Cinch source buffer in memory through all 5 Stage 4 phases, load it into
-/// `MAP_JIT`, call zero-arg `entry_name`, and write its `i64` result into `out_val`.
+/// native host JIT memory (`MAP_JIT` on macOS arm64, `mmap`+`mprotect` on Linux x86_64/aarch64),
+/// call zero-arg `entry_name`, and write its `i64` result into `out_val`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_stage4_jit_eval_i64(
     source_utf8: *const c_char,
@@ -125,15 +191,55 @@ pub unsafe extern "C" fn cinch_stage4_jit_eval_i64(
     let ast = parse_all_decls_parallel(&tok);
     let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
     let ir = lower_and_analyze_ir(&core);
-    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
-    let jit = match JitSlab::from_words(&code.words) {
-        Ok(j) => j,
-        Err(_) => return -5,
-    };
     let h = fnv1a(entry.as_bytes());
-    let Some(f) = code.fns.iter().find(|f| f.name_hash == h) else {
-        return -6;
-    };
-    *out_val = jit.fn0_i64(f.word_offset)();
-    0
+
+    #[cfg(target_os = "macos")]
+    {
+        let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+        let jit = match JitSlab::from_words(&code.words) {
+            Ok(j) => j,
+            Err(_) => return -5,
+        };
+        let Some(f) = code.fns.iter().find(|f| f.name_hash == h) else {
+            return -6;
+        };
+        *out_val = jit.fn0_i64(f.word_offset)();
+        0
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+        let jit = match crate::elf_link::LinuxJitSlab::from_bytes(&code.bytes) {
+            Ok(j) => j,
+            Err(_) => return -5,
+        };
+        let Some(f) = code.fns.iter().find(|f| f.name_hash == h) else {
+            return -6;
+        };
+        *out_val = jit.fn0_i64(f.byte_offset)();
+        0
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+        let bytes = std::slice::from_raw_parts(code.words.as_ptr() as *const u8, code.words.len() * 4);
+        let jit = match crate::elf_link::LinuxJitSlab::from_bytes(bytes) {
+            Ok(j) => j,
+            Err(_) => return -5,
+        };
+        let Some(f) = code.fns.iter().find(|f| f.name_hash == h) else {
+            return -6;
+        };
+        *out_val = jit.fn0_i64(f.word_offset * 4)();
+        0
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        let _ = (ir, hdr, h);
+        -7
+    }
 }
