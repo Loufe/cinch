@@ -1,10 +1,10 @@
 
 import cinch/ast
 import cinch/ast/codec (source-identity-expr)
-import cinch/type/syntax (IntrinsicOrigin, KType, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UPropAnd, URefine, URow, URowJoin, UType, UUsageArrow, add-error, integer-carrier, store-error-count, type-all-ids, value-kind)
+import cinch/type/syntax (IntrinsicOrigin, KType, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UPropAnd, UQual, URefine, URow, URowJoin, UType, UUsageArrow, add-error, integer-carrier, store-error-count, type-all-ids, value-kind)
 import cinch/type/pretty (fresh-id)
 import cinch/type/subst (borrow-type-parts, normalize, refinement-view, same-shape, store-errors, unify)
-import cinch/type (MkScheme, mono, scheme-body, scheme-params, substitute-bound)
+import cinch/type (MkScheme, arrow-shape, mono, scheme-body, scheme-params, substitute-bound)
 import cinch/promote
 import cinch/index
 import cinch/total
@@ -31,18 +31,20 @@ import cinch/elaboration (MkGivenBinding)
 import cinch/elaboration (MkLocalBinding)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding, primitive-type)
 import cinch/elaboration (checked-role, checked-scheme)
-import data/list (all, any, concat-map, elem, filter-map, foldl, map)
+import data/list (all, any, concat-map, elem, filter-map, foldl, map, zip)
+import data/option (is-some)
+import function/combinators (snd)
 
 import cinch/elaboration (lookup-binding)
-import cinch/infer/context (AmbiguousRecordField, RecordField, RecordIndex, RecordScope, RecordShape, TypeContext, UniqueRecordField, context-records, field, function-type, has-observations, proof-context, proof-gamma, root-name)
+import cinch/infer/context (AmbiguousRecordField, RecordField, RecordIndex, RecordScope, RecordShape, TypeContext, UniqueRecordField, context-records, field, function-type, has-observations, lookup-local, proof-context, proof-gamma, root-name)
 import cinch/infer/type-conv (record-storage-name, result-type)
 import cinch/infer/promoted (convert-predicate)
 import cinch/infer/imports (LocalStep, StrictValueStep, bind-pattern, comparison-refinement, indexed, poly-head, proof-branch, proof-facts, rigid-ids, term-error)
 import cinch/infer/singleton (application-spine, contains-meta, obligation-text, proof-let-env, strict-value-scheme)
 import cinch/infer/record (par-syntax-name)
-import cinch/infer/pattern (RecordUpdateHooks, RecursiveDefinition, edges-from, lambda-arity, later-combinator-head, lookup-expression-value, lookup-record-field-type, ownership-syntax-names, reaches-recursive-member, record-local-name, recursive-callable, recursive-definition-value, task-syntax-name, with-region)
+import cinch/infer/pattern (RecordUpdateHooks, RecursiveDefinition, edges-from, lambda-arity, later-combinator-head, lookup-expression-value, lookup-record-field-type, ownership-syntax-names, poly-elim-all, reaches-recursive-member, record-local-name, recursive-callable, recursive-definition-value, task-syntax-name, with-region)
 
-export align-handler-row, checked-quotation-origin-present, checked-recursive-closures, comparable, comparable-names, conjuncts, first-guard-error, forget-predicates, handled-do-error, handler-answer-type, handler-opening-scope, hint-record-receiver, index-record-scopes, infer-record-projection-with, inferred-if-result, is-capability-target, later-combinator-call, maybe-upgrade-finite-float-app, ownership-syntax-call, par-syntax-head, proof-combinator-symbol, record-projection-pattern, recursive-dependency-graph, recursive-function-exports, recursive-group-bindings, recursive-knot-name, recursive-use-graph, recursive-value-spine, remaining-conjunction, source-effect, source-handler-lambda-type, synthesizes-polytype, take-supply, task-syntax-head
+export align-handler-row, checked-quotation-origin-present, checked-recursive-closures, comparable, comparable-names, conjuncts, first-guard-error, forget-predicates, handled-do-error, handler-answer-type, handler-opening-scope, hint-record-receiver, index-record-scopes, infer-record-projection-with, inferred-if-result, is-capability-target, later-combinator-call, maybe-upgrade-finite-float-app, ownership-syntax-call, par-syntax-head, prime-lambda-domains, proof-combinator-symbol, record-projection-pattern, recursive-dependency-graph, recursive-function-exports, recursive-group-bindings, recursive-knot-name, recursive-use-graph, recursive-value-spine, remaining-conjunction, source-effect, source-handler-lambda-type, synthesizes-polytype, take-supply, task-syntax-head
 
 checked-quotation-origin-present: String -> Span -> Expr -> List IntrinsicOrigin -> Bool
 checked-quotation-origin-present owner site operand origins = case origins of
@@ -569,3 +571,58 @@ infer-record-projection-with hooks classes kinds families env locals sp value la
                 else term-error sp ("unknown record field " <> label) checked
               other2 -> term-error sp "field projection needs the checked defining record contract" checked)
             None -> term-error sp "field projection needs a known record type" checked)
+
+-- A lambda argument is checked against its parameter's domain, and a
+-- field projection on a lambda parameter needs that domain's record type
+-- (`map (\p -> p.name) params`). Before a lambda argument is checked, the
+-- later arguments that are plain locals lend their types to the callee's
+-- runtime domains. Each loan is a trial unification: one that would add a
+-- diagnostic is dropped, so the ordinary argument check still reports the
+-- mismatch in source order. A polymorphic callee is opened first, exactly
+-- as `apply-argument` would open it.
+prime-lambda-domains: List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> List (Span, Expr) -> Store -> (CoreTerm, Store)
+prime-lambda-domains env locals sp fun arg rest st = case arg of
+  ELam _ _ _ | any (\pair -> local-argument locals (snd pair)) rest ->
+    case normalize st (core-type fun) of
+      UForall _ _ -> case poly-elim-all sp env fun st of
+        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
+      UQual _ _ -> case poly-elim-all sp env fun st of
+        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
+      other -> (fun, lend-local-types locals sp (runtime-domains other st) rest st)
+  _ -> (fun, st)
+
+-- The local a plain variable argument names, with a monomorphic type.
+local-argument-type: List (String, UType) -> Expr -> Option UType
+local-argument-type locals arg = case arg of
+  EVar _ name -> case lookup-local name locals of
+    Some (UForall _ _) -> None
+    Some (UQual _ _) -> None
+    found -> found
+  _ -> None
+
+local-argument: List (String, UType) -> Expr -> Bool
+local-argument locals arg = is-some (local-argument-type locals arg)
+
+-- The domains of the leading ordinary arrows, stopping at the first
+-- dependent, erased or proof arrow, after which positions no longer line
+-- up with source arguments.
+#[diverges]
+runtime-domains: UType -> Store -> List UType
+runtime-domains ty st = case arrow-shape (normalize st ty) of
+  UFun a b -> a : runtime-domains b st
+  UFunEff a _ b -> a : runtime-domains b st
+  _ -> []
+
+-- Unify each later local argument's type with its domain (the first
+-- domain is the lambda's own), keeping only unifications that add no
+-- diagnostic.
+lend-local-types: List (String, UType) -> Span -> List UType -> List (Span, Expr) -> Store -> Store
+lend-local-types locals sp ds rest st = case ds of
+    [] -> st
+    _ : later -> foldl lend st (zip later rest)
+  where
+    trial after before = if store-error-count after == store-error-count before then after else before
+    lend acc pair = case pair of
+      (domain, (_, arg)) -> case local-argument-type locals arg of
+        Some ty -> trial (unify sp domain ty acc) acc
+        None -> acc

@@ -4516,7 +4516,7 @@ mod tests {
         );
         std::fs::write(
             dir.join("main.cinch"),
-            "import base\nimport top\nimport data/list\nmain: Int\nmain =\n  let xs = Cons 1 (Cons 2 (Cons 3 Nil)) in\n  if answer xs == 26 && count (map (\\x -> x + 1) xs) 0 == 9 then 0 else 1\n",
+            "import base\nimport top\nimport data/list (map)\nmain: Int\nmain =\n  let xs = Cons 1 (Cons 2 (Cons 3 Nil)) in\n  if answer xs == 26 && count (map (\\x -> x + 1) xs) 0 == 9 then 0 else 1\n",
         )
         .expect("entry");
         let execution = read_package_execution(&base.object).expect("base execution interface");
