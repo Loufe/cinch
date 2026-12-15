@@ -73,10 +73,21 @@ impl TargetKind {
 /// reusable sidecar dynamic library (`build/cache/c-deps-<hash>.dylib` / `.so`) so
 /// every subsequent fast Cinch edit links in-process in milliseconds without re-running ld64/lld!
 fn bundle_static_c_deps_sidecar(native_objs: &[PathBuf]) -> Result<Vec<String>, String> {
-    if native_objs.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut dynamic_libs = Vec::new();
+    // Auto-attach prebuilt `libcinchruntime.dylib` / `libcinchbase.dylib` when configured
+    // via env (`CINCH_RUNTIME_DYLIB` / `CINCH_BASE_DYLIB`) so `--fast` links full stdlib/runtime!
+    for env_var in ["CINCH_RUNTIME_DYLIB", "CINCH_BASE_DYLIB"] {
+        if let Ok(p) = std::env::var(env_var) {
+            let pb = PathBuf::from(p.trim());
+            if pb.is_file() {
+                let abs = pb.canonicalize().unwrap_or(pb);
+                dynamic_libs.push(abs.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if native_objs.is_empty() {
+        return Ok(dynamic_libs);
+    }
     let mut static_inputs: Vec<PathBuf> = Vec::new();
     for p in native_objs {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");

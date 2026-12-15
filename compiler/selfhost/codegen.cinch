@@ -22,6 +22,8 @@ data CgState = {
   cg-field-idx: FlatMap,    -- field_name_hash -> 0-based slot index
   cg-rt-map: FlatMap,       -- intrinsic_name_hash -> (rt_id << 8) | arity
   cg-prim-map: FlatMap,     -- prim_fn_hash -> (sp_op << 8) | arity
+  cg-ext-map: FlatMap,      -- foreign_fn_hash -> (ext_idx << 8) | arity
+  cg-ext-syms: Int,         -- U32Vec of C symbol token indices for `foreign import`
   cg-words: Int,            -- U32Vec of emitted user ARM64 words
   cg-rel-w: Int,            -- U32Vec of reloc word_idx
   cg-rel-t: Int,            -- U32Vec of reloc target_id
@@ -124,6 +126,8 @@ init-rt-map m =
     _ = fm-insert m (sh-hash-str "time-now-ns") (bor-u64 (shl-u64 rt-time-now-ns 8) 0)
     _ = fm-insert m (sh-hash-str "par-for") (bor-u64 (shl-u64 rt-par-for 8) 3)
     _ = fm-insert m (sh-hash-str "sys-exit") (bor-u64 (shl-u64 rt-sys-exit 8) 1)
+    _ = fm-insert m (sh-hash-str "rc-dup") (bor-u64 (shl-u64 rt-rc-dup 8) 1)
+    _ = fm-insert m (sh-hash-str "rc-drop") (bor-u64 (shl-u64 rt-rc-drop 8) 1)
     _ = fm-insert m (sh-hash-str "buf-set-len") (bor-u64 (shl-u64 rt-buf-set-len 8) 2)
     _ = fm-insert m (sh-hash-str "buf-resize-zero") (bor-u64 (shl-u64 rt-buf-resize-zero 8) 2)
   in 0
@@ -214,6 +218,20 @@ index-decls-loop cg i n =
         in index-record-fields cg dr 0 da
       else if dk == dk-data then
         index-data-ctors cg dr 0 da
+      else if dk == dk-foreign then
+        let
+          ctok = im-find-str-tok cg.cg-ts (dr + 1) da
+          colt = im-find-colon-tok cg.cg-ts (dr + 1) da
+          ftok = if colt > dr + 1 then colt - 1 else if ctok >= 0 && ctok + 1 < da then ctok + 1 else -1
+        in if ftok >= 0 && ctok >= 0 then
+          let
+            fh = u64v-get cg.cg-ts.ts-hash ftok
+            ar = if colt >= 0 then im-count-arrows cg.cg-ts (colt + 1) da (sh-hash-str "->") 0 0 else 0
+            eidx = u32v-len cg.cg-ext-syms
+            _ = u32v-push cg.cg-ext-syms ctok
+            _ = fm-insert cg.cg-ext-map fh (bor-u64 (shl-u64 (ext-count + eidx) 8) ar)
+          in 0
+        else 0
       else 0
     in index-decls-loop cg (i + 1) n
 
@@ -587,7 +605,18 @@ cg-emit-expr cg node in-tail =
       let
         oh = cg.cg-oh
         h = u64v-get cg.cg-ts.ts-hash tok
-      in if h == oh.oh-dollar then
+        user-op-did = fm-get cg.cg-fn-map h
+      in if user-op-did >= 0 then
+        -- General data-driven operator dispatch: call user/stdlib/instance operator function!
+        let
+          vl = cg-emit-expr cg a False
+          vr = cg-emit-expr cg b False
+          _ = ir-push cg.cg-ir iop-arg 0 vl 0 0
+          _ = ir-push cg.cg-ir iop-arg 1 vr 0 0
+          v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-call-def v user-op-did 2 0
+        in v
+      else if h == oh.oh-dollar then
         let tmp-app = ast-push cg.cg-as n-app a b 0
         in cg-emit-expr cg tmp-app in-tail
       else if h == oh.oh-and then
@@ -777,6 +806,17 @@ cg-emit-expr cg node in-tail =
               _ = ir-push cg.cg-ir iop-call-rt v (shr-u64 rtv 8) argc 0
               _ = buf-free vbuf
             in v
+          else if fm-get cg.cg-ext-map hh >= 0 then
+            let
+              extv = fm-get cg.cg-ext-map hh
+              vbuf = buf-new 32
+              reg-argc = sh-min argc 8
+              _ = eval-args-to-vregs cg rev-buf vbuf 0 reg-argc
+              _ = emit-ir-args cg vbuf 0 0 reg-argc
+              v = ir-alloc-vreg cg.cg-ir
+              _ = ir-push cg.cg-ir iop-call-ext v (shr-u64 extv 8) reg-argc 0
+              _ = buf-free vbuf
+            in v
           else
             let
               did = fm-get cg.cg-fn-map hh
@@ -819,7 +859,57 @@ cg-emit-expr cg node in-tail =
           in v
         _ = buf-free rev-buf
       in res
+    else if tag == n-perform then
+      -- Lexical evidence-passing algebraic effect invocation `perform op arg`
+      let
+        oh-op = u64v-get cg.cg-ts.ts-hash tok
+        varg = cg-emit-expr cg a False
+        hclos = cg-loc-find cg oh-op
+      in if hclos >= 0 then
+        let
+          vfn = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-load-field vfn hclos 0 0
+          _ = ir-push cg.cg-ir iop-arg 0 hclos 0 0
+          _ = ir-push cg.cg-ir iop-arg 1 varg 0 0
+          v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-call-ind v vfn 2 0
+        in v
+      else varg
+    else if tag == n-handle then
+      -- Lexical tail-resumptive effect handler `handle body with op p -> rhs`
+      let
+        mark = cg-loc-len cg
+        body-node = u32v-get cg.cg-as.as-extra a
+        nclauses = shr-u64 (b - 1) 1
+        _ = emit-handle-clauses cg a 0 nclauses
+        res = cg-emit-expr cg body-node in-tail
+        _ = cg-loc-trunc cg mark
+      in res
     else cg-emit-const cg 0
+
+emit-handle-clauses : CgState -> Int -> Int -> Int -> Int
+emit-handle-clauses cg es k nclauses =
+  if k >= nclauses then 0
+  else
+    let
+      pat = u32v-get cg.cg-as.as-extra (es + 1 + shl-u64 k 1)
+      rhs = u32v-get cg.cg-as.as-extra (es + 2 + shl-u64 k 1)
+      ptg = buf-get-u8 cg.cg-as.as-tag pat
+      _ = if ptg == p-con || ptg == p-var then
+        let
+          otok = u32v-get cg.cg-as.as-tok pat
+          op-h = u64v-get cg.cg-ts.ts-hash otok
+          pa = u32v-get cg.cg-as.as-a pat
+          pb = u32v-get cg.cg-as.as-b pat
+          arg-pat = if ptg == p-con && pb > 0 then u32v-get cg.cg-as.as-extra pa
+                    else if ptg == p-var && otok + 1 < tok-count cg.cg-ts && buf-get-u8 cg.cg-ts.ts-kind (otok + 1) == tk-word then
+                      ast-push cg.cg-as p-var 0 0 (otok + 1)
+                    else ast-push cg.cg-as p-wild 0 0 0
+          lam = ast-push cg.cg-as n-lam arg-pat rhs 0
+          vclos = cg-emit-expr cg lam False
+        in cg-loc-push cg op-h vclos
+      else 0
+    in emit-handle-clauses cg es (k + 1) nclauses
 
 -- ── Function & Lifted-Lambda Compilation via `IrBuf` + `RAGreedy` ───────────
 
@@ -1005,7 +1095,7 @@ par-cg-worker task =
     wcg = CgState base.cg-ts base.cg-as base.cg-oh
             base.cg-fn-map base.cg-fn-arity w-fn-off
             base.cg-ctor-tag base.cg-ctor-arity base.cg-field-idx
-            base.cg-rt-map base.cg-prim-map
+            base.cg-rt-map base.cg-prim-map base.cg-ext-map base.cg-ext-syms
             (buf-new 32768) (buf-new 4096) (buf-new 4096) (buf-new 1024)
             (buf-new 2048) (buf-new 1024) (buf-new 512) mstate
             (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 256)
@@ -1085,6 +1175,8 @@ compile-ast-for-target ts aslab oh isa =
     field-idx = fm-new 512
     rt-map = fm-new 128
     prim-map = fm-new 128
+    ext-map = fm-new 64
+    ext-syms = buf-new 128
     _ = init-rt-map rt-map
     _ = init-prim-map prim-map
     mstate = buf-resize-zero (buf-new 64) 64
@@ -1094,7 +1186,7 @@ compile-ast-for-target ts aslab oh isa =
     ir-b = ir-buf-new 2048
     ra-s = ra-state-new 1024
     cg = CgState ts aslab oh fn-map (buf-new 4096) (buf-new 4096)
-           ctor-tag ctor-arity field-idx rt-map prim-map
+           ctor-tag ctor-arity field-idx rt-map prim-map ext-map ext-syms
            (buf-new 131072) (buf-new 16384) (buf-new 16384) (buf-new 4096)
            (buf-new 8192) (buf-new 1024) (buf-new 512) mstate
            (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 1024)

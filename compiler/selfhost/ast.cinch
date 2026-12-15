@@ -648,7 +648,7 @@ parse-pat p =
 
 is-expr-stop-word : KwHashes -> Int -> Bool
 is-expr-stop-word kw h =
-  h == kw.kw-in || h == kw.kw-then || h == kw.kw-else || h == kw.kw-of || h == kw.kw-where
+  h == kw.kw-in || h == kw.kw-then || h == kw.kw-else || h == kw.kw-of || h == kw.kw-where || h == kw.kw-with
 
 can-start-atom : Parser -> Bool
 can-start-atom p =
@@ -1176,6 +1176,55 @@ parse-fn-params p tmp =
       let _ = u32v-push tmp pat
       in parse-fn-params p tmp
 
+-- Extract concrete method definitions (`name params = body`) inside `instance ... where` blocks
+-- as runnable `dk-val-def` declarations so typeclass instances execute natively!
+parse-inst-methods-loop : Parser -> Int -> Int
+parse-inst-methods-loop p min-col =
+  if ps-at-end p then 0
+  else
+    let
+      p0 = ps-pos p
+      fl = ps-flags p
+      k = ps-kind p
+      h = ps-hash p
+      kw = p.ps-kw
+    in if band-u64 fl fl-line-start /= 0 && ps-col p == min-col && k == tk-word
+       && h /= kw.kw-type && h /= kw.kw-data && h /= kw.kw-proof && h /= kw.kw-law then
+      let
+        ntok = ps-bump p
+        nh = u64v-get p.ps-ts.ts-hash ntok
+        tmp = buf-new 16
+        _ = parse-fn-params p tmp
+        arity = u32v-len tmp
+        es = commit-extra p.ps-as tmp
+        has-eq = ps-eat-op p kw.kw-eq
+        _ = if has-eq then
+          let
+            body = parse-expr p 0
+          in ast-push-decl p.ps-as dk-val-def nh es arity body
+        else 0
+      in if ps-pos p <= p0 then
+        let _ = ps-bump p in parse-inst-methods-loop p min-col
+      else parse-inst-methods-loop p min-col
+    else
+      let _ = ps-bump p
+      in parse-inst-methods-loop p min-col
+
+parse-inst-where-methods : Parser -> Int -> Int -> Int
+parse-inst-where-methods p s e =
+  let
+    _ = ps-set-range p (s + 1) e
+    _ = skip-to-where p
+  in if ps-at-end p then 0
+  else parse-inst-methods-loop p (ps-col p)
+
+skip-to-where : Parser -> Int
+skip-to-where p =
+  if ps-at-end p then 0
+  else if ps-eat-word p p.ps-kw.kw-where then 0
+  else
+    let _ = ps-bump p in skip-to-where p
+
 parse-one-decl : Parser -> Int -> Int -> Int
 parse-one-decl p s e =
   let
@@ -1210,8 +1259,11 @@ parse-one-decl p s e =
     let nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
     in ast-push-decl p.ps-as dk-signature nh s e s
   else if k == tk-word && h == kw.kw-instance then
-    let nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
-    in ast-push-decl p.ps-as dk-instance nh s e s
+    let
+      nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
+      _ = ast-push-decl p.ps-as dk-instance nh s e s
+      _ = parse-inst-where-methods p s e
+    in 0
   else if k == tk-word && h == kw.kw-effect then
     let nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
     in ast-push-decl p.ps-as dk-effect nh s e s

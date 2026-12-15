@@ -57,8 +57,8 @@ patch-adrp-add wbuf widx text-off tgt-va rd-word-idx =
     _ = u32v-set wbuf widx (a64-adrp rd page-delta)
   in u32v-set wbuf (widx + 1) (a64-add-imm rd rd page-off)
 
-patch-user-relocs : CgState -> RtEmitter -> Int -> Int -> Int -> Int -> Int -> Int
-patch-user-relocs cg re tw text-off rt-base rodata-off i =
+patch-user-relocs : CgState -> RtEmitter -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+patch-user-relocs cg re tw text-off rt-base stubs-w rodata-off i =
   if i >= u32v-len cg.cg-rel-w then 0
   else
     let
@@ -68,13 +68,16 @@ patch-user-relocs cg re tw text-off rt-base rodata-off i =
       _ = if k == rl-bl26-rt && t >= 0 && t < rt-count then
         let tgt = rt-base + u32v-get re.re-offs t
         in u32v-set tw w (a64-bl (tgt - w))
+      else if k == rl-bl26-extern then
+        let tgt = stubs-w + t * 3
+        in u32v-set tw w (a64-bl (tgt - w))
       else if k == rl-rodata-adrp-add then
         patch-adrp-add tw w text-off (mo-text-vmaddr + rodata-off + t) w
       else if k == rl-fn-adrp-add && t >= 0 && t < u32v-len cg.cg-fn-off then
         let tgt-w = 16 + u32v-get cg.cg-fn-off t
         in patch-adrp-add tw w text-off (mo-text-vmaddr + text-off + shl-u64 tgt-w 2) (w + 1)
       else 0
-    in patch-user-relocs cg re tw text-off rt-base rodata-off (i + 1)
+    in patch-user-relocs cg re tw text-off rt-base stubs-w rodata-off (i + 1)
 
 patch-rt-relocs : RtEmitter -> Int -> Int -> Int -> Int -> Int -> Int -> Int
 patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr i =
@@ -94,20 +97,46 @@ patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr i =
 
 -- ── Build `LC_DYLD_CHAINED_FIXUPS` Payload (20 libSystem.B.dylib imports) ───
 
-add-sym-entry : Int -> Int -> Int -> Int
-add-sym-entry fixups sym-pool ro-name =
+add-sym-entry-ord : Int -> Int -> Int -> Int -> Int
+add-sym-entry-ord fixups sym-pool ro-name lib-ord =
   let
     name-off = buf-len sym-pool
     _ = buf-push-u8 sym-pool 95 -- '_'
     _ = buf-push-str sym-pool ro-name
     _ = buf-push-u8 sym-pool 0
-    entry = bor-u64 (shl-u64 (band-u64 name-off 0x7fffff) 9) 1
+    entry = bor-u64 (shl-u64 (band-u64 name-off 0x7fffff) 9) (band-u64 lib-ord 255)
   in buf-push-u32 fixups entry
 
-build-chained-fixups : Int -> Int
-build-chained-fixups data-const-off =
+add-sym-entry : Int -> Int -> Int -> Int
+add-sym-entry fixups sym-pool ro-name = add-sym-entry-ord fixups sym-pool ro-name 1
+
+add-foreign-syms-loop : CgState -> Int -> Int -> Int -> Int -> Int -> Int
+add-foreign-syms-loop cg fixups sym-pool lib-ord i n =
+  if i >= n then 0
+  else
+    let
+      ctok = u32v-get cg.cg-ext-syms i
+      off = u32v-get cg.cg-ts.ts-off ctok
+      len = u32v-get cg.cg-ts.ts-len ctok
+      -- Strip surrounding quotes from string literal `"c_sym"`
+      s0 = if len >= 2 then off + 1 else off
+      sl = if len >= 2 then len - 2 else len
+      name-off = buf-len sym-pool
+      _ = buf-push-u8 sym-pool 95 -- '_' Mach-O C symbol prefix
+      _ = buf-push-buf sym-pool cg.cg-ts.ts-src s0 sl
+      _ = buf-push-u8 sym-pool 0
+      entry = bor-u64 (shl-u64 (band-u64 name-off 0x7fffff) 9) (band-u64 lib-ord 255)
+      _ = buf-push-u32 fixups entry
+    in add-foreign-syms-loop cg fixups sym-pool lib-ord (i + 1) n
+
+build-chained-fixups : CgState -> Int -> Int -> Int
+build-chained-fixups cg data-const-off n-extra-dylibs =
   let
-    fx = buf-resize-zero (buf-new 512) 32
+    n-for = u32v-len cg.cg-ext-syms
+    tot-ext = ext-count + n-for
+    -- Use `BIND_SPECIAL_DYLIB_FLAT_LOOKUP` (0xfe) for foreign imports when extra dylibs are loaded
+    for-ord = if n-extra-dylibs > 0 then 0xfe else 1
+    fx = buf-resize-zero (buf-new (512 + shl-u64 n-for 5)) 32
     -- dyld_chained_starts_in_image (5 segments: PAGEZERO, TEXT, DATA_CONST, DATA, LINKEDIT)
     _ = buf-push-u32 fx 5
     _ = buf-push-u32 fx 0
@@ -146,6 +175,7 @@ build-chained-fixups data-const-off =
     _ = add-sym-entry fx sp "clock_gettime"
     _ = add-sym-entry fx sp "pthread_create"
     _ = add-sym-entry fx sp "pthread_join"
+    _ = add-foreign-syms-loop cg fx sp for-ord 0 n-for
     sym-off = buf-len fx
     _ = buf-push-buf fx sp 0 (buf-len sp)
     _ = buf-free sp
@@ -155,16 +185,16 @@ build-chained-fixups data-const-off =
     _ = buf-set-u32 fx 4 32
     _ = buf-set-u32 fx 8 imp-off
     _ = buf-set-u32 fx 12 sym-off
-    _ = buf-set-u32 fx 16 ext-count
+    _ = buf-set-u32 fx 16 tot-ext
     _ = buf-set-u32 fx 20 1
     _ = buf-set-u32 fx 24 0
   in fx
 
 -- ── Emit 3-Word ARM64 `__stubs` + `__got` Chained Bind Words ────────────────
 
-emit-stubs-and-got : Int -> Int -> Int -> Int -> Int -> Int
-emit-stubs-and-got img stubs-off dc-off dc-vmaddr i =
-  if i >= ext-count then 0
+emit-stubs-and-got : Int -> Int -> Int -> Int -> Int -> Int -> Int
+emit-stubs-and-got img stubs-off dc-off dc-vmaddr i tot-ext =
+  if i >= tot-ext then 0
   else
     let
       soff = stubs-off + i * 12
@@ -175,10 +205,10 @@ emit-stubs-and-got img stubs-off dc-off dc-vmaddr i =
       _ = buf-set-u32 img soff (a64-adrp r-x16 pdelta)
       _ = buf-set-u32 img (soff + 4) (a64-ldr-uoff r-x16 r-x16 poff)
       _ = buf-set-u32 img (soff + 8) (a64-br r-x16)
-      next-stride = if i + 1 < ext-count then 2 else 0
+      next-stride = if i + 1 < tot-ext then 2 else 0
       bind-w = bor-u64 (bor-u64 (shl-u64 1 63) (shl-u64 next-stride 51)) i
       _ = buf-set-u64 img (dc-off + shl-u64 i 3) bind-w
-    in emit-stubs-and-got img stubs-off dc-off dc-vmaddr (i + 1)
+    in emit-stubs-and-got img stubs-off dc-off dc-vmaddr (i + 1) tot-ext
 
 -- ── Sign All 4 KiB Pages via Apple Silicon Hardware `CC_SHA256` ─────────────
 
@@ -220,11 +250,46 @@ sign-pages-par img codesig-off h-base n-slots =
       nw = sh-min (shr-u64 n-slots 2) 8
     in par-for nw par-sign-worker ctx
 
+-- ── Dynamic `LC_LOAD_DYLIB` Helpers for `--link-dylib` ──────────────────────
+
+extra-dylibs-lc-bytes : Int -> Int -> Int -> Int
+extra-dylibs-lc-bytes dlist i n =
+  if i >= n then 0
+  else
+    let
+      p = u64v-get dlist i
+      csz = sh-align-up (24 + buf-len p + 1) 8
+    in csz + extra-dylibs-lc-bytes dlist (i + 1) n
+
+emit-extra-dylibs-lc : Int -> Int -> Int -> Int -> Int -> Int
+emit-extra-dylibs-lc img off dlist i n =
+  if i >= n then off
+  else
+    let
+      p = u64v-get dlist i
+      plen = buf-len p
+      csz = sh-align-up (24 + plen + 1) 8
+      _ = buf-set-u32 img off 0x0c
+      _ = buf-set-u32 img (off + 4) csz
+      _ = buf-set-u32 img (off + 8) 24
+      _ = buf-set-u32 img (off + 12) 2
+      _ = buf-set-u32 img (off + 16) 0x00010000
+      _ = buf-set-u32 img (off + 20) 0x00010000
+      _ = mo-copy-bytes img (off + 24) p 0 plen
+    in emit-extra-dylibs-lc img (off + csz) dlist (i + 1) n
+
 -- ── Top-Level Standalone Mach-O Image Builder ───────────────────────────────
 
 build-selfhost-macho : CgState -> Int -> Int
 build-selfhost-macho cg entry-word-off =
+  build-selfhost-macho-with-dylibs cg entry-word-off 0
+
+build-selfhost-macho-with-dylibs : CgState -> Int -> Int -> Int
+build-selfhost-macho-with-dylibs cg entry-word-off extra-dylibs =
   let
+    n-extra = if extra-dylibs /= 0 then u64v-len extra-dylibs else 0
+    extra-lc = if n-extra > 0 then extra-dylibs-lc-bytes extra-dylibs 0 n-extra else 0
+    tot-ext = ext-count + u32v-len cg.cg-ext-syms
     re = emit-selfhost-runtime 0
     -- Assemble combined `__text`: [_start (16 words)] + [user words] + [runtime words]
     tw = buf-new (buf-len cg.cg-words + buf-len re.re-words + 128)
@@ -249,13 +314,13 @@ build-selfhost-macho cg entry-word-off =
     _ = buf-push-buf tw re.re-words 0 (buf-len re.re-words)
     stubs-w = u32v-len tw
 
-    -- Load command layout sizes (exact 5-segment Mach-O, 12 load commands)
+    -- Load command layout sizes (exact 5-segment Mach-O, 12 + n-extra load commands)
     --   72 + 312 + 152 + 152 + 72 + 16 + 16 + 32 + 24 + 24 + 56 + 16 = 944 bytes!
-    ncmds = 12
-    sizeofcmds = 944
+    ncmds = 12 + n-extra
+    sizeofcmds = 944 + extra-lc
     text-off = sh-align-up (32 + sizeofcmds) 16
     stubs-off = text-off + buf-len tw
-    stub-bytes = ext-count * 12
+    stub-bytes = tot-ext * 12
     rodata-off = sh-align-up (stubs-off + stub-bytes) 8
     rodata-len = sh-max (buf-len cg.cg-rodata) 8
     text-seg-sz = sh-align-up (rodata-off + rodata-len) mo-page-size
@@ -263,7 +328,7 @@ build-selfhost-macho cg entry-word-off =
     dc-off = text-seg-sz
     dc-vmaddr = mo-text-vmaddr + dc-off
     dc-seg-sz = mo-page-size
-    got-sz = shl-u64 ext-count 3
+    got-sz = shl-u64 tot-ext 3
 
     data-off = dc-off + dc-seg-sz
     data-vmaddr = mo-text-vmaddr + data-off
@@ -272,10 +337,10 @@ build-selfhost-macho cg entry-word-off =
     -- Patch ALL relocations in `tw` now that exact VM addresses are known!
     _ = patch-adrp-add tw 0 text-off data-vmaddr 0
     _ = u32v-set tw 5 (a64-bl (stubs-w + ext-exit * 3 - 5))
-    _ = patch-user-relocs cg re tw text-off rt-base rodata-off 0
+    _ = patch-user-relocs cg re tw text-off rt-base stubs-w rodata-off 0
     _ = patch-rt-relocs re tw text-off rt-base stubs-w data-vmaddr 0
 
-    fx = build-chained-fixups dc-off
+    fx = build-chained-fixups cg dc-off n-extra
     fx-len = buf-len fx
     le-off = data-off + data-seg-sz
     le-vmaddr = mo-text-vmaddr + le-off
@@ -298,14 +363,14 @@ build-selfhost-macho cg entry-word-off =
 
     img = buf-resize-zero (buf-new total-sz) total-sz
 
-    -- mach_header_64
+    -- mach_header_64 (use flat namespace 0x00200005 when extra dylibs use FLAT_LOOKUP 0xfe)
     _ = buf-set-u32 img 0 0xfeedfacf
     _ = buf-set-u32 img 4 0x0100000c
     _ = buf-set-u32 img 8 0
     _ = buf-set-u32 img 12 2
     _ = buf-set-u32 img 16 ncmds
     _ = buf-set-u32 img 20 sizeofcmds
-    _ = buf-set-u32 img 24 0x00200085
+    _ = buf-set-u32 img 24 (if n-extra > 0 then 0x00200005 else 0x00200085)
     _ = buf-set-u32 img 28 0
 
     -- 1. __PAGEZERO (32..104)
@@ -442,15 +507,16 @@ build-selfhost-macho cg entry-word-off =
     _ = mo-copy-bytes img 928 lib-b 0 (buf-len lib-b)
     _ = buf-free lib-b
 
-    -- 12. LC_CODE_SIGNATURE (960..976)
+    -- 12. LC_CODE_SIGNATURE (960..976) + extra dynamic `LC_LOAD_DYLIB` commands (976..)
     _ = buf-set-u32 img 960 0x1d
     _ = buf-set-u32 img 964 16
     _ = buf-set-u32 img 968 codesig-off
     _ = buf-set-u32 img 972 sb-len
+    _ = if n-extra > 0 then emit-extra-dylibs-lc img 976 extra-dylibs 0 n-extra else 976
 
     -- Copy __text, emit __stubs + __got, copy __const + __LINKEDIT
     _ = mo-copy-loop img text-off tw 0 (buf-len tw)
-    _ = emit-stubs-and-got img stubs-off dc-off dc-vmaddr 0
+    _ = emit-stubs-and-got img stubs-off dc-off dc-vmaddr 0 tot-ext
     _ = mo-copy-loop img rodata-off cg.cg-rodata 0 (buf-len cg.cg-rodata)
     _ = mo-copy-loop img fx-off fx 0 fx-len
 
