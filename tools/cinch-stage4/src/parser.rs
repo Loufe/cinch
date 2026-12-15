@@ -1434,6 +1434,8 @@ impl<'a> DeclParser<'a> {
     fn parse_let_expr(&mut self) -> u32 {
         let kw = self.bump();
         let base = self.scratch.len();
+        let is_block_let = !self.at_end() && (self.peek_flags() & FLAG_LINE_START) != 0;
+        let block_col = if is_block_let { self.peek_col() } else { 0 };
         while !self.at_end() && !self.is_word(H_IN) {
             let btok = self.pos as u32;
             let pat = self.parse_pat_atom();
@@ -1442,9 +1444,45 @@ impl<'a> DeclParser<'a> {
                 let _ = self.parse_type_until_op(H_EQ);
             }
             if self.eat_op(H_EQ) {
-                let rhs = self.parse_expr(0);
-                let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
-                self.scratch.push(bind);
+                if is_block_let {
+                    // Multi-line offside `let` block: stop RHS at next binding (`col <= block_col`) or `in`!
+                    let rhs_start = self.pos;
+                    let mut scan = rhs_start;
+                    let mut depth = 0i32;
+                    while scan < self.end {
+                        let fl = unsafe { *self.flags.get_unchecked(scan) };
+                        let h = unsafe { *self.hash.get_unchecked(scan) };
+                        let k = unsafe { *self.kind.get_unchecked(scan) };
+                        if depth == 0 {
+                            if scan > rhs_start && (fl & FLAG_LINE_START) != 0 && unsafe { *self.col.get_unchecked(scan) } <= block_col {
+                                break;
+                            }
+                            if k == TOK_VAR && h == H_IN {
+                                break;
+                            }
+                            if k == TOK_PUNCT && (h == H_SEMI || h == H_RPAREN || h == H_RBRACK || h == H_RBRACE) {
+                                break;
+                            }
+                        }
+                        if (fl & FLAG_OPEN_DELIM) != 0 {
+                            depth += 1;
+                        } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
+                            depth -= 1;
+                        }
+                        scan += 1;
+                    }
+                    let saved_end = self.end;
+                    self.end = scan;
+                    let rhs = self.parse_expr(0);
+                    self.pos = scan;
+                    self.end = saved_end;
+                    let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
+                    self.scratch.push(bind);
+                } else {
+                    let rhs = self.parse_expr(0);
+                    let bind = self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, btok);
+                    self.scratch.push(bind);
+                }
             } else if pat != NO_NODE {
                 self.scratch.push(pat);
             } else {

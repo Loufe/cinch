@@ -230,6 +230,7 @@ fn self_hosted_stage4_full_pipeline_all_6_pillars_zero_leaks() {
         "cinch/stage4/effects.cinch",
         "cinch/stage4/match_spec.cinch",
         "cinch/stage4/verify.cinch",
+        "cinch/stage4/bv_dag.cinch",
         "cinch/stage4/rewrite.cinch",
         "cinch/stage4/aarch64.cinch",
         "cinch/stage4/x86_64.cinch",
@@ -273,6 +274,11 @@ import cinch/stage4/verify (
   BvVar, BvConst, BvNot, BvAnd, BvProved, BvCounterexample, prove-bv-eq-zero,
   NoAlloc, FipReuse, VerifyOk, VerifyFailed, verify-alloc-budget, verify-totality-flags,
   check-machine-bfs-i64, check-machine-bfs-poly
+)
+import cinch/stage4/bv_dag (
+  bv-dag-empty, bv-dag-var, bv-dag-bin, bv-dag-not, bv-dag-shift,
+  bv-op-and, bv-op-or, bv-op-xor, bv-op-add, bv-op-shr,
+  prove-bv-dag-eq-tt64, prove-bv-dag-half-jitter-bounded
 )
 import cinch/stage4/rewrite (
   rewrite-slab-empty, rewrite-slab-add-idempotent, rewrite-slab-add-const,
@@ -386,6 +392,26 @@ main =
     wal-bad = check-machine-bfs-poly (WalState 0 0) wal-steps-bad wal-inv 64
     ok-wal-bad = not wal-bad.poly-invariant-ok
 
+    -- 4A. Self-hosted flat SoA `BvDagSlab` + 64-bit bit-parallel COI truth-table prover
+    --     (proves `(a ^ b) ^ b == a`, `select-word m x x == x`, catches broken mutation,
+    --      and verifies unsigned `(cap >> 1) + (u & (cap >> 1)) <= cap` monotonicity!)
+    (d1, va) = bv-dag-var (bv-dag-empty 16) 0
+    (d2, vb) = bv-dag-var d1 1
+    (d3, vab) = bv-dag-bin d2 bv-op-xor va vb
+    (d4, vabb) = bv-dag-bin d3 bv-op-xor vab vb          -- (a ^ b) ^ b == a!
+    (d5, vnb) = bv-dag-not d4 vb
+    (d6, vs1) = bv-dag-bin d5 bv-op-and vb va           -- b & a
+    (d7, vs2) = bv-dag-bin d6 bv-op-and vnb va          -- ~b & a
+    (d8, vsel) = bv-dag-bin d7 bv-op-or vs1 vs2         -- select-word b a a == a!
+    (d9, vhalf) = bv-dag-shift d8 bv-op-shr va 1        -- cap >> 1
+    (d10, vjit) = bv-dag-bin d9 bv-op-and vb vhalf      -- u & (cap >> 1)
+    (d11, vsum) = bv-dag-bin d10 bv-op-add vhalf vjit   -- (cap >> 1) + (u & (cap >> 1)) <= cap!
+    ok-dag-xor = case prove-bv-dag-eq-tt64 d11 vabb va of BvProved -> True; _ -> False
+    ok-dag-sel = case prove-bv-dag-eq-tt64 d11 vsel va of BvProved -> True; _ -> False
+    ok-dag-bad = case prove-bv-dag-eq-tt64 d11 vab va of BvCounterexample m -> not (eq-u64 m 0); _ -> False
+    ok-dag-jit = case prove-bv-dag-half-jitter-bounded d11 vsum va of BvProved -> True; _ -> False
+    ok-dag-jit-bad = case prove-bv-dag-half-jitter-bounded d11 vsum vb of BvCounterexample _ -> True; _ -> False
+
     -- 4B. Self-hosted `#[rewrite]` rule table + IrSlab algebraic simplification (`x + 0`, `x * 1`, `x - x`)!
     (rw1, _) = rewrite-slab-add-idempotent rewrite-slab-empty 9001
     (rw2, _) = rewrite-slab-add-const rw1 9002 0
@@ -436,7 +462,9 @@ main =
        ok-eff-abort && ok-eff-open && ok-eff-bad &&
        ok-miss && ok-red && ok-spec &&
        ok-bv-bad && ok-tot-ok && ok-tot-bad && ok-mach-good && ok-mach-bad &&
-       ok-wal-good && ok-wal-bad && ok-rw-idx && ok-rw-ir &&
+       ok-wal-good && ok-wal-bad &&
+       ok-dag-xor && ok-dag-sel && ok-dag-bad && ok-dag-jit && ok-dag-jit-bad &&
+       ok-rw-idx && ok-rw-ir &&
        ok-dyn && ok-pipe
     then 0
     else 1

@@ -685,7 +685,7 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn check_expr(&mut self, node: u32, depth: u8) -> (u32, u32) {
-        if node == NO_NODE || depth > 48 || (node as usize) >= self.ast.tag.len() {
+        if node == NO_NODE || depth > 200 || (node as usize) >= self.ast.tag.len() {
             let c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
             return (c, TID_UNIT);
         }
@@ -865,7 +865,7 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                 }
-                let (mut body_c, body_ty) = self.check_expr(b, depth + 1);
+                let (mut body_c, body_ty) = self.check_expr(b, depth);
                 self.exit_scope(mark);
                 let rep = self.cells.core_rep(&self.hdr.global_types, body_ty);
                 for &(slot, val_c) in bind_nodes.iter().rev() {

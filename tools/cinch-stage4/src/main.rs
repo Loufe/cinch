@@ -19,7 +19,7 @@ use cinch_stage4::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab_with_slice_size,
     init_stage4_threads, CPU_SLICE_BYTES, TARGET_SLICE_BYTES,
 };
-use cinch_stage4::verify::verify_program_parallel;
+use cinch_stage4::verify::{verify_core_parallel, verify_ir_allocs_parallel};
 use cinch_stage4::x86_64::compile_x86_64_parallel;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -133,13 +133,8 @@ fn main() {
     let rwslab = extract_and_apply_rewrites(&cpu, &ast, &hdr, &mut core);
     let sem_total_ms = t_sem.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. Flat SoA IrSlab + CFG 64-bit bitvector liveness / Perceus RC / DCE
-    let t_ir = Instant::now();
-    let ir = lower_and_analyze_ir(&core);
-    let ir_total_ms = t_ir.elapsed().as_secs_f64() * 1000.0;
-
-    let frontend_ir_ms =
-        disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms + sem_total_ms + ir_total_ms;
+    let frontend_ms =
+        disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms + sem_total_ms;
 
     let mut n_vals = 0usize;
     let mut n_sigs = 0usize;
@@ -250,22 +245,23 @@ fn main() {
         rwslab.extract_ms,
         rwslab.apply_ms
     );
-    println!(
-        "Multi-core IrSlab:   {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2})",
-        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms
-    );
-    println!(
-        "IrSlab output:       {} fns -> {} IR insts (rc_dups={} rc_drops={} dce_eliminated={})",
-        ir.fns.len(),
-        ir.op.len(),
-        ir.total_rc_dups,
-        ir.total_rc_drops,
-        ir.total_dce_removed
-    );
-
-    // 5. Overlap Parallel Verification (`bv_decide` + `machine` BFS + `#[fip]`/`#[alloc]`)
-    //    with Target-Specific Native Codegen + In-Process Linker/JIT!
-    let print_verify = |vslab: &cinch_stage4::verify::VerifySlab| {
+    // 4+5. Overlap ALL Core verification (122/122 bv_decide proofs + 36 machines + totality)
+    //      with IrSlab lowering + native codegen + in-process linking!
+    let print_verify = |ir: &cinch_stage4::ir_slab::IrSlab,
+                        ir_ms: f64,
+                        vslab: &cinch_stage4::verify::VerifySlab| {
+        println!(
+            "Multi-core IrSlab:   {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2})",
+            ir_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms
+        );
+        println!(
+            "IrSlab output:       {} fns -> {} IR insts (rc_dups={} rc_drops={} dce_eliminated={})",
+            ir.fns.len(),
+            ir.op.len(),
+            ir.total_rc_dups,
+            ir.total_rc_drops,
+            ir.total_dce_removed
+        );
         println!(
             "Parallel Verify:     {:6.2} ms  ({} proofs, {} bv_decide: {} proved_live + {} cache_hits; {} machines: {} states / {} trans; {} fip/alloc)",
             vslab.total_ms,
@@ -281,18 +277,28 @@ fn main() {
     };
     match target {
         TargetKind::MacosArm64 => {
-            let t_cg = Instant::now();
-            let (code, vslab) = rayon::join(
-                || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            let t_be = Instant::now();
+            let ((ir, ir_ms, code, cg_ms), mut vslab) = rayon::join(
+                || {
+                    let ti = Instant::now();
+                    let ir = lower_and_analyze_ir(&core);
+                    let ir_ms = ti.elapsed().as_secs_f64() * 1000.0;
+                    let tc = Instant::now();
+                    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+                    let cg_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                    (ir, ir_ms, code, cg_ms)
+                },
+                || verify_core_parallel(&slab, &cpu, &ast, &hdr, &core),
             );
-            let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
-            print_verify(&vslab);
+            verify_ir_allocs_parallel(&cpu, &ast, &core, &ir, &mut vslab);
+            let be_ms = t_be.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&ir, ir_ms, &vslab);
             println!(
-                "Direct AArch64 CG+V: {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
+                "Direct AArch64 CG:   {:6.2} ms  (encode={:.2}, merge+reloc={:.2}, overlapped_be+v={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,
+                be_ms,
                 code.fns.len(),
                 (code.words.len() * 4) as f64 / (1024.0 * 1024.0),
                 code.resolved_bl_count
@@ -321,35 +327,45 @@ fn main() {
                     m_st.num_cs_pages,
                     m_img.len() as f64 / (1024.0 * 1024.0)
                 );
-                println!("TOTAL COLD (MAP_JIT):{:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms + jit.load_ms);
-                println!("TOTAL COLD (Mach-O): {:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms + m_ms);
+                println!("TOTAL COLD (MAP_JIT):{:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms + jit.load_ms);
+                println!("TOTAL COLD (Mach-O): {:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms + m_ms);
             }
             #[cfg(not(target_os = "macos"))]
             {
                 let _ = emit_macho;
-                println!("TOTAL COLD (AArch64):{:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms);
+                println!("TOTAL COLD (AArch64):{:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms);
             }
         }
         TargetKind::LinuxX86_64 => {
-            let t_cg = Instant::now();
-            let (code, vslab) = rayon::join(
-                || compile_x86_64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            let t_be = Instant::now();
+            let ((ir, ir_ms, code, cg_ms, elf_img, elf_st, elf_ms), mut vslab) = rayon::join(
+                || {
+                    let ti = Instant::now();
+                    let ir = lower_and_analyze_ir(&core);
+                    let ir_ms = ti.elapsed().as_secs_f64() * 1000.0;
+                    let tc = Instant::now();
+                    let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+                    let cg_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                    let te = Instant::now();
+                    let (elf_img, elf_st) = build_elf64_x86_64_image(&code.bytes, None);
+                    let elf_ms = te.elapsed().as_secs_f64() * 1000.0;
+                    (ir, ir_ms, code, cg_ms, elf_img, elf_st, elf_ms)
+                },
+                || verify_core_parallel(&slab, &cpu, &ast, &hdr, &core),
             );
-            let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
-            print_verify(&vslab);
+            verify_ir_allocs_parallel(&cpu, &ast, &core, &ir, &mut vslab);
+            let be_ms = t_be.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&ir, ir_ms, &vslab);
             println!(
-                "Direct x86_64 CG+V:  {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB x86_64 ({} calls resolved)",
+                "Direct x86_64 CG:    {:6.2} ms  (encode={:.2}, merge+reloc={:.2}, overlapped_be+v={:.2}) -> {} fns, {:.2} MB x86_64 ({} calls resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,
+                be_ms,
                 code.fns.len(),
                 code.bytes.len() as f64 / (1024.0 * 1024.0),
                 code.resolved_call_count
             );
-            let t_e = Instant::now();
-            let (elf_img, elf_st) = build_elf64_x86_64_image(&code.bytes, None);
-            let elf_ms = t_e.elapsed().as_secs_f64() * 1000.0;
             if let Some(ref p) = emit_elf {
                 let st = write_elf_executable(&elf_img, elf_st, p).expect("write ELF64");
                 println!("ELF64 disk write:    {:6.2} ms -> {}", st.write_ms, p.display());
@@ -367,30 +383,40 @@ fn main() {
                     jit.load_ms,
                     jit.byte_len() as f64 / (1024.0 * 1024.0)
                 );
-                println!("TOTAL COLD (JIT):    {:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms + jit.load_ms);
+                println!("TOTAL COLD (JIT):    {:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms + jit.load_ms);
             }
-            println!("TOTAL COLD (ELF64):  {:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms + elf_ms);
+            println!("TOTAL COLD (ELF64):  {:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms);
         }
         TargetKind::LinuxArm64 => {
-            let t_cg = Instant::now();
-            let (code, vslab) = rayon::join(
-                || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &cpu, &ast, &hdr, &core, &ir),
+            let t_be = Instant::now();
+            let ((ir, ir_ms, code, cg_ms, elf_img, elf_st, elf_ms), mut vslab) = rayon::join(
+                || {
+                    let ti = Instant::now();
+                    let ir = lower_and_analyze_ir(&core);
+                    let ir_ms = ti.elapsed().as_secs_f64() * 1000.0;
+                    let tc = Instant::now();
+                    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+                    let cg_ms = tc.elapsed().as_secs_f64() * 1000.0;
+                    let te = Instant::now();
+                    let (elf_img, elf_st) = build_elf64_aarch64_image(&code.words, None);
+                    let elf_ms = te.elapsed().as_secs_f64() * 1000.0;
+                    (ir, ir_ms, code, cg_ms, elf_img, elf_st, elf_ms)
+                },
+                || verify_core_parallel(&slab, &cpu, &ast, &hdr, &core),
             );
-            let cg_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
-            print_verify(&vslab);
+            verify_ir_allocs_parallel(&cpu, &ast, &core, &ir, &mut vslab);
+            let be_ms = t_be.elapsed().as_secs_f64() * 1000.0;
+            print_verify(&ir, ir_ms, &vslab);
             println!(
-                "Direct AArch64 CG+V: {:6.2} ms  (encode={:.2}, merge+reloc={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
+                "Direct AArch64 CG:   {:6.2} ms  (encode={:.2}, merge+reloc={:.2}, overlapped_be+v={:.2}) -> {} fns, {:.2} MB ARM64 ({} bl resolved)",
                 cg_ms,
                 code.codegen_ms,
                 code.merge_reloc_ms,
+                be_ms,
                 code.fns.len(),
                 (code.words.len() * 4) as f64 / (1024.0 * 1024.0),
                 code.resolved_bl_count
             );
-            let t_e = Instant::now();
-            let (elf_img, elf_st) = build_elf64_aarch64_image(&code.words, None);
-            let elf_ms = t_e.elapsed().as_secs_f64() * 1000.0;
             if let Some(ref p) = emit_elf {
                 let st = write_elf_executable(&elf_img, elf_st, p).expect("write ELF64");
                 println!("ELF64 disk write:    {:6.2} ms -> {}", st.write_ms, p.display());
@@ -400,7 +426,7 @@ fn main() {
                 elf_ms,
                 elf_img.len() as f64 / (1024.0 * 1024.0)
             );
-            println!("TOTAL COLD (ELF64):  {:6.2} ms  (budget: 70.00 ms)", frontend_ir_ms + cg_ms + elf_ms);
+            println!("TOTAL COLD (ELF64):  {:6.2} ms  (budget: 70.00 ms)", frontend_ms + be_ms);
         }
     }
 

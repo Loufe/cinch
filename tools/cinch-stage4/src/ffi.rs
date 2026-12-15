@@ -17,7 +17,7 @@ use crate::rewrite::extract_and_apply_rewrites;
 use crate::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab, init_stage4_threads,
 };
-use crate::verify::verify_program_parallel;
+use crate::verify::{verify_core_parallel, verify_ir_allocs_parallel};
 use crate::x86_64::compile_x86_64_parallel;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -77,84 +77,83 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
     let _eslab = check_and_lower_effects(&tok, &ast, &hdr, &mut core);
     let _rwslab = extract_and_apply_rewrites(&tok, &ast, &hdr, &mut core);
-    let ir = lower_and_analyze_ir(&core);
-
-    let (fns_count, code_bytes, binary_bytes) = {
-        #[cfg(target_os = "macos")]
-        {
-            let (code, _vslab) = rayon::join(
-                || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
-            );
-            let bin_bytes = if !out_bin_path.is_null() {
-                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
-                    match write_macho_executable(&code, None, Path::new(out_s), "cinch.stage4") {
-                        Ok(st) => st.total_bytes,
-                        Err(_) => return -5,
-                    }
-                } else {
-                    return -6;
-                }
-            } else {
-                let (img, _) = build_macho_arm64_image(&code.words, None, "cinch.stage4");
-                img.len()
-            };
-            (code.fns.len(), code.words.len() * 4, bin_bytes)
+    let out_bin: Option<std::path::PathBuf> = if !out_bin_path.is_null() {
+        match CStr::from_ptr(out_bin_path).to_str() {
+            Ok(s) => Some(std::path::PathBuf::from(s)),
+            Err(_) => return -6,
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            let (code, _vslab) = rayon::join(
-                || compile_x86_64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
-            );
-            let (img, st) = build_elf64_x86_64_image(&code.bytes, None);
-            let bin_bytes = if !out_bin_path.is_null() {
-                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
-                    match write_elf_executable(&img, st, Path::new(out_s)) {
-                        Ok(ws) => ws.total_bytes,
-                        Err(_) => return -5,
-                    }
-                } else {
-                    return -6;
-                }
-            } else {
-                img.len()
-            };
-            (code.fns.len(), code.bytes.len(), bin_bytes)
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let (code, _vslab) = rayon::join(
-                || compile_aarch64_parallel(&ir, hdr.defs.len()),
-                || verify_program_parallel(&slab, &tok, &ast, &hdr, &core, &ir),
-            );
-            let (img, st) = build_elf64_aarch64_image(&code.words, None);
-            let bin_bytes = if !out_bin_path.is_null() {
-                if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
-                    match write_elf_executable(&img, st, Path::new(out_s)) {
-                        Ok(ws) => ws.total_bytes,
-                        Err(_) => return -5,
-                    }
-                } else {
-                    return -6;
-                }
-            } else {
-                img.len()
-            };
-            (code.fns.len(), code.words.len() * 4, bin_bytes)
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "aarch64")
-        )))]
-        {
-            let _ = out_bin_path;
-            let code = compile_x86_64_parallel(&ir, hdr.defs.len());
-            let (img, _) = build_elf64_x86_64_image(&code.bytes, None);
-            (code.fns.len(), code.bytes.len(), img.len())
-        }
+    } else {
+        None
     };
+
+    // Overlap ALL Core verification (122/122 bv_decide proofs + 36 machines + totality)
+    // with IrSlab lowering + native codegen + in-process linking!
+    let ((ir, fns_count, code_bytes, binary_bytes), mut vslab) = rayon::join(
+        || {
+            let ir = lower_and_analyze_ir(&core);
+            let (fns_count, code_bytes, binary_bytes) = {
+                #[cfg(target_os = "macos")]
+                {
+                    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+                    let bin_bytes = if let Some(ref p) = out_bin {
+                        match write_macho_executable(&code, None, p, "cinch.stage4") {
+                            Ok(st) => st.total_bytes,
+                            Err(_) => return (ir, 0, 0, usize::MAX),
+                        }
+                    } else {
+                        let (img, _) = build_macho_arm64_image(&code.words, None, "cinch.stage4");
+                        img.len()
+                    };
+                    (code.fns.len(), code.words.len() * 4, bin_bytes)
+                }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+                    let (img, st) = build_elf64_x86_64_image(&code.bytes, None);
+                    let bin_bytes = if let Some(ref p) = out_bin {
+                        match write_elf_executable(&img, st, p) {
+                            Ok(ws) => ws.total_bytes,
+                            Err(_) => return (ir, 0, 0, usize::MAX),
+                        }
+                    } else {
+                        img.len()
+                    };
+                    (code.fns.len(), code.bytes.len(), bin_bytes)
+                }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+                    let (img, st) = build_elf64_aarch64_image(&code.words, None);
+                    let bin_bytes = if let Some(ref p) = out_bin {
+                        match write_elf_executable(&img, st, p) {
+                            Ok(ws) => ws.total_bytes,
+                            Err(_) => return (ir, 0, 0, usize::MAX),
+                        }
+                    } else {
+                        img.len()
+                    };
+                    (code.fns.len(), code.words.len() * 4, bin_bytes)
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "linux", target_arch = "aarch64")
+                )))]
+                {
+                    let _ = &out_bin;
+                    let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+                    let (img, _) = build_elf64_x86_64_image(&code.bytes, None);
+                    (code.fns.len(), code.bytes.len(), img.len())
+                }
+            };
+            (ir, fns_count, code_bytes, binary_bytes)
+        },
+        || verify_core_parallel(&slab, &tok, &ast, &hdr, &core),
+    );
+    if binary_bytes == usize::MAX {
+        return -5;
+    }
+    verify_ir_allocs_parallel(&tok, &ast, &core, &ir, &mut vslab);
 
     let _ = (
         compile_aarch64_parallel as fn(&_, usize) -> _,
