@@ -15,6 +15,7 @@ pub mod metal_gpu;
 pub mod model_eval;
 pub mod parser;
 pub mod rewrite;
+pub mod rt_emit;
 pub mod runtime_abi;
 pub mod slab;
 pub mod type_slab;
@@ -524,6 +525,7 @@ machine BrokenCounter
             src_b: Vec::new(),
             live_after: Vec::new(),
             fns: Vec::new(),
+            rodata: Vec::new(),
             total_rc_dups: 0,
             total_rc_drops: 0,
             total_dce_removed: 0,
@@ -581,7 +583,7 @@ machine BrokenCounter
         #[cfg(target_os = "macos")]
         {
             let code = aarch64::compile_aarch64_parallel(&ir, 1);
-            let jit = macho_link::JitSlab::from_words(&code.words).expect("MAP_JIT heap");
+            let jit = macho_link::JitSlab::from_code_slab(&code, &ir.rodata).expect("MAP_JIT heap");
             let res = unsafe { jit.fn0_i64(code.fns[0].word_offset)() };
             assert_eq!(res, 49, "Heap ADT + closure + Perceus RC must compute 7+25+17=49");
             assert_eq!(runtime_abi::stage4_live_blocks(), 0, "Perceus RC leak detected!");
@@ -824,5 +826,132 @@ wal-safe s = if s.durable <= s.appended then 1 else 0
             bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::MachineInvariantViolation),
             "broken multi-field WalState fsync guard MUST fail BFS invariant!"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stage4_standalone_macho_full_language_tco_closures_adts_io_sha256() {
+        let src = r#"
+data Opt a
+  | MyNone: Opt a
+  | MySome: a -> Opt a
+
+data Pair = {
+  left: Int,
+  right: Int,
+}
+
+add5 : Int -> Int -> Int -> Int -> Int -> Int
+add5 a b c d e = a + b + c + d + e
+
+sum-loop : Int -> Int -> Int
+sum-loop n acc =
+  if n == 0 then acc
+  else sum-loop (n - 1) (acc + n)
+
+apply1 : (Int -> Int) -> Int -> Int
+apply1 f x = f x
+
+unwrap-pair : Opt Pair -> Int
+unwrap-pair o = case o of
+  MyNone -> 0
+  MySome p -> p.left * 10 + p.right
+
+main : Int
+main =
+  let
+    -- 1. Multi-arg call: 1+2+3+4+5 = 15
+    s5 = add5 1 2 3 4 5
+    -- 2. 1,000,000-iteration self-TCO loop (O(1) stack!): 1000000*1000001/2 = 500000500000
+    big = sum-loop 1000000 0
+    -- 3. ADT + Record + nested destructuring + projection: 3*10 + 7 = 37
+    p = Pair { right = 7, left = 3 }
+    adtv = unwrap-pair (MySome p)
+    -- 4. Closure with free-variable capture: 6 * 7 + 1 = 43
+    k = 7
+    clv = apply1 (\x -> x * k + 1) 6
+    -- 5. Bitwise + shifts + ByteBuf + FNV-1a
+    bw = bor-u64 (shl-u64 1 8) (band-u64 255 15)
+    b = buf-new 64
+    b1 = buf-push-str b "hello-cinch"
+    h = buf-fnv1a b1 0 (buf-len b1)
+    -- 6. CLI argv + POSIX file read + write + Apple hardware CC_SHA256!
+    in-path = cli-argv 1
+    out-path = cli-argv 2
+    content = fs-read-file in-path
+    sha-buf = buf-resize-zero (buf-new 32) 32
+    _ = crypto-sha256-page content 0 (buf-len content) sha-buf 0
+    _ = fs-write-file out-path sha-buf
+    _ = io-print-int big
+    _ = io-print-int s5
+    _ = io-print-int adtv
+    _ = io-print-int clv
+    _ = io-print-int bw
+    _ = io-print-int (buf-len content)
+    _ = io-print-int h
+    _ = buf-free b1
+    _ = buf-free sha-buf
+    _ = buf-free content
+  in 42
+"#;
+        let s = slab::ingest_memory_modules(&[("e2e_full", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0, "parse errors in standalone full test");
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
+        let main_h = parser::fnv1a(b"main");
+        let main_fn = code.fns.iter().find(|f| f.name_hash == main_h).expect("main fn");
+        let (img, st) = macho_link::build_standalone_macho_arm64(
+            &code,
+            &ir.rodata,
+            main_fn.word_offset,
+            "cinch.e2e.full",
+        );
+
+        let tmp_dir = std::env::temp_dir().join("cinch-stage4-m1-e2e");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let exe_path = tmp_dir.join("e2e_full_bin");
+        let in_path = tmp_dir.join("input.txt");
+        let out_path = tmp_dir.join("sha256.bin");
+        std::fs::write(&in_path, b"abc").unwrap();
+        let _ = macho_link::write_macho_image(&img, st, &exe_path).expect("write standalone Mach-O");
+
+        let output = std::process::Command::new(&exe_path)
+            .arg(&in_path)
+            .arg(&out_path)
+            .output()
+            .expect("exec standalone Mach-O");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "exit mismatch; stdout={stdout}, stderr={stderr}"
+        );
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 7, "expected 7 printed lines, got: {lines:?}");
+        assert_eq!(lines[0], "500000500000"); // 1M-iter TCO loop!
+        assert_eq!(lines[1], "15");           // add5
+        assert_eq!(lines[2], "37");           // ADT + Record + nested destructuring
+        assert_eq!(lines[3], "43");           // closure with free-var capture
+        assert_eq!(lines[4], "271");          // (1 << 8) | (255 & 15) = 256 | 15 = 271
+        assert_eq!(lines[5], "3");            // len("abc")
+        let expected_fnv = parser::fnv1a(b"hello-cinch") as i64;
+        assert_eq!(lines[6], expected_fnv.to_string());
+
+        // Verify SHA-256("abc") written by the standalone Cinch executable!
+        let sha_bytes = std::fs::read(&out_path).expect("read sha256 output");
+        assert_eq!(sha_bytes.len(), 32);
+        // Official NIST SHA-256("abc") = ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+        let expected_sha: [u8; 32] = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+            0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+            0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(&sha_bytes[..], &expected_sha[..], "hardware CC_SHA256 mismatch!");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -11,6 +11,7 @@ use crate::ast_slab::*;
 use crate::core_slab::*;
 use crate::cpu_lex::CpuTokenSlab;
 use crate::parser::fnv1a;
+use crate::runtime_abi::{is_identity_cast_fn, lookup_prim_fn, lookup_rt_intrinsic};
 use crate::slab::SourceSlab;
 use crate::type_slab::*;
 use rayon::prelude::*;
@@ -123,6 +124,7 @@ pub struct GlobalDefInfo {
     pub body_node: u32,
     pub root_node: u32,
     pub arity: u16,
+    pub ctor_tag: u16,
     pub decl_tag: u8,
     pub is_ctor: u8,
 }
@@ -135,8 +137,28 @@ pub struct HeaderIndex {
     pub prelude_mod_id: u32,
     /// Global fallback symbol index for cross-module prelude/re-export resolution.
     pub global_syms: FlatHashMap,
+    /// Global record field name hash -> 0-based field slot index.
+    pub field_indices: FlatHashMap,
     /// Indices into `defs` of all checkable function/value definitions.
     pub fn_def_ids: Vec<u32>,
+}
+
+/// Count arrow parameters in a parsed AST type (handles `forall ... => a -> b -> Ret`).
+fn count_ast_type_arrows(ast: &AstSlab, mut node: u32) -> u16 {
+    let mut n: u16 = 0;
+    let mut hops = 0u8;
+    while node != NO_NODE && hops < 32 && (node as usize) < ast.tag.len() {
+        hops += 1;
+        match ast.tag[node as usize] {
+            AST_TY_FORALL | AST_TY_USING => node = ast.data_b[node as usize],
+            AST_TY_ARROW => {
+                n = n.saturating_add(1);
+                node = ast.data_b[node as usize];
+            }
+            _ => break,
+        }
+    }
+    n
 }
 
 #[inline(always)]
@@ -278,11 +300,12 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         mod_name_map.insert(seg_hash, f.mod_id);
     }
 
-    // Parallel per-module pass: collect local defs, sigs, imports, constructors!
+    // Parallel per-module pass: collect local defs, sigs, imports, constructors, record fields!
     struct ModHeaderData {
         table: FlatHashMap,
         imports: Vec<u32>,
         defs: Vec<GlobalDefInfo>,
+        fields: Vec<(u64, u32)>,
         local_types: TypeSlab,
     }
 
@@ -295,6 +318,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             let mut sig_map = FlatHashMap::with_expected(count / 2 + 8);
             let mut imports = Vec::with_capacity(16);
             let mut defs = Vec::with_capacity(count);
+            let mut fields = Vec::with_capacity(16);
             let mut local_types = TypeSlab::with_primitives(count * 4 + 16);
 
             // Pass A: lower all `VAL_SIG` and `FOREIGN` signatures into `local_types` first
@@ -324,6 +348,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                                 body_node: NO_NODE,
                                 root_node: m.root_node,
                                 arity: 0,
+                                ctor_tag: 0,
                                 decl_tag: m.decl_tag,
                                 is_ctor: 0,
                             });
@@ -332,6 +357,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                     AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA => {
                         let ty_id = local_types.push(TY_CON, 0, m.name_hash as u32, m.arity as u32);
                         let local_id = defs.len() as u32;
+                        let is_rec = m.decl_tag == AST_DECL_RECORD;
                         table.insert(m.name_hash, local_id);
                         defs.push(GlobalDefInfo {
                             def_id: local_id,
@@ -343,44 +369,95 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                             body_node: NO_NODE,
                             root_node: m.root_node,
                             arity: m.arity,
+                            ctor_tag: 0,
                             decl_tag: m.decl_tag,
-                            is_ctor: 0,
+                            is_ctor: if is_rec { 1 } else { 0 },
                         });
-                        // Also register data constructors in the module table!
-                        if m.decl_tag == AST_DECL_DATA || m.decl_tag == AST_DECL_CODATA {
-                            let r = m.root_node as usize;
-                            if r < ast.tag.len() {
-                                let es = ast.data_a[r] as usize;
-                                let el = ast.data_b[r] as usize;
-                                for k in 0..el {
-                                    let cn = ast.extra[es + k] as usize;
-                                    if cn < ast.tag.len() {
-                                        let ctok = ast.tok[cn];
-                                        let ch = tokens.hash[ctok as usize];
-                                        let carity = ast.data_b[cn] as u16;
-                                        let cid = defs.len() as u32;
-                                        table.insert(ch, cid);
-                                        defs.push(GlobalDefInfo {
-                                            def_id: cid,
-                                            mod_id: m_idx as u32,
-                                            decl_idx: d_idx,
-                                            name_tok: ctok,
-                                            name_hash: ch,
-                                            scheme_ty: ty_id,
-                                            body_node: NO_NODE,
-                                            root_node: cn as u32,
-                                            arity: carity,
-                                            decl_tag: AST_DATA_CTOR,
-                                            is_ctor: 1,
-                                        });
+                        let r = m.root_node as usize;
+                        if is_rec && r < ast.tag.len() {
+                            let es = ast.data_a[r] as usize;
+                            let el = ast.data_b[r] as usize;
+                            for k in 0..el {
+                                let fn_node = ast.extra[es + k] as usize;
+                                if fn_node < ast.tag.len() && ast.tag[fn_node] == AST_FIELD_DECL {
+                                    let ftok = ast.tok[fn_node];
+                                    if (ftok as usize) < tokens.hash.len() {
+                                        let fh = tokens.hash[ftok as usize];
+                                        if fh != 0 {
+                                            fields.push((fh, k as u32));
+                                        }
                                     }
+                                }
+                            }
+                        } else if (m.decl_tag == AST_DECL_DATA || m.decl_tag == AST_DECL_CODATA)
+                            && r < ast.tag.len()
+                        {
+                            // Register data constructors with exact 0-based tag & arrow arity!
+                            let es = ast.data_a[r] as usize;
+                            let el = ast.data_b[r] as usize;
+                            for k in 0..el {
+                                let cn = ast.extra[es + k] as usize;
+                                if cn < ast.tag.len() {
+                                    let ctok = ast.tok[cn];
+                                    let ch = tokens.hash[ctok as usize];
+                                    let ces = ast.data_a[cn] as usize;
+                                    let cel = ast.data_b[cn] as usize;
+                                    let carity = if cel == 1 && ces < ast.extra.len() {
+                                        let inner = ast.extra[ces];
+                                        let arrows = count_ast_type_arrows(ast, inner);
+                                        if arrows > 0 {
+                                            arrows
+                                        } else if (inner as usize) < ast.tag.len()
+                                            && (ast.tag[inner as usize] == AST_TY_APP
+                                                || ast.tag[inner as usize] == AST_TY_CON)
+                                        {
+                                            // GADT nullary `| None: Option a` vs ADT `| Wrap Int`
+                                            let inner_tok = ast.tok[inner as usize];
+                                            let is_self_ret = (inner_tok as usize) < tokens.hash.len()
+                                                && tokens.hash[inner_tok as usize] == m.name_hash;
+                                            let is_app_self = ast.tag[inner as usize] == AST_TY_APP
+                                                && {
+                                                    let mut hd = inner;
+                                                    let mut h = 0;
+                                                    while h < 8
+                                                        && (hd as usize) < ast.tag.len()
+                                                        && ast.tag[hd as usize] == AST_TY_APP
+                                                    {
+                                                        hd = ast.data_a[hd as usize];
+                                                        h += 1;
+                                                    }
+                                                    (hd as usize) < ast.tok.len()
+                                                        && (ast.tok[hd as usize] as usize) < tokens.hash.len()
+                                                        && tokens.hash[ast.tok[hd as usize] as usize] == m.name_hash
+                                                };
+                                            if is_self_ret || is_app_self { 0 } else { 1 }
+                                        } else {
+                                            1
+                                        }
+                                    } else {
+                                        cel as u16
+                                    };
+                                    let cid = defs.len() as u32;
+                                    table.insert(ch, cid);
+                                    defs.push(GlobalDefInfo {
+                                        def_id: cid,
+                                        mod_id: m_idx as u32,
+                                        decl_idx: d_idx,
+                                        name_tok: ctok,
+                                        name_hash: ch,
+                                        scheme_ty: ty_id,
+                                        body_node: NO_NODE,
+                                        root_node: cn as u32,
+                                        arity: carity,
+                                        ctor_tag: k as u16,
+                                        decl_tag: AST_DATA_CTOR,
+                                        is_ctor: 1,
+                                    });
                                 }
                             }
                         }
                     }
                     AST_DECL_SIGNATURE | AST_DECL_EFFECT => {
-                        // Register class methods & effect operations in module table so Wave 1 resolves
-                        // them to `CORE_GLOBAL` for dictionary elaboration & `CORE_PERFORM` lowering!
                         let r = m.root_node as usize;
                         if r < ast.tag.len() {
                             let es = ast.data_a[r] as usize;
@@ -404,6 +481,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                                                 body_node: NO_NODE,
                                                 root_node: child as u32,
                                                 arity: 1,
+                                                ctor_tag: 0,
                                                 decl_tag: m.decl_tag,
                                                 is_ctor: 0,
                                             });
@@ -435,7 +513,6 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                             }
                         });
                         let local_id = defs.len() as u32;
-                        // Keep first equation's def_id in module lookup table (multi-clause functions share name)
                         if table.get(m.name_hash).is_none() {
                             table.insert(m.name_hash, local_id);
                         }
@@ -449,6 +526,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                             body_node: m.body_node,
                             root_node: m.root_node,
                             arity: m.arity,
+                            ctor_tag: 0,
                             decl_tag: m.decl_tag,
                             is_ctor: 0,
                         });
@@ -461,6 +539,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                 table,
                 imports,
                 defs,
+                fields,
                 local_types,
             }
         })
@@ -468,12 +547,14 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
 
     // Flatten per-module defs + types into global contiguous `defs` & `global_types`
     let total_defs: usize = per_mod.iter().map(|m| m.defs.len()).sum();
+    let total_fields: usize = per_mod.iter().map(|m| m.fields.len()).sum();
     let total_types: usize = per_mod.iter().map(|m| m.local_types.tag.len().saturating_sub(8)).sum();
     let mut global_types = TypeSlab::with_primitives(total_types + 32);
     let mut defs = Vec::with_capacity(total_defs);
     let mut mod_tables = Vec::with_capacity(num_mods);
     let mut mod_imports = Vec::with_capacity(num_mods);
     let mut global_syms = FlatHashMap::with_expected(total_defs);
+    let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
 
     for mut mh in per_mod {
@@ -518,6 +599,10 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         mod_tables.push(mh.table);
         mod_imports.push(mh.imports);
 
+        for (fh, fidx) in mh.fields {
+            field_indices.insert(fh, fidx);
+        }
+
         for mut d in mh.defs {
             d.def_id += def_base;
             if d.scheme_ty >= 8 && d.scheme_ty != NO_TYPE {
@@ -540,6 +625,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         mod_imports,
         prelude_mod_id,
         global_syms,
+        field_indices,
         fn_def_ids,
     }
 }
@@ -553,6 +639,13 @@ struct LocalBind {
     ty: u32,
     mult: u8,
     uses: u16,
+}
+
+const LIFTED_DEF_BIT: u32 = 0x8000_0000;
+
+struct OuterCaptureCtx {
+    outer_locals: Vec<LocalBind>,
+    captures: Vec<(u16, u16)>, // (outer_slot, inner_slot)
 }
 
 struct BodyChecker<'a> {
@@ -569,9 +662,41 @@ struct BodyChecker<'a> {
     is_leaf: bool,
     ownership_ok: bool,
     scratch: Vec<u32>,
+    lifted_count: u32,
+    capture_ctx: Option<Box<OuterCaptureCtx>>,
 }
 
 impl<'a> BodyChecker<'a> {
+    #[inline(always)]
+    fn decode_char_tok(&self, tok_idx: u32) -> u32 {
+        if (tok_idx as usize) >= self.tokens.off.len() {
+            return 0;
+        }
+        let off = self.tokens.off[tok_idx as usize] as usize;
+        let len = self.tokens.len[tok_idx as usize] as usize;
+        if off + len > self.src.len() || len < 2 {
+            return 0;
+        }
+        let inner = &self.src[off + 1..off + len.saturating_sub(1)];
+        if inner.is_empty() {
+            return 0;
+        }
+        if inner[0] == b'\\' && inner.len() >= 2 {
+            match inner[1] {
+                b'n' => b'\n' as u32,
+                b'r' => b'\r' as u32,
+                b't' => b'\t' as u32,
+                b'\\' => b'\\' as u32,
+                b'\'' => b'\'' as u32,
+                b'"' => b'"' as u32,
+                b'0' => 0,
+                other => other as u32,
+            }
+        } else {
+            inner[0] as u32
+        }
+    }
+
     #[inline(always)]
     fn parse_i64_tok(&self, tok_idx: u32) -> i64 {
         if (tok_idx as usize) >= self.tokens.off.len() {
@@ -623,6 +748,13 @@ impl<'a> BodyChecker<'a> {
     }
 
     #[inline(always)]
+    fn alloc_anon_slot(&mut self) -> u16 {
+        let slot = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        slot
+    }
+
+    #[inline(always)]
     fn bind_local(&mut self, name_hash: u64, ty: u32, mult: u8) -> u16 {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1);
@@ -634,6 +766,92 @@ impl<'a> BodyChecker<'a> {
             uses: 0,
         });
         slot
+    }
+
+    #[inline(always)]
+    fn bind_local_at(&mut self, name_hash: u64, slot: u16, ty: u32, mult: u8) {
+        self.locals.push(LocalBind {
+            name_hash,
+            slot,
+            ty,
+            mult,
+            uses: 0,
+        });
+    }
+
+    /// Bind all variables in `pat_node` assuming the matched value is already in `scrut_slot`,
+    /// recording `(dst_slot, parent_slot, field_idx)` projections in `extracts`.
+    fn bind_pattern_extracts(
+        &mut self,
+        pat_node: u32,
+        expected_ty: u32,
+        mult: u8,
+        scrut_slot: u16,
+        extracts: &mut Vec<(u16, u16, u16)>,
+        depth: u8,
+    ) {
+        if pat_node == NO_NODE || depth > 16 || (pat_node as usize) >= self.ast.tag.len() {
+            return;
+        }
+        let idx = pat_node as usize;
+        let tag = self.ast.tag[idx];
+        let a = self.ast.data_a[idx];
+        let b = self.ast.data_b[idx];
+        let tok = self.ast.tok[idx];
+        match tag {
+            AST_PAT_VAR => {
+                let h = self.tokens.hash[tok as usize];
+                self.bind_local_at(h, scrut_slot, expected_ty, mult);
+            }
+            AST_PAT_AS => {
+                let h = self.tokens.hash[tok as usize];
+                self.bind_local_at(h, scrut_slot, expected_ty, mult);
+                self.bind_pattern_extracts(b, expected_ty, mult, scrut_slot, extracts, depth + 1);
+            }
+            AST_PAT_ANN => {
+                self.bind_pattern_extracts(a, expected_ty, mult, scrut_slot, extracts, depth + 1);
+            }
+            AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
+                for k in 0..(b as usize) {
+                    let sub = self.ast.extra[a as usize + k];
+                    if sub == NO_NODE || (sub as usize) >= self.ast.tag.len() {
+                        continue;
+                    }
+                    let stag = self.ast.tag[sub as usize];
+                    if stag == AST_PAT_WILD {
+                        continue;
+                    }
+                    let field_idx = if tag == AST_PAT_RECORD {
+                        let stok = self.ast.tok[sub as usize];
+                        if (stok as usize) < self.tokens.hash.len() {
+                            self.hdr
+                                .field_indices
+                                .get(self.tokens.hash[stok as usize])
+                                .unwrap_or(k as u32) as u16
+                        } else {
+                            k as u16
+                        }
+                    } else {
+                        k as u16
+                    };
+                    let sub_ty = self.cells.fresh_var();
+                    let sub_slot = self.alloc_anon_slot();
+                    extracts.push((sub_slot, scrut_slot, field_idx));
+                    self.bind_pattern_extracts(sub, sub_ty, MULT_MANY, sub_slot, extracts, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn wrap_extracts(&mut self, extracts: &[(u16, u16, u16)], mut body: u32, body_rep: u8) -> u32 {
+        for &(dst_slot, parent_slot, field_idx) in extracts.iter().rev() {
+            let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, parent_slot as u32, 0);
+            let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, p, field_idx as u32);
+            body = self.chunk.push(CORE_LET, body_rep, dst_slot, proj, body);
+        }
+        body
     }
 
     fn bind_pattern(&mut self, pat_node: u32, expected_ty: u32, mult: u8, depth: u8) {
@@ -667,6 +885,19 @@ impl<'a> BodyChecker<'a> {
             }
             _ => {}
         }
+    }
+
+    #[inline]
+    fn is_local_bound(&self, h: u64) -> bool {
+        if self.locals.iter().any(|l| l.name_hash == h) {
+            return true;
+        }
+        if let Some(ref ctx) = self.capture_ctx {
+            if ctx.outer_locals.iter().any(|l| l.name_hash == h) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Check ownership invariants for bindings popped at scope exit.
@@ -721,8 +952,7 @@ impl<'a> BodyChecker<'a> {
                 (c, TID_STR)
             }
             AST_EXPR_LIT_CHAR => {
-                let off = self.tokens.off[tok as usize] as usize;
-                let ch = if off + 1 < self.src.len() { self.src[off + 1] as u32 } else { 0 };
+                let ch = self.decode_char_tok(tok);
                 let c = self.chunk.push(CORE_LIT_CHAR, CT_I64, 0, ch, 0);
                 (c, TID_CHAR)
             }
@@ -739,6 +969,40 @@ impl<'a> BodyChecker<'a> {
                         let c = self.chunk.push(CORE_LOCAL, rep, 0, slot as u32, 0);
                         return (c, ty);
                     }
+                }
+                // Free-variable capture inside a lifted lambda!
+                if let Some(ref mut ctx) = self.capture_ctx {
+                    if let Some(pos) = ctx.outer_locals.iter().rposition(|l| l.name_hash == h) {
+                        let outer_slot = ctx.outer_locals[pos].slot;
+                        let ty = ctx.outer_locals[pos].ty;
+                        let inner_slot = if let Some(&(_, islot)) =
+                            ctx.captures.iter().find(|&&(os, _)| os == outer_slot)
+                        {
+                            islot
+                        } else {
+                            let islot = self.next_slot;
+                            self.next_slot = self.next_slot.saturating_add(1);
+                            ctx.captures.push((outer_slot, islot));
+                            self.locals.push(LocalBind {
+                                name_hash: h,
+                                slot: islot,
+                                ty,
+                                mult: MULT_MANY,
+                                uses: 1,
+                            });
+                            islot
+                        };
+                        let rep = self.cells.core_rep(&self.hdr.global_types, ty);
+                        self.chunk.resolved_refs += 1;
+                        let c = self.chunk.push(CORE_LOCAL, rep, 0, inner_slot as u32, 0);
+                        return (c, ty);
+                    }
+                }
+                // 0-arity built-in runtime intrinsics (`cli-argc`, `time-now-ns`)
+                if let Some((rt_id, 0)) = lookup_rt_intrinsic(h) {
+                    self.is_leaf = false;
+                    let c = self.chunk.push(CORE_INTRINSIC, CT_I64, rt_id, 0, 0);
+                    return (c, TID_INT);
                 }
                 if let Some(def_id) = self.resolve_global(h) {
                     let info = self.hdr.defs[def_id as usize];
@@ -764,7 +1028,7 @@ impl<'a> BodyChecker<'a> {
                     let ty = self.instantiate_scheme(info.scheme_ty);
                     let rep = self.cells.core_rep(&self.hdr.global_types, ty);
                     self.chunk.resolved_refs += 1;
-                    let c = self.chunk.push(CORE_CTOR, rep, info.arity, def_id, 0);
+                    let c = self.chunk.push(CORE_CTOR, rep, info.arity, info.ctor_tag as u32, def_id);
                     return (c, ty);
                 }
                 let fv = self.cells.fresh_var();
@@ -787,6 +1051,65 @@ impl<'a> BodyChecker<'a> {
                 (c, fv)
             }
             AST_EXPR_APP => {
+                // Fast-path: named record construction `Foo { b = ..., a = ... }`
+                if (a as usize) < self.ast.tag.len()
+                    && self.ast.tag[a as usize] == AST_EXPR_CON
+                    && (b as usize) < self.ast.tag.len()
+                    && self.ast.tag[b as usize] == AST_EXPR_RECORD
+                {
+                    return self.check_expr(b, depth + 1);
+                }
+                // Fast-path: saturated built-in scalar primitive / runtime intrinsic / cast call!
+                {
+                    let mut head = node;
+                    let mut args_rev = [NO_NODE; 8];
+                    let mut argc = 0usize;
+                    while (head as usize) < self.ast.tag.len()
+                        && self.ast.tag[head as usize] == AST_EXPR_APP
+                        && argc < 8
+                    {
+                        args_rev[argc] = self.ast.data_b[head as usize];
+                        head = self.ast.data_a[head as usize];
+                        argc += 1;
+                    }
+                    if (head as usize) < self.ast.tag.len() && self.ast.tag[head as usize] == AST_EXPR_VAR {
+                        let htok = self.ast.tok[head as usize];
+                        let hh = self.tokens.hash[htok as usize];
+                        if !self.is_local_bound(hh) {
+                            if argc == 1 && is_identity_cast_fn(hh) {
+                                return self.check_expr(args_rev[0], depth + 1);
+                            }
+                            if let Some((prim_op, pa)) = lookup_prim_fn(hh) {
+                                if argc == pa as usize {
+                                    if pa == 1 {
+                                        let (c0, t0) = self.check_expr(args_rev[0], depth + 1);
+                                        let c = self.chunk.push(CORE_PRIMOP, CT_I64, prim_op, c0, NO_CORE);
+                                        return (c, t0);
+                                    } else {
+                                        let (c0, t0) = self.check_expr(args_rev[1], depth + 1);
+                                        let (c1, _t1) = self.check_expr(args_rev[0], depth + 1);
+                                        let c = self.chunk.push(CORE_PRIMOP, CT_I64, prim_op, c0, c1);
+                                        return (c, t0);
+                                    }
+                                }
+                            }
+                            if let Some((rt_id, ra)) = lookup_rt_intrinsic(hh) {
+                                if argc == ra as usize {
+                                    self.is_leaf = false;
+                                    let base = self.scratch.len();
+                                    for i in (0..argc).rev() {
+                                        let (ca, _) = self.check_expr(args_rev[i], depth + 1);
+                                        self.scratch.push(ca);
+                                    }
+                                    let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
+                                    self.scratch.truncate(base);
+                                    let c = self.chunk.push(CORE_INTRINSIC, CT_I64, rt_id, es, el);
+                                    return (c, TID_INT);
+                                }
+                            }
+                        }
+                    }
+                }
                 let (cf, tf) = self.check_expr(a, depth + 1);
                 let (ca, ta) = self.check_expr(b, depth + 1);
                 self.is_leaf = false;
@@ -837,19 +1160,115 @@ impl<'a> BodyChecker<'a> {
                 (c, ti)
             }
             AST_EXPR_LAM => {
-                let mark = self.locals.len();
-                let param_ty = self.cells.fresh_var();
-                let slot_before = self.next_slot;
-                self.bind_pattern(a, param_ty, MULT_MANY, 0);
-                let (cb, tb) = self.check_expr(b, depth + 1);
-                self.exit_scope(mark);
-                let fn_ty = self.cells.mk_arrow(param_ty, tb);
-                let c = self.chunk.push(CORE_LAM, CT_CLOSURE, 0, slot_before as u32, cb);
-                (c, fn_ty)
+                // Collect curried lambda parameters (`\a b -> body`) up to 7 args (x0 = env_ptr!)
+                let mut params = [NO_NODE; 7];
+                let mut nparams = 0usize;
+                let mut cur_body = node;
+                while nparams < 7
+                    && (cur_body as usize) < self.ast.tag.len()
+                    && self.ast.tag[cur_body as usize] == AST_EXPR_LAM
+                {
+                    params[nparams] = self.ast.data_a[cur_body as usize];
+                    cur_body = self.ast.data_b[cur_body as usize];
+                    nparams += 1;
+                }
+
+                // Only lift real closures inside top-level functions (avoid nested capture context chains).
+                if self.capture_ctx.is_none() {
+                    let saved_locals = std::mem::take(&mut self.locals);
+                    let saved_next_slot = self.next_slot;
+                    let saved_is_leaf = self.is_leaf;
+
+                    self.capture_ctx = Some(Box::new(OuterCaptureCtx {
+                        outer_locals: saved_locals,
+                        captures: Vec::new(),
+                    }));
+                    self.next_slot = 0;
+                    self.is_leaf = true;
+
+                    // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
+                    let _env_slot = self.alloc_anon_slot();
+                    let mut param_slots = [0u16; 7];
+                    for k in 0..nparams {
+                        param_slots[k] = self.alloc_anon_slot();
+                    }
+                    let mut extracts = Vec::new();
+                    let mut param_tys = [TID_ANY; 7];
+                    for k in 0..nparams {
+                        let pty = self.cells.fresh_var();
+                        param_tys[k] = pty;
+                        self.bind_pattern_extracts(params[k], pty, MULT_MANY, param_slots[k], &mut extracts, 0);
+                    }
+
+                    let lam_node_start = self.chunk.tag.len() as u32;
+                    let (mut lam_body, tb) = self.check_expr(cur_body, depth + 1);
+                    let lam_rep = self.cells.core_rep(&self.hdr.global_types, tb);
+                    lam_body = self.wrap_extracts(&extracts, lam_body, lam_rep);
+
+                    let ctx = self.capture_ctx.take().unwrap();
+                    // Prepend `CORE_LET(inner_slot, CORE_PROJ(CORE_LOCAL(0), 2 + i), lam_body)` for each capture!
+                    for (ci, &(_outer_slot, inner_slot)) in ctx.captures.iter().enumerate().rev() {
+                        let env_ref = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
+                        let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, env_ref, (2 + ci) as u32);
+                        lam_body = self.chunk.push(CORE_LET, lam_rep, inner_slot, proj, lam_body);
+                    }
+
+                    let lam_local_count = self.next_slot;
+                    let lam_is_leaf = if self.is_leaf { 1 } else { 0 };
+                    let lam_node_count = (self.chunk.tag.len() as u32) - lam_node_start;
+                    let lifted_id = LIFTED_DEF_BIT | self.lifted_count;
+                    self.lifted_count += 1;
+
+                    self.chunk.fns.push(CoreFnMeta {
+                        def_id: lifted_id,
+                        mod_id: self.mod_id as u32,
+                        name_tok: tok,
+                        name_hash: 0,
+                        root_core: lam_body,
+                        node_start: lam_node_start,
+                        node_count: lam_node_count,
+                        arity: (1 + nparams) as u16,
+                        local_count: lam_local_count,
+                        ret_rep: lam_rep,
+                        effect_mask: self.effect_mask,
+                        is_leaf: lam_is_leaf,
+                        ownership_ok: 1,
+                    });
+
+                    // Restore enclosing function context & emit `CORE_CLOSURE(lifted_id, [captures...])`
+                    self.locals = ctx.outer_locals;
+                    self.next_slot = saved_next_slot;
+                    self.is_leaf = saved_is_leaf;
+
+                    let base = self.scratch.len();
+                    for &(outer_slot, _) in &ctx.captures {
+                        let cap_node = self.chunk.push(CORE_LOCAL, CT_I64, 0, outer_slot as u32, 0);
+                        self.scratch.push(cap_node);
+                    }
+                    let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
+                    self.scratch.truncate(base);
+
+                    let mut fn_ty = tb;
+                    for k in (0..nparams).rev() {
+                        fn_ty = self.cells.mk_arrow(param_tys[k], fn_ty);
+                    }
+                    let c = self.chunk.push(CORE_CLOSURE, CT_CLOSURE, el as u16, lifted_id, es);
+                    (c, fn_ty)
+                } else {
+                    let mark = self.locals.len();
+                    let param_ty = self.cells.fresh_var();
+                    let slot_before = self.next_slot;
+                    self.bind_pattern(a, param_ty, MULT_MANY, 0);
+                    let (cb, tb) = self.check_expr(b, depth + 1);
+                    self.exit_scope(mark);
+                    let fn_ty = self.cells.mk_arrow(param_ty, tb);
+                    let c = self.chunk.push(CORE_LAM, CT_CLOSURE, 0, slot_before as u32, cb);
+                    (c, fn_ty)
+                }
             }
             AST_EXPR_LET => {
                 let mark = self.locals.len();
-                let mut bind_nodes = Vec::new();
+                let mut bind_nodes: Vec<(u16, u32, Vec<(u16, u16, u16)>)> = Vec::new();
                 if a != NO_NODE && (a as usize) < self.ast.tag.len() && self.ast.tag[a as usize] == AST_EXPR_DO {
                     let es = self.ast.data_a[a as usize] as usize;
                     let el = self.ast.data_b[a as usize] as usize;
@@ -859,16 +1278,18 @@ impl<'a> BodyChecker<'a> {
                             let pat = self.ast.data_a[bn as usize];
                             let rhs = self.ast.data_b[bn as usize];
                             let (cr, tr) = self.check_expr(rhs, depth + 1);
-                            let slot = self.next_slot;
-                            self.bind_pattern(pat, tr, MULT_MANY, 0);
-                            bind_nodes.push((slot, cr));
+                            let scrut_slot = self.alloc_anon_slot();
+                            let mut extracts = Vec::new();
+                            self.bind_pattern_extracts(pat, tr, MULT_MANY, scrut_slot, &mut extracts, 0);
+                            bind_nodes.push((scrut_slot, cr, extracts));
                         }
                     }
                 }
                 let (mut body_c, body_ty) = self.check_expr(b, depth);
                 self.exit_scope(mark);
                 let rep = self.cells.core_rep(&self.hdr.global_types, body_ty);
-                for &(slot, val_c) in bind_nodes.iter().rev() {
+                for (slot, val_c, extracts) in bind_nodes.into_iter().rev() {
+                    body_c = self.wrap_extracts(&extracts, body_c, rep);
                     body_c = self.chunk.push(CORE_LET, rep, slot, val_c, body_c);
                 }
                 (body_c, body_ty)
@@ -898,59 +1319,109 @@ impl<'a> BodyChecker<'a> {
                 }
                 let scrut_ast = self.ast.extra[a as usize];
                 let (cs, ts) = self.check_expr(scrut_ast, depth + 1);
+                let scrut_slot = self.alloc_anon_slot();
+                let scrut_ref = self.chunk.push(CORE_LOCAL, CT_I64, 0, scrut_slot as u32, 0);
                 let res_ty = self.cells.fresh_var();
                 let base = self.scratch.len();
-                self.scratch.push(cs);
+                self.scratch.push(scrut_ref);
                 for k in 1..(b as usize) {
                     let alt_ast = self.ast.extra[a as usize + k];
                     if (alt_ast as usize) < self.ast.tag.len() && self.ast.tag[alt_ast as usize] == AST_EXPR_CASE_ALT {
                         let pat = self.ast.data_a[alt_ast as usize];
                         let rhs = self.ast.data_b[alt_ast as usize];
                         let mark = self.locals.len();
-                        self.bind_pattern(pat, ts, MULT_MANY, 0);
-                        let (cr, tr) = self.check_expr(rhs, depth + 1);
+                        let mut extracts = Vec::new();
+                        self.bind_pattern_extracts(pat, ts, MULT_MANY, scrut_slot, &mut extracts, 0);
+                        let (mut cr, tr) = self.check_expr(rhs, depth + 1);
                         self.exit_scope(mark);
                         self.chunk.unifications += 1;
                         let _ = self.cells.unify(&self.hdr.global_types, res_ty, tr, 0);
-                        let pat_tag = if pat != NO_NODE && (pat as usize) < self.ast.tok.len() {
-                            self.tokens.hash[self.ast.tok[pat as usize] as usize] as u32
+                        let alt_rep = self.cells.core_rep(&self.hdr.global_types, tr);
+                        cr = self.wrap_extracts(&extracts, cr, alt_rep);
+
+                        let (alt_kind, pat_tag) = if pat != NO_NODE && (pat as usize) < self.ast.tag.len() {
+                            let ptag_ast = self.ast.tag[pat as usize];
+                            let ptok = self.ast.tok[pat as usize];
+                            match ptag_ast {
+                                AST_PAT_WILD | AST_PAT_VAR | AST_PAT_TUPLE | AST_PAT_RECORD => {
+                                    (ALT_KIND_WILDCARD, 0u32)
+                                }
+                                AST_PAT_LIT => {
+                                    let tk = if (ptok as usize) < self.tokens.kind.len() {
+                                        self.tokens.kind[ptok as usize]
+                                    } else {
+                                        0
+                                    };
+                                    let val = if tk == crate::slab::TOK_CHAR {
+                                        self.decode_char_tok(ptok)
+                                    } else {
+                                        self.parse_i64_tok(ptok) as u32
+                                    };
+                                    (ALT_KIND_INT, val)
+                                }
+                                AST_PAT_CON => {
+                                    let ph = if (ptok as usize) < self.tokens.hash.len() {
+                                        self.tokens.hash[ptok as usize]
+                                    } else {
+                                        0
+                                    };
+                                    if ph == H_TRUE {
+                                        (ALT_KIND_INT, 1u32)
+                                    } else if ph == H_FALSE {
+                                        (ALT_KIND_INT, 0u32)
+                                    } else if let Some(did) = self.resolve_global(ph) {
+                                        (ALT_KIND_CTOR, self.hdr.defs[did as usize].ctor_tag as u32)
+                                    } else {
+                                        (ALT_KIND_CTOR, ph as u32)
+                                    }
+                                }
+                                _ => (ALT_KIND_WILDCARD, 0u32),
+                            }
                         } else {
-                            0
+                            (ALT_KIND_WILDCARD, 0u32)
                         };
-                        let alt_c = self.chunk.push(CORE_ALT, CT_I64, 0, pat_tag, cr);
+                        let alt_c = self.chunk.push(CORE_ALT, CT_I64, alt_kind, pat_tag, cr);
                         self.scratch.push(alt_c);
                     }
                 }
                 let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
                 self.scratch.truncate(base);
                 let rep = self.cells.core_rep(&self.hdr.global_types, res_ty);
-                let c = self.chunk.push(CORE_CASE, rep, 0, es, el);
-                (c, res_ty)
+                let case_c = self.chunk.push(CORE_CASE, rep, 0, es, el);
+                let wrapped = self.chunk.push(CORE_LET, rep, scrut_slot, cs, case_c);
+                (wrapped, res_ty)
             }
             AST_EXPR_DO => {
                 self.effect_mask |= EFF_IO;
                 let mark = self.locals.len();
                 let mut last_c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
                 let mut last_ty = TID_UNIT;
-                let mut binds = Vec::new();
+                let mut binds: Vec<(u16, u32, Vec<(u16, u16, u16)>)> = Vec::new();
                 for k in 0..(b as usize) {
                     let st = self.ast.extra[a as usize + k];
                     if (st as usize) < self.ast.tag.len() && self.ast.tag[st as usize] == AST_EXPR_DO_BIND {
                         let pat = self.ast.data_a[st as usize];
                         let rhs = self.ast.data_b[st as usize];
                         let (cr, tr) = self.check_expr(rhs, depth + 1);
-                        let slot = self.next_slot;
-                        self.bind_pattern(pat, tr, MULT_MANY, 0);
-                        binds.push((slot, cr));
+                        let scrut_slot = self.alloc_anon_slot();
+                        let mut extracts = Vec::new();
+                        self.bind_pattern_extracts(pat, tr, MULT_MANY, scrut_slot, &mut extracts, 0);
+                        binds.push((scrut_slot, cr, extracts));
                     } else {
                         let (ce, te) = self.check_expr(st, depth + 1);
-                        last_c = ce;
-                        last_ty = te;
+                        if k + 1 < b as usize {
+                            let ign_slot = self.alloc_anon_slot();
+                            binds.push((ign_slot, ce, Vec::new()));
+                        } else {
+                            last_c = ce;
+                            last_ty = te;
+                        }
                     }
                 }
                 self.exit_scope(mark);
                 let rep = self.cells.core_rep(&self.hdr.global_types, last_ty);
-                for &(slot, vc) in binds.iter().rev() {
+                for (slot, vc, extracts) in binds.into_iter().rev() {
+                    last_c = self.wrap_extracts(&extracts, last_c, rep);
                     last_c = self.chunk.push(CORE_LET, rep, slot, vc, last_c);
                 }
                 (last_c, last_ty)
@@ -958,18 +1429,52 @@ impl<'a> BodyChecker<'a> {
             AST_EXPR_TUPLE | AST_EXPR_LIST | AST_EXPR_RECORD => {
                 let base = self.scratch.len();
                 let mut elem_ty = TID_ANY;
-                for k in 0..(b as usize) {
-                    let elem = self.ast.extra[a as usize + k];
-                    let val_node = if (elem as usize) < self.ast.tag.len()
-                        && self.ast.tag[elem as usize] == AST_EXPR_FIELD_INIT
-                    {
-                        self.ast.data_b[elem as usize]
-                    } else {
-                        elem
-                    };
-                    let (ce, te) = self.check_expr(val_node, depth + 1);
-                    elem_ty = te;
-                    self.scratch.push(ce);
+                if tag == AST_EXPR_RECORD && b > 0 {
+                    // Place named record fields into their declared 0-based field slots!
+                    let mut slots: Vec<u32> = Vec::new();
+                    let mut has_named = false;
+                    for k in 0..(b as usize) {
+                        let elem = self.ast.extra[a as usize + k];
+                        if (elem as usize) < self.ast.tag.len()
+                            && self.ast.tag[elem as usize] == AST_EXPR_FIELD_INIT
+                        {
+                            has_named = true;
+                            let ftok = self.ast.tok[elem as usize];
+                            let fidx = if (ftok as usize) < self.tokens.hash.len() {
+                                self.hdr
+                                    .field_indices
+                                    .get(self.tokens.hash[ftok as usize])
+                                    .unwrap_or(k as u32) as usize
+                            } else {
+                                k
+                            };
+                            let (ce, te) = self.check_expr(self.ast.data_b[elem as usize], depth + 1);
+                            elem_ty = te;
+                            if fidx >= slots.len() {
+                                slots.resize(fidx + 1, NO_CORE);
+                            }
+                            slots[fidx] = ce;
+                        } else {
+                            let (ce, te) = self.check_expr(elem, depth + 1);
+                            elem_ty = te;
+                            slots.push(ce);
+                        }
+                    }
+                    if has_named {
+                        for s in &mut slots {
+                            if *s == NO_CORE {
+                                *s = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
+                            }
+                        }
+                    }
+                    self.scratch.extend_from_slice(&slots);
+                } else {
+                    for k in 0..(b as usize) {
+                        let elem = self.ast.extra[a as usize + k];
+                        let (ce, te) = self.check_expr(elem, depth + 1);
+                        elem_ty = te;
+                        self.scratch.push(ce);
+                    }
                 }
                 let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
                 self.scratch.truncate(base);
@@ -991,9 +1496,17 @@ impl<'a> BodyChecker<'a> {
             }
             AST_EXPR_PROJ => {
                 let (cb, _tb) = self.check_expr(a, depth + 1);
-                let fh = self.tokens.hash[tok as usize] as u32;
+                let fidx = if (tok as usize) < self.tokens.hash.len() {
+                    if self.tokens.kind[tok as usize] == crate::slab::TOK_INT {
+                        self.parse_i64_tok(tok).max(0) as u32
+                    } else {
+                        self.hdr.field_indices.get(self.tokens.hash[tok as usize]).unwrap_or(0)
+                    }
+                } else {
+                    0
+                };
                 let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, fh);
+                let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, fidx);
                 (c, fv)
             }
             AST_EXPR_ANN => self.check_expr(a, depth + 1),
@@ -1048,7 +1561,7 @@ impl<'a> BodyChecker<'a> {
 /// Wave 0 (global header index + `TypeSlab`) + Wave 1 (18-core parallel body check & `CoreSlab`).
 pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> (HeaderIndex, CoreSlab) {
     let t_hdr = Instant::now();
-    let hdr = build_header_index(slab, tokens, ast);
+    let mut hdr = build_header_index(slab, tokens, ast);
     let header_ms = t_hdr.elapsed().as_secs_f64() * 1000.0;
 
     let t_chk = Instant::now();
@@ -1057,18 +1570,19 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
     let fns_per_group = (total_fns + num_groups - 1) / num_groups;
     let src_bytes = slab.bytes.as_slice();
 
-    let chunks: Vec<LocalCoreChunk> = (0..num_groups)
+    let chunks: Vec<(LocalCoreChunk, u32)> = (0..num_groups)
         .into_par_iter()
         .map(|g| {
             let f0 = g * fns_per_group;
             let f1 = ((g + 1) * fns_per_group).min(total_fns);
             if f0 >= f1 {
-                return LocalCoreChunk::with_capacity(0, 0);
+                return (LocalCoreChunk::with_capacity(0, 0), 0u32);
             }
             let mut chunk = LocalCoreChunk::with_capacity((f1 - f0) * 24, f1 - f0);
             let mut cells = LocalCellStore::new();
             let mut locals = Vec::with_capacity(32);
             let mut scratch = Vec::with_capacity(64);
+            let mut lifted_count = 0u32;
 
             for i in f0..f1 {
                 let def_id = hdr.fn_def_ids[i];
@@ -1092,10 +1606,14 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     is_leaf: true,
                     ownership_ok: true,
                     scratch: std::mem::take(&mut scratch),
+                    lifted_count,
+                    capture_ctx: None,
                 };
 
-                // Bind function parameters from `AST_DECL_VAL_DEF`'s pattern tuple + scheme arrows
+                // Reserve parameter slots `0..el` strictly in order so `IR_PARAM(k)` == `slot k`,
+                // then extract any destructured constructor/tuple/record parameter patterns!
                 let mut expected_ret = checker.instantiate_scheme(info.scheme_ty);
+                let mut param_extracts: Vec<(u16, u16, u16)> = Vec::new();
                 if (info.root_node as usize) < ast.tag.len()
                     && ast.tag[info.root_node as usize] == AST_DECL_VAL_DEF
                 {
@@ -1103,8 +1621,12 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     if pat_node != NO_NODE && (pat_node as usize) < ast.tag.len() {
                         let es = ast.data_a[pat_node as usize] as usize;
                         let el = ast.data_b[pat_node as usize] as usize;
-                        for k in 0..el {
-                            let p = ast.extra[es + k];
+                        let mut pslots = Vec::with_capacity(el);
+                        let mut ptys = Vec::with_capacity(el);
+                        let mut pmults = Vec::with_capacity(el);
+                        for _ in 0..el {
+                            let s = checker.alloc_anon_slot();
+                            pslots.push(s);
                             let (ptag, p_a, p_b) = checker.cells.inspect(&hdr.global_types, expected_ret);
                             let (param_ty, next_ret, mult) = if ptag == TY_ARROW {
                                 let m = if (expected_ret as usize) < hdr.global_types.flags.len() {
@@ -1117,21 +1639,30 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                                 (checker.cells.fresh_var(), expected_ret, MULT_MANY)
                             };
                             expected_ret = next_ret;
-                            checker.bind_pattern(p, param_ty, mult, 0);
+                            ptys.push(param_ty);
+                            pmults.push(mult);
+                        }
+                        for k in 0..el {
+                            let p = ast.extra[es + k];
+                            checker.bind_pattern_extracts(p, ptys[k], pmults[k], pslots[k], &mut param_extracts, 0);
                         }
                     }
                 }
 
-                let (root_core, body_ty) = checker.check_expr(info.body_node, 0);
+                let (mut root_core, body_ty) = checker.check_expr(info.body_node, 0);
                 checker.chunk.unifications += 1;
                 if !checker.cells.unify(&hdr.global_types, body_ty, expected_ret, 0) {
                     checker.chunk.type_warnings += 1;
                 }
                 let ret_rep = checker.cells.core_rep(&hdr.global_types, body_ty);
+                if !param_extracts.is_empty() {
+                    root_core = checker.wrap_extracts(&param_extracts, root_core, ret_rep);
+                }
                 let local_count = checker.next_slot;
                 let effect_mask = checker.effect_mask;
                 let is_leaf = if checker.is_leaf { 1 } else { 0 };
                 let ownership_ok = if checker.ownership_ok { 1 } else { 0 };
+                lifted_count = checker.lifted_count;
                 locals = checker.locals;
                 scratch = checker.scratch;
                 let node_count = (chunk.tag.len() as u32) - node_start;
@@ -1152,35 +1683,59 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     ownership_ok,
                 });
             }
-            chunk
+            (chunk, lifted_count)
         })
         .collect();
     let check_ms = t_chk.elapsed().as_secs_f64() * 1000.0;
 
     // Parallel offset-rebase & scatter into one global flat `CoreSlab`!
     let t_merge = Instant::now();
+    let base_hdr_defs = hdr.defs.len() as u32;
     let mut node_bases = Vec::with_capacity(chunks.len());
     let mut extra_bases = Vec::with_capacity(chunks.len());
     let mut fn_bases = Vec::with_capacity(chunks.len());
+    let mut lifted_bases = Vec::with_capacity(chunks.len());
     let mut total_nodes = 0usize;
     let mut total_extra = 0usize;
     let mut total_fn_metas = 0usize;
+    let mut total_lifted = 0u32;
     let mut total_resolved_refs = 0usize;
     let mut total_unifications = 0usize;
     let mut type_warnings = 0usize;
     let mut ownership_violations = 0usize;
 
-    for ch in &chunks {
+    for (ch, lc) in &chunks {
         node_bases.push(total_nodes as u32);
         extra_bases.push(total_extra as u32);
         fn_bases.push(total_fn_metas);
+        lifted_bases.push(base_hdr_defs + total_lifted);
         total_nodes += ch.tag.len();
         total_extra += ch.extra.len();
         total_fn_metas += ch.fns.len();
+        total_lifted += *lc;
         total_resolved_refs += ch.resolved_refs;
         total_unifications += ch.unifications;
         type_warnings += ch.type_warnings;
         ownership_violations += ch.ownership_violations;
+    }
+
+    // Reserve GlobalDefInfo slots for every lifted lambda so `hdr.defs.len()` covers all def_ids!
+    for l in 0..total_lifted {
+        let did = base_hdr_defs + l;
+        hdr.defs.push(GlobalDefInfo {
+            def_id: did,
+            mod_id: 0,
+            decl_idx: 0,
+            name_tok: NO_NODE,
+            name_hash: 0,
+            scheme_ty: TID_ANY,
+            body_node: NO_NODE,
+            root_node: NO_NODE,
+            arity: 1,
+            ctor_tag: 0,
+            decl_tag: AST_DECL_VAL_DEF,
+            is_ctor: 0,
+        });
     }
 
     let mut tag: Vec<u8> = Vec::with_capacity(total_nodes);
@@ -1208,10 +1763,11 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
     let pe = extra.as_mut_ptr() as usize;
     let pf = fns.as_mut_ptr() as usize;
 
-    chunks.par_iter().enumerate().for_each(|(i, ch)| {
+    chunks.par_iter().enumerate().for_each(|(i, (ch, _))| {
         let nb = node_bases[i];
         let eb = extra_bases[i];
         let fb = fn_bases[i];
+        let lb = lifted_bases[i];
         let nn = ch.tag.len();
         if nn > 0 {
             unsafe {
@@ -1222,6 +1778,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 let db_out = (pb as *mut u32).add(nb as usize);
                 for k in 0..nn {
                     let t = *ch.tag.get_unchecked(k);
+                    let x = *ch.aux.get_unchecked(k);
                     let mut a = *ch.data_a.get_unchecked(k);
                     let mut b = *ch.data_b.get_unchecked(k);
                     match CORE_LAYOUT[t as usize] {
@@ -1232,6 +1789,14 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                             if b != NO_CORE { b += nb; }
                         }
                         CLAY_EXTRA => if b > 0 { a += eb; },
+                        CLAY_CLOSURE => {
+                            if (a & LIFTED_DEF_BIT) != 0 {
+                                a = lb + (a & !LIFTED_DEF_BIT);
+                            }
+                            if x > 0 {
+                                b += eb;
+                            }
+                        }
                         _ => {}
                     }
                     *da_out.add(k) = a;
@@ -1255,6 +1820,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 let f_out = (pf as *mut CoreFnMeta).add(fb);
                 for k in 0..nf {
                     let mut m = *ch.fns.get_unchecked(k);
+                    if (m.def_id & LIFTED_DEF_BIT) != 0 {
+                        m.def_id = lb + (m.def_id & !LIFTED_DEF_BIT);
+                    }
                     if m.root_core != NO_CORE { m.root_core += nb; }
                     m.node_start += nb;
                     *f_out.add(k) = m;

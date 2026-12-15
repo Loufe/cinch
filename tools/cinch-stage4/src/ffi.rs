@@ -8,7 +8,7 @@ use crate::classes::{build_and_check_classes, elaborate_classes_parallel};
 use crate::cpu_lex::lex_and_split_cpu;
 use crate::effects::check_and_lower_effects;
 use crate::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
-use crate::ir_slab::lower_and_analyze_ir;
+use crate::ir_slab::{lower_and_analyze_ir, lower_and_analyze_ir_with_src};
 #[cfg(target_os = "macos")]
 use crate::macho_link::{build_macho_arm64_image, write_macho_executable, JitSlab};
 use crate::match_spec::analyze_matches_and_specialize;
@@ -210,13 +210,13 @@ pub unsafe extern "C" fn cinch_stage4_jit_eval_i64(
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
     let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
-    let ir = lower_and_analyze_ir(&core);
+    let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let h = fnv1a(entry.as_bytes());
 
     #[cfg(target_os = "macos")]
     {
         let code = compile_aarch64_parallel(&ir, hdr.defs.len());
-        let jit = match JitSlab::from_words(&code.words) {
+        let jit = match JitSlab::from_code_slab(&code, &ir.rodata) {
             Ok(j) => j,
             Err(_) => return -5,
         };

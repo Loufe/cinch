@@ -69,11 +69,109 @@ impl TargetKind {
     }
 }
 
+fn run_build_subcommand(args: &[String]) {
+    let t0 = Instant::now();
+    let mut out_path = PathBuf::from("a.out");
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--out") && i + 1 < args.len() {
+            out_path = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else {
+            inputs.push(PathBuf::from(&args[i]));
+            i += 1;
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!("usage: cinch-stage4 build <file.cinch | dir>... [-o <out_exe>]");
+        std::process::exit(2);
+    }
+    let mut mod_paths: Vec<(String, PathBuf)> = Vec::new();
+    for inp in &inputs {
+        if inp.is_dir() {
+            let discovered = discover_stdlib_modules(inp).unwrap_or_else(|e| {
+                eprintln!("discover {}: {e}", inp.display());
+                std::process::exit(1);
+            });
+            mod_paths.extend(discovered);
+        } else {
+            let name = inp
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main")
+                .to_owned();
+            mod_paths.push((name, inp.clone()));
+        }
+    }
+    let slab = ingest_source_slab_with_slice_size(&mod_paths, CPU_SLICE_BYTES).unwrap_or_else(|e| {
+        eprintln!("ingest: {e}");
+        std::process::exit(1);
+    });
+    let tok = lex_and_split_cpu(&slab);
+    let ast = parse_all_decls_parallel(&tok);
+    if ast.error_count > 0 {
+        eprintln!("parse failed with {} error(s)", ast.error_count);
+        std::process::exit(1);
+    }
+    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
+    let main_h = fnv1a(b"main");
+
+    #[cfg(target_os = "macos")]
+    {
+        let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+        let main_fn = code
+            .fns
+            .iter()
+            .rev()
+            .find(|f| f.name_hash == main_h)
+            .unwrap_or_else(|| {
+                eprintln!("missing `main` entrypoint");
+                std::process::exit(1);
+            });
+        let ident = out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cinch.out");
+        let (img, stats) = cinch_stage4::macho_link::build_standalone_macho_arm64(
+            &code,
+            &ir.rodata,
+            main_fn.word_offset,
+            ident,
+        );
+        let stats = cinch_stage4::macho_link::write_macho_image(&img, stats, &out_path)
+            .unwrap_or_else(|e| {
+                eprintln!("write {}: {e}", out_path.display());
+                std::process::exit(1);
+            });
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "built {} ({} mods, {} fns, {} B) in {:.2} ms",
+            out_path.display(),
+            mod_paths.len(),
+            code.fns.len(),
+            stats.total_bytes,
+            ms
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (hdr, ir, main_h, out_path, t0);
+        eprintln!("build subcommand standalone runtime is currently macOS arm64");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let t_total = Instant::now();
     init_stage4_threads();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("build") {
+        run_build_subcommand(&args);
+        return;
+    }
     let prelude_dir = args
         .get(1)
         .filter(|s| !s.starts_with('-'))

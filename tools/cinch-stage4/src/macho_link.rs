@@ -7,8 +7,14 @@
 
 #[cfg(target_os = "macos")]
 use crate::aarch64::{emit_imm64, enc_mov_reg};
-use crate::aarch64::{enc_adrp, enc_bl, enc_br, enc_ldr_uoff, enc_movz, enc_nop, enc_ret, enc_svc, CodeSlab};
-use crate::runtime_abi::DynamicImportTable;
+use crate::aarch64::{
+    enc_add_imm, enc_adrp, enc_bl, enc_br, enc_ldr_uoff, enc_movz, enc_nop, enc_ret,
+    enc_str_uoff, enc_svc, CodeReloc, CodeSlab, RELOC_BL26_EXTERN, RELOC_BL26_RT,
+    RELOC_DATA_ADRP_ADD, RELOC_FN_ADRP_ADD, RELOC_RODATA_ADRP_ADD,
+};
+#[cfg(target_os = "macos")]
+use crate::runtime_abi::jit_rt_fn_addr;
+use crate::runtime_abi::{DynamicImportTable, RT_COUNT};
 use rayon::prelude::*;
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
@@ -134,6 +140,95 @@ impl JitSlab {
             );
             pthread_jit_write_protect_np(1);
             sys_icache_invalidate(ptr, words.len() * 4);
+        }
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            byte_len,
+            load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Load a `CodeSlab` with `RELOC_BL26_RT` and `RELOC_RODATA_ADRP_ADD` into an executable
+    /// `MAP_JIT` slab (appending in-process host trampolines + `.rodata` right inside the slab!).
+    pub fn from_code_slab(code: &CodeSlab, rodata: &[u8]) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let mut words = code.words.clone();
+        while (words.len() & 3) != 0 {
+            words.push(enc_nop());
+        }
+        // Emit 5-word host trampolines (`movz/movk x16, addr; br x16`) for each used `RT_*` helper
+        let mut rt_tramp = [u32::MAX; RT_COUNT];
+        for r in &code.relocs {
+            if r.kind == RELOC_BL26_RT && (r.target_id as usize) < RT_COUNT {
+                let id = r.target_id as usize;
+                if rt_tramp[id] == u32::MAX {
+                    let addr = jit_rt_fn_addr(r.target_id as u16);
+                    if addr != 0 {
+                        rt_tramp[id] = words.len() as u32;
+                        emit_imm64(&mut words, 16, addr as i64);
+                        words.push(enc_br(16));
+                    }
+                }
+            }
+        }
+        for r in &code.relocs {
+            if r.kind == RELOC_BL26_RT && (r.target_id as usize) < RT_COUNT {
+                let tgt = rt_tramp[r.target_id as usize];
+                if tgt != u32::MAX {
+                    let delta = (tgt as i64 - r.word_idx as i64) as i32;
+                    words[r.word_idx as usize] = enc_bl(delta);
+                }
+            }
+        }
+        while (words.len() & 3) != 0 {
+            words.push(enc_nop());
+        }
+        let code_bytes = words.len() * 4;
+        let ro_off = align_up(code_bytes, 16);
+        let raw_bytes = (ro_off + rodata.len()).max(16);
+        let byte_len = align_up(raw_bytes, PAGE_SIZE);
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                byte_len,
+                libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(format!(
+                "MAP_JIT mmap({byte_len}) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // Patch `RELOC_RODATA_ADRP_ADD` against the live mmap base address!
+        let base_va = ptr as u64;
+        for r in &code.relocs {
+            if r.kind == RELOC_RODATA_ADRP_ADD {
+                let pc = base_va + (r.word_idx as u64) * 4;
+                let tgt_va = base_va + (ro_off as u64) + (r.target_id as u64);
+                let page_delta = (((tgt_va & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+                let page_off = (tgt_va & 0xfff) as u32;
+                let rd = words[r.word_idx as usize] & 31;
+                words[r.word_idx as usize] = enc_adrp(rd, page_delta as i32);
+                words[r.word_idx as usize + 1] = enc_add_imm(rd, rd, page_off);
+            }
+        }
+        unsafe {
+            pthread_jit_write_protect_np(0);
+            std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, ptr as *mut u8, code_bytes);
+            if !rodata.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    rodata.as_ptr(),
+                    (ptr as *mut u8).add(ro_off),
+                    rodata.len(),
+                );
+            }
+            pthread_jit_write_protect_np(1);
+            sys_icache_invalidate(ptr, code_bytes);
         }
         Ok(Self {
             ptr: ptr as *mut u8,
@@ -895,6 +990,546 @@ pub fn build_macho_arm64_dynamic_image(
         MachoEmitStats {
             total_bytes: total_file_size,
             code_bytes: code_words.len() * 4 + stub_words_len * 4,
+            num_cs_pages: n_code_slots,
+            layout_ms,
+            sign_ms,
+            write_ms: 0.0,
+        },
+    )
+}
+
+/// Build a COMPLETE, self-contained, PIE-clean, kernel-executable Apple Silicon ARM64 Mach-O
+/// executable from a compiled `CodeSlab` + `.rodata` pool!
+///
+/// Includes:
+/// - `_start` saving `(argc, argv)` into `__DATA`, invoking `main`, and calling `_exit(x0)`
+/// - Full built-in AArch64 runtime (`rt_emit.rs`: Perceus heap, `ByteBuf`, FNV-1a, POSIX file I/O,
+///   `argc`/`argv`, Apple `CC_SHA256`, monotonic timer, `pthread` worker pool)
+/// - `LC_DYLD_CHAINED_FIXUPS` dynamic binding to `/usr/lib/libSystem.B.dylib` ONLY (zero extra `.dylib`s!)
+/// - Parallel hardware `CC_SHA256` ad-hoc `LC_CODE_SIGNATURE`
+pub fn build_standalone_macho_arm64(
+    code: &CodeSlab,
+    rodata: &[u8],
+    entry_fn_word_offset: u32,
+    ident: &str,
+) -> (MachoImage, MachoEmitStats) {
+    let t0 = Instant::now();
+    let mut imports = DynamicImportTable::with_default_libc();
+    imports.rodata = rodata.to_vec();
+    let exit_sym = imports.add_import("exit", 1);
+    let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports);
+
+    // ── Assemble combined `__text`: [_start (16 words)] + [user code] + [runtime] ──
+    const START_WORDS: usize = 16;
+    let user_base = START_WORDS;
+    let mut text_words = Vec::with_capacity(START_WORDS + code.words.len() + rt.words.len() + 8);
+    let mut extra_relocs: Vec<CodeReloc> = Vec::with_capacity(rt.relocs.len() + 4);
+
+    // `_start`:
+    //   adrp x9, __DATA; add x9, x9, #0
+    //   str x0, [x9, #0]   ; g_argc = argc
+    //   str x1, [x9, #8]   ; g_argv = argv
+    //   bl <entry_fn>
+    //   bl <_exit stub>
+    //   ret
+    text_words.push(enc_adrp(9, 0));
+    text_words.push(enc_add_imm(9, 9, 0));
+    extra_relocs.push(CodeReloc {
+        word_idx: 0,
+        target_id: crate::rt_emit::DATA_OFF_ARGC,
+        kind: RELOC_DATA_ADRP_ADD,
+    });
+    text_words.push(enc_str_uoff(0, 9, 0));
+    text_words.push(enc_str_uoff(1, 9, 8));
+    let call_main_w = text_words.len();
+    let main_delta = ((user_base as i64 + entry_fn_word_offset as i64) - call_main_w as i64) as i32;
+    text_words.push(enc_bl(main_delta));
+    let call_exit_w = text_words.len() as u32;
+    text_words.push(enc_bl(0));
+    extra_relocs.push(CodeReloc {
+        word_idx: call_exit_w,
+        target_id: exit_sym,
+        kind: RELOC_BL26_EXTERN,
+    });
+    text_words.push(enc_ret());
+    while text_words.len() < START_WORDS {
+        text_words.push(enc_nop());
+    }
+
+    text_words.extend_from_slice(&code.words);
+    while (text_words.len() & 3) != 0 {
+        text_words.push(enc_nop());
+    }
+    let rt_base = text_words.len();
+    text_words.extend_from_slice(&rt.words);
+    while (text_words.len() & 3) != 0 {
+        text_words.push(enc_nop());
+    }
+
+    // ── Compute exact 5-segment Mach-O layout ──
+    // Seg 0: __PAGEZERO
+    // Seg 1: __TEXT (__text, __stubs, __const)
+    // Seg 2: __DATA_CONST (__got) — bound via LC_DYLD_CHAINED_FIXUPS
+    // Seg 3: __DATA (__data) — writable 16 KiB page for g_argc / g_argv
+    // Seg 4: __LINKEDIT (fixups, exports, codesig)
+    let n_imports = imports.imports.len();
+    let n_libs = imports.libs.len();
+    let stub_words_len = n_imports * 3;
+
+    let seg_pagezero_sz = 72usize;
+    let seg_text_sz = 72 + 80 * 3;
+    let seg_data_const_sz = 72 + 80;
+    let seg_data_sz = 72 + 80;
+    let seg_linkedit_sz = 72usize;
+    let lc_fixups_sz = 16usize;
+    let lc_exports_sz = 16usize;
+    let lc_dylinker_path = b"/usr/lib/dyld\0";
+    let lc_dylinker_sz = align_up(12 + lc_dylinker_path.len(), 8);
+    let lc_build_sz = 24usize;
+    let lc_main_sz = 24usize;
+    let mut lc_dylibs_sz = 0usize;
+    for lib in &imports.libs {
+        lc_dylibs_sz += align_up(24 + lib.len() + 1, 8);
+    }
+    let lc_codesig_sz = 16usize;
+
+    let ncmds = (11 + n_libs) as u32;
+    let sizeofcmds = (seg_pagezero_sz
+        + seg_text_sz
+        + seg_data_const_sz
+        + seg_data_sz
+        + seg_linkedit_sz
+        + lc_fixups_sz
+        + lc_exports_sz
+        + lc_dylinker_sz
+        + lc_build_sz
+        + lc_main_sz
+        + lc_dylibs_sz
+        + lc_codesig_sz) as u32;
+
+    let text_off = align_up(32 + sizeofcmds as usize, 16);
+    let stubs_off = text_off + text_words.len() * 4;
+    let rodata_off = align_up(stubs_off + stub_words_len * 4, 8);
+    let text_seg_size = align_up(rodata_off + imports.rodata.len().max(8), PAGE_SIZE);
+
+    let data_const_off = text_seg_size;
+    let data_const_vmaddr = TEXT_VMADDR + data_const_off as u64;
+    let got_size = (n_imports * 8).max(8);
+    let data_const_seg_size = PAGE_SIZE;
+
+    let data_off = data_const_off + data_const_seg_size;
+    let data_vmaddr = TEXT_VMADDR + data_off as u64;
+    let data_seg_size = PAGE_SIZE;
+
+    // ── Patch ALL relocations in `text_words` now that exact VM addresses are known! ──
+    let stubs_word_from_text = text_words.len(); // stubs immediately follow text_words!
+    // Build def_id -> word_offset map only if needed for >1 MiB FN_ADRP_ADD
+    let has_far_fn = code.relocs.iter().any(|r| r.kind == RELOC_FN_ADRP_ADD);
+    let mut def_to_word: Vec<u32> = Vec::new();
+    if has_far_fn {
+        let max_def = code.fns.iter().map(|f| f.def_id as usize).max().unwrap_or(0) + 1;
+        def_to_word.resize(max_def, u32::MAX);
+        for f in &code.fns {
+            def_to_word[f.def_id as usize] = f.word_offset;
+        }
+    }
+
+    for r in &code.relocs {
+        let w = user_base + r.word_idx as usize;
+        match r.kind {
+            RELOC_BL26_RT => {
+                if (r.target_id as usize) < RT_COUNT {
+                    let roff = rt.rt_offsets[r.target_id as usize];
+                    if roff != u32::MAX {
+                        let tgt = (rt_base + roff as usize) as i64;
+                        let delta = (tgt - w as i64) as i32;
+                        text_words[w] = enc_bl(delta);
+                    }
+                }
+            }
+            RELOC_RODATA_ADRP_ADD => {
+                let pc = TEXT_VMADDR + (text_off + w * 4) as u64;
+                let tgt_va = TEXT_VMADDR + (rodata_off + r.target_id as usize) as u64;
+                let page_delta = (((tgt_va & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+                let page_off = (tgt_va & 0xfff) as u32;
+                let rd = text_words[w] & 31;
+                text_words[w] = enc_adrp(rd, page_delta as i32);
+                text_words[w + 1] = enc_add_imm(rd, rd, page_off);
+            }
+            RELOC_FN_ADRP_ADD => {
+                // If already patched to `adr` within ±1 MiB, keep it; otherwise patch `adrp + add`!
+                if (r.target_id as usize) < def_to_word.len() {
+                    let tw = def_to_word[r.target_id as usize];
+                    if tw != u32::MAX {
+                        let tgt_w = user_base + tw as usize;
+                        let pc = TEXT_VMADDR + (text_off + w * 4) as u64;
+                        let tgt_va = TEXT_VMADDR + (text_off + tgt_w * 4) as u64;
+                        let page_delta = (((tgt_va & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+                        let page_off = (tgt_va & 0xfff) as u32;
+                        let rd = text_words[w + 1] & 31;
+                        text_words[w] = enc_adrp(rd, page_delta as i32);
+                        text_words[w + 1] = enc_add_imm(rd, rd, page_off);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for r in &rt.relocs {
+        let w = rt_base + r.word_idx as usize;
+        match r.kind {
+            RELOC_BL26_EXTERN => {
+                let tgt = (stubs_word_from_text + (r.target_id as usize) * 3) as i64;
+                let delta = (tgt - w as i64) as i32;
+                text_words[w] = enc_bl(delta);
+            }
+            RELOC_DATA_ADRP_ADD => {
+                let pc = TEXT_VMADDR + (text_off + w * 4) as u64;
+                let tgt_va = data_vmaddr + r.target_id as u64;
+                let page_delta = (((tgt_va & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+                let page_off = (tgt_va & 0xfff) as u32;
+                let rd = text_words[w] & 31;
+                text_words[w] = enc_adrp(rd, page_delta as i32);
+                text_words[w + 1] = enc_add_imm(rd, rd, page_off);
+            }
+            _ => {}
+        }
+    }
+
+    for r in &extra_relocs {
+        let w = r.word_idx as usize;
+        match r.kind {
+            RELOC_BL26_EXTERN => {
+                let tgt = (stubs_word_from_text + (r.target_id as usize) * 3) as i64;
+                let delta = (tgt - w as i64) as i32;
+                text_words[w] = enc_bl(delta);
+            }
+            RELOC_DATA_ADRP_ADD => {
+                let pc = TEXT_VMADDR + (text_off + w * 4) as u64;
+                let tgt_va = data_vmaddr + r.target_id as u64;
+                let page_delta = (((tgt_va & !0xfff) as i64) - ((pc & !0xfff) as i64)) >> 12;
+                let page_off = (tgt_va & 0xfff) as u32;
+                let rd = text_words[w] & 31;
+                text_words[w] = enc_adrp(rd, page_delta as i32);
+                text_words[w + 1] = enc_add_imm(rd, rd, page_off);
+            }
+            _ => {}
+        }
+    }
+
+    // ── Build `LC_DYLD_CHAINED_FIXUPS` (5 segments: __PAGEZERO, __TEXT, __DATA_CONST, __DATA, __LINKEDIT) ──
+    let mut fixups = Vec::with_capacity(256 + n_imports * 32);
+    fixups.resize(32, 0u8);
+    let starts_offset = 32u32;
+    let seg_starts_rel = 4 + 5 * 4; // seg_count(4) + 5 offsets(20) = 24
+    fixups.extend_from_slice(&5u32.to_le_bytes()); // seg_count = 5
+    fixups.extend_from_slice(&0u32.to_le_bytes()); // 0: __PAGEZERO
+    fixups.extend_from_slice(&0u32.to_le_bytes()); // 1: __TEXT
+    fixups.extend_from_slice(&(seg_starts_rel as u32).to_le_bytes()); // 2: __DATA_CONST
+    fixups.extend_from_slice(&0u32.to_le_bytes()); // 3: __DATA
+    fixups.extend_from_slice(&0u32.to_le_bytes()); // 4: __LINKEDIT
+
+    fixups.extend_from_slice(&24u32.to_le_bytes());
+    fixups.extend_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
+    fixups.extend_from_slice(&2u16.to_le_bytes()); // DYLD_CHAINED_PTR_64
+    fixups.extend_from_slice(&(data_const_off as u64).to_le_bytes());
+    fixups.extend_from_slice(&0u32.to_le_bytes());
+    let page_count: u16 = if n_imports > 0 { 1 } else { 0 };
+    fixups.extend_from_slice(&page_count.to_le_bytes());
+    fixups.extend_from_slice(&0u16.to_le_bytes());
+    while (fixups.len() & 3) != 0 {
+        fixups.push(0);
+    }
+    let imports_offset = fixups.len() as u32;
+
+    let mut sym_pool = vec![0u8];
+    for im in &imports.imports {
+        let name_off = sym_pool.len() as u32;
+        sym_pool.push(b'_');
+        sym_pool.extend_from_slice(im.c_name.as_bytes());
+        sym_pool.push(0);
+        let entry: u32 = ((name_off & 0x7f_ffff) << 9) | ((im.lib_ordinal as u32) & 0xff);
+        fixups.extend_from_slice(&entry.to_le_bytes());
+    }
+    let symbols_offset = fixups.len() as u32;
+    fixups.extend_from_slice(&sym_pool);
+    while (fixups.len() & 7) != 0 {
+        fixups.push(0);
+    }
+    put_u32_le(&mut fixups, 0, 0);
+    put_u32_le(&mut fixups, 4, starts_offset);
+    put_u32_le(&mut fixups, 8, imports_offset);
+    put_u32_le(&mut fixups, 12, symbols_offset);
+    put_u32_le(&mut fixups, 16, n_imports as u32);
+    put_u32_le(&mut fixups, 20, 1);
+    put_u32_le(&mut fixups, 24, 0);
+
+    let exports_trie = [0u8; 8];
+    let linkedit_off = data_off + data_seg_size;
+    let linkedit_vmaddr = TEXT_VMADDR + linkedit_off as u64;
+    let fixups_off = linkedit_off;
+    let exports_off = fixups_off + fixups.len();
+    let codesig_off = align_up(exports_off + exports_trie.len(), 16);
+
+    let ident_bytes = ident.as_bytes();
+    let n_code_slots = (codesig_off + CS_PAGE_SIZE - 1) / CS_PAGE_SIZE;
+    let cd_ident_off: usize = 88;
+    let cd_hash_off = cd_ident_off + ident_bytes.len() + 1;
+    let cd_len = cd_hash_off + n_code_slots * 32;
+    let superblob_len = 12 + 8 + cd_len;
+    let total_file_size = align_up(codesig_off + superblob_len, 16);
+    let linkedit_file_size = total_file_size - linkedit_off;
+    let linkedit_vm_size = align_up(linkedit_file_size, PAGE_SIZE);
+
+    let mut slab = crate::slab::MmapSlab::alloc_zeroed_pages(total_file_size)
+        .expect("mmap standalone Mach-O");
+    let img = unsafe { std::slice::from_raw_parts_mut(slab.as_mut_ptr(), total_file_size) };
+
+    // ── mach_header_64 ──
+    put_u32_le(img, 0, MH_MAGIC_64);
+    put_u32_le(img, 4, CPU_TYPE_ARM64);
+    put_u32_le(img, 8, 0);
+    put_u32_le(img, 12, MH_EXECUTE);
+    put_u32_le(img, 16, ncmds);
+    put_u32_le(img, 20, sizeofcmds);
+    put_u32_le(img, 24, MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE);
+    put_u32_le(img, 28, 0);
+
+    let mut cur = 32usize;
+
+    // 1. __PAGEZERO
+    put_u32_le(img, cur, LC_SEGMENT_64);
+    put_u32_le(img, cur + 4, seg_pagezero_sz as u32);
+    put_fixed_str16(img, cur + 8, b"__PAGEZERO");
+    put_u64_le(img, cur + 24, 0);
+    put_u64_le(img, cur + 32, TEXT_VMADDR);
+    cur += seg_pagezero_sz;
+
+    // 2. __TEXT (__text, __stubs, __const)
+    put_u32_le(img, cur, LC_SEGMENT_64);
+    put_u32_le(img, cur + 4, seg_text_sz as u32);
+    put_fixed_str16(img, cur + 8, b"__TEXT");
+    put_u64_le(img, cur + 24, TEXT_VMADDR);
+    put_u64_le(img, cur + 32, text_seg_size as u64);
+    put_u64_le(img, cur + 40, 0);
+    put_u64_le(img, cur + 48, text_seg_size as u64);
+    put_u32_le(img, cur + 56, VM_PROT_READ | VM_PROT_EXEC);
+    put_u32_le(img, cur + 60, VM_PROT_READ | VM_PROT_EXEC);
+    put_u32_le(img, cur + 64, 3);
+    let mut s = cur + 72;
+    put_fixed_str16(img, s, b"__text");
+    put_fixed_str16(img, s + 16, b"__TEXT");
+    put_u64_le(img, s + 32, TEXT_VMADDR + text_off as u64);
+    put_u64_le(img, s + 40, (text_words.len() * 4) as u64);
+    put_u32_le(img, s + 48, text_off as u32);
+    put_u32_le(img, s + 52, 2);
+    put_u32_le(img, s + 64, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+    s += 80;
+    put_fixed_str16(img, s, b"__stubs");
+    put_fixed_str16(img, s + 16, b"__TEXT");
+    put_u64_le(img, s + 32, TEXT_VMADDR + stubs_off as u64);
+    put_u64_le(img, s + 40, (stub_words_len * 4) as u64);
+    put_u32_le(img, s + 48, stubs_off as u32);
+    put_u32_le(img, s + 52, 2);
+    put_u32_le(img, s + 64, S_SYMBOL_STUBS | S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+    put_u32_le(img, s + 72, 12);
+    s += 80;
+    put_fixed_str16(img, s, b"__const");
+    put_fixed_str16(img, s + 16, b"__TEXT");
+    put_u64_le(img, s + 32, TEXT_VMADDR + rodata_off as u64);
+    put_u64_le(img, s + 40, imports.rodata.len() as u64);
+    put_u32_le(img, s + 48, rodata_off as u32);
+    put_u32_le(img, s + 52, 3);
+    cur += seg_text_sz;
+
+    // 3. __DATA_CONST (__got)
+    put_u32_le(img, cur, LC_SEGMENT_64);
+    put_u32_le(img, cur + 4, seg_data_const_sz as u32);
+    put_fixed_str16(img, cur + 8, b"__DATA_CONST");
+    put_u64_le(img, cur + 24, data_const_vmaddr);
+    put_u64_le(img, cur + 32, data_const_seg_size as u64);
+    put_u64_le(img, cur + 40, data_const_off as u64);
+    put_u64_le(img, cur + 48, data_const_seg_size as u64);
+    put_u32_le(img, cur + 56, VM_PROT_READ | VM_PROT_WRITE);
+    put_u32_le(img, cur + 60, VM_PROT_READ | VM_PROT_WRITE);
+    put_u32_le(img, cur + 64, 1);
+    put_u32_le(img, cur + 68, SG_READ_ONLY);
+    let gs = cur + 72;
+    put_fixed_str16(img, gs, b"__got");
+    put_fixed_str16(img, gs + 16, b"__DATA_CONST");
+    put_u64_le(img, gs + 32, data_const_vmaddr);
+    put_u64_le(img, gs + 40, got_size as u64);
+    put_u32_le(img, gs + 48, data_const_off as u32);
+    put_u32_le(img, gs + 52, 3);
+    put_u32_le(img, gs + 64, S_NON_LAZY_SYMBOL_POINTERS);
+    cur += seg_data_const_sz;
+
+    // 4. __DATA (__data — writable globals for g_argc / g_argv)
+    put_u32_le(img, cur, LC_SEGMENT_64);
+    put_u32_le(img, cur + 4, seg_data_sz as u32);
+    put_fixed_str16(img, cur + 8, b"__DATA");
+    put_u64_le(img, cur + 24, data_vmaddr);
+    put_u64_le(img, cur + 32, data_seg_size as u64);
+    put_u64_le(img, cur + 40, data_off as u64);
+    put_u64_le(img, cur + 48, data_seg_size as u64);
+    put_u32_le(img, cur + 56, VM_PROT_READ | VM_PROT_WRITE);
+    put_u32_le(img, cur + 60, VM_PROT_READ | VM_PROT_WRITE);
+    put_u32_le(img, cur + 64, 1);
+    let ds = cur + 72;
+    put_fixed_str16(img, ds, b"__data");
+    put_fixed_str16(img, ds + 16, b"__DATA");
+    put_u64_le(img, ds + 32, data_vmaddr);
+    put_u64_le(img, ds + 40, 64);
+    put_u32_le(img, ds + 48, data_off as u32);
+    put_u32_le(img, ds + 52, 3);
+    cur += seg_data_sz;
+
+    // 5. __LINKEDIT
+    put_u32_le(img, cur, LC_SEGMENT_64);
+    put_u32_le(img, cur + 4, seg_linkedit_sz as u32);
+    put_fixed_str16(img, cur + 8, b"__LINKEDIT");
+    put_u64_le(img, cur + 24, linkedit_vmaddr);
+    put_u64_le(img, cur + 32, linkedit_vm_size as u64);
+    put_u64_le(img, cur + 40, linkedit_off as u64);
+    put_u64_le(img, cur + 48, linkedit_file_size as u64);
+    put_u32_le(img, cur + 56, VM_PROT_READ);
+    put_u32_le(img, cur + 60, VM_PROT_READ);
+    cur += seg_linkedit_sz;
+
+    // 6. LC_DYLD_CHAINED_FIXUPS
+    put_u32_le(img, cur, LC_DYLD_CHAINED_FIXUPS);
+    put_u32_le(img, cur + 4, lc_fixups_sz as u32);
+    put_u32_le(img, cur + 8, fixups_off as u32);
+    put_u32_le(img, cur + 12, fixups.len() as u32);
+    cur += lc_fixups_sz;
+
+    // 7. LC_DYLD_EXPORTS_TRIE
+    put_u32_le(img, cur, LC_DYLD_EXPORTS_TRIE);
+    put_u32_le(img, cur + 4, lc_exports_sz as u32);
+    put_u32_le(img, cur + 8, exports_off as u32);
+    put_u32_le(img, cur + 12, exports_trie.len() as u32);
+    cur += lc_exports_sz;
+
+    // 8. LC_LOAD_DYLINKER
+    put_u32_le(img, cur, LC_LOAD_DYLINKER);
+    put_u32_le(img, cur + 4, lc_dylinker_sz as u32);
+    put_u32_le(img, cur + 8, 12);
+    img[cur + 12..cur + 12 + lc_dylinker_path.len()].copy_from_slice(lc_dylinker_path);
+    cur += lc_dylinker_sz;
+
+    // 9. LC_BUILD_VERSION (macOS 14.0)
+    put_u32_le(img, cur, LC_BUILD_VERSION);
+    put_u32_le(img, cur + 4, lc_build_sz as u32);
+    put_u32_le(img, cur + 8, 1);
+    put_u32_le(img, cur + 12, 0x000e_0000);
+    put_u32_le(img, cur + 16, 0x000e_0000);
+    put_u32_le(img, cur + 20, 0);
+    cur += lc_build_sz;
+
+    // 10. LC_MAIN -> `_start` at `text_off`
+    put_u32_le(img, cur, LC_MAIN);
+    put_u32_le(img, cur + 4, lc_main_sz as u32);
+    put_u64_le(img, cur + 8, text_off as u64);
+    put_u64_le(img, cur + 16, 0);
+    cur += lc_main_sz;
+
+    // 11..: LC_LOAD_DYLIB
+    for lib in &imports.libs {
+        let cmd_sz = align_up(24 + lib.len() + 1, 8);
+        put_u32_le(img, cur, LC_LOAD_DYLIB);
+        put_u32_le(img, cur + 4, cmd_sz as u32);
+        put_u32_le(img, cur + 8, 24);
+        put_u32_le(img, cur + 12, 2);
+        put_u32_le(img, cur + 16, 0x0001_0000);
+        put_u32_le(img, cur + 20, 0x0001_0000);
+        img[cur + 24..cur + 24 + lib.len()].copy_from_slice(lib.as_bytes());
+        cur += cmd_sz;
+    }
+
+    // Last: LC_CODE_SIGNATURE
+    put_u32_le(img, cur, LC_CODE_SIGNATURE);
+    put_u32_le(img, cur + 4, lc_codesig_sz as u32);
+    put_u32_le(img, cur + 8, codesig_off as u32);
+    put_u32_le(img, cur + 12, superblob_len as u32);
+
+    // ── Copy __text, emit __stubs, copy __const (.rodata), write __got + __LINKEDIT ──
+    let code_bytes_slice = unsafe {
+        std::slice::from_raw_parts(text_words.as_ptr() as *const u8, text_words.len() * 4)
+    };
+    img[text_off..text_off + code_bytes_slice.len()].copy_from_slice(code_bytes_slice);
+
+    for i in 0..n_imports {
+        let stub_file_off = stubs_off + i * 12;
+        let stub_pc = TEXT_VMADDR + stub_file_off as u64;
+        let got_va = data_const_vmaddr + (i * 8) as u64;
+        let page_delta = (((got_va & !0xfff) as i64) - ((stub_pc & !0xfff) as i64)) >> 12;
+        let page_off = (got_va & 0xfff) as u32;
+        put_u32_le(img, stub_file_off, enc_adrp(16, page_delta as i32));
+        put_u32_le(img, stub_file_off + 4, enc_ldr_uoff(16, 16, page_off));
+        put_u32_le(img, stub_file_off + 8, enc_br(16));
+
+        let next_stride: u64 = if i + 1 < n_imports { 2 } else { 0 };
+        let bind_word: u64 = (1u64 << 63) | (next_stride << 51) | (i as u64);
+        put_u64_le(img, data_const_off + i * 8, bind_word);
+    }
+
+    if !imports.rodata.is_empty() {
+        img[rodata_off..rodata_off + imports.rodata.len()].copy_from_slice(&imports.rodata);
+    }
+    img[fixups_off..fixups_off + fixups.len()].copy_from_slice(&fixups);
+    img[exports_off..exports_off + exports_trie.len()].copy_from_slice(&exports_trie);
+    let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // ── Parallel hardware `CC_SHA256` `LC_CODE_SIGNATURE` ──
+    let t_sign = Instant::now();
+    put_u32_be(img, codesig_off, CSMAGIC_EMBEDDED_SIGNATURE);
+    put_u32_be(img, codesig_off + 4, superblob_len as u32);
+    put_u32_be(img, codesig_off + 8, 1);
+    put_u32_be(img, codesig_off + 12, CSSLOT_CODEDIRECTORY);
+    put_u32_be(img, codesig_off + 16, 20);
+    let cd = codesig_off + 20;
+    put_u32_be(img, cd, CSMAGIC_CODEDIRECTORY);
+    put_u32_be(img, cd + 4, cd_len as u32);
+    put_u32_be(img, cd + 8, 0x0002_0400);
+    put_u32_be(img, cd + 12, CS_ADHOC | CS_LINKER_SIGNED);
+    put_u32_be(img, cd + 16, cd_hash_off as u32);
+    put_u32_be(img, cd + 20, cd_ident_off as u32);
+    put_u32_be(img, cd + 24, 0);
+    put_u32_be(img, cd + 28, n_code_slots as u32);
+    put_u32_be(img, cd + 32, codesig_off as u32);
+    img[cd + 36] = 32;
+    img[cd + 37] = 2;
+    img[cd + 38] = 0;
+    img[cd + 39] = 12;
+    put_u64_be(img, cd + 64, 0);
+    put_u64_be(img, cd + 72, text_seg_size as u64);
+    put_u64_be(img, cd + 80, CS_EXECSEG_MAIN_BINARY);
+    img[cd + cd_ident_off..cd + cd_ident_off + ident_bytes.len()].copy_from_slice(ident_bytes);
+    img[cd + cd_ident_off + ident_bytes.len()] = 0;
+
+    let h_base = cd + cd_hash_off;
+    let img_ptr = img.as_mut_ptr() as usize;
+    (0..n_code_slots).into_par_iter().for_each(|slot| {
+        let p_start = slot * CS_PAGE_SIZE;
+        let p_end = (p_start + CS_PAGE_SIZE).min(codesig_off);
+        unsafe {
+            let page = std::slice::from_raw_parts((img_ptr as *const u8).add(p_start), p_end - p_start);
+            let digest = sha256_hardware(page);
+            std::ptr::copy_nonoverlapping(
+                digest.as_ptr(),
+                (img_ptr as *mut u8).add(h_base + slot * 32),
+                32,
+            );
+        }
+    });
+    let sign_ms = t_sign.elapsed().as_secs_f64() * 1000.0;
+
+    (
+        MachoImage { slab, len: total_file_size },
+        MachoEmitStats {
+            total_bytes: total_file_size,
+            code_bytes: text_words.len() * 4 + stub_words_len * 4,
             num_cs_pages: n_code_slots,
             layout_ms,
             sign_ms,

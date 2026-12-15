@@ -160,11 +160,341 @@ pub unsafe extern "C" fn stage4_rc_drop(ptr: *mut u8) {
 // Built-in Runtime & Dynamic Import Symbol Table + `.rodata` String Pool
 // ═══════════════════════════════════════════════════════════════════════════
 
+use crate::parser::fnv1a;
+
 pub const RT_SYM_ALLOC_CTOR: u32 = 0;
 pub const RT_SYM_ALLOC_CLOSURE: u32 = 1;
 pub const RT_SYM_LOAD_TAG: u32 = 2;
 pub const RT_SYM_RC_DUP: u32 = 3;
 pub const RT_SYM_RC_DROP: u32 = 4;
+
+// ── Built-in Stage 4 Runtime Helper IDs (`IR_CALL_RT`) ──────────────────────
+// Emitted directly into standalone Mach-O / ELF64 binaries (`rt_emit.rs`) AND
+// bound identically in-process for `MAP_JIT` execution!
+pub const RT_ALLOC_CTOR: u16 = 0;      // (size_bytes, tag, ptr_mask) -> ptr
+pub const RT_ALLOC_CLOSURE: u16 = 1;   // (fn_ptr, arity, env_words, mask) -> ptr
+pub const RT_RC_DUP: u16 = 2;          // (ptr) -> 0
+pub const RT_RC_DROP: u16 = 3;         // (ptr) -> 0
+pub const RT_BUF_NEW: u16 = 4;         // (cap_bytes) -> buf_ptr
+pub const RT_BUF_LEN: u16 = 5;         // (buf) -> u64
+pub const RT_BUF_DATA: u16 = 6;        // (buf) -> raw_ptr
+pub const RT_BUF_PUSH_U8: u16 = 7;     // (buf, val) -> buf
+pub const RT_BUF_PUSH_U16: u16 = 8;    // (buf, val) -> buf
+pub const RT_BUF_PUSH_U32: u16 = 9;    // (buf, val) -> buf
+pub const RT_BUF_PUSH_U64: u16 = 10;   // (buf, val) -> buf
+pub const RT_BUF_PUSH_U32_BE: u16 = 11;// (buf, val) -> buf
+pub const RT_BUF_PUSH_U64_BE: u16 = 12;// (buf, val) -> buf
+pub const RT_BUF_PUSH_ZEROS: u16 = 13; // (buf, count) -> buf
+pub const RT_BUF_PUSH_BUF: u16 = 14;   // (dst, src, off, len) -> dst
+pub const RT_BUF_GET_U8: u16 = 15;     // (buf, off) -> u64
+pub const RT_BUF_GET_U32: u16 = 16;    // (buf, off) -> u64
+pub const RT_BUF_GET_U64: u16 = 17;    // (buf, off) -> u64
+pub const RT_BUF_SET_U8: u16 = 18;     // (buf, off, val) -> buf
+pub const RT_BUF_SET_U32: u16 = 19;    // (buf, off, val) -> buf
+pub const RT_BUF_SET_U64: u16 = 20;    // (buf, off, val) -> buf
+pub const RT_BUF_SET_U32_BE: u16 = 21; // (buf, off, val) -> buf
+pub const RT_BUF_FREE: u16 = 22;       // (buf) -> 0
+pub const RT_BUF_EQ: u16 = 23;         // (a, b) -> bool (0/1)
+pub const RT_BUF_SLICE_EQ: u16 = 24;   // (a, off, len, b) -> bool (0/1)
+pub const RT_BUF_FNV1A: u16 = 25;      // (buf, off, len) -> u64
+pub const RT_STR_TO_BUF: u16 = 26;     // (rodata_str) -> buf (zero-copy view)
+pub const RT_BUF_PUSH_STR: u16 = 27;   // (buf, rodata_str) -> buf
+pub const RT_CLI_ARGC: u16 = 28;       // () -> u64
+pub const RT_CLI_ARGV: u16 = 29;       // (idx) -> buf
+pub const RT_FS_READ_FILE: u16 = 30;   // (path_buf) -> buf (0 on error)
+pub const RT_FS_WRITE_FILE: u16 = 31;  // (path_buf, data_buf) -> i64 (0=ok)
+pub const RT_FS_WRITE_EXEC: u16 = 32;  // (path_buf, data_buf) -> i64 (0=ok, 0755 atomic)
+pub const RT_IO_PRINT_BUF: u16 = 33;   // (buf) -> i64
+pub const RT_IO_EPRINT_BUF: u16 = 34;  // (buf) -> i64
+pub const RT_IO_PRINT_INT: u16 = 35;   // (val) -> i64
+pub const RT_SHA256_PAGE: u16 = 36;    // (src_buf, off, len, dst_buf, dst_off) -> i64
+pub const RT_TIME_NOW_NS: u16 = 37;    // () -> u64
+pub const RT_PAR_FOR: u16 = 38;        // (n_threads, fn_ptr, ctx_ptr) -> i64
+pub const RT_SYS_EXIT: u16 = 39;       // (code) -> noreturn
+pub const RT_BUF_SET_LEN: u16 = 40;    // (buf, new_len) -> buf
+pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
+pub const RT_COUNT: usize = 42;
+
+/// Look up a built-in low-level Stage 4 runtime intrinsic by its FNV-1a name hash.
+/// Returns `(rt_id, arity)`.
+#[inline]
+pub fn lookup_rt_intrinsic(h: u64) -> Option<(u16, u8)> {
+    const H_BUF_NEW: u64 = fnv1a(b"buf-new");
+    const H_BUF_LEN: u64 = fnv1a(b"buf-len");
+    const H_BUF_DATA: u64 = fnv1a(b"buf-data");
+    const H_BUF_PUSH_U8: u64 = fnv1a(b"buf-push-u8");
+    const H_BUF_PUSH_U16: u64 = fnv1a(b"buf-push-u16");
+    const H_BUF_PUSH_U32: u64 = fnv1a(b"buf-push-u32");
+    const H_BUF_PUSH_U64: u64 = fnv1a(b"buf-push-u64");
+    const H_BUF_PUSH_U32_BE: u64 = fnv1a(b"buf-push-u32-be");
+    const H_BUF_PUSH_U64_BE: u64 = fnv1a(b"buf-push-u64-be");
+    const H_BUF_PUSH_ZEROS: u64 = fnv1a(b"buf-push-zeros");
+    const H_BUF_PUSH_BUF: u64 = fnv1a(b"buf-push-buf");
+    const H_BUF_GET_U8: u64 = fnv1a(b"buf-get-u8");
+    const H_BUF_GET_U32: u64 = fnv1a(b"buf-get-u32");
+    const H_BUF_GET_U64: u64 = fnv1a(b"buf-get-u64");
+    const H_BUF_SET_U8: u64 = fnv1a(b"buf-set-u8");
+    const H_BUF_SET_U32: u64 = fnv1a(b"buf-set-u32");
+    const H_BUF_SET_U64: u64 = fnv1a(b"buf-set-u64");
+    const H_BUF_SET_U32_BE: u64 = fnv1a(b"buf-set-u32-be");
+    const H_BUF_FREE: u64 = fnv1a(b"buf-free");
+    const H_BUF_EQ: u64 = fnv1a(b"buf-eq");
+    const H_BUF_SLICE_EQ: u64 = fnv1a(b"buf-slice-eq");
+    const H_BUF_FNV1A: u64 = fnv1a(b"buf-fnv1a");
+    const H_STR_TO_BUF: u64 = fnv1a(b"str-to-buf");
+    const H_BUF_PUSH_STR: u64 = fnv1a(b"buf-push-str");
+    const H_CLI_ARGC: u64 = fnv1a(b"cli-argc");
+    const H_CLI_ARGV: u64 = fnv1a(b"cli-argv");
+    const H_FS_READ_FILE: u64 = fnv1a(b"fs-read-file");
+    const H_FS_WRITE_FILE: u64 = fnv1a(b"fs-write-file");
+    const H_FS_WRITE_EXEC: u64 = fnv1a(b"fs-write-exec");
+    const H_IO_PRINT_BUF: u64 = fnv1a(b"io-print-buf");
+    const H_IO_EPRINT_BUF: u64 = fnv1a(b"io-eprint-buf");
+    const H_IO_PRINT_INT: u64 = fnv1a(b"io-print-int");
+    const H_SHA256_PAGE: u64 = fnv1a(b"crypto-sha256-page");
+    const H_TIME_NOW_NS: u64 = fnv1a(b"time-now-ns");
+    const H_PAR_FOR: u64 = fnv1a(b"par-for");
+    const H_SYS_EXIT: u64 = fnv1a(b"sys-exit");
+    const H_BUF_SET_LEN: u64 = fnv1a(b"buf-set-len");
+    const H_BUF_RESIZE_ZERO: u64 = fnv1a(b"buf-resize-zero");
+
+    match h {
+        H_BUF_NEW => Some((RT_BUF_NEW, 1)),
+        H_BUF_LEN => Some((RT_BUF_LEN, 1)),
+        H_BUF_DATA => Some((RT_BUF_DATA, 1)),
+        H_BUF_PUSH_U8 => Some((RT_BUF_PUSH_U8, 2)),
+        H_BUF_PUSH_U16 => Some((RT_BUF_PUSH_U16, 2)),
+        H_BUF_PUSH_U32 => Some((RT_BUF_PUSH_U32, 2)),
+        H_BUF_PUSH_U64 => Some((RT_BUF_PUSH_U64, 2)),
+        H_BUF_PUSH_U32_BE => Some((RT_BUF_PUSH_U32_BE, 2)),
+        H_BUF_PUSH_U64_BE => Some((RT_BUF_PUSH_U64_BE, 2)),
+        H_BUF_PUSH_ZEROS => Some((RT_BUF_PUSH_ZEROS, 2)),
+        H_BUF_PUSH_BUF => Some((RT_BUF_PUSH_BUF, 4)),
+        H_BUF_GET_U8 => Some((RT_BUF_GET_U8, 2)),
+        H_BUF_GET_U32 => Some((RT_BUF_GET_U32, 2)),
+        H_BUF_GET_U64 => Some((RT_BUF_GET_U64, 2)),
+        H_BUF_SET_U8 => Some((RT_BUF_SET_U8, 3)),
+        H_BUF_SET_U32 => Some((RT_BUF_SET_U32, 3)),
+        H_BUF_SET_U64 => Some((RT_BUF_SET_U64, 3)),
+        H_BUF_SET_U32_BE => Some((RT_BUF_SET_U32_BE, 3)),
+        H_BUF_FREE => Some((RT_BUF_FREE, 1)),
+        H_BUF_EQ => Some((RT_BUF_EQ, 2)),
+        H_BUF_SLICE_EQ => Some((RT_BUF_SLICE_EQ, 4)),
+        H_BUF_FNV1A => Some((RT_BUF_FNV1A, 3)),
+        H_STR_TO_BUF => Some((RT_STR_TO_BUF, 1)),
+        H_BUF_PUSH_STR => Some((RT_BUF_PUSH_STR, 2)),
+        H_CLI_ARGC => Some((RT_CLI_ARGC, 0)),
+        H_CLI_ARGV => Some((RT_CLI_ARGV, 1)),
+        H_FS_READ_FILE => Some((RT_FS_READ_FILE, 1)),
+        H_FS_WRITE_FILE => Some((RT_FS_WRITE_FILE, 2)),
+        H_FS_WRITE_EXEC => Some((RT_FS_WRITE_EXEC, 2)),
+        H_IO_PRINT_BUF => Some((RT_IO_PRINT_BUF, 1)),
+        H_IO_EPRINT_BUF => Some((RT_IO_EPRINT_BUF, 1)),
+        H_IO_PRINT_INT => Some((RT_IO_PRINT_INT, 1)),
+        H_SHA256_PAGE => Some((RT_SHA256_PAGE, 5)),
+        H_TIME_NOW_NS => Some((RT_TIME_NOW_NS, 0)),
+        H_PAR_FOR => Some((RT_PAR_FOR, 3)),
+        H_SYS_EXIT => Some((RT_SYS_EXIT, 1)),
+        H_BUF_SET_LEN => Some((RT_BUF_SET_LEN, 2)),
+        H_BUF_RESIZE_ZERO => Some((RT_BUF_RESIZE_ZERO, 2)),
+        _ => None,
+    }
+}
+
+/// Look up a built-in scalar/bitwise primitive function by FNV-1a name hash.
+/// Returns `(prim_opcode, arity)` (arity 1 = unary, 2 = binary).
+#[inline]
+pub fn lookup_prim_fn(h: u64) -> Option<(u16, u8)> {
+    use crate::core_slab::*;
+    const H_WADD: u64 = fnv1a(b"wrapping-add-u64");
+    const H_WSUB: u64 = fnv1a(b"wrapping-sub-u64");
+    const H_WMUL: u64 = fnv1a(b"wrapping-mul-u64");
+    const H_WADD32: u64 = fnv1a(b"wrapping-add-u32");
+    const H_WSUB32: u64 = fnv1a(b"wrapping-sub-u32");
+    const H_BAND: u64 = fnv1a(b"band-u64");
+    const H_BIT_AND: u64 = fnv1a(b"bit-and-u64");
+    const H_BAND32: u64 = fnv1a(b"band-u32");
+    const H_BOR: u64 = fnv1a(b"bor-u64");
+    const H_BIT_OR: u64 = fnv1a(b"bit-or-u64");
+    const H_BOR32: u64 = fnv1a(b"bor-u32");
+    const H_BXOR: u64 = fnv1a(b"bxor-u64");
+    const H_BIT_XOR: u64 = fnv1a(b"bit-xor-u64");
+    const H_SHL: u64 = fnv1a(b"shl-u64");
+    const H_SHL32: u64 = fnv1a(b"shl-u32");
+    const H_SHR: u64 = fnv1a(b"shr-u64");
+    const H_SHR32: u64 = fnv1a(b"shr-u32");
+    const H_LT_U64: u64 = fnv1a(b"lt-u64");
+    const H_LE_U64: u64 = fnv1a(b"le-u64");
+    const H_GT_U64: u64 = fnv1a(b"gt-u64");
+    const H_GE_U64: u64 = fnv1a(b"ge-u64");
+    const H_EQ_U64: u64 = fnv1a(b"eq-u64");
+    const H_NE_U64: u64 = fnv1a(b"ne-u64");
+    const H_DIV_U64: u64 = fnv1a(b"div-u64");
+    const H_MOD_U64: u64 = fnv1a(b"mod-u64");
+    const H_NOT: u64 = fnv1a(b"not");
+    const H_BNOT: u64 = fnv1a(b"bnot-u64");
+
+    match h {
+        H_WADD | H_WADD32 => Some((PRIM_ADD, 2)),
+        H_WSUB | H_WSUB32 => Some((PRIM_SUB, 2)),
+        H_WMUL => Some((PRIM_MUL, 2)),
+        H_BAND | H_BIT_AND | H_BAND32 => Some((PRIM_BIT_AND, 2)),
+        H_BOR | H_BIT_OR | H_BOR32 => Some((PRIM_BIT_OR, 2)),
+        H_BXOR | H_BIT_XOR => Some((PRIM_BIT_XOR, 2)),
+        H_SHL | H_SHL32 => Some((PRIM_SHL, 2)),
+        H_SHR | H_SHR32 => Some((PRIM_SHR, 2)),
+        H_LT_U64 => Some((PRIM_ULT, 2)),
+        H_LE_U64 => Some((PRIM_ULE, 2)),
+        H_GT_U64 => Some((PRIM_UGT, 2)),
+        H_GE_U64 => Some((PRIM_UGE, 2)),
+        H_EQ_U64 => Some((PRIM_EQ, 2)),
+        H_NE_U64 => Some((PRIM_NEQ, 2)),
+        H_DIV_U64 => Some((PRIM_UDIV, 2)),
+        H_MOD_U64 => Some((PRIM_UMOD, 2)),
+        H_NOT => Some((PRIM_NOT, 1)),
+        H_BNOT => Some((PRIM_BNOT, 1)),
+        _ => None,
+    }
+}
+
+/// Identity/cast helper hashes that compile to a zero-cost value pass-through (`u8-to-u64`, etc.).
+#[inline]
+pub fn is_identity_cast_fn(h: u64) -> bool {
+    const CASTS: [u64; 10] = [
+        fnv1a(b"u8-to-u64"),
+        fnv1a(b"u16-to-u64"),
+        fnv1a(b"u32-to-u64"),
+        fnv1a(b"u64-to-u32"),
+        fnv1a(b"u64-to-u16"),
+        fnv1a(b"u64-to-u8"),
+        fnv1a(b"i64-to-u64"),
+        fnv1a(b"u64-to-i64"),
+        fnv1a(b"nat-to-u64"),
+        fnv1a(b"u64-to-nat"),
+    ];
+    CASTS.contains(&h)
+}
+
+// ── In-Process `ByteBuf` Host Runtime (for `MAP_JIT` parity with `rt_emit.rs`) ──
+
+#[repr(C)]
+pub struct Stage4ByteBuf {
+    pub data: *mut u8,
+    pub len: u64,
+    pub cap: u64,
+}
+
+#[inline]
+unsafe fn buf_ensure(b: *mut Stage4ByteBuf, extra: u64) {
+    let need = (*b).len.saturating_add(extra);
+    if need <= (*b).cap {
+        return;
+    }
+    let mut new_cap = (*b).cap.max(64);
+    while new_cap < need {
+        new_cap = new_cap.saturating_mul(2);
+    }
+    let new_ptr = if (*b).cap == 0 || (*b).data.is_null() {
+        let p = libc::malloc(new_cap as usize) as *mut u8;
+        if (*b).len > 0 && !(*b).data.is_null() {
+            libc::memcpy(p as *mut libc::c_void, (*b).data as *const libc::c_void, (*b).len as usize);
+        }
+        p
+    } else {
+        libc::realloc((*b).data as *mut libc::c_void, new_cap as usize) as *mut u8
+    };
+    (*b).data = new_ptr;
+    (*b).cap = new_cap;
+}
+
+pub unsafe extern "C" fn jit_buf_new(cap: u64) -> *mut Stage4ByteBuf {
+    let c = cap.max(64);
+    let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
+    (*b).data = libc::malloc(c as usize) as *mut u8;
+    (*b).len = 0;
+    (*b).cap = c;
+    b
+}
+
+pub unsafe extern "C" fn jit_buf_len(b: *const Stage4ByteBuf) -> u64 {
+    if b.is_null() { 0 } else { (*b).len }
+}
+
+pub unsafe extern "C" fn jit_buf_data(b: *const Stage4ByteBuf) -> *mut u8 {
+    if b.is_null() { std::ptr::null_mut() } else { (*b).data }
+}
+
+pub unsafe extern "C" fn jit_buf_push_u8(b: *mut Stage4ByteBuf, v: u64) -> *mut Stage4ByteBuf {
+    buf_ensure(b, 1);
+    *(*b).data.add((*b).len as usize) = v as u8;
+    (*b).len += 1;
+    b
+}
+
+pub unsafe extern "C" fn jit_buf_push_u32(b: *mut Stage4ByteBuf, v: u64) -> *mut Stage4ByteBuf {
+    buf_ensure(b, 4);
+    std::ptr::write_unaligned((*b).data.add((*b).len as usize) as *mut u32, (v as u32).to_le());
+    (*b).len += 4;
+    b
+}
+
+pub unsafe extern "C" fn jit_buf_push_u64(b: *mut Stage4ByteBuf, v: u64) -> *mut Stage4ByteBuf {
+    buf_ensure(b, 8);
+    std::ptr::write_unaligned((*b).data.add((*b).len as usize) as *mut u64, v.to_le());
+    (*b).len += 8;
+    b
+}
+
+pub unsafe extern "C" fn jit_buf_get_u8(b: *const Stage4ByteBuf, off: u64) -> u64 {
+    if b.is_null() || off >= (*b).len { 0 } else { *(*b).data.add(off as usize) as u64 }
+}
+
+pub unsafe extern "C" fn jit_buf_get_u32(b: *const Stage4ByteBuf, off: u64) -> u64 {
+    if b.is_null() || off + 4 > (*b).len { 0 } else {
+        u32::from_le(std::ptr::read_unaligned((*b).data.add(off as usize) as *const u32)) as u64
+    }
+}
+
+pub unsafe extern "C" fn jit_buf_get_u64(b: *const Stage4ByteBuf, off: u64) -> u64 {
+    if b.is_null() || off + 8 > (*b).len { 0 } else {
+        u64::from_le(std::ptr::read_unaligned((*b).data.add(off as usize) as *const u64))
+    }
+}
+
+pub unsafe extern "C" fn jit_buf_set_u32(b: *mut Stage4ByteBuf, off: u64, v: u64) -> *mut Stage4ByteBuf {
+    if !b.is_null() && off + 4 <= (*b).len {
+        std::ptr::write_unaligned((*b).data.add(off as usize) as *mut u32, (v as u32).to_le());
+    }
+    b
+}
+
+pub unsafe extern "C" fn jit_buf_fnv1a(b: *const Stage4ByteBuf, off: u64, len: u64) -> u64 {
+    if b.is_null() || off + len > (*b).len { return 0xcbf2_9ce4_8422_2325; }
+    let s = std::slice::from_raw_parts((*b).data.add(off as usize), len as usize);
+    fnv1a(s)
+}
+
+/// Resolve a built-in `RT_*` helper ID to an in-process function pointer (for `MAP_JIT` mode).
+pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
+    match rt_id {
+        RT_ALLOC_CTOR => stage4_alloc_ctor as *const () as u64,
+        RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
+        RT_RC_DUP => stage4_rc_dup as *const () as u64,
+        RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_BUF_NEW => jit_buf_new as *const () as u64,
+        RT_BUF_LEN => jit_buf_len as *const () as u64,
+        RT_BUF_DATA => jit_buf_data as *const () as u64,
+        RT_BUF_PUSH_U8 => jit_buf_push_u8 as *const () as u64,
+        RT_BUF_PUSH_U32 => jit_buf_push_u32 as *const () as u64,
+        RT_BUF_PUSH_U64 => jit_buf_push_u64 as *const () as u64,
+        RT_BUF_GET_U8 => jit_buf_get_u8 as *const () as u64,
+        RT_BUF_GET_U32 => jit_buf_get_u32 as *const () as u64,
+        RT_BUF_GET_U64 => jit_buf_get_u64 as *const () as u64,
+        RT_BUF_SET_U32 => jit_buf_set_u32 as *const () as u64,
+        RT_BUF_FNV1A => jit_buf_fnv1a as *const () as u64,
+        _ => 0,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DynamicImport {

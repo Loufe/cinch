@@ -6,7 +6,9 @@
 
 use crate::ir_slab::*;
 use crate::runtime_abi::{
-    stage4_alloc_closure, stage4_alloc_ctor, stage4_load_tag, stage4_rc_drop, stage4_rc_dup,
+    RT_ALLOC_CLOSURE, RT_ALLOC_CTOR, RT_BUF_DATA, RT_BUF_GET_U32, RT_BUF_GET_U64, RT_BUF_GET_U8,
+    RT_BUF_LEN, RT_BUF_SET_U32, RT_BUF_SET_U32_BE, RT_BUF_SET_U64, RT_BUF_SET_U8, RT_RC_DROP,
+    RT_RC_DUP,
 };
 use rayon::prelude::*;
 use std::time::Instant;
@@ -111,9 +113,53 @@ pub const fn enc_orr_reg(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub const fn enc_eor_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xca00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_lslv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_2000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_udiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_0800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_mvn(rd: u32, rm: u32) -> u32 {
+    // ORN Xd, XZR, Xm
+    0xaa20_03e0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_and_mask24(rd: u32, rn: u32) -> u32 {
+    // AND Xd, Xn, #0xffffff (N=1, immr=0, imms=23)
+    0x9240_5c00 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
 pub const fn enc_cmp_reg(rn: u32, rm: u32) -> u32 {
     // SUBS XZR, Xn, Xm
     0xeb00_001f | ((rm & 31) << 16) | ((rn & 31) << 5)
+}
+
+#[inline(always)]
+pub const fn enc_cmp_imm(rn: u32, imm12: u32) -> u32 {
+    // SUBS XZR, Xn, #imm12
+    0xf100_001f | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5)
+}
+
+#[inline(always)]
+pub const fn enc_cmp_imm_lsl12(rn: u32, imm12: u32) -> u32 {
+    // SUBS XZR, Xn, #(imm12 << 12) (e.g., #4096 = imm12=1, shift=1)
+    0xf140_001f | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5)
 }
 
 /// CSET Xd, cond (encoded as CSINC Xd, XZR, XZR, invert(cond))
@@ -125,10 +171,119 @@ pub const fn enc_cset(rd: u32, cond: u32) -> u32 {
 
 pub const COND_EQ: u32 = 0x0;
 pub const COND_NE: u32 = 0x1;
+pub const COND_HS: u32 = 0x2; // unsigned >=
+pub const COND_LO: u32 = 0x3; // unsigned <
+pub const COND_HI: u32 = 0x8; // unsigned >
+pub const COND_LS: u32 = 0x9; // unsigned <=
 pub const COND_GE: u32 = 0xa;
 pub const COND_LT: u32 = 0xb;
 pub const COND_GT: u32 = 0xc;
 pub const COND_LE: u32 = 0xd;
+
+#[inline(always)]
+pub const fn enc_b_cond(cond: u32, imm19_words: i32) -> u32 {
+    0x5400_0000 | (((imm19_words as u32) & 0x7_ffff) << 5) | (cond & 0xf)
+}
+
+#[inline(always)]
+pub const fn enc_cbnz(rt: u32, imm19_words: i32) -> u32 {
+    0xb500_0000 | (((imm19_words as u32) & 0x7_ffff) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xf840_0000 | (((simm9 as u32) & 0x1ff) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_stur(rt: u32, rn: u32, simm9: i32) -> u32 {
+    0xf800_0000 | (((simm9 as u32) & 0x1ff) << 12) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldrb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0x3860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_strb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0x3820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_strh_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0x7820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldr_w_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0xb860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_str_w_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0xb820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldr_x_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0xf860_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_str_x_reg(rt: u32, rn: u32, rm: u32) -> u32 {
+    0xf820_6800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldrb_uoff(rt: u32, rn: u32, off: u32) -> u32 {
+    0x3940_0000 | ((off & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_strb_uoff(rt: u32, rn: u32, off: u32) -> u32 {
+    0x3900_0000 | ((off & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_ldr_w_uoff(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    0xb940_0000 | (((off_bytes / 4) & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_str_w_uoff(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    0xb900_0000 | (((off_bytes / 4) & 0xfff) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+#[inline(always)]
+pub const fn enc_rev32(rd: u32, rn: u32) -> u32 {
+    0x5ac0_0800 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_rev64(rd: u32, rn: u32) -> u32 {
+    0xdac0_0c00 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_sub_sp_reg(rm: u32) -> u32 {
+    // SUB SP, SP, Xm, UXTX
+    0xcb20_63ff | ((rm & 31) << 16)
+}
+
+#[inline(always)]
+pub const fn enc_add_sp_reg(rm: u32) -> u32 {
+    // ADD SP, SP, Xm, UXTX
+    0x8b20_63ff | ((rm & 31) << 16)
+}
+
+#[inline(always)]
+pub const fn enc_adr(rd: u32, byte_delta: i32) -> u32 {
+    let imm = (byte_delta as u32) & 0x1f_ffff;
+    let immlo = imm & 3;
+    let immhi = (imm >> 2) & 0x7_ffff;
+    0x1000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
 
 #[inline(always)]
 pub const fn enc_b(imm26_words: i32) -> u32 {
@@ -220,8 +375,13 @@ pub fn emit_imm64(out: &mut Vec<u32>, rd: u32, val: i64) {
 
 // ── Relocation & CodeSlab structures ────────────────────────────────────────
 
-pub const RELOC_BL26_DEF: u8 = 1;
-pub const RELOC_RUNTIME_ALLOC: u8 = 2;
+pub const RELOC_BL26_DEF: u8 = 1;       // target_id = def_id -> `bl` to user function
+pub const RELOC_RUNTIME_ALLOC: u8 = 2;  // legacy alias
+pub const RELOC_BL26_RT: u8 = 3;        // target_id = RT_* runtime helper id -> `bl`
+pub const RELOC_RODATA_ADRP_ADD: u8 = 4;// target_id = byte offset in IrSlab.rodata -> `adrp + add`
+pub const RELOC_FN_ADRP_ADD: u8 = 5;    // target_id = def_id -> `adrp + add` (or `adr`) to fn addr
+pub const RELOC_BL26_EXTERN: u8 = 6;    // target_id = extern stub index -> `bl` to __stubs[i]
+pub const RELOC_DATA_ADRP_ADD: u8 = 7;  // target_id = byte offset in __DATA -> `adrp + add`
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -277,8 +437,30 @@ fn emit_fn_aarch64(
     let inst_start = fm.inst_start as usize;
     let inst_end = inst_start + fm.inst_len as usize;
     let has_rt_call = ir.op[inst_start..inst_end].iter().enumerate().any(|(k, &op)| {
-        matches!(op, IR_ALLOC_CLOSURE | IR_LOAD_TAG | IR_RC_DUP | IR_RC_DROP | IR_CALL_EXTERN)
-            || (op == IR_ALLOC_OBJ && ir.src_b[inst_start + k] > 0)
+        matches!(
+            op,
+            IR_ALLOC_CLOSURE
+                | IR_RC_DUP
+                | IR_RC_DROP
+                | IR_CALL_EXTERN
+                | IR_CALL_DIRECT
+                | IR_CALL_DIRECT_N
+                | IR_CALL_INDIRECT
+                | IR_CALL_INDIRECT_N
+        ) || (op == IR_ALLOC_OBJ && ir.src_b[inst_start + k] > 0)
+            || (op == IR_CALL_RT
+                && !matches!(
+                    ir.src_a[inst_start + k] as u16,
+                    RT_BUF_LEN
+                        | RT_BUF_DATA
+                        | RT_BUF_GET_U8
+                        | RT_BUF_GET_U32
+                        | RT_BUF_GET_U64
+                        | RT_BUF_SET_U8
+                        | RT_BUF_SET_U32
+                        | RT_BUF_SET_U64
+                        | RT_BUF_SET_U32_BE
+                ))
     });
     let is_leaf = fm.is_leaf != 0 && !has_rt_call;
     let num_vregs = fm.vreg_count as usize;
@@ -294,9 +476,9 @@ fn emit_fn_aarch64(
     let spill_vregs = num_vregs.saturating_sub(reg_count as usize);
     let need_frame = !is_leaf || spill_vregs > 0;
     let spill_base_off: u32 = 16 + (save_pairs as u32) * 16;
-    let frame_bytes = if need_frame {
+    let frame_bytes: i32 = if need_frame {
         let raw = (spill_base_off as usize) + spill_vregs * 8;
-        ((raw + 15) & !15).min(4080) as i32
+        ((raw + 15) & !15).min(32752) as i32
     } else {
         0
     };
@@ -304,8 +486,13 @@ fn emit_fn_aarch64(
     if need_frame {
         if frame_bytes <= 512 {
             out.push(enc_stp_pre(X29, X30, SP, -frame_bytes));
-        } else {
+        } else if frame_bytes <= 4080 {
             out.push(enc_sub_imm(SP, SP, frame_bytes as u32));
+            out.push(enc_str_uoff(X29, SP, 0));
+            out.push(enc_str_uoff(X30, SP, 8));
+        } else {
+            emit_imm64(out, X16, frame_bytes as i64);
+            out.push(enc_sub_sp_reg(X16));
             out.push(enc_str_uoff(X29, SP, 0));
             out.push(enc_str_uoff(X30, SP, 8));
         }
@@ -325,7 +512,7 @@ fn emit_fn_aarch64(
         if v < reg_count {
             reg_base + v
         } else {
-            let off = spill_base + ((v - reg_count).min(480) * 8);
+            let off = spill_base + ((v - reg_count).min(4000) * 8);
             out.push(enc_ldr_uoff(scratch, SP, off));
             scratch
         }
@@ -339,7 +526,7 @@ fn emit_fn_aarch64(
     #[inline(always)]
     fn store_dst(v: u32, reg: u32, reg_count: u32, spill_base: u32, out: &mut Vec<u32>) {
         if v >= reg_count {
-            let off = spill_base + ((v - reg_count).min(480) * 8);
+            let off = spill_base + ((v - reg_count).min(4000) * 8);
             out.push(enc_str_uoff(reg, SP, off));
         }
     }
@@ -365,7 +552,14 @@ fn emit_fn_aarch64(
             }
             IR_CONST_STR => {
                 let rd = dst_reg(dst, reg_base, reg_count);
-                emit_imm64(out, rd, sa as i64);
+                let widx = out.len() as u32;
+                out.push(enc_adrp(rd, 0));
+                out.push(enc_add_imm(rd, rd, 0));
+                relocs.push(CodeReloc {
+                    word_idx: widx,
+                    target_id: sa,
+                    kind: RELOC_RODATA_ADRP_ADD,
+                });
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_PARAM => {
@@ -376,6 +570,13 @@ fn emit_fn_aarch64(
                 }
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
+            IR_ARG => {
+                let arg_reg = dst.min(7);
+                let rs = load_vreg(sa, arg_reg, reg_base, reg_count, spill_base_off, out);
+                if rs != arg_reg {
+                    out.push(enc_mov_reg(arg_reg, rs));
+                }
+            }
             IR_MOV => {
                 let rs = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
                 let rd = dst_reg(dst, reg_base, reg_count);
@@ -384,7 +585,8 @@ fn emit_fn_aarch64(
                 }
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
-            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_AND | IR_OR => {
+            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
+            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR => {
                 let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
                 let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
                 let rd = dst_reg(dst, reg_base, reg_count);
@@ -397,8 +599,16 @@ fn emit_fn_aarch64(
                         out.push(enc_sdiv(X11, ra, rb));
                         out.push(enc_msub(rd, X11, rb, ra));
                     }
-                    IR_AND => out.push(enc_and_reg(rd, ra, rb)),
-                    IR_OR => out.push(enc_orr_reg(rd, ra, rb)),
+                    IR_UDIV => out.push(enc_udiv(rd, ra, rb)),
+                    IR_UMOD => {
+                        out.push(enc_udiv(X11, ra, rb));
+                        out.push(enc_msub(rd, X11, rb, ra));
+                    }
+                    IR_AND | IR_BIT_AND => out.push(enc_and_reg(rd, ra, rb)),
+                    IR_OR | IR_BIT_OR => out.push(enc_orr_reg(rd, ra, rb)),
+                    IR_BIT_XOR => out.push(enc_eor_reg(rd, ra, rb)),
+                    IR_SHL => out.push(enc_lslv(rd, ra, rb)),
+                    IR_SHR => out.push(enc_lsrv(rd, ra, rb)),
                     _ => {}
                 }
                 store_dst(dst, rd, reg_count, spill_base_off, out);
@@ -409,7 +619,21 @@ fn emit_fn_aarch64(
                 out.push(enc_sub_reg(rd, XZR, ra));
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
-            IR_CMP_EQ | IR_CMP_NE | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE => {
+            IR_NOT => {
+                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                out.push(enc_cmp_imm(ra, 0));
+                out.push(enc_cset(rd, COND_EQ));
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_BNOT => {
+                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                out.push(enc_mvn(rd, ra));
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CMP_EQ | IR_CMP_NE | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE
+            | IR_CMP_ULT | IR_CMP_ULE | IR_CMP_UGT | IR_CMP_UGE => {
                 let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
                 let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
                 let rd = dst_reg(dst, reg_base, reg_count);
@@ -420,7 +644,11 @@ fn emit_fn_aarch64(
                     IR_CMP_LT => COND_LT,
                     IR_CMP_LE => COND_LE,
                     IR_CMP_GT => COND_GT,
-                    _ => COND_GE,
+                    IR_CMP_GE => COND_GE,
+                    IR_CMP_ULT => COND_LO,
+                    IR_CMP_ULE => COND_LS,
+                    IR_CMP_UGT => COND_HI,
+                    _ => COND_HS,
                 };
                 out.push(enc_cset(rd, cond));
                 store_dst(dst, rd, reg_count, spill_base_off, out);
@@ -432,6 +660,23 @@ fn emit_fn_aarch64(
                         out.push(enc_mov_reg(X0, ra));
                     }
                 }
+                let widx = out.len() as u32;
+                out.push(enc_bl(0));
+                if sa != u32::MAX {
+                    relocs.push(CodeReloc {
+                        word_idx: widx,
+                        target_id: sa,
+                        kind: RELOC_BL26_DEF,
+                    });
+                }
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CALL_DIRECT_N => {
+                // Arguments x0..x(argc-1) already loaded by preceding `IR_ARG` instructions!
                 let widx = out.len() as u32;
                 out.push(enc_bl(0));
                 if sa != u32::MAX {
@@ -462,6 +707,74 @@ fn emit_fn_aarch64(
                 }
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
+            IR_CALL_INDIRECT_N => {
+                let rf = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                out.push(enc_blr(rf));
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CALL_RT => {
+                let rt_id = sa as u16;
+                let rd = dst_reg(dst, reg_base, reg_count);
+                // Inline 1–3 instruction fast paths for hot SoA `ByteBuf` loads & stores!
+                match rt_id {
+                    RT_BUF_LEN => {
+                        out.push(enc_ldr_uoff(rd, X0, 8));
+                    }
+                    RT_BUF_DATA => {
+                        out.push(enc_ldr_uoff(rd, X0, 0));
+                    }
+                    RT_BUF_GET_U8 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_ldrb_reg(rd, X16, 1));
+                    }
+                    RT_BUF_GET_U32 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_ldr_w_reg(rd, X16, 1));
+                    }
+                    RT_BUF_GET_U64 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_ldr_x_reg(rd, X16, 1));
+                    }
+                    RT_BUF_SET_U8 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_strb_reg(2, X16, 1));
+                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                    }
+                    RT_BUF_SET_U32 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_str_w_reg(2, X16, 1));
+                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                    }
+                    RT_BUF_SET_U64 => {
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_str_x_reg(2, X16, 1));
+                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                    }
+                    RT_BUF_SET_U32_BE => {
+                        out.push(enc_rev32(X11, 2));
+                        out.push(enc_ldr_uoff(X16, X0, 0));
+                        out.push(enc_str_w_reg(X11, X16, 1));
+                        if rd != X0 { out.push(enc_mov_reg(rd, X0)); }
+                    }
+                    _ => {
+                        let widx = out.len() as u32;
+                        out.push(enc_bl(0));
+                        relocs.push(CodeReloc {
+                            word_idx: widx,
+                            target_id: sa,
+                            kind: RELOC_BL26_RT,
+                        });
+                        if rd != X0 {
+                            out.push(enc_mov_reg(rd, X0));
+                        }
+                    }
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
             IR_ALLOC_OBJ => {
                 let rd = dst_reg(dst, reg_base, reg_count);
                 if sb == 0 {
@@ -470,8 +783,13 @@ fn emit_fn_aarch64(
                     emit_imm64(out, X0, (sb as i64) * 8);
                     emit_imm64(out, 1, sa as i64);
                     emit_imm64(out, 2, 0);
-                    emit_imm64(out, X16, stage4_alloc_ctor as *const () as i64);
-                    out.push(enc_blr(X16));
+                    let widx = out.len() as u32;
+                    out.push(enc_bl(0));
+                    relocs.push(CodeReloc {
+                        word_idx: widx,
+                        target_id: RT_ALLOC_CTOR as u32,
+                        kind: RELOC_BL26_RT,
+                    });
                     if rd != X0 {
                         out.push(enc_mov_reg(rd, X0));
                     }
@@ -486,8 +804,13 @@ fn emit_fn_aarch64(
                 emit_imm64(out, 1, 1);
                 emit_imm64(out, 2, sb as i64);
                 emit_imm64(out, 3, 0);
-                emit_imm64(out, X16, stage4_alloc_closure as *const () as i64);
-                out.push(enc_blr(X16));
+                let widx = out.len() as u32;
+                out.push(enc_bl(0));
+                relocs.push(CodeReloc {
+                    word_idx: widx,
+                    target_id: RT_ALLOC_CLOSURE as u32,
+                    kind: RELOC_BL26_RT,
+                });
                 let rd = dst_reg(dst, reg_base, reg_count);
                 if rd != X0 {
                     out.push(enc_mov_reg(rd, X0));
@@ -495,16 +818,17 @@ fn emit_fn_aarch64(
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_LOAD_TAG => {
-                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
-                if ro != X0 {
-                    out.push(enc_mov_reg(X0, ro));
-                }
-                emit_imm64(out, X16, stage4_load_tag as *const () as i64);
-                out.push(enc_blr(X16));
+                // Inline 5-instruction fast Perceus tag load (ZERO call overhead!):
+                //   if ro < 4096 { rd = ro } else { rd = *(u64*)(ro - 8) & 0xffffff }
+                let ro = load_vreg(sa, X12, reg_base, reg_count, spill_base_off, out);
                 let rd = dst_reg(dst, reg_base, reg_count);
-                if rd != X0 {
-                    out.push(enc_mov_reg(rd, X0));
+                if rd != ro {
+                    out.push(enc_mov_reg(rd, ro));
                 }
+                out.push(enc_cmp_imm_lsl12(ro, 1)); // cmp ro, #4096
+                out.push(enc_b_cond(COND_LO, 3));   // b.lo +3 words (skip ldur+and)
+                out.push(enc_ldur(rd, ro, -8));
+                out.push(enc_and_mask24(rd, rd));
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_RC_DUP => {
@@ -512,16 +836,26 @@ fn emit_fn_aarch64(
                 if ro != X0 {
                     out.push(enc_mov_reg(X0, ro));
                 }
-                emit_imm64(out, X16, stage4_rc_dup as *const () as i64);
-                out.push(enc_blr(X16));
+                let widx = out.len() as u32;
+                out.push(enc_bl(0));
+                relocs.push(CodeReloc {
+                    word_idx: widx,
+                    target_id: RT_RC_DUP as u32,
+                    kind: RELOC_BL26_RT,
+                });
             }
             IR_RC_DROP => {
                 let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
                 if ro != X0 {
                     out.push(enc_mov_reg(X0, ro));
                 }
-                emit_imm64(out, X16, stage4_rc_drop as *const () as i64);
-                out.push(enc_blr(X16));
+                let widx = out.len() as u32;
+                out.push(enc_bl(0));
+                relocs.push(CodeReloc {
+                    word_idx: widx,
+                    target_id: RT_RC_DROP as u32,
+                    kind: RELOC_BL26_RT,
+                });
             }
             IR_LOAD_FIELD => {
                 let ro = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
@@ -536,7 +870,14 @@ fn emit_fn_aarch64(
             }
             IR_GLOBAL_ADDR => {
                 let rd = dst_reg(dst, reg_base, reg_count);
-                emit_imm64(out, rd, sa as i64);
+                let widx = out.len() as u32;
+                out.push(enc_nop());
+                out.push(enc_adr(rd, 0));
+                relocs.push(CodeReloc {
+                    word_idx: widx,
+                    target_id: sa,
+                    kind: RELOC_FN_ADRP_ADD,
+                });
                 store_dst(dst, rd, reg_count, spill_base_off, out);
             }
             IR_LABEL => {
@@ -576,10 +917,15 @@ fn emit_fn_aarch64(
                     }
                     if frame_bytes <= 512 {
                         out.push(enc_ldp_post(X29, X30, SP, frame_bytes));
-                    } else {
+                    } else if frame_bytes <= 4080 {
                         out.push(enc_ldr_uoff(X29, SP, 0));
                         out.push(enc_ldr_uoff(X30, SP, 8));
                         out.push(enc_add_imm(SP, SP, frame_bytes as u32));
+                    } else {
+                        out.push(enc_ldr_uoff(X29, SP, 0));
+                        out.push(enc_ldr_uoff(X30, SP, 8));
+                        emit_imm64(out, X16, frame_bytes as i64);
+                        out.push(enc_add_sp_reg(X16));
                     }
                 }
                 out.push(enc_ret());
@@ -738,6 +1084,21 @@ pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
                     if delta >= -(1 << 25) && delta < (1 << 25) {
                         unsafe {
                             *((words_addr as *mut u32).add(r.word_idx as usize)) = enc_bl(delta);
+                        }
+                        return 1usize;
+                    }
+                }
+            } else if r.kind == RELOC_FN_ADRP_ADD && (r.target_id as usize) < def_to_word.len() {
+                let target_w = def_to_word[r.target_id as usize];
+                if target_w != u32::MAX {
+                    // Word `r.word_idx + 1` holds `enc_adr(rd, 0)`. Patch PC-relative `adr` if within ±1 MiB!
+                    let adr_w = (r.word_idx + 1) as i64;
+                    let delta_bytes = (target_w as i64 - adr_w) * 4;
+                    if delta_bytes >= -(1 << 20) && delta_bytes < (1 << 20) {
+                        unsafe {
+                            let p = (words_addr as *mut u32).add(adr_w as usize);
+                            let rd = *p & 31;
+                            *p = enc_adr(rd, delta_bytes as i32);
                         }
                         return 1usize;
                     }

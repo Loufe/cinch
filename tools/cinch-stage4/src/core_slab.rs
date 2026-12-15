@@ -33,8 +33,14 @@ pub const CORE_PERFORM: u8 = 24;    // data_a = arg_node, data_b = eff_op_id, au
 pub const CORE_HANDLE: u8 = 25;     // data_a = extra_start, data_b = extra_len ([body, ret, op_clauses...]), aux = eff_id
 pub const CORE_CLOSURE: u8 = 26;    // data_a = fn_def_id, data_b = extra_start (captures), aux = cap_count
 pub const CORE_EXTERN_CALL: u8 = 27;// data_a = extern_sym_id, data_b = extra_start (args), aux = arg_count
+pub const CORE_INTRINSIC: u8 = 28;  // data_a = extra_start (args), data_b = arg_count, aux = rt_intrinsic_id
 
-// ── Primitive binary opcodes (stored in `CoreSlab.aux` for `CORE_PRIMOP`) ──
+// ── Pattern alternative kinds (stored in `CoreSlab.aux` for `CORE_ALT`) ─────
+pub const ALT_KIND_CTOR: u16 = 0;     // compare heap/unboxed constructor tag == pat_tag
+pub const ALT_KIND_INT: u16 = 1;      // compare raw scalar int/char/bool == pat_tag
+pub const ALT_KIND_WILDCARD: u16 = 2; // unconditional wildcard / variable match
+
+// ── Primitive binary/unary opcodes (stored in `CoreSlab.aux` for `CORE_PRIMOP`) ──
 pub const PRIM_ADD: u16 = 1;
 pub const PRIM_SUB: u16 = 2;
 pub const PRIM_MUL: u16 = 3;
@@ -51,6 +57,19 @@ pub const PRIM_OR: u16 = 13;
 pub const PRIM_CONS: u16 = 14;
 pub const PRIM_APPEND: u16 = 15;
 pub const PRIM_CALL_OP: u16 = 16; // generic operator call
+pub const PRIM_BIT_AND: u16 = 17;
+pub const PRIM_BIT_OR: u16 = 18;
+pub const PRIM_BIT_XOR: u16 = 19;
+pub const PRIM_SHL: u16 = 20;
+pub const PRIM_SHR: u16 = 21;
+pub const PRIM_ULT: u16 = 22;
+pub const PRIM_ULE: u16 = 23;
+pub const PRIM_UGT: u16 = 24;
+pub const PRIM_UGE: u16 = 25;
+pub const PRIM_UDIV: u16 = 26;
+pub const PRIM_UMOD: u16 = 27;
+pub const PRIM_NOT: u16 = 28;
+pub const PRIM_BNOT: u16 = 29;
 
 // ── Core node layout for parallel chunk rebasing ────────────────────────────
 pub const CLAY_NONE: u8 = 0;
@@ -58,6 +77,7 @@ pub const CLAY_A: u8 = 1;
 pub const CLAY_B: u8 = 2;
 pub const CLAY_AB: u8 = 3;
 pub const CLAY_EXTRA: u8 = 4;
+pub const CLAY_CLOSURE: u8 = 5; // data_a = def_id (unrebased), data_b = extra_start (+eb if aux>0), aux = cap_count
 
 pub const CORE_LAYOUT: [u8; 32] = {
     let mut t = [CLAY_NONE; 32];
@@ -77,6 +97,9 @@ pub const CORE_LAYOUT: [u8; 32] = {
     t[CORE_COERCE as usize] = CLAY_A;
     t[CORE_PERFORM as usize] = CLAY_A;
     t[CORE_HANDLE as usize] = CLAY_EXTRA;
+    t[CORE_CLOSURE as usize] = CLAY_CLOSURE;
+    t[CORE_EXTERN_CALL as usize] = CLAY_EXTRA;
+    t[CORE_INTRINSIC as usize] = CLAY_EXTRA;
     t
 };
 
