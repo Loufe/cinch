@@ -33,7 +33,7 @@ Traditional AOP and monkey-patching earned a bad reputation for four concrete re
 | **1. Fragile regex pointcuts** (`execution(* com..*Service.*(..))`) that break on renames and know nothing about types, effects, or dataflow | **Typed relational pointcuts:** ordinary `meta rule` `do` queries over `meta/functions`, `meta/attrs`, `meta/effects`, `meta/calls`, `Route`, and `TouchesPii` |
 | **2. Invisible "spooky action at a distance"** — reading a function hides what actually runs | Explicit `.cinchpkg` `"wrap"` capability opt-in + **live LSP CodeLenses & badges** showing the exact wrapper chain and `DerivationTrace` on every wrapped function (§7) |
 | **3. Silently breaks purity, types, linearity, or proofs** | Three strictly enforced **Soundness Tiers** (`Observe`, `Around`, `MockReplace`) checked by Cinch's type, effect, Perceus ownership, and proof checkers (§3–§4) |
-| **4. Runtime proxy / reflection overhead & non-deterministic order** | **Compile-time Core IR / linker wrapping** with constant-folded metadata and full LLVM inlining; deterministic `(priority, wrapper_symbol)` composition (§5–§6) |
+| **4. Runtime proxy / reflection overhead & non-deterministic order** | **Compile-time Core IR / linker wrapping** with constant-folded metadata and full LLVM inlining; relative `outer_of`/`inner_of` + `compiler/WrapOrder` DAG composition with mandatory ordering on non-commuting `Around` pairs (§5–§6) |
 
 ---
 
@@ -46,10 +46,20 @@ compiler/WrapFn = {
   target: Symbol,                -- function, instance method impl, or effect handler impl to wrap
   wrapper: Symbol,               -- advice function (or polymorphic/macro wrapper template)
   mode: WrapMode,                -- Observe | Around | MockReplace
-  priority: Int,                 -- outer-to-inner order (lower runs outermost; ties broken canonically)
+  outer_of: List Symbol,         -- wrappers this row must run OUTSIDE of (before entry / after exit)
+  inner_of: List Symbol,         -- wrappers this row must run INSIDE of
   exclusive: Bool,               -- if True, two exclusive wrappers on `target` trigger E-META-CONFLICT
   scope: WrapScope,              -- Package (Step 3 inline) | World (Step 4 link-time wrap)
   static_meta: MetaDyn,          -- compile-time constants baked into the wrapper (span name, route, safe arg indices!)
+  span: Span,
+}
+
+-- Standalone ordering fact table so applications can order two independent
+-- third-party wrappers without editing either library:
+compiler/WrapOrder = {
+  outer: Symbol,
+  inner: Symbol,
+  target: Option Symbol,         -- None = global edge; Some fn = target-specific override
   span: Span,
 }
 ```
@@ -61,13 +71,12 @@ Just like `diag/*` and `decl/*`, standard-library builders eliminate record boil
 ```cinch
 insert compiler/WrapFn (
   wrap/observe 'app/users/get-user 'otel/observe-span
-    |> wrap/priority 10
     |> wrap/meta (SpanMeta { name = "GET /users/:id", safe_arg_indices = [0] })
 )
 
 insert compiler/WrapFn (
   wrap/around 'payments/charge-card 'resilience/with-retry
-    |> wrap/priority 20
+    |> wrap/inner-of 'web/auth/require-admin
     |> wrap/meta (RetryPolicy { max_attempts = 3, backoff_ms = 50 })
 )
 
@@ -161,18 +170,20 @@ Wrapping in a language with **Perceus linear/affine ownership (`%1` / `%aff`)**,
 
 ## 5. Composition Order, Conflicts, and Re-entrancy
 
-When multiple rules wrap the same `target` (e.g., `otel/span` at `priority = 10`, `metrics/latency` at `priority = 20`, `auth/require-admin` at `priority = 30`, `resilience/retry` at `priority = 40`):
+When multiple rules wrap the same `target` (e.g., `otel/span`, `metrics/latency`, `auth/require-admin`, `resilience/retry`):
 
-1. **Canonical deterministic nesting (Russian-doll composition):**
-   Wrappers for `target` are sorted strictly by `(priority ASC, mode_rank ASC, wrapper_symbol ASC, canonical_meta_hash ASC)` where `mode_rank` places `Observe` outermost by default if priorities tie:
+1. **Relative DAG composition & non-commuting `Around` safety (Russian-doll nesting):**
+   Wrappers for `target` form a directed `outer -> inner` graph from `outer_of`, `inner_of`, `compiler/WrapOrder` facts, and the default `Observe -> Around` tier dominance (unless an explicit path puts `Around` outside `Observe`, e.g., one span per retry attempt):
    ```text
-   caller -> otel/span (p=10)
-               -> metrics/latency (p=20)
-                    -> auth/require-admin (p=30)
-                         -> resilience/retry (p=40)
+   caller -> otel/span [Observe]
+               -> metrics/latency [Observe]
+                    -> auth/require-admin [Around, outer-of retry]
+                         -> resilience/retry [Around]
                               -> original target body
    ```
-   Because sorting is total and canonical, **wrapper order never depends on file order, import order, or parallel thread schedule**.
+   - Cycles in `target`'s wrapper graph fail deterministically with **`E-META-WRAP-CYCLE`**.
+   - Two `Observe` wrappers with no directed path between them commute semantically (read-only borrows, no control-flow change) and canonicalize deterministically by `(wrapper_symbol ASC, canonical_meta_hash ASC)`.
+   - Two distinct `Around` wrappers on the same `target` with **no directed path between them** fail compilation with **`E-META-WRAP-UNORDERED`** (refusing to break ties alphabetically when `'cache/with-cache` vs `'security/require-admin` or `'with-retry` vs `'with-timeout` do not commute!).
 2. **Exclusive conflict checking (`Const` lattice):**
    If two rows for the same `target` both set `exclusive = True` (e.g., two `MockReplace` stubs, or two exclusive caching wrappers), compilation fails deterministically with `E-META-CONFLICT` showing both `DerivationTrace`s.
 3. **Anti-recursion / re-entrancy safety:**
@@ -244,7 +255,7 @@ Example `.cinchpkg`:
 - `cinch meta diff main..HEAD` shows every wrapper added/removed across commits:
   ```text
   $ cinch meta diff main..HEAD
-  + compiler/WrapFn: app/billing/charge -> otel/span [Observe, p=10] (redacted args: [1])
+  + compiler/WrapFn: app/billing/charge -> otel/span [Observe] (redacted args: [1])
   ```
 
 ---
@@ -281,7 +292,6 @@ meta rule instrument-routes = do
   insert compiler/WrapFn (
     wrap/observe r.handler 'otel/observe-span
       |> wrap/scope World
-      |> wrap/priority 10
       |> wrap/meta (SpanMeta {
            span_name     = show r.method <> " " <> r.path,
            kind          = Server,
@@ -297,7 +307,6 @@ meta rule instrument-db-queries = do
   insert compiler/WrapFn (
     wrap/observe a.target 'otel/observe-span
       |> wrap/scope World
-      |> wrap/priority 10
       |> wrap/meta (SpanMeta {
            span_name     = "db:" <> symbol-name a.target,
            kind          = Client,
@@ -324,7 +333,7 @@ meta rule enforce-admin-auth = do
   r <- world/Route { auth = Admin }
   insert compiler/WrapFn (
     wrap/around r.handler 'web/auth/require-admin-middleware
-      |> wrap/priority 20
+      |> wrap/outer-of 'resilience/retry-with-backoff
       |> wrap/meta r.path
   )
 
@@ -336,7 +345,6 @@ meta rule attach-rpc-retries = do
   guard (has-effect f.effects 'IO && has-effect f.effects 'Cancel)
   insert compiler/WrapFn (
     wrap/around f.symbol 'resilience/retry-with-backoff
-      |> wrap/priority 30
       |> wrap/meta (parse-retry-policy a.args)
   )
 ```
@@ -358,7 +366,6 @@ meta rule profile-looped-db-callers = do
   q   <- calls/reaches-attr world "db-query" { fn = rep.callee }
   insert compiler/WrapFn (
     wrap/observe rep.caller 'metrics/count-db-calls-per-entry
-      |> wrap/priority 15
       |> wrap/meta (show rep.caller <> "->" <> show q.target)
   )
 ```
@@ -383,7 +390,7 @@ meta rule inject-rpc-chaos = do
   a <- world/meta/attrs { name = "external-rpc" }
   insert compiler/WrapFn (
     wrap/around a.target 'test/chaos/maybe-inject-timeout
-      |> wrap/priority 5
+      |> wrap/outer-of 'resilience/retry-with-backoff
       |> wrap/meta (symbol-name a.target)
   )
 ```
@@ -400,11 +407,12 @@ meta rule inject-rpc-chaos = do
 2. **`E-META-WRAP-VERIFIED`:** Attempted to apply behavioral `Around` wrapping to a `machine` kernel action or `compiler/RewriteRule` lemma without explicit `#[allow-wrap]`.
 3. **`E-META-WRAP-TYPE`:** An `Around` or `MockReplace` wrapper does not preserve `target`'s exact type, effect row `[E]`, `%1` linearity, totality, or refinement postcondition.
 4. **`E-META-MOCK-IN-PROD`:** A `MockReplace` row was active in a non-test build target.
-5. **`W-META-WRAP-INLINED`:** A Step-4 `world` wrapper targeted an exported dependency function that had already been cross-module inlined into another precompiled `.o` (recommends building the dep with `--preserve-wrap-hooks` or tagging the function `#[wrappable]`).
+5. **`E-META-WRAP-CYCLE` / `E-META-WRAP-UNORDERED`:** A cycle exists in `target`'s relative wrapper graph (`outer_of`/`inner_of`/`compiler/WrapOrder`), or two non-commuting `Around` wrappers target the same function with no directed path ordering them.
+6. **`W-META-WRAP-INLINED`:** A Step-4 `world` wrapper targeted an exported dependency function that had already been cross-module inlined into another precompiled `.o` (recommends building the dep with `--preserve-wrap-hooks` or tagging the function `#[wrappable]`).
 
 ### 9.2 Implementation roadmap (integrating with [`relational-metaprogramming-proposal.md`](relational-metaprogramming-proposal.md) §13.3)
 
 | Phase | Scope | Acceptance gate |
 | --- | --- | --- |
-| **W1 (with M3):** Package-scoped `compiler/WrapFn` | `Observe` (typed effects + `[Telemetry]` ring buffer) & `Around` in Step 3 Core lowering (`target$inner` + tail-call preservation + `%1` borrow checking), canonical `(priority, symbol)` nesting, non-reentrancy exclusion, `.cinchpkg` `"wrap-*"` capabilities, `Cinch.Lsp` CodeLens + `[inspect]` virtual preview. | OTel span wrapper compiles to zero-alloc flat LLVM IR; linear `%1` handle observed without copy/move violation; tail-recursive function emits 1 span and runs in $O(1)$ stack; Stage 3 fixed point green. |
+| **W1 (with M3):** Package-scoped `compiler/WrapFn` | `Observe` (typed effects + `[Telemetry]` ring buffer) & `Around` in Step 3 Core lowering (`target$inner` + tail-call preservation + `%1` borrow checking), relative DAG (`outer_of`/`inner_of`/`compiler/WrapOrder`) nesting, non-reentrancy exclusion, `.cinchpkg` `"wrap-*"` capabilities, `Cinch.Lsp` CodeLens + `[inspect]` virtual preview. | OTel span wrapper compiles to zero-alloc flat LLVM IR; linear `%1` handle observed without copy/move violation; tail-recursive function emits 1 span and runs in $O(1)$ stack; Stage 3 fixed point green. |
 | **W2 (with M4):** `world` Linker Wrapping & `MockReplace` | Step-4 `--wrap=<mangled_sym>` / Mach-O thunk emission for precompiled dependency `.o`s, `W-META-WRAP-INLINED`, test-only `MockReplace` (`E-META-MOCK-IN-PROD`, `exclusive` conflict check), PII-redacted OTel auto-instrumentation & deterministic chaos test suites. | Precompiled dependency wrapped at `world` link with zero `.o` rebuilds; duplicate mocks fail with `E-META-CONFLICT`; `MockReplace` rejected in `cinch build`; PII params excluded at compile time. |
