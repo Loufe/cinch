@@ -215,7 +215,7 @@ At input boundaries, [data/non-zero](../library/data/non-zero.md) exports `non-z
 | `&&` | `infixr 2` | `data/bool` | Short-circuiting boolean AND. |
 | `\|\|` | `infixr 1` | `data/bool` | Short-circuiting boolean OR. |
 
-Infix `&&` and `||` short-circuit by desugaring to `if`; parenthesized `(&&)` and `(||)` refer to the strict two-argument functions. Operators without a declared or imported fixity are rejected.
+`&&` and `||` are ordinary functions of type `Bool -> [] Bool -> Bool`. The right operand is a suspended pure computation, so an argument expression is thunked at the call (see [auto-thunking](09-effects-and-capabilities.md#bidirectional-auto-thunking-e-t)) and runs only when the left operand does not decide the result; inlining removes the thunk. Parenthesized `(&&)` and `(||)` have the same type. Operators without a declared or imported fixity are rejected.
 
 # Floating-point numbers
 
