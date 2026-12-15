@@ -15,6 +15,8 @@
 
 import data/list
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/option (from-option)
+import function/combinators (identity)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard, CIf, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPrimitive, CProved, CQualifiedUse, CRefine, CRefineProof, CRequire, CSymbol, CUnit, CUse, CorePattern, CoreTerm, runtime-term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/grind/simplex (erased-pattern)
@@ -28,17 +30,13 @@ same-text: String -> String -> Bool
 same-text a b = a == b
 
 any-borrowed: List Bool -> Bool
-any-borrowed mask = case mask of
-  [] -> False
-  b : rest -> b || any-borrowed rest
+any-borrowed mask = any identity mask
 
 replicate-bool: Nat -> Bool -> List Bool
 replicate-bool n val = if n == 0 then [] else val : (replicate-bool (n - 1) val)
 
 mask-at: List Bool -> Nat -> Bool
-mask-at mask idx = case mask of
-  [] -> False
-  b : rest -> if idx == 0 then b else mask-at rest (idx - 1)
+mask-at mask idx = from-option False (nth idx mask)
 
 clear-mask-at: List Bool -> Nat -> List Bool
 clear-mask-at mask idx = case mask of
@@ -46,9 +44,7 @@ clear-mask-at mask idx = case mask of
   b : rest -> if idx == 0 then False : rest else b : (clear-mask-at rest (idx - 1))
 
 clear-mask-indices: List Bool -> List Nat -> List Bool
-clear-mask-indices mask indices = case indices of
-  [] -> mask
-  idx : rest -> clear-mask-indices (clear-mask-at mask idx) rest
+clear-mask-indices mask indices = foldl clear-mask-at mask indices
 
 same-bool-list: List Bool -> List Bool -> Bool
 same-bool-list left right = case (left, right) of
@@ -56,22 +52,17 @@ same-bool-list left right = case (left, right) of
   (a : arest, b : brest) -> (if a then b else not b) && same-bool-list arest brest
   other -> False
 
+same-borrow-modes-for: CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
+same-borrow-modes-for d left right = case (hash-map-lookup (d.name) left, hash-map-lookup (d.name) right) of
+  (None, None) -> True
+  (Some a, Some b) -> same-bool-list a b
+  other -> False
 same-borrow-modes: List CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
-same-borrow-modes definitions left right = case definitions of
-  [] -> True
-  d : rest ->
-    let name = d.name in
-    let ok = case (hash-map-lookup name left, hash-map-lookup name right) of
-          (None, None) -> True
-          (Some a, Some b) -> same-bool-list a b
-          other -> False in
-    ok && same-borrow-modes rest left right
+same-borrow-modes definitions left right = all (\d -> same-borrow-modes-for d left right) definitions
 
 -- Runtime parameters (non-erased patterns) of a clause.
 borrow-runtime-params: List CorePattern -> List CorePattern
-borrow-runtime-params pats = case pats of
-  [] -> []
-  p : rest -> if erased-pattern p then borrow-runtime-params rest else p : (borrow-runtime-params rest)
+borrow-runtime-params pats = filter (\p -> not (erased-pattern p)) pats
 
 -- Ensure there are no proof patterns after runtime parameters (single proof stage).
 borrow-single-stage: List CorePattern -> Bool -> Bool
@@ -203,17 +194,13 @@ readonly-builtin name =
 
 -- Lookup a local id in an association list of (local-id, param-index).
 lookup-id: Nat -> List (Nat, Nat) -> Option Nat
-lookup-id needle pairs = case pairs of
-  [] -> None
-  (id, idx) : rest -> if id == needle then Some idx else lookup-id needle rest
+lookup-id needle pairs = lookup needle pairs
 
 has-nat: Nat -> List Nat -> Bool
-has-nat needle xs = case xs of
-  [] -> False
-  x : rest -> if x == needle then True else has-nat needle rest
+has-nat needle xs = elem needle xs
 
 add-nat: Nat -> List Nat -> List Nat
-add-nat x xs = if has-nat x xs then xs else x : xs
+add-nat x xs = if elem x xs then xs else x : xs
 
 -- Unwrap a simple variable reference (possibly wrapped in CForget).
 local-var-id: CoreTerm -> Option Nat
@@ -450,9 +437,7 @@ index-eligible-defs eligible table = case eligible of
     (d, arity) -> index-eligible-defs rest (hash-map-insert (d.name) pair table)
 
 has-text: String -> List String -> Bool
-has-text needle xs = case xs of
-  [] -> False
-  x : rest -> if same-text x needle then True else has-text needle rest
+has-text needle xs = elem needle xs
 
 #[diverges]
 collect-local-callees-term: String -> HashMap String (CoreDefinition, Nat) -> CoreTerm -> List String -> List String

@@ -31,7 +31,8 @@ import cinch/elaboration (MkGivenBinding)
 import cinch/elaboration (MkLocalBinding)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding, primitive-type)
 import cinch/elaboration (checked-role, checked-scheme)
-import cinch/elaboration (has)
+import data/list (all, any, concat-map, elem, filter-map, foldl, map)
+
 import cinch/elaboration (lookup-binding)
 import cinch/infer/context (AmbiguousRecordField, RecordField, RecordIndex, RecordScope, RecordShape, TypeContext, UniqueRecordField, context-records, field, function-type, has-observations, proof-context, proof-gamma, root-name)
 import cinch/infer/type-conv (record-storage-name, result-type)
@@ -52,7 +53,7 @@ checked-quotation-origin-present owner site operand origins = case origins of
 -- | Require a scalar declaration's complete nominal scheme before assigning a canonical operation.
 ownership-syntax-call: List CheckedBinding -> Expr -> Option (String, List Expr)
 ownership-syntax-call env expr = case application-spine expr [] of
-  (EVar sp name, args) -> if has name ownership-syntax-names then
+  (EVar sp name, args) -> if elem name ownership-syntax-names then
     (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some (name, args) else None; other -> None)
     else None
   other -> None
@@ -179,9 +180,9 @@ inferred-if-candidates id name carrier actual = case actual of
     if body-types-equal carrier domain then conjuncts (substitute-bound [(other, UBound id name (value-kind carrier))] predicate) else []
   other -> []
 inferred-if-local-ids: List (String, UType) -> List Nat
-inferred-if-local-ids locals = case locals of [] -> []; (name, ty) : rest -> type-all-ids ty <> inferred-if-local-ids rest
+inferred-if-local-ids locals = concat-map (\pair -> case pair of (name, ty) -> type-all-ids ty) locals
 inferred-if-ids-visible: List Nat -> List Nat -> Bool
-inferred-if-ids-visible visible ids = case ids of [] -> True; id : rest -> contains-meta id visible && inferred-if-ids-visible visible rest
+inferred-if-ids-visible visible ids = all (\id -> contains-meta id visible) ids
 inferred-if-has-conjunct: UType -> UType -> Bool
 inferred-if-has-conjunct wanted predicate = case predicate of
   UPropAnd first rest -> inferred-if-has-conjunct wanted first || inferred-if-has-conjunct wanted rest
@@ -270,7 +271,7 @@ forget-predicates kinds locals sp name bound atoms original st = case atoms of
   [] -> (original, st)
   syntax : rest -> let scope = (name, bound) : locals in
     let applied = case syntax of
-          TName at head | has head ["Ascii", "NotNull", "Ordered", "NonZero", "NotNaN", "Finite"] -> TApp at syntax (type-arg-spine at [TName at name])
+          TName at head | elem head ["Ascii", "NotNull", "Ordered", "NonZero", "NotNaN", "Finite"] -> TApp at syntax (type-arg-spine at [TName at name])
           other -> syntax in
     case convert-predicate False kinds scope applied st of
       (predicate, checked) -> case drop-conjuncts sp (conjuncts (normalize checked predicate)) original checked of
@@ -278,7 +279,7 @@ forget-predicates kinds locals sp name bound atoms original st = case atoms of
 
 proof-combinator-symbol: String -> Bool
 proof-combinator-symbol sym =
-  has sym ["b.sym", "b.trans", "b.subst", "b.and-intro", "b.and-left", "b.and-right", "b.or-left", "b.or-right", "b.absurd", "b.contradict", "b.bisim-sym", "b.bisim-trans", "b.eq-to-bisim", "b.force"]
+  elem sym ["b.sym", "b.trans", "b.subst", "b.and-intro", "b.and-left", "b.and-right", "b.or-left", "b.or-right", "b.absurd", "b.contradict", "b.bisim-sym", "b.bisim-trans", "b.eq-to-bisim", "b.force"]
 
 source-effect: UType -> List CoreEffect -> Option CoreEffect
 source-effect label declarations = case declarations of
@@ -307,9 +308,7 @@ handler-answer-type pats term = case (pats, term) of
 handler-type-escapes: List Nat -> UType -> Store -> Bool
 handler-type-escapes ids ty st = let used = type-all-ids (normalize st ty) in shares-handler-id ids used
 shares-handler-id: List Nat -> List Nat -> Bool
-shares-handler-id ids used = case ids of
-  [] -> False
-  id : rest -> contains-meta id used || shares-handler-id rest used
+shares-handler-id ids used = any (\id -> contains-meta id used) ids
 handler-outer-escapes: List Nat -> List CheckedBinding -> Store -> Bool
 handler-outer-escapes ids env st = case env of
   [] -> False
@@ -369,7 +368,7 @@ take-supply wanted supplies = case supplies of
 is-capability-target: List String -> UType -> Bool
 is-capability-target caps ty = case with-region ty of
   Some r -> True
-  None -> case root-name ty of Some name -> has name caps; None -> False
+  None -> case root-name ty of Some name -> elem name caps; None -> False
 #[diverges]
 recursive-uses: Nat -> CoreTerm -> List (Nat, Nat, Nat)
 recursive-uses depth term = case term of
@@ -479,13 +478,11 @@ recursive-value-spine definitions = case definitions of
 comparable-names: List String
 comparable-names = ["Int", "Nat", "Bool", "Unit", "String", "Char", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "Isize", "Usize", "I128", "U128", global-data-string-string]
 comparable: UType -> Bool
-comparable ty = case ty of UCon name KType -> has name comparable-names; other -> False
+comparable ty = case ty of UCon name KType -> elem name comparable-names; other -> False
 first-guard-error: Option (Span, String) -> Option (Span, String) -> Option (Span, String)
 first-guard-error first second = case first of Some error -> first; None -> second
 record-projection-pattern: Span -> String -> List String -> List Pat
-record-projection-pattern sp label fields = case fields of
-  [] -> []
-  name : rest -> (if name == label then PVar sp (record-local-name label) else PWild sp) : (record-projection-pattern sp label rest)
+record-projection-pattern sp label fields = map (\name -> if name == label then PVar sp (record-local-name label) else PWild sp) fields
 record-scope-contains: Span -> Span -> Bool
 record-scope-contains outer inner = case outer of
   Span start finish line column -> case inner of Span position end row col -> le-u64 start position && lt-u64 position finish
@@ -493,12 +490,9 @@ record-scope-contains outer inner = case outer of
 -- label table once per source scope, keeping the first matching span
 -- and counting repeated candidate records just as the scope list did.
 index-record-scopes: List Decl -> HashMap String RecordShape -> List RecordScope
-index-record-scopes declarations records = case declarations of
-  [] -> []
-  (DSource at name metadata) : rest ->
-    let fields = index-visible-fields (field "record_scope" metadata) records 0 hash-map-empty in
-    (RecordScope at fields) : (index-record-scopes rest records)
-  other : rest -> index-record-scopes rest records
+index-record-scopes declarations records = filter-map (\d -> case d of
+    DSource at name metadata -> Some (RecordScope at (index-visible-fields (field "record_scope" metadata) records 0 hash-map-empty))
+    other -> None) declarations
 
 index-visible-fields: Json -> HashMap String RecordShape -> Nat -> HashMap String RecordField -> HashMap String RecordField
 index-visible-fields visible records ordinal indexed = case visible of
@@ -509,14 +503,11 @@ index-visible-fields visible records ordinal indexed = case visible of
   other -> indexed
 
 add-visible-fields: List String -> Nat -> String -> Bool -> HashMap String RecordField -> HashMap String RecordField
-add-visible-fields fields ordinal owner observed indexed = case fields of
-  [] -> indexed
-  label : rest ->
-    let next = (case hash-map-lookup label indexed of
-      None -> hash-map-insert label (UniqueRecordField ordinal owner observed) indexed
-      Some (UniqueRecordField prior _ _) | ordinal /= prior -> hash-map-insert label AmbiguousRecordField indexed
-      other -> indexed) in
-    add-visible-fields rest ordinal owner observed next
+add-visible-fields fields ordinal owner observed indexed = foldl (\acc label ->
+    case hash-map-lookup label acc of
+      None -> hash-map-insert label (UniqueRecordField ordinal owner observed) acc
+      Some (UniqueRecordField prior _ _) | ordinal /= prior -> hash-map-insert label AmbiguousRecordField acc
+      other -> acc) indexed fields
 
 record-field-in-scope: Span -> String -> List RecordScope -> Option RecordField
 record-field-in-scope sp label scopes = case scopes of
@@ -566,7 +557,7 @@ infer-record-projection-with hooks classes kinds families env locals sp value la
             let checked = hint-record-receiver sp label (core-type scrutinee) kinds env inferred in
             (case root-name (normalize checked (core-type scrutinee)) of
             Some owner -> (case hash-map-lookup owner (context-records kinds) of
-              Some (RecordShape name fields observations) -> if has label fields then
+              Some (RecordShape name fields observations) -> if elem label fields then
                 (case bind-pattern classes kinds families env locals (PCon sp (record-storage-name (has-observations observations) owner) (pat-spine sp (record-projection-pattern sp label fields))) (core-type scrutinee) checked of
                   (bound, pattern, prepared) -> (case lookup-expression-value sp kinds (record-local-name label) bound prepared of
                     (selected, done) -> (case (has-observations observations, thunk-function-parts (normalize done (core-type selected))) of

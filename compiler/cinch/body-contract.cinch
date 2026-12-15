@@ -15,6 +15,7 @@ import cinch/load (InterfaceSet, interface-set-body, interface-set-instance, int
 import cinch/nominal (raw-interface-global, interface-global, kernel-type-name, resolved-text, global-data-ordering-ordering, global-relation-ord-ord)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert)
+import data/list (all, find, foldr)
 import data/nat (nat-to-int)
 import text/lex (Span)
 import algebra/semigroup
@@ -130,7 +131,7 @@ primitive-implementation-document implementation = case implementation of
   InlinePrimitiveBody body -> JObj "constructor" (JStr "InlinePrimitiveBody") (JObj "body" (primitive-inline-document body) JObjEnd)
   ForeignPrimitiveBody boundary -> JObj "constructor" (JStr "ForeignPrimitiveBody") (JObj "body" (primitive-boundary-document boundary) JObjEnd)
 primitive-document-list: forall a. (a -> Json) -> List a -> Json
-primitive-document-list encode values = case values of [] -> JArrEnd; first : rest -> JArr (encode first) (primitive-document-list encode rest)
+primitive-document-list encode values = foldr (\first acc -> JArr (encode first) acc) JArrEnd values
 primitive-document-option: forall a. (a -> Json) -> Option a -> Json
 primitive-document-option encode value = case value of None -> JArrEnd; Some present -> JArr (encode present) JArrEnd
 primitive-natural-document: Nat -> Json
@@ -207,12 +208,12 @@ method-association-equal first second = case (first, second) of
   (VerifiedMethodBody a slot owner selector text factory body, VerifiedMethodBody b number next member source subject other) -> a == b && slot == number && owner == next && selector == member && text == source && method-association-equal body other
   (VerifiedBody a b c sc f, VerifiedBody x y z ty g) -> True
   other -> False
+selected-method-body-matches: String -> Nat -> BodyBinding -> Bool
+selected-method-body-matches dictionary slot binding = case binding of
+  VerifiedMethodBody actual number owner selector text factory body -> actual == dictionary && slot == number
+  other -> False
 selected-method-body: String -> Nat -> List BodyBinding -> Option BodyBinding
-selected-method-body dictionary slot bindings = case bindings of
-  [] -> None
-  first : rest -> case first of
-    VerifiedMethodBody actual number owner selector text factory body -> if actual == dictionary && slot == number then Some first else selected-method-body dictionary slot rest
-    other -> selected-method-body dictionary slot rest
+selected-method-body dictionary slot bindings = find (selected-method-body-matches dictionary slot) bindings
 method-field: String -> Json -> Json
 method-field name document = case document of JObj key value rest -> if key == name then value else method-field name rest; other -> JNull
 method-text: Json -> String
@@ -378,9 +379,9 @@ source-class-row-valid function parameters ty = case (parameters, refinement-vie
   ([], result) -> result-valid function result
   other -> False
 body-binding: String -> List BodyBinding -> Option BodyBinding
-body-binding name bindings = case bindings of [] -> None; first : rest -> if name == binding-name first then Some first else body-binding name rest
+body-binding name bindings = find (\b -> name == binding-name b) bindings
 body-function: TotalFunction -> List BodyBinding -> Option BodyBinding
-body-function function bindings = case bindings of [] -> None; first : rest -> if total-function-equal function (binding-function first) then Some first else body-function function rest
+body-function function bindings = find (\b -> total-function-equal function (binding-function b)) bindings
 -- The member order feeds proof lookup and export. The indexes check
 -- names and graph rows during construction without changing that order.
 data BodyBindings = {
@@ -436,9 +437,7 @@ structural-function-authorized function context = case structural-binding (struc
   Some (sc, checked) -> structural-function-equal function checked
   None -> False
 structural-dependencies-authorized: List (StructuralFunction Json) -> BodyBindings -> Bool
-structural-dependencies-authorized dependencies context = case dependencies of
-  [] -> True
-  first : rest -> structural-function-authorized first context && structural-dependencies-authorized rest context
+structural-dependencies-authorized dependencies context = all (\f -> structural-function-authorized f context) dependencies
 extend-structural-body: String -> Scheme -> StructuralFunction Json -> BodyBindings -> Option BodyBindings
 extend-structural-body name sc function context =
   if name /= structural-identity function || not (structural-scheme-matches sc function)
@@ -504,8 +503,10 @@ structural-kind-authorized: BodyBindings -> Kind -> Bool
 structural-kind-authorized context kind = case kind of KValue carrier -> structural-type-authorized context carrier; KFun a b -> structural-kind-authorized context a && structural-kind-authorized context b; other -> True
 structural-quants-spine-authorized: BodyBindings -> Quants -> Bool
 structural-quants-spine-authorized context quants = case quants of QEnd -> True; QCons first rest -> structural-kind-authorized context (first.kind) && structural-quants-spine-authorized context rest
+structural-quant-kind-authorized: BodyBindings -> Quant -> Bool
+structural-quant-kind-authorized context q = structural-kind-authorized context (q.kind)
 structural-quants-authorized: BodyBindings -> List Quant -> Bool
-structural-quants-authorized context quants = case quants of [] -> True; first : rest -> structural-kind-authorized context (first.kind) && structural-quants-authorized context rest
+structural-quants-authorized context quants = all (structural-quant-kind-authorized context) quants
 structural-quals-authorized: BodyBindings -> UQuals -> Bool
 structural-quals-authorized context requirements = case requirements of UQEnd -> True; UQCons name ty rest -> structural-type-authorized context ty && structural-quals-authorized context rest
 
@@ -569,14 +570,14 @@ body-type-authorized-in allow bindings ty = case ty of
   UArg a b -> body-type-authorized-in allow bindings a && body-type-authorized-in allow bindings b
   other -> True
 
+body-parameter-kind-authorized: List BodyBinding -> Quant -> Bool
+body-parameter-kind-authorized bindings parameter = body-kind-authorized bindings (parameter.kind)
 body-parameters-authorized: List BodyBinding -> List Quant -> Bool
-body-parameters-authorized bindings parameters = case parameters of
-  [] -> True
-  parameter : rest -> body-kind-authorized bindings (parameter.kind) && body-parameters-authorized bindings rest
+body-parameters-authorized bindings parameters = all (body-parameter-kind-authorized bindings) parameters
+body-requirement-type-authorized: List BodyBinding -> Requirement -> Bool
+body-requirement-type-authorized bindings requirement = body-type-authorized bindings (requirement.ty)
 body-requirements-authorized: List BodyBinding -> List Requirement -> Bool
-body-requirements-authorized bindings requirements = case requirements of
-  [] -> True
-  requirement : rest -> body-type-authorized bindings (requirement.ty) && body-requirements-authorized bindings rest
+body-requirements-authorized bindings requirements = all (body-requirement-type-authorized bindings) requirements
 body-scheme-authorized: List BodyBinding -> Scheme -> Bool
 body-scheme-authorized bindings scheme = body-parameters-authorized bindings (scheme-params scheme)
   && body-requirements-authorized bindings (scheme-requirements scheme) && body-type-authorized bindings (scheme-body scheme)
@@ -588,10 +589,10 @@ normalize-authorized-structural context ty = if structural-type-authorized conte
 checked-body-scheme-authorized: BodyBindings -> Scheme -> Bool
 checked-body-scheme-authorized context sc = structural-quants-authorized context (scheme-params sc)
   && checked-body-requirements-authorized context (scheme-requirements sc) && checked-body-type-authorized context (scheme-body sc)
+checked-body-requirement-type-authorized: BodyBindings -> Requirement -> Bool
+checked-body-requirement-type-authorized context requirement = checked-body-type-authorized context (requirement.ty)
 checked-body-requirements-authorized: BodyBindings -> List Requirement -> Bool
-checked-body-requirements-authorized context requirements = case requirements of
-  [] -> True
-  first : rest -> checked-body-type-authorized context (first.ty) && checked-body-requirements-authorized context rest
+checked-body-requirements-authorized context requirements = all (checked-body-requirement-type-authorized context) requirements
 
 body-scheme-parameters-equal: List Quant -> List Quant -> Bool
 body-scheme-parameters-equal first second = case (first, second) of

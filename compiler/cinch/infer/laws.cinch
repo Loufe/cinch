@@ -49,7 +49,8 @@ import cinch/elaboration (binding-table-empty, binding-table-extend, binding-tab
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-primitive-implementation, checked-scheme)
 import cinch/elaboration (env-body-context)
-import cinch/elaboration (env-guarded-bindings, function-clauses, guarded-members, has, has-definition)
+import cinch/elaboration (env-guarded-bindings, function-clauses, guarded-members, has-definition)
+import data/list (concat-map, elem, filter-map, map)
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (zero)
@@ -68,14 +69,14 @@ import cinch/infer/alloc (DataGraph, bind-value-parameters, check-definition-wit
 export BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, add-families, cache-body-context, check-body-work-batch, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, codata-cycle-member, collect-clauses-proof-todos, collect-defs-proof-todos, data-graph, env-body-bindings, extend-external-families, families-of, first-recursive-reference, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, native-source-headers, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-native-proof-type-children, source-publish-group, source-run-store, source-unit-declarations
 
 structural-type-names-list: List TypeExpr -> List String
-structural-type-names-list elems = case elems of [] -> []; first : rest -> structural-type-names first <> structural-type-names-list rest
+structural-type-names-list elems = concat-map structural-type-names elems
 -- Every type name a declaration's body mentions, walking the formers the
 -- source grammar puts between a field and its type. `type-names` above is
 -- the reference set the fast-path probe reads, so this walker is separate
 -- and only the reference graph uses it: an evidence field's carrier and a
 -- dependent binder's carrier are structural occurrences too.
 ctor-data-references: List (String, TypeExpr) -> List String
-ctor-data-references cs = case cs of [] -> []; (name, ty) : rest -> structural-type-names ty <> ctor-data-references rest
+ctor-data-references cs = concat-map (\pair -> case pair of (name, ty) -> structural-type-names ty) cs
 -- The reference graph of a module's data declarations, built once.
 --
 -- A declaration's group is a question about the whole module, and
@@ -176,9 +177,7 @@ collect-families-of all ds = case ds of
   (DDataFamily s name ps) : rest -> (name, data-instance-ctor-names name all) : (collect-families-of all rest)
   d : rest -> collect-families-of all rest
 runtime-ctor-names: List (String, TypeExpr) -> List String
-runtime-ctor-names cs = case cs of
-  [] -> []
-  (name, ty) : rest -> if ctor-has-type-universe-field ty then runtime-ctor-names rest else name : (runtime-ctor-names rest)
+runtime-ctor-names cs = filter-map (\pair -> case pair of (name, ty) -> if ctor-has-type-universe-field ty then None else Some name) cs
 extend-external-families: List Decl -> HashMap String (List String) -> HashMap String (List String)
 extend-external-families ds table = case ds of
   [] -> table
@@ -189,7 +188,7 @@ extend-external-families ds table = case ds of
     extend-external-families rest next
   _ : rest -> extend-external-families rest table
 ctor-names: List (String, TypeExpr) -> List String
-ctor-names cs = case cs of [] -> []; (name, ty) : rest -> name : (ctor-names rest)
+ctor-names cs = map (\pair -> case pair of (name, ty) -> name) cs
 external-ctor-names: Json -> List String
 external-ctor-names rows = case rows of JArr (JStr name) rest -> (interface-global name) : (external-ctor-names rest); other -> []
 -- A constructor family can appear in many resolved schemes. Keep the
@@ -300,18 +299,18 @@ source-checked-total-type ty = case refinement-view ty of
   UFun domain result -> source-checked-total-atom domain && source-checked-total-type result
   UFunEff domain (URow UEnd) result -> source-checked-total-atom domain && source-checked-total-type result
   UPi id name domain (URow UEnd) result -> source-checked-total-atom domain && source-checked-total-type result
-  UCon name kind -> has name ["Nat", "Int", "Bool", "Bytes", "I64"]
+  UCon name kind -> elem name ["Nat", "Int", "Bool", "Bytes", "I64"]
   other -> False
 #[diverges]
 source-checked-total-atom: UType -> Bool
 source-checked-total-atom ty = case refinement-view ty of
   URefine id name carrier predicate -> source-checked-total-atom carrier
-  UCon name kind -> has name ["Nat", "Int", "Bool", "Bytes", "I64"]
+  UCon name kind -> elem name ["Nat", "Int", "Bool", "Bytes", "I64"]
   other -> False
 source-checked-total-candidate: Scheme -> Bool
 source-checked-total-candidate scheme = case (scheme-params scheme, scheme-requirements scheme) of
   ([], []) -> source-checked-total-type (scheme-body scheme) || (case scheme-body scheme of
-    UFun (UCon domain KType) (UCon result KType) -> has result ["Nat", "Int", "Bool", "Bytes", "I64", "Byte"]
+    UFun (UCon domain KType) (UCon result KType) -> elem result ["Nat", "Int", "Bool", "Bytes", "I64", "Byte"]
     other -> False)
   other -> False
 source-group-total-bindings: TotalCoreSources -> List CoreDefinition -> List BodyBinding -> List CoreData -> List BodyBinding
@@ -923,9 +922,7 @@ pat-var-names pat = case pat of
 
 #[diverges]
 pats-var-names: List Pat -> List String
-pats-var-names pats = case pats of
-  [] -> []
-  p : rest -> pat-var-names p <> pats-var-names rest
+pats-var-names pats = concat-map pat-var-names pats
 
 ctor-subterm-vars: Pat -> List String
 ctor-subterm-vars pat = case pat of
@@ -946,7 +943,7 @@ all-rec-calls-decrease fn param-idx param-name smaller expr = case expr of
   EVar _ sym -> sym /= fn
   ECase _ scrut alts ->
     let scrut-ok = all-rec-calls-decrease fn param-idx param-name smaller scrut in
-    let matches-param = case scrut of EVar _ v -> v == param-name || has v smaller; other -> False in
+    let matches-param = case scrut of EVar _ v -> v == param-name || elem v smaller; other -> False in
     scrut-ok && all-rec-calls-decrease-alts fn param-idx param-name smaller matches-param alts
   EIf _ c y n ->
     all-rec-calls-decrease fn param-idx param-name smaller c
@@ -960,13 +957,13 @@ all-rec-calls-decrease fn param-idx param-name smaller expr = case expr of
   EApp _ _ _ -> case unwind-proof-app expr [] of
     (EVar _ sym, args) | sym == fn ->
       let arg-ok = case nth-expr param-idx args of
-            Some (EVar _ v) -> has v smaller
+            Some (EVar _ v) -> elem v smaller
             other -> False in
       arg-ok && all-rec-calls-decrease-list fn param-idx param-name smaller args
     (head, args) ->
       all-rec-calls-decrease fn param-idx param-name smaller head
       && all-rec-calls-decrease-list fn param-idx param-name smaller args
-  other -> not (has fn (expr-references expr))
+  other -> not (elem fn (expr-references expr))
 
 #[diverges]
 all-rec-calls-decrease-list: String -> Nat -> String -> List String -> List Expr -> Bool
@@ -1082,7 +1079,7 @@ check-bisim-closed-proof classes kinds families declarations signatures path env
              let msg = refl-failure (proof-context env s-red) red in
              let s1 = snapshot-proof-goal location SiteProofFailure env closed (Some "refl") [TacticStepOutcome "refl" StepFailed (Some msg)] (GoalFailed msg) s-red in
              (None, [], add-error location msg s1))
-      else if witness == name || has witness path then
+      else if witness == name || elem witness path then
         if is-corec-proof-name kinds name then (None, [], checked)
         else (None, [], add-error location "mutually recursive or self-referential proofs must terminate" checked)
       else (case known-bisim-closed-proof classes kinds families declarations signatures (name : path) env witness location checked of
@@ -1111,7 +1108,7 @@ check-bisim-closed-proof classes kinds families declarations signatures path env
           let locals = opened-locals (scheme-params sc) pairs in
           let (value-env, value-store) = bind-value-parameters (scheme-params sc) pairs env ss in
           let (bound0, goal, sb) = bind-proof-params classes kinds families value-env locals pats ty value-store in
-          let bound = if not (is-corec-proof-name kinds name) && has name (expr-references body) then
+          let bound = if not (is-corec-proof-name kinds name) && elem name (expr-references body) then
                 (MkCheckedBinding name sc "closed-proof") : bound0
                 else bound0 in
           if not (kind-equal (type-kind goal) KProp || is-prop-data-conclusion kinds goal) then
@@ -1142,7 +1139,7 @@ check-closed-proof: List (String, Kind) -> TypeContext -> ConstructorFamilies ->
 check-closed-proof classes kinds families declarations signatures path env name at syntax st0 =
   let previous = store-current-decl st0 in
   let st = with-current-decl name st0 in
-  let (definition, dependencies, done) = (if has name path then
+  let (definition, dependencies, done) = (if elem name path then
     (None, [], add-error at "mutually recursive proofs must terminate" st)
     else let clauses = proof-clauses name declarations in
       let before = store-error-count st in

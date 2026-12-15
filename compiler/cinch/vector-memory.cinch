@@ -86,7 +86,7 @@ vector-raw-memory-identity = "cinch-total-modular64-byte-memory@1"
 vector-core-raw-domain-tag: String
 vector-core-raw-domain-tag = "cinch-core-memory-prefix-raw-modular@1;total-modular64"
 vector-semantic-domain-is-raw: String -> Bool
-vector-semantic-domain-is-raw tag = same tag vector-raw-domain-tag || same tag vector-core-raw-domain-tag
+vector-semantic-domain-is-raw tag = tag == vector-raw-domain-tag || tag == vector-core-raw-domain-tag
 
 -- Boolean nodes are distinct from i1 bit-vectors. All arithmetic is modular
 -- at the stated width; comparisons are unsigned LLVM icmp predicates.
@@ -119,9 +119,6 @@ vector-goal-pre goal = case goal of CheckedVectorGoal binding kind pre claim -> 
 vector-goal-claim: VectorGoal -> VectorExpr
 vector-goal-claim goal = case goal of CheckedVectorGoal binding kind pre claim -> claim
 
-same: String -> String -> Bool
-same a b = string-compare a b == 0
-
 -- Tokenization retains punctuation. It neither discards trailing LLVM nor
 -- repairs malformed instructions. Only LLVM comments and whitespace vanish.
 vector-space: Char -> Bool
@@ -151,24 +148,18 @@ vector-tokens: String -> List String
 vector-tokens source = vector-label-tokens (vector-lex (unpack source) [] [])
 
 vector-lookup: String -> List (String, String) -> Option String
-vector-lookup name bindings = case bindings of
-  [] -> None
-  (key, value) : rest -> if same key name then Some value else vector-lookup name rest
+vector-lookup name bindings = lookup name bindings
 vector-value-used: String -> List (String, String) -> Bool
-vector-value-used name bindings = case bindings of
-  [] -> False
-  (key, value) : rest -> same name value || vector-value-used name rest
+vector-value-used name bindings = any (\pair -> case pair of (key, value) -> name == value) bindings
 vector-argument: String -> Bool
-vector-argument name = same name "%0" || same name "%1" || same name "%2"
+vector-argument name = name == "%0" || name == "%1" || name == "%2"
 vector-name-start: Char -> Bool
 vector-name-start c =
   let code = char-code c in
   (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
     || c == '-' || c == '$' || c == '.' || c == '_'
 vector-name-tail: List Char -> Bool
-vector-name-tail chars = case chars of
-  [] -> True
-  c : rest -> (vector-name-start c || is-ascii-digit c) && vector-name-tail rest
+vector-name-tail chars = foldr (\c acc -> (vector-name-start c || is-ascii-digit c) && acc) True chars
 vector-local-name: String -> Bool
 vector-local-name name = case unpack name of
   prefix : c : rest -> prefix == '%' && vector-name-start c && vector-name-tail rest
@@ -180,9 +171,9 @@ vector-alpha expected actual names = case (expected, actual) of
     if string-starts-with "%" e && not (vector-argument e) then
       if not (vector-local-name a) || vector-argument a then False
       else case vector-lookup e names of
-        Some old -> same old a && vector-alpha es ats names
+        Some old -> old == a && vector-alpha es ats names
         None -> not (vector-value-used a names) && vector-alpha es ats ((e, a) : names)
-    else same e a && vector-alpha es ats names
+    else e == a && vector-alpha es ats names
   other -> False
 
 vector-nat-digits: List Char -> Nat -> Option Nat
@@ -266,7 +257,7 @@ vector-context-valid-for semantic-tag context = context.vector-word-bits == 64
   && (vector-semantic-domain-is-raw semantic-tag || string-length (context.vector-memory-domain-identity) > 0)
   && (case context.vector-vl-mode of OrdinaryVl -> not (context.vector-has-sm-body); StreamingVl -> context.vector-has-sm-body)
 vector-frame-size: List Bytes -> Nat
-vector-frame-size fields = case fields of [] -> 0; field : rest -> 8 + bytes-len field + vector-frame-size rest
+vector-frame-size fields = foldr (\field acc -> 8 + bytes-len field + acc) 0 fields
 vector-write-frames: Bytes -> Nat -> List Bytes -> Result String Bytes
 vector-write-frames output offset fields = case fields of
   [] -> if offset == bytes-len output then Ok output else Err "vector binding frame length mismatch"
@@ -635,12 +626,7 @@ vector-replace-one: String -> String -> String -> String
 vector-replace-one old new source = case string-split-on old source of
   [] -> source
   first : [] -> source
-  first : rest -> string-concat-all [first, new, vector-join old rest]
-vector-join: String -> List String -> String
-vector-join separator items = case items of
-  [] -> ""
-  first : [] -> first
-  first : rest -> string-concat-all [first, separator, vector-join separator rest]
+  first : rest -> string-concat-all [first, new, string-join rest old]
 
 -- Core cutpoint interface. These are UNTRUSTED semantic inputs, not checked
 -- Core summaries. The adapter must obtain before/after states by evaluating
@@ -857,15 +843,12 @@ vector-core-dependency-fields dependencies = case dependencies of
         : string-to-bytes (nat-to-string (dependency.prefix-dependency-stage))
         : string-to-bytes (dependency.prefix-dependency-binding) : more)
 vector-core-has-dependency: PrefixTransfer -> List PrefixDependency -> Bool
-vector-core-has-dependency transfer dependencies = case dependencies of
-  [] -> False
-  dependency : rest ->
-    (transfer.prefix-transfer-stage == dependency.prefix-dependency-stage
-      && same (transfer.prefix-transfer-binding) (dependency.prefix-dependency-binding)
+vector-core-has-dependency transfer dependencies = any (\dependency ->
+    transfer.prefix-transfer-stage == dependency.prefix-dependency-stage
+      && (transfer.prefix-transfer-binding) == (dependency.prefix-dependency-binding)
       && bytes-compare
         (canonical-bytes (dense-definition-document (transfer.prefix-transfer-definition)))
-        (canonical-bytes (dense-definition-document (dependency.prefix-dependency-definition))) == 0)
-    || vector-core-has-dependency transfer rest
+        (canonical-bytes (dense-definition-document (dependency.prefix-dependency-definition))) == 0) dependencies
 vector-prefix-same-state: PrefixState -> PrefixState -> VectorExpr
 vector-prefix-same-state a b = all [
   equal (a.prefix-index) (b.prefix-index), equal (a.prefix-pointer) (b.prefix-pointer),
@@ -922,20 +905,18 @@ vector-core-exits context source stamp model root exits = case exits of
               (all [prefix-model-condition model, prefix-model-state model root, exit.prefix-exit-path])
               (prefix-model-state model (exit.prefix-exit-state)) : goals <> more)
 vector-core-step-paths: List PrefixStep -> VectorExpr
-vector-core-step-paths steps = case steps of [] -> VBool False; step : rest -> VOr (step.prefix-path) (vector-core-step-paths rest)
+vector-core-step-paths steps = foldr (\step acc -> VOr (step.prefix-path) acc) (VBool False) steps
 vector-core-transfer-paths: List PrefixTransfer -> VectorExpr
-vector-core-transfer-paths transfers = case transfers of
-  [] -> VBool False
-  transfer : rest -> VOr ((transfer.prefix-transfer-step).prefix-path) (vector-core-transfer-paths rest)
+vector-core-transfer-paths transfers = foldr (\transfer acc -> VOr ((transfer.prefix-transfer-step).prefix-path) acc) (VBool False) transfers
 vector-core-exit-paths: List PrefixExit -> VectorExpr
-vector-core-exit-paths exits = case exits of [] -> VBool False; exit : rest -> VOr (exit.prefix-exit-path) (vector-core-exit-paths rest)
+vector-core-exit-paths exits = foldr (\exit acc -> VOr (exit.prefix-exit-path) acc) (VBool False) exits
 
 vector-core-recursion-inputs: forall m. List (PrefixRecursion, m) -> List PrefixRecursion
-vector-core-recursion-inputs paths = case paths of [] -> []; (path, memory) : rest -> path : vector-core-recursion-inputs rest
+vector-core-recursion-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
 vector-core-transfer-inputs: forall m. List (PrefixTransfer, m) -> List PrefixTransfer
-vector-core-transfer-inputs paths = case paths of [] -> []; (path, memory) : rest -> path : vector-core-transfer-inputs rest
+vector-core-transfer-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
 vector-core-exit-inputs: forall m. List (PrefixExit, m) -> List PrefixExit
-vector-core-exit-inputs paths = case paths of [] -> []; (path, memory) : rest -> path : vector-core-exit-inputs rest
+vector-core-exit-inputs paths = map (\pair -> case pair of (path, memory) -> path) paths
 vector-core-recursive-steps: Bytes -> List PrefixRecursion -> Result String (List PrefixStep)
 vector-core-recursive-steps expected recursions = case recursions of
   [] -> Ok []
@@ -1081,7 +1062,7 @@ vector-core-raw-prefix-goals context definition closure proof-stage dependencies
 -- from the actual checked primitive plan, never infer them from an ISA/name.
 vector-selected-primitive-payload: String -> String -> Nat -> String -> Nat -> String -> Bool -> String -> Result String String
 vector-selected-primitive-payload unit identity body-index family required-isa features streaming trust-id =
-  if string-length unit == 0 || string-length identity == 0 || not (same family "llvm") then
+  if string-length unit == 0 || string-length identity == 0 || not (family == "llvm") then
     Err "vector payload requires an actual checked LLVM primitive plan"
   else vector-bind-fields [
     string-to-bytes "cinch-selected-vector-primitive@1",

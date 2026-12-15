@@ -21,6 +21,7 @@ import data/machine (wrapping-i64-to-u64, max-bound-u64)
 import data/int (int-div, int-rem)
 import data/string (string-compare, string-to-bytes)
 import prim/machine (lt-i64)
+import data/list (all, any, filter, map)
 import text/scan (string-starts-with, string-ends-with, string-contains, string-drop, string-take, string-strip, string-split-on, string-words)
 import algebra/semigroup
 import cinch/structural hiding (SAtom)
@@ -999,21 +1000,19 @@ core-proof-observation-free-kind kind = case kind of
   other -> True
 #[diverges]
 core-proof-observation-free-types: List UType -> Bool
-core-proof-observation-free-types types = case types of [] -> True; first : rest -> core-proof-observation-free-type first && core-proof-observation-free-types rest
+core-proof-observation-free-types types = all core-proof-observation-free-type types
 #[diverges]
 core-proof-observation-free-quants: List Quant -> Bool
-core-proof-observation-free-quants parameters = case parameters of [] -> True; first : rest -> core-proof-observation-free-kind (first.kind) && core-proof-observation-free-quants rest
+core-proof-observation-free-quants parameters = all (\first -> case first of Quant qid qname qkind qonly -> core-proof-observation-free-kind qkind) parameters
 #[diverges]
 core-proof-observation-free-requirements: UQuals -> Bool
 core-proof-observation-free-requirements requirements = case requirements of
   UQEnd -> True
   UQCons name ty rest -> core-proof-observation-free-type ty && core-proof-observation-free-requirements rest
 core-proof-observation-free-entries: List (Nat, UType) -> Bool
-core-proof-observation-free-entries entries = case entries of [] -> True; (id, ty) : rest -> core-proof-observation-free-type ty && core-proof-observation-free-entries rest
+core-proof-observation-free-entries entries = all (\(id, ty) -> core-proof-observation-free-type ty) entries
 core-proof-filter-observations: List (Nat, UType) -> List (Nat, UType)
-core-proof-filter-observations entries = case entries of
-  [] -> []
-  (id, ty) : rest -> if core-proof-observation-free-type ty then (id, ty) : core-proof-filter-observations rest else core-proof-filter-observations rest
+core-proof-filter-observations entries = filter (\(id, ty) -> core-proof-observation-free-type ty) entries
 core-proof-universal-query-scope: ProofScope -> ProofScope
 core-proof-universal-query-scope gamma = case gamma of
   ProofScope types values proofs bodies guards effects sources observations ->
@@ -1022,11 +1021,10 @@ core-proof-universal-query-scope gamma = case gamma of
 -- The scalar checker validates executable operations. This extra walk
 -- checks dependent annotations throughout the same selected source cone.
 core-proof-selected-definitions: TotalCoreSources -> List CoreDefinition -> Bool
-core-proof-selected-definitions sources selected = case selected of
-  [] -> True
-  definition : rest -> case indexed-source-definition sources (definition.name) of
-    Some actual -> core-definition-identical definition actual && core-proof-selected-definitions sources rest
-    None -> False
+core-proof-selected-definitions sources selected = all (\definition -> case definition of
+  CoreDefinition s name scheme openings givens private-types clauses -> case indexed-source-definition sources name of
+    Some actual -> core-definition-identical definition actual
+    None -> False) selected
 core-definition-mismatch-field: CoreDefinition -> CoreDefinition -> Option String
 core-definition-mismatch-field first second =
   if first.name /= second.name then Some "name"
@@ -1045,11 +1043,11 @@ core-proof-first-selected-mismatch sources selected = case selected of
       Some reason -> Some (definition.name <> ": " <> reason)
       None -> core-proof-first-selected-mismatch sources rest
 structural-core-types-authorized: BodyBindings -> List UType -> Bool
-structural-core-types-authorized context types = case types of [] -> True; first : rest -> checked-body-type-authorized context first && structural-core-types-authorized context rest
+structural-core-types-authorized context types = all (\first -> checked-body-type-authorized context first) types
 structural-core-givens-authorized: BodyBindings -> List CoreGiven -> Bool
-structural-core-givens-authorized context givens = case givens of [] -> True; CoreGiven sp name ty : rest -> checked-body-type-authorized context ty && structural-core-givens-authorized context rest
+structural-core-givens-authorized context givens = all (\given -> case given of CoreGiven sp name ty -> checked-body-type-authorized context ty) givens
 structural-core-openings-authorized: BodyBindings -> List (Nat, UType) -> Bool
-structural-core-openings-authorized context openings = case openings of [] -> True; (id, ty) : rest -> checked-body-type-authorized context ty && structural-core-openings-authorized context rest
+structural-core-openings-authorized context openings = all (\(id, ty) -> checked-body-type-authorized context ty) openings
 structural-core-pattern-authorized: BodyBindings -> CorePattern -> Bool
 structural-core-pattern-authorized context pattern = checked-body-type-authorized context (pattern-type pattern) && (case pattern of
   CPAs sp ty id name inner -> structural-core-pattern-authorized context inner
@@ -1058,7 +1056,7 @@ structural-core-pattern-authorized context pattern = checked-body-type-authorize
   CPField sp first rest -> structural-core-pattern-authorized context first && structural-core-pattern-authorized context rest
   other -> True)
 structural-core-patterns-authorized: BodyBindings -> List CorePattern -> Bool
-structural-core-patterns-authorized context patterns = case patterns of [] -> True; first : rest -> structural-core-pattern-authorized context first && structural-core-patterns-authorized context rest
+structural-core-patterns-authorized context patterns = all (\first -> structural-core-pattern-authorized context first) patterns
 structural-core-evidence-authorized: BodyBindings -> CoreEvidence -> Bool
 structural-core-evidence-authorized context evidence = case evidence of
   CENeeded sp ty givens -> checked-body-type-authorized context ty && structural-core-givens-authorized context givens
@@ -1073,7 +1071,7 @@ structural-core-evidence-authorized context evidence = case evidence of
   CEArgument sp first rest -> structural-core-evidence-authorized context first && structural-core-evidence-authorized context rest
   CEArgumentsEnd sp -> True
 structural-core-evidences-authorized: BodyBindings -> List CoreEvidence -> Bool
-structural-core-evidences-authorized context evidence = case evidence of [] -> True; first : rest -> structural-core-evidence-authorized context first && structural-core-evidences-authorized context rest
+structural-core-evidences-authorized context evidence = all (\first -> structural-core-evidence-authorized context first) evidence
 #[diverges]
 structural-core-term-authorized: BodyBindings -> CoreTerm -> Bool
 structural-core-term-authorized context term = checked-body-type-authorized context (core-type term) &&
@@ -1100,9 +1098,9 @@ structural-core-term-authorized context term = checked-body-type-authorized cont
     other -> True)
 #[diverges]
 structural-core-terms-authorized: BodyBindings -> List CoreTerm -> Bool
-structural-core-terms-authorized context terms = case terms of [] -> True; first : rest -> structural-core-term-authorized context first && structural-core-terms-authorized context rest
+structural-core-terms-authorized context terms = all (\first -> structural-core-term-authorized context first) terms
 structural-core-clauses-authorized: BodyBindings -> List CoreClause -> Bool
-structural-core-clauses-authorized context clauses = case clauses of [] -> True; CoreClause sp patterns body : rest -> structural-core-patterns-authorized context patterns && structural-core-term-authorized context body && structural-core-clauses-authorized context rest
+structural-core-clauses-authorized context clauses = all (\clause -> case clause of CoreClause sp patterns body -> structural-core-patterns-authorized context patterns && structural-core-term-authorized context body) clauses
 structural-core-definition-authorized: BodyBindings -> CoreDefinition -> Bool
 structural-core-definition-authorized context definition = checked-body-scheme-authorized context (definition.scheme)
   && structural-core-openings-authorized context (definition.openings) && structural-core-givens-authorized context (definition.givens)
@@ -1499,9 +1497,9 @@ core-bytes-runtime-value value = case value of
     None -> value
   other -> value
 core-bytes-runtime-values: List CoreBytesValue -> List CoreBytesValue
-core-bytes-runtime-values values = case values of [] -> []; first : rest -> core-bytes-runtime-value first : core-bytes-runtime-values rest
+core-bytes-runtime-values values = map core-bytes-runtime-value values
 core-bytes-equality-present: Nat -> List CoreByteEquality -> Bool
-core-bytes-equality-present id equalities = case equalities of [] -> False; CBEquality key predicate left right : rest -> id == key || core-bytes-equality-present id rest
+core-bytes-equality-present id equalities = any (\e -> case e of CBEquality key predicate left right -> id == key) equalities
 core-bv-bool-val: CoreBytesValue -> Option BvExpr
 core-bv-bool-val value = case value of
   CBBoolean word -> if expression-width word == 1 then Some word else None

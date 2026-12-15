@@ -21,6 +21,7 @@ import cinch/kinds
 import cinch/proof (Proposition)
 import cinch/nominal (interface-global, global-data-core-option, global-data-string-string)
 import cinch/builtin (array-type-name, cell-type-name)
+import data/list (all, any, concat-map, elem, filter-map, find, foldl, map)
 import text/lex (Span)
 import text/scan (string-starts-with)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -211,11 +212,9 @@ add-index-rigids carrier idx scope = case idx of
   ICodataField _ val rest -> add-index-rigids carrier rest (add-index-rigids carrier val scope)
   other -> scope
 add-types-rigids: List UType -> TypeScope -> TypeScope
-add-types-rigids types scope = case types of
-  [] -> scope
-  first : rest -> add-types-rigids rest (add-type-rigids first scope)
+add-types-rigids types scope = foldl (\acc ty -> add-type-rigids ty acc) scope types
 has: String -> List String -> Bool
-has name names = case names of [] -> False; key : rest -> name == key || has name rest
+has name names = elem name names
 empty-row: UType
 empty-row = URow UEnd
 effects-fit: UType -> UType -> Bool
@@ -232,13 +231,10 @@ constructor-pure ty = case ty of
   UPi id name a row b -> effects-fit row empty-row && constructor-pure b
   other -> True
 global-schemes-well-formed: KindIndex -> List Scheme -> Bool
-global-schemes-well-formed kinds schemes = case schemes of [] -> True; sc : rest -> scheme-well-formed-in kinds empty-type-scope sc && global-schemes-well-formed kinds rest
+global-schemes-well-formed kinds schemes = all (\sc -> scheme-well-formed-in kinds empty-type-scope sc) schemes
 global-types: KindIndex -> List CoreGlobal -> Bool
-global-types kinds declarations = case declarations of
-  [] -> True
-  declaration : rest -> global-schemes-well-formed kinds (global-schemes declaration)
-    && (case declaration of GlobalValue name role sc -> role /= "constructor" || constructor-pure (scheme-body sc); other -> True)
-    && global-types kinds rest
+global-types kinds declarations = all (\declaration -> global-schemes-well-formed kinds (global-schemes declaration)
+    && (case declaration of GlobalValue name role sc -> role /= "constructor" || constructor-pure (scheme-body sc); other -> True)) declarations
 kernel-effect-kinds: List (String, Kind)
 kernel-effect-kinds = [("#kernel.MVar", KEffect), ("#kernel.Channel", KEffect), ("#kernel.STM", KEffect), ("#kernel.Handler", handler-kind), ("#kernel.ForeignIO", KEffect), ("Foreign", KFun KRegion KEffect), ("Diverge", KEffect), ("Blocking", KEffect), ("Global", KEffect), ("Fail", KEffect), ("Reentrant", KEffect), ("ThreadAffine", KEffect), ("IO", KFun KRegion KEffect), ("Async", KFun KRegion KEffect), ("Cancel", KFun KRegion KEffect), ("Eval", KFun KRegion KEffect)]
 close-typing-context: List (String, Kind) -> List CoreGlobal -> Option TypingContext
@@ -255,9 +251,7 @@ indexed-operation-registered declarations operation = case indexed-global-declar
   Some (GlobalValue name role sc) -> role == "operation" && scheme-equivalent sc (operation.operation-scheme)
   other -> False
 operations-registered: (CoreOperation -> Bool) -> List CoreOperation -> Bool
-operations-registered registered operations = case operations of
-  [] -> True
-  first : rest -> registered first && operations-registered registered rest
+operations-registered registered operations = all registered operations
 effects-registered: KindIndex -> (CoreOperation -> Bool) -> HashMap String () -> List CoreEffect -> Bool
 effects-registered kinds registered seen declarations = case declarations of
   [] -> True
@@ -353,15 +347,11 @@ usage-schemes-closed rows declarations datas = case rows of
     usage-globals-closed claims declarations && usage-data-closed claims datas
 
 index-usage-constructors: List UsageShape -> HashMap String (List UsageConstructor) -> HashMap String (List UsageConstructor)
-index-usage-constructors rows indexed = case rows of
-  [] -> indexed
-  first : rest -> index-usage-constructors rest (index-usage-claims (usage-constructor-claims first) indexed)
+index-usage-constructors rows indexed = foldl (\acc first -> index-usage-claims (usage-constructor-claims first) acc) indexed rows
 
 index-usage-claims: List (String, UsageConstructor) -> HashMap String (List UsageConstructor) -> HashMap String (List UsageConstructor)
-index-usage-claims claims indexed = case claims of
-  [] -> indexed
-  (name, claim) : rest -> let prior = (case hash-map-lookup name indexed of Some found -> found; None -> []) in
-    index-usage-claims rest (hash-map-insert name (claim : prior) indexed)
+index-usage-claims claims indexed = foldl (\acc (name, claim) -> let prior = (case hash-map-lookup name acc of Some found -> found; None -> []) in
+    hash-map-insert name (claim : prior) acc) indexed claims
 
 -- | Check actual constructor schemes independently whenever a Core context receives optional private facts.
 usage-scheme-agrees: HashMap String (List UsageConstructor) -> String -> Scheme -> Bool
@@ -372,9 +362,7 @@ usage-scheme-agrees indexed name scheme = case usage-constructor-key name of
     Some claims -> usage-claims-agree claims scheme)
 
 usage-claims-agree: List UsageConstructor -> Scheme -> Bool
-usage-claims-agree rows scheme = case rows of
-  [] -> True
-  first : rest -> usage-constructor-agrees first scheme && usage-claims-agree rest scheme
+usage-claims-agree rows scheme = all (\first -> usage-constructor-agrees first scheme) rows
 -- | Keep selected global constructors authoritative even when their family remains abstract at runtime.
 usage-global-agrees: HashMap String (List UsageConstructor) -> CoreGlobal -> Bool
 usage-global-agrees rows declaration = case declaration of
@@ -384,19 +372,13 @@ usage-global-agrees rows declaration = case declaration of
   other -> True
 -- | Recheck constructor agreement on every later context closure without inspecting executable bodies.
 usage-globals-closed: HashMap String (List UsageConstructor) -> List CoreGlobal -> Bool
-usage-globals-closed rows declarations = case declarations of
-  [] -> True
-  first : rest -> usage-global-agrees rows first && usage-globals-closed rows rest
+usage-globals-closed rows declarations = all (\first -> usage-global-agrees rows first) declarations
 -- | Compare available real data constructors too, including public constructors not selected as globals.
 usage-data-closed: HashMap String (List UsageConstructor) -> List CoreData -> Bool
-usage-data-closed rows declarations = case declarations of
-  [] -> True
-  first : rest -> usage-constructors-closed rows (core-data-constructors first) && usage-data-closed rows rest
+usage-data-closed rows declarations = all (\first -> usage-constructors-closed rows (core-data-constructors first)) declarations
 -- | No proof may contradict actual constructor fields supplied by a source or complete public data table.
 usage-constructors-closed: HashMap String (List UsageConstructor) -> List CoreConstructor -> Bool
-usage-constructors-closed rows constructors = case constructors of
-  [] -> True
-  first : rest -> usage-scheme-agrees rows (first.constructor-name) (first.constructor-scheme) && usage-constructors-closed rows rest
+usage-constructors-closed rows constructors = all (\first -> usage-scheme-agrees rows (first.constructor-name) (first.constructor-scheme)) constructors
 -- | Instantiate a validated defining proof, failing closed when either the owner or roles are unavailable.
 task-usage-fields: TypingContext -> String -> List UType -> Option (List UType)
 task-usage-fields context owner actuals = case hash-map-lookup owner (context.usage) of
@@ -447,7 +429,7 @@ ill-formed-scheme kinds declarations = case declarations of
 wf: TypingContext -> TypeScope -> UType -> Bool
 wf context scope ty = checked-body-type-authorized (context-body-context context) ty && type-well-formed-in (context.kinds) scope ty
 actual-types: TypingContext -> TypeScope -> List UType -> Bool
-actual-types context scope types = case types of [] -> True; ty : rest -> checked-body-type-authorized (context-body-context context) ty && argument-well-formed-in (context.kinds) scope ty && actual-types context scope rest
+actual-types context scope types = all (\ty -> checked-body-type-authorized (context-body-context context) ty && argument-well-formed-in (context.kinds) scope ty) types
 evidence-types: TypingContext -> TypeScope -> CoreEvidence -> Bool
 evidence-types context scope evidence = case evidence of
   CECopy sp carrier -> wf context scope (evidence-type evidence) && copy-marker-carrier carrier
@@ -462,7 +444,7 @@ evidence-types context scope evidence = case evidence of
   CEArgumentsEnd sp -> True
   other -> False
 evidences-types: TypingContext -> TypeScope -> List CoreEvidence -> Bool
-evidences-types context scope evidence = case evidence of [] -> True; first : rest -> evidence-types context scope first && evidences-types context scope rest
+evidences-types context scope evidence = all (\first -> evidence-types context scope first) evidence
 pattern-type: CorePattern -> UType
 pattern-type pattern = case pattern of
   CPWild sp ty -> ty
@@ -640,9 +622,7 @@ element-of ty = case task-type-spine ty [] of
 checked-term-carrier: UType -> Bool
 checked-term-carrier ty = proper-type ty || (valid-type ty && kind-equal (type-kind ty) KProp)
 task-data-closed: KindIndex -> List CoreData -> Bool
-task-data-closed kinds datas = case datas of
-  [] -> True
-  d : rest -> core-data-closed d && effect-kind-declared (core-data-name d) (core-data-kind d) kinds && task-data-closed kinds rest
+task-data-closed kinds datas = all (\d -> core-data-closed d && effect-kind-declared (core-data-name d) (core-data-kind d) kinds) datas
 #[diverges]
 task-base: UType -> UType
 task-base ty = case refinement-view ty of URefine id name carrier predicate -> task-base carrier; URequire predicates body -> task-base body; other -> ty
@@ -652,13 +632,11 @@ task-type-spine ty args = case task-base ty of UApp f x -> task-type-spine f (x 
 task-actuals: List Quant -> List UType -> List (Nat, UType)
 task-actuals qs args = case (qs, args) of (q : rest, a : more) -> (q.id, a) : (task-actuals rest more); other -> []
 task-seen-type: UType -> List UType -> Bool
-task-seen-type ty seen = case seen of
-  [] -> False
-  old : rest ->
-    (if same-shape ty old then valid-type ty
-     else (case (typing-type-head ty, typing-type-head old) of
-       (UCon na _, UCon nb _) -> na == nb && equal-type ty old
-       other -> equal-type ty old)) || task-seen-type ty rest
+task-seen-type ty seen = any (\old ->
+    if same-shape ty old then valid-type ty
+    else (case (typing-type-head ty, typing-type-head old) of
+      (UCon na _, UCon nb _) -> na == nb && equal-type ty old
+      other -> equal-type ty old)) seen
 -- A partial imported constructor table or an opaque resource supplies no
 -- structural Copy evidence.
 #[diverges]
@@ -699,15 +677,10 @@ copyable-usage context owner args seen fuel = case task-usage-fields context own
   None -> False
 #[diverges]
 copyable-constructors: TypingContext -> List UType -> Nat -> List (Nat, UType) -> List CoreConstructor -> Bool
-copyable-constructors context seen fuel pairs constructors = case constructors of
-  [] -> True
-  constructor : rest -> copyable-fields context seen fuel pairs (core-constructor-fields constructor)
-    && copyable-constructors context seen fuel pairs rest
+copyable-constructors context seen fuel pairs constructors = all (\constructor -> copyable-fields context seen fuel pairs (core-constructor-fields constructor)) constructors
 #[diverges]
 copyable-fields: TypingContext -> List UType -> Nat -> List (Nat, UType) -> List UType -> Bool
-copyable-fields context seen fuel pairs fields = case fields of
-  [] -> True
-  first : rest -> copyable-type context seen fuel (substitute-bound pairs first) && copyable-fields context seen fuel pairs rest
+copyable-fields context seen fuel pairs fields = all (\first -> copyable-type context seen fuel (substitute-bound pairs first)) fields
 copy-out-checked: TypingContext -> UType -> CoreTerm -> Bool
 copy-out-checked context result args = case args of
   CArgument sp value (CArgumentsEnd end) -> equal-type result (copy-out-type (core-type value)) && (scoped-copy context result || copyable-type context [] 64 result)
@@ -843,19 +816,13 @@ task-constructors-walk context sharing seen fuel pairs ctors = case ctors of
     None -> None
     Some seen1 -> task-constructors-walk context sharing seen1 fuel pairs rest
 map-task-types: List (Nat, UType) -> List UType -> List UType
-map-task-types pairs types = case types of [] -> []; ty : rest -> (substitute-bound pairs ty) : (map-task-types pairs rest)
+map-task-types pairs types = map (\ty -> substitute-bound pairs ty) types
 share-data-index: List CoreData -> HashMap String CoreData -> HashMap String CoreData
-share-data-index datas acc = case datas of
-  [] -> acc
-  d : rest -> share-data-index rest (hash-map-insert (core-data-name d) d acc)
+share-data-index datas acc = foldl (\acc d -> hash-map-insert (core-data-name d) d acc) acc datas
 share-all-type-quants: List Quant -> Bool
-share-all-type-quants qs = case qs of
-  [] -> True
-  q : rest -> kind-equal (q.kind) KType && share-all-type-quants rest
+share-all-type-quants qs = all (\q -> case q of Quant id name kind only -> kind-equal kind KType) qs
 share-param-bounds: List Quant -> List UType
-share-param-bounds qs = case qs of
-  [] -> []
-  q : rest -> UBound (q.id) (q.name) KType : share-param-bounds rest
+share-param-bounds qs = map (\q -> case q of Quant id name kind only -> UBound id name KType) qs
 share-apply-args: UType -> List UType -> UType
 share-apply-args head args = case args of
   [] -> head
@@ -969,7 +936,7 @@ data-is-structurally-share datas usage d =
 task-pattern-ids: CorePattern -> List Nat
 task-pattern-ids p = case p of CPVar sp ty id name -> [id]; CPProof sp ty id name -> [id]; CPErasedValue sp ty id name -> [id]; CPAs sp ty id name inner -> id : (task-pattern-ids inner); CPConstructor sp ty name actuals constructor fields -> task-pattern-ids fields; CPTuple sp ty fields -> task-pattern-ids fields; CPField sp first rest -> task-pattern-ids first <> task-pattern-ids rest; other -> []
 task-id-present: Nat -> List Nat -> Bool
-task-id-present id ids = case ids of [] -> False; key : rest -> id == key || task-id-present id rest
+task-id-present id ids = elem id ids
 qual-givens-match: TypingContext -> List Requirement -> List CoreGiven -> Bool
 qual-givens-match context reqs givens = case (reqs, givens) of
   ([], []) -> True
@@ -996,7 +963,7 @@ task-free bound term = case term of
   other -> task-free-children bound (runtime-term-children term)
 #[diverges]
 task-free-children: List Nat -> List CoreTerm -> List (Nat, UType)
-task-free-children bound terms = case terms of [] -> []; first : rest -> task-free bound first <> task-free-children bound rest
+task-free-children bound terms = concat-map (\first -> task-free bound first) terms
 use-count-sequence: Option (Nat, Nat) -> Option (Nat, Nat) -> Option (Nat, Nat)
 use-count-sequence a b = case (a, b) of (Some (low, high), Some (more-low, more-high)) -> Some (low + more-low, high + more-high); other -> None
 use-count-choice: Option (Nat, Nat) -> Option (Nat, Nat) -> Option (Nat, Nat)
@@ -1378,9 +1345,7 @@ task-source-forwarder definition =
         && task-forwarder-type (scheme-body (definition.scheme)) && checked-spawn result (CLocal token-use scope key scope-name []) (CLocal body-use callback body-key callback-name [])
     other -> False
 task-forwarder-names: List CoreDefinition -> List String
-task-forwarder-names definitions = case definitions of
-  [] -> []
-  definition : rest -> if task-source-forwarder definition then (definition.name) : (task-forwarder-names rest) else task-forwarder-names rest
+task-forwarder-names definitions = filter-map (\definition -> if task-source-forwarder definition then Some (definition.name) else None) definitions
 #[diverges]
 task-transfer-safe: TypingContext -> List UType -> Nat -> UType -> Bool
 task-transfer-safe context seen fuel ty = if fuel == 0 then False else
@@ -1407,15 +1372,10 @@ task-transfer-safe context seen fuel ty = if fuel == 0 then False else
             other -> (case borrow-regions base of [] -> True; other -> False))))
 #[diverges]
 task-transfer-types: TypingContext -> List UType -> Nat -> List (Nat, UType) -> List UType -> Bool
-task-transfer-types context seen fuel pairs types = case types of
-  [] -> True
-  ty : rest -> task-transfer-safe context seen fuel (substitute-bound pairs ty) && task-transfer-types context seen fuel pairs rest
+task-transfer-types context seen fuel pairs types = all (\ty -> task-transfer-safe context seen fuel (substitute-bound pairs ty)) types
 #[diverges]
 task-transfer-constructors: TypingContext -> List UType -> Nat -> List (Nat, UType) -> List CoreConstructor -> Bool
-task-transfer-constructors context seen fuel pairs constructors = case constructors of
-  [] -> True
-  ctor : rest -> task-transfer-types context seen fuel pairs (core-constructor-fields ctor)
-    && task-transfer-constructors context seen fuel pairs rest
+task-transfer-constructors context seen fuel pairs constructors = all (\ctor -> task-transfer-types context seen fuel pairs (core-constructor-fields ctor)) constructors
 -- A non-shareable value can move into the direct, one-shot task body
 -- only when its source binder has its own checked usage obligation.
 handler-usage-error: TypingContext -> Span -> Bool -> CoreTerm -> Option (Span, String)
@@ -1439,11 +1399,9 @@ checked-spawn expected token body = case (scope-parameters (core-type token), ta
   (Some (owner, region), Some (error, value, row)) -> equal-type expected (task-type region error value)
   other -> False
 effect-for-label: UType -> List CoreEffect -> Option CoreEffect
-effect-for-label label declarations = case declarations of
-  [] -> None
-  declaration : rest -> case handler-label-name label of
-    Some name -> if name == declaration.effect-name then Some declaration else effect-for-label label rest
-    None -> None
+effect-for-label label declarations = case handler-label-name label of
+  Some name -> find (\declaration -> name == declaration.effect-name) declarations
+  None -> None
 handler-label-name: UType -> Option String
 handler-label-name label = case label of UCon name kind -> Some name; UApp f x -> handler-label-name f; other -> None
 handler-openings-match: List Quant -> List (Nat, UType) -> List (Nat, UType) -> Bool
@@ -1461,7 +1419,7 @@ handler-operation-rows operations = case operations of
   CHandlerOperation sp slot openings row closure rest -> union-effects row (handler-operation-rows rest)
   other -> UError
 handler-operation-names: List CoreOperation -> List String
-handler-operation-names operations = case operations of [] -> []; first : rest -> (first.operation-name) : (handler-operation-names rest)
+handler-operation-names operations = map (\first -> first.operation-name) operations
 recursive-type-scope: TypingContext -> TypeScope -> CoreTerm -> Option TypeScope
 recursive-type-scope context scope members = case members of
   CRecursiveBindingsEnd -> Some scope

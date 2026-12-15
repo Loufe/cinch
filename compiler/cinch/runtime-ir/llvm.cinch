@@ -23,6 +23,9 @@ import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
 import text/scan (string-starts-with, string-contains)
 import data/string (string-to-bytes)
+import data/list (map, filter, elem, any, find, foldl, foldr)
+import data/option (map-option)
+import function/combinators (snd, const)
 import data/bytes (bytes-len, bytes-get)
 import text/lex (Span)
 import data/array
@@ -55,9 +58,13 @@ same-classes first second = case first of
 method-class-ids: CoreClassMethod -> List Nat
 method-class-ids member = case scheme-requirements (class-method-scheme member) of self : rest -> type-free-bound (self.ty); [] -> []
 id-present: Nat -> List Nat -> Bool
-id-present id ids = case ids of [] -> False; first : rest -> id == first || id-present id rest
+id-present id ids = elem id ids
+
+inherited-quant: List Nat -> Quant -> Bool
+inherited-quant inherited q = id-present (q.id) inherited
+
 own-quants: List Nat -> List Quant -> List Quant
-own-quants inherited qs = case qs of [] -> []; q : rest -> if id-present (q.id) inherited then own-quants inherited rest else q : (own-quants inherited rest)
+own-quants inherited qs = filter (\q -> not (inherited-quant inherited q)) qs
 own-actuals: List Nat -> List Quant -> List UType -> List UType
 own-actuals inherited qs actuals = case qs of
   [] -> []
@@ -70,7 +77,10 @@ method-own-classes: Writer -> CoreClassMethod -> List UType -> Option (List Nat)
 method-own-classes w member actuals = if list-length actuals /= list-length (scheme-params (class-method-scheme member)) then None else
   scheme-classes (w.context) (method-own-quants member) (own-actuals (method-class-ids member) (scheme-params (class-method-scheme member)) actuals)
 type-param-count: List Quant -> Nat
-type-param-count qs = case qs of [] -> 0; q : rest -> (if kind-equal (q.kind) KType then 1 else 0) + type-param-count rest
+type-param-count qs = list-length (filter type-param-quant qs)
+
+type-param-quant: Quant -> Bool
+type-param-quant q = kind-equal (q.kind) KType
 -- | Count every quantifier that occupies a slot in `scheme-classes` (all non-erased kinds, including type formers `KFun`).
 repr-param-count: List Quant -> Nat
 repr-param-count qs = case qs of [] -> 0; q : rest -> (if erased-kind (q.kind) then 0 else 1) + repr-param-count rest
@@ -96,7 +106,7 @@ val-code-needs-sret-apply code = is-val-class code && val-needs-sret-apply (val-
 apply-ret-needs-sret: Nat -> Bool
 apply-ret-needs-sret code = code == 3 || val-code-needs-sret-apply code
 val-code: List Nat -> Bool
-val-code classes = case classes of [] -> False; code : rest -> is-val-class code || val-code rest
+val-code classes = any is-val-class classes
 niche-ctor-lookup: String -> List NicheCtor -> Option NicheCtor
 niche-ctor-lookup wanted ctors = case ctors of
   [] -> None
@@ -117,7 +127,7 @@ niche-word-literal unsigned v =
   if unsigned && v >= 9223372036854775808 then int-to-string (v - 18446744073709551616)
   else int-to-string v
 wide-code: List Nat -> Bool
-wide-code classes = case classes of [] -> False; code : rest -> code == 3 || wide-code rest
+wide-code classes = elem 3 classes
 
 -- Payload words a field list occupies: a wide field takes two, a Val field takes ceil(size/8).max(1).
 payload-words: RuntimeContext -> List UType -> Nat
@@ -309,7 +319,7 @@ word-codes codes = case codes of
     else if is-val-class code then repeat-zero (val-class-words code) (word-codes rest)
     else code : (word-codes rest)
 named-layout: String -> List (String, List Nat) -> Option (List Nat)
-named-layout name groups = case groups of [] -> None; (owner, descriptions) : rest -> if owner == name then Some descriptions else named-layout name rest
+named-layout name groups = map-option snd (find (\(owner, descriptions) -> owner == name) groups)
 -- A tuple is tag 0 of its anonymous constructor family.
 regular-parameters: List Quant -> List Quant -> Bool
 regular-parameters expected actual = case expected of
@@ -328,7 +338,10 @@ without-natural-indices parameters = case parameters of
 data-result: CoreData -> UType
 data-result d = data-result-args (UCon (core-data-name d) (core-data-kind d)) (core-data-params d)
 data-result-args: UType -> List Quant -> UType
-data-result-args result qs = case qs of [] -> result; q : rest -> data-result-args (UApp result (UBound (q.id) (q.name) (q.kind))) rest
+data-result-args result qs = foldl apply-quant result qs
+
+apply-quant: UType -> Quant -> UType
+apply-quant result q = UApp result (UBound (q.id) (q.name) (q.kind))
 constructor-shape: RuntimeContext -> UType -> UType -> Bool
 constructor-shape context result ty = case ty of
   UFun domain more -> word-type context domain && constructor-shape context result more
@@ -519,7 +532,7 @@ scoped-partial-alias-step id remaining rhs = case head rhs of
   other -> None
 
 scoped-argument-uses: Nat -> List CoreTerm -> Bool
-scoped-argument-uses id args = case args of [] -> False; first : rest -> term-uses id first || scoped-argument-uses id rest
+scoped-argument-uses id args = any (term-uses id) args
 
 -- | Choose fresh runtime-local keys above every occurrence and binder in the rewritten subtree.
 #[diverges]
@@ -550,7 +563,7 @@ scoped-pattern-next pattern = case pattern of
 
 -- | Include recursive-group identities even when their functions have no local occurrences.
 scoped-ids-next: List Nat -> Nat
-scoped-ids-next ids = case ids of [] -> 0; id : rest -> let more = scoped-ids-next rest in if id + 1 > more then id + 1 else more
+scoped-ids-next ids = foldr (\id acc -> if id + 1 > acc then id + 1 else acc) 0 ids
 
 -- | Fold child local-key bounds without confusing runtime keys with LLVM temporary numbering.
 #[diverges]
@@ -833,7 +846,7 @@ builtin-classes name = case scalar-intrinsic name of
   None -> other-builtin-classes name
 -- | Retain one raw word per scalar argument, including unary and partially applied operations.
 scalar-argument-classes: List ScalarShape -> List Nat
-scalar-argument-classes arguments = case arguments of [] -> []; first : rest -> 0 : (scalar-argument-classes rest)
+scalar-argument-classes arguments = map (const 0) arguments
 fast-bytes-classes: String -> List Nat
 fast-bytes-classes operation =
   if operation == "lenI64" then [1]
@@ -865,7 +878,10 @@ other-builtin-classes name = case fast-bytes-intrinsic name of
             None -> [1]
 -- A Unit argument the extern does not take is still the worker's raw word.
 platform-classes: List Nat -> List Nat
-platform-classes codes = case codes of [] -> []; code : rest -> (if code == 3 then 0 else if code == 4 then 2 else code) : (platform-classes rest)
+platform-classes codes = map platform-class codes
+
+platform-class: Nat -> Nat
+platform-class code = if code == 3 then 0 else if code == 4 then 2 else code
 external-binding: String -> ProgramInfo -> Option CheckedBinding
 external-binding name info = case program-callable-bindings info of
   CallableBindings methods externals instances bodies natives -> hash-map-lookup name externals
@@ -877,7 +893,10 @@ external-shape count ty backwards = if count == 0 then Some (reverse backwards, 
   UPi id name domain row result -> external-shape (count - 1) result (domain : backwards)
   other -> None
 requirement-types: List Requirement -> List UType
-requirement-types requirements = case requirements of [] -> []; first : rest -> (first.ty) : (requirement-types rest)
+requirement-types requirements = map requirement-type requirements
+
+requirement-type: Requirement -> UType
+requirement-type first = first.ty
 actual-pairs: List Quant -> List UType -> List (Nat, UType)
 actual-pairs qs actuals = case qs of
   [] -> []
@@ -886,7 +905,7 @@ concrete-scheme: Scheme -> List UType -> Scheme
 concrete-scheme sc actuals = let pairs = actual-pairs (scheme-params sc) actuals in
   qualified [] (map-requirements (substitute-bound pairs) (scheme-requirements sc)) (substitute-bound pairs (scheme-body sc))
 runtime-type-equal: UType -> UType -> Bool
-runtime-type-equal first second = valid-type first && valid-type second && (case store-errors (unify (Span 0 0 1 1) (without-index-levels first) (without-index-levels second) (empty-store "runtime index carrier")) of [] -> True; other -> False)
+runtime-type-equal first second = valid-type first && valid-type second && list-null (store-errors (unify (Span 0 0 1 1) (without-index-levels first) (without-index-levels second) (empty-store "runtime index carrier")))
 #[diverges]
 final-result: UType -> UType
 final-result ty = case arrow-shape (base ty) of
@@ -899,14 +918,14 @@ final-result ty = case arrow-shape (base ty) of
 -- a proof continuation returns its body's value; a staged one returns the
 -- continuation closure.
 instance-named: String -> List CoreInstance -> Option CoreInstance
-instance-named name instances = case instances of [] -> None; first : rest -> if name == first.name then Some first else instance-named name rest
+instance-named name instances = find (\first -> name == first.name) instances
 has-strict-values: Writer -> CoreInstance -> List CoreDictionaryField -> Bool
-has-strict-values w owner fields = case fields of [] -> False; first : rest -> strict-value-field w owner first || has-strict-values w owner rest
+has-strict-values w owner fields = any (strict-value-field w owner) fields
 instance-binding: String -> ProgramInfo -> Option CheckedBinding
 instance-binding name info = case program-callable-bindings info of
   CallableBindings methods externals instances bodies natives -> hash-map-lookup name instances
 method-at: Nat -> List CoreClassMethod -> Option CoreClassMethod
-method-at slot methods = case methods of [] -> None; first : rest -> if class-method-slot first == slot then Some first else method-at slot rest
+method-at slot methods = find (\first -> class-method-slot first == slot) methods
 class-owner: UType -> Option String
 class-owner ty = case type-head ty of UCon name kind -> Some name; other -> None
 -- A static instance names its method's defining unit, so a projection
@@ -1006,7 +1025,7 @@ local-in-recursive-functions id members = case members of
   other -> False
 #[diverges]
 index-term-uses: Nat -> List CoreTerm -> Bool
-index-term-uses id terms = case terms of [] -> False; first : rest -> term-uses id first || index-term-uses id rest
+index-term-uses id terms = any (term-uses id) terms
 gep-i64-slot: Writer -> String -> Nat -> (Writer, String)
 gep-i64-slot w pointer index =
   if index == 0 then (w, pointer)
@@ -1038,10 +1057,10 @@ static-constructor w descriptor =
   (line ready (cat ["  ", result, " = ptrtoint ptr getelementptr inbounds (", block,
     ", ptr ", storage, ", i64 0, i64 ", nat-to-string (1 + skip), ") to i64"]), result)
 typed-words: List String -> List (String, String)
-typed-words values = case values of [] -> []; value : rest -> ("i64", value) : (typed-words rest)
+typed-words values = map (\value -> ("i64", value)) values
 -- Pair each value with the LLVM type it travels as.
 typed-payload: List (String, String) -> Nat
-typed-payload values = case values of [] -> 0; (ty, value) : rest -> (if ty == "i128" then 2 else 1) + typed-payload rest
+typed-payload values = foldr (\(ty, value) acc -> (if ty == "i128" then 2 else 1) + acc) 0 values
 -- Fields are stored at their payload word offsets. A wide field's two
 -- words are 8-aligned, as every payload word is, so its access names
 -- that alignment rather than i128's natural 16.

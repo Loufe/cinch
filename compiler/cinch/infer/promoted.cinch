@@ -27,7 +27,8 @@ import algebra/semigroup
 import data/array
 import cinch/elaboration (PDKArg, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedDataKind)
-import cinch/elaboration (has)
+import data/list (any, concat-map, elem, filter, foldl)
+
 import cinch/elaboration (predicate-syntax, primitive-type, same-type)
 import cinch/elaboration (starts-with-i-dot)
 import cinch/elaboration (zero)
@@ -61,7 +62,7 @@ parameters external kinds locals ps next seen st = case ps of
   [] -> ([], st)
   p : rest ->
     let name = p.name in
-    let sd = if has name seen then add-error (p.span) (string-concat "duplicate quantified parameter: " name) st else st in
+    let sd = if elem name seen then add-error (p.span) (string-concat "duplicate quantified parameter: " name) st else st in
     let (k, sk) = case p.kind of None -> (KType, sd); Some annotation -> kind-of external kinds locals annotation sd in
     let bound = UBound next name k in
     case parameters external kinds ((name, bound) : locals) rest (next + 1) (name : seen) sk of
@@ -117,7 +118,7 @@ refinement-arguments sp kinds params actuals locals seen st = case params of
   parameter : rest -> (case actuals of
     value : more ->
       let name = parameter.name in
-      let distinct = if has name seen then add-error sp "duplicate refinement parameter" st else st in
+      let distinct = if elem name seen then add-error sp "duplicate refinement parameter" st else st in
       let (kind, sk) = case parameter.kind of None -> (KType, distinct); Some annotation -> kind-of False kinds locals annotation distinct in
       refinement-arguments sp kinds rest more ((name, value) : locals) (name : seen) (unify-kind sp kind (type-kind value) sk)
     [] -> (locals, add-error sp "refinement alias arity mismatch" st))
@@ -125,7 +126,7 @@ refinement-arguments sp kinds params actuals locals seen st = case params of
 instantiate-refinement: Span -> TypeContext -> List (String, UType) -> TypeParam -> TypeExpr -> Store -> (UType, Store)
 instantiate-refinement sp kinds locals binder predicate st = case binder.kind of
   None -> bad sp "a named refinement needs its declared carrier" st
-  Some syntax -> if has (binder.name) (local-value-names locals) then bad sp "duplicate refinement binder" st
+  Some syntax -> if elem (binder.name) (local-value-names locals) then bad sp "duplicate refinement binder" st
     else case convert False kinds locals syntax st of
       (carrier, checked) -> case fresh-for-types (carrier : (local-types locals)) (expect-type sp carrier checked) of
         (id, prepared) -> finish-refinement False kinds ((binder.name, UBound id (binder.name) (value-kind carrier)) : locals)
@@ -280,7 +281,7 @@ convert external kinds locals ty st = case ty of
     None -> if name == "(->)" then (UCon name arrow-constructor-kind, st)
       else if name == "Io" || name == "b.Io" then (UCon "b.Io" (KFun KRegion KType), st)
       else if name == "Dec" || name == "b.Dec" then (case context-kind name kinds of Some kind -> (UCon name kind, st); None -> (UCon "b.Dec" (KFun KProp KType), st))
-      else if cell-type-name name || has name ["Ref", "Mut", "Thunk", "Lazy", "Later"] then
+      else if cell-type-name name || elem name ["Ref", "Mut", "Thunk", "Lazy", "Later"] then
         (case context-kind name primitive-kinds of Some kind -> (UCon name kind, st); None -> bad s "unknown kernel ownership type" st)
       else if external && name == "String" then bad s (string-concat "imported nominal scheme needs defining-module type identities: " name) st
       else if primitive name then (literal-type kinds name, st)
@@ -300,7 +301,7 @@ convert external kinds locals ty st = case ty of
     convert-predicate external kinds locals ty st
   TApp s (TName at name) (TArg first a (TArgsEnd end)) | is-nonzero-name name && is-nonzero-predicate-arg kinds locals a ->
     convert-predicate external kinds locals ty st
-  TInfix s op a b | has op ["<", "<=", "==", "/=", ">=", ">", "&&", "||", "==>", "<->"] ->
+  TInfix s op a b | elem op ["<", "<=", "==", "/=", ">=", ">", "&&", "||", "==>", "<->"] ->
     convert-predicate external kinds locals ty st
   TExists s name dom body ->
     convert-predicate external kinds locals ty st
@@ -377,7 +378,7 @@ convert-nested-bounds kinds locals bounds seen st = case bounds of
     if predicate-syntax app then ([], add-error s "a higher-rank using clause cannot carry proof predicates" st)
     else case convert False kinds locals app st of
       (ty, sc) ->
-        let checked = if name /= "" && has name seen then add-error s "duplicate dictionary binder" sc else sc in
+        let checked = if name /= "" && elem name seen then add-error s "duplicate dictionary binder" sc else sc in
         case convert-nested-bounds kinds locals rest (if name == "" then seen else name : seen) checked of
           (more, done) -> ((Requirement name ty) : more, done)
   other -> ([], add-error (type-expr-span bounds) "malformed higher-rank using clause" st)
@@ -415,7 +416,7 @@ convert-refined external kinds locals sp predicate syntax st =
   -- A bare closed predicate applies to this refinement's own fresh value,
   -- never to a same-spelled source binding or surrounding argument.
   let applied = case predicate of
-        TName at name -> if has name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite"] then TApp at predicate (TArg at (TName at "#result") (TArgsEnd at)) else predicate
+        TName at name -> if elem name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite"] then TApp at predicate (TArg at (TName at "#result") (TArgsEnd at)) else predicate
         other -> predicate in
   convert-refined-predicate external kinds locals sp applied syntax st
 first-some-str: Option String -> Option String -> Option String
@@ -516,7 +517,7 @@ layout-query-record ptr-bytes kinds seen name =
   case layout-find-imported name aliases of
     Some found -> Ok found
     None ->
-      if has name seen then Err "recursive explicit layout"
+      if elem name seen then Err "recursive explicit layout"
       else case layout-find-wrapper name aliases of
         None -> Ok (8, 8, [])
         Some repr ->
@@ -540,7 +541,7 @@ layout-query-record ptr-bytes kinds seen name =
 layout-query-type: Nat -> TypeContext -> List String -> UType -> Result String (Nat, Nat)
 layout-query-type ptr-bytes kinds seen ty = case refinement-view ty of
   URefine id nm base pred -> layout-query-type ptr-bytes kinds seen base
-  UApp (UCon name kind) pointee | has name ["RawPtr", "Borrowed", "MaybeNull", "Ptr", "Owned", "Out"] -> Ok (ptr-bytes, ptr-bytes)
+  UApp (UCon name kind) pointee | elem name ["RawPtr", "Borrowed", "MaybeNull", "Ptr", "Owned", "Out"] -> Ok (ptr-bytes, ptr-bytes)
   other -> case fixed-array-parts other of
     Some (n, elem) -> (case layout-query-type ptr-bytes kinds seen elem of
       Err msg -> Err msg
@@ -548,12 +549,12 @@ layout-query-type ptr-bytes kinds seen ty = case refinement-view ty of
     None -> case other of
       UCon name KType ->
         if name == "Unit" || name == "()" then Ok (0, 1)
-        else if has name ["Bool", "I8", "U8"] then Ok (1, 1)
-        else if has name ["I16", "U16"] then Ok (2, 2)
-        else if has name ["I32", "U32", "F32", "Char"] then Ok (4, 4)
-        else if has name ["I64", "U64", "F64", "Int", "Nat", "Bytes", "Symbol"] then Ok (8, 8)
-        else if has name ["I128", "U128"] then Ok (16, 16)
-        else if has name ["Usize", "Isize"] then Ok (ptr-bytes, ptr-bytes)
+        else if elem name ["Bool", "I8", "U8"] then Ok (1, 1)
+        else if elem name ["I16", "U16"] then Ok (2, 2)
+        else if elem name ["I32", "U32", "F32", "Char"] then Ok (4, 4)
+        else if elem name ["I64", "U64", "F64", "Int", "Nat", "Bytes", "Symbol"] then Ok (8, 8)
+        else if elem name ["I128", "U128"] then Ok (16, 16)
+        else if elem name ["Usize", "Isize"] then Ok (ptr-bytes, ptr-bytes)
         else (case layout-query-record ptr-bytes kinds seen name of
           Err msg -> Err msg
           Ok (sz, al, _) -> Ok (sz, al))
@@ -892,7 +893,7 @@ convert-index external kinds locals carrier syntax st = case syntax of
     (value, checked) -> case index-of-type value of
       Some term -> checked-source-index sp carrier (ISubtract (IInteger 0) term) checked
       None -> bad sp "invalid negated index" checked
-  TInfix sp op first second -> if has op ["+", "-", "*"] && math-carrier (normalize st carrier) then
+  TInfix sp op first second -> if elem op ["+", "-", "*"] && math-carrier (normalize st carrier) then
     (case convert-index external kinds locals carrier first st of
       (a, sa) -> case convert-index external kinds locals carrier second sa of
         (b, sb) -> checked-typed-source-index sp (UIndexMath op a b) sb)
@@ -970,10 +971,10 @@ convert-effect kinds locals label st = case label of
     else if cell-effect-name name then (case context-kind name kinds of
       Some KEffect -> convert-declared-effect kinds locals label st
       other -> (UCon ("#kernel." <> name) KEffect, st))
-    else if name == "IO" then (UCon "#kernel.ForeignIO" KEffect, st) else if has name ["Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (UCon name KEffect, st)
+    else if name == "IO" then (UCon "#kernel.ForeignIO" KEffect, st) else if elem name ["Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (UCon name KEffect, st)
     else if symbolic-effect-name kinds name then (UCon name KEffect, st) else convert-declared-effect kinds locals label st
   TApp s (TName h name) (TArg a (TName r region) (TArgsEnd end)) ->
-    if has name ["IO", "Async", "Cancel", "Eval", "Foreign", "Mut"] || symbolic-effect-name kinds name then (case lookup-local region locals of
+    if elem name ["IO", "Async", "Cancel", "Eval", "Foreign", "Mut"] || symbolic-effect-name kinds name then (case lookup-local region locals of
       Some ty -> if kind-equal (type-kind ty) KRegion then (UApp (UCon name (KFun KRegion KEffect)) ty, st)
         else bad r "effect argument must have kind Region" st
       None -> bad r "unbound effect region" st)
@@ -1026,7 +1027,7 @@ is-lower-type-var name =
 
 add-free-using-var: TypeContext -> String -> List String -> List String -> List String
 add-free-using-var kinds name bound acc =
-  if not (is-lower-type-var name) || has name bound || has name acc then acc
+  if not (is-lower-type-var name) || elem name bound || elem name acc then acc
   else case context-kind name kinds of
     Some _ -> acc
     None -> case lookup-promoted-ctor kinds name of
@@ -1042,11 +1043,11 @@ quant-param-names ps = case ps of
 collect-all-binder-names: TypeExpr -> List String -> List String
 collect-all-binder-names ty acc = case ty of
   TBound _ name carrier rest ->
-    let acc1 = if name == "" || has name acc then acc else name : acc in
+    let acc1 = if name == "" || elem name acc then acc else name : acc in
     collect-all-binder-names rest (collect-all-binder-names carrier acc1)
   TForall _ vs body -> collect-all-binder-names body (collect-all-binder-names vs acc)
   TQuantifier _ name _ kind rest ->
-    let acc1 = if name == "" || has name acc then acc else name : acc in
+    let acc1 = if name == "" || elem name acc then acc else name : acc in
     collect-all-binder-names rest (collect-all-binder-names kind acc1)
   TUsing _ bounds body -> collect-all-binder-names body (collect-all-binder-names bounds acc)
   TFun _ a b -> collect-all-binder-names b (collect-all-binder-names a acc)
@@ -1056,13 +1057,13 @@ collect-all-binder-names ty acc = case ty of
   TApp _ h args -> collect-all-binder-names args (collect-all-binder-names h acc)
   TArg _ x rest -> collect-all-binder-names rest (collect-all-binder-names x acc)
   TSigma _ name dom body ->
-    let acc1 = if name == "" || has name acc then acc else name : acc in
+    let acc1 = if name == "" || elem name acc then acc else name : acc in
     collect-all-binder-names body (collect-all-binder-names dom acc1)
   TExists _ name dom body ->
-    let acc1 = if name == "" || has name acc then acc else name : acc in
+    let acc1 = if name == "" || elem name acc then acc else name : acc in
     collect-all-binder-names body (collect-all-binder-names dom acc1)
   TIndexLambda _ name body ->
-    let acc1 = if name == "" || has name acc then acc else name : acc in
+    let acc1 = if name == "" || elem name acc then acc else name : acc in
     collect-all-binder-names body acc1
   _ -> acc
 
@@ -1142,9 +1143,7 @@ flatten-leading-usings ty = case ty of
   _ -> (type-expr-span ty, TBoundsEnd (type-expr-span ty), ty)
 
 reverse-vars: List String -> List String -> List String
-reverse-vars xs acc = case xs of
-  [] -> acc
-  x : rest -> reverse-vars rest (x : acc)
+reverse-vars xs acc = foldl (\acc x -> x : acc) acc xs
 
 make-implicit-params: Span -> List String -> List TypeParam
 make-implicit-params sp names = case names of
@@ -1221,7 +1220,7 @@ convert-requirements classes kinds locals bounds seen st = case bounds of
   TBoundsEnd s -> ([], st)
   TBound s name app rest -> if predicate-syntax-in kinds app then convert-requirements classes kinds locals rest seen st else case convert False kinds locals app st of
     (ty, sc) ->
-      let checked = if name /= "" && has name seen then add-error s "duplicate dictionary binder" sc
+      let checked = if name /= "" && elem name seen then add-error s "duplicate dictionary binder" sc
             else if checked-class-type classes ty then sc else add-error s "using constraint needs a saturated checked signature type" sc in
       case convert-requirements classes kinds locals rest (if name == "" then seen else name : seen) checked of
         (more, done) -> ((Requirement name ty) : more, done)
@@ -1261,7 +1260,7 @@ imported-cell-effect-in-quants parameters = case parameters of
 #[diverges]
 imported-cell-effect-in-type: UType -> Bool
 imported-cell-effect-in-type ty = case ty of
-  UCon name kind -> (has name ["#kernel.MVar", "#kernel.Channel", "#kernel.STM"] && kind-equal kind KEffect) || imported-cell-effect-in-kind kind
+  UCon name kind -> (elem name ["#kernel.MVar", "#kernel.Channel", "#kernel.STM"] && kind-equal kind KEffect) || imported-cell-effect-in-kind kind
   UBound id name kind -> imported-cell-effect-in-kind kind
   URigid id name level kind -> imported-cell-effect-in-kind kind
   UMeta id kind -> imported-cell-effect-in-kind kind
@@ -1347,17 +1346,14 @@ imported-scheme sp classes kinds fallback metadata st = case resolved-text metad
           None -> (mono UError, add-error sp "invalid resolved imported scheme syntax" st)))
 #[diverges]
 constructor-parameter-member: Nat -> List Quant -> Bool
-constructor-parameter-member id parameters = case parameters of [] -> False; first : rest -> id == first.id || constructor-parameter-member id rest
+constructor-parameter-member id parameters = any (\q -> case q of Quant qid qname qkind qonly -> id == qid) parameters
 #[diverges]
 constructor-kind-ids: List Quant -> List Nat
-constructor-kind-ids parameters = case parameters of [] -> []; first : rest -> kind-free-bound (first.kind) <> constructor-kind-ids rest
+constructor-kind-ids parameters = concat-map (\q -> case q of Quant qid qname qkind qonly -> kind-free-bound qkind) parameters
 #[diverges]
 constructor-used-parameters: List Quant -> List Nat -> List Quant -> List Quant
-constructor-used-parameters inherited used all = case all of
-  [] -> []
-  q : rest -> if constructor-parameter-member (q.id) inherited && not (constructor-id-member (q.id) used)
-    then constructor-used-parameters inherited used rest
-    else q : (constructor-used-parameters inherited used rest)
+constructor-used-parameters inherited used all = filter (\q -> case q of
+    Quant qid qname qkind qonly -> not (constructor-parameter-member qid inherited && not (constructor-id-member qid used))) all
 #[diverges]
 constructor-scheme: List Quant -> Scheme -> Scheme
 constructor-scheme inherited sc = qualified (constructor-used-parameters inherited (type-free-bound (scheme-body sc) <> requirement-free-parameters (scheme-requirements sc) <> constructor-kind-ids (scheme-params sc)) (scheme-params sc)) (scheme-requirements sc) (scheme-body sc)
@@ -1458,7 +1454,7 @@ convert-general-index external kinds locals expected syntax st = case syntax of
     case index-number text of
       Some n -> checked-source-index sp carrier (IInteger n) st
       None -> bad sp "index literal is not a mathematical integer" st
-  TInfix sp op first second | has op ["+", "-", "*"] ->
+  TInfix sp op first second | elem op ["+", "-", "*"] ->
     let carrier = case expected of
           Some want | math-carrier (normalize st want) -> normalize st want
           other -> predicate-comparison-carrier kinds locals first second in
@@ -1561,7 +1557,7 @@ convert-predicate-index external kinds locals carrier syntax st = case syntax of
             Some sc -> convert-general-index external kinds locals (Some carrier) syntax st
             None -> bad sp (string-concat-all ["source index has no checked local binding: `", name, "` does not resolve to ", if math-carrier carrier then "a numeric index" else "an index", " in this scope"]) st
   TInfix sp op first second -> if not (predicate-arithmetic-input kinds locals syntax) then bad sp "machine arithmetic cannot enter mathematical index conversion" st
-    else if has op ["+", "-", "*"] then
+    else if elem op ["+", "-", "*"] then
       (case convert-predicate-index external kinds locals carrier first st of
         (a, sa) -> case convert-predicate-index external kinds locals carrier second sa of
           (b, sb) -> checked-typed-source-index sp (UIndexMath op a b) sb)
@@ -1732,7 +1728,7 @@ convert-predicate external kinds locals syntax st = case syntax of
                 other -> (case convert-predicate-index external kinds locals (primitive-type "Int") a s2 of
                   (left, sa) -> case convert-predicate-index external kinds locals (primitive-type "Int") b sa of
                     (right, sb) -> let out = UCompare "Eq" (normalize sb left) (normalize sb right) in (out, if valid-type out then sb else add-error s "ill-sorted proof predicate" sb))))
-    else if has op ["<", "<=", "==", "/=", ">=", ">"] then
+    else if elem op ["<", "<=", "==", "/=", ">=", ">"] then
       (let carrier = predicate-comparison-carrier kinds locals a b in
        if math-carrier carrier then (case convert-predicate-index external kinds locals carrier a st of
          (left, sa) -> case convert-predicate-index external kinds locals carrier b sa of

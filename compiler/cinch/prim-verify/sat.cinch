@@ -9,7 +9,7 @@ import cinch/type/subst (refinement-view)
 import data/bool
 import data/char (char-code)
 import data/int
-import data/list (reverse)
+import data/list (reverse, any, filter, foldl)
 import data/machine
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
@@ -343,16 +343,20 @@ run-obligations-cached: Bool -> String -> String -> List (String, String) -> Boo
 run-obligations-cached is-jpl verify-mode just-word proof-cache replay-only g obs acc =
   run-obligations-cached-with-model BitvectorCountermodel is-jpl verify-mode just-word proof-cache replay-only g obs acc
 tv-natural-has-root: Nat -> List (NaturalWitnessStep, Option (Nat, Nat)) -> Bool
-tv-natural-has-root identity steps = case steps of
-  Nil -> False
-  Cons (NaturalRoot actual _ _ _, _) rest -> actual == identity || tv-natural-has-root identity rest
-  Cons _ rest -> tv-natural-has-root identity rest
+tv-natural-has-root identity steps = any (step-has-root identity) steps
+
+step-has-root: Nat -> (NaturalWitnessStep, Option (Nat, Nat)) -> Bool
+step-has-root identity item = case item of
+  (NaturalRoot actual _ _ _, _) -> actual == identity
+  _ -> False
+
 tv-natural-new-roots: List (NaturalWitnessStep, Option (Nat, Nat)) -> List (NaturalWitnessStep, Option (Nat, Nat)) -> List (NaturalWitnessStep, Option (Nat, Nat))
-tv-natural-new-roots registered steps = case steps of
-  Nil -> Nil
-  Cons item rest -> case item of
-    (NaturalRoot identity _ _ _, _) | tv-natural-has-root identity registered -> tv-natural-new-roots registered rest
-    other -> Cons item (tv-natural-new-roots registered rest)
+tv-natural-new-roots registered steps = filter (\item -> not (item-already-registered registered item)) steps
+
+item-already-registered: List (NaturalWitnessStep, Option (Nat, Nat)) -> (NaturalWitnessStep, Option (Nat, Nat)) -> Bool
+item-already-registered registered item = case item of
+  (NaturalRoot identity _ _ _, _) -> tv-natural-has-root identity registered
+  _ -> False
 run-obligations-cached-with-model: CountermodelPolicy -> Bool -> String -> String -> List (String, String) -> Bool -> SemGraph -> List (String, Nat) -> List TrustReceipt -> VerifyOutcome
 run-obligations-cached-with-model policy is-jpl verify-mode just-word proof-cache replay-only g obs acc = case obs of
   Nil ->
@@ -740,17 +744,14 @@ lookup-record-def-loop raw short recs = case recs of
 fields-have-name: String -> List (String, SpecShape) -> Bool
 fields-have-name wanted fs =
   let w-dec = decode-ident-str wanted in
-  fields-have-name-loop wanted w-dec fs
-
-fields-have-name-loop: String -> String -> List (String, SpecShape) -> Bool
-fields-have-name-loop wanted w-dec fs = case fs of
-  Nil -> False
-  Cons (k, _) rest -> same k wanted || same (decode-ident-str k) w-dec || fields-have-name-loop wanted w-dec rest
+  any (\(k, _) -> same k wanted || same (decode-ident-str k) w-dec) fs
 
 record-defs-have-field: String -> List SpecRecordDef -> Bool
-record-defs-have-field wanted recs = case recs of
-  Nil -> False
-  Cons (MkSpecRecordDef _ fs) rest -> fields-have-name wanted fs || record-defs-have-field wanted rest
+record-defs-have-field wanted recs = any (rec-has-field wanted) recs
+
+rec-has-field: String -> SpecRecordDef -> Bool
+rec-has-field wanted rec = case rec of
+  MkSpecRecordDef _ fs -> fields-have-name wanted fs
 
 sv-shape-of: SpecVal -> SpecShape
 sv-shape-of v = case v of
@@ -909,16 +910,10 @@ mem-store-le addr val nbytes mem g =
   mem-store-le-loop base off val 0 nbytes mem g
 
 mem-keys-union: List (Nat, U64, Nat) -> List (Nat, U64) -> List (Nat, U64)
-mem-keys-union slots acc = case slots of
-  Nil -> acc
-  Cons (b, o, _) rest ->
-    if mem-has-key b o acc then mem-keys-union rest acc
-    else mem-keys-union rest (Cons (b, o) acc)
+mem-keys-union slots acc0 = foldl (\acc (b, o, _) -> if mem-has-key b o acc then acc else Cons (b, o) acc) acc0 slots
 
 mem-has-key: Nat -> U64 -> List (Nat, U64) -> Bool
-mem-has-key b o ks = case ks of
-  Nil -> False
-  Cons (b1, o1) rest -> (b == b1 && eq-u64 o o1) || mem-has-key b o rest
+mem-has-key b o ks = any (\(b1, o1) -> b == b1 && eq-u64 o o1) ks
 
 mem-merge-keys: Nat -> List (Nat, U64) -> List (Nat, U64, Nat) -> List (Nat, U64, Nat) -> SpecMem -> List (Nat, U64, Nat) -> SemGraph -> (List (Nat, U64, Nat), SpecMem, SemGraph)
 mem-merge-keys cond ks ts es base-mem acc g = case ks of

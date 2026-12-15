@@ -37,7 +37,10 @@ import cinch/elaboration (MkGivenBinding)
 import cinch/elaboration (MkIntrinsicBinding)
 import cinch/elaboration (PDKArg, PDKData, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind)
-import cinch/elaboration (family-ctors, has)
+import cinch/elaboration (family-ctors)
+import data/list (any, concat-map, elem, filter-map)
+import data/option (is-some)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (predicate-syntax, same-type)
 import cinch/elaboration (starts-with-b-dot, starts-with-i-dot)
@@ -146,7 +149,7 @@ unsupported-decl d = case d of
   other -> string-concat-all ["declaration needs dictionary, effect or dependent elaboration: ", (case decl-name other of Some name -> name; None -> "<anonymous>")]
 needs-type: TypeExpr -> Bool
 needs-type ty = case ty of
-  TName s name -> has name ["Nat", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "I128", "U128", "F32", "F64"]
+  TName s name -> elem name ["Nat", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "I128", "U128", "F32", "F64"]
   TForall s qs body -> True
   TFun s a b -> needs-type a || needs-type b
   TFunEff s a row b -> True
@@ -249,7 +252,7 @@ module-needs ms = case ms of
 unknown-type-names: List String -> List String -> Bool
 unknown-type-names names known = case names of
   [] -> False
-  name : rest -> (not (primitive name) && not (has name known)) || unknown-type-names rest known
+  name : rest -> (not (primitive name) && not (elem name known)) || unknown-type-names rest known
 unknown-constructor-types: List (String, TypeExpr) -> List String -> Bool
 unknown-constructor-types cs known = case cs of
   [] -> False
@@ -269,10 +272,7 @@ param-data-kinds-of kinds ps = case ps of
   [] -> []
   p : rest -> (case p.kind of Some ann -> parse-promoted-data-kind kinds ann; None -> None) : (param-data-kinds-of kinds rest)
 has-any-pdk: List (Option PromotedDataKind) -> Bool
-has-any-pdk pdks = case pdks of
-  [] -> False
-  (Some _) : _ -> True
-  None : rest -> has-any-pdk rest
+has-any-pdk pdks = any is-some pdks
 kind-arrow: List Quant -> Kind
 kind-arrow qs = case qs of [] -> KType; q : rest -> KFun (q.kind) (kind-arrow rest)
 opaque-result-kind: Span -> TypeExpr -> Store -> Store
@@ -303,7 +303,7 @@ imported-refinement-parameters sp rows st = case rows of
 imported-refinement-carrier: List String -> TypeExpr -> (TypeExpr, Bool)
 imported-refinement-carrier params syntax = case syntax of
   TName sp name ->
-    if has name params || (primitive name && name /= "String") then (syntax, True)
+    if elem name params || (primitive name && name /= "String") then (syntax, True)
     else if string-length (nominal-owner name) > 0 then (TName sp (interface-global name), True)
     else (syntax, False)
   TApp sp head args -> case (imported-refinement-carrier params head, imported-refinement-carrier params args) of
@@ -344,20 +344,20 @@ refinement-mentions name syntax = case syntax of
   other -> False
 refinement-predicate-scope: TypeContext -> List String -> TypeExpr -> Bool
 refinement-predicate-scope kinds names syntax = case syntax of
-  TName sp name -> has name names || has name ["True", "False"]
+  TName sp name -> elem name names || elem name ["True", "False"]
   TIndex sp text -> True
   TNegate sp body -> refinement-predicate-scope kinds names body
-  TInfix sp op first second -> has op ["+", "-", "*", "<", "<=", ">", ">=", "==", "/=", "&&", "||"] && refinement-predicate-scope kinds names first && refinement-predicate-scope kinds names second
+  TInfix sp op first second -> elem op ["+", "-", "*", "<", "<=", ">", ">=", "==", "/=", "&&", "||"] && refinement-predicate-scope kinds names first && refinement-predicate-scope kinds names second
   -- The prefix `Eq a b` former is the comparison the elaborator reads as
   -- index equality, so both of its operands are in predicate scope.
   TApp sp (TName at name) (TArg s1 x (TArg s2 y (TArgsEnd end))) -> name == "Eq" && refinement-predicate-scope kinds names x && refinement-predicate-scope kinds names y
-  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> (has name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"] || index-observer-name name kinds || string-length-binding name kinds || (case context-identity-observation name kinds of Some sc -> True; None -> False)) && refinement-predicate-scope kinds names input
+  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> (elem name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"] || index-observer-name name kinds || string-length-binding name kinds || (case context-identity-observation name kinds of Some sc -> True; None -> False)) && refinement-predicate-scope kinds names input
   other -> False
 validate-refinement: TypeContext -> Decl -> Store -> Store
 validate-refinement kinds declaration st = case declaration of
   DRefine sp name params binder predicate -> case parameters False kinds [] params 0 [] st of
     (qs, prepared) -> let locals = quant-locals qs in
-      if has (binder.name) (local-value-names locals) then add-error sp "duplicate refinement binder" prepared
+      if elem (binder.name) (local-value-names locals) then add-error sp "duplicate refinement binder" prepared
       else if not (refinement-mentions (binder.name) predicate) then add-error sp "a named refinement predicate must mention its binder" prepared
       else if not (refinement-predicate-scope kinds ((binder.name) : (local-value-names locals)) predicate) then add-error sp "named refinement predicate needs checked scope and semantics" prepared
       else case binder.kind of
@@ -422,10 +422,9 @@ identity-scheme sc = identity-type-parameters (scheme-params sc) && (case scheme
   [] -> (case scheme-body sc of UFun domain result -> same-type domain result; other -> False)
   other -> False)
 has-nullary-constructor: String -> List (String, TypeExpr) -> Bool
-has-nullary-constructor owner constructors = case constructors of
-  (symbol, TName at result) : rest -> owner == result || has-nullary-constructor owner rest
-  other : rest -> has-nullary-constructor owner rest
-  [] -> False
+has-nullary-constructor owner constructors = any (\pair -> case pair of
+    (symbol, TName at result) -> owner == result
+    other -> False) constructors
 reify-projected-argument: Span -> List CheckedBinding -> CoreTerm -> Store -> (UType, Store)
 reify-projected-argument sp env term st = case term of
   CRefine source ty evidence body -> reify-argument sp env body st
@@ -439,13 +438,12 @@ constructor-arity-list kinds locals params sought elems = case elems of
   [] -> 0
   first : rest -> max-arity (constructor-arity-in kinds locals params sought 0 first) (constructor-arity-list kinds locals params sought rest)
 row-parameter-names-list: List TypeExpr -> List String
-row-parameter-names-list elems = case elems of [] -> []; first : rest -> row-parameter-names first <> row-parameter-names-list rest
+row-parameter-names-list elems = concat-map row-parameter-names elems
 class-signature-types: List Decl -> List TypeExpr
-class-signature-types declarations = case declarations of
-  [] -> []
-  (DMethod sp label symbol annotation) : rest -> annotation : (class-signature-types rest)
-  (DSig sp name annotation) : rest -> annotation : (class-signature-types rest)
-  other : rest -> class-signature-types rest
+class-signature-types declarations = filter-map (\d -> case d of
+    DMethod sp label symbol annotation -> Some annotation
+    DSig sp name annotation -> Some annotation
+    other -> None) declarations
 
 -- | Group only source-owned declaration signatures by their canonical defining module.
 -- Imported interface schemes never rewrite a source datatype's parameter kinds.
@@ -494,16 +492,14 @@ phantom-scoped-regions kinds params body inherited =
 
 -- | Read only actual Region annotations, rather than guessing from a binder's spelling.
 phantom-region-parameters: List TypeParam -> List String
-phantom-region-parameters params = case params of
-  [] -> []
-  parameter : rest -> case parameter of
-    TypeParam sp name (Some (TName at kind)) only -> if kind == "Region" then name : (phantom-region-parameters rest) else phantom-region-parameters rest
-    other -> phantom-region-parameters rest
+phantom-region-parameters params = filter-map (\parameter -> case parameter of
+    TypeParam sp name (Some (TName at kind)) only -> if kind == "Region" then Some name else None
+    other -> None) params
 
 -- | Test one exact nominal argument position for a scoped Region variable.
 phantom-region-argument: Nat -> List String -> TypeExpr -> Bool
 phantom-region-argument index regions arguments = case arguments of
-  TArg sp value rest -> if index == 0 then (case value of TName at name -> has name regions; other -> False)
+  TArg sp value rest -> if index == 0 then (case value of TName at name -> elem name regions; other -> False)
     else phantom-region-argument (index - 1) regions rest
   other -> False
 
@@ -517,7 +513,7 @@ phantom-region-use kinds owner index bound regions syntax = case syntax of
       (phantom-scoped-regions kinds params body regions) body
   TApp sp head arguments -> case source-type-application head arguments of
     (actual, spine) ->
-      (case actual of TName at name -> name == owner && not (has name bound) && phantom-region-argument index regions spine; other -> False)
+      (case actual of TName at name -> name == owner && not (elem name bound) && phantom-region-argument index regions spine; other -> False)
       || phantom-region-use kinds owner index bound regions spine
   TFun sp first last -> phantom-region-use kinds owner index bound regions first || phantom-region-use kinds owner index bound regions last
   TFunEff sp first row last -> phantom-region-use kinds owner index bound regions first || phantom-region-use kinds owner index bound regions row || phantom-region-use kinds owner index bound regions last
@@ -540,11 +536,11 @@ phantom-region-used kinds owner index annotations = case annotations of
 -- | Detect a parameter occurring in a constructor input, excluding its own nominal result application.
 phantom-input-mentions: String -> TypeExpr -> Bool
 phantom-input-mentions name annotation = case annotation of
-  TFun sp first last -> has name (structural-type-names first) || phantom-input-mentions name last
-  TFunEff sp first row last -> has name (structural-type-names first <> structural-type-names row) || phantom-input-mentions name last
+  TFun sp first last -> elem name (structural-type-names first) || phantom-input-mentions name last
+  TFunEff sp first row last -> elem name (structural-type-names first <> structural-type-names row) || phantom-input-mentions name last
   TUsageArrow sp usage arrow -> phantom-input-mentions name arrow
-  TForall sp binders body -> not (has name (parameter-names-for-check (forall-params-of binders))) && phantom-input-mentions name body
-  TUsing sp bounds body -> has name (structural-type-names bounds) || phantom-input-mentions name body
+  TForall sp binders body -> not (elem name (parameter-names-for-check (forall-params-of binders))) && phantom-input-mentions name body
+  TUsing sp bounds body -> elem name (structural-type-names bounds) || phantom-input-mentions name body
   other -> False
 
 -- | A phantom parameter has no runtime constructor input that already fixes it as an ordinary value type.
@@ -587,9 +583,9 @@ refine-phantom-data-kinds groups declarations base-kinds kinds seed checked = ca
   (refined, True) -> case collect-kinds refined base-kinds seed of
     (next-kinds, next-store) -> refine-phantom-data-kinds groups refined base-kinds next-kinds seed next-store
 region-names-list: List TypeExpr -> List String
-region-names-list elems = case elems of [] -> []; first : rest -> region-names first <> region-names-list rest
+region-names-list elems = concat-map region-names elems
 latent-regions-list: List TypeExpr -> List String
-latent-regions-list elems = case elems of [] -> []; first : rest -> latent-regions first <> latent-regions-list rest
+latent-regions-list elems = concat-map latent-regions elems
 imported-parameter-kind: TypeContext -> List (String, UType) -> TypeExpr -> Store -> (Kind, Store)
 imported-parameter-kind kinds locals syntax st = case syntax of
   TName sp name | not (kind-form syntax || kernel-type-name name) -> case lookup-local name locals of
@@ -614,7 +610,7 @@ imported-kinds-from kinds locals next seen rows st = case rows of
           Parsed ast [] -> Some (imported-parameter-kind kinds locals ast)
           other -> None) in
       (case annotation of
-        Some read -> let distinct = if has name seen then add-error zero "duplicate imported declaration parameter" st else st in
+        Some read -> let distinct = if elem name seen then add-error zero "duplicate imported declaration parameter" st else st in
           (case read distinct of
             (k, sk) -> case imported-kinds-from kinds ((name, UBound next name k) : locals) (next + 1) (name : seen) rest sk of
               (qs, sr) -> ((Quant next name k only) : qs, sr))
@@ -1089,7 +1085,7 @@ rewrite-wildcards-list xs n = case xs of
     (x1, n1) -> case rewrite-wildcards-list rest n1 of (rs, n2) -> (x1 : rs, n2)
 collect-pat-var-names: TypeContext -> TypeExpr -> List String -> List String
 collect-pat-var-names kinds ty seen = case ty of
-  TName _ name -> if is-family-pat-var kinds name && not (has name seen) then name : seen else seen
+  TName _ name -> if is-family-pat-var kinds name && not (elem name seen) then name : seen else seen
   TApp _ f args -> collect-pat-var-names kinds args (collect-pat-var-names kinds f seen)
   TArg _ x rest -> collect-pat-var-names kinds rest (collect-pat-var-names kinds x seen)
   TTuple _ args -> collect-pat-var-names kinds args seen
@@ -1108,7 +1104,7 @@ infer-nat-vars-in-arg: TypeContext -> Option Kind -> Option PromotedDataKind -> 
 infer-nat-vars-in-arg kinds mk mpdk ty acc = case ty of
   TName _ name ->
     let is-nat = (case mk of Some k -> is-nat-kind k; None -> False) || (case mpdk of Some PDKNat -> True; other -> False) in
-    if is-nat && is-family-pat-var kinds name && not (has name acc) then name : acc else acc
+    if is-nat && is-family-pat-var kinds name && not (elem name acc) then name : acc else acc
   TInfix _ op a b -> infer-nat-vars-in-arg kinds (Some (KValue (UCon "Nat" KType))) (Some PDKNat) b (infer-nat-vars-in-arg kinds (Some (KValue (UCon "Nat" KType))) (Some PDKNat) a acc)
   TList _ elems ->
     let epdk = case mpdk of Some (PDKList e) -> Some e; other -> None in
@@ -1168,9 +1164,7 @@ infer-nat-vars-in-pats kinds ks pdks pats acc = case pats of
     let (mp, rp) = case pdks of [] -> (None, []); p : tail -> (p, tail) in
     infer-nat-vars-in-pats kinds rk rp rest (infer-nat-vars-in-arg kinds mk mp first acc)
 has-pat-var-kind: String -> List (String, Kind) -> Bool
-has-pat-var-kind target entries = case entries of
-  [] -> False
-  (v, _) : rest -> v == target || has-pat-var-kind target rest
+has-pat-var-kind target entries = any (\pair -> case pair of (v, _) -> v == target) entries
 
 lookup-pat-var-kind: String -> List (String, Kind) -> Kind
 lookup-pat-var-kind target entries = case entries of
@@ -1190,7 +1184,7 @@ bind-family-pat-vars: List String -> List String -> List (String, Kind) -> Nat -
 bind-family-pat-vars names nat-vars var-kinds next = case names of
   [] -> ([], [], next)
   v : rest ->
-    let ty = if has v nat-vars then UIndex (UCon "Nat" KType) (IBound next v) else UBound next v (lookup-pat-var-kind v var-kinds) in
+    let ty = if elem v nat-vars then UIndex (UCon "Nat" KType) (IBound next v) else UBound next v (lookup-pat-var-kind v var-kinds) in
     case bind-family-pat-vars rest nat-vars var-kinds (next + 1) of
       (ids, locals, done) -> (next : ids, (v, ty) : locals, done)
 pattern-vars-to-quants: TypeContext -> String -> List TypeExpr -> List Quant
@@ -1207,7 +1201,7 @@ make-pat-quants names nat-vars var-kinds id = case names of
   v : rest ->
     if v == "_" then make-pat-quants rest nat-vars var-kinds id
     else
-      let k = if has v nat-vars then KValue (UCon "Nat" KType) else lookup-pat-var-kind v var-kinds in
+      let k = if elem v nat-vars then KValue (UCon "Nat" KType) else lookup-pat-var-kind v var-kinds in
       (Quant id v k False) : (make-pat-quants rest nat-vars var-kinds (id + 1))
 register-nominal-kind: Span -> String -> Kind -> TypeContext -> Store -> (TypeContext, Store)
 register-nominal-kind sp name k kinds st = case context-kind name kinds of
@@ -1290,11 +1284,10 @@ array-quantifiers-match actual expected = case (actual, expected) of
   (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion) && array-quantifiers-match rest more
   other -> False
 data-names: List Decl -> List String
-data-names ds = case ds of
-  [] -> []
-  (DData s name ps cs) : rest -> name : (data-names rest)
-  (DDataFamily s name ps) : rest -> name : (data-names rest)
-  d : rest -> data-names rest
+data-names ds = filter-map (\d -> case d of
+    DData s name ps cs -> Some name
+    DDataFamily s name ps -> Some name
+    other -> None) ds
 type-names: TypeExpr -> List String
 type-names ty = case ty of
   TName s name -> [name]

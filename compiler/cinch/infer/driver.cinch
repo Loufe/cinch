@@ -44,7 +44,9 @@ import cinch/native-mutation (native-referenced-roots)
 import cinch/elaboration (CheckedBinding, CheckedRewrite, ConstructorFamilies)
 import cinch/elaboration (checked-role, checked-scheme)
 import cinch/elaboration (env-body-context)
-import cinch/elaboration (family-ctors, has)
+import cinch/elaboration (family-ctors)
+import data/list (any, concat-map, elem, filter-map)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (portable-default-global)
 import cinch/elaboration (predicate-syntax, primitive-type)
@@ -283,7 +285,7 @@ retain-checked-rewrite classes env givens level name lhs rhs guard identity st =
 check-source-rewrites: (Nat, Bool, String, List (String, String), Bool) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List Decl -> ImportedClasses -> List Decl -> List String -> Store -> (List CheckedRewrite, Store)
 check-source-rewrites rw-cfg classes kinds families env declarations rows pending seen st = case pending of
   [] -> ([], st)
-  (DRewrite sp name syntax) : rest -> if has name seen then ([], add-error sp "duplicate rewrite declaration" st)
+  (DRewrite sp name syntax) : rest -> if elem name seen then ([], add-error sp "duplicate rewrite declaration" st)
     else (case check-source-rewrite rw-cfg classes kinds families env declarations rows sp name syntax st of
       (Some rule, checked) -> (case check-source-rewrites rw-cfg classes kinds families env declarations rows rest (name : seen) checked of
         (more, done) -> (rule : more, done))
@@ -313,11 +315,11 @@ check-class-laws: List (String, Kind) -> TypeContext -> ConstructorFamilies -> L
 check-class-laws classes kinds families env description members seen st = case members of
   [] -> st
   (DLaw sp name syntax) : rest -> check-class-laws classes kinds families env description rest (name : seen)
-    (if has name seen then add-error sp (string-concat "duplicate class law: " name) st
+    (if elem name seen then add-error sp (string-concat "duplicate class law: " name) st
      else check-class-law classes kinds families env description sp name syntax st)
   (DMethod sp name symbol syntax) : rest -> case source-equation-method description name of
     Some (identity, equation) -> check-class-laws classes kinds families env description rest (name : seen)
-      (if has name seen then add-error sp (string-concat "duplicate class equation: " name) st
+      (if elem name seen then add-error sp (string-concat "duplicate class equation: " name) st
        else finish-numbers (check-class-law classes kinds families env description sp name equation st))
     None -> check-class-laws classes kinds families env description rest seen st
   other : rest -> check-class-laws classes kinds families env description rest seen st
@@ -661,9 +663,8 @@ collect-fields-proof-todos owner fields = case fields of
   first : rest -> let definition = first.field-definition in
     collect-clauses-proof-todos owner (definition.clauses) <> collect-fields-proof-todos owner rest
 collect-instances-proof-todos: List CoreInstance -> List (String, Span, UType, String)
-collect-instances-proof-todos instances = case instances of
-  [] -> []
-  first : rest -> collect-fields-proof-todos (first.name) (first.fields) <> collect-instances-proof-todos rest
+collect-instances-proof-todos instances = concat-map (\first -> case first of
+    CoreInstance s name flag scheme fields -> collect-fields-proof-todos name fields) instances
 
 -- ---------------------------------------------------- corec proof guardedness & termination
 
@@ -1044,9 +1045,7 @@ decl-callee-alloc-bound wanted decls = case decls of
   other : rest -> decl-callee-alloc-bound wanted rest
 
 ctor-list-has: String -> List CoreConstructor -> Bool
-ctor-list-has wanted ctors = case ctors of
-  [] -> False
-  c : rest -> (c.constructor-name == wanted || ends-with-text wanted ("." <> c.constructor-name)) || ctor-list-has wanted rest
+ctor-list-has wanted ctors = any (\c -> c.constructor-name == wanted || ends-with-text wanted ("." <> c.constructor-name)) ctors
 
 unwrap-core-app: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
 unwrap-core-app term args = case term of
@@ -1072,7 +1071,7 @@ codata-return syntax diverges = case syntax of
   TUsing sp constraints body -> codata-return body diverges
   TUsageArrow sp usage arrow -> codata-return arrow diverges
   TFun sp input body -> codata-return body False
-  TFunEff sp input row body -> codata-return body (case row of TRow at labels tail -> has "Diverge" (type-names labels); other -> False)
+  TFunEff sp input row body -> codata-return body (case row of TRow at labels tail -> elem "Diverge" (type-names labels); other -> False)
   TName sp name -> (Some name, diverges)
   TApp sp head arguments -> codata-return head diverges
   other -> (None, diverges)
@@ -1337,22 +1336,16 @@ upgrade-is-linear-arrow dom cod actual = case actual of
   other -> False
 
 upgrade-retyped-fields: List (String, UType) -> List (String, UType) -> List String
-upgrade-retyped-fields old-fields new-fields = case new-fields of
-  [] -> []
-  (name, new-ty) : rest ->
-    let more = upgrade-retyped-fields old-fields rest in
-    case lookup-typed-field name old-fields of
-      Some old-ty -> if same-shape old-ty new-ty then more else name : more
-      None -> more
+upgrade-retyped-fields old-fields new-fields = filter-map (\pair -> case pair of
+    (name, new-ty) -> case lookup-typed-field name old-fields of
+      Some old-ty -> if same-shape old-ty new-ty then None else Some name
+      None -> None) new-fields
 
 upgrade-removed-fields: List (String, UType) -> List (String, UType) -> List String
-upgrade-removed-fields old-fields new-fields = case old-fields of
-  [] -> []
-  (name, old-ty) : rest ->
-    let more = upgrade-removed-fields rest new-fields in
-    case lookup-typed-field name new-fields of
-      Some _ -> more
-      None -> name : more
+upgrade-removed-fields old-fields new-fields = filter-map (\pair -> case pair of
+    (name, old-ty) -> case lookup-typed-field name new-fields of
+      Some _ -> None
+      None -> Some name) old-fields
 
 check-one-upgrade: TypeContext -> List CheckedBinding -> Span -> UpgradeSyntax -> Store -> Store
 check-one-upgrade kinds env sp syn st = case syn of

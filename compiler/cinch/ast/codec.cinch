@@ -10,11 +10,10 @@ import algebra/semigroup
 import cinch/ast
 
 params-unmodeled: List TypeParam -> Nat
-params-unmodeled ps = case ps of
-  [] -> 0
-  p : rest -> case p.kind of
-    None -> params-unmodeled rest
-    Some ty -> type-unmodeled-count ty + params-unmodeled rest
+params-unmodeled ps = sum-list 0 (map (\p -> case (p: TypeParam).kind of
+  None -> 0
+  Some ty -> type-unmodeled-count ty) ps)
+
 
 -- ---------------------------------------------------------------- patterns
 
@@ -105,9 +104,8 @@ pats-unmodeled ps = case ps of
 -- The lambda, clause and repr positions hold a real `List Pat`, not a
 -- spine. A list walk descends structurally on its own tail.
 pat-list-unmodeled: List Pat -> Nat
-pat-list-unmodeled ps = case ps of
-  [] -> 0
-  p : rest -> pat-unmodeled-count p + pat-list-unmodeled rest
+pat-list-unmodeled ps = sum-list 0 (map pat-unmodeled-count ps)
+
 
 #[decreases(e)]
 expr-unmodeled-count: Expr -> Nat
@@ -195,9 +193,8 @@ exprs-unmodeled es = case es of
 -- A real `List Expr` (a rewrite law's argument list, `DConditional`'s
 -- clause list). The walk descends structurally on its own tail.
 expr-list-unmodeled: List Expr -> Nat
-expr-list-unmodeled es = case es of
-  [] -> 0
-  e : rest -> expr-unmodeled-count e + expr-list-unmodeled rest
+expr-list-unmodeled es = sum-list 0 (map expr-unmodeled-count es)
+
 
 -- The binding spine is walked as its own `Expr` (`EBind`), not by
 -- projecting to a list, for the same descent reason as the other spines.
@@ -217,14 +214,11 @@ alts-unmodeled alts = case alts of
   other -> 0
 
 clauses-unmodeled: List (List Pat, Expr) -> Nat
-clauses-unmodeled cs = case cs of
-  [] -> 0
-  (pats, body) : rest -> pat-list-unmodeled pats + expr-unmodeled-count body + clauses-unmodeled rest
+clauses-unmodeled cs = sum-list 0 (map (\(pats, body) -> pat-list-unmodeled pats + expr-unmodeled-count body) cs)
 
 ctors-unmodeled: List (String, TypeExpr) -> Nat
-ctors-unmodeled cs = case cs of
-  [] -> 0
-  c : rest -> ctor-unmodeled c + ctors-unmodeled rest
+ctors-unmodeled cs = sum-list 0 (map ctor-unmodeled cs)
+
 
 ctor-unmodeled: (String, TypeExpr) -> Nat
 ctor-unmodeled c = case c of
@@ -312,14 +306,12 @@ decl-unmodeled-count d = case d of
   DHotpatch s hspec -> 0
 
 type-family-eqs-unmodeled: List TypeFamilyEq -> Nat
-type-family-eqs-unmodeled eqs = case eqs of
-  [] -> 0
-  (TypeFamilyEq s head args rhs) : rest -> type-unmodeled-count args + type-unmodeled-count rhs + type-family-eqs-unmodeled rest
+type-family-eqs-unmodeled eqs = sum-list 0 (map (\eq -> case eq of
+  TypeFamilyEq s head args rhs -> type-unmodeled-count args + type-unmodeled-count rhs) eqs)
 
 contract-clauses-unmodeled: List ContractClause -> Nat
-contract-clauses-unmodeled clauses = case clauses of
-  [] -> 0
-  c : rest -> contract-clause-unmodeled c + contract-clauses-unmodeled rest
+contract-clauses-unmodeled clauses = sum-list 0 (map contract-clause-unmodeled clauses)
+
 
 contract-clause-unmodeled: ContractClause -> Nat
 contract-clause-unmodeled c = case c of
@@ -331,12 +323,12 @@ contract-clause-unmodeled c = case c of
   ContractAssumeFair s strong actions -> 0
 
 prim-bodies-unmodeled: List PrimBody -> Nat
-prim-bodies-unmodeled bodies = case bodies of
-  [] -> 0
-  (PrimBody sp family fragment unverified condition selected justification uses immediates) : rest ->
+prim-bodies-unmodeled bodies = sum-list 0 (map (\pb -> case pb of
+  PrimBody sp family fragment unverified condition selected justification uses immediates ->
     expr-list-unmodeled condition
       + (case justification of Some (RewriteTerm value) -> expr-unmodeled-count value; Some (RewriteLaw site owner member args) -> expr-list-unmodeled args; None -> 0)
-      + ctors-unmodeled uses + prim-bodies-unmodeled rest
+      + ctors-unmodeled uses) bodies)
+
 
 law-unmodeled-count: LawSyntax -> Nat
 law-unmodeled-count syntax = case syntax of
@@ -362,9 +354,8 @@ program-unmodeled-count p = case p of
   Program s ms -> modules-unmodeled ms
 
 modules-unmodeled: List Module -> Nat
-modules-unmodeled ms = case ms of
-  [] -> 0
-  m : rest -> module-unmodeled-count m + modules-unmodeled rest
+modules-unmodeled ms = sum-list 0 (map module-unmodeled-count ms)
+
 
 -- Span-free constructor-tagged identity of resolved source syntax.
 -- Used only after type checking; this grants no typing or proof authority.
@@ -543,16 +534,16 @@ source-identity-expr value = case value of
   ESplice part0 part1 -> JArr (JStr "ESplice") (JArr (source-identity-expr part1) JArrEnd)
 
 source-identity-pats: List Pat -> Json
-source-identity-pats values = case values of [] -> JArrEnd; first : rest -> JArr (source-identity-pat first) (source-identity-pats rest)
+source-identity-pats values = foldr (\first acc -> JArr (source-identity-pat first) acc) JArrEnd values
 source-identity-names: List String -> Json
-source-identity-names values = case values of [] -> JArrEnd; first : rest -> JArr (JStr first) (source-identity-names rest)
+source-identity-names values = foldr (\first acc -> JArr (JStr first) acc) JArrEnd values
+
 -- A token tree's identity is the tokens' own spelling. A layout-inserted
 -- token is not in the source, so it cannot distinguish two spellings.
 source-identity-tokens: List MacroToken -> Json
-source-identity-tokens values = case values of
-  [] -> JArrEnd
-  (MacroToken sp virt tok) : rest -> if virt then source-identity-tokens rest
-    else JArr (JStr (macro-token-identity-spelling tok)) (source-identity-tokens rest)
+source-identity-tokens values = foldr (\mt acc -> case mt of
+  MacroToken sp virt tok -> if virt then acc else JArr (JStr (macro-token-identity-spelling tok)) acc) JArrEnd values
+
 
 macro-token-identity-spelling: MacroTok -> String
 macro-token-identity-spelling t = case t of
@@ -579,9 +570,8 @@ macro-token-identity-spelling t = case t of
 source-identity-optional: Option String -> Json
 source-identity-optional value = case value of None -> JNull; Some name -> JStr name
 source-clauses-document: List (List Pat, Expr) -> Json
-source-clauses-document clauses = case clauses of
-  [] -> JArrEnd
-  (patterns, body) : rest -> JArr (JArr (source-identity-pats patterns) (JArr (source-identity-expr body) JArrEnd)) (source-clauses-document rest)
+source-clauses-document clauses = foldr (\(patterns, body) acc -> JArr (JArr (source-identity-pats patterns) (JArr (source-identity-expr body) JArrEnd)) acc) JArrEnd clauses
+
 
 source-law-document: LawSyntax -> Json
 source-law-document declaration = case declaration of
@@ -608,11 +598,12 @@ source-law-bounds bounds = case bounds of
   other -> JNull
 
 source-law-parameters: List TypeParam -> Json
-source-law-parameters parameters = case parameters of
-  [] -> JArrEnd
-  p : rest -> JArr (JArr (JStr (p.name)) (JArr (JBool (p.is-implicit))
-    (JArr (case p.kind of Some kind -> source-identity-type kind; None -> JNull) JArrEnd)))
-    (source-law-parameters rest)
+source-law-parameters parameters = foldr (\p acc ->
+  let pp = (p: TypeParam) in
+  JArr (JArr (JStr (pp.name)) (JArr (JBool (pp.is-implicit))
+    (JArr (case pp.kind of Some kind -> source-identity-type kind; None -> JNull) JArrEnd)))
+    acc) JArrEnd parameters
+
 
 qualify-default-clauses: (String -> Option String) -> Json -> Json
 qualify-default-clauses globals syntax = case syntax of
@@ -633,9 +624,7 @@ default-global-tag tag =
 default-tag: String -> String -> Bool
 default-tag a b = a == b
 default-bound: String -> List String -> Bool
-default-bound name bound = case bound of
-  [] -> False
-  first : rest -> default-tag name first || default-bound name rest
+default-bound name bound = elem name bound
 default-local: String -> Bool
 default-local name =
   let bs = string-to-bytes name in
@@ -1336,11 +1325,7 @@ fact-payload-unmodeled p = case p of
 -- A fact row is `name = expression` initializers, so its payload is the
 -- expressions, not type expressions.
 fact-row-unmodeled: List (String, Expr) -> Nat
-fact-row-unmodeled fields = case fields of
-  [] -> 0
-  (name, value) : rest -> expr-unmodeled-count value + fact-row-unmodeled rest
+fact-row-unmodeled fields = sum-list 0 (map (\(name, value) -> expr-unmodeled-count value) fields)
 
 fields-unmodeled: List (String, TypeExpr) -> Nat
-fields-unmodeled fields = case fields of
-  [] -> 0
-  (name, ty) : rest -> type-unmodeled-count ty + fields-unmodeled rest
+fields-unmodeled fields = sum-list 0 (map (\(name, ty) -> type-unmodeled-count ty) fields)

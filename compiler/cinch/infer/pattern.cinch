@@ -41,7 +41,8 @@ import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role, checked-scheme)
 import cinch/elaboration (core-value-identity)
-import cinch/elaboration (has)
+import data/list (concat-map, elem, filter, find, map)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (zero)
@@ -57,24 +58,22 @@ export CheckThunkHooks, PELater, PEObsFun, PEProp, ProofElim, RecordUpdateHooks,
 core-value-binding: String -> List CheckedBinding -> Bool
 core-value-binding name env = core-value-identity name && (case lookup-binding name env of Some binding -> checked-role binding == "compiler-core-value"; None -> False)
 quotation-global-environment: List CheckedBinding -> List CheckedBinding
-quotation-global-environment env = case env of
-  [] -> []
-  binding : rest -> let more = quotation-global-environment rest in case binding of
-    MkLocalBinding name sc id level -> more
-    MkRefinedLocal name old ty id level -> more
-    MkMemoBinding name ty id -> more
-    MkValueBinding name sc id level value -> more
-    MkGivenBinding name ty symbol -> more
-    MkProofBinding origin use predicate -> more
-    MkErasedBinding name ty id origin use -> more
-    other -> binding : more
+quotation-global-environment env = filter (\binding -> case binding of
+    MkLocalBinding name sc id level -> False
+    MkRefinedLocal name old ty id level -> False
+    MkMemoBinding name ty id -> False
+    MkValueBinding name sc id level value -> False
+    MkGivenBinding name ty symbol -> False
+    MkProofBinding origin use predicate -> False
+    MkErasedBinding name ty id origin use -> False
+    other -> True) env
 has-projection-head: List CheckedBinding -> Expr -> Bool
 has-projection-head env head = case projection-syntax-head env head of Some operation -> True; None -> False
 ownership-syntax-names: List String
 ownership-syntax-names = ["b.borrow", "b.mutBorrow", "b.refSet", "b.withLocal", "b.refAsPtr", "b.mutAsPtr", "b.fixedArrayRepeat", "b.fixedArrayGet", "b.fixedArraySet", "b.fixedArrayRef", "b.fixedArrayMut", "b.fixedArrayLen"]
 ownership-syntax-head: List CheckedBinding -> Expr -> Option String
 ownership-syntax-head env head = case head of
-  EVar sp name -> if has name ownership-syntax-names then
+  EVar sp name -> if elem name ownership-syntax-names then
     (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
     else None
   other -> None
@@ -96,7 +95,7 @@ lookup-record-field-type kinds env sp carrier label st =
     None -> (None, st)
     Some owner -> case hash-map-lookup owner (context-records kinds) of
       Some (RecordShape name fields observations) ->
-        if has label fields then
+        if elem label fields then
           (case lookup-expression-value sp kinds (record-storage-name (has-observations observations) owner) env st of
             (ctor, opened) ->
               let unified = unify sp (result-type (core-type ctor)) norm opened in
@@ -117,20 +116,18 @@ ptr-decay-pointee carrier = case fixed-array-parts carrier of
   None -> carrier
 thunk-syntax-operation: List CheckedBinding -> Expr -> Option String
 thunk-syntax-operation env head = case head of
-  EVar sp name -> if has name ["b.delay", "b.force"] then
+  EVar sp name -> if elem name ["b.delay", "b.force"] then
     (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
     else None
   other -> None
 later-combinator-head: List CheckedBinding -> Expr -> Option String
 later-combinator-head env head = case head of
-  EVar sp name -> if has name ["b.laterPure", "b.laterAp", "b.laterFix", "b.forceClock"] then
+  EVar sp name -> if elem name ["b.laterPure", "b.laterAp", "b.laterFix", "b.forceClock"] then
     (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
     else None
   other -> None
 has-nat-id: Nat -> List Nat -> Bool
-has-nat-id wanted ids = case ids of
-  Nil -> False
-  Cons first rest -> first == wanted || has-nat-id wanted rest
+has-nat-id wanted ids = elem wanted ids
 clock-quant-pairs: List Quant -> Store -> (List (Nat, UType), Store)
 clock-quant-pairs qs st = case qs of
   [] -> ([], st)
@@ -146,7 +143,7 @@ rigid-region-ids pairs = case pairs of
   Cons (_, URigid id _ _ KRegion) rest -> Cons id (rigid-region-ids rest)
   Cons _ rest -> rigid-region-ids rest
 task-syntax-name: String -> Bool
-task-syntax-name name = has name ["b.withScope", "b.spawn", "b.joinAllOrCancel", "b.with-background", "b.timeout", "b.race", "b.run-blocking", "b.run-blocking-with-cancel"]
+task-syntax-name name = elem name ["b.withScope", "b.spawn", "b.joinAllOrCancel", "b.with-background", "b.timeout", "b.race", "b.run-blocking", "b.run-blocking-with-cancel"]
 -- The deterministic pure-parallelism builtins (`design/parallel-evaluation.md`
 -- sections 2.1 to 2.3). Like `spawn` they are kernel syntax rather than
 -- values: their callbacks are read literally at the call site, so a
@@ -162,7 +159,7 @@ task-syntax-at-head env head = case head of
 measured-case-binding: List CheckedBinding -> Span -> Expr -> Expr -> Option Expr
 measured-case-binding env site scrutinee arms = case scrutinee of
   EApp decision head (EBin test op (EApp measure (EVar at name) (EApp projection get (EVar use global))) rhs)
-    | (name == "#kernel.length") && has op ["<", "<=", "==", "/=", ">=", ">"] && decision-syntax-head env head ->
+    | (name == "#kernel.length") && elem op ["<", "<=", "==", "/=", ">=", ">"] && decision-syntax-head env head ->
     (case projection-syntax-head env get of
       Some intrinsic | (intrinsic == "b.unrefine") -> (case lookup-binding global env of
         Some (MkCheckedBinding symbol scheme role) ->
@@ -572,7 +569,7 @@ collect-goal-context-loop full env st seen hyps refined fact-idx = case env of
       let next-hyps = (GoalHypothesis display prop-str HypFact status) : hyps in
       collect-goal-context-loop full rest st seen next-hyps refined (fact-idx + 1)
     MkRefinedLocal name orig ref id level ->
-      if is-synthetic-local-name name || has name seen then
+      if is-synthetic-local-name name || elem name seen then
         collect-goal-context-loop full rest st seen hyps refined fact-idx
       else
         let ty-str = display-type-text (normalize st ref) in
@@ -582,14 +579,14 @@ collect-goal-context-loop full env st seen hyps refined fact-idx = case env of
               other -> refined in
         collect-goal-context-loop full rest st (name : seen) next-hyps next-ref fact-idx
     MkLocalBinding name sc id level ->
-      if is-synthetic-local-name name || has name seen then
+      if is-synthetic-local-name name || elem name seen then
         collect-goal-context-loop full rest st seen hyps refined fact-idx
       else
         let ty-str = display-type-text (normalize st (scheme-body sc)) in
         let next-hyps = (GoalHypothesis name ty-str HypLocal HypActive) : hyps in
         collect-goal-context-loop full rest st (name : seen) next-hyps refined fact-idx
     MkValueBinding name sc id level value ->
-      if is-synthetic-local-name name || has name seen then
+      if is-synthetic-local-name name || elem name seen then
         collect-goal-context-loop full rest st seen hyps refined fact-idx
       else
         let ty-str = display-type-text (normalize st (scheme-body sc)) in
@@ -726,7 +723,7 @@ bisim-reflexive-eq ty = valid-type ty && (case ty of
 tactic-steps-valid: List String -> Bool
 tactic-steps-valid steps = case steps of
   [] -> True
-  step : rest -> has step ["assumption", "linear", "refl", "decide", "omega", "simp", "grind", "bv_decide"] && tactic-steps-valid rest
+  step : rest -> elem step ["assumption", "linear", "refl", "decide", "omega", "simp", "grind", "bv_decide"] && tactic-steps-valid rest
 
 try-bv-decide: Span -> List CheckedBinding -> Store -> UType -> Result (Option String) CoreTerm
 try-bv-decide at env st goal =
@@ -785,9 +782,7 @@ try-proof-tactics at env st scope facts goal steps cex = case steps of
     Err None -> try-proof-tactics at env st scope facts goal rest cex
 
 skipped-tactic-outcomes: List String -> List TacticStepOutcome
-skipped-tactic-outcomes steps = case steps of
-  [] -> []
-  s : rest -> (TacticStepOutcome s StepSkipped None) : (skipped-tactic-outcomes rest)
+skipped-tactic-outcomes steps = map (\s -> TacticStepOutcome s StepSkipped None) steps
 
 try-proof-tactics-traced: Span -> List CheckedBinding -> Store -> ProofScope -> List Proposition -> UType -> List String -> Option String -> List TacticStepOutcome -> (Option (String, CoreTerm), Option String, List TacticStepOutcome)
 try-proof-tactics-traced at env st scope facts goal steps cex acc = case steps of
@@ -1070,13 +1065,9 @@ recursive-memo-graph initializers = case initializers of
       (id, recursive-edges True callback) : (recursive-memo-graph rest)
     other -> recursive-memo-graph rest
 recursive-names: List RecursiveDefinition -> List (Nat, String)
-recursive-names definitions = case definitions of
-  [] -> []
-  (RecursiveDefinition sp id name syntax value) : rest -> (id, name) : (recursive-names rest)
+recursive-names definitions = map (\d -> case d of RecursiveDefinition sp id name syntax value -> (id, name)) definitions
 recursive-memo-names: List MemoLocal -> List (Nat, String)
-recursive-memo-names cells = case cells of
-  [] -> []
-  (MemoLocal sp name id region row carrier syntax) : rest -> (id, name) : (recursive-memo-names rest)
+recursive-memo-names cells = map (\c -> case c of MemoLocal sp name id region row carrier syntax -> (id, name)) cells
 recursive-member-name: Nat -> List (Nat, String) -> String
 recursive-member-name id names = case names of
   [] -> ""
@@ -1090,9 +1081,7 @@ recursive-guard-error pending names graph = case pending of
       None -> recursive-guard-error rest names graph)
 
 recursive-member-ids: List RecursiveDefinition -> List Nat
-recursive-member-ids definitions = case definitions of
-  [] -> []
-  (RecursiveDefinition sp id name syntax value) : rest -> id : (recursive-member-ids rest)
+recursive-member-ids definitions = map (\d -> case d of RecursiveDefinition sp id name syntax value -> id) definitions
 recursive-dependencies-ready: List (Nat, Bool) -> List Nat -> Bool
 recursive-dependencies-ready edges pending = case edges of
   [] -> True
@@ -1138,7 +1127,7 @@ stable-recursive-initializer group value = case value of
   CUse sp ty name role actuals -> role == "constructor"
   CApply sp ty f x -> (stable-recursive-constructor group f || partial-recursive-application group value)
     && stable-recursive-initializer group x
-  CPrimitive sp ty operation args -> has operation ["+", "-", "*", "/", "<", "<=", ">", ">=", "==", "/=", "negate"]
+  CPrimitive sp ty operation args -> elem operation ["+", "-", "*", "/", "<", "<=", ">", ">=", "==", "/=", "negate"]
     && stable-recursive-initializer group args
   CArgument sp value rest -> stable-recursive-initializer group value && stable-recursive-initializer group rest
   CArgumentsEnd sp -> True
@@ -1207,7 +1196,7 @@ ordered-recursive-bindings sp definitions = case definitions of
     let pattern = if name == "" then PWild at else PVar at name in
     ELocalStrict at pattern syntax (ordered-recursive-bindings sp rest)
 patterns-names: List Pat -> List String
-patterns-names ps = case ps of [] -> []; p : rest -> pattern-names p <> patterns-names rest
+patterns-names ps = concat-map pattern-names ps
 task-wanted: Option UType -> Store -> (UType, Store)
 task-wanted wanted st = case wanted of Some ty -> (ty, st); None -> fresh-meta KType st
 par-operation-name: String -> String
@@ -1420,9 +1409,9 @@ lookup-update-child label children = case children of
   (k, sub) : rest -> if k == label then Some sub else lookup-update-child label rest
 
 unknown-update-child: List (String, UpdateTree) -> List String -> Option String
-unknown-update-child children allowed = case children of
-  [] -> None
-  (k, _) : rest -> if has k allowed then unknown-update-child rest allowed else Some k
+unknown-update-child children allowed = case find (\pair -> case pair of (k, _) -> not (elem k allowed)) children of
+  Some (k, _) -> Some k
+  None -> None
 
 all-record-local-pats: Span -> List String -> List Pat
 all-record-local-pats sp fields = case fields of

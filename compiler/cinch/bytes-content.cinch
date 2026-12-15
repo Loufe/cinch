@@ -2,6 +2,7 @@
 -- runtime identities; neither names nor serialized views certify source code.
 import algebra/semigroup
 import cinch/document (Json, JStr, JNum, JArr, JArrEnd)
+import data/list (all, any, find, foldr, list-length, lookup, map)
 import data/nat (nat-from-int, nat-to-int)
 
 export BytesView, BVInput, BVZero, BVLiteral, BVSlice, BVReplace
@@ -55,20 +56,16 @@ minus ops x y = case ops of
     None -> None
 bounded: forall a. BytesArithmetic a -> a -> a -> a -> Bool
 bounded ops total start count = valid-length ops total && valid-length ops start && valid-length ops count && (case plus ops start count of Some end -> before ops end total; None -> False)
-list-size: forall a. List a -> Nat
-list-size values = case values of [] -> 0; first : rest -> 1 + list-size rest
 valid-bytes: forall a. BytesArithmetic a -> List a -> Bool
-valid-bytes ops values = case values of [] -> True; first : rest -> valid-byte ops first && valid-bytes ops rest
+valid-bytes ops values = all (valid-byte ops) values
 
 map-bytes-view: forall a b. (a -> b) -> BytesView a -> BytesView b
 map-bytes-view f view = case view of
   BVInput ref epoch -> BVInput (f ref) epoch
   BVZero length -> BVZero (f length)
-  BVLiteral values -> BVLiteral (map-leaves f values)
+  BVLiteral values -> BVLiteral (map f values)
   BVSlice source start count -> BVSlice (map-bytes-view f source) (f start) (f count)
   BVReplace destination start source -> BVReplace (map-bytes-view f destination) (f start) (map-bytes-view f source)
-map-leaves: forall a b. (a -> b) -> List a -> List b
-map-leaves f values = case values of [] -> []; first : rest -> f first : map-leaves f rest
 traverse-leaves: forall a b. (a -> Option b) -> List a -> Option (List b)
 traverse-leaves f values = case values of [] -> Some []; first : rest -> case (f first, traverse-leaves f rest) of (Some x, Some xs) -> Some (x : xs); other -> None
 traverse-bytes-view: forall a b. (a -> Option b) -> BytesView a -> Option (BytesView b)
@@ -90,12 +87,12 @@ bytes-length: forall a. BytesArithmetic a -> BytesView a -> Option a
 bytes-length ops view = case view of
   BVInput ref epoch -> case ops of BCArithmetic zero natural add sub equal leq length-valid byte-valid byte-zero input-length -> case input-length ref epoch of Some n -> if valid-length ops n then Some n else None; None -> None
   BVZero n -> if valid-length ops n then Some n else None
-  BVLiteral values -> if valid-bytes ops values then natural-of ops (list-size values) else None
+  BVLiteral values -> if valid-bytes ops values then natural-of ops (list-length values) else None
   BVSlice source start count -> case bytes-length ops source of Some n -> if bounded ops n start count then Some count else None; None -> None
   BVReplace destination start source -> case (bytes-length ops destination, bytes-length ops source) of (Some n, Some count) -> if bounded ops n start count then Some n else None; other -> None
 
 leaves-json: forall a. (a -> Json) -> List a -> Json
-leaves-json encode values = case values of [] -> JArrEnd; first : rest -> JArr (encode first) (leaves-json encode rest)
+leaves-json encode values = foldr (\first acc -> JArr (encode first) acc) JArrEnd values
 bytes-view-json: forall a. (a -> Json) -> BytesView a -> Json
 bytes-view-json encode view = case view of
   BVInput ref epoch -> JArr (JStr "input") (JArr (encode ref) (JArr (JNum (nat-to-int epoch)) JArrEnd))
@@ -214,11 +211,11 @@ segment-equal: forall a. BytesArithmetic a -> BytesSegment a -> BytesSegment a -
 segment-equal ops (BSegment l p n) (BSegment r q m) = same ops n m && (case (l, r) of
   (BVInput x e, BVInput y f) -> e == f && same ops x y && same ops p q
   (BVZero x, BVZero y) -> True
-  (BVLiteral xs, other) -> (same ops p q && bytes-view-same ops l r) || finite-segment-equal ops (list-size xs) (BSegment l p n) (BSegment r q m)
-  (other, BVLiteral ys) -> finite-segment-equal ops (list-size ys) (BSegment l p n) (BSegment r q m)
+  (BVLiteral xs, other) -> (same ops p q && bytes-view-same ops l r) || finite-segment-equal ops (list-length xs) (BSegment l p n) (BSegment r q m)
+  (other, BVLiteral ys) -> finite-segment-equal ops (list-length ys) (BSegment l p n) (BSegment r q m)
   other -> False)
 segments-equal: forall a. BytesArithmetic a -> List (BytesSegment a) -> List (BytesSegment a) -> Bool
-segments-equal ops left right = segments-equal-f (list-size left + list-size right + 1) ops left right
+segments-equal ops left right = segments-equal-f (list-length left + list-length right + 1) ops left right
 
 #[decreases(fuel)]
 segments-equal-f: forall a. Nat -> BytesArithmetic a -> List (BytesSegment a) -> List (BytesSegment a) -> Bool
@@ -260,7 +257,7 @@ segment-observations ops position segments = case segments of
   BSegment atom offset count : rest -> case plus ops position count of
     Some next -> case segment-observations ops next rest of
       Some more -> case atom of
-        BVLiteral values -> case literal-observations ops (list-size values) position offset count atom of Some here -> Some (here <> more); None -> None
+        BVLiteral values -> case literal-observations ops (list-length values) position offset count atom of Some here -> Some (here <> more); None -> None
         other -> Some more
       None -> None
     None -> None
@@ -304,9 +301,9 @@ data BytesLedger a
 bytes-empty-ledger: forall a. BytesLedger a
 bytes-empty-ledger = BLedger [] [] [] []
 find-root: forall a. BytesArithmetic a -> a -> List (BytesRoot a) -> Option (BytesRoot a)
-find-root ops ref roots = case roots of [] -> None; BRoot key epoch length view history : rest -> if same ops key ref then Some (BRoot key epoch length view history) else find-root ops ref rest
+find-root ops ref roots = find (\r -> case r of BRoot key epoch length view history -> same ops key ref) roots
 find-alias: forall a. BytesArithmetic a -> a -> List (BytesAlias a) -> Option (BytesAlias a)
-find-alias ops ref aliases = case aliases of [] -> None; BAlias key root start count : rest -> if same ops key ref then Some (BAlias key root start count) else find-alias ops ref rest
+find-alias ops ref aliases = find (\alias -> case alias of BAlias key root start count -> same ops key ref) aliases
 bytes-root-length: forall a. BytesArithmetic a -> BytesLedger a -> a -> Option a
 bytes-root-length ops (BLedger roots aliases disjoint events) ref = case find-root ops ref roots of Some (BRoot key epoch length view history) -> Some length; None -> None
 bytes-ledger-arithmetic: forall a. BytesArithmetic a -> BytesLedger a -> BytesArithmetic a
@@ -327,7 +324,7 @@ bytes-capture ops ledger ref = case ledger of
       None -> None
     None -> None
 history-at: forall a. Nat -> List (Nat, BytesView a) -> Option (BytesView a)
-history-at epoch history = case history of [] -> None; (e, view) : rest -> if e == epoch then Some view else history-at epoch rest
+history-at epoch history = lookup epoch history
 bytes-history: forall a. BytesArithmetic a -> BytesLedger a -> a -> Nat -> Option (BytesView a)
 bytes-history ops (BLedger roots aliases disjoint events) root epoch = case find-root ops root roots of Some (BRoot r current length view history) -> if epoch == current then Some view else history-at epoch history; None -> None
 bytes-live: forall a. BytesArithmetic a -> BytesLedger a -> a -> Nat -> Bool
@@ -335,28 +332,29 @@ bytes-live ops (BLedger roots aliases disjoint events) root epoch = case find-ro
 known-distinct: forall a. BytesArithmetic a -> a -> a -> Bool
 known-distinct (BCArithmetic zero natural add sub equal leq length-valid byte-valid byte-zero input-length) left right = case equal left right of Some False -> True; other -> False
 fresh-ref: forall a. BytesArithmetic a -> a -> List (BytesAlias a) -> Bool
-fresh-ref ops ref aliases = case aliases of [] -> True; BAlias key root start count : rest -> known-distinct ops key ref && fresh-ref ops ref rest
+fresh-ref ops ref aliases = all (\alias -> case alias of BAlias key root start count -> known-distinct ops key ref) aliases
 fresh-event: forall a. BytesArithmetic a -> a -> List a -> Bool
-fresh-event ops id events = case events of [] -> True; first : rest -> known-distinct ops id first && fresh-event ops id rest
+fresh-event ops id events = all (known-distinct ops id) events
 disjoint-roots: forall a. BytesArithmetic a -> a -> a -> List (a, a) -> Bool
-disjoint-roots ops left right facts = case facts of [] -> False; (l, r) : rest -> (same ops left l && same ops right r) || (same ops left r && same ops right l) || disjoint-roots ops left right rest
+disjoint-roots ops left right facts = any (\pair -> case pair of (l, r) -> (same ops left l && same ops right r) || (same ops left r && same ops right l)) facts
 root-id: forall a. BytesRoot a -> a
 root-id (BRoot ref epoch length view history) = ref
 invalidate-root: forall a. BytesRoot a -> BytesRoot a
 invalidate-root (BRoot ref epoch length view history) = BRoot ref (epoch + 1) length (BVInput ref (epoch + 1)) ((epoch, view) : history)
 write-roots: forall a. BytesArithmetic a -> List (a, a) -> a -> a -> BytesView a -> List (BytesRoot a) -> List (BytesRoot a)
-write-roots ops facts written-root start captured roots = case roots of
-  [] -> []
-  BRoot ref epoch length view history : rest ->
-    (if same ops written-root ref then BRoot ref (epoch + 1) length (BVReplace view start captured) ((epoch, view) : history)
-     else if disjoint-roots ops written-root ref facts then BRoot ref epoch length view history
-     else invalidate-root (BRoot ref epoch length view history)) : write-roots ops facts written-root start captured rest
+write-roots ops facts written-root start captured roots = map write roots
+  where
+    write root = case root of
+      BRoot ref epoch length view history ->
+        if same ops written-root ref then BRoot ref (epoch + 1) length (BVReplace view start captured) ((epoch, view) : history)
+        else if disjoint-roots ops written-root ref facts then root
+        else invalidate-root root
 affected-root: forall a. BytesArithmetic a -> List (a, a) -> a -> List a -> Bool
-affected-root ops facts root affected = case affected of [] -> False; first : rest -> not (disjoint-roots ops first root facts) || affected-root ops facts root rest
+affected-root ops facts root affected = any (\first -> not (disjoint-roots ops first root facts)) affected
 invalidate-roots: forall a. BytesArithmetic a -> List (a, a) -> List a -> List (BytesRoot a) -> List (BytesRoot a)
-invalidate-roots ops facts affected roots = case roots of [] -> []; first : rest -> (if affected-root ops facts (root-id first) affected then invalidate-root first else first) : invalidate-roots ops facts affected rest
+invalidate-roots ops facts affected roots = map (\first -> if affected-root ops facts (root-id first) affected then invalidate-root first else first) roots
 all-root-ids: forall a. List (BytesRoot a) -> List a
-all-root-ids roots = case roots of [] -> []; first : rest -> root-id first : all-root-ids rest
+all-root-ids roots = map root-id roots
 resolve-roots: forall a. BytesArithmetic a -> List (BytesAlias a) -> List a -> Option (List a)
 resolve-roots ops aliases refs = case refs of [] -> Some []; first : rest -> case (find-alias ops first aliases, resolve-roots ops aliases rest) of (Some (BAlias key root start count), Some more) -> Some (root : more); other -> None
 
@@ -378,8 +376,8 @@ map-bytes-event f event = case event of
   BEAlias id ref source start count -> BEAlias (f id) (f ref) (f source) (f start) (f count)
   BEDisjoint id left right -> BEDisjoint (f id) (f left) (f right)
   BECopy id destination start source source-start count -> BECopy (f id) (f destination) (f start) (f source) (f source-start) (f count)
-  BEStore id ref start values -> BEStore (f id) (f ref) (f start) (map-leaves f values)
-  BEInvalidate id refs -> BEInvalidate (f id) (map-leaves f refs)
+  BEStore id ref start values -> BEStore (f id) (f ref) (f start) (map f values)
+  BEInvalidate id refs -> BEInvalidate (f id) (map f refs)
   BEInvalidateAll id -> BEInvalidateAll (f id)
 add-root: forall a. BytesArithmetic a -> BytesLedger a -> a -> a -> a -> Nat -> BytesView a -> Option (BytesLedger a)
 add-root ops (BLedger roots aliases facts events) id ref length epoch view = if not (fresh-ref ops ref aliases && valid-length ops length) then None else Some (BLedger (BRoot ref epoch length view [] : roots) (BAlias ref ref (zero-of ops) length : aliases) facts (id : events))

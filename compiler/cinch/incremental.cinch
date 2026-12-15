@@ -40,9 +40,9 @@ import cinch/lowering-scope (lowering-scope-name)
 import cinch/parallel (CompileTuning, strategy-name, tuning-lowering-scope)
 import cinch/runtime-ir/cache (UnitIrCache, empty-unit-ir-cache)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
-import data/list (reverse)
+import data/list (any, concat-map, foldl, foldr, reverse)
 import data/nat (nat-to-int)
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, is-some)
 import data/result (Result, Ok, Err)
 import data/string (string-compare, string-concat)
 import text/show (nat-to-string, int-to-string)
@@ -77,19 +77,13 @@ index-body-count idx = case idx of
   ProgramIndex surface sensitive bodies names deps rev -> list-length names
 
 str-list-json: List String -> Json
-str-list-json xs = case xs of
-  [] -> JArrEnd
-  first : rest -> JArr (JStr first) (str-list-json rest)
+str-list-json xs = foldr (\first acc -> JArr (JStr first) acc) JArrEnd xs
 
 ctor-list-json: List (String, TypeExpr) -> Json
-ctor-list-json cs = case cs of
-  [] -> JArrEnd
-  (name, ty) : rest -> JArr (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd)) (ctor-list-json rest)
+ctor-list-json cs = foldr (\(name, ty) acc -> JArr (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd)) acc) JArrEnd cs
 
 bool-pair-list-json: List (String, Bool) -> Json
-bool-pair-list-json pairs = case pairs of
-  [] -> JArrEnd
-  (name, flag) : rest -> JArr (JArr (JStr name) (JArr (JBool flag) JArrEnd)) (bool-pair-list-json rest)
+bool-pair-list-json pairs = foldr (\(name, flag) acc -> JArr (JArr (JStr name) (JArr (JBool flag) JArrEnd)) acc) JArrEnd pairs
 
 result-str-json: Result String String -> Json
 result-str-json r = case r of
@@ -97,9 +91,7 @@ result-str-json r = case r of
   Err s -> JArr (JStr "Err") (JArr (JStr s) JArrEnd)
 
 prim-bodies-json: List PrimBody -> Json
-prim-bodies-json bodies = case bodies of
-  [] -> JArrEnd
-  b : rest -> JArr (JStr (prim-body-tag b)) (prim-bodies-json rest)
+prim-bodies-json bodies = foldr (\b acc -> JArr (JStr (prim-body-tag b)) acc) JArrEnd bodies
 
 prim-body-tag: PrimBody -> String
 prim-body-tag body = case body of
@@ -193,9 +185,7 @@ decl-surface-json d = case d of
 
 #[diverges]
 decls-surface-json: List Decl -> Json
-decls-surface-json ds = case ds of
-  [] -> JArrEnd
-  d : rest -> JArr (decl-surface-json d) (decls-surface-json rest)
+decls-surface-json ds = foldr (\d acc -> JArr (decl-surface-json d) acc) JArrEnd ds
 
 decl-is-sensitive: Decl -> Bool
 decl-is-sensitive d = case d of
@@ -221,9 +211,7 @@ decl-is-sensitive d = case d of
   other -> False
 
 decls-have-sensitive: List Decl -> Bool
-decls-have-sensitive ds = case ds of
-  [] -> False
-  d : rest -> decl-is-sensitive d || decls-have-sensitive rest
+decls-have-sensitive ds = any decl-is-sensitive ds
 
 json-has-str: String -> Json -> Bool
 json-has-str wanted doc = case doc of
@@ -242,9 +230,7 @@ collect-clauses-map ds acc names-rev = case ds of
     other -> collect-clauses-map rest acc names-rev
 
 clauses-refs: List (List Pat, Expr) -> List String -> List String
-clauses-refs cs acc = case cs of
-  [] -> acc
-  (pats, body) : rest -> clauses-refs rest (expr-references body <> acc)
+clauses-refs cs acc = foldl (\refs (pats, body) -> expr-references body <> refs) acc cs
 
 dedup-names: List String -> HashMap String Nat -> List String -> List String
 dedup-names xs seen acc = case xs of
@@ -254,11 +240,9 @@ dedup-names xs seen acc = case xs of
     None -> dedup-names rest (hash-map-insert name 1 seen) (name : acc)
 
 add-reverse-edges: String -> List String -> HashMap String (List String) -> HashMap String (List String)
-add-reverse-edges caller callees rev = case callees of
-  [] -> rev
-  callee : rest ->
-    let existing = case hash-map-lookup callee rev of Some xs -> xs; None -> [] in
-    add-reverse-edges caller rest (hash-map-insert callee (caller : existing) rev)
+add-reverse-edges caller callees rev = foldl (\acc callee ->
+    let existing = case hash-map-lookup callee acc of Some xs -> xs; None -> [] in
+    hash-map-insert callee (caller : existing) acc) rev callees
 
 build-body-tables: List String -> HashMap String (List (List Pat, Expr)) -> HashMap String String -> HashMap String (List String) -> HashMap String (List String) -> (HashMap String String, HashMap String (List String), HashMap String (List String))
 build-body-tables names clause-map hashes deps rev = case names of
@@ -269,16 +253,13 @@ build-body-tables names clause-map hashes deps rev = case names of
     let refs = dedup-names (clauses-refs cs []) hash-map-empty [] in
     build-body-tables rest clause-map (hash-map-insert name h hashes) (hash-map-insert name refs deps) (add-reverse-edges name refs rev)
 
+module-surface-entry: Module -> Json
+module-surface-entry m = JArr (JStr (m.name)) (JArr (decls-surface-json (module-decls m)) JArrEnd)
 modules-surface-json: List Module -> Json
-modules-surface-json ms = case ms of
-  [] -> JArrEnd
-  m : rest ->
-    JArr (JArr (JStr (m.name)) (JArr (decls-surface-json (module-decls m)) JArrEnd)) (modules-surface-json rest)
+modules-surface-json ms = foldr (\m acc -> JArr (module-surface-entry m) acc) JArrEnd ms
 
 all-module-decls: List Module -> List Decl
-all-module-decls ms = case ms of
-  [] -> []
-  m : rest -> module-decls m <> all-module-decls rest
+all-module-decls ms = concat-map module-decls ms
 
 index-resolved-program: Program -> ProgramIndex
 index-resolved-program program =
@@ -340,17 +321,10 @@ find-dirty-bodies names old-hashes new-hashes dirty-rev dirty-set reused = case 
     else find-dirty-bodies rest old-hashes new-hashes (name : dirty-rev) (hash-map-insert name 1 dirty-set) reused
 
 any-in-set: List String -> HashMap String Nat -> Bool
-any-in-set names table = case names of
-  [] -> False
-  name : rest -> case hash-map-lookup name table of
-    Some present -> True
-    None -> any-in-set rest table
-
+any-in-set names table = any (\name -> is-some (hash-map-lookup name table)) names
 
 mark-name-list: List String -> HashMap String Nat -> HashMap String Nat
-mark-name-list names table = case names of
-  [] -> table
-  name : rest -> mark-name-list rest (hash-map-insert name 1 table)
+mark-name-list names table = foldl (\acc name -> hash-map-insert name 1 acc) table names
 
 -- Direct callers of an edited function may have inlined its small total
 -- primitive body during RuntimeIr lowering (`imported-total-body`).
@@ -358,12 +332,10 @@ mark-name-list names table = case names of
 -- byte-identical to a fresh cold compile. Body checking itself never reuses
 -- an independently cached Core definition.
 expand-ir-dirty: List String -> HashMap String (List String) -> HashMap String (List String) -> HashMap String Nat -> HashMap String Nat
-expand-ir-dirty dirty old-rev new-rev acc = case dirty of
-  [] -> acc
-  name : rest ->
+expand-ir-dirty dirty old-rev new-rev acc = foldl (\marked name ->
     let callers1 = case hash-map-lookup name old-rev of Some xs -> xs; None -> [] in
     let callers2 = case hash-map-lookup name new-rev of Some xs -> xs; None -> [] in
-    expand-ir-dirty rest old-rev new-rev (mark-name-list callers2 (mark-name-list callers1 acc))
+    mark-name-list callers2 (mark-name-list callers1 marked)) acc dirty
 
 plan-incremental-build: IncrementalSession -> Program -> IncrementalPlan
 plan-incremental-build session resolved =

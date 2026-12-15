@@ -41,7 +41,10 @@ import cinch/elaboration (MkLocalBinding, MkMemoBinding)
 import cinch/elaboration (MkProofDefinition)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-role, checked-scheme)
-import cinch/elaboration (has)
+import data/list (elem, any, foldl, zip)
+import data/option (is-some)
+import function/combinators (snd)
+
 import cinch/elaboration (lookup-binding, mutation-global-bindings)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (source-method-symbol)
@@ -691,7 +694,7 @@ infer-sing-args-list classes kinds families env locals args st = case args of
 try-infer-sing-lifted-app: Span -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> Store -> Option (CoreTerm, Store)
 try-infer-sing-lifted-app sp classes kinds families env locals expr st =
   case application-spine expr [] of
-    (EVar at fname, [a, b]) | has (diagnostic-member-name fname) ["+", "-", "*"] ->
+    (EVar at fname, [a, b]) | elem (diagnostic-member-name fname) ["+", "-", "*"] ->
       let op = diagnostic-member-name fname in
       (case infer-sing-args-list classes kinds families env locals [a, b] st of
         ([ta, tb], [(c1, v1), (c2, v2)], True, s1) | store-error-count s1 == store-error-count st ->
@@ -750,7 +753,7 @@ infer-raw classes kinds families env locals expr st = case expr of
   EVar s name -> case check-concurrent-forwarder-arity s name env 0 st of
     Some err -> err
     None -> case lookup-expression-value s kinds name env st of (term, checked) -> discharge-call classes s env term checked
-  ECon sp name (EArg at input (EArgsEnd end)) | has name ["#condition.NonZero", "#condition.NotNull"] ->
+  ECon sp name (EArg at input (EArgsEnd end)) | elem name ["#condition.NonZero", "#condition.NotNull"] ->
     let former = if name == "#condition.NonZero" then "NonZero" else "NotNull" in
     (case decision-unary (DecisionHooks infer check) classes kinds families env locals sp former input st of
       (predicate, test, checked) -> (test, checked))
@@ -933,15 +936,71 @@ apply-spine classes kinds families env locals fun args st = case args of
 apply-spine-at: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> CoreTerm -> List (Span, Expr) -> Store -> (CoreTerm, Store)
 apply-spine-at classes kinds families env locals fun args st = case args of
   [] -> (fun, st)
-  (site, arg) : rest -> case apply-argument classes kinds families env locals site fun arg st of
-    (applied, checked) -> apply-spine-at classes kinds families env locals applied rest checked
+  (site, arg) : rest -> case prime-lambda-domains env locals site fun arg rest st of
+    (primed, ready) -> case apply-argument classes kinds families env locals site primed arg ready of
+      (applied, checked) -> apply-spine-at classes kinds families env locals applied rest checked
+
+-- A lambda argument is checked against its parameter's domain, and a
+-- field projection on a lambda parameter needs that domain's record type
+-- (`map (\p -> p.name) params`). Before a lambda argument is checked, the
+-- later arguments that are plain locals lend their types to the callee's
+-- runtime domains. Each loan is a trial unification: one that would add a
+-- diagnostic is dropped, so the ordinary argument check still reports the
+-- mismatch in source order. A polymorphic callee is opened first, exactly
+-- as `apply-argument` would open it.
+prime-lambda-domains: List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> List (Span, Expr) -> Store -> (CoreTerm, Store)
+prime-lambda-domains env locals sp fun arg rest st = case arg of
+  ELam _ _ _ | any (\pair -> local-argument locals (snd pair)) rest ->
+    case normalize st (core-type fun) of
+      UForall _ _ -> case poly-elim-all sp env fun st of
+        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
+      UQual _ _ -> case poly-elim-all sp env fun st of
+        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
+      other -> (fun, lend-local-types locals sp (runtime-domains other st) rest st)
+  _ -> (fun, st)
+
+-- The local a plain variable argument names, with a monomorphic type.
+local-argument-type: List (String, UType) -> Expr -> Option UType
+local-argument-type locals arg = case arg of
+  EVar _ name -> case lookup-local name locals of
+    Some (UForall _ _) -> None
+    Some (UQual _ _) -> None
+    found -> found
+  _ -> None
+
+local-argument: List (String, UType) -> Expr -> Bool
+local-argument locals arg = is-some (local-argument-type locals arg)
+
+-- The domains of the leading ordinary arrows, stopping at the first
+-- dependent, erased or proof arrow, after which positions no longer line
+-- up with source arguments.
+#[diverges]
+runtime-domains: UType -> Store -> List UType
+runtime-domains ty st = case arrow-shape (normalize st ty) of
+  UFun a b -> a : runtime-domains b st
+  UFunEff a _ b -> a : runtime-domains b st
+  _ -> []
+
+-- Unify each later local argument's type with its domain (the first
+-- domain is the lambda's own), keeping only unifications that add no
+-- diagnostic.
+lend-local-types: List (String, UType) -> Span -> List UType -> List (Span, Expr) -> Store -> Store
+lend-local-types locals sp ds rest st = case ds of
+    [] -> st
+    _ : later -> foldl lend st (zip later rest)
+  where
+    trial after before = if store-error-count after == store-error-count before then after else before
+    lend acc pair = case pair of
+      (domain, (_, arg)) -> case local-argument-type locals arg of
+        Some ty -> trial (unify sp domain ty acc) acc
+        None -> acc
 #[diverges]
 infer-expected: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store)
 infer-expected classes kinds families env locals expr expected st = case expr of
   ELetScope sp body -> scoped-let sp (infer-expected classes kinds families env locals body expected) st
   ERecord sp name fields -> infer-record-construction classes kinds families env locals sp name fields (Some expected) st
   EFamilyCon sp fallback candidate args -> infer-expected classes kinds families env locals (ECon sp (expected-constructor st expected fallback candidate) args) expected st
-  ECon sp name fields | has name ["#condition.NonZero", "#condition.NotNull"] -> infer classes kinds families env locals expr st
+  ECon sp name fields | elem name ["#condition.NonZero", "#condition.NotNull"] -> infer classes kinds families env locals expr st
   ECon sp name fields -> case try-infer-sing-lifted-con sp classes kinds families env locals name fields st of
     Some lifted -> lifted
     None -> if not (expression-spine-valid fields) then term-error sp "malformed constructor argument spine" st else (case lookup-expression-value sp kinds name env st of
@@ -2219,17 +2278,17 @@ infer-recursive-group classes kinds families env locals sp bindings body wanted 
 
 infer-operator: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Expr -> Store -> (CoreTerm, Store)
 infer-operator classes kinds families env locals sp op a b st =
-  if has op ["&&", "||"] then
+  if elem op ["&&", "||"] then
     case check classes kinds families env locals a (primitive-type "Bool") st of
       (first, sa) -> case check classes kinds families (proof-branch (expr-span a) env first (op == "&&") sa) locals b (primitive-type "Bool") sa of
         (second, sb) ->
           let boolean = primitive-type "Bool" in
           if op == "&&" then (CIf sp boolean first second (CUse sp boolean "False" "constructor" []), sb)
           else (CIf sp boolean first (CUse sp boolean "True" "constructor" []) second, sb)
-  else if has op ["+", "-", "*", "/", "<", ">", "<=", ">="] then
+  else if elem op ["+", "-", "*", "/", "<", ">", "<=", ">="] then
     case infer classes kinds families env locals a st of
       (inferred, sa) -> case sing-type-parts (normalize sa (core-type inferred)) of
-        Some (c1, v1) | has op ["+", "-", "*"] ->
+        Some (c1, v1) | elem op ["+", "-", "*"] ->
           case infer classes kinds families env locals b sa of
             (inferred-b, sb) -> case sing-type-parts (normalize sb (core-type inferred-b)) of
               Some (c2, v2) ->
@@ -2255,7 +2314,7 @@ infer-operator classes kinds families env locals sp op a b st =
                     UCon "Nat" KType -> primitive-type "Nat"
                     other -> primitive-type "Int" in
               let ready = unify sp tentative carrier sb in
-              let operation = CPrimitive sp (if has op ["+", "-", "*", "/"] then carrier else primitive-type "Bool") op (CArgument sp first (CArgument sp second (CArgumentsEnd sp))) in
+              let operation = CPrimitive sp (if elem op ["+", "-", "*", "/"] then carrier else primitive-type "Bool") op (CArgument sp first (CArgument sp second (CArgumentsEnd sp))) in
               if op == "-" && type-text carrier == "Nat" then
                 (case scoped-prove-subtraction (proof-context env ready) (proof-facts env) (normalize-term-types ready first) (normalize-term-types ready second) of
                   Some evidence -> (CProved sp carrier evidence operation, ready)
@@ -2265,7 +2324,7 @@ infer-operator classes kinds families env locals sp op a b st =
                   Some evidence -> (CProved sp carrier evidence operation, ready)
                   None -> term-error sp "division needs checked NonZero evidence for its divisor" ready)
               else (operation, ready)
-  else if has op ["==", "/="] then case infer classes kinds families env locals a st of
+  else if elem op ["==", "/="] then case infer classes kinds families env locals a st of
     (inferred, sa) -> let first = project-comparison sp inferred sa in case check classes kinds families env locals b (core-type first) sa of
       (second, sb) -> (CPrimitive sp (primitive-type "Bool") op (CArgument sp first (CArgument sp second (CArgumentsEnd sp))),
         if comparable (normalize sb (core-type first)) then sb else case normalize sb (core-type first) of
@@ -2309,7 +2368,7 @@ infer-task-application classes kinds families env locals sp expr wanted st = cas
                     (callback, done) -> let result = task-type region failure value in
                       (CSpawn sp result scope callback, case wanted of None -> done; Some expected -> unify sp result expected done))
       other -> term-error sp "spawn takes one scope and one task callback" st)
-    else if has name ["b.timeout", "b.race", "b.with-background", "b.run-blocking", "b.run-blocking-with-cancel"] then
+    else if elem name ["b.timeout", "b.race", "b.with-background", "b.run-blocking", "b.run-blocking-with-cancel"] then
       infer-conc-builtin (CheckThunkHooks infer-raw check) classes kinds families env locals sp name args wanted st
     else (case args of
       token : first : rest -> (case fresh-meta KRegion st of

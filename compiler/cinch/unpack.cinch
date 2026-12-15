@@ -54,10 +54,9 @@ imported sp home types rows tail = case rows of
       other -> rest)
   other -> tail
 source-labels: String -> List Decl -> List String
-source-labels name ds = case ds of
-  (DRecord sp owner params fields) : rest | (name == owner) -> map (\pair -> case pair of (label, ty) -> label) fields
-  other : rest -> source-labels name rest
-  [] -> []
+source-labels name ds = case find (\d -> case d of DRecord sp owner params fields -> name == owner; other -> False) ds of
+  Some (DRecord sp owner params fields) -> map (\pair -> case pair of (label, ty) -> label) fields
+  other -> []
 requests: List Decl -> List Decl -> List RecordRequest
 requests all ds = case ds of
   [] -> []
@@ -69,19 +68,18 @@ requests all ds = case ds of
   (DInterface sp home hash doc) : rest -> imported sp home (field "types" (field "exports" doc)) (field "layouts" (field "abi" doc)) (requests all rest)
   other : rest -> requests all rest
 lookup-request: String -> List RecordRequest -> Option RecordRequest
-lookup-request name rows = case rows of
-  [] -> None
-  (ObservationType owner) : rest -> if name == owner then Some (ObservationType owner) else lookup-request name rest
-  (Fields sp n names wanted abi) : rest -> if name == n then Some (Fields sp n names wanted abi) else lookup-request name rest
+lookup-request name rows = find (\r -> case r of
+  ObservationType owner -> name == owner
+  Fields sp n names wanted abi -> name == n) rows
 enabled: String -> List (String, Bool) -> Bool
-enabled label wanted = case wanted of [] -> False; (name, flag) : rest -> if label == name then flag else enabled label rest
+enabled label wanted = from-option False (lookup label wanted)
 needs-storage: List (String, Bool) -> Bool
-needs-storage wanted = case wanted of [] -> False; (name, flag) : rest -> flag || needs-storage rest
+needs-storage wanted = any snd wanted
 
 product-type: UType -> List UType -> Option (String, List UType)
 product-type ty args = case ty of UCon name kind -> Some (name, args); UApp fn arg -> product-type fn (arg : args); other -> None
 find-data: String -> List CoreData -> Option CoreData
-find-data name ds = case ds of [] -> None; d : rest -> if name == core-data-name d then Some d else find-data name rest
+find-data name ds = find (\d -> name == core-data-name d) ds
 parameters: List Quant -> List UType -> Option (List (Nat, UType))
 parameters qs args = case (qs, args) of
   ([], []) -> Some []
@@ -121,9 +119,7 @@ unpacked-names slots separator = case slots of
   (ProductSlot name ty c args fields) : rest -> separator <> name <> unpacked-names rest ","
   other : rest -> unpacked-names rest separator
 field-bytes: List UType -> Nat
-field-bytes fields = case fields of
-  [] -> 0
-  ty : rest -> (case ty of UCon name kind | (name == "I128") || name == "U128" -> 16; other -> 8) + field-bytes rest
+field-bytes fields = foldr (\ty acc -> (case ty of UCon name kind | (name == "I128") || name == "U128" -> 16; other -> 8) + acc) 0 fields
 abi-fields: List RecordSlot -> Nat -> (Nat, Json)
 abi-fields slots offset = case slots of
   [] -> (offset, JArrEnd)
@@ -162,20 +158,19 @@ attach rs ds remaining st = case remaining of
         Err msg -> (d : more, add-error sp msg done)
         Ok laid-out -> (laid-out : more, done)))
 unpack-member: String -> List String -> Bool
-unpack-member x xs = case xs of [] -> False; first : rest -> x == first || unpack-member x rest
+unpack-member x xs = elem x xs
 
 unpack-list-len: forall a. List a -> Nat
-unpack-list-len xs = case xs of [] -> 0; _ : rest -> 1 + unpack-list-len rest
+unpack-list-len xs = list-length xs
 
 is-builtin-type-name: String -> Bool
 is-builtin-type-name name = string-starts-with "b." name
 
 local-type-names: List Decl -> List String
-local-type-names ds = case ds of
-  [] -> []
-  (DData sp name params ctors) : rest -> name : (local-type-names rest)
-  (DRecord sp name params fields) : rest -> name : (local-type-names rest)
-  other : rest -> local-type-names rest
+local-type-names ds = filter-map (\d -> case d of
+  DData sp name params ctors -> Some name
+  DRecord sp name params fields -> Some name
+  other -> None) ds
 
 surface-export-symbols: Json -> List String -> List String
 surface-export-symbols rows acc = case rows of
@@ -185,21 +180,18 @@ surface-export-symbols rows acc = case rows of
   other -> acc
 
 source-exported-symbols: List Decl -> List String -> List String
-source-exported-symbols ds acc = case ds of
-  [] -> acc
-  (DSource sp name doc) : rest -> source-exported-symbols rest (surface-export-symbols (field "exports" doc) acc)
-  other : rest -> source-exported-symbols rest acc
+source-exported-symbols ds acc = foldl (\a d -> case d of
+  DSource sp name doc -> surface-export-symbols (field "exports" doc) a
+  other -> a) acc ds
 
 disabled: String -> List (String, Bool) -> Bool
-disabled label wanted = case wanted of
-  [] -> False
-  (name, flag) : rest -> if label == name then not flag else disabled label rest
+disabled label wanted = maybe False not (lookup label wanted)
 
 is-wide-type: UType -> Bool
 is-wide-type ty = case ty of UCon name kind -> name == "I128" || name == "U128"; other -> False
 
 any-wide-type: List UType -> Bool
-any-wide-type tys = case tys of [] -> False; t : rest -> is-wide-type t || any-wide-type rest
+any-wide-type tys = any is-wide-type tys
 
 is-single-ctor-uniform: List CoreData -> List RecordRequest -> UType -> Bool
 is-single-ctor-uniform ds rs ty = case product-type ty [] of
@@ -211,9 +203,7 @@ is-single-ctor-uniform ds rs ty = case product-type ty [] of
   None -> False
 
 any-nested-product: List CoreData -> List RecordRequest -> List UType -> Bool
-any-nested-product ds rs tys = case tys of
-  [] -> False
-  t : rest -> is-single-ctor-uniform ds rs t || any-nested-product ds rs rest
+any-nested-product ds rs tys = any (is-single-ctor-uniform ds rs) tys
 
 auto-product-slot: String -> Bool -> List String -> List String -> String -> UType -> List CoreData -> List RecordRequest -> Option RecordSlot
 auto-product-slot owner rec-exported locals exported label ty ds rs = case product-type ty [] of
@@ -253,10 +243,9 @@ auto-step-slot owner rec-exported locals exported label ty rest wanted result ds
     Some (more, more-did, more-count) -> Some (slot : more, did || more-did, count + more-count)
 
 is-source-record: String -> List Decl -> Option (List String)
-is-source-record owner ds = case ds of
-  [] -> None
-  (DRecord sp name [] fields) : rest | name == owner -> Some (map (\pair -> case pair of (label, ty) -> label) fields)
-  other : rest -> is-source-record owner rest
+is-source-record owner ds = case find (\d -> case d of DRecord sp name [] fields -> name == owner; other -> False) ds of
+  Some (DRecord sp name [] fields) -> Some (map (\pair -> case pair of (label, ty) -> label) fields)
+  other -> None
 
 try-auto-unpack: List Decl -> List String -> List String -> List RecordRequest -> List CoreData -> CoreData -> CoreData
 try-auto-unpack decls locals exported rs ds d =
@@ -278,9 +267,7 @@ try-auto-unpack decls locals exported rs ds d =
     other -> d
 
 attach-auto: List Decl -> List String -> List String -> List RecordRequest -> List CoreData -> List CoreData -> List CoreData
-attach-auto decls locals exported rs ds remaining = case remaining of
-  [] -> []
-  d : rest -> (try-auto-unpack decls locals exported rs ds d) : (attach-auto decls locals exported rs ds rest)
+attach-auto decls locals exported rs ds remaining = map (try-auto-unpack decls locals exported rs ds) remaining
 
 check-unpacked-records: List Decl -> (List CoreData, Store) -> (List CoreData, Store)
 check-unpacked-records ds checked =

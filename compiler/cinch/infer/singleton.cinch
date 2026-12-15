@@ -39,7 +39,9 @@ import cinch/elaboration (MkIntrinsicBinding, MkLocalBinding, MkMethodBinding, M
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role, checked-scheme)
-import cinch/elaboration (family-ctors, has)
+import cinch/elaboration (family-ctors)
+import data/list (any, concat-map, elem, filter-map)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (zero)
@@ -149,7 +151,7 @@ check-discard sp discarded ty st = if not discarded then st else case normalize 
 let-binding: Span -> List CheckedBinding -> String -> Scheme -> Nat -> Nat -> CoreTerm -> Store -> (CheckedBinding, Store)
 let-binding sp env name sc id level value before =
   let is-subborrow = (case value of
-    CPrimitive _ _ op _ | has op ["val-place-subborrow", "val-fixed-ref", "val-fixed-mut"] -> True
+    CPrimitive _ _ op _ | elem op ["val-place-subborrow", "val-fixed-ref", "val-fixed-mut"] -> True
     other -> False) in
   let st = check-discard sp (name == "_") (scheme-body sc) (if is-subborrow then before else check-borrow-binding sp env (scheme-body sc) before) in
   if volatile-borrow-index (normalize st (scheme-body sc)) then
@@ -741,7 +743,7 @@ erased-argument-domain arrow = case arrow of
 applied-core: Span -> UType -> UType -> CoreTerm -> CoreTerm -> CoreTerm
 applied-core sp result row fun arg = case row of URow UEnd -> CApply sp result fun arg; other -> CApplyEff sp result row fun arg
 contains-meta: Nat -> List Nat -> Bool
-contains-meta id ids = case ids of [] -> False; first : rest -> id == first || contains-meta id rest
+contains-meta id ids = elem id ids
 memo-demand-term: Span -> UType -> CoreTerm -> CoreTerm
 memo-demand-term sp cell value =
   CPrimitive sp (memo-demand-type cell) "memo-demand" (CArgument sp value (CArgumentsEnd sp))
@@ -814,13 +816,11 @@ memo-allocation-terms cells result = case cells of
 step-ids: LocalStep -> List Nat
 step-ids step = case step of StrictValueStep sp id name scheme value -> [id]; StrictPatternStep sp pattern value -> task-pattern-ids pattern
 strict-ids: List LocalStep -> List Nat
-strict-ids steps = case steps of [] -> []; first : rest -> step-ids first <> strict-ids rest
-memo-id-present: Nat -> List Nat -> Bool
-memo-id-present id ids = case ids of [] -> False; first : rest -> id == first || memo-id-present id rest
+strict-ids steps = concat-map step-ids steps
 captures-strict: List Nat -> List (Nat, UType) -> Bool
 captures-strict unbound free = case free of
   [] -> False
-  (id, ty) : rest -> memo-id-present id unbound || captures-strict unbound rest
+  (id, ty) : rest -> elem id unbound || captures-strict unbound rest
 ready-memos: List Nat -> List (Nat, LocalStep) -> (List LocalStep, List (Nat, LocalStep))
 ready-memos unbound pending = case pending of
   [] -> ([], [])
@@ -840,7 +840,7 @@ bind-memo-links ids refs links = case ids of [] -> links; id : rest -> (id, refs
 pending-memo-demand: List Nat -> List (Nat, LocalStep) -> Bool
 pending-memo-demand refs waiting = case waiting of
   [] -> False
-  (id, step) : rest -> (case refs of [] -> True; other -> memo-id-present id refs) || pending-memo-demand refs rest
+  (id, step) : rest -> (case refs of [] -> True; other -> elem id refs) || pending-memo-demand refs rest
 schedule-memo-steps: UType -> List LocalStep -> List (Nat, LocalStep) -> List (Nat, List Nat) -> Store -> (List LocalStep, Store)
 schedule-memo-steps region strict pending links st = case ready-memos (strict-ids strict) pending of
   (ready, waiting) -> case strict of
@@ -902,11 +902,7 @@ par-method-head env expr = case application-spine expr [] of
 -- method and the caller's obligations do not depend on which instance
 -- answers.
 method-arrow-at: List Nat -> List UType -> List UType
-method-arrow-at positions arrows = case positions of
-  [] -> []
-  index : rest -> case list-at index arrows of
-    Some found -> found : (method-arrow-at rest arrows)
-    None -> method-arrow-at rest arrows
+method-arrow-at positions arrows = filter-map (\index -> list-at index arrows) positions
 list-at: Nat -> List UType -> Option UType
 list-at index items = case items of
   [] -> None
@@ -1094,7 +1090,7 @@ empty-family ty families = case root-name ty of Some name -> (case family-ctors 
 only-defaults: List (List Pat) -> Bool
 only-defaults rows = case rows of [] -> True; (p : ps) : more -> wildcard p && only-defaults more; [] : more -> False
 has-empty-row: List (List Pat) -> Bool
-has-empty-row rows = case rows of [] -> False; [] : rest -> True; row : rest -> has-empty-row rest
+has-empty-row rows = any (\row -> case row of [] -> True; other -> False) rows
 -- Unification failure alone is not an impossibility proof: an unknown
 -- symbolic index may still match. Only unequal checked closed integer
 -- indices of the same carrier justify omitting a constructor here.
@@ -1184,7 +1180,7 @@ coverage-literals rows seen = case rows of
     PLitSym sp text -> Some (string-concat-all ["'", text])
     other -> None) in
     (case literal of
-      Some text -> coverage-literals rest (if has text seen then seen else text : seen)
+      Some text -> coverage-literals rest (if elem text seen then seen else text : seen)
       None -> coverage-literals rest seen)
   [] : rest -> coverage-literals rest seen
 -- Keep the outer constructor when specializing the matrix to its fields.
@@ -1229,7 +1225,7 @@ uncovered-constructor families env ty tail covered original decisions constructo
           let types = domains ctor <> tail in
           if covers families env types rows ready then uncovered-constructor families env ty tail covered original decisions rest st
           else let display = diagnostic-member-name name in
-            let witness = if has display ["True", "False"] && same-type (normalize ready ty) (primitive-type "Bool") then display else string-concat "constructor " display in
+            let witness = if elem display ["True", "False"] && same-type (normalize ready ty) (primitive-type "Bool") then display else string-concat "constructor " display in
             let path = witness : decisions in
             (case rows of [] -> path; other -> uncovered-coverage families env types rows (specialize name arity original) path ready)
 coverage-refusal: Span -> ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List (List Pat) -> String -> Store -> Store

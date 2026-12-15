@@ -11,10 +11,10 @@ import data/bool (not)
 import data/bytes
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int
-import data/list (List, Nil, Cons, map, reverse)
+import data/list (List, Nil, Cons, map, reverse, concat-map, foldl, any, filter, filter-map, zip, zip-with, elem, init, is-empty, all)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64, nat-from-int, nat-to-int)
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, from-option)
 import data/string (pack, unpack)
 import text/lex (Span, span-col, span-line)
 import text/parse (Parsed)
@@ -36,12 +36,7 @@ data SnapshotSpec = {
 }
 
 collect-snapshot-specs: Program -> List SnapshotSpec
-collect-snapshot-specs prog = collect-mod-snaps (prog.modules)
-
-collect-mod-snaps: List Module -> List SnapshotSpec
-collect-mod-snaps ms = case ms of
-  [] -> []
-  m : rest -> collect-decl-snaps (m.name) (module-decls m) <> collect-mod-snaps rest
+collect-snapshot-specs prog = concat-map (\m -> collect-decl-snaps ((m: Module).name) (module-decls m)) (prog.modules)
 
 is-derive-req-stub: String -> Bool
 is-derive-req-stub owner = owner == "__cinch_derive_req__" || owner == "__cinch_attr__"
@@ -61,12 +56,7 @@ collect-snapshot-paths prog = map (\s -> s.snap-path) (collect-snapshot-specs pr
 
 -- | Index declared `meta table` schemas by both short name and qualified name.
 collect-table-schemas: Program -> HashMap String (List (String, TypeExpr))
-collect-table-schemas prog = collect-schema-mods (prog.modules) hash-map-empty
-
-collect-schema-mods: List Module -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
-collect-schema-mods ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-schema-mods rest (collect-schema-decls (m.name) (module-decls m) acc)
+collect-table-schemas prog = foldl (\acc m -> collect-schema-decls ((m: Module).name) (module-decls m) acc) hash-map-empty (prog.modules)
 
 #[diverges]
 collect-schema-decls: String -> List Decl -> HashMap String (List (String, TypeExpr)) -> HashMap String (List (String, TypeExpr))
@@ -316,9 +306,7 @@ populate-reflection-tables prog store =
   populate-islands islands s2
 
 collect-attr-schemas: List Module -> HashMap String (List String) -> HashMap String (List String)
-collect-attr-schemas ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-attr-schemas rest (collect-attr-schema-decls (module-decls m) acc)
+collect-attr-schemas ms acc0 = foldl (\acc m -> collect-attr-schema-decls (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-attr-schema-decls: List Decl -> HashMap String (List String) -> HashMap String (List String)
@@ -332,9 +320,7 @@ collect-attr-schema-decls ds acc = case ds of
   _ : rest -> collect-attr-schema-decls rest acc
 
 collect-class-mods: List Module -> HashMap String String -> HashMap String String
-collect-class-mods ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-class-mods rest (collect-class-decls (m.name) (module-decls m) acc)
+collect-class-mods ms acc0 = foldl (\acc m -> collect-class-decls ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-class-decls: String -> List Decl -> HashMap String String -> HashMap String String
@@ -346,9 +332,7 @@ collect-class-decls mname ds acc = case ds of
   _ : rest -> collect-class-decls mname rest acc
 
 collect-family-mods: List Module -> HashMap String Bool -> HashMap String Bool
-collect-family-mods ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-family-mods rest (collect-family-decls (m.name) (module-decls m) acc)
+collect-family-mods ms acc0 = foldl (\acc m -> collect-family-decls ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-family-decls: String -> List Decl -> HashMap String Bool -> HashMap String Bool
@@ -383,14 +367,10 @@ default-prelude-type-owners =
     hash-map-empty
 
 fold-owner-pairs: List (String, String) -> HashMap String String -> HashMap String String
-fold-owner-pairs xs acc = case xs of
-  [] -> acc
-  (k, v) : rest -> fold-owner-pairs rest (hash-map-insert k v acc)
+fold-owner-pairs xs acc0 = foldl (\acc (k, v) -> hash-map-insert k v acc) acc0 xs
 
 collect-type-owners: List Module -> HashMap String String -> HashMap String String
-collect-type-owners ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-type-owners rest (collect-mod-type-owners (m.name) (module-decls m) acc)
+collect-type-owners ms acc0 = foldl (\acc m -> collect-mod-type-owners ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-mod-type-owners: String -> List Decl -> HashMap String String -> HashMap String String
@@ -421,9 +401,7 @@ collect-record-field-base-tys fs = case fs of
     else base : collect-record-field-base-tys rest
 
 collect-data-mods: List Module -> HashMap String (List String, List TypeExpr) -> HashMap String (List String, List TypeExpr)
-collect-data-mods ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-data-mods rest (collect-data-decls (m.name) (module-decls m) acc)
+collect-data-mods ms acc0 = foldl (\acc m -> collect-data-decls ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-data-decls: String -> List Decl -> HashMap String (List String, List TypeExpr) -> HashMap String (List String, List TypeExpr)
@@ -496,10 +474,9 @@ render-qualified-type-expr owners pnames ty = case ty of
   TAttrField _ _ inner -> render-qualified-type-expr owners pnames inner
   _ -> render-type-expr ty
 
+-- | Membership check reused across type-name and parameter-name lookups.
 str-elem: String -> List String -> Bool
-str-elem target xs = case xs of
-  [] -> False
-  x : rest -> x == target || str-elem target rest
+str-elem target xs = elem target xs
 
 type-head-text: TypeExpr -> Option String
 type-head-text h = case h of
@@ -540,11 +517,8 @@ extract-quant-names qs = case qs of
   TQuantifier _ n _ _ rest -> n : extract-quant-names rest
   _ -> []
 
-#[diverges]
 any-type-mentions-param: List String -> String -> List TypeExpr -> Bool
-any-type-mentions-param shadowed pname tys = case tys of
-  [] -> False
-  t : rest -> type-mentions-param shadowed pname t || any-type-mentions-param shadowed pname rest
+any-type-mentions-param shadowed pname tys = any (type-mentions-param shadowed pname) tys
 
 is-family-app: String -> HashMap String Bool -> TypeExpr -> Bool
 is-family-app mname family-map ty = case ty of
@@ -558,9 +532,7 @@ is-family-app mname family-map ty = case ty of
   _ -> False
 
 any-pnames-mentioned: List String -> TypeExpr -> Bool
-any-pnames-mentioned pnames ty = case pnames of
-  [] -> False
-  p : rest -> type-mentions-param [] p ty || any-pnames-mentioned rest ty
+any-pnames-mentioned pnames ty = any (\p -> type-mentions-param [] p ty) pnames
 
 #[diverges]
 type-mentions-param-outside-family:
@@ -597,29 +569,21 @@ type-mentions-param-outside-family mname family-map data-map visited pname ty =
     TAttrField _ _ inner -> type-mentions-param-outside-family mname family-map data-map visited pname inner
     _ -> False
 
-#[diverges]
 any-outside-family:
   String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> String -> List TypeExpr -> Bool
-any-outside-family mname family-map data-map visited pname tys = case tys of
-  [] -> False
-  t : rest ->
-    type-mentions-param-outside-family mname family-map data-map visited pname t
-      || any-outside-family mname family-map data-map visited pname rest
+any-outside-family mname family-map data-map visited pname tys =
+  any (type-mentions-param-outside-family mname family-map data-map visited pname) tys
 
-#[diverges]
 any-outside-family-for-args:
   String -> HashMap String Bool -> HashMap String (List String, List TypeExpr) -> List String -> String -> List String -> List TypeExpr -> List TypeExpr -> Bool
-any-outside-family-for-args mname family-map data-map visited pname inner-ps inner-ftys args = case (inner-ps, args) of
-  (ip : ip-rest, a : a-rest) ->
+any-outside-family-for-args mname family-map data-map visited pname inner-ps inner-ftys args =
+  any (\(ip, a) ->
     let needed = any-outside-family mname family-map data-map visited ip inner-ftys in
-    let hit = if needed then type-mentions-param-outside-family mname family-map data-map visited pname a else False in
-    hit || any-outside-family-for-args mname family-map data-map visited pname ip-rest inner-ftys a-rest
-  _ -> False
+    if needed then type-mentions-param-outside-family mname family-map data-map visited pname a else False)
+    (zip inner-ps args)
 
 collect-derive-req-mods: List Module -> List (String, String, String) -> List (String, String, String)
-collect-derive-req-mods ms acc = case ms of
-  [] -> acc
-  m : rest -> collect-derive-req-mods rest (collect-derive-req-decls (m.name) (module-decls m) acc)
+collect-derive-req-mods ms acc0 = foldl (\acc m -> collect-derive-req-decls ((m: Module).name) (module-decls m) acc) acc0 ms
 
 #[diverges]
 collect-derive-req-decls: String -> List Decl -> List (String, String, String) -> List (String, String, String)
@@ -746,9 +710,7 @@ contains-slash: String -> Bool
 contains-slash s = case string-index-of "/" s of Some _ -> True; None -> False
 
 zip-str-type: List String -> List TypeExpr -> List (String, String)
-zip-str-type ps args = case (ps, args) of
-  (p : pr, a : ar) -> (p, render-type-expr a) : zip-str-type pr ar
-  _ -> []
+zip-str-type ps args = zip-with (\p a -> (p, render-type-expr a)) ps args
 
 subst-subject-text: List (String, String) -> String -> String
 subst-subject-text pairs txt = case pairs of
@@ -761,15 +723,10 @@ replace-word-in-text k v txt =
   else string-join " " (map (\tok -> if tok == k then v else tok) (string-split-on " " txt))
 
 insert-context-needs: String -> String -> List String -> MetaTableStore -> MetaTableStore
-insert-context-needs sig-sym tgt-sym subjects store = case subjects of
-  [] -> store
-  subj : rest ->
-    let row =
-          [ ("signature", MVSymbol sig-sym)
-          , ("type_name", MVSymbol tgt-sym)
-          , ("subject", MVTypeExpr subj)
-          ] in
-    insert-context-needs sig-sym tgt-sym rest (table-insert-row "meta/ContextNeeds" row store)
+insert-context-needs sig-sym tgt-sym subjects store =
+  foldl
+    (\acc subj -> table-insert-row "meta/ContextNeeds" [("signature", MVSymbol sig-sym), ("type_name", MVSymbol tgt-sym), ("subject", MVTypeExpr subj)] acc)
+    store subjects
 
 resolve-derive-sig: String -> String -> HashMap String String -> String
 resolve-derive-sig mname cls class-map =
@@ -801,11 +758,9 @@ char-is-digit c =
   c == '0' || c == '1' || c == '2' || c == '3' || c == '4'
     || c == '5' || c == '6' || c == '7' || c == '8' || c == '9'
 
+-- | Non-empty and every character a digit (empty input is not a valid number).
 all-chars-digits: List Char -> Bool
-all-chars-digits cs = case cs of
-  [] -> False
-  [c] -> char-is-digit c
-  c : rest -> char-is-digit c && all-chars-digits rest
+all-chars-digits cs = not (is-empty cs) && all char-is-digit cs
 
 parse-attr-nat: List Char -> Nat -> Nat
 parse-attr-nat cs acc = case cs of
@@ -829,9 +784,7 @@ unquote-attr-chars cs esc acc = case cs of
     else unquote-attr-chars rest False (c : acc)
 
 drop-last-char-list: List Char -> List Char
-drop-last-char-list cs = case reverse cs of
-  [] -> []
-  _ : rev -> reverse rev
+drop-last-char-list cs = from-option [] (init cs)
 
 drop-first-and-last: String -> String
 drop-first-and-last s = case unpack s of
@@ -954,33 +907,20 @@ unwrap-attr-arg-val v = case v of
   _ -> v
 
 collect-attr-keyed: List MetaVal -> List (String, MetaVal)
-collect-attr-keyed args = case args of
-  [] -> []
-  MVCon c [MVString k, v] : rest | last-slash-seg c == "AttrKeyed" ->
-    (k, unwrap-attr-arg-val v) : collect-attr-keyed rest
-  _ : rest -> collect-attr-keyed rest
+collect-attr-keyed args = filter-map (\v -> case v of
+  MVCon c [MVString k, inner] | last-slash-seg c == "AttrKeyed" -> Some (k, unwrap-attr-arg-val inner)
+  _ -> None) args
 
 collect-attr-positional: List MetaVal -> List MetaVal
-collect-attr-positional args = case args of
-  [] -> []
-  MVCon c [MVString _, _] : rest | last-slash-seg c == "AttrKeyed" ->
-    collect-attr-positional rest
-  v : rest -> unwrap-attr-arg-val v : collect-attr-positional rest
+collect-attr-positional args = filter-map (\v -> case v of
+  MVCon c [MVString _, _] | last-slash-seg c == "AttrKeyed" -> None
+  _ -> Some (unwrap-attr-arg-val v)) args
 
 has-keyed-param: String -> List (String, MetaVal) -> Bool
-has-keyed-param name keyed = case keyed of
-  [] -> False
-  (k, _) : rest -> k == name || has-keyed-param name rest
+has-keyed-param name keyed = any (\(k, _) -> k == name) keyed
 
 filter-unkeyed-params: List String -> List (String, MetaVal) -> List String
-filter-unkeyed-params ps keyed = case ps of
-  [] -> []
-  p : rest -> if has-keyed-param p keyed then filter-unkeyed-params rest keyed else p : filter-unkeyed-params rest keyed
-
-zip-attr-params: List String -> List MetaVal -> List (String, MetaVal)
-zip-attr-params ps vals = case (ps, vals) of
-  (p : pr, v : vr) -> (p, v) : zip-attr-params pr vr
-  _ -> []
+filter-unkeyed-params ps keyed = filter (\p -> not (has-keyed-param p keyed)) ps
 
 bind-attr-param-fields: HashMap String (List String) -> String -> List MetaVal -> List (String, MetaVal)
 bind-attr-param-fields attr-schemas aname aargs =
@@ -988,7 +928,7 @@ bind-attr-param-fields attr-schemas aname aargs =
   let keyed = collect-attr-keyed aargs in
   let pos-params = filter-unkeyed-params pnames keyed in
   let pos-vals = collect-attr-positional aargs in
-  zip-attr-params pos-params pos-vals <> keyed
+  zip pos-params pos-vals <> keyed
 
 #[diverges]
 collect-type-attrs-map: String -> List Decl -> HashMap String (List (Span, String, List MetaVal)) -> HashMap String (List (Span, String, List MetaVal))

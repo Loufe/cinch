@@ -43,11 +43,7 @@ field name row = case row of JObj key value rest -> if name == key then value el
 
 -- | Recognize the closed scalar field vocabulary whose runtime carrier is compiler-owned.
 scalar: String -> Bool
-scalar name = any-name name ["Nat", "Int", "Bool", "Unit", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"]
-
--- | Test membership in the actual complete defining identity set.
-any-name: String -> List String -> Bool
-any-name name names = case names of [] -> False; first : rest -> name == first || any-name name rest
+scalar name = elem name ["Nat", "Int", "Bool", "Unit", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"]
 
 -- | Read only Type and Region binders in the initial first-order field tier.
 parameters: (seq: ResultSequencing String) => Json -> Nat -> Result String (List Quant)
@@ -57,7 +53,7 @@ parameters rows index = case rows of
       if string-length name == 0 then Err "empty ownership parameter"
       else do
         more <- parameters rest (index + 1)
-        if any-name name (quant-names more) then Err "duplicate ownership parameter"
+        if elem name (quant-names more) then Err "duplicate ownership parameter"
           else case role of
             "Type" -> Ok (Quant index name KType automatic : more)
             "Region" -> Ok (Quant index name KRegion automatic : more)
@@ -68,11 +64,11 @@ parameters rows index = case rows of
 
 -- | Preserve definition-site binder names in canonical field syntax.
 quant-names: List Quant -> List String
-quant-names rows = case rows of [] -> []; first : rest -> (first.name) : (quant-names rest)
+quant-names rows = map (\first -> (first: Quant).name) rows
 
 -- | Find a parameter without inferring a role from a consumer's field use.
 parameter: String -> List Quant -> Option Quant
-parameter name rows = case rows of [] -> None; first : rest -> if name == first.name then Some first else parameter name rest
+parameter name rows = find (\first -> name == (first: Quant).name) rows
 
 -- | Parse field syntax under the exact defining binders, retaining lexical binder validation.
 parameter-prefix: List Quant -> String
@@ -82,9 +78,7 @@ parameter-prefix rows = case rows of
 
 -- | Preserve implicitness and roles when constructing the parser's binder environment.
 parameter-words: List Quant -> String
-parameter-words rows = case rows of
-  [] -> ""
-  first : rest -> string-concat-all [if first.only then "{" else "(", first.name, ": ", kind-text (first.kind), if first.only then "}" else ")", (case rest of [] -> ""; other -> " "), parameter-words rest]
+parameter-words rows = string-join (map (\first -> string-concat-all [if (first: Quant).only then "{" else "(", first.name, ": ", kind-text (first.kind), if first.only then "}" else ")"]) rows) " "
 
 -- | Remove only the generated outer binder group, never a field's own unsupported forall.
 field-syntax: List Quant -> String -> Result String TypeExpr
@@ -105,13 +99,13 @@ binding-syntax-matches params syntax = case (params, syntax) of
   other -> False
 
 has-dot-chars: List Char -> Bool
-has-dot-chars cs = case cs of [] -> False; c : rest -> char-code c == 46 || has-dot-chars rest
+has-dot-chars cs = any (\c -> char-code c == 46) cs
 
 has-dot: String -> Bool
 has-dot name = has-dot-chars (unpack name)
 
 usage-args-kind: List Kind -> Kind
-usage-args-kind ks = case ks of [] -> KType; first : rest -> KFun first (usage-args-kind rest)
+usage-args-kind ks = foldr KFun KType ks
 
 usage-app-args: (seq: OptionSequencing) => List Quant -> TypeExpr -> Option (List (UType, Kind))
 usage-app-args params args = case args of
@@ -132,10 +126,10 @@ usage-app-args params args = case args of
   other -> None
 
 usage-arg-kinds: List (UType, Kind) -> List Kind
-usage-arg-kinds items = case items of [] -> []; (ty, k) : rest -> k : (usage-arg-kinds rest)
+usage-arg-kinds items = map (\pair -> case pair of (ty, k) -> k) items
 
 apply-usage-args: UType -> List (UType, Kind) -> UType
-apply-usage-args head items = case items of [] -> head; (ty, k) : rest -> apply-usage-args (UApp head ty) rest
+apply-usage-args head items = foldl (\acc pair -> case pair of (ty, k) -> UApp acc ty) head items
 
 -- Keep the actual defining identity. Instantiation looks up structural
 -- properties of the container and its element in the checked context.
@@ -283,14 +277,10 @@ usage-type-nominals-known kinds ty = case ty of
   other -> False
 
 usage-fields-nominals-known: (String -> Option Kind) -> List UType -> Bool
-usage-fields-nominals-known kinds fields = case fields of
-  [] -> True
-  first : rest -> usage-type-nominals-known kinds first && usage-fields-nominals-known kinds rest
+usage-fields-nominals-known kinds fields = all (usage-type-nominals-known kinds) fields
 
 usage-constructors-nominals-known: (String -> Option Kind) -> List (String, List UType) -> Bool
-usage-constructors-nominals-known kinds rows = case rows of
-  [] -> True
-  (name, fields) : rest -> usage-fields-nominals-known kinds fields && usage-constructors-nominals-known kinds rest
+usage-constructors-nominals-known kinds rows = all (\pair -> case pair of (name, fields) -> usage-fields-nominals-known kinds fields) rows
 
 admit-usage-header: (seq: ResultSequencing String) => UsageHeader -> (Unit -> Result String (List (String, List UType))) -> (String -> Option Kind) -> Result String UsageShape
 admit-usage-header (UsageHeader owner symbol params rows) fields kinds =
@@ -307,7 +297,7 @@ declared-owner-kind owner expected find = case find owner of
 
 -- | Build a nominal's full kind from its declared parameter sequence.
 kind-arrow: List Quant -> Kind
-kind-arrow params = case params of [] -> KType; first : rest -> KFun (first.kind) (kind-arrow rest)
+kind-arrow params = foldr (\first acc -> KFun ((first: Quant).kind) acc) KType params
 
 -- | Bind actual type arguments only when every declared role and arity agrees.
 actual-pairs: List Quant -> List UType -> Option (List (Nat, UType))
@@ -326,7 +316,7 @@ usage-fields-for shape actuals = case shape of
 
 -- | Preserve every field while substituting definition-site binders with checked actual arguments.
 instantiate-fields: List (Nat, UType) -> List UType -> List UType
-instantiate-fields pairs fields = case fields of [] -> []; first : rest -> (substitute-bound pairs first) : (instantiate-fields pairs rest)
+instantiate-fields pairs fields = map (substitute-bound pairs) fields
 
 -- | Recheck field scope and owner roles whenever a later Core typing context is closed.
 usage-shape-closed: KindIndex -> UsageShape -> Bool
@@ -337,9 +327,7 @@ usage-shape-closed kinds shape = case shape of
 
 -- | Validate every field as a scheme under the complete definition-site Type and Region scope.
 closed-fields: KindIndex -> List Quant -> List UType -> Bool
-closed-fields kinds params fields = case fields of
-  [] -> True
-  first : rest -> scheme-well-formed-in kinds empty-type-scope (MkScheme params first) && closed-fields kinds params rest
+closed-fields kinds params fields = all (\first -> scheme-well-formed-in kinds empty-type-scope (MkScheme params first)) fields
 
 -- | Compare decoded duplicate proofs semantically, after the loader checks their defining bytes.
 usage-equal: UsageShape -> UsageShape -> Bool
@@ -352,22 +340,19 @@ instance Eq_UsageShape: Eq UsageShape
 
 -- | Preserve every defining parameter role and implicitness when merging proof occurrences.
 same-parameters: List Quant -> List Quant -> Bool
-same-parameters first second = case (first, second) of
-  ([], []) -> True
-  (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind)
-    && a.only == b.only && same-parameters rest more
-  other -> False
+same-parameters first second =
+  list-length first == list-length second
+    && all (\pair -> case pair of (a, b) -> (a: Quant).id == (b: Quant).id && kind-equal (a.kind) (b.kind) && a.only == b.only) (zip first second)
 
 -- | Preserve complete constructor alternatives internally without creating source bindings or runtime tags.
 all-fields: List (String, List UType) -> List UType
-all-fields rows = case rows of [] -> []; (name, fields) : rest -> fields <> all-fields rest
+all-fields rows = concat-map (\pair -> case pair of (name, fields) -> fields) rows
 
 -- | Compare every defining alternative, including private zero-field constructors.
 same-constructors: List (String, List UType) -> List (String, List UType) -> Bool
-same-constructors first second = case (first, second) of
-  ([], []) -> True
-  ((a, fields) : rest, (b, more) : remaining) -> a == b && same-fields fields more && same-constructors rest remaining
-  other -> False
+same-constructors first second =
+  list-length first == list-length second
+    && all (\pair -> case pair of ((a, fields), (b, more)) -> a == b && same-fields fields more) (zip first second)
 
 data UsageConstructor = {
   field0: String,
@@ -379,21 +364,14 @@ usage-constructor-claims: UsageShape -> List (String, UsageConstructor)
 usage-constructor-claims (UsageShape owner params constructors) =
   usage-constructor-claims-go owner params constructors
 usage-constructor-claims-go: String -> List Quant -> List (String, List UType) -> List (String, UsageConstructor)
-usage-constructor-claims-go owner params constructors = case constructors of
-  [] -> []
-  (name, fields) : rest ->
-    if name == "#share" then usage-constructor-claims-go owner params rest
-    else (name, UsageConstructor owner params fields) : usage-constructor-claims-go owner params rest
+usage-constructor-claims-go owner params constructors = filter-map (\pair -> case pair of
+  (name, fields) -> if name == "#share" then None else Some (name, UsageConstructor owner params fields)) constructors
 
 all-type-quants: List Quant -> Bool
-all-type-quants qs = case qs of
-  [] -> True
-  q : rest -> kind-equal (q.kind) KType && all-type-quants rest
+all-type-quants qs = all (\q -> kind-equal ((q: Quant).kind) KType) qs
 
 share-param-bounds: List Quant -> List UType
-share-param-bounds qs = case qs of
-  [] -> []
-  q : rest -> UBound (q.id) (q.name) KType : share-param-bounds rest
+share-param-bounds qs = map (\q -> UBound ((q: Quant).id) (q.name) KType) qs
 
 export-share-usage-shape: Json -> Option UsageShape
 export-share-usage-shape row = case (field "share" row, field "kind" row, field "identity" row) of
@@ -442,16 +420,18 @@ canonical-result-head ty = case ty of
   other -> ty
 
 -- | Compare closed first-order field types without inferring metas or trusting rendered spellings.
-same-fields: List UType -> List UType -> Bool
-same-fields first second = case (first, second) of
-  ([], []) -> True
-  (a : rest, b : more) -> let state = empty-store "private field agreement" in
-    valid-type a && valid-type b && (case (free-metas state a, free-metas state b) of
-      ([], []) -> (case store-errors (unify (Span 0 0 1 1) a b state) of
-        [] -> same-fields rest more
-        other -> False)
+same-field-pair: UType -> UType -> Bool
+same-field-pair a b =
+  let state = empty-store "private field agreement" in
+  valid-type a && valid-type b && (case (free-metas state a, free-metas state b) of
+    ([], []) -> (case store-errors (unify (Span 0 0 1 1) a b state) of
+      [] -> True
       other -> False)
-  other -> False
+    other -> False)
+
+same-fields: List UType -> List UType -> Bool
+same-fields first second =
+  list-length first == list-length second && all (\pair -> case pair of (a, b) -> same-field-pair a b) (zip first second)
 
 -- | Align constructor binders from their actual regular result, retaining roles and lexical identities.
 constructor-pairs: List Quant -> List Quant -> UType -> Option (List (Nat, UType))
@@ -476,7 +456,7 @@ result-actuals ty arguments = case ty of
 
 -- | Find a quantified binder by its actual identity rather than its source spelling or position.
 quantified-id: Nat -> List Quant -> Option Quant
-quantified-id id rows = case rows of [] -> None; first : rest -> if id == first.id then Some first else quantified-id id rest
+quantified-id id rows = find (\first -> id == (first: Quant).id) rows
 
 -- | Check binder uniqueness, complete coverage and every declared role before substituting field types.
 result-binding-pairs: List Quant -> List UType -> List Quant -> List Nat -> Option (List (Nat, UType))
@@ -494,7 +474,7 @@ result-binding-pairs declared arguments actual seen = case (declared, arguments)
 
 -- | Refuse duplicated constructor-result binders even when their printed names or kinds happen to agree.
 nat-member: Nat -> List Nat -> Bool
-nat-member id rows = case rows of [] -> False; first : rest -> id == first || nat-member id rest
+nat-member id rows = elem id rows
 
 -- | Resolve a checked parameter by binder identity, retaining the exporter's canonical source spelling.
 bound-name: Nat -> Kind -> List Quant -> List (String, String, Bool) -> Option String
@@ -521,10 +501,10 @@ checked-nominal-args allow-nominals params names args = case args of
       other -> None)
 
 checked-arg-kinds: List (String, Kind) -> List Kind
-checked-arg-kinds items = case items of [] -> []; (text, k) : rest -> k : (checked-arg-kinds rest)
+checked-arg-kinds items = map (\pair -> case pair of (text, k) -> k) items
 
 checked-arg-words: List (String, Kind) -> String
-checked-arg-words items = case items of [] -> ""; (text, k) : rest -> string-concat-all [" ", text, checked-arg-words rest]
+checked-arg-words items = string-concat-all (map (\pair -> case pair of (text, k) -> string-concat " " text) items)
 
 -- | Print only the same closed first-order carriers accepted by the ownership reader.
 #[diverges]
@@ -611,7 +591,7 @@ result-text owner params = case params of [] -> owner; other -> string-concat-al
 
 -- | Preserve every defining parameter in a result witness without materializing a value argument.
 result-words: List (String, String, Bool) -> String
-result-words params = case params of [] -> ""; (name, kind, automatic) : rest -> string-concat-all [" ", name, result-words rest]
+result-words params = string-concat-all (map (\triple -> case triple of (name, kind, automatic) -> string-concat " " name) params)
 
 -- | Emit one usage-only row per actual constructor; one unsupported constructor suppresses the entire proof.
 checked-constructors: Bool -> String -> String -> List Quant -> List (String, String, Bool) -> List CoreConstructor -> Option Json
@@ -642,7 +622,7 @@ usage-fields-json-with-nominals declaration = usage-fields-json-mode True declar
 
 -- | Keep the first proof tier restricted to explicitly representable Type and Region parameters.
 valid-roles: List (String, String, Bool) -> Bool
-valid-roles params = case params of [] -> True; (name, role, automatic) : rest -> (role == "Type" || role == "Region") && valid-roles rest
+valid-roles params = all (\triple -> case triple of (name, role, automatic) -> role == "Type" || role == "Region") params
 
 usage-sep-char: Char -> Bool
 usage-sep-char c = let code = char-code c in code == 32 || code == 40 || code == 41 || code == 44

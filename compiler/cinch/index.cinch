@@ -5,6 +5,7 @@
 
 import cinch/document
 import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-values)
+import data/list (any, elem, filter, foldl, foldr, list-length, lookup)
 import data/nat (nat-from-int, nat-to-int)
 import relation/eq (Eq)
 import text/scan (string-starts-with)
@@ -35,12 +36,10 @@ data IndexTerm
   | ICodataField: String -> IndexTerm -> IndexTerm -> IndexTerm
   | ICodataEnd: IndexTerm
 
-has: Nat -> List Nat -> Bool
-has id ids = case ids of [] -> False; first : rest -> id == first || has id rest
 merge: List Nat -> List Nat -> List Nat
-merge first second = case first of [] -> second; id : rest -> merge rest (if has id second then second else id : second)
+merge first second = foldl (\acc id -> if elem id acc then acc else id : acc) second first
 without: Nat -> List Nat -> List Nat
-without id ids = case ids of [] -> []; first : rest -> if id == first then without id rest else first : (without id rest)
+without id ids = filter (\first -> first /= id) ids
 
 index-free-bound: IndexTerm -> List Nat
 index-free-bound term = case term of
@@ -71,12 +70,12 @@ index-free-metas term = case term of
   ICodataField field value rest -> merge (index-free-metas value) (index-free-metas rest)
   other -> []
 index-occurs: Nat -> IndexTerm -> Bool
-index-occurs id term = has id (index-free-metas term)
+index-occurs id term = elem id (index-free-metas term)
 
 -- Both sides of the correspondence are checked: a free identity must
 -- not match a bound one, including under nested shadowing.
 left-name: Nat -> List (Nat, Nat) -> Option Nat
-left-name id pairs = case pairs of [] -> None; (left, right) : rest -> if id == left then Some right else left-name id rest
+left-name id pairs = lookup id pairs
 right-name: Nat -> List (Nat, Nat) -> Option Nat
 right-name id pairs = case pairs of [] -> None; (left, right) : rest -> if id == right then Some left else right-name id rest
 equal-bound: List (Nat, Nat) -> Nat -> Nat -> Bool
@@ -111,8 +110,6 @@ instance Eq_IndexTerm: Eq IndexTerm
   (==) a b = index-equal a b
   (/=) a b = not (index-equal a b)
 
-has-global: String -> List String -> Bool
-has-global name names = case names of [] -> False; first : rest -> name == first || has-global name rest
 -- Scope membership is separate from carrier checking and the
 -- purity/totality of applications. It does not license proof use.
 -- Unsolved index metas cannot become invented runtime witnesses.
@@ -120,9 +117,9 @@ index-scoped: List Nat -> List Nat -> List String -> IndexTerm -> Bool
 index-scoped bound rigid globals term = case term of
   ICharacter c -> True
   IInteger value -> True
-  IBound id name -> has id bound
-  IRigid id name level -> has id rigid || string-starts-with "$sing_" name || string-starts-with "$gadt_" name
-  IGlobal identity -> has-global identity globals
+  IBound id name -> elem id bound
+  IRigid id name level -> elem id rigid || string-starts-with "$sing_" name || string-starts-with "$gadt_" name
+  IGlobal identity -> elem identity globals
   IMeta id -> False
   ILambda id name body -> index-scoped (id : bound) rigid globals body
   IApply f x -> index-scoped bound rigid globals f && index-scoped bound rigid globals x
@@ -151,11 +148,11 @@ index-escapes level term = case term of
   other -> False
 
 replacement: Nat -> List (Nat, IndexTerm) -> Option IndexTerm
-replacement id pairs = case pairs of [] -> None; (key, value) : rest -> if id == key then Some value else replacement id rest
+replacement id pairs = lookup id pairs
 mask: Nat -> List (Nat, IndexTerm) -> List (Nat, IndexTerm)
-mask id pairs = case pairs of [] -> []; (key, value) : rest -> if id == key then mask id rest else (key, value) : (mask id rest)
+mask id pairs = filter (\pair -> case pair of (key, value) -> id /= key) pairs
 captures: Nat -> List (Nat, IndexTerm) -> Bool
-captures id pairs = case pairs of [] -> False; (key, value) : rest -> has id (index-free-bound value) || captures id rest
+captures id pairs = any (\pair -> case pair of (key, value) -> elem id (index-free-bound value)) pairs
 greater: Nat -> Nat -> Nat
 greater a b = if a > b then a else b
 maximum-id: IndexTerm -> Nat
@@ -245,7 +242,7 @@ substitute-index-metas pairs term = substitute-worker True pairs term
 -- Decoding establishes syntax only; index-scoped and typed admissibility
 -- remain separate checks before a term may enter a proof context.
 index-fields: List Json -> Json
-index-fields fields = case fields of [] -> JArrEnd; field : rest -> JArr field (index-fields rest)
+index-fields fields = foldr JArr JArrEnd fields
 index-node: String -> List Json -> Json
 index-node tag fields = JArr (JStr tag) (index-fields fields)
 index-tree: IndexTerm -> Json
@@ -309,15 +306,8 @@ reverse-graph-edges name edges reversed = case edges of
   [] -> reversed
   callee : rest -> reverse-graph-edges name rest (hash-map-insert callee (name : (graph-neighbors reversed callee)) reversed)
 
-str-list-len: List String -> Nat
-str-list-len xs = case xs of
-  [] -> 0
-  _ : rest -> 1 + str-list-len rest
-
 edges-budget: List (List String) -> Nat
-edges-budget ess = case ess of
-  [] -> 0
-  es : rest -> 1 + str-list-len es + edges-budget rest
+edges-budget ess = foldr (\es acc -> 1 + list-length es + acc) 0 ess
 
 -- Visit the transpose in decreasing forward finish order. Each walk
 -- then reaches exactly the members of one strongly connected component.
@@ -334,4 +324,4 @@ graph-finish-order-f fuel graph vertices seen order =
 
 graph-finish-order: HashMap String (List String) -> List String -> HashMap String (List String) -> List String -> (HashMap String (List String), List String)
 graph-finish-order graph vertices seen order =
-  graph-finish-order-f (edges-budget (hash-map-values graph) + str-list-len vertices + 1) graph vertices seen order
+  graph-finish-order-f (edges-budget (hash-map-values graph) + list-length vertices + 1) graph vertices seen order

@@ -16,7 +16,7 @@ import cinch/report (Diagnostic)
 import data/bool (not)
 import data/bytes
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
-import data/list (List, Nil, Cons, map, reverse)
+import data/list (List, Nil, Cons, map, reverse, any, find, filter-map, elem)
 import data/nat
 import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
@@ -172,12 +172,9 @@ row-origin-module row = case meta-val-field "#origin_module" row of
     _ -> ""
 
 has-plugin-cap: String -> String -> List (String, List String) -> Bool
-has-plugin-cap rule-mod needed grants = case grants of
-  [] -> False
-  (m, caps) : rest ->
-    if m == rule-mod then
-      has-str needed caps || (needed /= "diagnostics" && has-str "decls" caps)
-    else has-plugin-cap rule-mod needed rest
+has-plugin-cap rule-mod needed grants = case find (\(m, _) -> m == rule-mod) grants of
+  Some (_, caps) -> has-str needed caps || (needed /= "diagnostics" && has-str "decls" caps)
+  None -> False
 
 check-table-cap:
   List String ->
@@ -391,31 +388,32 @@ materialize-sinks fn-env prog store init-errs =
   (Program sp updated-mods, notes, init-errs <> parse-errs <> syn-errs <> diag-errs <> unhandled-errs)
 
 tag-origin-rows: List Module -> List (List (String, MetaVal)) -> List (String, String, Span, String)
-tag-origin-rows ms rows = case rows of
-  [] -> []
-  row : rest ->
-    let tgt = case meta-val-field "module" row of
-          Some (MVModulePath p) -> p
-          Some (MVString p) -> p
-          _ -> "Main" in
-    let orig-sp = Span 0 0 1 1 in
-    let decl-text = case meta-val-field "decl" row of
-          Some (MVTypeDeclAst _ s) -> s
-          Some (MVValueDeclAst _ s) -> s
-          Some (MVInstanceDeclAst _ s) -> s
-          Some (MVDeclAst _ s) -> s
-          _ -> "" in
-    let ast-orig = case meta-val-field "decl" row of
-          Some (MVTypeDeclAst o _) -> o
-          Some (MVValueDeclAst o _) -> o
-          Some (MVInstanceDeclAst o _) -> o
-          Some (MVDeclAst o _) -> o
-          _ -> "" in
-    let orig-mod = if ast-orig /= "" then ast-orig else case meta-val-field "#origin_module" row of
-          Some (MVString owner) -> owner
-          _ -> tgt in
-    if decl-text == "" then tag-origin-rows ms rest
-    else (tgt, orig-mod, orig-sp, decl-text) : tag-origin-rows ms rest
+tag-origin-rows ms rows = filter-map (tag-origin-row) rows
+
+tag-origin-row: List (String, MetaVal) -> Option (String, String, Span, String)
+tag-origin-row row =
+  let tgt = case meta-val-field "module" row of
+        Some (MVModulePath p) -> p
+        Some (MVString p) -> p
+        _ -> "Main" in
+  let orig-sp = Span 0 0 1 1 in
+  let decl-text = case meta-val-field "decl" row of
+        Some (MVTypeDeclAst _ s) -> s
+        Some (MVValueDeclAst _ s) -> s
+        Some (MVInstanceDeclAst _ s) -> s
+        Some (MVDeclAst _ s) -> s
+        _ -> "" in
+  let ast-orig = case meta-val-field "decl" row of
+        Some (MVTypeDeclAst o _) -> o
+        Some (MVValueDeclAst o _) -> o
+        Some (MVInstanceDeclAst o _) -> o
+        Some (MVDeclAst o _) -> o
+        _ -> "" in
+  let orig-mod = if ast-orig /= "" then ast-orig else case meta-val-field "#origin_module" row of
+        Some (MVString owner) -> owner
+        _ -> tgt in
+  if decl-text == "" then None
+  else Some (tgt, orig-mod, orig-sp, decl-text)
 
 -- Notice: rule `origin` spans match the rule's own declaration line; however,
 -- multiple files in a `-- source:` bundle have distinct spans even if `line`
@@ -477,9 +475,10 @@ parse-emitted-groups groups acc errs = case groups of
         parse-emitted-groups rest (hash-map-insert tgt (existing <> wrapped) acc) errs
 
 has-module-named: String -> List Module -> Bool
-has-module-named target ms = case ms of
-  [] -> False
-  m : rest -> m.name == target || has-module-named target rest
+has-module-named target ms = any (mod-named target) ms
+
+mod-named: String -> Module -> Bool
+mod-named target m = m.name == target
 
 imports-meta-compiler-consumer: List Decl -> Bool
 imports-meta-compiler-consumer ds = case ds of
@@ -494,14 +493,13 @@ builtin-meta-compiler-import =
   "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaSyntaxIslands)"
 
 has-emitted-instance-for: String -> List (List (String, MetaVal)) -> Bool
-has-emitted-instance-for mname rows = case rows of
-  [] -> False
-  row : rest ->
-    let match = case meta-val-field "module" row of
-          Some (MVModulePath p) -> p == mname
-          Some (MVString p) -> p == mname
-          _ -> False in
-    match || has-emitted-instance-for mname rest
+has-emitted-instance-for mname rows = any (row-is-instance-for mname) rows
+
+row-is-instance-for: String -> List (String, MetaVal) -> Bool
+row-is-instance-for mname row = case meta-val-field "module" row of
+  Some (MVModulePath p) -> p == mname
+  Some (MVString p) -> p == mname
+  _ -> False
 
 finalize-derive-req-decls: Bool -> List Decl -> List Decl
 finalize-derive-req-decls _ ds = case ds of
@@ -512,9 +510,7 @@ finalize-derive-req-decls _ ds = case ds of
     _ -> d : finalize-derive-req-decls True rest
 
 any-text-contains: String -> List String -> Bool
-any-text-contains needle xs = case xs of
-  [] -> False
-  x : rest -> string-contains needle x || any-text-contains needle rest
+any-text-contains needle xs = any (string-contains needle) xs
 
 imports-reflect-symbol: List Decl -> Bool
 imports-reflect-symbol ds = case ds of
@@ -524,9 +520,7 @@ imports-reflect-symbol ds = case ds of
   _ : rest -> imports-reflect-symbol rest
 
 has-str: String -> List String -> Bool
-has-str target xs = case xs of
-  [] -> False
-  x : rest -> x == target || has-str target rest
+has-str target xs = elem target xs
 
 augment-modules:
   Bool ->
@@ -709,17 +703,19 @@ has-emitted-inst class-map mname sig tgt ds = case ds of
     _ -> has-emitted-inst class-map mname sig tgt rest
 
 has-source-inst: String -> String -> List (List (String, MetaVal)) -> Bool
-has-source-inst sig tgt rows = case rows of
-  [] -> False
-  row : rest ->
-    let s = case meta-val-field "signature" row of Some (MVSymbol x) -> x; Some (MVString x) -> x; _ -> "" in
-    let c = case meta-val-field "head_ctor" row of Some (MVSymbol x) -> x; Some (MVString x) -> x; _ -> "" in
-    (s == sig && c == tgt) || has-source-inst sig tgt rest
+has-source-inst sig tgt rows = any (row-matches-source-inst sig tgt) rows
+
+row-matches-source-inst: String -> String -> List (String, MetaVal) -> Bool
+row-matches-source-inst sig tgt row =
+  let s = case meta-val-field "signature" row of Some (MVSymbol x) -> x; Some (MVString x) -> x; _ -> "" in
+  let c = case meta-val-field "head_ctor" row of Some (MVSymbol x) -> x; Some (MVString x) -> x; _ -> "" in
+  s == sig && c == tgt
 
 has-error-diag-for: String -> List (List (String, MetaVal)) -> Bool
-has-error-diag-for tgt rows = case rows of
-  [] -> False
-  row : rest ->
-    let sev = case meta-val-field "severity" row of Some (MVSymbol s) -> s; _ -> "" in
-    let dtgt = case meta-val-field "target" row of Some (MVSymbol s) -> s; Some (MVString s) -> s; _ -> "" in
-    (sev == "Error" && dtgt == tgt) || has-error-diag-for tgt rest
+has-error-diag-for tgt rows = any (row-is-error-diag-for tgt) rows
+
+row-is-error-diag-for: String -> List (String, MetaVal) -> Bool
+row-is-error-diag-for tgt row =
+  let sev = case meta-val-field "severity" row of Some (MVSymbol s) -> s; _ -> "" in
+  let dtgt = case meta-val-field "target" row of Some (MVSymbol s) -> s; Some (MVString s) -> s; _ -> "" in
+  sev == "Error" && dtgt == tgt

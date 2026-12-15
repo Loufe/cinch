@@ -45,7 +45,8 @@ import cinch/elaboration (binding-table-empty, binding-table-extend, binding-tab
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role)
 import cinch/elaboration (core-value-identity)
-import cinch/elaboration (has)
+import data/list (any, elem, filter-map, foldl)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (zero)
 import cinch/infer/context (ByteObservation, ImportedSyntax, NativeTransitionsObservation, ParsedImport, QualifiedImport, TotalObservation, TypeContext, byte-length-binding, canonical-ctor-name, canonical-identity, compile-promoted-binop, context-aliases, context-kind, context-total-observation, context-type-families, ctor-description, field, find-refinement, kind-result, lookup-promoted-fn-in, lookup-promoted-rejection, parse-decimal-int, parse-pdk-inner, parse-promoted-data-kind, read-import-scheme, root-name, row-effect-names)
@@ -296,7 +297,7 @@ compile-promoted-pat-list-elems ps = case ps of
 compile-promoted-expr: List String -> Expr -> Option PExpr
 compile-promoted-expr locals e = case e of
   EVar _ name ->
-    if has name locals then Some (PEVar name)
+    if elem name locals then Some (PEVar name)
     else Some (PEFnRef (canonical-identity name))
   ELitInt _ text -> case parse-decimal-int text of Some n | n < 18446744073709551616 -> Some (PENat n); other -> None
   ELitStr _ text -> Some (PEStr text)
@@ -821,7 +822,7 @@ prepare-import-syntax materialized declarations parsed = case declarations of
   [] -> parsed
   (DExternal sp name category syntax metadata) : rest -> case (field "symbol" metadata, resolved-text metadata) of
     (JStr symbol, Some text) -> (case syntax of
-      Some qualified | materialized && has category ["value", "constructor", "method"] ->
+      Some qualified | materialized && elem category ["value", "constructor", "method"] ->
         prepare-import-syntax materialized rest (hash-map-insert symbol (QualifiedImport (field "resolved" metadata) qualified) parsed)
       other -> (case hash-map-lookup symbol parsed of
         Some (ParsedImport prior result) | (prior == text) -> prepare-import-syntax materialized rest parsed
@@ -1076,11 +1077,10 @@ erase-intrinsic-param-guards ty = case refinement-view ty of
   UPi id name domain eff result -> UFunEff (erase-intrinsic-param-refinement domain) eff (erase-intrinsic-param-guards result)
   other -> other
 foreign-opaque-names: List Decl -> List String
-foreign-opaque-names declarations = case declarations of
-  [] -> []
-  (DOpaque sp name params result) : rest -> name : (foreign-opaque-names rest)
-  (DExternal sp name category syntax metadata) : rest -> if category == "type" && (case field "kind" metadata of JStr variety -> variety == "opaque"; other -> False) then name : (foreign-opaque-names rest) else foreign-opaque-names rest
-  other : rest -> foreign-opaque-names rest
+foreign-opaque-names declarations = filter-map (\d -> case d of
+    DOpaque sp name params result -> Some name
+    DExternal sp name category syntax metadata -> if category == "type" && (case field "kind" metadata of JStr variety -> variety == "opaque"; other -> False) then Some name else None
+    other -> None) declarations
 supported-foreign-intrinsic: Json -> Bool
 supported-foreign-intrinsic row = case (field "kind" row, field "external" row, field "abi" row) of
   (JStr "intrinsic", JStr symbol, JStr "ccall") ->
@@ -1212,19 +1212,19 @@ find-record-fields wanted decls = case decls of
 prelim-scalar-size: Nat -> String -> Option (Nat, Nat)
 prelim-scalar-size ptr-bytes name =
   if name == "Unit" then Some (0, 1)
-  else if has name ["Bool", "I8", "U8"] then Some (1, 1)
-  else if has name ["I16", "U16"] then Some (2, 2)
-  else if has name ["I32", "U32", "F32", "Char"] then Some (4, 4)
-  else if has name ["I64", "U64", "F64"] then Some (8, 8)
-  else if has name ["I128", "U128"] then Some (16, 16)
-  else if has name ["Usize", "Isize"] then Some (ptr-bytes, ptr-bytes)
+  else if elem name ["Bool", "I8", "U8"] then Some (1, 1)
+  else if elem name ["I16", "U16"] then Some (2, 2)
+  else if elem name ["I32", "U32", "F32", "Char"] then Some (4, 4)
+  else if elem name ["I64", "U64", "F64"] then Some (8, 8)
+  else if elem name ["I128", "U128"] then Some (16, 16)
+  else if elem name ["Usize", "Isize"] then Some (ptr-bytes, ptr-bytes)
   else None
 
 #[diverges]
 prelim-type-layout: Nat -> List Decl -> TypeContext -> List String -> UType -> Option (Nat, Nat)
 prelim-type-layout ptr-bytes decls kinds seen ty = case refinement-view ty of
   URefine id nm base pred -> prelim-type-layout ptr-bytes decls kinds seen base
-  UApp (UCon name kind) pointee | has name ["RawPtr", "Borrowed", "MaybeNull"] -> Some (ptr-bytes, ptr-bytes)
+  UApp (UCon name kind) pointee | elem name ["RawPtr", "Borrowed", "MaybeNull"] -> Some (ptr-bytes, ptr-bytes)
   other -> case fixed-array-parts other of
     Some (n, elem) -> (case prelim-type-layout ptr-bytes decls kinds seen elem of
       Some (esz, eal) -> Some (n * prelim-align-up esz eal, eal)
@@ -1232,7 +1232,7 @@ prelim-type-layout ptr-bytes decls kinds seen ty = case refinement-view ty of
     None -> case other of
       UCon name KType -> (case prelim-scalar-size ptr-bytes name of
         Some pair -> Some pair
-        None -> if has name seen then None else prelim-record-layout ptr-bytes decls kinds (name : seen) name)
+        None -> if elem name seen then None else prelim-record-layout ptr-bytes decls kinds (name : seen) name)
       other2 -> None
 
 #[diverges]

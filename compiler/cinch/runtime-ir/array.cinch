@@ -20,6 +20,9 @@ import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
 import data/string (string-compare)
+import data/list (map, filter, filter-map, take, find, all, lookup)
+import data/option (is-some)
+import function/combinators (snd)
 import prim/machine (ge-i64, lt-i64)
 import text/lex (Span)
 import data/array
@@ -51,11 +54,16 @@ llvm-hint: Writer -> String -> String
 llvm-hint w name = case function-hints (writer-program w) name of
   FunctionHints inline cold loop mv -> (if inline == "" then "" else " " <> inline) <> (if cold then " cold" else "")
 default-own: List Quant -> List Nat
-default-own qs = case qs of [] -> []; q : rest -> if kind-equal (q.kind) KType then 1 : (default-own rest) else default-own rest
+default-own qs = filter-map own-quant qs
+
+own-quant: Quant -> Option Nat
+own-quant q = if kind-equal (q.kind) KType then Some 1 else None
+matching-version-classes: String -> Nat -> MethodVersion -> Option (List Nat)
+matching-version-classes owner slot version = case version of
+  MethodVersion name index classes -> if owner == name && slot == index then Some classes else None
+
 selected-versions: String -> Nat -> List MethodVersion -> List (List Nat)
-selected-versions owner slot versions = case versions of
-  [] -> []
-  (MethodVersion name index classes) : rest -> if owner == name && slot == index then classes : (selected-versions owner slot rest) else selected-versions owner slot rest
+selected-versions owner slot versions = filter-map (matching-version-classes owner slot) versions
 classes-before: List Nat -> List Nat -> Bool
 classes-before first second = case first of
   [] -> case second of b : more -> True; [] -> False
@@ -89,16 +97,12 @@ extra-method-slots w owner next members = case members of
 class-method-slots: Writer -> CoreClass -> List MethodSlot
 class-method-slots w description = case (writer-program w).object of
   Some provider -> (case object-family (description.name) provider of
-    Some (declared, slots) -> if declared == list-length (description.methods) then imported-method-slots slots else []
+    Some (declared, slots) -> if declared == list-length (description.methods) then map (\(logical, physical, codes) -> MethodSlot logical physical codes) slots else []
     None -> source-method-slots w description)
   None -> source-method-slots w description
-imported-method-slots: List (Nat, Nat, List Nat) -> List MethodSlot
-imported-method-slots slots = case slots of [] -> []; (logical, physical, codes) : rest -> (MethodSlot logical physical codes) : (imported-method-slots rest)
 source-method-slots: Writer -> CoreClass -> List MethodSlot
 source-method-slots w description = primary-method-slots w (description.name) (description.methods)
   <> extra-method-slots w (description.name) (list-length (description.methods)) (description.methods)
-take-classes: Nat -> List Nat -> List Nat
-take-classes count classes = if count == 0 then [] else case classes of [] -> []; first : rest -> first : (take-classes (count - 1) rest)
 niche-owner-ctor: String -> String -> List Nat -> Writer -> Option NicheCtor
 niche-owner-ctor owner cname classes w = case data-declaration owner (writer-program w) of
   Some d -> (case active-niche-layout d classes of
@@ -116,26 +120,25 @@ value-param-llvm context ty = case type-value-size-align context ty of
     cat ["ptr readonly align ", nat-to-string al, " dereferenceable(", nat-to-string sz, ")"]
   other -> value-llvm context ty
 value-param-llvms: RuntimeContext -> List UType -> List String
-value-param-llvms context types = case types of [] -> []; ty : rest -> (value-param-llvm context ty) : (value-param-llvms context rest)
+value-param-llvms context types = map (\ty -> value-param-llvm context ty) types
 value-sret-info: RuntimeContext -> UType -> Option (String, Nat, Nat)
 value-sret-info context ty = case type-value-size-align context ty of
   Some (sz, al) | sz > 16 || al > 16 ->
     Some (cat ["ptr sret([", nat-to-string sz, " x i8]) noalias align ", nat-to-string al, " dereferenceable(", nat-to-string sz, ")"], sz, al)
   other -> None
 all-i64-types: RuntimeContext -> List UType -> Bool
-all-i64-types context types = case types of
-  [] -> True
-  ty : rest -> value-llvm context ty == "i64" && all-i64-types context rest
+all-i64-types context types = all (\ty -> value-llvm context ty == "i64") types
 definition-has-non-word: RuntimeContext -> CoreDefinition -> List UType -> Bool
 definition-has-non-word context d types =
   not (all-i64-types context types)
   || definition-result-llvm context d /= "i64"
   || (case definition-sret-result context d of Some info -> True; None -> False)
   || clauses-have-val-ops (d.clauses)
+clause-has-val-ops: CoreClause -> Bool
+clause-has-val-ops clause = case clause of CoreClause sp ps body -> term-has-val-ops body
+
 clauses-have-val-ops: List CoreClause -> Bool
-clauses-have-val-ops clauses = case clauses of
-  [] -> False
-  (CoreClause sp ps body) : rest -> term-has-val-ops body || clauses-have-val-ops rest
+clauses-have-val-ops clauses = any clause-has-val-ops clauses
 #[diverges]
 term-has-val-ops: CoreTerm -> Bool
 term-has-val-ops term = case term of
@@ -143,9 +146,7 @@ term-has-val-ops term = case term of
   other -> terms-have-val-ops (term-children other)
 #[diverges]
 terms-have-val-ops: List CoreTerm -> Bool
-terms-have-val-ops terms = case terms of
-  [] -> False
-  first : rest -> term-has-val-ops first || terms-have-val-ops rest
+terms-have-val-ops terms = any term-has-val-ops terms
 definition-sret-result: RuntimeContext -> CoreDefinition -> Option (String, Nat, Nat)
 definition-sret-result context d = case d.clauses of
   (CoreClause sp patterns body) : rest -> (case proof-stage-arities patterns 0 of
@@ -210,19 +211,22 @@ args-have-frame-borrowed locals args = case args of
 
 -- Check if `needle` appears directly as `CLocal needle` in exactly one slot
 -- of `args`, and is NOT referenced anywhere in any other slot.
+quant-has-type-or-effect-kind: Quant -> Bool
+quant-has-type-or-effect-kind q = kind-equal (q.kind) KType || kind-equal (q.kind) KEffect
+
 has-type-or-effect-quant: List Quant -> Bool
-has-type-or-effect-quant qs = case qs of
-  [] -> False
-  q : rest -> kind-equal (q.kind) KType || kind-equal (q.kind) KEffect || has-type-or-effect-quant rest
+has-type-or-effect-quant qs = any quant-has-type-or-effect-kind qs
 definition-has-poly-ev: CoreDefinition -> Bool
 definition-has-poly-ev d = has-type-or-effect-quant (scheme-params (d.scheme)) && definition-uses-ev d
 
+root-pair: Local -> Option (UType, String)
+root-pair l = case l of
+  Local id ty value -> Some (ty, value)
+  Discard ty value -> Some (ty, value)
+  other -> None
+
 ev-root-pairs: List Local -> List (UType, String)
-ev-root-pairs roots = case roots of
-  [] -> []
-  (Local id ty value) : rest -> (ty, value) : (ev-root-pairs rest)
-  (Discard ty value) : rest -> (ty, value) : (ev-root-pairs rest)
-  other : rest -> ev-root-pairs rest
+ev-root-pairs roots = filter-map root-pair roots
 ev-apply-words: Writer -> String -> List String -> (Writer, String)
 ev-apply-words w fun words = case words of
   [] -> (w, fun)
@@ -245,19 +249,19 @@ ev-unpack-args w tys raw = case tys of
     let w2 = insn5 w1 "  " ptr " = inttoptr i64 " raw " to ptr" in
     case ev-unpack-fields w2 ptr tys 0 of
       (w3, words) -> (count-line False raw w3, words)
+local-capture-pair: Local -> Option (UType, String)
+local-capture-pair l = case l of
+  Local id ty value -> Some (ty, value)
+  Borrowed id ty value -> Some (ty, value)
+  KnotLocal id region ty slot -> Some (knot-slot-type region ty, slot)
+  GivenLocal name ty value -> Some (ty, value)
+  SelfValue owner slot ty value -> Some (ty, value)
+  other -> None
+
 capture-pairs: List Local -> List (UType, String)
-capture-pairs locals = case locals of
-  [] -> []
-  (Local id ty value) : rest -> (ty, value) : (capture-pairs rest)
-  (Borrowed id ty value) : rest -> (ty, value) : (capture-pairs rest)
-  (KnotLocal id region ty slot) : rest -> (knot-slot-type region ty, slot) : (capture-pairs rest)
-  (GivenLocal name ty value) : rest -> (ty, value) : (capture-pairs rest)
-  (SelfValue owner slot ty value) : rest -> (ty, value) : (capture-pairs rest)
-  other : rest -> capture-pairs rest
+capture-pairs locals = filter-map local-capture-pair locals
 any-val-term: RuntimeContext -> List CoreTerm -> Bool
-any-val-term context terms = case terms of
-  [] -> False
-  first : rest -> is-value-type context (core-type first) || any-val-term context rest
+any-val-term context terms = any (\first -> is-value-type context (core-type first)) terms
 #[diverges]
 peel-arrows: Nat -> UType -> UType
 peel-arrows n ty = if n == 0 then ty else case arrow-shape (base ty) of
@@ -271,7 +275,7 @@ take-types count types = if count == 0 then [] else case types of
   [] -> []
   first : rest -> first : (take-types (count - 1) rest)
 pattern-types: List CorePattern -> List UType
-pattern-types patterns = case patterns of [] -> []; first : rest -> (pattern-type first) : (pattern-types rest)
+pattern-types patterns = map pattern-type patterns
 array-binder-field: CoreData -> UType -> Bool
 array-binder-field d field = case (core-data-params d, field) of
   ([parameter], UBound id name KType) -> parameter.id == id && kind-equal (parameter.kind) KType
@@ -650,14 +654,14 @@ scalar-comparison-predicate code signed = if code == "eq" || code == "ne" then c
   else string-concat (if signed then "s" else "u") code
 -- | Preserve canonical wrapping conversion bits before applying the destination's word extension.
 external-param-types: List Nat -> List String
-external-param-types params = case params of [] -> []; first : rest -> (class-llvm first) : (external-param-types rest)
+external-param-types params = map class-llvm params
 class-llvm: Nat -> String
 class-llvm code = if code == 3 then "i128" else "i64"
 #[diverges]
 repeat-word-types: Nat -> List String
 repeat-word-types n = if n == 0 then [] else "i64" : (repeat-word-types (n - 1))
 value-types: List (Nat, UType) -> List UType
-value-types values = case values of [] -> []; (id, ty) : rest -> ty : (value-types rest)
+value-types values = map snd values
 typed-call-fastcc: Writer -> String -> String -> List (String, String) -> (Writer, String)
 typed-call-fastcc w result name args = let (next, value) = fresh w "%v" in
   (insn-parts (runtime-source-call value name args next) ["  ", value, " = call fastcc ", result, " ", name, "(", join (typed-arguments args), ")"], value)
@@ -671,13 +675,15 @@ definition-wide-result: Writer -> CoreDefinition -> List Nat -> Bool
 definition-wide-result w d classes = case definition-context d classes w of
   Some context -> wide-type context (final-result (scheme-body (d.scheme)))
   None -> False
-take-givens: Nat -> List CoreGiven -> List CoreGiven
-take-givens count givens = if count == 0 then [] else case givens of [] -> []; first : rest -> first : (take-givens (count - 1) rest)
+local-given-match: String -> Local -> Option (UType, String)
+local-given-match symbol l = case l of
+  GivenLocal name ty word -> if name == symbol then Some (ty, word) else None
+  other -> None
+
 given-word: String -> List Local -> Option (UType, String)
-given-word symbol locals = case locals of
+given-word symbol locals = case filter-map (local-given-match symbol) locals of
   [] -> None
-  (GivenLocal name ty word) : rest -> if name == symbol then Some (ty, word) else given-word symbol rest
-  other : rest -> given-word symbol rest
+  found : _ -> Some found
 self-binding: Writer -> CoreDefinition -> List Nat -> List Local
 self-binding w d classes = case field-owner (d.name) ((writer-program w).instances) of
   Some owner -> let count = list-length (scheme-requirements (owner.scheme)) in
@@ -686,12 +692,16 @@ self-binding w d classes = case field-owner (d.name) ((writer-program w).instanc
       [] -> [])
   None -> []
 value-field-types: List CoreDictionaryField -> List UType
-value-field-types fields = case fields of [] -> []; first : rest -> (scheme-body (first.field-definition.scheme)) : (value-field-types rest)
+value-field-types fields = map (\first -> scheme-body (first.field-definition.scheme)) fields
+local-self-value-match: String -> Nat -> Local -> Option (UType, String)
+local-self-value-match owner slot l = case l of
+  SelfValue name index ty word -> if owner == name && slot == index then Some (ty, word) else None
+  other -> None
+
 self-value-word: String -> Nat -> List Local -> Option (UType, String)
-self-value-word owner slot locals = case locals of
+self-value-word owner slot locals = case filter-map (local-self-value-match owner slot) locals of
   [] -> None
-  (SelfValue name index ty word) : rest -> if owner == name && slot == index then Some (ty, word) else self-value-word owner slot rest
-  other : rest -> self-value-word owner slot rest
+  found : _ -> Some found
 copy-self-values: String -> List CoreDictionaryField -> List Local -> Writer -> (Writer, List String)
 copy-self-values owner fields locals w = case fields of
   [] -> (w, [])
@@ -703,9 +713,9 @@ definition-self-values d locals w = case field-owner (d.name) ((writer-program w
   Some owner -> copy-self-values (owner.name) (definition-value-dependencies w d) locals w
   None -> (w, [])
 strict-fields: Writer -> CoreInstance -> List CoreDictionaryField -> List CoreDictionaryField
-strict-fields w owner fields = case fields of [] -> []; first : rest -> if strict-value-field w owner first then first : (strict-fields w owner rest) else strict-fields w owner rest
+strict-fields w owner fields = filter (strict-value-field w owner) fields
 values-ready: String -> List CoreDictionaryField -> List Local -> Bool
-values-ready owner fields locals = case fields of [] -> True; first : rest -> (case self-value-word owner (first.field-slot) locals of Some value -> True; None -> False) && values-ready owner rest locals
+values-ready owner fields locals = all (\first -> is-some (self-value-word owner (first.field-slot) locals)) fields
 ready-value: Writer -> CoreInstance -> List Local -> List CoreDictionaryField -> List CoreDictionaryField -> Option (CoreDictionaryField, List CoreDictionaryField)
 ready-value w owner locals before fields = case fields of
   [] -> None
@@ -758,15 +768,19 @@ static-method w d classes = case definition-context d classes w of
 physical-words: Nat -> Nat -> List (Nat, String) -> List StaticWord
 physical-words index count words = if index >= count then [] else (physical-word index words) : (physical-words (index + 1) count words)
 physical-word: Nat -> List (Nat, String) -> StaticWord
-physical-word index words = case words of [] -> StaticBits 0; (slot, address) : rest -> if slot == index then StaticAddress address else physical-word index rest
+physical-word index words = case find (\(slot, address) -> slot == index) words of
+  Some (slot, address) -> StaticAddress address
+  None -> StaticBits 0
+local-capture-type: Local -> Option UType
+local-capture-type l = case l of
+  Local id ty value -> Some ty
+  KnotLocal id region ty slot -> Some (knot-slot-type region ty)
+  GivenLocal name ty value -> Some ty
+  SelfValue owner slot ty value -> Some ty
+  other -> None
+
 capture-types: List Local -> List UType
-capture-types locals = case locals of
-  [] -> []
-  (Local id ty value) : rest -> ty : (capture-types rest)
-  (KnotLocal id region ty slot) : rest -> (knot-slot-type region ty) : (capture-types rest)
-  (GivenLocal name ty value) : rest -> ty : (capture-types rest)
-  (SelfValue owner slot ty value) : rest -> ty : (capture-types rest)
-  other : rest -> capture-types rest
+capture-types locals = filter-map local-capture-type locals
 capture-values: List Local -> Writer -> (Writer, List String)
 capture-values locals w = case locals of
   [] -> (w, [])
@@ -795,13 +809,9 @@ capture-roots: List UType -> Nat -> List Local
 capture-roots types index = case types of [] -> []; ty : rest -> (Discard ty (cat ["%arg", nat-to-string index])) : (capture-roots rest (index + 1))
 #[diverges]
 any-rec-needs-closure: Nat -> Nat -> List CoreTerm -> Bool
-any-rec-needs-closure id arity terms = case terms of
-  [] -> False
-  first : rest -> rec-needs-closure id arity first || any-rec-needs-closure id arity rest
+any-rec-needs-closure id arity terms = any (rec-needs-closure id arity) terms
 any-term-uses: Nat -> List CoreTerm -> Bool
-any-term-uses id terms = case terms of
-  [] -> False
-  first : rest -> term-uses id first || any-term-uses id rest
+any-term-uses id terms = any (term-uses id) terms
 #[diverges]
 rec-needs-closure: Nat -> Nat -> CoreTerm -> Bool
 rec-needs-closure id arity term =
@@ -1085,9 +1095,7 @@ parameter-roots patterns index = case patterns of
   [] -> []
   first : rest -> (Discard (pattern-type first) (cat ["%arg", nat-to-string index])) : (parameter-roots rest (index + 1))
 all-clause-patterns-irrefutable: Writer -> List CorePattern -> Bool
-all-clause-patterns-irrefutable w pats = case pats of
-  [] -> True
-  p : rest -> clause-pattern-irrefutable w p && all-clause-patterns-irrefutable w rest
+all-clause-patterns-irrefutable w pats = all (clause-pattern-irrefutable w) pats
 
 parameter-value: List Local -> List Local -> CoreTerm -> Option (String, List Local)
 parameter-value locals roots term = case term of
@@ -1107,9 +1115,7 @@ worker-uses-arena name w =
   let info = writer-program w in
   info.reclaim && not (program-wasm info) && (case hash-map-lookup name (program-arena-phases info) of Some True -> True; other -> False)
 ev-lookup-opening: Nat -> List (Nat, UType) -> Option UType
-ev-lookup-opening id openings = case openings of
-  [] -> None
-  (key, ty) : rest -> if key == id then Some ty else ev-lookup-opening id rest
+ev-lookup-opening id openings = lookup id openings
 ev-opening-rigid-pairs: List Quant -> List (Nat, UType) -> List UType -> List (Nat, UType)
 ev-opening-rigid-pairs qs openings actuals = case (qs, actuals) of
   (q : qrest, actual : arest) ->

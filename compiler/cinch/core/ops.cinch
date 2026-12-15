@@ -21,6 +21,8 @@ import text/scan (string-starts-with, string-ends-with)
 import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
+import data/list (all, any, concat-map, elem, filter, filter-map, find, lookup)
+import data/option (is-some)
 import cinch/bit-vector-proof
 import cinch/target (TargetProfile)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, collect-type-metas, contract-equal, core-effects, core-term-children, core-type, handler-opening-metas, handler-strip-ops, local-id, map-evidence, map-evidences, map-givens, map-handler-openings, map-types, mutable-borrow, recursive-functions, scope-callback-parts, scope-kind, scope-parameters, term-children)
@@ -46,9 +48,7 @@ type-has-bound-id want ty = case ty of
   URowJoin a b -> type-has-bound-id want a || type-has-bound-id want b
   other -> False
 quant-has-id: Nat -> List Quant -> Bool
-quant-has-id want qs = case qs of
-  [] -> False
-  q : rest -> q.id == want || quant-has-id want rest
+quant-has-id want qs = any (\q -> case q of Quant id name kind only -> id == want) qs
 scheme-domains-and-ret: UType -> List UType -> (List UType, UType)
 scheme-domains-and-ret ty doms = case ty of
   UUsageArrow u a -> scheme-domains-and-ret a doms
@@ -58,36 +58,30 @@ scheme-domains-and-ret ty doms = case ty of
   UProofFun p r b -> scheme-domains-and-ret b doms
   other -> (doms, ty)
 any-type-has-bound: Nat -> List UType -> Bool
-any-type-has-bound want tys = case tys of
-  [] -> False
-  first : rest -> type-has-bound-id want first || any-type-has-bound want rest
+any-type-has-bound want tys = any (type-has-bound-id want) tys
 scheme-is-uninhabited-op: Scheme -> Bool
 scheme-is-uninhabited-op sc = case scheme-domains-and-ret (scheme-body sc) [] of
   (doms, UBound id name KType) -> quant-has-id id (scheme-params sc) && not (any-type-has-bound id doms)
   other -> False
 effect-ops-have-uninhabited: List CoreOperation -> Bool
-effect-ops-have-uninhabited ops = case ops of
-  [] -> False
-  op : rest -> scheme-is-uninhabited-op (op.operation-scheme) || effect-ops-have-uninhabited rest
+effect-ops-have-uninhabited ops = any (\op -> scheme-is-uninhabited-op (op.operation-scheme)) ops
 lookup-op-in-ops: String -> List CoreOperation -> Option Bool
-lookup-op-in-ops name ops = case ops of
-  [] -> None
-  op : rest -> if op.operation-name == name then Some (scheme-is-uninhabited-op (op.operation-scheme)) else lookup-op-in-ops name rest
+lookup-op-in-ops name ops = case find (\op -> op.operation-name == name) ops of
+  Some op -> Some (scheme-is-uninhabited-op (op.operation-scheme))
+  None -> None
 lookup-op-is-uninhabited: String -> List CoreEffect -> Bool
-lookup-op-is-uninhabited name effects = case effects of
-  [] -> False
-  decl : rest -> case lookup-op-in-ops name (decl.effect-operations) of
-    Some flag -> flag
-    None -> lookup-op-is-uninhabited name rest
+lookup-op-is-uninhabited name effects = case lookup-op-in-ops name (concat-map (\decl -> decl.effect-operations) effects) of
+  Some flag -> flag
+  None -> False
 label-head-name-core: UType -> Option String
 label-head-name-core ty = case ty of
   UCon name kind -> Some name
   UApp f x -> label-head-name-core f
   other -> None
 effect-decl-uninhabited: String -> List CoreEffect -> Bool
-effect-decl-uninhabited name effects = case effects of
-  [] -> False
-  decl : rest -> if decl.effect-name == name then effect-ops-have-uninhabited (decl.effect-operations) else effect-decl-uninhabited name rest
+effect-decl-uninhabited name effects = case find (\decl -> decl.effect-name == name) effects of
+  Some decl -> effect-ops-have-uninhabited (decl.effect-operations)
+  None -> False
 label-is-uninhabited-effect: List CoreEffect -> UType -> Bool
 label-is-uninhabited-effect effects label = case label-head-name-core label of
   Some name -> name == "effect/throw.Throw" || name == interface-global "effect/throw.Throw" || effect-decl-uninhabited name effects
@@ -102,13 +96,11 @@ row-has-uninhabited-effect effects row = case row of
   URowJoin a b -> row-has-uninhabited-effect effects a || row-has-uninhabited-effect effects b
   other -> False
 effect-ops-have-multishot: List CoreOperation -> Bool
-effect-ops-have-multishot ops = case ops of
-  [] -> False
-  op : rest -> op.operation-multishot || effect-ops-have-multishot rest
+effect-ops-have-multishot ops = any (\op -> op.operation-multishot) ops
 effect-decl-multishot: String -> List CoreEffect -> Bool
-effect-decl-multishot name effects = case effects of
-  [] -> False
-  decl : rest -> if decl.effect-name == name then effect-ops-have-multishot (decl.effect-operations) else effect-decl-multishot name rest
+effect-decl-multishot name effects = case find (\decl -> decl.effect-name == name) effects of
+  Some decl -> effect-ops-have-multishot (decl.effect-operations)
+  None -> False
 label-is-multishot-effect: List CoreEffect -> UType -> Bool
 label-is-multishot-effect effects label = case label-head-name-core label of
   Some name -> effect-decl-multishot name effects
@@ -123,15 +115,11 @@ row-has-multishot-effect effects row = case row of
   URowJoin a b -> row-has-multishot-effect effects a || row-has-multishot-effect effects b
   other -> False
 effect-decl-exists: String -> List CoreEffect -> Bool
-effect-decl-exists name effects = case effects of
-  [] -> False
-  decl : rest -> decl.effect-name == name || effect-decl-exists name rest
+effect-decl-exists name effects = is-some (find (\decl -> decl.effect-name == name) effects)
 label-in-list: UType -> List UType -> Bool
-label-in-list label xs = case xs of
-  [] -> False
-  first : rest -> (case (label-head-name-core label, label-head-name-core first) of
+label-in-list label xs = any (\first -> case (label-head-name-core label, label-head-name-core first) of
     (Some a, Some b) -> a == b
-    other -> False) || label-in-list label rest
+    other -> False) xs
 label-is-user-effect: List CoreEffect -> UType -> Bool
 label-is-user-effect effects label = case label-head-name-core label of
   Some name -> name == "effect/throw.Throw" || name == interface-global "effect/throw.Throw" || effect-decl-exists name effects
@@ -941,13 +929,11 @@ recursive-function-metas st members = case members of
   CRecursiveBinding id name value rest -> term-metas st value <> recursive-function-metas st rest
   other -> []
 opening-value-types: List (Nat, UType) -> List (Nat, UType)
-opening-value-types openings = case openings of
-  [] -> []
-  (key, value) : rest -> case value-carrier (type-kind value) of
-    Some carrier -> case index-of-type value of
-      Some (IRigid id name level) -> (id, carrier) : (opening-value-types rest)
-      other -> opening-value-types rest
-    None -> opening-value-types rest
+opening-value-types openings = filter-map (\(key, value) -> case value-carrier (type-kind value) of
+    Some carrier -> (case index-of-type value of
+      Some (IRigid id name level) -> Some (id, carrier)
+      other -> None)
+    None -> None) openings
 number-sort: UType -> Option String
 number-sort ty = case ty of UCon name KType -> if name == "Nat" || name == "Int" then Some name else None; other -> None
 nat-type: UType -> Bool
@@ -969,11 +955,11 @@ scope-bodies scope = scope.bodies.bindings-members
 with-proof-effects: List CoreEffect -> ProofScope -> ProofScope
 with-proof-effects effs scope = case scope of ProofScope types values proofs bodies guards old actual-sources observations -> ProofScope types values proofs bodies guards effs actual-sources observations
 scope-entry: Nat -> List (Nat, UType) -> Option UType
-scope-entry id entries = case entries of [] -> None; (key, value) : rest -> if id == key then Some value else scope-entry id rest
+scope-entry id entries = lookup id entries
 scope-value: Nat -> ProofScope -> Option UType
 scope-value id scope = scope-entry id (scope.values)
 scope-remove: Nat -> List (Nat, UType) -> List (Nat, UType)
-scope-remove id entries = case entries of [] -> []; (key, value) : rest -> if id == key then scope-remove id rest else (key, value) : (scope-remove id rest)
+scope-remove id entries = filter (\(key, value) -> id /= key) entries
 scope-local: Nat -> UType -> ProofScope -> ProofScope
 scope-local id ty scope = case scope of ProofScope types values proofs bodies guards effs actual-sources observations -> ProofScope ((id, ty) : types) (scope-remove id values) (scope-remove id proofs) bodies guards effs actual-sources (core-observations-without id observations)
 scope-index-valid: UType -> UType -> Bool
@@ -1058,9 +1044,7 @@ var-mentions-prior-id ids name = case ids of
       || var-mentions-prior-id rest name
 
 lookup-var-mapping: List (String, Arithmetic) -> String -> Option Arithmetic
-lookup-var-mapping mapping name = case mapping of
-  [] -> None
-  (lhs-key, rhs-val) : rest -> if name == lhs-key then Some rhs-val else lookup-var-mapping rest name
+lookup-var-mapping mapping name = lookup name mapping
 
 subst-arithmetic-checked: List Nat -> List (String, Arithmetic) -> Arithmetic -> Option Arithmetic
 subst-arithmetic-checked ids mapping term = case term of
@@ -1133,7 +1117,7 @@ prove-goals hypotheses goals = case goals of
 body-call-key: BodyBinding -> String
 body-call-key binding = string-concat "#total-body:" (binding-native binding)
 body-key-binding: String -> List BodyBinding -> Option BodyBinding
-body-key-binding key bindings = case bindings of [] -> None; first : rest -> if key == body-call-key first then Some first else body-key-binding key rest
+body-key-binding key bindings = find (\first -> key == body-call-key first) bindings
 body-application-facts: BodyBinding -> Arithmetic -> List Proposition
 body-application-facts binding value = let function = binding-function binding in
   (if total-result function == "Nat" then [PCompare AtLeast value (AInteger 0)] else [])
@@ -1154,7 +1138,7 @@ proposition-body-facts gamma goal = case goal of
   PNegate body -> proposition-body-facts gamma body
   other -> []
 goals-body-facts: ProofScope -> List Proposition -> List Proposition
-goals-body-facts gamma goals = case goals of [] -> []; goal : rest -> proposition-body-facts gamma goal <> goals-body-facts gamma rest
+goals-body-facts gamma goals = concat-map (\goal -> proposition-body-facts gamma goal) goals
 float-flatten-conj: Proposition -> List Proposition
 float-flatten-conj p = case p of
   PBoth a b -> float-flatten-conj a <> float-flatten-conj b
@@ -1162,9 +1146,7 @@ float-flatten-conj p = case p of
   other -> [p]
 
 float-prop-present: Proposition -> List Proposition -> Bool
-float-prop-present needle xs = case xs of
-  [] -> False
-  first : rest -> proposition-equal needle first || float-prop-present needle rest
+float-prop-present needle xs = any (\first -> proposition-equal needle first) xs
 
 float-hyp-not-nan: List Proposition -> Arithmetic -> Bool
 float-hyp-not-nan hyps x = case x of
@@ -1172,10 +1154,7 @@ float-hyp-not-nan hyps x = case x of
   other -> float-hyp-not-nan-scan hyps x
 
 float-hyp-not-nan-scan: List Proposition -> Arithmetic -> Bool
-float-hyp-not-nan-scan hyps x = case hyps of
-  [] -> False
-  p : rest ->
-    let hit = case p of
+float-hyp-not-nan-scan hyps x = any (\p -> case p of
           PCompare Equal (ACall op (AArgument a AArgumentsEnd)) (AInteger 1) ->
             (op == "#kernel.not-nan" || op == "#kernel.finite" || op == "#kernel.float-nonzero" || op == "#kernel.float-positive" || op == "#kernel.float-nonneg")
             && arithmetic-equal a x
@@ -1184,8 +1163,7 @@ float-hyp-not-nan-scan hyps x = case hyps of
             && (arithmetic-equal a x || arithmetic-equal b x)
           PNegate (PCompare Equal (ACall op (AArgument a (AArgument b AArgumentsEnd))) (AInteger 1)) ->
             op == "#kernel.fne" && (arithmetic-equal a x || arithmetic-equal b x)
-          other -> False in
-    hit || float-hyp-not-nan-scan rest x
+          other -> False) hyps
 
 float-expand-one: List Proposition -> Proposition -> List Proposition
 float-expand-one cur p = case p of
@@ -1242,29 +1220,19 @@ float-expand-one cur p = case p of
   other -> []
 
 float-expand-all: List Proposition -> List Proposition -> List Proposition
-float-expand-all cur remaining = case remaining of
-  [] -> []
-  p : rest -> float-expand-one cur p <> float-expand-all cur rest
+float-expand-all cur remaining = concat-map (\p -> float-expand-one cur p) remaining
 
 float-has-upper-bound: List Proposition -> Arithmetic -> Bool
-float-has-upper-bound hyps x = case hyps of
-  [] -> False
-  p : rest ->
-    let ok = case p of
+float-has-upper-bound hyps x = any (\p -> case p of
           PCompare Equal (ACall op (AArgument y (AArgument (AInteger _) AArgumentsEnd))) (AInteger 1) ->
             (op == "#kernel.fle" || op == "#kernel.flt") && arithmetic-equal y x
-          other -> False in
-    ok || float-has-upper-bound rest x
+          other -> False) hyps
 
 float-finite-from-bounds: List Proposition -> List Proposition -> List Proposition
-float-finite-from-bounds all remaining = case remaining of
-  [] -> []
-  p : rest ->
-    let derived = case p of
+float-finite-from-bounds all remaining = concat-map (\p -> case p of
           PCompare Equal (ACall op (AArgument (AInteger _) (AArgument x AArgumentsEnd))) (AInteger 1) | op == "#kernel.fle" || op == "#kernel.flt" ->
             if float-has-upper-bound all x then [float-pred-prop "#kernel.finite" x, float-pred-prop "#kernel.not-nan" x] else []
-          other -> [] in
-    derived <> float-finite-from-bounds all rest
+          other -> []) remaining
 
 float-lower-entails: List Proposition -> Int -> Bool -> Arithmetic -> Bool
 float-lower-entails hyps need-lo need-strict x = case hyps of
@@ -1291,31 +1259,21 @@ float-upper-entails hyps need-hi need-strict x = case hyps of
     ok || float-upper-entails rest need-hi need-strict x
 
 float-trans-entails: List Proposition -> List Proposition -> Bool -> Arithmetic -> Arithmetic -> Bool
-float-trans-entails all remaining need-strict a c = case remaining of
-  [] -> False
-  p : rest ->
-    let ok = case p of
+float-trans-entails all remaining need-strict a c = any (\p -> case p of
           PCompare Equal (ACall op1 (AArgument x (AArgument mid AArgumentsEnd))) (AInteger 1) | (op1 == "#kernel.flt" || op1 == "#kernel.fle") && arithmetic-equal x a ->
             float-trans-second all (op1 == "#kernel.flt") need-strict mid c
-          other -> False in
-    ok || float-trans-entails all rest need-strict a c
+          other -> False) remaining
 
 float-trans-second: List Proposition -> Bool -> Bool -> Arithmetic -> Arithmetic -> Bool
-float-trans-second hyps first-strict need-strict mid c = case hyps of
-  [] -> False
-  q : rest ->
-    let ok = case q of
+float-trans-second hyps first-strict need-strict mid c = any (\q -> case q of
           PCompare Equal (ACall op2 (AArgument y (AArgument z AArgumentsEnd))) (AInteger 1) | arithmetic-equal y mid && arithmetic-equal z c ->
             if op2 == "#kernel.flt" then True
             else if op2 == "#kernel.fle" then (not need-strict || first-strict)
             else False
-          other -> False in
-    ok || float-trans-second rest first-strict need-strict mid c
+          other -> False) hyps
 
 float-goal-derived: List Proposition -> List Proposition -> List Proposition
-float-goal-derived expanded goals = case goals of
-  [] -> []
-  g : rest ->
+float-goal-derived expanded goals = concat-map (\g ->
     let derived = case g of
           PCompare Equal (ACall op (AArgument a (AArgument b AArgumentsEnd))) (AInteger 1) ->
             if op == "#kernel.fle" then
@@ -1337,7 +1295,7 @@ float-goal-derived expanded goals = case goals of
               if ok-a || ok-b then [g] else []
             else []
           other -> [] in
-    derived <> float-goal-derived expanded rest
+    derived) goals
 
 prop-is-float: Proposition -> Bool
 prop-is-float p = case p of
@@ -1351,12 +1309,10 @@ prop-is-float p = case p of
   other -> False
 
 list-has-float-prop: List Proposition -> Bool
-list-has-float-prop ps = case ps of
-  [] -> False
-  p : rest -> prop-is-float p || list-has-float-prop rest
+list-has-float-prop ps = any prop-is-float ps
 
 total-core-has: String -> List String -> Bool
-total-core-has name values = case values of [] -> False; first : rest -> name == first || total-core-has name rest
+total-core-has name values = elem name values
 -- The sorts of a curried signature, in written order.
 --
 -- The accumulator is REVERSED and flipped once at the result arm. Appending

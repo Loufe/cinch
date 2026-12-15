@@ -8,6 +8,7 @@ import cinch/index
 import cinch/proof
 import cinch/nominal (interface-global)
 import cinch/document
+import data/list (all, find, lookup, nth)
 import data/nat (nat-from-int, nat-to-int)
 import text/show (int-to-string)
 import text/lex (Span)
@@ -36,7 +37,7 @@ field name doc = case doc of JObj key value rest -> if name == key then value el
 formal: Nat -> Arithmetic
 formal slot = AVariable (string-concat "#guarded-argument:" (int-to-string (nat-to-int slot)))
 bound-slot: Nat -> List (Nat, Nat) -> Option Nat
-bound-slot id scope = case scope of [] -> None; (key, slot) : rest -> if id == key then Some slot else bound-slot id rest
+bound-slot id scope = lookup id scope
 predicate-index: List (Nat, Nat) -> UType -> Option Arithmetic
 predicate-index scope value = case value of
   UBound id name kind -> (case (value-carrier kind, bound-slot id scope) of (Some carrier, Some slot) -> if nat-type carrier then Some (formal slot) else None; other -> None)
@@ -108,31 +109,29 @@ guarded-equal: GuardedBinding -> GuardedBinding -> Bool
 guarded-equal a b = guarded-matches (a.name) "external" (a.scheme) b && a.native == b.native
   && (case (a, b) of (GuardedBinding n native sc count body, GuardedBinding m other ty size term) -> count == size && expression-equal body term)
 guarded-binding: String -> List GuardedBinding -> Option GuardedBinding
-guarded-binding name bindings = case bindings of [] -> None; first : rest -> if name == first.name then Some first else guarded-binding name rest
+guarded-binding name bindings = find (\b -> name == b.name) bindings
 distinct: GuardedBinding -> List GuardedBinding -> Bool
-distinct binding rest = case rest of [] -> True; first : more -> binding.name /= first.name && binding.native /= first.native && distinct binding more
+distinct binding rest = all (not-same-binding binding) rest
+not-same-binding: GuardedBinding -> GuardedBinding -> Bool
+not-same-binding binding first = binding.name /= first.name && binding.native /= first.native
 guarded-bindings-closed: List GuardedBinding -> Bool
 guarded-bindings-closed bindings = case bindings of [] -> True; first : rest -> distinct first rest && guarded-bindings-closed rest
-argument: Nat -> List UType -> Option UType
-argument slot values = case values of [] -> None; first : rest -> if slot == 0 then Some first else argument (slot - 1) rest
 expression-index: GuardedExpr -> List UType -> Option UType
 expression-index term values = case term of
-  GuardedArgument slot -> argument slot values
+  GuardedArgument slot -> nth slot values
   GuardedSubtract first second -> (case (expression-index first values, expression-index second values) of
     (Some a, Some b) -> let out = UIndexMath "-" a b in if typed-index-admissible out then Some out else None
     other -> None)
 arguments-valid: List UType -> Bool
-arguments-valid values = case values of [] -> True; first : rest -> typed-index-admissible first && (case value-carrier (type-kind first) of Some carrier -> nat-type carrier; None -> False) && arguments-valid rest
+arguments-valid values = all (\first -> typed-index-admissible first && (case value-carrier (type-kind first) of Some carrier -> nat-type carrier; None -> False)) values
 guarded-index: GuardedBinding -> List UType -> Option UType
 guarded-index binding values = if list-length values /= binding.arity || not (arguments-valid values) then None else case binding of GuardedBinding name native sc count body -> expression-index body values
 
 -- Mathematical readings are proof data, not Nat type-level expressions.
 -- Core supplies only checked Nat arguments after validating the call.
-reading-argument: Nat -> List Arithmetic -> Option Arithmetic
-reading-argument slot values = case values of [] -> None; first : rest -> if slot == 0 then Some first else reading-argument (slot - 1) rest
 expression-reading: GuardedExpr -> List Arithmetic -> Option Arithmetic
 expression-reading term values = case term of
-  GuardedArgument slot -> reading-argument slot values
+  GuardedArgument slot -> nth slot values
   GuardedSubtract first second -> (case (expression-reading first values, expression-reading second values) of
     (Some a, Some b) -> Some (AMinus a b)
     other -> None)

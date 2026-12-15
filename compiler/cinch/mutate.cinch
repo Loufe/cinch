@@ -21,9 +21,9 @@ import cinch/temporal-mc/types (McContext, MkMcContext, McValue, McInt, McBool, 
 import cinch/temporal-mc/eval (mc-eval-def)
 import data/char (char-code, char-from-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (reverse)
+import data/list (reverse, elem, list-length, any, find, concat-map, map, filter-map)
 import data/nat (nat-to-int)
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, maybe)
 import data/result (Result, Ok, Err)
 import data/string (string-concat, string-concat-all, string-length, string-slice, string-from-bytes, unpack, pack)
 import text/lex (Span)
@@ -76,20 +76,13 @@ short-name-last segs fallback = case segs of
   _ : rest -> short-name-last rest fallback
 
 has-str: String -> List String -> Bool
-has-str wanted xs = case xs of
-  [] -> False
-  x : rest -> x == wanted || has-str wanted rest
+has-str wanted xs = elem wanted xs
 
 join-diags-text: List Diagnostic -> String
 join-diags-text ds = case ds of
   [] -> ""
   [d] -> d.message
   d : rest -> d.message <> "\n" <> join-diags-text rest
-
-list-len: forall a. List a -> Nat
-list-len xs = case xs of
-  [] -> 0
-  _ : rest -> 1 + list-len rest
 
 -- Quick scan to avoid extra work when a program has no #[compile_fail] or #[check_mutations].
 module-has-cf-or-mut: List Decl -> Bool
@@ -100,9 +93,7 @@ module-has-cf-or-mut ds = case ds of
   _ : rest -> module-has-cf-or-mut rest
 
 modules-have-cf-or-mut: List Module -> Bool
-modules-have-cf-or-mut ms = case ms of
-  [] -> False
-  m : rest -> module-has-cf-or-mut (module-decls m) || modules-have-cf-or-mut rest
+modules-have-cf-or-mut ms = any (\m -> module-has-cf-or-mut (module-decls m)) ms
 
 has-any-compile-fail-or-mutation-attr: Program -> Bool
 has-any-compile-fail-or-mutation-attr prog = modules-have-cf-or-mut prog.modules
@@ -551,20 +542,13 @@ mutant-clauses: GeneratedMutant -> List (List Pat, Expr)
 mutant-clauses m = case m of MkGeneratedMutant i mn fn mu d cs -> cs
 
 find-checked-definition: String -> List CoreDefinition -> Option CoreDefinition
-find-checked-definition name definitions = case definitions of
-  [] -> None
-  definition : rest -> if definition.name == name then Some definition else find-checked-definition name rest
+find-checked-definition name definitions = find (\definition -> definition.name == name) definitions
 
 find-fn-clauses-decls: String -> List Decl -> List (List Pat, Expr)
-find-fn-clauses-decls fname ds = case ds of
-  [] -> []
-  (DFun _ name cs) : rest -> if name == fname then cs <> find-fn-clauses-decls fname rest else find-fn-clauses-decls fname rest
-  _ : rest -> find-fn-clauses-decls fname rest
+find-fn-clauses-decls fname ds = concat-map (\d -> case d of DFun _ name cs -> (if name == fname then cs else []); other -> []) ds
 
 find-fn-clauses: String -> String -> List Module -> List (List Pat, Expr)
-find-fn-clauses mname fname ms = case ms of
-  [] -> []
-  m : rest -> if m.name == mname then find-fn-clauses-decls fname (module-decls m) else find-fn-clauses mname fname rest
+find-fn-clauses mname fname ms = maybe [] (\m -> find-fn-clauses-decls fname (module-decls m)) (find (\m -> m.name == mname) ms)
 
 mutation-selectors: List String -> List String
 mutation-selectors selected = case selected of
@@ -686,15 +670,12 @@ is-bv-scalar-type ty = case ty of
   other -> False
 
 find-fn-sig-decls: String -> List Decl -> Option (Span, TypeExpr)
-find-fn-sig-decls fname ds = case ds of
-  [] -> None
-  (DSig sp name ty) : rest -> if name == fname then Some (sp, ty) else find-fn-sig-decls fname rest
-  _ : rest -> find-fn-sig-decls fname rest
+find-fn-sig-decls fname ds = case find (\d -> case d of DSig sp name ty -> name == fname; other -> False) ds of
+  Some (DSig sp name ty) -> Some (sp, ty)
+  other -> None
 
 find-fn-sig: String -> String -> List Module -> Option (Span, TypeExpr)
-find-fn-sig mname fname ms = case ms of
-  [] -> None
-  m : rest -> if m.name == mname then find-fn-sig-decls fname (module-decls m) else find-fn-sig mname fname rest
+find-fn-sig mname fname ms = maybe None (\m -> find-fn-sig-decls fname (module-decls m)) (find (\m -> m.name == mname) ms)
 
 #[diverges]
 make-param-names: Nat -> Nat -> List String
@@ -743,7 +724,7 @@ build-bv-equiv-program clean-prog m =
       Some (ptys, _) ->
         let mut-name = fname <> "__cinch_mut_probe" in
         let proof-name = "__cinch_equiv_probe_" <> nat-to-string (mutant-id m) in
-        let pnames = make-param-names 0 (list-len ptys) in
+        let pnames = make-param-names 0 (list-length ptys) in
         let lhs = make-type-call sp fname pnames in
         let rhs = make-type-call sp mut-name pnames in
         let eq-ty = TInfix sp "==" lhs rhs in
@@ -820,24 +801,19 @@ check-one-mutant-verify clean-prog check-fn m =
           MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "survived" "passed all compile-time checks"
 
 check-mutants-verify-list: Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> List GeneratedMutant -> List MutantVerdict
-check-mutants-verify-list clean-prog check-fn ms = case ms of
-  [] -> []
-  m : rest -> check-one-mutant-verify clean-prog check-fn m : check-mutants-verify-list clean-prog check-fn rest
+check-mutants-verify-list clean-prog check-fn ms = map (check-one-mutant-verify clean-prog check-fn) ms
 
 find-entry-span: String -> String -> List MutationEntry -> Span
-find-entry-span mname fname entries = case entries of
-  [] -> zero-span
-  e : rest -> if mut-entry-module e == mname && mut-entry-fn e == fname then mut-entry-span e else find-entry-span mname fname rest
+find-entry-span mname fname entries = case find (\e -> mut-entry-module e == mname && mut-entry-fn e == fname) entries of
+  Some e -> mut-entry-span e
+  None -> zero-span
 
 survivor-diagnostics: List MutationEntry -> List MutantVerdict -> List Diagnostic
-survivor-diagnostics entries vs = case vs of
-  [] -> []
-  v : rest ->
-    let more = survivor-diagnostics entries rest in
-    if verdict-status v /= "killed" && verdict-status v /= "equivalent" then
-      let sp = find-entry-span (verdict-module v) (verdict-fn v) entries in
-      (mut-diag sp ("`#[check_mutations]` surviving non-equivalent mutant #" <> nat-to-string (verdict-id v) <> " in `" <> verdict-fn v <> "` [" <> short-name (defining-identity (verdict-mutator v)) <> "] " <> verdict-desc v)) : more
-    else more
+survivor-diagnostics entries vs = filter-map (\v ->
+  if verdict-status v /= "killed" && verdict-status v /= "equivalent" then
+    let sp = find-entry-span (verdict-module v) (verdict-fn v) entries in
+    Some (mut-diag sp ("`#[check_mutations]` surviving non-equivalent mutant #" <> nat-to-string (verdict-id v) <> " in `" <> verdict-fn v <> "` [" <> short-name (defining-identity (verdict-mutator v)) <> "] " <> verdict-desc v))
+  else None) vs
 
 -- Run compile-time mutation checking for every `#[check_mutations]` function in `clean-prog`.
 check-program-mutations: Program -> CheckedProgram -> (Program -> Result (List Diagnostic) CheckedProgram) -> Result (List Diagnostic) Unit
@@ -931,7 +907,7 @@ verdicts-to-json vs = case vs of
 
 render-mutation-json: List MutantVerdict -> String
 render-mutation-json vs =
-  let total = list-len vs in
+  let total = list-length vs in
   let killed = count-killed-verdicts vs in
   let survived = count-survived-verdicts vs in
   let equiv = count-equiv-verdicts vs in
@@ -961,7 +937,7 @@ render-verdict-lines vs = case vs of
 
 render-mutation-human: List MutantVerdict -> String
 render-mutation-human vs =
-  let total = list-len vs in
+  let total = list-length vs in
   let killed = count-killed-verdicts vs in
   let survived = count-survived-verdicts vs in
   let equiv = count-equiv-verdicts vs in

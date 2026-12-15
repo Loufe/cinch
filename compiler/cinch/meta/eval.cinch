@@ -8,7 +8,7 @@ import data/bool (not)
 import data/char (char-code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int
-import data/list (List, Nil, Cons, map, reverse)
+import data/list (List, Nil, Cons, map, reverse, any, find)
 import data/nat (checked-nat-to-i64, nat-from-i64, nat-from-int, nat-to-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
@@ -861,23 +861,23 @@ attr-matches-key v key = case v of
   _ -> False
 
 attr-flag-matches: String -> List MetaVal -> String -> Bool
-attr-flag-matches aname args key = case args of
-  [] -> False
-  MVCon c [MVString flag] : rest | last-qual-seg c == "AttrFlag" ->
-    (aname <> "-" <> flag == key) || attr-flag-matches aname rest key
-  _ : rest -> attr-flag-matches aname rest key
+attr-flag-matches aname args key = any (attr-flag-matches-one aname key) args
+
+attr-flag-matches-one: String -> String -> MetaVal -> Bool
+attr-flag-matches-one aname key v = case v of
+  MVCon c [MVString flag] | last-qual-seg c == "AttrFlag" -> aname <> "-" <> flag == key
+  _ -> False
 
 any-attr-matches: List MetaVal -> String -> Bool
-any-attr-matches attrs key = case attrs of
-  [] -> False
-  a : rest -> attr-matches-key a key || any-attr-matches rest key
+any-attr-matches attrs key = any (\a -> attr-matches-key a key) attrs
 
 has-attr-for-symbol: String -> String -> List (List (String, MetaVal)) -> Bool
-has-attr-for-symbol tgt key rows = case rows of
-  [] -> False
-  row : rest ->
-    let rtgt = case meta-val-field "target" row of Some x -> meta-val-render x; None -> "" in
-    (rtgt == tgt && attr-matches-key (MVRecord row) key) || has-attr-for-symbol tgt key rest
+has-attr-for-symbol tgt key rows = any (row-has-attr-for-symbol tgt key) rows
+
+row-has-attr-for-symbol: String -> String -> List (String, MetaVal) -> Bool
+row-has-attr-for-symbol tgt key row =
+  let rtgt = case meta-val-field "target" row of Some x -> meta-val-render x; None -> "" in
+  rtgt == tgt && attr-matches-key (MVRecord row) key
 
 find-attr-keyed: List MetaVal -> String -> String -> MetaVal
 find-attr-keyed attrs aname key = case attrs of
@@ -893,11 +893,14 @@ find-attr-keyed attrs aname key = case attrs of
   _ : rest -> find-attr-keyed rest aname key
 
 find-keyed-arg: List MetaVal -> String -> Option MetaVal
-find-keyed-arg args key = case args of
-  [] -> None
-  MVCon c [MVString k, v] : rest | last-qual-seg c == "AttrKeyed" ->
-    if k == key then Some v else find-keyed-arg rest key
-  _ : rest -> find-keyed-arg rest key
+find-keyed-arg args key = case find (keyed-arg-matches key) args of
+  Some (MVCon _ [_, v]) -> Some v
+  _ -> None
+
+keyed-arg-matches: String -> MetaVal -> Bool
+keyed-arg-matches key v = case v of
+  MVCon c [MVString k, _] | last-qual-seg c == "AttrKeyed" -> k == key
+  _ -> False
 
 make-diag-row: String -> MetaVal -> MetaVal -> MetaVal -> MetaVal
 make-diag-row sev code sp msg =

@@ -17,11 +17,11 @@ data Plan
 field-list: CorePattern -> List CorePattern
 field-list fields = case fields of CPField sp first rest -> first : (field-list rest); other -> []
 field-spine: Span -> List CorePattern -> CorePattern
-field-spine sp fields = case fields of [] -> CPDone sp; first : rest -> CPField sp first (field-spine sp rest)
+field-spine sp fields = foldr (CPField sp) (CPDone sp) fields
 runtime-patterns: List CorePattern -> List CorePattern
-runtime-patterns patterns = case patterns of [] -> []; p : rest -> if erased-pattern p then runtime-patterns rest else p : (runtime-patterns rest)
+runtime-patterns patterns = filter (\p -> not (erased-pattern p)) patterns
 arrow: List UType -> UType -> UType
-arrow fields result = case fields of [] -> result; ty : rest -> UFun ty (arrow rest result)
+arrow fields result = foldr UFun result fields
 apply-words: Span -> CoreTerm -> List CoreTerm -> CoreTerm
 apply-words sp fn values = case (core-type fn, values) of
   (UFun domain result, value : rest) -> apply-words sp (CApply sp result fn value) rest
@@ -64,9 +64,7 @@ record-patterns lookup slots patterns plan = case (slots, patterns) of
       (ps, next) -> case record-patterns lookup more rest next of (tail, end) -> (ps <> tail, end))
   other -> ([], Invalid)
 needs-unpacked-patterns: (String -> Option (List RecordSlot)) -> List CorePattern -> Bool
-needs-unpacked-patterns lookup patterns = case patterns of
-  [] -> False
-  p : rest -> needs-unpacked-pattern lookup p || needs-unpacked-patterns lookup rest
+needs-unpacked-patterns lookup patterns = any (needs-unpacked-pattern lookup) patterns
 needs-unpacked-pattern: (String -> Option (List RecordSlot)) -> CorePattern -> Bool
 needs-unpacked-pattern lookup pat = case pat of
   CPAs sp ty id name inner -> needs-unpacked-pattern lookup inner
@@ -92,9 +90,7 @@ lower-patterns lookup patterns plan = case patterns of
   first : rest -> (case lower-pattern lookup first plan of
     (p, next) -> case lower-patterns lookup rest next of (more, end) -> (p : more, end))
 rebuild: (Nat -> CoreTerm -> Bool) -> List (Span, Nat, String, CoreTerm) -> CoreTerm -> CoreTerm
-rebuild used bindings body = case bindings of
-  [] -> body
-  (sp, id, name, rhs) : rest -> rebuild used rest (if used id body then CLet sp (core-type body) id name (mono (core-type rhs)) rhs body else body)
+rebuild used bindings body = foldl (\acc (sp, id, name, rhs) -> if used id acc then CLet sp (core-type acc) id name (mono (core-type rhs)) rhs acc else acc) body bindings
 lower-unpacked-patterns: (Nat -> CoreTerm -> Bool) -> (String -> Option (List RecordSlot)) -> List CorePattern -> CoreTerm -> Nat -> Option (List CorePattern, CoreTerm)
 lower-unpacked-patterns used lookup patterns body next = case lower-patterns lookup patterns (Plan next []) of
   (ps, Plan end bindings) -> Some (ps, rebuild used bindings body)
@@ -108,6 +104,4 @@ lower-unpacked-patterns-with-source trace used lookup patterns body next = case 
     Some (physical, rebuilt, source-emission-unpack patterns body physical rebuilt next end (unpack-source-bindings bindings) trace)
   other -> None
 unpack-source-bindings: List (Span, Nat, String, CoreTerm) -> List (Nat, CoreTerm)
-unpack-source-bindings bindings = case bindings of
-  [] -> []
-  (span, id, name, value) : rest -> (id, value) : unpack-source-bindings rest
+unpack-source-bindings bindings = map (\(span, id, name, value) -> (id, value)) bindings

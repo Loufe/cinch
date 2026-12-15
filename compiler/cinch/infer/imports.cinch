@@ -46,7 +46,9 @@ import cinch/elaboration (MkRefinedLocal)
 import cinch/elaboration (MkValueBinding, MutationState)
 import cinch/elaboration (PromotedCtorInfo, PromotedDataKind, SourceMethod)
 import cinch/elaboration (checked-role, checked-scheme)
-import cinch/elaboration (family-ctors, has)
+import cinch/elaboration (family-ctors)
+import data/list (elem, filter, filter-map, foldr, map)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (portable-default-global)
 import cinch/elaboration (primitive-type, same-type)
@@ -378,7 +380,7 @@ reify-ordinary-argument sp env term st = case term of
         None -> bad sp "invalid character argument literal" st)
     else bad sp "character argument needs a character carrier" st
   CPrimitive source ty op (CArgument a first (CArgument b second (CArgumentsEnd end))) ->
-    if has op ["+", "-", "*"] && math-carrier (normalize st ty) then
+    if elem op ["+", "-", "*"] && math-carrier (normalize st ty) then
       (case reify-argument sp env first st of
         (left, sl) -> case reify-argument sp env second sl of
           (right, sr) -> let sorted = unify-kind sp (type-kind right) (value-kind ty) (unify-kind sp (type-kind left) (value-kind ty) sr) in
@@ -464,11 +466,9 @@ term-annotation-parameters params = case params of
     KProp -> False
     other -> term-annotation-parameters rest
 unbound-annotation-regions: List (String, UType) -> List String -> List String
-unbound-annotation-regions locals regions = case regions of
-  [] -> []
-  name : rest -> case lookup-type-local name locals of
-    Some local -> unbound-annotation-regions locals rest
-    None -> name : (unbound-annotation-regions locals rest)
+unbound-annotation-regions locals regions = filter (\name -> case lookup-type-local name locals of
+    Some local -> False
+    None -> True) regions
 -- | Validate every instantiation under fresh rigids before choosing concrete annotation types.
 annotation-substitution: List (Nat, UType) -> List (Nat, UType) -> List (Nat, UType)
 annotation-substitution rigids actuals = case (rigids, actuals) of
@@ -543,7 +543,7 @@ positive kinds definitions group ty = case ty of
     (case deferral-parts ty of
       Some (row, result) -> not (occurs-group group row) && positive kinds definitions group result
       None -> (case root-name ty of
-        Some name -> if has name group then positive-arguments group ty
+        Some name -> if elem name group then positive-arguments group ty
           else (case certified-array-payload kinds ty of Some element -> positive kinds definitions group element; None -> nested-positive definitions (\t -> positive kinds definitions group t) (occurs-group group) ty)
         None -> False))
     else True
@@ -575,18 +575,16 @@ source-method name methods = case methods of
 term-error: Span -> String -> Store -> (CoreTerm, Store)
 term-error sp message st = (CError sp, add-error sp message st)
 actual-types: List (Nat, UType) -> List UType
-actual-types pairs = case pairs of [] -> []; (id, ty) : rest -> ty : (actual-types rest)
+actual-types pairs = map (\pair -> case pair of (id, ty) -> ty) pairs
 -- A provider is selected by its lexical dictionary. The use itself goes
 -- through the ordinary checked method projection and dictionary search.
 provider-owners: List CoreGiven -> List String
-provider-owners givens = case givens of
-  [] -> []
-  given : rest -> let more = provider-owners rest in
-    (case root-name (given.ty) of
-      Some owner -> (case export-global owner of
-        Ok public -> if has public sequencing-providers then public : more else more
-        Err error -> more)
-      None -> more)
+provider-owners givens = filter-map (\given -> case given of
+    CoreGiven s symbol ty -> case root-name ty of
+      Some owner -> case export-global owner of
+        Ok public -> if elem public sequencing-providers then Some public else None
+        Err error -> None
+      None -> None) givens
 select-provider: List CoreGiven -> Result String String
 select-provider givens = case provider-owners givens of
   [] -> Ok "effect/sequencing.DirectSequencing"
@@ -660,11 +658,9 @@ opened-locals qs pairs = case qs of
   q : rest -> case mapped-local (q.id) pairs of Some ty -> (q.name, ty) : (opened-locals rest pairs); None -> opened-locals rest pairs
 
 pair-types: List (Nat, UType) -> List UType
-pair-types pairs = case pairs of [] -> []; (id, ty) : rest -> ty : (pair-types rest)
+pair-types pairs = map (\pair -> case pair of (id, ty) -> ty) pairs
 rigid-ids: List (Nat, UType) -> List Nat
-rigid-ids pairs = case pairs of
-  [] -> []
-  (id, ty) : rest -> case ty of URigid key name level kind -> key : (rigid-ids rest); other -> rigid-ids rest
+rigid-ids pairs = filter-map (\pair -> case pair of (id, ty) -> case ty of URigid key name level kind -> Some key; other -> None) pairs
 bind-qual-givens: Span -> List (String, Kind) -> List Requirement -> List CheckedBinding -> Store -> (List CoreGiven, List CheckedBinding, Store)
 bind-qual-givens sp classes reqs env st = case reqs of
   [] -> ([], env, st)
@@ -833,12 +829,12 @@ arrow-parts sp ty st = case arrow-shape (normalize st ty) of
       (b, sb) -> case fresh-meta KRow sb of
         (row, sr) -> (a, row, b, unify sp ty (UFunEff a row b) sr)
 source-operation-names: List CoreOperation -> List String
-source-operation-names operations = case operations of [] -> []; first : rest -> (first.operation-name) : (source-operation-names rest)
+source-operation-names operations = map (\o -> case o of CoreOperation s operation-name operation-slot operation-scheme operation-multishot -> operation-name) operations
 source-handler-shape: Span -> List String -> List String -> Expr -> Store -> Store
 source-handler-shape sp wanted seen clauses st = case clauses of
   EHandlerEnd at -> if list-length seen == list-length wanted then st else add-error sp "handler is missing a declared operation or return clause" st
   EHandlerClause at name pats continuation body rest ->
-    let checked = if has name seen then add-error at ("duplicate handler clause for operation " <> diagnostic-member-name name) st else if has name wanted then st else add-error at ("handler operation belongs to a different effect: " <> diagnostic-member-name name) st in
+    let checked = if elem name seen then add-error at ("duplicate handler clause for operation " <> diagnostic-member-name name) st else if elem name wanted then st else add-error at ("handler operation belongs to a different effect: " <> diagnostic-member-name name) st in
     source-handler-shape sp wanted (name : seen) rest (if name == "return" then
       (case (pats, continuation) of ([p], None) -> checked; other -> add-error at "handler return needs exactly one pattern and no resumption" checked)
       else checked)
@@ -933,7 +929,7 @@ duplicate-names-with: (String -> String) -> Span -> List String -> List String -
 duplicate-names-with message sp names seen st = case names of
   [] -> st
   name : rest -> duplicate-names-with message sp rest (name : seen)
-    (if has name seen then add-error sp (message name) st else st)
+    (if elem name seen then add-error sp (message name) st else st)
 bind-proof-pattern: TypeContext -> List CheckedBinding -> List (String, UType) -> Pat -> UType -> Store -> (List CheckedBinding, CorePattern, Store)
 bind-proof-pattern kinds env locals pattern predicate st = case pattern of
   PWild sp -> (case fresh-id st of (id, fresh) -> ((MkErasedBinding (string-concat "#wildcard-proof." (nat-to-string id)) predicate id sp None) : env, CPProof sp predicate id "_", fresh))
@@ -1037,7 +1033,7 @@ gadt-pre-match raw-a raw-b st =
 null-bound-in: UType -> Bool
 null-bound-in ty = case type-free-bound ty of [] -> True; other -> False
 contains-nat-id: Nat -> List Nat -> Bool
-contains-nat-id wanted ids = case ids of [] -> False; x : rest -> x == wanted || contains-nat-id wanted rest
+contains-nat-id wanted ids = elem wanted ids
 gadt-is-meta: UType -> Bool
 gadt-is-meta t = case t of
   UMeta _ _ -> True
@@ -1100,7 +1096,7 @@ bind-pattern-refined classes kinds families env locals pat expected st = case pa
       (bound, pattern, refs, ss) -> (bound, CPAs s expected id name pattern, refs, ss)
   PAnn s inner annotation -> case convert False kinds (value-locals env locals) annotation st of
     (ty, sa) -> bind-pattern-refined classes kinds families env locals inner expected (unify s expected ty (expect-type s ty sa))
-  PLitInt s text | (case normalize st expected of UCon name KType -> has name ["F32", "F64"]; other -> False) -> (env, CPWild s UError, [], add-error s "floats have no Eq instance for literal patterns" st)
+  PLitInt s text | (case normalize st expected of UCon name KType -> elem name ["F32", "F64"]; other -> False) -> (env, CPWild s UError, [], add-error s "floats have no Eq instance for literal patterns" st)
   PLitInt s text -> let actual = normalize st expected in
     let carrier = if integer-carrier actual || wide-carrier actual || (case actual of UMeta id KType -> True; other -> False) then expected else primitive-type "Int" in
     case checked-literal s carrier text (unify s expected carrier st) of
@@ -1266,7 +1262,7 @@ source-equation-method description member = case source-method member (descripti
   Some method -> class-method-equation method
   None -> None
 record-labels: List (String, TypeExpr) -> List String
-record-labels fields = case fields of [] -> []; (name, ty) : rest -> name : (record-labels rest)
+record-labels fields = map (\pair -> case pair of (name, ty) -> name) fields
 record-shape: Decl -> Option RecordShape
 record-shape declaration = case declaration of
   DRecord sp name params fields -> Some (RecordShape name (record-labels fields) None)
@@ -1308,7 +1304,7 @@ observation-domains labels syntax = case (labels, syntax) of
 record-context-names: Json -> List String
 record-context-names names = case names of JArr (JStr name) rest -> name : (record-context-names rest); other -> []
 introduce-facts: List Proposition -> List CheckedBinding -> List CheckedBinding
-introduce-facts facts env = case facts of [] -> env; p : rest -> (MkProofBinding zero None p) : (introduce-facts rest env)
+introduce-facts facts env = foldr (\p acc -> (MkProofBinding zero None p) : acc) env facts
 env-inventory: List CheckedBinding -> InstanceInventory
 env-inventory env = case env of
   [] -> InstanceInventory [] [] []

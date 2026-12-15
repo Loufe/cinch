@@ -10,7 +10,9 @@ import cinch/promote (PromotedFn)
 import cinch/builtin (array-type-name)
 import cinch/export-type (export-global)
 import cinch/nominal (interface-global, global-data-core-option, global-data-core-some, global-data-core-none)
+import data/list (map, reverse, list-length, elem, find, lookup, any, foldl, foldr, zip-with)
 import data/nat (nat-to-int)
+import data/option (map-option)
 import text/show (int-to-string)
 import text/lex (Span)
 import algebra/semigroup
@@ -40,32 +42,16 @@ nat-str: Nat -> String
 nat-str n = int-to-string (nat-to-int n)
 
 has-nat: Nat -> List Nat -> Bool
-has-nat x xs = case xs of
-  [] -> False
-  h : t -> x == h || has-nat x t
-
-has-str: String -> List String -> Bool
-has-str x xs = case xs of
-  [] -> False
-  h : t -> x == h || has-str x t
+has-nat x xs = elem x xs
 
 list-len: forall a. List a -> Nat
-list-len xs = case xs of
-  [] -> 0
-  _ : t -> 1 + list-len t
-
-list-rev-go: forall a. List a -> List a -> List a
-list-rev-go xs acc = case xs of
-  [] -> acc
-  h : t -> list-rev-go t (h : acc)
+list-len xs = list-length xs
 
 list-rev: forall a. List a -> List a
-list-rev xs = list-rev-go xs []
+list-rev xs = reverse xs
 
 list-map: forall a b. (a -> b) -> List a -> List b
-list-map f xs = case xs of
-  [] -> []
-  h : t -> (f h) : (list-map f t)
+list-map f xs = map f xs
 
 -- ---------------------------------------------------------------------------
 -- Standard Core types and symbol names
@@ -157,9 +143,7 @@ mk-tuple sp ts = case ts of
   other -> CTuple sp (ty-tuple-of (list-map core-type ts)) (terms-to-cargs sp ts)
 
 terms-to-cargs: Span -> List CoreTerm -> CoreTerm
-terms-to-cargs sp ts = case ts of
-  [] -> CArgumentsEnd sp
-  h : t -> CArgument sp h (terms-to-cargs sp t)
+terms-to-cargs sp ts = foldr (\h acc -> CArgument sp h acc) (CArgumentsEnd sp) ts
 
 cargs-to-terms: CoreTerm -> List CoreTerm
 cargs-to-terms args = case args of
@@ -174,9 +158,7 @@ cpfields-to-pats fs = case fs of
   other -> []
 
 pats-to-cpfields: Span -> List CorePattern -> CorePattern
-pats-to-cpfields sp ps = case ps of
-  [] -> CPDone sp
-  h : t -> CPField sp h (pats-to-cpfields sp t)
+pats-to-cpfields sp ps = foldr (\h acc -> CPField sp h acc) (CPDone sp) ps
 
 mk-none: Span -> UType -> CoreTerm
 mk-none sp elem = CUse sp (ty-option elem) global-data-core-none "constructor" [elem]
@@ -381,20 +363,14 @@ state-lookup-memo key st = case st of
   AdState _ _ memo source alpha origin -> lookup-memo-list key memo
 
 lookup-memo-list: String -> List (String, String, UType) -> Option (String, UType)
-lookup-memo-list key xs = case xs of
-  [] -> None
-  (k, n, t) : rest -> if key == k then Some (n, t) else lookup-memo-list key rest
+lookup-memo-list key xs = map-option (\(_, n, t) -> (n, t)) (find (\(k, _, _) -> key == k) xs)
 
 -- Look up data declarations and definitions
 find-data: String -> List CoreData -> Option CoreData
-find-data name ds = case ds of
-  [] -> None
-  d : rest -> if core-data-name d == name then Some d else find-data name rest
+find-data name ds = find (\d -> core-data-name d == name) ds
 
 find-def: String -> List CoreDefinition -> Option CoreDefinition
-find-def name ds = case ds of
-  [] -> None
-  d : rest -> if d.name == name then Some d else find-def name rest
+find-def name ds = find (\d -> d.name == name) ds
 
 #[diverges]
 reduce-ad-type: AdCtx -> UType -> UType
@@ -408,9 +384,7 @@ reduce-ad-type ctx raw =
       None -> other
 
 quant-pairs: List Quant -> List UType -> List (Nat, UType)
-quant-pairs qs actuals = case (qs, actuals) of
-  (q : qr, a : ar) -> (q.id, a) : (quant-pairs qr ar)
-  other -> []
+quant-pairs qs actuals = zip-with (\q a -> (q.id, a)) qs actuals
 
 #[diverges]
 ad-types-of-list: AdCtx -> List UType -> List AdType
@@ -526,30 +500,23 @@ term-mentions-ad term = case term of
 
 #[diverges]
 terms-mention-ad: List CoreTerm -> Bool
-terms-mention-ad ts = case ts of
-  [] -> False
-  h : t -> term-mentions-ad h || terms-mention-ad t
+terms-mention-ad ts = any term-mentions-ad ts
 
 clauses-mention-ad: List CoreClause -> Bool
-clauses-mention-ad cs = case cs of
-  [] -> False
-  (CoreClause _ _ body) : rest -> term-mentions-ad body || clauses-mention-ad rest
+clauses-mention-ad cs = any (\(CoreClause _ _ body) -> term-mentions-ad body) cs
 
 defs-mention-ad: List CoreDefinition -> Bool
-defs-mention-ad ds = case ds of
-  [] -> False
-  d : rest ->
-    if is-ad-wrapper-name (d.name) then defs-mention-ad rest
-    else clauses-mention-ad (d.clauses) || defs-mention-ad rest
+defs-mention-ad ds = any def-mentions-ad ds
+
+def-mentions-ad: CoreDefinition -> Bool
+def-mentions-ad d = not (is-ad-wrapper-name (d.name)) && clauses-mention-ad (d.clauses)
 
 -- ---------------------------------------------------------------------------
 -- Alpha-renaming & definition instantiation for clean inlining
 -- ---------------------------------------------------------------------------
 
 lookup-nat-map: Nat -> List (Nat, Nat) -> Option Nat
-lookup-nat-map k xs = case xs of
-  [] -> None
-  (a, b) : rest -> if k == a then Some b else lookup-nat-map k rest
+lookup-nat-map k xs = lookup k xs
 
 alpha-pat: List (Nat, Nat) -> CorePattern -> AdState -> (CorePattern, List (Nat, Nat), AdState)
 alpha-pat env pat st = case pat of
@@ -803,9 +770,7 @@ def-is-recursive: CoreDefinition -> Bool
 def-is-recursive def = clauses-call-name (def.name) (def.clauses)
 
 clauses-call-name: String -> List CoreClause -> Bool
-clauses-call-name nm cs = case cs of
-  [] -> False
-  (CoreClause _ _ body) : rest -> term-calls-name nm body || clauses-call-name nm rest
+clauses-call-name nm cs = any (\(CoreClause _ _ body) -> term-calls-name nm body) cs
 
 #[diverges]
 term-calls-name: String -> CoreTerm -> Bool
@@ -816,9 +781,7 @@ term-calls-name nm term = case term of
 
 #[diverges]
 terms-call-name: String -> List CoreTerm -> Bool
-terms-call-name nm ts = case ts of
-  [] -> False
-  h : t -> term-calls-name nm h || terms-call-name nm t
+terms-call-name nm ts = any (term-calls-name nm) ts
 
 -- ---------------------------------------------------------------------------
 -- Free local IDs and pattern local IDs
@@ -849,17 +812,13 @@ free-locals-in bound term acc = case term of
 
 #[diverges]
 free-locals-list: List Nat -> List CoreTerm -> List Nat -> List Nat
-free-locals-list bound ts acc = case ts of
-  [] -> acc
-  h : t -> free-locals-list bound t (free-locals-in bound h acc)
+free-locals-list bound ts acc = foldl (\a h -> free-locals-in bound h a) acc ts
 
 term-uses-any-id: List Nat -> CoreTerm -> Bool
 term-uses-any-id ids term = any-nat-in ids (free-locals-in [] term [])
 
 any-nat-in: List Nat -> List Nat -> Bool
-any-nat-in needles haystack = case needles of
-  [] -> False
-  h : t -> has-nat h haystack || any-nat-in t haystack
+any-nat-in needles haystack = any (\h -> has-nat h haystack) needles
 
 -- ---------------------------------------------------------------------------
 -- Tangent algebra: ad-zero and ad-add on typed Core
@@ -1059,15 +1018,10 @@ data JvpBinding = {
 
 }
 jvp-lookup: Nat -> List JvpBinding -> Option JvpBinding
-jvp-lookup id env = case env of
-  [] -> None
-  b : rest -> case b of
-    JvpBinding pid _ _ _ -> if pid == id then Some b else jvp-lookup id rest
+jvp-lookup id env = find (\b -> case b of JvpBinding pid _ _ _ -> pid == id) env
 
 jvp-active-ids: List JvpBinding -> List Nat
-jvp-active-ids env = case env of
-  [] -> []
-  (JvpBinding pid _ _ _) : rest -> pid : (jvp-active-ids rest)
+jvp-active-ids env = map (\(JvpBinding pid _ _ _) -> pid) env
 
 -- Unpack a `(primal, tangent)` pair term into `(pid, tid)` and pass them to `k`.
 unpack-jvp-pair: Span -> UType -> CoreTerm -> (CoreTerm -> CoreTerm -> AdState -> (CoreTerm, AdState)) -> AdState -> (CoreTerm, AdState)

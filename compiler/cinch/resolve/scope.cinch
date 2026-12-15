@@ -19,6 +19,8 @@ import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
 import algebra/semigroup
 import relation/eq (Eq)
+import function/combinators (snd)
+
 
 export Binding, BindingRows, CallerScope, CallerScopes, LexicalScope, NoCaller, PreparedDeclarations, Scoped, View, Visible
 export annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former
@@ -282,9 +284,8 @@ own-class-methods home ds acc = case ds of
   other : rest -> own-class-methods home rest acc
 
 own-ctors: String -> List (String, TypeExpr) -> BindingRows -> BindingRows
-own-ctors home ctors acc = case ctors of
-  [] -> acc
-  (name, ty) : rest -> own-ctors home rest (add-own home name acc)
+own-ctors home ctors acc = foldl (\acc2 (name, ty) -> add-own home name acc2) acc ctors
+
 
 validate-modules: HashMap String Bool -> HashMap String Bool -> List Module -> HashMap String Bool -> List Diagnostic
 validate-modules sources interfaces remaining seen = case remaining of
@@ -338,10 +339,8 @@ nested-parent-in-decls ds = case ds of
   _ : rest -> nested-parent-in-decls rest
 
 imports-module-path: String -> List Decl -> Bool
-imports-module-path wanted ds = case ds of
-  [] -> False
-  (DImport _ path _ _ _ _ _) : rest -> path == wanted || imports-module-path wanted rest
-  _ : rest -> imports-module-path wanted rest
+imports-module-path wanted ds = any (\d -> case d of DImport _ path _ _ _ _ _ -> path == wanted; other -> False) ds
+
 
 module-order: List Module -> HashMap String Bool -> (List Module, List Module)
 module-order modules available =
@@ -468,15 +467,12 @@ data-exported-constructors symbol ds surface-index = case ds of
     other -> data-exported-constructors symbol rest surface-index
 
 member-implicit-ctors: List (String, Option String) -> List Decl -> HashMap String Binding -> List Binding
-member-implicit-ctors members body surface-index = case members of
-  [] -> []
-  (name, alias) : rest -> case alias of
-    None ->
-      let ctors = case hash-map-lookup name surface-index of
-            Some (Binding bname bowner symbol) -> data-exported-constructors symbol body surface-index
-            None -> [] in
-      ctors <> member-implicit-ctors rest body surface-index
-    Some renamed -> member-implicit-ctors rest body surface-index
+member-implicit-ctors members body surface-index = concat-map (\(name, alias) -> case alias of
+  None -> (case hash-map-lookup name surface-index of
+    Some (Binding bname bowner symbol) -> data-exported-constructors symbol body surface-index
+    None -> [])
+  Some renamed -> []) members
+
 
 collect-implicit-ctors: List Decl -> HashMap String Scoped -> List Binding
 collect-implicit-ctors ds done = case ds of
@@ -533,17 +529,15 @@ select-members sp path members surface done = case members of
 -- A hidden name must be a member of the source's surface: a misspelled one
 -- would otherwise hide nothing, silently.
 hidden-errors: Span -> String -> List String -> HashMap String Binding -> List Diagnostic
-hidden-errors sp path hidden surface = case hidden of
-  [] -> []
-  name : rest -> (case hash-map-lookup name surface of
-    None -> fail sp (cat ["`", path, "` has no member `", name, "` to hide"])
-    Some b -> []) <> hidden-errors sp path rest surface
+hidden-errors sp path hidden surface = concat-map (\name -> case hash-map-lookup name surface of
+  None -> fail sp (cat ["`", path, "` has no member `", name, "` to hide"])
+  Some b -> []) hidden
+
 
 without-hidden: HashMap String Bool -> List Binding -> List Binding
-without-hidden hidden surface = case surface of
-  [] -> []
-  b : rest -> if referenced (b.name) hidden then without-hidden hidden rest
-    else b : (without-hidden hidden rest)
+without-hidden hidden surface = filter (\b -> not (referenced ((b: Binding).name) hidden)) surface
+
+
 
 -- The surface one import contributes. A hidden member is out of the
 -- surface the view carries, so it is out of scope bare and under the
@@ -600,10 +594,10 @@ merge-imports sp incoming acc indexed = case incoming of
           , ": rename one (a selection like `import ", home, " (", name, " as ...)`) or leave one out (`import ", home, " hiding (", name, ")`)"]) <> errors)
 
 qualified-imports: List View -> List Binding
-qualified-imports views = case views of
-  [] -> []
-  (View s path qualifier only selected) : rest ->
-    (if path == qualifier then qualify qualifier selected else qualify qualifier selected <> qualify path selected) <> qualified-imports rest
+qualified-imports views = concat-map (\v -> case v of
+  View s path qualifier only selected ->
+    if path == qualifier then qualify qualifier selected else qualify qualifier selected <> qualify path selected) views
+
 
 qualified-duplicates: Span -> List Binding -> HashMap String Binding -> List Diagnostic
 qualified-duplicates sp incoming seen = case incoming of
@@ -614,23 +608,17 @@ qualified-duplicates sp incoming seen = case incoming of
       <> qualified-duplicates sp rest seen
 
 export-items: List Decl -> List ExportItem
-export-items ds = case ds of
-  [] -> []
-  d : rest -> case d of
-    DExport s text items -> items <> export-items rest
-    other -> export-items rest
+export-items ds = concat-map (\d -> case d of DExport s text items -> items; other -> []) ds
+
 
 has-export-declaration: List Decl -> Bool
-has-export-declaration declarations = case declarations of
-  [] -> False
-  (DExport site text items) : rest -> True
-  other : rest -> has-export-declaration rest
+has-export-declaration declarations = any (\d -> case d of DExport site text items -> True; other -> False) declarations
+
 
 view-index: List View -> HashMap String View
-view-index views = case views of
-  [] -> hash-map-empty
-  view : rest -> case view of
-    View s path qualifier only selected -> hash-map-insert path view (hash-map-insert qualifier view (view-index rest))
+view-index views = foldr (\view acc -> case view of
+  View s path qualifier only selected -> hash-map-insert path view (hash-map-insert qualifier view acc)) hash-map-empty views
+
 
 join-parts: List String -> String
 join-parts parts = case parts of
@@ -677,10 +665,11 @@ build-exports home all-sources items visible views acc = case items of
 -- after the driver has rechecked its full interface against the provider.
 -- Source methods, values and instances keep their own implementations.
 shared-signatures: String -> List Decl -> List LoadedInterface -> List Binding
-shared-signatures home declarations checked = case checked of
-  [] -> []
-  first : rest -> if home == first.name then signature-bindings home declarations first
-    else shared-signatures home declarations rest
+shared-signatures home declarations checked = case find (\c -> home == (c: LoadedInterface).name) checked of
+
+  Some found -> signature-bindings home declarations found
+  None -> []
+
 signature-bindings: String -> List Decl -> LoadedInterface -> List Binding
 signature-bindings home declarations checked = case declarations of
   [] -> []
@@ -691,12 +680,12 @@ signature-bindings home declarations checked = case declarations of
   other : rest -> signature-bindings home rest checked
 
 signature-method-bindings: String -> String -> List Decl -> LoadedInterface -> List Binding -> List Binding
-signature-method-bindings home owner ds checked bindings = case ds of
-  [] -> bindings
-  (DSig sp name syntax) : rest -> let identity = owner <> "." <> name in
-    let more = signature-method-bindings home owner rest checked bindings in
-    if exports-identity "method" identity (checked.exports) then (Binding name home (interface-global identity)) : more else more
-  other : rest -> signature-method-bindings home owner rest checked bindings
+signature-method-bindings home owner ds checked bindings = filter-map (\d -> case d of
+  DSig sp name syntax ->
+    let identity = owner <> "." <> name in
+    if exports-identity "method" identity (checked.exports) then Some (Binding name home (interface-global identity)) else None
+  other -> None) ds <> bindings
+
 defining-symbol: String -> String -> Visible -> String
 defining-symbol home name visible = case visible-lookup name visible of
   Some (Binding label source symbol) | (source == home) && string-starts-with "i." symbol -> symbol
@@ -723,21 +712,20 @@ module-visibility m done base checked =
   (declared, visible, views, errors <> clashes <> qualified-duplicates (m.span) qualified hash-map-empty)
 
 hide-mutation-selectors: List Decl -> List Binding -> List Binding
-hide-mutation-selectors body bindings = case bindings of
-  [] -> []
-  Binding name owner symbol : rest -> if mutation-selector-symbol symbol body then hide-mutation-selectors body rest else Binding name owner symbol : hide-mutation-selectors body rest
+hide-mutation-selectors body bindings = filter (\b -> case b of Binding name owner symbol -> not (mutation-selector-symbol symbol body)) bindings
+
 mutation-selector-symbol: String -> List Decl -> Bool
-mutation-selector-symbol symbol declarations = case declarations of
-  [] -> False
-  DSource sp "#mutation-targets" metadata : rest -> (case context-field "helper" metadata of JStr helper -> symbol == helper; other -> False) || mutation-selector-symbol symbol rest
-  other : rest -> mutation-selector-symbol symbol rest
+mutation-selector-symbol symbol declarations = any (\d -> case d of
+  DSource sp "#mutation-targets" metadata -> (case context-field "helper" metadata of JStr helper -> symbol == helper; other -> False)
+  other -> False) declarations
+
 
 mutation-requested: List Decl -> Bool
-mutation-requested declarations = case declarations of
-  [] -> False
-  DMutateAttr sp name (Ok attribute) : rest -> case mutate-attr-kind attribute of MutateCheckKind -> True; other -> mutation-requested rest
-  DSource sp "#mutation-targets" metadata : rest -> True
-  _ : rest -> mutation-requested rest
+mutation-requested declarations = any (\d -> case d of
+  DMutateAttr sp name (Ok attribute) -> (case mutate-attr-kind attribute of MutateCheckKind -> True; other -> False)
+  DSource sp "#mutation-targets" metadata -> True
+  other -> False) declarations
+
 mutation-api-bindings: HashMap String Scoped -> List LoadedInterface -> List Binding
 mutation-api-bindings scopes checked = case hash-map-lookup "effect/test/mutate" scopes of
   Some scope -> let bindings = (case scope.surface of [] -> mutation-interface-bindings checked; other -> other) in bindings <> qualify "effect/test/mutate" bindings
@@ -745,14 +733,15 @@ mutation-api-bindings scopes checked = case hash-map-lookup "effect/test/mutate"
     Some scope -> let bindings = (case scope.surface of [] -> mutation-interface-bindings checked; other -> other) in bindings <> qualify "effect/test/mutate" bindings
     None -> let bindings = mutation-interface-bindings checked in bindings <> qualify "effect/test/mutate" bindings <> qualify "effect/test/mutate" bindings
 mutation-interface-bindings: List LoadedInterface -> List Binding
-mutation-interface-bindings interfaces = case interfaces of
-  [] -> []
-  interface : rest -> if interface.name == "effect/test/mutate" || interface.name == "effect/test/mutate" then interface-bindings interface else mutation-interface-bindings rest
+mutation-interface-bindings interfaces = case find (\interface -> (interface: LoadedInterface).name == "effect/test/mutate" || (interface: LoadedInterface).name == "effect/test/mutate") interfaces of
+
+  Some interface -> interface-bindings interface
+  None -> []
+
 
 find-home: String -> List (String, LexicalScope) -> Option LexicalScope
-find-home name homes = case homes of
-  [] -> None
-  (home, scope) : rest -> if name == home then Some scope else find-home name rest
+find-home name homes = lookup name homes
+
 
 -- Index the macro spelling chosen by the same imports and exports the
 -- resolver uses for values. Source and interface validation still runs on
@@ -782,11 +771,10 @@ split-symbol-dot sym =
     [] -> None
 
 lookup-owned-binding: String -> String -> List Binding -> Option Binding
-lookup-owned-binding mod-part mem-part xs = case xs of
-  [] -> None
-  b : rest ->
-    if b.name == mem-part && (b.owner == mod-part || b.symbol == global-name mod-part mem-part) then Some b
-    else lookup-owned-binding mod-part mem-part rest
+lookup-owned-binding mod-part mem-part xs =
+  find (\b -> let bb = (b: Binding) in bb.name == mem-part && (bb.owner == mod-part || bb.symbol == global-name mod-part mem-part)) xs
+
+
 
 lookup-qualified-type-symbol: Visible -> String -> String -> Option String
 lookup-qualified-type-symbol visible mod-part mem-part =
@@ -955,9 +943,8 @@ pattern-names p = case p of
   other -> []
 
 patterns-names: List Pat -> List String
-patterns-names ps = case ps of
-  [] -> []
-  p : rest -> pattern-names p <> patterns-names rest
+patterns-names ps = concat-map pattern-names ps
+
 
 qualifier-tail: List Char -> List Char
 qualifier-tail chars = case chars of
@@ -968,14 +955,11 @@ name-qualifier: String -> String
 name-qualifier name = pack (reverse (qualifier-tail (reverse (unpack name))))
 
 visible-qualifier: String -> List Binding -> Bool
-visible-qualifier qualifier bindings = case bindings of
-  [] -> False
-  binding : rest -> qualifier == name-qualifier (binding.name) || visible-qualifier qualifier rest
+visible-qualifier qualifier bindings = any (\binding -> qualifier == name-qualifier ((binding: Binding).name)) bindings
 
 captured-name: String -> List (String, String) -> Option String
-captured-name name aliases = case aliases of
-  [] -> None
-  (spelling, key) : rest -> if name == spelling then Some key else captured-name name rest
+captured-name name aliases = lookup name aliases
+
 
 resolve-use: Span -> Bool -> Visible -> List String -> String -> (String, List Diagnostic)
 resolve-use sp constructor visible locals name = if has-name name locals && not constructor then (name, [])
@@ -1051,11 +1035,11 @@ group-binding-sites bindings = case bindings of
   ELocalSignature sp name ty rest -> group-binding-sites rest
   other -> []
 group-pattern-sites: Span -> List String -> List (Span, String) -> List (Span, String)
-group-pattern-sites sp names rest = case names of
-  [] -> rest
-  name : more -> (sp, name) : (group-pattern-sites sp more rest)
+group-pattern-sites sp names rest = map (\name -> (sp, name)) names <> rest
+
 group-site-name: (Span, String) -> String
-group-site-name (sp, name) = name
+group-site-name pair = snd pair
+
 group-memo-names: Expr -> List String
 group-memo-names bindings = case bindings of
   ELocalMemo sp name value rest -> name : (group-memo-names rest)
@@ -1074,10 +1058,9 @@ duplicate-group-sites description seen sites = case sites of
   (sp, name) : rest -> let more = duplicate-group-sites description (name : seen) rest in
     if has-name name seen then fail sp (if description == "do binding" then cat ["duplicate binding `", name, "` in the `let` group"] else cat ["duplicate local ", description, " ", name]) <> more else more
 orphan-group-signatures: List String -> List (Span, String) -> List Diagnostic
-orphan-group-signatures declared sites = case sites of
-  [] -> []
-  (sp, name) : rest -> let more = orphan-group-signatures declared rest in
-    if has-name name declared then more else fail sp (cat ["local signature has no binding for ", name]) <> more
+orphan-group-signatures declared sites = concat-map (\(sp, name) ->
+  if elem name declared then [] else fail sp (cat ["local signature has no binding for ", name])) sites
+
 builtin-decision-use: Visible -> List String -> Expr -> Bool
 builtin-decision-use visible locals expression = case expression of
   EVar sp name -> not (has-name name locals) && (case visible-lookup name visible of Some binding -> binding.symbol == "b.decide"; None -> False)
@@ -1107,10 +1090,10 @@ instance-head-names ty = case ty of
 -- A signature's binders scope its equations. An earlier signature wins
 -- even if it binds no names, as in the declaration-order lookup.
 method-scopes: List Decl -> HashMap String (List String)
-method-scopes declarations = case declarations of
-  [] -> hash-map-empty
-  (DSig sp member ty) : rest -> hash-map-insert member (instance-head-names ty) (method-scopes rest)
-  other : rest -> method-scopes rest
+method-scopes declarations = foldr (\d acc -> case d of
+  DSig sp member ty -> hash-map-insert member (instance-head-names ty) acc
+  other -> acc) hash-map-empty declarations
+
 stage-type-name: String -> Bool
 stage-type-name name = has-name name ["Code", "Syntax", "SyntaxBinding", "TypeSyntax", "PackedCode", "Declarations", "Name"]
 -- These source heads have compiler-owned runtime representations, including
@@ -1128,9 +1111,8 @@ interface-bindings i = let home = i.name in
   map (\name -> Binding name home (public-global i name)) (loaded-names i)
 
 exports-identity: String -> String -> List (String, String, String) -> Bool
-exports-identity kind identity exports = case exports of
-  [] -> False
-  (name, category, symbol) : rest -> (kind == category && identity == symbol) || exports-identity kind identity rest
+exports-identity kind identity exports = any (\(name, category, symbol) -> kind == category && identity == symbol) exports
+
 
 context-field: String -> Json -> Json
 context-field wanted doc = case doc of

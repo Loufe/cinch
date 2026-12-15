@@ -6,12 +6,13 @@ import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Ki
 import cinch/type/subst (kind-equal, same-shape)
 import cinch/type (scheme-body, scheme-params, scheme-requirements)
 import cinch/index
+import data/list (list-length, nth, any, all, elem)
 export nested-positive
 
 nested-positive: (String -> Option CoreData) -> (UType -> Bool) -> (UType -> Bool) -> UType -> Bool
 nested-positive definitions positive occurs ty = case application ty [] of
   (UCon name kind, arguments) -> case definitions name of
-    Some definition -> kind-equal kind (core-data-kind definition) && count arguments == count (core-data-params definition)
+    Some definition -> kind-equal kind (core-data-kind definition) && list-length arguments == list-length (core-data-params definition)
       && nested-arguments definitions positive occurs name arguments 0
     None -> False
   other -> False
@@ -22,20 +23,12 @@ nested-arguments definitions positive occurs name arguments position = case argu
     && nested-arguments definitions positive occurs name rest (position + 1)
 application: UType -> List UType -> (UType, List UType)
 application ty arguments = case ty of UApp fn argument -> application fn (argument : arguments); other -> (ty, arguments)
-count: forall a. List a -> Nat
-count values = case values of [] -> 0; _ : rest -> 1 + count rest
-at: forall a. Nat -> List a -> Option a
-at index values = case values of [] -> None; first : rest -> if index == 0 then Some first else at (index - 1) rest
-active-position: String -> Nat -> List (String, Nat) -> Bool
-active-position name position active = case active of [] -> False; (owner, slot) : rest -> (name == owner && position == slot) || active-position name position rest
-ordinary-parameters: List Quant -> Bool
-ordinary-parameters parameters = case parameters of [] -> True; parameter : rest -> kind-equal (parameter.kind) KType && ordinary-parameters rest
 #[diverges]
 parameter-positive: (String -> Option CoreData) -> List (String, Nat) -> String -> Nat -> Bool
-parameter-positive definitions active name position = if active-position name position active then True else case definitions name of
+parameter-positive definitions active name position = if any (\entry -> case entry of (owner, slot) -> name == owner && position == slot) active then True else case definitions name of
   None -> False
-  Some definition -> case (at position (core-data-params definition), core-data-constructors definition) of
-    (Some parameter, constructor : rest) -> ordinary-parameters (core-data-params definition)
+  Some definition -> case (nth position (core-data-params definition), core-data-constructors definition) of
+    (Some parameter, constructor : rest) -> all (\quant -> kind-equal (quant.kind) KType) (core-data-params definition)
       && constructors-positive definitions ((name, position) : active) definition (parameter.id) (constructor : rest)
     other -> False
 #[diverges]
@@ -73,7 +66,7 @@ parameter-field-positive definitions active id ty = if not (occurs-parameter id 
   UArg first rest -> parameter-field-positive definitions active id first && parameter-field-positive definitions active id rest
   UApp fn argument -> case application ty [] of
     (UCon name kind, arguments) -> case definitions name of
-      Some definition -> kind-equal kind (core-data-kind definition) && count arguments == count (core-data-params definition)
+      Some definition -> kind-equal kind (core-data-kind definition) && list-length arguments == list-length (core-data-params definition)
         && parameter-arguments definitions active id name arguments 0
       None -> False
     other -> False
@@ -100,8 +93,6 @@ occurs-quantified: Nat -> Quants -> UType -> Bool
 occurs-quantified id parameters body = case parameters of
   QEnd -> occurs-parameter id body
   QCons parameter rest -> occurs-kind id (parameter.kind) || (parameter.id /= id && occurs-quantified id rest body)
-has-bound: Nat -> List Nat -> Bool
-has-bound id ids = case ids of [] -> False; key : rest -> key == id || has-bound id rest
 occurs-index: Nat -> IndexTerm -> Bool
 occurs-index id term = case term of
   IInteger value -> False
@@ -137,7 +128,7 @@ occurs-parameter id ty = case ty of
   UPropNonNegative a -> occurs-parameter id a
   URequire a b -> occurs-parameter id a || occurs-parameter id b
   URefine key name carrier predicate -> occurs-parameter id carrier || (key /= id && occurs-parameter id predicate)
-  URefineFormer name ids body -> not (has-bound id ids) && occurs-parameter id body
+  URefineFormer name ids body -> not (elem id ids) && occurs-parameter id body
   UIndex carrier value -> occurs-parameter id carrier || occurs-index id value
   UIndexForget a -> occurs-parameter id a
   UIndexByteLength a -> occurs-parameter id a

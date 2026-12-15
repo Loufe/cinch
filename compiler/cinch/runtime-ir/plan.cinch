@@ -28,7 +28,9 @@ import data/array-list (ArrayList, arraylist-empty)
 import data/list (is-empty)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
-import data/string (string-compare, string-byte-length, string-utf8-first, string-to-bytes, string-slice, StringBuilder, sb-with-capacity, sb-len, sb-push-str, sb-push-ascii, sb-push-i64, sb-push-line, sb-push-line-strs, sb-push-builder, sb-finish)
+import data/string (string-compare, string-byte-length, string-utf8-first, string-to-bytes, string-slice, StringBuilder, sb-with-capacity, sb-len, sb-push-str, sb-push-ascii, sb-push-i64, sb-push-line, sb-push-line-strs, sb-push-builder, sb-finish, string-join)
+import data/list (foldl, elem, lookup, map, find, drop, take, any)
+import data/option (is-some)
 import data/bytes (bytes-len, bytes-get)
 import prim/machine (ge-i64, lt-i64, wrapping-add-i64)
 import text/lex (Span)
@@ -350,7 +352,7 @@ program-has-view-proxies info = case hash-map-lookup "#has-view-proxies" (progra
   Some True -> True
   other -> False
 exposed-worker: String -> List String -> Bool
-exposed-worker name names = case names of [] -> False; first : rest -> name == first || exposed-worker name rest
+exposed-worker name names = elem name names
 worker-linkage: Writer -> String -> String
 worker-linkage w name = case writer-program w of
   ProgramInfo datas descriptions instances bindings versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> case exposed of
@@ -368,7 +370,7 @@ data-declaration name info = case info.index-of of DataIndex datas types constru
 type-head: UType -> UType
 type-head ty = case base ty of UApp f x -> type-head f; other -> other
 representation: Nat -> List (Nat, Nat) -> Option Nat
-representation id entries = case entries of [] -> None; (key, code) : rest -> if key == id then Some code else representation id rest
+representation id entries = lookup id entries
 -- Kernel Dec stores a tag only. Its checked proposition is erased;
 -- source datatypes cannot supply this builtin identity or its layout.
 decision-word-type: UType -> Bool
@@ -376,7 +378,7 @@ decision-word-type ty = case base ty of
   UApp (UCon name kind) predicate -> name == "b.Dec" && kind-equal kind (KFun KProp KType) && kind-equal (type-kind predicate) KProp && valid-type predicate
   other -> False
 foreign-type-equal: UType -> UType -> Bool
-foreign-type-equal first second = valid-type first && valid-type second && (case store-errors (unify (Span 0 0 1 1) first second (empty-store "foreign ABI type")) of [] -> True; other -> False)
+foreign-type-equal first second = valid-type first && valid-type second && list-null (store-errors (unify (Span 0 0 1 1) first second (empty-store "foreign ABI type")))
 opaque-foreign-word: UType -> List UType -> Bool
 opaque-foreign-word ty pointers = case pointers of
   [] -> False
@@ -654,7 +656,7 @@ value-llvm context ty =
       Some (sz, al) -> if sz > 16 || al > 16 then "ptr" else if sz <= 8 then "i64" else "{ i64, i64 }"
       None -> if wide-type context ty then "i128" else "i64"
 value-llvms: RuntimeContext -> List UType -> List String
-value-llvms context types = case types of [] -> []; ty : rest -> (value-llvm context ty) : (value-llvms context rest)
+value-llvms context types = map (\ty -> value-llvm context ty) types
 #[diverges]
 field-types: RuntimeContext -> UType -> Nat -> Bool
 field-types context fields count = case fields of
@@ -819,9 +821,9 @@ worker-definition: String -> Writer -> Option CoreDefinition
 worker-definition name w = case writer-program w of
   ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows) versions provider exposed effects groups reclaim wasm32 families promoted source-request -> hash-map-lookup name definitions
 join: List String -> String
-join words = case words of [] -> ""; [word] -> word; word : rest -> cat [word, ", ", join rest]
+join words = string-join words ", "
 argument-words: List String -> List String
-argument-words values = case values of [] -> []; value : rest -> (cat ["i64 ", value]) : (argument-words rest)
+argument-words values = map (\value -> cat ["i64 ", value]) values
 bytes-inline-sym: Writer -> String -> String
 bytes-inline-sym w name =
   if name == "@cinch_bytes_eq" then "@cinch.typed.bytes.eq"
@@ -1052,31 +1054,34 @@ definition-context d classes w = case class-bindings (scheme-params (d.scheme)) 
 array-symbol: String -> List Nat -> String
 array-symbol name classes = specialized-name name classes
 field-named: String -> List CoreDictionaryField -> Option CoreDictionaryField
-field-named name fields = case fields of [] -> None; first : rest -> if name == first.field-definition.name then Some first else field-named name rest
+field-named name fields = find (\first -> name == first.field-definition.name) fields
 field-owner: String -> List CoreInstance -> Option CoreInstance
-field-owner name instances = case instances of [] -> None; first : rest -> case field-named name (first.fields) of Some field -> Some first; None -> field-owner name rest
+field-owner name instances = find (\first -> is-some (field-named name (first.fields))) instances
 drop-givens: Nat -> List CoreGiven -> List CoreGiven
-drop-givens count givens = if count == 0 then givens else case givens of [] -> []; first : rest -> drop-givens (count - 1) rest
+drop-givens count givens = drop count givens
 remove-given: Nat -> List CoreGiven -> List CoreGiven
-remove-given index givens = case givens of [] -> []; first : rest -> if index == 0 then rest else first : (remove-given (index - 1) rest)
+remove-given index givens = take index givens <> drop (index + 1) givens
 runtime-givens: Writer -> CoreDefinition -> List CoreGiven
 runtime-givens w d = case field-owner (d.name) ((writer-program w).instances) of
   Some owner -> remove-given (list-length (scheme-requirements (owner.scheme))) (d.givens)
   None -> d.givens
 given-types: List CoreGiven -> List UType
-given-types givens = case givens of [] -> []; first : rest -> (first.ty) : (given-types rest)
+given-types givens = map given-type givens
+
+given-type: CoreGiven -> UType
+given-type first = first.ty
 given-bindings: List CoreGiven -> Nat -> List Local
 given-bindings givens index = case givens of [] -> []; first : rest -> (GivenLocal (first.symbol) (first.ty) (cat ["%arg", nat-to-string index])) : (given-bindings rest (index + 1))
 given-roots: List CoreGiven -> Nat -> List Local
 given-roots givens index = case givens of [] -> []; first : rest -> (Discard (first.ty) (cat ["%arg", nat-to-string index])) : (given-roots rest (index + 1))
 field-present: Nat -> List CoreDictionaryField -> Bool
-field-present slot fields = case fields of [] -> False; first : rest -> first.field-slot == slot || field-present slot rest
+field-present slot fields = any (\first -> first.field-slot == slot) fields
 merge-value-fields: List CoreDictionaryField -> List CoreDictionaryField -> List CoreDictionaryField
 merge-value-fields first second = case first of
   [] -> second
   field : rest -> if field-present (field.field-slot) second then merge-value-fields rest second else field : (merge-value-fields rest second)
 method-seen: String -> List String -> Bool
-method-seen name names = case names of [] -> False; first : rest -> name == first || method-seen name rest
+method-seen name names = elem name names
 #[diverges]
 value-dependencies: Writer -> CoreInstance -> CoreDefinition -> List String -> List CoreDictionaryField
 value-dependencies w owner d seen = if method-seen (d.name) seen then [] else
@@ -1276,7 +1281,7 @@ dispatch-arm w rest class tag so-far tags entries base index =
 -- A repeated tag would make the switch ill formed, and the chain's first
 -- test is the one that runs.
 tag-listed: String -> List String -> Bool
-tag-listed tag tags = case tags of [] -> False; first : rest -> tag == first || tag-listed tag rest
+tag-listed tag tags = elem tag tags
 compatible-class: CaseClass -> CaseClass -> Bool
 compatible-class so-far next = case so-far of
   UnsetClass -> True
@@ -1401,7 +1406,7 @@ ww-check-product scoped cname cfields =
     other -> None
 
 wide-types: RuntimeContext -> List UType -> Bool
-wide-types ctx tys = case tys of [] -> False; t : rest -> wide-type ctx t || wide-types ctx rest
+wide-types ctx tys = any (wide-type ctx) tys
 
 ww-peel-cases: Writer -> List (Nat, CorePattern) -> CoreTerm -> (List (Nat, String, List (Option Nat, UType, Nat), List String), CoreTerm)
 ww-peel-cases scoped var-pats body = case body of
@@ -1416,7 +1421,7 @@ ww-peel-cases scoped var-pats body = case body of
   other -> ([], body)
 
 has-var-pat: Nat -> List (Nat, CorePattern) -> Bool
-has-var-pat needle ps = case ps of [] -> False; (id, _) : rest -> id == needle || has-var-pat needle rest
+has-var-pat needle ps = any (\(id, _) -> id == needle) ps
 
 drop-var-pat: Nat -> List (Nat, CorePattern) -> List (Nat, CorePattern)
 drop-var-pat needle ps = case ps of

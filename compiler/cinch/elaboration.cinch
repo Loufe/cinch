@@ -50,6 +50,7 @@ import cinch/target (TargetProfile)
 import cinch/mutation-core (CheckedMutationLaw, MutationGlobal, defining-identity)
 import cinch/closed-mutation (ClosedMutationQuote)
 import cinch/native-primitive (checked-native-primitive)
+import data/list (all, any, elem, filter, filter-map, find, foldl, reverse)
 
 export BindingTable, CheckedBinding, CheckedRewrite, ConditionalOrigin, ConstructorFamilies, DataFamilyInfo, Elaboration
 export EnvCache, FamilyContext, FamilyIndex, ImportedMethod, MkBodyBinding
@@ -321,9 +322,7 @@ checked-method-matches binding name owner slot = case binding of
 checked-c-export: CheckedBinding -> Option (String, ForeignPlan)
 checked-c-export binding = case binding of MkForeignExport name plan -> Some (name, plan); other -> None
 checked-c-exports: List CheckedBinding -> List (String, ForeignPlan)
-checked-c-exports bindings = case bindings of
-  [] -> []
-  binding : rest -> (case checked-c-export binding of Some entry -> entry : (checked-c-exports rest); None -> checked-c-exports rest)
+checked-c-exports bindings = filter-map checked-c-export bindings
 
 checked-foreign-plan: CheckedBinding -> Option ForeignPlan
 checked-foreign-plan binding = case binding of MkForeignBinding name scheme plan -> Some plan; other -> None
@@ -343,11 +342,12 @@ data CheckedRewrite = {
   field3: Option CoreTerm,
   field4: Option String,
 }
+rewrite-assumption: CheckedRewrite -> Option (String, String)
+rewrite-assumption rule = case rule of
+  CheckedRewrite name lhs rhs guard (Some identity) -> Some (name, identity)
+  other -> None
 rewrite-assumptions: List CheckedRewrite -> List (String, String)
-rewrite-assumptions rules = case rules of
-  [] -> []
-  (CheckedRewrite name lhs rhs guard (Some identity)) : rest -> (name, identity) : (rewrite-assumptions rest)
-  other : rest -> rewrite-assumptions rest
+rewrite-assumptions rules = filter-map rewrite-assumption rules
 
 -- One verified temporal contract (core specification section 10): the
 -- definition and contract it names, the kind and formula, the stated
@@ -400,34 +400,28 @@ elaboration-repr-sites e = case e.errors of [] -> extract-repr-sites (e.proof-to
 elaboration-repr-assumptions: Elaboration -> List (String, String)
 elaboration-repr-assumptions e = case e.errors of [] -> extract-repr-assumps (e.proof-todos); other -> []
 filter-non-repr-sites: List (String, String) -> List (String, String)
-filter-non-repr-sites xs = case xs of
-  [] -> []
-  (k, v) : rest -> if string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k then filter-non-repr-sites rest else (k, v) : (filter-non-repr-sites rest)
+filter-non-repr-sites xs = filter (\(k, v) -> not (string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k)) xs
 extract-repr-sites: List (String, String) -> List (String, String)
-extract-repr-sites xs = case xs of
-  [] -> []
-  (k, v) : rest -> if string-starts-with "#repr-site:" k then (string-drop 11 k, v) : (extract-repr-sites rest) else extract-repr-sites rest
+extract-repr-sites xs = filter-map (\(k, v) -> if string-starts-with "#repr-site:" k then Some (string-drop 11 k, v) else None) xs
 extract-repr-assumps: List (String, String) -> List (String, String)
-extract-repr-assumps xs = case xs of
-  [] -> []
-  (k, v) : rest -> if string-starts-with "#repr-assump:" k then (string-drop 13 k, v) : (extract-repr-assumps rest) else extract-repr-assumps rest
+extract-repr-assumps xs = filter-map (\(k, v) -> if string-starts-with "#repr-assump:" k then Some (string-drop 13 k, v) else None) xs
 elaboration-law-observations: Elaboration -> List (String, String, String, String)
 elaboration-law-observations e = case e.errors of [] -> e.observations; other -> []
 elaboration-bindings: Elaboration -> List CheckedBinding
 elaboration-bindings e = case e.errors of [] -> e.source-bindings; other -> []
 elaboration-mutation-globals: Elaboration -> List MutationGlobal
 elaboration-mutation-globals elaboration = mutation-global-bindings (elaboration-bindings elaboration)
+mutation-global-binding: CheckedBinding -> Option MutationGlobal
+mutation-global-binding binding =
+  let scheme = checked-scheme binding in
+  case binding of
+    MkIntrinsicBinding name sc runtime -> Some (MutationGlobal name (CUse zero (scheme-body sc) runtime "intrinsic" []) sc)
+    MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then None else Some (MutationGlobal name (CUse zero (scheme-body sc) name role []) sc)
+    MkForeignBinding name sc plan -> Some (MutationGlobal name (CUse zero (scheme-body sc) name "foreign" []) sc)
+    MkBodyBinding body -> Some (MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (checked-name binding) (checked-role binding) []) scheme)
+    other -> None
 mutation-global-bindings: List CheckedBinding -> List MutationGlobal
-mutation-global-bindings bindings = case bindings of
-  [] -> []
-  binding : rest -> let more = mutation-global-bindings rest in
-    let scheme = checked-scheme binding in
-    case binding of
-      MkIntrinsicBinding name sc runtime -> MutationGlobal name (CUse zero (scheme-body sc) runtime "intrinsic" []) sc : more
-      MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then more else MutationGlobal name (CUse zero (scheme-body sc) name role []) sc : more
-      MkForeignBinding name sc plan -> MutationGlobal name (CUse zero (scheme-body sc) name "foreign" []) sc : more
-      MkBodyBinding body -> MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (checked-name binding) (checked-role binding) []) scheme : more
-      other -> more
+mutation-global-bindings bindings = filter-map mutation-global-binding bindings
 elaboration-core-sources: Elaboration -> Option TotalCoreSources
 elaboration-core-sources result = case result.errors of
   [] -> Some (total-core-sources-with-declarations (result.source-profile) (result.source-core) (result.source-data) (source-primitive-bindings (result.source-bindings)))
@@ -531,46 +525,43 @@ portable-default-global name =
   else if name == "True" || name == "False" then Some name
   else None
 portable-default-method: String -> Nat -> List CoreClassMethod -> Option String
-portable-default-method owner slot members = case members of
-  [] -> None
-  member : rest -> if slot == class-method-slot member then
-    (case export-global owner of
-      Ok identity -> Some (interface-global (string-concat-all [identity, ".", class-method-name member]))
-      Err error -> None)
-    else portable-default-method owner slot rest
+portable-default-method owner slot members = case find (\member -> slot == class-method-slot member) members of
+  Some member -> (case export-global owner of
+    Ok identity -> Some (interface-global (string-concat-all [identity, ".", class-method-name member]))
+    Err error -> None)
+  None -> None
 portable-default-export-global: List CheckedBinding -> List CoreClass -> String -> Option String
 portable-default-export-global env classes name = case lookup-binding name env of
   Some (MkMethodBinding symbol scheme owner slot) -> (case find-class owner classes of
     Some description -> portable-default-method owner slot (description.methods)
     None -> None)
   other -> portable-default-global name
+portable-default-class-insert: HashMap String CoreClass -> CoreClass -> HashMap String CoreClass
+portable-default-class-insert acc description = case hash-map-lookup (description.name) acc of
+  Some _ -> acc
+  None -> hash-map-insert (description.name) description acc
 portable-default-class-map: List CoreClass -> HashMap String CoreClass -> HashMap String CoreClass
-portable-default-class-map classes acc = case classes of
-  [] -> acc
-  description : rest ->
-    let next = case hash-map-lookup (description.name) acc of Some _ -> acc; None -> hash-map-insert (description.name) description acc in
-    portable-default-class-map rest next
+portable-default-class-map classes acc = foldl portable-default-class-insert acc classes
 portable-default-export-table: List CheckedBinding -> List CoreClass -> HashMap String (Option String)
 portable-default-export-table env classes =
   portable-default-export-rows (portable-default-class-map classes hash-map-empty) env hash-map-empty
+portable-default-export-row: HashMap String CoreClass -> HashMap String (Option String) -> CheckedBinding -> HashMap String (Option String)
+portable-default-export-row class-map acc binding = case binding of
+  MkMethodBinding symbol scheme owner slot ->
+    (case hash-map-lookup symbol acc of
+      Some _ -> acc
+      None ->
+        let resolved-target = case hash-map-lookup owner class-map of
+              Some description -> portable-default-method owner slot (description.methods)
+              None -> None in
+        hash-map-insert symbol resolved-target acc)
+  other ->
+    let k = checked-name binding in
+    if k == "" then acc else case hash-map-lookup k acc of
+      Some _ -> acc
+      None -> hash-map-insert k (portable-default-global k) acc
 portable-default-export-rows: HashMap String CoreClass -> List CheckedBinding -> HashMap String (Option String) -> HashMap String (Option String)
-portable-default-export-rows class-map env acc = case env of
-  [] -> acc
-  (MkMethodBinding symbol scheme owner slot) : rest ->
-    let next = case hash-map-lookup symbol acc of
-          Some _ -> acc
-          None ->
-            let resolved-target = case hash-map-lookup owner class-map of
-                  Some description -> portable-default-method owner slot (description.methods)
-                  None -> None in
-            hash-map-insert symbol resolved-target acc in
-    portable-default-export-rows class-map rest next
-  b : rest ->
-    let k = checked-name b in
-    let next = if k == "" then acc else case hash-map-lookup k acc of
-          Some _ -> acc
-          None -> hash-map-insert k (portable-default-global k) acc in
-    portable-default-export-rows class-map rest next
+portable-default-export-rows class-map env acc = foldl (portable-default-export-row class-map) acc env
 portable-default-export-lookup: HashMap String (Option String) -> String -> Option String
 portable-default-export-lookup table name = case hash-map-lookup name table of
   Some result -> result
@@ -627,14 +618,14 @@ has-definition: String -> List Decl -> Bool
 has-definition name = any (\d -> case definition-name d of Some n -> name == n; None -> False)
 definition-name: Decl -> Option String
 definition-name d = case d of DFun s name cs -> Some name; other -> None
+has-definition: String -> List Decl -> Bool
+has-definition name ds = any (\d -> case definition-name d of Some n -> name == n; None -> False) ds
 declaration-clauses: String -> Decl -> List (List Pat, Expr)
 declaration-clauses name d = case d of DFun s n cs -> if name == n then cs else []; other -> []
 function-clauses: String -> List Decl -> List (List Pat, Expr)
 function-clauses name ds = collect-clauses name ds []
 collect-clauses: String -> List Decl -> List (List Pat, Expr) -> List (List Pat, Expr)
-collect-clauses name ds backwards = case ds of
-  [] -> reverse backwards
-  d : rest -> collect-clauses name rest (reverse (declaration-clauses name d) <> backwards)
+collect-clauses name ds backwards = reverse (foldl (\acc d -> reverse (declaration-clauses name d) <> acc) backwards ds)
 -- Keep the large declaration match out of the recursive list frame.
 -- Complete top-level signatures make each body's inference independent;
 -- seal it while its substitution cells are still near the store's head.
@@ -714,12 +705,12 @@ checked-guarded-binding binding = case binding of MkConditionalBinding origin na
 -- proposition it reads is over the same identities the write log names.
 
 -- The contracts a module declares, in written order.
+native-primitive-definition: CheckedBinding -> Option CoreDefinition
+native-primitive-definition binding = case binding of
+  MkForeignBinding name scheme plan -> checked-native-primitive name plan
+  other -> None
 native-primitive-definitions: List CheckedBinding -> List CoreDefinition
-native-primitive-definitions bindings = case bindings of
-  [] -> []
-  binding : rest -> let more = native-primitive-definitions rest in case binding of
-    MkForeignBinding name scheme plan -> case checked-native-primitive name plan of Some definition -> definition : more; None -> more
-    other -> more
+native-primitive-definitions bindings = filter-map native-primitive-definition bindings
 elaboration-native-core: Elaboration -> List CoreDefinition
 elaboration-native-core elaboration = elaboration-core elaboration <> native-primitive-definitions (elaboration-bindings elaboration)
 elaboration-closed-mutation-quotes: Elaboration -> List ClosedMutationQuote

@@ -11,9 +11,9 @@ import data/bool (not)
 import data/char (char-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/int
-import data/list (List, Nil, Cons, map, reverse)
+import data/list (List, Nil, Cons, map, reverse, last, list-length, find, lookup, any, foldl)
 import data/nat
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, from-option)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/string (string-compare)
 import prim/machine (gt-i64, lt-i64)
@@ -108,54 +108,30 @@ table-rows name (MetaTableStore tbl) = case hash-map-lookup (normalize-table-nam
       Some rows -> rows
       None -> []
 
+-- | Last `/`-segment of a split path, or "" when empty.
 last-seg: List String -> String
-last-seg xs = case xs of
-  [] -> ""
-  [x] -> x
-  _ : rest -> last-seg rest
+last-seg xs = from-option "" (last xs)
 
 find-short-table: String -> List (String, List (List (String, MetaVal))) -> Option (List (List (String, MetaVal)))
-find-short-table short entries = case entries of
-  [] -> None
-  (k, rows) : rest ->
-    if last-seg (string-split-on "/" k) == short then Some rows
-    else find-short-table short rest
-
-#[diverges]
-row-list-contains: List (String, MetaVal) -> List (List (String, MetaVal)) -> Bool
-row-list-contains target rows = case rows of
-  [] -> False
-  r : rest -> if meta-row-eq r target then True else row-list-contains target rest
+find-short-table short entries = case find (\(k, _) -> last-seg (string-split-on "/" k) == short) entries of
+  Some (_, rows) -> Some rows
+  None -> None
 
 table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
 table-insert-row name row (MetaTableStore tbl) =
   let key = normalize-table-name name in
   let existing = case hash-map-lookup key tbl of Some rs -> rs; None -> [] in
-  if row-list-contains row existing then MetaTableStore tbl
+  if any (meta-row-eq row) existing then MetaTableStore tbl
   else MetaTableStore (hash-map-insert key (existing <> [row]) tbl)
 
 table-insert-rows: String -> List (List (String, MetaVal)) -> MetaTableStore -> MetaTableStore
-table-insert-rows name rows store = case rows of
-  [] -> store
-  r : rest -> table-insert-rows name rest (table-insert-row name r store)
+table-insert-rows name rows store = foldl (\acc r -> table-insert-row name r acc) store rows
 
 table-total-rows: MetaTableStore -> Nat
-table-total-rows (MetaTableStore tbl) = sum-row-counts (hash-map-to-list tbl) 0
-
-sum-row-counts: List (String, List (List (String, MetaVal))) -> Nat -> Nat
-sum-row-counts entries acc = case entries of
-  [] -> acc
-  (_, rows) : rest -> sum-row-counts rest (acc + count-rows rows 0)
-
-count-rows: List (List (String, MetaVal)) -> Nat -> Nat
-count-rows rows acc = case rows of
-  [] -> acc
-  _ : rest -> count-rows rest (acc + 1)
+table-total-rows (MetaTableStore tbl) = foldl (\acc (_, rows) -> acc + list-length rows) 0 (hash-map-to-list tbl)
 
 meta-val-field: String -> List (String, MetaVal) -> Option MetaVal
-meta-val-field name fields = case fields of
-  [] -> None
-  (k, v) : rest -> if k == name then Some v else meta-val-field name rest
+meta-val-field name fields = lookup name fields
 
 #[diverges]
 meta-row-eq: List (String, MetaVal) -> List (String, MetaVal) -> Bool
@@ -358,12 +334,7 @@ render-type-list ts = string-join " " (map render-type-atom ts)
 
 -- | Fast O(decls) check: skip all meta work when no `DMeta` exists in `Program`.
 has-meta-work: Program -> Bool
-has-meta-work prog = any-mod-meta (prog.modules)
-
-any-mod-meta: List Module -> Bool
-any-mod-meta ms = case ms of
-  [] -> False
-  m : rest -> m.name == "meta/compiler" || any-decl-meta (module-decls m) || any-mod-meta rest
+has-meta-work prog = any (\m -> (m: Module).name == "meta/compiler" || any-decl-meta (module-decls m)) (prog.modules)
 
 #[diverges]
 any-decl-meta: List Decl -> Bool
@@ -376,9 +347,7 @@ any-decl-meta ds = case ds of
   _ : rest -> any-decl-meta rest
 
 clauses-have-eval-quote: List (List Pat, Expr) -> Bool
-clauses-have-eval-quote cs = case cs of
-  [] -> False
-  (_, body) : rest -> expr-has-eval-quote body || clauses-have-eval-quote rest
+clauses-have-eval-quote cs = any (\(_, body) -> expr-has-eval-quote body) cs
 
 #[diverges]
 expr-has-eval-quote: Expr -> Bool

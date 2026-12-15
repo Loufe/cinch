@@ -14,6 +14,7 @@ import cinch/document
 import cinch/ast (Decl, DSource, DRefine, DSig, DMethod, DFun, DData, DOpaque, DTypeFamily, DClass, DInstance, DForeign, DPrim, decls-of, TypeExpr, TName, TIndex, TNegate, TInfix, TFun, TApp, TArg, TArgsEnd, TypeParam, decl-name, type-expr-span)
 import cinch/contracts (declaration-references)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (any, concat-map, elem, find, foldl, foldr, map)
 
 export source-refinement, source-abstract-type, binding-refinements, merge-nominals, scheme-nominals, data-nominal, class-nominal, parameter-json, parameter-names, binding-source-type, core-effect-identity, qualify-effect-scheme
 export sorted, DeclarationReferences, declaration-reference-index, indexed-abstract-type, source-effect-contract
@@ -23,12 +24,10 @@ field name doc = case doc of JObj key value rest -> if name == key then value el
 text: Json -> String
 text doc = case doc of JStr value -> value; other -> ""
 parameter-json: List (String, String, Bool) -> Json
-parameter-json rows = case rows of
-  [] -> JArrEnd
-  (name, kind, automatic) : rest -> JArr (JObj "name" (JStr name)
-    (JObj "kind" (JStr kind) (JObj "implicit" (JBool automatic) JObjEnd))) (parameter-json rest)
+parameter-json rows = foldr (\(name, kind, automatic) acc -> JArr (JObj "name" (JStr name)
+    (JObj "kind" (JStr kind) (JObj "implicit" (JBool automatic) JObjEnd))) acc) JArrEnd rows
 parameter-names: List (String, String, Bool) -> Json
-parameter-names rows = case rows of [] -> JArrEnd; (name, kind, automatic) : rest -> JArr (JStr name) (parameter-names rest)
+parameter-names rows = foldr (\(name, kind, automatic) acc -> JArr (JStr name) acc) JArrEnd rows
 constructor-names: String -> List CoreConstructor -> Result String Json
 constructor-names owner rows = case rows of
   [] -> Ok JArrEnd
@@ -51,10 +50,10 @@ nominal-header-params owner declarations quants = case declarations of
   [] -> quants
   (DData sp name params constructors) : rest -> if owner == name then declared-region-roles params quants else nominal-header-params owner rest quants
   other : rest -> nominal-header-params owner rest quants
+quant-is-region: Quant -> Bool
+quant-is-region q = kind-equal (q.kind) KRegion
 has-region-quant: List Quant -> Bool
-has-region-quant quants = case quants of
-  [] -> False
-  first : rest -> kind-equal (first.kind) KRegion || has-region-quant rest
+has-region-quant quants = any quant-is-region quants
 data-nominal-with: Bool -> List Decl -> CoreData -> Result String Json
 data-nominal-with allow-nominals declarations declaration =
   let owner = core-data-name declaration in
@@ -105,7 +104,7 @@ source-effect-contract = "a source effect operation table has no portable nomina
 effect-kind: Kind -> Bool
 effect-kind kind = case kind of KEffect -> True; KFun argument result -> effect-kind result; other -> False
 has-dot: List Char -> Bool
-has-dot cs = case cs of [] -> False; c : rest -> char-code c == 46 || has-dot rest
+has-dot cs = any (\c -> char-code c == 46) cs
 core-effect-identity: CoreEffect -> Option String
 core-effect-identity eff = case export-global (eff.effect-name) of
   Ok name | has-dot (unpack name) -> Some name
@@ -116,12 +115,12 @@ core-effect-identity eff = case export-global (eff.effect-name) of
       Err _ -> None)
     [] -> None)
   Err _ -> None
+effect-identity-insert: HashMap String String -> CoreEffect -> HashMap String String
+effect-identity-insert acc eff = case core-effect-identity eff of
+  Some identity -> hash-map-insert (eff.effect-name) (interface-global identity) acc
+  None -> acc
 effect-identity-map: List CoreEffect -> HashMap String String -> HashMap String String
-effect-identity-map effects acc = case effects of
-  [] -> acc
-  eff : rest -> case core-effect-identity eff of
-    Some identity -> effect-identity-map rest (hash-map-insert (eff.effect-name) (interface-global identity) acc)
-    None -> effect-identity-map rest acc
+effect-identity-map effects acc = foldl effect-identity-insert acc effects
 #[diverges]
 qualify-effect-utype: HashMap String String -> UType -> UType
 qualify-effect-utype names ty = case ty of
@@ -217,9 +216,7 @@ sorted names result = case names of [] -> result; name : rest -> sorted rest (in
 -- constructor identity table comes from the already validated artifact,
 -- including the private nominal closure of its exported contracts.
 find-nominal-row: String -> List Json -> Option Json
-find-nominal-row name rows = case rows of
-  [] -> None
-  row : rest -> if name == text (field "identity" row) then Some row else find-nominal-row name rest
+find-nominal-row name rows = find (\row -> name == text (field "identity" row)) rows
 -- A transparent former can occur first in this export. Its defining header,
 -- not an unrelated value's reference closure, owns the complete template.
 defining-imported-refinement: String -> Json -> Option Json
@@ -311,14 +308,17 @@ defining-refinement name declarations = case declarations of
         Err error -> defining-refinement name rest)
     other -> defining-refinement name rest
 has-name: String -> List String -> Bool
-has-name name names = case names of [] -> False; first : rest -> name == first || has-name name rest
+has-name name names = elem name names
+type-param-name: TypeParam -> String
+type-param-name p = p.name
 source-parameter-names: List TypeParam -> List String
-source-parameter-names params = case params of [] -> []; p : rest -> (p.name) : (source-parameter-names rest)
+source-parameter-names params = map type-param-name params
+primitive-observer-decl: String -> Decl -> Bool
+primitive-observer-decl name declaration = case declaration of
+  DForeign sp direction abi symbol actual ty -> name == actual && direction == "import" && abi == "ccall" && (symbol == "cinch.runtime.bytesLen" || symbol == "cinch.runtime.bytesLenI64")
+  other -> False
 primitive-observer: String -> List Decl -> Bool
-primitive-observer name declarations = case declarations of
-  [] -> False
-  (DForeign sp direction abi symbol actual ty) : rest -> (name == actual && direction == "import" && abi == "ccall" && (symbol == "cinch.runtime.bytesLen" || symbol == "cinch.runtime.bytesLenI64")) || primitive-observer name rest
-  other : rest -> primitive-observer name rest
+primitive-observer name declarations = any (primitive-observer-decl name) declarations
 template-text: List Decl -> List String -> TypeExpr -> Result String String
 template-text declarations locals syntax = case syntax of
   TName sp name -> if has-name name locals || kernel-type-name name || has-name name ["Type", "Prop", "Region", "Effect", "Row", "True", "False", "NonZero", "NotNull", "NotNaN", "Finite"] then Ok name else export-global name
@@ -434,10 +434,10 @@ type-family-param-kind mk = case mk of
     if name == "Type" || name == "Nat" || name == "Int" || name == "Region" || name == "Prop" || name == "Row" || name == "Effect"
     then name else "Type"
   Some _ -> "Type"
+type-family-parameter-row: TypeParam -> (String, String, Bool)
+type-family-parameter-row p = (p.name, type-family-param-kind (p.kind), p.is-implicit)
 type-family-parameters: List TypeParam -> List (String, String, Bool)
-type-family-parameters params = case params of
-  [] -> []
-  p : rest -> (p.name, type-family-param-kind (p.kind), p.is-implicit) : (type-family-parameters rest)
+type-family-parameters params = map type-family-parameter-row params
 type-family-nominal: Decl -> Result String Json
 type-family-nominal declaration = case declaration of
   DTypeFamily sp name params rkind closed eqs -> case export-global name of
@@ -505,9 +505,7 @@ reference-entries declaration = case declaration of
     None -> []
 #[diverges]
 reference-entries-of: List Decl -> List (String, List String)
-reference-entries-of declarations = case declarations of
-  [] -> []
-  declaration : rest -> reference-entries declaration <> reference-entries-of rest
+reference-entries-of declarations = concat-map reference-entries declarations
 -- One entry per distinct constructor name, first occurrence winning: the
 -- walk this replaces stopped at the first matching constructor.
 constructor-reference-entries: List (String, TypeExpr) -> List (String, List String)
@@ -519,9 +517,7 @@ constructor-reference-entries-from constructors seen = case constructors of
     if entry-present actual seen then constructor-reference-entries-from rest seen
     else (actual, declaration-references [DSig (type-expr-span syntax) actual syntax]) : constructor-reference-entries-from rest ((actual, []) : seen)
 entry-present: String -> List (String, List String) -> Bool
-entry-present name entries = case entries of
-  [] -> False
-  (first, refs) : rest -> name == first || entry-present name rest
+entry-present name entries = any (\(first, refs) -> name == first) entries
 -- The reference names of every binding, built once per export instead of
 -- walked once per exported row. A later entry for a name appends, so each
 -- name's list keeps declaration order exactly as the walk produced it.
@@ -591,9 +587,7 @@ indexed-abstract-type declarations index name = case index of
         Some declaration -> Some (type-family-nominal declaration)
         None -> None
 reference-index-insert: List (String, List String) -> HashMap String (List String) -> HashMap String (List String)
-reference-index-insert entries index = case entries of
-  [] -> index
-  (name, refs) : rest -> reference-index-insert rest (hash-map-insert name (reference-names-of name index <> refs) index)
+reference-index-insert entries index = foldl (\acc (name, refs) -> hash-map-insert name (reference-names-of name acc <> refs) acc) index entries
 reference-names-of: String -> HashMap String (List String) -> List String
 reference-names-of name index = case hash-map-lookup name index of Some refs -> refs; None -> []
 binding-reference-names: String -> DeclarationReferences -> List String
@@ -606,13 +600,11 @@ binding-source-type index name = case index of
       Some (position, ty) -> Some ty
       None -> None
 earliest-signature: HashMap String (Nat, TypeExpr) -> List String -> Option (Nat, TypeExpr) -> Option (Nat, TypeExpr)
-earliest-signature signatures names best = case names of
-  [] -> best
-  name : rest -> case hash-map-lookup name signatures of
-    None -> earliest-signature signatures rest best
-    Some (position, ty) -> case best of
-      Some (previous, prior) -> earliest-signature signatures rest (if position < previous then Some (position, ty) else best)
-      None -> earliest-signature signatures rest (Some (position, ty))
+earliest-signature signatures names best = foldl (\acc name -> case hash-map-lookup name signatures of
+    None -> acc
+    Some (position, ty) -> case acc of
+      Some (previous, prior) -> if position < previous then Some (position, ty) else acc
+      None -> Some (position, ty)) best names
 binding-refinements: List Decl -> DeclarationReferences -> String -> Result String Json
 binding-refinements declarations index name = case index of
   DeclarationReferences references refinements signatures opaques type-families -> referenced-refinements declarations refinements (binding-reference-names name index) []

@@ -21,7 +21,9 @@ import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, shar
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
-import data/string (string-to-bytes)
+import data/string (string-to-bytes, string-concat-all)
+import data/list (map, take, drop, all, elem, any, nth)
+import data/option (from-option)
 import data/bytes (bytes-len, bytes-get)
 import text/lex (Span)
 import data/array
@@ -105,10 +107,11 @@ val-refusal: String
 val-refusal = "unboxed value type cannot occupy a uniform-word runtime container (wrap in Box)"
 wide-refusal: String
 wide-refusal = "a wide scalar (I128 or U128) cannot occupy a word position; its class is Wide"
+native-class-letters: Nat -> String
+native-class-letters code = if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else if code == 3 then "W" else cat ["V", nat-to-string (val-class-size code), "a", nat-to-string (val-class-align code), "_"]
+
 native-classes: List Nat -> String
-native-classes classes = case classes of
-  [] -> ""
-  code : rest -> cat [if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else if code == 3 then "W" else cat ["V", nat-to-string (val-class-size code), "a", nat-to-string (val-class-align code), "_"], native-classes rest]
+native-classes classes = string-concat-all (map native-class-letters classes)
 is-odd-const: String -> Bool
 is-odd-const value =
   if not (constant-word value) then False
@@ -147,7 +150,7 @@ local-isa-scope locals = case locals of
   (IsaScope mask is-hw) : rest -> Some (mask, is-hw)
   other : rest -> local-isa-scope rest
 term-types: List CoreTerm -> List UType
-term-types terms = case terms of [] -> []; term : rest -> (core-type term) : (term-types rest)
+term-types terms = map core-type terms
 request-layout: Span -> List CoreTerm -> Writer -> (Writer, Nat)
 request-layout sp fields w = case class-vector (w.context) (term-types fields) of
   None -> (refuse w sp "tuple fields need checked runtime representations", 0)
@@ -178,9 +181,7 @@ single-direct-move-slot needle args idx = case args of
     other -> if term-uses-id needle a then None else single-direct-move-slot needle rest (idx + 1)
 
 bool-at-slot: Nat -> List Bool -> Bool
-bool-at-slot idx mask = case mask of
-  [] -> False
-  b : rest -> if idx == 0 then b else bool-at-slot (idx - 1) rest
+bool-at-slot idx mask = from-option False (nth idx mask)
 
 -- | Last-use move of an owned `let`-bound local directly into an owned
 -- argument slot of a direct function call (0 dup, 0 drop, preserving
@@ -266,9 +267,7 @@ apply-one w function value =
 -- A proof lambda is a delayed zero-argument closure. Its body starts only
 -- at the checked erased application, never when the closure is created.
 any-wide-term: RuntimeContext -> List CoreTerm -> Bool
-any-wide-term context terms = case terms of
-  [] -> False
-  first : rest -> wide-type context (core-type first) || any-wide-term context rest
+any-wide-term context terms = any (\first -> wide-type context (core-type first)) terms
 apply-word-batch: Writer -> String -> List String -> (Writer, String)
 apply-word-batch w function values = case values of
   [] -> (w, function)
@@ -303,9 +302,9 @@ split-atomic-args locals terms = case terms of
       case split-atomic-args locals rest of (taken, after) -> (first : taken, after)
     else ([], terms)
 take-terms: Nat -> List CoreTerm -> List CoreTerm
-take-terms count terms = if count == 0 then [] else case terms of [] -> []; first : rest -> first : (take-terms (count - 1) rest)
+take-terms count terms = take count terms
 drop-terms: Nat -> List CoreTerm -> List CoreTerm
-drop-terms count terms = if count == 0 then terms else case terms of [] -> []; first : rest -> drop-terms (count - 1) rest
+drop-terms count terms = drop count terms
 constructor-scheme-context: CoreConstructor -> List Nat -> Writer -> Option RuntimeContext
 constructor-scheme-context c classes w = case class-bindings (scheme-params (c.constructor-scheme)) classes of
   None -> None
@@ -851,7 +850,7 @@ imported-total-body name info = case program-callable-bindings info of
 inline-sort: String -> Bool
 inline-sort sort = sort == "I64" || sort == "Nat" || sort == "Int" || sort == "Bool"
 inline-sorts: List String -> Bool
-inline-sorts sorts = case sorts of [] -> True; first : rest -> inline-sort first && inline-sorts rest
+inline-sorts sorts = all inline-sort sorts
 -- The operations emitted in place, with the number of operands each takes.
 inline-operation: String -> Option Nat
 inline-operation operation =
@@ -878,7 +877,7 @@ inline-distinct slots count = case slots of
   [] -> True
   first : rest -> first < count && not (inline-slot-member first rest) && inline-distinct rest count
 inline-slot-member: Nat -> List Nat -> Bool
-inline-slot-member slot slots = case slots of [] -> False; first : rest -> first == slot || inline-slot-member slot rest
+inline-slot-member slot slots = elem slot slots
 inline-distinct-indexed: List Nat -> Nat -> HashMap Nat Nat -> Bool
 inline-distinct-indexed slots count seen = case slots of
   [] -> True
@@ -1206,7 +1205,7 @@ typed-call: Writer -> String -> String -> List (String, String) -> (Writer, Stri
 typed-call w result name args = let (next, value) = fresh w "%v" in
   (insn-parts (runtime-source-call value name args next) ["  ", value, " = call ", result, " ", name, "(", join (typed-arguments args), ")"], value)
 typed-arguments: List (String, String) -> List String
-typed-arguments args = case args of [] -> []; (ty, value) : rest -> (cat [ty, " ", value]) : (typed-arguments rest)
+typed-arguments args = map (\(ty, value) -> cat [ty, " ", value]) args
 -- The type left once every arrow of a telescope is applied.
 symbol-for-dictionary: String -> List Nat -> String
 symbol-for-dictionary name classes = symbol (dictionary-name name classes)
@@ -1216,7 +1215,7 @@ term-fields fields = case fields of
   CArgument sp first rest -> case term-fields rest of Some more -> Some (first : more); None -> None
   other -> None
 field-words: RuntimeContext -> List CoreTerm -> Bool
-field-words datas fields = case fields of [] -> True; first : rest -> word-type datas (core-type first) && field-words datas rest
+field-words datas fields = all (\first -> word-type datas (core-type first)) fields
 -- design/rank-n-polymorphism.md section 8. A polymorphic value is a
 -- class-indexed bundle: one block whose component i is the body lowered
 -- with its type binders at the i-th class vector, in lexicographic order
@@ -1409,7 +1408,7 @@ variable-patterns patterns = case patterns of
   [] -> True
   first : rest -> (case first of CPVar sp ty id name -> True; other -> False) && variable-patterns rest
 name-listed: String -> List String -> Bool
-name-listed name names = case names of [] -> False; first : rest -> name == first || name-listed name rest
+name-listed name names = elem name names
 call-spine: CoreTerm -> List CoreTerm -> Option (String, List UType, List CoreTerm)
 call-spine term args = case term of
   CUse sp ty name role actuals -> if role == "constructor" then None else Some (name, actuals, args)

@@ -7,6 +7,8 @@ import cinch/type/syntax (Store, add-error)
 import cinch/export-type (diagnostic-member-name)
 import text/lex (Span)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (find, foldl, foldr)
+import data/option (is-some)
 import algebra/semigroup
 export check-eager-values
 
@@ -19,12 +21,7 @@ references immediate term rest = case term of
   CPolyIntro sp ty ids body -> if immediate then rest else references False body rest
   CQualIntro sp ty givens body -> if immediate then rest else references False body rest
   CPrimitive sp ty op args | immediate && op == "thunk-delay" -> rest
-  other -> children immediate (term-children term) rest
-#[diverges]
-children: Bool -> List CoreTerm -> List String -> List String
-children immediate terms rest = case terms of
-  [] -> rest
-  term : more -> references immediate term (children immediate more rest)
+  other -> foldr (references immediate) rest (term-children term)
 
 clause-references: Bool -> List CoreClause -> List String
 clause-references immediate clauses = case clauses of
@@ -49,9 +46,7 @@ initializers definitions = case definitions of
 callers: HashMap String (List String) -> String -> List String
 callers graph name = case hash-map-lookup name graph of None -> []; Some parents -> parents
 add-edges: String -> List String -> HashMap String (List String) -> HashMap String (List String)
-add-edges owner edges graph = case edges of
-  [] -> graph
-  name : rest -> add-edges owner rest (hash-map-insert name (owner : (callers graph name)) graph)
+add-edges owner edges graph = foldl (\acc name -> hash-map-insert name (owner : callers acc name) acc) graph edges
 caller-graph: List CoreDefinition -> HashMap String (List String) -> HashMap String (List String)
 caller-graph definitions graph = case definitions of
   [] -> graph
@@ -65,9 +60,7 @@ ancestors graph pending seen = case pending of
     Some found -> ancestors graph rest seen
     None -> ancestors graph (callers graph name <> rest) (hash-map-insert name True seen)
 cyclic-edge: HashMap String Bool -> List String -> Option String
-cyclic-edge seen edges = case edges of
-  [] -> None
-  name : rest -> case hash-map-lookup name seen of Some found -> Some name; None -> cyclic-edge seen rest
+cyclic-edge seen edges = find (\name -> is-some (hash-map-lookup name seen)) edges
 check-initializers: HashMap String (List String) -> List (Span, String, List String) -> Store -> Store
 check-initializers graph pending st = case pending of
   [] -> st

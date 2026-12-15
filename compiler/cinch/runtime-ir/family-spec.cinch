@@ -137,10 +137,12 @@ type-has-rigid-or-meta ty = case ty of
   other -> False
 
 #[diverges]
+quant-has-rigid-or-meta: Quant -> Bool
+quant-has-rigid-or-meta q = kind-has-rigid-or-meta (q.kind)
+
+#[diverges]
 quants-has-rigid-or-meta: List Quant -> Bool
-quants-has-rigid-or-meta qs = case qs of
-  [] -> False
-  q : rest -> kind-has-rigid-or-meta (q.kind) || quants-has-rigid-or-meta rest
+quants-has-rigid-or-meta qs = any quant-has-rigid-or-meta qs
 
 type-is-closed: UType -> Bool
 type-is-closed ty = list-null (type-free-bound ty) && not (type-has-rigid-or-meta ty)
@@ -153,10 +155,12 @@ kind-mentions pred kind = case kind of
   other -> False
 
 #[diverges]
+quant-kind-mentions: (String -> Bool) -> Quant -> Bool
+quant-kind-mentions pred q = kind-mentions pred (q.kind)
+
+#[diverges]
 quants-mention: (String -> Bool) -> List Quant -> Bool
-quants-mention pred qs = case qs of
-  [] -> False
-  q : rest -> kind-mentions pred (q.kind) || quants-mention pred rest
+quants-mention pred qs = any (quant-kind-mentions pred) qs
 
 #[diverges]
 uquals-mention: (String -> Bool) -> UQuals -> Bool
@@ -221,10 +225,11 @@ type-mentions pred ty = case ty of
   UArg a rest -> type-mentions pred a || type-mentions pred rest
   other -> False
 
+requirement-mentions: (String -> Bool) -> Requirement -> Bool
+requirement-mentions pred r = case r of Requirement _ ty -> type-mentions pred ty
+
 requirements-mention: (String -> Bool) -> List Requirement -> Bool
-requirements-mention pred rs = case rs of
-  [] -> False
-  (Requirement _ ty) : rest -> type-mentions pred ty || requirements-mention pred rest
+requirements-mention pred rs = any (requirement-mentions pred) rs
 
 scheme-mentions: (String -> Bool) -> Scheme -> Bool
 scheme-mentions pred sc =
@@ -232,10 +237,11 @@ scheme-mentions pred sc =
   || requirements-mention pred (scheme-requirements sc)
   || type-mentions pred (scheme-body sc)
 
+ctor-mentions-type: (String -> Bool) -> CoreConstructor -> Bool
+ctor-mentions-type pred c = any (type-mentions pred) (core-constructor-fields c)
+
 ctors-mention-type: (String -> Bool) -> List CoreConstructor -> Bool
-ctors-mention-type pred ctors = case ctors of
-  [] -> False
-  c : rest -> list-any-fn (type-mentions pred) (core-constructor-fields c) || ctors-mention-type pred rest
+ctors-mention-type pred ctors = any (ctor-mentions-type pred) ctors
 
 compute-fam-datas-step: (String -> Bool) -> List CoreData -> HashMap String Bool -> (HashMap String Bool, Bool)
 compute-fam-datas-step is-fam datas acc = case datas of
@@ -265,10 +271,11 @@ compute-fam-datas families datas =
 -- AST dependency scanning for definitions and instances
 -- ------------------------------------------------------------------
 
+given-mentions: (String -> Bool) -> CoreGiven -> Bool
+given-mentions pred g = case g of CoreGiven _ _ ty -> type-mentions pred ty
+
 givens-mention: (String -> Bool) -> List CoreGiven -> Bool
-givens-mention pred gs = case gs of
-  [] -> False
-  (CoreGiven _ _ ty) : rest -> type-mentions pred ty || givens-mention pred rest
+givens-mention pred gs = any (given-mentions pred) gs
 
 #[diverges]
 pattern-mentions: (String -> Bool) -> CorePattern -> Bool
@@ -293,9 +300,7 @@ pattern-mentions pred p = case p of
 
 #[diverges]
 patterns-mention: (String -> Bool) -> List CorePattern -> Bool
-patterns-mention pred ps = case ps of
-  [] -> False
-  p : rest -> pattern-mentions pred p || patterns-mention pred rest
+patterns-mention pred ps = any (pattern-mentions pred) ps
 
 #[diverges]
 evidence-mentions: (String -> Bool) -> (String -> Bool) -> CoreEvidence -> Bool
@@ -317,15 +322,11 @@ evidence-mentions ty-pred inst-pred ev = case ev of
   CEArgumentsEnd _ -> False
 
 evidences-mention: (String -> Bool) -> (String -> Bool) -> List CoreEvidence -> Bool
-evidences-mention ty-pred inst-pred evs = case evs of
-  [] -> False
-  e : rest -> evidence-mentions ty-pred inst-pred e || evidences-mention ty-pred inst-pred rest
+evidences-mention ty-pred inst-pred evs = any (evidence-mentions ty-pred inst-pred) evs
 
 #[diverges]
 openings-mention: (String -> Bool) -> List (Nat, UType) -> Bool
-openings-mention pred xs = case xs of
-  [] -> False
-  (_, ty) : rest -> type-mentions pred ty || openings-mention pred rest
+openings-mention pred xs = any (\(_, ty) -> type-mentions pred ty) xs
 
 #[diverges]
 term-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreTerm -> Bool
@@ -396,13 +397,12 @@ term-mentions ty-pred inst-pred def-pred term = case term of
   CAlternativesEnd _ -> False
   CError _ -> False
 
+clause-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreClause -> Bool
+clause-mentions ty-pred inst-pred def-pred clause = case clause of
+  CoreClause _ pats body -> patterns-mention ty-pred pats || term-mentions ty-pred inst-pred def-pred body
+
 clauses-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> List CoreClause -> Bool
-clauses-mention ty-pred inst-pred def-pred clauses = case clauses of
-  [] -> False
-  (CoreClause _ pats body) : rest ->
-    patterns-mention ty-pred pats
-    || term-mentions ty-pred inst-pred def-pred body
-    || clauses-mention ty-pred inst-pred def-pred rest
+clauses-mention ty-pred inst-pred def-pred clauses = any (clause-mentions ty-pred inst-pred def-pred) clauses
 
 definition-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDefinition -> Bool
 definition-mentions ty-pred inst-pred def-pred d =
@@ -411,10 +411,11 @@ definition-mentions ty-pred inst-pred def-pred d =
   || givens-mention ty-pred (d.givens)
   || clauses-mention ty-pred inst-pred def-pred (d.clauses)
 
+field-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDictionaryField -> Bool
+field-mentions ty-pred inst-pred def-pred f = definition-mentions ty-pred inst-pred def-pred (f.field-definition)
+
 fields-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> List CoreDictionaryField -> Bool
-fields-mention ty-pred inst-pred def-pred fields = case fields of
-  [] -> False
-  f : rest -> definition-mentions ty-pred inst-pred def-pred (f.field-definition) || fields-mention ty-pred inst-pred def-pred rest
+fields-mention ty-pred inst-pred def-pred fields = any (field-mentions ty-pred inst-pred def-pred) fields
 
 instance-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreInstance -> Bool
 instance-mentions ty-pred inst-pred def-pred inst =
@@ -489,17 +490,14 @@ closed-actuals-opt st actuals = case actuals of
     if type-is-closed ty then (Some (normalize st ty) : more, True)
     else (None : more, any-closed)
 
+actual-key-part: Option UType -> String
+actual-key-part opt = case opt of None -> "_"; Some ty -> type-text ty
+
 actuals-key-parts: List (Option UType) -> List String
-actuals-key-parts opts = case opts of
-  [] -> []
-  None : rest -> "_" : actuals-key-parts rest
-  (Some ty) : rest -> type-text ty : actuals-key-parts rest
+actuals-key-parts opts = map actual-key-part opts
 
 join-key-parts: List String -> String
-join-key-parts parts = case parts of
-  [] -> ""
-  [x] -> x
-  x : rest -> cat [x, ",", join-key-parts rest]
+join-key-parts parts = string-join parts ","
 
 fl-suffix: List (Option UType) -> String
 fl-suffix opts = cat ["$fl_", ev-string-hash (join-key-parts (actuals-key-parts opts))]
@@ -523,9 +521,7 @@ pair-closed-bound qs opts = case (qs, opts) of
   other -> []
 
 lookup-opening-ty: Nat -> List (Nat, UType) -> Option UType
-lookup-opening-ty target openings = case openings of
-  [] -> None
-  (key, ty) : rest -> if key == target then Some ty else lookup-opening-ty target rest
+lookup-opening-ty target openings = lookup target openings
 
 pair-closed-rigids: List Quant -> List (Nat, UType) -> List (Option UType) -> List (Nat, UType)
 pair-closed-rigids qs openings opts = case (qs, opts) of
@@ -559,7 +555,7 @@ specialize-scheme-prefix subst opts sc =
 specialize-def-with: Store -> List Quant -> List (Option UType) -> String -> CoreDefinition -> CoreDefinition
 specialize-def-with st outer-qs opts new-name d =
   let k = list-length opts in
-  let def-qs = take-n k (scheme-params (d.scheme)) in
+  let def-qs = take k (scheme-params (d.scheme)) in
   let bpairs = pair-closed-bound def-qs opts <> pair-closed-bound outer-qs opts in
   let rpairs = pair-closed-rigids def-qs (d.openings) opts <> pair-closed-rigids outer-qs (d.openings) opts in
   let subst = (\ty -> normalize st (substitute-rigid-types rpairs (substitute-bound bpairs ty))) in
@@ -916,22 +912,16 @@ first-some f xs = case xs of
     None -> first-some f rest
 
 flat-map: forall a b. (a -> List b) -> List a -> List b
-flat-map f xs = case xs of
-  [] -> []
-  x : rest -> f x <> flat-map f rest
+flat-map f xs = concat-map f xs
 
 last-dot-part: String -> List String -> String
-last-dot-part cur xs = case xs of
-  [] -> cur
-  x : rest -> last-dot-part x rest
+last-dot-part cur xs = from-option cur (last xs)
 
 short-symbol-name: String -> String
 short-symbol-name name = last-dot-part name (string-split-on "." name)
 
 find-slot-method: Nat -> List CoreClassMethod -> Option CoreClassMethod
-find-slot-method slot methods = case methods of
-  [] -> None
-  m : rest -> if class-method-slot m == slot then Some m else find-slot-method slot rest
+find-slot-method slot methods = find (\m -> class-method-slot m == slot) methods
 
 method-display-name: List CoreClass -> CoreInstance -> CoreDictionaryField -> String
 method-display-name classes inst f =
@@ -1170,7 +1160,7 @@ find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids clauses = case cl
 check-instance-field-layout: Store -> (String -> Bool) -> List CoreClass -> CoreInstance -> Nat -> CoreDictionaryField -> List (Span, String)
 check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count f =
   let d = f.field-definition in
-  let own-quants = drop-n inst-param-count (scheme-params (d.scheme)) in
+  let own-quants = drop inst-param-count (scheme-params (d.scheme)) in
   if list-null own-quants then []
   else
     let bound-ids = map (\q -> q.id) own-quants in

@@ -12,6 +12,7 @@ import cinch/index
 import cinch/total
 import cinch/body-contract
 import cinch/guarded
+import data/list (any, concat-map, elem, filter-map, foldl, map)
 import data/nat (nat-from-int, nat-to-int)
 import text/show (int-to-string)
 import text/scan (string-starts-with, string-ends-with)
@@ -56,7 +57,8 @@ import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-role, checked-scheme)
 import cinch/elaboration (core-value-identity)
 import cinch/elaboration (env-body-context)
-import cinch/elaboration (env-guarded-bindings, function-clauses, guarded-members, has, has-definition)
+import cinch/elaboration (env-guarded-bindings, function-clauses, guarded-members, has-definition)
+
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (portable-default-global)
 import cinch/elaboration (primitive-type, same-type, scalar-intrinsic-scheme, scalar-promise-matches)
@@ -353,7 +355,7 @@ without-binding name env = case env of
 source-class-default-members: CoreClass -> List Decl -> List Decl -> List String -> List Decl
 source-class-default-members description all remaining seen = case remaining of
   [] -> []
-  (DFun sp label clauses) : rest -> if has label seen then source-class-default-members description all rest seen else
+  (DFun sp label clauses) : rest -> if elem label seen then source-class-default-members description all rest seen else
     (case source-method label (description.methods) of
       Some member -> (DFun sp (source-class-default-symbol description member) (function-clauses label all)) : source-class-default-members description all rest (label : seen)
       None -> source-class-default-members description all rest (label : seen))
@@ -927,7 +929,7 @@ register-decision-constructor sp name metadata env st = case (decision-construct
     else (env, add-error sp "decision constructor disagrees with the kernel proof/erasure contract" st)
   other -> (env, add-error sp "unknown kernel decision constructor" st)
 register-decision-syntax: Span -> String -> Json -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
-register-decision-syntax sp name metadata env st = if has name ["b.unrefine", "b.copyOut", "b.borrow", "b.mutBorrow", "b.refSet", "b.delay", "b.force", "b.demand", "b.laterPure", "b.laterAp", "b.laterFix", "b.forceClock", "b.Proof.search", "b.Proof.orElse", "b.Proof.todo", "b.Proof.simp", "b.Proof.rewriteIn", "b.Proof.rev", "b.withLocal", "b.refAsPtr", "b.mutAsPtr", "b.fixedArrayRepeat", "b.fixedArrayGet", "b.fixedArraySet", "b.fixedArrayRef", "b.fixedArrayMut", "b.fixedArrayLen"] then register-ownership-syntax sp name metadata env st else if task-syntax-name name then register-task-syntax sp name metadata env st else if par-syntax-name name then register-par-syntax sp name metadata env st
+register-decision-syntax sp name metadata env st = if elem name ["b.unrefine", "b.copyOut", "b.borrow", "b.mutBorrow", "b.refSet", "b.delay", "b.force", "b.demand", "b.laterPure", "b.laterAp", "b.laterFix", "b.forceClock", "b.Proof.search", "b.Proof.orElse", "b.Proof.todo", "b.Proof.simp", "b.Proof.rewriteIn", "b.Proof.rev", "b.withLocal", "b.refAsPtr", "b.mutAsPtr", "b.fixedArrayRepeat", "b.fixedArrayGet", "b.fixedArraySet", "b.fixedArrayRef", "b.fixedArrayMut", "b.fixedArrayLen"] then register-ownership-syntax sp name metadata env st else if task-syntax-name name then register-task-syntax sp name metadata env st else if par-syntax-name name then register-par-syntax sp name metadata env st
   else if name /= "b.decide" then (env, add-error sp "unknown kernel predicate syntax" st) else
   case builtin-syntax-metadata name of
     Some trusted -> if same-kernel-fields ["name", "operation", "runtime_abi", "first_class", "predicate_kind", "scheme"] metadata trusted then
@@ -977,7 +979,7 @@ check-kernel-cache sp name category syntax classes kinds st = if category == "bu
     None -> add-error sp "unknown cached kernel syntax type" st
 register-kernel: Span -> String -> Json -> List (String, Kind) -> TypeContext -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 register-kernel sp name metadata classes kinds env st =
-  if not (has name ["b.newIO", "b.ioWrite", "b.ioRead", "b.ioSleep", "b.pollCancel"]) then (env, add-error sp (unsupported-import "builtin" name) st)
+  if not (elem name ["b.newIO", "b.ioWrite", "b.ioRead", "b.ioSleep", "b.pollCancel"]) then (env, add-error sp (unsupported-import "builtin" name) st)
   else case kernel-metadata name builtin-declarations of
     Some trusted -> if same-kernel-fields ["name", "symbol", "operation", "arity", "runtime_abi", "fresh_region", "scheme"] metadata trusted then
       (case field "scheme" trusted of
@@ -994,7 +996,7 @@ register-kernel sp name metadata classes kinds env st =
 -- judges each declaration's strongly connected group (core specification
 -- section 2, mutual inductive groups; design/mutual-data-groups.md).
 type-names-list: List TypeExpr -> List String
-type-names-list elems = case elems of [] -> []; first : rest -> type-names first <> type-names-list rest
+type-names-list elems = concat-map type-names elems
 data DataGraph = {
   graph-declarations: List Decl,
   candidates: List String,
@@ -1013,7 +1015,7 @@ data-reached edges pending seen = case pending of
     Some found -> data-reached edges rest seen
     None -> data-reached edges (data-push (data-neighbors first edges) rest) (hash-map-insert first True seen))
 data-push: List String -> List String -> List String
-data-push names pending = case names of [] -> pending; first : rest -> data-push rest (first : pending)
+data-push names pending = foldl (\acc name -> name : acc) pending names
 -- The group a name belongs to, by mutual reachability: `b` is reachable
 -- from `a` when a chain of constructor field types leads from `a` to `b`,
 -- and two names lie in one strongly connected component exactly when each
@@ -1032,7 +1034,7 @@ data-group-members name below above candidates = case candidates of
   [] -> [name]
   first : rest ->
     let more = data-group-members name below above rest in
-    if has first more then more
+    if elem first more then more
     else (case (hash-map-lookup first below, hash-map-lookup first above) of
       (Some down, Some up) -> first : more
       other -> more)
@@ -1112,10 +1114,7 @@ bind-value-parameters params pairs env st = case params of
       None -> bind-value-parameters rest pairs env st)
     None -> (env, add-error zero "quantified value is missing its checked opening" st)
 caller-region-ids: List (Nat, UType) -> List Nat
-caller-region-ids pairs = case pairs of
-  [] -> []
-  (_, URigid id name level KRegion) : more -> id : (caller-region-ids more)
-  (_, other) : more -> caller-region-ids more
+caller-region-ids pairs = filter-map (\pair -> case pair of (_, URigid id name level KRegion) -> Some id; other -> None) pairs
 -- A borrow at a caller region lends a place the body constructs, which
 -- dies with the call: no checked value may contain one, wherever the
 -- value puts it (`Ref r a` in a declared type is inhabited by a place
@@ -1255,9 +1254,7 @@ collect-new-ctors existing added acc = case added of
       collect-new-ctors existing rest acc
     else collect-new-ctors existing rest (c : acc)
 has-core-ctor: String -> List CoreConstructor -> Bool
-has-core-ctor name ctors = case ctors of
-  [] -> False
-  c : rest -> name == c.constructor-name || has-core-ctor name rest
+has-core-ctor name ctors = any (\c -> name == c.constructor-name) ctors
 checked-data-declaration: List (String, Kind) -> TypeContext -> List CheckedBinding -> List Decl -> Decl -> Store -> (Option CoreData, Store)
 checked-data-declaration classes kinds env all d st = case d of
   DData s name ps cs -> case context-kind name kinds of
@@ -1297,11 +1294,11 @@ instance-member-errors: List Decl -> List String -> List String -> Store -> Stor
 instance-member-errors members wanted signatures st = case members of
   [] -> st
   d : rest -> case d of
-    DFun sp name clauses -> if has name wanted then instance-member-errors rest wanted signatures st else instance-member-errors rest wanted signatures (add-error sp "instance defines a method outside its declaring class" st)
-    DSig sp name ty -> if has name wanted && not (has name signatures) then instance-member-errors rest wanted (name : signatures) st else instance-member-errors rest wanted signatures (add-error sp "instance has an extra or duplicate method signature" st)
+    DFun sp name clauses -> if elem name wanted then instance-member-errors rest wanted signatures st else instance-member-errors rest wanted signatures (add-error sp "instance defines a method outside its declaring class" st)
+    DSig sp name ty -> if elem name wanted && not (elem name signatures) then instance-member-errors rest wanted (name : signatures) st else instance-member-errors rest wanted signatures (add-error sp "instance has an extra or duplicate method signature" st)
     other -> instance-member-errors rest wanted signatures (add-error (decl-span d) "unsupported instance member declaration" st)
 class-member-names: List CoreClassMethod -> List String
-class-member-names members = case members of [] -> []; member : rest -> (class-method-name member) : (class-member-names rest)
+class-member-names members = map class-method-name members
 member-annotation: String -> List Decl -> Option TypeExpr
 member-annotation name ds = case ds of [] -> None; (DSig sp member ty) : rest -> if member == name then Some ty else member-annotation name rest; other : rest -> member-annotation name rest
 member-annotation-scheme: List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
@@ -1348,7 +1345,7 @@ primitive-law-equation unit arity binders syntax = case syntax of
   LawForall parameters body -> primitive-law-equation unit arity binders body
   LawUsing bounds body -> primitive-law-equation unit arity binders body
   LawArrow (TBound site name ty tail) body ->
-    string-length name > 0 && not (has name binders) && primitive-law-equation unit arity (name : binders) body
+    string-length name > 0 && not (elem name binders) && primitive-law-equation unit arity (name : binders) body
   LawEquation left right -> list-length binders == arity && primitive-law-application unit binders left
   other -> False
 

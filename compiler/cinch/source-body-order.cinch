@@ -41,11 +41,8 @@ data SourceBodyGraph = {
 -- Filter once against the complete local identity index. This also keeps an
 -- outside-input reference from entering either SCC walk as a new vertex.
 body-local-references: HashMap String () -> List String -> List String -> List String
-body-local-references identities references more = case references of
-  [] -> more
-  name : rest -> case hash-map-lookup name identities of
-    None -> body-local-references identities rest more
-    Some local -> name : (body-local-references identities rest more)
+body-local-references identities references more =
+  filter (\name -> case hash-map-lookup name identities of Some local -> True; None -> False) references <> more
 
 body-graph: List (String, List String, List String) -> HashMap String () -> List String -> HashMap String (List String) -> HashMap String (List String) -> SourceBodyGraph
 body-graph rows identities vertices forward backward = case rows of
@@ -67,9 +64,8 @@ body-components backward order seen components dependency-first = case order of
       (visited, members) -> body-components backward rest visited (body-component-members name members components) (name : dependency-first)
 
 body-component-members: String -> List String -> HashMap String String -> HashMap String String
-body-component-members representative members components = case members of
-  [] -> components
-  name : rest -> body-component-members representative rest (hash-map-insert name representative components)
+body-component-members representative members components =
+  foldl (\acc name -> hash-map-insert name representative acc) components members
 
 -- One pass over the original rows both checks signature edges and buckets
 -- members. Diagnostics consequently select the first offending declaration,
@@ -85,11 +81,8 @@ body-members rows components members = case rows of
       None -> body-members rest components (hash-map-insert representative (name : (graph-neighbors members representative)) members)
 
 body-signature-cycle: String -> List String -> HashMap String String -> Option String
-body-signature-cycle representative references components = case references of
-  [] -> None
-  name : rest -> case hash-map-lookup name components of
-    Some destination -> if representative == destination then Some name else body-signature-cycle representative rest components
-    None -> body-signature-cycle representative rest components
+body-signature-cycle representative references components =
+  find (\name -> case hash-map-lookup name components of Some destination -> representative == destination; None -> False) references
 
 -- Each bucket was prepended in declaration order. Reverse it exactly once;
 -- SCC discovery order must not reorder declarations within a checked group.
@@ -103,23 +96,17 @@ body-groups dependency-first members = case dependency-first of
       Ok more -> Ok ((reverse names) : more)
 
 component-max-dep-level: List String -> HashMap String (List String) -> HashMap String String -> HashMap String Nat -> String -> Nat -> Nat
-component-max-dep-level group forward components levels self best = case group of
-  [] -> best
-  member : rest ->
-    let next = edge-max-dep-level (graph-neighbors forward member) components levels self best in
-    component-max-dep-level rest forward components levels self next
+component-max-dep-level group forward components levels self best =
+  foldl (\acc member -> edge-max-dep-level (graph-neighbors forward member) components levels self acc) best group
 
 edge-max-dep-level: List String -> HashMap String String -> HashMap String Nat -> String -> Nat -> Nat
-edge-max-dep-level edges components levels self best = case edges of
-  [] -> best
-  dep : rest ->
-    let candidate = case hash-map-lookup dep components of
-          None -> best
-          Some dep-rep -> if dep-rep == self then best else
-            let lvl = case hash-map-lookup dep-rep levels of Some n -> n; None -> 0 in
-            let needed = lvl + 1 in
-            if needed > best then needed else best in
-    edge-max-dep-level rest components levels self candidate
+edge-max-dep-level edges components levels self best =
+  foldl (\acc dep -> case hash-map-lookup dep components of
+    None -> acc
+    Some dep-rep -> if dep-rep == self then acc else
+      let lvl = case hash-map-lookup dep-rep levels of Some n -> n; None -> 0 in
+      let needed = lvl + 1 in
+      if needed > acc then needed else acc) best edges
 
 wave-insert-group: Nat -> List String -> HashMap Nat (List (List String)) -> HashMap Nat (List (List String))
 wave-insert-group lvl group buckets =

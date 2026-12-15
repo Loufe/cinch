@@ -12,7 +12,9 @@ import cinch/body-contract
 import cinch/guarded
 import cinch/document
 import data/hash-map (hash-map-empty, hash-map-lookup)
+import data/list (all, find, nth)
 import data/nat (nat-to-int)
+import data/option (map-option)
 import text/lex (Span)
 import text/show (show)
 import text/scan (string-starts-with, string-drop)
@@ -92,7 +94,7 @@ total-core-sources-with-declarations: Option TargetProfile -> List CoreDefinitio
 total-core-sources-with-declarations profile definitions declarations primitives = case total-core-sources definitions of
   TotalCoreSources resolved exported index prior old previous -> TotalCoreSources resolved exported index (core-index-primitives primitives hash-map-empty) declarations profile
 structural-core-definitions-authorized: BodyBindings -> List CoreDefinition -> Bool
-structural-core-definitions-authorized context definitions = case definitions of [] -> True; first : rest -> structural-core-definition-authorized context first && structural-core-definitions-authorized context rest
+structural-core-definitions-authorized context definitions = all (structural-core-definition-authorized context) definitions
 
 core-quotation-closed: CoreTerm -> Bool
 core-quotation-closed term = valid-term term && scoped-term [] [] term
@@ -198,15 +200,13 @@ core-event-runtime-abi: CoreSourceEvent -> Nat
 core-event-runtime-abi event = runtime-abi
 core-event-data: CoreSourceEvent -> List CoreData
 core-event-data (SealedCoreSourceEvent sources definition clause path node scheme implementation arguments) = sources.declarations
-core-event-at: Nat -> List CoreTerm -> Option CoreTerm
-core-event-at index terms = case terms of [] -> None; first : rest -> if index == 0 then Some first else core-event-at (index - 1) rest
 core-event-body: Nat -> List CoreClause -> Option CoreTerm
-core-event-body index clauses = case clauses of [] -> None; CoreClause sp patterns body : rest -> if index == 0 then Some body else core-event-body (index - 1) rest
+core-event-body index clauses = map-option (\clause -> case clause of CoreClause sp patterns body -> body) (nth index clauses)
 #[diverges]
 core-event-descend: List Nat -> CoreTerm -> Option CoreTerm
 core-event-descend path term = case path of
   [] -> Some term
-  first : rest -> case core-event-at first (runtime-term-children term) of Some child -> core-event-descend rest child; None -> None
+  first : rest -> case nth first (runtime-term-children term) of Some child -> core-event-descend rest child; None -> None
 core-event-call-spine: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
 core-event-call-spine term arguments = case term of
   CApply sp ty function argument -> core-event-call-spine function (argument : arguments)
@@ -220,11 +220,9 @@ core-event-actuals parameters actuals prior = case (parameters, actuals) of
   (parameter : rest, actual : more) -> if valid-type actual && kind-equal (map-kind-types (substitute-bound prior) (parameter.kind)) (type-kind actual) then core-event-actuals rest more ((parameter.id, actual) : prior) else None
   other -> None
 core-event-matching-scheme: UType -> List UType -> List Scheme -> Option Scheme
-core-event-matching-scheme function actuals views = case views of
-  [] -> None
-  scheme : rest -> case core-event-actuals (scheme-params scheme) actuals [] of
-    Some pairs -> if body-types-equal function (substitute-bound pairs (scheme-body scheme)) then Some scheme else core-event-matching-scheme function actuals rest
-    None -> core-event-matching-scheme function actuals rest
+core-event-matching-scheme function actuals views = find (\scheme -> case core-event-actuals (scheme-params scheme) actuals [] of
+  Some pairs -> body-types-equal function (substitute-bound pairs (scheme-body scheme))
+  None -> False) views
 -- Validate the actual declaration once, then retain primitive occurrences on
 -- the original clause/runtime-child paths. No per-node whole-body lookup.
 checked-core-source-events: TotalCoreSources -> CoreDefinition -> List CoreSourceEvent

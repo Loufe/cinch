@@ -16,7 +16,7 @@ import cinch/guarded
 import cinch/export-type (export-global)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
-import data/list (reverse)
+import data/list (all, any, reverse)
 import data/nat (nat-to-int)
 import data/string (pack, string-compare, string-concat-all)
 import prim/machine (bit-or-u64)
@@ -244,7 +244,7 @@ scoped-prove-refinement gamma facts ty body = case refinement-goal gamma facts t
 -- refinement at the checked payload supplies the expected proposition;
 -- neither a source spelling nor an annotated witness can establish it.
 proof-clauses: List CoreClause -> Bool
-proof-clauses clauses = case clauses of [] -> True; (CoreClause s patterns body) : rest -> proof-term (proof-patterns patterns empty-proof-scope) [] body && proof-clauses rest
+proof-clauses clauses = all (\clause -> case clause of CoreClause s patterns body -> proof-term (proof-patterns patterns empty-proof-scope) [] body) clauses
 
 -- Inference may discover another local is Nat after an earlier branch
 -- has been checked. That adds a domain fact and can change citation
@@ -469,12 +469,11 @@ core-definition-result-types-with-sources fams bodies guards sources definition 
     && definition-given-types-in fams [] (map-requirements (substitute-bound (definition.openings)) (scheme-requirements scheme)) (definition.givens)
     && definition-source-clause-types fams scope (substitute-bound (definition.openings) (scheme-body scheme)) (definition.clauses)
 definition-source-clause-types: List TypeFamilyRuleSet -> ProofScope -> UType -> List CoreClause -> Bool
-definition-source-clause-types fams scope expected clauses = case clauses of
-  [] -> True
-  CoreClause sp patterns body : rest -> let gamma = proof-patterns patterns scope in
+definition-source-clause-types fams scope expected clauses = all (\clause -> case clause of
+  CoreClause sp patterns body -> let gamma = proof-patterns patterns scope in
     (case patterns-result-in fams [] expected patterns of
       Some result -> body-types-equal (normalize-core-type-facts gamma [] (reduce-types fams [] result)) (normalize-core-type-facts gamma [] (reduce-types fams [] (core-type body)))
-      None -> False) && definition-source-clause-types fams scope expected rest
+      None -> False)) clauses
 
 proof-contract-clauses: List BodyBinding -> List GuardedBinding -> UType -> List CoreClause -> Bool
 proof-contract-clauses bodies guards expected clauses = proof-contract-clauses-with bodies guards [] expected clauses
@@ -595,14 +594,11 @@ prove-subtraction gamma facts first second = scoped-prove-subtraction (make-proo
 -- A global call gets no semantics from its annotation. Lookup starts in
 -- the actual declaration-owned body context and checks the complete type.
 float-has-lower-bound: List Proposition -> Arithmetic -> Bool
-float-has-lower-bound hyps x = case hyps of
-  [] -> False
-  p : rest ->
-    let ok = case p of
+float-has-lower-bound hyps x = any (\p ->
+    case p of
           PCompare Equal (ACall op (AArgument (AInteger _) (AArgument y AArgumentsEnd))) (AInteger 1) ->
             (op == "#kernel.fle" || op == "#kernel.flt") && arithmetic-equal y x
-          other -> False in
-    ok || float-has-lower-bound rest x
+          other -> False) hyps
 
 scoped-total-call-index: ProofScope -> List Proposition -> CoreTerm -> Option UType
 scoped-total-call-index gamma facts term = if not (proof-term gamma facts term) then None else case actual-index gamma facts term of
@@ -644,10 +640,7 @@ total-core-signature-into backwards ty = case ty of
 -- walks is irrelevant: it is the same test the slot-indexed lookup made
 -- before the accumulator was reversed.
 total-core-scope-bound: Nat -> List (Option Nat, String) -> Bool
-total-core-scope-bound id scope = case scope of
-  [] -> False
-  (Some key, sort) : rest -> id == key || total-core-scope-bound id rest
-  (None, sort) : rest -> total-core-scope-bound id rest
+total-core-scope-bound id scope = any (\(key, sort) -> case key of Some k -> id == k; None -> False) scope
 total-core-local: Nat -> List (Option Nat, String) -> Nat -> Option (Nat, String)
 total-core-local id scope slot = case scope of
   [] -> None
@@ -1428,12 +1421,10 @@ extend-structural-core-registry: TotalCoreIndex -> List CoreDefinition -> BodyBi
 extend-structural-core-registry index definitions context = case index of
   TotalCoreIndex actual -> structural-core-register-definitions actual (with-checked-body-bindings context (make-proof-scope [] [])) definitions context
 structural-core-members-valid: HashMap String CoreDefinition -> ProofScope -> List (String, Scheme, StructuralFunction Json) -> Bool
-structural-core-members-valid definitions gamma members = case members of
-  [] -> True
-  (name, sc, function) : rest -> case (hash-map-lookup name definitions, structural-core-reconstruct definitions gamma [] name) of
+structural-core-members-valid definitions gamma members = all (\(name, sc, function) -> case (hash-map-lookup name definitions, structural-core-reconstruct definitions gamma [] name) of
     (Some definition, Some actual) -> body-schemes-equal sc (definition.scheme) && structural-scheme-matches sc function && structural-scheme-matches (definition.scheme) function
-      && structural-function-equal function (checked-structural-function actual) && structural-core-members-valid definitions gamma rest
-    other -> False
+      && structural-function-equal function (checked-structural-function actual)
+    other -> False) members
 structural-core-context-valid: List CoreDefinition -> BodyBindings -> Bool
 structural-core-context-valid definitions context = case structural-core-definition-index definitions hash-map-empty of
   Some indexed -> structural-core-members-valid indexed (with-checked-body-bindings context (make-proof-scope [] [])) (structural-bindings context)
@@ -1473,11 +1464,9 @@ scope-without-proofs: ProofScope -> ProofScope
 scope-without-proofs gamma = case gamma of
   ProofScope types values proofs bodies guards effects sources observations -> ProofScope types values [] bodies guards effects sources (core-observations-without-proofs observations)
 core-proof-schemes-backed-in: HashMap String CoreDefinition -> List (String, Bool, Scheme) -> Bool
-core-proof-schemes-backed-in definitions lemmas = case lemmas of
-  [] -> True
-  (name, automatic, scheme) : rest -> case hash-map-lookup name definitions of
-    Some definition -> not (core-definition-has-proof-todo definition) && scheme-concludes-prop scheme && body-schemes-equal scheme (definition.scheme) && core-proof-schemes-backed-in definitions rest
-    None -> False
+core-proof-schemes-backed-in definitions lemmas = all (\(name, automatic, scheme) -> case hash-map-lookup name definitions of
+    Some definition -> not (core-definition-has-proof-todo definition) && scheme-concludes-prop scheme && body-schemes-equal scheme (definition.scheme)
+    None -> False) lemmas
 core-proof-schemes-backed: List CoreDefinition -> List (String, Bool, Scheme) -> Bool
 core-proof-schemes-backed definitions lemmas = case structural-core-definition-index definitions hash-map-empty of
   Some indexed -> core-proof-schemes-backed-in indexed lemmas

@@ -53,8 +53,6 @@ data TotalFunction
   | MkSourceProjection: String -> String -> String -> Json -> TotalFunction
   | MkKeyedOrdering: String -> Nat -> Nat -> TotalFunction
 
-has: String -> List String -> Bool
-has key keys = case keys of [] -> False; first : rest -> key == first || has key rest
 without: String -> List String -> List String
 without key keys = case keys of [] -> []; first : rest -> if key == first then rest else first : (without key rest)
 field: String -> Json -> Json
@@ -63,7 +61,7 @@ text: Json -> String
 text doc = case doc of JStr value -> value; other -> ""
 fields: List String -> Json -> Bool
 fields keys doc = case doc of
-  JObj key value rest -> has key keys && fields (without key keys) rest
+  JObj key value rest -> elem key keys && fields (without key keys) rest
   JObjEnd -> (case keys of [] -> True; other -> False)
   other -> False
 sorts: Json -> Option (List String)
@@ -203,22 +201,19 @@ index-definitions bodies rows position table indexed = case rows of
   JArrEnd -> Some (IndexedRows position table, indexed)
   other -> None
 valid-definition: TotalRows -> TotalRow -> Bool
-valid-definition all (TotalRow name position original parameters result body targets packed) =
-  case infer all (body-scope-from-list parameters) (term-value body) of
+valid-definition definitions (TotalRow name position original parameters result body targets packed) =
+  case infer definitions (body-scope-from-list parameters) (term-value body) of
     Some inferred -> result == inferred
     None -> False
 valid-definitions: TotalRows -> List TotalRow -> Bool
-valid-definitions all rows = case rows of
-  declaration : rest -> valid-definition all declaration && valid-definitions all rest
-  [] -> True
+valid-definitions definitions rows = all (valid-definition definitions) rows
 -- The wire reader checked each row's types and its edge sorts against
 -- the same table. This proof applies only if every row matches that
 -- table and the graph walk below finds every referenced definition.
 all-packed-rows: List TotalRow -> Bool
-all-packed-rows rows = case rows of
-  [] -> True
-  (TotalRow name position original parameters result body targets (Some term)) : rest -> all-packed-rows rest
-  other -> False
+all-packed-rows rows = all (\row -> case row of
+  TotalRow name position original parameters result body targets (Some term) -> True
+  other -> False) rows
 
 valid-single-definition: TotalRow -> Bool
 valid-single-definition row = case row of
@@ -281,7 +276,7 @@ total-document (TotalGraph original rows ordered) = case original of
 source-total-projection: String -> String -> List (String, Nat) -> Option TotalFunction
 source-total-projection name domain steps = source-field-projection name domain "Bytes" steps
 projection-result-sort: String -> Bool
-projection-result-sort result = has result ["Bytes", "Nat", "Int"]
+projection-result-sort result = elem result ["Bytes", "Nat", "Int"]
 projection-document: String -> String -> Json -> Json
 projection-document domain result steps = JObj "domain" (JStr domain) (JObj "fields" steps
   (if result == "Bytes" then JObjEnd else JObj "result" (JStr result) JObjEnd))
@@ -361,9 +356,7 @@ compare-position: TotalRow -> TotalRow -> Ordering
 compare-position (TotalRow a first doc params result body targets packed) (TotalRow b second other args returns term callees other-packed) =
   if first < second then LT else if first > second then GT else EQ
 closure-rows: List TotalRow -> Json
-closure-rows rows = case rows of
-  row : rest -> JArr (row.document) (closure-rows rest)
-  [] -> JArrEnd
+closure-rows rows = foldr (\row acc -> JArr ((row: TotalRow).document) acc) JArrEnd rows
 projected-graph: TotalRows -> List TotalRow -> TotalGraph
 projected-graph index rows = TotalGraph None index rows
 total-graph-symbols: TotalGraph -> List String
@@ -394,10 +387,8 @@ same-total-row first second = case (first, second) of
   other -> total-documents-equal (first.document) (second.document)
 
 same-total-rows: List TotalRow -> List TotalRow -> Bool
-same-total-rows first second = case (first, second) of
-  ([], []) -> True
-  (x : xs, y : ys) -> same-total-row x y && same-total-rows xs ys
-  other -> False
+same-total-rows first second =
+  list-length first == list-length second && all (\pair -> case pair of (x, y) -> same-total-row x y) (zip first second)
 
 total-function-equal: TotalFunction -> TotalFunction -> Bool
 total-function-equal first second = total-identity first == total-identity second &&
@@ -502,9 +493,7 @@ join-literal-bounds (LiteralBounds low high count) (LiteralBounds other-low othe
   if total <= 256 then Some (LiteralBounds (if low <= other-low then low else other-low)
     (if high >= other-high then high else other-high) total) else None
 unknown-domains: List String -> BodyScope (Option LiteralBounds) -> BodyScope (Option LiteralBounds)
-unknown-domains parameters scope = case parameters of
-  [] -> scope
-  parameter : rest -> unknown-domains rest (push-body-slot scope None)
+unknown-domains parameters scope = foldl (\acc parameter -> push-body-slot acc None) scope parameters
 #[decreases(budget)]
 argument-domains-f: Nat -> TotalGraph -> BodyScope (Option LiteralBounds) -> TotalArguments -> Nat -> BodyScope (Option LiteralBounds) -> (BodyScope (Option LiteralBounds), Nat)
 argument-domains-f budget graph scope arguments fuel values =
@@ -538,7 +527,7 @@ literal-results-f budget graph scope term fuel =
 literal-results: TotalGraph -> BodyScope (Option LiteralBounds) -> TotalTerm -> Nat -> (Option LiteralBounds, Nat)
 literal-results graph scope term fuel = literal-results-f (fuel * 8 + 64) graph scope term fuel
 total-bounds: TotalFunction -> Option (Int, Int)
-total-bounds function = if not (has (total-result function) ["Nat", "Int", "I64"]) then None else
+total-bounds function = if not (elem (total-result function) ["Nat", "Int", "I64"]) then None else
   case (total-function-graph function, total-term function) of
     (Some graph, Some term) -> (case literal-results graph (unknown-domains (total-parameters function) empty-body-scope) term 4096 of
       (Some (LiteralBounds low high count), remaining) -> Some (low, high)
@@ -556,11 +545,9 @@ total-graph-for-roots graph roots = case graph of TotalGraph doc rows ordered ->
 -- Every row of `first` must be byte-identical to the row of `second` that
 -- carries the same identity, and a row `second` does not have is compatible.
 compatible-rows: List TotalRow -> TotalRows -> Bool
-compatible-rows first table = case first of
-  row : rest -> (case find-row (row.name) table of
-    Some prior -> same-total-row row prior
-    None -> True) && compatible-rows rest table
-  [] -> True
+compatible-rows first table = all (\row -> case find-row ((row: TotalRow).name) table of
+  Some prior -> same-total-row row prior
+  None -> True) first
 total-functions-compatible: TotalFunction -> TotalFunction -> Bool
 total-functions-compatible first second = case (first, second) of
   (MkKeyedOrdering name less greater, MkKeyedOrdering other small large) -> name /= other || (less == small && greater == large)

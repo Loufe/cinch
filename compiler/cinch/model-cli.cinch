@@ -25,13 +25,14 @@ import data/bool
 import data/bytes (bytes-len)
 import data/char (char-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, map, reverse)
+import data/list (list-length, map, reverse, any, find, foldl, foldr, zip, nth, take)
 import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/nat (nat-to-i64, nat-to-int, saturating-sub)
-import data/option (Option, Some, None)
+import data/option (Option, Some, None, map-option, from-option)
+import function/combinators (snd)
 import data/path (path-from-string)
 import data/result (Result, Ok, Err)
-import data/string (pack, string-compare, string-concat, string-concat-all, string-from-bytes, string-length, string-to-bytes, unpack)
+import data/string (pack, string-compare, string-concat, string-concat-all, string-from-bytes, string-join, string-length, string-to-bytes, unpack)
 import effect/fs (fs-read, fs-write)
 import effect/process (command, process-run)
 import prim/sys (sys-write)
@@ -353,59 +354,30 @@ maybe-inject-where ifaces prog where-opt = case where-opt of
 -- ----------------------------------------------------- report lookup & stats
 
 find-report: List McMachineReport -> String -> Option McMachineReport
-find-report reps wanted = case reps of
-  [] -> None
-  r : rest ->
-    if r.rep-name == wanted || (r.rep-module <> "." <> r.rep-name) == wanted then Some r
-    else find-report rest wanted
+find-report reps wanted = find (\r -> r.rep-name == wanted || (r.rep-module <> "." <> r.rep-name) == wanted) reps
 
 report-edge-count: McMachineReport -> Nat
 report-edge-count r = sum-edge-lens (r.rep-edges) 0
 
 sum-edge-lens: List (List (String, Nat)) -> Nat -> Nat
-sum-edge-lens rows acc = case rows of
-  [] -> acc
-  row : rest -> sum-edge-lens rest (acc + list-length row)
+sum-edge-lens rows acc = foldl (\acc row -> acc + list-length row) acc rows
 
 any-contract-failed: List McContractReport -> Bool
-any-contract-failed cs = case cs of
-  [] -> False
-  c : rest -> if not (c.con-passed) then True else any-contract-failed rest
+any-contract-failed cs = any (\c -> not (c.con-passed)) cs
 
 any-refines-failed: List McRefinesReport -> Bool
-any-refines-failed rs = case rs of
-  [] -> False
-  r : rest -> if not (r.ref-passed) then True else any-refines-failed rest
+any-refines-failed rs = any (\r -> not (r.ref-passed)) rs
 
 any-report-failed: List McMachineReport -> Bool
-any-report-failed reps = case reps of
-  [] -> False
-  r : rest ->
-    if any-contract-failed (r.rep-contracts) || any-refines-failed (r.rep-refinements) then True
-    else any-report-failed rest
+any-report-failed reps = any (\r -> any-contract-failed (r.rep-contracts) || any-refines-failed (r.rep-refinements)) reps
 
 filter-capped: List McMachineReport -> List McMachineReport
-filter-capped reps = case reps of
-  [] -> []
-  r : rest -> if r.rep-capped then r : filter-capped rest else filter-capped rest
+filter-capped reps = filter (\r -> r.rep-capped) reps
 
 -- ---------------------------------------------------------- text formatting
 
 join-sep: String -> List String -> String
-join-sep sep xs = case xs of
-  [] -> ""
-  [x] -> x
-  x : rest -> x <> sep <> join-sep sep rest
-
-take-nat: forall a. Nat -> List a -> List a
-take-nat n xs = if n == 0 then [] else case xs of
-  [] -> []
-  x : rest -> x : take-nat (saturating-sub n 1) rest
-
-nth-item: forall a. Nat -> List a -> Option a
-nth-item idx xs = case xs of
-  [] -> None
-  x : rest -> if idx == 0 then Some x else nth-item (saturating-sub idx 1) rest
+join-sep sep xs = string-join xs sep
 
 format-action-line: McActionReport -> String
 format-action-line a =
@@ -414,7 +386,7 @@ format-action-line a =
   let tags = t1 <> t2 in
   let fair-tag = case tags of
         [] -> ""
-        _ -> " [" <> join-sep ", " tags <> "]" in
+        ds -> " [" <> join-sep ", " tags <> "]" in
   case a.act-param-domains of
     [] -> "    - " <> a.act-name <> " (" <> a.act-result-kind <> ")" <> fair-tag
     doms ->
@@ -468,7 +440,7 @@ format-summary r =
   let l-acts = "  actions:" : map format-action-line (r.rep-actions) in
   let l-dead = case r.rep-deadlocks of
         [] -> []
-        ds -> ["  deadlock states: " <> join-sep ", " (map (\i -> "#" <> nat-to-string i) (take-nat 5 ds))] in
+        ds -> ["  deadlock states: " <> join-sep ", " (map (\i -> "#" <> nat-to-string i) (take 5 ds))] in
   let l-cons = case r.rep-contracts of
         [] -> []
         cs -> "  contracts:" : concat-lists (map format-contract-lines cs) in
@@ -480,9 +452,7 @@ format-summary r =
 -- ---------------------------------------------------------- JSON formatting
 
 json-arr-of: List Json -> Json
-json-arr-of xs = case xs of
-  [] -> JArrEnd
-  x : rest -> JArr x (json-arr-of rest)
+json-arr-of xs = foldr JArr JArrEnd xs
 
 json-str-arr: List String -> Json
 json-str-arr xs = json-arr-of (map (\s -> JStr s) xs)
@@ -560,14 +530,12 @@ reports-json-text reps =
 -- ----------------------------------------------------------- BFS trace text
 
 find-edge-diff: List (String, Nat) -> List (Option String) -> String -> Nat -> Option String
-find-edge-diff es ds lbl dst = case (es, ds) of
-  ((l, v) : erest, d : drest) ->
-    if l == lbl && v == dst then d else find-edge-diff erest drest lbl dst
-  other -> None
+find-edge-diff es ds lbl dst =
+  from-option None (map-option snd (find (\pair -> case pair of ((l, v), d) -> l == lbl && v == dst) (zip es ds)))
 
 lookup-edge-diff: McMachineReport -> Nat -> String -> Nat -> Option String
 lookup-edge-diff r src lbl dst =
-  case (nth-item src (r.rep-edges), nth-item src (r.rep-edge-diffs)) of
+  case (nth src (r.rep-edges), nth src (r.rep-edge-diffs)) of
     (Some es, Some ds) -> find-edge-diff es ds lbl dst
     other -> None
 
@@ -575,7 +543,7 @@ lookup-edge-diff r src lbl dst =
 build-trace-chain: List (Option (Nat, String)) -> Nat -> List (Nat, String, Nat) -> List (Nat, String, Nat)
 build-trace-chain parents cur acc =
   if cur == 0 then acc
-  else case nth-item cur parents of
+  else case nth cur parents of
     Some (Some (prev, lbl)) -> build-trace-chain parents prev ((prev, lbl, cur) : acc)
     other -> acc
 
@@ -586,7 +554,7 @@ render-chain-lines r chain step acc = case chain of
     let edge-line = case lookup-edge-diff r prev-idx lbl s-idx of
           Some d -> "  --[" <> lbl <> "]-->  " <> d
           None -> "  --[" <> lbl <> "]-->" in
-    let st-str = case nth-item s-idx (r.rep-states) of Some s -> s; None -> "#" <> nat-to-string s-idx in
+    let st-str = case nth s-idx (r.rep-states) of Some s -> s; None -> "#" <> nat-to-string s-idx in
     let state-line = "  State " <> nat-to-string step <> " (#" <> nat-to-string s-idx <> "): " <> st-str in
     render-chain-lines r rest (step + 1) (state-line : edge-line : acc)
 
