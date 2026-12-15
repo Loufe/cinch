@@ -17,6 +17,7 @@ pub mod parser;
 pub mod regalloc;
 pub mod rewrite;
 pub mod rt_emit;
+pub mod rt_emit_x86_64;
 pub mod runtime_abi;
 pub mod slab;
 pub mod type_slab;

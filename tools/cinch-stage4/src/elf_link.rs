@@ -6,9 +6,17 @@
 //! 4 KiB page alignment, `_start` Linux `SYS_exit` trampoline) in < 1.5 ms for all 524 stdlib modules!
 
 use crate::aarch64::{enc_adrp, enc_bl, enc_br, enc_ldr_uoff, enc_movz, enc_nop, enc_ret, enc_svc};
-use crate::runtime_abi::DynamicImportTable;
+use crate::rt_emit_x86_64::{
+    emit_standalone_x86_64_runtime, X86_DATA_OFF_ARGC, X86_RT_RELOC_DATA_RIP,
+    X86_RT_RELOC_RODATA_RIP,
+};
+use crate::runtime_abi::{DynamicImportTable, RT_COUNT};
 use crate::slab::MmapSlab;
-use crate::x86_64::{emit_call_rel32, emit_mov_ri64, emit_mov_rr, emit_nop, emit_syscall, RAX, RDI};
+use crate::x86_64::{
+    emit_call_rel32, emit_lea_rip_rel32, emit_load_mem, emit_mov_ri64, emit_mov_rr, emit_nop,
+    emit_store_mem, emit_syscall, X86CodeSlab, R10, R8, R9, RAX, RDI, RSP, X86_RELOC_RODATA_RIP,
+    X86_RELOC_RT_CALL,
+};
 use rayon::prelude::*;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -129,6 +137,164 @@ pub fn build_elf64_aarch64_image(
         std::slice::from_raw_parts(code_words.as_ptr() as *const u8, code_words.len() * 4)
     };
     build_elf64_raw(ElfArch::AArch64, EM_AARCH64, tramp_bytes, code_bytes, t0)
+}
+
+/// Build a 100% self-contained, zero-libc, static Linux x86-64 ELF64 executable
+/// from `X86CodeSlab` + `user_rodata` + embedded static Linux syscall runtime!
+/// Runs on EVERY x86-64 Linux distro (NixOS, Ubuntu, Alpine, scratch containers).
+pub fn build_standalone_elf64_x86_64_image(
+    code: &X86CodeSlab,
+    user_rodata: &[u8],
+    entry_fn_byte_offset: u32,
+) -> (ElfImage, ElfEmitStats) {
+    let t0 = Instant::now();
+    let rt = emit_standalone_x86_64_runtime();
+
+    let ph_count = 2usize;
+    let text_off = (ELF64_EHDR_SIZE + ph_count * ELF64_PHDR_SIZE + 15) & !15; // 176
+    let tramp_len = 64usize;
+    let user_off = text_off + tramp_len;
+    let user_len_aligned = (code.bytes.len() + 15) & !15;
+    let rt_off = user_off + user_len_aligned;
+    let rt_len_aligned = (rt.bytes.len() + 15) & !15;
+    let user_ro_off = rt_off + rt_len_aligned;
+    let user_ro_aligned = (user_rodata.len().max(8) + 7) & !7;
+    let rt_ro_off = user_ro_off + user_ro_aligned;
+    let total_file_size = (rt_ro_off + rt.rodata.len() + 15) & !15;
+
+    let text_vaddr = ELF_BASE_VADDR;
+    let data_vaddr = (ELF_BASE_VADDR + total_file_size as u64 + (ELF_PAGE_SIZE as u64 - 1))
+        & !(ELF_PAGE_SIZE as u64 - 1);
+
+    let mut slab = MmapSlab::alloc_zeroed_pages(total_file_size).expect("mmap standalone ELF64");
+    let img = unsafe { std::slice::from_raw_parts_mut(slab.as_mut_ptr(), total_file_size) };
+
+    // ── Elf64_Ehdr (64 bytes) ──
+    img[0] = 0x7f;
+    img[1] = b'E';
+    img[2] = b'L';
+    img[3] = b'F';
+    img[4] = 2; // ELFCLASS64
+    img[5] = 1; // ELFDATA2LSB
+    img[6] = 1; // EV_CURRENT
+    put_u16_le(img, 16, ET_EXEC);
+    put_u16_le(img, 18, EM_X86_64);
+    put_u32_le(img, 20, 1);
+    let entry_vaddr = text_vaddr + text_off as u64;
+    put_u64_le(img, 24, entry_vaddr);
+    put_u64_le(img, 32, ELF64_EHDR_SIZE as u64);
+    put_u16_le(img, 52, ELF64_EHDR_SIZE as u16);
+    put_u16_le(img, 54, ELF64_PHDR_SIZE as u16);
+    put_u16_le(img, 56, ph_count as u16);
+    put_u16_le(img, 58, 64);
+
+    // ── PHDR 0: PT_LOAD (R|X) covering Ehdr + Phdrs + _start + __text + __rodata ──
+    let p0 = ELF64_EHDR_SIZE;
+    put_u32_le(img, p0, PT_LOAD);
+    put_u32_le(img, p0 + 4, PF_R | PF_X);
+    put_u64_le(img, p0 + 8, 0);
+    put_u64_le(img, p0 + 16, text_vaddr);
+    put_u64_le(img, p0 + 24, text_vaddr);
+    put_u64_le(img, p0 + 32, total_file_size as u64);
+    put_u64_le(img, p0 + 40, total_file_size as u64);
+    put_u64_le(img, p0 + 48, ELF_PAGE_SIZE as u64);
+
+    // ── PHDR 1: PT_LOAD (R|W) zero-filled .bss globals page (argc, argv, heap_cur, heap_lock) ──
+    let p1 = p0 + ELF64_PHDR_SIZE;
+    put_u32_le(img, p1, PT_LOAD);
+    put_u32_le(img, p1 + 4, PF_R | PF_W);
+    put_u64_le(img, p1 + 8, total_file_size as u64);
+    put_u64_le(img, p1 + 16, data_vaddr);
+    put_u64_le(img, p1 + 24, data_vaddr);
+    put_u64_le(img, p1 + 32, 0);
+    put_u64_le(img, p1 + 40, ELF_PAGE_SIZE as u64);
+    put_u64_le(img, p1 + 48, ELF_PAGE_SIZE as u64);
+
+    // ── `_start` trampoline (64 bytes): capture Linux `(argc, argv)` from `[rsp]`, align `rsp`, call `main`, `exit_group(rax)` ──
+    let mut tramp = Vec::with_capacity(tramp_len);
+    emit_load_mem(&mut tramp, R8, RSP, 0); // argc = [rsp]
+    // lea r9, [rsp + 8] (4c 8d 4c 24 08)
+    tramp.extend_from_slice(&[0x4c, 0x8d, 0x4c, 0x24, 0x08]);
+    let data_po = emit_lea_rip_rel32(&mut tramp, R10, 0);
+    emit_store_mem(&mut tramp, R10, X86_DATA_OFF_ARGC as i32, R8);
+    emit_store_mem(&mut tramp, R10, 8, R9);
+    // Align rsp to 16 bytes before `call main` (`and rsp, -16` = 48 83 e4 f0)
+    tramp.extend_from_slice(&[0x48, 0x83, 0xe4, 0xf0]);
+    let main_call_po = emit_call_rel32(&mut tramp, 0);
+    emit_mov_rr(&mut tramp, RDI, RAX);
+    emit_mov_ri64(&mut tramp, RAX, 231); // SYS_exit_group
+    emit_syscall(&mut tramp);
+    assert!(tramp.len() <= tramp_len, "x86_64 _start trampoline exceeded 64 bytes");
+    while tramp.len() < tramp_len {
+        emit_nop(&mut tramp);
+    }
+    // Patch `_start` RIP-relative relocs
+    let data_rel = (data_vaddr as i64 - (text_vaddr + (text_off + data_po + 4) as u64) as i64) as i32;
+    tramp[data_po..data_po + 4].copy_from_slice(&data_rel.to_le_bytes());
+    let main_vaddr = text_vaddr + (user_off + entry_fn_byte_offset as usize) as u64;
+    let main_rel = (main_vaddr as i64 - (text_vaddr + (text_off + main_call_po + 4) as u64) as i64) as i32;
+    tramp[main_call_po..main_call_po + 4].copy_from_slice(&main_rel.to_le_bytes());
+
+    // Copy sections into `img`
+    img[text_off..text_off + tramp_len].copy_from_slice(&tramp);
+    img[user_off..user_off + code.bytes.len()].copy_from_slice(&code.bytes);
+    img[rt_off..rt_off + rt.bytes.len()].copy_from_slice(&rt.bytes);
+    if !user_rodata.is_empty() {
+        img[user_ro_off..user_ro_off + user_rodata.len()].copy_from_slice(user_rodata);
+    }
+    if !rt.rodata.is_empty() {
+        img[rt_ro_off..rt_ro_off + rt.rodata.len()].copy_from_slice(&rt.rodata);
+    }
+
+    // Patch user `RT_CALL` and `RODATA_RIP` relocations
+    for r in &code.relocs {
+        let po = user_off + r.patch_byte_off as usize;
+        let next_vaddr = text_vaddr + (po + 4) as u64;
+        if r.kind == X86_RELOC_RT_CALL {
+            let rtid = r.target_def_id as usize;
+            if rtid < RT_COUNT && rt.rt_offsets[rtid] != u32::MAX {
+                let target_vaddr = text_vaddr + (rt_off + rt.rt_offsets[rtid] as usize) as u64;
+                let rel = (target_vaddr as i64 - next_vaddr as i64) as i32;
+                img[po..po + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+        } else if r.kind == X86_RELOC_RODATA_RIP {
+            let target_vaddr = text_vaddr + (user_ro_off + r.target_def_id as usize) as u64;
+            let rel = (target_vaddr as i64 - next_vaddr as i64) as i32;
+            img[po..po + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+    }
+
+    // Patch runtime `DATA_RIP` and `RODATA_RIP` relocations
+    for r in &rt.relocs {
+        let po = rt_off + r.patch_byte_off as usize;
+        let next_vaddr = text_vaddr + (po + 4) as u64;
+        let target_vaddr = if r.kind == X86_RT_RELOC_DATA_RIP {
+            data_vaddr + r.target_off as u64
+        } else {
+            let _ = X86_RT_RELOC_RODATA_RIP;
+            text_vaddr + (rt_ro_off + r.target_off as usize) as u64
+        };
+        let rel = (target_vaddr as i64 - next_vaddr as i64) as i32;
+        img[po..po + 4].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    let layout_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    (
+        ElfImage {
+            slab,
+            len: total_file_size,
+            arch: ElfArch::X86_64,
+            entry_vaddr,
+            text_off,
+            trampoline_bytes: tramp_len,
+        },
+        ElfEmitStats {
+            total_bytes: total_file_size,
+            code_bytes: tramp_len + code.bytes.len() + rt.bytes.len(),
+            layout_ms,
+            write_ms: 0.0,
+        },
+    )
 }
 
 /// Build an in-memory, kernel-executable Linux ELF64 binary for **x86_64 (`EM_X86_64`)**

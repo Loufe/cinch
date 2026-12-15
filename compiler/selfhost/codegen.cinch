@@ -846,13 +846,15 @@ bind-entry-pats cg es k arity =
 compile-one-fn : CgState -> Int -> Int -> Int -> Int -> Int
 compile-one-fn cg did param-es arity body =
   let
-    start-w = cg-align16 cg
-    _ = u32v-set cg.cg-fn-off did start-w
+    isa = u64v-get cg.cg-meta 4
+    start-off = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
+    _ = u32v-set cg.cg-fn-off did start-off
     _ = cg-loc-trunc cg 0
     _ = ir-buf-reset cg.cg-ir
     _ = buf-set-len cg.cg-param-v 0
     _ = u64v-set cg.cg-meta 2 did
     _ = u64v-set cg.cg-meta 3 arity
+    _ = u64v-set cg.cg-ir.ib-meta 2 arity
     -- Reserve label 0 for self-TCO loop header AFTER parameter capture!
     _ = ir-alloc-label cg.cg-ir
     _ = emit-entry-params cg 0 (sh-min arity 8)
@@ -860,7 +862,10 @@ compile-one-fn cg did param-es arity body =
     _ = bind-entry-pats cg param-es 0 (sh-min arity 8)
     rv = cg-emit-expr cg body True
     _ = ir-push cg.cg-ir iop-ret 0 rv 0 0
-  in ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+  in if isa == 0 then
+    ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+  else
+    ra-compile-fn-to-x86-64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
 
 compile-decls-loop : CgState -> Int -> Int -> Int -> Int
 compile-decls-loop cg i n cur-did =
@@ -899,12 +904,14 @@ compile-lifted-lambdas cg i =
       cap-n = u32v-get cg.cg-lam-cap-n i
       pat = u32v-get cg.cg-as.as-a lnode
       body = u32v-get cg.cg-as.as-b lnode
-      start-w = cg-align16 cg
-      _ = u32v-set cg.cg-fn-off did start-w
+      isa = u64v-get cg.cg-meta 4
+      start-off = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
+      _ = u32v-set cg.cg-fn-off did start-off
       _ = cg-loc-trunc cg 0
       _ = ir-buf-reset cg.cg-ir
       _ = u64v-set cg.cg-meta 2 did
       _ = u64v-set cg.cg-meta 3 2
+      _ = u64v-set cg.cg-ir.ib-meta 2 2
       _ = ir-alloc-label cg.cg-ir
       env-v = ir-alloc-vreg cg.cg-ir
       arg-v = ir-alloc-vreg cg.cg-ir
@@ -914,7 +921,10 @@ compile-lifted-lambdas cg i =
       _ = bind-pat-at cg pat arg-v
       rv = cg-emit-expr cg body False
       _ = ir-push cg.cg-ir iop-ret 0 rv 0 0
-      _ = ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+      _ = if isa == 0 then
+        ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+      else
+        ra-compile-fn-to-x86-64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
     in compile-lifted-lambdas cg (i + 1)
 
 -- Patch intra-module `rl-bl26-def` and near `rl-fn-adrp-add` relocations!
@@ -923,19 +933,26 @@ patch-user-bl cg i n =
   if i >= n then 0
   else
     let
+      isa = u64v-get cg.cg-meta 4
       k = buf-get-u8 cg.cg-rel-k i
       w = u32v-get cg.cg-rel-w i
       t = u32v-get cg.cg-rel-t i
-      _ = if k == rl-bl26-def && t >= 0 && t < u32v-len cg.cg-fn-off then
-        let tgt-w = u32v-get cg.cg-fn-off t
-        in u32v-set cg.cg-words w (a64-bl (tgt-w - w))
-      else if k == rl-fn-adrp-add && t >= 0 && t < u32v-len cg.cg-fn-off then
-        let
-          tgt-w = u32v-get cg.cg-fn-off t
-          delta-bytes = shl-u64 (tgt-w - (w + 1)) 2
-          rd = band-u64 (u32v-get cg.cg-words (w + 1)) 31
-        in u32v-set cg.cg-words (w + 1) (a64-adr rd delta-bytes)
-      else 0
+      _ = if isa == 0 then
+        if k == rl-bl26-def && t >= 0 && t < u32v-len cg.cg-fn-off then
+          let tgt-w = u32v-get cg.cg-fn-off t
+          in u32v-set cg.cg-words w (a64-bl (tgt-w - w))
+        else if k == rl-fn-adrp-add && t >= 0 && t < u32v-len cg.cg-fn-off then
+          let
+            tgt-w = u32v-get cg.cg-fn-off t
+            delta-bytes = shl-u64 (tgt-w - (w + 1)) 2
+            rd = band-u64 (u32v-get cg.cg-words (w + 1)) 31
+          in u32v-set cg.cg-words (w + 1) (a64-adr rd delta-bytes)
+        else 0
+      else
+        if (k == rl-bl26-def || k == rl-fn-adrp-add) && t >= 0 && t < u32v-len cg.cg-fn-off then
+          let tgt-b = u32v-get cg.cg-fn-off t
+          in x64-patch-rel32 cg.cg-words w tgt-b
+        else 0
     in patch-user-bl cg (i + 1) n
 
 -- ── Multi-Core `par-for` Parallel Function Codegen & Deterministic Merge ────
@@ -978,7 +995,9 @@ par-cg-worker task =
     d0 = (tid * ntop) / nt
     d1 = ((tid + 1) * ntop) / nt
     w-fn-off = buf-resize-zero (buf-new (shl-u64 (ntop + 16) 2)) (shl-u64 ntop 2)
+    isa = u64v-get base.cg-meta 4
     mstate = buf-resize-zero (buf-new 64) 64
+    _ = u64v-set mstate 4 isa
     _ = u64v-set mstate 5 (sh-hash-str "True")
     _ = u64v-set mstate 6 (sh-hash-str "False")
     _ = u64v-set mstate 7 ntop
@@ -992,7 +1011,7 @@ par-cg-worker task =
             (ir-buf-new 2048) (ra-state-new 1024) (buf-new 64)
     _ = compile-fn-range wcg d0 d1 ctx.pcg-def-decls
     _ = compile-lifted-lambdas wcg 0
-    _ = cg-align16 wcg
+    _ = if isa == 0 then cg-align16 wcg else x64-align16 wcg.cg-words
     _ = pad-rodata-8 wcg.cg-rodata
     _ = u64v-set ctx.pcg-workers tid wcg
   in 0
@@ -1036,7 +1055,8 @@ merge-par-cg-loop dst workers tid nw ntop =
       wcg = u64v-get workers tid
       d0 = (tid * ntop) / nw
       d1 = ((tid + 1) * ntop) / nw
-      wbase = u32v-len dst.cg-words
+      isa = u64v-get dst.cg-meta 4
+      wbase = if isa == 0 then u32v-len dst.cg-words else buf-len dst.cg-words
       robase = buf-len dst.cg-rodata
       lbase = u32v-len dst.cg-fn-off
       nlam = u32v-len wcg.cg-lam-node
@@ -1054,8 +1074,8 @@ merge-par-cg-loop dst workers tid nw ntop =
       _ = buf-free wcg.cg-meta
     in merge-par-cg-loop dst workers (tid + 1) nw ntop
 
-compile-ast-to-arm64 : TokSlab -> AstSlab -> OpHashes -> CgState
-compile-ast-to-arm64 ts aslab oh =
+compile-ast-for-target : TokSlab -> AstSlab -> OpHashes -> Int -> CgState
+compile-ast-for-target ts aslab oh isa =
   let
     ndecls = buf-len aslab.as-dkind
     fn-map = fm-new (sh-max ndecls 256)
@@ -1067,6 +1087,7 @@ compile-ast-to-arm64 ts aslab oh =
     _ = init-rt-map rt-map
     _ = init-prim-map prim-map
     mstate = buf-resize-zero (buf-new 64) 64
+    _ = u64v-set mstate 4 isa
     _ = u64v-set mstate 5 (sh-hash-str "True")
     _ = u64v-set mstate 6 (sh-hash-str "False")
     ir-b = ir-buf-new 2048
@@ -1096,6 +1117,9 @@ compile-ast-to-arm64 ts aslab oh =
         _ = buf-free workers
         _ = buf-free def-decls
       in 0
-    _ = cg-align16 cg
+    _ = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
     _ = patch-user-bl cg 0 (u32v-len cg.cg-rel-w)
   in cg
+
+compile-ast-to-arm64 : TokSlab -> AstSlab -> OpHashes -> CgState
+compile-ast-to-arm64 ts aslab oh = compile-ast-for-target ts aslab oh 0

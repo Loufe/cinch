@@ -555,11 +555,11 @@ ra-reg-is-free ra cur s e hint-v =
     in if ok then ra-reg-is-free ra (u32v-get ra.ra-next cur) s e hint-v
     else False
 
-ra-find-free-reg : RaState -> Int -> Int -> Int -> Int -> Int
-ra-find-free-reg ra p s e hint-v =
-  if p >= ra-num-regs then -1
+ra-find-free-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int
+ra-find-free-reg ra p nregs s e hint-v =
+  if p >= nregs then -1
   else if ra-reg-is-free ra (u32v-get ra.ra-reg-head p) s e hint-v then p
-  else ra-find-free-reg ra (p + 1) s e hint-v
+  else ra-find-free-reg ra (p + 1) nregs s e hint-v
 
 -- Returns max conflicting weight if evictable, or `-1` if any conflict blocks eviction!
 ra-evict-cost : RaState -> Int -> Int -> Int -> Int -> Int -> Int
@@ -579,15 +579,15 @@ ra-evict-cost ra cur s e my-w max-w =
     else
       ra-evict-cost ra nxt s e my-w max-w
 
-ra-find-evict-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int -> Int
-ra-find-evict-reg ra p s e my-w best-p best-w =
-  if p >= ra-num-regs then best-p
+ra-find-evict-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+ra-find-evict-reg ra p nregs s e my-w best-p best-w =
+  if p >= nregs then best-p
   else
     let c = ra-evict-cost ra (u32v-get ra.ra-reg-head p) s e my-w 0
     in if c >= 0 && (best-p < 0 || c < best-w) then
-      ra-find-evict-reg ra (p + 1) s e my-w p c
+      ra-find-evict-reg ra (p + 1) nregs s e my-w p c
     else
-      ra-find-evict-reg ra (p + 1) s e my-w best-p best-w
+      ra-find-evict-reg ra (p + 1) nregs s e my-w best-p best-w
 
 -- Unlink conflicting intervals from `reg-head[p]` and re-enqueue them at stage=1!
 ra-evict-from-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int
@@ -617,8 +617,8 @@ ra-assign-to-reg ra v p =
     _ = u32v-set ra.ra-reg-head p v
   in u32v-set ra.ra-pool v p
 
-ra-greedy-loop : RaState -> Int
-ra-greedy-loop ra =
+ra-greedy-loop : RaState -> Int -> Int -> Int
+ra-greedy-loop ra ncaller nregs =
   if u64v-len ra.ra-heap == 0 then 0
   else
     let
@@ -626,7 +626,7 @@ ra-greedy-loop ra =
       s = u32v-get ra.ra-start v
       e = u32v-get ra.ra-end v
       crosses = band-u64 (buf-get-u8 ra.ra-flags v) 1 /= 0
-      pstart = if crosses then ra-num-caller else 0
+      pstart = if crosses then ncaller else 0
       hv = u32v-get ra.ra-hint v
       -- 1. Try copy-coalescing hint register first!
       hint-p = if hv /= ir-no-vreg then
@@ -634,19 +634,19 @@ ra-greedy-loop ra =
         in if hp /= ir-no-vreg && hp >= pstart && ra-reg-is-free ra (u32v-get ra.ra-reg-head hp) s e hv then hp
         else -1
       else -1
-      chosen = if hint-p >= 0 then hint-p else ra-find-free-reg ra pstart s e hv
+      chosen = if hint-p >= 0 then hint-p else ra-find-free-reg ra pstart nregs s e hv
       _ = if chosen >= 0 then
         ra-assign-to-reg ra v chosen
       else
         let
-          ev-p = ra-find-evict-reg ra pstart s e (u64v-get ra.ra-weight v) (-1) 0
+          ev-p = ra-find-evict-reg ra pstart nregs s e (u64v-get ra.ra-weight v) (-1) 0
         in if ev-p >= 0 then
           let
             _ = ra-evict-from-reg ra ev-p ir-no-vreg (u32v-get ra.ra-reg-head ev-p) s e
           in ra-assign-to-reg ra v ev-p
         else
           u32v-push ra.ra-spilled v
-    in ra-greedy-loop ra
+    in ra-greedy-loop ra ncaller nregs
 
 -- ── Pass 5: Build Final `VRegLoc` + Constant Remat + Stack-Slot Coloring ───
 
@@ -689,28 +689,42 @@ ra-color-spills ra i nsp =
         in 0
     in ra-color-spills ra (i + 1) nsp
 
-ra-finalize-regs : RaState -> Int -> Int -> Int -> Int
-ra-finalize-regs ra v nv max-c =
+ra-pool-to-x86 : Int -> Int
+ra-pool-to-x86 p =
+  if p == 0 then 10
+  else if p == 1 then 3
+  else if p == 2 then 12
+  else if p == 3 then 13
+  else if p == 4 then 14
+  else 15
+
+ra-finalize-regs-isa : RaState -> Int -> Int -> Int -> Int -> Int
+ra-finalize-regs-isa ra isa v nv max-c =
   if v >= nv then max-c
   else
     let
       p = u32v-get ra.ra-pool v
+      ncaller = if isa == 0 then ra-num-caller else 1
     in if p /= ir-no-vreg then
       let
+        phys = if isa == 0 then ra-pool-to-arm64 p else ra-pool-to-x86 p
         _ = buf-set-u8 ra.ra-loc-k v loc-reg
-        _ = u64v-set ra.ra-loc-v v (ra-pool-to-arm64 p)
-        nc = if p >= ra-num-caller then sh-max max-c (p - ra-num-caller) else max-c
-      in ra-finalize-regs ra (v + 1) nv nc
+        _ = u64v-set ra.ra-loc-v v phys
+        nc = if p >= ncaller then sh-max max-c (p - ncaller) else max-c
+      in ra-finalize-regs-isa ra isa (v + 1) nv nc
     else
-      ra-finalize-regs ra (v + 1) nv max-c
+      ra-finalize-regs-isa ra isa (v + 1) nv max-c
 
--- Returns `(save_pairs << 32) | num_spill_slots`
-ra-allocate : IrBuf -> RaState -> Int
-ra-allocate ib ra =
+-- Returns `(save_units << 32) | num_spill_slots`
+-- `isa == 0`: ARM64 (`save_units` = callee pairs 0..5); `isa == 1`: x86-64 (`save_units` = callee regs 0..5)
+ra-allocate-isa : IrBuf -> RaState -> Int -> Int
+ra-allocate-isa ib ra isa =
   let
     nv = u64v-get ib.ib-meta 0
     nl = u64v-get ib.ib-meta 1
     ninst = buf-len ib.ib-op
+    ncaller = if isa == 0 then ra-num-caller else 1
+    nregs = if isa == 0 then ra-num-regs else 6
   in if nv == 0 then 0
   else
     let
@@ -732,8 +746,8 @@ ra-allocate ib ra =
       _ = ra-fill-u32 ra.ra-next 0 nv ir-no-vreg
       _ = buf-resize-zero ra.ra-loc-k nv
       _ = buf-resize-zero ra.ra-loc-v (shl-u64 nv 3)
-      _ = buf-resize-zero ra.ra-reg-head (shl-u64 ra-num-regs 2)
-      _ = ra-fill-u32 ra.ra-reg-head 0 ra-num-regs ir-no-vreg
+      _ = buf-resize-zero ra.ra-reg-head (shl-u64 nregs 2)
+      _ = ra-fill-u32 ra.ra-reg-head 0 nregs ir-no-vreg
       _ = buf-set-len ra.ra-slot-head 0
       _ = buf-set-len ra.ra-calls 0
       _ = buf-resize-zero ra.ra-lpos (shl-u64 (sh-max nl 1) 2)
@@ -745,12 +759,18 @@ ra-allocate ib ra =
       _ = ra-scan-ir ib ra 0 ninst nv
       _ = ra-extend-loops ra 0 (u32v-len ra.ra-be-s) nv
       _ = ra-prep-intervals ra 0 nv (u32v-len ra.ra-calls)
-      _ = ra-greedy-loop ra
-      max-c = ra-finalize-regs ra 0 nv (-1)
+      _ = ra-greedy-loop ra ncaller nregs
+      max-c = ra-finalize-regs-isa ra isa 0 nv (-1)
       _ = ra-color-spills ra 0 (u32v-len ra.ra-spilled)
-      save-pairs = if max-c < 0 then 0 else shr-u64 max-c 1 + 1
+      save-units = if max-c < 0 then 0 else if isa == 0 then shr-u64 max-c 1 + 1 else max-c + 1
       nslots = u32v-len ra.ra-slot-head
-    in bor-u64 (shl-u64 save-pairs 32) nslots
+    in bor-u64 (shl-u64 save-units 32) nslots
+
+ra-allocate : IrBuf -> RaState -> Int
+ra-allocate ib ra = ra-allocate-isa ib ra 0
+
+ra-allocate-x86 : IrBuf -> RaState -> Int
+ra-allocate-x86 ib ra = ra-allocate-isa ib ra 1
 
 -- ── Direct ARM64 Emission From `IrBuf` + `RaState` (Zero Frame/Field Cap!) ──
 

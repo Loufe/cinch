@@ -1,0 +1,1593 @@
+-- | Self-Contained Static Linux x86-64 Syscall Runtime Emitter & ELF64 Binary Linker
+-- in Pure Self-Hosted Cinch.
+--
+-- Exact parity with `tools/cinch-stage4/src/{rt_emit_x86_64.rs,elf_link.rs}`:
+-- emits zero-libc, zero-ld.so, statically linked Linux x86-64 ELF64 executables using
+-- raw Linux syscalls (`mmap`, `openat`, `read`, `write`, `close`, `fstat`, `unlink`,
+-- `chmod`, `clock_gettime`, `clone`, `futex`, `exit_group`), a lock-free `lock xadd`
+-- bump allocator, and full FIPS 180-4 SHA-256!
+
+elf-base-vaddr : Int
+elf-base-vaddr = 0x400000
+
+elf-page-size : Int
+elf-page-size = 4096
+
+x64-data-argc : Int
+x64-data-argc = 0
+x64-data-argv : Int
+x64-data-argv = 8
+x64-data-heap-cur : Int
+x64-data-heap-cur = 16
+x64-data-heap-lock : Int
+x64-data-heap-lock = 24
+
+x64-rt-rel-data : Int
+x64-rt-rel-data = 0
+x64-rt-rel-rodata : Int
+x64-rt-rel-rodata = 1
+
+data X64Rt = {
+  xr-cb: Int,      -- ByteBuf of runtime x86-64 bytes
+  xr-rel-p: Int,   -- U32Vec of patch byte offsets
+  xr-rel-t: Int,   -- U32Vec of target offsets
+  xr-rel-k: Int,   -- U8Vec of reloc kind (0=data, 1=rodata)
+  xr-ro: Int,      -- ByteBuf of runtime rodata (SHA-256 K + H0)
+  xr-offs: Int,    -- U32Vec[rt-count] of byte offsets inside xr-cb
+  xr-meta: Int,    -- U64Vec[8]: 0=alloc_raw, 1=ensure, 2=cstr_copy, 3=sha_k, 4=sha_h0
+}
+
+-- ── Low-Level Runtime Helpers ───────────────────────────────────────────────
+
+x64-rep-movsb : Int -> Int
+x64-rep-movsb b =
+  let
+    _ = buf-push-u8 b 0xfc
+    _ = buf-push-u8 b 0xf3
+  in buf-push-u8 b 0xa4
+
+x64-rep-stosb : Int -> Int
+x64-rep-stosb b =
+  let
+    _ = buf-push-u8 b 0xfc
+    _ = buf-push-u8 b 0xf3
+  in buf-push-u8 b 0xaa
+
+x64-lock-xadd : Int -> Int -> Int -> Int
+x64-lock-xadd b base reg =
+  let
+    _ = buf-push-u8 b 0xf0
+    _ = buf-push-u8 b (x64-rex 1 reg 0 base)
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b 0xc1
+    _ = buf-push-u8 b (x64-modrm 0 reg base)
+  in if band-u64 base 7 == 4 then buf-push-u8 b 0x24 else 0
+
+x64-xchg-mem : Int -> Int -> Int -> Int
+x64-xchg-mem b base reg =
+  let
+    _ = buf-push-u8 b (x64-rex 1 reg 0 base)
+    _ = buf-push-u8 b 0x87
+    _ = buf-push-u8 b (x64-modrm 0 reg base)
+  in if band-u64 base 7 == 4 then buf-push-u8 b 0x24 else 0
+
+x64-bswap64 : Int -> Int -> Int
+x64-bswap64 b r =
+  let
+    _ = buf-push-u8 b (x64-rex 1 0 0 r)
+    _ = buf-push-u8 b 0x0f
+  in buf-push-u8 b (0xc8 + band-u64 r 7)
+
+x64-ror32 : Int -> Int -> Int -> Int
+x64-ror32 b r imm =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+    _ = buf-push-u8 b 0xc1
+    _ = buf-push-u8 b (bor-u64 0xc8 (band-u64 r 7))
+  in buf-push-u8 b imm
+
+x64-shr32 : Int -> Int -> Int -> Int
+x64-shr32 b r imm =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+    _ = buf-push-u8 b 0xc1
+    _ = buf-push-u8 b (bor-u64 0xe8 (band-u64 r 7))
+  in buf-push-u8 b imm
+
+x64-alu32-rr : Int -> Int -> Int -> Int -> Int
+x64-alu32-rr b op dst src =
+  let
+    _ = if dst >= 8 || src >= 8 then buf-push-u8 b (x64-rex 0 src 0 dst) else 0
+    _ = buf-push-u8 b op
+  in buf-push-u8 b (x64-modrm 3 src dst)
+
+x64-add32 : Int -> Int -> Int -> Int
+x64-add32 b d s = x64-alu32-rr b 0x01 d s
+
+x64-xor32 : Int -> Int -> Int -> Int
+x64-xor32 b d s = x64-alu32-rr b 0x31 d s
+
+x64-and32 : Int -> Int -> Int -> Int
+x64-and32 b d s = x64-alu32-rr b 0x21 d s
+
+x64-mov32 : Int -> Int -> Int -> Int
+x64-mov32 b d s = if d == s then 0 else x64-alu32-rr b 0x89 d s
+
+x64-not32 : Int -> Int -> Int
+x64-not32 b d =
+  let
+    _ = if d >= 8 then buf-push-u8 b 0x41 else 0
+    _ = buf-push-u8 b 0xf7
+  in buf-push-u8 b (bor-u64 0xd0 (band-u64 d 7))
+
+xr-call-local : X64Rt -> Int -> Int
+xr-call-local xr target =
+  let po = x64-call-rel32 xr.xr-cb 0
+  in x64-patch-rel32 xr.xr-cb po target
+
+xr-lea-data : X64Rt -> Int -> Int -> Int
+xr-lea-data xr dst doff =
+  let
+    po = x64-lea-rip xr.xr-cb dst
+    _ = u32v-push xr.xr-rel-p po
+    _ = u32v-push xr.xr-rel-t doff
+  in buf-push-u8 xr.xr-rel-k x64-rt-rel-data
+
+xr-lea-ro : X64Rt -> Int -> Int -> Int
+xr-lea-ro xr dst roff =
+  let
+    po = x64-lea-rip xr.xr-cb dst
+    _ = u32v-push xr.xr-rel-p po
+    _ = u32v-push xr.xr-rel-t roff
+  in buf-push-u8 xr.xr-rel-k x64-rt-rel-rodata
+
+xr-init-sha-tables : Int -> Int
+xr-init-sha-tables ro =
+  let
+    -- SHA-256 K[0..64]
+    _ = buf-push-u32 ro 0x428a2f98
+    _ = buf-push-u32 ro 0x71374491
+    _ = buf-push-u32 ro 0xb5c0fbcf
+    _ = buf-push-u32 ro 0xe9b5dba5
+    _ = buf-push-u32 ro 0x3956c25b
+    _ = buf-push-u32 ro 0x59f111f1
+    _ = buf-push-u32 ro 0x923f82a4
+    _ = buf-push-u32 ro 0xab1c5ed5
+    _ = buf-push-u32 ro 0xd807aa98
+    _ = buf-push-u32 ro 0x12835b01
+    _ = buf-push-u32 ro 0x243185be
+    _ = buf-push-u32 ro 0x550c7dc3
+    _ = buf-push-u32 ro 0x72be5d74
+    _ = buf-push-u32 ro 0x80deb1fe
+    _ = buf-push-u32 ro 0x9bdc06a7
+    _ = buf-push-u32 ro 0xc19bf174
+    _ = buf-push-u32 ro 0xe49b69c1
+    _ = buf-push-u32 ro 0xefbe4786
+    _ = buf-push-u32 ro 0x0fc19dc6
+    _ = buf-push-u32 ro 0x240ca1cc
+    _ = buf-push-u32 ro 0x2de92c6f
+    _ = buf-push-u32 ro 0x4a7484aa
+    _ = buf-push-u32 ro 0x5cb0a9dc
+    _ = buf-push-u32 ro 0x76f988da
+    _ = buf-push-u32 ro 0x983e5152
+    _ = buf-push-u32 ro 0xa831c66d
+    _ = buf-push-u32 ro 0xb00327c8
+    _ = buf-push-u32 ro 0xbf597fc7
+    _ = buf-push-u32 ro 0xc6e00bf3
+    _ = buf-push-u32 ro 0xd5a79147
+    _ = buf-push-u32 ro 0x06ca6351
+    _ = buf-push-u32 ro 0x14292967
+    _ = buf-push-u32 ro 0x27b70a85
+    _ = buf-push-u32 ro 0x2e1b2138
+    _ = buf-push-u32 ro 0x4d2c6dfc
+    _ = buf-push-u32 ro 0x53380d13
+    _ = buf-push-u32 ro 0x650a7354
+    _ = buf-push-u32 ro 0x766a0abb
+    _ = buf-push-u32 ro 0x81c2c92e
+    _ = buf-push-u32 ro 0x92722c85
+    _ = buf-push-u32 ro 0xa2bfe8a1
+    _ = buf-push-u32 ro 0xa81a664b
+    _ = buf-push-u32 ro 0xc24b8b70
+    _ = buf-push-u32 ro 0xc76c51a3
+    _ = buf-push-u32 ro 0xd192e819
+    _ = buf-push-u32 ro 0xd6990624
+    _ = buf-push-u32 ro 0xf40e3585
+    _ = buf-push-u32 ro 0x106aa070
+    _ = buf-push-u32 ro 0x19a4c116
+    _ = buf-push-u32 ro 0x1e376c08
+    _ = buf-push-u32 ro 0x2748774c
+    _ = buf-push-u32 ro 0x34b0bcb5
+    _ = buf-push-u32 ro 0x391c0cb3
+    _ = buf-push-u32 ro 0x4ed8aa4a
+    _ = buf-push-u32 ro 0x5b9cca4f
+    _ = buf-push-u32 ro 0x682e6ff3
+    _ = buf-push-u32 ro 0x748f82ee
+    _ = buf-push-u32 ro 0x78a5636f
+    _ = buf-push-u32 ro 0x84c87814
+    _ = buf-push-u32 ro 0x8cc70208
+    _ = buf-push-u32 ro 0x90befffa
+    _ = buf-push-u32 ro 0xa4506ceb
+    _ = buf-push-u32 ro 0xbef9a3f7
+    _ = buf-push-u32 ro 0xc67178f2
+    -- SHA-256 H0[0..8] at offset 256
+    _ = buf-push-u32 ro 0x6a09e667
+    _ = buf-push-u32 ro 0xbb67ae85
+    _ = buf-push-u32 ro 0x3c6ef372
+    _ = buf-push-u32 ro 0xa54ff53a
+    _ = buf-push-u32 ro 0x510e527f
+    _ = buf-push-u32 ro 0x9b05688c
+    _ = buf-push-u32 ro 0x1f83d9ab
+    _ = buf-push-u32 ro 0x5be0cd19
+  in 0
+
+-- ── Static Linux Syscall Runtime Functions ──────────────────────────────────
+
+xr-emit-alloc-raw : X64Rt -> Int
+xr-emit-alloc-raw xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-cmp-ri32 b x-rdi 16
+    j-ok = x64-jcc-rel32 b 0x83
+    _ = x64-mov-ri64 b x-rdi 16
+    _ = x64-patch-rel32 b j-ok (buf-len b)
+    _ = x64-add-ri32 b x-rdi 15
+    _ = x64-and-ri32 b x-rdi (-16)
+    _ = x64-cmp-ri32 b x-rdi 16777216
+    j-sm = x64-jcc-rel32 b 0x86
+    _ = x64-mov-rr b x-rsi x-rdi
+    _ = x64-mov-ri64 b x-rdi 0
+    _ = x64-mov-ri64 b x-rdx 3
+    _ = x64-mov-ri64 b x-r10 0x22
+    _ = x64-mov-ri64 b x-r8 (-1)
+    _ = x64-mov-ri64 b x-r9 0
+    _ = x64-mov-ri64 b x-rax 9
+    _ = x64-syscall b
+    _ = x64-ret b
+    _ = x64-patch-rel32 b j-sm (buf-len b)
+    _ = xr-lea-data xr x-r8 x64-data-heap-cur
+    _ = x64-load-mem b x-rax x-r8 0
+    _ = x64-cmp-ri32 b x-rax 0
+    j-fast = x64-jcc-rel32 b 0x85
+    _ = x64-push b x-rbx
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = xr-lea-data xr x-r9 x64-data-heap-lock
+    spin-lp = buf-len b
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-xchg-mem b x-r9 x-rax
+    _ = x64-cmp-ri32 b x-rax 0
+    j-sp = x64-jcc-rel32 b 0x85
+    _ = x64-patch-rel32 b j-sp spin-lp
+    _ = xr-lea-data xr x-r8 x64-data-heap-cur
+    _ = x64-load-mem b x-rax x-r8 0
+    _ = x64-cmp-ri32 b x-rax 0
+    j-alr = x64-jcc-rel32 b 0x85
+    _ = x64-mov-ri64 b x-rdi 0
+    _ = x64-mov-ri64 b x-rsi 1073741824
+    _ = x64-mov-ri64 b x-rdx 3
+    _ = x64-mov-ri64 b x-r10 0x22
+    _ = x64-mov-ri64 b x-r8 (-1)
+    _ = x64-mov-ri64 b x-r9 0
+    _ = x64-mov-ri64 b x-rax 9
+    _ = x64-syscall b
+    _ = xr-lea-data xr x-r8 x64-data-heap-cur
+    _ = x64-store-mem b x-r8 0 x-rax
+    _ = x64-patch-rel32 b j-alr (buf-len b)
+    _ = xr-lea-data xr x-r9 x64-data-heap-lock
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-store-mem b x-r9 0 x-rax
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-pop b x-rbx
+    _ = xr-lea-data xr x-r8 x64-data-heap-cur
+    _ = x64-patch-rel32 b j-fast (buf-len b)
+    _ = x64-mov-rr b x-rax x-rdi
+    _ = x64-lock-xadd b x-r8 x-rax
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-ensure : X64Rt -> Int
+xr-emit-buf-ensure xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-r8 x-rdi 8
+    _ = x64-mov-rr b x-r9 x-r8
+    _ = x64-add-rr b x-r9 x-rsi
+    _ = x64-load-mem b x-r10 x-rdi 16
+    _ = x64-cmp-rr b x-r9 x-r10
+    j-grow = x64-jcc-rel32 b 0x87
+    _ = x64-mov-rr b x-rax x-rdi
+    _ = x64-ret b
+    _ = x64-patch-rel32 b j-grow (buf-len b)
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-r9
+    _ = x64-mov-rr b x-r13 x-r10
+    _ = x64-add-rr b x-r13 x-r13
+    _ = x64-cmp-ri32 b x-r13 64
+    j-g64 = x64-jcc-rel32 b 0x83
+    _ = x64-mov-ri64 b x-r13 64
+    _ = x64-patch-rel32 b j-g64 (buf-len b)
+    dbl-lp = buf-len b
+    _ = x64-cmp-rr b x-r13 x-r12
+    j-ok = x64-jcc-rel32 b 0x83
+    _ = x64-add-rr b x-r13 x-r13
+    j-b = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b j-b dbl-lp
+    _ = x64-patch-rel32 b j-ok (buf-len b)
+    _ = x64-mov-rr b x-rdi x-r13
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-mov-rr b x-r12 x-rax
+    _ = x64-load-mem b x-rsi x-rbx 0
+    _ = x64-load-mem b x-rcx x-rbx 8
+    _ = x64-cmp-ri32 b x-rcx 0
+    j-nc = x64-jcc-rel32 b 0x84
+    _ = x64-mov-rr b x-rdi x-r12
+    _ = x64-rep-movsb b
+    _ = x64-patch-rel32 b j-nc (buf-len b)
+    _ = x64-store-mem b x-rbx 0 x-r12
+    _ = x64-store-mem b x-rbx 16 x-r13
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-copy-cstr : X64Rt -> Int
+xr-emit-copy-cstr xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-r8 x-rdi 0
+    _ = x64-load-mem b x-rcx x-rdi 8
+    _ = x64-mov-rr b x-r9 x-rdx
+    _ = x64-add-ri32 b x-r9 (-1)
+    _ = x64-cmp-rr b x-rcx x-r9
+    j-le = x64-jcc-rel32 b 0x86
+    _ = x64-mov-rr b x-rcx x-r9
+    _ = x64-patch-rel32 b j-le (buf-len b)
+    _ = x64-mov-rr b x-rax x-rcx
+    _ = x64-mov-rr b x-rdi x-rsi
+    _ = x64-mov-rr b x-rsi x-r8
+    _ = x64-rep-movsb b
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-u8-sib b x-rdi x-r8 x-r8
+    _ = x64-ret b
+  in start
+
+xr-emit-alloc-ctor : X64Rt -> Int
+xr-emit-alloc-ctor xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-cmp-ri32 b x-rdi 8
+    j-ge = x64-jcc-rel32 b 0x83
+    _ = x64-mov-ri64 b x-rdi 8
+    _ = x64-patch-rel32 b j-ge (buf-len b)
+    _ = x64-add-ri32 b x-rdi 7
+    _ = x64-and-ri32 b x-rdi (-8)
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-add-ri32 b x-rdi 16
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-mov-ri64 b x-r8 1
+    _ = x64-store-mem b x-rax 0 x-r8
+    _ = x64-store-mem b x-rax 8 x-r12
+    _ = x64-add-ri32 b x-rax 16
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-alloc-clos : X64Rt -> Int
+xr-emit-alloc-clos xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-rr b x-r13 x-rdx
+    _ = x64-mov-rr b x-rdi x-rdx
+    _ = x64-mov-ri64 b x-rcx 3
+    _ = x64-shl-cl b x-rdi
+    _ = x64-add-ri32 b x-rdi 32
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-mov-ri64 b x-r8 1
+    _ = x64-store-mem b x-rax 0 x-r8
+    _ = x64-store-mem b x-rax 8 x-r8
+    _ = x64-add-ri32 b x-rax 16
+    _ = x64-store-mem b x-rax 0 x-rbx
+    _ = x64-mov-ri64 b x-rcx 32
+    _ = x64-shl-cl b x-r13
+    _ = x64-or-rr b x-r13 x-r12
+    _ = x64-store-mem b x-rax 8 x-r13
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-noop : X64Rt -> Int
+xr-emit-noop xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-new : X64Rt -> Int
+xr-emit-buf-new xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-cmp-ri32 b x-rdi 64
+    j-ge = x64-jcc-rel32 b 0x83
+    _ = x64-mov-ri64 b x-rdi 64
+    _ = x64-patch-rel32 b j-ge (buf-len b)
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-ri64 b x-rdi 24
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-mov-rr b x-r12 x-rax
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-store-mem b x-r12 0 x-rax
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-r12 8 x-r8
+    _ = x64-store-mem b x-r12 16 x-rbx
+    _ = x64-mov-rr b x-rax x-r12
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-push-int : X64Rt -> Int -> Int -> Int
+xr-emit-buf-push-int xr width be =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-ri64 b x-rsi width
+    _ = xr-call-local xr (u64v-get xr.xr-meta 1)
+    _ = x64-load-mem b x-r8 x-rbx 0
+    _ = x64-load-mem b x-r9 x-rbx 8
+    _ = if be /= 0 && width == 4 then x64-bswap32 b x-r12
+        else if be /= 0 && width == 8 then x64-bswap64 b x-r12
+        else 0
+    _ = if width == 1 then x64-store-u8-sib b x-r8 x-r9 x-r12
+        else if width == 2 then
+          let
+            _ = x64-store-u8-sib b x-r8 x-r9 x-r12
+            _ = x64-mov-rr b x-rax x-r12
+            _ = x64-mov-ri64 b x-rcx 8
+            _ = x64-shr-cl b x-rax
+            _ = x64-mov-rr b x-r10 x-r9
+            _ = x64-add-ri32 b x-r10 1
+          in x64-store-u8-sib b x-r8 x-r10 x-rax
+        else if width == 4 then x64-store-u32-sib b x-r8 x-r9 x-r12
+        else x64-store-u64-sib b x-r8 x-r9 x-r12
+    _ = x64-add-ri32 b x-r9 width
+    _ = x64-store-mem b x-rbx 8 x-r9
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-push-zeros : X64Rt -> Int
+xr-emit-buf-push-zeros xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = xr-call-local xr (u64v-get xr.xr-meta 1)
+    _ = x64-load-mem b x-rdi x-rbx 0
+    _ = x64-load-mem b x-r8 x-rbx 8
+    _ = x64-add-rr b x-rdi x-r8
+    _ = x64-mov-rr b x-rcx x-r12
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-rep-stosb b
+    _ = x64-add-rr b x-r8 x-r12
+    _ = x64-store-mem b x-rbx 8 x-r8
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-push-buf : X64Rt -> Int
+xr-emit-buf-push-buf xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-push b x-r14
+    _ = x64-push b x-r15
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-rr b x-r13 x-rdx
+    _ = x64-mov-rr b x-r14 x-rcx
+    _ = x64-mov-rr b x-rsi x-rcx
+    _ = xr-call-local xr (u64v-get xr.xr-meta 1)
+    _ = x64-load-mem b x-rdi x-rbx 0
+    _ = x64-load-mem b x-r15 x-rbx 8
+    _ = x64-add-rr b x-rdi x-r15
+    _ = x64-load-mem b x-rsi x-r12 0
+    _ = x64-add-rr b x-rsi x-r13
+    _ = x64-mov-rr b x-rcx x-r14
+    _ = x64-rep-movsb b
+    _ = x64-add-rr b x-r15 x-r14
+    _ = x64-store-mem b x-rbx 8 x-r15
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r15
+    _ = x64-pop b x-r14
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-set-len : X64Rt -> Int
+xr-emit-buf-set-len xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-store-mem b x-rdi 8 x-rsi
+    _ = x64-mov-rr b x-rax x-rdi
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-resize-zero : X64Rt -> Int
+xr-emit-buf-resize-zero xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-rbx 8 x-r8
+    _ = xr-call-local xr (u64v-get xr.xr-meta 1)
+    _ = x64-load-mem b x-rdi x-rbx 0
+    _ = x64-mov-rr b x-rcx x-r12
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-rep-stosb b
+    _ = x64-store-mem b x-rbx 8 x-r12
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-eq : X64Rt -> Int
+xr-emit-buf-eq xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-rcx x-rdi 8
+    _ = x64-load-mem b x-r8 x-rsi 8
+    _ = x64-cmp-rr b x-rcx x-r8
+    j-ne = x64-jcc-rel32 b 0x85
+    _ = x64-load-mem b x-r8 x-rdi 0
+    _ = x64-load-mem b x-r9 x-rsi 0
+    _ = x64-mov-ri64 b x-r10 0
+    lp = buf-len b
+    _ = x64-cmp-rr b x-r10 x-rcx
+    j-eq = x64-jcc-rel32 b 0x83
+    _ = x64-load-u8-sib b x-rax x-r8 x-r10
+    _ = x64-load-u8-sib b x-r11 x-r9 x-r10
+    _ = x64-cmp-rr b x-rax x-r11
+    j-df = x64-jcc-rel32 b 0x85
+    _ = x64-add-ri32 b x-r10 1
+    jb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jb lp
+    _ = x64-patch-rel32 b j-eq (buf-len b)
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-ret b
+    ne-p = buf-len b
+    _ = x64-patch-rel32 b j-ne ne-p
+    _ = x64-patch-rel32 b j-df ne-p
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-slice-eq : X64Rt -> Int
+xr-emit-buf-slice-eq xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-r8 x-rcx 8
+    _ = x64-cmp-rr b x-rdx x-r8
+    j-ne = x64-jcc-rel32 b 0x85
+    _ = x64-load-mem b x-r8 x-rdi 0
+    _ = x64-add-rr b x-r8 x-rsi
+    _ = x64-load-mem b x-r9 x-rcx 0
+    _ = x64-mov-ri64 b x-r10 0
+    lp = buf-len b
+    _ = x64-cmp-rr b x-r10 x-rdx
+    j-eq = x64-jcc-rel32 b 0x83
+    _ = x64-load-u8-sib b x-rax x-r8 x-r10
+    _ = x64-load-u8-sib b x-r11 x-r9 x-r10
+    _ = x64-cmp-rr b x-rax x-r11
+    j-df = x64-jcc-rel32 b 0x85
+    _ = x64-add-ri32 b x-r10 1
+    jb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jb lp
+    _ = x64-patch-rel32 b j-eq (buf-len b)
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-ret b
+    ne-p = buf-len b
+    _ = x64-patch-rel32 b j-ne ne-p
+    _ = x64-patch-rel32 b j-df ne-p
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-fnv1a : X64Rt -> Int
+xr-emit-buf-fnv1a xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-r8 x-rdi 0
+    _ = x64-add-rr b x-r8 x-rsi
+    _ = x64-mov-ri64 b x-rax 0xcbf29ce484222325
+    _ = x64-mov-ri64 b x-r9 0x00000100000001b3
+    _ = x64-mov-ri64 b x-r10 0
+    lp = buf-len b
+    _ = x64-cmp-rr b x-r10 x-rdx
+    j-dn = x64-jcc-rel32 b 0x83
+    _ = x64-load-u8-sib b x-r11 x-r8 x-r10
+    _ = x64-xor-rr b x-rax x-r11
+    _ = x64-imul-rr b x-rax x-r9
+    _ = x64-add-ri32 b x-r10 1
+    jb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jb lp
+    _ = x64-patch-rel32 b j-dn (buf-len b)
+    _ = x64-ret b
+  in start
+
+xr-emit-str-to-buf : X64Rt -> Int
+xr-emit-str-to-buf xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-ri64 b x-rdi 24
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-load-mem b x-r8 x-rbx 0
+    _ = x64-mov-rr b x-r9 x-rbx
+    _ = x64-add-ri32 b x-r9 8
+    _ = x64-store-mem b x-rax 0 x-r9
+    _ = x64-store-mem b x-rax 8 x-r8
+    _ = x64-mov-ri64 b x-r10 0
+    _ = x64-store-mem b x-rax 16 x-r10
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-buf-push-str : X64Rt -> Int
+xr-emit-buf-push-str xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-load-mem b x-r13 x-r12 0
+    _ = x64-mov-rr b x-rsi x-r13
+    _ = xr-call-local xr (u64v-get xr.xr-meta 1)
+    _ = x64-load-mem b x-rdi x-rbx 0
+    _ = x64-load-mem b x-r8 x-rbx 8
+    _ = x64-add-rr b x-rdi x-r8
+    _ = x64-mov-rr b x-rsi x-r12
+    _ = x64-add-ri32 b x-rsi 8
+    _ = x64-mov-rr b x-rcx x-r13
+    _ = x64-rep-movsb b
+    _ = x64-add-rr b x-r8 x-r13
+    _ = x64-store-mem b x-rbx 8 x-r8
+    _ = x64-mov-rr b x-rax x-rbx
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-cli-argc : X64Rt -> Int
+xr-emit-cli-argc xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = xr-lea-data xr x-r8 x64-data-argc
+    _ = x64-load-mem b x-rax x-r8 0
+    _ = x64-ret b
+  in start
+
+xr-emit-cli-argv : X64Rt -> Int
+xr-emit-cli-argv xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = xr-lea-data xr x-r8 x64-data-argc
+    _ = x64-load-mem b x-r9 x-r8 0
+    _ = x64-cmp-rr b x-rdi x-r9
+    j-oob = x64-jcc-rel32 b 0x83
+    _ = xr-lea-data xr x-r8 x64-data-argv
+    _ = x64-load-mem b x-r8 x-r8 0
+    _ = x64-mov-rr b x-r9 x-rdi
+    _ = x64-mov-ri64 b x-rcx 3
+    _ = x64-shl-cl b x-r9
+    _ = x64-load-u64-sib b x-rbx x-r8 x-r9
+    _ = x64-mov-ri64 b x-r12 0
+    slp = buf-len b
+    _ = x64-load-u8-sib b x-rax x-rbx x-r12
+    _ = x64-cmp-ri32 b x-rax 0
+    j-sd = x64-jcc-rel32 b 0x84
+    _ = x64-add-ri32 b x-r12 1
+    sjb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b sjb slp
+    _ = x64-patch-rel32 b j-sd (buf-len b)
+    _ = x64-mov-ri64 b x-rdi 24
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-store-mem b x-rax 0 x-rbx
+    _ = x64-store-mem b x-rax 8 x-r12
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-rax 16 x-r8
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+    _ = x64-patch-rel32 b j-oob (buf-len b)
+    _ = x64-mov-ri64 b x-rdi 24
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-ret b
+  in start
+
+xr-emit-fs-read : X64Rt -> Int
+xr-emit-fs-read xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbp
+    _ = x64-mov-rr b x-rbp x-rsp
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-push b x-r14
+    _ = x64-sub-rsp b 4272
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-mov-ri64 b x-rdx 4096
+    _ = xr-call-local xr (u64v-get xr.xr-meta 2)
+    _ = x64-mov-ri64 b x-rdi (-100)
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-mov-ri64 b x-rdx 0
+    _ = x64-mov-ri64 b x-r10 0
+    _ = x64-mov-ri64 b x-rax 257
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-e1 = x64-jcc-rel32 b 0x8c
+    _ = x64-mov-rr b x-rbx x-rax
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-add-ri32 b x-rsi 4096
+    _ = x64-mov-ri64 b x-rax 5
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-e2 = x64-jcc-rel32 b 0x8c
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-add-ri32 b x-rsi 4144
+    _ = x64-load-mem b x-r12 x-rsi 0
+    _ = x64-mov-ri64 b x-rdi 24
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-mov-rr b x-r13 x-rax
+    _ = x64-mov-rr b x-rdi x-r12
+    _ = x64-add-ri32 b x-rdi 64
+    _ = x64-mov-rr b x-r14 x-rdi
+    _ = xr-call-local xr (u64v-get xr.xr-meta 0)
+    _ = x64-store-mem b x-r13 0 x-rax
+    _ = x64-store-mem b x-r13 8 x-r12
+    _ = x64-store-mem b x-r13 16 x-r14
+    _ = x64-mov-rr b x-r14 x-rax
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-store-mem b x-rsp 4256 x-rax
+    rlp = buf-len b
+    _ = x64-load-mem b x-r8 x-rsp 4256
+    _ = x64-cmp-rr b x-r8 x-r12
+    j-rd = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-rr b x-rsi x-r14
+    _ = x64-add-rr b x-rsi x-r8
+    _ = x64-mov-rr b x-rdx x-r12
+    _ = x64-sub-rr b x-rdx x-r8
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-rd2 = x64-jcc-rel32 b 0x8e
+    _ = x64-load-mem b x-r8 x-rsp 4256
+    _ = x64-add-rr b x-r8 x-rax
+    _ = x64-store-mem b x-rsp 4256 x-r8
+    rjb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b rjb rlp
+    rd-p = buf-len b
+    _ = x64-patch-rel32 b j-rd rd-p
+    _ = x64-patch-rel32 b j-rd2 rd-p
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-ri64 b x-rax 3
+    _ = x64-syscall b
+    _ = x64-mov-rr b x-rax x-r13
+    j-rt = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b j-e2 (buf-len b)
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-ri64 b x-rax 3
+    _ = x64-syscall b
+    _ = x64-patch-rel32 b j-e1 (buf-len b)
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-patch-rel32 b j-rt (buf-len b)
+    _ = x64-add-rsp b 4272
+    _ = x64-pop b x-r14
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-pop b x-rbp
+    _ = x64-ret b
+  in start
+
+xr-emit-fs-write : X64Rt -> Int -> Int
+xr-emit-fs-write xr mode =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbp
+    _ = x64-mov-rr b x-rbp x-rsp
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-push b x-r14
+    _ = x64-sub-rsp b 4112
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-mov-ri64 b x-rdx 4096
+    _ = xr-call-local xr (u64v-get xr.xr-meta 2)
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-mov-ri64 b x-rax 87
+    _ = x64-syscall b
+    _ = x64-mov-ri64 b x-rdi (-100)
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-mov-ri64 b x-rdx 0x241
+    _ = x64-mov-ri64 b x-r10 mode
+    _ = x64-mov-ri64 b x-rax 257
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-e = x64-jcc-rel32 b 0x8c
+    _ = x64-mov-rr b x-rbx x-rax
+    _ = x64-load-mem b x-r13 x-r12 0
+    _ = x64-load-mem b x-r14 x-r12 8
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-rsp 4096 x-r8
+    wlp = buf-len b
+    _ = x64-load-mem b x-r8 x-rsp 4096
+    _ = x64-cmp-rr b x-r8 x-r14
+    j-wd = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-rr b x-rsi x-r13
+    _ = x64-add-rr b x-rsi x-r8
+    _ = x64-mov-rr b x-rdx x-r14
+    _ = x64-sub-rr b x-rdx x-r8
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-we = x64-jcc-rel32 b 0x8e
+    _ = x64-load-mem b x-r8 x-rsp 4096
+    _ = x64-add-rr b x-r8 x-rax
+    _ = x64-store-mem b x-rsp 4096 x-r8
+    wjb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b wjb wlp
+    _ = x64-patch-rel32 b j-wd (buf-len b)
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-ri64 b x-rax 3
+    _ = x64-syscall b
+    _ = if mode == 493 then
+      let
+        _ = x64-mov-rr b x-rdi x-rsp
+        _ = x64-mov-ri64 b x-rsi 493
+        _ = x64-mov-ri64 b x-rax 90
+      in x64-syscall b
+    else 0
+    _ = x64-mov-ri64 b x-rax 0
+    j-rt = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b j-we (buf-len b)
+    _ = x64-mov-rr b x-rdi x-rbx
+    _ = x64-mov-ri64 b x-rax 3
+    _ = x64-syscall b
+    _ = x64-patch-rel32 b j-e (buf-len b)
+    _ = x64-mov-ri64 b x-rax (-1)
+    _ = x64-patch-rel32 b j-rt (buf-len b)
+    _ = x64-add-rsp b 4112
+    _ = x64-pop b x-r14
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-pop b x-rbp
+    _ = x64-ret b
+  in start
+
+xr-emit-io-print : X64Rt -> Int -> Int
+xr-emit-io-print xr fd =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-load-mem b x-rsi x-rdi 0
+    _ = x64-load-mem b x-rdx x-rdi 8
+    _ = x64-mov-ri64 b x-rdi fd
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-syscall b
+    _ = x64-ret b
+  in start
+
+xr-emit-io-print-int : X64Rt -> Int
+xr-emit-io-print-int xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbp
+    _ = x64-mov-rr b x-rbp x-rsp
+    _ = x64-sub-rsp b 48
+    _ = x64-mov-ri64 b x-r9 31
+    _ = x64-mov-ri64 b x-r8 10
+    _ = x64-store-u8-sib b x-rsp x-r9 x-r8
+    _ = x64-mov-ri64 b x-r10 0
+    _ = x64-mov-rr b x-rax x-rdi
+    _ = x64-cmp-ri32 b x-rax 0
+    j-pos = x64-jcc-rel32 b 0x8d
+    _ = x64-mov-ri64 b x-r10 1
+    _ = x64-neg-r b x-rax
+    _ = x64-patch-rel32 b j-pos (buf-len b)
+    _ = x64-mov-ri64 b x-r11 10
+    dlp = buf-len b
+    _ = x64-add-ri32 b x-r9 (-1)
+    _ = x64-mov-ri64 b x-rdx 0
+    _ = buf-push-u8 b 0x49
+    _ = buf-push-u8 b 0xf7
+    _ = buf-push-u8 b 0xf3
+    _ = x64-add-ri32 b x-rdx 48
+    _ = x64-store-u8-sib b x-rsp x-r9 x-rdx
+    _ = x64-cmp-ri32 b x-rax 0
+    j-m = x64-jcc-rel32 b 0x85
+    _ = x64-patch-rel32 b j-m dlp
+    _ = x64-cmp-ri32 b x-r10 0
+    j-nn = x64-jcc-rel32 b 0x84
+    _ = x64-add-ri32 b x-r9 (-1)
+    _ = x64-mov-ri64 b x-r8 45
+    _ = x64-store-u8-sib b x-rsp x-r9 x-r8
+    _ = x64-patch-rel32 b j-nn (buf-len b)
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-add-rr b x-rsi x-r9
+    _ = x64-mov-ri64 b x-rdx 32
+    _ = x64-sub-rr b x-rdx x-r9
+    _ = x64-mov-ri64 b x-rdi 1
+    _ = x64-mov-ri64 b x-rax 1
+    _ = x64-syscall b
+    _ = x64-add-rsp b 48
+    _ = x64-pop b x-rbp
+    _ = x64-ret b
+  in start
+
+xr-emit-time-ns : X64Rt -> Int
+xr-emit-time-ns xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-sub-rsp b 24
+    _ = x64-mov-ri64 b x-rdi 1
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-mov-ri64 b x-rax 228
+    _ = x64-syscall b
+    _ = x64-load-mem b x-rax x-rsp 0
+    _ = x64-mov-ri64 b x-r8 1000000000
+    _ = x64-imul-rr b x-rax x-r8
+    _ = x64-load-mem b x-r9 x-rsp 8
+    _ = x64-add-rr b x-rax x-r9
+    _ = x64-add-rsp b 24
+    _ = x64-ret b
+  in start
+
+xr-emit-sys-exit : X64Rt -> Int
+xr-emit-sys-exit xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-mov-ri64 b x-rax 231
+    _ = x64-syscall b
+    _ = x64-ret b
+  in start
+
+xr-sha-rot-vars : Int -> Int -> Int
+xr-sha-rot-vars b idx =
+  if idx < 0 then 0
+  else
+    let
+      _ = x64-mov-ri64 b x-r11 (shl-u64 idx 2)
+      _ = x64-load-u32-sib b x-rax x-r14 x-r11
+      _ = if idx == 3 then x64-add32 b x-rax x-r12 else 0
+      _ = x64-mov-ri64 b x-r11 (shl-u64 (idx + 1) 2)
+      _ = x64-store-u32-sib b x-r14 x-r11 x-rax
+    in xr-sha-rot-vars b (idx - 1)
+
+xr-sha-add-h : Int -> Int -> Int
+xr-sha-add-h b idx =
+  if idx >= 8 then 0
+  else
+    let
+      _ = x64-mov-ri64 b x-r11 (shl-u64 idx 2)
+      _ = x64-load-u32-sib b x-rax x-r13 x-r11
+      _ = x64-load-u32-sib b x-rdx x-r14 x-r11
+      _ = x64-add32 b x-rax x-rdx
+      _ = x64-store-u32-sib b x-r13 x-r11 x-rax
+    in xr-sha-add-h b (idx + 1)
+
+xr-sha-out-h : Int -> Int -> Int
+xr-sha-out-h b idx =
+  if idx >= 8 then 0
+  else
+    let
+      _ = x64-mov-ri64 b x-r11 (shl-u64 idx 2)
+      _ = x64-load-u32-sib b x-rax x-r13 x-r11
+      _ = x64-bswap32 b x-rax
+      _ = x64-store-u32-sib b x-r14 x-r11 x-rax
+    in xr-sha-out-h b (idx + 1)
+
+xr-emit-sha256 : X64Rt -> Int
+xr-emit-sha256 xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbp
+    _ = x64-mov-rr b x-rbp x-rsp
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-push b x-r14
+    _ = x64-push b x-r15
+    _ = x64-sub-rsp b 512
+    _ = x64-load-mem b x-r9 x-rdi 0
+    _ = x64-add-rr b x-r9 x-rsi
+    _ = x64-store-mem b x-rsp 448 x-r9
+    _ = x64-store-mem b x-rsp 456 x-rdx
+    _ = x64-load-mem b x-r10 x-rcx 0
+    _ = x64-add-rr b x-r10 x-r8
+    _ = x64-store-mem b x-rsp 464 x-r10
+    _ = xr-lea-ro xr x-rsi 256
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-add-ri32 b x-rdi 256
+    _ = x64-mov-ri64 b x-rcx 32
+    _ = x64-rep-movsb b
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-add-ri32 b x-rdi 320
+    _ = x64-mov-ri64 b x-rcx 128
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-rep-stosb b
+    _ = x64-load-mem b x-r12 x-rsp 456
+    _ = x64-mov-rr b x-r13 x-r12
+    _ = x64-and-ri32 b x-r13 63
+    _ = x64-mov-rr b x-r14 x-r12
+    _ = x64-sub-rr b x-r14 x-r13
+    _ = x64-load-mem b x-rsi x-rsp 448
+    _ = x64-add-rr b x-rsi x-r14
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-add-ri32 b x-rdi 320
+    _ = x64-mov-rr b x-rcx x-r13
+    _ = x64-rep-movsb b
+    _ = x64-mov-rr b x-r8 x-rsp
+    _ = x64-add-ri32 b x-r8 320
+    _ = x64-mov-ri64 b x-r9 0x80
+    _ = x64-store-u8-sib b x-r8 x-r13 x-r9
+    _ = x64-mov-rr b x-rax x-r12
+    _ = x64-mov-ri64 b x-rcx 3
+    _ = x64-shl-cl b x-rax
+    _ = x64-bswap64 b x-rax
+    _ = x64-cmp-ri32 b x-r13 56
+    j-two = x64-jcc-rel32 b 0x83
+    _ = x64-store-mem b x-rsp 376 x-rax
+    _ = x64-mov-ri64 b x-r9 64
+    j-ps = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b j-two (buf-len b)
+    _ = x64-store-mem b x-rsp 440 x-rax
+    _ = x64-mov-ri64 b x-r9 128
+    _ = x64-patch-rel32 b j-ps (buf-len b)
+    _ = x64-store-mem b x-rsp 480 x-r9
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-rsp 472 x-r8
+    _ = x64-store-mem b x-rsp 488 x-r8
+    blk-lp = buf-len b
+    _ = x64-load-mem b x-r8 x-rsp 472
+    _ = x64-load-mem b x-r12 x-rsp 456
+    _ = x64-and-ri32 b x-r12 (-64)
+    _ = x64-cmp-rr b x-r8 x-r12
+    j-up = x64-jcc-rel32 b 0x83
+    _ = x64-load-mem b x-rbx x-rsp 448
+    _ = x64-add-rr b x-rbx x-r8
+    _ = x64-add-ri32 b x-r8 64
+    _ = x64-store-mem b x-rsp 472 x-r8
+    j-hb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b j-up (buf-len b)
+    _ = x64-load-mem b x-r8 x-rsp 488
+    _ = x64-load-mem b x-r9 x-rsp 480
+    _ = x64-cmp-rr b x-r8 x-r9
+    j-ad = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-rbx x-rsp
+    _ = x64-add-ri32 b x-rbx 320
+    _ = x64-add-rr b x-rbx x-r8
+    _ = x64-add-ri32 b x-r8 64
+    _ = x64-store-mem b x-rsp 488 x-r8
+    _ = x64-patch-rel32 b j-hb (buf-len b)
+    _ = x64-mov-ri64 b x-r10 0
+    w16-lp = buf-len b
+    _ = x64-cmp-ri32 b x-r10 64
+    j-w16 = x64-jcc-rel32 b 0x83
+    _ = x64-load-u32-sib b x-rax x-rbx x-r10
+    _ = x64-bswap32 b x-rax
+    _ = x64-store-u32-sib b x-rsp x-r10 x-rax
+    _ = x64-add-ri32 b x-r10 4
+    jw16b = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jw16b w16-lp
+    _ = x64-patch-rel32 b j-w16 (buf-len b)
+    _ = x64-mov-ri64 b x-r10 64
+    w64-lp = buf-len b
+    _ = x64-cmp-ri32 b x-r10 256
+    j-w64 = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-r11 x-r10
+    _ = x64-add-ri32 b x-r11 (-60)
+    _ = x64-load-u32-sib b x-rax x-rsp x-r11
+    _ = x64-mov32 b x-rdx x-rax
+    _ = x64-mov32 b x-rcx x-rax
+    _ = x64-ror32 b x-rax 7
+    _ = x64-ror32 b x-rdx 18
+    _ = x64-shr32 b x-rcx 3
+    _ = x64-xor32 b x-rax x-rdx
+    _ = x64-xor32 b x-rax x-rcx
+    _ = x64-mov-rr b x-r11 x-r10
+    _ = x64-add-ri32 b x-r11 (-64)
+    _ = x64-load-u32-sib b x-rdx x-rsp x-r11
+    _ = x64-add32 b x-rax x-rdx
+    _ = x64-mov-rr b x-r11 x-r10
+    _ = x64-add-ri32 b x-r11 (-28)
+    _ = x64-load-u32-sib b x-rdx x-rsp x-r11
+    _ = x64-add32 b x-rax x-rdx
+    _ = x64-mov-rr b x-r11 x-r10
+    _ = x64-add-ri32 b x-r11 (-8)
+    _ = x64-load-u32-sib b x-r8 x-rsp x-r11
+    _ = x64-mov32 b x-rdx x-r8
+    _ = x64-mov32 b x-rcx x-r8
+    _ = x64-ror32 b x-r8 17
+    _ = x64-ror32 b x-rdx 19
+    _ = x64-shr32 b x-rcx 10
+    _ = x64-xor32 b x-r8 x-rdx
+    _ = x64-xor32 b x-r8 x-rcx
+    _ = x64-add32 b x-rax x-r8
+    _ = x64-store-u32-sib b x-rsp x-r10 x-rax
+    _ = x64-add-ri32 b x-r10 4
+    jw64b = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jw64b w64-lp
+    _ = x64-patch-rel32 b j-w64 (buf-len b)
+    _ = x64-mov-rr b x-rsi x-rsp
+    _ = x64-add-ri32 b x-rsi 256
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-add-ri32 b x-rdi 288
+    _ = x64-mov-ri64 b x-rcx 32
+    _ = x64-rep-movsb b
+    _ = xr-lea-ro xr x-r15 0
+    _ = x64-mov-rr b x-r14 x-rsp
+    _ = x64-add-ri32 b x-r14 288
+    _ = x64-mov-ri64 b x-r10 0
+    rlp = buf-len b
+    _ = x64-cmp-ri32 b x-r10 256
+    j-rd = x64-jcc-rel32 b 0x83
+    _ = x64-mov-ri64 b x-r11 16
+    _ = x64-load-u32-sib b x-rax x-r14 x-r11
+    _ = x64-mov32 b x-rdx x-rax
+    _ = x64-mov32 b x-rcx x-rax
+    _ = x64-ror32 b x-rax 6
+    _ = x64-ror32 b x-rdx 11
+    _ = x64-ror32 b x-rcx 25
+    _ = x64-xor32 b x-rax x-rdx
+    _ = x64-xor32 b x-rax x-rcx
+    _ = x64-load-u32-sib b x-r8 x-r14 x-r11
+    _ = x64-mov-ri64 b x-r11 20
+    _ = x64-load-u32-sib b x-r9 x-r14 x-r11
+    _ = x64-mov32 b x-rdx x-r8
+    _ = x64-and32 b x-r8 x-r9
+    _ = x64-not32 b x-rdx
+    _ = x64-mov-ri64 b x-r11 24
+    _ = x64-load-u32-sib b x-r9 x-r14 x-r11
+    _ = x64-and32 b x-rdx x-r9
+    _ = x64-xor32 b x-r8 x-rdx
+    _ = x64-mov-ri64 b x-r11 28
+    _ = x64-load-u32-sib b x-r12 x-r14 x-r11
+    _ = x64-add32 b x-r12 x-rax
+    _ = x64-add32 b x-r12 x-r8
+    _ = x64-load-u32-sib b x-rax x-r15 x-r10
+    _ = x64-add32 b x-r12 x-rax
+    _ = x64-load-u32-sib b x-rax x-rsp x-r10
+    _ = x64-add32 b x-r12 x-rax
+    _ = x64-mov-ri64 b x-r11 0
+    _ = x64-load-u32-sib b x-rax x-r14 x-r11
+    _ = x64-mov32 b x-rdx x-rax
+    _ = x64-mov32 b x-rcx x-rax
+    _ = x64-ror32 b x-rax 2
+    _ = x64-ror32 b x-rdx 13
+    _ = x64-ror32 b x-rcx 22
+    _ = x64-xor32 b x-rax x-rdx
+    _ = x64-xor32 b x-rax x-rcx
+    _ = x64-load-u32-sib b x-r8 x-r14 x-r11
+    _ = x64-mov-ri64 b x-r11 4
+    _ = x64-load-u32-sib b x-r9 x-r14 x-r11
+    _ = x64-mov-ri64 b x-r11 8
+    _ = x64-load-u32-sib b x-rcx x-r14 x-r11
+    _ = x64-mov32 b x-r13 x-r8
+    _ = x64-and32 b x-r13 x-r9
+    _ = x64-mov32 b x-rdx x-r8
+    _ = x64-and32 b x-rdx x-rcx
+    _ = x64-xor32 b x-r13 x-rdx
+    _ = x64-mov32 b x-rdx x-r9
+    _ = x64-and32 b x-rdx x-rcx
+    _ = x64-xor32 b x-r13 x-rdx
+    _ = x64-add32 b x-r13 x-rax
+    _ = xr-sha-rot-vars b 6
+    _ = x64-add32 b x-r12 x-r13
+    _ = x64-mov-ri64 b x-r11 0
+    _ = x64-store-u32-sib b x-r14 x-r11 x-r12
+    _ = x64-add-ri32 b x-r10 4
+    jrb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jrb rlp
+    _ = x64-patch-rel32 b j-rd (buf-len b)
+    _ = x64-mov-rr b x-r13 x-rsp
+    _ = x64-add-ri32 b x-r13 256
+    _ = xr-sha-add-h b 0
+    jnb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jnb blk-lp
+    _ = x64-patch-rel32 b j-ad (buf-len b)
+    _ = x64-mov-rr b x-r13 x-rsp
+    _ = x64-add-ri32 b x-r13 256
+    _ = x64-load-mem b x-r14 x-rsp 464
+    _ = xr-sha-out-h b 0
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-add-rsp b 512
+    _ = x64-pop b x-r15
+    _ = x64-pop b x-r14
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-pop b x-rbp
+    _ = x64-ret b
+  in start
+
+xr-emit-par-for : X64Rt -> Int
+xr-emit-par-for xr =
+  let
+    b = xr.xr-cb
+    start = x64-align16 b
+    _ = x64-push b x-rbp
+    _ = x64-mov-rr b x-rbp x-rsp
+    _ = x64-push b x-rbx
+    _ = x64-push b x-r12
+    _ = x64-push b x-r13
+    _ = x64-push b x-r14
+    _ = x64-push b x-r15
+    _ = x64-sub-rsp b 1048
+    _ = x64-mov-rr b x-rbx x-rdi
+    _ = x64-cmp-ri32 b x-rbx 1
+    j-g1 = x64-jcc-rel32 b 0x8d
+    _ = x64-mov-ri64 b x-rbx 1
+    _ = x64-patch-rel32 b j-g1 (buf-len b)
+    _ = x64-cmp-ri32 b x-rbx 32
+    j-l32 = x64-jcc-rel32 b 0x8e
+    _ = x64-mov-ri64 b x-rbx 32
+    _ = x64-patch-rel32 b j-l32 (buf-len b)
+    _ = x64-mov-rr b x-r12 x-rsi
+    _ = x64-mov-rr b x-r13 x-rdx
+    _ = x64-mov-ri64 b x-r14 1
+    sp-lp = buf-len b
+    _ = x64-cmp-rr b x-r14 x-rbx
+    j-r0 = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-r15 x-r14
+    _ = x64-mov-ri64 b x-r8 24
+    _ = x64-imul-rr b x-r15 x-r8
+    _ = x64-add-rr b x-r15 x-rsp
+    _ = x64-store-mem b x-r15 0 x-r14
+    _ = x64-store-mem b x-r15 8 x-rbx
+    _ = x64-store-mem b x-r15 16 x-r13
+    _ = x64-mov-rr b x-r10 x-r14
+    _ = x64-mov-ri64 b x-rcx 3
+    _ = x64-shl-cl b x-r10
+    _ = x64-add-ri32 b x-r10 768
+    _ = x64-add-rr b x-r10 x-rsp
+    _ = x64-mov-ri64 b x-r8 1
+    _ = x64-store-mem b x-r10 0 x-r8
+    _ = x64-push b x-r10
+    _ = x64-mov-ri64 b x-rdi 0
+    _ = x64-mov-ri64 b x-rsi 2097152
+    _ = x64-mov-ri64 b x-rdx 3
+    _ = x64-mov-ri64 b x-r10 0x22
+    _ = x64-mov-ri64 b x-r8 (-1)
+    _ = x64-mov-ri64 b x-r9 0
+    _ = x64-mov-ri64 b x-rax 9
+    _ = x64-syscall b
+    _ = x64-pop b x-r10
+    _ = x64-mov-rr b x-rsi x-rax
+    _ = x64-add-ri32 b x-rsi 2097136
+    _ = x64-store-mem b x-rsi 0 x-r12
+    _ = x64-store-mem b x-rsi 8 x-r15
+    _ = x64-mov-ri64 b x-rdi 0x00210f00
+    _ = x64-mov-ri64 b x-rdx 0
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-mov-ri64 b x-rax 56
+    _ = x64-syscall b
+    _ = x64-cmp-ri32 b x-rax 0
+    j-par = x64-jcc-rel32 b 0x85
+    _ = x64-pop b x-rax
+    _ = x64-pop b x-rdi
+    _ = x64-call-reg b x-rax
+    _ = x64-mov-ri64 b x-rdi 0
+    _ = x64-mov-ri64 b x-rax 60
+    _ = x64-syscall b
+    _ = x64-patch-rel32 b j-par (buf-len b)
+    _ = x64-add-ri32 b x-r14 1
+    jspb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jspb sp-lp
+    _ = x64-patch-rel32 b j-r0 (buf-len b)
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-store-mem b x-rsp 0 x-r8
+    _ = x64-store-mem b x-rsp 8 x-rbx
+    _ = x64-store-mem b x-rsp 16 x-r13
+    _ = x64-mov-rr b x-rdi x-rsp
+    _ = x64-call-reg b x-r12
+    _ = x64-mov-ri64 b x-r14 1
+    jlp = buf-len b
+    _ = x64-cmp-rr b x-r14 x-rbx
+    j-dn = x64-jcc-rel32 b 0x83
+    _ = x64-mov-rr b x-r15 x-r14
+    _ = x64-mov-ri64 b x-rcx 3
+    _ = x64-shl-cl b x-r15
+    _ = x64-add-ri32 b x-r15 768
+    _ = x64-add-rr b x-r15 x-rsp
+    wlp = buf-len b
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-load-u32-sib b x-rdx x-r15 x-r8
+    _ = x64-cmp-ri32 b x-rdx 0
+    j-jn = x64-jcc-rel32 b 0x84
+    _ = x64-mov-rr b x-rdi x-r15
+    _ = x64-mov-ri64 b x-rsi 0
+    _ = x64-mov-ri64 b x-r10 0
+    _ = x64-mov-ri64 b x-r8 0
+    _ = x64-mov-ri64 b x-r9 0
+    _ = x64-mov-ri64 b x-rax 202
+    _ = x64-syscall b
+    jwb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jwb wlp
+    _ = x64-patch-rel32 b j-jn (buf-len b)
+    _ = x64-add-ri32 b x-r14 1
+    jjb = x64-jmp-rel32 b
+    _ = x64-patch-rel32 b jjb jlp
+    _ = x64-patch-rel32 b j-dn (buf-len b)
+    _ = x64-mov-ri64 b x-rax 0
+    _ = x64-add-rsp b 1048
+    _ = x64-pop b x-r15
+    _ = x64-pop b x-r14
+    _ = x64-pop b x-r13
+    _ = x64-pop b x-r12
+    _ = x64-pop b x-rbx
+    _ = x64-pop b x-rbp
+    _ = x64-ret b
+  in start
+
+emit-selfhost-x64-runtime : Int -> X64Rt
+emit-selfhost-x64-runtime dummy =
+  let
+    ro = buf-new 512
+    _ = xr-init-sha-tables ro
+    offs = buf-resize-zero (buf-new (shl-u64 rt-count 2)) (shl-u64 rt-count 2)
+    mvec = buf-resize-zero (buf-new 64) 64
+    xr = X64Rt (buf-new 8192) (buf-new 256) (buf-new 256) (buf-new 64) ro offs mvec
+    _ = u64v-set mvec 0 (xr-emit-alloc-raw xr)
+    _ = u64v-set mvec 1 (xr-emit-buf-ensure xr)
+    _ = u64v-set mvec 2 (xr-emit-copy-cstr xr)
+    noop = xr-emit-noop xr
+    _ = u32v-set offs rt-alloc-ctor (xr-emit-alloc-ctor xr)
+    _ = u32v-set offs rt-alloc-closure (xr-emit-alloc-clos xr)
+    _ = u32v-set offs rt-rc-dup noop
+    _ = u32v-set offs rt-rc-drop noop
+    _ = u32v-set offs rt-buf-new (xr-emit-buf-new xr)
+    _ = u32v-set offs rt-buf-push-u8 (xr-emit-buf-push-int xr 1 0)
+    _ = u32v-set offs rt-buf-push-u16 (xr-emit-buf-push-int xr 2 0)
+    _ = u32v-set offs rt-buf-push-u32 (xr-emit-buf-push-int xr 4 0)
+    _ = u32v-set offs rt-buf-push-u64 (xr-emit-buf-push-int xr 8 0)
+    _ = u32v-set offs rt-buf-push-u32-be (xr-emit-buf-push-int xr 4 1)
+    _ = u32v-set offs rt-buf-push-u64-be (xr-emit-buf-push-int xr 8 1)
+    _ = u32v-set offs rt-buf-push-zeros (xr-emit-buf-push-zeros xr)
+    _ = u32v-set offs rt-buf-push-buf (xr-emit-buf-push-buf xr)
+    _ = u32v-set offs rt-buf-free noop
+    _ = u32v-set offs rt-buf-eq (xr-emit-buf-eq xr)
+    _ = u32v-set offs rt-buf-slice-eq (xr-emit-buf-slice-eq xr)
+    _ = u32v-set offs rt-buf-fnv1a (xr-emit-buf-fnv1a xr)
+    _ = u32v-set offs rt-str-to-buf (xr-emit-str-to-buf xr)
+    _ = u32v-set offs rt-buf-push-str (xr-emit-buf-push-str xr)
+    _ = u32v-set offs rt-cli-argc (xr-emit-cli-argc xr)
+    _ = u32v-set offs rt-cli-argv (xr-emit-cli-argv xr)
+    _ = u32v-set offs rt-fs-read-file (xr-emit-fs-read xr)
+    _ = u32v-set offs rt-fs-write-file (xr-emit-fs-write xr 420)
+    _ = u32v-set offs rt-fs-write-exec (xr-emit-fs-write xr 493)
+    _ = u32v-set offs rt-io-print-buf (xr-emit-io-print xr 1)
+    _ = u32v-set offs rt-io-eprint-buf (xr-emit-io-print xr 2)
+    _ = u32v-set offs rt-io-print-int (xr-emit-io-print-int xr)
+    _ = u32v-set offs rt-sha256-page (xr-emit-sha256 xr)
+    _ = u32v-set offs rt-time-now-ns (xr-emit-time-ns xr)
+    _ = u32v-set offs rt-par-for (xr-emit-par-for xr)
+    _ = u32v-set offs rt-sys-exit (xr-emit-sys-exit xr)
+    _ = u32v-set offs rt-buf-set-len (xr-emit-buf-set-len xr)
+    _ = u32v-set offs rt-buf-resize-zero (xr-emit-buf-resize-zero xr)
+    _ = x64-align16 xr.xr-cb
+  in xr
+
+-- ── Static Linux x86-64 ELF64 Image Builder ─────────────────────────────────
+
+elf-patch-user-relocs : CgState -> X64Rt -> Int -> Int -> Int -> Int -> Int -> Int
+elf-patch-user-relocs cg xr img user-off rt-off ro-off i =
+  if i >= u32v-len cg.cg-rel-w then 0
+  else
+    let
+      k = buf-get-u8 cg.cg-rel-k i
+      po = user-off + u32v-get cg.cg-rel-w i
+      t = u32v-get cg.cg-rel-t i
+      _ = if k == rl-bl26-rt && t >= 0 && t < rt-count then
+        x64-patch-rel32 img po (rt-off + u32v-get xr.xr-offs t)
+      else if k == rl-rodata-adrp-add then
+        x64-patch-rel32 img po (ro-off + t)
+      else 0
+    in elf-patch-user-relocs cg xr img user-off rt-off ro-off (i + 1)
+
+elf-patch-rt-relocs : X64Rt -> Int -> Int -> Int -> Int -> Int -> Int
+elf-patch-rt-relocs xr img rt-off data-vaddr rt-ro-off i =
+  if i >= u32v-len xr.xr-rel-p then 0
+  else
+    let
+      po = rt-off + u32v-get xr.xr-rel-p i
+      t = u32v-get xr.xr-rel-t i
+      k = buf-get-u8 xr.xr-rel-k i
+      next-va = elf-base-vaddr + po + 4
+      tgt-va = if k == x64-rt-rel-data then data-vaddr + t else elf-base-vaddr + rt-ro-off + t
+      _ = buf-set-u32 img po (band-u64 (tgt-va - next-va) 0xffffffff)
+    in elf-patch-rt-relocs xr img rt-off data-vaddr rt-ro-off (i + 1)
+
+elf-pad-tramp : Int -> Int -> Int
+elf-pad-tramp b lim =
+  if buf-len b >= lim then 0
+  else
+    let _ = x64-nop b
+    in elf-pad-tramp b lim
+
+build-selfhost-elf64 : CgState -> Int -> Int
+build-selfhost-elf64 cg entry-byte-off =
+  let
+    xr = emit-selfhost-x64-runtime 0
+    text-off = 176
+    tramp-len = 64
+    user-off = text-off + tramp-len
+    user-len = sh-align-up (buf-len cg.cg-words) 16
+    rt-off = user-off + user-len
+    rt-len = sh-align-up (buf-len xr.xr-cb) 16
+    user-ro-off = rt-off + rt-len
+    user-ro-len = sh-align-up (sh-max (buf-len cg.cg-rodata) 8) 8
+    rt-ro-off = user-ro-off + user-ro-len
+    total-sz = sh-align-up (rt-ro-off + buf-len xr.xr-ro) 16
+    data-vaddr = sh-align-up (elf-base-vaddr + total-sz) elf-page-size
+    entry-va = elf-base-vaddr + text-off
+
+    -- Build 64-byte `_start` trampoline
+    tramp = buf-new 64
+    _ = x64-load-mem tramp x-r8 x-rsp 0
+    _ = buf-push-u8 tramp 0x4c
+    _ = buf-push-u8 tramp 0x8d
+    _ = buf-push-u8 tramp 0x4c
+    _ = buf-push-u8 tramp 0x24
+    _ = buf-push-u8 tramp 0x08
+    data-po = x64-lea-rip tramp x-r10
+    _ = x64-store-mem tramp x-r10 0 x-r8
+    _ = x64-store-mem tramp x-r10 8 x-r9
+    _ = buf-push-u8 tramp 0x48
+    _ = buf-push-u8 tramp 0x83
+    _ = buf-push-u8 tramp 0xe4
+    _ = buf-push-u8 tramp 0xf0
+    main-po = x64-call-rel32 tramp 0
+    _ = x64-mov-rr tramp x-rdi x-rax
+    _ = x64-mov-ri64 tramp x-rax 231
+    _ = x64-syscall tramp
+    _ = elf-pad-tramp tramp tramp-len
+    _ = buf-set-u32 tramp data-po (band-u64 (data-vaddr - (elf-base-vaddr + text-off + data-po + 4)) 0xffffffff)
+    _ = buf-set-u32 tramp main-po (band-u64 ((user-off + entry-byte-off) - (text-off + main-po + 4)) 0xffffffff)
+
+    img = buf-resize-zero (buf-new total-sz) total-sz
+    -- Elf64_Ehdr (64B)
+    _ = buf-set-u8 img 0 0x7f
+    _ = buf-set-u8 img 1 69
+    _ = buf-set-u8 img 2 76
+    _ = buf-set-u8 img 3 70
+    _ = buf-set-u8 img 4 2
+    _ = buf-set-u8 img 5 1
+    _ = buf-set-u8 img 6 1
+    _ = buf-set-u32 img 16 (bor-u64 2 (shl-u64 62 16))
+    _ = buf-set-u32 img 20 1
+    _ = buf-set-u64 img 24 entry-va
+    _ = buf-set-u64 img 32 64
+    _ = buf-set-u32 img 52 (bor-u64 64 (shl-u64 56 16))
+    _ = buf-set-u32 img 56 (bor-u64 2 (shl-u64 64 16))
+    -- PHDR 0: PT_LOAD (R|X)
+    _ = buf-set-u32 img 64 1
+    _ = buf-set-u32 img 68 5
+    _ = buf-set-u64 img 72 0
+    _ = buf-set-u64 img 80 elf-base-vaddr
+    _ = buf-set-u64 img 88 elf-base-vaddr
+    _ = buf-set-u64 img 96 total-sz
+    _ = buf-set-u64 img 104 total-sz
+    _ = buf-set-u64 img 112 elf-page-size
+    -- PHDR 1: PT_LOAD (R|W) .bss globals page
+    _ = buf-set-u32 img 120 1
+    _ = buf-set-u32 img 124 6
+    _ = buf-set-u64 img 128 total-sz
+    _ = buf-set-u64 img 136 data-vaddr
+    _ = buf-set-u64 img 144 data-vaddr
+    _ = buf-set-u64 img 152 0
+    _ = buf-set-u64 img 160 elf-page-size
+    _ = buf-set-u64 img 168 elf-page-size
+
+    -- Copy sections & patch relocations
+    _ = mo-copy-loop img text-off tramp 0 tramp-len
+    _ = mo-copy-loop img user-off cg.cg-words 0 (buf-len cg.cg-words)
+    _ = mo-copy-loop img rt-off xr.xr-cb 0 (buf-len xr.xr-cb)
+    _ = mo-copy-loop img user-ro-off cg.cg-rodata 0 (buf-len cg.cg-rodata)
+    _ = mo-copy-loop img rt-ro-off xr.xr-ro 0 (buf-len xr.xr-ro)
+    _ = elf-patch-user-relocs cg xr img user-off rt-off user-ro-off 0
+    _ = elf-patch-rt-relocs xr img rt-off data-vaddr rt-ro-off 0
+    _ = buf-free tramp
+    _ = buf-free xr.xr-cb
+    _ = buf-free xr.xr-ro
+  in img

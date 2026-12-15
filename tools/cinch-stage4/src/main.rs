@@ -173,12 +173,16 @@ fn collect_input_modules(inputs: &[PathBuf]) -> Vec<(String, PathBuf)> {
 fn run_build_subcommand(args: &[String]) {
     let t0 = Instant::now();
     let mut out_path: Option<PathBuf> = None;
+    let mut target_opt: Option<String> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut native_objs: Vec<PathBuf> = Vec::new();
     let mut i = 2usize;
     while i < args.len() {
         if (args[i] == "-o" || args[i] == "--out") && i + 1 < args.len() {
             out_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--target" && i + 1 < args.len() {
+            target_opt = Some(args[i + 1].clone());
             i += 2;
         } else if args[i] == "--native-object" && i + 1 < args.len() {
             native_objs.push(PathBuf::from(&args[i + 1]));
@@ -221,6 +225,48 @@ fn run_build_subcommand(args: &[String]) {
     let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
     let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
+
+    let want_linux_x86_64 = match target_opt.as_deref() {
+        Some("linux-x86_64") | Some("x86_64-unknown-linux-gnu") | Some("x86_64-linux") => true,
+        Some("macos-arm64") | Some("aarch64-apple-darwin") => false,
+        Some(other) => {
+            eprintln!("unsupported --target `{other}` (expected `macos-arm64` or `linux-x86_64`)");
+            std::process::exit(2);
+        }
+        None => cfg!(all(target_os = "linux", target_arch = "x86_64")),
+    };
+
+    if want_linux_x86_64 {
+        let code = cinch_stage4::x86_64::compile_x86_64_standalone(&ir, hdr.defs.len());
+        let main_fn = code
+            .fns
+            .iter()
+            .rev()
+            .find(|f| f.name_hash == main_h)
+            .unwrap_or_else(|| {
+                eprintln!("missing `main` entrypoint");
+                std::process::exit(1);
+            });
+        let (img, stats) = cinch_stage4::elf_link::build_standalone_elf64_x86_64_image(
+            &code,
+            &ir.rodata,
+            main_fn.byte_offset,
+        );
+        let stats = cinch_stage4::elf_link::write_elf_executable(&img, stats, &out_path).unwrap_or_else(|e| {
+            eprintln!("write {}: {e}", out_path.display());
+            std::process::exit(1);
+        });
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "built {} [linux-x86_64 ELF64] ({} mods, {} fns, {} B) in {:.2} ms",
+            out_path.display(),
+            mod_paths.len(),
+            code.fns.len(),
+            stats.total_bytes,
+            ms
+        );
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     {

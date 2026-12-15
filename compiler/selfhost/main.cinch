@@ -115,13 +115,28 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
       arg = cli-argv i
       flag-o = str-to-buf "-o"
       flag-out = str-to-buf "--out"
+      flag-tgt = str-to-buf "--target"
       is-o = buf-eq arg flag-o || buf-eq arg flag-out
+      is-tgt = buf-eq arg flag-tgt
       _ = buf-free flag-o
       _ = buf-free flag-out
+      _ = buf-free flag-tgt
     in if is-o && i + 1 < argc then
       let
         next-out = cli-argv (i + 1)
         _ = buf-set-u64 out-slot 0 next-out
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+    else if is-tgt && i + 1 < argc then
+      let
+        tval = cli-argv (i + 1)
+        t-lx = str-to-buf "linux-x86_64"
+        t-lx2 = str-to-buf "x86_64-unknown-linux-gnu"
+        isa = if buf-eq tval t-lx || buf-eq tval t-lx2 then 1 else 0
+        _ = buf-set-u64 out-slot 8 isa
+        _ = buf-free t-lx
+        _ = buf-free t-lx2
+        _ = buf-free tval
         _ = buf-free arg
       in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
     else
@@ -160,9 +175,10 @@ main =
       src-buf = buf-new 65536
       mod-starts = buf-new 256
       mod-ends = buf-new 256
-      out-slot = buf-resize-zero (buf-new 8) 8
+      out-slot = buf-resize-zero (buf-new 16) 16
       _ = parse-cli-loop start-i argc src-buf mod-starts mod-ends out-slot
       out-ptr = buf-get-u64 out-slot 0
+      target-isa = buf-get-u64 out-slot 8
       out-path = if out-ptr /= 0 then out-ptr else str-to-buf "a.out"
       n-mods = u32v-len mod-starts
     in if n-mods == 0 then
@@ -178,7 +194,7 @@ main =
         oh = op-hashes-new 0
         aslab = parse-all-decls ts kw oh
         t-parse = time-now-ns
-        cg = compile-ast-to-arm64 ts aslab oh
+        cg = compile-ast-for-target ts aslab oh target-isa
         t-cg = time-now-ns
         main-did = fm-get cg.cg-fn-map (sh-hash-str "main")
       in if main-did < 0 then
@@ -186,8 +202,9 @@ main =
         in 1
       else
         let
-          main-w = u32v-get cg.cg-fn-off main-did
-          img = build-selfhost-macho cg main-w
+          main-off = u32v-get cg.cg-fn-off main-did
+          img = if target-isa == 0 then build-selfhost-macho cg main-off
+                else build-selfhost-elf64 cg main-off
           t-link = time-now-ns
           rc = fs-write-exec out-path img
           t-end = time-now-ns

@@ -1,0 +1,959 @@
+-- | Direct x86-64 (SysV AMD64 Linux ABI) Instruction Encoder & `IrBuf` + `RaState`
+-- Code Emitter in Pure Self-Hosted Cinch.
+--
+-- Exact parity with `tools/cinch-stage4/src/x86_64.rs` and `compiler/selfhost/regalloc.cinch`:
+-- consumes the exact same LLVM `RAGreedy`-allocated `IrBuf` + `RaState` and emits
+-- dense x86-64 machine-code bytes into `cbuf` (`ByteBuf`) with RIP-relative relocations!
+
+-- ── x86-64 Register Encodings (0..15) ───────────────────────────────────────
+
+x-rax : Int
+x-rax = 0
+x-rcx : Int
+x-rcx = 1
+x-rdx : Int
+x-rdx = 2
+x-rbx : Int
+x-rbx = 3
+x-rsp : Int
+x-rsp = 4
+x-rbp : Int
+x-rbp = 5
+x-rsi : Int
+x-rsi = 6
+x-rdi : Int
+x-rdi = 7
+x-r8 : Int
+x-r8 = 8
+x-r9 : Int
+x-r9 = 9
+x-r10 : Int
+x-r10 = 10
+x-r11 : Int
+x-r11 = 11
+x-r12 : Int
+x-r12 = 12
+x-r13 : Int
+x-r13 = 13
+x-r14 : Int
+x-r14 = 14
+x-r15 : Int
+x-r15 = 15
+
+x-sysv-arg : Int -> Int
+x-sysv-arg idx =
+  if idx == 0 then x-rdi
+  else if idx == 1 then x-rsi
+  else if idx == 2 then x-rdx
+  else if idx == 3 then x-rcx
+  else if idx == 4 then x-r8
+  else x-r9
+
+x-callee-reg : Int -> Int
+x-callee-reg k =
+  if k == 0 then x-rbx
+  else if k == 1 then x-r12
+  else if k == 2 then x-r13
+  else if k == 3 then x-r14
+  else x-r15
+
+-- ── Condition Codes (0x0f 0x9x for setcc, 0x0f 0x8x for jcc rel32) ──────────
+
+xcc-b : Int
+xcc-b = 0x92
+xcc-ae : Int
+xcc-ae = 0x93
+xcc-e : Int
+xcc-e = 0x94
+xcc-ne : Int
+xcc-ne = 0x95
+xcc-be : Int
+xcc-be = 0x96
+xcc-a : Int
+xcc-a = 0x97
+xcc-l : Int
+xcc-l = 0x9c
+xcc-ge : Int
+xcc-ge = 0x9d
+xcc-le : Int
+xcc-le = 0x9e
+xcc-g : Int
+xcc-g = 0x9f
+
+-- ── Low-Level x86-64 Encoders ───────────────────────────────────────────────
+
+x64-rex : Int -> Int -> Int -> Int -> Int
+x64-rex w r x b =
+  bor-u64 0x40
+    (bor-u64 (shl-u64 (band-u64 w 1) 3)
+      (bor-u64 (shl-u64 (band-u64 (shr-u64 r 3) 1) 2)
+        (bor-u64 (shl-u64 (band-u64 (shr-u64 x 3) 1) 1)
+                 (band-u64 (shr-u64 b 3) 1))))
+
+x64-modrm : Int -> Int -> Int -> Int
+x64-modrm m reg rm =
+  bor-u64 (shl-u64 (band-u64 m 3) 6)
+    (bor-u64 (shl-u64 (band-u64 reg 7) 3) (band-u64 rm 7))
+
+x64-align16 : Int -> Int
+x64-align16 b =
+  if band-u64 (buf-len b) 15 == 0 then buf-len b
+  else
+    let _ = buf-push-u8 b 0x90
+    in x64-align16 b
+
+x64-nop : Int -> Int
+x64-nop b = buf-push-u8 b 0x90
+
+x64-ret : Int -> Int
+x64-ret b = buf-push-u8 b 0xc3
+
+x64-syscall : Int -> Int
+x64-syscall b =
+  let
+    _ = buf-push-u8 b 0x0f
+  in buf-push-u8 b 0x05
+
+x64-push : Int -> Int -> Int
+x64-push b r =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+  in buf-push-u8 b (0x50 + band-u64 r 7)
+
+x64-pop : Int -> Int -> Int
+x64-pop b r =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+  in buf-push-u8 b (0x58 + band-u64 r 7)
+
+x64-mov-rr : Int -> Int -> Int -> Int
+x64-mov-rr b dst src =
+  if dst == src then 0
+  else
+    let
+      _ = buf-push-u8 b (x64-rex 1 src 0 dst)
+      _ = buf-push-u8 b 0x89
+    in buf-push-u8 b (x64-modrm 3 src dst)
+
+x64-mov-ri64 : Int -> Int -> Int -> Int
+x64-mov-ri64 b dst val =
+  if val == 0 then
+    let
+      _ = if dst >= 8 then buf-push-u8 b (x64-rex 0 dst 0 dst) else 0
+      _ = buf-push-u8 b 0x31
+    in buf-push-u8 b (x64-modrm 3 dst dst)
+  else if val > 0 && val <= 0xffffffff then
+    let
+      _ = if dst >= 8 then buf-push-u8 b 0x41 else 0
+      _ = buf-push-u8 b (0xb8 + band-u64 dst 7)
+    in buf-push-u32 b val
+  else if val < 0 && val >= (-2147483648) then
+    let
+      _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+      _ = buf-push-u8 b 0xc7
+      _ = buf-push-u8 b (x64-modrm 3 0 dst)
+    in buf-push-u32 b (band-u64 val 0xffffffff)
+  else
+    let
+      _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+      _ = buf-push-u8 b (0xb8 + band-u64 dst 7)
+    in buf-push-u64 b val
+
+x64-sub-rsp : Int -> Int -> Int
+x64-sub-rsp b imm =
+  let _ = buf-push-u8 b 0x48
+  in if imm >= (-128) && imm <= 127 then
+    let
+      _ = buf-push-u8 b 0x83
+      _ = buf-push-u8 b (x64-modrm 3 5 x-rsp)
+    in buf-push-u8 b (band-u64 imm 0xff)
+  else
+    let
+      _ = buf-push-u8 b 0x81
+      _ = buf-push-u8 b (x64-modrm 3 5 x-rsp)
+    in buf-push-u32 b (band-u64 imm 0xffffffff)
+
+x64-add-rsp : Int -> Int -> Int
+x64-add-rsp b imm =
+  let _ = buf-push-u8 b 0x48
+  in if imm >= (-128) && imm <= 127 then
+    let
+      _ = buf-push-u8 b 0x83
+      _ = buf-push-u8 b (x64-modrm 3 0 x-rsp)
+    in buf-push-u8 b (band-u64 imm 0xff)
+  else
+    let
+      _ = buf-push-u8 b 0x81
+      _ = buf-push-u8 b (x64-modrm 3 0 x-rsp)
+    in buf-push-u32 b (band-u64 imm 0xffffffff)
+
+x64-add-ri32 : Int -> Int -> Int -> Int
+x64-add-ri32 b dst imm =
+  let _ = buf-push-u8 b (bor-u64 0x48 (band-u64 (shr-u64 dst 3) 1))
+  in if imm >= (-128) && imm <= 127 then
+    let
+      _ = buf-push-u8 b 0x83
+      _ = buf-push-u8 b (bor-u64 0xc0 (band-u64 dst 7))
+    in buf-push-u8 b (band-u64 imm 0xff)
+  else
+    let
+      _ = buf-push-u8 b 0x81
+      _ = buf-push-u8 b (bor-u64 0xc0 (band-u64 dst 7))
+    in buf-push-u32 b (band-u64 imm 0xffffffff)
+
+x64-cmp-ri32 : Int -> Int -> Int -> Int
+x64-cmp-ri32 b reg imm =
+  let _ = buf-push-u8 b (bor-u64 0x48 (band-u64 (shr-u64 reg 3) 1))
+  in if imm >= (-128) && imm <= 127 then
+    let
+      _ = buf-push-u8 b 0x83
+      _ = buf-push-u8 b (bor-u64 0xf8 (band-u64 reg 7))
+    in buf-push-u8 b (band-u64 imm 0xff)
+  else
+    let
+      _ = buf-push-u8 b 0x81
+      _ = buf-push-u8 b (bor-u64 0xf8 (band-u64 reg 7))
+    in buf-push-u32 b (band-u64 imm 0xffffffff)
+
+x64-and-ri32 : Int -> Int -> Int -> Int
+x64-and-ri32 b reg imm =
+  let _ = buf-push-u8 b (bor-u64 0x48 (band-u64 (shr-u64 reg 3) 1))
+  in if imm >= (-128) && imm <= 127 then
+    let
+      _ = buf-push-u8 b 0x83
+      _ = buf-push-u8 b (bor-u64 0xe0 (band-u64 reg 7))
+    in buf-push-u8 b (band-u64 imm 0xff)
+  else
+    let
+      _ = buf-push-u8 b 0x81
+      _ = buf-push-u8 b (bor-u64 0xe0 (band-u64 reg 7))
+    in buf-push-u32 b (band-u64 imm 0xffffffff)
+
+-- `mov dst, [base + disp]` (handles RSP/R12 SIB & RBP/R13 disp safely!)
+x64-load-mem : Int -> Int -> Int -> Int -> Int
+x64-load-mem b dst base disp =
+  let
+    _ = buf-push-u8 b (x64-rex 1 dst 0 base)
+    _ = buf-push-u8 b 0x8b
+    need-sib = band-u64 base 7 == 4
+  in if disp == 0 && band-u64 base 7 /= 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 0 dst base)
+    in if need-sib then buf-push-u8 b 0x24 else 0
+  else if disp >= (-128) && disp <= 127 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 dst base)
+      _ = if need-sib then buf-push-u8 b 0x24 else 0
+    in buf-push-u8 b (band-u64 disp 0xff)
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 2 dst base)
+      _ = if need-sib then buf-push-u8 b 0x24 else 0
+    in buf-push-u32 b (band-u64 disp 0xffffffff)
+
+-- `mov [base + disp], src`
+x64-store-mem : Int -> Int -> Int -> Int -> Int
+x64-store-mem b base disp src =
+  let
+    _ = buf-push-u8 b (x64-rex 1 src 0 base)
+    _ = buf-push-u8 b 0x89
+    need-sib = band-u64 base 7 == 4
+  in if disp == 0 && band-u64 base 7 /= 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 0 src base)
+    in if need-sib then buf-push-u8 b 0x24 else 0
+  else if disp >= (-128) && disp <= 127 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 src base)
+      _ = if need-sib then buf-push-u8 b 0x24 else 0
+    in buf-push-u8 b (band-u64 disp 0xff)
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 2 src base)
+      _ = if need-sib then buf-push-u8 b 0x24 else 0
+    in buf-push-u32 b (band-u64 disp 0xffffffff)
+
+x64-load-u8-sib : Int -> Int -> Int -> Int -> Int
+x64-load-u8-sib b dst base idx =
+  let
+    _ = buf-push-u8 b (x64-rex 1 dst idx base)
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b 0xb6
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 dst 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 dst 4)
+    in buf-push-u8 b sib
+
+x64-load-u32-sib : Int -> Int -> Int -> Int -> Int
+x64-load-u32-sib b dst base idx =
+  let
+    _ = if dst >= 8 || idx >= 8 || base >= 8 then buf-push-u8 b (x64-rex 0 dst idx base) else 0
+    _ = buf-push-u8 b 0x8b
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 dst 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 dst 4)
+    in buf-push-u8 b sib
+
+x64-load-u64-sib : Int -> Int -> Int -> Int -> Int
+x64-load-u64-sib b dst base idx =
+  let
+    _ = buf-push-u8 b (x64-rex 1 dst idx base)
+    _ = buf-push-u8 b 0x8b
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 dst 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 dst 4)
+    in buf-push-u8 b sib
+
+x64-store-u8-sib : Int -> Int -> Int -> Int -> Int
+x64-store-u8-sib b base idx src =
+  let
+    _ = buf-push-u8 b (x64-rex 0 src idx base)
+    _ = buf-push-u8 b 0x88
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 src 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 src 4)
+    in buf-push-u8 b sib
+
+x64-store-u32-sib : Int -> Int -> Int -> Int -> Int
+x64-store-u32-sib b base idx src =
+  let
+    _ = if src >= 8 || idx >= 8 || base >= 8 then buf-push-u8 b (x64-rex 0 src idx base) else 0
+    _ = buf-push-u8 b 0x89
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 src 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 src 4)
+    in buf-push-u8 b sib
+
+x64-store-u64-sib : Int -> Int -> Int -> Int -> Int
+x64-store-u64-sib b base idx src =
+  let
+    _ = buf-push-u8 b (x64-rex 1 src idx base)
+    _ = buf-push-u8 b 0x89
+    sib = bor-u64 (shl-u64 (band-u64 idx 7) 3) (band-u64 base 7)
+  in if band-u64 base 7 == 5 then
+    let
+      _ = buf-push-u8 b (x64-modrm 1 src 4)
+      _ = buf-push-u8 b sib
+    in buf-push-u8 b 0
+  else
+    let
+      _ = buf-push-u8 b (x64-modrm 0 src 4)
+    in buf-push-u8 b sib
+
+x64-alu-rr : Int -> Int -> Int -> Int -> Int
+x64-alu-rr b op dst src =
+  let
+    _ = buf-push-u8 b (x64-rex 1 src 0 dst)
+    _ = buf-push-u8 b op
+  in buf-push-u8 b (x64-modrm 3 src dst)
+
+x64-add-rr : Int -> Int -> Int -> Int
+x64-add-rr b dst src = x64-alu-rr b 0x01 dst src
+
+x64-sub-rr : Int -> Int -> Int -> Int
+x64-sub-rr b dst src = x64-alu-rr b 0x29 dst src
+
+x64-and-rr : Int -> Int -> Int -> Int
+x64-and-rr b dst src = x64-alu-rr b 0x21 dst src
+
+x64-or-rr : Int -> Int -> Int -> Int
+x64-or-rr b dst src = x64-alu-rr b 0x09 dst src
+
+x64-xor-rr : Int -> Int -> Int -> Int
+x64-xor-rr b dst src = x64-alu-rr b 0x31 dst src
+
+x64-cmp-rr : Int -> Int -> Int -> Int
+x64-cmp-rr b lhs rhs = x64-alu-rr b 0x39 lhs rhs
+
+x64-imul-rr : Int -> Int -> Int -> Int
+x64-imul-rr b dst src =
+  let
+    _ = buf-push-u8 b (x64-rex 1 dst 0 src)
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b 0xaf
+  in buf-push-u8 b (x64-modrm 3 dst src)
+
+x64-neg-r : Int -> Int -> Int
+x64-neg-r b dst =
+  let
+    _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+    _ = buf-push-u8 b 0xf7
+  in buf-push-u8 b (x64-modrm 3 3 dst)
+
+x64-not-r : Int -> Int -> Int
+x64-not-r b dst =
+  let
+    _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+    _ = buf-push-u8 b 0xf7
+  in buf-push-u8 b (x64-modrm 3 2 dst)
+
+x64-shl-cl : Int -> Int -> Int
+x64-shl-cl b dst =
+  let
+    _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+    _ = buf-push-u8 b 0xd3
+  in buf-push-u8 b (x64-modrm 3 4 dst)
+
+x64-shr-cl : Int -> Int -> Int
+x64-shr-cl b dst =
+  let
+    _ = buf-push-u8 b (x64-rex 1 0 0 dst)
+    _ = buf-push-u8 b 0xd3
+  in buf-push-u8 b (x64-modrm 3 5 dst)
+
+x64-bswap32 : Int -> Int -> Int
+x64-bswap32 b r =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+    _ = buf-push-u8 b 0x0f
+  in buf-push-u8 b (0xc8 + band-u64 r 7)
+
+x64-setcc-zx : Int -> Int -> Int -> Int
+x64-setcc-zx b dst cc =
+  let
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b cc
+    _ = buf-push-u8 b 0xc0
+    _ = buf-push-u8 b (x64-rex 1 dst 0 x-rax)
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b 0xb6
+  in buf-push-u8 b (x64-modrm 3 dst x-rax)
+
+x64-call-rel32 : Int -> Int -> Int
+x64-call-rel32 b rel =
+  let
+    _ = buf-push-u8 b 0xe8
+    po = buf-len b
+    _ = buf-push-u32 b (band-u64 rel 0xffffffff)
+  in po
+
+x64-call-reg : Int -> Int -> Int
+x64-call-reg b r =
+  let
+    _ = if r >= 8 then buf-push-u8 b 0x41 else 0
+    _ = buf-push-u8 b 0xff
+  in buf-push-u8 b (x64-modrm 3 2 r)
+
+x64-jmp-rel32 : Int -> Int
+x64-jmp-rel32 b =
+  let
+    _ = buf-push-u8 b 0xe9
+    po = buf-len b
+    _ = buf-push-u32 b 0
+  in po
+
+x64-jcc-rel32 : Int -> Int -> Int
+x64-jcc-rel32 b cc =
+  let
+    _ = buf-push-u8 b 0x0f
+    _ = buf-push-u8 b cc
+    po = buf-len b
+    _ = buf-push-u32 b 0
+  in po
+
+x64-test-jz-rel32 : Int -> Int -> Int
+x64-test-jz-rel32 b r =
+  let
+    _ = buf-push-u8 b (x64-rex 1 r 0 r)
+    _ = buf-push-u8 b 0x85
+    _ = buf-push-u8 b (x64-modrm 3 r r)
+  in x64-jcc-rel32 b 0x84
+
+x64-lea-rip : Int -> Int -> Int
+x64-lea-rip b dst =
+  let
+    _ = buf-push-u8 b (x64-rex 1 dst 0 0)
+    _ = buf-push-u8 b 0x8d
+    _ = buf-push-u8 b (x64-modrm 0 dst 5)
+    po = buf-len b
+    _ = buf-push-u32 b 0
+  in po
+
+x64-patch-rel32 : Int -> Int -> Int -> Int
+x64-patch-rel32 b po target =
+  buf-set-u32 b po (band-u64 (target - (po + 4)) 0xffffffff)
+
+-- ── Direct x86-64 Code Emission From `IrBuf` + `RaState` ────────────────────
+
+x64-ra-load : RaState -> Int -> Int -> Int -> Int -> Int
+x64-ra-load ra cb v scratch saved-b =
+  let
+    k = buf-get-u8 ra.ra-loc-k v
+    lv = u64v-get ra.ra-loc-v v
+  in if k == loc-reg then lv
+  else if k == loc-remat then
+    let _ = x64-mov-ri64 cb scratch lv
+    in scratch
+  else if k == loc-spill then
+    let
+      disp = -(saved-b + shl-u64 (lv + 1) 3)
+      _ = x64-load-mem cb scratch x-rbp disp
+    in scratch
+  else
+    let _ = x64-mov-ri64 cb scratch 0
+    in scratch
+
+x64-ra-dst : RaState -> Int -> Int
+x64-ra-dst ra v =
+  if buf-get-u8 ra.ra-loc-k v == loc-reg then u64v-get ra.ra-loc-v v else x-rax
+
+x64-ra-store : RaState -> Int -> Int -> Int -> Int -> Int
+x64-ra-store ra cb v reg saved-b =
+  if buf-get-u8 ra.ra-loc-k v == loc-spill then
+    let disp = -(saved-b + shl-u64 (u64v-get ra.ra-loc-v v + 1) 3)
+    in x64-store-mem cb x-rbp disp reg
+  else 0
+
+x64-push-callee : Int -> Int -> Int -> Int
+x64-push-callee cb k n =
+  if k >= n then 0
+  else
+    let _ = x64-push cb (x-callee-reg k)
+    in x64-push-callee cb (k + 1) n
+
+x64-pop-callee : Int -> Int -> Int
+x64-pop-callee cb k =
+  if k < 0 then 0
+  else
+    let _ = x64-pop cb (x-callee-reg k)
+    in x64-pop-callee cb (k - 1)
+
+x64-emit-binop : Int -> Int -> Int -> Int -> Int -> Int
+x64-emit-binop cb sp rd ra-r rb-r =
+  if sp == sp-div || sp == sp-mod || sp == sp-udiv || sp == sp-umod then
+    let
+      _ = x64-mov-rr cb x-rax ra-r
+      _ = x64-mov-rr cb x-r11 rb-r
+      _ = if sp == sp-div || sp == sp-mod then
+        let
+          _ = buf-push-u8 cb 0x48
+          _ = buf-push-u8 cb 0x99
+          _ = buf-push-u8 cb (x64-rex 1 0 0 x-r11)
+          _ = buf-push-u8 cb 0xf7
+        in buf-push-u8 cb (x64-modrm 3 7 x-r11)
+      else
+        let
+          _ = x64-mov-ri64 cb x-rdx 0
+          _ = buf-push-u8 cb (x64-rex 1 0 0 x-r11)
+          _ = buf-push-u8 cb 0xf7
+        in buf-push-u8 cb (x64-modrm 3 6 x-r11)
+    in x64-mov-rr cb rd (if sp == sp-div || sp == sp-udiv then x-rax else x-rdx)
+  else if sp == sp-shl || sp == sp-shr then
+    let
+      _ = x64-mov-rr cb x-rax ra-r
+      _ = x64-mov-rr cb x-rcx rb-r
+      _ = if sp == sp-shl then x64-shl-cl cb x-rax else x64-shr-cl cb x-rax
+    in x64-mov-rr cb rd x-rax
+  else if sp == sp-eq || sp == sp-neq || sp == sp-lt || sp == sp-le || sp == sp-gt || sp == sp-ge || sp == sp-ult || sp == sp-ule || sp == sp-ugt || sp == sp-uge then
+    let
+      _ = x64-cmp-rr cb ra-r rb-r
+      cc = if sp == sp-eq then xcc-e
+        else if sp == sp-neq then xcc-ne
+        else if sp == sp-lt then xcc-l
+        else if sp == sp-le then xcc-le
+        else if sp == sp-gt then xcc-g
+        else if sp == sp-ge then xcc-ge
+        else if sp == sp-ult then xcc-b
+        else if sp == sp-ule then xcc-be
+        else if sp == sp-ugt then xcc-a
+        else xcc-ae
+    in x64-setcc-zx cb rd cc
+  else
+    let
+      tmp = if rd == rb-r && rd /= ra-r then x-rax else rd
+      _ = x64-mov-rr cb tmp ra-r
+      _ = if sp == sp-add then x64-add-rr cb tmp rb-r
+        else if sp == sp-sub then x64-sub-rr cb tmp rb-r
+        else if sp == sp-mul then x64-imul-rr cb tmp rb-r
+        else if sp == sp-band then x64-and-rr cb tmp rb-r
+        else if sp == sp-bor then x64-or-rr cb tmp rb-r
+        else x64-xor-rr cb tmp rb-r
+    in x64-mov-rr cb rd tmp
+
+-- Pending call arg staging (`idx -> vreg`) for SysV AMD64 (`rdi,rsi,rdx,rcx,r8,r9` + 16B-aligned stack args >= 6!)
+x64-push-stack-args : RaState -> Int -> Int -> Int -> Int -> Int
+x64-push-stack-args ra cb pa-v saved-b k =
+  if k < 6 then 0
+  else
+    let
+      v = u32v-get pa-v k
+      r = x64-ra-load ra cb v x-rax saved-b
+      _ = x64-push cb r
+    in x64-push-stack-args ra cb pa-v saved-b (k - 1)
+
+x64-load-reg-args : RaState -> Int -> Int -> Int -> Int -> Int -> Int
+x64-load-reg-args ra cb pa-v saved-b k lim =
+  if k >= lim then 0
+  else
+    let
+      v = u32v-get pa-v k
+      preg = x-sysv-arg k
+      r = x64-ra-load ra cb v preg saved-b
+      _ = x64-mov-rr cb preg r
+    in x64-load-reg-args ra cb pa-v saved-b (k + 1) lim
+
+x64-flush-args : RaState -> Int -> Int -> Int -> Int
+x64-flush-args ra cb pa-v saved-b =
+  let
+    n = u32v-len pa-v
+  in if n == 0 then 0
+  else
+    let
+      sargs = if n > 6 then n - 6 else 0
+      pad = if band-u64 sargs 1 == 1 then 8 else 0
+      sbytes = shl-u64 sargs 3 + pad
+      _ = if pad > 0 then x64-sub-rsp cb 8 else 0
+      _ = if sargs > 0 then x64-push-stack-args ra cb pa-v saved-b (n - 1) else 0
+      _ = x64-load-reg-args ra cb pa-v saved-b 0 (sh-min n 6)
+      _ = buf-set-len pa-v 0
+    in sbytes
+
+data X64EmitCtx = {
+  xec-ib: IrBuf,
+  xec-ra: RaState,
+  xec-cb: Int,
+  xec-rel-w: Int,
+  xec-rel-t: Int,
+  xec-rel-k: Int,
+  xec-pa-v: Int,
+  xec-saved-b: Int,
+  xec-save-n: Int,
+  xec-sub-rsp: Int,
+  xec-need-frame: Int,
+}
+
+x64-emit-rt-call : X64EmitCtx -> Int -> Int -> Int
+x64-emit-rt-call ec dst rtid =
+  let
+    cb = ec.xec-cb
+    rd = x64-ra-dst ec.xec-ra dst
+    pushed = x64-flush-args ec.xec-ra cb ec.xec-pa-v ec.xec-saved-b
+    _ = if rtid == rt-buf-len then
+      x64-load-mem cb rd x-rdi 8
+    else if rtid == rt-buf-data then
+      x64-load-mem cb rd x-rdi 0
+    else if rtid == rt-buf-get-u8 then
+      let _ = x64-load-mem cb x-rax x-rdi 0
+      in x64-load-u8-sib cb rd x-rax x-rsi
+    else if rtid == rt-buf-get-u32 then
+      let _ = x64-load-mem cb x-rax x-rdi 0
+      in x64-load-u32-sib cb rd x-rax x-rsi
+    else if rtid == rt-buf-get-u64 then
+      let _ = x64-load-mem cb x-rax x-rdi 0
+      in x64-load-u64-sib cb rd x-rax x-rsi
+    else if rtid == rt-buf-set-u8 then
+      let
+        _ = x64-load-mem cb x-rax x-rdi 0
+        _ = x64-store-u8-sib cb x-rax x-rsi x-rdx
+      in x64-mov-rr cb rd x-rdi
+    else if rtid == rt-buf-set-u32 then
+      let
+        _ = x64-load-mem cb x-rax x-rdi 0
+        _ = x64-store-u32-sib cb x-rax x-rsi x-rdx
+      in x64-mov-rr cb rd x-rdi
+    else if rtid == rt-buf-set-u32-be then
+      let
+        _ = x64-load-mem cb x-rax x-rdi 0
+        _ = x64-mov-rr cb x-r11 x-rdx
+        _ = x64-bswap32 cb x-r11
+        _ = x64-store-u32-sib cb x-rax x-rsi x-r11
+      in x64-mov-rr cb rd x-rdi
+    else if rtid == rt-buf-set-u64 then
+      let
+        _ = x64-load-mem cb x-rax x-rdi 0
+        _ = x64-store-u64-sib cb x-rax x-rsi x-rdx
+      in x64-mov-rr cb rd x-rdi
+    else
+      let
+        po = x64-call-rel32 cb 0
+        _ = u32v-push ec.xec-rel-w po
+        _ = u32v-push ec.xec-rel-t rtid
+        _ = buf-push-u8 ec.xec-rel-k rl-bl26-rt
+      in x64-mov-rr cb rd x-rax
+    _ = if pushed > 0 then x64-add-rsp cb pushed else 0
+  in x64-ra-store ec.xec-ra cb dst rd ec.xec-saved-b
+
+x64-emit-insts : X64EmitCtx -> Int -> Int -> Int
+x64-emit-insts ec i n =
+  if i >= n then 0
+  else
+    let
+      ib = ec.xec-ib
+      ra = ec.xec-ra
+      cb = ec.xec-cb
+      sb-off = ec.xec-saved-b
+      op = buf-get-u8 ib.ib-op i
+      dst = u32v-get ib.ib-dst i
+      sa = u32v-get ib.ib-sa i
+      sb = u32v-get ib.ib-sb i
+      aux = u32v-get ib.ib-aux i
+      _ = if op == iop-const-i64 then
+        let lk = buf-get-u8 ra.ra-loc-k dst
+        in if lk == loc-dead || lk == loc-remat then 0
+        else
+          let
+            imm = bor-u64 sa (shl-u64 sb 32)
+            rd = x64-ra-dst ra dst
+            _ = x64-mov-ri64 cb rd imm
+          in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-const-str then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = x64-ra-dst ra dst
+            po = x64-lea-rip cb rd
+            _ = u32v-push ec.xec-rel-w po
+            _ = u32v-push ec.xec-rel-t sa
+            _ = buf-push-u8 ec.xec-rel-k rl-rodata-adrp-add
+          in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-param then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = x64-ra-dst ra dst
+            _ = if sa < 6 then x64-mov-rr cb rd (x-sysv-arg sa)
+                else x64-load-mem cb rd x-rbp (16 + shl-u64 (sa - 6) 3)
+          in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-arg then
+        u32v-push ec.xec-pa-v sa
+      else if op == iop-mov then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = x64-ra-dst ra dst
+            rs = x64-ra-load ra cb sa rd sb-off
+            _ = x64-mov-rr cb rd rs
+          in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-binop then
+        let
+          ra-r = x64-ra-load ra cb sa x-rax sb-off
+          rb-r = x64-ra-load ra cb sb x-r11 sb-off
+          rd = x64-ra-dst ra dst
+          _ = x64-emit-binop cb aux rd ra-r rb-r
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-neg then
+        let
+          ra-r = x64-ra-load ra cb sa x-rax sb-off
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd ra-r
+          _ = x64-neg-r cb rd
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-not then
+        let
+          ra-r = x64-ra-load ra cb sa x-rax sb-off
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-ri64 cb x-r11 0
+          _ = x64-cmp-rr cb ra-r x-r11
+          _ = x64-setcc-zx cb rd xcc-e
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-bnot then
+        let
+          ra-r = x64-ra-load ra cb sa x-rax sb-off
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd ra-r
+          _ = x64-not-r cb rd
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-call-def then
+        let
+          pushed = x64-flush-args ra cb ec.xec-pa-v sb-off
+          po = x64-call-rel32 cb 0
+          _ = u32v-push ec.xec-rel-w po
+          _ = u32v-push ec.xec-rel-t sa
+          _ = buf-push-u8 ec.xec-rel-k rl-bl26-def
+          _ = if pushed > 0 then x64-add-rsp cb pushed else 0
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd x-rax
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-call-rt then
+        x64-emit-rt-call ec dst sa
+      else if op == iop-call-ind then
+        let
+          pushed = x64-flush-args ra cb ec.xec-pa-v sb-off
+          rf = x64-ra-load ra cb sa x-rax sb-off
+          _ = x64-call-reg cb rf
+          _ = if pushed > 0 then x64-add-rsp cb pushed else 0
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd x-rax
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-alloc-obj then
+        let
+          rd = x64-ra-dst ra dst
+          _ = if sb == 0 then x64-mov-ri64 cb rd sa
+          else
+            let
+              _ = x64-mov-ri64 cb x-rdi (shl-u64 sb 3)
+              _ = x64-mov-ri64 cb x-rsi sa
+              _ = x64-mov-ri64 cb x-rdx 0
+              po = x64-call-rel32 cb 0
+              _ = u32v-push ec.xec-rel-w po
+              _ = u32v-push ec.xec-rel-t rt-alloc-ctor
+              _ = buf-push-u8 ec.xec-rel-k rl-bl26-rt
+            in x64-mov-rr cb rd x-rax
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-alloc-clos then
+        let
+          rf = x64-ra-load ra cb sa x-rdi sb-off
+          _ = x64-mov-rr cb x-rdi rf
+          _ = x64-mov-ri64 cb x-rsi 1
+          _ = x64-mov-ri64 cb x-rdx sb
+          _ = x64-mov-ri64 cb x-rcx 0
+          po = x64-call-rel32 cb 0
+          _ = u32v-push ec.xec-rel-w po
+          _ = u32v-push ec.xec-rel-t rt-alloc-closure
+          _ = buf-push-u8 ec.xec-rel-k rl-bl26-rt
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd x-rax
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-load-tag then
+        let
+          ro = x64-ra-load ra cb sa x-rax sb-off
+          _ = x64-mov-rr cb x-rax ro
+          _ = x64-mov-ri64 cb x-r11 4096
+          _ = x64-cmp-rr cb x-rax x-r11
+          _ = buf-push-u8 cb 0x72
+          _ = buf-push-u8 cb 0x04
+          _ = x64-load-mem cb x-rax x-rax (-8)
+          rd = x64-ra-dst ra dst
+          _ = x64-mov-rr cb rd x-rax
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-load-field then
+        let
+          ro = x64-ra-load ra cb sa x-rax sb-off
+          rd = x64-ra-dst ra dst
+          _ = x64-load-mem cb rd ro (shl-u64 sb 3)
+        in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-store-field then
+        let
+          ro = x64-ra-load ra cb dst x-rax sb-off
+          rv = x64-ra-load ra cb sa x-r11 sb-off
+        in x64-store-mem cb ro (shl-u64 sb 3) rv
+      else if op == iop-fn-addr then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = x64-ra-dst ra dst
+            po = x64-lea-rip cb rd
+            _ = u32v-push ec.xec-rel-w po
+            _ = u32v-push ec.xec-rel-t sa
+            _ = buf-push-u8 ec.xec-rel-k rl-fn-adrp-add
+          in x64-ra-store ra cb dst rd sb-off
+      else if op == iop-label then
+        u32v-set ra.ra-lword dst (buf-len cb)
+      else if op == iop-br then
+        let
+          po = x64-jmp-rel32 cb
+          _ = u32v-push ra.ra-fx-w po
+          _ = u32v-push ra.ra-fx-l dst
+        in buf-push-u8 ra.ra-fx-k 0
+      else if op == iop-cbz then
+        let
+          rc = x64-ra-load ra cb sa x-rax sb-off
+          po = x64-test-jz-rel32 cb rc
+          _ = u32v-push ra.ra-fx-w po
+          _ = u32v-push ra.ra-fx-l dst
+        in buf-push-u8 ra.ra-fx-k 1
+      else if op == iop-cbnz then
+        let
+          rc = x64-ra-load ra cb sa x-rax sb-off
+          _ = buf-push-u8 cb (x64-rex 1 rc 0 rc)
+          _ = buf-push-u8 cb 0x85
+          _ = buf-push-u8 cb (x64-modrm 3 rc rc)
+          po = x64-jcc-rel32 cb 0x85
+          _ = u32v-push ra.ra-fx-w po
+          _ = u32v-push ra.ra-fx-l dst
+        in buf-push-u8 ra.ra-fx-k 2
+      else if op == iop-cmp-ne-br then
+        let
+          ra-r = x64-ra-load ra cb sa x-rax sb-off
+          rb-r = x64-ra-load ra cb sb x-r11 sb-off
+          _ = x64-cmp-rr cb ra-r rb-r
+          po = x64-jcc-rel32 cb 0x85
+          _ = u32v-push ra.ra-fx-w po
+          _ = u32v-push ra.ra-fx-l dst
+        in buf-push-u8 ra.ra-fx-k 3
+      else if op == iop-ret then
+        let
+          rv = x64-ra-load ra cb sa x-rax sb-off
+          _ = x64-mov-rr cb x-rax rv
+          _ = if ec.xec-need-frame /= 0 then
+            let
+              _ = if ec.xec-sub-rsp > 0 then x64-add-rsp cb ec.xec-sub-rsp else 0
+              _ = x64-pop-callee cb (ec.xec-save-n - 1)
+            in x64-pop cb x-rbp
+          else 0
+        in x64-ret cb
+      else 0
+    in x64-emit-insts ec (i + 1) n
+
+x64-patch-fixups : RaState -> Int -> Int -> Int -> Int
+x64-patch-fixups ra cb i n =
+  if i >= n then 0
+  else
+    let
+      po = u32v-get ra.ra-fx-w i
+      lid = u32v-get ra.ra-fx-l i
+      tgt = u32v-get ra.ra-lword lid
+      _ = x64-patch-rel32 cb po tgt
+    in x64-patch-fixups ra cb (i + 1) n
+
+ra-compile-fn-to-x86-64 : IrBuf -> RaState -> Int -> Int -> Int -> Int -> Int
+ra-compile-fn-to-x86-64 ib ra cb rel-w rel-t rel-k =
+  let
+    ninst = buf-len ib.ib-op
+    nl = u64v-get ib.ib-meta 1
+    packed = ra-allocate-x86 ib ra
+    save-n = sh-min (shr-u64 packed 32) 5
+    nslots = band-u64 packed 0xffffffff
+    has-call = u32v-len ra.ra-calls > 0
+    arity = u64v-get ib.ib-meta 2
+    need-frame = if has-call || save-n > 0 || nslots > 0 || arity > 6 then 1 else 0
+    saved-b = shl-u64 save-n 3
+    spill-b = shl-u64 nslots 3
+    sub-rsp = if need-frame == 0 then 0 else sh-align-up (saved-b + spill-b) 16 - saved-b
+    _ = if need-frame /= 0 then
+      let
+        _ = x64-push cb x-rbp
+        _ = x64-mov-rr cb x-rbp x-rsp
+        _ = x64-push-callee cb 0 save-n
+      in if sub-rsp > 0 then x64-sub-rsp cb sub-rsp else 0
+    else 0
+    _ = buf-resize-zero ra.ra-lword (shl-u64 (sh-max nl 1) 2)
+    _ = buf-set-len ra.ra-fx-w 0
+    _ = buf-set-len ra.ra-fx-l 0
+    _ = buf-set-len ra.ra-fx-k 0
+    pa-v = buf-new 32
+    ec = X64EmitCtx ib ra cb rel-w rel-t rel-k pa-v saved-b save-n sub-rsp need-frame
+    _ = x64-emit-insts ec 0 ninst
+    _ = x64-patch-fixups ra cb 0 (u32v-len ra.ra-fx-w)
+    _ = buf-free pa-v
+  in 0
