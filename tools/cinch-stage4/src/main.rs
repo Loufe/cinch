@@ -1,6 +1,7 @@
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
+use cinch_stage4::ir_slab::lower_and_analyze_ir;
 use cinch_stage4::metal_gpu::MetalFrontendEngine;
 use cinch_stage4::parser::parse_all_decls_parallel;
 use cinch_stage4::slab::{discover_stdlib_modules, ingest_source_slab};
@@ -37,7 +38,12 @@ fn main() {
     let t_check = Instant::now();
     let (hdr, core) = check_and_lower_all(&slab, &cpu, &ast);
     let check_total_ms = t_check.elapsed().as_secs_f64() * 1000.0;
-    let end_to_end_p123_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms;
+
+    // 4. Phase 4: Flat SoA IrSlab + 64-bit bitvector liveness / Perceus RC / DCE!
+    let t_ir = Instant::now();
+    let ir = lower_and_analyze_ir(&core);
+    let ir_total_ms = t_ir.elapsed().as_secs_f64() * 1000.0;
+    let end_to_end_p14_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms + ir_total_ms;
 
     // Optional `--gpu-bench` flag to run GPU parity check & benchmark
     let run_gpu = std::env::args().any(|a| a == "--gpu-bench");
@@ -96,7 +102,19 @@ fn main() {
         core.total_unifications,
         core.ownership_violations
     );
-    println!("Phase 1+2+3 total:   {:6.2} ms  (budget: 70.00 ms)", end_to_end_p123_ms);
+    println!(
+        "18-core IrSlab+DF:   {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2})",
+        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms
+    );
+    println!(
+        "IrSlab output:       {} fns -> {} IR insts (rc_dups={} rc_drops={} dce_eliminated={})",
+        ir.fns.len(),
+        ir.op.len(),
+        ir.total_rc_dups,
+        ir.total_rc_drops,
+        ir.total_dce_removed
+    );
+    println!("Phase 1-4 subtotal:  {:6.2} ms  (budget: 70.00 ms)", end_to_end_p14_ms);
 
     if run_gpu {
         let engine = MetalFrontendEngine::new().expect("init Metal GPU frontend");
