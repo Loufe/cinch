@@ -2,7 +2,7 @@
 
 This document covers Cinch's compiled module interfaces (`.cinchif` and `.cpk`), executable library objects, incremental and modular compilation, and the architectural choices that govern compilation speed.
 
-Normative module rules live in [`specifications/modules-and-compilation-specification.md`](../specifications/modules-and-compilation-specification.md). User documentation lives in [`reference/07-modules-and-packages.md`](../reference/07-modules-and-packages.md) and [`reference/18-artifacts-and-incremental.md`](../reference/18-artifacts-and-incremental.md).
+Normative module rules live in [`specifications/modules-and-compilation-specification.md`](../specifications/modules-and-compilation-specification.md). Compilation modes and compile-time vs. runtime tradeoffs live in [`compilation-modes.md`](compilation-modes.md). User documentation lives in [`reference/07-modules-and-packages.md`](../reference/07-modules-and-packages.md) and [`reference/18-artifacts-and-incremental.md`](../reference/18-artifacts-and-incremental.md).
 
 ---
 
@@ -61,7 +61,10 @@ Key algorithmic improvements that brought self-compilation down by more than an 
 - **Per-thread small-object runtime & release-profile linking:** linking the `--release` `cinchruntime` with size-classed thread-local heaps cut runtime allocation cost from ~1,800 to ~118 instructions per block and dramatically lowered peak live memory.
 - **Compact per-function apply stubs:** replaced per-arity apply-stub fan-out with one stub per closure-taken unit.
 
+### Direct Native SoA & `RAGreedy` fast path
+For sub-15 ms self-compilation and sub-70 ms cold stdlib compilation without invoking Clang, `ld64`, or `codesign`, Cinch also includes a flat Structure-of-Arrays (SoA) native pipeline (`tools/cinch-stage4/` and pure-Cinch `compiler/selfhost/`) using LLVM `RAGreedy`-style register allocation, stack-slot coloring, direct AArch64/x86-64 emission, and in-process Mach-O/ELF64 linking (plus `MAP_JIT`). See [`compilation-modes.md`](compilation-modes.md) for the exact pipeline breakdown and tradeoffs against LLVM `-O2`/`-O3` + PGO release builds.
+
 ### Remaining speed work
-- Native multi-core parallel checking inside the self-hosted compiler (`Bootstrap.Parallel`, `Bootstrap.Incremental`).
-- Eliminating remaining quadratic lookup and builder copies in `Bootstrap.Ir` and `Bootstrap.Driver`.
+- Porting full type/effect/verification/interface passes and multi-core `par-for` dispatch into `compiler/selfhost/`, and unifying the `compiler/cinch/` and `compiler/selfhost/` trees.
+- Resident frontend (`.cpk` in-RAM) and binary-IR LLVM release daemons to eliminate per-module process churn on full LLVM release builds.
 - Keeping `tooling/profile-build.sh` and `tooling/bench-compiler.sh` as the reproducible measurement harnesses across `hello`, `graph`, `symbols`, and `self` workloads.

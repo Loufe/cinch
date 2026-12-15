@@ -47,6 +47,19 @@ Commands that produce executables (`build` without `--shared`, `emit-ir`, and `r
 
 During production builds, the compiler also rejects test-only mock wrappers, applies configured instrumentation wrappers, and finalizes extensible data types across linked packages (see [Chapter 14](14-staging-and-macros.md)).
 
+## Compilation modes and tradeoffs
+
+Cinch chooses different code-generation and linking paths depending on whether you are optimizing for fast edit-compile-run turnaround or maximum release throughput:
+
+| Mode | Typical use | Backend & linker | Tradeoffs |
+| --- | --- | --- | --- |
+| **Direct native (fast / dev)** | Fast local builds, rapid iteration, self-hosting dev loop | Flat SoA frontend → LLVM `RAGreedy`-style register allocator → direct AArch64 / x86-64 machine code + in-process Mach-O / ELF64 linker & hardware `CC_SHA256` signing (no Clang/`ld64`/`codesign`) | Millisecond cold builds (~1 ms single file, ~12–14 ms self-compile), but skips LLVM mid-end optimizations (auto-vectorization, LICM, LTO, PGO); links dynamic C libs natively while static `.a` C/C++ archives require release mode or a cached sidecar `.dylib`; currently targets macOS ARM64 and Linux x86-64/ARM64. |
+| **In-process JIT (`MAP_JIT` / `cinch jit`)** | `cinch run`, unit tests, REPL, compile-time `meta` evaluation | Direct `MAP_JIT` executable memory (sub-ms, zero disk I/O) or LLVM ORC LLJIT (`cinch jit`) | Fastest turnaround with no output binary on disk; runs in-process (use standalone builds or worker processes for OS fault isolation). |
+| **Modular incremental (`local` / `module`)** | Multi-module projects and compiler development | Per-module `.o` compilation cached by `iface_hash` + `.cpk` interfaces + prebuilt `base.o` | Unchanged modules skip recompilation and linking, at the cost of restricting cross-module inlining and unboxing across module boundaries. |
+| **Release optimizing (`--opt-level 2\|3`)** | Production binaries, benchmarks, static C/C++ linking, Wasm/cross targets | Full Core simplifier (inlining, contification, CPR, stack alloc, Perceus reuse) → sharded LLVM IR → `clang -O2/-O3` + optional PGO + system `ld64`/`lld` | Peak runtime performance (SIMD/vectorization, LTO, PGO), full static C/C++ archive support, and all 38 target triples including `wasm32`, at the cost of significantly higher compile and link latency. |
+
+Soundness checks (types, ownership/multiplicities, exhaustiveness, effects, coherence, and `#[fip]`/`#[alloc]`) are never silently dropped in fast modes; expensive SMT/`bv_decide` and uncapped `machine` proofs are cached via sealed receipts or recorded explicitly in the build manifest's trust boundary. For full architectural details, see [`design/compilation-modes.md`](../design/compilation-modes.md).
+
 ## Querying compile-time tables (`cinch meta`)
 
 Projects using compile-time rules, custom lints, or instrumentation record their derived facts in compiler tables. The `cinch meta` subcommands let you inspect, query, and diff those tables from the command line without editing source files:
