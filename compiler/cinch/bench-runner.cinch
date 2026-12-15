@@ -24,10 +24,10 @@
 --      SVG confidence-interval whisker charts (`--html-report`).
 
 import algebra/semigroup
-import cinch/ast (BenchSpec, bench-spec-ignored, bench-spec-ignore-reason, bench-spec-group, bench-spec-tags, bench-spec-warmup-ms, bench-spec-measurement-ms, bench-spec-sample-size, bench-spec-throughput-bytes, bench-spec-throughput-elements)
+import cinch/ast (BenchSpec)
 import cinch/document (Json, JObj, JObjEnd, JArr, JArrEnd, JStr, JNum, JBool, JNull, canonical-bytes, parse-json)
 import cinch/parallel (parse-nat-word)
-import cinch/runtime-ir/discovery (DiscoveredBench, BenchEntryKind, BKDirect, BKBencher, BKCriterionOne, BKCriterionList, bench-index, bench-module-name, bench-display-name, bench-entry-kind, bench-spec)
+import cinch/runtime-ir/discovery (DiscoveredBench, BenchEntryKind, BKDirect, BKBencher, BKCriterionOne, BKCriterionList)
 import data/bool
 import data/bytes (bytes-len)
 import data/char (char-code, char-from-code)
@@ -473,16 +473,16 @@ any-tag-matches pat tags = case tags of
 
 eval-filter-expr: BenchFilterExpr -> DiscoveredBench -> Bool
 eval-filter-expr expr b =
-  let sp = bench-spec b in
-  let grp = case bench-spec-group sp of Some g -> g; None -> "" in
+  let sp = b.spec in
+  let grp = case sp.group of Some g -> g; None -> "" in
   case expr of
     BFEAll -> True
     BFENone -> False
-    BFEBench pat -> pattern-matches pat (bench-display-name b)
+    BFEBench pat -> pattern-matches pat b.display-name
     BFEGroup pat -> string-length grp > 0 && pattern-matches pat grp
-    BFEModule pat -> pattern-matches pat (bench-module-name b)
-    BFETag pat -> any-tag-matches pat (bench-spec-tags sp)
-    BFEIgnored -> bench-spec-ignored sp
+    BFEModule pat -> pattern-matches pat b.module-name
+    BFETag pat -> any-tag-matches pat sp.tags
+    BFEIgnored -> sp.ignored
     BFENot inner -> not (eval-filter-expr inner b)
     BFEAnd a c -> eval-filter-expr a b && eval-filter-expr c b
     BFEOr a c -> eval-filter-expr a b || eval-filter-expr c b
@@ -506,15 +506,15 @@ matches-pos-loop: Bool -> List String -> DiscoveredBench -> Bool
 matches-pos-loop exact pats b = case pats of
   Nil -> False
   Cons p rest ->
-    let nm = bench-display-name b in
-    let grp = case bench-spec-group (bench-spec b) of Some g -> g; None -> "" in
+    let nm = b.display-name in
+    let grp = case b.spec.group of Some g -> g; None -> "" in
     let hit = if exact then (p == nm || (string-length grp > 0 && p == grp))
               else (string-contains p nm || (string-length grp > 0 && string-contains p grp)) in
     hit || matches-pos-loop exact rest b
 
 matches-ignored-policy: BenchRunIgnored -> DiscoveredBench -> Bool
 matches-ignored-policy policy b = case policy of
-  BenchIgnoredOnly -> bench-spec-ignored (bench-spec b)
+  BenchIgnoredOnly -> b.spec.ignored
   other -> True
 
 filter-discovered-benches: BenchCliConfig -> List BenchFilterExpr -> List DiscoveredBench -> List DiscoveredBench
@@ -542,14 +542,14 @@ json-str-list xs = case xs of
 
 bench-list-entry-json: DiscoveredBench -> Json
 bench-list-entry-json b =
-  let sp = bench-spec b in
-  JObj "module" (JStr (bench-module-name b))
-  (JObj "name" (JStr (bench-display-name b))
-  (JObj "kind" (JStr (bench-kind-str (bench-entry-kind b)))
-  (JObj "group" (case bench-spec-group sp of Some g -> JStr g; None -> JNull)
-  (JObj "ignored" (JBool (bench-spec-ignored sp))
-  (JObj "ignore_reason" (case bench-spec-ignore-reason sp of Some r -> JStr r; None -> JNull)
-  (JObj "tags" (json-str-list (bench-spec-tags sp)) JObjEnd))))))
+  let sp = b.spec in
+  JObj "module" (JStr b.module-name)
+  (JObj "name" (JStr b.display-name)
+  (JObj "kind" (JStr (bench-kind-str b.entry-kind))
+  (JObj "group" (case sp.group of Some g -> JStr g; None -> JNull)
+  (JObj "ignored" (JBool sp.ignored)
+  (JObj "ignore_reason" (case sp.ignore-reason of Some r -> JStr r; None -> JNull)
+  (JObj "tags" (json-str-list sp.tags) JObjEnd))))))
 
 benches-list-json: List DiscoveredBench -> Json
 benches-list-json bs = case bs of
@@ -560,10 +560,10 @@ render-bench-list-lines: List DiscoveredBench -> List String -> String
 render-bench-list-lines bs acc = case bs of
   Nil -> string-concat-all (reverse acc)
   Cons b rest ->
-    let sp = bench-spec b in
-    let grp = case bench-spec-group sp of Some g -> " [group=" <> g <> "]"; None -> "" in
-    let ign = if bench-spec-ignored sp then " [ignored]" else ""
-        line = bench-display-name b <> grp <> ign <> "\n"
+    let sp = b.spec in
+    let grp = case sp.group of Some g -> " [group=" <> g <> "]"; None -> "" in
+    let ign = if sp.ignored then " [ignored]" else ""
+        line = b.display-name <> grp <> ign <> "\n"
     in render-bench-list-lines rest (Cons line acc)
 
 list-benchmarks-output: BenchCliConfig -> List DiscoveredBench -> Result String String
@@ -643,13 +643,13 @@ resolve-bench-config cfg sp =
   let def-res = if quick then (200: Nat) else (1000: Nat) in
   let warm = case cfg.warmup-ms of
         Some w -> w
-        None -> case bench-spec-warmup-ms sp of Some w -> w; None -> def-warm in
+        None -> case sp.warmup-ms of Some w -> w; None -> def-warm in
   let meas = case cfg.measurement-ms of
         Some m -> m
-        None -> case bench-spec-measurement-ms sp of Some m -> m; None -> def-meas in
+        None -> case sp.measurement-ms of Some m -> m; None -> def-meas in
   let samp = case cfg.sample-size of
         Some s -> s
-        None -> case bench-spec-sample-size sp of Some s -> s; None -> def-samp in
+        None -> case sp.sample-size of Some s -> s; None -> def-samp in
   let res = case cfg.resamples of Some r -> r; None -> def-res in
   MkBenchConfig
     (bench-nat-to-u64 warm)
@@ -661,9 +661,9 @@ resolve-bench-config cfg sp =
     quick
 
 resolve-default-throughput: BenchSpec -> Throughput
-resolve-default-throughput sp = case bench-spec-throughput-bytes sp of
+resolve-default-throughput sp = case sp.throughput-bytes of
   Some b -> ThroughputBytes (bench-nat-to-u64 b)
-  None -> case bench-spec-throughput-elements sp of
+  None -> case sp.throughput-elements of
     Some e -> ThroughputElements (bench-nat-to-u64 e)
     None -> ThroughputNone
 
@@ -686,10 +686,10 @@ parse-protocol-lines b bcfg lines cur acc = case lines of
       let parts = string-split-on "\t" (string-drop 18 raw) in
       case parts of
         Cons nm (Cons gp (Cons pm (Cons tpk (Cons tpv _)))) ->
-          let final-nm = if string-length nm > 0 then nm else bench-display-name b
-              final-gp = if string-length gp > 0 then Some gp else bench-spec-group (bench-spec b)
+          let final-nm = if string-length nm > 0 then nm else b.display-name
+              final-gp = if string-length gp > 0 then Some gp else b.spec.group
               final-pm = if string-length pm > 0 then Some pm else None
-              final-tp = parse-throughput-pair (string-strip tpk) (string-strip tpv) (bench-spec b)
+              final-tp = parse-throughput-pair (string-strip tpk) (string-strip tpv) b.spec
           in parse-protocol-lines b bcfg rest (InRecord final-nm final-gp final-pm final-tp Nil) acc
         other -> parse-protocol-lines b bcfg rest cur acc
     else if string-starts-with "CINCH_BENCH_SAMPLE\t" line then
@@ -716,11 +716,11 @@ parse-protocol-lines b bcfg lines cur acc = case lines of
 
 execute-one-bench: forall r. Path -> BenchCliConfig -> DiscoveredBench -> [IO r] Result String (List BenchOutcome)
 execute-one-bench exe-path cfg b =
-  let bcfg = resolve-bench-config cfg (bench-spec b) in
+  let bcfg = resolve-bench-config cfg b.spec in
   let (wm, mm, ss, nr, qf) = case bcfg of
         MkBenchConfig w m s r _ _ q -> (w, m, s, r, if q then (1: U64) else (0: U64)) in
   let args =
-        [ nat-to-string (bench-index b)
+        [ nat-to-string b.index
         , string-from-u64 wm
         , string-from-u64 mm
         , string-from-u64 ss
@@ -729,7 +729,7 @@ execute-one-bench exe-path cfg b =
         ] in
   let cmd = if cfg.leak-check then command-with-env exe-path args [("CINCH_RC_DEBUG", "1"), ("CINCH_LEAK_CHECK", "1")] else command exe-path args in
   case process-spawn None cmd of
-    Err _ -> Err ("failed to spawn benchmark process for " <> bench-display-name b)
+    Err _ -> Err ("failed to spawn benchmark process for " <> b.display-name)
     Ok child ->
       case child-close-stdin child of
         _ -> case drain-pipe child Stdout Nil of
@@ -737,15 +737,15 @@ execute-one-bench exe-path cfg b =
             err-s -> case child-wait child of
               wait-res -> case child-close child of
                 _ -> case wait-res of
-                  Err _ -> Err ("failed waiting for benchmark " <> bench-display-name b)
+                  Err _ -> Err ("failed waiting for benchmark " <> b.display-name)
                   Ok code ->
                     if code /= 0 then
                       let extra = if string-length err-s > 0 then ": " <> string-strip err-s else "" in
-                      Err ("benchmark `" <> bench-display-name b <> "` exited with code " <> string-from-u64 code <> extra)
+                      Err ("benchmark `" <> b.display-name <> "` exited with code " <> string-from-u64 code <> extra)
                     else
                       let outcomes = parse-protocol-lines b bcfg (string-lines out-s) NoActiveRecord Nil in
                       case outcomes of
-                        Nil -> Err ("benchmark `" <> bench-display-name b <> "` produced no measurement records")
+                        Nil -> Err ("benchmark `" <> b.display-name <> "` produced no measurement records")
                         other -> Ok outcomes
 
 -- ------------------------------------------------------------------
@@ -1162,7 +1162,7 @@ partition-runnable mode bs = case bs of
   Cons b rest -> case partition-runnable mode rest of
     (runnable, skipped) ->
       let is-skip = case mode of
-            BenchIgnoredDefault -> bench-spec-ignored (bench-spec b)
+            BenchIgnoredDefault -> b.spec.ignored
             other -> False in
       if is-skip then (runnable, Cons b skipped) else (Cons b runnable, skipped)
 
@@ -1203,7 +1203,7 @@ run-benches-seq exe-path cfg base-opt remaining acc errors = case remaining of
   Cons b rest ->
     let show-progress = case cfg.format of BenchFormatHuman -> True; other -> False in
     let _ = if show-progress then
-              case ioWrite (string-to-bytes ("Benchmarking " <> bench-display-name b <> "...\n")) of _ -> ()
+              case ioWrite (string-to-bytes ("Benchmarking " <> b.display-name <> "...\n")) of _ -> ()
             else () in
     case execute-one-bench exe-path cfg b of
       Err msg ->

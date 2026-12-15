@@ -32,7 +32,7 @@ import cinch/prim-verify/types (SpecDef, SpecFields, SpecRecordDef, SpecShape, S
 import cinch/prim-verify/types (VerifyOutcome, decode-ident-str, empty-sem-graph, g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp)
 import cinch/prim-verify/types (g-bv-concat, g-bv-extract, g-bv-mask, g-bv-pair, g-bv-tri, g-extract-bit-memo, g-implies, g-intern)
 import cinch/prim-verify/types (g-ite, g-not, g-or, g-var, graph-node, ir-words, lookup-spec-def, nat-half, nat-odd, nat-u64)
-import cinch/prim-verify/types (nm-empty, node-bv-width, parse-ir-u128, parse-nat-str, receipt-checker-id, receipt-tier)
+import cinch/prim-verify/types (nm-empty, node-bv-width, parse-ir-u128, parse-nat-str)
 import cinch/prim-verify/types (strip-ir-comment, strip-module-prefix, sv-poison, sv-type, sv-val)
 import cinch/prim-verify/sem-graph (extract-quoted-two)
 import cinch/prim-verify/llvm-sem (infer-op-signed, init-llvm-params, lower-ir-fragment, spec-conv-parts, spec-op-width, spec-width-tag)
@@ -44,7 +44,7 @@ import cinch/prim-verify/sat (record-defs-have-field, run-obligations-cached, sv
 import cinch/prim-verify/sat (sv-lookup-field, sv-lookup-var, sv-shape-of, sv-simd-bin-lanes, sv-simd-rot-lanes, sv-splat-loop)
 import cinch/prim-verify/sat (zip-sv-fields)
 
-export CacheLineField, CacheLineStructLayout, CheckedVectorRawLemma, MkCacheLineField
+export CacheLineField, CacheLineStructLayout, CheckedVectorRawLemma
 export MkCacheLineStructLayout, VectorConditionalLemma, VectorRawLemma, audit-cache-line-layout
 export audit-memory-atomic-contract, audit-memory-atomic-contract-for, eval-sv-builtin-or-unfold
 export find-align-nat, is-power-of-two-nat, lookup-linux-syscall, tv-vector-graph-ops
@@ -1029,26 +1029,16 @@ extract-arm64-nr-from insns = case insns of
       other -> extract-arm64-nr-from rest
 
 -- Cache-line isolation audit (`#[repr(C, align(128))]` atomic ring structs).
-data CacheLineField
-  | MkCacheLineField: String -> Nat -> Nat -> Nat -> Bool -> CacheLineField
+data CacheLineField = {
+  name: String,
+  offset: Nat,
+  size: Nat,
+  align: Nat,
+  atomic: Bool,
+}
 
 data CacheLineStructLayout
   | MkCacheLineStructLayout: String -> String -> Nat -> Nat -> List CacheLineField -> CacheLineStructLayout
-
-cl-field-name: CacheLineField -> String
-cl-field-name f = case f of MkCacheLineField n o s a at -> n
-
-cl-field-offset: CacheLineField -> Nat
-cl-field-offset f = case f of MkCacheLineField n o s a at -> o
-
-cl-field-size: CacheLineField -> Nat
-cl-field-size f = case f of MkCacheLineField n o s a at -> s
-
-cl-field-align: CacheLineField -> Nat
-cl-field-align f = case f of MkCacheLineField n o s a at -> a
-
-cl-field-atomic: CacheLineField -> Bool
-cl-field-atomic f = case f of MkCacheLineField n o s a at -> at
 
 is-cl-pad-field: String -> Bool
 is-cl-pad-field nm =
@@ -1056,18 +1046,18 @@ is-cl-pad-field nm =
 
 audit-cl-pair: String -> Nat -> CacheLineField -> CacheLineField -> List String
 audit-cl-pair sname spacing a b =
-  let oa = cl-field-offset a in
-  let ob = cl-field-offset b in
+  let oa = a.offset in
+  let ob = b.offset in
   let (lo, hi) = if oa <= ob then (a, b) else (b, a) in
-  let delta = saturating-sub (cl-field-offset hi) (cl-field-offset lo) in
+  let delta = saturating-sub hi.offset lo.offset in
   if delta < spacing then
-    [string-concat-all [sname, ": atomic cursors `", cl-field-name lo, "` (offset ", nat-to-string (cl-field-offset lo), ") and `", cl-field-name hi, "` (offset ", nat-to-string (cl-field-offset hi), ") are only ", nat-to-string delta, " bytes apart (min ", nat-to-string spacing, ")"]]
+    [string-concat-all [sname, ": atomic cursors `", lo.name, "` (offset ", nat-to-string lo.offset, ") and `", hi.name, "` (offset ", nat-to-string hi.offset, ") are only ", nat-to-string delta, " bytes apart (min ", nat-to-string spacing, ")"]]
   else
-    let lo-end = cl-field-offset lo + saturating-sub (cl-field-size lo) 1 in
+    let lo-end = lo.offset + saturating-sub lo.size 1 in
     let line-lo = case checked-div lo-end spacing of Some q -> q; None -> 0 in
-    let line-hi = case checked-div (cl-field-offset hi) spacing of Some q -> q; None -> 0 in
+    let line-hi = case checked-div hi.offset spacing of Some q -> q; None -> 0 in
     if line-lo == line-hi then
-      [string-concat-all [sname, ": atomic cursors `", cl-field-name lo, "` and `", cl-field-name hi, "` share cache line #", nat-to-string line-lo]]
+      [string-concat-all [sname, ": atomic cursors `", lo.name, "` and `", hi.name, "` share cache line #", nat-to-string line-lo]]
     else Nil
 
 audit-cl-pairs-with: String -> Nat -> CacheLineField -> List CacheLineField -> List String
@@ -1095,8 +1085,8 @@ audit-cache-line-layout layout min-spacing =
       let stride-v =
             if sz > 0 && stride-rem == 0 then Nil
             else [string-concat-all [sname, ": atomic ring struct size ", nat-to-string sz, " must be a positive multiple of ", nat-to-string spacing]] in
-      let explicit = filter cl-field-atomic fields in
-      let cursors = case explicit of Nil -> filter (\f -> not (is-cl-pad-field (cl-field-name f))) fields; other -> explicit in
+      let explicit = filter (\f -> (f: CacheLineField).atomic) fields in
+      let cursors = case explicit of Nil -> filter (\f -> not (is-cl-pad-field (f: CacheLineField).name)) fields; other -> explicit in
       repr-v <> al-v <> stride-v <> audit-cl-all-pairs sname spacing cursors
 
 audit-boundary-line: Nat -> String -> Bool -> String -> List String
@@ -1419,7 +1409,7 @@ tv-vector-obligations binding bindings goals graph = case goals of
         Ok (more, g2) -> Ok ((string-concat-all ["vector-memory:", binding, ":", vector-goal-kind goal], node) : more, g2)
 tv-vector-kernel-receipts: List TrustReceipt -> Bool
 tv-vector-kernel-receipts receipts = all (\receipt ->
-    (receipt-tier receipt) == "kernel-cert" && (receipt-checker-id receipt) == "cinch-kernel-lrat@1"
+    receipt.tier == "kernel-cert" && receipt.checker-id == "cinch-kernel-lrat@1"
   ) receipts
 verify-vector-memory-conditional: VectorContext -> Scheme -> String -> List (String, String) -> Bool -> Result String VectorConditionalLemma
 verify-vector-memory-conditional context scheme body proof-cache replay-only =

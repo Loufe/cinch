@@ -1,5 +1,5 @@
 
-import cinch/ast (Program, Module, module-decls, Decl, DExport, ExportItem, ExportName, ExportModule, TestSpec, test-spec-is-test, BenchSpec, bench-spec-is-bench, bench-spec-throughput-bytes, bench-spec-throughput-elements)
+import cinch/ast (Program, Module, module-decls, Decl, DExport, ExportItem, ExportName, ExportModule, TestSpec, test-spec-is-test, BenchSpec, bench-spec-is-bench)
 import cinch/check (CheckedProgram)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -744,7 +744,9 @@ discover-tests-loop attrs def-map next-idx found errors = case attrs of
         Some (mode, needs-io, rk) ->
           let full = display-global-name name in
           let (mod-name, disp-name) = split-module-member full in
-          let item = MkDiscoveredTest next-idx name mod-name disp-name mode needs-io rk tspec in
+          let item = DiscoveredTest {
+            index = next-idx, core-name = name, module-name = mod-name, display-name = disp-name,
+            call-mode = mode, needs-io = needs-io, return-kind = rk, spec = tspec } in
           discover-tests-loop rest def-map (next-idx + 1) (item : found) errors
 
 discover-tests: CheckedProgram -> Result (List Diagnostic) (List DiscoveredTest)
@@ -923,14 +925,14 @@ test-harness-helpers wasm32 reclaim =
 test-switch-arms: List DiscoveredTest -> String
 test-switch-arms ts = case ts of
   [] -> ""
-  t : rest -> cat ["    i64 ", nat-to-string (test-index t), ", label %t", nat-to-string (test-index t), "\n", test-switch-arms rest]
+  t : rest -> cat ["    i64 ", nat-to-string t.index, ", label %t", nat-to-string t.index, "\n", test-switch-arms rest]
 
 test-call-block: DiscoveredTest -> Bool -> String
 test-call-block t reclaim =
-  let idx = nat-to-string (test-index t) in
-  let sym = symbol (test-core-name t) in
-  let mode = test-call-mode t in
-  let io = test-needs-io t in
+  let idx = nat-to-string t.index in
+  let sym = symbol t.core-name in
+  let mode = t.call-mode in
+  let io = t.needs-io in
   let fn-call = if io then cat ["  %fn_", idx, " = call i64 ", sym, "(i64 0)\n"] else cat ["  %fn_", idx, " = call i64 ", sym, "()\n"] in
   let call-ir = (if mode == 0 then
       (if io then cat ["  %res_", idx, " = call i64 ", sym, "(i64 0)\n"]
@@ -942,7 +944,7 @@ test-call-block t reclaim =
       cat [fn-call, "  %res_", idx, " = call i64 @__apply(i64 %fn_", idx, ", i64 0, ptr null)\n"]
     else
       cat [fn-call, "  %argv_", idx, " = alloca i64\n  store i64 0, ptr %argv_", idx, "\n  %res_", idx, " = call i64 @__apply(i64 %fn_", idx, ", i64 1, ptr %argv_", idx, ")\n"]) in
-  let finish-ir = (case test-return-kind t of
+  let finish-ir = (case t.return-kind of
     TRInt -> cat [
       "  %exit_", idx, " = call i64 @cinch_int_to_i64(i64 %res_", idx, ")\n",
       if reclaim then cat ["  call void @cinch.typed.rc.drop(i64 %res_", idx, ")\n"] else "",
@@ -1014,7 +1016,7 @@ test-harness-entry wasm32 tests reclaim = cat [
 test-worker-roots: List DiscoveredTest -> List (String, List Nat)
 test-worker-roots ts = case ts of
   [] -> []
-  t : rest -> (test-core-name t, []) : (test-worker-roots rest)
+  t : rest -> (t.core-name, []) : (test-worker-roots rest)
 
 emit-runtime-test-harness-for-profile-tuned: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (List Diagnostic) (String, List DiscoveredTest)
 emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclaim checked provider =
@@ -1034,7 +1036,7 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let raw-definitions = raw-core <> inst-defs in
       let binding-names = map checked-name (elaboration-bindings typed) in
       let ad-definitions = lower-ad-program datas (elaboration-type-families typed) (elaboration-promoted-fns typed) binding-names raw-definitions in
-      let opaque-roots = map definition-name inst-defs <> map test-core-name tests in
+      let opaque-roots = map definition-name inst-defs <> map (\x -> x.core-name) tests in
       let scope = tuning-lowering-scope tuning in
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots ad-definitions in
@@ -1150,7 +1152,9 @@ discover-benchmarks-loop ctx attrs def-map next-idx found errors = case attrs of
         Some (mode, needs-io, ek) ->
           let full = display-global-name name in
           let (mod-name, disp-name) = split-module-member full in
-          let item = MkDiscoveredBench next-idx name mod-name disp-name mode needs-io ek bspec in
+          let item = DiscoveredBench {
+            index = next-idx, core-name = name, module-name = mod-name, display-name = disp-name,
+            call-mode = mode, needs-io = needs-io, entry-kind = ek, spec = bspec } in
           discover-benchmarks-loop ctx rest def-map (next-idx + 1) (item : found) errors
 
 make-discovery-context: CheckedProgram -> TargetProfile -> RuntimeContext
@@ -1177,7 +1181,7 @@ benches-need-kind: List DiscoveredBench -> (Bool, Bool, Bool, Bool)
 benches-need-kind bs = case bs of
   [] -> (False, False, False, False)
   b : rest -> case benches-need-kind rest of
-    (d, bn, c1, cl) -> case bench-entry-kind b of
+    (d, bn, c1, cl) -> case b.entry-kind of
       BKDirect _ _ -> (True, bn, c1, cl)
       BKBencher -> (d, True, c1, cl)
       BKCriterionOne -> (d, bn, True, cl)
@@ -1185,7 +1189,7 @@ benches-need-kind bs = case bs of
 
 bench-worker-roots: List DiscoveredBench -> List CoreDefinition -> List (String, List Nat)
 bench-worker-roots bs defs =
-  let base-roots = map (\b -> (bench-core-name b, [])) bs in
+  let base-roots = map (\b -> (b.core-name, [])) bs in
   let (need-direct, need-bencher, need-c1, need-cl) = benches-need-kind bs in
   let add-if = \cond disp acc ->
         if not cond then acc
@@ -1349,12 +1353,12 @@ bench-harness-direct-driver-clean wasm32 = cat [
 ]
 
 bench-direct-batch-fn: Bool -> DiscoveredBench -> Bool -> String
-bench-direct-batch-fn wasm32 b reclaim = case bench-entry-kind b of
+bench-direct-batch-fn wasm32 b reclaim = case b.entry-kind of
   BKDirect ret-llvm needs-drop ->
-    let idx = nat-to-string (bench-index b) in
-    let sym = symbol (bench-core-name b) in
-    let mode = bench-call-mode b in
-    let io = bench-needs-io b in
+    let idx = nat-to-string (b.index) in
+    let sym = symbol (b.core-name) in
+    let mode = b.call-mode in
+    let io = b.needs-io in
     let fn-call = if io then cat ["  %fn = call i64 ", sym, "(i64 0)\n"] else cat ["  %fn = call i64 ", sym, "()\n"] in
     let call-ir = (
           if mode == 1 then
@@ -1401,7 +1405,7 @@ bench-direct-batch-fns wasm32 bs reclaim = case bs of
 bench-switch-arms: List DiscoveredBench -> String
 bench-switch-arms bs = case bs of
   [] -> ""
-  b : rest -> cat ["    i64 ", nat-to-string (bench-index b), ", label %b", nat-to-string (bench-index b), "\n", bench-switch-arms rest]
+  b : rest -> cat ["    i64 ", nat-to-string (b.index), ", label %b", nat-to-string (b.index), "\n", bench-switch-arms rest]
 
 bench-nat-to-u64: Nat -> U64
 bench-nat-to-u64 n =
@@ -1417,19 +1421,19 @@ bench-nat-to-u64 n =
         _ -> max-bound-u64
 
 bench-tp-args: BenchSpec -> (U64, U64)
-bench-tp-args sp = case bench-spec-throughput-bytes sp of
+bench-tp-args sp = case sp.throughput-bytes of
   Some n -> (1, bench-nat-to-u64 n)
-  None -> case bench-spec-throughput-elements sp of
+  None -> case sp.throughput-elements of
     Some n -> (2, bench-nat-to-u64 n)
     None -> (0, 0)
 
 bench-call-block: DiscoveredBench -> List CoreDefinition -> Bool -> String
 bench-call-block b defs _reclaim =
-  let idx = nat-to-string (bench-index b)
-      sym = symbol (bench-core-name b)
-      mode = bench-call-mode b
-      io = bench-needs-io b
-  in case bench-entry-kind b of
+  let idx = nat-to-string (b.index)
+      sym = symbol (b.core-name)
+      mode = b.call-mode
+      io = b.needs-io
+  in case b.entry-kind of
     BKDirect _ _ -> cat [
       "b", idx, ":\n",
       "  %code_", idx, " = call i64 @cinch.bench.measure_direct(ptr @cinch.bench.batch_", idx, ")\n",
@@ -1438,7 +1442,7 @@ bench-call-block b defs _reclaim =
     BKBencher ->
       let mk-sym = case find-core-name-by-display "effect/benchmark.bench-harness-make-bencher" defs of Some s -> symbol s; None -> "@\"effect/benchmark.bench-harness-make-bencher\"" in
       let emit-sym = case find-core-name-by-display "effect/benchmark.bench-harness-emit-one" defs of Some s -> symbol s; None -> "@\"effect/benchmark.bench-harness-emit-one\"" in
-      let (tpk, tpv) = bench-tp-args (bench-spec b) in
+      let (tpk, tpv) = bench-tp-args b.spec in
       let call-user = (
             if mode == 1 then
               (if io then cat ["  %out_", idx, " = call i64 ", sym, "(i64 0, i64 %arg_", idx, ")\n"]
@@ -1588,7 +1592,7 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let raw-definitions = raw-core <> inst-defs in
       let binding-names = map checked-name (elaboration-bindings typed) in
       let ad-definitions = lower-ad-program datas (elaboration-type-families typed) (elaboration-promoted-fns typed) binding-names raw-definitions in
-      let opaque-roots = map definition-name inst-defs <> map bench-core-name benches in
+      let opaque-roots = map definition-name inst-defs <> map (\x -> x.core-name) benches in
       let scope = tuning-lowering-scope tuning in
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots ad-definitions in

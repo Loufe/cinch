@@ -30,11 +30,10 @@ import text/lex (Span)
 import text/scan (string-contains, string-starts-with, string-ends-with, string-split-on, string-strip, string-drop)
 import text/show (nat-to-string, int-to-string)
 
-export CompileFailCase, MkCompileFailCase, cf-case-module, cf-case-name, cf-case-span, cf-case-spec, cf-case-decls
-export extract-compile-fail-program, inject-compile-fail-case, classify-error-category, verify-compile-fail-result
-export MutationEntry, MkMutationEntry, mut-entry-module, mut-entry-fn, mut-entry-span, mut-entry-mutators
-export GeneratedMutant, MkGeneratedMutant, mutant-id, mutant-module, mutant-fn, mutant-mutator, mutant-desc, mutant-clauses
-export MutantVerdict, MkMutantVerdict, verdict-id, verdict-module, verdict-fn, verdict-mutator, verdict-desc, verdict-status, verdict-detail
+export CompileFailCase, extract-compile-fail-program, inject-compile-fail-case, classify-error-category, verify-compile-fail-result
+export MutationEntry
+export GeneratedMutant
+export MutantVerdict
 export collect-mutation-entries, collect-cli-mutation-entries, collect-program-mutants, apply-mutant-to-program
 export build-bv-equiv-program, build-schemata-program, check-one-mutant-verify, check-program-mutations
 export render-mutation-json, render-mutation-human, count-survived-verdicts, count-killed-verdicts, count-equiv-verdicts
@@ -96,23 +95,13 @@ has-any-compile-fail-or-mutation-attr prog = modules-have-cf-or-mut prog.modules
 -- 1. Compile-time negative testing (`#[compile_fail]`)
 -- ------------------------------------------------------------------
 
-data CompileFailCase
-  | MkCompileFailCase: String -> String -> Span -> CompileFailSpec -> List Decl -> CompileFailCase
-
-cf-case-module: CompileFailCase -> String
-cf-case-module c = case c of MkCompileFailCase m n sp s ds -> m
-
-cf-case-name: CompileFailCase -> String
-cf-case-name c = case c of MkCompileFailCase m n sp s ds -> n
-
-cf-case-span: CompileFailCase -> Span
-cf-case-span c = case c of MkCompileFailCase m n sp s ds -> sp
-
-cf-case-spec: CompileFailCase -> CompileFailSpec
-cf-case-spec c = case c of MkCompileFailCase m n sp s ds -> s
-
-cf-case-decls: CompileFailCase -> List Decl
-cf-case-decls c = case c of MkCompileFailCase m n sp s ds -> ds
+data CompileFailCase = {
+  module: String,
+  name: String,
+  span: Span,
+  spec: CompileFailSpec,
+  decls: List Decl,
+}
 
 decl-cf-key: Decl -> Option String
 decl-cf-key d = case d of
@@ -200,7 +189,7 @@ build-cf-cases-for-module mname attrs cf-decls = case attrs of
   [] -> []
   (sp, key, cfspec) : rest ->
     let mine = select-decls-for-key key cf-decls in
-    (MkCompileFailCase mname (cf-display-name key) sp cfspec mine) : build-cf-cases-for-module mname rest cf-decls
+    CompileFailCase { module = mname, name = cf-display-name key, span = sp, spec = cfspec, decls = mine } : build-cf-cases-for-module mname rest cf-decls
 
 extract-cf-modules: List Module -> List Module -> List CompileFailCase -> Result (List Diagnostic) (List Module, List CompileFailCase)
 extract-cf-modules ms mod-acc case-acc = case ms of
@@ -235,7 +224,7 @@ inject-cf-into-modules mname extra ms = case ms of
 
 inject-compile-fail-case: Program -> CompileFailCase -> Program
 inject-compile-fail-case clean-prog cf =
-  Program clean-prog.span (inject-cf-into-modules (cf-case-module cf) (cf-case-decls cf) clean-prog.modules)
+  Program clean-prog.span (inject-cf-into-modules cf.module cf.decls clean-prog.modules)
 
 classify-error-category: String -> String
 classify-error-category msg =
@@ -308,10 +297,10 @@ classify-error-category msg =
 
 verify-compile-fail-result: CompileFailCase -> Result (List Diagnostic) CheckedProgram -> Result (List Diagnostic) Unit
 verify-compile-fail-result cf outcome =
-  let sp = cf-case-span cf
-      name = cf-case-name cf
-      mname = cf-case-module cf
-      cfspec = cf-case-spec cf
+  let sp = cf.span
+      name = cf.name
+      mname = cf.module
+      cfspec = cf.spec
   in case outcome of
     Ok _ ->
       Err [mut-diag sp ("`#[compile_fail]` declaration `" <> name <> "` in module `" <> mname <> "` unexpectedly compiled without error")]
@@ -335,20 +324,12 @@ verify-compile-fail-result cf outcome =
 -- 2. Mutation attribute collection & identifier validation
 -- ------------------------------------------------------------------
 
-data MutationEntry
-  | MkMutationEntry: String -> String -> Span -> List String -> MutationEntry
-
-mut-entry-module: MutationEntry -> String
-mut-entry-module e = case e of MkMutationEntry m f sp ms -> m
-
-mut-entry-fn: MutationEntry -> String
-mut-entry-fn e = case e of MkMutationEntry m f sp ms -> f
-
-mut-entry-span: MutationEntry -> Span
-mut-entry-span e = case e of MkMutationEntry m f sp ms -> sp
-
-mut-entry-mutators: MutationEntry -> List String
-mut-entry-mutators e = case e of MkMutationEntry m f sp ms -> ms
+data MutationEntry = {
+  module: String,
+  fn: String,
+  span: Span,
+  mutators: List String,
+}
 
 collect-mutator-plugins-decls: String -> List Decl -> List String -> List String
 collect-mutator-plugins-decls mname ds acc = case ds of
@@ -381,7 +362,7 @@ collect-entries-decls mname ds skipped plugins acc = case ds of
         let key = mname <> "." <> fname in
         (case hash-map-lookup key skipped of
           Some True -> Err [mut-diag sp ("`" <> fname <> "` cannot carry both `#[check_mutations]` and `#[skip_mutations]`")]
-          other -> collect-entries-decls mname rest skipped plugins ((MkMutationEntry mname fname sp (mutate-attr-mutators mspec)) : acc))
+          other -> collect-entries-decls mname rest skipped plugins ((MutationEntry { module = mname, fn = fname, span = sp, mutators = mutate-attr-mutators mspec }) : acc))
       other -> collect-entries-decls mname rest skipped plugins acc
   _ : rest -> collect-entries-decls mname rest skipped plugins acc
 
@@ -409,9 +390,9 @@ filter-entries-by-fn fn-filter extra-muts entries = case entries of
     let more = filter-entries-by-fn fn-filter extra-muts rest in
     let matches = case fn-filter of
           None -> True
-          Some wanted -> mut-entry-fn e == wanted || (mut-entry-module e <> "." <> mut-entry-fn e) == wanted in
+          Some wanted -> e.fn == wanted || (e.module <> "." <> e.fn) == wanted in
     if matches then
-      (MkMutationEntry (mut-entry-module e) (mut-entry-fn e) (mut-entry-span e) (mut-entry-mutators e <> extra-muts)) : more
+      (MutationEntry { ..e, mutators = e.mutators <> extra-muts }) : more
     else more
 
 collect-fallback-decls: String -> List Decl -> HashMap String Bool -> List String -> Option String -> List String -> HashMap String Bool -> List MutationEntry -> List MutationEntry
@@ -428,7 +409,7 @@ collect-fallback-decls mname ds skipped plugins fn-filter extra-muts seen acc = 
     if is-skip || is-seen || is-plug || fname == "main" || not matches then
       collect-fallback-decls mname rest skipped plugins fn-filter extra-muts seen acc
     else
-      collect-fallback-decls mname rest skipped plugins fn-filter extra-muts (hash-map-insert qname True seen) ((MkMutationEntry mname fname sp extra-muts) : acc)
+      collect-fallback-decls mname rest skipped plugins fn-filter extra-muts (hash-map-insert qname True seen) ((MutationEntry { module = mname, fn = fname, span = sp, mutators = extra-muts }) : acc)
   _ : rest -> collect-fallback-decls mname rest skipped plugins fn-filter extra-muts seen acc
 
 collect-fallback-mods: List Module -> List String -> Option String -> List String -> List MutationEntry -> List MutationEntry
@@ -487,16 +468,16 @@ prepare-mutation-modules modules entries = case modules of
           mutant = TName sp "effect/test/mutate.Mutant"
           context = TName sp "effect/test/mutate.MutateCtx"
           plugin = TFun sp context (TFun sp expression (mutation-list-type sp mutant))
-          metadata = JObj "symbols" (mutation-names-json (map mut-entry-fn selected)) (JObj "helper" (JStr helper) JObjEnd)
+          metadata = JObj "symbols" (mutation-names-json (map (\entry -> entry.fn) selected)) (JObj "helper" (JStr helper) JObjEnd)
           imports = (if m.name == "data/core" then [] else [DImport sp "data/core" [] (Some "data/core") [] [] []]) <> (if m.name == "effect/test/mutate" then [] else [DImport sp "effect/test/mutate" [] (Some "effect/test/mutate") [] [] []])
       in Module sp (m.name) (decl-spine sp (imports <> declarations <>
         [DSig sp helper (mutation-list-type sp plugin), DFun sp helper [([], EList sp (expr-spine sp selectors))], DSource sp "#mutation-targets" metadata])) : prepare-mutation-modules rest entries
 mutation-list-type: Span -> TypeExpr -> TypeExpr
 mutation-list-type sp element = TApp sp (TName sp "data/core.List") (TArg sp element (TArgsEnd sp))
 module-mutation-entries: String -> List MutationEntry -> List MutationEntry
-module-mutation-entries home entries = case entries of [] -> []; entry : rest -> if mut-entry-module entry == home then entry : module-mutation-entries home rest else module-mutation-entries home rest
+module-mutation-entries home entries = case entries of [] -> []; entry : rest -> if entry.module == home then entry : module-mutation-entries home rest else module-mutation-entries home rest
 entry-selector-expressions: List MutationEntry -> List Expr
-entry-selector-expressions entries = case entries of [] -> []; entry : rest -> map (\name -> EVar (mut-entry-span entry) name) (mutation-selectors (mut-entry-mutators entry)) <> entry-selector-expressions rest
+entry-selector-expressions entries = case entries of [] -> []; entry : rest -> map (\name -> EVar entry.span name) (mutation-selectors entry.mutators) <> entry-selector-expressions rest
 mutation-names-json: List String -> Json
 mutation-names-json names = case names of [] -> JArrEnd; name : rest -> JArr (JStr name) (mutation-names-json rest)
 #[diverges]
@@ -510,26 +491,14 @@ mutation-root-declared name declarations = case declarations of [] -> False; dec
 -- 3. Checked Core generation; source clauses are only the recheck carrier.
 -- ------------------------------------------------------------------
 
-data GeneratedMutant
-  | MkGeneratedMutant: Nat -> String -> String -> String -> String -> List (List Pat, Expr) -> GeneratedMutant
-
-mutant-id: GeneratedMutant -> Nat
-mutant-id m = case m of MkGeneratedMutant i mn fn mu d cs -> i
-
-mutant-module: GeneratedMutant -> String
-mutant-module m = case m of MkGeneratedMutant i mn fn mu d cs -> mn
-
-mutant-fn: GeneratedMutant -> String
-mutant-fn m = case m of MkGeneratedMutant i mn fn mu d cs -> fn
-
-mutant-mutator: GeneratedMutant -> String
-mutant-mutator m = case m of MkGeneratedMutant i mn fn mu d cs -> mu
-
-mutant-desc: GeneratedMutant -> String
-mutant-desc m = case m of MkGeneratedMutant i mn fn mu d cs -> d
-
-mutant-clauses: GeneratedMutant -> List (List Pat, Expr)
-mutant-clauses m = case m of MkGeneratedMutant i mn fn mu d cs -> cs
+data GeneratedMutant = {
+  id: Nat,
+  module: String,
+  fn: String,
+  mutator: String,
+  desc: String,
+  clauses: List (List Pat, Expr),
+}
 
 find-checked-definition: String -> List CoreDefinition -> Option CoreDefinition
 find-checked-definition name definitions = find (\definition -> definition.name == name) definitions
@@ -567,18 +536,18 @@ wrap-clause-mutants home name before pats after found next-id acc = case found o
   [] -> (reverse acc, next-id)
   (plugin, description, body) : rest ->
     wrap-clause-mutants home name before pats after rest (next-id + 1)
-      (MkGeneratedMutant next-id home name plugin description (before <> [(pats, body)] <> after) : acc)
+      (GeneratedMutant { id = next-id, module = home, fn = name, mutator = plugin, desc = description, clauses = before <> [(pats, body)] <> after } : acc)
 
 collect-mutants-for-entries: Program -> CheckedProgram -> List MutationEntry -> Nat -> Result (List Diagnostic) (List GeneratedMutant)
 collect-mutants-for-entries prog checked entries next-id = case entries of
   [] -> Ok []
   entry : rest ->
-    let home = mut-entry-module entry
-        name = mut-entry-fn entry
-        sp = mut-entry-span entry
+    let home = entry.module
+        name = entry.fn
+        sp = entry.span
     in (case resolve-checked-mutation-selector (checked.surface) home name of
       Err message -> Err [mut-diag sp message]
-      Ok identity -> case resolve-selected-mutators checked home (mutation-selectors (mut-entry-mutators entry)) of
+      Ok identity -> case resolve-selected-mutators checked home (mutation-selectors entry.mutators) of
         Err message -> Err [mut-diag sp message]
         Ok selected -> case find-checked-definition identity (elaboration-core (checked.elaboration)) of
           None -> Err [mut-diag sp ("mutation target has no checked Core definition: " <> identity)]
@@ -628,7 +597,7 @@ replace-fn-mods mname fname new-clauses ms = case ms of
 
 apply-mutant-to-program: Program -> GeneratedMutant -> Program
 apply-mutant-to-program prog m =
-  Program prog.span (replace-fn-mods (mutant-module m) (mutant-fn m) (mutant-clauses m) prog.modules)
+  Program prog.span (replace-fn-mods m.module m.fn m.clauses prog.modules)
 
 -- ------------------------------------------------------------------
 -- 4. bv_decide equivalent-mutant filter
@@ -704,8 +673,8 @@ append-decls-to-mod mname extra ms = case ms of
 
 build-bv-equiv-program: Program -> GeneratedMutant -> Option Program
 build-bv-equiv-program clean-prog m =
-  let mname = mutant-module m
-      fname = mutant-fn m
+  let mname = m.module
+      fname = m.fn
   in case find-fn-sig mname fname clean-prog.modules of
     None -> None
     Some (sp, sig-ty) -> case split-bv-fun-type sig-ty of
@@ -713,7 +682,7 @@ build-bv-equiv-program clean-prog m =
       Some ([], _) -> None
       Some (ptys, _) ->
         let mut-name = fname <> "__cinch_mut_probe" in
-        let proof-name = "__cinch_equiv_probe_" <> nat-to-string (mutant-id m) in
+        let proof-name = "__cinch_equiv_probe_" <> nat-to-string m.id in
         let pnames = make-param-names 0 (list-length ptys) in
         let lhs = make-type-call sp fname pnames in
         let rhs = make-type-call sp mut-name pnames in
@@ -721,7 +690,7 @@ build-bv-equiv-program clean-prog m =
         let proof-ty = wrap-dep-funs sp pnames ptys eq-ty in
         let bv-body = EApp sp (EVar sp "Proof.search") (ELitStr sp "bv_decide") in
         let extra = [ DSig sp mut-name sig-ty
-                    , DFun sp mut-name (mutant-clauses m)
+                    , DFun sp mut-name m.clauses
                     , DProof sp (DSig sp proof-name proof-ty)
                     , DProof sp (DFun sp proof-name [(make-pvar-list sp pnames, bv-body)])
                     ] in
@@ -731,40 +700,25 @@ build-bv-equiv-program clean-prog m =
 -- 5. Compile-time #[check_mutations] verification gate
 -- ------------------------------------------------------------------
 
-data MutantVerdict
-  | MkMutantVerdict: Nat -> String -> String -> String -> String -> String -> String -> MutantVerdict
-  -- id, module, fn, mutator, desc, status ("killed"|"survived"|"equivalent"), detail
-
-verdict-id: MutantVerdict -> Nat
-verdict-id v = case v of MkMutantVerdict i m f mu d st dt -> i
-
-verdict-module: MutantVerdict -> String
-verdict-module v = case v of MkMutantVerdict i m f mu d st dt -> m
-
-verdict-fn: MutantVerdict -> String
-verdict-fn v = case v of MkMutantVerdict i m f mu d st dt -> f
-
-verdict-mutator: MutantVerdict -> String
-verdict-mutator v = case v of MkMutantVerdict i m f mu d st dt -> mu
-
-verdict-desc: MutantVerdict -> String
-verdict-desc v = case v of MkMutantVerdict i m f mu d st dt -> d
-
-verdict-status: MutantVerdict -> String
-verdict-status v = case v of MkMutantVerdict i m f mu d st dt -> st
-
-verdict-detail: MutantVerdict -> String
-verdict-detail v = case v of MkMutantVerdict i m f mu d st dt -> dt
+data MutantVerdict = {
+  id: Nat,
+  module: String,
+  fn: String,
+  mutator: String,
+  desc: String,
+  status: String,   -- "killed" | "survived" | "equivalent" | "timed_out" | "error"
+  detail: String,
+}
 
 count-verdicts-with: String -> List MutantVerdict -> Nat
 count-verdicts-with status vs = case vs of
   [] -> 0
-  v : rest -> (if verdict-status v == status then 1 else 0) + count-verdicts-with status rest
+  v : rest -> (if v.status == status then 1 else 0) + count-verdicts-with status rest
 
 count-survived-verdicts: List MutantVerdict -> Nat
 count-survived-verdicts vs = count-verdicts-with "survived" vs
 count-unresolved-verdicts: List MutantVerdict -> Nat
-count-unresolved-verdicts verdicts = case verdicts of [] -> 0; verdict : rest -> (if verdict-status verdict == "killed" || verdict-status verdict == "equivalent" then 0 else 1) + count-unresolved-verdicts rest
+count-unresolved-verdicts verdicts = case verdicts of [] -> 0; verdict : rest -> (if verdict.status == "killed" || verdict.status == "equivalent" then 0 else 1) + count-unresolved-verdicts rest
 
 count-killed-verdicts: List MutantVerdict -> Nat
 count-killed-verdicts vs = count-verdicts-with "killed" vs
@@ -779,30 +733,30 @@ check-one-mutant-verify clean-prog check-fn m =
     Err diags ->
       let text = join-diags-text diags
           status = mutation-check-failure-status text
-      in MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) status text
+      in MutantVerdict { id = m.id, module = m.module, fn = m.fn, mutator = m.mutator, desc = m.desc, status = status, detail = text }
     Ok _ ->
       case build-bv-equiv-program clean-prog m of
         Some eq-prog -> case check-fn eq-prog of
-          Ok _ -> MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "equivalent" "proved equivalent by bv_decide"
+          Ok _ -> MutantVerdict { id = m.id, module = m.module, fn = m.fn, mutator = m.mutator, desc = m.desc, status = "equivalent", detail = "proved equivalent by bv_decide" }
           Err diags -> let text = join-diags-text diags in
-            MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m)
-              (if mutation-check-failure-status text == "timed_out" then "timed_out" else "survived") ("equivalence not proved: " <> text)
+            MutantVerdict { id = m.id, module = m.module, fn = m.fn, mutator = m.mutator, desc = m.desc,
+              status = (if mutation-check-failure-status text == "timed_out" then "timed_out" else "survived"), detail = "equivalence not proved: " <> text }
         None ->
-          MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "survived" "passed all compile-time checks"
+          MutantVerdict { id = m.id, module = m.module, fn = m.fn, mutator = m.mutator, desc = m.desc, status = "survived", detail = "passed all compile-time checks" }
 
 check-mutants-verify-list: Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> List GeneratedMutant -> List MutantVerdict
 check-mutants-verify-list clean-prog check-fn ms = map (check-one-mutant-verify clean-prog check-fn) ms
 
 find-entry-span: String -> String -> List MutationEntry -> Span
-find-entry-span mname fname entries = case find (\e -> mut-entry-module e == mname && mut-entry-fn e == fname) entries of
-  Some e -> mut-entry-span e
+find-entry-span mname fname entries = case find (\e -> e.module == mname && e.fn == fname) entries of
+  Some e -> e.span
   None -> zero-span
 
 survivor-diagnostics: List MutationEntry -> List MutantVerdict -> List Diagnostic
 survivor-diagnostics entries vs = filter-map (\v ->
-  if verdict-status v /= "killed" && verdict-status v /= "equivalent" then
-    let sp = find-entry-span (verdict-module v) (verdict-fn v) entries in
-    Some (mut-diag sp ("`#[check_mutations]` surviving non-equivalent mutant #" <> nat-to-string (verdict-id v) <> " in `" <> verdict-fn v <> "` [" <> short-name (defining-identity (verdict-mutator v)) <> "] " <> verdict-desc v))
+  if v.status /= "killed" && v.status /= "equivalent" then
+    let sp = find-entry-span v.module v.fn entries in
+    Some (mut-diag sp ("`#[check_mutations]` surviving non-equivalent mutant #" <> nat-to-string v.id <> " in `" <> v.fn <> "` [" <> short-name (defining-identity v.mutator) <> "] " <> v.desc))
   else None) vs
 
 -- Run compile-time mutation checking for every `#[check_mutations]` function in `clean-prog`.
@@ -826,20 +780,20 @@ check-program-mutations clean-prog checked check-fn =
 -- ------------------------------------------------------------------
 
 mutants-for-fn: String -> String -> List GeneratedMutant -> List GeneratedMutant
-mutants-for-fn mname fname ms = filter (\m -> mutant-module m == mname && mutant-fn m == fname) ms
+mutants-for-fn mname fname ms = filter (\m -> m.module == mname && m.fn == fname) ms
 
 module-has-mutants: String -> List GeneratedMutant -> Bool
-module-has-mutants mname ms = any (\m -> mutant-module m == mname) ms
+module-has-mutants mname ms = any (\m -> m.module == mname) ms
 
 build-schemata-body: Span -> List GeneratedMutant -> Expr -> Expr
 build-schemata-body sp ms orig-body = case ms of
   [] -> orig-body
   m : rest ->
     let fallback = build-schemata-body sp rest orig-body in
-    case mutant-clauses m of
+    case m.clauses of
       (_, mbody) : _ ->
         let id-call = EApp sp (EVar sp "__cinch_mutant_id") (EUnit sp)
-            cond = EBin sp "==" id-call (ELitInt sp (nat-to-string (mutant-id m)))
+            cond = EBin sp "==" id-call (ELitInt sp (nat-to-string m.id))
         in EIf sp cond mbody fallback
       [] -> fallback
 
@@ -876,13 +830,13 @@ build-schemata-program prog ms =
 
 verdict-to-json: MutantVerdict -> Json
 verdict-to-json v =
-  JObj "id" (JNum (nat-to-int (verdict-id v)))
-  (JObj "module" (JStr (verdict-module v))
-  (JObj "function" (JStr (verdict-fn v))
-  (JObj "mutator" (JStr (verdict-mutator v))
-  (JObj "description" (JStr (verdict-desc v))
-  (JObj "outcome" (JStr (verdict-status v))
-  (JObj "detail" (JStr (verdict-detail v)) JObjEnd))))))
+  JObj "id" (JNum (nat-to-int v.id))
+  (JObj "module" (JStr v.module)
+  (JObj "function" (JStr v.fn)
+  (JObj "mutator" (JStr v.mutator)
+  (JObj "description" (JStr v.desc)
+  (JObj "outcome" (JStr v.status)
+  (JObj "detail" (JStr v.detail) JObjEnd))))))
 
 verdicts-to-json: List MutantVerdict -> Json
 verdicts-to-json vs = case vs of
@@ -910,9 +864,9 @@ render-mutation-json vs =
 
 render-verdict-line: MutantVerdict -> String
 render-verdict-line v =
-  "  [" <> verdict-status v <> "] #" <> nat-to-string (verdict-id v)
-  <> " " <> verdict-module v <> "." <> verdict-fn v
-  <> " (" <> verdict-mutator v <> "): " <> verdict-desc v <> "\n"
+  "  [" <> v.status <> "] #" <> nat-to-string v.id
+  <> " " <> v.module <> "." <> v.fn
+  <> " (" <> v.mutator <> "): " <> v.desc <> "\n"
 
 render-verdict-lines: List MutantVerdict -> String
 render-verdict-lines vs = case vs of

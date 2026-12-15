@@ -37,7 +37,7 @@ import text/show (nat-to-string, int-to-string)
 import cinch/prim-verify/types (MkLlvmEnv, MkSemVal)
 import cinch/prim-verify/sat (MkSpecMem)
 import cinch/prim-verify (CheckedVectorRawLemma)
-import cinch/prim-verify/types (MkTrustReceipt, NBoolConst, NBvTri)
+import cinch/prim-verify/types (NBoolConst, NBvTri)
 import cinch/prim-verify/types (OutcomeVerified)
 import cinch/prim-verify/types (SBool, SBv, SSScalar, SemGraph, SemType, SemVal)
 import cinch/prim-verify/types (SpecVal, SvScalar, TrustReceipt, env-lookup)
@@ -80,11 +80,11 @@ import cinch/tv/source (tv-llvm-pair-op, tv-llvm-pair-store, tv-llvm-pointer-cas
 import cinch/tv/source (tv-scalar-suffix, tv-slot-size, tv-source-origin-in, tv-source-primitive-in)
 import cinch/tv/source (tv-source-runtime-llvm-call, tv-stack-add-pointer, tv-stack-pointer)
 
-export MkTvReport, TvReport, source-execution-context-with-emission, tv-arrow-count, tv-assert-docs
+export TvReport, source-execution-context-with-emission, tv-arrow-count, tv-assert-docs
 export tv-assert-exact-def, tv-assert-natural, tv-assert-node, tv-call-arity, tv-constructor-data, tv-data
 export tv-find-core-def, tv-llvm-blocks, tv-lower-core-binop, tv-lower-core-term, tv-lower-scalar-call
 export tv-memory-equal, tv-memory-initial, tv-memory-with-source, tv-nullary, tv-only-nullaries, tv-op-info
-export tv-parse-load-op, tv-parse-store-op, tv-prim-args-list, tv-report-status, tv-rich-argument-choices
+export tv-parse-load-op, tv-parse-store-op, tv-prim-args-list, tv-rich-argument-choices
 export tv-rich-bind, tv-rich-bind-params, tv-rich-choice, tv-rich-construct-fields
 export tv-rich-last-enum-pattern, tv-rich-local, tv-rich-pattern-cond, tv-rich-patterns-cond
 export tv-rich-scalar-call, tv-rich-scalars, tv-source-assert-receipts, tv-source-clause
@@ -122,12 +122,20 @@ tv-source-assert-receipts cursor authority receipts =
   if not (tv-source-is-context cursor) then tv-assert-receipts authority receipts
   else case receipts of
     Nil -> Nil
-    Cons receipt rest -> case receipt of
-      MkTrustReceipt goal _ prover checker tier format evidence verdict tcb payload ->
-        Cons (MkTrustReceipt goal "cinch-checked-source-execution@1" prover checker tier format evidence verdict
-          (tcb <> ["cinch-core-tv@1", "cinch-byte-memory@1", "cinch-checked-source-events@1",
-            "cinch-selected-llvm-payload@21.1", "cinch-source-prefix-strong-induction@1", authority]) payload)
-          (tv-source-assert-receipts cursor authority rest)
+    Cons receipt rest ->
+      Cons (TrustReceipt {
+        goal-hash = receipt.goal-hash,
+        semantics-id = "cinch-checked-source-execution@1",
+        prover-id = receipt.prover-id,
+        checker-id = receipt.checker-id,
+        tier = receipt.tier,
+        evidence-format = receipt.evidence-format,
+        evidence-hash = receipt.evidence-hash,
+        verdict = receipt.verdict,
+        tcb = receipt.tcb <> ["cinch-core-tv@1", "cinch-byte-memory@1", "cinch-checked-source-events@1",
+          "cinch-selected-llvm-payload@21.1", "cinch-source-prefix-strong-induction@1", authority],
+        evidence-payload = receipt.evidence-payload,
+      }) (tv-source-assert-receipts cursor authority rest)
 
 tv-source-loop-key128: Nat -> SemGraph -> (Nat, SemGraph)
 tv-source-loop-key128 key graph = let (half, graph1) = g-bv-concat key key graph in g-bv-concat half half graph1
@@ -170,13 +178,13 @@ tv-source-emission-instructions block lines = case lines of
     else tv-source-emission-instructions block rest
 tv-source-emission-audit: String -> SourceEmission -> String -> List TvReport
 tv-source-emission-audit prefix emission ir =
-  if not ((source-emission-ir emission) == ir) then [MkTvReport prefix "source-emission" "rejected" "emitter-owned event transport belongs to different actual IR bytes"]
+  if not ((source-emission-ir emission) == ir) then [TvReport { fn = prefix, stage = "source-emission", status = "rejected", details = "emitter-owned event transport belongs to different actual IR bytes" }]
   else if not (source-emission-counts-match emission (tv-source-emission-instructions "entry" (string-split-on "\n" ir))) then
-    [MkTvReport prefix "source-emission" "rejected" "actual emitted RC decisions and consumed RC instructions disagree"]
-  else [MkTvReport prefix "source-emission" "verified" "actual emitter RC decisions match exact consumed instructions; this is not a physical lease certificate"]
+    [TvReport { fn = prefix, stage = "source-emission", status = "rejected", details = "actual emitted RC decisions and consumed RC instructions disagree" }]
+  else [TvReport { fn = prefix, stage = "source-emission", status = "verified", details = "actual emitter RC decisions match exact consumed instructions; this is not a physical lease certificate" }]
 
 tv-source-rejected: List TvReport -> Bool
-tv-source-rejected reports = any (\report -> (tv-report-status report) == "rejected") reports
+tv-source-rejected reports = any (\report -> report.status == "rejected") reports
 tv-source-vector-context: CoreSourceEvent -> String -> PrimitiveFragment -> Result String VectorContext
 tv-source-vector-context event features fragment = case core-event-profile event of
   None -> Err "Source vector payload has no selected target profile"
@@ -327,11 +335,12 @@ tv-source-run-lines bits reach result bindings lines memory graph1 =
 -- 1. Persistent NatMap (4-way U64 radix trie over Nat keys, Share/positivity-safe)
 -- ==========================================================================
 
-data TvReport
-  | MkTvReport: String -> String -> String -> String -> TvReport
-
-tv-report-status: TvReport -> String
-tv-report-status r = case r of MkTvReport f s st d -> st
+data TvReport = {
+  fn: String,
+  stage: String,
+  status: String,
+  details: String,
+}
 
 tv-lookup-local: Nat -> List (Nat, Nat, SemType) -> Option (Nat, SemType)
 tv-lookup-local lid env = case env of
@@ -1347,11 +1356,19 @@ tv-assert-exact-def name defs = case defs of
 tv-assert-receipts: String -> List TrustReceipt -> List TrustReceipt
 tv-assert-receipts authority receipts = case receipts of
   Nil -> Nil
-  Cons receipt rest -> case receipt of
-    MkTrustReceipt goal _ prover checker tier format evidence verdict tcb payload ->
-      Cons (MkTrustReceipt goal "cinch-checked-core-memory-assert@1" prover checker tier format evidence verdict
-        (tcb <> ["cinch-core-tv@1", "cinch-byte-memory@1", "primitive-codegen-bridge-required", authority]) payload)
-        (tv-assert-receipts authority rest)
+  Cons receipt rest ->
+    Cons (TrustReceipt {
+      goal-hash = receipt.goal-hash,
+      semantics-id = "cinch-checked-core-memory-assert@1",
+      prover-id = receipt.prover-id,
+      checker-id = receipt.checker-id,
+      tier = receipt.tier,
+      evidence-format = receipt.evidence-format,
+      evidence-hash = receipt.evidence-hash,
+      verdict = receipt.verdict,
+      tcb = receipt.tcb <> ["cinch-core-tv@1", "cinch-byte-memory@1", "primitive-codegen-bridge-required", authority],
+      evidence-payload = receipt.evidence-payload,
+    }) (tv-assert-receipts authority rest)
 
 vector-raw-lemma-processed: VectorRawLemma -> VectorExpr
 vector-raw-lemma-processed lemma = case lemma of CheckedVectorRawLemma plan receipts -> vector-raw-plan-processed plan

@@ -389,20 +389,19 @@ data AttrTargetKind
   | ATKBenchOnly: AttrTargetKind
 
 apply-test-opt: ParsedTestOpt -> TestSpec -> Result String TestSpec
-apply-test-opt opt tspec = case tspec of
-  MkTestSpec kind ig igr sf sfe tmo rt ser tags -> case opt of
-    PTOIgnore reason -> Ok (MkTestSpec kind True (case reason of Some _ -> reason; None -> igr) sf sfe tmo rt ser tags)
-    PTOShouldFail expected -> Ok (MkTestSpec kind ig igr True (case expected of Some _ -> expected; None -> sfe) tmo rt ser tags)
-    PTOTimeout ms -> Ok (MkTestSpec kind ig igr sf sfe (Some ms) rt ser tags)
-    PTORetries n -> Ok (MkTestSpec kind ig igr sf sfe tmo (Some n) ser tags)
-    PTOTag tag -> Ok (MkTestSpec kind ig igr sf sfe tmo rt ser (tags <> [tag]))
-    PTOGroup tag -> Ok (MkTestSpec kind ig igr sf sfe tmo rt ser (tags <> [tag]))
-    PTOSerial -> Ok (MkTestSpec kind ig igr sf sfe tmo rt True tags)
-    PTOWarmup _ -> Err "`#[warmup]` applies only to `#[bench]` functions"
-    PTOMeasurement _ -> Err "`#[measurement]` applies only to `#[bench]` functions"
-    PTOSamples _ -> Err "`#[samples]` applies only to `#[bench]` functions"
-    PTOThroughputBytes _ -> Err "`#[throughput_bytes]` applies only to `#[bench]` functions"
-    PTOThroughputElements _ -> Err "`#[throughput_elements]` applies only to `#[bench]` functions"
+apply-test-opt opt tspec = case opt of
+  PTOIgnore reason -> Ok (TestSpec { ..tspec, ignored = True, ignore-reason = (case reason of Some _ -> reason; None -> tspec.ignore-reason) })
+  PTOShouldFail expected -> Ok (TestSpec { ..tspec, should-fail = True, fail-expected = (case expected of Some _ -> expected; None -> tspec.fail-expected) })
+  PTOTimeout ms -> Ok (TestSpec { ..tspec, timeout-ms = Some ms })
+  PTORetries n -> Ok (TestSpec { ..tspec, retries = Some n })
+  PTOTag tag -> Ok (TestSpec { ..tspec, tags = tspec.tags <> [tag] })
+  PTOGroup tag -> Ok (TestSpec { ..tspec, tags = tspec.tags <> [tag] })
+  PTOSerial -> Ok (TestSpec { ..tspec, serial = True })
+  PTOWarmup _ -> Err "`#[warmup]` applies only to `#[bench]` functions"
+  PTOMeasurement _ -> Err "`#[measurement]` applies only to `#[bench]` functions"
+  PTOSamples _ -> Err "`#[samples]` applies only to `#[bench]` functions"
+  PTOThroughputBytes _ -> Err "`#[throughput_bytes]` applies only to `#[bench]` functions"
+  PTOThroughputElements _ -> Err "`#[throughput_elements]` applies only to `#[bench]` functions"
 
 apply-test-opts: List ParsedTestOpt -> TestSpec -> Result String TestSpec
 apply-test-opts opts tspec = case opts of
@@ -412,20 +411,19 @@ apply-test-opts opts tspec = case opts of
     Ok next -> apply-test-opts rest next
 
 apply-bench-opt: ParsedTestOpt -> BenchSpec -> Result String BenchSpec
-apply-bench-opt opt bspec = case bspec of
-  MkBenchSpec kind ig igr gp tags wm ms ss tb te -> case opt of
-    PTOIgnore reason -> Ok (MkBenchSpec kind True (case reason of Some _ -> reason; None -> igr) gp tags wm ms ss tb te)
-    PTOGroup name -> Ok (MkBenchSpec kind ig igr (Some name) tags wm ms ss tb te)
-    PTOTag tag -> Ok (MkBenchSpec kind ig igr gp (tags <> [tag]) wm ms ss tb te)
-    PTOWarmup n -> Ok (MkBenchSpec kind ig igr gp tags (Some n) ms ss tb te)
-    PTOMeasurement n -> Ok (MkBenchSpec kind ig igr gp tags wm (Some n) ss tb te)
-    PTOSamples n -> Ok (MkBenchSpec kind ig igr gp tags wm ms (Some n) tb te)
-    PTOThroughputBytes n -> Ok (MkBenchSpec kind ig igr gp tags wm ms ss (Some n) None)
-    PTOThroughputElements n -> Ok (MkBenchSpec kind ig igr gp tags wm ms ss None (Some n))
-    PTOShouldFail _ -> Err "`#[should_fail]` applies only to `#[test]` functions"
-    PTOTimeout _ -> Err "`#[timeout]` applies only to `#[test]` functions"
-    PTORetries _ -> Err "`#[retries]` applies only to `#[test]` functions"
-    PTOSerial -> Err "`#[serial]` applies only to `#[test]` functions"
+apply-bench-opt opt bspec = case opt of
+  PTOIgnore reason -> Ok (BenchSpec { ..bspec, ignored = True, ignore-reason = (case reason of Some _ -> reason; None -> bspec.ignore-reason) })
+  PTOGroup name -> Ok (BenchSpec { ..bspec, group = Some name })
+  PTOTag tag -> Ok (BenchSpec { ..bspec, tags = bspec.tags <> [tag] })
+  PTOWarmup n -> Ok (BenchSpec { ..bspec, warmup-ms = Some n })
+  PTOMeasurement n -> Ok (BenchSpec { ..bspec, measurement-ms = Some n })
+  PTOSamples n -> Ok (BenchSpec { ..bspec, sample-size = Some n })
+  PTOThroughputBytes n -> Ok (BenchSpec { ..bspec, throughput-bytes = Some n, throughput-elements = None })
+  PTOThroughputElements n -> Ok (BenchSpec { ..bspec, throughput-bytes = None, throughput-elements = Some n })
+  PTOShouldFail _ -> Err "`#[should_fail]` applies only to `#[test]` functions"
+  PTOTimeout _ -> Err "`#[timeout]` applies only to `#[test]` functions"
+  PTORetries _ -> Err "`#[retries]` applies only to `#[test]` functions"
+  PTOSerial -> Err "`#[serial]` applies only to `#[test]` functions"
 
 apply-bench-opts: List ParsedTestOpt -> BenchSpec -> Result String BenchSpec
 apply-bench-opts opts bspec = case opts of
@@ -486,7 +484,17 @@ attach-test-attrs d raw-items prior = case reverse raw-items of
       Ok (ATKTest, opts) ->
         (case inline-subject d of
           Some name ->
-            let base = MkTestSpec TestCaseKind False None False None None None False [] in
+            let base = TestSpec {
+                  kind = TestCaseKind,
+                  ignored = False,
+                  ignore-reason = None,
+                  should-fail = False,
+                  fail-expected = None,
+                  timeout-ms = None,
+                  retries = None,
+                  serial = False,
+                  tags = [],
+                } in
             (DTestAttr site name (apply-test-opts opts base)) : prior
           None -> (DTestAttr site "" (Err "`#[test]` must annotate a function declaration")) : prior)
       Ok (ATKTestOnly, opts) ->
@@ -494,13 +502,34 @@ attach-test-attrs d raw-items prior = case reverse raw-items of
           _ : _ -> (DTestAttr site "" (Err "test modifier attributes cannot be used with `#[test_only]` or `#[cfg(test)]`")) : prior
           [] -> case test-only-subject d of
             Some name ->
-              let base = MkTestSpec TestOnlyKind False None False None None None False [] in
+              let base = TestSpec {
+                    kind = TestOnlyKind,
+                    ignored = False,
+                    ignore-reason = None,
+                    should-fail = False,
+                    fail-expected = None,
+                    timeout-ms = None,
+                    retries = None,
+                    serial = False,
+                    tags = [],
+                  } in
               (DTestAttr site name (Ok base)) : prior
             None -> (DTestAttr site "" (Err "`#[test_only]`/`#[cfg(test)]` must annotate a function or type declaration")) : prior)
       Ok (ATKBench, opts) ->
         (case inline-subject d of
           Some name ->
-            let base = MkBenchSpec BenchCaseKind False None None [] None None None None None in
+            let base = BenchSpec {
+                  kind = BenchCaseKind,
+                  ignored = False,
+                  ignore-reason = None,
+                  group = None,
+                  tags = [],
+                  warmup-ms = None,
+                  measurement-ms = None,
+                  sample-size = None,
+                  throughput-bytes = None,
+                  throughput-elements = None,
+                } in
             (DBenchAttr site name (apply-bench-opts opts base)) : prior
           None -> (DBenchAttr site "" (Err "`#[bench]` must annotate a function declaration")) : prior)
       Ok (ATKBenchOnly, opts) ->
@@ -508,7 +537,18 @@ attach-test-attrs d raw-items prior = case reverse raw-items of
           _ : _ -> (DBenchAttr site "" (Err "benchmark modifier attributes cannot be used with `#[bench_only]` or `#[cfg(bench)]`")) : prior
           [] -> case test-only-subject d of
             Some name ->
-              let base = MkBenchSpec BenchOnlyKind False None None [] None None None None None in
+              let base = BenchSpec {
+                    kind = BenchOnlyKind,
+                    ignored = False,
+                    ignore-reason = None,
+                    group = None,
+                    tags = [],
+                    warmup-ms = None,
+                    measurement-ms = None,
+                    sample-size = None,
+                    throughput-bytes = None,
+                    throughput-elements = None,
+                  } in
               (DBenchAttr site name (Ok base)) : prior
             None -> (DBenchAttr site "" (Err "`#[bench_only]`/`#[cfg(bench)]` must annotate a function or type declaration")) : prior)
 

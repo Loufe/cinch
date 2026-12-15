@@ -29,13 +29,13 @@ import cinch/export (export-interfaces-aliased, interface-hash, checked-primitiv
 import cinch/infer (elaboration-core, elaboration-data)
 import cinch/parallel (default-tuning, tuning-with-prim-verify, tuning-with-jpl, tuning-with-proof-cache, tuning-with-replay-only, tuning-with-target-profile)
 import cinch/parse (parse-program)
-import cinch/prim-verify/types (VerifyOutcome, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, MkPrimParamSpec, receipt-goal-hash, receipt-checker-id, receipt-tier)
+import cinch/prim-verify/types (VerifyOutcome, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, PrimParamSpec)
 import cinch/prim-verify/spec-lower (LratAdd, verify-lrat, verify-lrat-text)
 import cinch/prim-verify/sat (verify-prim-body, verify-prim-body-cached, verify-prim-cross-target, verify-alethe)
-import cinch/prim-verify (audit-memory-atomic-contract, audit-memory-atomic-contract-for, lookup-linux-syscall, validate-linux-syscall-pair, MkCacheLineField, MkCacheLineStructLayout, audit-cache-line-layout, validate-llvm-equiv, validate-llvm-memory-equiv, validate-fn-rc-safety, validate-module-rc-safety)
-import cinch/tv/llvm (tv-report-status)
-import cinch/tv (validate-program-codegen-for-word-bits, render-tv-reports, tv-reports-disproved, tv-report-details)
-import cinch/prim-verify/types (TrustReceipt, receipt-evidence-payload)
+import cinch/prim-verify (audit-memory-atomic-contract, audit-memory-atomic-contract-for, lookup-linux-syscall, validate-linux-syscall-pair, CacheLineField, MkCacheLineStructLayout, audit-cache-line-layout, validate-llvm-equiv, validate-llvm-memory-equiv, validate-fn-rc-safety, validate-module-rc-safety)
+
+import cinch/tv (validate-program-codegen-for-word-bits, render-tv-reports, tv-reports-disproved)
+import cinch/prim-verify/types (TrustReceipt)
 import cinch/type/syntax (UType, UFun, UCompare, UBound, UCon, UIndex, KType, KValue)
 import cinch/type (mono)
 import cinch/index (IInteger)
@@ -398,20 +398,20 @@ test-alethe =
   case (verify-alethe good, verify-alethe bad-hole, verify-alethe bad-trust, verify-alethe bad-prem) of
     (Ok ok-msg, Err e1, Err e2, Err e3) ->
       -- Replay cached Alethe certificate on `fadd double` in strict replay-only mode!
-      let fp-p0 = MkPrimParamSpec "a" "F64" 64 False True False in
-      let fp-p1 = MkPrimParamSpec "b" "F64" 64 False True False in
+      let fp-p0 = PrimParamSpec { name = "a", type-name = "F64", width = 64, signed = False, fp = True, bool = False } in
+      let fp-p1 = PrimParamSpec { name = "b", type-name = "F64", width = 64, signed = False, fp = True, bool = False } in
       let fp-frag = "%r = fadd double %0, %1\nret double %r\n" in
       case verify-prim-body "add-f64" False "lax" "verify" fp-frag [fp-p0, fp-p1] fp-p0 Nil None None Nil "well-defined" False of
         OutcomeAssumed (Cons r1 (Cons r2 Nil)) ->
           let good-entry = string-concat "ALETHE_V1\n" good in
           let bad-entry = string-concat "ALETHE_V1\n" bad-hole in
-          let cache-ok = [(receipt-goal-hash r1, good-entry), (receipt-goal-hash r2, good-entry)] in
-          let cache-bad = [(receipt-goal-hash r1, bad-entry), (receipt-goal-hash r2, good-entry)] in
+          let cache-ok = [(r1.goal-hash, good-entry), (r2.goal-hash, good-entry)] in
+          let cache-bad = [(r1.goal-hash, bad-entry), (r2.goal-hash, good-entry)] in
           (case (verify-prim-body-cached "add-f64" True "strict" "verify" cache-ok True fp-frag [fp-p0, fp-p1] fp-p0 Nil Nil None None Nil "well-defined" False,
                  verify-prim-body-cached "add-f64" True "strict" "verify" cache-bad True fp-frag [fp-p0, fp-p1] fp-p0 Nil Nil None None Nil "well-defined" False) of
             (OutcomeVerified (Cons vr _), OutcomeOpen err-msg) ->
-              if same (receipt-checker-id vr) "cinch-alethe-checker@1"
-                && same (receipt-tier vr) "kernel-cert"
+              if same vr.checker-id "cinch-alethe-checker@1"
+                && same vr.tier "kernel-cert"
                 && string-contains "REJECTED" err-msg then Ok ()
               else Err "cached Alethe replay receipt/rejection mismatch"
             other -> Err "cached Alethe replay on FP arithmetic failed")
@@ -489,8 +489,8 @@ test-boundary-audit =
 -- 16. LLVM Translation Validation (`validate-llvm-equiv`).
 test-tv: Result String Unit
 test-tv =
-  let p0 = MkPrimParamSpec "x" "U32" 32 False False False in
-  let r = MkPrimParamSpec "r" "U32" 32 False False False in
+  let p0 = PrimParamSpec { name = "x", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
+  let r = PrimParamSpec { name = "r", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
   let fa = "%r = add i32 %0, %0\nret i32 %r\n" in
   let fb = "%r = shl i32 %0, 1\nret i32 %r\n" in
   let fc = "%r = add i32 %0, 1\nret i32 %r\n" in
@@ -792,8 +792,8 @@ test-aig-cdcl-identities =
 -- 22. Extended verify-codegen: #[repr(C)] struct + FixedArray memory TV, OOB rejection, and Perceus RC safety.
 test-extended-tv-and-rc: Result String Unit
 test-extended-tv-and-rc =
-  let p0 = MkPrimParamSpec "a" "U64" 64 False False False in
-  let p1 = MkPrimParamSpec "b" "U64" 64 False False False in
+  let p0 = PrimParamSpec { name = "a", type-name = "U64", width = 64, signed = False, fp = False, bool = False } in
+  let p1 = PrimParamSpec { name = "b", type-name = "U64", width = 64, signed = False, fp = False, bool = False } in
   let struct-ir = "%s = alloca { i64, i64 }, align 8\n%f0 = getelementptr inbounds { i64, i64 }, ptr %s, i64 0, i32 0\nstore i64 %0, ptr %f0, align 8\n%f1 = getelementptr inbounds { i64, i64 }, ptr %s, i64 0, i32 1\nstore i64 %1, ptr %f1, align 8\n%a = load i64, ptr %f0, align 8\n%b = load i64, ptr %f1, align 8\n%sum = add i64 %a, %b\nret i64 %sum\n" in
   let array-ir = "%arr = alloca [2 x i64], align 8\n%e0 = getelementptr inbounds [2 x i64], ptr %arr, i64 0, i64 0\nstore i64 %0, ptr %e0, align 8\n%e1 = getelementptr inbounds [2 x i64], ptr %arr, i64 0, i64 1\nstore i64 %1, ptr %e1, align 8\n%x = load i64, ptr %e1, align 8\n%y = load i64, ptr %e0, align 8\n%sum = add i64 %x, %y\nret i64 %sum\n" in
   let oob-ir = "%arr = alloca [2 x i64], align 8\n%bad = getelementptr inbounds [2 x i64], ptr %arr, i64 0, i64 2\nstore i64 %0, ptr %bad, align 8\nret i64 %0\n" in
@@ -829,10 +829,10 @@ test-extended-tv-and-rc =
       if not (string-contains "out-of-bounds" oob-msg) then Err (string-concat "wrong OOB message: " oob-msg)
       else case (validate-fn-rc-safety "Main.good-rc" rc-good, validate-fn-rc-safety "Main.bad-df" rc-df, validate-fn-rc-safety "Main.bad-uaf" rc-uaf, validate-fn-rc-safety "Main.bad-leak" rc-leak) of
         (Some r-ok, Some r-df, Some r-uaf, Some r-lk) ->
-          if not (same (tv-report-status r-ok) "verified"
-            && same (tv-report-status r-df) "disproved"
-            && same (tv-report-status r-uaf) "disproved"
-            && same (tv-report-status r-lk) "disproved")
+          if not (same r-ok.status "verified"
+            && same r-df.status "disproved"
+            && same r-uaf.status "disproved"
+            && same r-lk.status "disproved")
             then Err "RC safety statuses mismatched"
           else case self-check-profile host-profile "default" src-loop of
             Err e -> Err (string-concat "extended TV source failed: " e)
@@ -852,10 +852,10 @@ test-extended-tv-and-rc =
 -- 23. Hardware crypto inline-asm cross-target LRAT equivalence (`pclmulqdq` == `pmull`, `aesenc` == `aese`+`aesmc`) + stronger atomic/syscall contracts.
 test-crypto-asm-and-atomic-contracts: Result String Unit
 test-crypto-asm-and-atomic-contracts =
-  let u64-p0 = MkPrimParamSpec "a" "U64" 64 False False False in
-  let u64-p1 = MkPrimParamSpec "b" "U64" 64 False False False in
-  let u128-p0 = MkPrimParamSpec "s" "U128" 128 False False False in
-  let u128-p1 = MkPrimParamSpec "k" "U128" 128 False False False in
+  let u64-p0 = PrimParamSpec { name = "a", type-name = "U64", width = 64, signed = False, fp = False, bool = False } in
+  let u64-p1 = PrimParamSpec { name = "b", type-name = "U64", width = 64, signed = False, fp = False, bool = False } in
+  let u128-p0 = PrimParamSpec { name = "s", type-name = "U128", width = 128, signed = False, fp = False, bool = False } in
+  let u128-p1 = PrimParamSpec { name = "k", type-name = "U128", width = 128, signed = False, fp = False, bool = False } in
   let clmul-x86 = "%va = insertelement <2 x i64> zeroinitializer, i64 %0, i64 0\n%vb = insertelement <2 x i64> zeroinitializer, i64 %1, i64 0\n%vr = call <2 x i64> asm \"pclmulqdq $$0, $2, $0\", \"=x,0,x\"(<2 x i64> %va, <2 x i64> %vb)\n%r = bitcast <2 x i64> %vr to i128\nret i128 %r\n" in
   let clmul-arm = "%va = insertelement <1 x i64> poison, i64 %0, i64 0\n%vb = insertelement <1 x i64> poison, i64 %1, i64 0\n%vr = call <16 x i8> asm \".arch_extension aes\\0Apmull $0.1q, $1.1d, $2.1d\", \"=w,w,w\"(<1 x i64> %va, <1 x i64> %vb)\n%r = bitcast <16 x i8> %vr to i128\nret i128 %r\n" in
   let clmul-bad = "%va = insertelement <2 x i64> zeroinitializer, i64 %0, i64 0\n%vb = insertelement <2 x i64> zeroinitializer, i64 %1, i64 0\n%vr = call <2 x i64> asm \"pclmulqdq $$1, $2, $0\", \"=x,0,x\"(<2 x i64> %va, <2 x i64> %vb)\n%r = bitcast <2 x i64> %vr to i128\nret i128 %r\n" in
@@ -883,12 +883,12 @@ test-crypto-asm-and-atomic-contracts =
 --     and mem_contract v2 Linux syscall + cache-line layout audits.
 test-simd-shuffle-crc32c-and-v2-contracts: Result String Unit
 test-simd-shuffle-crc32c-and-v2-contracts =
-  let u128-p0 = MkPrimParamSpec "tbl" "U128" 128 False False False in
-  let u128-p1 = MkPrimParamSpec "idx" "U128" 128 False False False in
-  let u32-p0 = MkPrimParamSpec "acc" "U32" 32 False False False in
-  let u8-p1 = MkPrimParamSpec "b" "U8" 8 False False False in
-  let u32-p1 = MkPrimParamSpec "w" "U32" 32 False False False in
-  let u64-p1 = MkPrimParamSpec "q" "U64" 64 False False False in
+  let u128-p0 = PrimParamSpec { name = "tbl", type-name = "U128", width = 128, signed = False, fp = False, bool = False } in
+  let u128-p1 = PrimParamSpec { name = "idx", type-name = "U128", width = 128, signed = False, fp = False, bool = False } in
+  let u32-p0 = PrimParamSpec { name = "acc", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
+  let u8-p1 = PrimParamSpec { name = "b", type-name = "U8", width = 8, signed = False, fp = False, bool = False } in
+  let u32-p1 = PrimParamSpec { name = "w", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
+  let u64-p1 = PrimParamSpec { name = "q", type-name = "U64", width = 64, signed = False, fp = False, bool = False } in
   -- Masked index (`idx & 0x8F..8F`) makes x86 `pshufb` == aarch64 `tbl1` bit-for-bit!
   let shuf-x86 = "%vt = bitcast i128 %0 to <16 x i8>\n%m = and i128 %1, 190825013606643922648088505344089624463\n%vi = bitcast i128 %m to <16 x i8>\n%vr = call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> %vt, <16 x i8> %vi)\n%r = bitcast <16 x i8> %vr to i128\nret i128 %r\n" in
   let shuf-arm = "%vt = bitcast i128 %0 to <16 x i8>\n%m = and i128 %1, 190825013606643922648088505344089624463\n%vi = bitcast i128 %m to <16 x i8>\n%vr = call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> %vt, <16 x i8> %vi)\n%r = bitcast <16 x i8> %vr to i128\nret i128 %r\n" in
@@ -908,8 +908,8 @@ test-simd-shuffle-crc32c-and-v2-contracts =
     (OutcomeVerified _, OutcomeDisproved _, OutcomeVerified _, OutcomeVerified _, OutcomeVerified _) ->
       let v-sys-ok = audit-memory-atomic-contract "linux-io-uring-setup" False "%r = call i64 asm sideeffect inteldialect \"mov rax, 425\\0A syscall\", \"={rax},~{rcx},~{r11},~{memory}\"(i64 %0)" in
       let v-sys-bad = audit-memory-atomic-contract "linux-socket" False "%r = call i64 asm sideeffect \"mov x8, #41\\0A svc #0\", \"={x0},~{x8},~{memory}\"(i64 %0)" in
-      let cl-ok = audit-cache-line-layout (MkCacheLineStructLayout "RingOk" "C" 256 128 [MkCacheLineField "head" 0 8 8 True, MkCacheLineField "_pad0" 8 120 1 False, MkCacheLineField "tail" 128 8 8 True]) 128 in
-      let cl-bad = audit-cache-line-layout (MkCacheLineStructLayout "RingBad" "C" 128 128 [MkCacheLineField "head" 0 8 8 True, MkCacheLineField "tail" 64 8 8 True]) 128 in
+      let cl-ok = audit-cache-line-layout (MkCacheLineStructLayout "RingOk" "C" 256 128 [CacheLineField { name = "head", offset = 0, size = 8, align = 8, atomic = True }, CacheLineField { name = "_pad0", offset = 8, size = 120, align = 1, atomic = False }, CacheLineField { name = "tail", offset = 128, size = 8, align = 8, atomic = True }]) 128 in
+      let cl-bad = audit-cache-line-layout (MkCacheLineStructLayout "RingBad" "C" 128 128 [CacheLineField { name = "head", offset = 0, size = 8, align = 8, atomic = True }, CacheLineField { name = "tail", offset = 64, size = 8, align = 8, atomic = True }]) 128 in
       (case (v-sys-ok, v-sys-bad, cl-ok, cl-bad, validate-linux-syscall-pair 41 198, validate-linux-syscall-pair 41 41) of
         (Nil, Cons _ _, Nil, Cons _ _, Ok "socket", Err _) -> Ok ()
         other -> Err "mem_contract v2 syscall or cache-line audit mismatch")
@@ -926,12 +926,12 @@ shared-dag-rounds rounds previous =
 receipt-cache: List TrustReceipt -> List (String, String)
 receipt-cache receipts = case receipts of
   Nil -> Nil
-  Cons receipt rest -> Cons (receipt-goal-hash receipt, receipt-evidence-payload receipt) (receipt-cache rest)
+  Cons receipt rest -> Cons (receipt.goal-hash, receipt.evidence-payload) (receipt-cache rest)
 
 test-shared-dag-hash-and-replay: Result String Unit
 test-shared-dag-hash-and-replay =
-  let p = MkPrimParamSpec "x" "U32" 32 False False False in
-  let result = MkPrimParamSpec "r" "U32" 32 False False False in
+  let p = PrimParamSpec { name = "x", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
+  let result = PrimParamSpec { name = "r", type-name = "U32", width = 32, signed = False, fp = False, bool = False } in
   let body = shared-dag-rounds 12 "%0" in
   let unused = string-concat-all ["%unused = xor i32 %0, 19\n", body] in
   let changed = string-concat-all [shared-dag-rounds 11 "%0"] in
@@ -941,11 +941,11 @@ test-shared-dag-hash-and-replay =
     (OutcomeVerified base, OutcomeVerified shifted, OutcomeVerified different) ->
       case (base, shifted, different) of
         (Cons _ (Cons _ (Cons rb Nil)), Cons _ (Cons _ (Cons ru Nil)), Cons _ (Cons _ (Cons rd Nil))) ->
-          if not (same (receipt-goal-hash rb) (receipt-goal-hash ru)) then Err "unreachable LLVM changed canonical DAG goal hash"
-          else if same (receipt-goal-hash rb) (receipt-goal-hash rd) then Err "changed reachable shared DAG retained goal hash"
+          if not (same rb.goal-hash ru.goal-hash) then Err "unreachable LLVM changed canonical DAG goal hash"
+          else if same rb.goal-hash rd.goal-hash then Err "changed reachable shared DAG retained goal hash"
           else
             let cache = receipt-cache base in
-            let tampered = [(receipt-goal-hash rb, "1 0 999999 0\n")] <> receipt-cache base in
+            let tampered = [(rb.goal-hash, "1 0 999999 0\n")] <> receipt-cache base in
             let replay = \entries -> verify-prim-body-cached "shared-dag" True "strict" "verify" entries True body [p] result Nil Nil (Some post) None Nil "unsigned result" False in
             case (replay cache, replay tampered,
                   validate-llvm-equiv "shared-dag" body "%shifted = shl i32 %0, 12\nret i32 %shifted\n" [p] result,
@@ -1002,7 +1002,7 @@ test-indirect-pod-alias =
   let invalid = validate-program-codegen-for-word-bits 64 "Main.pod-alias" [layout] [reader, definition] ub in
   case (clean, mutant, invalid) of
     (Cons a Nil, Cons b Nil, Cons c Nil) ->
-      if same (tv-report-status a) "verified" && same (tv-report-status b) "disproved" && same (tv-report-status c) "disproved" then Ok ()
+      if same a.status "verified" && same b.status "disproved" && same c.status "disproved" then Ok ()
       else Err (string-concat-all ["indirect POD alias/CFG: ", render-tv-reports clean, render-tv-reports mutant, render-tv-reports invalid])
     other -> Err "indirect POD alias regression returned the wrong report set"
 

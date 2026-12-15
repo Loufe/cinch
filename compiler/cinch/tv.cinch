@@ -31,8 +31,7 @@ import cinch/prim-verify/types (join-str)
 import cinch/prim-verify/sem-graph (last-nonempty)
 import cinch/prim-verify (is-power-of-two-nat)
 import cinch/prim-verify/llvm-sem (lower-ir-fragment)
-import cinch/prim-verify/types (receipt-checker-id, receipt-source-resource)
-import cinch/prim-verify/types (receipt-tcb, receipt-tier)
+import cinch/prim-verify/types (receipt-source-resource)
 import cinch/prim-verify/sat (run-obligations-cached)
 import cinch/prim-verify/types (strip-module-prefix, sv-poison, sv-type, sv-val)
 import cinch/prim-verify/sem-graph (split-ir-blocks)
@@ -46,15 +45,15 @@ import cinch/tv/memory (tv-source-root, tv-source-runtime-value, tv-switch-lines
 import cinch/tv/memory (tv-without-source, tv-word-ty-for, tv-world-normal)
 import cinch/tv/source (tv-call-value, tv-lookup-ptr, tv-memory-safe, tv-parse-alloca-layout, tv-resolve-gep, tv-slot-size)
 import cinch/tv/source (tv-stack-load, tv-stack-pointer, tv-stack-store)
-import cinch/tv/llvm (MkTvReport, TvReport, tv-data, tv-find-core-def, tv-llvm-blocks, tv-lower-core-binop)
+import cinch/tv/llvm (TvReport, tv-data, tv-find-core-def, tv-llvm-blocks, tv-lower-core-binop)
 import cinch/tv/llvm (tv-lower-core-term, tv-lower-scalar-call, tv-memory-equal, tv-memory-initial, tv-memory-with-source)
-import cinch/tv/llvm (tv-op-info, tv-parse-load-op, tv-parse-store-op, tv-prim-args-list, tv-report-status)
+import cinch/tv/llvm (tv-op-info, tv-parse-load-op, tv-parse-store-op, tv-prim-args-list)
 import cinch/tv/llvm (tv-source-emission-audit, tv-source-rejected, tv-stack-allocate, tv-type-data)
 import cinch/tv/driver (run-source-comparison-mode, tv-natural-same-meaning, tv-rich-abi-domain, tv-rich-domain)
 import cinch/tv/driver (tv-rich-equality-fields, tv-rich-fields-from-stack, tv-rich-init, tv-rich-term, tv-source-closure)
 import cinch/tv/driver (tv-verify-core-assertion)
 
-export render-tv-reports, tv-report-details, tv-report-fn, tv-report-stage, tv-reports-disproved
+export render-tv-reports, tv-reports-disproved
 export validate-fn-rc-safety, validate-llvm-memory-equiv, validate-module-rc-safety
 export validate-program-codegen-for-word-bits, validate-program-codegen-with-context
 export vector-raw-lemma-byte-expression, verify-core-assertion-cached-for-word-bits
@@ -63,7 +62,7 @@ export verify-core-assertion-for-word-bits
 validate-program-codegen-with-context: SourceExecutionContext -> String -> String -> List TvReport
 validate-program-codegen-with-context context prefix ir = case context of
   ActualSourceExecutionContext sources scope artifact emission model -> case core-sources-profile sources of
-    None -> [MkTvReport prefix "core->llvm" "rejected" "Source execution has no actual target profile"]
+    None -> [TvReport { fn = prefix, stage = "core->llvm", status = "rejected", details = "Source execution has no actual target profile" }]
     Some profile ->
       let audit = case emission of None -> Nil; Some (actual, _) -> tv-source-emission-audit prefix actual ir in
       if tv-source-rejected audit then audit
@@ -78,9 +77,9 @@ tv-validate-source-definitions context bits datas definitions prefix ir pending 
     in if not (string-starts-with prefix display) then more
     else case definition.clauses of
       Cons (CoreClause _ patterns body) Nil -> case tv-source-closure context [definition.name] hash-map-empty Nil of
-        Err reason -> Cons (MkTvReport display "core->llvm" "skipped" reason) more
+        Err reason -> Cons (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = reason }) more
         Ok documents -> Cons (tv-validate-rich (tv-source-root context definition 0 [definition.name]) bits datas definitions ir display patterns body) more
-      other -> Cons (MkTvReport display "core->llvm" "skipped" "Source LLVM entry requires a single checked ABI clause") more
+      other -> Cons (TvReport { fn = display, stage = "core->llvm", status = "skipped", details = "Source LLVM entry requires a single checked ABI clause" }) more
 
 tv-world-exit-match: Nat -> List TvMemoryEffect -> Nat -> SemGraph -> (Nat, SemGraph)
 tv-world-exit-match code effects matches graph = case effects of
@@ -113,28 +112,19 @@ tv-world-observations source lowered returned graph = case (source, lowered) of
 run-source-codegen-cached: TvMemory -> TvMemory -> Bool -> String -> String -> List (String, String) -> Bool -> SemGraph -> List (String, Nat) -> List TrustReceipt -> VerifyOutcome
 run-source-codegen-cached left right is-jpl verify-mode just-word cache replay-only graph goals receipts =
   run-source-comparison-mode True left right is-jpl verify-mode just-word cache replay-only graph goals receipts
-tv-report-fn: TvReport -> String
-tv-report-fn r = case r of MkTvReport f s st d -> f
-
-tv-report-stage: TvReport -> String
-tv-report-stage r = case r of MkTvReport f s st d -> s
-
-tv-report-details: TvReport -> String
-tv-report-details r = case r of MkTvReport f s st d -> d
-
 tv-reports-disproved: List TvReport -> Nat
 tv-reports-disproved rs = case rs of
   Nil -> 0
   Cons r rest ->
     let n = tv-reports-disproved rest in
-    if (tv-report-status r) == "disproved" then n + 1 else n
+    if r.status == "disproved" then n + 1 else n
 
 tv-reports-verified: List TvReport -> Nat
 tv-reports-verified rs = case rs of
   Nil -> 0
   Cons r rest ->
     let n = tv-reports-verified rest in
-    if (tv-report-status r) == "verified" then n + 1 else n
+    if r.status == "verified" then n + 1 else n
 
 tv-reports-count: List TvReport -> Nat
 tv-reports-count rs = case rs of
@@ -154,8 +144,8 @@ render-tv-lines rs = case rs of
   Nil -> ""
   Cons r rest ->
     string-concat-all
-      [ "  [", tv-upper-status (tv-report-status r), "] ", tv-report-fn r
-      , " (", tv-report-stage r, ") — ", tv-report-details r, "\n"
+      [ "  [", tv-upper-status r.status, "] ", r.fn
+      , " (", r.stage, ") — ", r.details, "\n"
       , render-tv-lines rest
       ]
 
@@ -776,9 +766,8 @@ validate-fn-rc-safety fn-name ir-text =
         (dups, drops, errs) ->
           if dups == 0 && drops == 0 then None
           else case errs of
-            Nil -> Some (MkTvReport fn-name "rc-safety" "verified"
-              (string-concat-all ["balanced Perceus RC (", nat-to-string dups, " dup, ", nat-to-string drops, " drop)"]))
-            Cons _ _ -> Some (MkTvReport fn-name "rc-safety" "disproved" (join-str "; " errs))
+            Nil -> Some (TvReport { fn = fn-name, stage = "rc-safety", status = "verified", details = string-concat-all ["balanced Perceus RC (", nat-to-string dups, " dup, ", nat-to-string drops, " drop)"] })
+            Cons _ _ -> Some (TvReport { fn = fn-name, stage = "rc-safety", status = "disproved", details = join-str "; " errs })
 
 tv-collect-define-names: List String -> String -> List String
 tv-collect-define-names lines prefix = case lines of
@@ -1139,19 +1128,19 @@ tv-extract-param-nodes cenv = case cenv of
 tv-validate-tail-loop: Nat -> String -> List CoreDefinition -> String -> List CorePattern -> CoreTerm -> SemType -> TvReport
 tv-validate-tail-loop word-bits ir-text all-defs disp pats body ret-sty =
   case tv-init-core-params word-bits pats 0 empty-sem-graph of
-    Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" reason
+    Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = reason }
     Ok (cenv, lbinds, g1) ->
       let pnodes = tv-extract-param-nodes cenv
           ptys = map-snd pnodes
       in case tv-lower-core-tail-step word-bits disp all-defs pnodes ret-sty cenv body g1 of
-        Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" reason
+        Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = reason }
         Ok (c-done, c-ret, c-nexts, g2) ->
           case tv-extract-llvm-fragment word-bits ir-text disp of
-            None -> MkTvReport disp "core->llvm(loop-step)" "skipped" "no matching emitted LLVM define"
+            None -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "no matching emitted LLVM define" }
             Some raw-frag ->
               let raw-lines = string-split-on "\n" raw-frag in
               case tv-find-backedge-header raw-lines Nil of
-                None -> MkTvReport disp "core->llvm(loop-step)" "skipped" "no tail-loop backedge header found"
+                None -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "no tail-loop backedge header found" }
                 Some hdr ->
                   let slot-map = tv-collect-init-param-slots raw-lines hdr Nil in
                   let done-raw = join-str "\n" (tv-rewrite-loop-output raw-lines hdr False "done" "i1" "%0" "" 0 Nil) in
@@ -1160,21 +1149,21 @@ tv-validate-tail-loop word-bits ir-text all-defs disp pats body ret-sty =
                   let ret-frag = case tv-symbolic-mem2reg ret-raw of Ok ssa -> ssa; Err _ -> ret-raw in
                   let (ub0, g3) = g-bool False g2 in
                   case lower-ir-fragment done-frag lbinds ub0 g3 of
-                    Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" (string-concat "loop-done lowering: " reason)
-                    Ok (MkLlvmEnv _ _ _ None) -> MkTvReport disp "core->llvm(loop-step)" "skipped" "loop-done has no ret"
+                    Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = string-concat "loop-done lowering: " reason }
+                    Ok (MkLlvmEnv _ _ _ None) -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "loop-done has no ret" }
                     Ok (MkLlvmEnv _ ub1 g4 (Some l-done-sv)) ->
                       case tv-coerce-bv (sv-val l-done-sv) (sv-type l-done-sv) SBool g4 of
-                        Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" reason
+                        Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = reason }
                         Ok (l-done, g5) ->
                           case lower-ir-fragment ret-frag lbinds ub1 g5 of
-                            Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" (string-concat "loop-ret lowering: " reason)
-                            Ok (MkLlvmEnv _ _ _ None) -> MkTvReport disp "core->llvm(loop-step)" "skipped" "loop-ret has no ret"
+                            Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = string-concat "loop-ret lowering: " reason }
+                            Ok (MkLlvmEnv _ _ _ None) -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "loop-ret has no ret" }
                             Ok (MkLlvmEnv _ ub2 g6 (Some l-ret-sv)) ->
                               case tv-coerce-bv (sv-val l-ret-sv) (sv-type l-ret-sv) ret-sty g6 of
-                                Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" reason
+                                Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = reason }
                                 Ok (l-ret, g7) ->
                                   case tv-lower-loop-nexts raw-lines hdr slot-map ptys 0 lbinds ub2 g7 of
-                                    Err reason -> MkTvReport disp "core->llvm(loop-step)" "skipped" reason
+                                    Err reason -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = reason }
                                     Ok (l-nexts, ub3, p-nexts, g8) ->
                                       let (p1, g9) = g-or (sv-poison l-done-sv) (sv-poison l-ret-sv) g8 in
                                       let (p-all, g10) = g-or p1 p-nexts g9 in
@@ -1195,13 +1184,13 @@ tv-validate-tail-loop word-bits ir-text all-defs disp pats body ret-sty =
                                                 ] <> next-obs in
                                       (case run-obligations-cached True "strict" "verify" Nil False g17 obs Nil of
                                         OutcomeVerified (Cons rcpt _) ->
-                                          MkTvReport disp "core->llvm(loop-step)" "verified" (string-concat-all [receipt-checker-id rcpt, ": ", receipt-tier rcpt])
+                                          TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "verified", details = string-concat-all [rcpt.checker-id, ": ", rcpt.tier] }
                                         OutcomeVerified Nil ->
-                                          MkTvReport disp "core->llvm(loop-step)" "verified" "cinch-kernel-lrat@1: kernel-cert"
-                                        OutcomeAssumed _ -> MkTvReport disp "core->llvm(loop-step)" "open" "assumed"
-                                        OutcomeDisproved detail -> MkTvReport disp "core->llvm(loop-step)" "disproved" detail
-                                        OutcomeRejected detail -> MkTvReport disp "core->llvm(loop-step)" "rejected" detail
-                                        OutcomeOpen detail -> MkTvReport disp "core->llvm(loop-step)" "open" detail)
+                                          TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "verified", details = "cinch-kernel-lrat@1: kernel-cert" }
+                                        OutcomeAssumed _ -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "open", details = "assumed" }
+                                        OutcomeDisproved detail -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "disproved", details = detail }
+                                        OutcomeRejected detail -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "rejected", details = detail }
+                                        OutcomeOpen detail -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "open", details = detail })
 
 -- Byte-addressed translation validation. Initial memory is a single symbolic
 -- function of the address, not one unrelated variable per syntactic base.
@@ -1299,17 +1288,17 @@ tv-rich-result word-bits datas core core-memory sret state = case (core, state) 
 -- would silently erase Fill/Copy and certified vector range effects.
 tv-rich-outcome: String -> VerifyOutcome -> TvReport
 tv-rich-outcome disp outcome = case outcome of
-  OutcomeVerified (Cons receipt _) -> MkTvReport disp "core->llvm" "verified" (string-concat-all [receipt-checker-id receipt, ": ", receipt-tier receipt, (case receipt-source-resource (receipt-tcb receipt) of None -> ""; Some model -> string-concat "; ResourceModel=" model)])
-  OutcomeVerified Nil -> MkTvReport disp "core->llvm" "open" "prover returned no checked receipts"
-  OutcomeAssumed _ -> MkTvReport disp "core->llvm" "open" "assumed"
-  OutcomeDisproved detail -> MkTvReport disp "core->llvm" "disproved" detail
-  OutcomeRejected detail -> MkTvReport disp "core->llvm" "rejected" detail
-  OutcomeOpen detail -> MkTvReport disp "core->llvm" "open" detail
+  OutcomeVerified (Cons receipt _) -> TvReport { fn = disp, stage = "core->llvm", status = "verified", details = string-concat-all [receipt.checker-id, ": ", receipt.tier, (case receipt-source-resource receipt.tcb of None -> ""; Some model -> string-concat "; ResourceModel=" model)] }
+  OutcomeVerified Nil -> TvReport { fn = disp, stage = "core->llvm", status = "open", details = "prover returned no checked receipts" }
+  OutcomeAssumed _ -> TvReport { fn = disp, stage = "core->llvm", status = "open", details = "assumed" }
+  OutcomeDisproved detail -> TvReport { fn = disp, stage = "core->llvm", status = "disproved", details = detail }
+  OutcomeRejected detail -> TvReport { fn = disp, stage = "core->llvm", status = "rejected", details = detail }
+  OutcomeOpen detail -> TvReport { fn = disp, stage = "core->llvm", status = "open", details = detail }
 
 tv-validate-rich: TvSourceCursor -> Nat -> List CoreData -> List CoreDefinition -> String -> String -> List CorePattern -> CoreTerm -> TvReport
 tv-validate-rich cursor word-bits datas defs ir disp pats body =
   case tv-rich-function (string-split-on "\n" ir) disp of
-    None -> MkTvReport disp "core->llvm" "skipped" "no matching emitted LLVM define"
+    None -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = "no matching emitted LLVM define" }
     Some (_, items, raw, worker) ->
       let (sret, params, stack0) = case items of
             Cons item rest | string-contains "sret(" item ->
@@ -1320,29 +1309,29 @@ tv-validate-rich cursor word-bits datas defs ir disp pats body =
               (Some ptr, rest, tv-stack-allocate ptr (MkTvSlotLayout size None Nil) (TvStack Nil Nil Nil))
             other -> (None, items, TvStack Nil Nil Nil) in
       case tv-rich-init word-bits datas pats params 0 Nil Nil stack0 empty-sem-graph of
-        Err reason -> MkTvReport disp "core->llvm" "skipped" reason
+        Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = reason }
         Ok (env, binds, stack, memory, g1) ->
           let (active, g2a) = g-bool True g1 in
           let (domain0, g2) = tv-rich-domain word-bits datas pats env active g2a in
           case tv-rich-abi-domain datas pats params binds domain0 g2 of
-            Err reason -> MkTvReport disp "core->llvm" "skipped" reason
+            Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = reason }
             Ok (domain, g2b) ->
               case tv-rich-term cursor word-bits 32 datas defs env active body (tv-memory-with-source cursor memory) g2b of
-                Err reason -> MkTvReport disp "core->llvm" "skipped" reason
+                Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = reason }
                 Ok (cv, core-mem, g3) ->
                   case tv-rich-expand-lines (not (tv-source-is-context cursor)) 32 (string-split-on "\n" ir) worker raw 0 of
-                    Err reason -> MkTvReport disp "core->llvm" "skipped" reason
+                    Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = reason }
                     Ok (expanded, _, origins) ->
                       let blocks = split-ir-blocks (tv-switch-lines expanded) "entry" Nil False in
                       let (no-ub, g4) = g-bool False g3 in
                       let located = case tv-memory-initial core-mem of TvMemory reads effects next -> TvMemory reads (Cons (TvLlvmCallOrigins origins) effects) next in
                       let initial = TvLlvm (MkLlvmEnv binds no-ub g4 None) stack located in
                       case blocks of
-                        Nil -> MkTvReport disp "core->llvm" "skipped" "empty emitted LLVM body"
+                        Nil -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = "empty emitted LLVM body" }
                         Cons (entry, _) _ -> case tv-llvm-blocks word-bits blocks blocks 0 [(entry, active)] Nil Nil initial of
-                          Err reason -> MkTvReport disp "core->llvm" "skipped" (string-concat "LLVM lowering: " reason)
+                          Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = string-concat "LLVM lowering: " reason }
                           Ok lowered -> case tv-rich-result word-bits datas cv core-mem sret lowered of
-                            Err reason -> MkTvReport disp "core->llvm" "skipped" reason
+                            Err reason -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = reason }
                             Ok (equal, poison, TvLlvm (MkLlvmEnv _ ub g5 _) _ llvm-mem) ->
                               case (core-mem, llvm-mem) of
                                 (TvMemory _ core-writes _, TvMemory _ llvm-writes _) ->
@@ -1371,9 +1360,9 @@ tv-validate-one-def-with-defs word-bits datas ir-text all-defs def =
       if tv-has-self-tail-call disp body then
         case tv-word-ty-for word-bits (core-type body) of
           Some (ret-sty, _) -> tv-validate-tail-loop word-bits ir-text all-defs disp pats body ret-sty
-          None -> MkTvReport disp "core->llvm(loop-step)" "skipped" "non-scalar loop-carried result"
+          None -> TvReport { fn = disp, stage = "core->llvm(loop-step)", status = "skipped", details = "non-scalar loop-carried result" }
       else tv-validate-rich tv-without-source word-bits datas all-defs ir-text disp pats body
-    other -> MkTvReport disp "core->llvm" "skipped" "multi-clause function"
+    other -> TvReport { fn = disp, stage = "core->llvm", status = "skipped", details = "multi-clause function" }
 
 tv-validate-defs-loop: Nat -> List CoreData -> String -> List CoreDefinition -> String -> List CoreDefinition -> List TvReport
 tv-validate-defs-loop word-bits datas prefix all-defs ir-text defs = case defs of

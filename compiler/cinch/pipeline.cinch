@@ -1,5 +1,5 @@
 
-import cinch/ast (Program, Module, module-decls, module-name-index, decl-spine, Decl, DFun, DTestAttr, MkTestSpec, TestCaseKind)
+import cinch/ast (Program, Module, module-decls, module-name-index, decl-spine, Decl, DFun, DTestAttr, TestSpec, TestCaseKind)
 import cinch/check (CheckedProgram, check-and-retain-with-interfaces-tuned, check-and-retain-with-admitted-interfaces-tuned)
 import cinch/core/ops (CoreDefinition)
 import cinch/elaboration (elaboration-core, elaboration-method-scope)
@@ -11,7 +11,7 @@ import cinch/runtime-ir/discovery (DiscoveredTest)
 import cinch/instantiate (emit-with-on-demand-instantiation, library-roots-requested)
 import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-source, library-partial-facts)
 import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-strategy, tuning-is-latency, tuning-is-release)
-import cinch/test-runner (TestCliConfig, config-list-only, config-no-run, config-leak-check, config-clang, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
+import cinch/test-runner (TestCliConfig, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
 import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
 import cinch/object (RuntimeObject, RuntimeObjectConfig, read-object-unit-roots, read-runtime-object-publication, read-runtime-object-config, runtime-object-input-files, read-runtime-object-client-mode, object-has-unit-symbol)
 import cinch/object (read-object-runtime-artifact)
@@ -29,9 +29,9 @@ import cinch/export (export-object-interfaces, interface-hash)
 import cinch/interface (fnv-source-hash, sha256-hex)
 import cinch/target (TargetProfile, target-view-program, host-profile)
 import cinch/tv/memory (SourceUnboundedResources, source-execution-context, source-execution-context-with-resource-model, source-execution-resource-assumption)
-import cinch/tv/llvm (TvReport, tv-report-status, source-execution-context-with-emission)
+import cinch/tv/llvm (TvReport, source-execution-context-with-emission)
 import cinch/tv (validate-program-codegen-with-context, render-tv-reports)
-import cinch/mutate (extract-compile-fail-program, collect-cli-mutation-entries, collect-program-mutants, strip-mutate-and-cf-attrs, check-one-mutant-verify, GeneratedMutant, mutant-id, mutant-module, mutant-fn, mutant-mutator, mutant-desc, MutantVerdict, MkMutantVerdict, verdict-id, verdict-module, verdict-fn, verdict-mutator, verdict-desc, verdict-status, verdict-detail, build-schemata-program, render-mutation-json, render-mutation-human)
+import cinch/mutate (extract-compile-fail-program, collect-cli-mutation-entries, collect-program-mutants, strip-mutate-and-cf-attrs, check-one-mutant-verify, GeneratedMutant, MutantVerdict, build-schemata-program, render-mutation-json, render-mutation-human)
 import cinch/mutate (prepare-mutation-baseline)
 import algebra/semigroup
 import effect/clock (clock-monotonic-ns)
@@ -654,14 +654,14 @@ run-checked-test-harness tuning cfg inlining debug reclaim profile provider obje
   case discover-tests checked of
     Err errors -> report-test-failure ir (render-source-diagnostics src errors) pipeline-check-refused
     Ok tests ->
-      if config-list-only cfg then
+      if cfg.list-only then
         case list-tests-output cfg tests of
           Err msg -> report-test-failure ir ("cinch test: filter error: " <> msg) pipeline-bad-args
           Ok listing -> case ioWrite (string-to-bytes listing) of _ -> pipeline-ok
       else
         let use-inline = effective-inlining tuning inlining
-            use-debug = debug || config-leak-check cfg
-            clang = config-clang cfg
+            use-debug = debug || cfg.leak-check
+            clang = cfg.clang
         in case clock-monotonic-ns of
           t0 ->
             case emit-runtime-test-harness-for-profile-tuned tuning profile use-inline use-debug reclaim checked provider of
@@ -691,7 +691,7 @@ run-checked-test-harness tuning cfg inlining debug reclaim profile provider obje
                       Ok _ -> case clock-monotonic-ns of
                         t1 ->
                           let compile-ms = case checked-nat-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
-                          if config-no-run cfg then
+                          if cfg.no-run then
                             case ioWrite (string-to-bytes ("Compiled test binary: " <> executable <> "\n")) of _ -> pipeline-ok
                           else run-test-suite cfg executable compile-ms discovered
 
@@ -982,7 +982,7 @@ verify-codegen-reports-failed reports = case reports of
   [] -> True
   other -> not (verify-codegen-all-verified reports)
 verify-codegen-all-verified: List TvReport -> Bool
-verify-codegen-all-verified reports = all (\report -> tv-report-status report == "verified") reports
+verify-codegen-all-verified reports = all (\report -> report.status == "verified") reports
 
 run-verify-codegen-checked: forall r. CompileTuning -> TargetProfile -> Option RuntimeObject -> Option SelectedRuntimeArtifact -> String -> Option String -> CheckedProgram -> [IO r] Int
 run-verify-codegen-checked tuning profile provider runtime-artifact module-name llvm-opt checked =
@@ -1103,7 +1103,7 @@ resolve-mutate-runtime explicit = case explicit of
     ]
 
 collect-surviving-mutants: List GeneratedMutant -> List MutantVerdict -> List GeneratedMutant
-collect-surviving-mutants ms vs = filter-map (\(m, v) -> if verdict-status v == "survived" then Some m else None) (zip ms vs)
+collect-surviving-mutants ms vs = filter-map (\(m, v) -> if (v: MutantVerdict).status == "survived" then Some m else None) (zip ms vs)
 
 mutation-test-declared: List Module -> Bool
 mutation-test-declared modules = any (\unit -> mutation-decls-have-test (module-decls unit)) modules
@@ -1113,7 +1113,17 @@ mutation-decls-have-test decls = any (\d -> case d of DTestAttr _ _ _ -> True; o
 
 mutation-main-test: List Decl -> List Decl
 mutation-main-test decls = map (\decl -> case decl of
-  DFun span "main" clauses -> DTestAttr span "main" (Ok (MkTestSpec TestCaseKind False None False None None None False []))
+  DFun span "main" clauses -> DTestAttr span "main" (Ok (TestSpec {
+    kind = TestCaseKind,
+    ignored = False,
+    ignore-reason = None,
+    should-fail = False,
+    fail-expected = None,
+    timeout-ms = None,
+    retries = None,
+    serial = False,
+    tags = [],
+  }))
   other -> other) decls
 
 mutation-test-modules: List Module -> List Module
@@ -1125,15 +1135,15 @@ ensure-mutation-tests program =
   else Program program.span (mutation-test-modules program.modules)
 
 mutation-unresolved: List MutantVerdict -> Nat
-mutation-unresolved verdicts = list-length (filter (\verdict -> not (verdict-status verdict == "killed" || verdict-status verdict == "equivalent")) verdicts)
+mutation-unresolved verdicts = list-length (filter (\verdict -> not (verdict.status == "killed" || verdict.status == "equivalent")) verdicts)
 
 mutation-result-status: Nat -> List (Nat, String) -> String
 mutation-result-status ident results = from-option "error" (lookup ident results)
 
 apply-mutation-results: List MutantVerdict -> List (Nat, String) -> List MutantVerdict
 apply-mutation-results verdicts results = map (\verdict ->
-    let status = if verdict-status verdict == "survived" then mutation-result-status (verdict-id verdict) results else verdict-status verdict in
-    MkMutantVerdict (verdict-id verdict) (verdict-module verdict) (verdict-fn verdict) (verdict-mutator verdict) (verdict-desc verdict) status (if status == "timed_out" then "runtime mutation deadline exceeded" else verdict-detail verdict)
+    let status = if verdict.status == "survived" then mutation-result-status verdict.id results else verdict.status in
+    MutantVerdict { ..verdict, status = status, detail = (if status == "timed_out" then "runtime mutation deadline exceeded" else verdict.detail) }
   ) verdicts
 
 cleanup-mutation-files: forall r. String -> String -> Int -> [IO r] Int
@@ -1154,7 +1164,7 @@ run-mutation-artifact executable tests verdicts json-out =
             _ <- ioWrite (string-to-bytes "cinch mutate: baseline test suite failed or timed out\n")
             1
           else
-            let ids = map verdict-id (filter-surviving-verdicts verdicts) in
+            let ids = map (\verdict -> (verdict: MutantVerdict).id) (filter-surviving-verdicts verdicts) in
             case run-mutation-suite cfg executable ids tests of
               results ->
                 let final-verdicts = apply-mutation-results verdicts results
@@ -1164,12 +1174,12 @@ run-mutation-artifact executable tests verdicts json-out =
                   if mutation-unresolved final-verdicts == 0 then 0 else 1
 
 filter-surviving-verdicts: List MutantVerdict -> List MutantVerdict
-filter-surviving-verdicts verdicts = filter (\verdict -> verdict-status verdict == "survived") verdicts
+filter-surviving-verdicts verdicts = filter (\verdict -> verdict.status == "survived") verdicts
 
 initial-verdicts-for-mutants: Bool -> Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> List GeneratedMutant -> List MutantVerdict
 initial-verdicts-for-mutants mode-verify bare-prog check-raw ms = map (\m ->
     if mode-verify then check-one-mutant-verify bare-prog check-raw m
-    else MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "survived" ""
+    else MutantVerdict { id = m.id, module = m.module, fn = m.fn, mutator = m.mutator, desc = m.desc, status = "survived", detail = "" }
   ) ms
 
 run-mutate-parsed: forall r. CompileTuning -> TargetProfile -> Option RuntimeObject -> Option String -> Bool -> Bool -> Option String -> List String -> Bool -> Option String -> Option String -> Bytes -> Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> [IO r] Int

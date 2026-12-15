@@ -6,7 +6,7 @@ import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, subs
 import cinch/target (TargetProfile, condition-render, primitive-target, when-vocabulary, condition-runtime-isa, condition-static-isa, isa-llvm-features, target-ir-header)
 import cinch/ast (PrimBody, PrimTarget, UnprojectedPrimitive, ApplicablePrimitive, InapplicablePrimitive, RewriteJustification, RewriteTerm, Expr, EVar)
 import cinch/ast/codec (source-identity-expr)
-import cinch/prim-verify/types (TrustReceipt, receipts-to-json, receipt-goal-hash, receipt-prover-id, receipt-evidence-payload, PrimProofFact, MkPrimProofFact, VerifyOutcome, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, PrimParamSpec, MkPrimParamSpec, SpecDef, is-verify-justification-word, worst-trust-tier, receipts-tcb-union)
+import cinch/prim-verify/types (TrustReceipt, receipts-to-json, PrimProofFact, MkPrimProofFact, VerifyOutcome, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, PrimParamSpec, SpecDef, is-verify-justification-word, worst-trust-tier, receipts-tcb-union)
 import cinch/prim-verify/sat (verify-prim-body-cached, verify-prim-cross-target)
 import cinch/prim-verify (verify-vector-memory-conditional)
 import cinch/body-contract (ForeignBoundary, ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
@@ -70,8 +70,8 @@ foreign-primitive-proof plan = case plan of
   other -> None
 extract-cache-entries: List TrustReceipt -> List (String, String, String)
 extract-cache-entries rs = filter-map (\r ->
-  let p = receipt-evidence-payload r in
-  if string-length p > 0 then Some (receipt-goal-hash r, receipt-prover-id r, p) else None) rs
+  let p = r.evidence-payload in
+  if string-length p > 0 then Some (r.goal-hash, r.prover-id, p) else None) rs
 foreign-primitive-cache-entries: ForeignPlan -> List (String, String, String)
 foreign-primitive-cache-entries plan = case plan of
   ForeignPlan boundary (Some (body, identity, trust, selection, proof-fact, receipts)) -> extract-cache-entries receipts
@@ -900,7 +900,14 @@ param-to-verify-spec pname p =
   let cname = carrier-base-name (p.parameter-type)
       is-fp = cname == "F32" || cname == "F64"
       is-bool = cname == "Bool"
-  in MkPrimParamSpec pname cname (p.width * 8) (p.signed) is-fp is-bool
+  in PrimParamSpec {
+    name = pname,
+    type-name = cname,
+    width = p.width * 8,
+    signed = p.signed,
+    fp = is-fp,
+    bool = is-bool,
+  }
 
 extract-scheme-meta: UType -> Nat -> (List String, List UType, List (Nat, UType), Option (String, UType))
 extract-scheme-meta ty idx = case ty of
@@ -945,11 +952,10 @@ build-param-specs names params = case (names, params) of
   other -> []
 
 adjust-spec-word-size: Nat -> PrimParamSpec -> PrimParamSpec
-adjust-spec-word-size bits p = case p of
-  MkPrimParamSpec nm cname w sg fp bl ->
-    if cname == "Usize" || cname == "Isize" then
-      MkPrimParamSpec nm cname bits sg fp bl
-    else p
+adjust-spec-word-size bits p =
+  if p.type-name == "Usize" || p.type-name == "Isize" then
+    PrimParamSpec { ..p, width = bits }
+  else p
 
 adjust-specs-word-size: Nat -> List PrimParamSpec -> List PrimParamSpec
 adjust-specs-word-size bits ps = case ps of

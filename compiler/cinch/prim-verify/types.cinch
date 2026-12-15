@@ -19,8 +19,8 @@ import data/string (string-compare, string-concat, string-concat-all, string-len
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-strip, string-words)
 import text/show (nat-to-string, int-to-string)
 
-export LlvmEnv, MkLlvmEnv, MkPrimParamSpec, MkPrimProofFact, MkSemPair, MkSemVal, MkSemVec, MkSpecDef
-export MkSpecRecordDef, MkTrustReceipt, NAnd, NBoolConst, NBvBin, NBvCast, NBvCmp, NBvConcat, NBvConst
+export LlvmEnv, MkLlvmEnv, MkPrimProofFact, MkSemPair, MkSemVal, MkSemVec, MkSpecDef
+export MkSpecRecordDef, NAnd, NBoolConst, NBvBin, NBvCast, NBvCmp, NBvConcat, NBvConst
 export NBvExtract, NBvTri, NBvUn, NEqBool, NFpBin, NFpCast, NFpCmp, NFpPred, NFpUn, NImplies, NIte, NNot
 export NOr, NVar, NXor, NatMap, OutcomeAssumed, OutcomeDisproved, OutcomeOpen, OutcomeRejected
 export OutcomeVerified, PrimParamSpec, PrimProofFact, SBool, SBv, SFCons, SFEnd, SFp, SSRecord, SSScalar
@@ -31,11 +31,9 @@ export g-bv-pair, g-bv-smin, g-bv-tri, g-extract-bit-memo, g-implies, g-intern, 
 export graph-has-fp, graph-has-fp-arith, graph-node, insert-unique-sorted, ir-words
 export is-verify-justification-word, join-str, lookup-spec-def, nat-half, nat-odd, nat-u32, nat-u64
 export nm-delete, nm-empty, nm-insert, nm-lookup, nm2-insert, nm2-lookup, nm3-insert, nm3-lookup
-export node-bv-width, param-spec-bool, param-spec-fp, param-spec-name, param-spec-signed, param-spec-width
-export parse-ir-u128, parse-llvm-type, parse-nat-str, prim-proof-fact-to-json, receipt-checker-id
-export receipt-evidence-hash, receipt-evidence-payload, receipt-goal-hash, receipt-prover-id
-export receipt-semantics-id, receipt-source-resource, receipt-tcb, receipt-tier, receipt-to-json
-export receipts-tcb-union, receipts-to-json, resolve-operand, sem-type-width, semantics-id-llvm
+export node-bv-width, parse-ir-u128, parse-llvm-type, parse-nat-str, prim-proof-fact-to-json
+export receipt-source-resource, receipt-to-json, receipts-tcb-union, receipts-to-json
+export resolve-operand, sem-type-width, semantics-id-llvm
 export serialize-sem, serialize-sem-dag, strip-ir-comment, strip-ir-flags, strip-module-prefix, sv-poison
 export sv-type, sv-val, u64-sign-bit, worst-trust-tier
 
@@ -196,49 +194,37 @@ is-verify-justification-word: String -> Bool
 is-verify-justification-word w =
   w == "verify" || w == "verify-lrat" || w == "verify-compiled-lrat"
 
-data TrustReceipt
-  | MkTrustReceipt: String -> String -> String -> String -> String -> String -> String -> String -> List String -> String -> TrustReceipt
+-- Field order is the wire order of `receipt-to-json`; keep it stable so the
+-- serialized receipt document stays byte-identical.
+data TrustReceipt = {
+  goal-hash: String,
+  semantics-id: String,
+  prover-id: String,
+  checker-id: String,
+  tier: String,
+  evidence-format: String,
+  evidence-hash: String,
+  verdict: String,
+  tcb: List String,
+  evidence-payload: String,
+}
 
-receipt-goal-hash: TrustReceipt -> String
-receipt-goal-hash r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> gh
-
-receipt-semantics-id: TrustReceipt -> String
-receipt-semantics-id r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> sem
-
-receipt-prover-id: TrustReceipt -> String
-receipt-prover-id r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> prv
 receipt-source-resource: List String -> Option String
 receipt-source-resource entries = case entries of
   Nil -> None
   Cons entry rest -> if entry == "ResourceModel=exact_resources" then Some "exact_resources" else
     if entry == "ResourceModel=explicit_unbounded_resources" then Some "explicit_unbounded_resources" else receipt-source-resource rest
-receipt-checker-id: TrustReceipt -> String
-receipt-checker-id r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> chk
-
-receipt-tier: TrustReceipt -> String
-receipt-tier r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> tier
-
-receipt-evidence-hash: TrustReceipt -> String
-receipt-evidence-hash r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> eh
-
-receipt-tcb: TrustReceipt -> List String
-receipt-tcb r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> tcb
-
-receipt-evidence-payload: TrustReceipt -> String
-receipt-evidence-payload r = case r of MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay -> pay
-
 receipt-to-json: TrustReceipt -> Json
-receipt-to-json r = case r of
-  MkTrustReceipt gh sem prv chk tier fmt eh verd tcb pay ->
-    receipt-resource-document tcb (JObj "goal_hash" (JStr gh)
-      (JObj "semantics_id" (JStr sem)
-        (JObj "prover_id" (JStr prv)
-          (JObj "checker_id" (JStr chk)
-            (JObj "tier" (JStr tier)
-              (JObj "evidence_format" (JStr fmt)
-                (JObj "evidence_hash" (JStr eh)
-                  (JObj "verdict" (JStr verd)
-                    (JObj "tcb" (str-list-json tcb) JObjEnd)))))))))
+receipt-to-json r =
+  receipt-resource-document r.tcb (JObj "goal_hash" (JStr r.goal-hash)
+    (JObj "semantics_id" (JStr r.semantics-id)
+      (JObj "prover_id" (JStr r.prover-id)
+        (JObj "checker_id" (JStr r.checker-id)
+          (JObj "tier" (JStr r.tier)
+            (JObj "evidence_format" (JStr r.evidence-format)
+              (JObj "evidence_hash" (JStr r.evidence-hash)
+                (JObj "verdict" (JStr r.verdict)
+                  (JObj "tcb" (str-list-json r.tcb) JObjEnd)))))))))
 receipt-resource-document: List String -> Json -> Json
 receipt-resource-document tcb document = case receipt-source-resource tcb of
   None -> document
@@ -255,10 +241,10 @@ tier-rank t = case t of
   _ -> 3
 
 worst-trust-tier: List TrustReceipt -> String
-worst-trust-tier rs = foldl (\cur r -> let t = receipt-tier r in if tier-rank t > tier-rank cur then t else cur) "kernel-cert" rs
+worst-trust-tier rs = foldl (\cur r -> let t = r.tier in if tier-rank t > tier-rank cur then t else cur) "kernel-cert" rs
 
 receipts-tcb-union: List TrustReceipt -> List String
-receipts-tcb-union rs = foldr (\r acc -> union-sorted (receipt-tcb r) acc) [] rs
+receipts-tcb-union rs = foldr (\r acc -> union-sorted r.tcb acc) [] rs
 
 data PrimProofFact
   | MkPrimProofFact: String -> String -> String -> String -> List String -> PrimProofFact
@@ -279,23 +265,14 @@ data VerifyOutcome
   | OutcomeRejected: String -> VerifyOutcome
   | OutcomeOpen: String -> VerifyOutcome
 
-data PrimParamSpec
-  | MkPrimParamSpec: String -> String -> Nat -> Bool -> Bool -> Bool -> PrimParamSpec
-
-param-spec-name: PrimParamSpec -> String
-param-spec-name p = case p of MkPrimParamSpec nm ty w sg fp bl -> nm
-
-param-spec-width: PrimParamSpec -> Nat
-param-spec-width p = case p of MkPrimParamSpec nm ty w sg fp bl -> w
-
-param-spec-signed: PrimParamSpec -> Bool
-param-spec-signed p = case p of MkPrimParamSpec nm ty w sg fp bl -> sg
-
-param-spec-fp: PrimParamSpec -> Bool
-param-spec-fp p = case p of MkPrimParamSpec nm ty w sg fp bl -> fp
-
-param-spec-bool: PrimParamSpec -> Bool
-param-spec-bool p = case p of MkPrimParamSpec nm ty w sg fp bl -> bl
+data PrimParamSpec = {
+  name: String,
+  type-name: String,
+  width: Nat,
+  signed: Bool,
+  fp: Bool,
+  bool: Bool,
+}
 
 data SpecDef
   | MkSpecDef: String -> List String -> Expr -> SpecDef

@@ -25,17 +25,32 @@ export SourceEmission, SourceEmissionRequest, SourceEmissionTrace, SourceCountEv
 export source-emission-request, source-emission-start, source-emission-enter, source-emission-reset
 export source-emission-count, source-emission-count-decision, source-emission-merge, source-emission-finish
 export source-emission-sources, source-emission-scope, source-emission-profile, source-emission-ir, source-emission-events, source-emission-ownership
-export source-ownership-definition, source-ownership-classes, source-ownership-borrows, source-ownership-consumed, source-ownership-arena, source-ownership-concurrent, source-ownership-unique
-export source-count-definition, source-count-classes, source-count-block, source-count-operand
-export source-count-duplicate, source-count-local, source-count-emitted, source-count-class, source-count-instruction
+export source-count-instruction
 export source-emission-counts-match
 
 data SourceEmissionRequest
   | ActualSourceEmissionRequest: TargetProfile -> TotalCoreSources -> ProofScope -> SourceProjection -> SourceEmissionRequest
-data SourceCountEvent
-  | ActualSourceCountEvent: Option CoreDefinition -> List Nat -> String -> String -> Bool -> Bool -> Bool -> Option Nat -> SourceCountEvent
-data SourceOwnership
-  | ActualSourceOwnership: CoreDefinition -> List Nat -> Option (List Bool) -> Option (List Bool) -> Option Bool -> Bool -> Option Bool -> SourceOwnership
+-- A count event is a fact recorded by emission, not a value a consumer may
+-- manufacture: the module exports the type, never a way to build one.
+data SourceCountEvent = {
+  definition: Option CoreDefinition,
+  classes: List Nat,
+  block: String,
+  operand: String,
+  duplicate: Bool,
+  local: Bool,
+  emitted: Bool,
+  class: Option Nat,
+}
+data SourceOwnership = {
+  definition: CoreDefinition,
+  classes: List Nat,
+  borrows: Option (List Bool),
+  consumed: Option (List Bool),
+  arena: Option Bool,
+  concurrent: Bool,
+  unique: Option Bool,
+}
 data SourceEmissionTrace
   | ActualSourceEmissionTrace: Option CoreDefinition -> List Nat -> List SourceCountEvent -> List SourceOwnership -> SourceTransport -> SourceEmissionTrace
 data SourceEmission
@@ -50,7 +65,9 @@ source-emission-start request = ActualSourceEmissionTrace None [] [] [] (SourceT
 source-emission-enter: CoreDefinition -> List Nat -> Option (List Bool) -> Option (List Bool) -> Option Bool -> Bool -> Option Bool -> SourceEmissionTrace -> SourceEmissionTrace
 source-emission-enter definition classes borrows consumed arena concurrent unique trace = case trace of
   ActualSourceEmissionTrace old prior events ownership transport -> ActualSourceEmissionTrace (Some definition) classes events
-    (ActualSourceOwnership definition classes borrows consumed arena concurrent unique : ownership) transport
+    (SourceOwnership {
+      definition = definition, classes = classes, borrows = borrows, consumed = consumed,
+      arena = arena, concurrent = concurrent, unique = unique } : ownership) transport
 source-emission-reset: SourceEmissionTrace -> SourceEmissionTrace
 source-emission-reset trace = case trace of ActualSourceEmissionTrace _ _ events ownership transport -> ActualSourceEmissionTrace None [] events ownership (reset-source-transport transport)
 source-emission-count: Bool -> Bool -> String -> String -> SourceEmissionTrace -> SourceEmissionTrace
@@ -58,7 +75,9 @@ source-emission-count duplicate local block operand trace = source-emission-coun
 source-emission-count-decision: Bool -> Bool -> Bool -> Option Nat -> String -> String -> SourceEmissionTrace -> SourceEmissionTrace
 source-emission-count-decision duplicate local emitted class block operand trace = case trace of
   ActualSourceEmissionTrace definition classes events ownership transport -> ActualSourceEmissionTrace definition classes
-    (ActualSourceCountEvent definition classes block operand duplicate local emitted class : events) ownership transport
+    (SourceCountEvent {
+      definition = definition, classes = classes, block = block, operand = operand,
+      duplicate = duplicate, local = local, emitted = emitted, class = class } : events) ownership transport
 source-emission-merge: SourceEmissionTrace -> SourceEmissionTrace -> SourceEmissionTrace
 source-emission-merge incoming prior = case (incoming, prior) of
   (ActualSourceEmissionTrace _ _ events plans incoming-transport, ActualSourceEmissionTrace definition classes before ownership transport) -> ActualSourceEmissionTrace definition classes (events <> before) (plans <> ownership) (merge-source-transport incoming-transport transport)
@@ -77,40 +96,10 @@ source-emission-events: SourceEmission -> List SourceCountEvent
 source-emission-events emission = case emission of ActualSourceEmission _ events _ _ _ _ -> events
 source-emission-ownership: SourceEmission -> List SourceOwnership
 source-emission-ownership emission = case emission of ActualSourceEmission _ _ ownership _ _ _ -> ownership
-source-ownership-definition: SourceOwnership -> CoreDefinition
-source-ownership-definition ownership = case ownership of ActualSourceOwnership definition _ _ _ _ _ _ -> definition
-source-ownership-classes: SourceOwnership -> List Nat
-source-ownership-classes ownership = case ownership of ActualSourceOwnership _ classes _ _ _ _ _ -> classes
-source-ownership-borrows: SourceOwnership -> Option (List Bool)
-source-ownership-borrows ownership = case ownership of ActualSourceOwnership _ _ borrows _ _ _ _ -> borrows
-source-ownership-consumed: SourceOwnership -> Option (List Bool)
-source-ownership-consumed ownership = case ownership of ActualSourceOwnership _ _ _ consumed _ _ _ -> consumed
-source-ownership-arena: SourceOwnership -> Option Bool
-source-ownership-arena ownership = case ownership of ActualSourceOwnership _ _ _ _ arena _ _ -> arena
-source-ownership-concurrent: SourceOwnership -> Bool
-source-ownership-concurrent ownership = case ownership of ActualSourceOwnership _ _ _ _ _ concurrent _ -> concurrent
-source-ownership-unique: SourceOwnership -> Option Bool
-source-ownership-unique ownership = case ownership of ActualSourceOwnership _ _ _ _ _ _ unique -> unique
-source-count-definition: SourceCountEvent -> Option CoreDefinition
-source-count-definition event = case event of ActualSourceCountEvent definition _ _ _ _ _ _ _ -> definition
-source-count-classes: SourceCountEvent -> List Nat
-source-count-classes event = case event of ActualSourceCountEvent _ classes _ _ _ _ _ _ -> classes
-source-count-block: SourceCountEvent -> String
-source-count-block event = case event of ActualSourceCountEvent _ _ block _ _ _ _ _ -> block
-source-count-operand: SourceCountEvent -> String
-source-count-operand event = case event of ActualSourceCountEvent _ _ _ operand _ _ _ _ -> operand
-source-count-duplicate: SourceCountEvent -> Bool
-source-count-duplicate event = case event of ActualSourceCountEvent _ _ _ _ duplicate _ _ _ -> duplicate
-source-count-local: SourceCountEvent -> Bool
-source-count-local event = case event of ActualSourceCountEvent _ _ _ _ _ local _ _ -> local
-source-count-emitted: SourceCountEvent -> Bool
-source-count-emitted event = case event of ActualSourceCountEvent _ _ _ _ _ _ emitted _ -> emitted
-source-count-class: SourceCountEvent -> Option Nat
-source-count-class event = case event of ActualSourceCountEvent _ _ _ _ _ _ _ class -> class
 source-count-instruction: SourceCountEvent -> String
 source-count-instruction event = string-concat-all ["call void @cinch.typed.rc.",
-  if source-count-duplicate event then "dup" else "drop", if source-count-local event then ".local" else "",
-  "(i64 ", source-count-operand event, ")"]
+  if event.duplicate then "dup" else "drop", if event.local then ".local" else "",
+  "(i64 ", event.operand, ")"]
 
 -- Exact decision-to-instruction matching. This audit transports no physical
 -- permission: the consuming evaluator still establishes all dynamic paths.
@@ -119,8 +108,8 @@ source-emission-counts-match emission instructions = match-events (source-emissi
 match-events: List SourceCountEvent -> List (String, String) -> Bool
 match-events events instructions = case events of
   [] -> case instructions of [] -> True; _ -> False
-  event : rest -> if not (source-count-emitted event) then match-events rest instructions
-    else case remove-instruction (source-count-block event) (source-count-instruction event) instructions of
+  event : rest -> if not event.emitted then match-events rest instructions
+    else case remove-instruction event.block (source-count-instruction event) instructions of
       None -> False
       Some more -> match-events rest more
 remove-instruction: String -> String -> List (String, String) -> Option (List (String, String))
