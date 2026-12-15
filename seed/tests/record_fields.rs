@@ -5,6 +5,8 @@
 //! No record is chosen by its field name, so any number of records in
 //! scope (the program's, another module's, the prelude's) may share one.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,6 +79,45 @@ main =
     let run = cinch(&dir).args(["run", "Main.cinch"]).output().unwrap();
     assert_eq!(run.status.code(), Some(0), "run: {}", String::from_utf8_lossy(&run.stderr));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A lambda passed to a combinator projects a field its parameter's type
+/// only gets from a later argument: a function parameter, a let-bound
+/// local or a case-bound variable. `name` is shared by two records, so
+/// the field alone cannot choose one. Routed through the configured
+/// frontend so the self-hosted compiler is held to the same answer.
+#[test]
+fn a_lambda_parameter_takes_its_record_from_a_later_argument() {
+    let main = "\
+import data/list (any, map)
+
+data Person = { name: String, span: Int }
+data Pet = { name: String, legs: Int }
+
+names: List Person -> List String
+names people = map (\\p -> p.name) people
+
+has-name: String -> List Pet -> Bool
+has-name wanted pets = any (\\p -> wanted == p.name) pets
+
+spans: List Person -> List Int
+spans people = let kept = people in map (\\p -> p.span) kept
+
+legs: List Pet -> List Int
+legs pets = case pets of
+  found -> map (\\p -> p.legs) found
+
+main: Int
+main =
+  let people = [Person { name = \"ada\", span = 1 }] in
+  let pets = [Pet { name = \"rex\", legs = 4 }] in
+  if names people /= [\"ada\"] then 1
+  else if not (has-name \"rex\" pets) then 2
+  else if spans people /= [1] then 3
+  else if legs pets /= [4] then 4
+  else 0
+";
+    assert_eq!(common::source_frontend::run_source(main), Ok(0));
 }
 
 /// A function constrained by `HasField "name" r String` reads `.name` of

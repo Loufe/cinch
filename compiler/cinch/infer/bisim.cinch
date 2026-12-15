@@ -582,26 +582,32 @@ infer-record-projection-with hooks classes kinds families env locals sp value la
 -- as `apply-argument` would open it.
 prime-lambda-domains: List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> List (Span, Expr) -> Store -> (CoreTerm, Store)
 prime-lambda-domains env locals sp fun arg rest st = case arg of
-  ELam _ _ _ | any (\pair -> local-argument locals (snd pair)) rest ->
+  ELam _ _ _ | any (\pair -> local-argument env locals (snd pair)) rest ->
     case normalize st (core-type fun) of
       UForall _ _ -> case poly-elim-all sp env fun st of
-        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
+        (opened, next) -> (opened, lend-local-types env locals sp (runtime-domains (core-type opened) next) rest next)
       UQual _ _ -> case poly-elim-all sp env fun st of
-        (opened, next) -> (opened, lend-local-types locals sp (runtime-domains (core-type opened) next) rest next)
-      other -> (fun, lend-local-types locals sp (runtime-domains other st) rest st)
+        (opened, next) -> (opened, lend-local-types env locals sp (runtime-domains (core-type opened) next) rest next)
+      other -> (fun, lend-local-types env locals sp (runtime-domains other st) rest st)
   _ -> (fun, st)
 
--- The local a plain variable argument names, with a monomorphic type.
-local-argument-type: List (String, UType) -> Expr -> Option UType
-local-argument-type locals arg = case arg of
+-- The local a plain variable argument names, with a monomorphic type:
+-- a let-bound local, or else a parameter or pattern variable bound in
+-- the environment.
+local-argument-type: List CheckedBinding -> List (String, UType) -> Expr -> Option UType
+local-argument-type env locals arg = case arg of
   EVar _ name -> case lookup name locals of
     Some (UForall _ _) -> None
     Some (UQual _ _) -> None
-    found -> found
+    Some ty -> Some ty
+    None -> case lookup-binding name env of
+      Some (MkLocalBinding _ (MkScheme [] ty) _ _) -> Some ty
+      Some (MkValueBinding _ (MkScheme [] ty) _ _ _) -> Some ty
+      _ -> None
   _ -> None
 
-local-argument: List (String, UType) -> Expr -> Bool
-local-argument locals arg = is-some (local-argument-type locals arg)
+local-argument: List CheckedBinding -> List (String, UType) -> Expr -> Bool
+local-argument env locals arg = is-some (local-argument-type env locals arg)
 
 -- The domains of the leading ordinary arrows, stopping at the first
 -- dependent, erased or proof arrow, after which positions no longer line
@@ -616,13 +622,13 @@ runtime-domains ty st = case arrow-shape (normalize st ty) of
 -- Unify each later local argument's type with its domain (the first
 -- domain is the lambda's own), keeping only unifications that add no
 -- diagnostic.
-lend-local-types: List (String, UType) -> Span -> List UType -> List (Span, Expr) -> Store -> Store
-lend-local-types locals sp ds rest st = case ds of
+lend-local-types: List CheckedBinding -> List (String, UType) -> Span -> List UType -> List (Span, Expr) -> Store -> Store
+lend-local-types env locals sp ds rest st = case ds of
     [] -> st
     _ : later -> foldl lend st (zip later rest)
   where
     trial after before = if store-error-count after == store-error-count before then after else before
     lend acc pair = case pair of
-      (domain, (_, arg)) -> case local-argument-type locals arg of
+      (domain, (_, arg)) -> case local-argument-type env locals arg of
         Some ty -> trial (unify sp domain ty acc) acc
         None -> acc
