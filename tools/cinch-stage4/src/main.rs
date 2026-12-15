@@ -1,5 +1,7 @@
+use cinch_stage4::ast_slab::*;
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
 use cinch_stage4::metal_gpu::MetalFrontendEngine;
+use cinch_stage4::parser::parse_all_decls_parallel;
 use cinch_stage4::slab::{discover_stdlib_modules, ingest_source_slab};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -24,57 +26,78 @@ fn main() {
     let t_cpu = Instant::now();
     let cpu = lex_and_split_cpu(&slab);
     let cpu_total_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
-    let end_to_end_cpu_ms = disc_ms + ingest_ms + cpu_total_ms;
 
-    // 3. Metal GPU zero-copy batch lex + decl-split
-    let engine = MetalFrontendEngine::new().expect("init Metal GPU frontend");
-    let gpu1 = engine.lex_and_split_batch(&slab).expect("GPU lex cold");
-    let gpu2 = engine.lex_and_split_batch(&slab).expect("GPU lex warm");
-    let _total_wall = t_total.elapsed().as_secs_f64() * 1000.0;
+    // 2B. Phase 2: 18-core parallel flat SoA AST parser across all 82,033 declarations!
+    let t_parse = Instant::now();
+    let ast = parse_all_decls_parallel(&cpu);
+    let ast_total_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+    let end_to_end_p12_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms;
 
-    println!("=== Stage 4 Phase 1: Metal GPU vs 18-Core CPU Frontend Benchmark ===");
-    println!("GPU Device:          {} (MTLBinaryArchive hit={})", engine.device_name, engine.archive_hit);
-    let max_slice_bytes = slab.slices.iter().map(|s| s.end_off - s.start_off).max().unwrap_or(0);
-    let max_decl_toks = cpu.decls.iter().map(|d| d.tok_len).max().unwrap_or(0);
+    // Optional `--gpu-bench` flag to run GPU parity check & benchmark
+    let run_gpu = std::env::args().any(|a| a == "--gpu-bench");
+
+    let mut n_vals = 0usize;
+    let mut n_sigs = 0usize;
+    let mut n_data = 0usize;
+    let mut n_imp = 0usize;
+    let mut n_proof = 0usize;
+    for m in &ast.decl_metas {
+        match m.decl_tag {
+            AST_DECL_VAL_DEF => n_vals += 1,
+            AST_DECL_VAL_SIG => n_sigs += 1,
+            AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA => n_data += 1,
+            AST_DECL_IMPORT => n_imp += 1,
+            AST_DECL_PROOF | AST_DECL_SPEC | AST_DECL_LAW | AST_DECL_REWRITE | AST_DECL_MACHINE | AST_DECL_REFINES => n_proof += 1,
+            _ => {}
+        }
+    }
+
+    println!("=== Stage 4 Pipeline Benchmark (All 524 Cinch Stdlib Modules, 353k LOC) ===");
     println!(
-        "Stdlib corpus:       {} modules, {:.2} MB, {} slices (max {} B) -> CPU {} tok / {} decl | GPU {} tok / {} decl (max {} toks)",
+        "Corpus:              {} modules, {:.2} MB -> {} tokens, {} decls -> {} AST nodes ({} extra)",
         slab.files.len(),
         slab.used_bytes as f64 / (1024.0 * 1024.0),
-        slab.slices.len(),
-        max_slice_bytes,
         cpu.kind.len(),
         cpu.decls.len(),
-        gpu1.token_count,
-        gpu1.decl_count,
-        max_decl_toks
+        ast.tag.len(),
+        ast.extra.len()
+    );
+    println!(
+        "Parsed breakdown:    val_def={n_vals} val_sig={n_sigs} data/rec={n_data} imports={n_imp} proof/spec/machine={n_proof} errors={}",
+        ast.error_count
     );
     println!("Discover manifest:   {:6.2} ms", disc_ms);
     println!("18-core mmap ingest: {:6.2} ms", ingest_ms);
     println!(
-        "18-core CPU lex+decl:{:6.2} ms  (lex={:.2} ms, decl+hash={:.2} ms)  -> End-to-End CPU = {:.2} ms",
-        cpu_total_ms, cpu.lex_ms, cpu.decl_ms, end_to_end_cpu_ms
-    );
-    println!("Metal GPU init:      {:6.2} ms", engine.init_ms);
-    println!(
-        "Metal GPU cold:      {:6.2} ms  (buf={:.2}, enc={:.2}, exec={:.2})",
-        gpu1.buffer_setup_ms + gpu1.gpu_encode_ms + gpu1.gpu_exec_ms,
-        gpu1.buffer_setup_ms, gpu1.gpu_encode_ms, gpu1.gpu_exec_ms
+        "18-core lex+decl:    {:6.2} ms  (lex={:.2}, decl+hash={:.2})",
+        cpu_total_ms, cpu.lex_ms, cpu.decl_ms
     );
     println!(
-        "Metal GPU warm:      {:6.2} ms  (buf={:.2}, enc={:.2}, exec={:.2})",
-        gpu2.buffer_setup_ms + gpu2.gpu_encode_ms + gpu2.gpu_exec_ms,
-        gpu2.buffer_setup_ms, gpu2.gpu_encode_ms, gpu2.gpu_exec_ms
+        "18-core SoA parse:   {:6.2} ms  (parse={:.2}, rebase+merge={:.2})",
+        ast_total_ms, ast.parse_ms, ast.merge_ms
     );
+    println!("Phase 1+2 subtotal:  {:6.2} ms  (budget: 70.00 ms)", end_to_end_p12_ms);
 
-    // 4. Bit-for-bit parity verification across ALL 2.2M tokens & 82k decls!
-    assert_eq!(cpu.kind.len(), gpu1.token_count, "token_count mismatch");
-    assert_eq!(cpu.decls.len(), gpu1.decl_count, "decl_count mismatch");
-    assert_eq!(&cpu.kind[..], &gpu1.kind[..], "kind mismatch");
-    assert_eq!(&cpu.flags[..], &gpu1.flags[..], "flags mismatch");
-    assert_eq!(&cpu.col[..], &gpu1.col[..], "col mismatch");
-    assert_eq!(&cpu.len[..], &gpu1.len[..], "len mismatch");
-    assert_eq!(&cpu.off[..], &gpu1.off[..], "off mismatch");
-    assert_eq!(&cpu.hash[..], &gpu1.hash[..], "hash mismatch");
-    assert_eq!(&cpu.decls[..], &gpu1.decls[..], "decl mismatch");
-    println!("Parity check:        PASS (100% bit-for-bit match across all {} tokens & {} decls!)", cpu.kind.len(), cpu.decls.len());
+    if run_gpu {
+        let engine = MetalFrontendEngine::new().expect("init Metal GPU frontend");
+        let gpu1 = engine.lex_and_split_batch(&slab).expect("GPU lex cold");
+        let gpu2 = engine.lex_and_split_batch(&slab).expect("GPU lex warm");
+        assert_eq!(cpu.kind.len(), gpu1.token_count, "token_count mismatch");
+        assert_eq!(cpu.decls.len(), gpu1.decl_count, "decl_count mismatch");
+        assert_eq!(&cpu.kind[..], &gpu1.kind[..], "kind mismatch");
+        assert_eq!(&cpu.flags[..], &gpu1.flags[..], "flags mismatch");
+        assert_eq!(&cpu.col[..], &gpu1.col[..], "col mismatch");
+        assert_eq!(&cpu.len[..], &gpu1.len[..], "len mismatch");
+        assert_eq!(&cpu.off[..], &gpu1.off[..], "off mismatch");
+        assert_eq!(&cpu.hash[..], &gpu1.hash[..], "hash mismatch");
+        assert_eq!(&cpu.decls[..], &gpu1.decls[..], "decl mismatch");
+        println!(
+            "Metal GPU parity:    PASS ({} / archive_hit={}, init={:.2} ms, warm={:.2} ms)",
+            engine.device_name,
+            engine.archive_hit,
+            engine.init_ms,
+            gpu2.buffer_setup_ms + gpu2.gpu_encode_ms + gpu2.gpu_exec_ms
+        );
+    }
+    let _ = t_total;
 }
