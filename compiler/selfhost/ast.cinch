@@ -890,12 +890,146 @@ parse-all-decls-loop p i n =
       _ = parse-one-decl p s e
     in parse-all-decls-loop p (i + 1) n
 
+-- ── Multi-Core `par-for` Parallel Declaration Parsing & Rebased Merge ──────
+
+data ParParseCtx = {
+  ppc-ts: TokSlab,
+  ppc-kw: KwHashes,
+  ppc-oh: OpHashes,
+  ppc-ndecls: Int,
+  ppc-slabs: Int, -- U64Vec[nw] of per-worker AstSlab pointers
+}
+
+par-parse-worker : ParTask -> Int
+par-parse-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    n = ctx.ppc-ndecls
+    d0 = (tid * n) / nt
+    d1 = ((tid + 1) * n) / nt
+    est = sh-max (shl-u64 (d1 - d0) 5) 256
+    aslab = ast-slab-new est
+    p = ps-new ctx.ppc-ts aslab ctx.ppc-kw ctx.ppc-oh
+    _ = parse-all-decls-loop p d0 d1
+    _ = buf-free p.ps-pos
+    _ = u64v-set ctx.ppc-slabs tid aslab
+  in 0
+
+rebase-extra-all-nodes : Int -> Int -> Int -> Int -> Int
+rebase-extra-all-nodes ext off cnt nbase =
+  if cnt <= 0 then 0
+  else
+    let
+      v = u32v-get ext off
+      _ = if v /= n-none then u32v-set ext off (v + nbase) else 0
+    in rebase-extra-all-nodes ext (off + 1) (cnt - 1) nbase
+
+rebase-extra-rec-pairs : Int -> Int -> Int -> Int -> Int
+rebase-extra-rec-pairs ext off rem nbase =
+  if rem < 2 then 0
+  else
+    let
+      v = u32v-get ext (off + 1)
+      _ = if v /= n-none then u32v-set ext (off + 1) (v + nbase) else 0
+    in rebase-extra-rec-pairs ext (off + 2) (rem - 2) nbase
+
+rebase-nodes-loop : AstSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+rebase-nodes-loop dst src i nnodes nbase ebase =
+  if i >= nnodes then 0
+  else
+    let
+      tg = buf-get-u8 src.as-tag i
+      a = u32v-get src.as-a i
+      b = u32v-get src.as-b i
+      tk = u32v-get src.as-tok i
+      na = if tg == n-app || tg == n-binop || tg == n-lam || tg == n-neg || tg == n-proj then
+        if a /= n-none then a + nbase else n-none
+      else if tg == n-let || tg == n-if || tg == n-case || tg == n-tuple || tg == n-list || tg == n-record || tg == p-con || tg == p-tuple then
+        a + ebase
+      else a
+      nb = if tg == n-app || tg == n-binop || tg == n-lam then
+        if b /= n-none then b + nbase else n-none
+      else b
+      _ = if tg == n-let || tg == n-if || tg == n-case || tg == n-tuple || tg == n-list || tg == p-con || tg == p-tuple then
+        rebase-extra-all-nodes dst.as-extra na b nbase
+      else if tg == n-record then
+        rebase-extra-rec-pairs dst.as-extra na b nbase
+      else 0
+      _ = buf-push-u8 dst.as-tag tg
+      _ = u32v-push dst.as-a na
+      _ = u32v-push dst.as-b nb
+      _ = u32v-push dst.as-tok tk
+    in rebase-nodes-loop dst src (i + 1) nnodes nbase ebase
+
+rebase-decls-loop : AstSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+rebase-decls-loop dst src i ndecls nbase ebase =
+  if i >= ndecls then 0
+  else
+    let
+      dk = buf-get-u8 src.as-dkind i
+      dn = u64v-get src.as-dname i
+      dr = u32v-get src.as-droot i
+      da = u32v-get src.as-darity i
+      db = u32v-get src.as-dbody i
+      ndr = if dk == dk-val-def || dk == dk-data || dk == dk-record then dr + ebase else dr
+      ndb = if dk == dk-val-def && db /= n-none then db + nbase else db
+      _ = if dk == dk-val-def then rebase-extra-all-nodes dst.as-extra ndr da nbase else 0
+      _ = ast-push-decl dst dk dn ndr da ndb
+    in rebase-decls-loop dst src (i + 1) ndecls nbase ebase
+
+merge-ast-slab-into : AstSlab -> AstSlab -> Int
+merge-ast-slab-into dst src =
+  let
+    -- Remember node 0 in every AstSlab is `n-none`, so skip index 0 of `src`!
+    -- Rebase delta is `dst_len - 1` so src node 1 maps to `dst_len`.
+    nbase = buf-len dst.as-tag - 1
+    ebase = u32v-len dst.as-extra
+    nnodes = buf-len src.as-tag
+    ndecls = buf-len src.as-dkind
+    _ = buf-push-buf dst.as-extra src.as-extra 0 (buf-len src.as-extra)
+    _ = rebase-nodes-loop dst src 1 nnodes nbase ebase
+    _ = rebase-decls-loop dst src 0 ndecls nbase ebase
+    _ = buf-free src.as-tag
+    _ = buf-free src.as-a
+    _ = buf-free src.as-b
+    _ = buf-free src.as-tok
+    _ = buf-free src.as-extra
+    _ = buf-free src.as-dkind
+    _ = buf-free src.as-dname
+    _ = buf-free src.as-droot
+    _ = buf-free src.as-darity
+    _ = buf-free src.as-dbody
+  in 0
+
+merge-par-ast-loop : AstSlab -> Int -> Int -> Int -> Int
+merge-par-ast-loop dst slabs i nw =
+  if i >= nw then 0
+  else
+    let
+      src = u64v-get slabs i
+      _ = merge-ast-slab-into dst src
+    in merge-par-ast-loop dst slabs (i + 1) nw
+
 parse-all-decls : TokSlab -> KwHashes -> OpHashes -> AstSlab
 parse-all-decls ts kw oh =
   let
-    aslab = ast-slab-new (tok-count ts)
-    p = ps-new ts aslab kw oh
     n = u32v-len ts.ts-decl-start
-    _ = parse-all-decls-loop p 0 n
-    _ = buf-free p.ps-pos
-  in aslab
+  in if n < 64 then
+    let
+      aslab = ast-slab-new (tok-count ts)
+      p = ps-new ts aslab kw oh
+      _ = parse-all-decls-loop p 0 n
+      _ = buf-free p.ps-pos
+    in aslab
+  else
+    let
+      nw = sh-min (shr-u64 n 4) 8
+      slabs = buf-resize-zero (buf-new (shl-u64 nw 3)) (shl-u64 nw 3)
+      ctx = ParParseCtx ts kw oh n slabs
+      _ = par-for nw par-parse-worker ctx
+      aslab = ast-slab-new (tok-count ts)
+      _ = merge-par-ast-loop aslab slabs 0 nw
+      _ = buf-free slabs
+    in aslab

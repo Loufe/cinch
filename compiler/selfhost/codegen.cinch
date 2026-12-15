@@ -714,7 +714,6 @@ cg-emit-expr cg node in-tail =
       let
         did = u64v-get cg.cg-meta 7
         _ = u64v-set cg.cg-meta 7 (did + 1)
-        _ = u32v-push cg.cg-fn-arity 2
         _ = u32v-push cg.cg-fn-off 0
         ncaps = cg-loc-len cg
         cap-start = u64v-len cg.cg-lam-cap-h
@@ -939,6 +938,122 @@ patch-user-bl cg i n =
       else 0
     in patch-user-bl cg (i + 1) n
 
+-- ── Multi-Core `par-for` Parallel Function Codegen & Deterministic Merge ────
+
+collect-def-decls : AstSlab -> Int -> Int -> Int -> Int
+collect-def-decls aslab out i n =
+  if i >= n then 0
+  else
+    let
+      _ = if buf-get-u8 aslab.as-dkind i == dk-val-def then u32v-push out i else 0
+    in collect-def-decls aslab out (i + 1) n
+
+compile-fn-range : CgState -> Int -> Int -> Int -> Int
+compile-fn-range cg did did-end def-decls =
+  if did >= did-end then 0
+  else
+    let
+      i = u32v-get def-decls did
+      es = u32v-get cg.cg-as.as-droot i
+      arity = u32v-get cg.cg-as.as-darity i
+      body = u32v-get cg.cg-as.as-dbody i
+      _ = compile-one-fn cg did es arity body
+    in compile-fn-range cg (did + 1) did-end def-decls
+
+data ParCgCtx = {
+  pcg-base: CgState,
+  pcg-def-decls: Int,
+  pcg-ntop: Int,
+  pcg-workers: Int, -- U64Vec[nw] of worker CgState pointers
+}
+
+par-cg-worker : ParTask -> Int
+par-cg-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    base = ctx.pcg-base
+    ntop = ctx.pcg-ntop
+    d0 = (tid * ntop) / nt
+    d1 = ((tid + 1) * ntop) / nt
+    w-fn-off = buf-resize-zero (buf-new (shl-u64 (ntop + 16) 2)) (shl-u64 ntop 2)
+    mstate = buf-resize-zero (buf-new 64) 64
+    _ = u64v-set mstate 5 (sh-hash-str "True")
+    _ = u64v-set mstate 6 (sh-hash-str "False")
+    _ = u64v-set mstate 7 ntop
+    wcg = CgState base.cg-ts base.cg-as base.cg-oh
+            base.cg-fn-map base.cg-fn-arity w-fn-off
+            base.cg-ctor-tag base.cg-ctor-arity base.cg-field-idx
+            base.cg-rt-map base.cg-prim-map
+            (buf-new 32768) (buf-new 4096) (buf-new 4096) (buf-new 1024)
+            (buf-new 2048) (buf-new 1024) (buf-new 512) mstate
+            (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 256)
+            (ir-buf-new 2048) (ra-state-new 1024) (buf-new 64)
+    _ = compile-fn-range wcg d0 d1 ctx.pcg-def-decls
+    _ = compile-lifted-lambdas wcg 0
+    _ = cg-align16 wcg
+    _ = pad-rodata-8 wcg.cg-rodata
+    _ = u64v-set ctx.pcg-workers tid wcg
+  in 0
+
+merge-cg-fn-offs : Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-fn-offs dst src did did-end wbase =
+  if did >= did-end then 0
+  else
+    let _ = u32v-set dst did (u32v-get src did + wbase)
+    in merge-cg-fn-offs dst src (did + 1) did-end wbase
+
+merge-cg-lam-offs : Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-lam-offs dst src k nlam ntop wbase =
+  if k >= nlam then 0
+  else
+    let _ = u32v-push dst (u32v-get src (ntop + k) + wbase)
+    in merge-cg-lam-offs dst src (k + 1) nlam ntop wbase
+
+merge-cg-relocs : CgState -> CgState -> Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-relocs dst src i n wbase robase lbase =
+  if i >= n then 0
+  else
+    let
+      k = buf-get-u8 src.cg-rel-k i
+      w = u32v-get src.cg-rel-w i + wbase
+      t = u32v-get src.cg-rel-t i
+      ntop = u64v-get dst.cg-meta 7
+      nt = if k == rl-rodata-adrp-add then t + robase
+        else if (k == rl-bl26-def || k == rl-fn-adrp-add) && t >= ntop then lbase + (t - ntop)
+        else t
+      _ = u32v-push dst.cg-rel-w w
+      _ = u32v-push dst.cg-rel-t nt
+      _ = buf-push-u8 dst.cg-rel-k k
+    in merge-cg-relocs dst src (i + 1) n wbase robase lbase
+
+merge-par-cg-loop : CgState -> Int -> Int -> Int -> Int -> Int
+merge-par-cg-loop dst workers tid nw ntop =
+  if tid >= nw then 0
+  else
+    let
+      wcg = u64v-get workers tid
+      d0 = (tid * ntop) / nw
+      d1 = ((tid + 1) * ntop) / nw
+      wbase = u32v-len dst.cg-words
+      robase = buf-len dst.cg-rodata
+      lbase = u32v-len dst.cg-fn-off
+      nlam = u32v-len wcg.cg-lam-node
+      _ = buf-push-buf dst.cg-words wcg.cg-words 0 (buf-len wcg.cg-words)
+      _ = buf-push-buf dst.cg-rodata wcg.cg-rodata 0 (buf-len wcg.cg-rodata)
+      _ = merge-cg-fn-offs dst.cg-fn-off wcg.cg-fn-off d0 d1 wbase
+      _ = merge-cg-lam-offs dst.cg-fn-off wcg.cg-fn-off 0 nlam ntop wbase
+      _ = merge-cg-relocs dst wcg 0 (u32v-len wcg.cg-rel-w) wbase robase lbase
+      _ = buf-free wcg.cg-words
+      _ = buf-free wcg.cg-rel-w
+      _ = buf-free wcg.cg-rel-t
+      _ = buf-free wcg.cg-rel-k
+      _ = buf-free wcg.cg-rodata
+      _ = buf-free wcg.cg-fn-off
+      _ = buf-free wcg.cg-meta
+    in merge-par-cg-loop dst workers (tid + 1) nw ntop
+
 compile-ast-to-arm64 : TokSlab -> AstSlab -> OpHashes -> CgState
 compile-ast-to-arm64 ts aslab oh =
   let
@@ -963,8 +1078,24 @@ compile-ast-to-arm64 ts aslab oh =
            (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 1024)
            ir-b ra-s (buf-new 64)
     _ = index-decls-loop cg 0 ndecls
-    _ = compile-decls-loop cg 0 ndecls 0
-    _ = compile-lifted-lambdas cg 0
+    ntop = u64v-get cg.cg-meta 7
+    _ = if ntop < 64 then
+      let
+        _ = compile-decls-loop cg 0 ndecls 0
+        _ = compile-lifted-lambdas cg 0
+      in 0
+    else
+      let
+        def-decls = buf-new (shl-u64 ntop 2)
+        _ = collect-def-decls aslab def-decls 0 ndecls
+        nw = sh-min (shr-u64 ntop 4) 8
+        workers = buf-resize-zero (buf-new (shl-u64 nw 3)) (shl-u64 nw 3)
+        ctx = ParCgCtx cg def-decls ntop workers
+        _ = par-for nw par-cg-worker ctx
+        _ = merge-par-cg-loop cg workers 0 nw ntop
+        _ = buf-free workers
+        _ = buf-free def-decls
+      in 0
     _ = cg-align16 cg
     _ = patch-user-bl cg 0 (u32v-len cg.cg-rel-w)
   in cg

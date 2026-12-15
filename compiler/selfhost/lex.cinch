@@ -251,3 +251,99 @@ lex-module-into ts mod-start mod-end =
     t1 = tok-count ts
     _ = split-decls-loop ts t0 t1 0 (-1)
   in t1 - t0
+
+-- ── Multi-Core `par-for` Parallel Module Lexing & Deterministic Merge ───────
+
+data ParLexCtx = {
+  plc-src: Int,
+  plc-starts: Int,
+  plc-ends: Int,
+  plc-nmods: Int,
+  plc-slabs: Int, -- U64Vec[nmods] of per-module TokSlab pointers
+}
+
+par-lex-worker-loop : ParLexCtx -> Int -> Int -> Int
+par-lex-worker-loop ctx i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get ctx.plc-starts i
+      s1 = u32v-get ctx.plc-ends i
+      lts = tok-slab-new ctx.plc-src
+      _ = lex-module-into lts s0 s1
+      _ = u64v-set ctx.plc-slabs i lts
+    in par-lex-worker-loop ctx (i + 1) n
+
+par-lex-worker : ParTask -> Int
+par-lex-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    nmods = ctx.plc-nmods
+    m0 = (tid * nmods) / nt
+    m1 = ((tid + 1) * nmods) / nt
+  in par-lex-worker-loop ctx m0 m1
+
+merge-decl-spans-rebased : Int -> Int -> Int -> Int -> Int -> Int -> Int
+merge-decl-spans-rebased dst-s dst-e src-s src-e tok-base i =
+  if i >= u32v-len src-s then 0
+  else
+    let
+      _ = u32v-push dst-s (u32v-get src-s i + tok-base)
+      _ = u32v-push dst-e (u32v-get src-e i + tok-base)
+    in merge-decl-spans-rebased dst-s dst-e src-s src-e tok-base (i + 1)
+
+merge-tok-slab-into : TokSlab -> TokSlab -> Int
+merge-tok-slab-into dst src =
+  let
+    tbase = tok-count dst
+    _ = buf-push-buf dst.ts-kind src.ts-kind 0 (buf-len src.ts-kind)
+    _ = buf-push-buf dst.ts-flags src.ts-flags 0 (buf-len src.ts-flags)
+    _ = buf-push-buf dst.ts-col src.ts-col 0 (buf-len src.ts-col)
+    _ = buf-push-buf dst.ts-off src.ts-off 0 (buf-len src.ts-off)
+    _ = buf-push-buf dst.ts-len src.ts-len 0 (buf-len src.ts-len)
+    _ = buf-push-buf dst.ts-hash src.ts-hash 0 (buf-len src.ts-hash)
+    _ = merge-decl-spans-rebased dst.ts-decl-start dst.ts-decl-end src.ts-decl-start src.ts-decl-end tbase 0
+    _ = buf-free src.ts-kind
+    _ = buf-free src.ts-flags
+    _ = buf-free src.ts-col
+    _ = buf-free src.ts-off
+    _ = buf-free src.ts-len
+    _ = buf-free src.ts-hash
+    _ = buf-free src.ts-decl-start
+    _ = buf-free src.ts-decl-end
+  in 0
+
+merge-par-lex-loop : TokSlab -> Int -> Int -> Int -> Int
+merge-par-lex-loop dst slabs i n =
+  if i >= n then 0
+  else
+    let
+      lts = u64v-get slabs i
+      _ = merge-tok-slab-into dst lts
+    in merge-par-lex-loop dst slabs (i + 1) n
+
+lex-all-mods-par : TokSlab -> Int -> Int -> Int -> Int
+lex-all-mods-par ts mod-starts mod-ends n-mods =
+  if n-mods < 4 then
+    par-lex-seq ts mod-starts mod-ends 0 n-mods
+  else
+    let
+      slabs = buf-resize-zero (buf-new (shl-u64 n-mods 3)) (shl-u64 n-mods 3)
+      ctx = ParLexCtx ts.ts-src mod-starts mod-ends n-mods slabs
+      nw = sh-min n-mods 8
+      _ = par-for nw par-lex-worker ctx
+      _ = merge-par-lex-loop ts slabs 0 n-mods
+      _ = buf-free slabs
+    in 0
+
+par-lex-seq : TokSlab -> Int -> Int -> Int -> Int -> Int
+par-lex-seq ts mod-starts mod-ends i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get mod-starts i
+      s1 = u32v-get mod-ends i
+      _ = lex-module-into ts s0 s1
+    in par-lex-seq ts mod-starts mod-ends (i + 1) n

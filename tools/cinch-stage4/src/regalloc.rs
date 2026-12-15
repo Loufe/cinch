@@ -29,6 +29,43 @@ pub const POOL_TO_ARM64: [u8; NUM_ALLOC_REGS] = [
     19, 20, 21, 22, 23, 24, 25, 26, 27, 28, // callee-saved (indices 5..15)
 ];
 
+/// ISA-parameterized physical register pool for `RAGreedy`.
+#[derive(Clone, Copy)]
+pub struct IsaRegPool {
+    pub num_caller: usize,
+    pub num_callee: usize,
+    pub pool_to_phys: [u8; NUM_ALLOC_REGS],
+    /// `2` for ARM64 `stp`/`ldp` pairs, `1` for x86-64 individual `push`/`pop`.
+    pub callee_granularity: usize,
+}
+
+pub const AARCH64_REG_POOL: IsaRegPool = IsaRegPool {
+    num_caller: 5,
+    num_callee: 10,
+    pool_to_phys: POOL_TO_ARM64,
+    callee_granularity: 2,
+};
+
+/// x86-64 SysV AMD64 pool when `arity <= 4` (r8/r9 not incoming args):
+/// caller-saved: r10(10), r8(8), r9(9)
+/// callee-saved: rbx(3), r12(12), r13(13), r14(14), r15(15)
+pub const X86_64_REG_POOL_LE4: IsaRegPool = IsaRegPool {
+    num_caller: 3,
+    num_callee: 5,
+    pool_to_phys: [10, 8, 9, 3, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0],
+    callee_granularity: 1,
+};
+
+/// x86-64 SysV AMD64 pool when `arity > 4` (r8/r9 carry incoming args 4..5):
+/// caller-saved: r10(10)
+/// callee-saved: rbx(3), r12(12), r13(13), r14(14), r15(15)
+pub const X86_64_REG_POOL_GT4: IsaRegPool = IsaRegPool {
+    num_caller: 1,
+    num_callee: 5,
+    pool_to_phys: [10, 3, 12, 13, 14, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    callee_granularity: 1,
+};
+
 /// Allocation outcome for a single virtual register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VRegLoc {
@@ -240,9 +277,34 @@ fn sorted_overlap_range(live: &[(u32, u32, u32)], start: u32, end: u32) -> (usiz
 }
 
 /// Run zero-allocation LLVM `RAGreedy`-style register allocation + stack-slot coloring
-/// into `sc` (`sc.locs`, `sc.used_callee_pair_count`, `sc.num_spill_slots`).
+/// for AArch64 into `sc`.
 pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegAllocScratch) {
+    allocate_greedy_with_pool_in_place(ir, fm, &AARCH64_REG_POOL, sc);
+}
+
+/// Run zero-allocation LLVM `RAGreedy`-style register allocation + stack-slot coloring
+/// for x86-64 SysV AMD64 into `sc` (`sc.used_callee_pair_count` holds exact callee-saved reg count `0..=5`).
+pub fn allocate_greedy_x86_64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegAllocScratch) {
+    let pool = if fm.arity <= 4 {
+        &X86_64_REG_POOL_LE4
+    } else {
+        &X86_64_REG_POOL_GT4
+    };
+    allocate_greedy_with_pool_in_place(ir, fm, pool, sc);
+}
+
+/// ISA-generic LLVM `RAGreedy` register allocator + `StackSlotColoring`.
+pub fn allocate_greedy_with_pool_in_place(
+    ir: &IrSlab,
+    fm: IrFnMeta,
+    pool: &IsaRegPool,
+    sc: &mut RegAllocScratch,
+) {
     let n_vregs = fm.vreg_count as usize;
+    let num_caller = pool.num_caller;
+    let num_callee = pool.num_callee;
+    let num_alloc = num_caller + num_callee;
+    let gran = pool.callee_granularity;
     sc.locs.clear();
     sc.used_callee_pair_count = 0;
     sc.num_spill_slots = 0;
@@ -253,10 +315,10 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
     let inst_start = fm.inst_start as usize;
     let inst_len = fm.inst_len as usize;
 
-    // Ultra-fast O(n_vregs) path for small functions (`n_vregs <= NUM_CALLEE_SAVED`, ~75% of stdlib!):
-    // - If no calls and `n_vregs <= NUM_CALLER_SAVED`: assign directly to caller-saved `x9,x10,x13,x14,x15` (0 prologue!).
-    // - If `n_vregs <= NUM_CALLEE_SAVED`: assign directly to callee-saved `x19..x28` (0 spills, 0 heap ops!).
-    if n_vregs <= NUM_CALLEE_SAVED {
+    // Ultra-fast O(n_vregs) path for small functions (`n_vregs <= num_callee`, ~75% of stdlib!):
+    // - If no calls and `n_vregs <= num_caller`: assign directly to caller-saved regs (0 prologue!).
+    // - If `n_vregs <= num_callee`: assign directly to callee-saved regs (0 spills, 0 heap ops!).
+    if n_vregs <= num_callee {
         let mut any_call = false;
         for i in inst_start..inst_start + inst_len {
             let op = unsafe { *ir.op.get_unchecked(i) };
@@ -272,20 +334,20 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
         if !any_call {
             sc.locs.reserve(n_vregs);
             for v in 0..n_vregs {
-                sc.locs.push(VRegLoc::Reg(POOL_TO_ARM64[v]));
+                sc.locs.push(VRegLoc::Reg(pool.pool_to_phys[v]));
             }
-            if n_vregs > NUM_CALLER_SAVED {
-                let cidx = n_vregs - NUM_CALLER_SAVED - 1;
-                sc.used_callee_pair_count = (cidx / 2) + 1;
+            if n_vregs > num_caller {
+                let cidx = n_vregs - num_caller - 1;
+                sc.used_callee_pair_count = (cidx / gran) + 1;
             }
             return;
         }
-        // Has calls, fits completely inside the 10 callee-saved registers `x19..x28`!
+        // Has calls, fits completely inside callee-saved registers!
         sc.locs.reserve(n_vregs);
         for v in 0..n_vregs {
-            sc.locs.push(VRegLoc::Reg(POOL_TO_ARM64[NUM_CALLER_SAVED + v]));
+            sc.locs.push(VRegLoc::Reg(pool.pool_to_phys[num_caller + v]));
         }
-        sc.used_callee_pair_count = ((n_vregs - 1) / 2) + 1;
+        sc.used_callee_pair_count = ((n_vregs - 1) / gran) + 1;
         return;
     }
 
@@ -446,7 +508,7 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
     }
 
     // Pass 4: LLVM `RAGreedy` priority-queue assignment with O(log K) sorted reg_live + `tryEvict`
-    for r in &mut sc.reg_live {
+    for r in &mut sc.reg_live[..num_alloc] {
         r.clear();
     }
     sc.vreg_pool.clear();
@@ -456,7 +518,7 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
     while let Some(entry) = sc.pq.pop() {
         let v = entry.vreg as usize;
         let iv = sc.ivs[v];
-        let pool_start = if iv.crosses_call { NUM_CALLER_SAVED } else { 0 };
+        let pool_start = if iv.crosses_call { num_caller } else { 0 };
 
         // Step 4a: Copy-coalescing hint (O(log K))
         let mut chosen: Option<(usize, usize)> = None;
@@ -472,7 +534,7 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
 
         // Step 4b: First free register in preferred pool order (O(log K))
         if chosen.is_none() {
-            for p in pool_start..NUM_ALLOC_REGS {
+            for p in pool_start..num_alloc {
                 if let Some(ins) = sorted_reg_fits(&sc.reg_live[p], iv.start, iv.end, iv.hint_vreg) {
                     chosen = Some((p, ins));
                     break;
@@ -489,7 +551,7 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
         // Step 4c: LLVM `tryEvict` using O(log K) contiguous overlap slice
         let mut best_evict: Option<(usize, usize, usize)> = None;
         let mut best_max_w = f32::INFINITY;
-        for p in pool_start..NUM_ALLOC_REGS {
+        for p in pool_start..num_alloc {
             let (lo, hi) = sorted_overlap_range(&sc.reg_live[p], iv.start, iv.end);
             if lo == hi {
                 continue;
@@ -544,9 +606,9 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
         let p = sc.vreg_pool[v];
         if p >= 0 {
             let pu = p as usize;
-            sc.locs[v] = VRegLoc::Reg(POOL_TO_ARM64[pu]);
-            if pu >= NUM_CALLER_SAVED {
-                let cidx = pu - NUM_CALLER_SAVED;
+            sc.locs[v] = VRegLoc::Reg(pool.pool_to_phys[pu]);
+            if pu >= num_caller {
+                let cidx = pu - num_caller;
                 highest_callee_used = Some(highest_callee_used.map_or(cidx, |h| h.max(cidx)));
             }
         }
@@ -584,7 +646,7 @@ pub fn allocate_greedy_aarch64_in_place(ir: &IrSlab, fm: IrFnMeta, sc: &mut RegA
 
     sc.used_callee_pair_count = match highest_callee_used {
         None => 0,
-        Some(cidx) => (cidx / 2) + 1,
+        Some(cidx) => (cidx / gran) + 1,
     };
     sc.num_spill_slots = sc.slot_end.len() as u32;
 }

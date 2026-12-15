@@ -192,6 +192,34 @@ sign-pages-loop img codesig-off h-base slot n-slots =
       _ = crypto-sha256-page img p-start (p-end - p-start) img (h-base + shl-u64 slot 5)
     in sign-pages-loop img codesig-off h-base (slot + 1) n-slots
 
+data ParSignCtx = {
+  psc-img: Int,
+  psc-codesig-off: Int,
+  psc-hbase: Int,
+  psc-nslots: Int,
+}
+
+par-sign-worker : ParTask -> Int
+par-sign-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    ns = ctx.psc-nslots
+    s0 = (tid * ns) / nt
+    s1 = ((tid + 1) * ns) / nt
+  in sign-pages-loop ctx.psc-img ctx.psc-codesig-off ctx.psc-hbase s0 s1
+
+sign-pages-par : Int -> Int -> Int -> Int -> Int
+sign-pages-par img codesig-off h-base n-slots =
+  if n-slots < 32 then
+    sign-pages-loop img codesig-off h-base 0 n-slots
+  else
+    let
+      ctx = ParSignCtx img codesig-off h-base n-slots
+      nw = sh-min (shr-u64 n-slots 2) 8
+    in par-for nw par-sign-worker ctx
+
 -- ── Top-Level Standalone Mach-O Image Builder ───────────────────────────────
 
 build-selfhost-macho : CgState -> Int -> Int
@@ -453,7 +481,7 @@ build-selfhost-macho cg entry-word-off =
     _ = buf-set-u32-be img (cd + 84) 1
     _ = mo-copy-bytes img (cd + cd-ident-off) ident-b 0 ident-len
     _ = buf-free ident-b
-    _ = sign-pages-loop img codesig-off (cd + cd-hash-off) 0 n-slots
+    _ = sign-pages-par img codesig-off (cd + cd-hash-off) n-slots
     _ = buf-free tw
     _ = buf-free fx
   in img
