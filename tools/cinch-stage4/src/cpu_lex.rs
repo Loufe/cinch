@@ -616,6 +616,9 @@ pub fn lex_and_split_cpu(slab: &SourceSlab) -> CpuTokenSlab {
         .map(|g| {
             let s0 = g * slices_per_group;
             let s1 = ((g + 1) * slices_per_group).min(num_slices);
+            if s0 >= s1 {
+                return Vec::new();
+            }
             let mut out = Vec::with_capacity((s1 - s0) * 16);
             for s_idx in s0..s1 {
                 let base = slice_offsets[s_idx] as usize;
