@@ -269,8 +269,13 @@ A module with no `export` declaration exports every declaration it defines. Addi
 | Form | Meaning |
 | --- | --- |
 | `export name` | Exports a local declaration or an unqualified imported name. |
+| `export T (..)` | Exports the type `T` together with its constructors. For a record, that also carries construction, update, record patterns and field access. |
 | `export a/name` | Re-exports one member of an imported or nested module `a`. |
 | `export module a` | Re-exports the entire exported surface of `a`. |
+
+`export T (..)` is the full form for a type; the plain `export T` names only the type. Naming a constructor on its own (`export MkFoo`) still exports that one constructor.
+
+`export Point (..)` in a module that declares `data Point = { x: Int, y: Int }` lets its importer construct `Point { x = 1, y = 2 }`, update it with `Point { ..p, x = 3 }`, match it with a record pattern, and read `p.x`. The plain `export Point` is the abstract form: the importer names the type in signatures and passes values around, and reaches them through the functions the module exports. Today the plain form still grants the full access; it becomes abstract in a later change, so write `(..)` wherever an importer needs it.
 
 Both re-export forms combine cleanly in a single facade:
 

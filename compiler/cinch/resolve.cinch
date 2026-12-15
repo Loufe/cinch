@@ -14,7 +14,7 @@ import text/lex (Span, span-start, span-end)
 import text/scan (string-drop, string-starts-with)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (find-map)
+import data/list (find-map, foldl)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64)
 import algebra/semigroup
@@ -42,7 +42,7 @@ build-scope all-sources m done base earlier checked =
   let indexed = binding-index visible in
   let (surface, export-errors) = case export-items (module-decls m) of
         [] -> (if has-export-declaration (module-decls m) then [] else declared, [])
-        first : rest -> build-exports home all-sources (first : rest) indexed (view-index views) (BindingRows [] hash-map-empty) in
+        first : rest -> build-exports home all-sources (module-decls m) (first : rest) indexed (view-index views) (BindingRows [] hash-map-empty) in
   let lexical = LexicalScope home False visible indexed [] in
   let has-macro = declares-macros (module-decls m) in
   let homes = (home, lexical) : earlier in
@@ -86,7 +86,7 @@ macro-scope-order all-sources ordered done scopes = case ordered of
     let home = m.name in
     let (surface, errors) = (case export-items (module-decls m) of
       [] -> (if has-export-declaration (module-decls m) then [] else declared, [])
-      first : more -> build-exports home all-sources (first : more) (binding-index visible) (view-index views) (BindingRows [] hash-map-empty)) in
+      first : more -> build-exports home all-sources (module-decls m) (first : more) (binding-index visible) (view-index views) (BindingRows [] hash-map-empty)) in
     macro-scope-order all-sources rest (hash-map-insert home (Scoped home surface [] visible) done) (hash-map-insert home visible scopes)
 lookup-macro: MacroNamespaces -> String -> String -> Option (String, String)
 lookup-macro names owner spelling = case macro-site-binding names owner spelling of
@@ -1303,10 +1303,37 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
         (JObj "source_start" (JNum (nat-to-int begin))
           (JObj "source_end" (JNum (nat-to-int finish))
             (JObj "mutation_scope" (surface-json bindings)
-              (JObj "exports" (surface-json (select-phase False surface))
+              (JObj "exports" (export-surface-json (export-exposure declarations) (select-phase False surface))
                 (JObj "declarations" (symbols-json body)
                   (JObj "imports" (strings-json (module-imports name declarations prelude base surface body))
                     (JObj "fixities" (fixity-json (indexed-exported-fixities name available (surface-names surface))) JObjEnd)))))))))) : (source-contexts available all-scopes rest prelude records base)
+
+-- What each exported name was written with. `T (..)` marks the name
+-- full; a plain `export T` marks it abstract. A name absent from the
+-- export list is full: a module with no `export` declaration exports
+-- everything. Phase one only records the spelling; the abstract reading
+-- is enforced later, so both forms still grant today's access. Full wins
+-- over abstract, so repeating a name in two export lists cannot narrow it.
+export-exposure: List Decl -> HashMap String Bool
+export-exposure declarations = case declarations of
+  [] -> hash-map-empty
+  declaration : rest -> case declaration of
+    DExport sp text items -> foldl record-exposure (export-exposure rest) items
+    other -> export-exposure rest
+record-exposure: HashMap String Bool -> ExportItem -> HashMap String Bool
+record-exposure index item = case item of
+  ExportName s parts -> record-exposure-name False index parts
+  ExportFull s parts -> record-exposure-name True index parts
+  ExportModule s name -> index
+record-exposure-name: Bool -> HashMap String Bool -> List String -> HashMap String Bool
+record-exposure-name full index parts = case parts of
+  [] -> index
+  [name] -> hash-map-insert name (full || already-full name index) index
+  first : rest -> record-exposure-name full index rest
+already-full: String -> HashMap String Bool -> Bool
+already-full name index = case hash-map-lookup name index of
+  Some prior -> prior
+  None -> False
 
 source-record-symbols: List Module -> List String
 source-record-symbols modules = case modules of
@@ -1494,6 +1521,19 @@ surface-json bindings = case bindings of
   [] -> JArrEnd
   (Binding name origin symbol) : rest -> JArr
     (JObj "name" (JStr name) (JObj "origin" (JStr origin) (JObj "symbol" (JStr symbol) JObjEnd))) (surface-json rest)
+-- The export rows add the form each name was exported with, which the
+-- interface writer records per type. A name the list does not narrow
+-- (including every name of a module with no `export` declaration) is full.
+export-surface-json: HashMap String Bool -> List Binding -> Json
+export-surface-json exposure bindings = case bindings of
+  [] -> JArrEnd
+  (Binding name origin symbol) : rest -> JArr
+    (JObj "name" (JStr name) (JObj "origin" (JStr origin)
+      (JObj "symbol" (JStr symbol) (JObj "exposure" (JStr (if exported-full name exposure then "full" else "abstract")) JObjEnd)))) (export-surface-json exposure rest)
+exported-full: String -> HashMap String Bool -> Bool
+exported-full name exposure = case hash-map-lookup name exposure of
+  Some full -> full
+  None -> True
 
 symbols-json: List Decl -> Json
 symbols-json ds = case ds of

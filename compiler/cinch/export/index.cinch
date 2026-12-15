@@ -307,11 +307,11 @@ defining-refinement-type interfaces identity = case interfaces of
   first : rest -> case loaded-entry first "type" identity of
     Some row -> if text (field "kind" row) == "refinement" || text (field "kind" row) == "opaque" then Some row else defining-refinement-type rest identity
     None -> defining-refinement-type rest identity
-abstract-type-row: String -> Json -> Json
-abstract-type-row name nominal = JObj "name" (JStr name)
+abstract-type-row: String -> String -> Json -> Json
+abstract-type-row name exposure nominal = JObj "name" (JStr name)
   (JObj "identity" (field "identity" nominal) (JObj "kind" (field "kind" nominal)
     (JObj "params" (field "params" nominal) (JObj "parameters" (field "parameters" nominal)
-      (JObj "ctors" JArrEnd (JObj "fields" JArrEnd (JObj "refinement" (field "refinement" nominal) JObjEnd)))))))
+      (JObj "ctors" JArrEnd (JObj "fields" JArrEnd (JObj "exposure" (JStr exposure) (JObj "refinement" (field "refinement" nominal) JObjEnd))))))))
 -- Interface value arity counts source arrows, dictionaries and hidden
 -- value parameters. Proof arrows remain in this contract even though
 -- executable Core erases their runtime slots.
@@ -531,19 +531,30 @@ type-row typed interfaces share-usage references surface name declaration =
       declarations = elaboration-declarations typed
       constructors = core-data-constructors declaration
       is-cap = is-capability-decl owner declarations
+      exposure = surface-exposure name surface
   in case export-global owner of
     Err error -> Err error
     Ok identity -> case imported-codata-row interfaces identity of
       Some row -> Ok (set-field "name" (JStr name) row)
       None -> case codata-label-contract owner declarations of
-        Some labels -> build-type-row name "codata" is-cap False labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
+        Some labels -> build-type-row name "codata" is-cap False exposure labels (data-nominal declarations declaration) (codata-rows typed interfaces references name owner labels constructors)
         None ->
           let is-share = data-is-structurally-share (elaboration-data typed) share-usage declaration in
           case record-label-contract owner declarations of
-            Some labels -> build-type-row name "record" is-cap is-share labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
-            None -> build-type-row name "data" is-cap is-share JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
-build-type-row: String -> String -> Bool -> Bool -> Json -> Result String Json -> Result String Json -> Result String Json
-build-type-row name kind is-cap is-share labels nominal constructors = case (nominal, constructors) of
+            Some labels -> build-type-row name "record" is-cap is-share exposure labels (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+            None -> build-type-row name "data" is-cap is-share exposure JArrEnd (data-nominal declarations declaration) (constructor-rows typed interfaces references surface 0 constructors)
+-- What the module wrote for this type: `full` for `T (..)` and for a
+-- name the export list does not narrow, `abstract` for a plain `T`. The
+-- rows carry it so a later change can refuse construction, matching and
+-- field reads on an abstract type; nothing reads it yet.
+surface-exposure: String -> Json -> String
+surface-exposure name rows = case rows of
+  JArr row rest -> if name == text (field "name" row) then exposure-spelling (text (field "exposure" row)) else surface-exposure name rest
+  other -> "full"
+exposure-spelling: String -> String
+exposure-spelling spelling = if spelling == "abstract" then "abstract" else "full"
+build-type-row: String -> String -> Bool -> Bool -> String -> Json -> Result String Json -> Result String Json -> Result String Json
+build-type-row name kind is-cap is-share exposure labels nominal constructors = case (nominal, constructors) of
     (Ok nominal, Ok constructors) ->
       let tail = case field "usage" nominal of JArr first rest -> JObj "ownership" nominal JObjEnd; other -> JObjEnd in
       let tail2 = if is-cap then JObj "capability" (JBool True) tail else tail
@@ -551,7 +562,7 @@ build-type-row name kind is-cap is-share labels nominal constructors = case (nom
       in Ok (JObj "name" (JStr name)
       (JObj "identity" (field "identity" nominal) (JObj "kind" (JStr kind)
         (JObj "params" (field "params" nominal) (JObj "parameters" (field "parameters" nominal)
-          (JObj "ctors" constructors (JObj "fields" labels (JObj "refinement" JNull tail3))))))))
+          (JObj "ctors" constructors (JObj "fields" labels (JObj "exposure" (JStr exposure) (JObj "refinement" JNull tail3)))))))))
     (Err error, other) -> Err error
     (other, Err error) -> Err error
 constructor-present: String -> List CoreData -> Bool
