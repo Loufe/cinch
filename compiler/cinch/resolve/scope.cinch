@@ -655,12 +655,18 @@ build-exports home all-sources declarations items visible views acc = case items
     -- constructors of a data type declared here, and for a record its
     -- own constructor (which carries the type's name). Field access
     -- reads the type table rather than the surface, so it needs no row.
+    -- A name that is not a type declaration is refused with the remedy,
+    -- because `(..)` has no constructors to add to it.
     ExportFull s parts -> let name = join-parts parts in case hash-map-lookup name visible of
       None -> case build-exports home all-sources declarations rest visible views acc of
-        (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export"]) <> errors)
-      Some (Binding name home-owner symbol) -> case add-exports s ([Binding (last-part parts) home-owner symbol] <> full-export-constructors (last-part parts) declarations visible) acc of
-        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
-          (surface, more) -> (surface, errors <> more)
+        (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export with `(..)`"]) <> errors)
+      Some (Binding name home-owner symbol) ->
+        if not (type-declaration-name (last-part parts) declarations) then
+          case build-exports home all-sources declarations rest visible views acc of
+            (entries, errors) -> (entries, fail s (cat ["`", name, " (..)` names a value, not a type; write `export ", name, "` to export it, since `(..)` exports a type's constructors"]) <> errors)
+        else case add-exports s ([Binding (last-part parts) home-owner symbol] <> full-export-constructors (last-part parts) declarations visible) acc of
+          (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
+            (surface, more) -> (surface, errors <> more)
     ExportModule s name -> case hash-map-lookup name views of
       None ->
         if referenced (cat [home, "/", name]) all-sources then
@@ -670,6 +676,26 @@ build-exports home all-sources declarations items visible views acc = case items
       Some (View sp path qualifier only selected) -> case add-exports s selected acc of
         (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
           (surface, more) -> (surface, errors <> more)
+
+-- Whether this module declares `name` as a type. `(..)` adds constructors
+-- to a type declaration; a value, a class, or an imported name has none
+-- to add. Constructors themselves are not types either.
+#[diverges]
+type-declaration-name: String -> List Decl -> Bool
+type-declaration-name name declarations = case declarations of
+  [] -> False
+  declaration : rest -> case declaration of
+    DData sp owner params ctors -> owner == name || type-declaration-name name rest
+    DRecord sp owner params fields -> owner == name || type-declaration-name name rest
+    DCodata sp owner params observations -> owner == name || type-declaration-name name rest
+    DOpenData sp owner scope params ctors -> owner == name || type-declaration-name name rest
+    DRefine sp owner params binder predicate -> owner == name || type-declaration-name name rest
+    DOpaque sp owner params kind -> owner == name || type-declaration-name name rest
+    DTypeFamily sp owner params rkind closed eqs -> owner == name || type-declaration-name name rest
+    DDataFamily sp owner params -> owner == name || type-declaration-name name rest
+    DEffect sp owner params ops -> owner == name || type-declaration-name name rest
+    DGeneratedGroup sp owner tag inner -> type-declaration-name name (decls-of inner <> rest)
+    other -> type-declaration-name name rest
 
 -- The constructor bindings `T (..)` adds beside `T`. Only a data
 -- declaration contributes names: a record's constructor is the type's

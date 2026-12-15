@@ -985,12 +985,45 @@ hiding-open toks = case toks of
 -- accepts; the accumulator reverses at the closing parenthesis.
 parse-export: List LToken -> Bytes -> Ps Decl
 parse-export toks src = case toks of
-  t : rest -> case export-items (list-length rest + 1) rest [] of
-    POk items rest1 -> if at-boundary rest1 then
-      POk (DExport (sp-of t) (slice-src src (run-span toks (take-bal rest 0 []))) items) rest1
-      else PBad
-    PBad -> PBad
+  t : rest -> case export-sub-list (take-bal rest 0 []) of
+    -- A sub-list that is not `(..)` belongs to the export item, so it is
+    -- refused by name instead of being read as a plain export of the
+    -- name before the parenthesis.
+    Some (site, message) -> POk (DUnmodeled site message) (drop-toks toks (list-length (take-bal toks 0 [])))
+    None -> case export-items (list-length rest + 1) rest [] of
+      POk items rest1 -> if at-boundary rest1 then
+        POk (DExport (sp-of t) (slice-src src (run-span toks (take-bal rest 0 []))) items) rest1
+        else PBad
+      PBad -> PBad
   [] -> PBad
+
+-- The first `Name (` in an export list whose parenthesis does not open
+-- `(..)`. The `(` shares the name's line, and the name is the token right
+-- before it: `export (<+>)` starts an item with its parenthesis, and
+-- `export B.(+)` separates with a slash, so neither is a sub-list.
+export-sub-list: List LToken -> Option (Span, String)
+export-sub-list toks = export-sub-list-scan None toks
+export-sub-list-scan: Option LToken -> List LToken -> Option (Span, String)
+export-sub-list-scan prev toks = case toks of
+  [] -> None
+  t : rest ->
+    if is-punct-t (lt-token t) "(" then
+      (case prev of
+        Some before -> case export-dots rest of
+          Some after -> export-sub-list-scan (Some t) rest
+          None -> if export-name-t (lt-token before) && same-source-line (sp-of before) (sp-of t) then
+              Some (sp-of t, export-sub-list-refusal)
+            else export-sub-list-scan (Some t) rest
+        None -> export-sub-list-scan (Some t) rest)
+    else export-sub-list-scan (Some t) rest
+export-name-t: Token -> Bool
+export-name-t t = case t of
+  TVar name -> True
+  TCon name -> True
+  TWord name -> True
+  _ -> False
+same-source-line: Span -> Span -> Bool
+same-source-line first second = span-line first == span-line second
 
 #[decreases(fuel)]
 export-items: Nat -> List LToken -> List ExportItem -> Ps (List ExportItem)
@@ -1015,14 +1048,18 @@ export-item toks = case toks of
         -- `T (..)` exports the type with everything that names it: its
         -- constructors, and for a record its field access. The plain
         -- spelling keeps its meaning until the abstract reading lands.
-        paren : more -> if is-punct-t (lt-token paren) "(" then
-          case export-dots more of
-            Some after -> POk (ExportFull (sp-of t) parts) after
-            None -> POk (ExportName (sp-of t) parts) rest1
-          else POk (ExportName (sp-of t) parts) rest1
+        -- Any other sub-list was already refused by `parse-export`.
+        paren : more -> case export-dots more of
+          Some after -> POk (ExportFull (sp-of t) parts) after
+          None -> POk (ExportName (sp-of t) parts) rest1
         [] -> POk (ExportName (sp-of t) parts) rest1
       PBad -> PBad
   [] -> PBad
+
+-- A sub-list that is not `(..)`: `export Pet (Pet)` names the type's
+-- constructors explicitly, which the form does not accept.
+export-sub-list-refusal: String
+export-sub-list-refusal = "an export sub-list is `(..)`, naming the type's constructors implicitly; write `export T/Ctor` to export one constructor"
 
 -- The `..)` that closes a `T (..)` export item. A parenthesized list of
 -- constructors is not a spelling this grammar accepts, so anything else
