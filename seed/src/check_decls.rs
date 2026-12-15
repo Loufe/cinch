@@ -34488,13 +34488,19 @@ impl Checker {
     /// assembled units (relational AOP proposal sections 3-6).
     fn lower_wrap_rows(&mut self) -> Result<()> {
         if self.pending_wrap_rows.is_empty() {
+            self.pending_wrap_orders.clear();
             return Ok(());
         }
         let rows = std::mem::take(&mut self.pending_wrap_rows);
+        let orders = std::mem::take(&mut self.pending_wrap_orders);
         let mut program = Program::from_functions(std::mem::take(&mut self.fns));
         let env = self.build_wrap_env(&program);
         let empty: Vec<crate::pkg::MetaCapability> = Vec::new();
-        let ctx = crate::wrap_fn::WrapCtx { env: &env, granted: &empty };
+        let ctx = crate::wrap_fn::WrapCtx {
+            env: &env,
+            granted: &empty,
+            orders: &orders,
+        };
         let (ordered, diags, warnings) = crate::wrap_fn::validate(&rows, &ctx);
         // `#[no-instrument]` and inline-cannot-intercept warnings are
         // reported, never silent. The check's own diagnostic vector has already been drained into
@@ -55042,6 +55048,63 @@ impl Checker {
                 self.pending_wrap_rows.extend(accepted_rows);
             }
         }
+        if let Some(tid) = engine.registry.id_of("compiler/WrapOrder") {
+            let rows = engine.table_rows_decoded(tid);
+            let owners: Vec<Option<(String, String)>> = (0..rows.len())
+                .map(|rid| {
+                    let (has, rmod, rname, _scoped, _span, _world) =
+                        resolve_row_owner(engine, tid, rid);
+                    if has {
+                        Some((rmod.to_string(), rname.to_string()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let collected =
+                crate::wrap_fn::collect_order_rows(rows, |rid| owners[rid].clone(), fallback_span);
+            if !collected.is_empty() {
+                for ord in collected {
+                    let grants: Vec<crate::pkg::MetaCapability> = scx
+                        .meta_plugins
+                        .iter()
+                        .filter(|g| !ord.rule_module.is_empty() && g.module == ord.rule_module)
+                        .flat_map(|g| g.allow.iter().copied())
+                        .collect();
+                    let same_package = match &ord.target {
+                        Some(tgt) => {
+                            let target_mod = tgt.rsplit_once('.').map(|(m, _)| m).unwrap_or(tgt.as_str());
+                            scx.module_owners
+                                .get(&ord.rule_module)
+                                .zip(scx.module_owners.get(target_mod))
+                                .map(|(a, b)| a == b)
+                                .unwrap_or(true)
+                        }
+                        None => ord.rule_module.is_empty()
+                            || scx
+                                .module_owners
+                                .get(&ord.rule_module)
+                                .map(|pkg| *pkg == scx.root_package)
+                                .unwrap_or(true),
+                    };
+                    if same_package
+                        || grants
+                            .iter()
+                            .any(|c| c.satisfies(crate::pkg::MetaCapability::Wrap))
+                    {
+                        self.pending_wrap_orders.push(ord);
+                    } else {
+                        return Err(Error::at(
+                            ord.span,
+                            format!(
+                                "E-META-CAPABILITY: rule `{}` in `{}` writes a `compiler/WrapOrder` row without the `package.toml` `\"wrap\"` capability",
+                                ord.rule_name, ord.rule_module
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
 
         // 10. compiler/Test -> generated & guard-mutation test rows
         if let Some(tid) = engine.registry.id_of("compiler/Test") {
@@ -56019,6 +56082,7 @@ impl Checker {
                             | "compiler/OptHint"
                             | "compiler/RewriteRule"
                             | "compiler/WrapFn"
+                            | "compiler/WrapOrder"
                             | "compiler/ProofObligation"
                     )
                 })

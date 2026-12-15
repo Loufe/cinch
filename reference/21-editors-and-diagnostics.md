@@ -235,6 +235,8 @@ Errors from custom `meta` rules and `compiler/WrapFn` instrumentation carry stab
 | `E-META-WRAP-FORBIDDEN` | `compiler/WrapFn` targets a forbidden symbol (such as a `#[no-instrument]` function or primitive). |
 | `E-META-WRAP-VERIFIED` | `Around` wrapper targets a verified `machine` or `#[rewrite]` function without `#[allow-wrap]`. |
 | `E-META-WRAP-TYPE` | Wrapper function signature, effect row, or `%1` multiplicity mismatches the wrapped target, or its first parameter cannot hold the row's `static_meta` (`MetaDyn`, or `Symbol` for a `DynSymbol`). |
+| `E-META-WRAP-UNORDERED` | Two `Around` middleware wrappers target the same function without a relative `outer_of` / `inner_of` / `compiler/WrapOrder` ordering edge. |
+| `E-META-WRAP-CYCLE` | Relative wrapper ordering edges (`outer_of`, `inner_of`, `compiler/WrapOrder`) form a cycle. |
 | `E-META-MOCK-IN-PROD` | `MockReplace` wrapper remains active during a non-test `cinch build`. |
 | `W-META-WRAP-INLINED` | Cross-module inlining bypassed a `world` `WrapFn` hook (pass `--preserve-wrap-hooks` or mark exports `#[wrappable]`). |
 

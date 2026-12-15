@@ -215,6 +215,7 @@ pub fn required_capability(
             "mock" => MetaCapability::WrapMock,
             _ => MetaCapability::Wrap,
         }),
+        "compiler/WrapOrder" => Some(MetaCapability::Wrap),
         "compiler/ProofObligation" => Some(MetaCapability::Proofs),
         _ => None,
     }

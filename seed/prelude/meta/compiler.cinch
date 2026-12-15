@@ -322,20 +322,22 @@ module artifact
   binary rel-path content = make "binary" rel-path content
 
 
--- `compiler/WrapFn` rows (design/relational-aop-and-instrumentation-
--- proposal.md section 2): wrap `target` with `wrapper`, at priority 0,
--- not exclusive, woven at package scope, with the target's symbol as the
--- static metadata the wrapper receives first, until the modifiers say
--- otherwise.
+-- `compiler/WrapFn` and `compiler/WrapOrder` rows
+-- (design/relational-aop-and-instrumentation-proposal.md section 2): wrap
+-- `target` with `wrapper`, ordered by relative `outer-of` / `inner-of` DAG
+-- edges (and standalone `wrap/order` facts), not exclusive, woven at package
+-- scope, with the target's symbol as the static metadata the wrapper receives
+-- first, until the modifiers say otherwise.
 module wrap
-  export observe, around, mock, priority, exclusive, scope, (meta)
+  export observe, around, mock, outer-of, inner-of, order, order-on, exclusive, scope, (meta)
 
   make: (site: RuleSite) => Symbol -> Symbol -> Symbol -> CompilerWrapFn
   make mode target wrapper = CompilerWrapFn {
     target = target,
     wrapper = wrapper,
     mode = mode,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol target,
@@ -354,9 +356,31 @@ module wrap
   mock: (site: RuleSite) => Symbol -> Symbol -> CompilerWrapFn
   mock target wrapper = make 'MockReplace target wrapper
 
-  -- Lower priorities run outermost.
-  priority: Int -> CompilerWrapFn -> CompilerWrapFn
-  priority p w = CompilerWrapFn { ..w, priority = p }
+  -- Run this wrapper OUTSIDE `other` (enters before `other`, exits after `other`).
+  outer-of: Symbol -> CompilerWrapFn -> CompilerWrapFn
+  outer-of other w = CompilerWrapFn { ..w, outer_of = append-list w.outer_of [other] }
+
+  -- Run this wrapper INSIDE `other` (enters after `other`, exits before `other`).
+  inner-of: Symbol -> CompilerWrapFn -> CompilerWrapFn
+  inner-of other w = CompilerWrapFn { ..w, inner_of = append-list w.inner_of [other] }
+
+  -- Order `outer` outside `inner` globally across wrapped targets.
+  order: (site: RuleSite) => Symbol -> Symbol -> CompilerWrapOrder
+  order outer inner = CompilerWrapOrder {
+    outer = outer,
+    inner = inner,
+    target = None,
+    span = site.span,
+  }
+
+  -- Order `outer` outside `inner` on one specific `target` (overrides any conflicting global edge).
+  order-on: (site: RuleSite) => Symbol -> Symbol -> Symbol -> CompilerWrapOrder
+  order-on target outer inner = CompilerWrapOrder {
+    outer = outer,
+    inner = inner,
+    target = Some target,
+    span = site.span,
+  }
 
   -- The compile-time constant the wrapper receives first (a span name,
   -- a route, a retry policy). The keyword name is escaped here; a rule

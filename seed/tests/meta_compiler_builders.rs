@@ -390,17 +390,18 @@ main = 0
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `wrap/around` with `wrap/priority` installs the middleware, which
-/// changes the result.
+/// `wrap/around` with `wrap/outer-of` and `wrap/order` installs ordered
+/// middleware without numeric priorities.
 #[test]
 fn wrap_around_is_applied() {
     let src = "\
 import meta/compiler (wrap)
 
-with-bump: Symbol -> (Int -> Int) -> Int -> Int
-with-bump m proceed x = case proceed x of
-  41 -> 42
-  _ -> 0
+with-double: Symbol -> (Int -> Int) -> Int -> Int
+with-double m proceed x = proceed x * 2
+
+with-plus-one: Symbol -> (Int -> Int) -> Int -> Int
+with-plus-one m proceed x = proceed x + 1
 
 compute: Int -> Int
 compute x = x
@@ -408,10 +409,11 @@ compute x = x
 meta rule wrap-compute = do
   f <- package/meta/functions
   guard (f.symbol == 'Main/compute)
-  insert compiler/WrapFn (wrap/around f.symbol 'Main/with-bump |> wrap/priority 20 |> wrap/exclusive)
+  insert compiler/WrapFn (wrap/around f.symbol 'Main/with-plus-one |> wrap/inner-of 'Main/with-double)
+  insert compiler/WrapFn (wrap/around f.symbol 'Main/with-double)
 
 main: Unit -> Int
-main u = compute 41
+main u = compute 20
 ";
     let dir = scratch_dir("wrap");
     std::fs::write(dir.join("Main.cinch"), src).unwrap();
@@ -419,7 +421,8 @@ main u = compute 41
     let build = cinch_cmd(&dir).args(["build", "Main.cinch", "-o", exe.to_str().unwrap()]).output().unwrap();
     assert!(build.status.success(), "build: {}", String::from_utf8_lossy(&build.stderr));
     let run = std::process::Command::new(&exe).output().expect("run");
-    assert_eq!(run.status.code(), Some(42), "the Around wrapper runs");
+    // `with-double` is outer, `with-plus-one` is inner: `(20 + 1) * 2 == 42`
+    assert_eq!(run.status.code(), Some(42), "the ordered Around wrappers run outer-to-inner");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -513,7 +516,7 @@ main = compute 0
     let (_, _, rep) = check_sources_full_report(src, "Main.cinch").expect("the wrap checks");
     let rows = table_rows(&rep, "compiler/WrapFn");
     assert!(
-        rows.iter().any(|row| matches!(row.get(6), Some(cinch::meta_tables::MetaValue::Symbol(s)) if s == "Main/span-name")),
+        rows.iter().any(|row| matches!(row.get(7), Some(cinch::meta_tables::MetaValue::Symbol(s)) if s == "Main/span-name")),
         "static_meta is the value wrap/meta gave: {rows:?}"
     );
 }

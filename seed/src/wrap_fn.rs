@@ -123,11 +123,14 @@ pub struct WrapRow {
     /// The wrapper's fully qualified unit identity.
     pub wrapper: String,
     pub mode: WrapMode,
-    pub priority: i64,
+    /// Wrapper unit identities this row must run OUTSIDE of (`this -> other`).
+    pub outer_of: Vec<String>,
+    /// Wrapper unit identities this row must run INSIDE of (`other -> this`).
+    pub inner_of: Vec<String>,
     pub exclusive: bool,
     pub scope: WrapScope,
     /// The `static_meta` value, canonicalised to its `MetaValue` spelling:
-    /// the last tie-break of the canonical order.
+    /// the last tie-break of the canonical order among commuting observers.
     pub static_meta: String,
     /// The `static_meta` value itself, constant-folded into the generated
     /// wrapper body as the argument the wrapper's first parameter takes.
@@ -148,11 +151,25 @@ pub struct WrapRow {
     pub rule_name: String,
 }
 
+/// One `compiler/WrapOrder` row ordering `outer` outside `inner` globally
+/// (`target == None`) or on a specific unit (`target == Some(unit)`).
+#[derive(Clone, Debug)]
+#[derive(crate::Snap)]
+pub struct WrapOrderRow {
+    pub outer: String,
+    pub inner: String,
+    pub target: Option<String>,
+    pub span: Span,
+    pub rule_module: String,
+    pub rule_name: String,
+}
+
 impl WrapRow {
-    /// The total canonical order of section 5 rule 1:
-    /// `(priority ASC, mode_rank ASC, wrapper_symbol ASC, canonical_meta_hash ASC)`.
-    fn order_key(&self) -> (i64, u8, &str, &str) {
-        (self.priority, self.mode.rank(), self.wrapper.as_str(), self.static_meta.as_str())
+    /// Deterministic tie-break key used to seed canonical topological ordering
+    /// among commuting (`Observe`) wrappers:
+    /// `(mode_rank ASC, wrapper_symbol ASC, canonical_meta_hash ASC)`.
+    fn canonical_tie_key(&self) -> (u8, &str, &str) {
+        (self.mode.rank(), self.wrapper.as_str(), self.static_meta.as_str())
     }
 }
 
@@ -265,17 +282,22 @@ pub fn collect_rows(
         let mode = field("mode", 2)
             .and_then(|v| mode_of_value(&v))
             .unwrap_or(WrapMode::Observe);
-        let priority = field("priority", 3).and_then(|v| int_of_value(&v)).unwrap_or(0);
-        let exclusive = field("exclusive", 4).and_then(|v| bool_of_value(&v)).unwrap_or(false);
-        let scope = field("scope", 5)
+        let outer_of = field("outer_of", 3)
+            .map(|v| symbol_list_of_value(&v))
+            .unwrap_or_default();
+        let inner_of = field("inner_of", 4)
+            .map(|v| symbol_list_of_value(&v))
+            .unwrap_or_default();
+        let exclusive = field("exclusive", 5).and_then(|v| bool_of_value(&v)).unwrap_or(false);
+        let scope = field("scope", 6)
             .and_then(|v| v.as_str_like().and_then(WrapScope::parse))
             .unwrap_or(WrapScope::Package);
         // A row without the column gets the builders' default: the
         // target's own symbol.
         let static_meta_value =
-            field("static_meta", 6).unwrap_or_else(|| MetaValue::Symbol(target.clone()));
+            field("static_meta", 7).unwrap_or_else(|| MetaValue::Symbol(target.clone()));
         let static_meta = meta_spelling(&static_meta_value);
-        let span = field("span", 7)
+        let span = field("span", 8)
             .and_then(|v| match v {
                 MetaValue::Span(l, c) => Some(Span::new(l, c)),
                 _ => None,
@@ -287,7 +309,8 @@ pub fn collect_rows(
             target,
             wrapper,
             mode,
-            priority,
+            outer_of,
+            inner_of,
             exclusive,
             scope,
             static_meta,
@@ -302,21 +325,90 @@ pub fn collect_rows(
     out
 }
 
+/// Read the `compiler/WrapOrder` rows a converged table produced.
+pub fn collect_order_rows(
+    rows: Vec<Vec<crate::meta_tables::MetaValue>>,
+    mut owner: impl FnMut(usize) -> Option<(String, String)>,
+    fallback_span: Span,
+) -> Vec<WrapOrderRow> {
+    use crate::meta_tables::MetaValue;
+    let mut out = Vec::new();
+    for (rid, row) in rows.into_iter().enumerate() {
+        let field = |name: &str, index: usize| -> Option<MetaValue> {
+            if let Some(MetaValue::Record { fields }) = row.first() {
+                return fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            }
+            row.get(index).cloned()
+        };
+        let unit_of = |v: &MetaValue| v.as_str_like().map(crate::meta_tables::global_of_meta_symbol);
+        let Some(outer) = field("outer", 0).and_then(|v| unit_of(&v)) else {
+            continue;
+        };
+        let Some(inner) = field("inner", 1).and_then(|v| unit_of(&v)) else {
+            continue;
+        };
+        let target = field("target", 2).and_then(|v| option_symbol_of_value(&v));
+        let span = field("span", 3)
+            .and_then(|v| match v {
+                MetaValue::Span(l, c) => Some(Span::new(l, c)),
+                _ => None,
+            })
+            .unwrap_or(fallback_span);
+        let (rule_module, rule_name) =
+            owner(rid).unwrap_or_else(|| (String::new(), "<fact>".to_string()));
+        out.push(WrapOrderRow {
+            outer,
+            inner,
+            target,
+            span,
+            rule_module,
+            rule_name,
+        });
+    }
+    out
+}
+
+fn symbol_list_of_value(v: &crate::meta_tables::MetaValue) -> Vec<String> {
+    use crate::meta_tables::MetaValue;
+    let mut out = Vec::new();
+    match v {
+        MetaValue::List(items) | MetaValue::Set(items) => {
+            for item in items {
+                if let Some(s) = item.as_str_like() {
+                    out.push(crate::meta_tables::global_of_meta_symbol(s));
+                }
+            }
+        }
+        MetaValue::Adt { ctor, fields, .. } if ctor == "Cons" && fields.len() == 2 => {
+            if let Some(s) = fields[0].as_str_like() {
+                out.push(crate::meta_tables::global_of_meta_symbol(s));
+            }
+            out.extend(symbol_list_of_value(&fields[1]));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn option_symbol_of_value(v: &crate::meta_tables::MetaValue) -> Option<String> {
+    use crate::meta_tables::MetaValue;
+    match v {
+        MetaValue::Option(Some(inner)) => inner
+            .as_str_like()
+            .map(crate::meta_tables::global_of_meta_symbol),
+        MetaValue::Adt { ctor, fields, .. } if ctor == "Some" && fields.len() == 1 => fields[0]
+            .as_str_like()
+            .map(crate::meta_tables::global_of_meta_symbol),
+        _ => None,
+    }
+}
+
 fn mode_of_value(v: &crate::meta_tables::MetaValue) -> Option<WrapMode> {
     use crate::meta_tables::MetaValue;
     match v {
         MetaValue::Adt { ctor, .. } => WrapMode::parse(ctor),
         MetaValue::String(s) | MetaValue::Symbol(s) => WrapMode::parse(s),
         _ => v.as_str_like().and_then(WrapMode::parse),
-    }
-}
-
-fn int_of_value(v: &crate::meta_tables::MetaValue) -> Option<i64> {
-    use crate::meta_tables::MetaValue;
-    match v {
-        MetaValue::Int(i) => i64::try_from(*i).ok(),
-        MetaValue::Nat(n) => i64::try_from(*n).ok(),
-        _ => None,
     }
 }
 
@@ -569,6 +661,8 @@ pub struct WrapCtx<'a> {
     /// [`validate`] (section 7.1), so they are carried here only for
     /// callers that want to re-check a row.
     pub granted: &'a [crate::pkg::MetaCapability],
+    /// Standalone `compiler/WrapOrder` edges ordering wrappers across or per target.
+    pub orders: &'a [WrapOrderRow],
 }
 
 /// Validate every row and return the diagnostics. Rows that pass are
@@ -771,46 +865,283 @@ pub fn validate(
         accepted.push(WrapRow { meta_param, ..row.clone() });
     }
 
-    // Canonical order and `exclusive` conflicts (section 5 rules 1-2).
+    // Relative DAG order, `exclusive` conflicts, cycle rejection, and
+    // mandatory ordering on non-commuting `Around` pairs (section 5).
     let mut by_target: BTreeMap<&str, Vec<WrapRow>> = BTreeMap::new();
     for row in &accepted {
         by_target.entry(row.target.as_str()).or_default().push(row.clone());
     }
     let mut ordered = Vec::with_capacity(accepted.len());
-    for (target, mut group) in by_target {
-        group.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
-        // Two exclusive rows on one target is the `Const` lattice conflict.
-        // `MockReplace` is exclusive automatically.
-        let exclusive_rows: Vec<&WrapRow> = group
-            .iter()
-            .filter(|r| r.exclusive || r.mode == WrapMode::MockReplace)
-            .collect();
-        if exclusive_rows.len() > 1 {
-            let described: Vec<String> = exclusive_rows
-                .iter()
-                .map(|r| {
-                    format!(
-                        "{} [{}] from rule `{}` in `{}`",
-                        r.wrapper,
-                        r.mode.sink_spelling(),
-                        r.rule_name,
-                        r.rule_module
-                    )
-                })
-                .collect();
-            diags.push(diag(
-                "E-META-CONFLICT",
-                exclusive_rows[1].span,
-                format!(
-                    "two `exclusive` `compiler/WrapFn` rows target `{target}`: {}",
-                    described.join(" and ")
-                ),
-            ));
-            continue;
+    for (target, group) in by_target {
+        match order_target_group(target, group, ctx.orders) {
+            Ok(sorted) => ordered.extend(sorted),
+            Err(group_diags) => diags.extend(group_diags),
         }
-        ordered.extend(group);
     }
     (ordered, diags, warnings)
+}
+
+/// Validate and topologically order all wrappers targeting `target` (`outer -> inner`).
+fn order_target_group(
+    target: &str,
+    mut group: Vec<WrapRow>,
+    orders: &[WrapOrderRow],
+) -> Result<Vec<WrapRow>, Vec<WrapDiagnostic>> {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeSet, BinaryHeap};
+
+    group.sort_by(|a, b| a.canonical_tie_key().cmp(&b.canonical_tie_key()));
+
+    // Two exclusive rows on one target is the `Const` lattice conflict.
+    // `MockReplace` is exclusive automatically.
+    let exclusive_rows: Vec<&WrapRow> = group
+        .iter()
+        .filter(|r| r.exclusive || r.mode == WrapMode::MockReplace)
+        .collect();
+    if exclusive_rows.len() > 1 {
+        let described: Vec<String> = exclusive_rows
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} [{}] from rule `{}` in `{}`",
+                    r.wrapper,
+                    r.mode.sink_spelling(),
+                    r.rule_name,
+                    r.rule_module
+                )
+            })
+            .collect();
+        return Err(vec![diag(
+            "E-META-CONFLICT",
+            exclusive_rows[1].span,
+            format!(
+                "two `exclusive` `compiler/WrapFn` rows target `{target}`: {}",
+                described.join(" and ")
+            ),
+        )]);
+    }
+
+    let n = group.len();
+    if n == 0 {
+        return Ok(group);
+    }
+
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut edge_spans: HashMap<(usize, usize), Span> = HashMap::new();
+    let mut overridden_reverse: HashSet<(usize, usize)> = HashSet::new();
+
+    // 1. Target-specific `compiler/WrapOrder` facts take highest precedence,
+    //    overriding any conflicting global `WrapOrder` or row-default edge.
+    for ord in orders {
+        if ord.target.as_deref() != Some(target) {
+            continue;
+        }
+        for i in 0..n {
+            if group[i].wrapper != ord.outer {
+                continue;
+            }
+            for j in 0..n {
+                if group[j].wrapper != ord.inner {
+                    continue;
+                }
+                adj[i].insert(j);
+                edge_spans.entry((i, j)).or_insert(ord.span);
+                if i != j {
+                    overridden_reverse.insert((j, i));
+                }
+            }
+        }
+    }
+
+    // 2. Row-level `outer_of` (`i -> j`) and `inner_of` (`j -> i`).
+    for i in 0..n {
+        for sym in &group[i].outer_of {
+            for j in 0..n {
+                if &group[j].wrapper == sym && !overridden_reverse.contains(&(i, j)) {
+                    adj[i].insert(j);
+                    edge_spans.entry((i, j)).or_insert(group[i].span);
+                }
+            }
+        }
+        for sym in &group[i].inner_of {
+            for j in 0..n {
+                if &group[j].wrapper == sym && !overridden_reverse.contains(&(j, i)) {
+                    adj[j].insert(i);
+                    edge_spans.entry((j, i)).or_insert(group[i].span);
+                }
+            }
+        }
+    }
+
+    // 3. Global `compiler/WrapOrder` facts (`target == None`).
+    for ord in orders {
+        if ord.target.is_some() {
+            continue;
+        }
+        for i in 0..n {
+            if group[i].wrapper != ord.outer {
+                continue;
+            }
+            for j in 0..n {
+                if group[j].wrapper != ord.inner || overridden_reverse.contains(&(i, j)) {
+                    continue;
+                }
+                adj[i].insert(j);
+                edge_spans.entry((i, j)).or_insert(ord.span);
+            }
+        }
+    }
+
+    // 4. Non-empty transitive reachability (`reach[u][v]` iff `u ->+ v`).
+    let mut reach = vec![vec![false; n]; n];
+    for u in 0..n {
+        for &v in &adj[u] {
+            reach[u][v] = true;
+        }
+    }
+    for k in 0..n {
+        for u in 0..n {
+            if !reach[u][k] {
+                continue;
+            }
+            for v in 0..n {
+                if reach[k][v] {
+                    reach[u][v] = true;
+                }
+            }
+        }
+    }
+
+    // 5. Reject cycles (`E-META-WRAP-CYCLE`), including 1-node self-loops.
+    if let Some(start) = (0..n).find(|&i| reach[i][i]) {
+        let cycle_nodes = find_cycle_from(start, &adj, n);
+        let span = cycle_nodes
+            .windows(2)
+            .find_map(|w| edge_spans.get(&(w[0], w[1])).copied())
+            .unwrap_or(group[start].span);
+        let cycle_names: Vec<&str> = cycle_nodes
+            .iter()
+            .map(|&idx| group[idx].wrapper.as_str())
+            .collect();
+        return Err(vec![diag(
+            "E-META-WRAP-CYCLE",
+            span,
+            format!(
+                "wrapper ordering cycle on `{target}`: {}",
+                cycle_names.join(" -> ")
+            ),
+        )]);
+    }
+
+    // 6. Incremental default `Observe -> Around` tier dominance: add `obs -> ard`
+    //    whenever `ard` is not ordered outside `obs`, updating `reach` after each
+    //    edge so transitive constraints can never induce a cycle.
+    for obs in 0..n {
+        if group[obs].mode != WrapMode::Observe {
+            continue;
+        }
+        for ard in 0..n {
+            if group[ard].mode != WrapMode::Around {
+                continue;
+            }
+            if !reach[ard][obs] && !reach[obs][ard] {
+                adj[obs].insert(ard);
+                let preds: Vec<usize> = (0..n).filter(|&u| u == obs || reach[u][obs]).collect();
+                let succs: Vec<usize> = (0..n).filter(|&v| v == ard || reach[ard][v]).collect();
+                for u in preds {
+                    for &v in &succs {
+                        reach[u][v] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Non-commuting `Around` wrappers MUST be ordered (`E-META-WRAP-UNORDERED`).
+    let mut unordered_diags = Vec::new();
+    for i in 0..n {
+        if group[i].mode != WrapMode::Around {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if group[j].mode != WrapMode::Around {
+                continue;
+            }
+            if !reach[i][j] && !reach[j][i] {
+                unordered_diags.push(diag(
+                    "E-META-WRAP-UNORDERED",
+                    group[j].span,
+                    format!(
+                        "two behavioral `Around` wrappers target `{target}` (`{}` and `{}`) with no relative ordering path between them; order them explicitly with `wrap/outer-of`, `wrap/inner-of`, or `compiler/WrapOrder`",
+                        group[i].wrapper, group[j].wrapper
+                    ),
+                ));
+            }
+        }
+    }
+    if !unordered_diags.is_empty() {
+        return Err(unordered_diags);
+    }
+
+    // 8. Deterministic topological sort (Kahn's algorithm breaking ties among
+    //    commuting `Observe` wrappers by initial canonical index).
+    let mut in_deg = vec![0usize; n];
+    for u in 0..n {
+        for &v in &adj[u] {
+            in_deg[v] += 1;
+        }
+    }
+    let mut ready: BinaryHeap<Reverse<usize>> = (0..n)
+        .filter(|&i| in_deg[i] == 0)
+        .map(Reverse)
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    while let Some(Reverse(u)) = ready.pop() {
+        out.push(group[u].clone());
+        for &v in &adj[u] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_cycle_from(start: usize, adj: &[std::collections::BTreeSet<usize>], n: usize) -> Vec<usize> {
+    use std::collections::VecDeque;
+    if adj[start].contains(&start) {
+        return vec![start, start];
+    }
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut q: VecDeque<usize> = VecDeque::new();
+    for &next in &adj[start] {
+        parent[next] = Some(start);
+        q.push_back(next);
+    }
+    while let Some(u) = q.pop_front() {
+        for &v in &adj[u] {
+            if v == start {
+                let mut path = vec![start, u];
+                let mut cur = u;
+                while let Some(p) = parent[cur] {
+                    if p == start {
+                        path.push(start);
+                        break;
+                    }
+                    path.push(p);
+                    cur = p;
+                }
+                path.reverse();
+                return path;
+            }
+            if parent[v].is_none() {
+                parent[v] = Some(u);
+                q.push_back(v);
+            }
+        }
+    }
+    vec![start, start]
 }
 
 /// How the wrapper receives the row's static metadata (proposal section 3:
@@ -1219,19 +1550,41 @@ pub fn lower_package_wraps(
             repr: original.repr.clone(),
         };
 
-        // Compose the chain innermost-out. The innermost call is
-        // `target$inner`; each wrapper wraps the previous stage.
-        let mut current = Core::Global(inner_id.clone(), Vec::new());
-        // Build arguments from the target's own parameters (locals 0..n).
+        // Compose the chain innermost-out. The innermost unit is
+        // `target$inner`; each intermediate stage gets its own lifted unit
+        // `target$wrap$<k>` so `next` passed to `Around` (`proceed`) or
+        // `Observe` is always a first-class unit symbol rather than an
+        // already-applied expression.
+        let mut prev_stage_id = inner_id.clone();
         let args: Vec<Core> = (0..original.params.len()).map(|i| Core::Var(crate::core::LocalId(i))).collect();
         // A fresh binder for the observer hook's unit result. Parameter
         // locals are `0..arity`; the body's own locals start above them,
         // and the checker's bodies already used those ids, so a high id is
         // free in every body this pass rewrites.
         let mut hook_local = max_local_in(program) + 1;
-        for row in chain.iter().rev() {
-            current = compose_stage(row, &current, &args, crate::core::LocalId(hook_local));
+        let mut stage_fns: Vec<FnDef> = Vec::new();
+        let total_stages = chain.len();
+        let mut outer_body = Core::App(Box::new(Core::Global(prev_stage_id.clone(), Vec::new())), args.clone());
+        for (rev_idx, row) in chain.iter().rev().enumerate() {
+            let next_ref = Core::Global(prev_stage_id.clone(), Vec::new());
+            let stage_body = compose_stage(row, &next_ref, &args, crate::core::LocalId(hook_local));
             hook_local += 1;
+            if rev_idx + 1 == total_stages {
+                outer_body = stage_body;
+            } else {
+                let stage_id = GlobalId(format!("{target}$wrap${rev_idx}").into());
+                stage_fns.push(FnDef {
+                    id: stage_id.clone(),
+                    params: original.params.clone(),
+                    body: stage_body,
+                    prim: None,
+                    ctor: original.ctor,
+                    hints: original.hints.clone(),
+                    meta: wrapper_meta(&original.meta),
+                    repr: original.repr.clone(),
+                });
+                prev_stage_id = stage_id;
+            }
         }
         let _ = env;
 
@@ -1241,7 +1594,7 @@ pub fn lower_package_wraps(
         let wrapper = FnDef {
             id: GlobalId(target.clone().into()),
             params: original.params.clone(),
-            body: current,
+            body: outer_body,
             prim: None,
             ctor: original.ctor,
             hints: original.hints.clone(),
@@ -1249,10 +1602,16 @@ pub fn lower_package_wraps(
             repr: original.repr.clone(),
         };
         program.fns[tidx] = wrapper;
-        // Append `target$inner` after the target so the unit order stays
-        // deterministic (the target keeps its slot; callers are unchanged).
+        // Append `target$inner` and any intermediate `target$wrap$<k>` units
+        // after the target so the unit order stays deterministic (the target
+        // keeps its slot; callers are unchanged).
         program.fns.push(inner_fn);
         index.insert(inner_id.0.to_string(), program.fns.len() - 1);
+        for sf in stage_fns {
+            let sid = sf.id.0.to_string();
+            program.fns.push(sf);
+            index.insert(sid, program.fns.len() - 1);
+        }
         outcome.wrapped_targets.push(target.clone());
         outcome.chains.insert(target.clone(), chain.clone());
     }
@@ -1643,12 +2002,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_order_is_total() {
-        let row = |wrapper: &str, priority: i64, mode: WrapMode| WrapRow {
+    fn relative_dag_orders_observe_outside_around_and_rejects_unordered_around_or_cycles() {
+        let row = |wrapper: &str, mode: WrapMode, outer_of: &[&str], inner_of: &[&str]| WrapRow {
             target: "M.t".into(),
             wrapper: wrapper.into(),
             mode,
-            priority,
+            outer_of: outer_of.iter().map(|s| (*s).to_string()).collect(),
+            inner_of: inner_of.iter().map(|s| (*s).to_string()).collect(),
             exclusive: false,
             scope: WrapScope::Package,
             static_meta: String::new(),
@@ -1659,15 +2019,78 @@ mod tests {
             rule_module: "m".into(),
             rule_name: "r".into(),
         };
-        let mut rows = vec![
-            row("M.b", 20, WrapMode::Around),
-            row("M.a", 10, WrapMode::Observe),
-            row("M.c", 10, WrapMode::Around),
-        ];
-        rows.sort_by(|a, b| a.order_key().cmp(&b.order_key()));
-        let names: Vec<&str> = rows.iter().map(|r| r.wrapper.as_str()).collect();
-        // Priority 10: Observe (rank 0) before Around; then the symbol.
-        assert_eq!(names, vec!["M.a", "M.c", "M.b"]);
+
+        // 1. Default Observe -> Around dominance + explicit `outer_of` between two Arounds:
+        let sorted = order_target_group(
+            "M.t",
+            vec![
+                row("M.retry", WrapMode::Around, &[], &[]),
+                row("M.span", WrapMode::Observe, &[], &[]),
+                row("M.auth", WrapMode::Around, &["M.retry"], &[]),
+            ],
+            &[],
+        )
+        .expect("ordered DAG must succeed");
+        let names: Vec<&str> = sorted.iter().map(|r| r.wrapper.as_str()).collect();
+        assert_eq!(names, vec!["M.span", "M.auth", "M.retry"]);
+
+        // 2. Explicit `inner_of` places Observe inside Around (e.g. span per retry attempt):
+        let per_attempt = order_target_group(
+            "M.t",
+            vec![
+                row("M.retry", WrapMode::Around, &[], &[]),
+                row("M.span", WrapMode::Observe, &[], &["M.retry"]),
+            ],
+            &[],
+        )
+        .expect("explicit inner_of on Observe must override default dominance");
+        let names2: Vec<&str> = per_attempt.iter().map(|r| r.wrapper.as_str()).collect();
+        assert_eq!(names2, vec!["M.retry", "M.span"]);
+
+        // 3. Two unordered `Around` wrappers MUST fail with `E-META-WRAP-UNORDERED`
+        //    (never silently sort `cache` outside `security` alphabetically!):
+        let unordered = order_target_group(
+            "M.t",
+            vec![
+                row("M.cache", WrapMode::Around, &[], &[]),
+                row("M.security", WrapMode::Around, &[], &[]),
+            ],
+            &[],
+        )
+        .expect_err("unordered Around pair must be rejected");
+        assert_eq!(unordered[0].code, "E-META-WRAP-UNORDERED");
+
+        // 4. Standalone `WrapOrderRow` resolves two unordered third-party `Around` wrappers:
+        let ordered_ext = order_target_group(
+            "M.t",
+            vec![
+                row("M.cache", WrapMode::Around, &[], &[]),
+                row("M.security", WrapMode::Around, &[], &[]),
+            ],
+            &[WrapOrderRow {
+                outer: "M.security".into(),
+                inner: "M.cache".into(),
+                target: None,
+                span: Span::new(2, 1),
+                rule_module: "m".into(),
+                rule_name: "ord".into(),
+            }],
+        )
+        .expect("WrapOrder fact must resolve Around pair");
+        let names3: Vec<&str> = ordered_ext.iter().map(|r| r.wrapper.as_str()).collect();
+        assert_eq!(names3, vec!["M.security", "M.cache"]);
+
+        // 5. Cycle detection (`E-META-WRAP-CYCLE`):
+        let cycle = order_target_group(
+            "M.t",
+            vec![
+                row("M.a", WrapMode::Around, &["M.b"], &[]),
+                row("M.b", WrapMode::Around, &["M.a"], &[]),
+            ],
+            &[],
+        )
+        .expect_err("cycle must be rejected");
+        assert_eq!(cycle[0].code, "E-META-WRAP-CYCLE");
     }
 
     #[test]

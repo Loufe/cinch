@@ -144,7 +144,8 @@ Build compiler extensions by inserting rows into these built-in sinks, or use he
 | `compiler/Artifact` | `{ rel_path, content: Bytes, format, span }` | Step 4 (`build/artifacts/...`) |
 | `compiler/OptHint` | `{ target, hint: OptHintKind, span }` | Step 3 / Step 4 |
 | `compiler/RewriteRule` | `{ name, lemma, lhs, rhs, side_conditions, direction, cost_delta, target, consumers, span }` | Step 3 / `by simp` |
-| `compiler/WrapFn` | `{ target, wrapper, mode, priority, exclusive, scope, static_meta, span }` | Step 3 / Step 4 |
+| `compiler/WrapFn` | `{ target, wrapper, mode, outer_of, inner_of, exclusive, scope, static_meta, span }` | Step 3 / Step 4 |
+| `compiler/WrapOrder` | `{ outer, inner, target: Option Symbol, span }` | Step 3 / Step 4 |
 | `compiler/ProofObligation` | `{ target, name, prop, tactic, span }` | Step 3 |
 | `compiler/InstanceIndex` | *(Internal)* `Const` coherence lattice for global instance uniqueness | Step 2b / Step 4 |
 
@@ -349,14 +350,13 @@ meta rule trace-db-queries = do
   a <- package/meta/attrs { name = "db-query" }
   insert compiler/WrapFn (
     wrap/observe a.target 'Main/observe-span
-      |> wrap/priority 10
+      |> wrap/outer-of 'Main/with-retry
   )
 
 meta rule retry-rpcs = do
   a <- package/meta/attrs { name = "idempotent-rpc" }
   insert compiler/WrapFn (
     wrap/around a.target 'Main/with-retry
-      |> wrap/priority 20
   )
 
 main: Int

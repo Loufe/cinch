@@ -8479,9 +8479,10 @@ struct Checker {
     /// Modules carrying `#![test-only]`, so a `MockReplace` row written in
     /// one is confined to a test build.
     test_only_modules: HashSet<String>,
-    /// Validated `compiler/WrapFn` rows awaiting the package-scope
-    /// lowering (design/relational-aop-and-instrumentation-proposal.md).
+    /// Validated `compiler/WrapFn` and `compiler/WrapOrder` rows awaiting
+    /// package-scope lowering (design/relational-aop-and-instrumentation-proposal.md).
     pending_wrap_rows: Vec<crate::wrap_fn::WrapRow>,
+    pending_wrap_orders: Vec<crate::wrap_fn::WrapOrderRow>,
     /// Whether this compilation is a test target: `cinch test` or a module
     /// carrying `#![test-only]` (relational AOP proposal section 3).
     wrap_test_build: bool,
@@ -9510,6 +9511,7 @@ impl Checker {
             wrap_constant_time: HashSet::new(),
             test_only_modules: HashSet::new(),
             pending_wrap_rows: Vec::new(),
+            pending_wrap_orders: Vec::new(),
             wrap_test_build: false,
             module_safety: HashMap::new(),
             global_alloc_hooks: Vec::new(),

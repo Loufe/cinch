@@ -130,7 +130,6 @@ meta rule trace-hot-slots = do
   guard (has-attr fn.symbol "wrappable")
   insert compiler/WrapFn (
     wrap/observe fn.symbol 'Main/record-span
-      |> wrap/priority 10
   )
 ```
 

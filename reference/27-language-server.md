@@ -177,7 +177,7 @@ Code lenses surface live compiler outputs (generated implementations, cross-modu
 | `open data` | `14 variants across 6 modules: [peek all]` (jumps to every `extend` site across the package or program). |
 | `machine` | `✓ 1,428 states (uncapped) · 4 invariants · 2 liveness · refines TlsSpec [inspect]` |
 | `meta table` / `meta rule` | `14 rows · 0.3ms: [inspect spreadsheet]` |
-| Wrapped functions (`compiler/WrapFn`) | `-- ⚡ wrapped: otel/span [Observe, p=10] -> resilience/retry [Around, p=20]: [inspect] [why?]` (`[inspect]` shows the folded wrapper; `[why?]` prints its derivation trace). |
+| Wrapped functions (`compiler/WrapFn`) | `-- ⚡ wrapped: otel/span [Observe] -> resilience/retry [Around]: [inspect] [why?]` (`[inspect]` shows the folded wrapper; `[why?]` prints its derivation trace). |
 
 ## `textDocument/completion` and attribute safety
 

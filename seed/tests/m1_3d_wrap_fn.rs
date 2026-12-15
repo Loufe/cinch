@@ -110,7 +110,8 @@ meta rule instrument-compute = do
     target = 'Main/compute,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 10,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol f.symbol,
@@ -252,7 +253,8 @@ meta rule wrap-compute = do
     target = 'Main/compute,
     wrapper = 'Main/with-bump,
     mode = 'Around,
-    priority = 20,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol f.symbol,
@@ -439,7 +441,8 @@ meta rule mock-real-thing = do
     target = 'Main/real-thing,
     wrapper = 'Main/stubbed,
     mode = 'MockReplace,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -517,7 +520,8 @@ meta rule wrap-prim = do
     target = 'Main/bump,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -567,7 +571,8 @@ meta rule wrap-inc = do
     target = 'Main/inc,
     wrapper = 'Main/with-bump,
     mode = 'Around,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -626,7 +631,8 @@ meta rule wrap-compute = do
     target = 'Main/compute,
     wrapper = 'Main/wrong,
     mode = 'Around,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -670,7 +676,8 @@ meta rule wrap-twice = do
     target = 'Main/compute,
     wrapper = 'Main/observe-a,
     mode = 'Observe,
-    priority = 10,
+    outer_of = [],
+    inner_of = [],
     exclusive = True,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -680,7 +687,8 @@ meta rule wrap-twice = do
     target = 'Main/compute,
     wrapper = 'Main/observe-b,
     mode = 'Observe,
-    priority = 20,
+    outer_of = [],
+    inner_of = [],
     exclusive = True,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -717,7 +725,8 @@ meta rule instrument = do
     target = 'Main/compute,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -803,7 +812,8 @@ meta rule wrap-consume = do
     target = 'Main/consume,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -849,7 +859,8 @@ meta rule wrap-consume = do
     target = 'Main/consume,
     wrapper = 'Main/bad,
     mode = 'Around,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -895,7 +906,8 @@ meta rule wrap-compute = do
     target = 'Main/compute,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'Package,
     static_meta = DynSymbol 'Main/span,
@@ -950,7 +962,8 @@ meta rule world-wrap = do
     target = 'Main/compute,
     wrapper = 'Main/observe-span,
     mode = 'Observe,
-    priority = 0,
+    outer_of = [],
+    inner_of = [],
     exclusive = False,
     scope = 'World,
     static_meta = DynSymbol 'Main/span,
@@ -990,6 +1003,68 @@ main u = compute 1
         "expected the structured world-link refusal, got:\n{text}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_unordered_around_wrappers_are_refused_unless_ordered_by_dag_or_wrap_order() {
+    let unordered_src = r#"
+import meta/compiler (wrap)
+
+cache-wrap: Symbol -> (Int -> Int) -> Int -> Int
+cache-wrap m proceed x = proceed x * 2
+
+security-wrap: Symbol -> (Int -> Int) -> Int -> Int
+security-wrap m proceed x = proceed x + 1
+
+compute: Int -> Int
+compute x = x
+
+meta rule attach-both = do
+  insert compiler/WrapFn (wrap/around 'Main/compute 'Main/cache-wrap)
+  insert compiler/WrapFn (wrap/around 'Main/compute 'Main/security-wrap)
+
+main: Unit -> Int
+main u = compute 20
+"#;
+    let dir = project(
+        "unordered_around",
+        unordered_src,
+        base_manifest("acme/unordered-around", r#"[{ "path": "Main.cinch", "name": "Main", "exposed": true }]"#),
+    );
+    let (ok, text) = run_check(&dir);
+    assert!(!ok, "unordered Around pair must be rejected:\n{text}");
+    assert!(
+        text.contains("E-META-WRAP-UNORDERED"),
+        "expected E-META-WRAP-UNORDERED, got:\n{text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Ordering via standalone `compiler/WrapOrder` (`wrap/order`) puts `security-wrap`
+    // outside `cache-wrap` (`(20 * 2) + 1 == 41`), overriding alphabetical symbol order!
+    let ordered_src = format!(
+        "{unordered_src}\nmeta rule order-them = do\n  insert compiler/WrapOrder (wrap/order 'Main/security-wrap 'Main/cache-wrap)\n"
+    );
+    assert_eq!(
+        build_and_run("ordered_around", &ordered_src).expect("ordered build must pass"),
+        Some(41)
+    );
+
+    // Cycle between wrappers must fail with `E-META-WRAP-CYCLE`:
+    let cycle_src = format!(
+        "{ordered_src}\nmeta rule cycle-them = do\n  insert compiler/WrapOrder (wrap/order 'Main/cache-wrap 'Main/security-wrap)\n"
+    );
+    let dir_c = project(
+        "cycle_around",
+        &cycle_src,
+        base_manifest("acme/cycle-around", r#"[{ "path": "Main.cinch", "name": "Main", "exposed": true }]"#),
+    );
+    let (ok_c, text_c) = run_check(&dir_c);
+    assert!(!ok_c, "cyclic WrapOrder must be rejected:\n{text_c}");
+    assert!(
+        text_c.contains("E-META-WRAP-CYCLE"),
+        "expected E-META-WRAP-CYCLE, got:\n{text_c}"
+    );
+    let _ = std::fs::remove_dir_all(&dir_c);
 }
 
 // ---------------------------------------------------------------------------

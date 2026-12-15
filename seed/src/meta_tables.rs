@@ -3779,13 +3779,28 @@ impl TableRegistry {
                 col("target", MetaColType::Symbol, 0, true),
                 col("wrapper", MetaColType::Symbol, 1, true),
                 col("mode", MetaColType::Enum("WrapMode"), 2, false),
-                col("priority", MetaColType::Int, 3, false),
-                col("exclusive", MetaColType::Bool, 4, false),
-                col("scope", MetaColType::Enum("WrapScope"), 5, false),
-                col("static_meta", MetaColType::MetaDyn, 6, false),
-                col("span", MetaColType::Span, 7, false),
+                col("outer_of", MetaColType::List(Box::new(MetaColType::Symbol)), 3, false),
+                col("inner_of", MetaColType::List(Box::new(MetaColType::Symbol)), 4, false),
+                col("exclusive", MetaColType::Bool, 5, false),
+                col("scope", MetaColType::Enum("WrapScope"), 6, false),
+                col("static_meta", MetaColType::MetaDyn, 7, false),
+                col("span", MetaColType::Span, 8, false),
             ],
             &["target", "wrapper"],
+            false,
+        );
+        add_set(
+            &mut r,
+            "compiler/WrapOrder",
+            TableStep::Step3CoreLint,
+            PopulationMode::WritableSink(MetaCapability::Wrap),
+            vec![
+                col("outer", MetaColType::Symbol, 0, true),
+                col("inner", MetaColType::Symbol, 1, true),
+                col("target", MetaColType::Option(Box::new(MetaColType::Symbol)), 2, true),
+                col("span", MetaColType::Span, 3, false),
+            ],
+            &["outer", "inner", "target"],
             false,
         );
         add_set(
@@ -4158,6 +4173,7 @@ mod tests {
             "compiler/OptHint",
             "compiler/RewriteRule",
             "compiler/WrapFn",
+            "compiler/WrapOrder",
             "compiler/ProofObligation",
         ] {
             assert!(reg.lookup(required).is_some(), "missing built-in table `{required}`");
