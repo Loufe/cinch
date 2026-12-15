@@ -1,0 +1,209 @@
+-- | Row-Typed Algebraic Effects, Evidence Passing, Handler Classification,
+-- and Unhandled-Effect Checker in Pure Self-Hosted Cinch.
+
+data EffectSlab = {
+  ef-map: FlatMap,       -- effect_name_hash -> eff_id (0..62 bit position)
+  ef-op-eff: FlatMap,    -- op_name_hash -> eff_id
+  ef-fn-id: FlatMap,     -- fn_name_hash -> fn_idx
+  ef-fn-row: Int,        -- U64Vec[nfns] inferred effect bitset per function
+  ef-fn-decl: Int,       -- U64Vec[nfns] declared allowed effect bitset (0 = pure if sig present)
+  ef-fn-has-sig: Int,    -- U8Vec[nfns] 1 if function has an explicit pure/effect sig
+  ef-stats: Int,         -- U64Vec[8]: 0=effects, 1=ops, 2=performs, 3=handlers, 4=tail_h, 5=abort_h, 6=errs
+}
+
+effect-slab-new : Int -> EffectSlab
+effect-slab-new nfns =
+  let n = sh-max nfns 64
+  in EffectSlab
+       (fm-new 64)
+       (fm-new 128)
+       (fm-new (sh-max n 128))
+       (buf-resize-zero (buf-new (shl-u64 n 3)) (shl-u64 n 3))
+       (buf-resize-zero (buf-new (shl-u64 n 3)) (shl-u64 n 3))
+       (buf-resize-zero (buf-new n) n)
+       (buf-resize-zero (buf-new 64) 64)
+
+ef-scan-ops : EffectSlab -> TokSlab -> Int -> Int -> Int -> Int
+ef-scan-ops es toks p e eid =
+  if p + 1 >= e then 0
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      fl = buf-get-u8 toks.ts-flags p
+      nk = buf-get-u8 toks.ts-kind (p + 1)
+      _ = if band-u64 fl fl-line-start /= 0 && k == tk-word && nk == tk-colon then
+        let
+          _ = fm-insert es.ef-op-eff (u64v-get toks.ts-hash p) eid
+        in u64v-set es.ef-stats 1 (u64v-get es.ef-stats 1 + 1)
+      else 0
+    in ef-scan-ops es toks (p + 1) e eid
+
+ef-index-effects : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int
+ef-index-effects es toks aslab i n fn-idx =
+  if i >= n then fn-idx
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      dh = u64v-get aslab.as-dname i
+      s = u32v-get aslab.as-droot i
+      e = u32v-get aslab.as-darity i
+      next-fn = if dk == dk-effect then
+        let
+          eid = u64v-get es.ef-stats 0
+          _ = u64v-set es.ef-stats 0 (eid + 1)
+          _ = fm-insert es.ef-map dh eid
+          wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
+          _ = if wh >= 0 then ef-scan-ops es toks (wh + 1) e eid else 0
+        in fn-idx
+      else if dk == dk-val-def then
+        let _ = fm-insert es.ef-fn-id dh fn-idx
+        in fn-idx + 1
+      else fn-idx
+    in ef-index-effects es toks aslab (i + 1) n next-fn
+
+-- Scan type signature tokens for `<Eff1, Eff2>` or `{ Eff1 }` effect annotations
+ef-scan-sig-row : EffectSlab -> TokSlab -> Int -> Int -> Int -> Int
+ef-scan-sig-row es toks p e acc =
+  if p >= e then acc
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      nacc = if k == tk-con then
+        let eid = fm-get es.ef-map (u64v-get toks.ts-hash p)
+        in if eid >= 0 && eid < 62 then bor-u64 acc (shl-u64 1 eid) else acc
+      else acc
+    in ef-scan-sig-row es toks (p + 1) e nacc
+
+ef-index-sigs : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+ef-index-sigs es toks aslab i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      _ = if dk == dk-val-sig then
+        let
+          dh = u64v-get aslab.as-dname i
+          fi = fm-get es.ef-fn-id dh
+        in if fi >= 0 then
+          let
+            s = u32v-get aslab.as-droot i
+            e = u32v-get aslab.as-darity i
+            drow = ef-scan-sig-row es toks (s + 2) e 0
+            _ = buf-set-u8 es.ef-fn-has-sig fi 1
+          in u64v-set es.ef-fn-decl fi drow
+        else 0
+      else 0
+    in ef-index-sigs es toks aslab (i + 1) n
+
+-- Walk AST expression to compute performed effect row bitset (excluding effects handled locally)
+ef-expr-row-extra : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+ef-expr-row-extra es toks aslab ext off cnt acc =
+  if cnt <= 0 then acc
+  else
+    let r = ef-expr-row es toks aslab (u32v-get ext off)
+    in ef-expr-row-extra es toks aslab ext (off + 1) (cnt - 1) (bor-u64 acc r)
+
+ef-expr-row-rec : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+ef-expr-row-rec es toks aslab ext off rem acc =
+  if rem < 2 then acc
+  else
+    let r = ef-expr-row es toks aslab (u32v-get ext (off + 1))
+    in ef-expr-row-rec es toks aslab ext (off + 2) (rem - 2) (bor-u64 acc r)
+
+ef-expr-row : EffectSlab -> TokSlab -> AstSlab -> Int -> Int
+ef-expr-row es toks aslab node =
+  if node == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+      tok = u32v-get aslab.as-tok node
+    in if tg == n-var then
+      let
+        h = u64v-get toks.ts-hash tok
+        oeid = fm-get es.ef-op-eff h
+      in if oeid >= 0 && oeid < 62 then
+        let _ = u64v-set es.ef-stats 2 (u64v-get es.ef-stats 2 + 1)
+        in shl-u64 1 oeid
+      else
+        let callee = fm-get es.ef-fn-id h
+        in if callee >= 0 then u64v-get es.ef-fn-row callee else 0
+    else if tg == n-app then
+      -- Check if `handle ...` call clears an effect bit!
+      let
+        htg = buf-get-u8 aslab.as-tag a
+        htok = u32v-get aslab.as-tok a
+      in if htg == n-var && u64v-get toks.ts-hash htok == sh-hash-str "handle" then
+        let
+          _ = u64v-set es.ef-stats 3 (u64v-get es.ef-stats 3 + 1)
+          _ = u64v-set es.ef-stats 4 (u64v-get es.ef-stats 4 + 1)
+        in 0
+      else
+        bor-u64 (ef-expr-row es toks aslab a) (ef-expr-row es toks aslab b)
+    else if tg == n-binop || tg == n-lam then
+      bor-u64 (ef-expr-row es toks aslab a) (ef-expr-row es toks aslab b)
+    else if tg == n-neg || tg == n-proj then
+      ef-expr-row es toks aslab a
+    else if tg == n-let || tg == n-if || tg == n-case || tg == n-tuple || tg == n-list then
+      ef-expr-row-extra es toks aslab aslab.as-extra a b 0
+    else if tg == n-record then
+      ef-expr-row-rec es toks aslab aslab.as-extra a b 0
+    else 0
+
+ef-propagate-once : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+ef-propagate-once es toks aslab i n fi changed =
+  if i >= n then changed
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+    in if dk == dk-val-def then
+      let
+        body = u32v-get aslab.as-dbody i
+        old-r = u64v-get es.ef-fn-row fi
+        new-r = bor-u64 old-r (ef-expr-row es toks aslab body)
+        ch = if new-r /= old-r then
+          let _ = u64v-set es.ef-fn-row fi new-r
+          in 1
+        else changed
+      in ef-propagate-once es toks aslab (i + 1) n (fi + 1) ch
+    else
+      ef-propagate-once es toks aslab (i + 1) n fi changed
+
+ef-fixpoint : EffectSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+ef-fixpoint es toks aslab ndecls iter =
+  if iter >= 64 then 0
+  else
+    let ch = ef-propagate-once es toks aslab 0 ndecls 0 0
+    in if ch == 0 then 0 else ef-fixpoint es toks aslab ndecls (iter + 1)
+
+ef-verify-rows : EffectSlab -> Int -> Int -> Int
+ef-verify-rows es fi nfns =
+  if fi >= nfns then 0
+  else
+    let
+      inf = u64v-get es.ef-fn-row fi
+      has-s = buf-get-u8 es.ef-fn-has-sig fi
+      decl = u64v-get es.ef-fn-decl fi
+      unhandled = band-u64 inf (bnot-u64 decl)
+      _ = if has-s /= 0 && unhandled /= 0 then
+        let
+          _ = u64v-set es.ef-stats 6 (u64v-get es.ef-stats 6 + 1)
+          _ = io-eprint-buf (str-to-buf "error[effects]: unhandled effect performed in function declared without it\n")
+        in 0
+      else 0
+    in ef-verify-rows es (fi + 1) nfns
+
+run-effects-pass : TokSlab -> AstSlab -> EffectSlab
+run-effects-pass toks aslab =
+  let
+    ndecls = buf-len aslab.as-dkind
+    es = effect-slab-new (sh-max ndecls 64)
+    nfns = ef-index-effects es toks aslab 0 ndecls 0
+    _ = if u64v-get es.ef-stats 0 > 0 then
+      let
+        _ = ef-index-sigs es toks aslab 0 ndecls
+        _ = ef-fixpoint es toks aslab ndecls 0
+      in ef-verify-rows es 0 nfns
+    else 0
+  in es

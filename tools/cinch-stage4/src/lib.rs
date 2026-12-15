@@ -975,20 +975,19 @@ main =
         let s3_path = tmp_dir.join("cinch-s3");
 
         // Stage 0 -> Stage 1 (Rust Stage 4 RAGreedy compiles pure-Cinch compiler/selfhost -> S1)
-        let mod_order = [
-            "rt.cinch",
-            "lex.cinch",
-            "ast.cinch",
-            "arm64.cinch",
-            "regalloc.cinch",
-            "codegen.cinch",
-            "macho.cinch",
-            "main.cinch",
-        ];
-        let mod_paths: Vec<(String, std::path::PathBuf)> = mod_order
-            .iter()
-            .map(|m| (m.trim_end_matches(".cinch").to_owned(), selfhost_dir.join(m)))
+        let manifest = std::fs::read_to_string(selfhost_dir.join("package.toml"))
+            .expect("read compiler/selfhost/package.toml");
+        let mod_paths: Vec<(String, std::path::PathBuf)> = manifest
+            .lines()
+            .filter_map(|line| {
+                let idx = line.find("path = \"")?;
+                let rest = &line[idx + 8..];
+                let end = rest.find('"')?;
+                let rel = &rest[..end];
+                Some((rel.trim_end_matches(".cinch").to_owned(), selfhost_dir.join(rel)))
+            })
             .collect();
+        assert!(mod_paths.len() >= 17, "expected >= 17 selfhost modules in package.toml");
         let s = slab::ingest_source_slab_with_slice_size(&mod_paths, slab::CPU_SLICE_BYTES)
             .expect("ingest selfhost");
         let t = cpu_lex::lex_and_split_cpu(&s);
@@ -1143,6 +1142,118 @@ main =
             lines,
             vec!["55", "500000500000", "150", "123", "42", "3205920954", "3"]
         );
+
+        // Verify pure-Cinch S3 full-language & formal verification parity (positive + .cpk + negative mutations)!
+        let verified_ok_src = "\
+data Color = Red | Green | Blue
+signature Eq a where
+  eq-val : a -> a -> Bool
+instance Eq Int where
+  eq-val x y = x == y
+signature Conv a b | a -> b where
+  conv : a -> b
+instance Conv Int Bool where
+  conv x = x /= 0
+effect Log where
+  log-msg : Int -> Int
+#[fip]
+fast-add : Int -> Int -> Int
+fast-add x y = (x + 0) + (y * 1)
+#[decreases(n)]
+count-down : Int -> Int
+count-down n = if n <= 0 then 0 else count-down (n - 1)
+double-u4 : Int -> Int
+double-u4 x = x + x
+proof double-even : (x: U4) -> (double-u4 x) % 2 == 0 by bv_decide
+m-init : Int
+m-init = 0
+m-inc : Int -> Int
+m-inc s = if s < 5 then s + 1 else s
+m-inv : Int -> Bool
+m-inv s = s >= 0 && s <= 5
+machine Counter where
+  init = m-init
+  action = m-inc
+  invariant = m-inv
+color-code : Color -> Int
+color-code c = case c of
+  Red -> 1
+  Green -> 2
+  Blue -> 3
+main : Int
+main = if fast-add 20 22 == 42 && count-down 10 == 0 && color-code Blue == 3 then 0 else 1
+";
+        let vok_path = tmp_dir.join("verified_ok.cinch");
+        let vok_bin = tmp_dir.join("verified_ok_bin");
+        let vok_cpk = tmp_dir.join("verified_ok.cpk");
+        std::fs::write(&vok_path, verified_ok_src).unwrap();
+        let out_vok = std::process::Command::new(&s3_path)
+            .args([
+                "build",
+                vok_path.to_str().unwrap(),
+                "-o",
+                vok_bin.to_str().unwrap(),
+                "--emit-cpk",
+                vok_cpk.to_str().unwrap(),
+            ])
+            .output()
+            .expect("S3 compile verified_ok");
+        assert!(
+            out_vok.status.success(),
+            "S3 should accept valid verified program: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_vok.stdout),
+            String::from_utf8_lossy(&out_vok.stderr)
+        );
+        let cpk_bytes = std::fs::read(&vok_cpk).expect("read emitted CINCHPK1 .cpk");
+        assert!(cpk_bytes.starts_with(b"CINCHPK1"), "CPK magic mismatch");
+        assert!(cpk_bytes.len() >= 64, "CPK too small");
+        let run_vok = std::process::Command::new(&vok_bin).output().expect("exec verified_ok");
+        assert!(run_vok.status.success(), "verified_ok execution failed");
+
+        // Negative mutation tests: EVERY broken invariant MUST be rejected by S3!
+        let neg_cases: &[(&str, &str)] = &[
+            (
+                "neg_coherence",
+                "signature S a where\n  f : a -> Int\ninstance S Int where\n  f x = x\ninstance S Int where\n  f x = x + 1\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_fundep",
+                "signature C a b | a -> b where\n  g : a -> b\ninstance C Int Bool where\n  g x = True\ninstance C Int Char where\n  g x = 'a'\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_effect",
+                "effect Fail where\n  boom : Int -> Int\npure-fn : Int -> Int\npure-fn x = boom x\nmain : Int\nmain = pure-fn 1\n",
+            ),
+            (
+                "neg_match",
+                "data Three = A | B | C\nf : Three -> Int\nf x = case x of\n  A -> 1\n  B -> 2\nmain : Int\nmain = f A\n",
+            ),
+            (
+                "neg_fip_alloc",
+                "data Box = { bx: Int }\n#[fip]\nbad-fip : Int -> Box\nbad-fip x = Box { bx = x }\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_bv_decide",
+                "proof false-bv : (x: U4) -> x + 1 == x by bv_decide\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_machine",
+                "m-init : Int\nm-init = 0\nm-bad-step : Int -> Int\nm-bad-step s = if s < 10 then s + 1 else s\nm-inv : Int -> Bool\nm-inv s = s <= 5\nmachine Broken where\n  init = m-init\n  action = m-bad-step\n  invariant = m-inv\nmain : Int\nmain = 0\n",
+            ),
+        ];
+        for (name, src) in neg_cases {
+            let np = tmp_dir.join(format!("{name}.cinch"));
+            let nb = tmp_dir.join(format!("{name}_bin"));
+            std::fs::write(&np, src).unwrap();
+            let o = std::process::Command::new(&s3_path)
+                .args(["build", np.to_str().unwrap(), "-o", nb.to_str().unwrap()])
+                .output()
+                .expect("S3 negative mutation run");
+            assert!(
+                !o.status.success(),
+                "S3 MUST reject negative mutation `{name}`, but it succeeded!"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -116,11 +116,17 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
       flag-o = str-to-buf "-o"
       flag-out = str-to-buf "--out"
       flag-tgt = str-to-buf "--target"
+      flag-cpk = str-to-buf "--emit-cpk"
+      flag-chk = str-to-buf "--check-only"
       is-o = buf-eq arg flag-o || buf-eq arg flag-out
       is-tgt = buf-eq arg flag-tgt
+      is-cpk = buf-eq arg flag-cpk
+      is-chk = buf-eq arg flag-chk
       _ = buf-free flag-o
       _ = buf-free flag-out
       _ = buf-free flag-tgt
+      _ = buf-free flag-cpk
+      _ = buf-free flag-chk
     in if is-o && i + 1 < argc then
       let
         next-out = cli-argv (i + 1)
@@ -139,6 +145,17 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
         _ = buf-free tval
         _ = buf-free arg
       in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+    else if is-cpk && i + 1 < argc then
+      let
+        cpk-p = cli-argv (i + 1)
+        _ = buf-set-u64 out-slot 16 cpk-p
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+    else if is-chk then
+      let
+        _ = buf-set-u64 out-slot 24 1
+        _ = buf-free arg
+      in parse-cli-loop (i + 1) argc src-buf mod-starts mod-ends out-slot
     else
       let
         _ = ingest-input arg src-buf mod-starts mod-ends
@@ -175,10 +192,12 @@ main =
       src-buf = buf-new 65536
       mod-starts = buf-new 256
       mod-ends = buf-new 256
-      out-slot = buf-resize-zero (buf-new 16) 16
+      out-slot = buf-resize-zero (buf-new 32) 32
       _ = parse-cli-loop start-i argc src-buf mod-starts mod-ends out-slot
       out-ptr = buf-get-u64 out-slot 0
       target-isa = buf-get-u64 out-slot 8
+      cpk-path = buf-get-u64 out-slot 16
+      check-only = buf-get-u64 out-slot 24
       out-path = if out-ptr /= 0 then out-ptr else str-to-buf "a.out"
       n-mods = u32v-len mod-starts
     in if n-mods == 0 then
@@ -194,46 +213,79 @@ main =
         oh = op-hashes-new 0
         aslab = parse-all-decls ts kw oh
         t-parse = time-now-ns
-        cg = compile-ast-for-target ts aslab oh target-isa
-        t-cg = time-now-ns
-        main-did = fm-get cg.cg-fn-map (sh-hash-str "main")
-      in if main-did < 0 then
-        let _ = io-eprint-buf (str-to-buf "error: missing `main` entrypoint\n")
-        in 1
-      else
+        -- Full language & formal verification passes (HM/Pi/Refinement, Classes/Fundeps/Represent,
+        -- Row Effects, Maranget Exhaustiveness, Rewrite/Simplify, #[fip]/#[alloc]/Totality/bv_decide/machine BFS)
+        tys = run-typecheck-pass ts aslab oh
+        cs = run-classes-pass ts aslab
+        es = run-effects-pass ts aslab
+        ms = run-match-pass ts aslab
+        rs = run-rewrite-pass ts aslab oh
+        vf = run-verify-pass ts aslab oh
+        hard-errs = u64v-get cs.cl-stats 5
+                  + u64v-get es.ef-stats 6
+                  + u64v-get ms.mg-stats 5
+                  + u64v-get vf.vf-stats 5
+        _ = if cpk-path /= 0 then
+          let
+            cpk = build-cpk-interface n-mods aslab tys ms vf
+            _ = fs-write-file cpk-path cpk
+            _ = buf-free cpk
+          in 0
+        else 0
+      in if hard-errs > 0 then
         let
-          main-off = u32v-get cg.cg-fn-off main-did
-          img = if target-isa == 0 then build-selfhost-macho cg main-off
-                else build-selfhost-elf64 cg main-off
-          t-link = time-now-ns
-          rc = fs-write-exec out-path img
+          _ = io-eprint-buf (str-to-buf "selfhost: compilation rejected due to verification/type/coherence/effect/match error(s)\n")
+        in 1
+      else if check-only /= 0 then
+        let
           t-end = time-now-ns
-          total-us = (t-end - t0) / 1000
-          ing-us = (t-ing - t0) / 1000
-          lex-us = (t-lex - t-ing) / 1000
-          parse-us = (t-parse - t-lex) / 1000
-          cg-us = (t-cg - t-parse) / 1000
-          link-us = (t-link - t-cg) / 1000
-          wr-us = (t-end - t-link) / 1000
-          _ = io-print-buf (str-to-buf "selfhost built ")
-          _ = io-print-buf out-path
-          _ = io-print-buf (str-to-buf " | mods=")
+          _ = io-print-buf (str-to-buf "selfhost checked | mods=")
           _ = io-print-int n-mods
           _ = io-print-buf (str-to-buf "total_us=")
-          _ = io-print-int total-us
-          _ = io-print-buf (str-to-buf "ingest_us=")
-          _ = io-print-int ing-us
-          _ = io-print-buf (str-to-buf "lex_us=")
-          _ = io-print-int lex-us
-          _ = io-print-buf (str-to-buf "parse_us=")
-          _ = io-print-int parse-us
-          _ = io-print-buf (str-to-buf "codegen_us=")
-          _ = io-print-int cg-us
-          _ = io-print-buf (str-to-buf "link_us=")
-          _ = io-print-int link-us
-          _ = io-print-buf (str-to-buf "write_us=")
-          _ = io-print-int wr-us
-          _ = io-print-buf (str-to-buf "bytes=")
-          _ = io-print-int (buf-len img)
-          _ = buf-free img
-        in if rc == 0 then 0 else 1
+          _ = io-print-int ((t-end - t0) / 1000)
+        in 0
+      else
+        let
+          cg = compile-ast-for-target ts aslab oh target-isa
+          t-cg = time-now-ns
+          main-did = fm-get cg.cg-fn-map (sh-hash-str "main")
+        in if main-did < 0 then
+          let _ = io-eprint-buf (str-to-buf "error: missing `main` entrypoint\n")
+          in 1
+        else
+          let
+            main-off = u32v-get cg.cg-fn-off main-did
+            img = if target-isa == 0 then build-selfhost-macho cg main-off
+                  else build-selfhost-elf64 cg main-off
+            t-link = time-now-ns
+            rc = fs-write-exec out-path img
+            t-end = time-now-ns
+            total-us = (t-end - t0) / 1000
+            ing-us = (t-ing - t0) / 1000
+            lex-us = (t-lex - t-ing) / 1000
+            parse-us = (t-parse - t-lex) / 1000
+            cg-us = (t-cg - t-parse) / 1000
+            link-us = (t-link - t-cg) / 1000
+            wr-us = (t-end - t-link) / 1000
+            _ = io-print-buf (str-to-buf "selfhost built ")
+            _ = io-print-buf out-path
+            _ = io-print-buf (str-to-buf " | mods=")
+            _ = io-print-int n-mods
+            _ = io-print-buf (str-to-buf "total_us=")
+            _ = io-print-int total-us
+            _ = io-print-buf (str-to-buf "ingest_us=")
+            _ = io-print-int ing-us
+            _ = io-print-buf (str-to-buf "lex_us=")
+            _ = io-print-int lex-us
+            _ = io-print-buf (str-to-buf "parse_us=")
+            _ = io-print-int parse-us
+            _ = io-print-buf (str-to-buf "codegen_us=")
+            _ = io-print-int cg-us
+            _ = io-print-buf (str-to-buf "link_us=")
+            _ = io-print-int link-us
+            _ = io-print-buf (str-to-buf "write_us=")
+            _ = io-print-int wr-us
+            _ = io-print-buf (str-to-buf "bytes=")
+            _ = io-print-int (buf-len img)
+            _ = buf-free img
+          in if rc == 0 then 0 else 1

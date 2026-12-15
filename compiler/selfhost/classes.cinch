@@ -1,0 +1,181 @@
+-- | Typeclass (`signature`), `instance`, Functional Dependency (`| a -> b`),
+-- Associated Type, `Represent` Coercion, Coherence Checker & Method Devirtualizer
+-- in Pure Self-Hosted Cinch.
+
+data ClassSlab = {
+  cl-map: FlatMap,         -- class_name_hash -> class_id
+  cl-fundep: Int,          -- U8Vec[nclasses]: 1 if class declares `|` fundep
+  cl-inst-map: FlatMap,    -- hash(class_h, head_ty_h) -> inst_id (duplicate => coherence error!)
+  cl-fd-map: FlatMap,      -- hash(class_h, det_ty_h) -> determined_ty_h (conflict => fundep error!)
+  cl-method-cls: FlatMap,  -- method_name_hash -> class_id
+  cl-rep-map: FlatMap,     -- newtype_hash -> underlying_type_hash (`Represent`)
+  cl-assoc-map: FlatMap,   -- hash(assoc_ty_h, head_ty_h) -> rhs_ty_h
+  cl-stats: Int,           -- U64Vec[8]: 0=classes, 1=insts, 2=fundeps, 3=assoc, 4=rep, 5=coh_errs, 6=devirts
+}
+
+class-slab-new : Int -> ClassSlab
+class-slab-new cap =
+  ClassSlab
+    (fm-new (sh-max cap 64))
+    (buf-new (sh-max cap 64))
+    (fm-new (sh-max cap 128))
+    (fm-new (sh-max cap 128))
+    (fm-new (sh-max cap 256))
+    (fm-new 64)
+    (fm-new 64)
+    (buf-resize-zero (buf-new 64) 64)
+
+cl-mix-key : Int -> Int -> Int
+cl-mix-key a b =
+  bxor-u64 (a * 0x9e3779b97f4a7c15) (b + 0x517cc1b727220a95)
+
+cl-find-word : TokSlab -> Int -> Int -> Int -> Int
+cl-find-word toks p e target =
+  if p >= e then -1
+  else if buf-get-u8 toks.ts-kind p == tk-word && u64v-get toks.ts-hash p == target then p
+  else cl-find-word toks (p + 1) e target
+
+cl-has-pipe : TokSlab -> Int -> Int -> Bool
+cl-has-pipe toks p e =
+  if p >= e then False
+  else if buf-get-u8 toks.ts-kind p == tk-op && u64v-get toks.ts-hash p == sh-hash-str "|" then True
+  else cl-has-pipe toks (p + 1) e
+
+cl-scan-sig-methods : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-scan-sig-methods cs toks p e cid =
+  if p + 1 >= e then 0
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      fl = buf-get-u8 toks.ts-flags p
+      nk = buf-get-u8 toks.ts-kind (p + 1)
+      _ = if band-u64 fl fl-line-start /= 0 && k == tk-word && nk == tk-colon then
+        fm-insert cs.cl-method-cls (u64v-get toks.ts-hash p) cid
+      else 0
+    in cl-scan-sig-methods cs toks (p + 1) e cid
+
+cl-scan-inst-assoc : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-scan-inst-assoc cs toks p e head-h =
+  if p + 3 >= e then 0
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      h = u64v-get toks.ts-hash p
+      _ = if k == tk-word && h == sh-hash-str "type" then
+        let
+          aname = u64v-get toks.ts-hash (p + 1)
+          eq-p = tc-find-top-arrow toks (p + 2) e 0 (sh-hash-str "=")
+        in if eq-p >= 0 && eq-p + 1 < e then
+          let
+            rhs-h = u64v-get toks.ts-hash (eq-p + 1)
+            _ = fm-insert cs.cl-assoc-map (cl-mix-key aname head-h) rhs-h
+          in u64v-set cs.cl-stats 3 (u64v-get cs.cl-stats 3 + 1)
+        else 0
+      else 0
+    in cl-scan-inst-assoc cs toks (p + 1) e head-h
+
+cl-index-one-sig : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-index-one-sig cs toks cname s e =
+  let
+    cid = buf-len cs.cl-fundep
+    wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
+    hdr-e = if wh >= 0 then wh else e
+    has-fd = cl-has-pipe toks (s + 1) hdr-e
+    _ = fm-insert cs.cl-map cname cid
+    _ = buf-push-u8 cs.cl-fundep (if has-fd then 1 else 0)
+    _ = u64v-set cs.cl-stats 0 (u64v-get cs.cl-stats 0 + 1)
+    _ = if has-fd then u64v-set cs.cl-stats 2 (u64v-get cs.cl-stats 2 + 1) else 0
+    _ = if wh >= 0 then cl-scan-sig-methods cs toks (wh + 1) e cid else 0
+  in 0
+
+-- Skip optional constraint prefix `(Eq a) =>` inside `instance` header
+cl-inst-head-pos : TokSlab -> Int -> Int -> Int
+cl-inst-head-pos toks s e =
+  let
+    fat = tc-find-top-arrow toks s e 0 (sh-hash-str "=>")
+  in if fat >= 0 then fat + 1 else s
+
+cl-index-one-inst : ClassSlab -> TokSlab -> Int -> Int -> Int
+cl-index-one-inst cs toks s e =
+  let
+    wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
+    hdr-e = if wh >= 0 then wh else e
+    hp = cl-inst-head-pos toks (s + 1) hdr-e
+  in if hp >= hdr-e then 0
+  else
+    let
+      cls-h = u64v-get toks.ts-hash hp
+      t0-h = if hp + 1 < hdr-e then u64v-get toks.ts-hash (hp + 1) else 0
+      t1-h = if hp + 2 < hdr-e then u64v-get toks.ts-hash (hp + 2) else 0
+      ikey = cl-mix-key cls-h t0-h
+      prev = fm-get cs.cl-inst-map ikey
+      iid = u64v-get cs.cl-stats 1
+      _ = u64v-set cs.cl-stats 1 (iid + 1)
+      -- Coherence check #1: duplicate / overlapping instance for same `(Class, HeadType)`!
+      _ = if prev >= 0 then
+        let
+          _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
+          _ = io-eprint-buf (str-to-buf "error[coherence]: duplicate/overlapping instance detected\n")
+        in 0
+      else
+        fm-insert cs.cl-inst-map ikey iid
+      -- Coherence check #2: functional dependency violation (`Class a b | a -> b`)!
+      cid = fm-get cs.cl-map cls-h
+      _ = if cid >= 0 && cid < buf-len cs.cl-fundep && buf-get-u8 cs.cl-fundep cid /= 0 && t1-h /= 0 then
+        let
+          fd-key = cl-mix-key (bxor-u64 cls-h 0xfeed) t0-h
+          prev-det = fm-get cs.cl-fd-map fd-key
+        in if prev-det >= 0 && prev-det /= t1-h then
+          let
+            _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
+            _ = io-eprint-buf (str-to-buf "error[fundep]: functional dependency conflict in instance\n")
+          in 0
+        else
+          fm-insert cs.cl-fd-map fd-key t1-h
+      else 0
+      -- `Represent` zero-cost coercion registration
+      _ = if cls-h == sh-hash-str "Represent" && t0-h /= 0 && t1-h /= 0 then
+        let
+          _ = fm-insert cs.cl-rep-map t0-h t1-h
+        in u64v-set cs.cl-stats 4 (u64v-get cs.cl-stats 4 + 1)
+      else 0
+      _ = if wh >= 0 then cl-scan-inst-assoc cs toks (wh + 1) e t0-h else 0
+    in 0
+
+cl-process-decls : ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+cl-process-decls cs toks aslab i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      dh = u64v-get aslab.as-dname i
+      s = u32v-get aslab.as-droot i
+      e = u32v-get aslab.as-darity i
+      _ = if dk == dk-signature then cl-index-one-sig cs toks dh s e
+          else if dk == dk-instance then cl-index-one-inst cs toks s e
+          else 0
+    in cl-process-decls cs toks aslab (i + 1) n
+
+-- Count devirtualizable method call sites across `AstSlab`
+cl-count-devirts : ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+cl-count-devirts cs toks aslab i nn =
+  if i >= nn then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag i
+      _ = if tg == n-var then
+        let h = u64v-get toks.ts-hash (u32v-get aslab.as-tok i)
+        in if fm-get cs.cl-method-cls h >= 0 then
+          u64v-set cs.cl-stats 6 (u64v-get cs.cl-stats 6 + 1)
+        else 0
+      else 0
+    in cl-count-devirts cs toks aslab (i + 1) nn
+
+run-classes-pass : TokSlab -> AstSlab -> ClassSlab
+run-classes-pass toks aslab =
+  let
+    ndecls = buf-len aslab.as-dkind
+    cs = class-slab-new 64
+    _ = cl-process-decls cs toks aslab 0 ndecls
+    _ = cl-count-devirts cs toks aslab 1 (buf-len aslab.as-tag)
+  in cs

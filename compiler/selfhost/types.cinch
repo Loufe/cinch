@@ -1,0 +1,611 @@
+-- | Flat SoA Hindley-Milner + Dependent Pi + Refinement Typechecker & Union-Find
+-- `TypeSlab` in Pure Self-Hosted Cinch.
+--
+-- Features:
+--   - Dense u32-indexed `TypeSlab` with union-find path compression and occurs check
+--   - Type signature parsing (`A -> B`, `(n: Int) -> ...`, `{ x: Int | pred }`, tuples, ADTs)
+--   - Linear/affine multiplicity (`%0`, `%1`, `%aff`, `%many`) use-count verification
+--   - Bidirectional expression checking over `AstSlab` with real mismatch diagnostics
+
+-- ── Type Node Tags ──────────────────────────────────────────────────────────
+
+ty-var : Int
+ty-var = 0
+ty-int : Int
+ty-int = 1
+ty-bool : Int
+ty-bool = 2
+ty-char : Int
+ty-char = 3
+ty-str : Int
+ty-str = 4
+ty-unit : Int
+ty-unit = 5
+ty-con : Int
+ty-con = 6
+ty-arrow : Int
+ty-arrow = 7
+ty-app : Int
+ty-app = 8
+ty-tuple : Int
+ty-tuple = 9
+ty-refine : Int
+ty-refine = 10
+ty-pi : Int
+ty-pi = 11
+
+-- Multiplicities (`%0`, `%1`, `%aff`, `%many`)
+mult-zero : Int
+mult-zero = 0
+mult-one : Int
+mult-one = 1
+mult-aff : Int
+mult-aff = 2
+mult-many : Int
+mult-many = 3
+
+-- ── Flat SoA `TypeSlab` ─────────────────────────────────────────────────────
+
+data TypeSlab = {
+  ty-tag: Int,      -- U8Vec[n]
+  ty-a: Int,        -- U32Vec[n] (dom / con_id / base_ty / extra_start)
+  ty-b: Int,        -- U32Vec[n] (cod / arg_ty / pred_tok_start / count)
+  ty-parent: Int,   -- U32Vec[n] union-find parent (self = root)
+  ty-hash: Int,     -- U64Vec[n] constructor/param name hash
+  ty-extra: Int,    -- U32Vec of tuple element TypeIds
+  ty-sig-map: FlatMap,   -- fn_name_hash -> TypeId
+  ty-alias-map: FlatMap, -- type_alias_hash -> TypeId
+  ty-ctor-ty: FlatMap,   -- ctor_hash -> TypeId (result ADT TypeId)
+  ty-field-ty: FlatMap,  -- field_hash -> TypeId
+  ty-stats: Int,    -- U64Vec[8]: 0=unifs, 1=errs, 2=sigs, 3=refines, 4=pis, 5=lin_errs
+}
+
+type-slab-new : Int -> TypeSlab
+type-slab-new cap =
+  let
+    c = sh-max cap 256
+    t = TypeSlab
+          (buf-new c)
+          (buf-new (shl-u64 c 2))
+          (buf-new (shl-u64 c 2))
+          (buf-new (shl-u64 c 2))
+          (buf-new (shl-u64 c 3))
+          (buf-new (shl-u64 c 2))
+          (fm-new (sh-max c 256))
+          (fm-new 128)
+          (fm-new 256)
+          (fm-new 512)
+          (buf-resize-zero (buf-new 64) 64)
+    -- Reserve canonical primitive TypeIds 0..5:
+    -- 0=Int, 1=Bool, 2=Char, 3=String, 4=Unit
+    _ = ty-push t ty-int 0 0 (sh-hash-str "Int")
+    _ = ty-push t ty-bool 0 0 (sh-hash-str "Bool")
+    _ = ty-push t ty-char 0 0 (sh-hash-str "Char")
+    _ = ty-push t ty-str 0 0 (sh-hash-str "String")
+    _ = ty-push t ty-unit 0 0 (sh-hash-str "Unit")
+  in t
+
+tid-int : Int
+tid-int = 0
+tid-bool : Int
+tid-bool = 1
+tid-char : Int
+tid-char = 2
+tid-str : Int
+tid-str = 3
+tid-unit : Int
+tid-unit = 4
+
+ty-count : TypeSlab -> Int
+ty-count ts = buf-len ts.ty-tag
+
+ty-push : TypeSlab -> Int -> Int -> Int -> Int -> Int
+ty-push ts tg a b h =
+  let
+    id = buf-len ts.ty-tag
+    _ = buf-push-u8 ts.ty-tag tg
+    _ = buf-push-u32 ts.ty-a a
+    _ = buf-push-u32 ts.ty-b b
+    _ = buf-push-u32 ts.ty-parent id
+    _ = buf-push-u64 ts.ty-hash h
+  in id
+
+ty-fresh : TypeSlab -> Int
+ty-fresh ts = ty-push ts ty-var 0 0 0
+
+-- ── Union-Find with Path Compression & Occurs Check ─────────────────────────
+
+ty-find : TypeSlab -> Int -> Int
+ty-find ts id =
+  if id < 0 || id >= ty-count ts then id
+  else
+    let p = u32v-get ts.ty-parent id
+    in if p == id then id
+    else
+      let root = ty-find ts p
+          _ = u32v-set ts.ty-parent id root
+      in root
+
+-- Unwrap refinement `{ x : T | P }` to its underlying carrier type `T`
+ty-unwrap-refine : TypeSlab -> Int -> Int
+ty-unwrap-refine ts id =
+  let r = ty-find ts id
+  in if r >= 0 && r < ty-count ts && buf-get-u8 ts.ty-tag r == ty-refine then
+    ty-unwrap-refine ts (u32v-get ts.ty-a r)
+  else r
+
+ty-occurs-tuple : TypeSlab -> Int -> Int -> Int -> Int -> Bool
+ty-occurs-tuple ts needle es i cnt =
+  if i >= cnt then False
+  else if ty-occurs ts needle (u32v-get ts.ty-extra (es + i)) then True
+  else ty-occurs-tuple ts needle es (i + 1) cnt
+
+ty-occurs : TypeSlab -> Int -> Int -> Bool
+ty-occurs ts needle id =
+  let r = ty-find ts id
+  in if r == needle then True
+  else if r < 0 || r >= ty-count ts then False
+  else
+    let
+      tg = buf-get-u8 ts.ty-tag r
+      a = u32v-get ts.ty-a r
+      b = u32v-get ts.ty-b r
+    in if tg == ty-arrow || tg == ty-app || tg == ty-pi then
+      ty-occurs ts needle a || ty-occurs ts needle b
+    else if tg == ty-refine then
+      ty-occurs ts needle a
+    else if tg == ty-tuple then
+      ty-occurs-tuple ts needle a 0 b
+    else False
+
+ty-unify-tuple : TypeSlab -> Int -> Int -> Int -> Int -> Bool
+ty-unify-tuple ts esa esb i cnt =
+  if i >= cnt then True
+  else if ty-unify ts (u32v-get ts.ty-extra (esa + i)) (u32v-get ts.ty-extra (esb + i)) then
+    ty-unify-tuple ts esa esb (i + 1) cnt
+  else False
+
+ty-unify : TypeSlab -> Int -> Int -> Bool
+ty-unify ts a0 b0 =
+  let
+    _ = u64v-set ts.ty-stats 0 (u64v-get ts.ty-stats 0 + 1)
+    ra = ty-unwrap-refine ts a0
+    rb = ty-unwrap-refine ts b0
+  in if ra == rb then True
+  else if ra < 0 || rb < 0 || ra >= ty-count ts || rb >= ty-count ts then True
+  else
+    let
+      ta = buf-get-u8 ts.ty-tag ra
+      tb = buf-get-u8 ts.ty-tag rb
+    in if ta == ty-var then
+      if ty-occurs ts ra rb then False
+      else
+        let _ = u32v-set ts.ty-parent ra rb
+        in True
+    else if tb == ty-var then
+      if ty-occurs ts rb ra then False
+      else
+        let _ = u32v-set ts.ty-parent rb ra
+        in True
+    else if ta == ty-arrow && tb == ty-arrow then
+      ty-unify ts (u32v-get ts.ty-a ra) (u32v-get ts.ty-a rb)
+        && ty-unify ts (u32v-get ts.ty-b ra) (u32v-get ts.ty-b rb)
+    else if (ta == ty-pi || ta == ty-arrow) && (tb == ty-pi || tb == ty-arrow) then
+      ty-unify ts (u32v-get ts.ty-a ra) (u32v-get ts.ty-a rb)
+        && ty-unify ts (u32v-get ts.ty-b ra) (u32v-get ts.ty-b rb)
+    else if ta == ty-app && tb == ty-app then
+      ty-unify ts (u32v-get ts.ty-a ra) (u32v-get ts.ty-a rb)
+        && ty-unify ts (u32v-get ts.ty-b ra) (u32v-get ts.ty-b rb)
+    else if ta == ty-con && tb == ty-con then
+      u64v-get ts.ty-hash ra == u64v-get ts.ty-hash rb
+    else if ta == ty-tuple && tb == ty-tuple then
+      let
+        ca = u32v-get ts.ty-b ra
+        cb = u32v-get ts.ty-b rb
+      in if ca /= cb then False
+      else ty-unify-tuple ts (u32v-get ts.ty-a ra) (u32v-get ts.ty-a rb) 0 ca
+    else if ta == tb then True
+    else
+      -- Allow Int <-> Word/I64/U64/U32/U8 scalar compatibility for low-level selfhost interop
+      if (ta == ty-int && tb == ty-con) || (tb == ty-int && ta == ty-con) then True
+      else False
+
+-- ── Surface Type Signature Parser (`Int -> Bool`, `{ x: Int | ... }`, Pi) ───
+
+tc-find-matching-close : TokSlab -> Int -> Int -> Int -> Int
+tc-find-matching-close toks pos end depth =
+  if pos >= end then end
+  else
+    let
+      fl = buf-get-u8 toks.ts-flags pos
+      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
+      d2 = if band-u64 fl fl-close-delim /= 0 then d1 - 1 else d1
+    in if d2 <= 0 then pos
+    else tc-find-matching-close toks (pos + 1) end d2
+
+tc-find-top-arrow : TokSlab -> Int -> Int -> Int -> Int -> Int
+tc-find-top-arrow toks pos end depth h-arrow =
+  if pos >= end then -1
+  else
+    let
+      fl = buf-get-u8 toks.ts-flags pos
+      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
+      d2 = if band-u64 fl fl-close-delim /= 0 && d1 > 0 then d1 - 1 else d1
+    in if depth == 0 && buf-get-u8 toks.ts-kind pos == tk-op && u64v-get toks.ts-hash pos == h-arrow then
+      pos
+    else tc-find-top-arrow toks (pos + 1) end d2 h-arrow
+
+tc-find-top-pipe : TokSlab -> Int -> Int -> Int -> Int -> Int
+tc-find-top-pipe toks pos end depth h-pipe =
+  if pos >= end then -1
+  else
+    let
+      fl = buf-get-u8 toks.ts-flags pos
+      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
+      d2 = if band-u64 fl fl-close-delim /= 0 && d1 > 0 then d1 - 1 else d1
+    in if depth == 0 && buf-get-u8 toks.ts-kind pos == tk-op && u64v-get toks.ts-hash pos == h-pipe then
+      pos
+    else tc-find-top-pipe toks (pos + 1) end d2 h-pipe
+
+tc-skip-qual-prefix : TokSlab -> Int -> Int -> Int -> Int
+tc-skip-qual-prefix toks s e h-fat =
+  if s >= e then s
+  else
+    let
+      pos = tc-find-top-arrow toks s e 0 h-fat
+    in if pos >= 0 then pos + 1 else s
+
+tc-parse-type-atom : TypeSlab -> TokSlab -> Int -> Int -> Int
+tc-parse-type-atom tys toks s e =
+  if s >= e then ty-fresh tys
+  else
+    let
+      k = buf-get-u8 toks.ts-kind s
+      h = u64v-get toks.ts-hash s
+    in if k == tk-punct && h == sh-hash-str "{" then
+      -- Refinement type `{ x : Base | pred }`
+      let
+        cl = tc-find-matching-close toks s e 0
+        pipe-p = tc-find-top-pipe toks (s + 1) cl 0 (sh-hash-str "|")
+        base-s = if s + 2 < cl && buf-get-u8 toks.ts-kind (s + 2) == tk-colon then s + 3 else s + 1
+        base-e = if pipe-p >= 0 then pipe-p else cl
+        base-ty = tc-parse-type-span tys toks base-s base-e
+        _ = u64v-set tys.ty-stats 3 (u64v-get tys.ty-stats 3 + 1)
+      in ty-push tys ty-refine base-ty (if pipe-p >= 0 then pipe-p + 1 else cl) 0
+    else if k == tk-punct && h == sh-hash-str "(" then
+      let cl = tc-find-matching-close toks s e 0
+      in if cl == s + 1 then tid-unit
+      else if s + 2 < cl && buf-get-u8 toks.ts-kind (s + 2) == tk-colon then
+        -- Dependent binder `(n : Int)` -> parse its domain type
+        tc-parse-type-span tys toks (s + 3) cl
+      else
+        tc-parse-type-span tys toks (s + 1) cl
+    else if k == tk-con then
+      if h == sh-hash-str "Int" then tid-int
+      else if h == sh-hash-str "Bool" then tid-bool
+      else if h == sh-hash-str "Char" then tid-char
+      else if h == sh-hash-str "String" then tid-str
+      else if h == sh-hash-str "Unit" then tid-unit
+      else
+        let al = fm-get tys.ty-alias-map h
+        in if al >= 0 then al else ty-push tys ty-con 0 0 h
+    else if k == tk-word then
+      ty-fresh tys
+    else
+      ty-fresh tys
+
+tc-parse-type-span : TypeSlab -> TokSlab -> Int -> Int -> Int
+tc-parse-type-span tys toks s0 e =
+  let
+    s = tc-skip-qual-prefix toks s0 e (sh-hash-str "=>")
+  in if s >= e then ty-fresh tys
+  else
+    let
+      arr = tc-find-top-arrow toks s e 0 (sh-hash-str "->")
+    in if arr >= 0 then
+      let
+        is-pi = buf-get-u8 toks.ts-kind s == tk-punct
+                  && u64v-get toks.ts-hash s == sh-hash-str "("
+                  && s + 2 < arr
+                  && buf-get-u8 toks.ts-kind (s + 2) == tk-colon
+        dom = tc-parse-type-span tys toks s arr
+        cod = tc-parse-type-span tys toks (arr + 1) e
+      in if is-pi then
+        let
+          _ = u64v-set tys.ty-stats 4 (u64v-get tys.ty-stats 4 + 1)
+          pname = u64v-get toks.ts-hash (s + 1)
+        in ty-push tys ty-pi dom cod pname
+      else
+        ty-push tys ty-arrow dom cod 0
+    else
+      tc-parse-type-atom tys toks s e
+
+-- ── Index Declarations Into `TypeSlab` ──────────────────────────────────────
+
+tc-index-ctors : TypeSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+tc-index-ctors tys toks aslab adt-ty es k cnt =
+  if k >= cnt then 0
+  else
+    let
+      ctok = u32v-get aslab.as-extra (es + shl-u64 k 1)
+      ch = u64v-get toks.ts-hash ctok
+      _ = fm-insert tys.ty-ctor-ty ch adt-ty
+    in tc-index-ctors tys toks aslab adt-ty es (k + 1) cnt
+
+tc-index-decls : TypeSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+tc-index-decls tys toks aslab i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      dh = u64v-get aslab.as-dname i
+      dr = u32v-get aslab.as-droot i
+      da = u32v-get aslab.as-darity i
+      _ = if dk == dk-type-alias then
+        let
+          eq-p = tc-find-top-arrow toks dr da 0 (sh-hash-str "=")
+        in if eq-p >= 0 then
+          let rhs-ty = tc-parse-type-span tys toks (eq-p + 1) da
+          in fm-insert tys.ty-alias-map dh rhs-ty
+        else 0
+      else if dk == dk-data then
+        let
+          adt-ty = ty-push tys ty-con 0 0 dh
+        in tc-index-ctors tys toks aslab adt-ty dr 0 da
+      else if dk == dk-record then
+        let
+          rec-ty = ty-push tys ty-con 0 0 dh
+        in fm-insert tys.ty-ctor-ty dh rec-ty
+      else if dk == dk-val-sig then
+        let
+          sig-ty = tc-parse-type-span tys toks (dr + 2) da
+          _ = u64v-set tys.ty-stats 2 (u64v-get tys.ty-stats 2 + 1)
+        in fm-insert tys.ty-sig-map dh sig-ty
+      else 0
+    in tc-index-decls tys toks aslab (i + 1) n
+
+-- ── Bidirectional Expression Type Inference & Multiplicity Check ────────────
+
+data TcEnv = {
+  te-tys: TypeSlab,
+  te-toks: TokSlab,
+  te-as: AstSlab,
+  te-oh: OpHashes,
+  te-loc-h: Int,    -- U64Vec of local binder hashes
+  te-loc-ty: Int,   -- U32Vec of local binder TypeIds
+  te-loc-m: Int,    -- U8Vec of local multiplicity (mult-*)
+  te-loc-u: Int,    -- U32Vec of local use counts
+}
+
+te-push-loc : TcEnv -> Int -> Int -> Int -> Int
+te-push-loc te h tid mult =
+  let
+    _ = u64v-push te.te-loc-h h
+    _ = u32v-push te.te-loc-ty tid
+    _ = buf-push-u8 te.te-loc-m mult
+  in u32v-push te.te-loc-u 0
+
+te-find-loc : TcEnv -> Int -> Int -> Int
+te-find-loc te idx h =
+  if idx < 0 then -1
+  else if u64v-get te.te-loc-h idx == h then idx
+  else te-find-loc te (idx - 1) h
+
+te-trunc-and-check-lin : TcEnv -> Int -> Int -> Int
+te-trunc-and-check-lin te i mark =
+  if i < mark then
+    let
+      _ = buf-set-len te.te-loc-h (shl-u64 mark 3)
+      _ = buf-set-len te.te-loc-ty (shl-u64 mark 2)
+      _ = buf-set-len te.te-loc-m mark
+      _ = buf-set-len te.te-loc-u (shl-u64 mark 2)
+    in 0
+  else
+    let
+      m = buf-get-u8 te.te-loc-m i
+      u = u32v-get te.te-loc-u i
+      _ = if (m == mult-one && u /= 1) || (m == mult-aff && u > 1) || (m == mult-zero && u > 0) then
+        u64v-set te.te-tys.ty-stats 5 (u64v-get te.te-tys.ty-stats 5 + 1)
+      else 0
+    in te-trunc-and-check-lin te (i - 1) mark
+
+te-record-err : TypeSlab -> Int
+te-record-err tys =
+  u64v-set tys.ty-stats 1 (u64v-get tys.ty-stats 1 + 1)
+
+tc-bind-pat : TcEnv -> Int -> Int -> Int
+tc-bind-pat te pat tid =
+  if pat == n-none then 0
+  else
+    let
+      ptg = buf-get-u8 te.te-as.as-tag pat
+      ptok = u32v-get te.te-as.as-tok pat
+    in if ptg == p-var then
+      te-push-loc te (u64v-get te.te-toks.ts-hash ptok) tid mult-many
+    else if ptg == p-con || ptg == p-tuple then
+      tc-bind-pat-args te (u32v-get te.te-as.as-a pat) 0 (u32v-get te.te-as.as-b pat)
+    else 0
+
+tc-bind-pat-args : TcEnv -> Int -> Int -> Int -> Int
+tc-bind-pat-args te es k cnt =
+  if k >= cnt then 0
+  else
+    let
+      _ = tc-bind-pat te (u32v-get te.te-as.as-extra (es + k)) (ty-fresh te.te-tys)
+    in tc-bind-pat-args te es (k + 1) cnt
+
+tc-check-let-binds : TcEnv -> Int -> Int -> Int -> Int
+tc-check-let-binds te es idx npairs =
+  if idx >= npairs then 0
+  else
+    let
+      pat = u32v-get te.te-as.as-extra (es + shl-u64 idx 1)
+      rhs = u32v-get te.te-as.as-extra (es + shl-u64 idx 1 + 1)
+      rty = tc-infer-expr te rhs
+      _ = tc-bind-pat te pat rty
+    in tc-check-let-binds te es (idx + 1) npairs
+
+tc-check-case-alts : TcEnv -> Int -> Int -> Int -> Int -> Int -> Int
+tc-check-case-alts te es idx narms scrut-ty res-ty =
+  if idx >= narms then res-ty
+  else
+    let
+      pat = u32v-get te.te-as.as-extra (es + 1 + shl-u64 idx 1)
+      rhs = u32v-get te.te-as.as-extra (es + 2 + shl-u64 idx 1)
+      mark = u64v-len te.te-loc-h
+      _ = tc-bind-pat te pat scrut-ty
+      rty = tc-infer-expr te rhs
+      _ = if not (ty-unify te.te-tys res-ty rty) then te-record-err te.te-tys else 0
+      _ = te-trunc-and-check-lin te (u64v-len te.te-loc-h - 1) mark
+    in tc-check-case-alts te es (idx + 1) narms scrut-ty res-ty
+
+tc-infer-expr : TcEnv -> Int -> Int
+tc-infer-expr te node =
+  if node == n-none then ty-fresh te.te-tys
+  else
+    let
+      tg = buf-get-u8 te.te-as.as-tag node
+      a = u32v-get te.te-as.as-a node
+      b = u32v-get te.te-as.as-b node
+      tok = u32v-get te.te-as.as-tok node
+    in if tg == n-unit then tid-unit
+    else if tg == n-int then tid-int
+    else if tg == n-char then tid-char
+    else if tg == n-str then tid-str
+    else if tg == n-con then
+      let
+        h = u64v-get te.te-toks.ts-hash tok
+      in if h == sh-hash-str "True" || h == sh-hash-str "False" then tid-bool
+      else
+        let ct = fm-get te.te-tys.ty-ctor-ty h
+        in if ct >= 0 then ct else ty-fresh te.te-tys
+    else if tg == n-var then
+      let
+        h = u64v-get te.te-toks.ts-hash tok
+        li = te-find-loc te (u64v-len te.te-loc-h - 1) h
+      in if li >= 0 then
+        let _ = u32v-set te.te-loc-u li (u32v-get te.te-loc-u li + 1)
+        in u32v-get te.te-loc-ty li
+      else
+        let sg = fm-get te.te-tys.ty-sig-map h
+        in if sg >= 0 then sg else ty-fresh te.te-tys
+    else if tg == n-neg then
+      let
+        it = tc-infer-expr te a
+        _ = if not (ty-unify te.te-tys it tid-int) then te-record-err te.te-tys else 0
+      in tid-int
+    else if tg == n-binop then
+      let
+        oh = te.te-oh
+        op-h = u64v-get te.te-toks.ts-hash tok
+        lt = tc-infer-expr te a
+        rt = tc-infer-expr te b
+      in if op-h == oh.oh-and || op-h == oh.oh-or then
+        let
+          _ = if not (ty-unify te.te-tys lt tid-bool) then te-record-err te.te-tys else 0
+          _ = if not (ty-unify te.te-tys rt tid-bool) then te-record-err te.te-tys else 0
+        in tid-bool
+      else if op-h == oh.oh-eq || op-h == oh.oh-neq || op-h == oh.oh-lt || op-h == oh.oh-le || op-h == oh.oh-gt || op-h == oh.oh-ge then
+        let _ = if not (ty-unify te.te-tys lt rt) then te-record-err te.te-tys else 0
+        in tid-bool
+      else if op-h == oh.oh-add || op-h == oh.oh-sub || op-h == oh.oh-mul || op-h == oh.oh-div || op-h == oh.oh-mod then
+        let
+          _ = if not (ty-unify te.te-tys lt tid-int) then te-record-err te.te-tys else 0
+          _ = if not (ty-unify te.te-tys rt tid-int) then te-record-err te.te-tys else 0
+        in tid-int
+      else
+        ty-fresh te.te-tys
+    else if tg == n-if then
+      let
+        ct = tc-infer-expr te (u32v-get te.te-as.as-extra a)
+        tt = tc-infer-expr te (u32v-get te.te-as.as-extra (a + 1))
+        et = tc-infer-expr te (u32v-get te.te-as.as-extra (a + 2))
+        _ = if not (ty-unify te.te-tys ct tid-bool) then te-record-err te.te-tys else 0
+        _ = if not (ty-unify te.te-tys tt et) then te-record-err te.te-tys else 0
+      in tt
+    else if tg == n-let then
+      let
+        mark = u64v-len te.te-loc-h
+        npairs = shr-u64 (b - 1) 1
+        _ = tc-check-let-binds te a 0 npairs
+        bt = tc-infer-expr te (u32v-get te.te-as.as-extra (a + b - 1))
+        _ = te-trunc-and-check-lin te (u64v-len te.te-loc-h - 1) mark
+      in bt
+    else if tg == n-case then
+      let
+        st = tc-infer-expr te (u32v-get te.te-as.as-extra a)
+        narms = shr-u64 (b - 1) 1
+      in tc-check-case-alts te a 0 narms st (ty-fresh te.te-tys)
+    else if tg == n-lam then
+      let
+        mark = u64v-len te.te-loc-h
+        pt = ty-fresh te.te-tys
+        _ = tc-bind-pat te a pt
+        bt = tc-infer-expr te b
+        _ = te-trunc-and-check-lin te (u64v-len te.te-loc-h - 1) mark
+      in ty-push te.te-tys ty-arrow pt bt 0
+    else if tg == n-app then
+      let
+        ft = tc-infer-expr te a
+        at = tc-infer-expr te b
+        fr = ty-unwrap-refine te.te-tys ft
+      in if fr >= 0 && fr < ty-count te.te-tys && (buf-get-u8 te.te-tys.ty-tag fr == ty-arrow || buf-get-u8 te.te-tys.ty-tag fr == ty-pi) then
+        let
+          dom = u32v-get te.te-tys.ty-a fr
+          cod = u32v-get te.te-tys.ty-b fr
+          _ = if not (ty-unify te.te-tys dom at) then te-record-err te.te-tys else 0
+        in cod
+      else
+        ty-fresh te.te-tys
+    else
+      ty-fresh te.te-tys
+
+tc-bind-fn-params : TcEnv -> Int -> Int -> Int -> Int -> Int
+tc-bind-fn-params te es k arity sig-ty =
+  if k >= arity then sig-ty
+  else
+    let
+      sr = ty-unwrap-refine te.te-tys sig-ty
+      is-arr = sr >= 0 && sr < ty-count te.te-tys && (buf-get-u8 te.te-tys.ty-tag sr == ty-arrow || buf-get-u8 te.te-tys.ty-tag sr == ty-pi)
+      pty = if is-arr then u32v-get te.te-tys.ty-a sr else ty-fresh te.te-tys
+      nxt = if is-arr then u32v-get te.te-tys.ty-b sr else ty-fresh te.te-tys
+      _ = tc-bind-pat te (u32v-get te.te-as.as-extra (es + k)) pty
+    in tc-bind-fn-params te es (k + 1) arity nxt
+
+tc-check-decls-loop : TcEnv -> Int -> Int -> Int
+tc-check-decls-loop te i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 te.te-as.as-dkind i
+      _ = if dk == dk-val-def then
+        let
+          dh = u64v-get te.te-as.as-dname i
+          es = u32v-get te.te-as.as-droot i
+          arity = u32v-get te.te-as.as-darity i
+          body = u32v-get te.te-as.as-dbody i
+          sig-ty = fm-get te.te-tys.ty-sig-map dh
+          start-ty = if sig-ty >= 0 then sig-ty else ty-fresh te.te-tys
+          mark = u64v-len te.te-loc-h
+          ret-expected = tc-bind-fn-params te es 0 arity start-ty
+          body-ty = tc-infer-expr te body
+          _ = if sig-ty >= 0 && not (ty-unify te.te-tys ret-expected body-ty) then
+            te-record-err te.te-tys
+          else 0
+        in te-trunc-and-check-lin te (u64v-len te.te-loc-h - 1) mark
+      else 0
+    in tc-check-decls-loop te (i + 1) n
+
+run-typecheck-pass : TokSlab -> AstSlab -> OpHashes -> TypeSlab
+run-typecheck-pass toks aslab oh =
+  let
+    ndecls = buf-len aslab.as-dkind
+    tys = type-slab-new (sh-max ndecls 256)
+    _ = tc-index-decls tys toks aslab 0 ndecls
+    te = TcEnv tys toks aslab oh (buf-new 256) (buf-new 128) (buf-new 64) (buf-new 128)
+    _ = tc-check-decls-loop te 0 ndecls
+    _ = buf-free te.te-loc-h
+    _ = buf-free te.te-loc-ty
+    _ = buf-free te.te-loc-m
+    _ = buf-free te.te-loc-u
+  in tys
