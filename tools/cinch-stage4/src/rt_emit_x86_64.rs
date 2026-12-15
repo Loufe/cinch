@@ -328,11 +328,11 @@ impl X86RtAsm {
         self.emit_cmp_ri32(RAX, 0);
         let j_already = self.emit_jcc_rel32(0x85);
 
-        // mmap(0, 1 GiB, PROT_RW=3, MAP_PRIV|MAP_ANON=0x22, -1, 0)
+        // mmap(0, 8 GiB, PROT_RW=3, MAP_PRIV|MAP_ANON|MAP_NORESERVE=0x4022, -1, 0)
         emit_mov_ri64(&mut self.out, RDI, 0);
-        emit_mov_ri64(&mut self.out, RSI, 1024 * 1024 * 1024); // 1 GiB lazy VA arena!
+        emit_mov_ri64(&mut self.out, RSI, 8i64 * 1024 * 1024 * 1024); // 8 GiB lazy VA arena!
         emit_mov_ri64(&mut self.out, RDX, 3);
-        emit_mov_ri64(&mut self.out, R10, 0x22);
+        emit_mov_ri64(&mut self.out, R10, 0x4022);
         emit_mov_ri64(&mut self.out, R8, -1);
         emit_mov_ri64(&mut self.out, R9, 0);
         emit_mov_ri64(&mut self.out, RAX, 9);

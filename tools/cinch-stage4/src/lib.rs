@@ -1238,6 +1238,149 @@ main = if fast-add 20 22 == 42 && count-down 10 == 0 && color-code Blue == 3 the
         let run_vok = std::process::Command::new(&vok_bin).output().expect("exec verified_ok");
         assert!(run_vok.status.success(), "verified_ok execution failed");
 
+        // Full 221-module `compiler/cinch` + `Run.Pipeline.cinch` check via pure-Cinch S3!
+        let mut compiler_files: Vec<String> = Vec::new();
+        let compiler_root = repo_root.join("compiler/cinch");
+        fn collect_cinch_files(dir: &std::path::Path, out: &mut Vec<String>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .collect();
+            entries.sort_by_key(|e| e.path());
+            for e in entries {
+                let p = e.path();
+                if p.is_dir() {
+                    collect_cinch_files(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("cinch") {
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        collect_cinch_files(&compiler_root, &mut compiler_files);
+        let run_pipeline = repo_root.join("compiler/programs/Run.Pipeline.cinch");
+        if run_pipeline.exists() {
+            compiler_files.push(run_pipeline.to_string_lossy().into_owned());
+        }
+        assert!(
+            compiler_files.len() >= 200,
+            "expected >= 200 compiler/cinch modules, found {}",
+            compiler_files.len()
+        );
+        let compiler_cpk = tmp_dir.join("compiler.cpk");
+        let mut comp_args: Vec<String> = vec![
+            "build".into(),
+            "--check-only".into(),
+            "--import-cpk".into(),
+            prelude_cpk.to_string_lossy().into_owned(),
+            "--emit-cpk".into(),
+            compiler_cpk.to_string_lossy().into_owned(),
+        ];
+        comp_args.extend(compiler_files.iter().cloned());
+        let t_comp_chk = std::time::Instant::now();
+        let out_comp_chk = std::process::Command::new(&s3_path)
+            .args(&comp_args)
+            .output()
+            .expect("S3 check 221-module compiler/cinch");
+        let comp_chk_ms = t_comp_chk.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            out_comp_chk.status.success(),
+            "S3 MUST check all {} compiler/cinch modules with 0 errors: stdout={} stderr={}",
+            compiler_files.len(),
+            String::from_utf8_lossy(&out_comp_chk.stdout),
+            String::from_utf8_lossy(&out_comp_chk.stderr)
+        );
+        let comp_cpk_bytes = std::fs::read(&compiler_cpk).expect("read compiler.cpk");
+        assert!(comp_cpk_bytes.starts_with(b"CINCHPK1"), "compiler.cpk magic mismatch");
+        assert!(comp_cpk_bytes.len() > 100_000, "compiler.cpk too small: {}", comp_cpk_bytes.len());
+        eprintln!(
+            "S3 checked ALL {} compiler/cinch modules in {:.1}ms -> compiler.cpk ({} KiB)",
+            compiler_files.len(),
+            comp_chk_ms,
+            comp_cpk_bytes.len() / 1024
+        );
+
+        // Full Milestone 2 E2E: instance method lowering + lexical handle/perform + where + do + foreign import + --link-dylib!
+        let m2_c = tmp_dir.join("m2test.c");
+        let m2_dylib = tmp_dir.join("libm2test.dylib");
+        std::fs::write(&m2_c, "long m2_add_seven(long x) { return x + 7; }\n").unwrap();
+        let cc_st = std::process::Command::new("clang")
+            .args([
+                "-shared",
+                "-fPIC",
+                m2_c.to_str().unwrap(),
+                "-o",
+                m2_dylib.to_str().unwrap(),
+            ])
+            .status()
+            .expect("build libm2test.dylib");
+        assert!(cc_st.success(), "clang failed to build libm2test.dylib");
+
+        let m2_src = "\
+module M2E2E
+
+signature Bump a where
+  bump : a -> Int
+
+instance Bump Int where
+  bump x = x + 3
+
+effect Ask where
+  ask : Int -> Int
+
+use-where : Int -> Int
+use-where n = res
+  where
+    res = n + 4
+
+use-do : Int -> Int
+use-do n = do
+  a <- n + 5
+  b <- a + 6
+  b
+
+foreign import \"abs\" c-abs : Int -> Int
+foreign import \"m2_add_seven\" c-add7 : Int -> Int
+
+main : Int
+main =
+  let a = bump 7 in
+  let b = handle (perform ask 10 + perform ask 11) with
+    ask x -> x * 2
+  in
+  let c = use-where 7 in
+  let d = use-do 6 in
+  let e = c-abs (0 - 20) in
+  let f = c-add7 14 in
+  a + b + c + d + e + f
+";
+        let m2_path = tmp_dir.join("m2_e2e.cinch");
+        let m2_bin = tmp_dir.join("m2_e2e_bin");
+        std::fs::write(&m2_path, m2_src).unwrap();
+        let out_m2 = std::process::Command::new(&s3_path)
+            .args([
+                "build",
+                "--import-cpk",
+                prelude_cpk.to_str().unwrap(),
+                "--link-dylib",
+                m2_dylib.to_str().unwrap(),
+                m2_path.to_str().unwrap(),
+                "-o",
+                m2_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("S3 compile M2 E2E");
+        assert!(
+            out_m2.status.success(),
+            "S3 failed to compile M2 E2E: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_m2.stdout),
+            String::from_utf8_lossy(&out_m2.stderr)
+        );
+        let run_m2 = std::process::Command::new(&m2_bin)
+            .status()
+            .expect("exec M2 E2E binary");
+        // 10 + 42 + 11 + 17 + 20 + 21 = 121
+        assert_eq!(run_m2.code(), Some(121), "M2 E2E exit code mismatch");
+
         // Negative mutation tests: EVERY broken invariant MUST be rejected by S3!
         let neg_cases: &[(&str, &str)] = &[
             (
