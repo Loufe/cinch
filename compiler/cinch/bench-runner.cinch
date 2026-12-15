@@ -33,7 +33,9 @@ import data/bytes (bytes-len)
 import data/char (char-code, char-from-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (checked-int-to-i64, int-from-i64)
-import data/list (reverse, map, list-length)
+import data/list (reverse, map, list-length, filter)
+import data/option (map-option)
+import function/combinators (const, ($))
 import data/machine (eq-u64, gt-u64, le-u64, lt-i64, gt-i64, div-u64, saturating-sub-u64, wrapping-add-u64, wrapping-u64-to-i64, wrapping-i64-to-u64, wrapping-u64-to-u32, wrapping-shl-u64, wrapping-shr-u64, bit-or-u64, checked-u64-to-i64, checked-add-u64, checked-mul-u64, max-bound-u64, u32-to-nat, u64-to-f64, flt-f64, fle-f64, fgt-f64, div-f64, mul-f64, i64-to-f64, round-f64, saturating-f64-to-u64, abs-f64)
 import data/nat (nat-add, nat-mul, nat-div, nat-rem, nat-to-i64, nat-to-int, nat-from-int, checked-nat-from-i64, checked-nat-to-i64, saturating-sub)
 import data/path (Path, path-from-string, path-to-string, path-is-absolute)
@@ -62,9 +64,7 @@ foreign import ccall "cinch.runtime.fsMkdir" bench-fs-mkdir: Bytes -> Bool -> I6
 
 export BenchRunIgnored, BenchIgnoredDefault, BenchIgnoredAll, BenchIgnoredOnly
 export BenchOutputFormat, BenchFormatHuman, BenchFormatJson, BenchFormatCsv
-export BenchCliConfig, MkBenchCliConfig, default-bench-cli-config
-export bench-cfg-list-only, bench-cfg-list-json, bench-cfg-no-run, bench-cfg-leak-check
-export bench-cfg-opt-level, bench-cfg-clang, bench-cfg-quick
+export BenchCliConfig, default-bench-cli-config
 export parse-bench-cli-args, list-benchmarks-output, run-benchmark-suite
 
 -- ------------------------------------------------------------------
@@ -81,242 +81,205 @@ data BenchOutputFormat
   | BenchFormatJson: BenchOutputFormat
   | BenchFormatCsv: BenchOutputFormat
 
-data BenchCliConfig
-  | MkBenchCliConfig: Option Nat         -- warmup-ms override
-    -> Option Nat         -- measurement-ms override
-    -> Option Nat         -- sample-size override
-    -> Option Nat         -- nresamples override
-    -> Nat                -- noise-threshold-bps (default 200 = 2%)
-    -> Nat                -- significance-bps (default 500 = 5%)
-    -> Bool               -- --quick
-    -> Bool               -- --exact
-    -> Bool               -- --list
-    -> Bool               -- --list-json
-    -> Bool               -- --no-run
-    -> Bool               -- --leak-check
-    -> Nat                -- --opt-level (0..3, default 2)
-    -> String             -- --clang
-    -> List String        -- -E / --filter-expr
-    -> List String        -- positional filter words
-    -> BenchRunIgnored    -- --run-ignored
-    -> Bool               -- color enabled
-    -> BenchOutputFormat  -- --format
-    -> Option String      -- --save-baseline
-    -> Option String      -- --baseline (compare against)
-    -> String             -- --baseline-dir
-    -> Bool               -- --fail-on-regression
-    -> Option String      -- --json-report
-    -> Option String      -- --csv-report
-    -> Option String      -- --html-report
-    -> BenchCliConfig
+data BenchCliConfig = {
+  warmup-ms: Option Nat,          -- --warm-up-time override
+  measurement-ms: Option Nat,     -- --measurement-time override
+  sample-size: Option Nat,        -- --sample-size override
+  resamples: Option Nat,          -- --nresamples override
+  noise-bps: Nat,                 -- noise threshold in basis points (default 200 = 2%)
+  significance-bps: Nat,          -- significance level in basis points (default 500 = 5%)
+  quick: Bool,
+  exact: Bool,
+  list-only: Bool,
+  list-json: Bool,
+  no-run: Bool,
+  leak-check: Bool,
+  opt-level: Nat,                 -- 0..3, default 2
+  clang: String,
+  filter-exprs: List String,      -- -E / --filter-expr, newest first while parsing
+  pos-filters: List String,       -- positional filter words
+  run-ignored: BenchRunIgnored,
+  color: Bool,
+  format: BenchOutputFormat,
+  save-baseline: Option String,
+  baseline: Option String,        -- the baseline to compare against
+  baseline-dir: String,
+  fail-on-regression: Bool,
+  json-report: Option String,
+  csv-report: Option String,
+  html-report: Option String,
+}
 
 default-bench-cli-config: BenchCliConfig
-default-bench-cli-config =
-  MkBenchCliConfig
-    None None None None 200 500 False False False False False False 2 "clang"
-    Nil Nil BenchIgnoredDefault False BenchFormatHuman
-    None None ".cinch-bench/baselines" False None None None
-
-bench-cfg-warmup: BenchCliConfig -> Option Nat
-bench-cfg-warmup c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> wm
-bench-cfg-measurement: BenchCliConfig -> Option Nat
-bench-cfg-measurement c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> mm
-bench-cfg-samples: BenchCliConfig -> Option Nat
-bench-cfg-samples c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> ss
-bench-cfg-resamples: BenchCliConfig -> Option Nat
-bench-cfg-resamples c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> nr
-bench-cfg-noise-bps: BenchCliConfig -> Nat
-bench-cfg-noise-bps c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> nt
-bench-cfg-sig-bps: BenchCliConfig -> Nat
-bench-cfg-sig-bps c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> sg
-bench-cfg-quick: BenchCliConfig -> Bool
-bench-cfg-quick c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> q
-bench-cfg-exact: BenchCliConfig -> Bool
-bench-cfg-exact c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> ex
-bench-cfg-list-only: BenchCliConfig -> Bool
-bench-cfg-list-only c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> lo
-bench-cfg-list-json: BenchCliConfig -> Bool
-bench-cfg-list-json c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> lj
-bench-cfg-no-run: BenchCliConfig -> Bool
-bench-cfg-no-run c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> nrn
-bench-cfg-leak-check: BenchCliConfig -> Bool
-bench-cfg-leak-check c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> lc
-bench-cfg-opt-level: BenchCliConfig -> Nat
-bench-cfg-opt-level c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> ol
-bench-cfg-clang: BenchCliConfig -> String
-bench-cfg-clang c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> cl
-bench-cfg-filter-exprs: BenchCliConfig -> List String
-bench-cfg-filter-exprs c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> fe
-bench-cfg-pos-filters: BenchCliConfig -> List String
-bench-cfg-pos-filters c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> pf
-bench-cfg-run-ignored: BenchCliConfig -> BenchRunIgnored
-bench-cfg-run-ignored c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> ri
-bench-cfg-color: BenchCliConfig -> Bool
-bench-cfg-color c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> col
-bench-cfg-format: BenchCliConfig -> BenchOutputFormat
-bench-cfg-format c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> fm
-bench-cfg-save-baseline: BenchCliConfig -> Option String
-bench-cfg-save-baseline c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> sb
-bench-cfg-baseline: BenchCliConfig -> Option String
-bench-cfg-baseline c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> bl
-bench-cfg-baseline-dir: BenchCliConfig -> String
-bench-cfg-baseline-dir c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> bd
-bench-cfg-fail-on-regression: BenchCliConfig -> Bool
-bench-cfg-fail-on-regression c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> fr
-bench-cfg-json-report: BenchCliConfig -> Option String
-bench-cfg-json-report c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> jr
-bench-cfg-csv-report: BenchCliConfig -> Option String
-bench-cfg-csv-report c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> cr
-bench-cfg-html-report: BenchCliConfig -> Option String
-bench-cfg-html-report c = case c of MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr -> hr
+default-bench-cli-config = BenchCliConfig {
+  warmup-ms = None,
+  measurement-ms = None,
+  sample-size = None,
+  resamples = None,
+  noise-bps = 200,
+  significance-bps = 500,
+  quick = False,
+  exact = False,
+  list-only = False,
+  list-json = False,
+  no-run = False,
+  leak-check = False,
+  opt-level = 2,
+  clang = "clang",
+  filter-exprs = [],
+  pos-filters = [],
+  run-ignored = BenchIgnoredDefault,
+  color = False,
+  format = BenchFormatHuman,
+  save-baseline = None,
+  baseline = None,
+  baseline-dir = ".cinch-bench/baselines",
+  fail-on-regression = False,
+  json-report = None,
+  csv-report = None,
+  html-report = None,
+}
 
 -- ------------------------------------------------------------------
 -- CLI option parsing
 -- ------------------------------------------------------------------
 
 parse-bench-run-ignored: String -> Option BenchRunIgnored
-parse-bench-run-ignored s =
-  if string-compare s "default" == 0 then Some BenchIgnoredDefault
-  else if string-compare s "all" == 0 then Some BenchIgnoredAll
-  else if string-compare s "only" == 0 then Some BenchIgnoredOnly
-  else None
+parse-bench-run-ignored s = case s of
+  "default" -> Some BenchIgnoredDefault
+  "all" -> Some BenchIgnoredAll
+  "only" -> Some BenchIgnoredOnly
+  _ -> None
+
+parse-color: String -> Option Bool
+parse-color s = case s of
+  "always" -> Some True
+  "auto" -> Some True
+  "never" -> Some False
+  _ -> None
+
+parse-format: String -> Option BenchOutputFormat
+parse-format s = case s of
+  "human" -> Some BenchFormatHuman
+  "json" -> Some BenchFormatJson
+  "csv" -> Some BenchFormatCsv
+  _ -> None
+
+-- A flag's spelling with its aliases folded to one name.
+canonical-flag: String -> String
+canonical-flag flag = case flag of
+  "--warmup" -> "--warm-up-time"
+  "--measurement" -> "--measurement-time"
+  "--samples" -> "--sample-size"
+  "--resamples" -> "--nresamples"
+  "--filter-expr" -> "-E"
+  other -> other
+
+-- A number word that satisfies `ok`.
+nat-where: (Nat -> Bool) -> String -> Option Nat
+nat-where ok word = do
+  n <-? parse-nat-word word
+  if ok n then Some n else None
+
+non-empty: String -> Option String
+non-empty word = if string-length word > 0 then Some word else None
+
+-- Read a value word with `parse` and store it with `set`.
+via: forall a. (String -> Option a) -> (a -> BenchCliConfig) -> String -> Option BenchCliConfig
+via parse set word = map-option set (parse word)
+
+-- A flag that takes the next word: `store` reads the word into the
+-- configuration, `invalid` explains a word it refuses, and `missing`
+-- reports the flag at the end of the line.
+valued: String -> (String -> String) -> (String -> Option BenchCliConfig) -> List String -> Result String (BenchCliConfig, List String)
+valued missing invalid store rest = case rest of
+  [] -> Err missing
+  word : more -> case store word of
+    Some cfg -> Ok (cfg, more)
+    None -> Err (invalid word)
+
+-- One option applied to `cfg`: the updated configuration and the words
+-- after the option and its value.
+bench-flag: String -> List String -> BenchCliConfig -> Result String (BenchCliConfig, List String)
+bench-flag flag rest cfg = case canonical-flag flag of
+    "--warm-up-time" ->
+      millis (flag <> " requires a millisecond count") (via parse-nat-word (\ms -> BenchCliConfig { ..cfg, warmup-ms = Some ms }))
+    "--measurement-time" ->
+      millis (flag <> " requires a positive millisecond count") (via (nat-where (\ms -> ms > 0)) (\ms -> BenchCliConfig { ..cfg, measurement-ms = Some ms }))
+    "--sample-size" ->
+      at-least 10 (\k -> BenchCliConfig { ..cfg, sample-size = Some k })
+    "--nresamples" ->
+      at-least 50 (\k -> BenchCliConfig { ..cfg, resamples = Some k })
+    "--noise-threshold" ->
+      takes "a percentage" "an integer percentage 0..100"
+        (via (nat-where (\pct -> pct <= 100)) (\pct -> BenchCliConfig { ..cfg, noise-bps = pct * 100 }))
+    "--significance-level" ->
+      takes "a percentage" "an integer percentage 1..50"
+        (via (nat-where (\pct -> pct > 0 && pct <= 50)) (\pct -> BenchCliConfig { ..cfg, significance-bps = pct * 100 }))
+    "--quick" -> switch $ BenchCliConfig { ..cfg, quick = True }
+    "--exact" -> switch $ BenchCliConfig { ..cfg, exact = True }
+    "--list" -> switch $ BenchCliConfig { ..cfg, list-only = True }
+    "--list-json" -> switch $ BenchCliConfig { ..cfg, list-only = True, list-json = True }
+    "--no-run" -> switch $ BenchCliConfig { ..cfg, no-run = True }
+    "--leak-check" -> switch $ BenchCliConfig { ..cfg, leak-check = True }
+    "--opt-level" ->
+      takes "0, 1, 2, or 3" "0, 1, 2, or 3"
+        (via (nat-where (\k -> k <= 3)) (\k -> BenchCliConfig { ..cfg, opt-level = k }))
+    "--clang" ->
+      word "--clang requires a path" (\p -> BenchCliConfig { ..cfg, clang = p })
+    "-E" ->
+      valued (flag <> " requires a filter expression") (const "")
+        (\e -> Some $ BenchCliConfig { ..cfg, filter-exprs = e : cfg.filter-exprs }) rest
+    "--run-ignored" ->
+      takes "default, all, or only" "default, all, or only"
+        (via parse-bench-run-ignored (\m -> BenchCliConfig { ..cfg, run-ignored = m }))
+    "--ignored" -> switch $ BenchCliConfig { ..cfg, run-ignored = BenchIgnoredOnly }
+    "--include-ignored" -> switch $ BenchCliConfig { ..cfg, run-ignored = BenchIgnoredAll }
+    "--color" ->
+      takes "auto, always, or never" "auto, always, or never"
+        (via parse-color (\c -> BenchCliConfig { ..cfg, color = c }))
+    "--format" ->
+      takes "human, json, or csv" "human, json, or csv"
+        (via parse-format (\f -> BenchCliConfig { ..cfg, format = f }))
+    "--save-baseline" ->
+      word "--save-baseline requires a non-empty name" (\n -> BenchCliConfig { ..cfg, save-baseline = Some n })
+    "--baseline" ->
+      word "--baseline requires a non-empty name" (\n -> BenchCliConfig { ..cfg, baseline = Some n })
+    "--baseline-dir" ->
+      word "--baseline-dir requires a directory path" (\d -> BenchCliConfig { ..cfg, baseline-dir = d })
+    "--fail-on-regression" -> switch $ BenchCliConfig { ..cfg, fail-on-regression = True }
+    "--json-report" ->
+      word "--json-report requires an output path" (\p -> BenchCliConfig { ..cfg, json-report = Some p })
+    "--csv-report" ->
+      word "--csv-report requires an output path" (\p -> BenchCliConfig { ..cfg, csv-report = Some p })
+    "--html-report" ->
+      word "--html-report requires an output path" (\p -> BenchCliConfig { ..cfg, html-report = Some p })
+    _ -> Err ("unknown bench option: " <> flag)
+  where
+    switch next = Ok (next, rest)
+    -- A value refused or missing is reported with one message.
+    word message store = valued message (const message) (via non-empty store) rest
+    millis missing store = valued missing (\n -> "invalid millisecond count for " <> flag <> ": " <> n) store rest
+    at-least bound store =
+      let wanted = flag <> " requires an integer >= " <> nat-to-string bound
+      in valued wanted (\n -> wanted <> " (got `" <> n <> "`)") (via (nat-where (\k -> k >= bound)) store) rest
+    takes missing expected store =
+      valued (flag <> " requires " <> missing) (\v -> flag <> " expects " <> expected <> " (got `" <> v <> "`)") store rest
 
 #[decreases(fuel)]
 parse-bench-cli-loop-f: Nat -> BenchCliConfig -> List String -> List String -> Result String (BenchCliConfig, String, String, String)
 parse-bench-cli-loop-f fuel cfg pos ws =
   if fuel == 0 then Err "too many CLI arguments"
-  else case cfg of
-  MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr ->
-    case ws of
-      Nil -> case reverse pos of
-        Cons runtime (Cons prefix (Cons source filters)) ->
-          Ok (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl (reverse fe) (pf <> filters) ri col fm sb bl bd fr jr cr hr, runtime, prefix, source)
-        other -> Err "usage: cinch bench [OPTIONS...] RUNTIME PREFIX SOURCE [FILTER...]"
-      Cons flag rest ->
-        if string-compare flag "--" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) cfg (reverse rest <> pos) Nil
-        else if string-compare flag "--warm-up-time" == 0 || string-compare flag "--warmup" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some ms -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig (Some ms) mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              None -> Err ("invalid millisecond count for " <> flag <> ": " <> n)
-            Nil -> Err (flag <> " requires a millisecond count"))
-        else if string-compare flag "--measurement-time" == 0 || string-compare flag "--measurement" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some ms | ms > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm (Some ms) ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err ("invalid millisecond count for " <> flag <> ": " <> n)
-            Nil -> Err (flag <> " requires a positive millisecond count"))
-        else if string-compare flag "--sample-size" == 0 || string-compare flag "--samples" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some k | k >= 10 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm (Some k) nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err (flag <> " requires an integer >= 10 (got `" <> n <> "`)")
-            Nil -> Err (flag <> " requires an integer >= 10"))
-        else if string-compare flag "--nresamples" == 0 || string-compare flag "--resamples" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some k | k >= 50 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss (Some k) nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err (flag <> " requires an integer >= 50 (got `" <> n <> "`)")
-            Nil -> Err (flag <> " requires an integer >= 50"))
-        else if string-compare flag "--noise-threshold" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some pct | pct <= 100 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr (pct * 100) sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err ("--noise-threshold expects an integer percentage 0..100 (got `" <> n <> "`)")
-            Nil -> Err "--noise-threshold requires a percentage")
-        else if string-compare flag "--significance-level" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some pct | pct > 0 && pct <= 50 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt (pct * 100) q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err ("--significance-level expects an integer percentage 1..50 (got `" <> n <> "`)")
-            Nil -> Err "--significance-level requires a percentage")
-        else if string-compare flag "--quick" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg True ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--exact" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q True lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--list" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex True lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--list-json" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex True True nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--no-run" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj True lc ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--leak-check" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn True ol cl fe pf ri col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--opt-level" == 0 then
-          (case rest of
-            Cons n more -> case parse-nat-word n of
-              Some k | k <= 3 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc k cl fe pf ri col fm sb bl bd fr jr cr hr) pos more
-              other -> Err ("--opt-level expects 0, 1, 2, or 3 (got `" <> n <> "`)")
-            Nil -> Err "--opt-level requires 0, 1, 2, or 3")
-        else if string-compare flag "--clang" == 0 then
-          (case rest of
-            Cons p more | string-length p > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol p fe pf ri col fm sb bl bd fr jr cr hr) pos more
-            other -> Err "--clang requires a path")
-        else if string-compare flag "-E" == 0 || string-compare flag "--filter-expr" == 0 then
-          (case rest of
-            Cons expr more -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl (Cons expr fe) pf ri col fm sb bl bd fr jr cr hr) pos more
-            Nil -> Err (flag <> " requires a filter expression"))
-        else if string-compare flag "--run-ignored" == 0 then
-          (case rest of
-            Cons mode more -> case parse-bench-run-ignored mode of
-              Some m -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf m col fm sb bl bd fr jr cr hr) pos more
-              None -> Err ("--run-ignored expects default, all, or only (got `" <> mode <> "`)")
-            Nil -> Err "--run-ignored requires default, all, or only")
-        else if string-compare flag "--ignored" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf BenchIgnoredOnly col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--include-ignored" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf BenchIgnoredAll col fm sb bl bd fr jr cr hr) pos rest
-        else if string-compare flag "--color" == 0 then
-          (case rest of
-            Cons v more ->
-              if string-compare v "always" == 0 || string-compare v "auto" == 0 then
-                parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri True fm sb bl bd fr jr cr hr) pos more
-              else if string-compare v "never" == 0 then
-                parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri False fm sb bl bd fr jr cr hr) pos more
-              else Err ("--color expects auto, always, or never (got `" <> v <> "`)")
-            Nil -> Err "--color requires auto, always, or never")
-        else if string-compare flag "--format" == 0 then
-          (case rest of
-            Cons v more ->
-              if string-compare v "human" == 0 then
-                parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col BenchFormatHuman sb bl bd fr jr cr hr) pos more
-              else if string-compare v "json" == 0 then
-                parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col BenchFormatJson sb bl bd fr jr cr hr) pos more
-              else if string-compare v "csv" == 0 then
-                parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col BenchFormatCsv sb bl bd fr jr cr hr) pos more
-              else Err ("--format expects human, json, or csv (got `" <> v <> "`)")
-            Nil -> Err "--format requires human, json, or csv")
-        else if string-compare flag "--save-baseline" == 0 then
-          (case rest of
-            Cons nm more | string-length nm > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm (Some nm) bl bd fr jr cr hr) pos more
-            other -> Err "--save-baseline requires a non-empty name")
-        else if string-compare flag "--baseline" == 0 then
-          (case rest of
-            Cons nm more | string-length nm > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb (Some nm) bd fr jr cr hr) pos more
-            other -> Err "--baseline requires a non-empty name")
-        else if string-compare flag "--baseline-dir" == 0 then
-          (case rest of
-            Cons d more | string-length d > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl d fr jr cr hr) pos more
-            other -> Err "--baseline-dir requires a directory path")
-        else if string-compare flag "--fail-on-regression" == 0 then
-          parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd True jr cr hr) pos rest
-        else if string-compare flag "--json-report" == 0 then
-          (case rest of
-            Cons p more | string-length p > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr (Some p) cr hr) pos more
-            other -> Err "--json-report requires an output path")
-        else if string-compare flag "--csv-report" == 0 then
-          (case rest of
-            Cons p more | string-length p > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr (Some p) hr) pos more
-            other -> Err "--csv-report requires an output path")
-        else if string-compare flag "--html-report" == 0 then
-          (case rest of
-            Cons p more | string-length p > 0 -> parse-bench-cli-loop-f (fuel - 1) (MkBenchCliConfig wm mm ss nr nt sg q ex lo lj nrn lc ol cl fe pf ri col fm sb bl bd fr jr cr (Some p)) pos more
-            other -> Err "--html-report requires an output path")
-        else if string-starts-with "-" flag then
-          Err ("unknown bench option: " <> flag)
-        else
-          parse-bench-cli-loop-f (fuel - 1) cfg (Cons flag pos) rest
+  else case ws of
+    [] -> case reverse pos of
+      runtime : prefix : source : filters ->
+        Ok (BenchCliConfig { ..cfg, filter-exprs = reverse cfg.filter-exprs, pos-filters = cfg.pos-filters <> filters }, runtime, prefix, source)
+      _ -> Err "usage: cinch bench [OPTIONS...] RUNTIME PREFIX SOURCE [FILTER...]"
+    "--" : rest -> parse-bench-cli-loop-f (fuel - 1) cfg (reverse rest <> pos) []
+    flag : rest | string-starts-with "-" flag -> case bench-flag flag rest cfg of
+      Ok (next, more) -> parse-bench-cli-loop-f (fuel - 1) next pos more
+      Err message -> Err message
+    word : rest -> parse-bench-cli-loop-f (fuel - 1) cfg (word : pos) rest
 
 parse-bench-cli-loop: BenchCliConfig -> List String -> List String -> Result String (BenchCliConfig, String, String, String)
 parse-bench-cli-loop cfg pos ws = parse-bench-cli-loop-f (list-length ws + 1) cfg pos ws
@@ -553,14 +516,11 @@ matches-ignored-policy policy b = case policy of
   other -> True
 
 filter-discovered-benches: BenchCliConfig -> List BenchFilterExpr -> List DiscoveredBench -> List DiscoveredBench
-filter-discovered-benches cfg exprs bs = case bs of
-  Nil -> Nil
-  Cons b rest ->
-    let keep = matches-ignored-policy (bench-cfg-run-ignored cfg) b
-          && matches-any-filter-expr exprs b
-          && matches-pos-filters (bench-cfg-exact cfg) (bench-cfg-pos-filters cfg) b in
-    let tail = filter-discovered-benches cfg exprs rest in
-    if keep then Cons b tail else tail
+filter-discovered-benches cfg exprs = filter keep
+  where
+    keep b = matches-ignored-policy cfg.run-ignored b
+      && matches-any-filter-expr exprs b
+      && matches-pos-filters cfg.exact cfg.pos-filters b
 
 -- ------------------------------------------------------------------
 -- Listing (`--list` / `--list-json`)
@@ -606,11 +566,11 @@ render-bench-list-lines bs acc = case bs of
 
 list-benchmarks-output: BenchCliConfig -> List DiscoveredBench -> Result String String
 list-benchmarks-output cfg all-benches =
-  case parse-all-filter-exprs (bench-cfg-filter-exprs cfg) Nil of
+  case parse-all-filter-exprs cfg.filter-exprs Nil of
     Err msg -> Err msg
     Ok exprs ->
       let selected = filter-discovered-benches cfg exprs all-benches in
-      if bench-cfg-list-json cfg then
+      if cfg.list-json then
         let doc = JObj "count" (JNum (nat-to-int (list-length selected)))
                   (JObj "benchmarks" (benches-list-json selected) JObjEnd) in
         case string-from-bytes (canonical-bytes doc) of
@@ -674,28 +634,28 @@ parse-u64-word word = case unpack word of
 
 resolve-bench-config: BenchCliConfig -> BenchSpec -> BenchConfig
 resolve-bench-config cfg sp =
-  let quick = bench-cfg-quick cfg in
+  let quick = cfg.quick in
   let def-warm = if quick then (100: Nat) else (500: Nat) in
   let def-meas = if quick then (250: Nat) else (1500: Nat) in
   let def-samp = if quick then (20: Nat) else (100: Nat) in
   let def-res = if quick then (200: Nat) else (1000: Nat) in
-  let warm = case bench-cfg-warmup cfg of
+  let warm = case cfg.warmup-ms of
         Some w -> w
         None -> case bench-spec-warmup-ms sp of Some w -> w; None -> def-warm in
-  let meas = case bench-cfg-measurement cfg of
+  let meas = case cfg.measurement-ms of
         Some m -> m
         None -> case bench-spec-measurement-ms sp of Some m -> m; None -> def-meas in
-  let samp = case bench-cfg-samples cfg of
+  let samp = case cfg.sample-size of
         Some s -> s
         None -> case bench-spec-sample-size sp of Some s -> s; None -> def-samp in
-  let res = case bench-cfg-resamples cfg of Some r -> r; None -> def-res in
+  let res = case cfg.resamples of Some r -> r; None -> def-res in
   MkBenchConfig
     (bench-nat-to-u64 warm)
     (bench-nat-to-u64 meas)
     (bench-nat-to-u64 samp)
     (bench-nat-to-u64 res)
-    (bench-nat-to-u64 (bench-cfg-noise-bps cfg))
-    (bench-nat-to-u64 (bench-cfg-sig-bps cfg))
+    (bench-nat-to-u64 cfg.noise-bps)
+    (bench-nat-to-u64 (cfg.significance-bps))
     quick
 
 resolve-default-throughput: BenchSpec -> Throughput
@@ -767,7 +727,7 @@ execute-one-bench exe-path cfg b =
         , string-from-u64 nr
         , string-from-u64 qf
         ] in
-  let cmd = if bench-cfg-leak-check cfg then command-with-env exe-path args [("CINCH_RC_DEBUG", "1"), ("CINCH_LEAK_CHECK", "1")] else command exe-path args in
+  let cmd = if cfg.leak-check then command-with-env exe-path args [("CINCH_RC_DEBUG", "1"), ("CINCH_LEAK_CHECK", "1")] else command exe-path args in
   case process-spawn None cmd of
     Err _ -> Err ("failed to spawn benchmark process for " <> bench-display-name b)
     Ok child ->
@@ -794,7 +754,7 @@ execute-one-bench exe-path cfg b =
 
 baseline-file-path: BenchCliConfig -> String -> String
 baseline-file-path cfg name =
-  let dir = bench-cfg-baseline-dir cfg in
+  let dir = cfg.baseline-dir in
   if string-ends-with "/" dir then dir <> name <> ".json"
   else dir <> "/" <> name <> ".json"
 
@@ -820,7 +780,7 @@ outcomes-baseline-json os = case os of
 
 save-baseline-file: forall r. BenchCliConfig -> String -> List BenchOutcome -> [IO r] Result String Unit
 save-baseline-file cfg name outcomes =
-  let dir = bench-cfg-baseline-dir cfg in
+  let dir = cfg.baseline-dir in
   let _ = bench-fs-mkdir (string-to-bytes dir) True in
   let path = baseline-file-path cfg name in
   let doc = JObj "schema" (JNum 1)
@@ -1210,7 +1170,7 @@ attach-comparisons: BenchCliConfig -> Option (HashMap String (List BenchSample))
 attach-comparisons cfg base-opt outcomes = case outcomes of
   Nil -> Nil
   Cons o rest ->
-    let bcfg = MkBenchConfig 0 0 100 (bench-nat-to-u64 (case bench-cfg-resamples cfg of Some r -> r; None -> 1000)) (bench-nat-to-u64 (bench-cfg-noise-bps cfg)) (bench-nat-to-u64 (bench-cfg-sig-bps cfg)) (bench-cfg-quick cfg) in
+    let bcfg = MkBenchConfig 0 0 100 (bench-nat-to-u64 (case cfg.resamples of Some r -> r; None -> 1000)) (bench-nat-to-u64 cfg.noise-bps) (bench-nat-to-u64 (cfg.significance-bps)) cfg.quick in
     let cmp = case base-opt of
           None -> None
           Some bmap -> case hash-map-lookup (outcome-full-name o) bmap of
@@ -1241,7 +1201,7 @@ run-benches-seq: forall r. Path -> BenchCliConfig -> Option (HashMap String (Lis
 run-benches-seq exe-path cfg base-opt remaining acc errors = case remaining of
   Nil -> (acc, errors)
   Cons b rest ->
-    let show-progress = case bench-cfg-format cfg of BenchFormatHuman -> True; other -> False in
+    let show-progress = case cfg.format of BenchFormatHuman -> True; other -> False in
     let _ = if show-progress then
               case ioWrite (string-to-bytes ("Benchmarking " <> bench-display-name b <> "...\n")) of _ -> ()
             else () in
@@ -1251,29 +1211,29 @@ run-benches-seq exe-path cfg base-opt remaining acc errors = case remaining of
         run-benches-seq exe-path cfg base-opt rest acc (errors + 1)
       Ok outcomes ->
         let paired = attach-comparisons cfg base-opt outcomes in
-        let _ = if show-progress then emit-human-results (bench-cfg-color cfg) paired else () in
+        let _ = if show-progress then emit-human-results cfg.color paired else () in
         run-benches-seq exe-path cfg base-opt rest (acc <> paired) errors
 
 write-optional-reports: forall r. BenchCliConfig -> Nat -> Nat -> Nat -> Nat -> Nat -> List BenchEntryResult -> [IO r] Unit
 write-optional-reports cfg compile-ms total-ms imp reg skip results =
-  let _ = case bench-cfg-json-report cfg of
+  let _ = case cfg.json-report of
         None -> ()
         Some p -> case fs-write (path-from-string p) (string-to-bytes (render-json-report compile-ms total-ms imp reg skip results)) of _ -> () in
-  let _ = case bench-cfg-csv-report cfg of
+  let _ = case cfg.csv-report of
         None -> ()
         Some p -> case fs-write (path-from-string p) (string-to-bytes (render-csv-report results)) of _ -> () in
-  case bench-cfg-html-report cfg of
+  case cfg.html-report of
     None -> ()
     Some p -> case fs-write (path-from-string p) (string-to-bytes (render-html-report compile-ms total-ms results)) of _ -> ()
 
 run-benchmark-suite: forall r. BenchCliConfig -> String -> Nat -> List DiscoveredBench -> [IO r] Int
 run-benchmark-suite cfg executable compile-ms all-benches =
-  case parse-all-filter-exprs (bench-cfg-filter-exprs cfg) Nil of
+  case parse-all-filter-exprs cfg.filter-exprs Nil of
     Err msg -> case ioWrite (string-to-bytes ("cinch bench: filter error: " <> msg <> "\n")) of _ -> 2
     Ok exprs ->
       let selected = filter-discovered-benches cfg exprs all-benches in
-      let (runnable, skipped) = partition-runnable (bench-cfg-run-ignored cfg) selected in
-      let base-res = case bench-cfg-baseline cfg of
+      let (runnable, skipped) = partition-runnable cfg.run-ignored selected in
+      let base-res = case cfg.baseline of
             None -> Ok None
             Some bname -> case load-baseline-file cfg bname of
               Err msg -> Err msg
@@ -1281,10 +1241,10 @@ run-benchmark-suite cfg executable compile-ms all-benches =
       case base-res of
         Err msg -> case ioWrite (string-to-bytes ("cinch bench: " <> msg <> "\n")) of _ -> 2
         Ok base-opt ->
-          let col = bench-cfg-color cfg in
-          let _ = case bench-cfg-format cfg of
+          let col = cfg.color in
+          let _ = case cfg.format of
                 BenchFormatHuman ->
-                  let hdr = ansi-wrap col "1;34" "    Running" <> " " <> nat-to-string (list-length runnable) <> " benchmark(s) (compiled in " <> nat-to-string compile-ms <> " ms, -O" <> nat-to-string (bench-cfg-opt-level cfg) <> ")\n\n" in
+                  let hdr = ansi-wrap col "1;34" "    Running" <> " " <> nat-to-string (list-length runnable) <> " benchmark(s) (compiled in " <> nat-to-string compile-ms <> " ms, -O" <> nat-to-string cfg.opt-level <> ")\n\n" in
                   case ioWrite (string-to-bytes hdr) of _ -> ()
                 other -> () in
           let prog = path-from-string executable in
@@ -1297,7 +1257,7 @@ run-benchmark-suite cfg executable compile-ms all-benches =
               let (imp, reg) = count-cmp-changes results (0, 0) in
               let skip-n = list-length skipped in
               let _ = write-optional-reports cfg compile-ms total-ms imp reg skip-n results in
-              let save-err = case bench-cfg-save-baseline cfg of
+              let save-err = case cfg.save-baseline of
                     None -> None
                     Some sname -> case save-baseline-file cfg sname (map entry-outcome results) of
                       Ok _ -> None
@@ -1305,27 +1265,27 @@ run-benchmark-suite cfg executable compile-ms all-benches =
               let _ = case save-err of
                     Some msg -> case ioWrite (string-to-bytes ("cinch bench: warning: " <> msg <> "\n")) of _ -> ()
                     None -> () in
-              let _ = case bench-cfg-format cfg of
+              let _ = case cfg.format of
                     BenchFormatJson ->
                       case ioWrite (string-to-bytes (render-json-report compile-ms total-ms imp reg skip-n results)) of _ -> ()
                     BenchFormatCsv ->
                       case ioWrite (string-to-bytes (render-csv-report results)) of _ -> ()
                     BenchFormatHuman ->
-                      let saved-note = case bench-cfg-save-baseline cfg of
+                      let saved-note = case cfg.save-baseline of
                             Some sname -> " (saved baseline `" <> sname <> "`)"
                             None -> "" in
-                      let cmp-note = case bench-cfg-baseline cfg of
+                      let cmp-note = case cfg.baseline of
                             Some bname -> ", " <> nat-to-string imp <> " improved, " <> nat-to-string reg <> " regressed vs `" <> bname <> "`"
                             None -> "" in
                       let skip-note = if skip-n > 0 then ", " <> nat-to-string skip-n <> " skipped" else "" in
                       let err-note = if errors > 0 then ", " <> nat-to-string errors <> " failed" else "" in
                       let summary =
                             "------------\n"
-                            <> ansi-wrap col (if errors == 0 && (not (bench-cfg-fail-on-regression cfg) || reg == 0) then "1;32" else "1;31") "     Summary"
+                            <> ansi-wrap col (if errors == 0 && (not cfg.fail-on-regression || reg == 0) then "1;32" else "1;31") "     Summary"
                             <> " [" <> nat-to-string total-ms <> " ms] "
                             <> nat-to-string (list-length results) <> " benchmarks measured"
                             <> cmp-note <> skip-note <> err-note <> saved-note <> "\n" in
                       case ioWrite (string-to-bytes summary) of _ -> () in
               if errors > 0 then 1
-              else if bench-cfg-fail-on-regression cfg && reg > 0 then 3
+              else if cfg.fail-on-regression && reg > 0 then 3
               else 0
