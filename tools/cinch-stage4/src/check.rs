@@ -378,6 +378,41 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                             }
                         }
                     }
+                    AST_DECL_SIGNATURE | AST_DECL_EFFECT => {
+                        // Register class methods & effect operations in module table so Wave 1 resolves
+                        // them to `CORE_GLOBAL` for dictionary elaboration & `CORE_PERFORM` lowering!
+                        let r = m.root_node as usize;
+                        if r < ast.tag.len() {
+                            let es = ast.data_a[r] as usize;
+                            let el = ast.data_b[r] as usize;
+                            for k in 0..el {
+                                let child = ast.extra[es + k] as usize;
+                                if child < ast.tag.len() {
+                                    let mtok = ast.tok[child];
+                                    if (mtok as usize) < tokens.hash.len() {
+                                        let mh = tokens.hash[mtok as usize];
+                                        if mh != 0 && table.get(mh).is_none() {
+                                            let mid = defs.len() as u32;
+                                            table.insert(mh, mid);
+                                            defs.push(GlobalDefInfo {
+                                                def_id: mid,
+                                                mod_id: m_idx as u32,
+                                                decl_idx: d_idx,
+                                                name_tok: mtok,
+                                                name_hash: mh,
+                                                scheme_ty: TID_ANY,
+                                                body_node: NO_NODE,
+                                                root_node: child as u32,
+                                                arity: 1,
+                                                decl_tag: m.decl_tag,
+                                                is_ctor: 0,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

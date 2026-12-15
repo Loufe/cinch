@@ -1,16 +1,21 @@
 pub mod aarch64;
 pub mod ast_slab;
 pub mod check;
+pub mod classes;
 pub mod core_slab;
 pub mod cpu_lex;
+pub mod effects;
 pub mod elf_link;
 pub mod ffi;
 pub mod ir_slab;
 pub mod macho_link;
+pub mod match_spec;
 pub mod metal_gpu;
 pub mod parser;
+pub mod runtime_abi;
 pub mod slab;
 pub mod type_slab;
+pub mod verify;
 pub mod vulkan_gpu;
 pub mod x86_64;
 
@@ -222,5 +227,459 @@ main = double (fib 8)
             best_ms < 70.0,
             "cold stdlib recompile exceeded 70 ms target: best={best_ms:.2} ms"
         );
+    }
+
+    #[test]
+    fn stage4_typeclasses_fundeps_assoc_types_represent_and_coherence_negative() {
+        let src = "\
+#[repr(unboxed)]
+data UserId
+  | UserId: U64 -> UserId
+
+signature Eq a
+  eq: a -> a -> Bool
+
+signature Convert a b | a -> b
+  convert: a -> b
+
+type family AccumType a = a
+type instance AccumType U8 = U32
+type instance AccumType U16 = U32
+
+eq-int : Int -> Int -> Bool
+eq-int x y = x == y
+
+instance Eq_Int: Eq Int
+  eq = eq-int
+
+instance Conv_Int_Bool: Convert Int Bool
+  convert x = x == 0
+
+instance Rep_U64_I64: Represent U64 I64
+
+use-eq : Int -> Int -> Bool
+use-eq a b = eq a b
+";
+        let s = slab::ingest_memory_modules(&[("cls", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut c) = check::check_and_lower_all(&s, &t, &a);
+        let mut cs = classes::build_and_check_classes(&t, &a, &h);
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut c);
+
+        assert_eq!(cs.coherence_errors.len(), 0, "valid classes should have 0 coherence errors");
+        assert!(cs.resolve_instance(parser::fnv1a(b"Eq"), &[parser::fnv1a(b"Int")]).is_some());
+        assert_eq!(
+            cs.reduce_type_family(parser::fnv1a(b"AccumType"), &[parser::fnv1a(b"U8")]),
+            Some(parser::fnv1a(b"U32"))
+        );
+        // Zero-cost Represent transitivity: UserId <-> U64 <-> I64!
+        assert!(cs.lookup_represent_coercion(parser::fnv1a(b"UserId"), parser::fnv1a(b"U64")).is_some());
+        assert!(cs.lookup_represent_coercion(parser::fnv1a(b"UserId"), parser::fnv1a(b"I64")).is_some());
+        assert!(cs.static_devirt_calls >= 1, "expected static devirtualization of `eq`");
+
+        // Negative test: overlapping instance + fundep violation + conflicting type instance!
+        let bad = "\
+signature Eq a
+  eq: a -> a -> Bool
+
+signature Convert a b | a -> b
+  convert: a -> b
+
+instance Eq_Int_1: Eq Int
+  eq x y = x == y
+
+instance Eq_Int_2: Eq Int
+  eq x y = x == y
+
+instance Conv_1: Convert Int Bool
+  convert x = True
+
+instance Conv_2: Convert Int String
+  convert x = \"x\"
+
+type instance AccumType U8 = U32
+type instance AccumType U8 = U64
+";
+        let bs = slab::ingest_memory_modules(&[("bad_cls", bad)]).unwrap();
+        let bt = cpu_lex::lex_and_split_cpu(&bs);
+        let ba = parser::parse_all_decls_parallel(&bt);
+        let (bh, _) = check::check_and_lower_all(&bs, &bt, &ba);
+        let bcs = classes::build_and_check_classes(&bt, &ba, &bh);
+        assert!(bcs.coherence_errors.iter().any(|e| e.kind == classes::CoherenceErrorKind::OverlappingInstance));
+        assert!(bcs.coherence_errors.iter().any(|e| e.kind == classes::CoherenceErrorKind::FundepConflict));
+        assert!(bcs.coherence_errors.iter().any(|e| e.kind == classes::CoherenceErrorKind::TypeFamilyConflict));
+    }
+
+    #[test]
+    fn stage4_effect_rows_evidence_handlers_and_unhandled_negative() {
+        let src = "\
+effect Throw (e: Type)
+  throw: e -> [Throw e] Int
+
+effect Log (r: Region)
+  log-msg: Int -> [Log r] Int
+
+handled-ok : Int -> Int
+handled-ok x = handle (throw x) with (handler Throw Int
+  return v -> v
+  throw err -> err)
+
+poly-eff : Int -> [Throw Int, ..r] Int
+poly-eff x = throw x
+
+bad-pure : Int -> Int
+bad-pure x = throw x
+";
+        let s = slab::ingest_memory_modules(&[("eff", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut c) = check::check_and_lower_all(&s, &t, &a);
+        let es = effects::check_and_lower_effects(&t, &a, &h, &mut c);
+
+        assert!(es.effects.len() >= 3); // IO + Throw + Log
+        assert!(es.performs_lowered >= 3);
+        assert_eq!(es.abortive_handlers, 1);
+        // Exactly `bad-pure` must fail closed-row effect checking (not `handled-ok` or `poly-eff`)!
+        assert_eq!(es.violations.len(), 1, "expected exactly 1 unhandled-effect violation");
+        assert_eq!(
+            h.defs[es.violations[0].fn_def_id as usize].name_hash,
+            parser::fnv1a(b"bad-pure")
+        );
+    }
+
+    #[test]
+    fn stage4_maranget_nested_exhaustiveness_redundancy_and_specialization() {
+        let src = "\
+data Color
+  | Red: Color
+  | Green: Color
+  | Blue: Color
+
+data Tree
+  | Leaf: Int -> Tree
+  | Node: Tree -> Tree -> Tree
+
+ok-color : Color -> Int
+ok-color c = case c of
+  Red -> 1
+  Green -> 2
+  Blue -> 3
+
+missing-blue : Color -> Int
+missing-blue c = case c of
+  Red -> 1
+  Green -> 2
+
+redundant-arm : Color -> Int
+redundant-arm c = case c of
+  Red -> 1
+  _ -> 2
+  Blue -> 3
+
+missing-nested : Tree -> Int
+missing-nested t = case t of
+  Leaf n -> n
+  Node (Leaf a) (Leaf b) -> a + b
+
+id-poly : forall a. a -> a
+id-poly x = x
+
+caller : Int -> Int
+caller n = id-poly n
+";
+        let s = slab::ingest_memory_modules(&[("mtch", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ms = match_spec::analyze_matches_and_specialize(&t, &a, &h, &c);
+
+        let non_exh = ms.diagnostics.iter().filter(|d| d.kind == match_spec::MatchDiagKind::NonExhaustive).count();
+        let red = ms.diagnostics.iter().filter(|d| d.kind == match_spec::MatchDiagKind::RedundantArm).count();
+        assert_eq!(non_exh, 2, "expected 2 non-exhaustive matches (`missing-blue` and `missing-nested`)");
+        assert_eq!(red, 1, "expected 1 redundant arm (`redundant-arm`)");
+        assert!(ms.nested_cases >= 1);
+        assert!(ms.specializations.len() >= 1, "expected polymorphic specialization of `id-poly`");
+    }
+
+    #[test]
+    fn stage4_verification_bv_decide_totality_fip_and_machine_bfs_with_negative_mutations() {
+        // 1. Bit-blasted CDCL `bv_decide`:
+        //    (a) Poly1305 RFC 8439 clamp mask identity over all 2^64 keys
+        let clamped = verify::BvExpr::And(
+            Box::new(verify::BvExpr::Var(0)),
+            Box::new(verify::BvExpr::Const(0x0fff_fffc_0fff_fffc)),
+        );
+        let poly_goal = verify::BvPred::Eq(
+            verify::BvExpr::And(Box::new(clamped), Box::new(verify::BvExpr::Const(0xf000_0003_f000_0003))),
+            verify::BvExpr::Const(0),
+        );
+        assert!(verify::prove_bv_decide(64, 1, &poly_goal).is_ok());
+
+        //    (b) Full bit-blasted CDCL proof: 16-bit ripple-carry add commutativity `a + b == b + a`!
+        let add_comm = verify::BvPred::Eq(
+            verify::BvExpr::Add(Box::new(verify::BvExpr::Var(0)), Box::new(verify::BvExpr::Var(1))),
+            verify::BvExpr::Add(Box::new(verify::BvExpr::Var(1)), Box::new(verify::BvExpr::Var(0))),
+        );
+        assert!(verify::prove_bv_decide(16, 2, &add_comm).is_ok());
+
+        //    (c) Negative mutation: break mask bit -> CDCL MUST produce a real counterexample!
+        let broken_clamp = verify::BvPred::Eq(
+            verify::BvExpr::And(
+                Box::new(verify::BvExpr::And(
+                    Box::new(verify::BvExpr::Var(0)),
+                    Box::new(verify::BvExpr::Const(0x0fff_ffff)), // bug: low 2 bits not cleared!
+                )),
+                Box::new(verify::BvExpr::Const(0x3)),
+            ),
+            verify::BvExpr::Const(0),
+        );
+        let cex = verify::prove_bv_decide(32, 1, &broken_clamp).expect_err("broken mask must fail bv_decide");
+        assert_ne!((cex[0] & 0x0fff_ffff) & 0x3, 0, "counterexample must actually violate predicate!");
+
+        // 2. Live `machine` + `refines` uncapped BFS + `#[total]` + `#[no-alloc]` positive & negative!
+        let good_src = "\
+#[total]
+good-fact : Int -> Int
+good-fact n = if n <= 1 then 1 else n * good-fact (n - 1)
+
+#[no-alloc]
+good-add : Int -> Int
+good-add x = x + 1
+
+ctr-init : Int
+ctr-init = 0
+
+ctr-inc : Int -> Int
+ctr-inc s = if s < 5 then s + 1 else s
+
+ctr-inv : Int -> Int
+ctr-inv s = if s <= 5 then 1 else 0
+
+ctr-measure : Int -> Int
+ctr-measure s = 5 - s
+
+machine BoundedCounter
+  init = ctr-init
+  actions = [ctr-inc]
+  invariants = [ctr-inv]
+  measure = ctr-measure
+  max_states = 32
+";
+        let s = slab::ingest_memory_modules(&[("ver_ok", good_src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir(&c);
+        let vs = verify::verify_program_parallel(&t, &a, &h, &c, &ir);
+        assert_eq!(vs.errors.len(), 0, "valid program should have 0 verification errors: {:?}", vs.errors);
+        assert_eq!(vs.machine_results.len(), 1);
+        assert_eq!(vs.machine_results[0].explored_states, 6); // states 0, 1, 2, 3, 4, 5!
+        assert!(!vs.machine_results[0].capped);
+        assert!(vs.machine_results[0].refinement_ok);
+
+        // Negative mutation: break guard `s < 5` -> `s < 7` AND unguarded non-terminating `#[total]`!
+        let bad_src = "\
+#[total]
+bad-loop : Int -> Int
+bad-loop n = bad-loop n
+
+ctr-init : Int
+ctr-init = 0
+
+ctr-inc : Int -> Int
+ctr-inc s = if s < 7 then s + 1 else s
+
+ctr-inv : Int -> Int
+ctr-inv s = if s <= 5 then 1 else 0
+
+machine BrokenCounter
+  init = ctr-init
+  actions = [ctr-inc]
+  invariants = [ctr-inv]
+  max_states = 32
+";
+        let bs = slab::ingest_memory_modules(&[("ver_bad", bad_src)]).unwrap();
+        let bt = cpu_lex::lex_and_split_cpu(&bs);
+        let ba = parser::parse_all_decls_parallel(&bt);
+        let (bh, bc) = check::check_and_lower_all(&bs, &bt, &ba);
+        let bir = ir_slab::lower_and_analyze_ir(&bc);
+        let bvs = verify::verify_program_parallel(&bt, &ba, &bh, &bc, &bir);
+        assert!(bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::NonTerminatingTotal));
+        assert!(bvs.errors.iter().any(|e| e.kind == verify::VerifyErrorKind::MachineInvariantViolation && e.detail == 6));
+    }
+
+    #[test]
+    fn stage4_heap_adt_closure_perceus_rc_zero_leaks_and_dynamic_linking() {
+        // 1. Live JIT execution of Heap ADT allocation + field store/load + tag load + Closure alloc + Perceus RC dup/drop!
+        runtime_abi::stage4_reset_live_blocks();
+        let mut ir = ir_slab::IrSlab {
+            op: Vec::new(),
+            rep: Vec::new(),
+            dst: Vec::new(),
+            src_a: Vec::new(),
+            src_b: Vec::new(),
+            live_after: Vec::new(),
+            fns: Vec::new(),
+            total_rc_dups: 0,
+            total_rc_drops: 0,
+            total_dce_removed: 0,
+            lower_ms: 0.0,
+            dataflow_ms: 0.0,
+            merge_ms: 0.0,
+        };
+        let mut emit = |op: u8, rep: u8, d: u32, a: u32, b: u32| {
+            ir.op.push(op);
+            ir.rep.push(rep);
+            ir.dst.push(d);
+            ir.src_a.push(a);
+            ir.src_b.push(b);
+            ir.live_after.push(0);
+        };
+        // v0 = alloc_ctor(tag=7, fields=2); store f0=25, f1=17; dup(v0); tag=load_tag(v0);
+        // f0=load_field(v0,0); f1=load_field(v0,1); cl=alloc_closure(fn_ptr=0, env=1);
+        // drop(cl); drop(v0); drop(v0); return tag + f0 + f1 (= 7 + 25 + 17 = 49)
+        emit(ir_slab::IR_ALLOC_OBJ, type_slab::CT_PTR, 0, 7, 2);
+        emit(ir_slab::IR_CONST_I64, type_slab::CT_I64, 1, 25, 0);
+        emit(ir_slab::IR_CONST_I64, type_slab::CT_I64, 2, 17, 0);
+        emit(ir_slab::IR_STORE_FIELD, type_slab::CT_UNIT, 0, 1, 0);
+        emit(ir_slab::IR_STORE_FIELD, type_slab::CT_UNIT, 0, 2, 1);
+        emit(ir_slab::IR_RC_DUP, type_slab::CT_UNIT, ir_slab::NO_VREG, 0, 0);
+        emit(ir_slab::IR_LOAD_TAG, type_slab::CT_I64, 3, 0, 0);
+        emit(ir_slab::IR_LOAD_FIELD, type_slab::CT_I64, 4, 0, 0);
+        emit(ir_slab::IR_LOAD_FIELD, type_slab::CT_I64, 5, 0, 1);
+        emit(ir_slab::IR_CONST_I64, type_slab::CT_I64, 6, 0, 0);
+        emit(ir_slab::IR_ALLOC_CLOSURE, type_slab::CT_CLOSURE, 7, 6, 1);
+        emit(ir_slab::IR_RC_DROP, type_slab::CT_UNIT, ir_slab::NO_VREG, 7, 0);
+        emit(ir_slab::IR_RC_DROP, type_slab::CT_UNIT, ir_slab::NO_VREG, 0, 0);
+        emit(ir_slab::IR_RC_DROP, type_slab::CT_UNIT, ir_slab::NO_VREG, 0, 0);
+        emit(ir_slab::IR_ADD, type_slab::CT_I64, 8, 4, 5);
+        emit(ir_slab::IR_ADD, type_slab::CT_I64, 9, 3, 8);
+        emit(ir_slab::IR_RET, type_slab::CT_I64, ir_slab::NO_VREG, 9, 0);
+
+        ir.fns.push(ir_slab::IrFnMeta {
+            def_id: 0,
+            mod_id: 0,
+            name_tok: 0,
+            name_hash: parser::fnv1a(b"heap_test"),
+            inst_start: 0,
+            inst_len: ir.op.len() as u32,
+            vreg_count: 10,
+            arity: 0,
+            ret_rep: type_slab::CT_I64,
+            max_live_regs: 10,
+            is_leaf: 0,
+            has_branches: 0,
+            rc_dups: 1,
+            rc_drops: 3,
+            dce_removed: 0,
+        });
+
+        #[cfg(target_os = "macos")]
+        {
+            let code = aarch64::compile_aarch64_parallel(&ir, 1);
+            let jit = macho_link::JitSlab::from_words(&code.words).expect("MAP_JIT heap");
+            let res = unsafe { jit.fn0_i64(code.fns[0].word_offset)() };
+            assert_eq!(res, 49, "Heap ADT + closure + Perceus RC must compute 7+25+17=49");
+            assert_eq!(runtime_abi::stage4_live_blocks(), 0, "Perceus RC leak detected!");
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let code = x86_64::compile_x86_64_parallel(&ir, 1);
+            let jit = elf_link::LinuxJitSlab::from_bytes(&code.bytes).expect("Linux JIT heap");
+            let res = unsafe { jit.fn0_i64(code.fns[0].byte_offset)() };
+            assert_eq!(res, 49, "Heap ADT + closure + Perceus RC must compute 7+25+17=49");
+            assert_eq!(runtime_abi::stage4_live_blocks(), 0, "Perceus RC leak detected!");
+        }
+
+        // 2. Live kernel execution of IN-PROCESS DYNAMICALLY LINKED binary calling real C `strlen`!
+        let mut imports = runtime_abi::DynamicImportTable::with_default_libc();
+        let _strlen_sym = imports.add_import("strlen", 1);
+        let msg = b"hello-cinch-stage4!"; // 19 bytes!
+        let str_off = imports.intern_cstr(msg);
+
+        #[cfg(target_os = "macos")]
+        {
+            // Code at __TEXT + 0x1000:
+            //   stp x29, x30, [sp, #-16]!
+            //   mov x29, sp
+            //   adrp x0, rodata_page  (same 16 KiB page -> page_delta = 0!)
+            //   add x0, x0, #rodata_page_off
+            //   bl stub_0             (stub 0 sits right after our 7 words!)
+            //   ldp x29, x30, [sp], #16
+            //   ret                   (LC_MAIN returns w0 as process exit code!)
+            let code_len_words = 7usize;
+            let text_off = 0x1000usize;
+            let stubs_off = text_off + code_len_words * 4;
+            let rodata_off = (stubs_off + 12 + 7) & !7;
+            let str_addr_off = (rodata_off + str_off as usize) & 0xfff;
+            let adrp_pc_page = (text_off + 2 * 4) & !0xfff;
+            let rodata_page = (rodata_off + str_off as usize) & !0xfff;
+            let page_delta = ((rodata_page as i64 - adrp_pc_page as i64) >> 12) as i32;
+
+            let words = vec![
+                aarch64::enc_stp_pre(29, 30, 31, -16),
+                aarch64::enc_mov_sp(29, 31),
+                aarch64::enc_adrp(0, page_delta),
+                aarch64::enc_add_imm(0, 0, str_addr_off as u32),
+                aarch64::enc_bl((code_len_words - 4) as i32), // bl -> stub 0!
+                aarch64::enc_ldp_post(29, 30, 31, 16),
+                aarch64::enc_ret(),
+            ];
+            let (img, st) = macho_link::build_macho_arm64_dynamic_image(&words, 0, &imports, "cinch.dyn.test");
+            let tmp = std::env::temp_dir().join("cinch-stage4-dyn-macho-test");
+            let _ = macho_link::write_macho_image(&img, st, &tmp).expect("write dyn Mach-O");
+            let status = std::process::Command::new(&tmp).status().expect("run dyn Mach-O");
+            let _ = std::fs::remove_file(&tmp);
+            assert_eq!(status.code(), Some(19), "Dynamic Mach-O LC_DYLD_CHAINED_FIXUPS strlen() must exit 19!");
+        }
+
+        // Cross-emit & (on Linux x86_64) EXECUTE real dynamic ELF64 calling libc.so.6 `strlen`!
+        {
+            // Two-pass layout: measure exact `text_vaddr`, `stubs_vaddr`, `rodata_vaddr` with dummy 32B code,
+            // then emit exact `lea rdi, [rip+rodata]; call stub_0; mov rdi, rax; mov eax, 60; syscall`!
+            let dummy = vec![0x90u8; 32];
+            let (_, layout, _) = elf_link::build_elf64_dynamic_image(
+                elf_link::ElfArch::X86_64,
+                &dummy,
+                0,
+                &imports,
+                None,
+            );
+            let mut code = Vec::with_capacity(32);
+            // lea rdi, [rip + disp32] (48 8d 3d <disp32>) -> 7 bytes, next RIP = text_vaddr + 7
+            let str_va = layout.rodata_vaddr + str_off as u64;
+            let lea_disp = (str_va as i64 - (layout.text_vaddr as i64 + 7)) as i32;
+            code.extend_from_slice(&[0x48, 0x8d, 0x3d]);
+            code.extend_from_slice(&lea_disp.to_le_bytes());
+            // call stub_0 (e8 <rel32>) -> 5 bytes, next RIP = text_vaddr + 12
+            let call_disp = (layout.stubs_vaddr as i64 - (layout.text_vaddr as i64 + 12)) as i32;
+            x86_64::emit_call_rel32(&mut code, call_disp);
+            // mov rdi, rax; mov rax, 60 (SYS_exit); syscall
+            x86_64::emit_mov_rr(&mut code, x86_64::RDI, x86_64::RAX);
+            x86_64::emit_mov_ri64(&mut code, x86_64::RAX, 60);
+            x86_64::emit_syscall(&mut code);
+            while code.len() < 32 {
+                x86_64::emit_nop(&mut code);
+            }
+            let (elf_img, _, st) = elf_link::build_elf64_dynamic_image(
+                elf_link::ElfArch::X86_64,
+                &code,
+                0,
+                &imports,
+                None,
+            );
+            assert_eq!(&elf_img.as_slice()[0..4], b"\x7fELF");
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let tmp = std::env::temp_dir().join("cinch-stage4-dyn-elf-test");
+                let _ = elf_link::write_elf_executable(&elf_img, st, &tmp).expect("write dyn ELF");
+                let status = std::process::Command::new(&tmp).status().expect("run dyn ELF");
+                let _ = std::fs::remove_file(&tmp);
+                assert_eq!(status.code(), Some(19), "Dynamic ELF64 DT_NEEDED libc strlen() must exit 19!");
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let _ = st;
+        }
     }
 }

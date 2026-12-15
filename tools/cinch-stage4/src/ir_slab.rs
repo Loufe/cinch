@@ -45,6 +45,12 @@ pub const IR_BR_IF_ZERO: u8 = 28;  // dst = label_id, src_a = cond_vreg
 pub const IR_LABEL: u8 = 29;       // dst = label_id
 pub const IR_RET: u8 = 30;         // src_a = ret_vreg (or NO_VREG for unit)
 pub const IR_GLOBAL_ADDR: u8 = 31; // dst = vreg, src_a = def_id
+pub const IR_LOAD_TAG: u8 = 32;    // dst = vreg, src_a = obj_ptr_vreg
+pub const IR_ALLOC_CLOSURE: u8 = 33;// dst = vreg, src_a = target_def_id, src_b = env_count
+pub const IR_CALL_EXTERN: u8 = 34; // dst = vreg, src_a = extern_sym_id, src_b = arg_vreg
+pub const IR_PERFORM: u8 = 35;     // dst = vreg, src_a = eff_op_id, src_b = arg_vreg
+pub const IR_PUSH_HANDLER: u8 = 36;// dst = prompt_id, src_a = eff_id, src_b = handler_fn
+pub const IR_POP_HANDLER: u8 = 37; // dst = NO_VREG, src_a = prompt_id
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

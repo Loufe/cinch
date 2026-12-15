@@ -4,15 +4,19 @@
 
 use crate::aarch64::compile_aarch64_parallel;
 use crate::check::check_and_lower_all;
+use crate::classes::{build_and_check_classes, elaborate_classes_parallel};
 use crate::cpu_lex::lex_and_split_cpu;
+use crate::effects::check_and_lower_effects;
 use crate::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
 use crate::ir_slab::lower_and_analyze_ir;
 #[cfg(target_os = "macos")]
 use crate::macho_link::{build_macho_arm64_image, write_macho_executable, JitSlab};
+use crate::match_spec::analyze_matches_and_specialize;
 use crate::parser::{fnv1a, parse_all_decls_parallel};
 use crate::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab, init_stage4_threads,
 };
+use crate::verify::verify_program_parallel;
 use crate::x86_64::compile_x86_64_parallel;
 use std::ffi::CStr;
 use std::os::raw::c_char;
@@ -64,13 +68,22 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     };
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
-    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let (hdr, mut core) = check_and_lower_all(&slab, &tok, &ast);
+    let (mut cslab, _mslab) = rayon::join(
+        || build_and_check_classes(&tok, &ast, &hdr),
+        || analyze_matches_and_specialize(&tok, &ast, &hdr, &core),
+    );
+    elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
+    let _eslab = check_and_lower_effects(&tok, &ast, &hdr, &mut core);
     let ir = lower_and_analyze_ir(&core);
 
     let (fns_count, code_bytes, binary_bytes) = {
         #[cfg(target_os = "macos")]
         {
-            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let (code, _vslab) = rayon::join(
+                || compile_aarch64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+            );
             let bin_bytes = if !out_bin_path.is_null() {
                 if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
                     match write_macho_executable(&code, None, Path::new(out_s), "cinch.stage4") {
@@ -88,7 +101,10 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let code = compile_x86_64_parallel(&ir, hdr.defs.len());
+            let (code, _vslab) = rayon::join(
+                || compile_x86_64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+            );
             let (img, st) = build_elf64_x86_64_image(&code.bytes, None);
             let bin_bytes = if !out_bin_path.is_null() {
                 if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {
@@ -106,7 +122,10 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+            let (code, _vslab) = rayon::join(
+                || compile_aarch64_parallel(&ir, hdr.defs.len()),
+                || verify_program_parallel(&tok, &ast, &hdr, &core, &ir),
+            );
             let (img, st) = build_elf64_aarch64_image(&code.words, None);
             let bin_bytes = if !out_bin_path.is_null() {
                 if let Ok(out_s) = CStr::from_ptr(out_bin_path).to_str() {

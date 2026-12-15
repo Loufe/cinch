@@ -5,6 +5,9 @@
 //! `bl <imm26>` direct-call relocations in parallel — ZERO LLVM, ZERO Clang!
 
 use crate::ir_slab::*;
+use crate::runtime_abi::{
+    stage4_alloc_closure, stage4_alloc_ctor, stage4_load_tag, stage4_rc_drop, stage4_rc_dup,
+};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -143,6 +146,20 @@ pub const fn enc_blr(rn: u32) -> u32 {
 }
 
 #[inline(always)]
+pub const fn enc_br(rn: u32) -> u32 {
+    0xd61f_0000 | ((rn & 31) << 5)
+}
+
+/// ADRP Xd, #page_delta (signed 21-bit 4 KiB page offset from PC&~0xfff)
+#[inline(always)]
+pub const fn enc_adrp(rd: u32, page_delta: i32) -> u32 {
+    let imm = (page_delta as u32) & 0x1f_ffff;
+    let immlo = imm & 3;
+    let immhi = (imm >> 2) & 0x7_ffff;
+    0x9000_0000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+}
+
+#[inline(always)]
 pub const fn enc_cbz(rt: u32, imm19_words: i32) -> u32 {
     0xb400_0000 | (((imm19_words as u32) & 0x7_ffff) << 5) | (rt & 31)
 }
@@ -259,7 +276,11 @@ fn emit_fn_aarch64(
 
     let inst_start = fm.inst_start as usize;
     let inst_end = inst_start + fm.inst_len as usize;
-    let is_leaf = fm.is_leaf != 0;
+    let has_rt_call = ir.op[inst_start..inst_end].iter().enumerate().any(|(k, &op)| {
+        matches!(op, IR_ALLOC_CLOSURE | IR_LOAD_TAG | IR_RC_DUP | IR_RC_DROP | IR_CALL_EXTERN)
+            || (op == IR_ALLOC_OBJ && ir.src_b[inst_start + k] > 0)
+    });
+    let is_leaf = fm.is_leaf != 0 && !has_rt_call;
     let num_vregs = fm.vreg_count as usize;
 
     // AAPCS64 register discipline:
@@ -443,8 +464,64 @@ fn emit_fn_aarch64(
             }
             IR_ALLOC_OBJ => {
                 let rd = dst_reg(dst, reg_base, reg_count);
-                emit_imm64(out, rd, sa as i64);
+                if sb == 0 {
+                    emit_imm64(out, rd, sa as i64);
+                } else {
+                    emit_imm64(out, X0, (sb as i64) * 8);
+                    emit_imm64(out, 1, sa as i64);
+                    emit_imm64(out, 2, 0);
+                    emit_imm64(out, X16, stage4_alloc_ctor as *const () as i64);
+                    out.push(enc_blr(X16));
+                    if rd != X0 {
+                        out.push(enc_mov_reg(rd, X0));
+                    }
+                }
                 store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_ALLOC_CLOSURE => {
+                let rf = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                if rf != X0 {
+                    out.push(enc_mov_reg(X0, rf));
+                }
+                emit_imm64(out, 1, 1);
+                emit_imm64(out, 2, sb as i64);
+                emit_imm64(out, 3, 0);
+                emit_imm64(out, X16, stage4_alloc_closure as *const () as i64);
+                out.push(enc_blr(X16));
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_LOAD_TAG => {
+                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                if ro != X0 {
+                    out.push(enc_mov_reg(X0, ro));
+                }
+                emit_imm64(out, X16, stage4_load_tag as *const () as i64);
+                out.push(enc_blr(X16));
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_RC_DUP => {
+                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                if ro != X0 {
+                    out.push(enc_mov_reg(X0, ro));
+                }
+                emit_imm64(out, X16, stage4_rc_dup as *const () as i64);
+                out.push(enc_blr(X16));
+            }
+            IR_RC_DROP => {
+                let ro = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                if ro != X0 {
+                    out.push(enc_mov_reg(X0, ro));
+                }
+                emit_imm64(out, X16, stage4_rc_drop as *const () as i64);
+                out.push(enc_blr(X16));
             }
             IR_LOAD_FIELD => {
                 let ro = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);

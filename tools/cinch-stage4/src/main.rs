@@ -1,13 +1,16 @@
 use cinch_stage4::aarch64::compile_aarch64_parallel;
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
+use cinch_stage4::classes::{build_and_check_classes, elaborate_classes_parallel};
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
+use cinch_stage4::effects::check_and_lower_effects;
 use cinch_stage4::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
 use cinch_stage4::ir_slab::lower_and_analyze_ir;
 #[cfg(target_os = "macos")]
 use cinch_stage4::macho_link::{
     build_macho_arm64_image, verify_native_execution_smoke, write_macho_executable, JitSlab,
 };
+use cinch_stage4::match_spec::analyze_matches_and_specialize;
 #[cfg(target_os = "macos")]
 use cinch_stage4::metal_gpu::MetalFrontendEngine;
 use cinch_stage4::parser::{fnv1a, parse_all_decls_parallel};
@@ -15,6 +18,7 @@ use cinch_stage4::slab::{
     discover_stdlib_modules, ingest_memory_modules, ingest_source_slab_with_slice_size,
     init_stage4_threads, CPU_SLICE_BYTES, TARGET_SLICE_BYTES,
 };
+use cinch_stage4::verify::verify_program_parallel;
 use cinch_stage4::x86_64::compile_x86_64_parallel;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -114,15 +118,27 @@ fn main() {
 
     // 3. Header-first resolver, HM + ownership/effect checker & flat CoreSlab
     let t_check = Instant::now();
-    let (hdr, core) = check_and_lower_all(&slab, &cpu, &ast);
+    let (hdr, mut core) = check_and_lower_all(&slab, &cpu, &ast);
     let check_total_ms = t_check.elapsed().as_secs_f64() * 1000.0;
 
-    // 4. Flat SoA IrSlab + CFG 64-bit bitvector liveness / Perceus RC / DCE
+    // 3B/3C/3D. Typeclasses/coherence/fundeps/Represent, Effect rows/handlers, Maranget match/spec!
+    let t_sem = Instant::now();
+    let (mut cslab, mslab) = rayon::join(
+        || build_and_check_classes(&cpu, &ast, &hdr),
+        || analyze_matches_and_specialize(&cpu, &ast, &hdr, &core),
+    );
+    elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
+    let eslab = check_and_lower_effects(&cpu, &ast, &hdr, &mut core);
+    let sem_total_ms = t_sem.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Flat SoA IrSlab + CFG 64-bit bitvector liveness / Perceus RC / DCE + Parallel Verification!
     let t_ir = Instant::now();
     let ir = lower_and_analyze_ir(&core);
+    let vslab = verify_program_parallel(&cpu, &ast, &hdr, &core, &ir);
     let ir_total_ms = t_ir.elapsed().as_secs_f64() * 1000.0;
 
-    let frontend_ir_ms = disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms + ir_total_ms;
+    let frontend_ir_ms =
+        disc_ms + ingest_ms + cpu_total_ms + ast_total_ms + check_total_ms + sem_total_ms + ir_total_ms;
 
     let mut n_vals = 0usize;
     let mut n_sigs = 0usize;
@@ -184,8 +200,59 @@ fn main() {
         core.ownership_violations
     );
     println!(
-        "Multi-core IrSlab+DF:{:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2})",
-        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms
+        "Typeclass/Eff/Match: {:6.2} ms  (cls={:.2}+{:.2}, eff={:.2}, adt+match+spec={:.2}+{:.2}+{:.2})",
+        sem_total_ms,
+        cslab.build_ms,
+        cslab.elaborate_ms,
+        eslab.total_ms,
+        mslab.adt_ms,
+        mslab.match_ms,
+        mslab.spec_ms
+    );
+    println!(
+        "  Classes/Represent: {} classes, {} insts, {} fundeps, {} tf_eqs, {} coercions (devirt={}, dicts={}, coh_err={})",
+        cslab.classes.len(),
+        cslab.instances.len(),
+        cslab.fundeps.len(),
+        cslab.type_family_eqs.len(),
+        cslab.represent_coercions.len(),
+        cslab.static_devirt_calls,
+        cslab.dicts_elaborated,
+        cslab.coherence_errors.len()
+    );
+    println!(
+        "  Effects/Handlers:  {} effects, {} ops, {} performs, {} handlers (tail={}, abort={}, pure_fns={}, eff_err={})",
+        eslab.effects.len(),
+        eslab.ops.len(),
+        eslab.performs_lowered,
+        eslab.handler_sites.len(),
+        eslab.tail_resumptive_handlers,
+        eslab.abortive_handlers,
+        eslab.pure_fns,
+        eslab.violations.len()
+    );
+    println!(
+        "  Match/Monomorph:   {} ADTs, {} ctors, {} cases ({} nested, {} dt_nodes), {} poly_fns -> {} specs",
+        mslab.adts.len(),
+        mslab.ctors.len(),
+        mslab.cases_checked,
+        mslab.nested_cases,
+        mslab.decision_nodes.len(),
+        mslab.polymorphic_fns,
+        mslab.specializations.len()
+    );
+    println!(
+        "Multi-core IrSlab+V: {:6.2} ms  (lower={:.2}, bitvec_rc_dce={:.2}, merge={:.2}, verify={:.2})",
+        ir_total_ms, ir.lower_ms, ir.dataflow_ms, ir.merge_ms, vslab.total_ms
+    );
+    println!(
+        "  Verify receipts:   {} proofs ({} bv_decide), {} machines, {} total, {} fip/alloc, {} errors",
+        vslab.proofs_verified,
+        vslab.bv_obligations_checked,
+        vslab.machines_checked,
+        vslab.total_fns_checked,
+        vslab.fip_alloc_fns_checked,
+        vslab.errors.len()
     );
     println!(
         "IrSlab output:       {} fns -> {} IR insts (rc_dups={} rc_drops={} dce_eliminated={})",

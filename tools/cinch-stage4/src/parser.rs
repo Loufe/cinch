@@ -556,10 +556,13 @@ impl<'a> DeclParser<'a> {
         let name_hash = if name_tok != NO_NODE { self.hash[name_tok as usize] } else { 0 };
         let mut arity: u16 = 0;
 
-        // Skip type parameters until `=`, `where`, or `:`
+        // Skip type parameters until `=`, `where`, `:`, `|`, or indented body on next line!
         while !self.at_end() {
             if self.is_op(H_EQ) || self.is_word(H_WHERE) {
                 self.pos += 1;
+                break;
+            }
+            if self.is_op(H_PIPE) || (self.pos > kw as usize + 1 && (self.peek_flags() & FLAG_LINE_START) != 0) {
                 break;
             }
             if self.peek_kind() == TOK_COLON {
@@ -575,6 +578,44 @@ impl<'a> DeclParser<'a> {
                 self.pos += 1;
                 arity = arity.saturating_add(1);
             }
+        }
+
+        // Cinch record syntax `data Foo = { f1: T1, f2: T2 }`
+        if self.eat_punct(H_LBRACE) {
+            let base_scratch = self.scratch.len();
+            while !self.at_end() {
+                if self.eat_punct(H_RBRACE) || self.eat_punct(H_COMMA) || self.eat_punct(H_SEMI) {
+                    continue;
+                }
+                if self.peek_kind() == TOK_VAR || self.peek_kind() == TOK_CON {
+                    let ftok = self.bump();
+                    let fty = if self.peek_kind() == TOK_COLON {
+                        self.pos += 1;
+                        self.parse_type_field()
+                    } else {
+                        NO_NODE
+                    };
+                    let fnode = self.chunk.push_node(AST_FIELD_DECL, 0, NO_NODE, fty, ftok);
+                    self.scratch.push(fnode);
+                } else {
+                    self.pos += 1;
+                }
+            }
+            let (es, el) = self.chunk.push_extra_slice(&self.scratch[base_scratch..]);
+            self.scratch.truncate(base_scratch);
+            let root = self.chunk.push_node(AST_DECL_RECORD, 0, es, el, kw);
+            return ParsedDeclMeta {
+                mod_id,
+                decl_idx,
+                root_node: root,
+                name_tok,
+                name_hash,
+                decl_tag: AST_DECL_RECORD,
+                flags: 0,
+                arity: el.min(u16::MAX as u32) as u16,
+                body_node: NO_NODE,
+                sig_node: NO_NODE,
+            };
         }
 
         // Parse constructors (separated by `|` or line starts in GADT `where`)
@@ -809,8 +850,19 @@ impl<'a> DeclParser<'a> {
         let kw = self.bump();
         let mut name_tok = NO_NODE;
         let mut name_hash = 0u64;
-        // Scan header to `where`, recording first CON (or VAR) as primary name
+        // Scan header to `where` OR first newline at delim depth 0 (Cinch offside blocks!),
+        // recording first CON (or VAR) as primary name.
+        let mut hdepth = 0i32;
         while !self.at_end() && !self.is_word(H_WHERE) {
+            let fl = self.peek_flags();
+            if hdepth == 0 && self.pos > kw as usize && (fl & FLAG_LINE_START) != 0 {
+                break;
+            }
+            if (fl & FLAG_OPEN_DELIM) != 0 {
+                hdepth += 1;
+            } else if (fl & FLAG_CLOSE_DELIM) != 0 && hdepth > 0 {
+                hdepth -= 1;
+            }
             let k = self.peek_kind();
             if name_tok == NO_NODE && (k == TOK_CON || k == TOK_VAR) {
                 name_tok = self.pos as u32;
@@ -1437,7 +1489,36 @@ impl<'a> DeclParser<'a> {
                 let atok = self.pos as u32;
                 let pat = self.parse_pat_full();
                 if self.eat_op(H_ARROW) {
+                    // Bound RHS to offside layout of this arm (stop at next line with col <= alt_col at depth 0!)
+                    let rhs_start = self.pos;
+                    let mut scan = rhs_start;
+                    let mut depth = 0i32;
+                    while scan < self.end {
+                        let fl = unsafe { *self.flags.get_unchecked(scan) };
+                        if depth == 0 && (fl & FLAG_LINE_START) != 0 && scan > rhs_start {
+                            if unsafe { *self.col.get_unchecked(scan) } <= alt_col {
+                                break;
+                            }
+                        }
+                        if depth == 0 {
+                            let h = unsafe { *self.hash.get_unchecked(scan) };
+                            let k = unsafe { *self.kind.get_unchecked(scan) };
+                            if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || h == H_SEMI) {
+                                break;
+                            }
+                        }
+                        if (fl & FLAG_OPEN_DELIM) != 0 {
+                            depth += 1;
+                        } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
+                            depth -= 1;
+                        }
+                        scan += 1;
+                    }
+                    let saved_end = self.end;
+                    self.end = scan;
                     let rhs = self.parse_expr(0);
+                    self.pos = scan;
+                    self.end = saved_end;
                     let alt = self.chunk.push_node(AST_EXPR_CASE_ALT, 0, pat, rhs, atok);
                     self.scratch.push(alt);
                 } else if pat == NO_NODE {

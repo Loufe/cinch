@@ -26,6 +26,13 @@ pub const CORE_RECORD: u8 = 17;   // data_a = extra_start, data_b = len
 pub const CORE_PROJ: u8 = 18;     // data_a = base_node, data_b = field_idx
 pub const CORE_NEG: u8 = 19;      // data_a = inner_node, data_b = 0
 pub const CORE_UNIT: u8 = 20;     // unit literal `()`
+pub const CORE_DICT_ALLOC: u8 = 21; // data_a = inst_id, data_b = extra_start (dict slots), aux = method_count
+pub const CORE_DICT_PROJ: u8 = 22;  // data_a = dict_node, data_b = method_slot
+pub const CORE_COERCE: u8 = 23;     // data_a = inner_node, data_b = represent_id (zero-cost!)
+pub const CORE_PERFORM: u8 = 24;    // data_a = arg_node, data_b = eff_op_id, aux = eff_id
+pub const CORE_HANDLE: u8 = 25;     // data_a = extra_start, data_b = extra_len ([body, ret, op_clauses...]), aux = eff_id
+pub const CORE_CLOSURE: u8 = 26;    // data_a = fn_def_id, data_b = extra_start (captures), aux = cap_count
+pub const CORE_EXTERN_CALL: u8 = 27;// data_a = extern_sym_id, data_b = extra_start (args), aux = arg_count
 
 // ── Primitive binary opcodes (stored in `CoreSlab.aux` for `CORE_PRIMOP`) ──
 pub const PRIM_ADD: u16 = 1;
@@ -66,6 +73,10 @@ pub const CORE_LAYOUT: [u8; 32] = {
     t[CORE_RECORD as usize] = CLAY_EXTRA;
     t[CORE_PROJ as usize] = CLAY_A;
     t[CORE_NEG as usize] = CLAY_A;
+    t[CORE_DICT_PROJ as usize] = CLAY_A;
+    t[CORE_COERCE as usize] = CLAY_A;
+    t[CORE_PERFORM as usize] = CLAY_A;
+    t[CORE_HANDLE as usize] = CLAY_EXTRA;
     t
 };
 

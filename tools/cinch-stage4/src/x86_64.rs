@@ -5,6 +5,9 @@
 //! intra-stdlib `call rel32` relocations in parallel — ZERO LLVM, ZERO GCC/Clang!
 
 use crate::ir_slab::*;
+use crate::runtime_abi::{
+    stage4_alloc_closure, stage4_alloc_ctor, stage4_load_tag, stage4_rc_drop, stage4_rc_dup,
+};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -373,7 +376,11 @@ fn emit_fn_x86_64(
     let inst_start = fm.inst_start as usize;
     let inst_end = inst_start + fm.inst_len as usize;
     let num_vregs = fm.vreg_count as usize;
-    let is_leaf = fm.is_leaf != 0;
+    let has_rt_call = ir.op[inst_start..inst_end].iter().enumerate().any(|(k, &op)| {
+        matches!(op, IR_ALLOC_CLOSURE | IR_LOAD_TAG | IR_RC_DUP | IR_RC_DROP | IR_CALL_EXTERN)
+            || (op == IR_ALLOC_OBJ && ir.src_b[inst_start + k] > 0)
+    });
+    let is_leaf = fm.is_leaf != 0 && !has_rt_call;
 
     // Non-leaf functions use callee-saved `rbx, r12, r13, r14, r15` (5 regs) + stack spills.
     // Tiny leaf functions with <= 2 args and <= 4 vregs use caller-saved `r8, r9, r10, r11` with ZERO frame!
@@ -466,10 +473,58 @@ fn emit_fn_x86_64(
                 emit_mov_ri64(out, rd, imm);
                 store_dst(dst, rd, out);
             }
-            IR_CONST_STR | IR_ALLOC_OBJ | IR_GLOBAL_ADDR => {
+            IR_CONST_STR | IR_GLOBAL_ADDR => {
                 let rd = dst_reg(dst);
                 emit_mov_ri64(out, rd, sa as i64);
                 store_dst(dst, rd, out);
+            }
+            IR_ALLOC_OBJ => {
+                let rd = dst_reg(dst);
+                if sb == 0 {
+                    emit_mov_ri64(out, rd, sa as i64);
+                } else {
+                    // SysV AMD64: rdi = size, rsi = tag, rdx = ptr_mask
+                    emit_mov_ri64(out, RDI, (sb as i64) * 8);
+                    emit_mov_ri64(out, RSI, sa as i64);
+                    emit_mov_ri64(out, RDX, 0);
+                    emit_mov_ri64(out, RAX, stage4_alloc_ctor as *const () as i64);
+                    emit_call_reg(out, RAX);
+                    emit_mov_rr(out, rd, RAX);
+                }
+                store_dst(dst, rd, out);
+            }
+            IR_ALLOC_CLOSURE => {
+                let rf = load_vreg(sa, RDI, out);
+                emit_mov_rr(out, RDI, rf);
+                emit_mov_ri64(out, RSI, 1);
+                emit_mov_ri64(out, RDX, sb as i64);
+                emit_mov_ri64(out, RCX, 0);
+                emit_mov_ri64(out, RAX, stage4_alloc_closure as *const () as i64);
+                emit_call_reg(out, RAX);
+                let rd = dst_reg(dst);
+                emit_mov_rr(out, rd, RAX);
+                store_dst(dst, rd, out);
+            }
+            IR_LOAD_TAG => {
+                let ro = load_vreg(sa, RDI, out);
+                emit_mov_rr(out, RDI, ro);
+                emit_mov_ri64(out, RAX, stage4_load_tag as *const () as i64);
+                emit_call_reg(out, RAX);
+                let rd = dst_reg(dst);
+                emit_mov_rr(out, rd, RAX);
+                store_dst(dst, rd, out);
+            }
+            IR_RC_DUP => {
+                let ro = load_vreg(sa, RDI, out);
+                emit_mov_rr(out, RDI, ro);
+                emit_mov_ri64(out, RAX, stage4_rc_dup as *const () as i64);
+                emit_call_reg(out, RAX);
+            }
+            IR_RC_DROP => {
+                let ro = load_vreg(sa, RDI, out);
+                emit_mov_rr(out, RDI, ro);
+                emit_mov_ri64(out, RAX, stage4_rc_drop as *const () as i64);
+                emit_call_reg(out, RAX);
             }
             IR_PARAM => {
                 let rd = dst_reg(dst);

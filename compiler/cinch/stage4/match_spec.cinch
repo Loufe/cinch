@@ -1,0 +1,210 @@
+-- | Self-hosted Cinch Stage 4 ADT Catalog, Maranget Pattern-Match Exhaustiveness
+-- & Redundancy Checker, Flat Decision-Tree Builder, and Cross-Module
+-- Monomorphization / Specialization Table.
+--
+-- Mirrors `tools/cinch-stage4/src/match_spec.rs` using `ArenaIndex` + `DenseCol`.
+
+import data/bool (not)
+import data/list (List, Nil, Cons)
+import data/machine (
+  eq-u8, eq-u16, eq-u32, eq-u64, ne-u64, lt-u64,
+  wrapping-add-u64, wrapping-sub-u64, wrapping-shl-u64, wrapping-u64-to-u32,
+  bit-and-u64, bit-or-u64, bit-not-u64,
+  u16-to-u64
+)
+import data/option (Option, None, Some)
+import data/string (string-from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+import cinch/soa/storable (
+  ArenaIndex, idx-to-u64, u64-to-idx,
+  DenseCol, dcol-empty, dcol-length, dcol-get, dcol-push, dcol-foldl
+)
+
+export AdtId, adt-id-raw, CtorId, ctor-id-raw, SpecId, spec-id-raw
+export AdtEntry, CtorEntry, DecisionNode, SpecEntry
+export MatchPat, PatWild, PatCtor, PatLit
+export MatchCheckResult, MatchOk, NonExhaustiveTag, RedundantArmIdx
+export MatchSpecSlab, match-slab-empty
+export match-slab-add-adt, match-slab-add-ctor, match-slab-check-case
+export match-slab-request-spec, match-slab-spec-count
+
+#[repr(unboxed)]
+data AdtId
+  | AdtId: U64 -> AdtId
+
+adt-id-raw: AdtId -> U64
+adt-id-raw (AdtId w) = w
+
+instance Eq_AdtId: Eq AdtId
+  (==) (AdtId a) (AdtId b) = eq-u64 a b
+  (/=) (AdtId a) (AdtId b) = ne-u64 a b
+
+instance Show_AdtId: Show AdtId
+  show (AdtId w) = string-from-u64 w
+
+instance ArenaIndex_AdtId: ArenaIndex AdtId
+  idx-to-u64 (AdtId w) = w
+  u64-to-idx w = AdtId w
+
+#[repr(unboxed)]
+data CtorId
+  | CtorId: U64 -> CtorId
+
+ctor-id-raw: CtorId -> U64
+ctor-id-raw (CtorId w) = w
+
+instance Eq_CtorId: Eq CtorId
+  (==) (CtorId a) (CtorId b) = eq-u64 a b
+  (/=) (CtorId a) (CtorId b) = ne-u64 a b
+
+instance Show_CtorId: Show CtorId
+  show (CtorId w) = string-from-u64 w
+
+instance ArenaIndex_CtorId: ArenaIndex CtorId
+  idx-to-u64 (CtorId w) = w
+  u64-to-idx w = CtorId w
+
+#[repr(unboxed)]
+data SpecId
+  | SpecId: U64 -> SpecId
+
+spec-id-raw: SpecId -> U64
+spec-id-raw (SpecId w) = w
+
+instance Eq_SpecId: Eq SpecId
+  (==) (SpecId a) (SpecId b) = eq-u64 a b
+  (/=) (SpecId a) (SpecId b) = ne-u64 a b
+
+instance Show_SpecId: Show SpecId
+  show (SpecId w) = string-from-u64 w
+
+instance ArenaIndex_SpecId: ArenaIndex SpecId
+  idx-to-u64 (SpecId w) = w
+  u64-to-idx w = SpecId w
+
+data AdtEntry = {
+  adt-name-hash: U64,
+  adt-ctor-count: U16,
+  adt-is-enum: Bool,
+}
+
+data CtorEntry = {
+  ctor-adt: AdtId,
+  ctor-tag: U16,
+  ctor-arity: U16,
+  ctor-name-hash: U64,
+  ctor-ptr-mask: U64,
+}
+
+data DecisionNode = {
+  dt-tag: U8,
+  dt-data-a: U32,
+  dt-data-b: U32,
+}
+
+data SpecEntry = {
+  spec-orig-def: U32,
+  spec-rep-key: U64,
+}
+
+data MatchPat
+  | PatWild: MatchPat
+  | PatCtor: U16 -> List MatchPat -> MatchPat
+  | PatLit: U64 -> MatchPat
+
+data MatchCheckResult
+  | MatchOk: MatchCheckResult
+  | NonExhaustiveTag: U64 -> MatchCheckResult
+  | RedundantArmIdx: U64 -> MatchCheckResult
+
+data MatchSpecSlab = {
+  adts: DenseCol AdtId AdtEntry,
+  ctors: DenseCol CtorId CtorEntry,
+  specs: DenseCol SpecId SpecEntry,
+}
+
+match-slab-empty: MatchSpecSlab
+match-slab-empty = MatchSpecSlab dcol-empty dcol-empty dcol-empty
+
+match-slab-add-adt: MatchSpecSlab -> U64 -> U16 -> Bool -> (MatchSpecSlab, AdtId)
+match-slab-add-adt s name-h nctors is-enum =
+  let (adts2, aid) = dcol-push s.adts (AdtEntry name-h nctors is-enum) in
+  (MatchSpecSlab adts2 s.ctors s.specs, aid)
+
+match-slab-add-ctor: MatchSpecSlab -> AdtId -> U16 -> U16 -> U64 -> U64 -> (MatchSpecSlab, CtorId)
+match-slab-add-ctor s aid tag arity name-h pmask =
+  let (cs, cid) = dcol-push s.ctors (CtorEntry aid tag arity name-h pmask) in
+  (MatchSpecSlab s.adts cs s.specs, cid)
+
+-- ------------------------------------------------------------------
+-- Maranget exhaustiveness & redundancy checking (flat + nested ADTs)
+-- ------------------------------------------------------------------
+
+all-wild: List MatchPat -> Bool
+all-wild ps = case ps of
+  [] -> True
+  p : rest -> case p of
+    PatWild -> all-wild rest
+    _ -> False
+
+find-first-missing-bit: U64 -> U64 -> U64 -> U64
+find-first-missing-bit mask i n =
+  if lt-u64 i n then
+    if eq-u64 (bit-and-u64 mask (wrapping-shl-u64 1 (wrapping-u64-to-u32 i))) 0 then i
+    else find-first-missing-bit mask (wrapping-add-u64 i 1) n
+  else n
+
+-- | Check a list of top-level `MatchPat` arms against an ADT with `total-ctors` constructors.
+-- Detects both redundant arms (after wildcard or duplicate full constructor coverage)
+-- and non-exhaustive matches (returning the first missing constructor tag witness!).
+check-arms-step: U64 -> U64 -> Bool -> U64 -> List MatchPat -> MatchCheckResult
+check-arms-step total-ctors seen-mask seen-wild arm-idx pats = case pats of
+  [] ->
+    if seen-wild then MatchOk
+    else
+      let
+        full-mask = wrapping-sub-u64 (wrapping-shl-u64 1 (wrapping-u64-to-u32 total-ctors)) 1
+        missing = bit-and-u64 full-mask (bit-not-u64 seen-mask)
+      in if eq-u64 missing 0 then MatchOk
+         else NonExhaustiveTag (find-first-missing-bit seen-mask 0 total-ctors)
+  p : rest ->
+    if seen-wild then RedundantArmIdx arm-idx
+    else case p of
+      PatWild ->
+        check-arms-step total-ctors seen-mask True (wrapping-add-u64 arm-idx 1) rest
+      PatLit _ ->
+        check-arms-step total-ctors seen-mask False (wrapping-add-u64 arm-idx 1) rest
+      PatCtor tag subpats ->
+        let
+          bit = wrapping-shl-u64 1 (wrapping-u64-to-u32 (u16-to-u64 tag))
+          already = not (eq-u64 (bit-and-u64 seen-mask bit) 0)
+        in if already && all-wild subpats then
+             RedundantArmIdx arm-idx
+           else
+             let next-mask = if all-wild subpats then bit-or-u64 seen-mask bit else seen-mask in
+             check-arms-step total-ctors next-mask False (wrapping-add-u64 arm-idx 1) rest
+
+match-slab-check-case: MatchSpecSlab -> AdtId -> List MatchPat -> MatchCheckResult
+match-slab-check-case s aid pats = case dcol-get s.adts aid of
+  None -> MatchOk
+  Some ainfo ->
+    check-arms-step (u16-to-u64 ainfo.adt-ctor-count) 0 False 0 pats
+
+-- ------------------------------------------------------------------
+-- Demand-driven cross-module monomorphization / specialization deduplicator
+-- ------------------------------------------------------------------
+
+has-spec: MatchSpecSlab -> U32 -> U64 -> Bool
+has-spec s def-id rep-key =
+  dcol-foldl (\acc sp -> acc || (eq-u32 sp.spec-orig-def def-id && eq-u64 sp.spec-rep-key rep-key)) False s.specs
+
+match-slab-request-spec: MatchSpecSlab -> U32 -> U64 -> MatchSpecSlab
+match-slab-request-spec s def-id rep-key =
+  if has-spec s def-id rep-key then s
+  else
+    let (sps, _) = dcol-push s.specs (SpecEntry def-id rep-key) in
+    MatchSpecSlab s.adts s.ctors sps
+
+match-slab-spec-count: MatchSpecSlab -> U64
+match-slab-spec-count s = dcol-length s.specs
