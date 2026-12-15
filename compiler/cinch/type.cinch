@@ -15,6 +15,7 @@ import text/show (Show, show, int-to-string)
 import relation/eq (Eq)
 import algebra/semigroup
 import algebra/monoid (Monoid)
+import data/list (any, elem, foldl, foldr, list-length)
 import cinch/type/syntax (Cell, ErrorLog, IntrinsicOrigin, KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, PendingComparison, PendingFloat, PendingNumber, PlainError, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, add-error, borrow-constructor-kind, carrier-tree, contains-id, escapes, find-cell, float-literal-format, integer-bounds, integer-carrier, kind-free-bound, kind-is-ground, later-kind, map-uquals, merge-ids, natural-carrier, number-literal-valid, prepend-error, refinement-pi, remove-id, same-tag, sigma-pi, store-error-count, structural-arithmetic-valid, type-free-bound, type-text, value-kind, wide-carrier, without-type-pair)
 import cinch/type/pretty (apply-app-spine, empty-store, fresh-id, lookup-type-family, patterns-apart, reserve-type-ids, split-args-at, thunk-kind, unwrap-app-spine)
 import cinch/type/subst (borrow-type-parts, carrier-equal, free-metas, instantiate-params, kind-equal, kind-metas, make-index-math, normalize, normalize-kind, normalized-free-metas, quant-metas, read-carrier-tree, refinement-view, same-shape, structural-actuals, structural-call-valid, structural-function-valid, structural-specialize, substitute, substitute-rigid-types, transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind, typed-index-admissible, typed-index-carrier, unify, unify-kind, valid-type, validate-type-indices)
@@ -299,7 +300,7 @@ types-apart fams a b = patterns-apart fams [] a [] b
 scheme-metas: Store -> Scheme -> List Nat
 scheme-metas st sc = merge-ids (quant-metas st (scheme-params sc)) (merge-ids (free-metas st (scheme-body sc)) (requirement-metas st (scheme-requirements sc)))
 requirement-metas: Store -> List Requirement -> List Nat
-requirement-metas st rs = case rs of [] -> []; r : rest -> merge-ids (free-metas st (r.ty)) (requirement-metas st rest)
+requirement-metas st rs = foldr (\r acc -> merge-ids (free-metas st ((r: Requirement).ty)) acc) [] rs
 
 -- Predicativity: whether a polytype occurs anywhere in a type. No
 -- metavariable solution may contain one.
@@ -386,9 +387,6 @@ generalizable-any current level ids st = case ids of
 -- Generalize kind dependencies first. A value parameter's carrier may
 -- itself contain type or value inference variables; no raw meta is
 -- smuggled into a supposedly generalized binder's annotation.
-nat-len: List Nat -> Nat
-nat-len xs = case xs of [] -> 0; x : rest -> 1 + nat-len rest
-
 #[decreases(fuel)]
 ordered-metas-b: Nat -> List Nat -> Store -> Option (List Nat)
 ordered-metas-b fuel pending st = if fuel == 0 then None else case pending of
@@ -400,14 +398,14 @@ ordered-metas-b fuel pending st = if fuel == 0 then None else case pending of
       None -> None
 
 ordered-metas: List Nat -> Store -> Option (List Nat)
-ordered-metas pending st = ordered-metas-b (nat-len pending + 1) pending st
+ordered-metas pending st = ordered-metas-b (list-length pending + 1) pending st
 ready-meta: List Nat -> List Nat -> Store -> Option Nat
 ready-meta candidates pending st = case candidates of
   [] -> None
   id : rest -> let dependencies = case find-cell id st of Some (Cell key level kind solution) -> kind-metas st kind; None -> [] in
     if any-pending dependencies pending then ready-meta rest pending st else Some id
 any-pending: List Nat -> List Nat -> Bool
-any-pending ids pending = case ids of [] -> False; id : rest -> contains-id id pending || any-pending rest pending
+any-pending ids pending = any (\id -> contains-id id pending) ids
 -- Polytype binder helpers (design/rank-n-polymorphism.md section 8).
 close-pairs: List (Nat, UType) -> List (Nat, UType) -> List (Nat, UType)
 close-pairs earlier pending = case pending of
@@ -702,14 +700,9 @@ uquals-borrow-regions qs = case qs of
   UQEnd -> []
   UQCons name ty rest -> borrow-regions ty <> uquals-borrow-regions rest
 region-already-borrowed: Bool -> UType -> List (Bool, UType) -> Bool
-region-already-borrowed mutable region loans = case loans of
-  [] -> False
-  (exclusive, other) : rest ->
-    ((mutable || exclusive) && same-shape region other) || region-already-borrowed mutable region rest
+region-already-borrowed mutable region loans = any (\(exclusive, other) -> (mutable || exclusive) && same-shape region other) loans
 borrow-region-conflict: List (Bool, UType) -> List (Bool, UType) -> Bool
-borrow-region-conflict loans active = case loans of
-  [] -> False
-  (mutable, region) : rest -> region-already-borrowed mutable region active || borrow-region-conflict rest active
+borrow-region-conflict loans active = any (\(mutable, region) -> region-already-borrowed mutable region active) loans
 structural-arithmetic-result: String -> UType -> UType -> UType -> Option UType
 structural-arithmetic-result operation carrier left right =
   if not (structural-arithmetic-valid operation carrier && typed-index-admissible left && typed-index-admissible right) then None else
@@ -719,7 +712,7 @@ structural-arithmetic-result operation carrier left right =
         if typed-index-admissible result then Some result else None
       other -> None
 without-type-pairs: List Nat -> List (Nat, UType) -> List (Nat, UType)
-without-type-pairs ids pairs = case ids of [] -> pairs; id : rest -> without-type-pairs rest (without-type-pair id pairs)
+without-type-pairs ids pairs = foldl (\acc id -> without-type-pair id acc) pairs ids
 open-sigma: Span -> UType -> UType -> Store -> (UType, Store)
 open-sigma sp sigma argument st = case normalize st sigma of
   USigma id name domain body -> if valid-type sigma then
@@ -987,8 +980,9 @@ check-number-checks floats checks st = case checks of
       UMeta id KType -> let resolved = unify sp ty (UCon "F64" KType) st in
         if float-string-valid (UCon "F64" KType) raw then resolved else add-error sp (float-string-error (UCon "F64" KType) raw) resolved
       other -> if float-string-valid carrier raw then st else add-error sp (float-string-error carrier raw) st)
+-- `same-tag` is plain `==` on `String` (cinch/type/syntax).
 comparison-name: String -> List String -> Bool
-comparison-name name allowed = case allowed of [] -> False; first : rest -> same-tag name first || comparison-name name rest
+comparison-name name allowed = elem name allowed
 finish-numbers: Store -> Store
 finish-numbers st = let checks = st.numbers in
   let floats = float-meta-ids checks st in

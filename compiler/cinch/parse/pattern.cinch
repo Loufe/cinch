@@ -119,17 +119,12 @@ is-temporal-target-char ch =
   (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
     || c == 95 || c == 45 || c == 39 || c == 46 || c == 47
 
-all-temporal-target-chars: List Char -> Bool
-all-temporal-target-chars cs = case cs of
-  [] -> True
-  ch : rest -> is-temporal-target-char ch && all-temporal-target-chars rest
-
 is-valid-temporal-target: String -> Bool
 is-valid-temporal-target s =
   string-length s > 0
     && not (string-starts-with "-" s)
     && not (string-ends-with "-" s)
-    && all-temporal-target-chars (unpack s)
+    && all is-temporal-target-char (unpack s)
 
 unroll-count: List Char -> Nat -> Result String String
 unroll-count digits n = case digits of
@@ -207,10 +202,12 @@ parsed-trust-contract-attr raw =
 hint-family: String -> String
 hint-family family = if family == "noinline" then "inline" else family
 prior-function-hint: String -> String -> List Decl -> Bool
-prior-function-hint name family ds = case ds of
-  [] -> False
-  (DUnrollHint sp owner hint) : rest -> (name == owner && family == "unroll") || prior-function-hint name family rest
-  (DInlineHint sp owner hint) : rest ->
+prior-function-hint name family ds = any (prior-function-hint-matches name family) ds
+
+prior-function-hint-matches: String -> String -> Decl -> Bool
+prior-function-hint-matches name family d = case d of
+  DUnrollHint sp owner hint -> name == owner && family == "unroll"
+  DInlineHint sp owner hint ->
     let category = (case hint of
       Ok value | (value == "cold" || value == "multiversion" || value == "simp" || value == "rewrite" || value == "no-alloc" || value == "no-raw-ptr" || value == "byval" || value == "sret" || value == "trust-contract" || value == "diverges") -> value
       Ok value | string-starts-with "trust-contract:" value -> "trust-contract"
@@ -220,12 +217,12 @@ prior-function-hint name family ds = case ds of
       Ok value | string-starts-with "global-allocator=" value -> "global-allocator"
       Ok value | string-starts-with "specialize=" value -> "specialize"
       other -> "inline") in
-    (name == owner && family == category) || prior-function-hint name family rest
-  other : rest -> prior-function-hint name family rest
+    name == owner && family == category
+  other -> False
 repeated-hint: String -> List (Span, String, Result String String) -> Option String
-repeated-hint name hints = case hints of
-  [] -> None
-  (sp, prior, hint) : rest -> if hint-family name == hint-family prior then Some prior else repeated-hint name rest
+repeated-hint name hints = case find (\(sp, prior, hint) -> hint-family name == hint-family prior) hints of
+  Some (sp, prior, hint) -> Some prior
+  None -> None
 attach-hints-for-decl: Decl -> String -> List (Span, String, Result String String) -> List Decl -> List Decl
 attach-hints-for-decl decl name hints prior = case hints of
   [] -> prior
@@ -952,26 +949,23 @@ starts-layout-tactic-tok t =
     other -> False
 
 join-tactic-arg-tokens: Span -> List (List LToken) -> List LToken
-join-tactic-arg-tokens sp groups = case groups of
-  [] -> []
-  [only] -> only
-  first : rest -> first <> [mk-ltoken sp False (TPunct ",")] <> join-tactic-arg-tokens sp rest
+join-tactic-arg-tokens sp groups = intercalate [mk-ltoken sp False (TPunct ",")] groups
+
+tactic-plan-transform-name: String -> Bool
+tactic-plan-transform-name name =
+  name == "simp" || name == "simp_all" || string-starts-with "simp[" name
+    || string-starts-with "simp_only[" name || string-starts-with "simp_at(" name
+    || string-starts-with "rw[" name || name == "split"
+    || name == "constructor" || name == "intro" || name == "intros"
+    || name == "left" || name == "right" || name == "exfalso"
+    || name == "by_contra" || name == "congr" || name == "ring_nf"
+    || string-starts-with "intro(" name || string-starts-with "intros(" name
+    || string-starts-with "use(" name || string-starts-with "witness(" name
+    || string-starts-with "unfold(" name || string-starts-with "cases(" name
+    || string-starts-with "exact(" name || string-starts-with "apply(" name
 
 tactic-plan-transforms: List String -> Bool
-tactic-plan-transforms names = case names of
-  [] -> False
-  name : rest ->
-    name == "simp" || name == "simp_all" || string-starts-with "simp[" name
-      || string-starts-with "simp_only[" name || string-starts-with "simp_at(" name
-      || string-starts-with "rw[" name || name == "split"
-      || name == "constructor" || name == "intro" || name == "intros"
-      || name == "left" || name == "right" || name == "exfalso"
-      || name == "by_contra" || name == "congr" || name == "ring_nf"
-      || string-starts-with "intro(" name || string-starts-with "intros(" name
-      || string-starts-with "use(" name || string-starts-with "witness(" name
-      || string-starts-with "unfold(" name || string-starts-with "cases(" name
-      || string-starts-with "exact(" name || string-starts-with "apply(" name
-      || tactic-plan-transforms rest
+tactic-plan-transforms names = any tactic-plan-transform-name names
 
 make-proof-search-expr: Span -> List String -> Expr
 make-proof-search-expr sp names =

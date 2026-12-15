@@ -15,6 +15,7 @@ import data/char (char-from-code)
 import data/string (string-from-bytes, string-to-bytes)
 import text/scan (string-starts-with)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (elem)
 
 export interface-global, raw-interface-global, valid-raw-interface-global, encode-identity, decode-identity, resolved-entry-valid, resolved-nominals
 export resolved-text, qualify-resolved, kernel-type-name, qualify-refinement-predicate, resolved-measures
@@ -31,8 +32,6 @@ field: String -> Json -> Json
 field name doc = case doc of JObj key value rest -> if name == key then value else field name rest; other -> JNull
 present: String -> Json -> Bool
 present name doc = case doc of JObj key value rest -> name == key || present name rest; other -> False
-has: String -> List String -> Bool
-has name names = case names of [] -> False; n : rest -> name == n || has name rest
 text: Json -> String
 text doc = case doc of JStr value -> value; other -> ""
 -- The identity spelling every interface, object and symbol name agrees on.
@@ -429,7 +428,7 @@ global-stage-reified-type = "m.$23stage$2dquotation.ReifiedType"
 stage-private-owner: String -> Bool
 stage-private-owner name = string-starts-with "m.$23stage$2dquotation." name
 kernel-type-name: String -> Bool
-kernel-type-name name = array-type-name name || cell-type-name name || has name ["Copy", "Kernel", "Boxed", "Share", "Nonempty", "Direct", "Concurrent", "ParSafe", "Runtime", "Int", "Nat", "Fin", "Bool", "Unit", "()", "(->)", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64", "Ref", "Mut", "Thunk", "Lazy", "Later", "RawPtr", "Borrowed", "MaybeNull", "FixedArray", "SizeOf", "AlignOf", "OffsetOf"]
+kernel-type-name name = array-type-name name || cell-type-name name || elem name ["Copy", "Kernel", "Boxed", "Share", "Nonempty", "Direct", "Concurrent", "ParSafe", "Runtime", "Int", "Nat", "Fin", "Bool", "Unit", "()", "(->)", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64", "Ref", "Mut", "Thunk", "Lazy", "Later", "RawPtr", "Borrowed", "MaybeNull", "FixedArray", "SizeOf", "AlignOf", "OffsetOf"]
 nonempty: Json -> Bool
 nonempty doc = case doc of JStr value -> string-length value > 0; other -> False
 indexed-name: String -> HashMap String () -> Bool
@@ -442,7 +441,7 @@ constructor-index rows seen count = case rows of
   other -> None
 valid-parameters: Json -> Json -> List String -> Bool
 valid-parameters rows names seen = case (rows, names) of
-  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && string-length name > 0 && not (has name seen)
+  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && string-length name > 0 && not (elem name seen)
     && nonempty (field "kind" row) && (case field "implicit" row of JBool value -> True; other -> False)
     && valid-parameters rest more (name : seen)
   (JArrEnd, JArrEnd) -> True
@@ -461,7 +460,7 @@ usage-member name rows = case rows of JArr (JStr first) rest -> name == first ||
 -- | Reject executable or layout metadata in the dedicated usage-only constructor rows.
 usage-keys: Json -> List String -> Bool
 usage-keys row seen = case row of
-  JObj key value rest -> has key ["identity", "fields", "result"] && not (has key seen) && usage-keys rest (key : seen)
+  JObj key value rest -> elem key ["identity", "fields", "result"] && not (elem key seen) && usage-keys rest (key : seen)
   JObjEnd -> list-length seen == 3
   other -> False
 -- | Validate complete constructor coverage before a later typed field decoder can use the proof.
@@ -479,8 +478,8 @@ usage-strings rows = case rows of JArr first rest -> nonempty first && usage-str
 -- | Keep a proof-bearing nominal limited to its complete defining identity and usage-only schema.
 usage-contract-keys: Json -> List String -> Bool
 usage-contract-keys row seen = case row of
-  JObj key value rest -> has key ["identity", "kind", "params", "parameters", "constructors", "refinement", "usage"]
-    && not (has key seen) && usage-contract-keys rest (key : seen)
+  JObj key value rest -> elem key ["identity", "kind", "params", "parameters", "constructors", "refinement", "usage"]
+    && not (elem key seen) && usage-contract-keys rest (key : seen)
   JObjEnd -> list-length seen == 7
   other -> False
 -- | Absence preserves old metadata; a present proof must cover a nonempty data family completely.
@@ -523,7 +522,7 @@ measure-nominals rows = case rows of JArr row rest -> append-rows (field "nomina
 valid-measures: Json -> List String -> Bool
 valid-measures rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
-    string-length identity > 0 && not (has identity seen) && nonempty (field "scheme" (field "resolved" row))
+    string-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
     && valid-nominals (field "nominals" (field "resolved" row)) hash-map-empty
     && (case field "measures" (field "resolved" row) of JNull -> True; JArrEnd -> True; other -> False)
     && present "total_body" row && (case field "total_body" row of JNull -> False; other -> True)
@@ -573,7 +572,7 @@ qualify-name refs locals sp name =
   else if name == "Fin" then (TName sp "b.Fin", [])
   else if name == "Vec" then (TName sp "b.Vec", [])
   else if name == "Represent" then (TName sp "b.Represent", [])
-  else if has name locals || kernel-type-name name then (TName sp name, [])
+  else if elem name locals || kernel-type-name name then (TName sp name, [])
   else if contains-identity name refs then (TName sp (interface-global name), [])
   else if name == "Box" then (TName sp "b.Box", [])
   else fail sp (string-concat "resolved scheme contains an unbound type name: " name)
@@ -584,13 +583,13 @@ quantified-names qs = case qs of TQuantifier s name only kind rest -> name : (qu
 -- and ensures that later quantifiers cannot appear in earlier carriers.
 qualify-kind: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-kind refs locals ty = case ty of
-  TName s name -> if has name ["Type", "Region", "Effect", "Row"] then (ty, []) else qualify refs locals ty
+  TName s name -> if elem name ["Type", "Region", "Effect", "Row"] then (ty, []) else qualify refs locals ty
   TFun s a b -> case (qualify-kind refs locals a, qualify-kind refs locals b) of
     ((x, ex), (y, ey)) -> (TFun s x y, ex <> ey)
   other -> qualify refs locals ty
 qualify-quantifiers: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-quantifiers refs locals qs = case qs of
-  TQuantifier s name only kind rest -> if string-length name == 0 || has name locals then fail s "invalid resolved quantifier kinds or scope"
+  TQuantifier s name only kind rest -> if string-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
     else case (qualify-kind refs locals kind, qualify-quantifiers refs (name : locals) rest) of
       ((annotation, errors), (more, others)) -> (TQuantifier s name only annotation more, errors <> others)
   TQuantifiersEnd s -> (qs, [])
@@ -611,7 +610,7 @@ qualify-bounds refs locals seen bounds = case bounds of
       (if name /= "" then fail s "resolved named proof binding needs erased proof elaboration"
        else case (qualify-predicate refs locals class-app, qualify-bounds refs locals seen rest) of
          ((predicate, errors), (more, others)) -> (TBound s name predicate more, errors <> others))
-    else if name /= "" && has name seen then fail s "invalid resolved dictionary binder scope"
+    else if name /= "" && elem name seen then fail s "invalid resolved dictionary binder scope"
     else if not (signature-reference (constraint-head class-app) refs) then fail s "resolved context needs a defining signature contract"
     else case (qualify refs locals class-app, qualify-bounds refs locals (if name == "" then seen else name : seen) rest) of
       ((app, errors), (more, others)) -> (TBound s name app more, errors <> others)
@@ -640,7 +639,7 @@ qualify refs locals ty = case ty of
     (renamed, errors) -> (TUsageArrow s usage renamed, errors)
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) | (name == "Eq") ->
     qualify-predicate refs locals ty
-  TApp s (TName at name) args | has name ["b.toNat", "b.length", "b.bytesLen"] -> qualify-predicate refs locals ty
+  TApp s (TName at name) args | elem name ["b.toNat", "b.length", "b.bytesLen"] -> qualify-predicate refs locals ty
   TApp s head args -> case (qualify refs locals head, qualify refs locals args) of
     ((f, ef), (xs, ex)) -> (TApp s f xs, ef <> ex)
   TTuple s args -> case qualify refs locals args of (xs, errors) -> (TTuple s xs, errors)
@@ -663,7 +662,7 @@ qualify refs locals ty = case ty of
 -- The predicate qualifier separately checks the admitted vocabulary.
 anonymous-predicate-names: List String -> TypeExpr -> List String -> List String
 anonymous-predicate-names locals syntax seen = case syntax of
-  TName s name -> if has name locals || has name seen || has name ["True", "False"] then seen else name : seen
+  TName s name -> if elem name locals || elem name seen || elem name ["True", "False"] then seen else name : seen
   TInfix s op a b -> anonymous-predicate-names locals b (anonymous-predicate-names locals a seen)
   TNegate s body -> anonymous-predicate-names locals body seen
   TApp s head args -> anonymous-predicate-names locals args seen
@@ -672,7 +671,7 @@ anonymous-predicate-names locals syntax seen = case syntax of
 qualify-row: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-row refs locals row = case row of
   TRow s labels None -> case qualify-effects refs locals labels of (out, errors) -> (TRow s out None, errors)
-  TRow s labels (Some name) -> if has name locals then
+  TRow s labels (Some name) -> if elem name locals then
     (case qualify-effects refs locals labels of (out, errors) -> (TRow s out (Some name), errors))
     else fail s "unbound resolved effect row tail"
   other -> fail (type-expr-span row) "resolved effect row needs open-row elaboration"
@@ -685,13 +684,13 @@ qualify-effects refs locals labels = case labels of
 qualify-effect: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-effect refs locals label = case label of
   TName s name -> if cell-effect-name name then (TName s (string-concat "#kernel." name), [])
-    else if has name ["Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (label, [])
+    else if elem name ["Diverge", "Blocking", "Global", "Fail", "Reentrant", "ThreadAffine"] then (label, [])
     else if contains-identity name refs then (TName s (interface-global name), [])
     else fail s "resolved effect label needs a kernel contract"
   TApp s (TName h name) args ->
-    if has name ["IO", "Async", "Cancel", "Eval", "Mut"] then
+    if elem name ["IO", "Async", "Cancel", "Eval", "Mut"] then
       (case args of
-        TArg a (TName r region) (TArgsEnd end) | has region locals -> (label, [])
+        TArg a (TName r region) (TArgsEnd end) | elem region locals -> (label, [])
         other -> fail s "resolved effect label has an unknown identity or region")
     else if contains-identity name refs then
       (case qualify refs locals args of
@@ -713,10 +712,10 @@ contract-argument-names ty = case ty of
 
 resolved-predicate-syntax: TypeExpr -> Bool
 resolved-predicate-syntax syntax = case syntax of
-  TInfix s op a b -> has op ["<", "<=", "==", "/=", ">=", ">", "&&", "||"]
+  TInfix s op a b -> elem op ["<", "<=", "==", "/=", ">=", ">", "&&", "||"]
   TName s name -> name == "True" || name == "False"
   TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) -> name == "Eq"
-  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> has name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"]
+  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> elem name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"]
   other -> False
 qualify-predicate: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-predicate refs locals syntax = case syntax of
@@ -729,11 +728,11 @@ qualify-predicate refs locals syntax = case syntax of
       (q-ty, errors) ->
         (TApp s (TName at name) (TArg first q-ty (TArg second (TName fsp fname) (TArgsEnd end))), errors)
   TApp sp (TName at name) (TArg arg input (TArgsEnd end)) ->
-    if has name ["SizeOf", "AlignOf"] then (case qualify refs locals input of
+    if elem name ["SizeOf", "AlignOf"] then (case qualify refs locals input of
       (q-ty, errors) -> (TApp sp (TName at name) (TArg arg q-ty (TArgsEnd end)), errors))
-    else if has name ["b.toNat", "b.length", "b.bytesLen"] then (case qualify-predicate refs locals input of
+    else if elem name ["b.toNat", "b.length", "b.bytesLen"] then (case qualify-predicate refs locals input of
       (value, errors) -> (TApp sp (TName at (if name == "b.toNat" then "#kernel.toNat" else if name == "b.length" then "#kernel.length" else "#kernel.bytes-length")) (TArg arg value (TArgsEnd end)), errors))
-    else if has name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"] then (case qualify-predicate refs locals input of
+    else if elem name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"] then (case qualify-predicate refs locals input of
       (value, errors) -> (TApp sp (TName at name) (TArg arg value (TArgsEnd end)), errors))
     else if measure-reference name refs || singleton-reference name refs then (case qualify-predicate-args refs locals (TArg arg input (TArgsEnd end)) of
       (arguments, errors) -> (TApp sp (TName at (interface-global name)) arguments, errors))
@@ -744,7 +743,7 @@ qualify-predicate refs locals syntax = case syntax of
   TName s name -> if name == "True" || name == "False" then (syntax, []) else qualify-name refs locals s name
   TIndex s text -> (syntax, [])
   TNegate s body -> case qualify-predicate refs locals body of (out, errors) -> (TNegate s out, errors)
-  TInfix s op a b -> if has op ["+", "-", "*", "<", "<=", "==", "/=", ">=", ">", "&&", "||"] then
+  TInfix s op a b -> if elem op ["+", "-", "*", "<", "<=", "==", "/=", ">=", ">", "&&", "||"] then
     (case (qualify-predicate refs locals a, qualify-predicate refs locals b) of
       ((left, errors), (right, more)) -> (TInfix s op left right, errors <> more))
     else fail s "resolved predicate operator needs a checked contract"

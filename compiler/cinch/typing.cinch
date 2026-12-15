@@ -22,6 +22,8 @@ import text/lex (Span)
 import text/scan (string-starts-with)
 import data/hash-map (hash-map-lookup)
 import algebra/semigroup
+import data/list (all, any, concat-map, filter, filter-map, find, foldr, map)
+import data/option (is-none, is-some)
 import cinch/typing/context (MayInterrupt, TypingContext, Uninterrupted, actual-types, add-type-rigids, application-result)
 import cinch/typing/context (arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive, checked-spawn)
 import cinch/typing/context (checked-term-carrier, context-bodies, context-body-context, context-guarded-bodies)
@@ -350,9 +352,7 @@ checked-value-primitive context scope gamma facts result op args =
       other -> False)
   else False
 task-signature: String -> List CoreGlobal -> Bool
-task-signature owner declarations = case declarations of
-  [] -> False
-  first : rest -> if task-signature-decl owner first then True else task-signature owner rest
+task-signature owner declarations = any (task-signature-decl owner) declarations
 -- Structural Copy/Share uses checked complete data declarations. Unknown
 -- carriers and mutable buffers do not acquire sharing from a printed name.
 -- `Symbol` is an immortal, immutable interned cell, and `Data.String.String`
@@ -384,11 +384,9 @@ task-use-error sp = Some (sp, "task handle must be consumed exactly once")
 task-drop-error: Span -> Option (Span, String)
 task-drop-error sp = Some (sp, "task handle must be joined exactly once")
 task-local: Nat -> List TaskLocal -> Option TaskLocal
-task-local id env = case env of
-  [] -> None
-  entry : rest -> case entry of
-    TaskLocal key ty regions shared owned -> if id == key then Some entry else task-local id rest
-    TaskKnotLocal key ty region regions -> if id == key then Some entry else task-local id rest
+task-local id env = find (\entry -> case entry of
+  TaskLocal key ty regions shared owned -> id == key
+  TaskKnotLocal key ty region regions -> id == key) env
 task-pattern-env: CorePattern -> List UType -> Bool -> Bool -> List TaskLocal -> List TaskLocal
 task-pattern-env p regions shared owned env = case p of
   CPVar sp ty id name -> (TaskLocal id ty regions shared owned) : env
@@ -433,7 +431,7 @@ uquals-task-regions qs = case qs of
   UQEnd -> []
   UQCons name ty rest -> task-regions ty <> uquals-task-regions rest
 task-region-present: UType -> List UType -> Bool
-task-region-present region regions = case regions of [] -> False; first : rest -> equal-type region first || task-region-present region rest
+task-region-present region regions = any (equal-type region) regions
 task-outlives: List UType -> UType -> UType -> UType -> Bool
 task-outlives scopes owner destination captured = if equal-type owner captured || equal-type destination captured then True
   else if not (task-region-present captured scopes) then task-region-present destination scopes
@@ -441,7 +439,7 @@ task-outlives scopes owner destination captured = if equal-type owner captured |
 task-enclosing: List UType -> UType -> UType -> Bool
 task-enclosing scopes destination captured = case scopes of [] -> False; first : rest -> if equal-type destination first then task-region-present captured rest else task-enclosing rest destination captured
 task-capture-regions: List UType -> UType -> UType -> List UType -> Bool
-task-capture-regions scopes owner destination regions = case regions of [] -> True; region : rest -> task-outlives scopes owner destination region && task-capture-regions scopes owner destination rest
+task-capture-regions scopes owner destination regions = all (task-outlives scopes owner destination) regions
 task-evidence-regions: CoreEvidence -> List UType
 task-evidence-regions evidence = case evidence of
   CEGiven sp ty name -> task-regions ty
@@ -449,30 +447,24 @@ task-evidence-regions evidence = case evidence of
   CEArgument sp first rest -> task-evidence-regions first <> task-evidence-regions rest
   other -> []
 task-evidences-regions: List CoreEvidence -> List UType
-task-evidences-regions evidence = case evidence of [] -> []; first : rest -> task-evidence-regions first <> task-evidences-regions rest
+task-evidences-regions evidence = concat-map task-evidence-regions evidence
 #[diverges]
 task-scoped-type: UType -> Bool
 task-scoped-type ty = case (scope-parameters (task-base ty), task-parts (task-base ty)) of (None, None) -> False; other -> True
 task-free-regions: List TaskLocal -> List (Nat, UType) -> List UType
-task-free-regions env free = case free of
-  [] -> []
-  (id, ty) : rest -> task-regions ty <> (case task-local id env of
-    Some (TaskLocal key declared regions shared owned) -> regions
-    Some (TaskKnotLocal key declared region regions) -> region : regions
-    None -> []) <> task-free-regions env rest
+task-free-regions env free = concat-map (\(id, ty) -> task-regions ty <> (case task-local id env of
+  Some (TaskLocal key declared regions shared owned) -> regions
+  Some (TaskKnotLocal key declared region regions) -> region : regions
+  None -> [])) free
 task-free-sharing: TypingContext -> List (Nat, UType) -> Bool
-task-free-sharing context free = case free of [] -> True; (id, ty) : rest -> (task-handle-type ty || task-shareable context [] 64 ty) && task-free-sharing context rest
+task-free-sharing context free = all (\(id, ty) -> task-handle-type ty || task-shareable context [] 64 ty) free
 task-free-scopes: List TaskLocal -> List (Nat, UType) -> Bool
-task-free-scopes env free = case free of
-  [] -> True
-  (id, ty) : rest -> not (task-scoped-type ty) && (case task-local id env of
-    Some (TaskLocal key declared regions shared owned) -> no-ordinary-scope regions
-    Some (TaskKnotLocal key declared region regions) -> no-ordinary-scope regions
-    None -> True) && task-free-scopes env rest
+task-free-scopes env free = all (\(id, ty) -> not (task-scoped-type ty) && (case task-local id env of
+  Some (TaskLocal key declared regions shared owned) -> no-ordinary-scope regions
+  Some (TaskKnotLocal key declared region regions) -> no-ordinary-scope regions
+  None -> True)) free
 no-ordinary-scope: List UType -> Bool
-no-ordinary-scope regions = case regions of
-  [] -> True
-  region : rest -> (case knot-region-name region of Some name -> no-ordinary-scope rest; None -> False)
+no-ordinary-scope regions = all (\region -> is-some (knot-region-name region)) regions
 -- The bounds describe the least and most uses on the reachable paths.
 -- None marks a use captured by a closure with unknown invocation count.
 annotated-arrow: UType -> Bool
@@ -574,7 +566,7 @@ task-traces-merge: TaskTrace -> TaskTrace -> TaskTrace
 task-traces-merge a b = TaskTrace (first-task-error (a.trace-error) (b.trace-error)) (a.trace-regions <> b.trace-regions) (a.trace-shared && b.trace-shared)
 #[diverges]
 task-trace-list: TypingContext -> List TaskLocal -> List UType -> Bool -> List CoreTerm -> TaskTrace
-task-trace-list context env scopes consuming terms = case terms of [] -> TaskTrace None [] True; first : rest -> task-traces-merge (task-trace context env scopes consuming first) (task-trace-list context env scopes consuming rest)
+task-trace-list context env scopes consuming terms = foldr (\first acc -> task-traces-merge (task-trace context env scopes consuming first) acc) (TaskTrace None [] True) terms
 task-result-trace: TypingContext -> UType -> TaskTrace -> TaskTrace
 task-result-trace context ty trace = case trace.trace-regions of
   [] -> trace
@@ -603,11 +595,11 @@ task-free-evidences: List String -> List CoreEvidence -> List UType
 task-free-evidences bound evidence = case evidence of [] -> []; first : rest -> task-evidence-types bound first <> task-free-evidences bound rest
 #[diverges]
 task-free-evidence-list: List String -> List CoreTerm -> List UType
-task-free-evidence-list bound terms = case terms of [] -> []; first : rest -> task-free-evidence bound first <> task-free-evidence-list bound rest
+task-free-evidence-list bound terms = concat-map (task-free-evidence bound) terms
 task-capture-types: List UType -> List UType
-task-capture-types types = case types of [] -> []; ty : rest -> task-regions ty <> task-capture-types rest
+task-capture-types types = concat-map task-regions types
 task-active-regions: List UType -> List UType -> List UType
-task-active-regions scopes regions = case regions of [] -> []; region : rest -> if task-region-present region scopes then region : (task-active-regions scopes rest) else task-active-regions scopes rest
+task-active-regions scopes regions = filter (\region -> task-region-present region scopes) regions
 -- A checked source forwarder delegates its capture and lifetime checks to
 -- a saturated call in the same compilation. It cannot escape as a value.
 task-reference-forwarder: TypingContext -> CoreTerm -> Bool
@@ -621,13 +613,9 @@ task-forwarded-scope context partial = case partial of
   CApplyEff sp ty row callee token -> if task-reference-forwarder context callee then Some token else None
   other -> None
 arena-data-lookup: String -> List CoreData -> Option CoreData
-arena-data-lookup name datas = case datas of
-  [] -> None
-  d : rest -> if core-data-name d == name then Some d else arena-data-lookup name rest
+arena-data-lookup name datas = find (\d -> core-data-name d == name) datas
 arena-ctors-nullary: List CoreConstructor -> Bool
-arena-ctors-nullary ctors = case ctors of
-  [] -> True
-  c : rest -> list-length (core-constructor-fields c) == 0 && arena-ctors-nullary rest
+arena-ctors-nullary ctors = all (\c -> list-length (core-constructor-fields c) == 0) ctors
 arena-escape-safe: List CoreData -> UType -> Bool
 arena-escape-safe datas ty = case ty of
   URefine id name base pred -> arena-escape-safe datas base
@@ -694,9 +682,9 @@ uquals-hold-mut qs = case qs of UQEnd -> False; UQCons name ty rest -> task-type
 uquals-hold-memo: UQuals -> Bool
 uquals-hold-memo qs = case qs of UQEnd -> False; UQCons name ty rest -> task-type-holds-memo ty || uquals-hold-memo rest
 task-types-hold-mut: List UType -> Bool
-task-types-hold-mut types = case types of [] -> False; ty : rest -> task-type-holds-mut ty || task-types-hold-mut rest
+task-types-hold-mut types = any task-type-holds-mut types
 task-free-holds-mut: List (Nat, UType) -> Bool
-task-free-holds-mut free = case free of [] -> False; (id, ty) : rest -> task-type-holds-mut ty || task-free-holds-mut rest
+task-free-holds-mut free = any (\(id, ty) -> task-type-holds-mut ty) free
 #[diverges]
 task-type-holds-memo: UType -> Bool
 task-type-holds-memo ty = let base = task-base ty in case lazy-parts base of
@@ -715,24 +703,17 @@ task-type-holds-memo ty = let base = task-base ty in case lazy-parts base of
     UArg first rest -> task-type-holds-memo first || task-type-holds-memo rest
     other -> False)
 task-free-holds-memo: List (Nat, UType) -> Bool
-task-free-holds-memo free = case free of
-  [] -> False
-  (id, ty) : rest -> task-type-holds-memo ty || task-free-holds-memo rest
+task-free-holds-memo free = any (\(id, ty) -> task-type-holds-memo ty) free
 task-evidence-holds-memo: List UType -> Bool
-task-evidence-holds-memo types = case types of
-  [] -> False
-  ty : rest -> task-type-holds-memo ty || task-evidence-holds-memo rest
+task-evidence-holds-memo types = any task-type-holds-memo types
 -- | Check the instantiated fields before moving a constructor into a task.
 -- Borrowed fields can refer outside the task. An opaque imported datatype
 -- without field evidence cannot establish transfer safety from its handle alone.
 task-free-transfer: TypingContext -> List TaskLocal -> CoreTerm -> List (Nat, UType) -> Bool
-task-free-transfer context env body free = case free of
-  [] -> True
-  (id, ty) : rest ->
-    (task-handle-type ty || task-shareable context [] 64 ty || (transferable-local env id &&
+task-free-transfer context env body free = all (\(id, ty) ->
+    task-handle-type ty || task-shareable context [] 64 ty || (transferable-local env id &&
       task-transfer-safe context [] 64 ty &&
-      (case use-count Uninterrupted id body of Some (low, high) -> high == 1; None -> False)))
-    && task-free-transfer context env body rest
+      (case use-count Uninterrupted id body of Some (low, high) -> high == 1; None -> False))) free
 #[diverges]
 task-callable: TypingContext -> List TaskLocal -> List UType -> Bool -> Span -> CoreTerm -> TaskTrace
 task-callable context env scopes spawning site callback = case callback of
@@ -769,11 +750,7 @@ knot-escape sp regions = case first-knot-name regions of
   Some name -> Some (sp, "region escape: a value retains recursive binding `" <> name <> "`")
   None -> None
 remove-knot-regions: List UType -> List UType
-remove-knot-regions regions = case regions of
-  [] -> []
-  region : rest -> case knot-region-name region of
-    Some name -> remove-knot-regions rest
-    None -> region : (remove-knot-regions rest)
+remove-knot-regions regions = filter (\region -> is-none (knot-region-name region)) regions
 knot-local-regions: TypingContext -> UType -> List UType -> List UType
 knot-local-regions context ty regions = case first-knot-name regions of
   Some name -> if task-region-free-type context [] 64 ty then remove-knot-regions regions else regions
@@ -962,7 +939,7 @@ task-code-present context term = annotated-arrow (core-type term) || task-scoped
   other -> task-code-list context (term-children term))
 #[diverges]
 task-code-list: TypingContext -> List CoreTerm -> Bool
-task-code-list context terms = case terms of [] -> False; first : rest -> task-code-present context first || task-code-list context rest
+task-code-list context terms = any (task-code-present context) terms
 task-transfer-patterns: UType -> List CorePattern -> List Nat
 task-transfer-patterns function patterns = case patterns of
   [] -> []
@@ -1073,9 +1050,7 @@ par-binding p acc = case p of
   CPAs sp ty id name inner -> (id, name, ty) : acc
   other -> acc
 mut-binding-ids: List (Nat, String, UType) -> List Nat
-mut-binding-ids bound = case bound of
-  [] -> []
-  (id, name, ty) : rest -> if task-type-holds-mut ty then id : (mut-binding-ids rest) else mut-binding-ids rest
+mut-binding-ids bound = filter-map (\(id, name, ty) -> if task-type-holds-mut ty then Some id else None) bound
 #[diverges]
 type-holds-borrow: UType -> Bool
 type-holds-borrow ty = let base = task-base ty in case borrowed-carrier base of
@@ -1092,9 +1067,7 @@ type-holds-borrow ty = let base = task-base ty in case borrowed-carrier base of
     UArg first rest -> type-holds-borrow first || type-holds-borrow rest
     other -> False)
 escaping-k-captures-region: List (Nat, UType) -> Bool
-escaping-k-captures-region free = case free of
-  [] -> False
-  (id, ty) : rest -> type-holds-borrow ty || task-type-holds-memo ty || task-scoped-type ty || escaping-k-captures-region rest
+escaping-k-captures-region free = any (\(id, ty) -> type-holds-borrow ty || task-type-holds-memo ty || task-scoped-type ty) free
 par-term-error: TypingContext -> CaptureUsage -> List (Nat, String, UType) -> CoreTerm -> Option (Span, String)
 par-term-error context owned bound term = par-term-error-in context False False owned bound term
 #[diverges]
@@ -1186,9 +1159,7 @@ par-term-error-in context in-scope in-memo owned bound term = case term of
   other -> par-children-error-in context in-scope in-memo owned bound (runtime-term-children term)
 #[diverges]
 par-children-error-in: TypingContext -> Bool -> Bool -> CaptureUsage -> List (Nat, String, UType) -> List CoreTerm -> Option (Span, String)
-par-children-error-in context in-scope in-memo owned bound terms = case terms of
-  [] -> None
-  first : rest -> first-task-error (par-term-error-in context in-scope in-memo owned bound first) (par-children-error-in context in-scope in-memo owned bound rest)
+par-children-error-in context in-scope in-memo owned bound terms = foldr (\first acc -> first-task-error (par-term-error-in context in-scope in-memo owned bound first) acc) None terms
 -- `parMap`'s element type (section 2.3): the input array is read by every
 -- participant, so a non-`Share` element is refused. The checked input is
 -- the `Array elem` the elaboration produced, so `element-of` reads the
@@ -1208,9 +1179,7 @@ par-element-error context sp input = case element-of input of
 linear-reference: List Nat -> CoreTerm -> Bool
 linear-reference ids term = intersects-linear ids (task-free [] term)
 intersects-linear: List Nat -> List (Nat, UType) -> Bool
-intersects-linear ids free = case free of
-  [] -> False
-  (id, ty) : rest -> task-id-present id ids || intersects-linear ids rest
+intersects-linear ids free = any (\(id, ty) -> task-id-present id ids) free
 #[diverges]
 linear-continuation: UType -> List Nat -> Bool -> CoreTerm -> Bool
 linear-continuation label ids after term = case term of
@@ -1233,7 +1202,7 @@ linear-sequence label ids after terms = case terms of
   [] -> False
   first : rest -> linear-continuation label ids (after || linear-suffix ids rest) first || linear-sequence label ids after rest
 linear-suffix: List Nat -> List CoreTerm -> Bool
-linear-suffix ids terms = case terms of [] -> False; first : rest -> linear-reference ids first || linear-suffix ids rest
+linear-suffix ids terms = any (linear-reference ids) terms
 #[diverges]
 linear-arm: UType -> List Nat -> Bool -> CoreTerm -> CoreTerm -> Bool
 linear-arm label ids after arm rest = case arm of
@@ -1385,7 +1354,7 @@ task-blocker-fields context seen fuel pairs fields = case fields of
     Some message -> Some message
     None -> task-blocker-fields context seen fuel pairs rest
 par-ids: List (Nat, String, UType) -> List Nat
-par-ids bound = case bound of [] -> []; (id, name, ty) : rest -> id : (par-ids rest)
+par-ids bound = map (\(id, name, ty) -> id) bound
 par-lookup: List (Nat, String, UType) -> Nat -> UType
 par-lookup bound id = case bound of
   [] -> UError
@@ -1405,7 +1374,7 @@ task-clauses-error context prefix declared clauses = case clauses of
       task-pattern-error context [] (task-transfer-patterns declared patterns) (list-length prefix) declared bound body else None) in
     case failure of Some error -> failure; None -> task-clauses-error context prefix declared rest
 task-patterns-present: List CorePattern -> Bool
-task-patterns-present patterns = case patterns of [] -> False; p : rest -> task-scoped-type (pattern-type p) || affine-thunk (pattern-type p) || task-patterns-present rest
+task-patterns-present patterns = any (\p -> task-scoped-type (pattern-type p) || affine-thunk (pattern-type p)) patterns
 #[diverges]
 checked-scope: TypingContext -> TypeScope -> ProofScope -> List Proposition -> UType -> UType -> CoreEvidence -> CoreTerm -> Bool
 checked-scope context scope gamma facts expected region evidence callback = case (region, scope-callback-parts (core-type callback)) of
@@ -1501,9 +1470,9 @@ checked-recursive-values context scope gamma facts members = case members of
 private-scope: TypeScope -> List (Nat, Kind) -> Option TypeScope
 private-scope scope entries = case entries of [] -> Some scope; (id, kind) : rest -> case add-rigid-kind id kind scope of Some bound -> private-scope bound rest; None -> None
 private-kinds: TypingContext -> TypeScope -> List (Nat, Kind) -> Bool
-private-kinds context scope entries = case entries of [] -> True; (id, kind) : rest -> body-kind-authorized (context-bodies context) kind && kind-well-formed-in (context.kinds) scope kind && private-kinds context scope rest
+private-kinds context scope entries = all (\(id, kind) -> body-kind-authorized (context-bodies context) kind && kind-well-formed-in (context.kinds) scope kind) entries
 givens-typed: TypingContext -> TypeScope -> List CoreGiven -> Bool
-givens-typed context scope givens = case givens of [] -> True; given : rest -> wf context scope (given.ty) && givens-typed context scope rest
+givens-typed context scope givens = all (\given -> wf context scope ((given: CoreGiven).ty)) givens
 clause-typed: TypingContext -> TypeScope -> ProofScope -> List Proposition -> UType -> UType -> List CorePattern -> CoreTerm -> Bool
 clause-typed context scope gamma facts expected allowed patterns body = case patterns of
   [] -> equal-type-scoped context gamma expected (core-type body) && checked-term context scope gamma facts body && effects-fit (core-effects body) allowed

@@ -26,6 +26,8 @@ import text/show (nat-to-string, int-to-string)
 import text/scan (string-split-on, string-starts-with)
 import data/string (string-compare, string-to-bytes)
 import data/bytes (bytes-len, bytes-get)
+import data/list (any, all, filter-map, foldl)
+
 import prim/machine (ge-i64, lt-i64)
 import text/lex (Span)
 import data/array
@@ -468,13 +470,13 @@ handler-fields fields index = case fields of
     (case handler-fields rest (index + 1) of Some more -> Some (CArgument sp closure more); None -> None)
   other -> None
 all-plain-captures: List Local -> Bool
-all-plain-captures xs = case xs of
-  [] -> True
-  (Local _ _ _) : rest -> all-plain-captures rest
-  (Borrowed _ _ _) : rest -> all-plain-captures rest
-  (GivenLocal _ _ _) : rest -> all-plain-captures rest
-  (SelfValue _ _ _ _) : rest -> all-plain-captures rest
-  other : _ -> False
+all-plain-captures xs = all (\x -> case x of
+  Local _ _ _ -> True
+  Borrowed _ _ _ -> True
+  GivenLocal _ _ _ -> True
+  SelfValue _ _ _ _ -> True
+  other -> False) xs
+
 
 unwrap-rhs-casts: CoreTerm -> CoreTerm
 unwrap-rhs-casts rhs = case rhs of
@@ -3434,10 +3436,10 @@ eval-borrow-args definitions locals w args mask = case args of
         (done, vals, drops) -> (done, val : vals, drops)
 -- A call whose arguments and result travel at their own LLVM types.
 self-values-used: String -> CoreTerm -> List Local -> Bool
-self-values-used owner body locals = case locals of
-  [] -> False
-  (KnownSelf key name classes context) : rest -> (owner == name && given-uses key body) || self-values-used owner body rest
-  other : rest -> self-values-used owner body rest
+self-values-used owner body locals = any (\l -> case l of
+  KnownSelf key name classes context -> owner == name && given-uses key body
+  other -> False) locals
+
 #[diverges]
 initialize-values: List CoreDefinition -> CoreInstance -> List Nat -> List CoreGiven -> List Local -> String -> List CoreDictionaryField -> Writer -> (Writer, List Local)
 initialize-values definitions owner classes context locals pointer fields w = case fields of
@@ -3677,46 +3679,38 @@ given-uses name term = case term of
   CAlternative sp pattern body rest -> given-uses name body || given-uses name rest
   other -> False
 recursive-given-uses: String -> List CoreTerm -> Bool
-recursive-given-uses name terms = case terms of
-  [] -> False
-  first : rest -> given-uses name first || recursive-given-uses name rest
+recursive-given-uses name terms = any (given-uses name) terms
 self-context-uses: String -> CoreTerm -> List Local -> Bool
-self-context-uses name body locals = case locals of
-  [] -> False
-  (KnownSelf key owner classes context) : rest -> (given-uses key body && given-in name context) || self-context-uses name body rest
-  other : rest -> self-context-uses name body rest
+self-context-uses name body locals = any (\l -> case l of
+  KnownSelf key owner classes context -> given-uses key body && given-in name context
+  other -> False) locals
 captures-from: CorePattern -> CoreTerm -> List Local -> List Local -> List Local
-captures-from parameter body all locals = case locals of
-  [] -> []
-  (Local id ty value) : rest -> if not (pattern-binds id parameter) && term-uses id body then (Local id ty value) : (captures-from parameter body all rest) else captures-from parameter body all rest
-  (MovedLocal id ty value) : rest -> captures-from parameter body all rest
-  (Borrowed id ty value) : rest -> if not (pattern-binds id parameter) && term-uses id body then (Local id ty value) : (captures-from parameter body all rest) else captures-from parameter body all rest
-  (KnotLocal id region ty slot) : rest -> if not (pattern-binds id parameter) && recursive-member-use id body then
-    (KnotLocal id region ty slot) : (captures-from parameter body all rest)
-    else captures-from parameter body all rest
-  (GivenLocal name ty value) : rest -> if given-uses name body || self-context-uses name body all then (GivenLocal name ty value) : (captures-from parameter body all rest) else captures-from parameter body all rest
-  (KnownSelf key owner classes context) : rest -> if given-uses key body then (KnownSelf key owner classes context) : (captures-from parameter body all rest) else captures-from parameter body all rest
-  (SelfValue owner slot ty value) : rest -> if self-values-used owner body all then (SelfValue owner slot ty value) : (captures-from parameter body all rest) else captures-from parameter body all rest
-  (Discard ty value) : rest -> captures-from parameter body all rest
-  (DeferredConstructor id ty name actuals args) : rest -> captures-from parameter body all rest
-  LoopMarker : rest -> captures-from parameter body all rest
-  (IsaScope mask is-hw) : rest -> captures-from parameter body all rest
-  (EvScope bubble) : rest -> captures-from parameter body all rest
-  (EvFunction ret-ty fn-roots) : rest -> captures-from parameter body all rest
-  (StackCell id ty ptr-reg) : rest -> captures-from parameter body all rest
-  (KnownWorker id name caps param-tys ret-ty) : rest -> captures-from parameter body all rest
+captures-from parameter body all locals = filter-map (\l -> case l of
+  Local id ty value -> if not (pattern-binds id parameter) && term-uses id body then Some (Local id ty value) else None
+  MovedLocal id ty value -> None
+  Borrowed id ty value -> if not (pattern-binds id parameter) && term-uses id body then Some (Local id ty value) else None
+  KnotLocal id region ty slot -> if not (pattern-binds id parameter) && recursive-member-use id body then Some (KnotLocal id region ty slot) else None
+  GivenLocal name ty value -> if given-uses name body || self-context-uses name body all then Some (GivenLocal name ty value) else None
+  KnownSelf key owner classes context -> if given-uses key body then Some (KnownSelf key owner classes context) else None
+  SelfValue owner slot ty value -> if self-values-used owner body all then Some (SelfValue owner slot ty value) else None
+  Discard ty value -> None
+  DeferredConstructor id ty name actuals args -> None
+  LoopMarker -> None
+  IsaScope mask is-hw -> None
+  EvScope bubble -> None
+  EvFunction ret-ty fn-roots -> None
+  StackCell id ty ptr-reg -> None
+  KnownWorker id name caps param-tys ret-ty -> None) locals
 captures-from-patterns: List CorePattern -> CoreTerm -> List Local -> List Local -> List Local
-captures-from-patterns patterns body all locals = case locals of
-  [] -> []
-  (Local id ty value) : rest -> if not (patterns-bind id patterns) && term-uses id body then (Local id ty value) : (captures-from-patterns patterns body all rest) else captures-from-patterns patterns body all rest
-  (Borrowed id ty value) : rest -> if not (patterns-bind id patterns) && term-uses id body then (Local id ty value) : (captures-from-patterns patterns body all rest) else captures-from-patterns patterns body all rest
-  (KnotLocal id region ty slot) : rest -> if not (patterns-bind id patterns) && recursive-member-use id body then
-    (KnotLocal id region ty slot) : (captures-from-patterns patterns body all rest)
-    else captures-from-patterns patterns body all rest
-  (GivenLocal name ty value) : rest -> if given-uses name body || self-context-uses name body all then (GivenLocal name ty value) : (captures-from-patterns patterns body all rest) else captures-from-patterns patterns body all rest
-  (KnownSelf key owner classes context) : rest -> if given-uses key body then (KnownSelf key owner classes context) : (captures-from-patterns patterns body all rest) else captures-from-patterns patterns body all rest
-  (SelfValue owner slot ty value) : rest -> if self-values-used owner body all then (SelfValue owner slot ty value) : (captures-from-patterns patterns body all rest) else captures-from-patterns patterns body all rest
-  other : rest -> captures-from-patterns patterns body all rest
+captures-from-patterns patterns body all locals = filter-map (\l -> case l of
+  Local id ty value -> if not (patterns-bind id patterns) && term-uses id body then Some (Local id ty value) else None
+  Borrowed id ty value -> if not (patterns-bind id patterns) && term-uses id body then Some (Local id ty value) else None
+  KnotLocal id region ty slot -> if not (patterns-bind id patterns) && recursive-member-use id body then Some (KnotLocal id region ty slot) else None
+  GivenLocal name ty value -> if given-uses name body || self-context-uses name body all then Some (GivenLocal name ty value) else None
+  KnownSelf key owner classes context -> if given-uses key body then Some (KnownSelf key owner classes context) else None
+  SelfValue owner slot ty value -> if self-values-used owner body all then Some (SelfValue owner slot ty value) else None
+  other -> None) locals
+
 lambda: List CoreDefinition -> List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)
 lambda definitions locals w sp parameter body =
   let (peeled-pats, peeled-body) = if erased-pattern parameter then ([parameter], body) else lambda-parameters [parameter] body in
@@ -4689,9 +4683,7 @@ rebuilding-fields definitions locals w fields args = case fields of
     [] -> None
   other -> None
 retain-fields: List FieldMove -> Writer -> Writer
-retain-fields fields w = case fields of
-  [] -> w
-  (FieldMove id ty word worker) : rest -> retain-fields rest (count-op True ty word w)
+retain-fields fields w = foldl (\w field -> case field of FieldMove id ty word worker -> count-op True ty word w) w fields
 evaluate-fields: List FieldMove -> Writer -> (Writer, List String)
 evaluate-fields fields w = case fields of
   [] -> (w, [])

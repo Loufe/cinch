@@ -17,7 +17,8 @@ import cinch/partial-eval/domain (pe-unit-ty, pe-zero-for-ty)
 import cinch/partial-eval/online (pe-wrap-lets)
 import cinch/partial-eval/spec (pe-in-string-set, pe-is-word-type, pe-type-head-name)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, reverse)
+import data/list (all, any, elem, filter, filter-map, find-index, foldl, list-length, lookup, map, nth, reverse, take)
+import data/option (is-some)
 import data/string (string-compare)
 import text/show (nat-to-string)
 import text/scan (string-starts-with)
@@ -139,18 +140,11 @@ lss-merge-slot-stats ps ns = case (ps, ns) of
   (p : prest, n : nrest) -> lss-join-slot-stat p n : lss-merge-slot-stats prest nrest
   other -> ps
 
-lss-find-dup-in-prefix: Nat -> CoreTerm -> List CoreTerm -> Option Nat
-lss-find-dup-in-prefix idx needle prefix = case prefix of
-  [] -> None
-  first : rest ->
-    if lss-same-capture-arg needle first then Some idx
-    else lss-find-dup-in-prefix (idx + 1) needle rest
-
 lss-classify-dups: List CoreTerm -> List CoreTerm -> List (Option Nat)
 lss-classify-dups seen-rev remaining = case remaining of
   [] -> []
   first : rest ->
-    let hit = lss-find-dup-in-prefix 0 first (reverse seen-rev) in
+    let hit = find-index (lss-same-capture-arg first) (reverse seen-rev) in
     hit : lss-classify-dups (first : seen-rev) rest
 
 lss-join-dup-list: List (Option Nat) -> List (Option Nat) -> List (Option Nat)
@@ -334,17 +328,8 @@ lss-is-lamset-unsafe ls = case ls of
   LssLamOpen _ -> True
   other -> False
 
-lss-lam-in-key-set: LssLam -> List (String, Nat) -> Bool
-lss-lam-in-key-set lam ks = case ks of
-  [] -> False
-  (f, e) : rest -> (f == lam.fn-name && e == lam.env-len) || lss-lam-in-key-set lam rest
-
 lss-remaining-lams: List LssLam -> List (String, Nat) -> List LssLam
-lss-remaining-lams lams seen = case lams of
-  [] -> []
-  first : rest ->
-    if lss-lam-in-key-set first seen then lss-remaining-lams rest seen
-    else first : lss-remaining-lams rest seen
+lss-remaining-lams lams seen = filter (\lam -> not (any (\(f, e) -> f == lam.fn-name && e == lam.env-len) seen)) lams
 
 lss-count-leading-clo-envs: Nat -> List CoreTerm -> Nat
 lss-count-leading-clo-envs cid args = case args of
@@ -463,9 +448,7 @@ lss-scan-web-branches ctx st caller env gdicts in-tail cid branches wg = case br
     lss-scan-web-branches ctx st caller env gdicts in-tail cid rest wg3
 
 lss-scan-web-list: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Option Nat -> List CoreTerm -> LssWebGraph -> LssWebGraph
-lss-scan-web-list ctx st caller env gdicts skip-env xs wg = case xs of
-  [] -> wg
-  first : rest -> lss-scan-web-list ctx st caller env gdicts skip-env rest (lss-scan-web-term ctx st caller env gdicts False skip-env first wg)
+lss-scan-web-list ctx st caller env gdicts skip-env xs wg = foldl (\acc t -> lss-scan-web-term ctx st caller env gdicts False skip-env t acc) wg xs
 
 lss-taint-matching-site-field: LssState -> String -> Nat -> List Nat -> LssVal -> LssWebGraph -> LssWebGraph
 lss-taint-matching-site-field st tag j sids joined-fv wg = case sids of
@@ -474,7 +457,7 @@ lss-taint-matching-site-field st tag j sids joined-fv wg = case sids of
     let next = case hash-map-lookup sid (st.ctor-tag) of
           Some stag | stag == tag ->
             (case hash-map-lookup sid (st.ctor-fields) of
-              Some fs -> case lss-val-at j fs of
+              Some fs -> case nth j fs of
                 Some fv -> lss-wg-taint-on-widen st fv joined-fv wg
                 None -> wg
               None -> wg)
@@ -488,11 +471,6 @@ lss-taint-ctor-pat-fields st tag sids pfields j wg = case pfields of
   CPField _ _ rest ->
     lss-taint-ctor-pat-fields st tag sids rest (j + 1) wg
   other -> wg
-
-lss-val-at: Nat -> List LssVal -> Option LssVal
-lss-val-at idx vs = case vs of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else lss-val-at (idx - 1) rest
 
 lss-scan-web-alts: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Bool -> Option Nat -> LssVal -> LssVal -> CoreTerm -> LssWebGraph -> LssWebGraph
 lss-scan-web-alts ctx st caller env gdicts in-tail skip-env scrut-val parent-val alts wg = case alts of
@@ -527,9 +505,7 @@ lss-scan-param-mismatches ctx st env gdicts pvals args wg = case (pvals, args) o
   other -> wg
 
 lss-taint-args-list: LssCtx -> LssState -> HashMap Nat LssVal -> HashMap String LssDictSet -> List CoreTerm -> LssWebGraph -> LssWebGraph
-lss-taint-args-list ctx st env gdicts xs wg = case xs of
-  [] -> wg
-  first : rest -> lss-taint-args-list ctx st env gdicts rest (lss-wg-taint-val st (lss-eval-ro ctx st env gdicts first) wg)
+lss-taint-args-list ctx st env gdicts xs wg = foldl (\acc t -> lss-wg-taint-val st (lss-eval-ro ctx st env gdicts t) acc) wg xs
 
 #[diverges]
 lss-scan-web-term: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Bool -> Option Nat -> CoreTerm -> LssWebGraph -> LssWebGraph
@@ -649,11 +625,7 @@ lss-scan-web-term ctx st caller env gdicts in-tail skip-env term wg =
     other -> wg1
 
 lss-wg-consume-lams: List LssLam -> LssWebGraph -> LssWebGraph
-lss-wg-consume-lams lams wg = case lams of
-  [] -> wg
-  first : rest ->
-    case lss-wg-intern first wg of
-      (k, w1) -> lss-wg-consume-lams rest (lss-wg-mark-consume k w1)
+lss-wg-consume-lams lams wg = foldl (\acc lam -> case lss-wg-intern lam acc of (k, w1) -> lss-wg-mark-consume k w1) wg lams
 
 lss-scan-web-app: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Bool -> Option Nat -> CoreTerm -> LssWebGraph -> LssWebGraph
 lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spine term [] of
@@ -728,19 +700,15 @@ lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spi
         lss-scan-web-list ctx st caller env gdicts skip-env args (lss-scan-web-term ctx st caller env gdicts False skip-env head w1)
 
 lss-wg-seed-vals: List LssVal -> LssWebGraph -> LssWebGraph
-lss-wg-seed-vals vs wg = case vs of
-  [] -> wg
-  first : rest -> lss-wg-seed-vals rest (lss-wg-absorb-val first wg)
+lss-wg-seed-vals vs wg = foldl (\acc v -> lss-wg-absorb-val v acc) wg vs
 
 lss-wg-seed-defs: LssCtx -> LssState -> List CoreDefinition -> LssWebGraph -> LssWebGraph
-lss-wg-seed-defs ctx st defs wg = case defs of
-  [] -> wg
-  d : rest ->
-    let pvals = case hash-map-lookup (d.name) (st.fn-params) of Some vs -> vs; None -> [] in
+lss-wg-seed-defs ctx st defs wg = foldl (\acc d ->
+    let pvals = case hash-map-lookup ((d: CoreDefinition).name) (st.fn-params) of Some vs -> vs; None -> [] in
     let rval = case hash-map-lookup (d.name) (st.fn-ret) of Some rv -> rv; None -> lss-bot in
-    let wg1 = lss-wg-seed-vals (rval : pvals) wg in
-    let wg2 = lss-scan-web-clauses ctx st (d.name) pvals (d.clauses) wg1 in
-    lss-wg-seed-defs ctx st rest wg2
+    let acc1 = lss-wg-seed-vals (rval : pvals) acc in
+    lss-scan-web-clauses ctx st (d.name) pvals (d.clauses) acc1
+  ) wg defs
 
 lss-scan-web-clauses: LssCtx -> LssState -> String -> List LssVal -> List CoreClause -> LssWebGraph -> LssWebGraph
 lss-scan-web-clauses ctx st caller pvals cls wg = case cls of
@@ -807,20 +775,12 @@ lss-all-comps wg keys visited = case keys of
       (comp, visited1) -> comp : (lss-all-comps wg rest visited1)
 
 lss-comp-stats: LssWebGraph -> List String -> (Bool, Bool, Bool) -> (Bool, Bool, Bool)
-lss-comp-stats wg comp (taint, cr, co) = case comp of
-  [] -> (taint, cr, co)
-  k : rest ->
-    let t1 = taint || pe-in-string-set k (wg.wg-tainted) in
-    let c1 = cr || pe-in-string-set k (wg.wg-create) in
-    let c2 = co || pe-in-string-set k (wg.wg-consume) in
-    lss-comp-stats wg rest (t1, c1, c2)
+lss-comp-stats wg comp acc = foldl (\(taint, cr, co) k ->
+    (taint || pe-in-string-set k (wg.wg-tainted), cr || pe-in-string-set k (wg.wg-create), co || pe-in-string-set k (wg.wg-consume))
+  ) acc comp
 
 lss-comp-lams: LssWebGraph -> List String -> List LssLam
-lss-comp-lams wg comp = case comp of
-  [] -> []
-  k : rest -> case hash-map-lookup k (wg.wg-lam) of
-    Some lam -> lam : (lss-comp-lams wg rest)
-    None -> lss-comp-lams wg rest
+lss-comp-lams wg comp = filter-map (\k -> hash-map-lookup k (wg.wg-lam)) comp
 
 lss-insert-sorted-lam: LssLam -> List LssLam -> List LssLam
 lss-insert-sorted-lam lam xs = case xs of
@@ -837,9 +797,7 @@ lss-sort-lams xs acc = case xs of
   first : rest -> lss-sort-lams rest (lss-insert-sorted-lam first acc)
 
 lss-index-datas: List CoreData -> HashMap String CoreData -> HashMap String CoreData
-lss-index-datas datas acc = case datas of
-  [] -> acc
-  d : rest -> lss-index-datas rest (hash-map-insert (core-data-name d) d acc)
+lss-index-datas datas acc = foldl (\m d -> hash-map-insert (core-data-name d) d m) acc datas
 
 lss-is-obj-capture-type: HashMap String CoreData -> UType -> Bool
 lss-is-obj-capture-type data-map ty =
@@ -857,40 +815,21 @@ lss-is-obj-capture-type data-map ty =
             (UniformData, []) -> True
             other2 -> False
 
-lss-take-tys: Nat -> List UType -> List UType
-lss-take-tys n tys = if n == 0 then [] else case tys of
-  [] -> []
-  first : rest -> first : (lss-take-tys (n - 1) rest)
-
-lss-nth-pat: Nat -> List CorePattern -> Option CorePattern
-lss-nth-pat idx ps = case ps of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else lss-nth-pat (idx - 1) rest
-
-lss-nth-stat: Nat -> List LssEnvSlotStat -> Option LssEnvSlotStat
-lss-nth-stat idx xs = case xs of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else lss-nth-stat (idx - 1) rest
-
-lss-nth-dup: Nat -> List (Option Nat) -> Option (Option Nat)
-lss-nth-dup idx xs = case xs of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else lss-nth-dup (idx - 1) rest
+lss-clause-param-unused: Nat -> CoreClause -> Bool
+lss-clause-param-unused slot-idx cl = case cl of
+  CoreClause _ pats body ->
+    case nth slot-idx pats of
+      Some (CPVar _ _ id _) -> not (term-uses-id id body)
+      Some (CPWild _ _) -> True
+      other -> False
 
 lss-param-unused-in-clauses: List CoreClause -> Nat -> Bool
-lss-param-unused-in-clauses cls slot-idx = case cls of
-  [] -> True
-  (CoreClause _ pats body) : rest ->
-    let unused-here = case lss-nth-pat slot-idx pats of
-          Some (CPVar _ _ id _) -> not (term-uses-id id body)
-          Some (CPWild _ _) -> True
-          other -> False in
-    unused-here && lss-param-unused-in-clauses rest slot-idx
+lss-param-unused-in-clauses cls slot-idx = all (lss-clause-param-unused slot-idx) cls
 
 lss-clause-single-var-or-wild: List CoreClause -> Nat -> Bool
 lss-clause-single-var-or-wild cls slot-idx = case cls of
   [CoreClause _ pats _] ->
-    (case lss-nth-pat slot-idx pats of
+    (case nth slot-idx pats of
       Some (CPVar _ _ _ _) -> True
       Some (CPWild _ _) -> True
       other -> False)
@@ -919,15 +858,13 @@ lss-dead-slot-allowed ctx data-map fty =
   pe-is-scalar-gvn-ty fty || lss-is-obj-capture-type data-map fty || (case pe-type-head-name (pe-base fty) of Some _ -> True; None -> False)
 
 lss-nat-in-list: Nat -> List Nat -> Bool
-lss-nat-in-list k xs = case xs of
-  [] -> False
-  first : rest -> first == k || lss-nat-in-list k rest
+lss-nat-in-list k xs = elem k xs
 
 lss-plan-slots-go: LssCtx -> HashMap String CoreData -> List LssEnvSlotStat -> List (Option Nat) -> Option CoreDefinition -> Nat -> Nat -> List Nat -> List UType -> (List UType, List LssSlotPlan, Nat, Nat, Nat)
 lss-plan-slots-go ctx data-map stats dups def-opt idx total-fields kept-list ftys = case ftys of
   [] -> ([], [], 0, 0, 0)
   fty : frest ->
-    let const-opt = case lss-nth-stat idx stats of
+    let const-opt = case nth idx stats of
           Some (LssSlotConst lit) -> if lss-const-slot-allowed ctx lit fty then Some lit else None
           other -> None in
     case const-opt of
@@ -935,7 +872,7 @@ lss-plan-slots-go ctx data-map stats dups def-opt idx total-fields kept-list fty
         case lss-plan-slots-go ctx data-map stats dups def-opt (idx + 1) total-fields kept-list frest of
           (kftys, splans, np, nd, nf) -> (kftys, (LssSpConst lit) : splans, np + 1, nd, nf)
       None ->
-        let dead-ok = case lss-nth-stat idx stats of
+        let dead-ok = case nth idx stats of
               Some (LssSlotNonConst True) ->
                 (case def-opt of
                   Some d -> lss-param-unused-in-clauses (d.clauses) idx && lss-dead-slot-allowed ctx data-map fty
@@ -946,7 +883,7 @@ lss-plan-slots-go ctx data-map stats dups def-opt idx total-fields kept-list fty
           case lss-plan-slots-go ctx data-map stats dups def-opt (idx + 1) total-fields kept-list frest of
             (kftys, splans, np, nd, nf) -> (kftys, (LssSpDead zrep) : splans, np + 1, nd, nf)
         else
-          let dup-opt = case lss-nth-dup idx dups of
+          let dup-opt = case nth idx dups of
                 Some (Some orig) -> if lss-nat-in-list orig kept-list then Some orig else None
                 other -> None in
           case dup-opt of
@@ -970,10 +907,7 @@ lss-plan-slots-go ctx data-map stats dups def-opt idx total-fields kept-list fty
                     (kftys, splans, np, nd, nf) -> (fty : kftys, LssSpKeep : splans, np, nd, nf)
 
 lss-has-flat-plan: List LssSlotPlan -> Bool
-lss-has-flat-plan ps = case ps of
-  [] -> False
-  (LssSpFlat _ _) : _ -> True
-  _ : rest -> lss-has-flat-plan rest
+lss-has-flat-plan ps = any (\p -> case p of LssSpFlat _ _ -> True; other -> False) ps
 
 lss-alloc-flat-vars: Span -> UType -> String -> List UType -> Nat -> (List CorePattern, List CoreTerm, Nat)
 lss-alloc-flat-vars sp _ _ tys nid = case tys of
@@ -1029,7 +963,7 @@ lss-make-adt-ctors ctx def-map wg data-map adt-name adt-ty tag members nid vacc 
   [] -> (vacc, cacc, wacc, nid, np, nd, nf)
   lam : rest ->
     let ftys = case hash-map-lookup (lam.fn-name) (ctx.defs-info) of
-          Some info -> lss-take-tys (lam.env-len) (info.param-tys)
+          Some info -> take (lam.env-len) (info.param-tys)
           None -> [] in
     let k = lss-tkey (lam.fn-name) (lam.env-len) in
     let stats = case hash-map-lookup k (wg.wg-env-stats) of Some ss -> ss; None -> [] in
@@ -1050,14 +984,10 @@ lss-make-adt-ctors ctx def-map wg data-map adt-name adt-ty tag members nid vacc 
         lss-make-adt-ctors ctx def-map wg data-map adt-name adt-ty (tag + 1) rest nid1 (vacc <> [(k, cname, tag, kept-ftys, splans, wopt)]) (cacc <> [ctor]) wacc1 (np + np1) (nd + nd1) (nf + nf1)
 
 lss-to-ordered-meta: List (String, String, Nat, List UType, List LssSlotPlan, Option (String, UType)) -> List (String, String, Nat, List UType)
-lss-to-ordered-meta items = case items of
-  [] -> []
-  (k, cname, tag, kept-ftys, _, _) : rest -> (k, cname, tag, kept-ftys) : lss-to-ordered-meta rest
+lss-to-ordered-meta items = map (\(k, cname, tag, kept-ftys, _, _) -> (k, cname, tag, kept-ftys)) items
 
 lss-all-empty-fields: List CoreConstructor -> Bool
-lss-all-empty-fields ctors = case ctors of
-  [] -> True
-  c : rest -> lss-list-null (core-constructor-fields c) && lss-all-empty-fields rest
+lss-all-empty-fields ctors = all (\c -> lss-list-null (core-constructor-fields c)) ctors
 
 lss-insert-web-variants: List (String, String, Nat, List UType, List LssSlotPlan, Option (String, UType)) -> String -> UType -> List (String, String, Nat, List UType) -> Bool -> HashMap String LssWebTargetPlan -> HashMap String LssWebTargetPlan
 lss-insert-web-variants items adt-name adt-ty ordered is-unboxed acc = case items of
@@ -1161,22 +1091,15 @@ lss-rebuild-uapp head args = case args of
   [] -> head
   a : rest -> lss-rebuild-uapp (UApp head a) rest
 
-lss-assoc-nat-utype: Nat -> List (Nat, UType) -> Option UType
-lss-assoc-nat-utype idx xs = case xs of
-  [] -> None
-  (k, t) : rest -> if idx == k then Some t else lss-assoc-nat-utype idx rest
-
 lss-has-nat-utype: Nat -> List (Nat, UType) -> Bool
-lss-has-nat-utype idx xs = case lss-assoc-nat-utype idx xs of
-  Some _ -> True
-  None -> False
+lss-has-nat-utype idx xs = is-some (lookup idx xs)
 
 #[diverges]
 lss-replace-type-args: Nat -> List UType -> List (Nat, UType) -> LssContainerPlan -> UType -> List UType
 lss-replace-type-args idx args reps cplan adt-ty = case args of
   [] -> []
   a : rest ->
-    let a1 = case lss-assoc-nat-utype idx reps of
+    let a1 = case lookup idx reps of
           Some rep-ty -> rep-ty
           None -> lss-rewrite-container-ty cplan adt-ty a in
     a1 : lss-replace-type-args (idx + 1) rest reps cplan adt-ty
@@ -1211,7 +1134,7 @@ lss-rewrite-container-ty cplan adt-ty ty = case ty of
 lss-subst-bound-ty: List (Nat, UType) -> UType -> UType
 lss-subst-bound-ty subs ty = case ty of
   UBound id _ _ ->
-    (case lss-assoc-nat-utype id subs of
+    (case lookup id subs of
       Some rep -> rep
       None -> ty)
   UApp f a -> UApp (lss-subst-bound-ty subs f) (lss-subst-bound-ty subs a)

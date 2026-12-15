@@ -16,7 +16,8 @@ import cinch/vector-memory-graph (VectorSort, VectorBool, VectorBv, VectorGraphO
 import data/bool
 import data/char (char-code, char-from-code)
 import data/int
-import data/list (reverse)
+import data/list (reverse, filter, find, map, all)
+import data/option (is-some)
 import data/machine
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
@@ -903,12 +904,7 @@ find-align-nat ws = case ws of
   Cons w rest -> find-align-nat rest
 
 find-orderings: List String -> List String
-find-orderings ws = case ws of
-  Nil -> Nil
-  Cons w rest ->
-    case atomic-ord-rank w of
-      Some r -> Cons w (find-orderings rest)
-      None -> find-orderings rest
+find-orderings ws = filter (\w -> is-some (atomic-ord-rank w)) ws
 
 llvm-byte-width: Nat -> String -> Option Nat
 llvm-byte-width word-bits ty =
@@ -946,16 +942,12 @@ linux-syscall-table =
   ]
 
 norm-syscall-chars: List Char -> List Char
-norm-syscall-chars cs = case cs of
-  Nil -> Nil
-  Cons c rest ->
+norm-syscall-chars cs = map (\c ->
     let code = char-code c in
-    let nc =
-          if c == '-' then '_'
-          else if code >= 65 && code <= 90 then
-            (case char-from-code (code + 32) of Some lc -> lc; None -> c)
-          else c in
-    Cons nc (norm-syscall-chars rest)
+    if c == '-' then '_'
+    else if code >= 65 && code <= 90 then (case char-from-code (code + 32) of Some lc -> lc; None -> c)
+    else c
+  ) cs
 
 strip-syscall-prefix: String -> String
 strip-syscall-prefix s =
@@ -969,11 +961,7 @@ strip-syscall-prefix s =
   else s
 
 lookup-syscall-in: String -> String -> List (String, Nat, Nat) -> Option (String, Nat, Nat)
-lookup-syscall-in stripped norm xs = case xs of
-  Nil -> None
-  Cons (nm, x, a) rest ->
-    if same nm stripped || same nm norm then Some (nm, x, a)
-    else lookup-syscall-in stripped norm rest
+lookup-syscall-in stripped norm xs = find (\(nm, x, a) -> same nm stripped || same nm norm) xs
 
 lookup-linux-syscall: String -> Option (String, Nat, Nat)
 lookup-linux-syscall name =
@@ -981,14 +969,10 @@ lookup-linux-syscall name =
   lookup-syscall-in (strip-syscall-prefix norm) norm linux-syscall-table
 
 lookup-syscall-by-x86: Nat -> List (String, Nat, Nat) -> Option (String, Nat, Nat)
-lookup-syscall-by-x86 nr xs = case xs of
-  Nil -> None
-  Cons (nm, x, a) rest -> if x == nr then Some (nm, x, a) else lookup-syscall-by-x86 nr rest
+lookup-syscall-by-x86 nr xs = find (\(nm, x, a) -> x == nr) xs
 
 lookup-syscall-by-arm64: Nat -> List (String, Nat, Nat) -> Option (String, Nat, Nat)
-lookup-syscall-by-arm64 nr xs = case xs of
-  Nil -> None
-  Cons (nm, x, a) rest -> if a == nr then Some (nm, x, a) else lookup-syscall-by-arm64 nr rest
+lookup-syscall-by-arm64 nr xs = find (\(nm, x, a) -> a == nr) xs
 
 validate-linux-syscall-pair: Nat -> Nat -> Result String String
 validate-linux-syscall-pair xnr anr =
@@ -1065,14 +1049,10 @@ is-cl-pad-field nm =
   string-starts-with "_pad" nm || string-starts-with "pad_" nm || string-starts-with "padding" nm || same nm "pad"
 
 filter-cl-atomic: List CacheLineField -> List CacheLineField
-filter-cl-atomic xs = case xs of
-  Nil -> Nil
-  Cons f rest -> if cl-field-atomic f then Cons f (filter-cl-atomic rest) else filter-cl-atomic rest
+filter-cl-atomic xs = filter cl-field-atomic xs
 
 filter-cl-nonpad: List CacheLineField -> List CacheLineField
-filter-cl-nonpad xs = case xs of
-  Nil -> Nil
-  Cons f rest -> if is-cl-pad-field (cl-field-name f) then filter-cl-nonpad rest else Cons f (filter-cl-nonpad rest)
+filter-cl-nonpad xs = filter (\f -> not (is-cl-pad-field (cl-field-name f))) xs
 
 audit-cl-pair: String -> Nat -> CacheLineField -> CacheLineField -> List String
 audit-cl-pair sname spacing a b =
@@ -1438,12 +1418,9 @@ tv-vector-obligations binding bindings goals graph = case goals of
         Err error -> Err error
         Ok (more, g2) -> Ok ((string-concat-all ["vector-memory:", binding, ":", vector-goal-kind goal], node) : more, g2)
 tv-vector-kernel-receipts: List TrustReceipt -> Bool
-tv-vector-kernel-receipts receipts = case receipts of
-  [] -> True
-  receipt : rest ->
-    same (receipt-tier receipt) "kernel-cert"
-    && same (receipt-checker-id receipt) "cinch-kernel-lrat@1"
-    && tv-vector-kernel-receipts rest
+tv-vector-kernel-receipts receipts = all (\receipt ->
+    same (receipt-tier receipt) "kernel-cert" && same (receipt-checker-id receipt) "cinch-kernel-lrat@1"
+  ) receipts
 verify-vector-memory-conditional: VectorContext -> Scheme -> String -> List (String, String) -> Bool -> Result String VectorConditionalLemma
 verify-vector-memory-conditional context scheme body proof-cache replay-only =
   if not (tv-vector-typed-abi scheme) then Err "vector lemma requires actual closed I64 -> U64 -> U32 ->{MVar} U64 checked Scheme"

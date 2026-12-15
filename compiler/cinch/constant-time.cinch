@@ -7,7 +7,8 @@ import cinch/document
 import cinch/interface (sha256-hex)
 import data/bool
 import data/char (char-code)
-import data/list (reverse)
+import data/list (reverse, elem, any, all, list-length)
+import function/combinators (identity)
 import data/nat (checked-div, checked-rem, nat-to-int)
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
@@ -60,15 +61,15 @@ semantics-id = "cinch-llvm-control-address-dependency@1"
 same: String -> String -> Bool
 same a b = string-compare a b == 0
 contains: String -> List String -> Bool
-contains x xs = case xs of Nil -> False; Cons h t -> same x h || contains x t
+contains x xs = elem x xs
 unique: String -> List String -> List String
 unique x xs = if contains x xs then xs else Cons x xs
 count: forall a. List a -> Nat
-count xs = case xs of Nil -> 0; Cons h t -> 1 + count t
+count xs = list-length xs
 all-bool: List Bool -> Bool
-all-bool xs = case xs of Nil -> True; Cons h t -> h && all-bool t
+all-bool xs = all identity xs
 any-bool: List Bool -> Bool
-any-bool xs = case xs of Nil -> False; Cons h t -> h || any-bool t
+any-bool xs = any identity xs
 flags-equal: List Bool -> List Bool -> Bool
 flags-equal xs ys = case (xs, ys) of (Nil, Nil) -> True; (Cons x xt, Cons y yt) -> x == y && flags-equal xt yt; other -> False
 context-equal: CtContext -> CtContext -> Bool
@@ -522,11 +523,11 @@ parse-module ir root = case rooted-source ir root of
   Err e -> Err e
   Ok selected -> module-loop (string-split-on "\n" selected) "" "" Nil Nil
 has-function: String -> List CtFunction -> Bool
-has-function name fs = case fs of Nil -> False; Cons (CtFunction n abi ps body blocks) rest -> same name n || has-function name rest
+has-function name fs = any (\f -> case f of CtFunction n abi ps body blocks -> same name n) fs
 find-function: String -> List CtFunction -> Result String CtFunction
 find-function name fs = case fs of Nil -> Err "missing actual callee body"; Cons f rest -> case f of CtFunction n abi ps body blocks -> if same name n then Ok f else find-function name rest
 has-abi: String -> List (String, CtAbi) -> Bool
-has-abi name xs = case xs of Nil -> False; Cons (n, a) rest -> same name n || has-abi name rest
+has-abi name xs = any (\pair -> case pair of (n, a) -> same name n) xs
 find-abi: String -> List (String, CtAbi) -> Result String CtAbi
 find-abi name xs = case xs of Nil -> Err "missing declaration ABI"; Cons (n, a) rest -> if same name n then Ok a else find-abi name rest
 lookup-type: String -> List (String, CtType) -> Result String CtType
@@ -537,7 +538,7 @@ parameter-types names types = case (names, types) of
   (Cons n ns, Cons ty ts) -> case parameter-types ns ts of Err e -> Err e; Ok rest -> if has-type n rest then Err "duplicate parameter" else Ok (Cons (n, ty) rest)
   other -> Err "parameter ABI arity"
 has-type: String -> List (String, CtType) -> Bool
-has-type n xs = case xs of Nil -> False; Cons (name, ty) rest -> same n name || has-type n rest
+has-type n xs = any (\pair -> case pair of (name, ty) -> same n name) xs
 collect-types: List CtInst -> List (String, CtType) -> Result String (List (String, CtType))
 collect-types body types = case body of
   Nil -> Ok types
@@ -557,7 +558,7 @@ predecessors destination blocks body = case blocks of Nil -> Nil; Cons b rest ->
 same-set: List String -> List String -> Bool
 same-set a b = count a == count b && subset a b && subset b a
 subset: List String -> List String -> Bool
-subset a b = case a of Nil -> True; Cons h t -> contains h b && subset t b
+subset a b = all (\h -> contains h b) a
 unique-list: List String -> Bool
 unique-list xs = case xs of Nil -> True; Cons h t -> not (contains h t) && unique-list t
 check-structure: List CtInst -> List CtInst -> List String -> List (String, CtType) -> CtType -> List String -> List String -> Result String Unit
@@ -764,7 +765,7 @@ direct-contexts body values functions = case body of
     Err e -> Err e
     Ok contexts -> if same op "call" && has-function name functions then (case arg-secrets args values of Err e -> Err e; Ok flags -> Ok (Cons (MkCtContext name flags) contexts)) else Ok contexts
 has-context: CtContext -> List CtContext -> Bool
-has-context context contexts = case contexts of Nil -> False; Cons c rest -> context-equal context c || has-context context rest
+has-context context contexts = any (\c -> context-equal context c) contexts
 
 total-inst-budget: List CtFunction -> Nat
 total-inst-budget fs = case fs of
@@ -883,9 +884,9 @@ raw-body lines reversed = case lines of
   Nil -> Err "unterminated function"
   Cons line rest -> if same (string-strip line) "}" then Ok (reverse reversed, rest) else raw-body rest (Cons line reversed)
 raw-has-function: String -> List (String, String, List String) -> Bool
-raw-has-function name functions = case functions of Nil -> False; Cons (n, header, body) rest -> same name n || raw-has-function name rest
+raw-has-function name functions = any (\f -> case f of (n, header, body) -> same name n) functions
 raw-has-declaration: String -> List (String, String) -> Bool
-raw-has-declaration name declarations = case declarations of Nil -> False; Cons (n, header) rest -> same name n || raw-has-declaration name rest
+raw-has-declaration name declarations = any (\pair -> case pair of (n, header) -> same name n) declarations
 #[decreases(fuel)]
 raw-module-f: Nat -> List String -> List String -> List String -> List (String, String, List String) -> List (String, String) -> Result String (List String, List (String, String, List String), List (String, String))
 raw-module-f fuel lines preamble targets functions declarations =

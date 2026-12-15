@@ -14,7 +14,7 @@ import cinch/nominal (global-stage-name-operation, global-stage-name-to-sym-oper
 import cinch/report (Diagnostic)
 import category/foldable (any)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (sort-by)
+import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
 import data/nat (nat-from-int)
 import cinch/document
 import text/lex (Span)
@@ -36,25 +36,29 @@ public-global i name = case loaded-identities i name of
   [identity] -> interface-global identity
   other -> pack ('o' : '.' : encode-identity (unpack (i.name)) ('.' : (encode-identity (unpack name) [])))
 
+entry-decl: LoadedInterface -> (String, String, String) -> Decl
+entry-decl i triple = case triple of
+  (name, kind, identity) -> case loaded-entry i kind identity of
+    Some metadata -> DExternal zero name kind None metadata
+    None -> DUnmodeled zero (string-concat "missing exported metadata for " identity)
+
 entries: LoadedInterface -> List (String, String, String) -> List Decl
-entries i names = case names of
-  [] -> []
-  (name, kind, identity) : rest -> case loaded-entry i kind identity of
-    Some metadata -> (DExternal zero name kind None metadata) : (entries i rest)
-    None -> (DUnmodeled zero (string-concat "missing exported metadata for " identity)) : (entries i rest)
+entries i names = map (entry-decl i) names
+
+fixity-decl: (String, String, Nat) -> Decl
+fixity-decl row = case row of
+  (op, assoc, prec) -> DFixity zero
+    (if assoc == "left" then "infixl" else if assoc == "right" then "infixr" else "infix")
+    prec ([op])
 
 fixities: List (String, String, Nat) -> List Decl
-fixities rows = case rows of
-  [] -> []
-  (op, assoc, prec) : rest -> (DFixity zero
-    (if assoc == "left" then "infixl" else if assoc == "right" then "infixr" else "infix")
-    prec ([op])) : (fixities rest)
+fixities rows = map fixity-decl rows
+
+interface-header: LoadedInterface -> Module
+interface-header i = Module zero (i.name) (decl-spine zero (entries i (i.exports) <> fixities (i.fixities)))
 
 interface-headers: List LoadedInterface -> List Module
-interface-headers interfaces = case interfaces of
-  [] -> []
-  i : rest -> (Module zero (i.name) (decl-spine zero
-    (entries i (i.exports) <> fixities (i.fixities)))) : (interface-headers rest)
+interface-headers interfaces = map interface-header interfaces
 
 -- Parsing and exported fixities use just the operators, including
 -- those without a declared fixity that shadow an inherited spelling.
@@ -66,22 +70,26 @@ interface-fixity-header: LoadedInterface -> Module
 interface-fixity-header i = Module zero (i.name) (decl-spine zero
   (operator-entries i (i.exports) <> fixities (i.fixities)))
 
-operator-entries: LoadedInterface -> List (String, String, String) -> List Decl
-operator-entries i names = case names of
-  [] -> []
-  (name, kind, identity) : rest ->
+operator-entry: LoadedInterface -> (String, String, String) -> Option Decl
+operator-entry i triple = case triple of
+  (name, kind, identity) ->
     if is-operator-name name then
-      (case loaded-entry i kind identity of
-        Some metadata -> (DExternal zero name kind None metadata) : (operator-entries i rest)
-        None -> operator-entries i rest)
-    else operator-entries i rest
+      case loaded-entry i kind identity of
+        Some metadata -> Some (DExternal zero name kind None metadata)
+        None -> None
+    else None
+
+operator-entries: LoadedInterface -> List (String, String, String) -> List Decl
+operator-entries i names = filter-map (operator-entry i) names
+
+declaration-decl: LoadedInterface -> (String, String, String) -> Decl
+declaration-decl i triple = case triple of
+  (name, kind, identity) -> case loaded-entry i kind identity of
+    None -> DUnmodeled zero (string-concat "missing exported metadata for " identity)
+    Some metadata -> DExternal zero (interface-global identity) kind None metadata
 
 declarations: LoadedInterface -> List (String, String, String) -> List Decl
-declarations i exports = case exports of
-  [] -> []
-  (name, kind, identity) : rest -> case loaded-entry i kind identity of
-    None -> (DUnmodeled zero (string-concat "missing exported metadata for " identity)) : (declarations i rest)
-    Some metadata -> (DExternal zero (interface-global identity) kind None metadata) : (declarations i rest)
+declarations i exports = map (declaration-decl i) exports
 
 interface-declarations: LoadedInterface -> List Decl
 -- Canonical private slots may be reached by checked defaults and laws.
@@ -89,13 +97,13 @@ interface-declarations: LoadedInterface -> List Decl
 interface-declarations i = (DInterface zero (i.name) (i.hash) (i.doc)) : (declarations i (i.exports <> i.private-methods)
     <> overloads i (loaded-names i))
 
+overload-decl: LoadedInterface -> String -> Option Decl
+overload-decl i name = let identities = loaded-identities i name in case identities of
+  first : second : more -> Some (DExternal zero (public-global i name) "overload" None (candidate-json identities))
+  other -> None
+
 overloads: LoadedInterface -> List String -> List Decl
-overloads i names = case names of
-  [] -> []
-  name : rest -> let identities = loaded-identities i name in case identities of
-    first : second : more -> (DExternal zero (public-global i name) "overload" None
-      (candidate-json identities)) : (overloads i rest)
-    other -> overloads i rest
+overloads i names = filter-map (overload-decl i) names
 
 sequencing-providers: List String
 sequencing-providers = ["effect/sequencing.DirectSequencing", "effect/sequencing.ResultSequencing", "effect/sequencing.OptionSequencing", "effect/stm.StmSequencing"]
@@ -119,12 +127,10 @@ candidate-references identities more = case identities of
           map (\owner -> interface-global (string-concat owner ".pure")) sequencing-providers <> tail else tail in
     (interface-global identity) : (interface-global (nominal-owner identity)) : methods
 sequencing-references: List String -> List String
-sequencing-references providers = case providers of
-  [] -> [interface-global "effect/sequencing.SeqDirect"]
-  owner : rest -> (interface-global owner) : (interface-global (string-concat owner ".bind")) : (sequencing-references rest)
+sequencing-references providers = foldr (\owner rest -> (interface-global owner) : (interface-global (string-concat owner ".bind")) : rest) [interface-global "effect/sequencing.SeqDirect"] providers
 
 candidate-json: List String -> Json
-candidate-json candidates = case candidates of [] -> JArrEnd; id : rest -> JArr (JStr id) (candidate-json rest)
+candidate-json candidates = foldr (\id rest -> JArr (JStr id) rest) JArrEnd candidates
 
 field: String -> Json -> Json
 field name doc = case doc of
@@ -132,7 +138,7 @@ field name doc = case doc of
   other -> JNull
 
 has: String -> List String -> Bool
-has name names = case names of [] -> False; n : rest -> name == n || has name rest
+has name names = elem name names
 
 -- Membership in the reference list, built once. The list holds every
 -- symbol the program mentions (tens of thousands), and the passes below
@@ -191,15 +197,11 @@ select-externals used (PreparedExternals original kept index budget) =
       None -> original
       Some reached -> merge-external-positions kept (sort-by compare-external-position reached)
 native-request-groups: List (List String) -> List Decl -> Bool
-native-request-groups groups original = case groups of
-  [] -> False
-  names : rest -> native-root-requested (\name -> has name names) original || native-interface-mentioned names || native-request-groups rest original
+native-request-groups groups original = any (\names -> native-root-requested (\name -> has name names) original || native-interface-mentioned names) groups
 native-interface-mentioned: List String -> Bool
-native-interface-mentioned names = case names of
-  [] -> False
-  name : rest -> (case export-global name of
-    Ok identity -> has identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
-    Err _ -> False) || native-interface-mentioned rest
+native-interface-mentioned names = any (\name -> case export-global name of
+  Ok identity -> has identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
+  Err _ -> False) names
 
 -- A source with a large reference list is cheaper to handle by scanning
 -- the already ordered declarations. Stop probing at a fraction of that cost.
@@ -390,9 +392,7 @@ seen-entry name kind seen = case hash-map-lookup name seen of
   Some kinds -> kind-member kind kinds
 
 kind-member: String -> List String -> Bool
-kind-member kind kinds = case kinds of
-  [] -> False
-  k : rest -> kind == k || kind-member kind rest
+kind-member kind kinds = elem kind kinds
 
 -- A kernel declaration's scheme is compiler-owned text, so nothing in
 -- the source mentions the prelude families it names. A program that uses
@@ -429,9 +429,7 @@ float-arithmetic-references symbol =
 kernel-canonical-reference: String -> List String
 kernel-canonical-reference name = if has name ["List", "Option", "Result"] then [interface-global (string-concat "data/core." name)] else []
 kernel-canonical-references: List String -> List String
-kernel-canonical-references names = case names of
-  [] -> []
-  first : rest -> kernel-canonical-reference first <> kernel-canonical-references rest
+kernel-canonical-references names = concat-map kernel-canonical-reference names
 
 external-type: Span -> String -> String -> Json -> (Option TypeExpr, List Diagnostic)
 external-type s name kind metadata =
@@ -518,7 +516,7 @@ pat-references p = case p of
   other -> []
 
 patterns-references: List Pat -> List String
-patterns-references ps = case ps of [] -> []; p : rest -> pat-references p <> patterns-references rest
+patterns-references ps = concat-map pat-references ps
 
 expr-references: Expr -> List String
 expr-references e = case e of
@@ -583,15 +581,10 @@ expr-references e = case e of
   other -> []
 
 clause-references: List (List Pat, Expr) -> List String
-clause-references clauses = case clauses of
-  [] -> []
-  (ps, body) : rest -> patterns-references ps <> expr-references body <> clause-references rest
+clause-references clauses = concat-map (\clause -> case clause of (ps, body) -> patterns-references ps <> expr-references body) clauses
 
 defined-instance-method: String -> List Decl -> Bool
-defined-instance-method name members = case members of
-  [] -> False
-  (DFun sp member clauses) : rest -> name == member || defined-instance-method name rest
-  other : rest -> defined-instance-method name rest
+defined-instance-method name members = any (\member -> case member of DFun sp m clauses -> name == m; other -> False) members
 
 default-method-references: List Decl -> Json -> List String
 default-method-references members methods = case methods of
@@ -738,12 +731,10 @@ class-references classes ds = case ds of
   other : rest -> class-references classes rest
 
 ctor-references: List (String, TypeExpr) -> List String
-ctor-references ctors = case ctors of [] -> []; (name, ty) : rest -> type-references ty <> ctor-references rest
+ctor-references ctors = concat-map (\ctor -> case ctor of (name, ty) -> type-references ty) ctors
 
 param-references: List TypeParam -> List String
-param-references params = case params of
-  [] -> []
-  p : rest -> (case p.kind of None -> []; Some ty -> type-references ty) <> param-references rest
+param-references params = concat-map (\p -> case (p: TypeParam).kind of None -> []; Some ty -> type-references ty) params
 
 -- Keep the recursive list frame small. Putting this declaration match
 -- inside the traversal reserves every branch's native slots for every
@@ -823,20 +814,17 @@ declaration-reference d = case d of
   other -> []
 
 type-family-eq-references: List TypeFamilyEq -> List String
-type-family-eq-references eqs = case eqs of
-  [] -> []
-  (TypeFamilyEq s head args rhs) : rest -> type-references args <> type-references rhs <> type-family-eq-references rest
+type-family-eq-references eqs = concat-map (\eq -> case eq of
+  TypeFamilyEq s head args rhs -> type-references args <> type-references rhs) eqs
 
 contract-clause-references: List ContractClause -> List String
-contract-clause-references clauses = case clauses of
-  [] -> []
-  first : rest -> case first of
-    ContractFormula s op body -> expr-references body <> contract-clause-references rest
-    ContractLeadsTo s op lhs rhs -> expr-references lhs <> expr-references rhs <> contract-clause-references rest
-    ContractDeadlockFree s op -> contract-clause-references rest
-    ContractAssume s body -> expr-references body <> contract-clause-references rest
-    ContractAssumed s text -> contract-clause-references rest
-    ContractAssumeFair s strong actions -> actions <> contract-clause-references rest
+contract-clause-references clauses = concat-map (\first -> case first of
+  ContractFormula s op body -> expr-references body
+  ContractLeadsTo s op lhs rhs -> expr-references lhs <> expr-references rhs
+  ContractDeadlockFree s op -> []
+  ContractAssume s body -> expr-references body
+  ContractAssumed s text -> []
+  ContractAssumeFair s strong actions -> actions) clauses
 
 prim-justification-references: RewriteJustification -> List String
 prim-justification-references evidence = case evidence of
@@ -846,10 +834,9 @@ prim-justification-references evidence = case evidence of
   other -> rewrite-proof-references evidence
 
 prim-body-references: List PrimBody -> List String
-prim-body-references bodies = case bodies of
-  [] -> []
-  (PrimBody sp family fragment unverified condition selected justification uses immediates) : rest ->
-    ctor-references uses <> (case justification of Some evidence -> prim-justification-references evidence; None -> []) <> prim-body-references rest
+prim-body-references bodies = concat-map (\body -> case body of
+  PrimBody sp family fragment unverified condition selected justification uses immediates ->
+    ctor-references uses <> (case justification of Some evidence -> prim-justification-references evidence; None -> [])) bodies
 
 #[diverges]
 declaration-references: List Decl -> List String

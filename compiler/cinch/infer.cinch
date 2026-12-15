@@ -54,7 +54,7 @@ import cinch/elaboration (TemporalRow)
 import cinch/elaboration (contexts)
 import cinch/elaboration (env-body-context)
 import cinch/elaboration (env-guarded-bindings)
-import data/list (elem)
+import data/list (any, elem, filter, find, foldl, foldr)
 import cinch/elaboration (mutation-global-bindings, native-primitive-definitions)
 import cinch/elaboration (primitive-type)
 import cinch/elaboration (source-primitive-bindings)
@@ -142,10 +142,9 @@ source-native-proof-head signatures expression = case expression of
   other -> False
 #[diverges]
 source-native-proof-expressions: TypeContext -> HashMap String Bool -> List Expr -> (Bool, List String)
-source-native-proof-expressions kinds signatures expressions = case expressions of
-  [] -> (False, [])
-  first : rest -> let (needed, references) = source-native-proof-expression kinds signatures first in
-    let (more-needed, more) = source-native-proof-expressions kinds signatures rest in (needed || more-needed, references <> more)
+source-native-proof-expressions kinds signatures expressions = foldr (\first (more-needed, more) ->
+  let (needed, references) = source-native-proof-expression kinds signatures first in
+  (needed || more-needed, references <> more)) (False, []) expressions
 #[diverges]
 source-native-proof-expression: TypeContext -> HashMap String Bool -> Expr -> (Bool, List String)
 source-native-proof-expression kinds signatures expression = if source-native-proof-head signatures expression then (True, expr-references expression) else case expression of
@@ -182,10 +181,7 @@ source-native-proof-binding-expression kinds signatures value body =
   if body-needed then (True, expr-references value <> body-references) else
     let (value-needed, value-references) = source-native-proof-expression kinds signatures value in (value-needed, value-references <> body-references)
 module-has-profile-tag: String -> List Decl -> Bool
-module-has-profile-tag tag ds = case ds of
-  [] -> False
-  (DModuleProfile sp prof) : rest -> prof == tag || module-has-profile-tag tag rest
-  other : rest -> module-has-profile-tag tag rest
+module-has-profile-tag tag ds = any (\d -> case d of DModuleProfile sp prof -> prof == tag; other -> False) ds
 
 symbol-module-loop: List Char -> String -> String -> String
 symbol-module-loop chars prefix seg = case chars of
@@ -231,19 +227,13 @@ is-unboxed-value-type datas ty = case refinement-view ty of
       None -> False
 
 any-unboxed-value-type: List CoreData -> List UType -> Bool
-any-unboxed-value-type datas types = case types of
-  [] -> False
-  first : rest -> is-unboxed-value-type datas first || any-unboxed-value-type datas rest
+any-unboxed-value-type datas types = any (is-unboxed-value-type datas) types
 
 any-unboxed-free-local: List CoreData -> List (Nat, UType) -> Bool
-any-unboxed-free-local datas free = case free of
-  [] -> False
-  (id, ty) : rest -> is-unboxed-value-type datas ty || any-unboxed-free-local datas rest
+any-unboxed-free-local datas free = any (\(id, ty) -> is-unboxed-value-type datas ty) free
 
 find-value-field: String -> List ValueField -> Option ValueField
-find-value-field wanted fields = case fields of
-  [] -> None
-  vf : rest -> if vf.vf-name == wanted then Some vf else find-value-field wanted rest
+find-value-field wanted fields = find (\vf -> vf.vf-name == wanted) fields
 
 resolve-value-field-path: List CoreData -> UType -> List String -> Nat -> Option (Nat, Nat, UType)
 resolve-value-field-path datas carrier labels acc-off = case labels of
@@ -303,15 +293,11 @@ check-boxed-evidence datas ev st = case ev of
   other -> st
 
 check-boxed-evidences: List CoreData -> List CoreEvidence -> Store -> Store
-check-boxed-evidences datas evs st = case evs of
-  [] -> st
-  first : rest -> check-boxed-evidences datas rest (check-boxed-evidence datas first st)
+check-boxed-evidences datas evs st = foldl (\st first -> check-boxed-evidence datas first st) st evs
 
 #[diverges]
 check-value-terms: Span -> Nat -> Bool -> Bool -> List CoreData -> List CoreTerm -> Store -> Store
-check-value-terms def-sp word-bits no-alloc no-raw-ptr datas terms st = case terms of
-  [] -> st
-  first : rest -> check-value-terms def-sp word-bits no-alloc no-raw-ptr datas rest (check-value-term def-sp word-bits no-alloc no-raw-ptr datas first st)
+check-value-terms def-sp word-bits no-alloc no-raw-ptr datas terms st = foldl (\st first -> check-value-term def-sp word-bits no-alloc no-raw-ptr datas first st) st terms
 
 type-has-raw-ptr: UType -> Bool
 type-has-raw-ptr ty = case ty of
@@ -374,10 +360,8 @@ check-value-term def-sp word-bits no-alloc no-raw-ptr datas term st =
     other -> check-value-terms def-sp word-bits no-alloc no-raw-ptr datas (term-children other) s0
 
 check-value-clauses: Nat -> Bool -> Bool -> List CoreData -> List CoreClause -> Store -> Store
-check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = case clauses of
-  [] -> st
-  (CoreClause sp ps body) : rest ->
-    check-value-clauses word-bits no-alloc no-raw-ptr datas rest (check-value-term sp word-bits no-alloc no-raw-ptr datas body st)
+check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = foldl (\st clause -> case clause of
+  CoreClause sp ps body -> check-value-term sp word-bits no-alloc no-raw-ptr datas body st) st clauses
 
 -- ------------------------------------------------------------------
 -- Compile-time `#[alloc("bounded(n)")]` and `#[fip]` safety checks
@@ -395,26 +379,20 @@ decl-explicit-alloc-bound wanted decls = case decls of
   other : rest -> decl-explicit-alloc-bound wanted rest
 
 decl-is-in-place-or-no-alloc: String -> List Decl -> Bool
-decl-is-in-place-or-no-alloc wanted decls = case decls of
-  [] -> False
-  (DInlineHint sp name (Ok h)) : rest ->
-    ((name == wanted || ends-with-text wanted ("." <> name)) && (h == "no-alloc" || h == "alloc=in-place"))
-      || decl-is-in-place-or-no-alloc wanted rest
-  other : rest -> decl-is-in-place-or-no-alloc wanted rest
+decl-is-in-place-or-no-alloc wanted decls = any (\d -> case d of
+  DInlineHint sp name (Ok h) -> (name == wanted || ends-with-text wanted ("." <> name)) && (h == "no-alloc" || h == "alloc=in-place")
+  other -> False) decls
 
 is-elided-ctor-in-datas: List CoreData -> String -> Bool
-is-elided-ctor-in-datas datas cname = case datas of
-  [] -> False
-  d : rest ->
-    let elided = (case core-data-layout d of
-      ValueData repr sz al fs -> True
-      UnboxedData _ _ _ _ -> True
-      NicheData _ _ -> True
-      PolyNicheData _ _ -> True
-      TransparentData _ _ _ -> True
-      other -> False) in
-    if elided && ctor-list-has cname (core-data-constructors d) then True
-    else is-elided-ctor-in-datas rest cname
+is-elided-ctor-in-datas datas cname = any (\d ->
+  let elided = (case core-data-layout d of
+        ValueData repr sz al fs -> True
+        UnboxedData _ _ _ _ -> True
+        NicheData _ _ -> True
+        PolyNicheData _ _ -> True
+        TransparentData _ _ _ -> True
+        other -> False) in
+  elided && ctor-list-has cname (core-data-constructors d)) datas
 
 core-zero-alloc-callee: String -> Bool
 core-zero-alloc-callee name =
@@ -809,11 +787,9 @@ check-value-defs word-bits ds datas defs st = case defs of
     check-value-defs word-bits ds datas rest s3
 
 decl-is-foreign-import: String -> List Decl -> Bool
-decl-is-foreign-import wanted ds = case ds of
-  [] -> False
-  (DForeign _ dir _ _ name _) : rest ->
-    (dir == "import" && (name == wanted || ends-with-text wanted ("." <> name) || ends-with-text name ("." <> wanted))) || decl-is-foreign-import wanted rest
-  other : rest -> decl-is-foreign-import wanted rest
+decl-is-foreign-import wanted ds = any (\d -> case d of
+  DForeign _ dir _ _ name _ -> dir == "import" && (name == wanted || ends-with-text wanted ("." <> name) || ends-with-text name ("." <> wanted))
+  other -> False) ds
 
 collect-mod-global-alloc: List Decl -> Option (Span, String) -> Store -> (Option (Span, String), Store)
 collect-mod-global-alloc ds acc st = case ds of
@@ -1006,11 +982,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
 -- The total pass uses the body bindings, Core, data and refusal status.
 -- Foreign exports and ordinary bindings supply no defining bodies.
 total-pass-bindings: List CheckedBinding -> List CheckedBinding
-total-pass-bindings env = case env of
-  [] -> []
-  binding : rest -> case binding of
-    MkBodyBinding body -> binding : (total-pass-bindings rest)
-    other -> total-pass-bindings rest
+total-pass-bindings env = filter (\binding -> case binding of MkBodyBinding body -> True; other -> False) env
 
 -- The ordinary checker has no specification bindings. Only the logical
 -- pass can resolve them, and its definitions never become executable Core.
@@ -1023,12 +995,7 @@ check-logical-declarations classes kinds families env rows instances datas usage
   let done = case store-errors total of [] -> check-global-core kinds logical instances datas (ordinary <> definitions) usage total; other -> total in
   (done, collect-defs-proof-todos definitions)
 logical-scc-definitions: (String -> Bool) -> List CoreDefinition -> List CoreDefinition
-logical-scc-definitions in-scc defs = case defs of
-  [] -> []
-  def : rest -> case def of
-    CoreDefinition _ name _ _ _ _ _ ->
-      if in-scc name then def : logical-scc-definitions in-scc rest
-      else logical-scc-definitions in-scc rest
+logical-scc-definitions in-scc defs = filter (\def -> case def of CoreDefinition _ name _ _ _ _ _ -> in-scc name) defs
 check-logical-definitions: HashMap String (Nat, Bool) -> List CoreDefinition -> List CoreDefinition -> Store -> Store
 check-logical-definitions graph all-defs definitions st = case definitions of
   [] -> st
@@ -1701,4 +1668,4 @@ retain-closed-quotations classes kinds families env origins backwards st = case 
                 Ok representation -> retain-closed-quotations classes kinds families env rest
                   (ClosedMutationQuote (origin.owner) (origin.s) operand term representation key opaque-id : backwards) done
 retained-quotation-handle: Nat -> List ClosedMutationQuote -> Option ClosedMutationQuote
-retained-quotation-handle opaque-id quotes = case quotes of [] -> None; quote : rest -> if quote.quote-id == opaque-id then Some quote else retained-quotation-handle opaque-id rest
+retained-quotation-handle opaque-id quotes = find (\quote -> quote.quote-id == opaque-id) quotes

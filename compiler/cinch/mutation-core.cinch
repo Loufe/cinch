@@ -15,7 +15,7 @@ import cinch/export-type (export-global, export-type)
 import cinch/nominal (interface-global, global-data-core-list, global-data-core-cons, global-data-core-nil, global-data-string-string)
 import cinch/temporal-mc/types (McContext, MkMcContext, McValue, McInt, McBool, McString, McUnit, McTuple, McNominal, McField, McFieldsEnd, mc-fields-from-list, mc-fields-to-list, unpack-list-val, pack-list-val, mc-exact-equal)
 import cinch/temporal-mc/eval (mc-eval-native-def)
-import data/list (reverse)
+import data/list (reverse, elem, all, list-length, nth, any, map, concat-map, find)
 import data/nat (nat-to-int, nat-from-int, nat-div)
 import data/int (int-rem)
 import cinch/closed-mutation (ClosedMutationQuote, closed-quotation-type, closed-quotation-component, quotation-handle)
@@ -66,9 +66,9 @@ tag name expected = defining-identity name == "effect/test/mutate." <> expected
 same-span: Span -> Span -> Bool
 same-span a b = eq-u64 (span-start a) (span-start b) && eq-u64 (span-end a) (span-end b)
 length: forall a. List a -> Nat
-length xs = case xs of [] -> 0; _ : rest -> 1 + length rest
+length xs = list-length xs
 at: forall a. Nat -> List a -> Option a
-at index xs = case xs of [] -> None; x : rest -> if index == 0 then Some x else at (index - 1) rest
+at index xs = nth index xs
 
 -- The handle table is immutable for one site. Even a plugin's own quote
 -- cannot create a local/opaque handle in the target's lexical scope.
@@ -311,9 +311,9 @@ pattern-ids pattern = case pattern of
   CPField sp first rest -> pattern-ids first <> pattern-ids rest
   other -> []
 has-id: Nat -> List Nat -> Bool
-has-id id ids = case ids of [] -> False; key : rest -> id == key || has-id id rest
+has-id id ids = elem id ids
 scope-contained: List Nat -> List Nat -> Bool
-scope-contained allowed actual = case actual of [] -> True; id : rest -> has-id id allowed && scope-contained allowed rest
+scope-contained allowed actual = all (\id -> elem id allowed) actual
 #[diverges]
 free-dictionaries: List String -> CoreTerm -> List String
 free-dictionaries bound term = case term of
@@ -339,9 +339,9 @@ free-evidence bound evidence = case evidence of
   CEArgument sp first rest -> free-evidence bound first <> free-evidence bound rest
   other -> []
 dictionary-member: String -> List String -> Bool
-dictionary-member name names = case names of [] -> False; first : rest -> name == first || dictionary-member name rest
+dictionary-member name names = elem name names
 dictionary-scope-contained: List String -> List String -> Bool
-dictionary-scope-contained allowed actual = case actual of [] -> True; name : rest -> dictionary-member name allowed && dictionary-scope-contained allowed rest
+dictionary-scope-contained allowed actual = all (\name -> elem name allowed) actual
 preserves-effects: CoreTerm -> CoreTerm -> Bool
 preserves-effects original candidate = case (core-effects original, core-effects candidate) of
   (URow UEnd, URow UEnd) -> True
@@ -397,7 +397,7 @@ finite-domain datas seen ty budget = if budget == 0 then Err "mutation law enume
   UTuple fields -> (case finite-fields datas (ty : seen) fields budget of Err e -> Err e; Ok None -> Ok None; Ok (Some fs) -> Ok (Some (tuple-values fs)))
   other -> Ok None
 seen-type: UType -> List UType -> Bool
-seen-type ty seen = case seen of [] -> False; x : rest -> same-shape ty x || seen-type ty rest
+seen-type ty seen = any (same-shape ty) seen
 #[diverges]
 finite-applied: List CoreData -> List UType -> UType -> UType -> List UType -> Nat -> Result String (Option (List McValue))
 finite-applied datas seen whole head args budget = case head of
@@ -455,13 +455,13 @@ combine-domains first second budget = case (first, second) of
   (Ok (Some xs), Ok (Some ys)) -> if length xs * length ys > budget then Err "mutation law product exceeds deterministic enumeration budget" else Ok (Some (field-product xs ys))
   other -> Ok None
 field-product: List McValue -> List McValue -> List McValue
-field-product xs ys = case xs of [] -> []; x : rest -> prepend-field x ys <> field-product rest ys
+field-product xs ys = concat-map (\x -> prepend-field x ys) xs
 prepend-field: McValue -> List McValue -> List McValue
-prepend-field x ys = case ys of [] -> []; y : rest -> McField x y : prepend-field x rest
+prepend-field x ys = map (McField x) ys
 nominal-values: String -> List McValue -> List McValue
-nominal-values name fields = case fields of [] -> []; f : rest -> McNominal name f : nominal-values name rest
+nominal-values name fields = map (McNominal name) fields
 tuple-values: List McValue -> List McValue
-tuple-values fields = case fields of [] -> []; f : rest -> McTuple f : tuple-values rest
+tuple-values fields = map McTuple fields
 law-domains: List CoreData -> List CorePattern -> Nat -> Result String (Option (List (List McValue)))
 law-domains datas patterns budget = case patterns of
   [] -> Ok (Some [])
@@ -478,9 +478,9 @@ combinations domains budget = case domains of
     Err e -> Err e
     Ok tails -> if length xs * length tails > budget then Err "mutation law input product exceeds deterministic enumeration budget" else Ok (argument-products xs tails))
 argument-products: List McValue -> List (List McValue) -> List (List McValue)
-argument-products xs tails = case xs of [] -> []; x : rest -> prepend-argument x tails <> argument-products rest tails
+argument-products xs tails = concat-map (\x -> prepend-argument x tails) xs
 prepend-argument: McValue -> List (List McValue) -> List (List McValue)
-prepend-argument x tails = case tails of [] -> []; t : rest -> (x : t) : prepend-argument x rest
+prepend-argument x tails = map (\t -> x : t) tails
 check-equation-rows: McContext -> CoreInstance -> CoreDefinition -> String -> List (List McValue) -> Nat -> Result String Bool
 check-equation-rows ctx dictionary equation self rows fuel = case rows of
   [] -> Ok True
@@ -546,9 +546,9 @@ verified-law-proof-status ctx checked = case checked.proof-todos of
   Err message -> Err message
   Ok assumed -> law-proof-definitions ctx checked assumed (checked.equation : law-dictionary-definitions (checked.dictionary.fields)) hash-map-empty
 law-dictionary-definitions: List CoreDictionaryField -> List CoreDefinition
-law-dictionary-definitions fields = case fields of [] -> []; field : rest -> field.field-definition : law-dictionary-definitions rest
+law-dictionary-definitions fields = map (\field -> (field: CoreDictionaryField).field-definition) fields
 law-proof-assumed: String -> List String -> Bool
-law-proof-assumed name assumed = case assumed of [] -> False; owner : rest -> defining-identity name == owner || law-proof-assumed name rest
+law-proof-assumed name assumed = elem (defining-identity name) assumed
 #[diverges]
 law-proof-definitions: McContext -> CheckedMutationLaw -> List String -> List CoreDefinition -> HashMap String Bool -> Result String Bool
 law-proof-definitions ctx checked assumed pending seen = case pending of
@@ -625,9 +625,9 @@ checked-law-value ctx datas types checked = case (ctx, checked.equation.givens, 
   other -> Ok []
 
 find-definition: String -> List CoreDefinition -> Result String CoreDefinition
-find-definition name defs = case defs of
-  [] -> Err ("resolved mutator has no checked native definition: " <> defining-identity name)
-  d : rest -> if name == d.name then Ok d else find-definition name rest
+find-definition name defs = case find (\d -> name == (d: CoreDefinition).name) defs of
+  Some d -> Ok d
+  None -> Err ("resolved mutator has no checked native definition: " <> defining-identity name)
 run-plugins: (UType -> Bool) -> McContext -> MutationSymbols -> List UType -> List CoreTerm -> List CoreTerm -> List CoreDefinition -> McValue -> List String -> CoreTerm -> Nat -> Result String (List (String, String, CoreTerm, McValue), Nat)
 run-plugins copyable ctx instances types handles globals defs context plugins term fuel = case plugins of
   [] -> Ok ([], fuel)
@@ -1026,7 +1026,7 @@ representation-fields-equal a b = case (a, b) of
   (McField x xs, McField y ys) -> representation-equal x y && representation-fields-equal xs ys
   other -> False
 find-quotation-handle: Nat -> List ClosedMutationQuote -> Option ClosedMutationQuote
-find-quotation-handle opaque-id quotes = case quotes of [] -> None; quote : rest -> if quote.quote-id == opaque-id then Some quote else find-quotation-handle opaque-id rest
+find-quotation-handle opaque-id quotes = find (\quote -> (quote: ClosedMutationQuote).quote-id == opaque-id) quotes
 decode-opaque: MutationSymbols -> List UType -> List CoreTerm -> McValue -> Int -> Result String CoreTerm
 decode-opaque symbols types handles ty id =
   if id < 0 then Err "mutator invented a negative opaque expression handle" else

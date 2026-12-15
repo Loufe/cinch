@@ -14,15 +14,15 @@ import cinch/type (scheme-requirements)
 import data/char (eq-char, char-code, char-from-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (int-add, int-sub, int-mul, int-neg, int-div, int-rem, int-from-i64, checked-int-to-i64)
-import data/list (list-length, reverse)
+import data/list (all, drop, elem, filter, find, foldl, list-length, not-elem, nth, replicate, reverse, take)
 import data/machine
 import data/nat (nat-to-int, nat-from-int, nat-div, nat-rem)
 import data/non-zero (non-zero)
 import data/bytes (bytes-new, bytes-set, bytes-get, bytes-len)
 import data/string (string-to-bytes, string-from-bytes)
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, is-some)
 import data/result (Result, Ok, Err)
-import data/string (string-compare, string-concat-all, string-length, string-byte-length, string-slice)
+import data/string (string-concat-all, string-length, string-byte-length, string-slice)
 import text/lex (Span)
 import text/scan (string-starts-with)
 import text/show (int-to-string, char-string)
@@ -256,7 +256,7 @@ data ExploredMachine
 -- ------------------------------------------------------------------ helpers
 
 same: String -> String -> Bool
-same a b = string-compare a b == 0
+same a b = a == b
 
 cat: List String -> String
 cat parts = string-concat-all parts
@@ -265,27 +265,19 @@ mc-diag: Span -> String -> Diagnostic
 mc-diag sp msg = Diagnostic { rung = "cinch.temporal.mc", span = sp, message = msg }
 
 has-str: String -> List String -> Bool
-has-str x xs = case xs of
-  Nil -> False
-  Cons first rest -> same x first || has-str x rest
+has-str x xs = elem x xs
 
 has-nat: Nat -> List Nat -> Bool
-has-nat x xs = case xs of
-  Nil -> False
-  Cons first rest -> x == first || has-nat x rest
+has-nat x xs = elem x xs
 
 add-nat-unique: Nat -> List Nat -> List Nat
 add-nat-unique x xs = if has-nat x xs then xs else Cons x xs
 
 union-nats: List Nat -> List Nat -> List Nat
-union-nats xs ys = case xs of
-  Nil -> ys
-  Cons first rest -> union-nats rest (add-nat-unique first ys)
+union-nats xs ys = foldl (\acc x -> add-nat-unique x acc) ys xs
 
 nats-disjoint: List Nat -> List Nat -> Bool
-nats-disjoint xs ys = case xs of
-  Nil -> True
-  Cons first rest -> not (has-nat first ys) && nats-disjoint rest ys
+nats-disjoint xs ys = all (\x -> not-elem x ys) xs
 
 short-ident: String -> String
 short-ident text = short-ident-from text 0 0
@@ -348,9 +340,7 @@ mc-env-lookup wanted env = case env of
   other -> None
 
 mc-find-def: String -> List CoreDefinition -> Option CoreDefinition
-mc-find-def name defs = case defs of
-  Nil -> None
-  Cons first rest -> if same (first.name) name then Some first else mc-find-def name rest
+mc-find-def name defs = find (\d -> same (d.name) name) defs
 
 mc-native-mode: McValue -> Bool
 mc-native-mode env = case env of
@@ -932,15 +922,15 @@ mc-byte-buffer session value = case value of
 mc-byte-list-equal: List Nat -> List Nat -> Bool
 mc-byte-list-equal a b = case (a, b) of ([], []) -> True; (x : xs, y : ys) -> x == y && mc-byte-list-equal xs ys; other -> False
 mc-zero-bytes: Nat -> List Nat
-mc-zero-bytes count = if count == 0 then [] else 0 : mc-zero-bytes (count - 1)
+mc-zero-bytes count = replicate count 0
 mc-byte-at: Nat -> List Nat -> Option Nat
-mc-byte-at index values = case values of [] -> None; first : rest -> if index == 0 then Some first else mc-byte-at (index - 1) rest
+mc-byte-at index values = nth index values
 mc-byte-update: Nat -> Nat -> List Nat -> List Nat
 mc-byte-update index value bytes = case bytes of [] -> []; first : rest -> if index == 0 then value : rest else first : mc-byte-update (index - 1) value rest
 mc-byte-drop: Nat -> List Nat -> List Nat
-mc-byte-drop count values = if count == 0 then values else case values of [] -> []; first : rest -> mc-byte-drop (count - 1) rest
+mc-byte-drop count values = drop count values
 mc-byte-take: Nat -> List Nat -> List Nat
-mc-byte-take count values = if count == 0 then [] else case values of [] -> []; first : rest -> first : mc-byte-take (count - 1) rest
+mc-byte-take count values = take count values
 mc-byte-replace: Nat -> Nat -> List Nat -> List Nat -> List Nat
 mc-byte-replace index count replacement bytes = if index == 0 then replacement <> mc-byte-drop count bytes else case bytes of
   [] -> []
@@ -1131,9 +1121,7 @@ mc-strict-slot factory definition = case definition.clauses of
     && list-length (definition.givens) == list-length (scheme-requirements (factory.scheme)) + 1
   other -> False
 mc-strict-fields: CoreInstance -> List CoreDictionaryField -> List CoreDictionaryField
-mc-strict-fields factory fields = case fields of
-  [] -> []
-  field : rest -> if mc-strict-slot factory (field.field-definition) then field : mc-strict-fields factory rest else mc-strict-fields factory rest
+mc-strict-fields factory fields = filter (\field -> mc-strict-slot factory (field.field-definition)) fields
 -- Match RuntimeIr's strict-field initialization order: select the first field
 -- whose actual self-value dependencies are already initialized. Never retry
 -- a partially evaluated field, which could allocate or mutate buffers.
@@ -1207,9 +1195,7 @@ mc-dependency-children term = case term of
   CAlternative sp pattern body rest -> [body, rest]
   other -> []
 mc-dependencies-ready: HashMap Nat McValue -> List Nat -> Bool
-mc-dependencies-ready initialized slots = case slots of
-  [] -> True
-  slot : rest -> (case hash-map-lookup slot initialized of Some value -> True; None -> False) && mc-dependencies-ready initialized rest
+mc-dependencies-ready initialized slots = all (\slot -> is-some (hash-map-lookup slot initialized)) slots
 mc-ready-field: McDictionaryObject -> List CoreDictionaryField -> List CoreDictionaryField -> Nat -> Result String (CoreDictionaryField, List CoreDictionaryField, Nat)
 mc-ready-field object before fields fuel = case fields of
   [] -> Err "cyclic strict dictionary values need recursive environment lowering"

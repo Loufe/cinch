@@ -3,6 +3,8 @@
 -- from a display name. Unknown scrutinees remain calls; they are never
 -- guessed to match a later equation.
 import algebra/semigroup
+import data/list (elem, find, any, all, lookup, nth, list-length)
+import function/combinators (fst)
 
 export StructuralPattern, SBind, SWild, SNilPattern, SConsPattern, STuplePattern
 export StructuralExpr, SLocal, SNumber, SArithmetic, SNil, SCons, SCall, SLet, SListCase, STuple, SProject, SCase
@@ -75,18 +77,10 @@ structural-clauses (CheckedStructuralFunction name ids parameters result clauses
 structural-dependencies: forall a. StructuralFunction a -> List (StructuralFunction a)
 structural-dependencies (CheckedStructuralFunction name ids parameters result clauses dependencies) = dependencies-list dependencies
 structural-find: forall a. String -> List (StructuralFunction a) -> Option (StructuralFunction a)
-structural-find name functions = case functions of
-  [] -> None
-  first : rest -> if structural-identity first == name then Some first else structural-find name rest
+structural-find name functions = find (\f -> structural-identity f == name) functions
 
-entry: forall a. Nat -> List (Nat, a) -> Option a
-entry id values = case values of [] -> None; (key, value) : rest -> if key == id then Some value else entry id rest
-size: forall a. List a -> Nat
-size values = case values of [] -> 0; first : rest -> 1 + size rest
 all-distinct: List Nat -> Bool
-all-distinct ids = case ids of [] -> True; first : rest -> not (has-id first rest) && all-distinct rest
-has-id: Nat -> List Nat -> Bool
-has-id id ids = case ids of [] -> False; first : rest -> id == first || has-id id rest
+all-distinct ids = case ids of [] -> True; first : rest -> not (elem first rest) && all-distinct rest
 pairs: forall a. List Nat -> List a -> Option (List (Nat, a))
 pairs ids values = case (ids, values) of
   ([], []) -> Some []
@@ -122,7 +116,7 @@ row-bindings equal list-type tuple-fields types patterns = case (types, patterns
       other -> None
   other -> None
 keys: forall a. List (Nat, a) -> List Nat
-keys values = case values of [] -> []; (id, value) : rest -> id : keys rest
+keys values = map fst values
 
 -- A product's components keep their own original argument path. A tail
 -- decreases only that component; every other component must be unchanged
@@ -166,7 +160,7 @@ row-descents column patterns = case patterns of
   first : rest -> pattern-descents (Original column [] 0) first <> row-descents (column + 1) rest
 expression-descents: forall a. List (Nat, Descent) -> StructuralExpr a -> Descent
 expression-descents descents expression = case expression of
-  SLocal id -> case entry id descents of Some value -> value; None -> NoDescent
+  SLocal id -> case lookup id descents of Some value -> value; None -> NoDescent
   STuple ty fields -> ProductDescent (expressions-descents descents fields)
   SProject slot value -> project-descent slot (expression-descents descents value)
   other -> NoDescent
@@ -228,7 +222,7 @@ total-expressions self dependencies descents expressions = case expressions of
 
 type-expression: forall a. (a -> a -> Bool) -> (a -> a) -> (a -> Option a) -> (a -> Option (List a)) -> (a -> Int -> Bool) -> (String -> a -> Bool) -> (List (Nat, a) -> a -> a) -> String -> List Nat -> List a -> a -> List (StructuralFunction a) -> List (Nat, a) -> StructuralExpr a -> Option a
 type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals expression = case expression of
-  SLocal id -> entry id locals
+  SLocal id -> lookup id locals
   SNumber ty value -> if number-valid ty value then Some ty else None
   SArithmetic operation ty left right -> if not (arithmetic-valid operation ty) then None else
     case (type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals left,
@@ -249,11 +243,11 @@ type-expression equal list-type list-element tuple-fields number-valid arithmeti
         None -> None
       None -> None
   SLet id rhs body -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals rhs of
-    Some ty -> if has-id id (keys locals) then None else type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((id, ty) : locals) body
+    Some ty -> if elem id (keys locals) then None else type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((id, ty) : locals) body
     None -> None
   SListCase value nil head tail cons -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals value of
     Some ty -> case list-element ty of
-      Some element -> if head == tail || has-id head (keys locals) || has-id tail (keys locals) then None else
+      Some element -> if head == tail || elem head (keys locals) || elem tail (keys locals) then None else
         case (type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals nil,
               type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((head, element) : (tail, ty) : locals) cons) of
           (Some left, Some right) -> if equal left right then Some left else None
@@ -264,13 +258,11 @@ type-expression equal list-type list-element tuple-fields number-valid arithmeti
     Some types -> if expression-arguments equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals [] types fields then Some ty else None
     None -> None
   SProject slot value -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals value of
-    Some ty -> case tuple-fields ty of Some types -> item slot types; None -> None
+    Some ty -> case tuple-fields ty of Some types -> nth slot types; None -> None
     None -> None
   SCase value clauses -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals value of
     Some ty -> case type-case equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals ty clauses of Some result-type -> if complete-rows list-element tuple-fields (clause-rows clauses) then Some result-type else None; None -> None
     None -> None
-item: forall a. Nat -> List a -> Option a
-item slot values = case values of [] -> None; first : rest -> if slot == 0 then Some first else item (slot - 1) rest
 type-case: forall a. (a -> a -> Bool) -> (a -> a) -> (a -> Option a) -> (a -> Option (List a)) -> (a -> Int -> Bool) -> (String -> a -> Bool) -> (List (Nat, a) -> a -> a) -> String -> List Nat -> List a -> a -> List (StructuralFunction a) -> List (Nat, a) -> a -> List (StructuralClause a) -> Option a
 type-case equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals input clauses = case clauses of
   SClause [pattern] body : rest -> case row-bindings equal list-type tuple-fields [input] [pattern] of
@@ -295,9 +287,9 @@ expression-arguments equal list-type list-element tuple-fields number-valid arit
 irrefutable: forall a. StructuralPattern a -> Bool
 irrefutable pattern = case pattern of SBind id ty -> True; SWild ty -> True; other -> False
 all-irrefutable: forall a. List (StructuralPattern a) -> Bool
-all-irrefutable patterns = case patterns of [] -> True; first : rest -> irrefutable first && all-irrefutable rest
+all-irrefutable patterns = all irrefutable patterns
 covers-all: forall a. List (List (StructuralPattern a)) -> Bool
-covers-all rows = case rows of [] -> False; first : rest -> all-irrefutable first || covers-all rest
+covers-all rows = any all-irrefutable rows
 split-column: forall a. Nat -> List (StructuralPattern a) -> Option Nat
 split-column column patterns = case patterns of [] -> None; first : rest -> if irrefutable first then split-column (column + 1) rest else Some column
 choose-column: forall a. List (List (StructuralPattern a)) -> Option Nat
@@ -325,7 +317,7 @@ specialize-rows list-element column cons rows = case rows of
 column-pattern: forall a. Nat -> List (List (StructuralPattern a)) -> Option (StructuralPattern a)
 column-pattern column rows = case rows of
   [] -> None
-  first : rest -> case item column first of
+  first : rest -> case nth column first of
     Some pattern -> if irrefutable pattern then column-pattern column rest else Some pattern
     None -> None
 tuple-row: forall a. (a -> Option (List a)) -> Nat -> List (StructuralPattern a) -> Option (List (StructuralPattern a))
@@ -408,7 +400,7 @@ match-row patterns values = case (patterns, values) of
   other -> No
 evaluate-structural: forall a. (List (Nat, a) -> a -> a) -> Nat -> StructuralFunction a -> List a -> List (StructuralValue a) -> Option (StructuralValue a)
 evaluate-structural specialize fuel function actuals arguments = case pairs (structural-type-parameters function) actuals of
-  Some substitution -> if size arguments /= size (structural-parameters function) then None else
+  Some substitution -> if list-length arguments /= list-length (structural-parameters function) then None else
     let residual = SResidual (structural-identity function) actuals (structural-values arguments) (specialize substitution (structural-result function)) in
     if fuel == 0 then Some residual else evaluate-clauses specialize (fuel - 1) function substitution residual arguments (structural-clauses function)
   None -> None
@@ -421,7 +413,7 @@ evaluate-clauses specialize fuel function substitution residual arguments clause
     Unknown -> Some residual
 evaluate-expression: forall a. (List (Nat, a) -> a -> a) -> Nat -> StructuralFunction a -> List (Nat, a) -> List (Nat, StructuralValue a) -> StructuralExpr a -> Option (StructuralValue a)
 evaluate-expression specialize fuel function substitution locals expression = case expression of
-  SLocal id -> entry id locals
+  SLocal id -> lookup id locals
   SNumber ty number -> Some (SNumberValue (specialize substitution ty) number)
   SArithmetic operation ty left right -> case (evaluate-expression specialize fuel function substitution locals left, evaluate-expression specialize fuel function substitution locals right) of
     (Some first, Some second) -> Some (SArithmeticValue operation (specialize substitution ty) first second)
@@ -443,7 +435,7 @@ evaluate-expression specialize fuel function substitution locals expression = ca
     Some (SConsValue element first rest) -> evaluate-expression specialize fuel function substitution ((head, first) : (tail, rest) : locals) cons
     other -> None
   STuple ty fields -> case evaluate-expressions specialize fuel function substitution locals fields of Some values -> Some (STupleValue (specialize substitution ty) (structural-values values)); None -> None
-  SProject slot value -> case evaluate-expression specialize fuel function substitution locals value of Some (STupleValue ty fields) -> item slot (values-list fields); other -> None
+  SProject slot value -> case evaluate-expression specialize fuel function substitution locals value of Some (STupleValue ty fields) -> nth slot (values-list fields); other -> None
   SCase value clauses -> case evaluate-expression specialize fuel function substitution locals value of Some input -> evaluate-case specialize fuel function substitution locals input clauses; None -> None
 evaluate-case: forall a. (List (Nat, a) -> a -> a) -> Nat -> StructuralFunction a -> List (Nat, a) -> List (Nat, StructuralValue a) -> StructuralValue a -> List (StructuralClause a) -> Option (StructuralValue a)
 evaluate-case specialize fuel function substitution locals input clauses = case clauses of

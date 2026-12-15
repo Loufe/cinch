@@ -10,6 +10,9 @@ import cinch/nominal (interface-global, global-data-core-cons)
 import cinch/core/syntax (CApply, CCast, CForget, CLocal, CPAs, CPConstructor, CPDone, CPField, CPProof, CPTuple, CPVar, CUse, CorePattern, CoreTerm, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, core-proof-runtime-arity, scheme-concludes-prop, total-core-has)
 import cinch/core/grind/poly (structural-core-spine)
+import data/list (all, any, filter-map, foldl, lookup, nth)
+import data/option (from-option)
+import data/string (string-join)
 
 export SGEdge, SizeGraph, SctResult, SctOk, SctNonTerminating, SctArityLimit, SctClosureLimit, sgedge-insert, sct-verify, sct-verify-witness, sct-describe-failure, sct-opt-concat
 export CoreCtorOrigin, strictify-origins, core-proof-lookup-origin, core-proof-pattern-origins-in, core-proof-pattern-ctors, core-proof-pattern-origins, core-proof-pattern-ctors-list, core-proof-term-origins, core-proof-build-edges, core-proof-verify-from-root
@@ -107,9 +110,7 @@ sg-hash g = case g of
     if raw >= 0 then nat-from-int raw else 0
 
 sg-list-has: SizeGraph -> List SizeGraph -> Bool
-sg-list-has g xs = case xs of
-  [] -> False
-  first : rest -> sg-equal g first || sg-list-has g rest
+sg-list-has g xs = any (sg-equal g) xs
 
 sg-bucket-get: Nat -> HashMap Nat (List SizeGraph) -> List SizeGraph
 sg-bucket-get key m = case hash-map-lookup key m of
@@ -127,14 +128,10 @@ data SctStep
   | SctStepFail: SctResult -> SctStep
 
 sct-arities-valid: List Nat -> Bool
-sct-arities-valid arities = case arities of
-  [] -> True
-  a : rest -> a <= 32 && sct-arities-valid rest
+sct-arities-valid arities = all (\a -> a <= 32) arities
 
 sct-nth-arity: Nat -> List Nat -> Option Nat
-sct-nth-arity idx arities = case arities of
-  [] -> None
-  a : rest -> if idx == 0 then Some a else sct-nth-arity (idx - 1) rest
+sct-nth-arity idx arities = nth idx arities
 
 sct-graph-fits: List Nat -> SizeGraph -> Bool
 sct-graph-fits arities g = case g of
@@ -215,22 +212,13 @@ sct-verify arities calls = case sct-verify-witness arities calls of
   other -> False
 
 sct-nth-name: Nat -> List String -> String
-sct-nth-name idx names = case names of
-  [] -> "function"
-  first : rest -> if idx == 0 then first else sct-nth-name (idx - 1) rest
+sct-nth-name idx names = from-option "function" (nth idx names)
 
 sct-join-sep: String -> List String -> String
-sct-join-sep sep items = case items of
-  [] -> ""
-  [x] -> x
-  first : rest -> first <> sep <> sct-join-sep sep rest
+sct-join-sep sep items = string-join items sep
 
 sct-targets-for: Nat -> List SGEdge -> List String
-sct-targets-for src edges = case edges of
-  [] -> []
-  (SGEdge s d st) : rest ->
-    let more = sct-targets-for src rest in
-    if s == src then ("param#" <> nat-to-string d <> (if st then " (<)" else " (<=)")) : more else more
+sct-targets-for src edges = filter-map (\e -> case e of SGEdge s d st -> if s == src then Some ("param#" <> nat-to-string d <> (if st then " (<)" else " (<=)")) else None) edges
 
 #[decreases(arity - col)]
 sct-describe-params: Nat -> Nat -> List SGEdge -> List String
@@ -264,9 +252,7 @@ strictify-origins xs = case xs of
   (col, _) : rest -> (col, True) : strictify-origins rest
 
 core-proof-lookup-origin: Nat -> List (Nat, List (Nat, Bool)) -> List (Nat, Bool)
-core-proof-lookup-origin id origins = case origins of
-  [] -> []
-  (key, cols) : rest -> if id == key then cols else core-proof-lookup-origin id rest
+core-proof-lookup-origin id origins = from-option [] (lookup id origins)
 
 core-proof-pattern-origins-in: List (Nat, Bool) -> CorePattern -> List (Nat, List (Nat, Bool))
 core-proof-pattern-origins-in base pattern = case pattern of
@@ -345,9 +331,7 @@ core-proof-term-origins origins ctors term = case term of
   other -> []
 
 core-proof-add-arg-edges: Nat -> List (Nat, Bool) -> List SGEdge -> List SGEdge
-core-proof-add-arg-edges dst-col srcs acc = case srcs of
-  [] -> acc
-  (src-col, strict) : rest -> core-proof-add-arg-edges dst-col rest (sgedge-insert src-col dst-col strict acc)
+core-proof-add-arg-edges dst-col srcs acc = foldl (\acc2 pair -> case pair of (src-col, strict) -> sgedge-insert src-col dst-col strict acc2) acc srcs
 
 core-proof-build-edges: Nat -> List CoreTerm -> List (Nat, List (Nat, Bool)) -> List CoreCtorOrigin -> List SGEdge -> List SGEdge
 core-proof-build-edges dst-col arguments origins ctors acc = case arguments of
@@ -423,9 +407,7 @@ core-proof-index-scc definitions names idx entries arities = case names of
         Some (es, ars, defs) -> Some (es, ars, def : defs)
 
 core-proof-lookup-callee: List (String, (Nat, Nat)) -> String -> Option (Nat, Nat)
-core-proof-lookup-callee entries name = case entries of
-  [] -> None
-  (k, v) : rest -> if k == name then Some v else core-proof-lookup-callee rest name
+core-proof-lookup-callee entries name = lookup name entries
 
 core-proof-collect-group: (CoreDefinition -> (String -> Option (Nat, Nat)) -> Nat -> Option (List SizeGraph)) -> List (String, (Nat, Nat)) -> (String -> Option (Nat, Nat)) -> List CoreDefinition -> Option (List SizeGraph)
 core-proof-collect-group collect-def entries callees defs = case defs of

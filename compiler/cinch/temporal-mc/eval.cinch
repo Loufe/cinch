@@ -17,7 +17,7 @@ import cinch/type/syntax (UType, UCon, UApp, UFun, UFunEff, URow, UTuple, UArg, 
 import cinch/type (scheme-body, scheme-arity, scheme-requirements, mono)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/int (int-add, int-sub, int-neg)
-import data/list (list-length)
+import data/list (any, find, foldl, list-length, map, nth)
 import data/machine
 import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
@@ -75,9 +75,7 @@ mc-eval-root strict session ctx self definition args fuel = case mc-root-scope s
     Err error -> Err error
     Ok dictionaries -> mc-root-call after ctx env self definition dictionaries args rem
 mc-field-named: String -> List CoreDictionaryField -> Option CoreDictionaryField
-mc-field-named name fields = case fields of
-  [] -> None
-  field : rest -> if ((field.field-definition).name) == name then Some field else mc-field-named name rest
+mc-field-named name fields = find (\field -> ((field.field-definition).name) == name) fields
 mc-root-call: McNativeSession -> McContext -> McValue -> Option (String, CoreInstance) -> CoreDefinition -> McValue -> List McValue -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-root-call session ctx scope self definition dictionaries args fuel = case self of
   Some (symbol, factory) | mc-native-mode scope -> case mc-field-named (definition.name) (factory.fields) of
@@ -688,11 +686,7 @@ render-mc-value v = render-mc-value-with hash-map-empty v
 -- ------------------------------------------------------------------ symmetry reduction & soundness
 
 find-core-data: String -> List CoreData -> Option CoreData
-find-core-data wanted datas = case datas of
-  Nil -> None
-  Cons first rest ->
-    if same (core-data-name first) wanted || same (short-ident (core-data-name first)) (short-ident wanted) then Some first
-    else find-core-data wanted rest
+find-core-data wanted datas = find (\dt -> same (core-data-name dt) wanted || same (short-ident (core-data-name dt)) (short-ident wanted)) datas
 
 nullary-ctor-names: List CoreConstructor -> Option (List String)
 nullary-ctor-names ctors = case ctors of
@@ -705,11 +699,7 @@ nullary-ctor-names ctors = case ctors of
 
 -- Reject symmetry reduction if the type has an `Ord` or `Finite` instance (breaks permutation symmetry!).
 has-class-instance-for: String -> String -> List CoreInstance -> Bool
-has-class-instance-for cls wanted instances = case instances of
-  Nil -> False
-  Cons inst rest ->
-    if scheme-is-class-for cls wanted (scheme-body (inst.scheme)) then True
-    else has-class-instance-for cls wanted rest
+has-class-instance-for cls wanted instances = any (\inst -> scheme-is-class-for cls wanted (scheme-body ((inst: CoreInstance).scheme))) instances
 
 scheme-is-class-for: String -> String -> UType -> Bool
 scheme-is-class-for cls wanted ty = case ty of
@@ -748,9 +738,7 @@ build-sym-ctor-owner entries = case entries of
   Cons (owner, ctors) rest -> insert-sym-ctors owner ctors ctors (build-sym-ctor-owner rest)
 
 insert-sym-ctors: String -> List String -> List String -> HashMap String (String, List String) -> HashMap String (String, List String)
-insert-sym-ctors owner all-ctors rem acc = case rem of
-  Nil -> acc
-  Cons c rest -> insert-sym-ctors owner all-ctors rest (hash-map-insert (short-ident c) (owner, all-ctors) acc)
+insert-sym-ctors owner all-ctors rem acc = foldl (\a c -> hash-map-insert (short-ident c) (owner, all-ctors) a) acc rem
 
 -- First-appearance canonicalization over symmetric constructors.
 canonicalize-symmetry: HashMap String (List String) -> McValue -> McValue
@@ -764,9 +752,7 @@ canonicalize-symmetry sym-map val =
         (out, _, _) -> out
 
 nth-str: Nat -> List String -> Option String
-nth-str idx xs = case xs of
-  Nil -> None
-  Cons first rest -> if idx == 0 then Some first else nth-str (idx - 1) rest
+nth-str idx xs = nth idx xs
 
 canon-val: HashMap String (String, List String) -> HashMap String String -> HashMap String Nat -> McValue -> (McValue, HashMap String String, HashMap String Nat)
 canon-val owners renames next-idx val = case val of
@@ -808,11 +794,7 @@ utype-same-head a b = case (utype-head-name a, utype-head-name b) of
   other -> False
 
 find-finite-instance: UType -> List CoreInstance -> Option CoreInstance
-find-finite-instance wanted instances = case instances of
-  Nil -> None
-  Cons inst rest ->
-    if scheme-matches-finite wanted (scheme-body (inst.scheme)) then Some inst
-    else find-finite-instance wanted rest
+find-finite-instance wanted instances = find (\inst -> scheme-matches-finite wanted (scheme-body (inst.scheme))) instances
 
 scheme-matches-finite: UType -> UType -> Bool
 scheme-matches-finite wanted ty = case ty of
@@ -879,14 +861,10 @@ is-nat-type: UType -> Bool
 is-nat-type ty = case ty of UCon name _ -> same name "Nat"; other -> False
 
 make-nullary-values: List String -> List McValue
-make-nullary-values ctors = case ctors of
-  Nil -> Nil
-  Cons c rest -> Cons (McNominal c McFieldsEnd) (make-nullary-values rest)
+make-nullary-values ctors = map (\c -> McNominal c McFieldsEnd) ctors
 
 wrap-some-values: List McValue -> List McValue
-wrap-some-values vals = case vals of
-  Nil -> Nil
-  Cons v rest -> Cons (McNominal global-data-core-some (McField v McFieldsEnd)) (wrap-some-values rest)
+wrap-some-values vals = map (\v -> McNominal global-data-core-some (McField v McFieldsEnd)) vals
 
 extract-int-bounds: Nat -> UType -> Option Int -> Option Int -> (Option Int, Option Int)
 extract-int-bounds bid pred lo hi = case pred of
@@ -948,9 +926,7 @@ enumerate-tuple-spine ctx spine datas = case enumerate-tuple-lists ctx spine dat
   Ok rows -> Ok (map-tuples rows)
 
 map-tuples: List (List McValue) -> List McValue
-map-tuples rows = case rows of
-  Nil -> Nil
-  Cons first rest -> Cons (McTuple (mc-fields-from-list first)) (map-tuples rest)
+map-tuples rows = map (\first -> McTuple (mc-fields-from-list first)) rows
 
 enumerate-tuple-lists: McContext -> UType -> List CoreData -> Result String (List (List McValue))
 enumerate-tuple-lists ctx spine datas = case spine of
@@ -1260,8 +1236,6 @@ expand-action-rows ctx sym short ret-kind def rows cur = case rows of
             Ok more -> Ok (edges <> more)
 
 label-targets: String -> String -> List McValue -> List (String, String, McValue)
-label-targets sym lbl targets = case targets of
-  Nil -> Nil
-  Cons t rest -> Cons (sym, lbl, t) (label-targets sym lbl rest)
+label-targets sym lbl targets = map (\t -> (sym, lbl, t)) targets
 
 -- Decode parser-encoded fairness lists (count 1 = action-level, count 2 = per-instance, count >= 3 = both).

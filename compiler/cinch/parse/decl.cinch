@@ -14,6 +14,7 @@ import data/option (Option, None, Some)
 import data/string
 import text/show (nat-to-string)
 import algebra/semigroup
+import function/combinators (fst)
 import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
 import cinch/parse/type (parse-bounds, parse-params, parse-path, parse-type, parens-followed-by-darrow)
 import cinch/parse/type (parse-type-infix, sp-of)
@@ -132,7 +133,7 @@ hotpatch-decl fuel site hp toks src fix acc =
           Some args -> case parse-decl-recover-f (fuel - 1) (field-attribute-tail rest) src fix of
             POk d tail ->
               let with-repr = case d of
-                    DRecord _ name _ fields -> (DWrapperLayout (sp-of t) name args (map (\field -> case field of (label, ty) -> label) fields)) : acc
+                    DRecord _ name _ fields -> (DWrapperLayout (sp-of t) name args (map fst fields)) : acc
                     DData _ name _ _ -> (DWrapperLayout (sp-of t) name args []) : acc
                     _ -> acc in
               decls-loop-f (fuel - 1) tail src fix (finalize-hotpatch-decl site hp d with-repr)
@@ -162,9 +163,7 @@ repr-arguments text = let trimmed = string-strip text in
       then Some (string-strip (string-take (parse-decl-nat-to-u64 (end - open - 2)) (string-drop (parse-decl-nat-to-u64 (open + 1)) trimmed))) else None
     None -> None
 has-repr-item: String -> List String -> Bool
-has-repr-item item args = case args of
-  [] -> False
-  arg : rest -> string-strip arg == item || has-repr-item item rest
+has-repr-item item args = any (\arg -> string-strip arg == item) args
 
 meta-attr-marker-owner: String
 meta-attr-marker-owner = "__cinch_meta_attr__"
@@ -244,7 +243,7 @@ wrapper-decl-cap fuel cap-site repr-opt toks src fix acc =
             let with-repr = case repr-opt of Some (rs, r) -> (DWrapperLayout rs name r []) : acc; None -> acc in
             decls-loop-f (fuel - 1) tail src fix (d : (DCapability cap-site name) : with-repr)
           DRecord sp name params fields ->
-            let with-repr = case repr-opt of Some (rs, r) -> (DWrapperLayout rs name r (map (\field -> case field of (label, ty) -> label) fields)) : acc; None -> acc in
+            let with-repr = case repr-opt of Some (rs, r) -> (DWrapperLayout rs name r (map fst fields)) : acc; None -> acc in
             decls-loop-f (fuel - 1) tail src fix (d : (DCapability cap-site name) : with-repr)
           other -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled cap-site "`#[capability]` attaches to a `data` or `record` declaration") : acc))
         PBad -> PBad)
@@ -258,8 +257,7 @@ is-c-layout-repr-item raw =
 is-c-layout-repr: List String -> Bool
 is-c-layout-repr args = case args of
   [] -> False
-  [only] -> is-c-layout-repr-item only
-  first : rest -> is-c-layout-repr-item first && is-c-layout-repr rest
+  _ -> all is-c-layout-repr-item args
 
 #[decreases(fuel)]
 wrapper-decl: Nat -> Span -> String -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
@@ -289,7 +287,7 @@ finalize-wrapper-decl fuel site repr d tail src fix acc =
     DData sp name params constructors -> decls-loop-f (fuel - 1) tail src fix (d : (DWrapperLayout site name repr []) : acc)
     DRecord sp name params fields ->
       if repr == "niche" then decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site "repr(niche) applies only to data declarations") : acc)
-      else decls-loop-f (fuel - 1) tail src fix (d : ((DWrapperLayout site name repr (map (\field -> case field of (label, ty) -> label) fields)) : acc))
+      else decls-loop-f (fuel - 1) tail src fix (d : ((DWrapperLayout site name repr (map fst fields)) : acc))
     other -> decls-loop-f (fuel - 1) tail src fix (d : (DUnmodeled site ("repr(" <> repr <> ") requires a data or record declaration")) : acc)
 
 parse-static-nat: List Char -> Nat -> Option Nat
@@ -1206,14 +1204,10 @@ join-slugs xs = case xs of
     else let tail = join-slugs rest in if tail == "" then x else x <> "_" <> tail
 
 inst-param-names: List TypeParam -> List String
-inst-param-names ps = case ps of
-  [] -> []
-  (TypeParam _ pname _ _) : rest -> pname : inst-param-names rest
+inst-param-names ps = map (\(TypeParam _ pname _ _) -> pname) ps
 
 inst-str-elem: String -> List String -> Bool
-inst-str-elem needle xs = case xs of
-  [] -> False
-  x : rest -> needle == x || inst-str-elem needle rest
+inst-str-elem needle xs = elem needle xs
 
 is-lower-inst-tyvar: String -> Bool
 is-lower-inst-tyvar s =
@@ -1470,7 +1464,7 @@ finish-derive-attr-decl fuel site res jattrs repr-opt has-cap toks src fix acc =
       let with-repr = (case repr-opt of
         Some (rs, r) -> (case inner of
           DData _ name _ _ -> (DWrapperLayout rs name r []) : acc
-          DRecord _ name _ fields -> (DWrapperLayout rs name r (map (\field -> case field of (label, _) -> label) fields)) : acc
+          DRecord _ name _ fields -> (DWrapperLayout rs name r (map fst fields)) : acc
           _ -> (DUnmodeled rs ("repr(" <> r <> ") requires a data or record declaration")) : acc)
         None -> acc) in
       let with-cap = (if has-cap then (case inner of

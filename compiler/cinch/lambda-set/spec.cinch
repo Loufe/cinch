@@ -20,7 +20,7 @@ import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/partial-eval/domain (pe-base, pe-rebuild-spine, pe-span, pe-spine, pe-unit-ty)
 import cinch/partial-eval/spec (pe-defs-max-id, pe-in-string-set)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length)
+import data/list (any, list-length, lookup, nth)
 import text/show (nat-to-string)
 import text/scan (string-starts-with)
 import text/lex (Span)
@@ -29,9 +29,7 @@ import algebra/semigroup
 export lss-run-webs
 
 lss-terms-intersect: LssCtx -> LssState -> HashMap Nat LssVal -> HashMap String LssDictSet -> HashMap String Bool -> List CoreTerm -> Bool
-lss-terms-intersect ctx st env gdicts comp-map xs = case xs of
-  [] -> False
-  t : rest -> lss-val-intersects comp-map (lss-eval-ro ctx st env gdicts t) || lss-terms-intersect ctx st env gdicts comp-map rest
+lss-terms-intersect ctx st env gdicts comp-map xs = any (\t -> lss-val-intersects comp-map (lss-eval-ro ctx st env gdicts t)) xs
 
 lss-unbox-check-simple-pats: HashMap String Bool -> LssContainerPlan -> List CorePattern -> List LssVal -> Bool
 lss-unbox-check-simple-pats comp-map cplan pats pvals = case (pats, pvals) of
@@ -546,7 +544,7 @@ lss-build-web-plans ctx st sid-limit datas ctor-owners flattened-ctors opaque-se
 lss-subst-clo-envs: Nat -> List CoreTerm -> CoreTerm -> CoreTerm
 lss-subst-clo-envs cid fvars term = case lss-closure-env-info term of
   Some (tcid, idx) | tcid == cid ->
-    (case pe-nth-term idx fvars of
+    (case nth idx fvars of
       Some fv -> fv
       None -> term)
   other -> case term of
@@ -569,16 +567,6 @@ lss-subst-clo-envs cid fvars term = case lss-closure-env-info term of
     CDischarge sp ty ev fl b -> CDischarge sp ty ev fl (lss-subst-clo-envs cid fvars b)
     other2 -> term
 
-pe-nth-term: Nat -> List CoreTerm -> Option CoreTerm
-pe-nth-term idx xs = case xs of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else pe-nth-term (idx - 1) rest
-
-lss-nth-plan: Nat -> List LssSlotPlan -> Option LssSlotPlan
-lss-nth-plan idx xs = case xs of
-  [] -> None
-  first : rest -> if idx == 0 then Some first else lss-nth-plan (idx - 1) rest
-
 lss-split-terms: Nat -> List CoreTerm -> (List CoreTerm, List CoreTerm)
 lss-split-terms n xs =
   if n == 0 then ([], xs)
@@ -587,11 +575,6 @@ lss-split-terms n xs =
     first : rest ->
       case lss-split-terms (n - 1) rest of
         (taken, rem) -> (first : taken, rem)
-
-lss-assoc-lookup: Nat -> List (Nat, CoreTerm) -> Option CoreTerm
-lss-assoc-lookup k xs = case xs of
-  [] -> None
-  (id, v) : rest -> if id == k then Some v else lss-assoc-lookup k rest
 
 #[diverges]
 lss-resolve-plan-reps-go: Span -> Nat -> List (Nat, CoreTerm) -> List LssSlotPlan -> List CoreTerm -> (List CoreTerm, List (Option (List CoreTerm)))
@@ -614,7 +597,7 @@ lss-resolve-plan-reps-go sp idx keep-map splans fvars = case splans of
       case lss-resolve-plan-reps-go sp (idx + 1) keep-map prest fvars of
         (reps, fvs) -> (z : reps, None : fvs)
     LssSpDup orig ->
-      let drep = case lss-assoc-lookup orig keep-map of
+      let drep = case lookup orig keep-map of
             Some fv -> fv
             None -> CUnit sp pe-unit-ty in
       case lss-resolve-plan-reps-go sp (idx + 1) keep-map prest fvars of
@@ -892,7 +875,7 @@ lss-find-singleton-env-in-terms ctx env plans known-wenv terms = case terms of
             LssLamKnown [lam] ->
               (case hash-map-lookup (lss-tkey (lam.fn-name) (lam.env-len)) plans of
                 Some (LssWebCtor _ adt-ty cname _ kept-ftys splans wopt ordered is-unboxed) ->
-                  let slot-pruned = case lss-nth-plan idx splans of
+                  let slot-pruned = case nth idx splans of
                         Some (LssSpConst _) -> True
                         Some (LssSpDead _) -> True
                         other2 -> False in
@@ -1069,7 +1052,7 @@ lss-rw-web-term ctx st ctor-owners env gdicts plans umaps fname known-wenv nid o
     CPrimitive sp ety "#closure-env" (CArgument _ clo-term (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _))) ->
       (case (clo-term, lss-parse-slot-idx slot-text) of
         (CLocal _ _ cid cname [], Some idx) ->
-          (case (case hash-map-lookup cid known-wenv of Some kenv -> pe-nth-term idx kenv; None -> None) of
+          (case (case hash-map-lookup cid known-wenv of Some kenv -> nth idx kenv; None -> None) of
             Some krep -> (krep, orig-val, nid, osid, True)
             None ->
               let cv = case hash-map-lookup cid env of Some v -> v; None -> lss-bot in
@@ -1079,7 +1062,7 @@ lss-rw-web-term ctx st ctor-owners env gdicts plans umaps fname known-wenv nid o
                     Some (LssWebObj _ _) | idx == 0 ->
                       (CCast sp ety clo-term, orig-val, nid, osid, True)
                     Some (LssWebCtor _ adt-ty cname0 _ kept-ftys splans _ _ is-unboxed) ->
-                      (case lss-nth-plan idx splans of
+                      (case nth idx splans of
                         Some (LssSpConst rep) -> (rep, orig-val, nid, osid, True)
                         Some (LssSpDead rep) -> (rep, orig-val, nid, osid, True)
                         other2 ->
@@ -1087,7 +1070,7 @@ lss-rw-web-term ctx st ctor-owners env gdicts plans umaps fname known-wenv nid o
                             (fvars, pat-fields, nid1) ->
                               case lss-resolve-plan-reps-go sp 0 [] splans fvars of
                                 (reps, _) ->
-                                  (case pe-nth-term idx reps of
+                                  (case nth idx reps of
                                     Some chosen ->
                                       let pat = CPConstructor sp adt-ty cname0 [] adt-ty pat-fields in
                                       let scrut-node = if is-unboxed then CLocal sp adt-ty cid cname [] else CCast sp adt-ty (CLocal sp adt-ty cid cname []) in

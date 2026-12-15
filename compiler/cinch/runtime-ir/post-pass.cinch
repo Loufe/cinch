@@ -32,7 +32,8 @@ import cinch/borrow (ImportedBorrows, empty-imported-borrows, compute-borrow-mod
 import cinch/ownership (compute-frame-borrows, compute-consumed-params, same-bool-maps, compute-arena-phases, same-arena-phases, program-uses-concurrency, compute-returns-unique)
 import cinch/document
 import cinch/target (TargetProfile, host-profile)
-import data/list (split-at)
+import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
+
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, constructor, definition-all-parameters, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, demand-key, display-global-name, empty-queue, encode-val-class, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, worker-definition, writer-program, ww-plan)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
@@ -58,13 +59,10 @@ with-ownership-plan plan info = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions old) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request ->
     ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions plan) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request
 program-uses-view-proxies: List CoreDefinition -> Bool
-program-uses-view-proxies defs = case defs of
-  [] -> False
-  d : rest -> clauses-use-view-proxies (d.clauses) || program-uses-view-proxies rest
+program-uses-view-proxies defs = any (\d -> clauses-use-view-proxies (d.clauses)) defs
 clauses-use-view-proxies: List CoreClause -> Bool
-clauses-use-view-proxies clauses = case clauses of
-  [] -> False
-  (CoreClause _ _ body) : rest -> term-uses-view-proxies body || clauses-use-view-proxies rest
+clauses-use-view-proxies clauses = any (\c -> case c of CoreClause _ _ body -> term-uses-view-proxies body) clauses
+
 #[diverges]
 term-uses-view-proxies: CoreTerm -> Bool
 term-uses-view-proxies term = case term of
@@ -72,9 +70,8 @@ term-uses-view-proxies term = case term of
   other -> terms-use-view-proxies (runtime-term-children term)
 #[diverges]
 terms-use-view-proxies: List CoreTerm -> Bool
-terms-use-view-proxies terms = case terms of
-  [] -> False
-  t : rest -> term-uses-view-proxies t || terms-use-view-proxies rest
+terms-use-view-proxies terms = any term-uses-view-proxies terms
+
 same-ownership-plan: List CoreDefinition -> OwnershipPlan -> OwnershipPlan -> Bool
 same-ownership-plan definitions left right = case left of
   OwnershipPlan b1 fb1 c1 a1 m1 u1 -> case right of
@@ -190,9 +187,8 @@ term-isa-mask-flat masks term =
   isa-mask-union here (terms-isa-mask-flat masks (runtime-term-children term) 0)
 #[diverges]
 terms-isa-mask-flat: HashMap String Nat -> List CoreTerm -> Nat -> Nat
-terms-isa-mask-flat masks terms acc = case terms of
-  [] -> acc
-  first : rest -> terms-isa-mask-flat masks rest (isa-mask-union acc (term-isa-mask-flat masks first))
+terms-isa-mask-flat masks terms acc = foldl (\acc first -> isa-mask-union acc (term-isa-mask-flat masks first)) acc terms
+
 clauses-isa-mask-flat: HashMap String Nat -> List CoreClause -> Nat -> Nat
 clauses-isa-mask-flat masks clauses acc = case clauses of
   [] -> acc
@@ -200,9 +196,8 @@ clauses-isa-mask-flat masks clauses acc = case clauses of
 add-pointer-type: ForeignParameter -> List UType -> List UType
 add-pointer-type parameter tail = if parameter.class == "ptr" then (parameter.parameter-type) : tail else tail
 add-pointer-types: List ForeignParameter -> List UType -> List UType
-add-pointer-types params tail = case params of
-  [] -> tail
-  first : rest -> add-pointer-type first (add-pointer-types rest tail)
+add-pointer-types params tail = foldr add-pointer-type tail params
+
 with-tail-groups: HashMap String (Nat, Nat) -> ProgramInfo -> ProgramInfo
 with-tail-groups groups info = case info of
   ProgramInfo datas descriptions instances bindings versions provider exposed effects old reclaim wasm32 families promoted source-request ->
@@ -307,9 +302,8 @@ foreign-export-roots: List (String, ForeignPlan) -> List (String, List Nat)
 foreign-export-roots exports = map (\pair -> case pair of (name, plan) -> (name, [])) exports
 
 foreign-word-arguments: List (String, String) -> Bool
-foreign-word-arguments args = case args of
-  [] -> True
-  (ty, value) : rest -> ty == "i64" && foreign-word-arguments rest
+foreign-word-arguments args = all (\pair -> case pair of (ty, value) -> ty == "i64") args
+
 
 -- A curried source definition may return a closure before the C
 -- argument list is exhausted. Only word-sized values can cross __apply.
@@ -349,9 +343,10 @@ isa-union-bits a b bit acc =
        let hb = (b % 2) == 1 in
        isa-union-bits (a / 2) (b / 2) (bit * 2) (if ha || hb then acc + bit else acc)
 instance-definitions: List CoreInstance -> List CoreDefinition
-instance-definitions instances = case instances of [] -> []; first : rest -> field-definitions (first.fields) <> instance-definitions rest
+instance-definitions instances = concat-map (\first -> field-definitions (first.fields)) instances
 field-definitions: List CoreDictionaryField -> List CoreDefinition
-field-definitions fields = case fields of [] -> []; first : rest -> (first.field-definition) : (field-definitions rest)
+field-definitions fields = map (\first -> first.field-definition) fields
+
 match-fields: CorePattern -> String -> Nat -> String -> Writer -> (Writer, List Local)
 match-fields fields pointer index failed w = match-fields-for None fields pointer index failed w
 #[diverges]
@@ -359,17 +354,15 @@ term-nodes: CoreTerm -> Nat
 term-nodes term = 1 + term-nodes-any (runtime-term-children term)
 #[diverges]
 term-nodes-any: List CoreTerm -> Nat
-term-nodes-any terms = case terms of [] -> 0; first : rest -> term-nodes first + term-nodes-any rest
+term-nodes-any terms = foldr (\first acc -> term-nodes first + acc) 0 terms
+
 definition-nodes: CoreDefinition -> Nat
 definition-nodes d = clause-nodes (d.clauses)
 clause-nodes: List CoreClause -> Nat
-clause-nodes clauses = case clauses of
-  [] -> 0
-  (CoreClause sp patterns body) : rest -> term-nodes body + clause-nodes rest
+clause-nodes clauses = foldr (\c acc -> case c of CoreClause sp patterns body -> term-nodes body + acc) 0 clauses
 program-nodes: List CoreDefinition -> Nat
-program-nodes definitions = case definitions of
-  [] -> 0
-  first : rest -> definition-nodes first + program-nodes rest
+program-nodes definitions = foldr (\first acc -> definition-nodes first + acc) 0 definitions
+
 -- The copy limit is the seed's: two percent of the program, never less
 -- than a thousand nodes, so a small program still admits its wrappers.
 inline-limit: List CoreDefinition -> Nat
@@ -407,17 +400,14 @@ term-refers names term = case term of
   other -> term-refers-any names (runtime-term-children term)
 #[diverges]
 term-refers-any: List String -> List CoreTerm -> Bool
-term-refers-any names terms = case terms of
-  [] -> False
-  first : rest -> term-refers names first || term-refers-any names rest
+term-refers-any names terms = any (term-refers names) terms
 clauses-refer: List String -> List CoreClause -> Bool
-clauses-refer names clauses = case clauses of
-  [] -> False
-  (CoreClause sp patterns body) : rest -> term-refers names body || clauses-refer names rest
+clauses-refer names clauses = any (\c -> case c of CoreClause sp patterns body -> term-refers names body) clauses
 inline-unit-references: List String -> List CoreDefinition -> String -> Bool
-inline-unit-references names definitions name = case definitions of
-  [] -> False
-  d : rest -> if name == d.name then clauses-refer names (d.clauses) else inline-unit-references names rest name
+inline-unit-references names definitions name = case find (\d -> name == (d: CoreDefinition).name) definitions of
+  Some d -> clauses-refer names (d.clauses)
+  None -> False
+
 -- The unfoldable class: a body whose every node is work the code
 -- generator performs at the site of the node. A unit in the class is
 -- copied to every call site, whatever the site count, because a copy
@@ -502,9 +492,8 @@ inline-class-names definitions known = case definitions of
     Some shape -> inline-class-names rest ((d.name) : known)
     None -> inline-class-names rest known
 inline-name-map: List String -> HashMap String () -> HashMap String ()
-inline-name-map names acc = case names of
-  [] -> acc
-  first : rest -> inline-name-map rest (hash-map-insert first () acc)
+inline-name-map names acc = foldl (\acc first -> hash-map-insert first () acc) acc names
+
 inline-plan: Bool -> List CoreDefinition -> ProgramInfo -> InlinePlan
 inline-plan enabled definitions info = if enabled then InlinePlan True (inline-name-map (inline-admitted-names definitions) hash-map-empty) [] else NoInline
 with-inline: InlinePlan -> Writer -> Writer
@@ -552,13 +541,6 @@ collect-fn-lines ls acc = case ls of
     if l == "}" then (reverse (l : acc), rest)
     else collect-fn-lines rest (l : acc)
 
-split-fslots: List String -> List String -> List String -> (List String, List String)
-split-fslots ls fslots kept = case ls of
-  [] -> (reverse fslots, reverse kept)
-  l : rest ->
-    if is-fslot-alloca l then split-fslots rest (l : fslots) kept
-    else split-fslots rest fslots (l : kept)
-
 insert-after-entry: List String -> List String -> List String
 insert-after-entry ls fslots = case ls of
   [] -> []
@@ -568,7 +550,7 @@ insert-after-entry ls fslots = case ls of
 
 hoist-fn-fslots: List String -> List String
 hoist-fn-fslots fn-lines =
-  case split-fslots fn-lines [] [] of
+  case partition is-fslot-alloca fn-lines of
     ([], _) -> fn-lines
     (fslots, kept) -> insert-after-entry kept fslots
 
@@ -651,9 +633,8 @@ emit-one-demand definitions info plan demand =
       EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
 
 emit-demand-batch: List CoreDefinition -> ProgramInfo -> InlinePlan -> List Demand -> List EmittedUnit -> List EmittedUnit
-emit-demand-batch definitions info plan demands backwards = case demands of
-  [] -> reverse backwards
-  d : rest -> emit-demand-batch definitions info plan rest ((emit-one-demand definitions info plan d) : backwards)
+emit-demand-batch definitions info plan demands backwards = reverse backwards <> map (emit-one-demand definitions info plan) demands
+
 
 join-replaced-sb: String -> List String -> StringBuilder %1 -> StringBuilder
 join-replaced-sb replacement parts sb = case parts of
@@ -756,10 +737,8 @@ partition-frontier-cache cache dirty-names dirty-keys frontier hits-rev misses-r
     else partition-frontier-cache cache dirty-names dirty-keys rest hits-rev (d : misses-rev)
 
 index-emitted-units: List EmittedUnit -> HashMap String EmittedUnit -> HashMap String EmittedUnit
-index-emitted-units units acc = case units of
-  [] -> acc
-  unit : rest -> case unit of
-    EmittedUnit key g s c m e l p v d source-trace -> index-emitted-units rest (hash-map-insert key unit acc)
+index-emitted-units units acc = foldl (\acc unit -> case unit of EmittedUnit key g s c m e l p v d source-trace -> hash-map-insert key unit acc) acc units
+
 
 data FrontierState = {
   globals: GlobalOutput,
@@ -844,14 +823,10 @@ par-declarations prefix = cat
    "declare i64 ", prefix, "par_map_array(i64, i64, i64)\n",
    "declare i64 ", prefix, "par_set_workers(i64)\n"]
 par-used: List CoreDefinition -> Bool
-par-used definitions = case definitions of
-  [] -> False
-  d : rest -> definition-par-used d || par-used rest
+par-used definitions = any definition-par-used definitions
 #[diverges]
 definition-par-used: CoreDefinition -> Bool
-definition-par-used d = case d.clauses of
-  [] -> False
-  (CoreClause sp patterns body) : rest -> term-par-used body || definition-par-used (CoreDefinition sp (d.name) (d.scheme) (d.openings) (d.givens) [] rest)
+definition-par-used d = any (\c -> case c of CoreClause sp patterns body -> term-par-used body) (d.clauses)
 #[diverges]
 term-par-used: CoreTerm -> Bool
 term-par-used term = case term of
@@ -860,7 +835,8 @@ term-par-used term = case term of
   other -> children-par-used (runtime-term-children term)
 #[diverges]
 children-par-used: List CoreTerm -> Bool
-children-par-used terms = case terms of [] -> False; first : rest -> term-par-used first || children-par-used rest
+children-par-used terms = any term-par-used terms
+
 par-operation: String -> Bool
 par-operation op = op == "par-both" || op == "par-tabulate" || op == "par-map" || op == "par-workers"
 par-preamble: ProgramInfo -> List CoreDefinition -> String
@@ -1119,9 +1095,8 @@ rt-round-page n =
   if rem == 0 then base else if rem <= 4096 then base + (4096 - rem) else base
 
 rt-all-decls: List Module -> List Decl
-rt-all-decls ms = case ms of
-  [] -> []
-  m : rest -> (module-decls m) <> rt-all-decls rest
+rt-all-decls ms = concat-map module-decls ms
+
 
 rt-mod-global-alloc: List Decl -> Option String
 rt-mod-global-alloc ds = case ds of
@@ -1211,7 +1186,8 @@ resolve-global-alloc-init mods defs main-name =
         other -> ("", False, [])
 
 entry-parameters: List Quant -> Bool
-entry-parameters qs = case qs of [] -> True; q : rest -> erased-kind (q.kind) && entry-parameters rest
+entry-parameters qs = all (\q -> erased-kind ((q: Quant).kind)) qs
+
 entry-mode: CoreDefinition -> Option Nat
 entry-mode d = if not (entry-parameters (scheme-params (d.scheme))) || list-length (d.givens) > 0 then None else
   if named (scheme-body (d.scheme)) "Int" && list-null (definition-parameters d) then Some 0 else
@@ -1246,11 +1222,10 @@ qualified-entry-name name = let bytes = string-to-bytes name in let n = bytes-le
     bytes-get bytes (n - 5) == 46 && bytes-get bytes (n - 4) == 109 && bytes-get bytes (n - 3) == 97 &&
     bytes-get bytes (n - 2) == 105 && bytes-get bytes (n - 1) == 110
 export-symbol-conflict: String -> List CheckedBinding -> Bool
-export-symbol-conflict symbol bindings = case bindings of
-  [] -> False
-  binding : rest -> (case checked-foreign-plan binding of
-    Some plan | (symbol == (plan.boundary).symbol) -> True
-    other -> export-symbol-conflict symbol rest)
+export-symbol-conflict symbol bindings = any (\binding -> case checked-foreign-plan binding of
+  Some plan -> symbol == (plan.boundary).symbol
+  other -> False) bindings
+
 
 check-c-export-symbols: List (String, ForeignPlan) -> List String -> List CheckedBinding -> List Diagnostic
 check-c-export-symbols exports claimed bindings = case exports of
@@ -1290,11 +1265,11 @@ empty-writer-with-plan info plan =
 -- the versions a further pass would start from, so its writer is the
 -- emission itself.
 tail-groups-subset: List (String, (Nat, Nat)) -> HashMap String (Nat, Nat) -> Bool
-tail-groups-subset pairs target-map = case pairs of
-  [] -> True
-  (name, (a, b)) : rest -> case hash-map-lookup name target-map of
-    Some (x, y) -> a == x && b == y && tail-groups-subset rest target-map
-    None -> False
+tail-groups-subset pairs target-map = all (\pair -> case pair of
+  (name, (a, b)) -> case hash-map-lookup name target-map of
+    Some (x, y) -> a == x && b == y
+    None -> False) pairs
+
 
 same-tail-groups: HashMap String (Nat, Nat) -> HashMap String (Nat, Nat) -> Bool
 same-tail-groups left right =
@@ -1334,11 +1309,8 @@ def-frame-borrow-unsafe w0 d =
   || (case ww-plan w0 d [] of Some _ -> True; None -> False)
 
 collect-frame-unsafe-defs: List CoreDefinition -> Writer -> HashMap String Bool -> HashMap String Bool
-collect-frame-unsafe-defs defs w0 acc = case defs of
-  [] -> acc
-  d : rest ->
-    let next = if def-frame-borrow-unsafe w0 d then hash-map-insert (d.name) True acc else acc in
-    collect-frame-unsafe-defs rest w0 next
+collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map-insert (d.name) True acc else acc) acc defs
+
 
 settled-workers-with-plan-cached: CompileTuning -> InlinePlan -> List CoreDefinition -> List (String, List Nat) -> ProgramInfo -> UnitIrCache -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
 settled-workers-with-plan-cached tuning plan definitions roots info cache dirty-names =
@@ -1483,14 +1455,11 @@ emit-runtime-library-with-object-mode inlining checked provider roots =
 -- The parameter prefix includes eager method values, dictionaries and
 -- quantified value indices; a proof stage returns an owned continuation.
 collect-program-test-attrs: List Module -> List (Span, String, TestSpec)
-collect-program-test-attrs ms = case ms of
-  [] -> []
-  m : rest -> declaration-test-attrs (module-decls m) <> collect-program-test-attrs rest
+collect-program-test-attrs ms = concat-map (\m -> declaration-test-attrs (module-decls m)) ms
 
 index-test-names: List (Span, String, TestSpec) -> HashMap String Bool -> HashMap String Bool
-index-test-names attrs acc = case attrs of
-  [] -> acc
-  (sp, name, tspec) : rest -> index-test-names rest (hash-map-insert name True acc)
+index-test-names attrs acc = foldl (\acc triple -> case triple of (sp, name, tspec) -> hash-map-insert name True acc) acc attrs
+
 
 term-test-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
 term-test-boundary-errors caller test-set term = case term of
@@ -1538,19 +1507,15 @@ term-test-boundary-errors caller test-set term = case term of
   other -> []
 
 clauses-test-boundary-errors: String -> HashMap String Bool -> List CoreClause -> List Diagnostic
-clauses-test-boundary-errors caller test-set clauses = case clauses of
-  [] -> []
-  (CoreClause _ _ body) : rest -> term-test-boundary-errors caller test-set body <> clauses-test-boundary-errors caller test-set rest
+clauses-test-boundary-errors caller test-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-test-boundary-errors caller test-set body) clauses
 
 defs-test-boundary-errors: HashMap String Bool -> List CoreDefinition -> List Diagnostic
-defs-test-boundary-errors test-set defs = case defs of
-  [] -> []
-  d : rest ->
-    let name = d.name in
-    let self-errs = case hash-map-lookup name test-set of
-          Some _ -> []
-          None -> clauses-test-boundary-errors name test-set d.clauses in
-    self-errs <> defs-test-boundary-errors test-set rest
+defs-test-boundary-errors test-set defs = concat-map (\d ->
+  let name = (d: CoreDefinition).name in
+  case hash-map-lookup name test-set of
+    Some _ -> []
+    None -> clauses-test-boundary-errors name test-set d.clauses) defs
+
 
 check-test-boundary: CheckedProgram -> List Diagnostic
 check-test-boundary checked =
@@ -1564,14 +1529,11 @@ check-test-boundary checked =
 -- Classify supported #[test] return types:
 -- Int, Bool, Unit, Result e a, Effect.Test.Check, List Effect.Test.Check.
 collect-program-bench-attrs: List Module -> List (Span, String, BenchSpec)
-collect-program-bench-attrs ms = case ms of
-  [] -> []
-  m : rest -> declaration-bench-attrs (module-decls m) <> collect-program-bench-attrs rest
+collect-program-bench-attrs ms = concat-map (\m -> declaration-bench-attrs (module-decls m)) ms
 
 index-bench-names: List (Span, String, BenchSpec) -> HashMap String Bool -> HashMap String Bool
-index-bench-names attrs acc = case attrs of
-  [] -> acc
-  (sp, name, bspec) : rest -> index-bench-names rest (hash-map-insert name True acc)
+index-bench-names attrs acc = foldl (\acc triple -> case triple of (sp, name, bspec) -> hash-map-insert name True acc) acc attrs
+
 
 term-bench-boundary-errors: String -> HashMap String Bool -> CoreTerm -> List Diagnostic
 term-bench-boundary-errors caller bench-set term = case term of
@@ -1619,20 +1581,16 @@ term-bench-boundary-errors caller bench-set term = case term of
   other -> []
 
 clauses-bench-boundary-errors: String -> HashMap String Bool -> List CoreClause -> List Diagnostic
-clauses-bench-boundary-errors caller bench-set clauses = case clauses of
-  [] -> []
-  (CoreClause _ _ body) : rest -> term-bench-boundary-errors caller bench-set body <> clauses-bench-boundary-errors caller bench-set rest
+clauses-bench-boundary-errors caller bench-set clauses = concat-map (\c -> case c of CoreClause _ _ body -> term-bench-boundary-errors caller bench-set body) clauses
 
 defs-bench-boundary-errors: HashMap String Bool -> HashMap String Bool -> List CoreDefinition -> List Diagnostic
-defs-bench-boundary-errors bench-set test-set defs = case defs of
-  [] -> []
-  d : rest ->
-    let name = d.name in
-    let allowed = case hash-map-lookup name bench-set of
-          Some _ -> True
-          None -> case hash-map-lookup name test-set of Some _ -> True; None -> False in
-    let self-errs = if allowed then [] else clauses-bench-boundary-errors name bench-set d.clauses in
-    self-errs <> defs-bench-boundary-errors bench-set test-set rest
+defs-bench-boundary-errors bench-set test-set defs = concat-map (\d ->
+  let name = (d: CoreDefinition).name in
+  let allowed = case hash-map-lookup name bench-set of
+        Some _ -> True
+        None -> case hash-map-lookup name test-set of Some _ -> True; None -> False in
+  if allowed then [] else clauses-bench-boundary-errors name bench-set d.clauses) defs
+
 
 check-bench-boundary: CheckedProgram -> List Diagnostic
 check-bench-boundary checked =

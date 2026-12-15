@@ -23,7 +23,7 @@ import data/nat (nat-to-int)
 import data/string (unpack, string-char-at, string-length, string-slice, string-from-u64)
 import text/scan (string-starts-with)
 import data/char (digit-value, eq-char)
-import data/list (list-length)
+import data/list (any, concat-map, elem, find, list-length)
 import algebra/semigroup
 import cinch/type/syntax (UType, UApp, index-of-type, type-text)
 import cinch/type/pretty (empty-store)
@@ -65,9 +65,7 @@ position sp = cat [string-from-u64 (span-line sp), ":", string-from-u64 (span-co
 -- pattern that destructures binds the names it binds, which is exactly what
 -- a formula over `copyOut m` may mention.
 temporal-parameters: List CorePattern -> List Parameter
-temporal-parameters patterns = case patterns of
-  [] -> []
-  first : rest -> pattern-parameters first <> temporal-parameters rest
+temporal-parameters patterns = concat-map pattern-parameters patterns
 
 pattern-parameters: CorePattern -> List Parameter
 pattern-parameters pattern = case pattern of
@@ -102,9 +100,7 @@ temporal-steps owner body = step-term owner body
 
 -- The steps of a whole definition: every clause's body, in written order.
 temporal-definition-steps: String -> List CoreClause -> List TemporalStep
-temporal-definition-steps owner clauses = case clauses of
-  [] -> []
-  (CoreClause sp patterns body) : rest -> step-term owner body <> temporal-definition-steps owner rest
+temporal-definition-steps owner clauses = concat-map (\c -> case c of CoreClause sp patterns body -> step-term owner body) clauses
 
 -- A definition's first clause's parameters (the scope its formulas read).
 temporal-definition-parameters: List CoreClause -> List Parameter
@@ -114,15 +110,11 @@ temporal-definition-parameters clauses = case clauses of
 
 -- Whether the definition calls itself: a recurrence claim needs a cycle.
 temporal-recursive: String -> List CoreClause -> Bool
-temporal-recursive owner clauses = case clauses of
-  [] -> False
-  (CoreClause sp patterns body) : rest -> calls-name owner body || temporal-recursive owner rest
+temporal-recursive owner clauses = any (\c -> case c of CoreClause sp patterns body -> calls-name owner body) clauses
 
 #[diverges]
 calls-name-list: String -> List CoreTerm -> Bool
-calls-name-list owner children = case children of
-  [] -> False
-  first : rest -> calls-name owner first || calls-name-list owner rest
+calls-name-list owner children = any (calls-name owner) children
 
 #[diverges]
 calls-name: String -> CoreTerm -> Bool
@@ -131,12 +123,7 @@ calls-name owner term = case callee-name term of
   None -> calls-name-list owner (term-children term)
 
 any-child: (CoreTerm -> Bool) -> CoreTerm -> Bool
-any-child predicate term = any-of predicate (term-children term)
-
-any-of: (CoreTerm -> Bool) -> List CoreTerm -> Bool
-any-of predicate children = case children of
-  [] -> False
-  first : rest -> predicate first || any-of predicate rest
+any-child predicate term = any predicate (term-children term)
 
 -- Whether some argument of some self-call is a strict sub-pattern of the
 -- parameter at its own position: the structural descent a recurrence
@@ -144,16 +131,11 @@ any-of predicate children = case children of
 -- constructor pattern at the call's argument position whose own variable
 -- is passed where the whole parameter was is a descent.
 temporal-descent: String -> List CoreClause -> Bool
-temporal-descent owner clauses = case clauses of
-  [] -> False
-  (CoreClause sp patterns body) : rest ->
-    descends-in owner patterns body || temporal-descent owner rest
+temporal-descent owner clauses = any (\c -> case c of CoreClause sp patterns body -> descends-in owner patterns body) clauses
 
 #[diverges]
 descends-in-list: String -> List CorePattern -> List CoreTerm -> Bool
-descends-in-list owner patterns children = case children of
-  [] -> False
-  first : rest -> descends-in owner patterns first || descends-in-list owner patterns rest
+descends-in-list owner patterns children = any (descends-in owner patterns) children
 
 #[diverges]
 descends-in: String -> List CorePattern -> CoreTerm -> Bool
@@ -209,9 +191,7 @@ step-term owner term = case term of
 -- steps its children perform.
 #[diverges]
 step-terms: String -> List CoreTerm -> List TemporalStep
-step-terms owner terms = case terms of
-  [] -> []
-  first : rest -> step-term owner first <> step-terms owner rest
+step-terms owner terms = concat-map (step-term owner) terms
 
 -- The local identity of the written place: the parameter the borrow
 -- names, which is what the formula's own read names too.
@@ -292,9 +272,7 @@ arithmetic-method: CoreTerm -> Bool
 arithmetic-method head = operator-matches (method-operation head) ["+", "-", "*"]
 
 operator-matches: String -> List String -> Bool
-operator-matches name names = case names of
-  [] -> False
-  first : rest -> name == first || operator-matches name rest
+operator-matches name names = elem name names
 
 -- The written value's arithmetic reading, when the value is one the proof
 -- vocabulary can name (a literal, a parameter, or arithmetic over them).
@@ -512,9 +490,9 @@ after-prefix: Nat -> String -> String
 after-prefix width text = string-slice text width (string-length text)
 
 named-by: List Parameter -> String -> String -> String
-named-by params digits fallback = case params of
-  [] -> fallback
-  first : rest -> if nat-to-string (first.id) == digits then first.name else named-by rest digits fallback
+named-by params digits fallback = case find (\p -> nat-to-string ((p: Parameter).id) == digits) params of
+  Some p -> p.name
+  None -> fallback
 
 -- The written value substituted for a parameter's borrow read: the step's
 -- post-state, which the formula must still satisfy.
@@ -602,9 +580,7 @@ arithmetic-borrow-read a = case a of
   other -> False
 
 established: Proposition -> List Proposition -> Bool
-established prop assumed = case assumed of
-  [] -> False
-  first : rest -> proposition-equal first prop || established prop rest
+established prop assumed = any (\a -> proposition-equal a prop) assumed
 
 safety-steps: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
 safety-steps claim-name display params prop steps = safety-steps-with claim-name display (cat ["always (", temporal-proposition-text params prop, ")"]) params prop steps
@@ -635,20 +611,15 @@ refused-undecidable sp params prop = TemporalRefused (cat
 -- The parameter a written region is the borrow of (borrow exclusivity gives
 -- at most one).
 step-region: UType -> List Parameter -> Option Parameter
-step-region region params = case params of
-  [] -> None
-  first : rest -> case mutable-borrow (first.ty) of
-    Some (borrowed, carrier) -> if same-type borrowed region then Some first else step-region region rest
-    None -> step-region region rest
+step-region region params = find (\p -> case mutable-borrow ((p: Parameter).ty) of Some (borrowed, carrier) -> same-type borrowed region; None -> False) params
 
 -- The parameter a written region belongs to, by the region's own identity:
 -- the same identity the formula's `copyOut` read names, so a step and a
 -- formula compare without unifying their carriers.
 step-region-id: Option Nat -> List Parameter -> Option Parameter
-step-region-id written params = case (written, params) of
-  (Some id, first : rest) -> if first.id == id then Some first else step-region-id written rest
-  (Some id, []) -> None
-  (None, other) -> None
+step-region-id written params = case written of
+  Some id -> find (\p -> (p: Parameter).id == id) params
+  None -> None
 
 same-type: UType -> UType -> Bool
 same-type a b = case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "temporal step")) of [] -> True; other -> False
@@ -722,13 +693,11 @@ verify-recurrence claim-name display params prop steps recursive has-descent =
 -- Whether some step re-establishes the claim's state: a write whose
 -- post-state still satisfies the formula.
 establishes: List Parameter -> Proposition -> List TemporalStep -> Bool
-establishes params prop steps = case steps of
-  [] -> False
-  first : rest -> case first of
-    TemporalWrite sp written value -> case (value, step-region-id written params) of
-      (Some amount, Some subject) -> proved (temporal-substitute (subject.id) amount prop) || establishes params prop rest
-      other -> establishes params prop rest
-    other -> establishes params prop rest
+establishes params prop steps = any (\step -> case step of
+  TemporalWrite sp written value -> (case (value, step-region-id written params) of
+    (Some amount, Some subject) -> proved (temporal-substitute (subject.id) amount prop)
+    other -> False)
+  other -> False) steps
 
 -- -------------------------------------------------------------- liveness
 
@@ -847,6 +816,4 @@ has-any: List String -> Bool
 has-any values = case values of [] -> False; first : rest -> True
 
 has-site: List String -> String -> Bool
-has-site sites name = case sites of
-  [] -> False
-  first : rest -> first == name || has-site rest name
+has-site sites name = elem name sites

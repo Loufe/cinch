@@ -128,15 +128,10 @@ with-env bindings g = case g of
   Gen n env fns code -> Gen n bindings fns code
 
 env-lookup: String -> List (String, String) -> Option String
-env-lookup name env = case env of
-  [] -> None
-  b : rest -> case b of
-    (n, slot) -> if n == name then Some slot else env-lookup name rest
+env-lookup name env = lookup name env
 
 name-in: String -> List String -> Bool
-name-in name xs = case xs of
-  [] -> False
-  y : rest -> if y == name then True else name-in name rest
+name-in name xs = elem name xs
 
 -- A top-level function's symbol: the `cinch_` prefix keeps the
 -- fragment's names clear of the C runtime's own symbols. The fragment's
@@ -403,16 +398,12 @@ program-function-names p = case p of
   Program s ms -> module-fn-names ms
 
 module-fn-names: List Module -> List String
-module-fn-names ms = case ms of
-  [] -> []
-  m : rest -> decls-fn-names (module-decls m) (module-fn-names rest)
+module-fn-names ms = foldr (\m acc -> decls-fn-names (module-decls m) acc) [] ms
 
 decls-fn-names: List Decl -> List String -> List String
-decls-fn-names ds acc = case ds of
-  [] -> acc
-  d : rest -> case d of
-    DFun s name clauses -> decls-fn-names rest (name : acc)
-    other -> decls-fn-names rest acc
+decls-fn-names ds acc = foldr (\d acc2 -> case d of
+    DFun s name clauses -> name : acc2
+    other -> acc2) acc ds
 
 ir-header: String
 ir-header =
@@ -433,26 +424,18 @@ diag: Span -> String -> Diagnostic
 diag s msg = Diagnostic "bootstrap.ir" s msg
 
 append-diags: List Diagnostic -> List Diagnostic -> List Diagnostic
-append-diags a b = case a of
-  [] -> b
-  x : rest -> x : (append-diags rest b)
+append-diags a b = append-list a b
 
 function-arities: List Module -> List (String, Nat)
-function-arities modules = case modules of
-  [] -> []
-  m : rest -> decl-arities (module-decls m) (function-arities rest)
+function-arities modules = foldr (\m acc -> decl-arities (module-decls m) acc) [] modules
 
 decl-arities: List Decl -> List (String, Nat) -> List (String, Nat)
-decl-arities ds acc = case ds of
-  [] -> acc
-  d : rest -> case d of
-    DFun s name ((ps, body) : more) -> decl-arities rest ((name, list-length ps) : acc)
-    other -> decl-arities rest acc
+decl-arities ds acc = foldr (\d acc2 -> case d of
+    DFun s name ((ps, body) : more) -> (name, list-length ps) : acc2
+    other -> acc2) acc ds
 
 lookup-arity: String -> List (String, Nat) -> Option Nat
-lookup-arity name fns = case fns of
-  [] -> None
-  (n, arity) : rest -> if name == n then Some arity else lookup-arity name rest
+lookup-arity name fns = lookup name fns
 
 entry-refusal: Span -> List (String, Nat) -> List Diagnostic
 entry-refusal sp fns = case lookup-arity "main" fns of
@@ -460,28 +443,21 @@ entry-refusal sp fns = case lookup-arity "main" fns of
   Some arity -> []
 
 local-pats: List Pat -> List String
-local-pats ps = case ps of
-  [] -> []
-  p : rest -> case p of
-    PVar s name -> name : (local-pats rest)
-    other -> local-pats rest
+local-pats ps = filter-map (\p -> case p of
+  PVar s name -> Some name
+  other -> None) ps
 
 module-value-refusals: List (String, Nat) -> List Module -> List Diagnostic
-module-value-refusals fns ms = case ms of
-  [] -> []
-  m : rest -> append-diags (decl-value-refusals fns (module-decls m)) (module-value-refusals fns rest)
+module-value-refusals fns ms = concat-map (\m -> decl-value-refusals fns (module-decls m)) ms
 
 decl-value-refusals: List (String, Nat) -> List Decl -> List Diagnostic
-decl-value-refusals fns ds = case ds of
-  [] -> []
-  d : rest -> append-diags (case d of
-    DFun s name clauses -> clause-value-refusals fns clauses
-    other -> []) (decl-value-refusals fns rest)
+decl-value-refusals fns ds = concat-map (\d -> case d of
+  DFun s name clauses -> clause-value-refusals fns clauses
+  other -> []) ds
 
 clause-value-refusals: List (String, Nat) -> List (List Pat, Expr) -> List Diagnostic
-clause-value-refusals fns clauses = case clauses of
-  [] -> []
-  (ps, body) : rest -> append-diags (value-refusals fns (local-pats ps) body) (clause-value-refusals fns rest)
+clause-value-refusals fns clauses = concat-map (\clause -> case clause of
+  (ps, body) -> value-refusals fns (local-pats ps) body) clauses
 
 -- A global value is a nullary worker call. A non-nullary function in
 -- value position or a partial application needs closure lowering.
@@ -533,14 +509,10 @@ emit-diagnostics p = case p of
       (append-diags (entry-refusal s (function-arities ms)) (module-value-refusals (function-arities ms) ms))
 
 module-refusals: List String -> List Module -> List Diagnostic
-module-refusals fns ms = case ms of
-  [] -> []
-  m : rest -> append-diags (decls-refusals fns (module-decls m)) (module-refusals fns rest)
+module-refusals fns ms = concat-map (\m -> decls-refusals fns (module-decls m)) ms
 
 decls-refusals: List String -> List Decl -> List Diagnostic
-decls-refusals fns ds = case ds of
-  [] -> []
-  d : rest -> append-diags (decl-refusal fns ds d) (decls-refusals fns rest)
+decls-refusals fns ds = concat-map (\d -> decl-refusal fns ds d) ds
 
 decl-refusal: List String -> List Decl -> Decl -> List Diagnostic
 decl-refusal fns ds d = case d of
@@ -674,9 +646,7 @@ main-param-refusal s name pats = case pats of
   p : rest -> if name == "main" then [diag s "main must take no parameters in this rung"] else []
 
 pats-refusals: List Pat -> List Diagnostic
-pats-refusals ps = case ps of
-  [] -> []
-  p : rest -> append-diags (pat-refusal p) (pats-refusals rest)
+pats-refusals ps = concat-map pat-refusal ps
 
 pat-refusal: Pat -> List Diagnostic
 pat-refusal p = case p of

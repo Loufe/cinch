@@ -14,6 +14,8 @@ import cinch/type/subst (normalize)
 import cinch/type (scheme-body)
 import cinch/contracts (expr-references)
 import algebra/semigroup
+import data/list (elem, lookup, filter, any)
+import data/option (from-option, is-some)
 
 export specification-names, split-specifications, check-specification, check-specification-scc, check-specification-scc-reason, check-runtime-sct-reason, check-proof-source, proof-clauses-sct, proof-scc-sct-reason
 
@@ -24,10 +26,6 @@ specification-names declarations = case declarations of
     Some name -> name : (specification-names rest)
     None -> specification-names rest
   other : rest -> specification-names rest
-marked: String -> List String -> Bool
-marked name names = case names of
-  [] -> False
-  first : rest -> first == name || marked name rest
 split-specifications: List String -> List Decl -> (List Decl, List Decl)
 split-specifications names declarations = case (names, declarations) of
   ([], ds) -> ([], ds)
@@ -36,8 +34,8 @@ split-specifications names declarations = case (names, declarations) of
     let (logical, ordinary) = split-specifications names rest in
     case declaration of
       DSpec sp body -> (body : logical, ordinary)
-      DFun sp name clauses | marked name names -> (declaration : logical, ordinary)
-      DSig sp name ty | marked name names -> (declaration : logical, ordinary)
+      DFun sp name clauses | elem name names -> (declaration : logical, ordinary)
+      DSig sp name ty | elem name names -> (declaration : logical, ordinary)
       other -> (logical, declaration : ordinary)
 
 logical-insert-edge: Nat -> Nat -> Bool -> List SGEdge -> List SGEdge
@@ -58,9 +56,7 @@ data SpecCtorOrigin
   | SpecCtorOrigin: String -> List Nat -> List (Nat, Bool) -> SpecCtorOrigin
 
 spec-lookup-origin: Nat -> List (Nat, List (Nat, Bool)) -> List (Nat, Bool)
-spec-lookup-origin id locals = case locals of
-  [] -> []
-  (key, cols) : rest -> if id == key then cols else spec-lookup-origin id rest
+spec-lookup-origin id locals = from-option [] (lookup id locals)
 
 spec-remember: CorePattern -> List (Nat, Bool) -> List (Nat, List (Nat, Bool)) -> List (Nat, List (Nat, Bool))
 spec-remember pattern base locals = case pattern of
@@ -153,7 +149,7 @@ spec-is-nat-type st ty = case normalize st ty of
   other -> False
 
 spec-nat-has: Nat -> List Nat -> Bool
-spec-nat-has wanted xs = case xs of [] -> False; x : rest -> x == wanted || spec-nat-has wanted rest
+spec-nat-has wanted xs = elem wanted xs
 
 #[diverges]
 spec-unwrap-value: CoreTerm -> CoreTerm
@@ -399,9 +395,7 @@ data SpecScrutSlot
   | SpecScrutCtor: String -> List (List (Nat, Bool)) -> SpecScrutSlot
 
 spec-lookup-slot: Nat -> List (Nat, SpecScrutSlot) -> Option SpecScrutSlot
-spec-lookup-slot id slots = case slots of
-  [] -> None
-  (k, v) : rest -> if id == k then Some v else spec-lookup-slot id rest
+spec-lookup-slot id slots = lookup id slots
 
 spec-cargs-origins: Store -> List (Nat, List (Nat, Bool)) -> List SpecCtorOrigin -> List Nat -> CoreTerm -> List (List (Nat, Bool))
 spec-cargs-origins st locals ctors pos-vars cargs = case cargs of
@@ -682,9 +676,7 @@ spec-index-defs defs idx entries arities = case defs of
       Some arity -> spec-index-defs rest (idx + 1) ((name, (idx, arity)) : entries) (arity : arities)
 
 spec-lookup-callee: List (String, (Nat, Nat)) -> String -> Option (Nat, Nat)
-spec-lookup-callee entries name = case entries of
-  [] -> None
-  (k, v) : rest -> if k == name then Some v else spec-lookup-callee rest name
+spec-lookup-callee entries name = lookup name entries
 
 spec-collect-defs: Store -> (String -> Option (Nat, Nat)) -> List CoreDefinition -> Option (List SizeGraph)
 spec-collect-defs st callees defs = case defs of
@@ -747,14 +739,10 @@ data SourceCtorOrigin
   | SourceCtorOrigin: String -> List String -> List (Nat, Bool) -> SourceCtorOrigin
 
 source-origin: String -> List (String, List (Nat, Bool)) -> List (Nat, Bool)
-source-origin name locals = case locals of
-  [] -> []
-  (key, value) : rest -> if key == name then value else source-origin name rest
+source-origin name locals = from-option [] (lookup name locals)
 
 source-without: String -> List (String, List (Nat, Bool)) -> List (String, List (Nat, Bool))
-source-without name locals = case locals of
-  [] -> []
-  (key, owner) : rest -> if key == name then source-without name rest else (key, owner) : (source-without name rest)
+source-without name locals = filter (\(key, owner) -> key /= name) locals
 
 #[diverges]
 source-remember: Pat -> List (Nat, Bool) -> List (String, List (Nat, Bool)) -> List (String, List (Nat, Bool))
@@ -866,21 +854,17 @@ source-build-edges dst-col args locals ctors acc = case args of
     source-build-edges (dst-col + 1) rest locals ctors (spec-add-arg-edges dst-col srcs acc)
 
 source-mentions-any: (String -> Option (Nat, Nat)) -> List String -> Bool
-source-mentions-any callees names = case names of [] -> False; key : rest -> (case callees key of Some _ -> True; None -> False) || source-mentions-any callees rest
+source-mentions-any callees names = any (\key -> is-some (callees key)) names
 
 data SourceScrutSlot
   | SourceScrutTuple: List (List (Nat, Bool)) -> SourceScrutSlot
   | SourceScrutCtor: String -> List (List (Nat, Bool)) -> SourceScrutSlot
 
 source-lookup-slot: String -> List (String, SourceScrutSlot) -> Option SourceScrutSlot
-source-lookup-slot name slots = case slots of
-  [] -> None
-  (k, v) : rest -> if k == name then Some v else source-lookup-slot name rest
+source-lookup-slot name slots = lookup name slots
 
 source-without-slot: String -> List (String, SourceScrutSlot) -> List (String, SourceScrutSlot)
-source-without-slot name slots = case slots of
-  [] -> []
-  (k, v) : rest -> if k == name then source-without-slot name rest else (k, v) : source-without-slot name rest
+source-without-slot name slots = filter (\(k, v) -> k /= name) slots
 
 source-args-origins: List Expr -> List (String, List (Nat, Bool)) -> List SourceCtorOrigin -> List (List (Nat, Bool))
 source-args-origins args locals ctors = case args of

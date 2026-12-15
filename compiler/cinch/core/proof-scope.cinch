@@ -19,6 +19,8 @@ import algebra/semigroup
 import cinch/structural hiding (SAtom)
 import cinch/bytes-content
 import cinch/bit-vector-proof
+import data/list (all, any, elem, foldl, lookup, map, zip)
+import data/option (is-some)
 import cinch/core/ops (ProofScope)
 import cinch/core/total (GBitSet, GJAxiom, GJCongr, GJEval, GJHyp, GJInj, GJLinear, GMap, GNApp, GNAtom, GNBin, GNConst, GNCtor, GrindFact, GrindGraph, GrindJust, GrindNode, gbs-empty, gm-empty, gm-lookup, gm-lookup-u64, gm-set, gm-set-u64, gm-u64-of-int, grind-find, grind-find-node-id, grind-int-list-eq, grind-is-ctor-name, grind-merge, grind-node-of, grind-rank-of, grind-rfind-byte)
 
@@ -66,9 +68,7 @@ gbs-is-empty a =
   eq-u64 (bit-or-u64 (bit-or-u64 (a.gbs-w0) (a.gbs-w1)) (bit-or-u64 (a.gbs-w2) (a.gbs-w3))) 0
 
 gbs-of-int-list: List Int -> GBitSet -> GBitSet
-gbs-of-int-list m acc = case m of
-  [] -> acc
-  v : rest -> gbs-of-int-list rest (gbs-set v acc)
+gbs-of-int-list m acc = foldl (\a v -> gbs-set v a) acc m
 
 -- Flat tagged-Int deglex monomial representation for degrees 0..3 (zero Prim.Machine FFI calls).
 data GMono
@@ -132,9 +132,7 @@ gbs-of-mono: GMono -> GBitSet
 gbs-of-mono m = gbs-of-mono-acc m gbs-empty
 
 gbs-of-terms-acc: List (GMono, Int) -> GBitSet -> GBitSet
-gbs-of-terms-acc ts acc = case ts of
-  [] -> acc
-  (m, _) : rest -> gbs-of-terms-acc rest (gbs-of-mono-acc m acc)
+gbs-of-terms-acc ts acc = foldl (\a pair -> case pair of (m, _) -> gbs-of-mono-acc m a) acc ts
 
 gbs-of-terms: List (GMono, Int) -> GBitSet
 gbs-of-terms ts = gbs-of-terms-acc ts gbs-empty
@@ -155,9 +153,7 @@ grind-str-hash: String -> U64
 grind-str-hash s = grind-bytes-hash-loop (string-to-bytes s) 0 14695981039346656037
 
 grind-int-list-hash: List Int -> U64 -> U64
-grind-int-list-hash xs h = case xs of
-  [] -> h
-  x : rest -> grind-int-list-hash rest (grind-mix-u64 h (gm-u64-of-int x))
+grind-int-list-hash xs h = foldl (\h2 x -> grind-mix-u64 h2 (gm-u64-of-int x)) h xs
 
 grind-node-hash: GrindNode -> U64
 grind-node-hash node = case node of
@@ -176,22 +172,16 @@ data GrindAffine = {
 
 }
 grind-int-has: Int -> List Int -> Bool
-grind-int-has x xs = case xs of
-  [] -> False
-  y : rest -> x == y || grind-int-has x rest
+grind-int-has x xs = elem x xs
 
 grind-int-add: Int -> List Int -> List Int
 grind-int-add x xs = if x < 0 || grind-int-has x xs then xs else x : xs
 
 grind-int-union: List Int -> List Int -> List Int
-grind-int-union xs ys = case xs of
-  [] -> ys
-  x : rest -> grind-int-union rest (grind-int-add x ys)
+grind-int-union xs ys = foldl (\acc x -> grind-int-add x acc) ys xs
 
 grind-pair-has: Int -> Int -> List (Int, Int) -> Bool
-grind-pair-has a b ps = case ps of
-  [] -> False
-  (x, y) : rest -> (a == x && b == y) || grind-pair-has a b rest
+grind-pair-has a b ps = any (\pair -> case pair of (x, y) -> a == x && b == y) ps
 
 grind-parse-ctor-key: String -> (String, String)
 grind-parse-ctor-key s = case grind-rfind-byte s 124 of
@@ -199,9 +189,7 @@ grind-parse-ctor-key s = case grind-rfind-byte s 124 of
   other -> ("", string-slice s 6 (string-byte-length s))
 
 grind-lookup-int: forall a. Int -> List (Int, a) -> Option a
-grind-lookup-int key xs = case xs of
-  [] -> None
-  (k, v) : rest -> if k == key then Some v else grind-lookup-int key rest
+grind-lookup-int key xs = lookup key xs
 
 grind-lookup-node-id: GrindNode -> GrindGraph -> Option Int
 grind-lookup-node-id node gg =
@@ -376,11 +364,7 @@ grind-walk-until fuel cur stop edges acc =
     Some (parent, just) -> grind-walk-until (fuel - 1) parent stop edges (just : acc)
 
 grind-zip-ints: List Int -> List Int -> List (Int, Int)
-grind-zip-ints xs ys = case xs of
-  [] -> []
-  a : r1 -> case ys of
-    b : r2 -> (a, b) : (grind-zip-ints r1 r2)
-    [] -> []
+grind-zip-ints xs ys = zip xs ys
 
 grind-apply-justs: GrindGraph -> List GrindJust -> List (Int, Int) -> List Int -> (List (Int, Int), List Int)
 grind-apply-justs gg justs queue out = case justs of
@@ -434,9 +418,7 @@ grind-class-const gg root =
     other -> None
 
 grind-find-list: GrindGraph -> List Int -> List Int
-grind-find-list gg ids = case ids of
-  [] -> []
-  x : rest -> (grind-find gg x) : (grind-find-list gg rest)
+grind-find-list gg ids = map (grind-find gg) ids
 
 grind-bin-sig-hash: String -> Int -> Int -> U64
 grind-bin-sig-hash op fa fb =
@@ -937,15 +919,12 @@ grind-strip-one-var v m = case m of
 grind-abs-int: Int -> Int
 grind-abs-int x = if x < 0 then 0 - x else x
 
+grind-mono-divisible-rule: GMono -> Int -> (GMono, GBitSet, Int, GPoly) -> Bool
+grind-mono-divisible-rule m abs-lc rule = case rule of
+  (lm, _, elc, _) -> if elc /= 0 && int-rem abs-lc elc == 0 then is-some (grind-mono-div m lm) else False
+
 grind-mono-divisible-any: GMono -> Int -> List (GMono, GBitSet, Int, GPoly) -> Bool
-grind-mono-divisible-any m abs-lc rules = case rules of
-  [] -> False
-  (lm, _, elc, _) : rest ->
-    if elc /= 0 && int-rem abs-lc elc == 0 then
-      (case grind-mono-div m lm of
-        Some _ -> True
-        None -> grind-mono-divisible-any m abs-lc rest)
-    else grind-mono-divisible-any m abs-lc rest
+grind-mono-divisible-any m abs-lc rules = any (grind-mono-divisible-rule m abs-lc) rules
 
 grind-var-linear-only: Int -> List (GMono, Int) -> Bool
 grind-var-linear-only v terms = case terms of
@@ -1034,9 +1013,7 @@ grind-common-vars terms = case terms of
   (m, _) : rest -> grind-common-vars-tail rest (gbs-of-mono m)
 
 grind-all-monos-have: Int -> List (GMono, Int) -> Bool
-grind-all-monos-have v terms = case terms of
-  [] -> True
-  (m, _) : rest -> gmono-has-var v m && grind-all-monos-have v rest
+grind-all-monos-have v terms = all (\pair -> case pair of (m, _) -> gmono-has-var v m) terms
 
 grind-pick-nz-var-list: GrindGraph -> List Int -> GBitSet -> List (GMono, Int) -> Option Int
 grind-pick-nz-var-list gg m0 nz all-terms = case m0 of
@@ -1279,10 +1256,11 @@ grind-intern-prop p gg = case p of
   PNegate a -> grind-intern-prop a gg
   other -> gg
 
+grind-intern-fact: GrindGraph -> GrindFact -> GrindGraph
+grind-intern-fact gg item = grind-intern-prop (item.gf-prop) gg
+
 grind-intern-facts: List GrindFact -> GrindGraph -> GrindGraph
-grind-intern-facts facts gg = case facts of
-  [] -> gg
-  (GrindFact _ p) : rest -> grind-intern-facts rest (grind-intern-prop p gg)
+grind-intern-facts facts gg = foldl grind-intern-fact gg facts
 
 grind-aff-add-term: Arithmetic -> Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
 grind-aff-add-term key c terms = if c == 0 then terms else case terms of
@@ -1350,11 +1328,13 @@ grind-assert-eq hyp a b gg =
       else g3
     other -> g3
 
+grind-assert-fact: GrindGraph -> GrindFact -> GrindGraph
+grind-assert-fact gg item = case item.gf-prop of
+  PCompare Equal a b -> grind-assert-eq (item.gf-hyp) a b gg
+  other -> gg
+
 grind-assert-facts: List GrindFact -> GrindGraph -> GrindGraph
-grind-assert-facts facts gg = case facts of
-  [] -> gg
-  (GrindFact hyp (PCompare Equal a b)) : rest -> grind-assert-facts rest (grind-assert-eq hyp a b gg)
-  other : rest -> grind-assert-facts rest gg
+grind-assert-facts facts gg = foldl grind-assert-fact gg facts
 
 grind-terms-equiv: GrindGraph -> Arithmetic -> Arithmetic -> Option (List Int)
 grind-terms-equiv gg a b =

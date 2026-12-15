@@ -9,7 +9,7 @@ import data/bytes (bytes-get, bytes-len)
 import data/string (string-to-bytes)
 import text/lex (Span)
 import algebra/semigroup
-import data/list (sort-by)
+import data/list (sort-by, elem, foldr)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 
@@ -28,11 +28,9 @@ text: Json -> String
 text doc = case doc of JStr value -> value; other -> ""
 keys: List String -> Json -> Bool
 keys allowed doc = case doc of
-  JObj name value rest -> member name allowed && keys allowed rest
+  JObj name value rest -> elem name allowed && keys allowed rest
   JObjEnd -> True
   other -> False
-member: String -> List String -> Bool
-member name names = case names of [] -> False; first : rest -> name == first || member name rest
 same: Json -> Json -> Bool
 same a b = json-eq a b
 definition-reference: (String -> Option String) -> String -> Option String
@@ -42,21 +40,17 @@ reference name = if name == "data/core.Nil" then Some global-data-core-nil
   else if name == "data/core.Cons" then Some global-data-core-cons
   else if valid-raw-interface-global name then Some name
   else if (let bs = string-to-bytes name in 1 < bytes-len bs && bytes-get bs 0 == 98 && bytes-get bs 1 == 46)
-    || member name primitive-type-names
-    || member name ["True", "False", "Type", "Effect", "Prop"] then Some name
+    || elem name primitive-type-names
+    || elem name ["True", "False", "Type", "Effect", "Prop"] then Some name
   else None
 array: List Json -> Json
-array values = case values of [] -> JArrEnd; first : rest -> JArr first (array rest)
+array values = foldr JArr JArrEnd values
 optional-type: Option TypeExpr -> Json
 optional-type ty = case ty of Some value -> source-identity-type value; None -> JNull
 params-document: List TypeParam -> Json
-params-document params = case params of
-  [] -> JArrEnd
-  p : rest -> JArr (array [JStr (p.name), JBool (p.is-implicit), optional-type (p.kind)]) (params-document rest)
+params-document params = foldr (\p acc -> JArr (array [JStr ((p: TypeParam).name), JBool (p.is-implicit), optional-type (p.kind)]) acc) JArrEnd params
 fields-document: List (String, TypeExpr) -> Json
-fields-document fields = case fields of
-  [] -> JArrEnd
-  (name, ty) : rest -> JArr (array [JStr name, source-identity-type ty]) (fields-document rest)
+fields-document fields = foldr (\(name, ty) acc -> JArr (array [JStr name, source-identity-type ty]) acc) JArrEnd fields
 
 -- Encode and qualify definition-site names before publishing.
 native-declaration-document: (String -> Option String) -> Decl -> Option Json
@@ -125,10 +119,10 @@ native-key-order: (String, Json) -> (String, Json) -> Ordering
 native-key-order first second = case (first, second) of
   ((a, row), (b, other)) -> let order = string-compare a b in if order < 0 then LT else if order > 0 then GT else EQ
 native-unkey: List (String, Json) -> Json
-native-unkey rows = case rows of [] -> JArrEnd; (key, row) : rest -> JArr row (native-unkey rest)
+native-unkey rows = foldr (\(key, row) acc -> JArr row acc) JArrEnd rows
 
 append-clauses: List (List Pat, Expr) -> List (List Pat, Expr) -> List (List Pat, Expr)
-append-clauses first second = case first of [] -> second; clause : rest -> clause : (append-clauses rest second)
+append-clauses first second = foldr (:) second first
 collect-fun-clauses: List Decl -> HashMap String (List (List Pat, Expr))
 collect-fun-clauses declarations = case declarations of
   [] -> hash-map-empty
@@ -500,15 +494,15 @@ native-module-valid doc = case field "native_module" (field "exports" doc) of
             other -> False)))
 -- Kernel predicate operators are type syntax, not unqualified value names.
 portable-type-reference: (String -> Option String) -> String -> Option String
-portable-type-reference globals name = if member name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name
+portable-type-reference globals name = if elem name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name
 primitive-optional-expression: Span -> (String -> Option String) -> Json -> Option (Option Expr)
 primitive-optional-expression sp globals syntax = case syntax of JNull -> Some None; other -> case default-expression sp globals [] syntax of Some expression -> Some (Some expression); None -> None
 primitive-expressions-document: List Expr -> Json
-primitive-expressions-document expressions = case expressions of [] -> JArrEnd; expression : rest -> JArr (source-identity-expr expression) (primitive-expressions-document rest)
+primitive-expressions-document expressions = foldr (\expression acc -> JArr (source-identity-expr expression) acc) JArrEnd expressions
 primitive-nats-document: List Nat -> Json
-primitive-nats-document values = case values of [] -> JArrEnd; value : rest -> JArr (JNum (nat-to-int value)) (primitive-nats-document rest)
+primitive-nats-document values = foldr (\value acc -> JArr (JNum (nat-to-int value)) acc) JArrEnd values
 primitive-uses-document: List (String, TypeExpr) -> Json
-primitive-uses-document uses = case uses of [] -> JArrEnd; (name, ty) : rest -> JArr (array [JStr name, source-identity-type ty]) (primitive-uses-document rest)
+primitive-uses-document uses = foldr (\(name, ty) acc -> JArr (array [JStr name, source-identity-type ty]) acc) JArrEnd uses
 primitive-justification-document: Option RewriteJustification -> Json
 primitive-justification-document evidence = case evidence of
   None -> JNull
@@ -531,7 +525,7 @@ qualify-primitive-evidence globals syntax = case syntax of
   JArr (JStr "RewriteLaw") (JArr (JStr owner) (JArr member (JArr arguments JArrEnd))) -> array [JStr "RewriteLaw", JStr (qualify-name globals owner), member, qualify-default-clauses globals arguments]
   other -> syntax
 primitive-proof-reference: (String -> Option String) -> String -> Option String
-primitive-proof-reference globals name = if member name ["verify", "verify-lrat", "verify-compiled-lrat"] then Some name else globals name
+primitive-proof-reference globals name = if elem name ["verify", "verify-lrat", "verify-compiled-lrat"] then Some name else globals name
 primitive-when-reference: (String -> Option String) -> String -> Option String
 primitive-when-reference globals name = if default-local name then Some name else globals name
 decode-primitive-expressions: Span -> (String -> Option String) -> Json -> Option (List Expr)

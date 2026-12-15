@@ -22,6 +22,8 @@ import algebra/semigroup
 import data/path (path-from-string)
 import effect/fs (fs-read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
+import data/list (elem, any, zip, zip-with, foldl, find, map)
+import data/string (string-concat-all)
 
 export RuntimeObject, RuntimeUnit, LentContract, parse-runtime-object, read-runtime-object, extend-runtime-object
 export read-runtime-object-document, read-runtime-object-mode, admit-runtime-object-mode
@@ -103,7 +105,7 @@ has name names = case hash-map-lookup name names of Some present -> True; None -
 object-unit: String -> RuntimeObject -> Option RuntimeUnit
 object-unit name value = object-variant name [] value
 variant-classes: List Nat -> String
-variant-classes codes = case codes of [] -> ""; code : rest -> (if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else "W") <> variant-classes rest
+variant-classes codes = string-concat-all (map (\code -> if code == 0 then "R" else if code == 1 then "O" else if code == 2 then "T" else "W") codes)
 variant-name: String -> List Nat -> String
 variant-name name codes = case codes of [] -> name; other -> name <> "@" <> variant-classes codes
 object-variant: String -> List Nat -> RuntimeObject -> Option RuntimeUnit
@@ -118,9 +120,7 @@ instance-symbols rows symbols = case rows of
     other -> instance-symbols rest symbols)
   other -> symbols
 exported-instances: List LoadedInterface -> HashMap String () -> HashMap String ()
-exported-instances interfaces symbols = case interfaces of
-  [] -> symbols
-  first : rest -> exported-instances rest (instance-symbols (field "instances" (field "exports" (first.doc))) symbols)
+exported-instances interfaces symbols = foldl (\acc first -> instance-symbols (field "instances" (field "exports" ((first: LoadedInterface).doc))) acc) symbols interfaces
 -- Factory workers do not bind ordinary source values. Their authority is
 -- a checked instance export and its actual selected native inventory row.
 object-dictionary: String -> List Nat -> RuntimeObject -> Option (RuntimeUnit, String, Nat, List Nat)
@@ -151,9 +151,7 @@ object-conditional-unit owner dictionary slot name codes value = case (codes, ra
 -- has no strict value initialization to preserve. Select its worker through
 -- the exported instance, representation vector, and physical class slot.
 unit-arity-gt: List Nat -> Nat -> Bool
-unit-arity-gt params n = case params of
-  [] -> False
-  first : rest -> if n == 0 then True else unit-arity-gt rest (n - 1)
+unit-arity-gt params n = list-length params > n
 function-fields-only: HashMap String RuntimeUnit -> List Nat -> Json -> Nat -> Bool
 function-fields-only units fields methods context-arity = case (fields, methods) of
   ([], JArrEnd) -> True
@@ -164,16 +162,12 @@ function-fields-only units fields methods context-arity = case (fields, methods)
 closed-function-fields: HashMap String RuntimeUnit -> List Nat -> Json -> Bool
 closed-function-fields units fields methods = function-fields-only units fields methods 0
 same-own-classes: List Nat -> List Nat -> Bool
-same-own-classes a b = case (a, b) of
-  ([], []) -> True
-  (x : xs, y : ys) -> x == y && same-own-classes xs ys
-  other -> False
+same-own-classes a b = list-length a == list-length b && all (\(x, y) -> x == y) (zip a b)
 family-physical-slot: Nat -> List Nat -> List (Nat, Nat, List Nat) -> Option Nat
-family-physical-slot wanted own-codes slots = case slots of
-  [] -> None
-  (logical, physical, codes) : rest ->
-    if logical == wanted && same-own-classes own-codes codes then Some physical
-    else family-physical-slot wanted own-codes rest
+family-physical-slot wanted own-codes slots =
+  case find (\(logical, physical, codes) -> logical == wanted && same-own-classes own-codes codes) slots of
+    Some (logical, physical, codes) -> Some physical
+    None -> None
 object-specialized-method-unit: String -> String -> List Nat -> Nat -> List Nat -> Nat -> RuntimeObject -> Option RuntimeUnit
 object-specialized-method-unit owner factory factory-codes slot own-codes context-arity value = case (raw-interface-global factory, value) of
   (Some raw, RuntimeObject units exports instances dictionaries families constructors lent-fns lent-methods non-escape-fns lss-sums exp-units) -> if not (has raw instances) then None else
@@ -335,14 +329,10 @@ parse-bools doc = case doc of
   other -> None
 
 any-true-bool: List Bool -> Bool
-any-true-bool xs = case xs of
-  [] -> False
-  b : rest -> b || any-true-bool rest
+any-true-bool xs = any (\b -> b) xs
 
 has-wide-param: List Nat -> Bool
-has-wide-param params = case params of
-  [] -> False
-  code : rest -> code == 3 || has-wide-param rest
+has-wide-param params = elem 3 params
 
 has-wide-signature: List Nat -> Option Nat -> Bool
 has-wide-signature params result =
@@ -480,9 +470,7 @@ accum-lent-unit key params lent-opt state = case state of
       (keys, hash-map-insert key entry accums)
 
 zip-bool-and: List Bool -> List Bool -> List Bool
-zip-bool-and xs ys = case (xs, ys) of
-  (a : arest, b : brest) -> (a && b) : (zip-bool-and arest brest)
-  other -> []
+zip-bool-and xs ys = zip-with (\a b -> a && b) xs ys
 
 finalize-lent-table: List String -> HashMap String LentAccum -> HashMap String (List Bool) -> HashMap String (List Bool)
 finalize-lent-table keys accums out = case keys of
@@ -643,9 +631,10 @@ collect-exported-units rows units-map exports acc = case rows of
   other -> acc
 
 family-logical-slot: Nat -> List (Nat, Nat, List Nat) -> Option Nat
-family-logical-slot phys slots = case slots of
-  [] -> None
-  (logical, p, _) : rest -> if p == phys then Some logical else family-logical-slot phys rest
+family-logical-slot phys slots =
+  case find (\(logical, p, codes) -> p == phys) slots of
+    Some (logical, p, codes) -> Some logical
+    None -> None
 
 raw-object-family-slots: String -> HashMap String Json -> Option (List (Nat, Nat, List Nat))
 raw-object-family-slots owner families = case hash-map-lookup owner families of
@@ -765,9 +754,7 @@ foreign-symbol-row symbol owner rows = case rows of
     other -> foreign-symbol-row symbol owner rest)
   other -> False
 foreign-symbol: String -> List LoadedInterface -> Bool
-foreign-symbol symbol interfaces = case interfaces of
-  [] -> False
-  first : rest -> foreign-symbol-row symbol (first.name) (field "foreign" (field "exports" (first.doc))) || foreign-symbol symbol rest
+foreign-symbol symbol interfaces = any (\first -> foreign-symbol-row symbol ((first: LoadedInterface).name) (field "foreign" (field "exports" (first.doc)))) interfaces
 foreign-values-only: Json -> List LoadedInterface -> Bool
 foreign-values-only rows interfaces = case rows of
   JArr row rest -> (case (field "symbol" row, field "resolved" row, field "total_body" row) of
@@ -815,10 +802,7 @@ scalar-reexport-row wanted defining rows = case rows of
   other -> False
 -- | Resolve a scalar alias only through the provider's already checked interface inventory.
 scalar-reexport-value: Json -> List LoadedInterface -> Bool
-scalar-reexport-value wanted represented = case represented of
-  [] -> False
-  defining : rest -> scalar-reexport-row wanted defining (field "values" (field "exports" (defining.doc)))
-    || scalar-reexport-value wanted rest
+scalar-reexport-value wanted represented = any (\defining -> scalar-reexport-row wanted defining (field "values" (field "exports" ((defining: LoadedInterface).doc)))) represented
 -- | Require exact represented contracts for every scalar exported by a code-free facade.
 scalar-reexport-values: Json -> List LoadedInterface -> Bool
 scalar-reexport-values rows represented = case rows of
@@ -836,21 +820,14 @@ matching-interfaces: List LoadedInterface -> List LoadedInterface -> Bool
 matching-interfaces wanted actual =
   matching-interface-list wanted (index-object-interfaces (reverse actual) hash-map-empty) wanted actual
 index-object-interfaces: List LoadedInterface -> HashMap String LoadedInterface -> HashMap String LoadedInterface
-index-object-interfaces actual indexed = case actual of
-  [] -> indexed
-  first : rest -> index-object-interfaces rest (hash-map-insert (first.name) first indexed)
+index-object-interfaces actual indexed = foldl (\acc first -> hash-map-insert ((first: LoadedInterface).name) first acc) indexed actual
 matching-interface-list: List LoadedInterface -> HashMap String LoadedInterface -> List LoadedInterface -> List LoadedInterface -> Bool
-matching-interface-list remaining indexed wanted actual = case remaining of
-  [] -> True
-  first : rest ->
-    (case hash-map-lookup (first.name) indexed of
-      Some represented -> first.hash == represented.hash
-      None -> foreign-interface-only first wanted || scalar-reexport-only first actual)
-    && matching-interface-list rest indexed wanted actual
+matching-interface-list remaining indexed wanted actual =
+  all (\first -> case hash-map-lookup ((first: LoadedInterface).name) indexed of
+    Some represented -> first.hash == represented.hash
+    None -> foreign-interface-only first wanted || scalar-reexport-only first actual) remaining
 exported-symbols: List LoadedInterface -> HashMap String () -> HashMap String ()
-exported-symbols interfaces symbols = case interfaces of
-  [] -> symbols
-  first : rest -> exported-symbols rest (type-ctor-symbols (field "types" (field "exports" (first.doc))) (value-symbols (first.values) symbols))
+exported-symbols interfaces symbols = foldl (\acc first -> type-ctor-symbols (field "types" (field "exports" ((first: LoadedInterface).doc))) (value-symbols (first.values) acc)) symbols interfaces
 type-ctor-symbols: Json -> HashMap String () -> HashMap String ()
 type-ctor-symbols rows symbols = case rows of
   JArr row rest -> type-ctor-symbols rest (ctor-row-symbols (field "ctors" row) symbols)
@@ -862,9 +839,7 @@ ctor-row-symbols rows symbols = case rows of
     other -> ctor-row-symbols rest symbols
   other -> symbols
 value-symbols: List ImportedValue -> HashMap String () -> HashMap String ()
-value-symbols values symbols = case values of
-  [] -> symbols
-  first : rest -> value-symbols rest (hash-map-insert (first.symbol) () symbols)
+value-symbols values symbols = foldl (\acc first -> hash-map-insert ((first: ImportedValue).symbol) () acc) symbols values
 -- The runtime object a manifest document states. The caller parses the
 -- manifest once and passes the document on, because the same bytes are also
 -- the artifact it returns: parsing them a second time to recover them was

@@ -22,6 +22,7 @@ import cinch/export-type (export-global)
 import cinch/instance (scheme-equivalent)
 import text/lex (Span)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (all, elem, find, filter-map, concat-map, map, lookup)
 import text/scan (string-starts-with)
 import algebra/semigroup
 
@@ -98,13 +99,13 @@ intrinsic-views-valid views = case views of
   [] -> False
   sc : rest -> intrinsic-monomorphic sc && compatible-intrinsic-views (intrinsic-carrier (scheme-body sc)) rest
 schemes-closed: List Scheme -> Bool
-schemes-closed schemes = case schemes of [] -> True; sc : rest -> contract-scheme-closed sc && schemes-closed rest
+schemes-closed schemes = all contract-scheme-closed schemes
 schemes-body-authorized: List BodyBinding -> List Scheme -> Bool
-schemes-body-authorized bindings schemes = case schemes of [] -> True; sc : rest -> body-scheme-authorized bindings sc && schemes-body-authorized bindings rest
+schemes-body-authorized bindings schemes = all (body-scheme-authorized bindings) schemes
 base-global: CoreGlobal -> CoreGlobal
 base-global declaration = case declaration of GlobalPrimitive name role sc implementation -> GlobalValue name role sc; GlobalPrimitiveViews name views implementation -> GlobalIntrinsicViews name views; GlobalBody base binding -> base-global base; GlobalGuardedBody base binding -> base-global base; other -> declaration
 declaration-bodies: List CoreGlobal -> List BodyBinding
-declaration-bodies declarations = case declarations of [] -> []; (GlobalBody base binding) : rest -> binding : (declaration-bodies rest); other : rest -> declaration-bodies rest
+declaration-bodies declarations = filter-map (\declaration -> case declaration of GlobalBody base binding -> Some binding; other -> None) declarations
 globals-bodies: CoreGlobals -> List BodyBinding
 globals-bodies globals = globals.body-context.bindings-members
 body-declaration-valid: CoreGlobal -> Bool
@@ -128,7 +129,7 @@ equal-type a b = equal-type-in [] [] a b
 equal-type-in: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType -> Bool
 equal-type-in fams proms a b = valid-type a && valid-type b && (case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (with-families-and-promoted fams proms (empty-store "global reference"))) of [] -> True; other -> False)
 lookup-global: String -> List CoreGlobal -> Option CoreGlobal
-lookup-global name declarations = case declarations of [] -> None; declaration : rest -> if name == global-name declaration then Some declaration else lookup-global name rest
+lookup-global name declarations = find (\declaration -> name == global-name declaration) declarations
 lookup-base-global: String -> HashMap String CoreGlobal -> Option CoreGlobal
 lookup-base-global name declarations = case hash-map-lookup name declarations of Some declaration -> Some (base-global declaration); None -> None
 same-global: CoreGlobal -> CoreGlobal -> Bool
@@ -177,7 +178,7 @@ insert-global-declaration declaration globals = case globals of
         (unique && (case previous of None -> True; Some prior -> False))
       MergeIntrinsic merged -> GlobalDeclarations (replace-intrinsic name merged declarations) (hash-map-insert name merged index) unique)
 has-name: String -> List String -> Bool
-has-name name names = case names of [] -> False; key : rest -> key == name || has-name name rest
+has-name name names = elem name names
 role-valid: String -> Bool
 role-valid role = has-name role ["value", "external", "foreign", "constructor", "builtin", "intrinsic", "instance", "implicit-instance", "instance-method", "operation", "compiler-core-value"]
 root-name: UType -> Option String
@@ -204,9 +205,7 @@ global-header-closed: CoreGlobal -> Bool
 global-header-closed declaration = global-primitive-valid declaration && string-length (global-name declaration) > 0 && schemes-closed (global-schemes declaration)
   && decision-global declaration && body-declaration-valid declaration && global-role-valid declaration
 global-headers-closed: List CoreGlobal -> Bool
-global-headers-closed declarations = case declarations of
-  [] -> True
-  declaration : rest -> global-header-closed declaration && global-headers-closed rest
+global-headers-closed declarations = all global-header-closed declarations
 globals-closed: List CoreGlobal -> Bool
 globals-closed declarations = case checked-global-index declarations hash-map-empty of
   None -> False
@@ -253,9 +252,7 @@ global-role-valid declaration = case base-global declaration of
   GlobalIntrinsicViews symbol views -> intrinsic-views-valid views
   other -> False
 declarations-body-authorized: List BodyBinding -> List CoreGlobal -> Bool
-declarations-body-authorized bindings declarations = case declarations of
-  [] -> True
-  declaration : rest -> schemes-body-authorized bindings (global-schemes declaration) && declarations-body-authorized bindings rest
+declarations-body-authorized bindings declarations = all (\declaration -> schemes-body-authorized bindings (global-schemes declaration)) declarations
 close-globals: List CoreGlobal -> Option CoreGlobals
 close-globals declarations = close-globals-with-definitions declarations []
 close-globals-with-definitions: List CoreGlobal -> List CoreDefinition -> Option CoreGlobals
@@ -399,9 +396,7 @@ evidence-list fams proms globals givens requirements evidence = case (requiremen
     && evidence-valid fams proms globals givens first && evidence-list fams proms globals givens rest more
   other -> False
 qual-evidences-valid: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String CoreGlobal -> List CoreGiven -> List CoreEvidence -> Bool
-qual-evidences-valid fams proms globals givens evs = case evs of
-  [] -> True
-  first : more -> evidence-valid fams proms globals givens first && qual-evidences-valid fams proms globals givens more
+qual-evidences-valid fams proms globals givens evs = all (evidence-valid fams proms globals givens) evs
 value-reference: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String CoreGlobal -> List CoreGiven -> UType -> String -> String -> List UType -> List CoreEvidence -> Bool
 value-reference fams proms globals givens ty name role actuals evidence =
   if role == "dictionary" then (case (actuals, evidence, lookup-given name givens) of ([], [], Some expected) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected); other -> False)
@@ -424,7 +419,7 @@ method-reference fams proms globals givens ty name owner slot actuals evidence =
     None -> False)
   other -> False
 lookup-local: Nat -> List (Nat, Scheme) -> Option Scheme
-lookup-local id locals = case locals of [] -> None; (key, sc) : rest -> if id == key then Some sc else lookup-local id rest
+lookup-local id locals = lookup id locals
 local-reference: List TypeFamilyRuleSet -> List PromotedFn -> List (Nat, Scheme) -> UType -> Nat -> List UType -> Bool
 local-reference fams proms locals ty id actuals = case lookup-local id locals of
   Some sc -> (case instantiate-contract sc actuals of Some (expected, []) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected); other -> False)
@@ -465,9 +460,7 @@ natural-offset-parameter term = case term of
   IAdd (IInteger n) (IBound id name) | n >= 0 -> [id]
   other -> []
 constructor-visible-parameters: List Quant -> List Nat -> Bool
-constructor-visible-parameters parameters visible = case parameters of
-  [] -> True
-  parameter : rest -> has-id (parameter.id) visible && constructor-visible-parameters rest visible
+constructor-visible-parameters parameters visible = all (\parameter -> has-id (parameter.id) visible) parameters
 constructor-pattern-supported: Scheme -> Bool
 constructor-pattern-supported sc = scheme-closed sc
   && constructor-visible-parameters (scheme-params sc) (constructor-result-parameters (constructor-result (scheme-body sc)))
@@ -573,8 +566,10 @@ recursive-references fams proms globals locals givens members = case members of
   other -> False
 clause-references: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String CoreGlobal -> List CoreGiven -> List CoreClause -> Bool
 clause-references fams proms globals givens clauses = clause-references-with fams proms globals [] givens clauses
+value-local-scheme: (Nat, UType) -> (Nat, Scheme)
+value-local-scheme pair = case pair of (id, carrier) -> (id, mono carrier)
 value-local-schemes: List (Nat, UType) -> List (Nat, Scheme)
-value-local-schemes values = case values of [] -> []; (id, carrier) : rest -> (id, mono carrier) : (value-local-schemes rest)
+value-local-schemes values = map value-local-scheme values
 clause-references-with: List TypeFamilyRuleSet -> List PromotedFn -> HashMap String CoreGlobal -> List (Nat, Scheme) -> List CoreGiven -> List CoreClause -> Bool
 clause-references-with fams proms globals prefix givens clauses = case clauses of
   [] -> True
@@ -582,7 +577,7 @@ clause-references-with fams proms globals prefix givens clauses = case clauses o
     Some locals -> term-references fams proms globals locals givens body
     None -> False) && clause-references-with fams proms globals prefix givens rest
 has-id: Nat -> List Nat -> Bool
-has-id id ids = case ids of [] -> False; key : rest -> id == key || has-id id rest
+has-id id ids = elem id ids
 definition-openings: List Quant -> List (Nat, UType) -> List (Nat, UType) -> List Nat -> Bool
 definition-openings params openings earlier seen = case (params, openings) of
   ([], []) -> True
@@ -622,7 +617,7 @@ global-definition-typed-contracts-referenced-in fams proms context definition = 
     && clause-references-with fams proms globals (value-local-schemes (opening-value-types (definition.openings))) (definition.givens) (definition.clauses)
   other -> False)
 declaration-guarded-bodies: List CoreGlobal -> List GuardedBinding
-declaration-guarded-bodies declarations = case declarations of [] -> []; (GlobalGuardedBody base binding) : rest -> binding : (declaration-guarded-bodies rest); other : rest -> declaration-guarded-bodies rest
+declaration-guarded-bodies declarations = filter-map (\declaration -> case declaration of GlobalGuardedBody base binding -> Some binding; other -> None) declarations
 
 
 global-primitive-implementation: CoreGlobal -> Option PrimitiveImplementation
@@ -655,24 +650,20 @@ merge-primitive-views first second views = let name = global-name first in
     (None, Some implementation) -> if primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) then Some (GlobalPrimitiveViews name views implementation) else None
     (Some implementation, Some other) -> if primitive-implementation-equal implementation other && primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) then Some (GlobalPrimitiveViews name views implementation) else None
 declaration-primitives: List CoreGlobal -> List (String, Scheme, PrimitiveImplementation)
-declaration-primitives declarations = case declarations of
-  [] -> []
-  first : rest -> case global-primitive-implementation first of
-    Some implementation -> primitive-view-tuples (global-name first) implementation (global-schemes first) <> declaration-primitives rest
-    None -> declaration-primitives rest
+declaration-primitives declarations = concat-map (\first -> case global-primitive-implementation first of
+  Some implementation -> primitive-view-tuples (global-name first) implementation (global-schemes first)
+  None -> []) declarations
 primitive-view-tuples: String -> PrimitiveImplementation -> List Scheme -> List (String, Scheme, PrimitiveImplementation)
-primitive-view-tuples name implementation schemes = case schemes of [] -> []; scheme : rest -> (name, scheme, implementation) : primitive-view-tuples name implementation rest
+primitive-view-tuples name implementation schemes = map (\scheme -> (name, scheme, implementation)) schemes
 checked-schemes-authorized: BodyBindings -> List Scheme -> Bool
-checked-schemes-authorized context schemes = case schemes of [] -> True; first : rest -> checked-body-scheme-authorized context first && checked-schemes-authorized context rest
+checked-schemes-authorized context schemes = all (checked-body-scheme-authorized context) schemes
 checked-declarations-authorized: BodyBindings -> List CoreGlobal -> Bool
-checked-declarations-authorized context declarations = case declarations of [] -> True; first : rest -> checked-schemes-authorized context (global-schemes first) && checked-declarations-authorized context rest
+checked-declarations-authorized context declarations = all (\first -> checked-schemes-authorized context (global-schemes first)) declarations
 proof-declarations-backed: TotalCoreSources -> List CoreGlobal -> Bool
-proof-declarations-backed sources declarations = case declarations of
-  [] -> True
-  declaration : rest -> (case base-global declaration of
-    GlobalValue name role scheme -> if (role == "value" || role == "external") && scheme-concludes-prop scheme then
-      (case indexed-source-definition sources name of Some definition -> body-schemes-equal scheme (definition.scheme); None -> True) else True
-    other -> True) && proof-declarations-backed sources rest
+proof-declarations-backed sources declarations = all (\declaration -> case base-global declaration of
+  GlobalValue name role scheme -> if (role == "value" || role == "external") && scheme-concludes-prop scheme then
+    (case indexed-source-definition sources name of Some definition -> body-schemes-equal scheme (definition.scheme); None -> True) else True
+  other -> True) declarations
 actual-definition-compatible: BodyBindings -> Option TotalCoreSources -> CoreDefinition -> Bool
 actual-definition-compatible bodies sources definition = case sources of
   None -> False

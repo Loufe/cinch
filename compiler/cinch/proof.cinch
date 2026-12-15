@@ -19,6 +19,7 @@ import data/string (string-compare, string-to-bytes)
 import prim/machine (wrapping-i64-to-u32, wrapping-i64-to-u64, wrapping-add-u32, wrapping-mul-u64, bit-and-u64, bit-or-u64, bit-xor-u64, wrapping-shl-u64, wrapping-shr-u64, eq-u64, ne-u64)
 import relation/eq (Eq)
 import text/show (Show)
+import data/list (all, map, foldl, zip, nth)
 
 export Arithmetic, AInteger, AVariable, APlus, AMinus, ATimes, Eq_Arithmetic
 export ACall, AArgument, AArgumentsEnd
@@ -154,7 +155,7 @@ valid-proposition p = case p of
   PNegate a -> valid-proposition a
   other -> True
 valid-hypotheses: List Proposition -> Bool
-valid-hypotheses hs = case hs of [] -> True; h : rest -> valid-proposition h && valid-hypotheses rest
+valid-hypotheses hs = all valid-proposition hs
 
 -- Negation normal form. Strictness is interpreted over mathematical
 -- integers by atom-row, not rounded as if these were real inequalities.
@@ -179,7 +180,7 @@ normal-comparison positive op a b = case op of
 conjuncts: Proposition -> List Proposition
 conjuncts p = case p of PBoth a b -> conjuncts a <> conjuncts b; other -> [p]
 at: forall a. Nat -> List a -> Option a
-at index xs = case xs of [] -> None; x : rest -> if index == 0 then Some x else at (index - 1) rest
+at index xs = nth index xs
 citation-equal: Citation -> Citation -> Bool
 citation-equal a b = case (a, b) of
   (Hypothesis h c, Hypothesis k d) -> h == k && c == d
@@ -219,9 +220,9 @@ add-term key amount terms = if amount == 0 then terms else case terms of
     (if coefficient + amount == 0 then rest else (other, coefficient + amount) : rest)
     else (other, coefficient) : (add-term key amount rest)
 add-terms: List (Arithmetic, Int) -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-add-terms first second = case first of [] -> second; (key, amount) : rest -> add-terms rest (add-term key amount second)
+add-terms first second = foldl (\acc (key, amount) -> add-term key amount acc) second first
 scale-terms: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-scale-terms by terms = if by == 0 then [] else case terms of [] -> []; (key, coefficient) : rest -> (key, by * coefficient) : (scale-terms by rest)
+scale-terms by terms = if by == 0 then [] else map (\(key, coefficient) -> (key, by * coefficient)) terms
 plus-affine: Affine -> Affine -> Affine
 plus-affine a b = case (a, b) of (Affine xs x, Affine ys y) -> Affine (add-terms xs ys) (x + y)
 scale-affine: Int -> Affine -> Affine
@@ -261,9 +262,7 @@ floor-div c g = if g <= 0 then 0 else
   let r = int-rem c g in
   if r < 0 then q - 1 else q
 terms-divisible: Int -> List (Arithmetic, Int) -> Bool
-terms-divisible g terms = if g <= 1 then False else case terms of
-  [] -> True
-  (key, amount) : rest -> int-rem amount g == 0 && terms-divisible g rest
+terms-divisible g terms = if g <= 1 then False else all (\(key, amount) -> int-rem amount g == 0) terms
 lookup-derived: Nat -> Nat -> List Row -> Option Row
 lookup-derived id len derived =
   if id < len then at (len - 1 - id) derived else None
@@ -345,13 +344,9 @@ weights-gcd-acc g weights = if g == 1 then 1 else case weights of
   [] -> g
   (coefficient, reference) : rest -> weights-gcd-acc (int-gcd g coefficient) rest
 div-terms: Int -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-div-terms g terms = if g <= 1 then terms else case terms of
-  [] -> []
-  (key, amount) : rest -> (key, int-div amount g) : (div-terms g rest)
+div-terms g terms = if g <= 1 then terms else map (\(key, amount) -> (key, int-div amount g)) terms
 div-weights: Int -> List (Int, Citation) -> List (Int, Citation)
-div-weights g weights = if g <= 1 then weights else case weights of
-  [] -> []
-  (coefficient, reference) : rest -> (int-div coefficient g, reference) : (div-weights g rest)
+div-weights g weights = if g <= 1 then weights else map (\(coefficient, reference) -> (int-div coefficient g, reference)) weights
 normalize-weights: List (Int, Citation) -> List (Int, Citation)
 normalize-weights weights = let g = weights-gcd-acc 0 weights in
   if g <= 1 then weights else div-weights g weights
@@ -416,23 +411,18 @@ merge-scaled-terms x first y second = case (first, second) of
     else
       let v = x * a + y * b in if v == 0 then merge-scaled-terms x r1 y r2 else (k1, v) : (merge-scaled-terms x r1 y r2)
 scale-dir: Int -> Bool -> List (Arithmetic, Int) -> List (Arithmetic, Int)
-scale-dir g neg terms = if g <= 0 then terms else case terms of
-  [] -> []
-  (k, a) : rest -> let q = int-div a g in (k, if neg then 0 - q else q) : (scale-dir g neg rest)
+scale-dir g neg terms = if g <= 0 then terms else map (\(k, a) -> let q = int-div a g in (k, if neg then 0 - q else q)) terms
 terms-equal: List (Arithmetic, Int) -> List (Arithmetic, Int) -> Bool
-terms-equal first second = case (first, second) of
-  ([], []) -> True
-  ((k1, a1) : r1, (k2, a2) : r2) -> a1 == a2 && arithmetic-equal k1 k2 && terms-equal r1 r2
-  other -> False
+terms-equal first second = list-length first == list-length second && all (\((k1, a1), (k2, a2)) -> a1 == a2 && arithmetic-equal k1 k2) (zip first second)
 weighted-add: Int -> Citation -> List (Int, Citation) -> List (Int, Citation)
 weighted-add by reference weights = case weights of
   [] -> [(by, reference)]
   (coefficient, old) : rest -> if citation-equal reference old then (coefficient + by, old) : rest
     else (coefficient, old) : (weighted-add by reference rest)
 weighted-plus: List (Int, Citation) -> List (Int, Citation) -> List (Int, Citation)
-weighted-plus first second = case first of [] -> second; (by, reference) : rest -> weighted-plus rest (weighted-add by reference second)
+weighted-plus first second = foldl (\acc (by, reference) -> weighted-add by reference acc) second first
 weighted-scale: Int -> List (Int, Citation) -> List (Int, Citation)
-weighted-scale by weights = case weights of [] -> []; (coefficient, reference) : rest -> (by * coefficient, reference) : (weighted-scale by rest)
+weighted-scale by weights = map (\(coefficient, reference) -> (by * coefficient, reference)) weights
 coefficient: Arithmetic -> List (Arithmetic, Int) -> Int
 coefficient key terms = case terms of [] -> 0; (other, amount) : rest -> if arithmetic-equal key other then amount else coefficient key rest
 row-coefficient: Arithmetic -> SearchRow -> Int
@@ -621,10 +611,7 @@ idir-hash: List (Int, Int) -> U64
 idir-hash xs = idir-hash-acc xs 14695981039346656037
 
 idir-eq: List (Int, Int) -> List (Int, Int) -> Bool
-idir-eq a b = case (a, b) of
-  ([], []) -> True
-  ((v1, c1) : r1, (v2, c2) : r2) -> v1 == v2 && c1 == c2 && idir-eq r1 r2
-  other -> False
+idir-eq a b = list-length a == list-length b && all (\((v1, c1), (v2, c2)) -> v1 == v2 && c1 == c2) (zip a b)
 
 data PVarTab = {
   pvt-next: Int,
@@ -698,9 +685,7 @@ iterms-gcd: List (Int, Int) -> Int
 iterms-gcd terms = iterms-gcd-acc 0 terms
 
 idiv-iterms: Int -> List (Int, Int) -> List (Int, Int)
-idiv-iterms g terms = if g <= 1 then terms else case terms of
-  [] -> []
-  (v, a) : rest -> (v, int-div a g) : (idiv-iterms g rest)
+idiv-iterms g terms = if g <= 1 then terms else map (\(v, a) -> (v, int-div a g)) terms
 
 iscale-idir: Int -> Bool -> List (Int, Int) -> List (Int, Int)
 iscale-idir g neg terms = if g <= 0 then terms else case terms of

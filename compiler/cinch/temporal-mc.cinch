@@ -5,12 +5,12 @@ import cinch/report (Diagnostic)
 import cinch/type/syntax (UType)
 import cinch/type/pretty (display-type-text)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, map, reverse, sort-by)
+import data/list (all, any, filter, filter-map, find, foldl, list-length, map, reverse, sort-by)
 import data/machine
-import data/option (Option, None, Some)
+import data/option (Option, None, Some, map-option)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/result (Result, Ok, Err)
-import data/string (string-compare)
+import data/string (string-compare, string-join)
 import text/lex (Span)
 import text/show (int-to-string, nat-to-string)
 import cinch/temporal-mc/types (CheckedMachineContract, CheckedMachineInput, CheckedRefinesInput, ExploredMachine, ExploredMeta)
@@ -27,9 +27,7 @@ import cinch/temporal-mc/eval (render-mc-value, render-mc-value-with, state-reco
 export check-temporal-machines, check-temporal-machines-strict, inspect-temporal-machines
 
 count-str-mc: String -> List String -> Nat -> Nat
-count-str-mc wanted xs acc = case xs of
-  Nil -> acc
-  Cons x rest -> count-str-mc wanted rest (if same wanted x then acc + 1 else acc)
+count-str-mc wanted xs acc = foldl (\a x -> if same wanted x then a + 1 else a) acc xs
 
 decode-fair-list: List String -> (List String, List String)
 decode-fair-list xs = decode-fair-loop xs xs Nil Nil Nil
@@ -47,9 +45,7 @@ decode-fair-loop all cur seen plain each = case cur of
       else decode-fair-loop all rest seen2 (Cons x plain) (Cons x each)
 
 ready-action-syms: List ReadyAction -> List String
-ready-action-syms actions = case actions of
-  Nil -> Nil
-  Cons (MkReadyAction sym _ _ _ _ _) rest -> Cons sym (ready-action-syms rest)
+ready-action-syms actions = map (\(MkReadyAction sym _ _ _ _ _) -> sym) actions
 
 validate-fair-list: Span -> String -> String -> List String -> List String -> Result Diagnostic Unit
 validate-fair-list sp mname clause-name listed action-syms = case listed of
@@ -209,10 +205,7 @@ collect-field-diffs rfields names f1 f2 = case (names, f1, f2) of
   other -> Nil
 
 join-comma-strs: List String -> String
-join-comma-strs xs = case xs of
-  Nil -> ""
-  [x] -> x
-  Cons x rest -> cat [x, ", ", join-comma-strs rest]
+join-comma-strs xs = string-join xs ", "
 
 -- ------------------------------------------------------------------ predicate evaluation over all states
 
@@ -369,12 +362,7 @@ enqueue-allowed edges allowed seen q-back = case edges of
     else enqueue-allowed rest allowed seen q-back
 
 find-deadlock-in: List Nat -> HashMap Nat (List (String, String, Nat)) -> Option Nat
-find-deadlock-in nodes adj = case nodes of
-  Nil -> None
-  Cons u rest -> case hash-map-lookup u adj of
-    None -> Some u
-    Some Nil -> Some u
-    Some _ -> find-deadlock-in rest adj
+find-deadlock-in nodes adj = find (\u -> case hash-map-lookup u adj of None -> True; Some Nil -> True; Some _ -> False) nodes
 
 find-fair-scc: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat))
   -> List String -> List String -> List String -> List String -> Option (Nat, List (String, Nat))
@@ -394,13 +382,13 @@ check-sccs-fair sccs adj wf sf wfe sfe = case sccs of
     else if not (scc-satisfies-wf-each comp comp-map adj wfe) then check-sccs-fair rest adj wf sf wfe sfe
     else case scc-violated-sf comp comp-map adj sf of
       Some bad-action ->
-        let pruned = prune-action-enabled comp bad-action adj Nil in
+          let pruned = prune-action-enabled comp bad-action adj in
         let pruned-map = nat-list-to-map pruned hash-map-empty in
         let subs = tarjan-sccs pruned pruned-map adj in
         check-sccs-fair (subs <> rest) adj wf sf wfe sfe
       None -> case scc-violated-sf-each comp comp-map adj sfe of
         Some (bad-sym, bad-lbl) ->
-          let pruned = prune-instance-enabled comp bad-sym bad-lbl adj Nil in
+          let pruned = prune-instance-enabled comp bad-sym bad-lbl adj in
           let pruned-map = nat-list-to-map pruned hash-map-empty in
           let subs = tarjan-sccs pruned pruned-map adj in
           check-sccs-fair (subs <> rest) adj wf sf wfe sfe
@@ -411,9 +399,7 @@ check-sccs-fair sccs adj wf sf wfe sfe = case sccs of
             Nil -> check-sccs-fair rest adj wf sf wfe sfe)
 
 nat-list-to-map: List Nat -> HashMap Nat Nat -> HashMap Nat Nat
-nat-list-to-map xs acc = case xs of
-  Nil -> acc
-  Cons x rest -> nat-list-to-map rest (hash-map-insert x 1 acc)
+nat-list-to-map xs acc = foldl (\a x -> hash-map-insert x 1 a) acc xs
 
 scc-is-nontrivial: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
 scc-is-nontrivial comp comp-map adj = case comp of
@@ -427,9 +413,7 @@ has-edge-into u comp-map adj = case hash-map-lookup u adj of
   Some es -> edges-hit-map es comp-map
 
 edges-hit-map: List (String, String, Nat) -> HashMap Nat Nat -> Bool
-edges-hit-map es comp-map = case es of
-  Nil -> False
-  Cons (_, _, w) rest -> if flag-true w comp-map then True else edges-hit-map rest comp-map
+edges-hit-map es comp-map = any (\e -> case e of (_, _, w) -> flag-true w comp-map) es
 
 action-enabled-at: Nat -> String -> HashMap Nat (List (String, String, Nat)) -> Bool
 action-enabled-at u act adj = case hash-map-lookup u adj of
@@ -437,9 +421,7 @@ action-enabled-at u act adj = case hash-map-lookup u adj of
   Some es -> edges-have-action act es
 
 edges-have-action: String -> List (String, String, Nat) -> Bool
-edges-have-action act es = case es of
-  Nil -> False
-  Cons (sym, _, _) rest -> if same sym act then True else edges-have-action act rest
+edges-have-action act es = any (\e -> case e of (sym, _, _) -> same sym act) es
 
 instance-enabled-at: Nat -> String -> String -> HashMap Nat (List (String, String, Nat)) -> Bool
 instance-enabled-at u act lbl adj = case hash-map-lookup u adj of
@@ -447,59 +429,31 @@ instance-enabled-at u act lbl adj = case hash-map-lookup u adj of
   Some es -> edges-have-instance act lbl es
 
 edges-have-instance: String -> String -> List (String, String, Nat) -> Bool
-edges-have-instance act lbl es = case es of
-  Nil -> False
-  Cons (sym, l, _) rest -> if same sym act && same l lbl then True else edges-have-instance act lbl rest
+edges-have-instance act lbl es = any (\e -> case e of (sym, l, _) -> same sym act && same l lbl) es
 
 action-taken-in-scc: String -> List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
-action-taken-in-scc act comp comp-map adj = case comp of
-  Nil -> False
-  Cons u rest ->
-    let taken-here = (case hash-map-lookup u adj of
-          None -> False
-          Some es -> edges-have-action-in act es comp-map) in
-    if taken-here then True else action-taken-in-scc act rest comp-map adj
+action-taken-in-scc act comp comp-map adj = any (\u -> case hash-map-lookup u adj of None -> False; Some es -> edges-have-action-in act es comp-map) comp
 
 edges-have-action-in: String -> List (String, String, Nat) -> HashMap Nat Nat -> Bool
-edges-have-action-in act es comp-map = case es of
-  Nil -> False
-  Cons (sym, _, w) rest -> if same sym act && flag-true w comp-map then True else edges-have-action-in act rest comp-map
+edges-have-action-in act es comp-map = any (\e -> case e of (sym, _, w) -> same sym act && flag-true w comp-map) es
 
 instance-taken-in-scc: String -> String -> List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
-instance-taken-in-scc act lbl comp comp-map adj = case comp of
-  Nil -> False
-  Cons u rest ->
-    let taken-here = (case hash-map-lookup u adj of
-          None -> False
-          Some es -> edges-have-instance-in act lbl es comp-map) in
-    if taken-here then True else instance-taken-in-scc act lbl rest comp-map adj
+instance-taken-in-scc act lbl comp comp-map adj = any (\u -> case hash-map-lookup u adj of None -> False; Some es -> edges-have-instance-in act lbl es comp-map) comp
 
 edges-have-instance-in: String -> String -> List (String, String, Nat) -> HashMap Nat Nat -> Bool
-edges-have-instance-in act lbl es comp-map = case es of
-  Nil -> False
-  Cons (sym, l, w) rest -> if same sym act && same l lbl && flag-true w comp-map then True else edges-have-instance-in act lbl rest comp-map
+edges-have-instance-in act lbl es comp-map = any (\e -> case e of (sym, l, w) -> same sym act && same l lbl && flag-true w comp-map) es
 
 all-states-enable: String -> List Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
-all-states-enable act comp adj = case comp of
-  Nil -> True
-  Cons u rest -> if action-enabled-at u act adj then all-states-enable act rest adj else False
+all-states-enable act comp adj = all (\u -> action-enabled-at u act adj) comp
 
 any-state-enables: String -> List Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
-any-state-enables act comp adj = case comp of
-  Nil -> False
-  Cons u rest -> if action-enabled-at u act adj then True else any-state-enables act rest adj
+any-state-enables act comp adj = any (\u -> action-enabled-at u act adj) comp
 
 all-states-enable-inst: String -> String -> List Nat -> HashMap Nat (List (String, String, Nat)) -> Bool
-all-states-enable-inst act lbl comp adj = case comp of
-  Nil -> True
-  Cons u rest -> if instance-enabled-at u act lbl adj then all-states-enable-inst act lbl rest adj else False
+all-states-enable-inst act lbl comp adj = all (\u -> instance-enabled-at u act lbl adj) comp
 
 scc-satisfies-wf: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Bool
-scc-satisfies-wf comp comp-map adj wf = case wf of
-  Nil -> True
-  Cons act rest ->
-    let ok = if all-states-enable act comp adj then action-taken-in-scc act comp comp-map adj else True in
-    if ok then scc-satisfies-wf comp comp-map adj rest else False
+scc-satisfies-wf comp comp-map adj wf = all (\act -> if all-states-enable act comp adj then action-taken-in-scc act comp comp-map adj else True) wf
 
 scc-satisfies-wf-each: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Bool
 scc-satisfies-wf-each comp comp-map adj wfe = case wfe of
@@ -511,21 +465,12 @@ scc-satisfies-wf-each comp comp-map adj wfe = case wfe of
       Some es -> check-wf-each-edges es comp rest comp-map adj wfe
 
 check-wf-each-edges: List (String, String, Nat) -> List Nat -> List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Bool
-check-wf-each-edges es comp rest-nodes comp-map adj wfe = case es of
-  Nil -> True
-  Cons (sym, lbl, _) more ->
-    if has-str sym wfe
-       && not (instance-taken-in-scc sym lbl comp comp-map adj)
-       && all-states-enable-inst sym lbl rest-nodes adj
-    then False
-    else check-wf-each-edges more comp rest-nodes comp-map adj wfe
+check-wf-each-edges es comp rest-nodes comp-map adj wfe = all (\e ->
+  case e of
+    (sym, lbl, _) -> not (has-str sym wfe && not (instance-taken-in-scc sym lbl comp comp-map adj) && all-states-enable-inst sym lbl rest-nodes adj)) es
 
 scc-violated-sf: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Option String
-scc-violated-sf comp comp-map adj sf = case sf of
-  Nil -> None
-  Cons act rest ->
-    if any-state-enables act comp adj && not (action-taken-in-scc act comp comp-map adj) then Some act
-    else scc-violated-sf comp comp-map adj rest
+scc-violated-sf comp comp-map adj sf = find (\act -> any-state-enables act comp adj && not (action-taken-in-scc act comp comp-map adj)) sf
 
 scc-violated-sf-each: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Option (String, String)
 scc-violated-sf-each comp comp-map adj sfe = case sfe of
@@ -542,25 +487,15 @@ find-violated-sf-each-node nodes comp comp-map adj sfe = case nodes of
       None -> find-violated-sf-each-node rest comp comp-map adj sfe
 
 find-violated-sf-each-edge: List (String, String, Nat) -> List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List String -> Option (String, String)
-find-violated-sf-each-edge es comp comp-map adj sfe = case es of
-  Nil -> None
-  Cons (sym, lbl, _) rest ->
-    if has-str sym sfe && not (instance-taken-in-scc sym lbl comp comp-map adj) then Some (sym, lbl)
-    else find-violated-sf-each-edge rest comp comp-map adj sfe
+find-violated-sf-each-edge es comp comp-map adj sfe =
+  map-option (\e -> case e of (sym, lbl, _) -> (sym, lbl))
+    (find (\e -> case e of (sym, lbl, _) -> has-str sym sfe && not (instance-taken-in-scc sym lbl comp comp-map adj)) es)
 
-prune-action-enabled: List Nat -> String -> HashMap Nat (List (String, String, Nat)) -> List Nat -> List Nat
-prune-action-enabled comp act adj acc = case comp of
-  Nil -> reverse acc
-  Cons u rest ->
-    if action-enabled-at u act adj then prune-action-enabled rest act adj acc
-    else prune-action-enabled rest act adj (Cons u acc)
+prune-action-enabled: List Nat -> String -> HashMap Nat (List (String, String, Nat)) -> List Nat
+prune-action-enabled comp act adj = filter (\u -> not (action-enabled-at u act adj)) comp
 
-prune-instance-enabled: List Nat -> String -> String -> HashMap Nat (List (String, String, Nat)) -> List Nat -> List Nat
-prune-instance-enabled comp act lbl adj acc = case comp of
-  Nil -> reverse acc
-  Cons u rest ->
-    if instance-enabled-at u act lbl adj then prune-instance-enabled rest act lbl adj acc
-    else prune-instance-enabled rest act lbl adj (Cons u acc)
+prune-instance-enabled: List Nat -> String -> String -> HashMap Nat (List (String, String, Nat)) -> List Nat
+prune-instance-enabled comp act lbl adj = filter (\u -> not (instance-enabled-at u act lbl adj)) comp
 
 -- Find a short non-empty cycle from `entry` back to `entry` inside `comp-map`.
 extract-scc-cycle: Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> List (String, Nat)
@@ -681,18 +616,10 @@ find-first-false-in idx total allowed m =
   else find-first-false-in (idx + 1) total allowed m
 
 find-deadlock-in-env: List Nat -> HashMap Nat Nat -> HashMap Nat (List (String, String, Nat)) -> Option Nat
-find-deadlock-in-env nodes env-ok adj = case nodes of
-  Nil -> None
-  Cons u rest ->
-    if not (flag-true u env-ok) then find-deadlock-in-env rest env-ok adj
-    else case hash-map-lookup u adj of
-      None -> Some u
-      Some es -> if has-edge-into u env-ok adj then find-deadlock-in-env rest env-ok adj else Some u
+find-deadlock-in-env nodes env-ok adj = find (\u -> flag-true u env-ok && (case hash-map-lookup u adj of None -> True; Some es -> not (has-edge-into u env-ok adj))) nodes
 
 machine-fair-rows: String -> List String -> List String
-machine-fair-rows tag xs = case xs of
-  Nil -> Nil
-  Cons x rest -> Cons (cat [tag, short-ident x]) (machine-fair-rows tag rest)
+machine-fair-rows tag xs = map (\x -> cat [tag, short-ident x]) xs
 
 check-machine-contract: McContext -> ExploredMachine -> CheckedMachineContract -> Result Diagnostic McVerdictRow
 check-machine-contract ctx explored-machine mc-contract = case (explored-machine, mc-contract) of
@@ -803,11 +730,9 @@ find-stability-violation-in idx total env-reach q-in-env qmap adj =
       None -> find-stability-violation-in (idx + 1) total env-reach q-in-env qmap adj
 
 find-edge-to-false-in: Nat -> List (String, String, Nat) -> HashMap Nat Nat -> HashMap Nat Nat -> Option (Nat, String, Nat)
-find-edge-to-false-in src es env-reach qmap = case es of
-  Nil -> None
-  Cons (_, lbl, dst) rest ->
-    if flag-true dst env-reach && flag-false dst qmap then Some (src, lbl, dst)
-    else find-edge-to-false-in src rest env-reach qmap
+find-edge-to-false-in src es env-reach qmap =
+  map-option (\e -> case e of (_, lbl, dst) -> (src, lbl, dst))
+    (find (\e -> case e of (_, lbl, dst) -> flag-true dst env-reach && flag-false dst qmap) es)
 
 #[diverges]
 find-first-false: Nat -> Nat -> HashMap Nat Nat -> Option Nat
@@ -838,11 +763,9 @@ find-stability-violation idx total qmap adj =
       None -> find-stability-violation (idx + 1) total qmap adj
 
 find-edge-to-false: Nat -> List (String, String, Nat) -> HashMap Nat Nat -> Option (Nat, String, Nat)
-find-edge-to-false src es qmap = case es of
-  Nil -> None
-  Cons (_, lbl, dst) rest ->
-    if flag-false dst qmap then Some (src, lbl, dst)
-    else find-edge-to-false src rest qmap
+find-edge-to-false src es qmap =
+  map-option (\e -> case e of (_, lbl, dst) -> (src, lbl, dst))
+    (find (\e -> case e of (_, lbl, dst) -> flag-false dst qmap) es)
 
 -- ------------------------------------------------------------------ stuttering refinement verification
 
@@ -980,18 +903,14 @@ check-temporal-machines-strict fail-on-capped ctx machines contracts refinements
     (explored, explored-list, exp-errs) ->
       let (c-rows, c-errs) = check-all-machine-contracts ctx explored contracts Nil Nil in
       let (r-rows, r-errs) = check-all-refines ctx explored refinements Nil Nil in
-      let cap-errs = if fail-on-capped then collect-capped-diagnostics explored-list Nil else Nil in
+      let cap-errs = if fail-on-capped then collect-capped-diagnostics explored-list else Nil in
       MkMcOutcome (c-rows <> r-rows) (exp-errs <> c-errs <> r-errs <> cap-errs)
 
-collect-capped-diagnostics: List ExploredMachine -> List Diagnostic -> List Diagnostic
-collect-capped-diagnostics ms acc = case ms of
-  Nil -> reverse acc
-  Cons em rest -> case em of
-    MkExploredMachine sp mname _ limit nstates _ capped _ _ _ _ _ _ _ _ _ _ _ _ ->
-      if capped then
-        let msg = cat ["machine `", short-ident mname, "` hit state exploration cap (`max_states = ", nat-to-string limit, "`, explored ", nat-to-string nstates, " states); raise `max_states` or remove `--model-fail-on-capped`"] in
-        collect-capped-diagnostics rest (Cons (mc-diag sp msg) acc)
-      else collect-capped-diagnostics rest acc
+collect-capped-diagnostics: List ExploredMachine -> List Diagnostic
+collect-capped-diagnostics ms = filter-map (\em -> case em of
+  MkExploredMachine sp mname _ limit nstates _ capped _ _ _ _ _ _ _ _ _ _ _ _ ->
+    if capped then Some (mc-diag sp (cat ["machine `", short-ident mname, "` hit state exploration cap (`max_states = ", nat-to-string limit, "`, explored ", nat-to-string nstates, " states); raise `max_states` or remove `--model-fail-on-capped`"]))
+    else None) ms
 
 explore-all-machines: Bool -> McContext -> List CheckedMachineInput -> HashMap String ExploredMachine -> List ExploredMachine -> List Diagnostic -> (HashMap String ExploredMachine, List ExploredMachine, List Diagnostic)
 explore-all-machines inspecting ctx machines acc list-acc errs = case machines of

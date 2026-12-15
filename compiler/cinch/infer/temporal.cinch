@@ -51,7 +51,7 @@ import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-primitive-implementation, checked-scheme, conditional-role)
 import cinch/elaboration (core-value-identity)
 import cinch/elaboration (guarded-members)
-import data/list (elem)
+import data/list (any, elem, filter-map, find, foldl, map)
 
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (primitive-type)
@@ -533,13 +533,13 @@ finish-binding st b = case b of
   MkSimpLemma name is-simp sc -> b
   MkForeignExport name plan -> b
 finish-bindings: Store -> List CheckedBinding -> List CheckedBinding
-finish-bindings st env = case env of [] -> []; (MkBodyContext context names index cache) : rest -> finish-bindings st rest; b : rest -> (finish-binding st b) : (finish-bindings st rest)
+finish-bindings st env = filter-map (\item -> case item of
+  MkBodyContext context names index cache -> None
+  other -> Some (finish-binding st other)) env
 -- Retain the actual checked canonical payload, including every dispatch
 -- variant and dependency. Selection metadata is not an implementation.
 global-bindings: Store -> List CheckedBinding -> GlobalDeclarations -> GlobalDeclarations
-global-bindings st bindings globals = case bindings of
-  [] -> globals
-  binding : rest -> global-bindings st rest (case binding of
+global-bindings st bindings globals = foldl (\globals binding -> case binding of
     MkBodyBinding binding -> insert-global-declaration (GlobalBody (GlobalValue (binding-name binding) (binding-role binding) (binding-scheme binding)) binding) globals
     MkProofDefinition definition -> insert-global-declaration (GlobalValue (definition.name) "value" (definition.scheme)) globals
     MkCheckedBinding name sc role -> if role == "closed-proof" then globals else insert-global-declaration (GlobalValue name role (map-scheme-types (normalize st) sc)) globals
@@ -550,24 +550,20 @@ global-bindings st bindings globals = case bindings of
       let scheme = map-scheme-types (normalize st) sc in
       insert-global-declaration (case guarded of Some binding -> GlobalGuardedBody (GlobalValue name (conditional-role origin) scheme) binding; None -> GlobalValue name (conditional-role origin) scheme) globals
     MkIntrinsicBinding name sc symbol -> insert-global-declaration (GlobalPrimitive symbol "intrinsic" (map-scheme-types (normalize st) sc) (RuntimePrimitive ("runtime:" <> symbol))) globals
-    other -> globals)
+    other -> globals) globals bindings
 field-globals: List CoreDictionaryField -> GlobalDeclarations -> GlobalDeclarations
-field-globals fields globals = case fields of
-  [] -> globals
-  field : rest -> let definition = field.field-definition in
-    field-globals rest (insert-global-declaration (GlobalValue (definition.name) "instance-method" (definition.scheme)) globals)
+field-globals fields globals = foldl (\globals field -> let definition = field.field-definition in
+    insert-global-declaration (GlobalValue (definition.name) "instance-method" (definition.scheme)) globals) globals fields
 instance-globals: List CoreInstance -> GlobalDeclarations -> GlobalDeclarations
-instance-globals instances globals = case instances of [] -> globals; dictionary : rest -> instance-globals rest (field-globals (dictionary.fields) globals)
+instance-globals instances globals = foldl (\globals dictionary -> field-globals ((dictionary: CoreInstance).fields) globals) globals instances
 check-core-batch: TypingContext -> List CoreDefinition -> List (Option (Span, String)) -> List (Option (Span, String))
 check-core-batch globals definitions backwards = case definitions of
   [] -> reverse backwards
   d : rest -> check-core-batch globals rest ((checked-definition-error globals d) : backwards)
 apply-core-errors: List (Option (Span, String)) -> Store -> Store
-apply-core-errors results st = case results of
-  [] -> st
-  entry : rest -> apply-core-errors rest (case entry of
-    Some (sp, message) -> add-error sp message st
-    None -> st)
+apply-core-errors results st = foldl (\st entry -> case entry of
+  Some (sp, message) -> add-error sp message st
+  None -> st) st results
 check-core-closed: TypingContext -> List CoreDefinition -> Store -> Store
 check-core-closed globals definitions st = check-core-closed-tuned default-tuning globals definitions st
 check-core-closed-tuned: CompileTuning -> TypingContext -> List CoreDefinition -> Store -> Store
@@ -582,9 +578,9 @@ check-core-closed-tuned tuning globals definitions st =
     let batches = parMap (\batch -> check-core-batch globals batch []) chunks in
     apply-core-errors (flatten-lists batches) with-capture
 check-field-globals: TypingContext -> List CoreDictionaryField -> Store -> Store
-check-field-globals globals fields st = case fields of [] -> st; field : rest -> check-field-globals globals rest (check-core-closed globals [field.field-definition] st)
+check-field-globals globals fields st = foldl (\st field -> check-core-closed globals [field.field-definition] st) st fields
 check-instance-globals: TypingContext -> List CoreInstance -> Store -> Store
-check-instance-globals globals instances st = case instances of [] -> st; dictionary : rest -> check-instance-globals globals rest (check-field-globals globals (dictionary.fields) st)
+check-instance-globals globals instances st = foldl (\st dictionary -> check-field-globals globals ((dictionary: CoreInstance).fields) st) st instances
 -- | Register only proof-bearing data owners, leaving unrelated unused refinement and class elaboration unchanged.
 data UsageRows = {
   memo: HashMap String (List (Json, Result String Unit)),
@@ -698,7 +694,7 @@ nominal-runtime-data rows kinds datas st = case rows of
     other -> nominal-runtime-data rest kinds datas st)
   other -> (datas, st)
 runtime-data-present: String -> List CoreData -> Bool
-runtime-data-present name datas = case datas of [] -> False; first : rest -> name == core-data-name first || runtime-data-present name rest
+runtime-data-present name datas = any (\first -> name == core-data-name first) datas
 checked-nominal-data: List Decl -> TypeContext -> List CoreData -> Store -> (List CoreData, Store)
 checked-nominal-data ds kinds datas st = case ds of
   [] -> (datas, st)
@@ -1054,7 +1050,7 @@ record-shapes declarations = case declarations of
 unwrap-corec: Decl -> Decl
 unwrap-corec declaration = case declaration of DCorec sp body -> body; other -> declaration
 unwrap-corec-declarations: List Decl -> List Decl
-unwrap-corec-declarations ds = case ds of [] -> []; declaration : rest -> (unwrap-corec declaration) : (unwrap-corec-declarations rest)
+unwrap-corec-declarations ds = map unwrap-corec ds
 codata-present: List Decl -> Bool
 codata-present ds = case ds of
   [] -> False
@@ -1096,9 +1092,9 @@ record-result sp name params = case params of
   [] -> TName sp name
   other -> TApp sp (TName sp name) (type-arg-spine sp (record-parameter-types params))
 record-parameter-types: List TypeParam -> List TypeExpr
-record-parameter-types params = case params of [] -> []; param : rest -> (TName (param.span) (param.name)) : (record-parameter-types rest)
+record-parameter-types params = map (\param -> TName ((param: TypeParam).span) ((param: TypeParam).name)) params
 record-constructor: Span -> List (String, TypeExpr) -> TypeExpr -> TypeExpr
-record-constructor sp fields result = case fields of [] -> result; (name, ty) : rest -> TFun sp ty (record-constructor sp rest result)
+record-constructor sp fields result = foldr (\(name, ty) acc -> TFun sp ty acc) result fields
 has-record-evidence: List (String, TypeExpr) -> Bool
 has-record-evidence fields = case fields of
   [] -> False
@@ -1137,14 +1133,14 @@ record-clauses all clauses = case clauses of
   [] -> []
   (patterns, body) : rest -> (record-patterns all patterns, record-expression all body) : (record-clauses all rest)
 record-patterns: HashMap String RecordShape -> List Pat -> List Pat
-record-patterns all patterns = case patterns of [] -> []; first : rest -> (record-pattern all first) : (record-patterns all rest)
+record-patterns all patterns = map (record-pattern all) patterns
 record-pattern-fields: Pat -> Option (List (String, Pat))
 record-pattern-fields fields = case fields of
   PArgsEnd sp -> Some []
   PRecordField sp name value rest -> (case record-pattern-fields rest of Some more -> Some ((name, value) : more); None -> None)
   other -> None
 record-pattern-labels: List (String, Pat) -> List String
-record-pattern-labels fields = case fields of [] -> []; (name, value) : rest -> name : (record-pattern-labels rest)
+record-pattern-labels fields = map (\(name, value) -> name) fields
 record-field-pattern: Span -> String -> List (String, Pat) -> Pat
 record-field-pattern sp label fields = case fields of
   [] -> PUnmodeled sp "missing record pattern field"
@@ -1329,7 +1325,7 @@ conditional-heads env seen = case env of
       None -> (name, mono head) : (conditional-heads rest (hash-map-insert dictionary True seen)))
   other : rest -> conditional-heads rest seen
 conditional-member: Nat -> List CoreClassMethod -> Option CoreClassMethod
-conditional-member slot methods = case methods of [] -> None; member : rest -> if slot == class-method-slot member then Some member else conditional-member slot rest
+conditional-member slot methods = find (\member -> slot == class-method-slot member) methods
 register-conditional-methods: ImportedClasses -> List (String, Kind) -> TypeContext -> Span -> String -> Json -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 register-conditional-methods descriptions classes kinds sp dictionary methods env st = case methods of
   JArr row rest -> let checked = field "checked" row in

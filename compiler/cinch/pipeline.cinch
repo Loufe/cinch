@@ -39,7 +39,8 @@ import effect/process (process-run, command)
 import cinch/document
 import data/bytes (bytes-compare, bytes-len)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (map, reverse)
+import data/list (map, reverse, all, any, filter, zip, filter-map, lookup, foldl)
+import data/option (from-option)
 import data/int (int-from-i64)
 import data/machine (div-u64, eq-u64, saturating-sub-u64, wrapping-u64-to-i64)
 import data/nat (nat-to-int, checked-nat-from-i64)
@@ -276,9 +277,7 @@ complete-build-interfaces: List LoadedInterface -> List (String, Json) -> List (
 complete-build-interfaces interfaces rows =
   complete-build-interfaces-hashed interfaces (map object-package-row rows)
 overlay-build-interface-names: List (String, Json) -> HashMap String Unit -> HashMap String Unit
-overlay-build-interface-names rows names = case rows of
-  [] -> names
-  (name, doc) : rest -> overlay-build-interface-names rest (hash-map-insert name () names)
+overlay-build-interface-names rows names = foldl (\acc (name, doc) -> hash-map-insert name () acc) names rows
 emit-target-program: TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (List Diagnostic) String
 emit-target-program profile inlining debug reclaim checked provider =
   emit-target-program-tuned default-tuning profile inlining debug reclaim checked provider
@@ -345,9 +344,7 @@ object-package-closure rows private public refs = case rows of
   JArrEnd -> Ok (reverse public, object-refs refs JArrEnd)
   other -> Err "invalid packed object closure"
 object-refs: List Json -> Json -> Json
-object-refs refs ordered = case refs of
-  [] -> ordered
-  row : rest -> object-refs rest (JArr row ordered)
+object-refs refs ordered = foldl (\acc row -> JArr row acc) ordered refs
 object-interface-hashes: Json -> HashMap String String -> HashMap String String
 object-interface-hashes rows hashes = case rows of
   JArr row rest -> (case (object-field "module" row, object-field "iface_hash" row) of
@@ -950,12 +947,7 @@ bench-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest
                 run-checked-bench-harness bench-tuning cfg inlining debug reclaim profile None None runtime ir executable object-copy src checked
 
 verify-codegen-monomorphic: List Quant -> Bool
-verify-codegen-monomorphic params = case params of
-  [] -> True
-  q : rest -> case q.kind of
-    KType -> False
-    KFun _ _ -> False
-    other -> verify-codegen-monomorphic rest
+verify-codegen-monomorphic params = all (\q -> case (q: Quant).kind of KType -> False; KFun _ _ -> False; other -> True) params
 
 verify-codegen-roots: String -> List CoreDefinition -> List (String, List Nat, String)
 verify-codegen-roots prefix defs = case defs of
@@ -971,9 +963,7 @@ verify-codegen-reports-failed reports = case reports of
   [] -> True
   other -> not (verify-codegen-all-verified reports)
 verify-codegen-all-verified: List TvReport -> Bool
-verify-codegen-all-verified reports = case reports of
-  [] -> True
-  report : rest -> tv-report-status report == "verified" && verify-codegen-all-verified rest
+verify-codegen-all-verified reports = all (\report -> tv-report-status report == "verified") reports
 
 run-verify-codegen-checked: forall r. CompileTuning -> TargetProfile -> Option RuntimeObject -> Option SelectedRuntimeArtifact -> String -> Option String -> CheckedProgram -> [IO r] Int
 run-verify-codegen-checked tuning profile provider runtime-artifact module-name llvm-opt checked =
@@ -1094,34 +1084,21 @@ resolve-mutate-runtime explicit = case explicit of
     ]
 
 collect-surviving-mutants: List GeneratedMutant -> List MutantVerdict -> List GeneratedMutant
-collect-surviving-mutants ms vs = case (ms, vs) of
-  (m : mrest, v : vrest) ->
-    let more = collect-surviving-mutants mrest vrest in
-    if verdict-status v == "survived" then m : more else more
-  other -> []
+collect-surviving-mutants ms vs = filter-map (\(m, v) -> if verdict-status v == "survived" then Some m else None) (zip ms vs)
 
 mutation-test-declared: List Module -> Bool
-mutation-test-declared modules = case modules of
-  [] -> False
-  unit : rest -> mutation-decls-have-test (module-decls unit) || mutation-test-declared rest
+mutation-test-declared modules = any (\unit -> mutation-decls-have-test (module-decls unit)) modules
 
 mutation-decls-have-test: List Decl -> Bool
-mutation-decls-have-test decls = case decls of
-  [] -> False
-  DTestAttr _ _ _ : _ -> True
-  _ : rest -> mutation-decls-have-test rest
+mutation-decls-have-test decls = any (\d -> case d of DTestAttr _ _ _ -> True; other -> False) decls
 
 mutation-main-test: List Decl -> List Decl
-mutation-main-test decls = case decls of
-  [] -> []
-  DFun span "main" clauses : rest ->
-    DTestAttr span "main" (Ok (MkTestSpec TestCaseKind False None False None None None False [])) : decls
-  decl : rest -> decl : mutation-main-test rest
+mutation-main-test decls = map (\decl -> case decl of
+  DFun span "main" clauses -> DTestAttr span "main" (Ok (MkTestSpec TestCaseKind False None False None None None False []))
+  other -> other) decls
 
 mutation-test-modules: List Module -> List Module
-mutation-test-modules modules = case modules of
-  [] -> []
-  unit : rest -> Module unit.span unit.name (decl-spine unit.span (mutation-main-test (module-decls unit))) : mutation-test-modules rest
+mutation-test-modules modules = map (\unit -> Module (unit: Module).span unit.name (decl-spine unit.span (mutation-main-test (module-decls unit)))) modules
 
 ensure-mutation-tests: Program -> Program
 ensure-mutation-tests program =
@@ -1129,23 +1106,16 @@ ensure-mutation-tests program =
   else Program program.span (mutation-test-modules program.modules)
 
 mutation-unresolved: List MutantVerdict -> Nat
-mutation-unresolved verdicts = case verdicts of
-  [] -> 0
-  verdict : rest ->
-    (if verdict-status verdict == "killed" || verdict-status verdict == "equivalent" then 0 else 1) + mutation-unresolved rest
+mutation-unresolved verdicts = list-length (filter (\verdict -> not (verdict-status verdict == "killed" || verdict-status verdict == "equivalent")) verdicts)
 
 mutation-result-status: Nat -> List (Nat, String) -> String
-mutation-result-status ident results = case results of
-  [] -> "error"
-  (actual, status) : rest -> if ident == actual then status else mutation-result-status ident rest
+mutation-result-status ident results = from-option "error" (lookup ident results)
 
 apply-mutation-results: List MutantVerdict -> List (Nat, String) -> List MutantVerdict
-apply-mutation-results verdicts results = case verdicts of
-  [] -> []
-  verdict : rest ->
+apply-mutation-results verdicts results = map (\verdict ->
     let status = if verdict-status verdict == "survived" then mutation-result-status (verdict-id verdict) results else verdict-status verdict in
     MkMutantVerdict (verdict-id verdict) (verdict-module verdict) (verdict-fn verdict) (verdict-mutator verdict) (verdict-desc verdict) status (if status == "timed_out" then "runtime mutation deadline exceeded" else verdict-detail verdict)
-    : apply-mutation-results rest results
+  ) verdicts
 
 cleanup-mutation-files: forall r. String -> String -> Int -> [IO r] Int
 cleanup-mutation-files ir executable status =
@@ -1175,17 +1145,13 @@ run-mutation-artifact executable tests verdicts json-out =
                   if mutation-unresolved final-verdicts == 0 then 0 else 1
 
 filter-surviving-verdicts: List MutantVerdict -> List MutantVerdict
-filter-surviving-verdicts verdicts = case verdicts of
-  [] -> []
-  verdict : rest -> if verdict-status verdict == "survived" then verdict : filter-surviving-verdicts rest else filter-surviving-verdicts rest
+filter-surviving-verdicts verdicts = filter (\verdict -> verdict-status verdict == "survived") verdicts
 
 initial-verdicts-for-mutants: Bool -> Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> List GeneratedMutant -> List MutantVerdict
-initial-verdicts-for-mutants mode-verify bare-prog check-raw ms = case ms of
-  [] -> []
-  m : rest ->
-    let v = if mode-verify then check-one-mutant-verify bare-prog check-raw m
-            else MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "survived" "" in
-    v : initial-verdicts-for-mutants mode-verify bare-prog check-raw rest
+initial-verdicts-for-mutants mode-verify bare-prog check-raw ms = map (\m ->
+    if mode-verify then check-one-mutant-verify bare-prog check-raw m
+    else MkMutantVerdict (mutant-id m) (mutant-module m) (mutant-fn m) (mutant-mutator m) (mutant-desc m) "survived" ""
+  ) ms
 
 run-mutate-parsed: forall r. CompileTuning -> TargetProfile -> Option RuntimeObject -> Option String -> Bool -> Bool -> Option String -> List String -> Bool -> Option String -> Option String -> Bytes -> Program -> (Program -> Result (List Diagnostic) CheckedProgram) -> [IO r] Int
 run-mutate-parsed tuning profile provider-opt library-opt mode-verify mode-tests fn-filter cli-mutators json-out runtime-opt clang-opt src view check-raw =

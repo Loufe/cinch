@@ -27,6 +27,8 @@ import cinch/index (IndexTerm, IBound)
 import text/lex (Span)
 import text/show (int-to-string)
 import data/nat (nat-to-int)
+import data/list (all, any, concat-map, elem, find, foldr, lookup, map)
+import data/option (is-some)
 import algebra/semigroup
 
 export CoreClass, CoreClassMethod, MkCoreClassMethod, MkCoreEquationMethod
@@ -70,7 +72,7 @@ data CoreInstance = {
   fields: List CoreDictionaryField,
 }
 signature-kind: String -> List (String, Kind) -> Option Kind
-signature-kind name kinds = case kinds of [] -> None; (key, kind) : rest -> if key == name then Some kind else signature-kind name rest
+signature-kind name kinds = lookup name kinds
 kind-result-type: Kind -> Bool
 kind-result-type kind = case kind of KFun a b -> kind-result-type b; KType -> True; other -> False
 signature-kinds-closed: List (String, Kind) -> List String -> Bool
@@ -84,9 +86,9 @@ signature-goal kinds ty = valid-type ty && kind-equal (type-kind ty) KType && (c
   Some (name, actual) -> (case signature-kind name kinds of Some expected -> kind-equal actual expected; None -> False)
   None -> False)
 signature-requirements: List (String, Kind) -> List Requirement -> Bool
-signature-requirements kinds requirements = case requirements of [] -> True; r : rest -> signature-goal kinds (r.ty) && signature-requirements kinds rest
+signature-requirements kinds requirements = all (\r -> signature-goal kinds ((r: Requirement).ty)) requirements
 method-signatures-known: List (String, Kind) -> List CoreClassMethod -> Bool
-method-signatures-known kinds methods = case methods of [] -> True; member : rest -> signature-requirements kinds (scheme-requirements (class-method-scheme member)) && method-signatures-known kinds rest
+method-signatures-known kinds methods = all (\member -> signature-requirements kinds (scheme-requirements (class-method-scheme member))) methods
 descriptions-known: List (String, Kind) -> List String -> List CoreClass -> Bool
 descriptions-known kinds seen descriptions = case descriptions of
   [] -> True
@@ -139,17 +141,17 @@ class-method-equation member = case member of
   MkCoreClassMethod s name slot sc -> None
   MkCoreEquationMethod s name slot sc symbol equation -> Some (symbol, equation)
 field-at: Nat -> List CoreDictionaryField -> Option CoreDictionaryField
-field-at slot fields = case fields of [] -> None; first : rest -> if first.field-slot == slot then Some first else field-at slot rest
+field-at slot fields = find (\first -> first.field-slot == slot) fields
 has-name: String -> List String -> Bool
-has-name name names = case names of [] -> False; key : rest -> key == name || has-name name rest
+has-name name names = elem name names
 has-id: Nat -> List Nat -> Bool
-has-id id ids = case ids of [] -> False; key : rest -> id == key || has-id id rest
+has-id id ids = elem id ids
 equal-type: UType -> UType -> Bool
 equal-type a b = case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "dictionary contract")) of [] -> True; other -> False
 declaration-kind: List Quant -> Kind
 declaration-kind qs = case qs of [] -> KType; q : rest -> KFun (q.kind) (declaration-kind rest)
 find-class: String -> List CoreClass -> Option CoreClass
-find-class name descriptions = case descriptions of [] -> None; d : rest -> if name == d.name then Some d else find-class name rest
+find-class name descriptions = find (\d -> name == d.name) descriptions
 application: String -> Kind -> UType -> Option (List UType)
 application name kind ty = case ty of
   UCon symbol actual -> if symbol == name && kind-equal kind actual then Some [] else None
@@ -167,7 +169,7 @@ argument-kinds qs args = case (qs, args) of
 bound-id: UType -> Option Nat
 bound-id ty = case ty of UBound id name kind -> Some id; UIndex carrier (IBound id name) -> Some id; other -> None
 quantifier: Nat -> List Quant -> Option Quant
-quantifier id qs = case qs of [] -> None; q : rest -> if id == q.id then Some q else quantifier id rest
+quantifier id qs = find (\q -> id == q.id) qs
 class-bindings: List Quant -> List Quant -> List UType -> List UType -> List Nat -> Option (List (Nat, UType))
 class-bindings params all formal actual seen = case (params, formal, actual) of
   ([], [], []) -> Some []
@@ -179,7 +181,7 @@ class-bindings params all formal actual seen = case (params, formal, actual) of
     None -> None
   other -> None
 parameter-types: List Quant -> List UType
-parameter-types qs = case qs of [] -> []; q : rest -> (UBound (q.id) (q.name) (q.kind)) : (parameter-types rest)
+parameter-types qs = map (\q -> UBound ((q: Quant).id) (q.name) (q.kind)) qs
 member-bindings: CoreClass -> CoreClassMethod -> List UType -> Option (List (Nat, UType))
 member-bindings description member actual = let sc = class-method-scheme member in case scheme-requirements sc of
   self : rest -> case application (description.name) (description.kind) (self.ty) of
@@ -227,17 +229,17 @@ scheme-equivalent-in families promoted first second = contract-scheme-closed fir
     && requirement-types-equal-in families promoted (map-requirements (substitute-bound pairs) (scheme-requirements first)) (scheme-requirements second)
   None -> False)
 pair-id: Nat -> List (Nat, UType) -> Bool
-pair-id id pairs = case pairs of [] -> False; (key, ty) : rest -> id == key || pair-id id rest
+pair-id id pairs = is-some (lookup id pairs)
 highest: List Nat -> Nat
-highest ids = case ids of [] -> 0; id : rest -> let more = highest rest in if id > more then id else more
+highest ids = foldr (\id more -> if id > more then id else more) 0 ids
 requirement-ids: List Requirement -> List Nat
-requirement-ids rs = case rs of [] -> []; r : rest -> type-all-ids (r.ty) <> requirement-ids rest
+requirement-ids rs = concat-map (\r -> type-all-ids ((r: Requirement).ty)) rs
 scheme-ids: Scheme -> List Nat
 scheme-ids sc = type-all-ids (scheme-body sc) <> requirement-ids (scheme-requirements sc) <> quantifier-ids (scheme-params sc)
 quantifier-ids: List Quant -> List Nat
-quantifier-ids qs = case qs of [] -> []; q : rest -> type-all-ids (UBound (q.id) (q.name) (q.kind)) <> quantifier-ids rest
+quantifier-ids qs = concat-map (\q -> type-all-ids (UBound ((q: Quant).id) (q.name) (q.kind))) qs
 quant-names: List Quant -> List String
-quant-names qs = case qs of [] -> []; q : rest -> (q.name) : (quant-names rest)
+quant-names qs = map (\q -> (q: Quant).name) qs
 #[diverges]
 fresh-display: String -> List String -> String
 fresh-display candidate names = if has-name candidate names then fresh-display (string-concat candidate "'") names else candidate
@@ -253,9 +255,7 @@ fresh-members qs pairs next names = case qs of
 -- This is the callable field contract. Factory context and the private
 -- self capture are added by implementation-scheme, not erased here.
 declared-member: CoreClassMethod -> List CoreClassMethod -> Bool
-declared-member member methods = case methods of
-  [] -> False
-  actual : rest -> same-method member actual || declared-member member rest
+declared-member member methods = any (\actual -> same-method member actual) methods
 specialized-method-bindings: CoreClass -> Scheme -> CoreClassMethod -> Option (Scheme, List (Nat, UType))
 specialized-method-bindings description factory member = if not (class-closed description && declared-member member (description.methods) && contract-scheme-closed factory && class-target description (scheme-body factory)) then None else
   case application (description.name) (description.kind) (scheme-body factory) of
@@ -292,7 +292,7 @@ default-annotation-bindings description factory member actual = case specialized
       None -> None)
   None -> None
 requirement-names: List Requirement -> List String
-requirement-names rs = case rs of [] -> []; r : rest -> (r.name) : (requirement-names rest)
+requirement-names rs = map (\r -> (r: Requirement).name) rs
 captured-requirements: Nat -> List String -> List Requirement -> List Requirement
 captured-requirements next hidden rs = case rs of
   [] -> []
@@ -423,9 +423,7 @@ sample-domain env dictionary self id domain binders values left right count = if
     refusal -> refusal
 
 sample-local: Nat -> List (Nat, LawValue) -> Option LawValue
-sample-local id values = case values of
-  [] -> None
-  (key, value) : rest -> if id == key then Some value else sample-local id rest
+sample-local id values = lookup id values
 
 data SampleMatch
   | SampleHit: List (Nat, LawValue) -> SampleMatch
@@ -524,9 +522,7 @@ sample-case env dictionary self locals value alternatives fuel = if fuel == 0 th
   other -> (None, fuel - 1)
 
 find-instance: String -> List CoreInstance -> Option CoreInstance
-find-instance identity instances = case instances of
-  [] -> None
-  first : rest -> if identity == first.name then Some first else find-instance identity rest
+find-instance identity instances = find (\first -> identity == first.name) instances
 
 sample-evidence: LawEnvironment -> CoreInstance -> String -> CoreEvidence -> Option CoreInstance
 sample-evidence env dictionary self evidence = case evidence of
@@ -587,9 +583,7 @@ sample-intrinsic name args = case args of
   other -> None
 
 sample-source-definition: String -> List CoreDefinition -> Option CoreDefinition
-sample-source-definition name definitions = case definitions of
-  [] -> None
-  first : rest -> if name == first.name then Some first else sample-source-definition name rest
+sample-source-definition name definitions = find (\first -> name == first.name) definitions
 
 sample-function-arrow: UType -> Bool
 sample-function-arrow ty = case ty of
