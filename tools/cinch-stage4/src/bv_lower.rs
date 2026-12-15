@@ -702,7 +702,10 @@ fn bv_ite_val(dag: &mut BvDag, cond: BvId, th: BvVal, el: BvVal) -> Option<BvVal
 }
 
 /// Inline a real shipped `CoreSlab` function body directly into `BvDag` with separate
-/// `call_depth` (max 16 nested calls) and `node_depth` (max 256 AST/Core nodes)!
+const MAX_BV_CALL_DEPTH: u32 = 4_096;
+const MAX_BV_NODE_DEPTH: u32 = 65_536;
+
+/// `call_depth` (max 4,096 nested calls) and `node_depth` (max 65,536 AST/Core nodes)!
 fn inline_core_to_bv(
     dag: &mut BvDag,
     tokens: &CpuTokenSlab,
@@ -714,9 +717,9 @@ fn inline_core_to_bv(
     arg_vals: &[BvVal],
     merkle_hash: &mut u64,
     needs_u128: &mut bool,
-    call_depth: u8,
+    call_depth: u32,
 ) -> Option<BvVal> {
-    if call_depth > 16 || fn_idx >= core.fns.len() {
+    if call_depth > MAX_BV_CALL_DEPTH || fn_idx >= core.fns.len() {
         return None;
     }
     let f = core.fns[fn_idx];
@@ -744,10 +747,14 @@ fn lower_core_node_to_bv(
     node: u32,
     merkle_hash: &mut u64,
     needs_u128: &mut bool,
-    call_depth: u8,
-    node_depth: u16,
+    call_depth: u32,
+    node_depth: u32,
 ) -> Option<BvVal> {
-    if node_depth > 256 || node == NO_CORE || (node as usize) >= core.tag.len() {
+    assert!(
+        node_depth <= MAX_BV_NODE_DEPTH,
+        "stage4 bv_lower: lower_core_node_to_bv depth exceeded {MAX_BV_NODE_DEPTH} (cyclic CoreSlab)"
+    );
+    if node == NO_CORE || (node as usize) >= core.tag.len() {
         return None;
     }
     let idx = node as usize;
@@ -803,17 +810,36 @@ fn lower_core_node_to_bv(
             Some(BvVal::Scalar(id))
         }
         CORE_LET => {
-            let v = lower_core_node_to_bv(
-                dag, tokens, hdr, core, def_to_fn, ty_env, locals, a, merkle_hash, needs_u128, call_depth, node_depth + 1,
-            )?;
-            let slot = aux as usize;
-            if slot >= locals.len() {
-                locals.resize(slot + 1, None);
+            // Flatten sequential `let` chains iteratively so deeply nested `let` blocks never blow the stack!
+            let mut cur_node = node;
+            let mut let_hops = 0usize;
+            loop {
+                let ci = cur_node as usize;
+                if cur_node == NO_CORE || ci >= core.tag.len() || core.tag[ci] != CORE_LET {
+                    return lower_core_node_to_bv(
+                        dag, tokens, hdr, core, def_to_fn, ty_env, locals, cur_node,
+                        merkle_hash, needs_u128, call_depth, node_depth + 1,
+                    );
+                }
+                assert!(
+                    let_hops < MAX_BV_NODE_DEPTH as usize,
+                    "stage4 bv_lower: CORE_LET chain exceeded {MAX_BV_NODE_DEPTH} bindings"
+                );
+                let la = core.data_a[ci];
+                let lb = core.data_b[ci];
+                let laux = core.aux[ci];
+                let v = lower_core_node_to_bv(
+                    dag, tokens, hdr, core, def_to_fn, ty_env, locals, la,
+                    merkle_hash, needs_u128, call_depth, node_depth + 1,
+                )?;
+                let slot = laux as usize;
+                if slot >= locals.len() {
+                    locals.resize(slot + 1, None);
+                }
+                locals[slot] = Some(v);
+                cur_node = lb;
+                let_hops += 1;
             }
-            locals[slot] = Some(v);
-            lower_core_node_to_bv(
-                dag, tokens, hdr, core, def_to_fn, ty_env, locals, b, merkle_hash, needs_u128, call_depth, node_depth,
-            )
         }
         CORE_IF => {
             let es = a as usize;
@@ -912,8 +938,12 @@ fn lower_core_node_to_bv(
         CORE_APP => {
             let mut spine = Vec::with_capacity(6);
             let mut cur = node;
-            let mut hops = 0;
-            while hops < 16 && (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+            let mut hops = 0usize;
+            while (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+                assert!(
+                    hops < MAX_BV_NODE_DEPTH as usize,
+                    "stage4 bv_lower: CORE_APP spine exceeded {MAX_BV_NODE_DEPTH} hops"
+                );
                 spine.push(core.data_b[cur as usize]);
                 cur = core.data_a[cur as usize];
                 hops += 1;
@@ -1016,9 +1046,13 @@ fn lower_tokens_to_bv(
     param_bindings: &[(u64, BvVal)],
     merkle_hash: &mut u64,
     needs_u128: &mut bool,
-    depth: u8,
+    depth: u32,
 ) -> Option<BvVal> {
-    if depth > 16 || s >= e || e > tokens.kind.len() {
+    assert!(
+        depth <= MAX_BV_NODE_DEPTH,
+        "stage4 bv_lower: lower_tokens_to_bv depth exceeded {MAX_BV_NODE_DEPTH}"
+    );
+    if s >= e || e > tokens.kind.len() {
         return None;
     }
     let (mut l, mut r) = (s, e);
@@ -1304,18 +1338,20 @@ pub fn lower_proof_to_bv_obligation(
                                 needs_u128 = true;
                             }
                             let vi = var_widths.len();
-                            if vi >= 24 {
-                                return None;
-                            }
+                            assert!(
+                                vi < u16::MAX as usize,
+                                "stage4 bv_lower: proof variable count exceeded u16::MAX"
+                            );
                             var_widths.push(pw);
-                            let vid = dag.push(BvNode::Var(vi as u8));
+                            let vid = dag.push(BvNode::Var(vi as u16));
                             param_bindings.push((vname, BvVal::Scalar(vid)));
                             p += 1;
                             continue;
                         } else if let Some(field_ws) = ty_env.record_fields.get(&ty_h) {
-                            if var_widths.len() + field_ws.len() > 24 {
-                                return None;
-                            }
+                            assert!(
+                                var_widths.len() + field_ws.len() <= u16::MAX as usize,
+                                "stage4 bv_lower: proof record field variables exceeded u16::MAX"
+                            );
                             let mut fvars = Vec::with_capacity(field_ws.len());
                             for &fw in field_ws {
                                 if fw == 128 {
@@ -1323,7 +1359,7 @@ pub fn lower_proof_to_bv_obligation(
                                 }
                                 let vi = var_widths.len();
                                 var_widths.push(fw);
-                                fvars.push(dag.push(BvNode::Var(vi as u8)));
+                                fvars.push(dag.push(BvNode::Var(vi as u16)));
                             }
                             param_bindings.push((vname, BvVal::Record(fvars)));
                             p += 1;

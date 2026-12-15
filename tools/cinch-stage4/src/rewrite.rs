@@ -27,7 +27,7 @@ const H_STAR: u64 = fnv1a(b"*");
 /// Compact rewrite pattern AST (stored in flat Vec inside `RewriteRule`).
 #[derive(Clone, Debug)]
 pub enum RwPat {
-    Var(u8),
+    Var(u16),
     Int(i64),
     Global(u32), // def_id
     GlobalHash(u64),
@@ -156,7 +156,11 @@ fn parse_rw_pat(
                 }
                 atoms.push(RwPat::Int(val));
             } else if let Some(vidx) = param_hashes.iter().position(|&ph| ph == h) {
-                atoms.push(RwPat::Var(vidx as u8));
+                assert!(
+                    vidx < u16::MAX as usize,
+                    "stage4 rewrite: rule pattern variable index exceeded u16::MAX"
+                );
+                atoms.push(RwPat::Var(vidx as u16));
             } else if k == TOK_VAR || k == TOK_CON {
                 if let Some(did) = resolve_def(h) {
                     atoms.push(RwPat::Global(did));
@@ -189,12 +193,18 @@ fn pat_head_key(p: &RwPat) -> u64 {
     }
 }
 
+const MAX_REWRITE_DEPTH: u32 = 65_536;
+
 /// Check if two `CoreSlab` subtrees are structurally identical (for non-linear patterns like `x - x`).
-fn core_nodes_equal(core: &CoreSlab, a: u32, b: u32, depth: u8) -> bool {
+fn core_nodes_equal(core: &CoreSlab, a: u32, b: u32, depth: u32) -> bool {
     if a == b {
         return true;
     }
-    if depth > 8 || (a as usize) >= core.tag.len() || (b as usize) >= core.tag.len() {
+    assert!(
+        depth <= MAX_REWRITE_DEPTH,
+        "stage4 rewrite: core_nodes_equal depth exceeded {MAX_REWRITE_DEPTH} (cyclic CoreSlab)"
+    );
+    if (a as usize) >= core.tag.len() || (b as usize) >= core.tag.len() {
         return false;
     }
     let ia = a as usize;
@@ -220,16 +230,23 @@ fn match_rw_pat(
     core: &CoreSlab,
     pat: &RwPat,
     node: u32,
-    bindings: &mut [u32; 8],
-    depth: u8,
+    bindings: &mut Vec<u32>,
+    depth: u32,
 ) -> bool {
-    if depth > 12 || (node as usize) >= core.tag.len() {
+    assert!(
+        depth <= MAX_REWRITE_DEPTH,
+        "stage4 rewrite: match_rw_pat depth exceeded {MAX_REWRITE_DEPTH} (cyclic CoreSlab)"
+    );
+    if (node as usize) >= core.tag.len() {
         return false;
     }
     let idx = node as usize;
     match pat {
         RwPat::Var(v) => {
-            let vi = (*v as usize).min(7);
+            let vi = *v as usize;
+            if vi >= bindings.len() {
+                bindings.resize(vi + 1, NO_CORE);
+            }
             if bindings[vi] == NO_CORE {
                 bindings[vi] = node;
                 true
@@ -264,7 +281,7 @@ fn match_rw_pat(
 /// (zero reallocation when RHS is a variable, literal, or 1-step primop/app over existing nodes!).
 fn try_overwrite_node_from_rhs(
     rhs: &RwPat,
-    bindings: &[u32; 8],
+    bindings: &[u32],
     tag_ptr: *mut u8,
     aux_ptr: *mut u16,
     da_ptr: *mut u32,
@@ -283,7 +300,7 @@ fn try_overwrite_node_from_rhs(
                 true
             }
             RwPat::Var(vi) => {
-                let src = bindings[(*vi as usize).min(7)] as usize;
+                let src = bindings.get(*vi as usize).copied().unwrap_or(NO_CORE) as usize;
                 if src < total_nodes && src != target_ni {
                     *tag_ptr.add(target_ni) = *tag_ptr.add(src);
                     *aux_ptr.add(target_ni) = *aux_ptr.add(src);
@@ -304,8 +321,8 @@ fn try_overwrite_node_from_rhs(
             RwPat::PrimOp(op, a, b) => {
                 // Fast in-place rewrite when RHS operands are bound vars or existing LHS subnodes
                 if let (RwPat::Var(va), RwPat::Var(vb)) = (a.as_ref(), b.as_ref()) {
-                    let na = bindings[(*va as usize).min(7)];
-                    let nb = bindings[(*vb as usize).min(7)];
+                    let na = bindings.get(*va as usize).copied().unwrap_or(NO_CORE);
+                    let nb = bindings.get(*vb as usize).copied().unwrap_or(NO_CORE);
                     if na != NO_CORE && nb != NO_CORE && na != target_ni as u32 && nb != target_ni as u32 {
                         *tag_ptr.add(target_ni) = CORE_PRIMOP;
                         *aux_ptr.add(target_ni) = *op;
@@ -318,7 +335,7 @@ fn try_overwrite_node_from_rhs(
             }
             RwPat::App(f, a) => {
                 if let (RwPat::Global(did), RwPat::Var(va)) = (f.as_ref(), a.as_ref()) {
-                    let na = bindings[(*va as usize).min(7)];
+                    let na = bindings.get(*va as usize).copied().unwrap_or(NO_CORE);
                     // Reuse existing LHS child slot for `CORE_GLOBAL(did)` if LHS was `CORE_APP`!
                     if *tag_ptr.add(target_ni) == CORE_APP && na != NO_CORE && na != target_ni as u32 {
                         let old_f = *da_ptr.add(target_ni) as usize;
@@ -604,8 +621,12 @@ pub fn extract_and_apply_rewrites(
                             CORE_APP => {
                                 // Unwind head of application spine
                                 let mut cur = da as usize;
-                                let mut hops = 0;
-                                while hops < 4 && cur < total_nodes && unsafe { *t_ptr.add(cur) } == CORE_APP {
+                                let mut hops = 0usize;
+                                while cur < total_nodes && unsafe { *t_ptr.add(cur) } == CORE_APP {
+                                    assert!(
+                                        hops < MAX_REWRITE_DEPTH as usize,
+                                        "stage4 rewrite: CORE_APP spine exceeded {MAX_REWRITE_DEPTH} hops (cyclic CoreSlab)"
+                                    );
                                     cur = unsafe { *a_ptr.add(cur) } as usize;
                                     hops += 1;
                                 }
@@ -620,10 +641,11 @@ pub fn extract_and_apply_rewrites(
                         if hk != 0 {
                             let mk = (hk ^ (hk >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                             let mut cur_r = head_map.get(mk);
+                            let mut bindings: Vec<u32> = Vec::with_capacity(8);
                             while let Some(ridx) = cur_r {
                                 let rule = &rules[ridx as usize];
                                 if rule.head_key == hk {
-                                    let mut bindings = [NO_CORE; 8];
+                                    bindings.clear();
                                     if match_rw_pat(core_ref, &rule.lhs, ni as u32, &mut bindings, 0) {
                                         if try_overwrite_node_from_rhs(
                                             &rule.rhs,

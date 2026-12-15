@@ -695,7 +695,7 @@ impl CdclSolver {
 /// Bitvector goal AST for direct `bv_decide` verification + counterexample extraction.
 #[derive(Clone, Debug)]
 pub enum BvExpr {
-    Var(u8),
+    Var(u16),
     Const(u128),
     And(Box<BvExpr>, Box<BvExpr>),
     Or(Box<BvExpr>, Box<BvExpr>),
@@ -1426,7 +1426,7 @@ pub type BvId = u32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BvNode {
-    Var(u8),
+    Var(u16),
     Const(u128),
     And(BvId, BvId),
     Or(BvId, BvId),
@@ -1873,14 +1873,21 @@ pub fn prove_bv_dag(
     // Hence `CmpUle(c, rhs)` strictly implies `CmpUle(a + (u & a), rhs)`!
     let strip_full_mask = |nodes: &[BvNode], mut id: BvId| -> BvId {
         let full_mask = if width >= 128 { u128::MAX } else { (1u128 << width) - 1 };
-        for _ in 0..3 {
+        let mut hops = 0usize;
+        loop {
+            assert!(
+                hops <= nodes.len(),
+                "stage4 verify: strip_full_mask cycle in BvDag"
+            );
             if let BvNode::And(x, y) = nodes[id as usize] {
                 if matches!(nodes[y as usize], BvNode::Const(m) if m == full_mask) {
                     id = x;
+                    hops += 1;
                     continue;
                 }
                 if matches!(nodes[x as usize], BvNode::Const(m) if m == full_mask) {
                     id = y;
+                    hops += 1;
                     continue;
                 }
             }
@@ -1971,14 +1978,14 @@ pub fn prove_bv_dag(
                 }
             }
         }
-        if !abs_targets.is_empty() && abs_targets.len() <= 2 && num_vars + abs_targets.len() <= 24 {
+        if !abs_targets.is_empty() && abs_targets.len() <= 2 && num_vars + abs_targets.len() <= u16::MAX as usize {
             let mut abs_dag = BvDag {
                 nodes: dag.nodes.clone(),
                 intern: std::collections::HashMap::new(),
             };
             let mut abs_widths = var_widths.to_vec();
             for &tid in &abs_targets {
-                let fresh_idx = abs_widths.len() as u8;
+                let fresh_idx = abs_widths.len() as u16;
                 abs_widths.push(width);
                 abs_dag.nodes[tid as usize] = BvNode::Var(fresh_idx);
             }
@@ -2001,7 +2008,7 @@ fn prove_bv_dag_with_split(
     pred: &BvDagPred,
 ) -> Result<(), Vec<u64>> {
     // Find a small-width (`<= 8`-bit) variable driving a barrel shift!
-    let mut split_var: Option<u8> = None;
+    let mut split_var: Option<u16> = None;
     for &n in &dag.nodes {
         let sh_id = match n {
             BvNode::ShlVar(_, b, _) | BvNode::ShrVar(_, b, _) => b,
@@ -2009,7 +2016,12 @@ fn prove_bv_dag_with_split(
         };
         // Unwrap `And(Var(v), Const(_))` masks
         let mut cur = sh_id;
-        for _ in 0..4 {
+        let mut hops = 0usize;
+        loop {
+            assert!(
+                hops <= dag.nodes.len(),
+                "stage4 verify: shift-var mask unwrap cycle in BvDag"
+            );
             match dag.nodes[cur as usize] {
                 BvNode::Var(v) => {
                     if var_widths.get(v as usize).copied().unwrap_or(64) <= 8 {
@@ -2020,8 +2032,10 @@ fn prove_bv_dag_with_split(
                 BvNode::And(a, b) => {
                     if matches!(dag.nodes[b as usize], BvNode::Const(_)) {
                         cur = a;
+                        hops += 1;
                     } else if matches!(dag.nodes[a as usize], BvNode::Const(_)) {
                         cur = b;
+                        hops += 1;
                     } else {
                         break;
                     }
@@ -2399,12 +2413,12 @@ fn prove_bv_dag_core(
                     memo: &mut [Option<Vec<u32>>],
                     a: BvId,
                     b: BvId,
-                    depth: u8,
+                    depth: u32,
                 ) -> u32 {
                     if a == b || dag.const_val(a) == Some(0) {
                         return sat.gate_const(true);
                     }
-                    if depth < 8 {
+                    if depth < 64 {
                         if let BvNode::Ite(c, t, e) = dag.nodes[a as usize] {
                             // Exact unsigned clamping identities (0 conflicts!):
                             // 1. `min(x, b) = if x < b then x else b` => `min(x, b) <= b` is universally true!
@@ -2803,8 +2817,12 @@ fn eval_core_node(
             // Unwind curried direct calls `f a0 a1 ...`
             let mut spine = Vec::with_capacity(4);
             let mut cur = node;
-            let mut hops = 0;
-            while hops < 8 && (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+            let mut hops = 0usize;
+            while (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+                assert!(
+                    hops < 65_536,
+                    "stage4 verify: eval_core_node CORE_APP spine exceeded 65_536 hops"
+                );
                 spine.push(core.data_b[cur as usize]);
                 cur = core.data_a[cur as usize];
                 hops += 1;

@@ -45,12 +45,14 @@ pub const DT_SWITCH_CTOR: u8 = 2; // data_a = adt_id, data_b = branch_count
 pub const DT_SWITCH_LIT: u8 = 3;  // data_a = lit_count, data_b = default_node
 pub const DT_FAIL: u8 = 4;        // non-exhaustive fallback witness
 
+const MAX_MATCH_DEPTH: u32 = 65_536;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecisionNode {
     pub tag: u8,
-    pub depth: u8,
     pub flags: u16,
+    pub depth: u32,
     pub data_a: u32,
     pub data_b: u32,
 }
@@ -126,9 +128,13 @@ fn lower_ast_pat(
     ctors: &[CtorInfo],
     ctor_by_hash: &FlatHashMap,
     node: u32,
-    depth: u8,
+    depth: u32,
 ) -> Pat {
-    if node == NO_NODE || depth > 12 || (node as usize) >= ast.tag.len() {
+    assert!(
+        depth <= MAX_MATCH_DEPTH,
+        "stage4 match_spec: lower_ast_pat depth exceeded {MAX_MATCH_DEPTH} (cyclic AstSlab)"
+    );
+    if node == NO_NODE || (node as usize) >= ast.tag.len() {
         return Pat::Wild;
     }
     let idx = node as usize;
@@ -145,7 +151,7 @@ fn lower_ast_pat(
             Pat::Lit(h)
         }
         AST_PAT_TUPLE | AST_EXPR_TUPLE => {
-            let n = (b as usize).min(8);
+            let n = (b as usize).min(ast.extra.len().saturating_sub(a as usize));
             let mut args = Vec::with_capacity(n);
             for k in 0..n {
                 let c = ast.extra[a as usize + k];
@@ -158,7 +164,11 @@ fn lower_ast_pat(
             if let Some(cid) = ctor_by_hash.get(ch) {
                 let ci = ctors[cid as usize];
                 let mut args = Vec::with_capacity(ci.arity as usize);
-                let provided = if tag == AST_PAT_CON { (b as usize).min(8) } else { 0 };
+                let provided = if tag == AST_PAT_CON {
+                    (b as usize).min(ast.extra.len().saturating_sub(a as usize))
+                } else {
+                    0
+                };
                 for k in 0..provided {
                     let c = ast.extra[a as usize + k];
                     args.push(lower_ast_pat(ast, tokens, ctors, ctor_by_hash, c, depth + 1));
@@ -179,8 +189,12 @@ fn lower_ast_pat(
             // Unwind constructor application `Node (Leaf x) r` if parsed in expr-pat mode
             let mut spine = Vec::new();
             let mut cur = node;
-            let mut hops = 0;
-            while hops < 8 && (cur as usize) < ast.tag.len() && ast.tag[cur as usize] == AST_EXPR_APP {
+            let mut hops = 0usize;
+            while (cur as usize) < ast.tag.len() && ast.tag[cur as usize] == AST_EXPR_APP {
+                assert!(
+                    hops < MAX_MATCH_DEPTH as usize,
+                    "stage4 match_spec: AST_EXPR_APP spine exceeded {MAX_MATCH_DEPTH} hops"
+                );
                 spine.push(ast.data_b[cur as usize]);
                 cur = ast.data_a[cur as usize];
                 hops += 1;
@@ -287,11 +301,12 @@ fn maranget_useful(
     ctors: &[CtorInfo],
     matrix: &[Vec<Pat>],
     q: &[Pat],
-    depth: u8,
+    depth: u32,
 ) -> Option<u32> {
-    if depth > 12 {
-        return None;
-    }
+    assert!(
+        depth <= MAX_MATCH_DEPTH,
+        "stage4 match_spec: maranget_useful depth exceeded {MAX_MATCH_DEPTH}"
+    );
     if matrix.is_empty() {
         return Some(0);
     }
@@ -334,18 +349,31 @@ fn maranget_useful(
             let mut head_adt: Option<u32> = None;
             let mut head_tuple_arity: Option<usize> = None;
             let mut seen_tags_mask: u64 = 0;
+            let mut seen_tags_wide: Vec<bool> = Vec::new();
             let mut seen_tag_count = 0u32;
             for row in matrix {
                 match row.first() {
                     Some(Pat::Ctor { adt_id, tag_idx, .. }) => {
                         if head_adt.is_none() {
                             head_adt = Some(*adt_id);
+                            let tc = adts[*adt_id as usize].ctor_len as usize;
+                            if tc > 64 {
+                                seen_tags_wide.resize(tc, false);
+                            }
                         }
                         if head_adt == Some(*adt_id) {
-                            let bit = 1u64.wrapping_shl((*tag_idx as u32).min(63));
-                            if (seen_tags_mask & bit) == 0 {
-                                seen_tags_mask |= bit;
-                                seen_tag_count += 1;
+                            let ti = *tag_idx as usize;
+                            if !seen_tags_wide.is_empty() {
+                                if ti < seen_tags_wide.len() && !seen_tags_wide[ti] {
+                                    seen_tags_wide[ti] = true;
+                                    seen_tag_count += 1;
+                                }
+                            } else if ti < 64 {
+                                let bit = 1u64 << ti;
+                                if (seen_tags_mask & bit) == 0 {
+                                    seen_tags_mask |= bit;
+                                    seen_tag_count += 1;
+                                }
                             }
                         }
                     }
@@ -371,7 +399,7 @@ fn maranget_useful(
             if let Some(aid) = head_adt {
                 let ainfo = adts[aid as usize];
                 let total_ctors = ainfo.ctor_len as u32;
-                if total_ctors > 0 && total_ctors <= 64 {
+                if total_ctors > 0 {
                     if seen_tag_count >= total_ctors {
                         // Complete signature! Useful iff useful for ANY constructor of the ADT!
                         let c0 = ainfo.ctor_start as usize;
@@ -393,9 +421,17 @@ fn maranget_useful(
                         // Incomplete signature: check default matrix; if default doesn't cover, report first missing tag!
                         let def_m = default_matrix(matrix);
                         if maranget_useful(adts, ctors, &def_m, &q[1..], depth + 1).is_some() {
-                            for t in 0..total_ctors {
-                                if (seen_tags_mask & (1u64 << t)) == 0 {
-                                    return Some(t);
+                            if !seen_tags_wide.is_empty() {
+                                for (t, &seen) in seen_tags_wide.iter().enumerate() {
+                                    if !seen {
+                                        return Some(t as u32);
+                                    }
+                                }
+                            } else {
+                                for t in 0..total_ctors {
+                                    if (seen_tags_mask & (1u64 << t)) == 0 {
+                                        return Some(t);
+                                    }
                                 }
                             }
                             return Some(0);
@@ -418,10 +454,14 @@ fn compile_decision_tree(
     ctors: &[CtorInfo],
     rows: &[(Vec<Pat>, u32, u32)], // (pats, arm_idx, rhs_node)
     out: &mut Vec<DecisionNode>,
-    depth: u8,
+    depth: u32,
 ) -> u32 {
+    assert!(
+        depth <= MAX_MATCH_DEPTH,
+        "stage4 match_spec: compile_decision_tree depth exceeded {MAX_MATCH_DEPTH}"
+    );
     let id = out.len() as u32;
-    if rows.is_empty() || depth > 10 {
+    if rows.is_empty() {
         out.push(DecisionNode {
             tag: DT_FAIL,
             depth,
@@ -466,7 +506,7 @@ fn compile_decision_tree(
             data_b: ainfo.ctor_len as u32,
         });
         let c0 = ainfo.ctor_start as usize;
-        let c1 = (c0 + ainfo.ctor_len as usize).min(c0 + 8);
+        let c1 = c0 + ainfo.ctor_len as usize;
         for ci in &ctors[c0..c1] {
             let sub: Vec<(Vec<Pat>, u32, u32)> = rows
                 .iter()
@@ -520,8 +560,12 @@ fn ctor_arity_and_mask(ast: &AstSlab, tokens: &CpuTokenSlab, ctor_node: usize) -
         let mut cur = ast.extra[es] as usize;
         let mut arity = 0u16;
         let mut mask = 0u64;
-        let mut hops = 0;
-        while hops < 32 && cur < ast.tag.len() && ast.tag[cur] == AST_TY_ARROW {
+        let mut hops = 0usize;
+        while cur < ast.tag.len() && ast.tag[cur] == AST_TY_ARROW {
+            assert!(
+                hops < MAX_MATCH_DEPTH as usize,
+                "stage4 match_spec: AST_TY_ARROW chain exceeded {MAX_MATCH_DEPTH}"
+            );
             let dom = ast.data_a[cur] as usize;
             if is_ptr_ast_type(ast, tokens, dom) && arity < 64 {
                 mask |= 1u64 << arity;
@@ -835,7 +879,7 @@ pub fn analyze_matches_and_specialize(
                                 if flat_adt.is_none() {
                                     flat_adt = Some(ci.adt_id);
                                 }
-                                if flat_adt == Some(ci.adt_id) && ci.tag_idx < 64 {
+                                if flat_adt == Some(ci.adt_id) && adts[ci.adt_id as usize].ctor_len <= 64 {
                                     let bit = 1u64 << ci.tag_idx;
                                     if seen_wild || (seen_tags & bit) != 0 {
                                         diags.push(MatchDiagnostic {

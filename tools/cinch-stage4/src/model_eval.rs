@@ -220,8 +220,12 @@ fn eval_core_val_node(
         CORE_APP => {
             let mut spine = Vec::with_capacity(4);
             let mut cur = node;
-            let mut hops = 0;
-            while hops < 8 && (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+            let mut hops = 0usize;
+            while (cur as usize) < core.tag.len() && core.tag[cur as usize] == CORE_APP {
+                assert!(
+                    hops < 65_536,
+                    "stage4 model_eval: CORE_APP spine exceeded 65_536 hops (cyclic CoreSlab)"
+                );
                 spine.push(core.data_b[cur as usize]);
                 cur = core.data_a[cur as usize];
                 hops += 1;
