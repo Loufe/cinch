@@ -5497,6 +5497,10 @@ impl Checker {
                             for c in ctors {
                                 entry.insert(c.name.text.clone());
                             }
+                            let declared: Vec<String> = ctors.iter().map(|c| c.name.text.clone()).collect();
+                            self.declared_type_names.entry(module.to_string()).or_default()
+                                .insert(data.name.text.clone());
+                            self.declared_type_ctors.insert((module.to_string(), data.name.text.clone()), declared);
                         }
                     }
                     ast::DataBody::Record { ctor, .. } => {
@@ -5504,6 +5508,14 @@ impl Checker {
                             entry.insert(data.name.text.clone());
                             let ctor_name = ctor.as_ref().unwrap_or(&data.name);
                             entry.insert(ctor_name.text.clone());
+                            self.declared_type_names.entry(module.to_string()).or_default()
+                                .insert(data.name.text.clone());
+                            // A record declares one constructor: the explicit
+                            // `MkR` when written, else the type's own name.
+                            self.declared_type_ctors.insert(
+                                (module.to_string(), data.name.text.clone()),
+                                vec![ctor_name.text.clone()],
+                            );
                         }
                     }
                 },
@@ -5512,6 +5524,12 @@ impl Checker {
                     for c in &od.ctors {
                         entry.insert(c.name.text.clone());
                     }
+                    self.declared_type_names.entry(module.to_string()).or_default()
+                        .insert(od.name.text.clone());
+                    self.declared_type_ctors.insert(
+                        (module.to_string(), od.name.text.clone()),
+                        od.ctors.iter().map(|c| c.name.text.clone()).collect(),
+                    );
                 }
                 ast::Decl::Extend(ex) => {
                     for c in &ex.ctors {
@@ -5521,21 +5539,34 @@ impl Checker {
                 ast::Decl::Codata(rec) => {
                     if !Self::is_builtin_codata_name(&rec.name.text) {
                         entry.insert(rec.name.text.clone());
+                        self.declared_type_names.entry(module.to_string()).or_default()
+                            .insert(rec.name.text.clone());
+                        // A codata type has observations, not constructors:
+                        // its `(..)` adds no names (each observation is an
+                        // ordinary value with its own export item).
+                        self.declared_type_ctors
+                            .insert((module.to_string(), rec.name.text.clone()), Vec::new());
                     }
                 }
                 ast::Decl::OpaqueType(o) => {
                     if !builtin_type_name(&o.name.text) {
                         entry.insert(o.name.text.clone());
+                        self.declared_type_names.entry(module.to_string()).or_default()
+                            .insert(o.name.text.clone());
                     }
                 }
                 ast::Decl::TypeFamily(tf) => {
                     if !reserved_data_type_name(&tf.name.text) {
                         entry.insert(tf.name.text.clone());
+                        self.declared_type_names.entry(module.to_string()).or_default()
+                            .insert(tf.name.text.clone());
                     }
                 }
                 ast::Decl::TypeAlias(ta) => {
                     if !builtin_type_name(&ta.name.text) {
                         entry.insert(ta.name.text.clone());
+                        self.declared_type_names.entry(module.to_string()).or_default()
+                            .insert(ta.name.text.clone());
                     }
                 }
                 ast::Decl::Prop(p) => {
@@ -38141,7 +38172,7 @@ pub(crate) fn target_view(m: &ast::Module, profile: &crate::core::TargetProfile)
         let mut kept = export.clone();
         kept.items.retain(|item| match item {
             ast::ExportItem::Module(q) => !dropped.iter().any(|m| m == &q.parts().join("/")),
-            ast::ExportItem::Member(path) => {
+            ast::ExportItem::Member(path) | ast::ExportItem::Full(path) => {
                 let parts = path.parts();
                 let qual = parts[..parts.len().saturating_sub(1)].join("/");
                 !dropped.iter().any(|m| m == &qual)
@@ -38288,7 +38319,7 @@ fn when_attr_holds(
 fn _unused_export_retained(export: &ast::ExportDecl, dropped: &[String]) -> bool {
     export.items.iter().any(|item| match item {
         ast::ExportItem::Module(q) => !dropped.iter().any(|m| m == &q.parts().join("/")),
-        ast::ExportItem::Member(path) => {
+        ast::ExportItem::Member(path) | ast::ExportItem::Full(path) => {
             let parts = path.parts();
             let qual = parts[..parts.len().saturating_sub(1)].join("/");
             !dropped.iter().any(|m| m == &qual)
@@ -38962,6 +38993,42 @@ impl Checker {
                 .collect(),
         };
         surface.sort_by(|a, b| a.0.cmp(&b.0));
+        // What the module wrote for each exported type (export forms):
+        // `full` for a `T (..)` item and for a type the export list does
+        // not narrow, `abstract` for a plain `T`. A name absent from an
+        // explicit list is not exported at all, so only the listed forms
+        // matter, and `full` wins when a name appears twice so a repeat
+        // can never narrow it. Phase one only records the spelling: the
+        // abstract reading is enforced later, so both forms still grant
+        // today's access.
+        let exposure_of = |local: &str| -> String {
+            let Some(items) = self.module_exports.get(module) else {
+                return "full".to_string();
+            };
+            if items.is_empty() {
+                return "full".to_string();
+            }
+            let named_by = |item: &ast::ExportItem| -> Option<bool> {
+                let path = match item {
+                    ast::ExportItem::Name(n) => return (n.text == local).then_some(false),
+                    ast::ExportItem::Member(p) | ast::ExportItem::Full(p) => p,
+                    ast::ExportItem::Module(_) => return None,
+                };
+                path.parts()
+                    .last()
+                    .is_some_and(|last| *last == local)
+                    .then(|| matches!(item, ast::ExportItem::Full(_)))
+            };
+            let mut plain = false;
+            for item in items {
+                match named_by(item) {
+                    Some(true) => return "full".to_string(),
+                    Some(false) => plain = true,
+                    None => {}
+                }
+            }
+            if plain { "abstract".to_string() } else { "full".to_string() }
+        };
         let mut aliases = InterfaceAliases::new();
         for (name, target) in &surface {
             aliases.entry((target.module.as_str(), target.name.as_str())).or_default().push(name);
@@ -39205,6 +39272,7 @@ impl Checker {
                     ctors,
                     ownership: self.interface_usage_nominal(&t, &parameters),
                     fields: t.fields.clone().unwrap_or_default(),
+                    exposure: exposure_of(&local),
                     refinement: self.resolved_list_refinement(&t).or_else(|| t.refine.as_ref().map(|r| RefinementExport {
                         binder: r.binder.clone(),
                         carrier: r.base.to_string(),
@@ -39270,6 +39338,7 @@ impl Checker {
                     ctors: Vec::new(),
                     ownership: None,
                     fields: eff.ops.iter().map(|(op, _)| op.clone()).collect(),
+                    exposure: exposure_of(&local),
                     refinement: None,
                     capability: false,
                     share: false,
@@ -39284,6 +39353,7 @@ impl Checker {
                         name: local.clone(), identity: contract.identity, params: ta.params.clone(),
                         parameters: contract.parameters, kind: contract.kind, refinement: contract.refinement,
                         ctors: Vec::new(), fields: Vec::new(), ownership: None,
+                        exposure: exposure_of(&local),
                         capability: false, share: false, open_scope: None,
                     });
                 }
@@ -44038,6 +44108,85 @@ impl Checker {
                         }
                     }
                 }
+                // `T (..)`: the type and every constructor it declares.
+                ast::ExportItem::Full(path) => {
+                    let parts = path.parts();
+                    let (qual, name) = (
+                        parts[..parts.len() - 1].join("/"),
+                        parts[parts.len() - 1],
+                    );
+                    let type_target = if qual.is_empty() {
+                        self.export_type_target(module, None, name)
+                    } else {
+                        self.export_type_target(module, Some(&qual), name).or_else(|| {
+                            let nested = self.resolve_nested_module(module, &qual)?;
+                            self.export_type_target(module, Some(&nested), name)
+                        })
+                    };
+                    let Some(d) = type_target else {
+                        if self.defer_generated_headers {
+                            continue;
+                        }
+                        // A name that resolves to something else says what
+                        // it is: `(..)` exports a type's constructors, and
+                        // a value has none.
+                        let named = if qual.is_empty() {
+                            self.export_target(module, None, name)
+                        } else {
+                            self.export_target(module, Some(&qual), name)
+                        };
+                        let written = if qual.is_empty() { name.to_string() } else { format!("{qual}/{name}") };
+                        return Err(Error::at(
+                            path.span(),
+                            if named.is_some() {
+                                format!(
+                                    "`{written} (..)` names a value, not a type; write `export {written}` \
+                                     to export it, since `(..)` exports a type's constructors"
+                                )
+                            } else {
+                                format!("`{written}` is not a name in scope to export with `(..)`")
+                            },
+                        ));
+                    };
+                    // The constructors come from the declaration the type
+                    // names, in its own module, never from a same-named
+                    // value in the exporting module's scope.
+                    let key = (d.module.clone(), d.name.clone());
+                    let Some(ctors) = self.declared_type_ctors.get(&key) else {
+                        // A generated header's type declaration may not have
+                        // been collected yet; its surface follows when it is.
+                        if self.defer_generated_headers {
+                            continue;
+                        }
+                        let declared_type = self
+                            .declared_type_names
+                            .get(&d.module)
+                            .is_some_and(|names| names.contains(&d.name));
+                        return Err(Error::at(
+                            path.span(),
+                            if declared_type {
+                                format!(
+                                    "`{name} (..)` names `{}`, which declares no constructors to export; \
+                                     `(..)` exports the constructors of a `data`, `record`, or `open data` declaration",
+                                    d.name
+                                )
+                            } else {
+                                format!(
+                                    "`{name} (..)` needs a type: `{}` is not a type declaration",
+                                    d.name
+                                )
+                            },
+                        ));
+                    };
+                    let mut entries = vec![(name.to_string(), d.clone())];
+                    for ctor in ctors {
+                        entries.push((
+                            ctor.clone(),
+                            SurfaceName { module: d.module.clone(), name: ctor.clone() },
+                        ));
+                    }
+                    entries
+                }
                 ast::ExportItem::Module(q) => {
                     // A whole import re-exports by the imported
                     // module's full slash name (`export module
@@ -44210,6 +44359,33 @@ impl Checker {
             names.iter().map(move |name| (home.as_str(), name.as_str()))
         });
         values.chain(types).chain(type_aliases).chain(signatures).chain(deferred).chain(pending).chain(instances).chain(props).chain(declared)
+    }
+
+    /// [`export_target`] restricted to type declarations, for `export T
+    /// (..)`: a value that shares the type's name is not a candidate.
+    fn export_type_target(&self, module: &str, qual: Option<&str>, name: &str) -> Option<SurfaceName> {
+        let candidates = match qual {
+            Some(q) => self.scope_qual_candidates(q, name),
+            None => self.scope_candidates(name),
+        };
+        let is_type = |dm: &str, dn: &str| {
+            self.declared_type_names.get(dm).is_some_and(|names| names.contains(dn))
+                || self.types.get(dn).is_some_and(|ts| ts.iter().any(|t| t.module == dm))
+        };
+        for (dm, dn) in candidates {
+            if dm == "<builtin>" || !is_type(&dm, &dn) {
+                continue;
+            }
+            let declaration = if dm == module {
+                self.declared_surface_def(&dm, &dn)
+            } else {
+                self.surface_def(&dm, &dn)
+            };
+            if let Some(d) = declaration {
+                return Some(d);
+            }
+        }
+        None
     }
 
     /// The definition an `export` item names: a name in the exporting

@@ -6,7 +6,7 @@
 //! ```text
 //! DModule [attr] [attr] explicit-name import-count
 //! DImport [segment] alias? [arg] [[name, as?]] [hidden]
-//! DExport [XName name | XMember [segment] | XModule [segment]]
+//! DExport [XName name | XMember [segment] | XFull [segment] | XModule [segment]]
 //! DFixity assoc prec [op]
 //! DSig def modifier? type
 //! DTransparent def ordinal modifier? equation
@@ -221,6 +221,7 @@ impl Encoder<'_> {
                 node("DExport", [J::Arr(export.items.iter().map(|item| match item {
                     ast::ExportItem::Name(n) => { self.at(n.span); node("XName", [n.text.as_str().into()]) }
                     ast::ExportItem::Member(path) => node("XMember", [self.segments(&path.segments)]),
+                    ast::ExportItem::Full(path) => node("XFull", [self.segments(&path.segments)]),
                     ast::ExportItem::Module(path) => node("XModule", [self.segments(&path.segments)]),
                 }).collect())])
             }
@@ -444,7 +445,7 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
             for item in array(items)? {
                 match parts(item)? {
                     ("XName", [name]) => { text(name)?; }
-                    ("XMember" | "XModule", [path]) => segments_syntax(path)?,
+                    ("XMember" | "XFull" | "XModule", [path]) => segments_syntax(path)?,
                     _ => return Err(err("invalid export item")),
                 }
             }
@@ -805,6 +806,7 @@ impl Decoder<'_> {
                 let items = array(items)?.iter().map(|item| Ok(match parts(item)? {
                     ("XName", [name]) => ast::ExportItem::Name(self.name(name)?),
                     ("XMember", [path]) => ast::ExportItem::Member(ast::ConPath { segments: self.segments(path)? }),
+                    ("XFull", [path]) => ast::ExportItem::Full(ast::ConPath { segments: self.segments(path)? }),
                     ("XModule", [path]) => ast::ExportItem::Module(ast::ModPath { segments: self.segments(path)? }),
                     _ => return Err(err("invalid export item")),
                 })).collect::<R<Vec<_>>>()?;

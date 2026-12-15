@@ -29,7 +29,16 @@ impl Checker {
             Some(items) if !items.is_empty() => items.iter().any(|item| match item {
                 ast::ExportItem::Name(n) => n.text == name,
                 ast::ExportItem::Member(p) => p.parts().last().copied() == Some(name),
-                _ => false,
+                // `T (..)` exports `T` and every constructor `T` declares,
+                // wherever `T` is declared: a `(..)` item may name an
+                // imported type.
+                ast::ExportItem::Full(p) => p.parts().last().is_some_and(|type_name| {
+                    type_name == &name
+                        || self.declared_type_ctors.iter().any(|((_, declared), ctors)| {
+                            declared == type_name && ctors.iter().any(|ctor| ctor == name)
+                        })
+                }),
+                ast::ExportItem::Module(_) => false,
             }),
             _ => true,
         }

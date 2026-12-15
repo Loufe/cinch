@@ -7759,6 +7759,13 @@ struct Checker {
     /// Syntactic declaration names per module collected in Pass 1 so export
     /// surfaces can resolve before Pass 2/3 types, signatures, and values are built.
     declared_surface_names: HashMap<String, HashSet<String>>,
+    /// The type names each module declares syntactically in Pass 1, so a
+    /// `(..)` export can tell a type from a value before Pass 2/3 build
+    /// the type table.
+    declared_type_names: HashMap<String, HashSet<String>>,
+    /// Each declared type's constructor names, in declaration order, by
+    /// `(module, type)`: what `export T (..)` exports beside `T`.
+    declared_type_ctors: HashMap<(String, String), Vec<String>>,
     /// Top-level signature schemes, keyed by `(module, name)`.
     top_schemes: HashMap<(String, String), Arc<Scheme>>,
     /// Parameter identity captured at this check's actual lowering boundary.
@@ -9101,6 +9108,8 @@ impl Checker {
             data_imports: Vec::new(),
             module_surface: HashMap::new(),
             declared_surface_names: HashMap::new(),
+            declared_type_names: HashMap::new(),
+            declared_type_ctors: HashMap::new(),
             top_schemes: HashMap::new(),
             source_captures: HashMap::new(),
             source_primitive_calls: None,

@@ -544,6 +544,9 @@ pub fn export_fixity_headers<'a>(
                         }
                     }
                 }
+                // A type's constructors carry no fixity of their own, and a
+                // type name is not an operator.
+                ExportItem::Full(_) => {}
                 ExportItem::Module(mod_path) => {
                     let target = mod_path.parts().join("/");
                     let resolved_target = resolve_nested_fixity_target(
@@ -2253,6 +2256,25 @@ impl<'a> Parser<'a> {
             } else {
                 segments.push(item_name(self)?);
             }
+        }
+        // `T (..)`: the type with every constructor it declares. The
+        // constructors are derived from `T`, so a sub-list naming them is
+        // refused rather than silently ignored. The sub-list shares the
+        // name's line: a parenthesized operator declaration that follows
+        // the export list on the next line is a declaration, not a
+        // sub-list.
+        let same_line = segments.last().is_some_and(|last| last.span.line() == self.peek().span.line());
+        if same_line && self.at(&Tok::LParen) {
+            self.bump();
+            if !self.at(&Tok::DotDot) {
+                return Err(self.err(
+                    "an export sub-list is `(..)`, naming the type's constructors implicitly; \
+                     write `export T/Ctor` to export one constructor",
+                ));
+            }
+            self.bump();
+            self.expect(&Tok::RParen, "`)` closing the export sub-list")?;
+            return Ok(ExportItem::Full(ConPath { segments }));
         }
         if segments.len() == 1 {
             Ok(ExportItem::Name(segments.remove(0)))
@@ -9473,6 +9495,16 @@ mod tests {
         assert_eq!(imp.path.parts(), vec!["data", "list"]);
         assert_eq!(imp.alias.as_ref().map(|a| a.text.as_str()), Some("list"));
         assert!(imp.members.is_empty());
+
+        let p = ok("import data/list as list\nexport T (..), list/U (..)\nf = 1\n");
+        let items = match &p.module.decls[1] {
+            Decl::Export(e) => e.items.clone(),
+            other => panic!("expected an export, got {other:?}"),
+        };
+        assert!(matches!(&items[0], ExportItem::Full(p) if p.parts() == ["T"]));
+        assert!(matches!(&items[1], ExportItem::Full(p) if p.parts() == ["list", "U"]));
+        let bad = err("export T (A, B)\nf = 1\n");
+        assert!(bad.contains("`(..)`"), "{bad}");
 
         let p = ok("import data/list as list\nexport module list, helper, list/thing\nf = 1\n");
         let items = match &p.module.decls[1] {

@@ -601,6 +601,9 @@ fn declaration(decl: &mut Decl, visit: &mut impl FnMut(&mut Name, RefKind)) {
             match item {
                 ExportItem::Name(name) => visit(name, RefKind::Value),
                 ExportItem::Member(con) => path(con, RefKind::Value, visit),
+                // `T (..)` names a type: its constructors are derived, so
+                // only the type is a reference.
+                ExportItem::Full(con) => path(con, RefKind::Type, visit),
                 ExportItem::Module(_) => {}
             }
         },

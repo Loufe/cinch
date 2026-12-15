@@ -1649,6 +1649,9 @@ pub enum ExportItem {
     Member(ConPath),
     /// `module data/list`.
     Module(ModPath),
+    /// `T (..)` (or `mod/T (..)`): the type together with every
+    /// constructor it declares.
+    Full(ConPath),
 }
 
 #[derive(crate::StackClone, Debug)]
@@ -4374,14 +4377,23 @@ fn hyg_decl_scoped(d: &Decl, cx: &mut HygCx, sc: &mut HygScope) -> Result<Decl> 
         Decl::Export(e) => {
             let mut export = e.clone();
             for item in &mut export.items {
-                if let ExportItem::Name(name) = item {
-                    if name.declaration_binding().is_none() && name.resolved_binding().is_none()
-                        && name.scoped_reference().is_none() && name.local_binding().is_none()
-                    {
-                        if let Some(owned) = owned_declaration_name(cx, RefKind::Type, name)
-                            .or_else(|| owned_declaration_name(cx, RefKind::Value, name))
-                            .or_else(|| owned_declaration_name(cx, RefKind::Effect, name)) { *name = owned; }
-                    }
+                let (name, kinds) = match item {
+                    ExportItem::Name(name) => (name, [RefKind::Type, RefKind::Value, RefKind::Effect]),
+                    // A `(..)` item names a type, so its own declaration is
+                    // the type's; a member item's last segment is a value.
+                    ExportItem::Full(path) => match path.segments.last_mut() {
+                        Some(name) => (name, [RefKind::Type, RefKind::Value, RefKind::Effect]),
+                        None => continue,
+                    },
+                    _ => continue,
+                };
+                if name.declaration_binding().is_none() && name.resolved_binding().is_none()
+                    && name.scoped_reference().is_none() && name.local_binding().is_none()
+                {
+                    let [first, second, third] = kinds;
+                    if let Some(owned) = owned_declaration_name(cx, first, name)
+                        .or_else(|| owned_declaration_name(cx, second, name))
+                        .or_else(|| owned_declaration_name(cx, third, name)) { *name = owned; }
                 }
             }
             Decl::Export(export)

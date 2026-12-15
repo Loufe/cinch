@@ -654,6 +654,13 @@ pub struct TypeExport {
     pub ownership: Option<NominalContract>,
     /// Record field names in declaration order.
     pub fields: Vec<String>,
+    /// What the module wrote for this type: `"full"` for `T (..)` and for
+    /// a name the export list does not narrow, `"abstract"` for a plain
+    /// `export T`. Both forms still grant today's access; the spelling is
+    /// recorded so a later change can refuse construction, matching, and
+    /// field reads on an abstract type. Both compilers emit the key
+    /// unconditionally, so their interface hashes stay comparable.
+    pub exposure: String,
     pub refinement: Option<RefinementExport>,
     /// True when the type was declared with `#[capability]`.
     pub capability: bool,
@@ -1658,6 +1665,7 @@ impl Iface {
                             }),
                         ),
                         ("fields", (&t.fields).into()),
+                        ("exposure", (&t.exposure).into()),
                     ]);
                     if let (JsonValue::Obj(row), Some(contract)) = (&mut value, &t.ownership) {
                         row.insert("ownership".into(), nominal_contract_json(contract));
@@ -2168,6 +2176,16 @@ impl Iface {
                 ctors,
                 ownership: o.get("ownership").map(|row| row.as_object().and_then(field_nominal_contract)).transpose()?,
                 fields: field_list(o, "fields")?,
+                // An interface written before the export form was recorded
+                // exports its types whole, so the default is `full`.
+                exposure: match o.get("exposure") {
+                    Some(v) => match v.as_str()? {
+                        "abstract" => "abstract".to_string(),
+                        "full" => "full".to_string(),
+                        other => return Err(ParseError(format!("unknown type exposure {other}"))),
+                    },
+                    None => "full".to_string(),
+                },
                 refinement: match o.get("refinement") {
                     Some(JsonValue::Null) => None,
                     Some(value) => {
@@ -4239,6 +4257,7 @@ mod tests {
                 },
             ],
             fields: vec![],
+            exposure: "full".into(),
             refinement: None,
         });
         f.exports.instances.push(InstanceExport {
@@ -4395,6 +4414,7 @@ mod tests {
         let parameters = vec![ParameterExport { name: "a".into(), kind: "Type".into(), implicit: false }];
         iface.exports.types.push(TypeExport {
             name: "Boxed".into(),
+            exposure: "full".into(),
             identity: "Boxes.Boxed".into(),
             params: vec!["a".into()],
             parameters,
@@ -4455,7 +4475,7 @@ mod tests {
         };
         iface.exports.types.push(TypeExport {
             name: "Cell".into(), identity: proof.identity.clone(), params: vec!["a".into()], parameters,
-            kind: "data".into(), ctors: vec![], ownership: Some(proof), fields: vec![], refinement: None,
+            kind: "data".into(), ctors: vec![], ownership: Some(proof), fields: vec![], exposure: "full".into(), refinement: None,
             capability: false,
             share: false,
             open_scope: None,
