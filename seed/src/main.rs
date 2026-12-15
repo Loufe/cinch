@@ -273,6 +273,11 @@ fn main() {
             }
         }
         Some("test") | Some("meta") => {
+            if args.first().map(|s| s.as_str()) == Some("test")
+                && args[1..].iter().any(|a| a == "--fast")
+            {
+                run_fast_native_cli("test", &args[1..]);
+            }
             if args.first().map(|s| s.as_str()) == Some("meta") {
                 match args.get(1).map(|s| s.as_str()) {
                     Some("graph") => {

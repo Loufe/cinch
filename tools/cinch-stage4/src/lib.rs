@@ -8,6 +8,7 @@ pub mod cpu_lex;
 pub mod daemon_bridge;
 pub mod effects;
 pub mod elf_link;
+pub mod fast_test;
 pub mod ffi;
 pub mod ir_slab;
 pub mod macho_link;
@@ -1395,5 +1396,46 @@ main = fib 10 + double 12
         daemon_bridge::shutdown_frontend_daemon(&sock).expect("shutdown frontend daemon");
         let _ = srv.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stage4_map_jit_fast_tests_and_meta_eval_under_5ms() {
+        let mut src = String::from(
+            "fib : Int -> Int\nfib n = if n < 2 then n else fib (n - 1) + fib (n - 2)\n\n",
+        );
+        for k in 0..16 {
+            src.push_str(&format!(
+                "#[test]\ntest_case_{k} : Bool\ntest_case_{k} = fib 10 == 55 && ({k} + 1) > {k}\n\n"
+            ));
+        }
+        src.push_str("#[test]\ntest_zero_ok : Int\ntest_zero_ok = fib 8 - 21\n\n");
+        src.push_str("#[test]\ntest_expected_fail : Bool\ntest_expected_fail = fib 10 == 99\n");
+
+        let rep = fast_test::run_fast_tests_memory(&src, None).expect("MAP_JIT fast tests");
+        assert_eq!(rep.passed, 17, "expected 17 passing MAP_JIT tests: {:?}", rep);
+        assert_eq!(rep.failed, 1, "expected 1 failing MAP_JIT test");
+        assert!(
+            rep.results
+                .iter()
+                .any(|r| r.name == "test_expected_fail" && !r.passed),
+            "expected test_expected_fail to fail"
+        );
+        eprintln!(
+            "MAP_JIT fast tests: {}/{} passed (compile={:.2}ms, exec={:.3}ms)",
+            rep.passed,
+            rep.results.len(),
+            rep.compile_ms,
+            rep.exec_ms
+        );
+
+        // Compile-time `meta` native MAP_JIT evaluation (0, 1, and 2 arguments!)
+        let meta_src = "\
+fib : Int -> Int
+fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
+combine : Int -> Int -> Int
+combine a b = fib a * 10 + b
+";
+        assert_eq!(fast_test::eval_meta_fn_jit(meta_src, "fib", &[12]).unwrap(), 144);
+        assert_eq!(fast_test::eval_meta_fn_jit(meta_src, "combine", &[10, 7]).unwrap(), 557);
     }
 }

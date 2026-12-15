@@ -542,6 +542,67 @@ fn run_serve_subcommand(args: &[String]) {
     }
 }
 
+fn run_test_subcommand(args: &[String]) {
+    let mut filter: Option<String> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        if (args[i] == "--filter" || args[i] == "-f") && i + 1 < args.len() {
+            filter = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--fast" {
+            i += 1;
+        } else {
+            inputs.push(PathBuf::from(&args[i]));
+            i += 1;
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!("usage: cinch-stage4 test <file.cinch | dir>... [--filter <substr>]");
+        std::process::exit(2);
+    }
+    match cinch_stage4::fast_test::run_fast_tests_jit(&inputs, filter.as_deref()) {
+        Ok(rep) => {
+            for r in &rep.results {
+                let st = if r.passed { "PASS" } else { "FAIL" };
+                println!("  [{st}] {} ({:.1} us)", r.name, r.elapsed_us);
+            }
+            println!(
+                "cinch test --fast [MAP_JIT]: {} passed, {} failed (compile={:.2} ms, exec={:.3} ms)",
+                rep.passed, rep.failed, rep.compile_ms, rep.exec_ms
+            );
+            std::process::exit(if rep.failed == 0 { 0 } else { 1 });
+        }
+        Err(e) => {
+            eprintln!("cinch test --fast: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_meta_jit_subcommand(args: &[String]) {
+    if args.len() < 4 {
+        eprintln!("usage: cinch-stage4 meta-jit <file.cinch> <fn_name> [arg0 [arg1]]");
+        std::process::exit(2);
+    }
+    let src = std::fs::read_to_string(&args[2]).unwrap_or_else(|e| {
+        eprintln!("read {}: {e}", args[2]);
+        std::process::exit(1);
+    });
+    let fn_name = &args[3];
+    let fn_args: Vec<i64> = args[4..]
+        .iter()
+        .map(|s| s.parse::<i64>().unwrap_or(0))
+        .collect();
+    match cinch_stage4::fast_test::eval_meta_fn_jit(&src, fn_name, &fn_args) {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            eprintln!("cinch-stage4 meta-jit: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let t_total = Instant::now();
     init_stage4_threads();
@@ -553,6 +614,14 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("run") {
         run_run_subcommand(&args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("test") {
+        run_test_subcommand(&args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("meta-jit") {
+        run_meta_jit_subcommand(&args);
         return;
     }
     if args.get(1).map(|s| s.as_str()) == Some("serve") {
