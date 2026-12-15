@@ -103,8 +103,9 @@ join2 a b =
 -- | Fill `now-unix` from `Effect.Clock` when the caller left it at `0`.
 populate-now: forall (r: Region). TlsConfig -> [IO r] TlsConfig
 populate-now cfg =
-  if eq-i64 (tls-config-now cfg) 0 then
-    let wall-sec = div-u64 (clock-wall-ns) 1000000000 in
+  if eq-i64 (tls-config-now cfg) 0 then do
+    ns <- clock-wall-ns
+    let wall-sec = div-u64 ns 1000000000
     case checked-u64-to-i64 wall-sec of
       Some s -> tls-config-with-now s cfg
       None -> cfg
@@ -304,15 +305,15 @@ tls-dial host port cfg =
     Err ne -> Err (TlsIoNet ne)
     Ok sock -> case tls-client sock cfg-sni of
       Ok conn -> Ok conn
-      Err e ->
-        let u = net-close sock in
+      Err e -> do
+        _ <- ignore (net-close sock)
         Err e
 
 -- | Upgrade an already-connected TCP `Socket` by running the TLS 1.3 client handshake.
 tls-client: forall (r: Region). Socket -> TlsConfig -> [IO r] Result TlsIoError (TlsConn r)
-tls-client sock cfg =
-  let cfg2 = populate-now cfg in
-  let entropy = random-bytes 64 in
+tls-client sock cfg = do
+  cfg2 <- populate-now cfg
+  entropy <- random-bytes 64
   case tls-client-start cfg2 entropy of
     Err te -> Err (TlsIoProtocol te)
     Ok (cli, ch-wire) -> case write-all-socket sock ch-wire of
@@ -321,9 +322,9 @@ tls-client sock cfg =
 
 -- | Upgrade an already-connected TCP `Socket` by running the TLS 1.3 server handshake.
 tls-server: forall (r: Region). Socket -> TlsConfig -> [IO r] Result TlsIoError (TlsConn r)
-tls-server sock cfg =
-  let cfg2 = populate-now cfg in
-  let entropy = random-bytes 64 in
+tls-server sock cfg = do
+  cfg2 <- populate-now cfg
+  entropy <- random-bytes 64
   case tls-server-new cfg2 entropy of
     Err te -> Err (TlsIoProtocol te)
     Ok srv -> drive-server-handshake sock srv (bytes-new 0) False
@@ -336,8 +337,8 @@ tls-accept cfg accept-fn = case accept-fn of
   Ok None -> Ok None
   Ok (Some sock) -> case tls-server sock cfg of
     Ok conn -> Ok (Some conn)
-    Err e ->
-      let u = net-close sock in
+    Err e -> do
+      _ <- ignore (net-close sock)
       Err e
 
 -- | Read up to `max-bytes` of decrypted application data from `conn`.
@@ -396,11 +397,11 @@ tls-key-update conn request-update = case conn of
 -- | Send an encrypted `close_notify` alert and close the underlying TCP `Socket`.
 tls-close: forall (r: Region). TlsConn r -> [IO r] Result TlsIoError Unit
 tls-close conn = case conn of
-  MkTlsConn sock role _ _ ->
-    let sent = (case close-role role of
-      Ok (_, wire) -> write-all-socket sock wire
-      Err _ -> Ok ()) in
-    let closed = net-close sock in
+  MkTlsConn sock role _ _ -> do
+    sent <- case close-role role of
+              Ok (_, wire) -> write-all-socket sock wire
+              Err _ -> Ok ()
+    closed <- net-close sock
     case (sent, closed) of
       (Err e, _) -> Err e
       (_, Err ne) -> Err (TlsIoNet ne)
@@ -410,9 +411,9 @@ tls-close conn = case conn of
 -- the socket on failure, as with `tls-client`; the config retains its original
 -- server name for SNI and certificate verification, independent of TCP routing.
 tls-client-until: forall (r: Region). Socket -> TlsConfig -> I64 -> Bool -> [IO r, Cancel r] Result TlsIoError (TlsConn r)
-tls-client-until sock cfg deadline honor-cancel =
-  let cfg2 = populate-now cfg in
-  let entropy = random-bytes 64 in
+tls-client-until sock cfg deadline honor-cancel = do
+  cfg2 <- populate-now cfg
+  entropy <- random-bytes 64
   case tls-client-start cfg2 entropy of
     Err te -> Err (TlsIoProtocol te)
     Ok (cli, ch-wire) ->
@@ -459,11 +460,11 @@ tls-key-update-until conn request-update deadline honor-cancel = case conn of
 -- including protocol failure, timeout, and cancellation. No peer reply is awaited.
 tls-close-until: forall (r: Region). TlsConn r -> I64 -> Bool -> [IO r, Cancel r] Result TlsIoError Unit
 tls-close-until conn deadline honor-cancel = case conn of
-  MkTlsConn sock role _ _ ->
-    let sent = (case close-role role of
-      Err te -> Err (TlsIoProtocol te)
-      Ok (_, wire) -> write-all-socket-until sock wire 0 deadline honor-cancel) in
-    let closed = net-close sock in
+  MkTlsConn sock role _ _ -> do
+    sent <- case close-role role of
+              Err te -> Err (TlsIoProtocol te)
+              Ok (_, wire) -> write-all-socket-until sock wire 0 deadline honor-cancel
+    closed <- net-close sock
     case (sent, closed) of
       (Err e, _) -> Err e
       (_, Err ne) -> Err (TlsIoNet ne)

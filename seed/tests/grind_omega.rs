@@ -281,7 +281,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
         r#"
   unsafe-grind-gcd: forall region. Mut region Nat -> Option (Fin 3)
   unsafe-grind-gcd m = case decide (2 * copyOut m <= 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by grind))
     No _ -> None
 "#,
         &["stale evidence"],
@@ -292,7 +294,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
   unsafe-grind-cc-gcd: forall region. Mut region Nat -> (a: Nat) -> Option (Fin 3)
   unsafe-grind-cc-gcd m a = case decide (copyOut m == a) of
     Yes eq -> case decide (2 * a <= 5) of
-      Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+      Yes bound -> do
+        refSet m 9
+        Some (Fin (copyOut m) (by grind))
       No _ -> None
     No _ -> None
 "#,
@@ -308,7 +312,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
   unsafe-grind-gcd-to-cc: forall region. Mut region Nat -> Int
   unsafe-grind-gcd-to-cc m = case decide (2 * copyOut m <= 3) of
     Yes hi -> case decide (2 * copyOut m >= 2) of
-      Yes lo -> let u = refSet m 9 in need-eq (copyOut m) 1 (by grind)
+      Yes lo -> do
+        refSet m 9
+        need-eq (copyOut m) 1 (by grind)
       No _ -> 0
     No _ -> 0
 "#

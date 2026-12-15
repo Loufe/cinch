@@ -238,11 +238,11 @@ load-file-closure root pkg-root ifaces queue visited ordered = case queue of
       Err _ -> Err (path <> ": failed to read file")
       Ok bs -> case string-from-bytes bs of
         None -> Err (path <> ": file is not valid UTF-8")
-        Some text ->
+        Some text -> do
           let visited2 = hash-map-insert path True visited
-              imports = extract-import-names (string-lines text) []
-              deps = resolve-imported-paths root pkg-root ifaces imports []
-          in load-file-closure root pkg-root ifaces (deps <> rest) visited2 ((path, text) : ordered)
+          let imports = extract-import-names (string-lines text) []
+          deps <- resolve-imported-paths root pkg-root ifaces imports []
+          load-file-closure root pkg-root ifaces (deps <> rest) visited2 ((path, text) : ordered)
 
 join-file-texts: List (String, String) -> String
 join-file-texts files = case files of
@@ -313,10 +313,10 @@ load-and-inspect: forall r. Option String -> String -> Option (String, String)
 load-and-inspect manifest-opt file where-opt =
   case load-model-interfaces manifest-opt file of
     Err msg -> Err msg
-    Ok ifaces ->
+    Ok ifaces -> do
       let root = parent-dir file
-          pkg-root = find-pkg-root root 8
-      in case load-file-closure root pkg-root ifaces [file] hash-map-empty [] of
+      pkg-root <- find-pkg-root root 8
+      case load-file-closure root pkg-root ifaces [file] hash-map-empty [] of
         Err msg -> Err msg
         Ok ordered-files ->
           let bundle-text = join-file-texts ordered-files
@@ -630,19 +630,19 @@ extract-interfaces-opt cur args acc = case args of
 print-capped-errors: forall r. List McMachineReport -> [IO r] Unit
 print-capped-errors ms = case ms of
   [] -> ()
-  m : rest ->
-    let _ = write-stderr
-          ("cinch model inspect: machine `" <> m.rep-module <> "." <> m.rep-name
-           <> "` hit state exploration cap (`max_states = " <> nat-to-string (m.rep-max-states)
-           <> "`, explored " <> nat-to-string (list-length (m.rep-states)) <> " states)\n") in
+  m : rest -> do
+    write-stderr
+      ("cinch model inspect: machine `" <> m.rep-module <> "." <> m.rep-name
+       <> "` hit state exploration cap (`max_states = " <> nat-to-string (m.rep-max-states)
+       <> "`, explored " <> nat-to-string (list-length (m.rep-states)) <> " states)\n")
     print-capped-errors rest
 
 print-summaries: forall r. List McMachineReport -> Bool -> [IO r] Unit
 print-summaries reps first = case reps of
   [] -> ()
-  r : rest ->
-    let _ = if first then () else write-stdout "\n" in
-    let _ = write-stdout (format-summary r <> "\n") in
+  r : rest -> do
+    if first then () else write-stdout "\n"
+    write-stdout (format-summary r <> "\n")
     print-summaries rest False
 
 parse-inspect-args: List String -> Option String -> Option String -> Bool -> Bool -> Bool
@@ -662,12 +662,20 @@ parse-inspect-args args file filter as-json fail-cap help = case args of
 cli-inspect: forall r. Option String -> List String -> [IO r] Int
 cli-inspect manifest-opt args =
   case parse-inspect-args args None None False False False of
-    Err (code, msg) -> let _ = write-stderr (msg <> "\n") in code
-    Ok (_, _, _, _, True) -> let _ = write-stdout model-usage in 0
-    Ok (None, _, _, _, False) -> let _ = write-stderr "cinch model inspect: expected <file.cinch>\n" in 2
+    Err (code, msg) -> do
+      write-stderr (msg <> "\n")
+      code
+    Ok (_, _, _, _, True) -> do
+      write-stdout model-usage
+      0
+    Ok (None, _, _, _, False) -> do
+      write-stderr "cinch model inspect: expected <file.cinch>\n"
+      2
     Ok (Some file, filter-opt, as-json, fail-cap-flag, False) ->
       case load-and-inspect manifest-opt file None of
-        Err msg -> let _ = write-stderr ("cinch model: " <> msg <> "\n") in 1
+        Err msg -> do
+          write-stderr ("cinch model: " <> msg <> "\n")
+          1
         Ok (reports, _) ->
           let selected-res = case filter-opt of
                 Some name -> case find-report reports name of
@@ -675,20 +683,20 @@ cli-inspect manifest-opt args =
                   None -> Err ("cinch model inspect: no machine named `" <> name <> "`")
                 None -> Ok reports in
           case selected-res of
-            Err msg -> let _ = write-stderr (msg <> "\n") in 1
-            Ok [] ->
-              let _ = if as-json then write-stdout "[]\n"
-                      else write-stdout ("no `machine` declarations found in " <> file <> "\n") in
+            Err msg -> do
+              write-stderr (msg <> "\n")
+              1
+            Ok [] -> do
+              if as-json then write-stdout "[]\n" else write-stdout ("no `machine` declarations found in " <> file <> "\n")
               0
-            Ok selected ->
-              let _ = if as-json then write-stdout (reports-json-text selected <> "\n")
-                      else print-summaries selected True in
-              let capped = filter-capped selected in
-              let fail-on-capped = case capped of
+            Ok selected -> do
+              if as-json then write-stdout (reports-json-text selected <> "\n") else print-summaries selected True
+              let capped = filter-capped selected
+              fail-on-capped <- case capped of
                     [] -> False
-                    _ : _ -> if fail-cap-flag then True else env-model-fail-on-capped () in
-              let _ = if fail-on-capped then print-capped-errors capped else () in
-              let any-failed = any-report-failed selected in
+                    _ : _ -> if fail-cap-flag then True else env-model-fail-on-capped ()
+              if fail-on-capped then print-capped-errors capped else ()
+              let any-failed = any-report-failed selected
               if any-failed || fail-on-capped then 1 else 0
 
 -- Match the native seed's `usize` syntax, including its optional leading +.
@@ -722,44 +730,58 @@ parse-trace-args args file mname state-id want-dead pred-src help = case args of
 cli-trace: forall r. Option String -> List String -> [IO r] Int
 cli-trace manifest-opt args =
   case parse-trace-args args None None None False None False of
-    Err (code, msg) -> let _ = write-stderr (msg <> "\n") in code
-    Ok (_, _, _, _, _, True) -> let _ = write-stdout model-usage in 0
+    Err (code, msg) -> do
+      write-stderr (msg <> "\n")
+      code
+    Ok (_, _, _, _, _, True) -> do
+      write-stdout model-usage
+      0
     Ok (Some file, Some machine-name, state-id, want-deadlock, Some pred-text, False) ->
       case load-and-inspect manifest-opt file (Some (machine-name, pred-text)) of
-        Err msg -> let _ = write-stderr ("cinch model trace: " <> msg <> "\n") in 1
+        Err msg -> do
+          write-stderr ("cinch model trace: " <> msg <> "\n")
+          1
         Ok (reports, trace-res) -> case find-report reports machine-name of
-          None -> let _ = write-stderr ("cinch model trace: no machine named `" <> machine-name <> "`\n") in 1
+          None -> do
+            write-stderr ("cinch model trace: no machine named `" <> machine-name <> "`\n")
+            1
           Some _ -> case trace-res of
-            Some (idx, trace) ->
-              let _ = write-stdout ("Shortest trace in `" <> machine-name <> "` to matching state #" <> nat-to-string idx <> ":\n" <> trace <> "\n") in
+            Some (idx, trace) -> do
+              write-stdout ("Shortest trace in `" <> machine-name <> "` to matching state #" <> nat-to-string idx <> ":\n" <> trace <> "\n")
               0
-            None ->
-              let _ = write-stdout ("No reachable state in `" <> machine-name <> "` satisfies `" <> pred-text <> "`.\n") in
+            None -> do
+              write-stdout ("No reachable state in `" <> machine-name <> "` satisfies `" <> pred-text <> "`.\n")
               1
     Ok (Some file, Some machine-name, state-id, want-deadlock, None, False) ->
       case load-and-inspect manifest-opt file None of
-        Err msg -> let _ = write-stderr ("cinch model: " <> msg <> "\n") in 1
+        Err msg -> do
+          write-stderr ("cinch model: " <> msg <> "\n")
+          1
         Ok (reports, _) -> case find-report reports machine-name of
-          None -> let _ = write-stderr ("cinch model trace: no machine named `" <> machine-name <> "`\n") in 1
+          None -> do
+            write-stderr ("cinch model trace: no machine named `" <> machine-name <> "`\n")
+            1
           Some report ->
             if want-deadlock then case report.rep-deadlocks of
-              [] ->
-                let _ = write-stdout ("Machine `" <> machine-name <> "` has no reachable deadlocks.\n") in
+              [] -> do
+                write-stdout ("Machine `" <> machine-name <> "` has no reachable deadlocks.\n")
                 0
               d : _ -> print-trace-to-goal report d
             else
               let goal = case state-id of Some n -> n; None -> 0 in
               print-trace-to-goal report goal
-    other -> let _ = write-stderr "cinch model trace: expected <file.cinch> <MachineName>\n" in 2
+    other -> do
+      write-stderr "cinch model trace: expected <file.cinch> <MachineName>\n"
+      2
 
 print-trace-to-goal: forall r. McMachineReport -> Nat -> [IO r] Int
 print-trace-to-goal report goal = case format-trace-to report goal of
-  Some trace ->
-    let _ = write-stdout ("Shortest trace in `" <> report.rep-name <> "` to state #" <> nat-to-string goal <> ":\n" <> trace <> "\n") in
+  Some trace -> do
+    write-stdout ("Shortest trace in `" <> report.rep-name <> "` to state #" <> nat-to-string goal <> ":\n" <> trace <> "\n")
     0
-  None ->
-    let _ = write-stderr ("cinch model trace: state #" <> nat-to-string goal <> " out of range (machine `"
-                          <> report.rep-name <> "` has " <> nat-to-string (list-length (report.rep-states)) <> " state(s))\n") in
+  None -> do
+    write-stderr ("cinch model trace: state #" <> nat-to-string goal <> " out of range (machine `"
+                  <> report.rep-name <> "` has " <> nat-to-string (list-length (report.rep-states)) <> " state(s))\n")
     1
 
 parse-dot-args: List String -> Option String -> Option String -> Option String -> Bool
@@ -779,36 +801,55 @@ parse-dot-args args file mname out-path help = case args of
 cli-dot: forall r. Option String -> List String -> [IO r] Int
 cli-dot manifest-opt args =
   case parse-dot-args args None None None False of
-    Err (code, msg) -> let _ = write-stderr (msg <> "\n") in code
-    Ok (_, _, _, True) -> let _ = write-stdout model-usage in 0
+    Err (code, msg) -> do
+      write-stderr (msg <> "\n")
+      code
+    Ok (_, _, _, True) -> do
+      write-stdout model-usage
+      0
     Ok (Some file, Some machine-name, out-opt, False) ->
       case load-and-inspect manifest-opt file None of
-        Err msg -> let _ = write-stderr ("cinch model: " <> msg <> "\n") in 1
+        Err msg -> do
+          write-stderr ("cinch model: " <> msg <> "\n")
+          1
         Ok (reports, _) -> case find-report reports machine-name of
-          None -> let _ = write-stderr ("cinch model dot: no machine named `" <> machine-name <> "`\n") in 1
+          None -> do
+            write-stderr ("cinch model dot: no machine named `" <> machine-name <> "`\n")
+            1
           Some report ->
             let dot = report-to-dot report in
             case out-opt of
               Some p -> case fs-write (path-from-string p) (string-to-bytes (dot <> "\n")) of
                 Ok _ -> 0
-                Err _ -> let _ = write-stderr ("cinch model dot: failed to write " <> p <> "\n") in 1
-              None -> let _ = write-stdout (dot <> "\n") in 0
-    other -> let _ = write-stderr "cinch model dot: expected <file.cinch> <MachineName>\n" in 2
+                Err _ -> do
+                  write-stderr ("cinch model dot: failed to write " <> p <> "\n")
+                  1
+              None -> do
+                write-stdout (dot <> "\n")
+                0
+    other -> do
+      write-stderr "cinch model dot: expected <file.cinch> <MachineName>\n"
+      2
 
 -- ------------------------------------------------------------- entry point
 
 run-model-cli: forall r. Option String -> List String -> [IO r] Int
 run-model-cli manifest-opt raw-args =
   case extract-interfaces-opt manifest-opt raw-args [] of
-    Err msg -> let _ = write-stderr (msg <> "\n") in 2
+    Err msg -> do
+      write-stderr (msg <> "\n")
+      2
     Ok (effective-manifest, args) -> case args of
-      [] -> let _ = write-stdout model-usage in 0
+      [] -> do
+        write-stdout model-usage
+        0
       sub : rest ->
-        if sub == "-h" || sub == "--help" || sub == "help" then
-          let _ = write-stdout model-usage in 0
+        if sub == "-h" || sub == "--help" || sub == "help" then do
+          write-stdout model-usage
+          0
         else if sub == "inspect" then cli-inspect effective-manifest rest
         else if sub == "trace" then cli-trace effective-manifest rest
         else if sub == "dot" then cli-dot effective-manifest rest
-        else
-          let _ = write-stderr ("cinch model: unknown subcommand `" <> sub <> "`\n" <> model-usage) in
+        else do
+          write-stderr ("cinch model: unknown subcommand `" <> sub <> "`\n" <> model-usage)
           2

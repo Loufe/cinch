@@ -232,9 +232,9 @@ checks port answers =
 main: [IO r] Int
 main = case resolve "localhost" __PORT__ of
     Err e -> 1
-    Ok answers ->
-      let code = checks __PORT__ answers in
-      let w = fs-write (path-from-string __OUT__) (string-to-bytes (render-answers answers)) in
+    Ok answers -> do
+      let code = checks __PORT__ answers
+      w <- fs-write (path-from-string __OUT__) (string-to-bytes (render-answers answers))
       case w of
         Err e -> 64
         Ok _ -> code

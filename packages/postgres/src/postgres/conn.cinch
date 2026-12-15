@@ -288,22 +288,23 @@ seal-conn-at-version:
   (min-ver: Nat) ->
   PgRawConn r ->
   [IO r, STM] Result (BackendError PgServerError) (PgConn r min-ver access)
-seal-conn-at-version min-ver raw =
-  let
-    reported = raw-server-version-num raw
-    -- If a deterministic mock stream omitted ParameterStatus "server_version", report `min-ver` only when `reported == 0` on MemoryEndpoint;
-    -- on any real server (which always sends "server_version"), `reported` is checked strictly!
-    ctok = tvar-read-io raw.cancel-tok
-    actual =
-      if reported > 0 then reported
-      else case ctok.endpoint of
-        MemoryEndpoint -> min-ver
-        _ -> 0
-  in case decide (min-ver <= actual) of
-    Yes ver-proof ->
-      Ok (MkPgConn raw actual ver-proof (tvar-new-io empty-oid-registry) (tvar-new-io 1))
-    No _ ->
-      let _ = ignore (raw-close-conn raw) in
+seal-conn-at-version min-ver raw = do
+  reported <- raw-server-version-num raw
+  -- If a deterministic mock stream omitted ParameterStatus "server_version", report `min-ver` only when `reported == 0` on MemoryEndpoint;
+  -- on any real server (which always sends "server_version"), `reported` is checked strictly!
+  ctok <- tvar-read-io raw.cancel-tok
+  let actual =
+        if reported > 0 then reported
+        else case ctok.endpoint of
+          MemoryEndpoint -> min-ver
+          _ -> 0
+  case decide (min-ver <= actual) of
+    Yes ver-proof -> do
+      reg-tv <- tvar-new-io empty-oid-registry
+      seq-tv <- tvar-new-io 1
+      Ok (MkPgConn raw actual ver-proof reg-tv seq-tv)
+    No _ -> do
+      _ <- ignore (raw-close-conn raw)
       Err (ProtocolError (
         "pg version mismatch: connection requires server_version_num >= "
         <> show min-ver <> ", but server reported " <> show actual
@@ -323,14 +324,14 @@ connect-pg-rw min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
     Ok raw ->
-      if raw-is-hot-standby raw then
-        let _ = ignore (raw-close-conn raw) in
+      if raw-is-hot-standby raw then do
+        _ <- ignore (raw-close-conn raw)
         Err (ProtocolError "pg safety: connect-pg-rw refused hot-standby replica (use connect-pg-replica)")
-      else if raw-is-default-read-only raw then
-        let _ = ignore (raw-close-conn raw) in
+      else if raw-is-default-read-only raw then do
+        _ <- ignore (raw-close-conn raw)
         Err (ProtocolError "pg safety: connect-pg-rw refused default_transaction_read_only=on session (use connect-pg-ro)")
-      else
-        let ctok = tvar-read-io raw.cancel-tok in
+      else do
+        ctok <- tvar-read-io raw.cancel-tok
         (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
 -- | Connect to a **read-only** PostgreSQL session at `min-ver` (`PgConn r min-ver PgReadOnly`),
@@ -345,16 +346,14 @@ connect-pg-ro:
 connect-pg-ro min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
-    Ok raw ->
-      let
-        ro-res =
-          if raw-is-default-read-only raw || raw-is-hot-standby raw then Ok ()
-          else (\_ -> ()) <$> raw-simple-exec raw "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
-      in case ro-res of
-        Err e ->
-          let _ = ignore (raw-close-conn raw) in Err e
-        Ok _ ->
-          let ctok = tvar-read-io raw.cancel-tok in
+    Ok raw -> do
+      ro-res <- if raw-is-default-read-only raw || raw-is-hot-standby raw then Ok () else (\_ -> ()) <$> raw-simple-exec raw "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
+      case ro-res of
+        Err e -> do
+          _ <- ignore (raw-close-conn raw)
+          Err e
+        Ok _ -> do
+          ctok <- tvar-read-io raw.cancel-tok
           (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
 -- | Connect to a **hot-standby streaming replica** at `min-ver` (`PgConn r min-ver PgReplica`),
@@ -370,11 +369,11 @@ connect-pg-replica min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
     Ok raw ->
-      if not (raw-is-hot-standby raw) then
-        let _ = ignore (raw-close-conn raw) in
+      if not (raw-is-hot-standby raw) then do
+        _ <- ignore (raw-close-conn raw)
         Err (ProtocolError "pg safety: connect-pg-replica requires in_hot_standby=on standby server")
-      else
-        let ctok = tvar-read-io raw.cancel-tok in
+      else do
+        ctok <- tvar-read-io raw.cancel-tok
         (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
 -- | Existentially connect to a primary read-write PostgreSQL server of unknown version, returning
@@ -389,19 +388,20 @@ connect-pg-any-rw cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
     Ok raw ->
-      if raw-is-hot-standby raw || raw-is-default-read-only raw then
-        let _ = ignore (raw-close-conn raw) in
+      if raw-is-hot-standby raw || raw-is-default-read-only raw then do
+        _ <- ignore (raw-close-conn raw)
         Err (ProtocolError "pg safety: connect-pg-any-rw refused non-primary/read-only server")
-      else
-        let
-          actual = raw-server-version-num raw
-          ctok = tvar-read-io raw.cancel-tok
-        in case decide (actual <= actual) of
-          Yes refl-proof ->
-            let c = MkPgConn raw actual refl-proof (tvar-new-io empty-oid-registry) (tvar-new-io 1) in
+      else do
+        actual <- raw-server-version-num raw
+        ctok <- tvar-read-io raw.cancel-tok
+        case decide (actual <= actual) of
+          Yes refl-proof -> do
+            reg-tv <- tvar-new-io empty-oid-registry
+            seq-tv <- tvar-new-io 1
+            let c = MkPgConn raw actual refl-proof reg-tv seq-tv
             Ok (actual, (c, ctok))
-          No _ ->
-            let _ = ignore (raw-close-conn raw) in
+          No _ -> do
+            _ <- ignore (raw-close-conn raw)
             Err (ProtocolError "unreachable reflexivity failure")
 
 -- | Dynamically probe whether `conn` satisfies `req-ver <= actual_ver`, narrowing to `Some (PgConn r req-ver access)`
@@ -475,21 +475,19 @@ refresh-oid-registry conn = case conn of
   MkPgConn raw actual _ reg-tv _ ->
     case raw-extended-query Postgres raw "" oid-introspection-sql True Nil Nil oid-entry-decoder of
       Err e -> Err e
-      Ok (entries, _) ->
-        let
-          reg = OidRegistry { entries = array-from-list entries }
-          _ = atomically (tvar-write reg-tv reg)
-        in Ok reg
+      Ok (entries, _) -> do
+        let reg = OidRegistry { entries = array-from-list entries }
+        _ <- atomically (tvar-write reg-tv reg)
+        Ok reg
 
 -- | Allocate a unique connection-local server prepared statement name (`"cinch_s_1"`, `"cinch_s_2"`, ...).
 alloc-stmt-name: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [STM] String
 alloc-stmt-name conn = case conn of
-  MkPgConn _ actual _ _ seq-tv ->
-    let
-      seq = tvar-read-io seq-tv
-      _ = atomically (tvar-write seq-tv (wrapping-add-u64 seq 1))
-      num-s = case string-from-bytes (format-u64-dec-bytes seq) of { Some s -> s; None -> "0" }
-    in "cinch_s_" <> num-s
+  MkPgConn _ actual _ _ seq-tv -> do
+    seq <- tvar-read-io seq-tv
+    _ <- atomically (tvar-write seq-tv (wrapping-add-u64 seq 1))
+    let num-s = case string-from-bytes (format-u64-dec-bytes seq) of { Some s -> s; None -> "0" }
+    "cinch_s_" <> num-s
 
 -- | Execute a read-only named or unnamed Extended Query (`PgReadable access =>`).
 #[diverges]

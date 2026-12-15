@@ -392,7 +392,9 @@ module main
         r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m == 2) of
-    Yes eq -> let u = refSet m 9 in Some (Fin (copyOut m) (by { rw [eq]; omega }))
+    Yes eq -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by { rw [eq]; omega }))
     No _ -> None
 "#,
         "stale evidence",
@@ -401,7 +403,9 @@ module main
         r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m == 2) of
-    Yes eq -> let u = refSet m 9 in Some (Fin (copyOut m) (by simp [eq]))
+    Yes eq -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by simp [eq]))
     No _ -> None
 "#,
         "stale evidence",
@@ -411,7 +415,9 @@ module main
   unsafe: forall region. Mut region Nat -> (a: Nat) -> Option (Fin 5)
   unsafe m a = case decide (copyOut m == a) of
     Yes eq -> case decide (a < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (copyOut m) (by rw [eq]))
+      Yes lt -> do
+        refSet m 9
+        Some (Fin (copyOut m) (by rw [eq]))
       No _ -> None
     No _ -> None
 "#,
@@ -530,7 +536,9 @@ fn sequential_tactic_composition_simp_rw_split_omega_grind() {
         r#"
   unsafe: forall region. Mut region Nat -> (y: Nat) -> Option (Fin 3)
   unsafe m y = case decide (2 * copyOut m + (copyOut m * y) * 0 <= 5) of
-    Yes h -> let u = refSet m 9 in Some (Fin (copyOut m) (by { simp; omega }))
+    Yes h -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by { simp; omega }))
     No _ -> None
 "#,
         "stale evidence",

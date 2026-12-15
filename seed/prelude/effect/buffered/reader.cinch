@@ -254,39 +254,43 @@ peek-fill reader wanted = if lt-u64 (buffered-reader-buffered reader) wanted && 
   case reader of
     BufferedInput window source error history -> case error of
       Some failure -> reader
-      None -> let next = fill reader in peek-fill next wanted
+      None -> do
+        next <- fill reader
+        peek-fill next wanted
   else reader
 
 -- | Observe fresh prefix bytes without consuming them; nonnegative peeks invalidate both unread permissions.
 buffered-peek: forall r. BufferedReader r -> I64 -> [IO r] (ReadEvent, BufferedReader r)
-buffered-peek reader requested = if le-i64 0 requested then
-  let wanted = wrapping-i64-to-u64 requested in let cleared = with-history reader (History None None) in
-  let filled = peek-fill cleared wanted in
-  case filled of
-    BufferedInput window source error history -> case window of
-      Window owner start end ->
-        let available = buffered-reader-buffered filled in
-        let avail-i = case checked-u64-to-i64 available of Some i -> i; None -> 0 in
-        let cap = bytes-len-u64 owner in
-        if lt-u64 (buffered-reader-size filled) wanted then
-          let output = part owner start available in
-          (ReadEvent avail-i output (Some (BufferFull cap wanted)), filled)
-        else if lt-u64 available wanted then
-          let output = part owner start available in case take-error filled of
-            (status, next) -> let failure = case status of Some found -> Some found; None -> Some (BufferFull cap wanted) in
-              (ReadEvent avail-i output failure, next)
-        else (ReadEvent requested (part owner start wanted) None, filled)
+buffered-peek reader requested =
+  if le-i64 0 requested then do
+    let wanted = wrapping-i64-to-u64 requested
+    let cleared = with-history reader (History None None)
+    filled <- peek-fill cleared wanted
+    case filled of
+      BufferedInput window source error history -> case window of
+        Window owner start end ->
+          let available = buffered-reader-buffered filled in
+          let avail-i = case checked-u64-to-i64 available of Some i -> i; None -> 0 in
+          let cap = bytes-len-u64 owner in
+          if lt-u64 (buffered-reader-size filled) wanted then
+            let output = part owner start available in
+            (ReadEvent avail-i output (Some (BufferFull cap wanted)), filled)
+          else if lt-u64 available wanted then
+            let output = part owner start available in case take-error filled of
+              (status, next) -> let failure = case status of Some found -> Some found; None -> Some (BufferFull cap wanted) in
+                (ReadEvent avail-i output failure, next)
+          else (ReadEvent requested (part owner start wanted) None, filled)
   else (ReadEvent 0 (bytes-new 0) (Some (BufferNegativeCount requested)), reader)
 
 -- | Consume a discard request from buffered prefixes and bounded refills until progress or a failure ends it.
 #[diverges]
 discard-from: forall r. BufferedReader r -> U64 -> U64 -> [IO r] (CountEvent, BufferedReader r)
 discard-from reader remaining done = let available = buffered-reader-buffered reader in
-  if eq-u64 available 0 then
-    let next = fill reader in
+  if eq-u64 available 0 then do
+    next <- fill reader
     if gt-u64 (buffered-reader-buffered next) 0 then discard-from next remaining done
-    else case take-error next of
-      (status, advanced) -> (CountEvent done status, advanced)
+      else case take-error next of
+        (status, advanced) -> (CountEvent done status, advanced)
   else case reader of
     BufferedInput window source error history -> case window of
       Window owner start end ->
@@ -327,7 +331,9 @@ read-byte-from reader = if gt-u64 (buffered-reader-buffered reader) 0 then
   else case reader of
     BufferedInput window source error history -> case error of
       Some failure -> case take-error reader of (status, next) -> (Err failure, next)
-      None -> let next = fill reader in read-byte-from next
+      None -> do
+        next <- fill reader
+        read-byte-from next
 
 -- | Read one byte, invalidating rune unread permission while retaining the last byte across an unsuccessful read.
 buffered-read-byte: forall r. BufferedReader r -> [IO r] (Result BufferError U8, BufferedReader r)
@@ -407,19 +413,24 @@ rune-fill reader = case reader of
         if ge-u64 available 4 then reader
         else case error of
           Some failure -> reader
-          None -> if eq-u64 available 0 then let next = fill reader in rune-fill next
+          None -> if eq-u64 available 0 then do
+              next <- fill reader
+              rune-fill next
             else case checked-u64-to-i64 start of
               Some start-i ->
                 if 0 <= start-i && start-i < bytes-len-i64 owner && lt-u8 (bytes-get-u8-at owner start-i) 128 then reader
                 else let prefix = part owner start available in
-                  if not (Utf8/utf8-full-rune prefix) && lt-u64 available cap then let next = fill reader in rune-fill next
+                  if not (Utf8/utf8-full-rune prefix) && lt-u64 available cap then do
+                    next <- fill reader
+                    rune-fill next
                   else reader
               None -> reader
       else reader
 
 -- | Read one Unicode scalar and its encoded width; malformed or truncated input consumes one replacement byte.
 buffered-read-rune: forall r. BufferedReader r -> [IO r] (Result BufferError (Char, U64), BufferedReader r)
-buffered-read-rune reader = let filled = rune-fill reader in
+buffered-read-rune reader = do
+  filled <- rune-fill reader
   case filled of
     BufferedInput window source error history -> case window of
       Window owner start end ->
@@ -485,7 +496,9 @@ slice-from reader delimiter searched = case reader of
           None -> case error of
             Some failure -> case take-error reader of (status, next) -> slice-result next available status
             None -> if le-u64 cap available then slice-result reader available (Some (BufferFull cap available))
-              else let next = fill reader in slice-from next delimiter available
+              else do
+                next <- fill reader
+                slice-from next delimiter available
       else slice-result reader 0 (Some (BufferCustomError "invalid private slice window"))
 
 -- | Read through a delimiter or one fixed buffer window, returning independently owned bytes including the delimiter.
@@ -553,9 +566,12 @@ buffered-read-string reader delimiter = case buffered-read-bytes reader delimite
 -- | Wrap a transfer's supplied write function as an advancing sink without introducing external cursor state.
 #[diverges]
 callback-sink: forall r. (Bytes -> [IO r] WriteEvent) -> BufferSink r
-callback-sink write = buffer-sink (\payload -> let event = write payload in (event, callback-sink write))
+callback-sink write = buffer-sink (\payload -> do
+  event <- write payload
+  (event, callback-sink write))
 
 -- | Adapt a buffered handle as a raw source with an explicit direct-transfer capability.
+#[diverges]
 buffered-reader-as-source: forall r. BufferedReader r -> BufferSource r
 buffered-reader-as-source reader = buffer-source-with-transfer (reader-source reader) (\write -> reader-transfer reader write)
 
@@ -588,7 +604,8 @@ write-window reader sink = case reader of
 -- | Refill and drain ordinary buffered prefixes until a transport error or end-of-input is reached.
 #[diverges]
 write-to-loop: forall r. BufferedReader r -> BufferSink r -> I64 -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)
-write-to-loop reader sink total = let filled = fill reader in
+write-to-loop reader sink total = do
+  filled <- fill reader
   if gt-u64 (buffered-reader-buffered filled) 0 then
     case write-window filled sink of
       (event, next, next-sink) -> case event of
@@ -596,9 +613,9 @@ write-to-loop reader sink total = let filled = fill reader in
           case status of
             Some failure -> (TransferEvent sum status, next, next-sink)
             None -> write-to-loop next next-sink sum
-  else case take-error filled of
-    (Some BufferEnd, next) -> (TransferEvent total None, next, sink)
-    (status, next) -> (TransferEvent total status, next, sink)
+    else case take-error filled of
+      (Some BufferEnd, next) -> (TransferEvent total None, next, sink)
+      (status, next) -> (TransferEvent total status, next, sink)
 
 -- | Prefer the underlying source's transfer, then the destination's transfer, before ordinary buffered reads.
 write-to-dispatch: forall r. BufferedReader r -> BufferSink r -> I64 -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)

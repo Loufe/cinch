@@ -216,12 +216,12 @@ clmul-dispatch-rounds n a b acc =
     clmul-dispatch-rounds (wrapping-sub-u32 n 1) next-a next-b next-acc
 
 run-check: forall r. [IO r] Int
-run-check =
-  let res = clmul-dispatch-rounds 64 0x0123456789ABCDEF 0xFEDCBA9876543210 0 in
-  let lo = wrapping-u128-to-u64 res in
-  let hi = wrapping-u128-to-u64 (wrapping-shr-u128 res 64) in
-  let digest = bit-xor-u64 (wrapping-mul-u64 lo 1099511628211) hi in
-  let _ = ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local digest)) "\n")) in
+run-check = do
+  let res = clmul-dispatch-rounds 64 0x0123456789ABCDEF 0xFEDCBA9876543210 0
+  let lo = wrapping-u128-to-u64 res
+  let hi = wrapping-u128-to-u64 (wrapping-shr-u128 res 64)
+  let digest = bit-xor-u64 (wrapping-mul-u64 lo 1099511628211) hi
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local digest)) "\n"))
   0
 
 main: [IO r] Int
@@ -279,37 +279,38 @@ u64-to-nat-local x =
 fill-pattern: I64 -> U32 -> U32 -> [MVar] Unit
 fill-pattern addr i len =
   if ge-u32 i len then ()
-  else
-    let v = wrapping-u64-to-u8 (wrapping-add-u64 (wrapping-mul-u64 (bit-and-u64 (wrapping-add-u64 17 (u32-to-u64 i)) 255) 31) 7) in
-    let _ = raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) v in
+  else do
+    let v = wrapping-u64-to-u8 (wrapping-add-u64 (wrapping-mul-u64 (bit-and-u64 (wrapping-add-u64 17 (u32-to-u64 i)) 255) 31) 7)
+    _ <- raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) v
     fill-pattern addr (wrapping-add-u32 i 1) len
 
 fnv-raw: I64 -> U32 -> U32 -> U64 -> [MVar] U64
 fnv-raw addr i len acc =
   if ge-u32 i len then acc
-  else
-    let b = u8-to-u64 (raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))) in
-    let h = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211 in
+  else do
+    b0 <- raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))
+    let b = u8-to-u64 b0
+    let h = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211
     fnv-raw addr (wrapping-add-u32 i 1) len h
 
 run-gcm: forall r. [IO r, IO, MVar] Int
-run-gcm =
-  let key-bytes = bytes-from-list [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16] in
-  let iv-bytes = bytes-from-list [21,22,23,24,25,26,27,28,29,30,31,32] in
-  let k = tls-aead-key-new TlsAes128GcmSha256 key-bytes iv-bytes in
-  let dma = engine-dma-alloc 8192 4096 in
-  let aad = wrapping-u64-to-i64 dma in
-  let buf = wrapping-add-i64 aad 256 in
-  let _ = fill-pattern aad 0 13 in
-  let _ = fill-pattern buf 0 4096 in
-  let h-orig = fnv-raw buf 0 4096 14695981039346656037 in
-  let ok-seal = tls-fast-aes128-gcm-seal-in-place k 42 buf 4096 aad 13 in
-  let h-ct = fnv-raw buf 0 4112 14695981039346656037 in
-  let ok-open = tls-fast-aes128-gcm-open-in-place k 42 buf 4096 aad 13 in
-  let h-dec = fnv-raw buf 0 4096 14695981039346656037 in
-  let _ = engine-dma-free dma 8192 in
-  let _ = tls-aead-key-destroy k in
-  let _ = ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local h-ct)) "\n")) in
+run-gcm = do
+  let key-bytes = bytes-from-list [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+  let iv-bytes = bytes-from-list [21,22,23,24,25,26,27,28,29,30,31,32]
+  k <- tls-aead-key-new TlsAes128GcmSha256 key-bytes iv-bytes
+  dma <- engine-dma-alloc 8192 4096
+  let aad = wrapping-u64-to-i64 dma
+  let buf = wrapping-add-i64 aad 256
+  _ <- fill-pattern aad 0 13
+  _ <- fill-pattern buf 0 4096
+  h-orig <- fnv-raw buf 0 4096 14695981039346656037
+  ok-seal <- tls-fast-aes128-gcm-seal-in-place k 42 buf 4096 aad 13
+  h-ct <- fnv-raw buf 0 4112 14695981039346656037
+  ok-open <- tls-fast-aes128-gcm-open-in-place k 42 buf 4096 aad 13
+  h-dec <- fnv-raw buf 0 4096 14695981039346656037
+  _ <- engine-dma-free dma 8192
+  _ <- tls-aead-key-destroy k
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local h-ct)) "\n"))
   if ok-seal && ok-open && eq-u64 h-orig h-dec then 0 else 1
 
 main: [IO r, IO, MVar] Int
@@ -506,17 +507,18 @@ u64-to-nat-local x =
 fill-buf: I64 -> U64 -> U64 -> [MVar] Unit
 fill-buf p i n =
   if ge-u64 i n then ()
-  else
-    let v = wrapping-u64-to-u8 (wrapping-add-u64 (wrapping-mul-u64 i 13) 7) in
-    let _ = raw-store-u8 (wrapping-add-i64 p (wrapping-u64-to-i64 i)) v in
+  else do
+    let v = wrapping-u64-to-u8 (wrapping-add-u64 (wrapping-mul-u64 i 13) 7)
+    _ <- raw-store-u8 (wrapping-add-i64 p (wrapping-u64-to-i64 i)) v
     fill-buf p (wrapping-add-u64 i 1) n
 
 fnv-buf: I64 -> U64 -> U64 -> U64 -> [MVar] U64
 fnv-buf p i n acc =
   if ge-u64 i n then acc
-  else
-    let b = u8-to-u64 (raw-load-u8 (wrapping-add-i64 p (wrapping-u64-to-i64 i))) in
-    let h = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211 in
+  else do
+    b0 <- raw-load-u8 (wrapping-add-i64 p (wrapping-u64-to-i64 i))
+    let b = u8-to-u64 b0
+    let h = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211
     fnv-buf p (wrapping-add-u64 i 1) n h
 
 #[multiversion]
@@ -537,26 +539,26 @@ sha-and-clmul-rounds n a b c =
     sha-and-clmul-rounds (wrapping-sub-u32 n 1) next-a h1 h2
 
 run-wide: forall r. [IO r, IO, MVar] Int
-run-wide =
-  let mix = sha-and-clmul-rounds 16 0x11223344556677889900aabbccddeeff 0x0102030405060708090a0b0c0d0e0f10 0xf0e0d0c0b0a090807060504030201000 in
-  let dma = test-dma-alloc 32768 4096 in
-  let key = wrapping-u64-to-i64 dma in
-  let nonce = wrapping-add-i64 key 64 in
-  let buf = wrapping-add-i64 key 256 in
-  let _ = fill-buf key 0 32 in
-  let _ = fill-buf nonce 0 12 in
-  let _ = fill-buf buf 0 16417 in
-  let _ = wide-xor-mask-dma buf 16417 0x11223344 in
-  let h1 = fnv-buf buf 0 16417 14695981039346656037 in
-  let _ = raw-store-u8 (wrapping-add-i64 buf 12345) 0xFE in
-  let pos = wide-find-byte-dma buf 16417 0xFE in
-  let _ = wide-chacha20-xor-blocks-dma key nonce buf 16417 1 in
-  let h2 = fnv-buf buf 0 16417 h1 in
-  let _ = wide-vpclmul4x buf key (wrapping-add-i64 buf 16600) in
-  let h3 = fnv-buf (wrapping-add-i64 buf 16600) 0 64 h2 in
-  let _ = test-dma-free dma 32768 in
-  let digest = bit-xor-u64 (bit-xor-u64 h3 pos) (bit-xor-u64 (wrapping-u128-to-u64 mix) (wrapping-u128-to-u64 (wrapping-shr-u128 mix 64))) in
-  let _ = ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local digest)) "\n")) in
+run-wide = do
+  let mix = sha-and-clmul-rounds 16 0x11223344556677889900aabbccddeeff 0x0102030405060708090a0b0c0d0e0f10 0xf0e0d0c0b0a090807060504030201000
+  dma <- test-dma-alloc 32768 4096
+  let key = wrapping-u64-to-i64 dma
+  let nonce = wrapping-add-i64 key 64
+  let buf = wrapping-add-i64 key 256
+  _ <- fill-buf key 0 32
+  _ <- fill-buf nonce 0 12
+  _ <- fill-buf buf 0 16417
+  _ <- wide-xor-mask-dma buf 16417 0x11223344
+  h1 <- fnv-buf buf 0 16417 14695981039346656037
+  _ <- raw-store-u8 (wrapping-add-i64 buf 12345) 0xFE
+  pos <- wide-find-byte-dma buf 16417 0xFE
+  _ <- wide-chacha20-xor-blocks-dma key nonce buf 16417 1
+  h2 <- fnv-buf buf 0 16417 h1
+  _ <- wide-vpclmul4x buf key (wrapping-add-i64 buf 16600)
+  h3 <- fnv-buf (wrapping-add-i64 buf 16600) 0 64 h2
+  _ <- test-dma-free dma 32768
+  let digest = bit-xor-u64 (bit-xor-u64 h3 pos) (bit-xor-u64 (wrapping-u128-to-u64 mix) (wrapping-u128-to-u64 (wrapping-shr-u128 mix 64)))
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local digest)) "\n"))
   if eq-u64 pos 12345 then 0 else 2
 
 main: [IO r, IO, MVar] Int
@@ -615,24 +617,24 @@ import prim/machine
 #[multiversion]
 #[no-alloc]
 exercise-wide: I64 -> I64 -> I64 -> U64 -> U128 -> U128 -> U128 -> [MVar] U64
-exercise-wide k n b len x y z =
-  let eor = simd-eor3-u128 x y z in
-  let sh = sha256-rnds2-u128 eor y z in
-  let sh2 = sha256-h-u128 sh y z in
-  let c1 = clmul-u64-hi sh2 x in
-  let c2 = clmul-u64-lo-hi c1 y in
-  let crc = hw-crc32c-u64 0 (u32-to-u64 (cpu-has-avx512 0)) in
-  let _ = wide-xor-mask-dma b len 0x11223344 in
-  let pos = wide-find-byte-dma b len 0x0A in
-  let _ = wide-chacha20-xor-blocks-dma k n b len 1 in
-  let _ = wide-vaes4x-round b k n in
-  let _ = wide-vpclmul4x b k n in
-  let _ = c2 in
+exercise-wide k n b len x y z = do
+  let eor = simd-eor3-u128 x y z
+  let sh = sha256-rnds2-u128 eor y z
+  let sh2 = sha256-h-u128 sh y z
+  let c1 = clmul-u64-hi sh2 x
+  let c2 = clmul-u64-lo-hi c1 y
+  let crc = hw-crc32c-u64 0 (u32-to-u64 (cpu-has-avx512 0))
+  _ <- wide-xor-mask-dma b len 0x11223344
+  pos <- wide-find-byte-dma b len 0x0A
+  _ <- wide-chacha20-xor-blocks-dma k n b len 1
+  _ <- wide-vaes4x-round b k n
+  _ <- wide-vpclmul4x b k n
+  let _ = c2
   wrapping-add-u64 pos (u32-to-u64 crc)
 
 main: [MVar] Int
-main =
-  let r = exercise-wide 0 0 0 0 1 2 3 in
+main = do
+  r <- exercise-wide 0 0 0 0 1 2 3
   if eq-u64 r 0 then 0 else 1
 "#;
 
@@ -821,9 +823,9 @@ mix-tiers n a b c =
     mix-tiers (wrapping-sub-u32 n 1) e c a
 
 run-test: forall r. [IO r] Int
-run-test =
-  let v = mix-tiers 32 0x11223344556677889900aabbccddeeff 0x0102030405060708090a0b0c0d0e0f10 0xf0e0d0c0b0a090807060504030201000 in
-  let _ = ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local v)) "\n")) in
+run-test = do
+  let v = mix-tiers 32 0x11223344556677889900aabbccddeeff 0x0102030405060708090a0b0c0d0e0f10 0xf0e0d0c0b0a090807060504030201000
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat-local v)) "\n"))
   0
 
 main: [IO r] Int
@@ -897,15 +899,15 @@ prim probe-lse-or-adx: U32 -> U32
   }
 
 run-test: forall r. [IO r] Int
-run-test =
-  let le = if target-is-little-endian && not target-is-big-endian && target-endian == TargetLittleEndian then 1 else 0 in
-  let r16 = if eq-u16 (u16-from-be (u16-to-be 4660)) 4660 && eq-u16 (u16-to-be 4660) 13330 then 1 else 0 in
-  let r32 = if eq-u32 (u32-from-be (u32-to-be 305419896)) 305419896 && eq-u32 (u32-to-be 305419896) 2018915346 then 1 else 0 in
-  let r64 = if eq-u64 (u64-from-le (u64-to-le 81985529216486895)) 81985529216486895 then 1 else 0 in
-  let _fa = cpu-has-sme-fa64 0 in
-  let _hw = probe-lse-or-adx 0 in
-  let ok = le + r16 + r32 + r64 in
-  let _ = ioWrite (string-to-bytes (string-concat (nat-to-string ok) "\n")) in
+run-test = do
+  let le = if target-is-little-endian && not target-is-big-endian && target-endian == TargetLittleEndian then 1 else 0
+  let r16 = if eq-u16 (u16-from-be (u16-to-be 4660)) 4660 && eq-u16 (u16-to-be 4660) 13330 then 1 else 0
+  let r32 = if eq-u32 (u32-from-be (u32-to-be 305419896)) 305419896 && eq-u32 (u32-to-be 305419896) 2018915346 then 1 else 0
+  let r64 = if eq-u64 (u64-from-le (u64-to-le 81985529216486895)) 81985529216486895 then 1 else 0
+  let _fa = cpu-has-sme-fa64 0
+  let _hw = probe-lse-or-adx 0
+  let ok = le + r16 + r32 + r64
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string ok) "\n"))
   if ok == 4 then 0 else 1
 
 main: [IO r] Int
@@ -952,22 +954,22 @@ import text/sha512 (sha512-sum, sha384-sum, sha512t256-sum)
 import text/show (nat-to-string)
 
 run-test: forall r. [IO r, IO, MVar] Int
-run-test =
-  let msg = string-to-bytes "The quick brown fox jumps over the lazy dog. 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" in
-  let d512 = hex-encode (sha512-sum msg) in
-  let d384 = hex-encode (sha384-sum msg) in
-  let d256 = hex-encode (sha512t256-sum msg) in
-  let dma = engine-dma-alloc 4096 4096 in
-  let addr = wrapping-u64-to-i64 dma in
-  let _ = atomic-store-release-i64 addr 10 in
-  let prev1 = atomic-fetch-add-acqrel-i64 addr 5 in
-  let ok1 = atomic-cas-acqrel-i64 addr 15 42 in
-  let prev2 = atomic-swap-acqrel-i64 addr 99 in
-  let final-v = atomic-load-acquire-i64 addr in
-  let _ = engine-dma-free dma 4096 in
-  let a-ok = if prev1 == 10 && ok1 && prev2 == 42 && final-v == 99 then 1 else 0 in
-  let line = string-concat d512 (string-concat ":" (string-concat d384 (string-concat ":" (string-concat d256 (string-concat ":" (string-concat (nat-to-string a-ok) "\n")))))) in
-  let _ = ioWrite (string-to-bytes line) in
+run-test = do
+  let msg = string-to-bytes "The quick brown fox jumps over the lazy dog. 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let d512 = hex-encode (sha512-sum msg)
+  let d384 = hex-encode (sha384-sum msg)
+  let d256 = hex-encode (sha512t256-sum msg)
+  dma <- engine-dma-alloc 4096 4096
+  let addr = wrapping-u64-to-i64 dma
+  _ <- atomic-store-release-i64 addr 10
+  prev1 <- atomic-fetch-add-acqrel-i64 addr 5
+  ok1 <- atomic-cas-acqrel-i64 addr 15 42
+  prev2 <- atomic-swap-acqrel-i64 addr 99
+  final-v <- atomic-load-acquire-i64 addr
+  _ <- engine-dma-free dma 4096
+  let a-ok = if prev1 == 10 && ok1 && prev2 == 42 && final-v == 99 then 1 else 0
+  let line = string-concat d512 (string-concat ":" (string-concat d384 (string-concat ":" (string-concat d256 (string-concat ":" (string-concat (nat-to-string a-ok) "\n"))))))
+  _ <- ioWrite (string-to-bytes line)
   if a-ok == 1 then 0 else 1
 
 main: [IO r, IO, MVar] Int

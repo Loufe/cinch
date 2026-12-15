@@ -207,10 +207,12 @@ rpc-dispatch-json srv req = case srv of
       None -> case opt-id of
         None -> None
         Some rid -> Some (rpc-response-err rid (rpc-method-not-found method))
-      Some hdl ->
-        let outcome = run-json-handler hdl params in
+      Some hdl -> do
+        outcome <- run-json-handler hdl params
         case opt-id of
-          None -> None
+          None ->
+            let _ = ignore outcome in
+            None
           Some rid -> Some (RpcResponse rid outcome)
 
 -- | Dispatch each item in a decoded JSON-RPC 2.0 batch, collecting non-notification responses in order.
@@ -230,8 +232,8 @@ rpc-dispatch-json-bytes srv payload =
   if jsonrpc-is-batch payload then
     case jsonrpc-decode-batch-items payload of
       Err err -> Some (jsonrpc-encode-response (rpc-response-err RpcIdNull err))
-      Ok items ->
-        let resps = dispatch-batch-loop srv items Nil in
+      Ok items -> do
+        resps <- dispatch-batch-loop srv items Nil
         case resps of
           Nil -> None
           Cons _ _ -> Some (jsonrpc-encode-batch-responses resps)
@@ -398,12 +400,12 @@ serve-jsonrpc-accept-loop srv listener max-conns conns total =
   if conns >= max-conns then Ok total
   else case net-accept listener of
     Err ne -> Err (RpcNetError ne)
-    Ok sock ->
-      let served-res = rpc-serve-jsonrpc-socket srv sock in
-      let closed = net-close sock in
+    Ok sock -> do
+      served-res <- rpc-serve-jsonrpc-socket srv sock
+      _ <- ignore (net-close sock)
       let next-total = (case served-res of
-        Ok n -> total + n
-        Err _ -> total) in
+            Ok n -> total + n
+            Err _ -> total)
       serve-jsonrpc-accept-loop srv listener max-conns (conns + 1) next-total
 
 -- | Accept up to max-conns TCP connections on a Listener and serve JSON-RPC 1.0/2.0 on each.
@@ -422,8 +424,8 @@ serve-gob-loop srv sock pending served =
     Ok (Some frame, rest) ->
       case gobrpc-decode-request-payload frame of
         Err fe -> Err (RpcProtocolError (rpc-frame-error-message fe))
-        Ok req ->
-          let resp = rpc-dispatch-gob srv req in
+        Ok req -> do
+          resp <- rpc-dispatch-gob srv req
           case gobrpc-encode-response-limit limit resp of
             Err fe -> Err (RpcProtocolError (rpc-frame-error-message fe))
             Ok wire -> case write-all-bytes sock wire of
@@ -442,12 +444,12 @@ serve-gob-accept-loop srv listener max-conns conns total =
   if conns >= max-conns then Ok total
   else case net-accept listener of
     Err ne -> Err (RpcNetError ne)
-    Ok sock ->
-      let served-res = rpc-serve-gob-socket srv sock in
-      let closed = net-close sock in
+    Ok sock -> do
+      served-res <- rpc-serve-gob-socket srv sock
+      _ <- ignore (net-close sock)
       let next-total = (case served-res of
-        Ok n -> total + n
-        Err _ -> total) in
+            Ok n -> total + n
+            Err _ -> total)
       serve-gob-accept-loop srv listener max-conns (conns + 1) next-total
 
 -- | Accept up to max-conns TCP connections on a Listener and serve gob-RPC on each.

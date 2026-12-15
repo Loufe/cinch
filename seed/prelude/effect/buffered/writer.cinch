@@ -275,13 +275,23 @@ buffered-write-space writer space = buffered-write writer (buffer-space-bytes sp
 -- | Forward a buffered writer as a raw sink with both direct-read and arbitrary-byte text-write capabilities.
 #[diverges]
 buffered-writer-as-sink: forall r. BufferedWriter r -> BufferSink r
-buffered-writer-as-sink writer = let plain = buffer-sink (\input -> case buffered-write writer input of
-  (event, next) -> (event, buffered-writer-as-sink next)) in
-  let transfer = buffer-sink-with-transfer plain (\read -> writer-transfer writer read) in
-  let text = buffer-sink-with-text transfer (\input -> writer-text-step writer input) in
-  buffer-sink-with-flush text (writer-flush-step writer)
+buffered-writer-as-sink writer =
+  buffer-sink-with-flush
+    (buffer-sink-with-text
+      (buffer-sink-with-transfer
+        (buffer-sink (\input -> writer-write-step writer input))
+        (\read -> writer-transfer writer read))
+      (\input -> writer-text-step writer input))
+    (writer-flush-step writer)
+
+-- | Forward an ordinary byte write while advancing the wrapped buffered writer.
+#[diverges]
+writer-write-step: forall r. BufferedWriter r -> Bytes -> [IO r] (WriteEvent, BufferSink r)
+writer-write-step writer input = case buffered-write writer input of
+  (event, next) -> (event, buffered-writer-as-sink next)
 
 -- | Preserve fixed-buffer text semantics and both optional capabilities when an outer writer delegates a text operation.
+#[diverges]
 writer-text-step: forall r. BufferedWriter r -> Bytes -> [IO r] (WriteEvent, BufferSink r)
 writer-text-step writer input = case buffered-write-text-bytes writer input of
   (event, next) -> (event, buffered-writer-as-sink next)
@@ -289,9 +299,12 @@ writer-text-step writer input = case buffered-write-text-bytes writer input of
 -- | Wrap an effectful read operation supplied by a transfer without hiding its continuation cell.
 #[diverges]
 callback-source: forall r. (U64 -> [IO r] ReadEvent) -> BufferSource r
-callback-source read = buffer-source (\wanted -> let event = read wanted in (event, callback-source read))
+callback-source read = buffer-source (\wanted -> do
+  event <- read wanted
+  (event, callback-source read))
 
 -- | Preserve the advanced writer across a delegated transfer whose read callback may remain retained.
+#[diverges]
 writer-transfer: forall r. BufferedWriter r -> (U64 -> [IO r] ReadEvent) -> [IO r] (TransferEvent, BufferSink r)
 writer-transfer writer read = case buffered-read-from writer (callback-source read) of
   (event, next, source) -> (event, buffered-writer-as-sink next)
@@ -315,6 +328,7 @@ read-source source wanted attempts = case buffer-source-read source wanted of
             else (ReadEvent 0 (bytes-new 0) (Some BufferNoProgress), next)
 
 -- | Read one source event into private chunks and preserve partial progress independently of source failure.
+#[diverges]
 read-from-step: forall r. BufferedWriter r -> BufferSource r -> I64 -> [IO r] (TransferEvent, BufferedWriter r, BufferSource r)
 read-from-step writer source total = let available = buffered-writer-available writer in
   case read-source source available 0 of
@@ -393,6 +407,7 @@ buffered-writer-finish writer = case buffered-flush-through writer of
   (status, next) -> (status, buffered-writer-sink next)
 
 -- | Advertise deep flushing on a raw sink adapter while preserving ordinary single-layer flush as its separate writer operation.
+#[diverges]
 writer-flush-step: forall r. BufferedWriter r -> [IO r] (Option BufferError, BufferSink r)
 writer-flush-step writer = case buffered-flush-through writer of
   (status, next) -> (status, buffered-writer-as-sink next)

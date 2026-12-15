@@ -300,7 +300,7 @@ fn a_stale_fact_after_a_write_is_refused() {
         &program(
             r#"
   probe: forall region. Mut region Nat -> Nat -> Nat
-  probe m n = if copyOut m < n then (let u = refSet m 9 in upto (copyOut m + 1) n) else 0
+  probe m n = if copyOut m < n then (do { refSet m 9; upto (copyOut m + 1) n }) else 0
 "#,
             "0",
         ),
@@ -324,7 +324,7 @@ fn a_stale_fact_after_a_write_is_refused() {
         &program(
             r#"
   probe: forall region. Mut region Nat -> Nat -> Nat
-  probe m n = if copyOut m < n then (let u = refSet m 3 in if copyOut m < n then upto (copyOut m + 1) n else 0) else 0
+  probe m n = if copyOut m < n then (do { refSet m 3; if copyOut m < n then upto (copyOut m + 1) n else 0 }) else 0
 "#,
             "0",
         ),

@@ -71,11 +71,11 @@ len-of: forall r a. Deque r a -> U64
 len-of q = case q of
   MkDeque m c -> slots-read m 1
 
-set-head: forall r a. Deque r a -> U64 -> Unit
+set-head: forall r a. Deque r a -> U64 -> [Mut r] Unit
 set-head q h = case q of
   MkDeque m c -> slots-write m 0 h
 
-set-len: forall r a. Deque r a -> U64 -> Unit
+set-len: forall r a. Deque r a -> U64 -> [Mut r] Unit
 set-len q n = case q of
   MkDeque m c -> slots-write m 1 n
 
@@ -89,18 +89,18 @@ phys h i cap = bit-and-u64 (wrapping-add-u64 h i) (dec cap)
 
 -- A ring with room for `need` elements: the current one, or a fresh one
 -- of twice the capacity holding the elements in order from slot 0.
-room-for: forall r a. Deque r a -> U64 -> Array a
+room-for: forall r a. Deque r a -> U64 -> [Mut r] Array a
 room-for q need =
   let s = ring-of q in
   let cap = slots-len s in
-  if lt-u64 cap need then
-    let start-cap = if eq-u64 cap 0 then (4: U64) else if ge-u64 cap 4611686018427387904 then max-i64-u64 else wrapping-add-u64 cap cap in
-    let fresh = slots-new (clamp-alloc (pow2-at-least need start-cap)) in
-    let h = head-of q in
-    let n = len-of q in
-    let moved = unwrap-into fresh s h n cap in
-    let installed = install q fresh in
-    let reset = set-head q 0 in
+  if lt-u64 cap need then do
+    let start-cap = if eq-u64 cap 0 then (4: U64) else if ge-u64 cap 4611686018427387904 then max-i64-u64 else wrapping-add-u64 cap cap
+    let fresh = slots-new (clamp-alloc (pow2-at-least need start-cap))
+    let h = head-of q
+    let n = len-of q
+    let _ = unwrap-into fresh s h n cap
+    install q fresh
+    set-head q 0
     fresh
   else s
 
@@ -114,7 +114,7 @@ unwrap-into fresh s h n cap =
     let a = slots-move fresh 0 s h first in
     if lt-u64 first n then slots-move fresh first s 0 (wrapping-sub-u64 n first) else ()
 
-install: forall r a. Deque r a -> Array a -> Unit
+install: forall r a. Deque r a -> Array a -> [Mut r] Unit
 install q fresh = case q of
   MkDeque m c -> slots-write c 0 fresh
 
@@ -145,42 +145,42 @@ deque-capacity q =
   slots-len s
 
 deque-push-back: forall r a. Deque r a -> a -> [Mut r] Unit
-deque-push-back q x =
-  let n = len-of q in
-  let s = room-for q (inc n) in
-  let at = phys (head-of q) n (slots-len s) in
-  let written = slots-write s at x in
+deque-push-back q x = do
+  let n = len-of q
+  s <- room-for q (inc n)
+  let at = phys (head-of q) n (slots-len s)
+  let _ = slots-write s at x
   set-len q (inc n)
 
 deque-push-front: forall r a. Deque r a -> a -> [Mut r] Unit
-deque-push-front q x =
-  let n = len-of q in
-  let s = room-for q (inc n) in
-  let h = phys (head-of q) (dec (slots-len s)) (slots-len s) in
-  let written = slots-write s h x in
-  let moved = set-head q h in
+deque-push-front q x = do
+  let n = len-of q
+  s <- room-for q (inc n)
+  let h = phys (head-of q) (dec (slots-len s)) (slots-len s)
+  let _ = slots-write s h x
+  set-head q h
   set-len q (inc n)
 
 deque-pop-front: forall r a. Deque r a -> [Mut r] Option a
 deque-pop-front q =
   let n = len-of q in
   if eq-u64 n 0 then None
-  else
-    let s = ring-of q in
-    let h = head-of q in
-    let x = slots-take s h in
-    let moved = set-head q (phys h 1 (slots-len s)) in
-    let shrunk = set-len q (dec n) in
+  else do
+    let s = ring-of q
+    let h = head-of q
+    let x = slots-take s h
+    set-head q (phys h 1 (slots-len s))
+    set-len q (dec n)
     Some x
 
 deque-pop-back: forall r a. Deque r a -> [Mut r] Option a
 deque-pop-back q =
   let n = len-of q in
   if eq-u64 n 0 then None
-  else
-    let s = ring-of q in
-    let x = slots-take s (phys (head-of q) (dec n) (slots-len s)) in
-    let shrunk = set-len q (dec n) in
+  else do
+    let s = ring-of q
+    let x = slots-take s (phys (head-of q) (dec n) (slots-len s))
+    set-len q (dec n)
     Some x
 
 deque-front: forall r a. Deque r a -> [Mut r] Option a
@@ -212,10 +212,10 @@ deque-set q i x =
 
 -- Drop every element; the capacity stays.
 deque-clear: forall r a. Deque r a -> [Mut r] Unit
-deque-clear q =
-  let s = ring-of q in
-  let dropped = drop-from s (head-of q) (len-of q) (slots-len s) in
-  let reset = set-head q 0 in
+deque-clear q = do
+  let s = ring-of q
+  let _ = drop-from s (head-of q) (len-of q) (slots-len s)
+  set-head q 0
   set-len q 0
 
 drop-from: forall a. Array a -> U64 -> U64 -> U64 -> Unit
@@ -226,16 +226,16 @@ drop-from s h n cap =
     drop-from s (phys h 1 cap) (dec n) cap
 
 deque-from-list: forall r a. List a -> [Mut r] Deque r a
-deque-from-list xs =
-  let q = deque-new in
-  let pushed = push-all q xs in
+deque-from-list xs = do
+  q <- deque-new
+  push-all q xs
   q
 
 push-all: forall r a. Deque r a -> List a -> [Mut r] Unit
 push-all q xs = case xs of
   Nil -> ()
-  Cons x rest ->
-    let pushed = deque-push-back q x in
+  Cons x rest -> do
+    deque-push-back q x
     push-all q rest
 
 -- Front to back.
@@ -269,9 +269,9 @@ deque-for-each q act = each-from q act 0
 #[diverges]
 each-from: forall r a. Deque r a -> (a -> [Mut r] Unit) -> U64 -> [Mut r] Unit
 each-from q act i =
-  if lt-u64 i (len-of q) then
-    let s = ring-of q in
-    let x = slots-read s (phys (head-of q) i (slots-len s)) in
-    let done = act x in
+  if lt-u64 i (len-of q) then do
+    let s = ring-of q
+    let x = slots-read s (phys (head-of q) i (slots-len s))
+    act x
     each-from q act (inc i)
   else ()

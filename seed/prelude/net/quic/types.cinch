@@ -460,55 +460,59 @@ conn-id-eq a b =
 cid-load-word-raw: I64 -> U32 -> U32 -> U64 -> [MVar] U64
 cid-load-word-raw addr i n acc =
   if ge-u32 i n then acc
-  else
-    let b = raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i)) in
-    let next = bit-or-u64 acc (wrapping-shl-u64 (u8-to-u64 b) (wrapping-shl-u32 i 3)) in
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))
+    let next = bit-or-u64 acc (wrapping-shl-u64 (u8-to-u64 b) (wrapping-shl-u32 i 3))
     cid-load-word-raw addr (wrapping-add-u32 i 1) n next
 
 -- | Read a `ConnId` of `len` bytes (`0..=20`) directly from raw DMA address `addr`.
 #[no-alloc]
 conn-id-read-raw: I64 -> U8 -> [MVar] ConnId
-conn-id-read-raw addr len =
-  let clen = if gt-u8 len quic-cid-max-len then quic-cid-max-len else len in
-  let n = (u8-to-u32 clen: U32) in
-  let n0 = if lt-u32 n 8 then n else 8 in
-  let w0 = cid-load-word-raw addr 0 n0 0 in
-  let w1 = (if gt-u32 n 8 then
-    let rem1 = wrapping-sub-u32 n 8 in
-    let n1 = if lt-u32 rem1 8 then rem1 else 8 in
-    cid-load-word-raw (wrapping-add-i64 addr 8) 0 n1 0
-  else 0) in
-  let w2 = (if gt-u32 n 16 then
-    let n2 = wrapping-sub-u32 n 16 in
-    cid-load-word-raw (wrapping-add-i64 addr 16) 0 n2 0
-  else 0) in
+conn-id-read-raw addr len = do
+  let clen = if gt-u8 len quic-cid-max-len then quic-cid-max-len else len
+  let n = (u8-to-u32 clen: U32)
+  let n0 = if lt-u32 n 8 then n else 8
+  w0 <- cid-load-word-raw addr 0 n0 0
+  w1 <- case gt-u32 n 8 of
+    True ->
+      let rem1 = wrapping-sub-u32 n 8 in
+      let n1 = if lt-u32 rem1 8 then rem1 else 8 in
+      cid-load-word-raw (wrapping-add-i64 addr 8) 0 n1 0
+    False -> 0
+  w2 <- case gt-u32 n 16 of
+    True ->
+      let n2 = wrapping-sub-u32 n 16 in
+      cid-load-word-raw (wrapping-add-i64 addr 16) 0 n2 0
+    False -> 0
   ConnId w0 w1 w2 clen 0 0 0
 
 #[no-alloc]
 cid-store-word-raw: I64 -> U32 -> U32 -> U64 -> [MVar] Unit
 cid-store-word-raw addr i n w =
   if ge-u32 i n then ()
-  else
-    let b = wrapping-u64-to-u8 (wrapping-shr-u64 w (wrapping-shl-u32 i 3)) in
-    let _ = raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) b in
+  else do
+    let b = wrapping-u64-to-u8 (wrapping-shr-u64 w (wrapping-shl-u32 i 3))
+    _ <- raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) b
     cid-store-word-raw addr (wrapping-add-u32 i 1) n w
 
 -- | Write `cid` bytes directly to raw DMA address `addr`. Returns bytes written.
 #[no-alloc]
 conn-id-write-raw: ConnId -> I64 -> [MVar] U32
-conn-id-write-raw cid addr =
-  let n = (u8-to-u32 cid.cid-len: U32) in
-  let n0 = if lt-u32 n 8 then n else 8 in
-  let _0 = cid-store-word-raw addr 0 n0 cid.cid-w0 in
-  let _1 = (if gt-u32 n 8 then
-    let rem1 = wrapping-sub-u32 n 8 in
-    let n1 = if lt-u32 rem1 8 then rem1 else 8 in
-    cid-store-word-raw (wrapping-add-i64 addr 8) 0 n1 cid.cid-w1
-  else ()) in
-  let _2 = (if gt-u32 n 16 then
-    let n2 = wrapping-sub-u32 n 16 in
-    cid-store-word-raw (wrapping-add-i64 addr 16) 0 n2 cid.cid-w2
-  else ()) in
+conn-id-write-raw cid addr = do
+  let n = (u8-to-u32 cid.cid-len: U32)
+  let n0 = if lt-u32 n 8 then n else 8
+  _ <- cid-store-word-raw addr 0 n0 cid.cid-w0
+  _ <- case gt-u32 n 8 of
+    True ->
+      let rem1 = wrapping-sub-u32 n 8 in
+      let n1 = if lt-u32 rem1 8 then rem1 else 8 in
+      cid-store-word-raw (wrapping-add-i64 addr 8) 0 n1 cid.cid-w1
+    False -> ()
+  _ <- case gt-u32 n 16 of
+    True ->
+      let n2 = wrapping-sub-u32 n 16 in
+      cid-store-word-raw (wrapping-add-i64 addr 16) 0 n2 cid.cid-w2
+    False -> ()
   n
 
 -- | Convert a `Bytes` slice (`0..=20` bytes) to an inline `ConnId`.

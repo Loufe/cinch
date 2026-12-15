@@ -380,8 +380,8 @@ main = 0
 import engine/ring/disruptor
 
 bad-double-publish: Disruptor -> ClaimToken %1 -> [MVar] Unit
-bad-double-publish d tok =
-  let _ = disruptor-publish d tok in
+bad-double-publish d tok = do
+  _ <- disruptor-publish d tok
   disruptor-publish d tok
 
 main: Int
@@ -400,8 +400,8 @@ import engine/types
 import engine/ring/disruptor
 
 good-publish: Disruptor -> MsgEnvelope -> ClaimToken %1 -> [MVar] Unit
-good-publish d msg tok =
-  let tok1 = claim-write-msg msg tok in
+good-publish d msg tok = do
+  tok1 <- claim-write-msg msg tok
   disruptor-publish d tok1
 
 main: Int
@@ -446,31 +446,31 @@ test-spsc-basic =
         Some r ->
           if not (spsc-is-empty r) then 12
           else if spsc-is-full r then 13
-          else
-            let p0 = spsc-try-push r (make-msg 100) in
-            let p1 = spsc-try-push r (make-msg 101) in
-            let p2 = spsc-try-push r (make-msg 102) in
-            let p3 = spsc-try-push r (make-msg 103) in
-            let p4 = spsc-try-push r (make-msg 104) in
+          else do
+            p0 <- spsc-try-push r (make-msg 100)
+            p1 <- spsc-try-push r (make-msg 101)
+            p2 <- spsc-try-push r (make-msg 102)
+            p3 <- spsc-try-push r (make-msg 103)
+            p4 <- spsc-try-push r (make-msg 104)
             if not p0 || not p1 || not p2 || not p3 || p4 then 14
-            else if not (spsc-is-full r) || ne-u64 (spsc-len r) 4 then 15
-            else
-              let r0 = spsc-try-pop-unboxed r in
-              if not (pop-envelope-is-some r0) then 16
-              else
-                if not (msg-envelope-eq (pop-envelope-msg r0) (make-msg 100)) then 17
-                else
-                  let p5 = spsc-try-push r (make-msg 104) in
-                  if not p5 then 18
-                  else
-                    let r1 = spsc-try-pop-unboxed r in
-                    let r2 = spsc-try-pop-unboxed r in
-                    let r3 = spsc-try-pop-unboxed r in
-                    let r4 = spsc-try-pop-unboxed r in
-                    let r5 = spsc-try-pop-unboxed r in
-                    let ok = pop-envelope-is-some r1 && eq-u64 r1.pop-seq 101 && pop-envelope-is-some r2 && eq-u64 r2.pop-seq 102 && pop-envelope-is-some r3 && eq-u64 r3.pop-seq 103 && pop-envelope-is-some r4 && eq-u64 r4.pop-seq 104 && not (pop-envelope-is-some r5) && spsc-is-empty r in
-                    let freed = spsc-destroy r in
-                    if ok && io-error-is-ok freed then 0 else 19
+              else if not (spsc-is-full r) || ne-u64 (spsc-len r) 4 then 15
+              else do
+                r0 <- spsc-try-pop-unboxed r
+                if not (pop-envelope-is-some r0) then 16
+                  else if not (msg-envelope-eq (pop-envelope-msg r0) (make-msg 100)) then 17
+                  else do
+                    p5 <- spsc-try-push r (make-msg 104)
+                    if not p5 then 18
+                      else do
+                        r1 <- spsc-try-pop-unboxed r
+                        r2 <- spsc-try-pop-unboxed r
+                        r3 <- spsc-try-pop-unboxed r
+                        r4 <- spsc-try-pop-unboxed r
+                        r5 <- spsc-try-pop-unboxed r
+                        emp <- spsc-is-empty r
+                        let ok = pop-envelope-is-some r1 && eq-u64 r1.pop-seq 101 && pop-envelope-is-some r2 && eq-u64 r2.pop-seq 102 && pop-envelope-is-some r3 && eq-u64 r3.pop-seq 103 && pop-envelope-is-some r4 && eq-u64 r4.pop-seq 104 && not (pop-envelope-is-some r5) && emp
+                        freed <- spsc-destroy r
+                        if ok && io-error-is-ok freed then 0 else 19
 
 test-core-mesh: [IO, MVar] I64
 test-core-mesh =
@@ -480,23 +480,23 @@ test-core-mesh =
       -- Diagonal (same core) must return None
       case core-mesh-ring-for mesh (core-id 2) (core-id 2) of
         Some _ -> 21
-        None ->
-          let ok01 = core-mesh-send mesh (core-id 0) (core-id 1) (make-msg 10) in
-          let ok03 = core-mesh-send mesh (core-id 0) (core-id 3) (make-msg 30) in
-          let ok30 = core-mesh-send mesh (core-id 3) (core-id 0) (make-msg 300) in
-          let ok21 = core-mesh-send mesh (core-id 2) (core-id 1) (make-msg 210) in
-          let r01 = core-mesh-recv-unboxed mesh (core-id 0) (core-id 1) in
-          let r03 = core-mesh-recv-unboxed mesh (core-id 0) (core-id 3) in
-          let r30 = core-mesh-recv-unboxed mesh (core-id 3) (core-id 0) in
-          let r21 = core-mesh-recv-unboxed mesh (core-id 2) (core-id 1) in
-          let rempty = core-mesh-recv-unboxed mesh (core-id 1) (core-id 2) in
-          let ok = ok01 && ok03 && ok30 && ok21 && pop-envelope-is-some r01 && eq-u64 r01.pop-seq 10 && pop-envelope-is-some r03 && eq-u64 r03.pop-seq 30 && pop-envelope-is-some r30 && eq-u64 r30.pop-seq 300 && pop-envelope-is-some r21 && eq-u64 r21.pop-seq 210 && not (pop-envelope-is-some rempty) in
-          let freed = core-mesh-destroy mesh in
+        None -> do
+          ok01 <- core-mesh-send mesh (core-id 0) (core-id 1) (make-msg 10)
+          ok03 <- core-mesh-send mesh (core-id 0) (core-id 3) (make-msg 30)
+          ok30 <- core-mesh-send mesh (core-id 3) (core-id 0) (make-msg 300)
+          ok21 <- core-mesh-send mesh (core-id 2) (core-id 1) (make-msg 210)
+          r01 <- core-mesh-recv-unboxed mesh (core-id 0) (core-id 1)
+          r03 <- core-mesh-recv-unboxed mesh (core-id 0) (core-id 3)
+          r30 <- core-mesh-recv-unboxed mesh (core-id 3) (core-id 0)
+          r21 <- core-mesh-recv-unboxed mesh (core-id 2) (core-id 1)
+          rempty <- core-mesh-recv-unboxed mesh (core-id 1) (core-id 2)
+          let ok = ok01 && ok03 && ok30 && ok21 && pop-envelope-is-some r01 && eq-u64 r01.pop-seq 10 && pop-envelope-is-some r03 && eq-u64 r03.pop-seq 30 && pop-envelope-is-some r30 && eq-u64 r30.pop-seq 300 && pop-envelope-is-some r21 && eq-u64 r21.pop-seq 210 && not (pop-envelope-is-some rempty)
+          freed <- core-mesh-destroy mesh
           if ok && io-error-is-ok freed then 0 else 22
 
 write-and-pub-step: Disruptor -> MsgEnvelope -> ClaimToken %1 -> [MVar] Unit
-write-and-pub-step d msg tok =
-  let tok1 = claim-write-msg msg tok in
+write-and-pub-step d msg tok = do
+  tok1 <- claim-write-msg msg tok
   disruptor-publish d tok1
 
 #[diverges]
@@ -507,38 +507,38 @@ test-disruptor-sp =
     Some d ->
       case disruptor-try-claim d of
         None -> 31
-        Some tok0 ->
-          let _p0 = disruptor-write-and-publish d (make-msg 500) tok0 in
+        Some tok0 -> do
+          _ <- disruptor-write-and-publish d (make-msg 500) tok0
           case disruptor-try-claim d of
             None -> 32
-            Some tok1 ->
-              let _p1 = write-and-pub-step d (make-msg 501) tok1 in
-              let r2 = disruptor-with-claim d (disruptor-publish d) in
+            Some tok1 -> do
+              _ <- write-and-pub-step d (make-msg 501) tok1
+              r2 <- disruptor-with-claim d (disruptor-publish d)
               case r2 of
                 None -> 33
-                Some _ ->
-                  let bar = barrier-new d (Cons (disruptor-published-cursor-addr d) Nil) in
-                  let hi = barrier-wait-for bar (WaitYieldSpin 4) 0 in
+                Some _ -> do
+                  let bar = barrier-new d (Cons (disruptor-published-cursor-addr d) Nil)
+                  hi <- barrier-wait-for bar (WaitYieldSpin 4) 0
                   if hi /= 2 then 34
-                  else
-                    let m0 = disruptor-read-slot d 0 in
-                    let m1 = disruptor-read-slot d 1 in
-                    let _c = disruptor-commit-consumer d 2 in
-                    let ok = msg-envelope-eq m0 (make-msg 500) && msg-envelope-eq m1 (make-msg 501) in
-                    let freed = disruptor-destroy d in
-                    if ok && io-error-is-ok freed then 0 else 35
+                    else do
+                      m0 <- disruptor-read-slot d 0
+                      m1 <- disruptor-read-slot d 1
+                      _ <- disruptor-commit-consumer d 2
+                      let ok = msg-envelope-eq m0 (make-msg 500) && msg-envelope-eq m1 (make-msg 501)
+                      freed <- disruptor-destroy d
+                      if ok && io-error-is-ok freed then 0 else 35
 
 #[diverges]
 main: [IO, MVar] Int
-main =
-  let c1 = test-spsc-basic in
+main = do
+  c1 <- test-spsc-basic
   if ne-i64 c1 0 then int-from-i64 c1
-  else
-    let c2 = test-core-mesh in
-    if ne-i64 c2 0 then int-from-i64 c2
-    else
-      let c3 = test-disruptor-sp in
-      int-from-i64 c3
+    else do
+      c2 <- test-core-mesh
+      if ne-i64 c2 0 then int-from-i64 c2
+        else do
+          c3 <- test-disruptor-sp
+          int-from-i64 c3
 "#;
 
     let (_, _) = build_and_run_leak_checked("unit-suite", src, &[], 0);
@@ -635,49 +635,49 @@ push-one-m-loop r seq =
     let msg = MsgEnvelope 1 0 1 seq (wrapping-mul-u64 seq 7) (bit-xor-u64 seq 0x5A5A5A5A) 0 0 0 0 in
     if spsc-try-push r msg then
       push-one-m-loop r (wrapping-add-u64 seq 1)
-    else
-      let _ = cpu-pause () in
+    else do
+      _ <- cpu-pause ()
       push-one-m-loop r seq
 
 #[diverges]
 worker-spsc-prod-one-m: I64 -> [IO, MVar] I64
-worker-spsc-prod-one-m base =
-  let r = spsc-from-raw base in
-  let _ = engine-thread-counters-reset () in
-  let _ = push-one-m-loop r 0 in
-  let allocs = engine-thread-alloc-count () in
-  let rcs = engine-thread-atomic-rc-count () in
+worker-spsc-prod-one-m base = do
+  r <- spsc-from-raw base
+  _ <- engine-thread-counters-reset ()
+  _ <- push-one-m-loop r 0
+  allocs <- engine-thread-alloc-count ()
+  rcs <- engine-thread-atomic-rc-count ()
   if ne-u64 allocs 0 then -100
-  else if ne-u64 rcs 0 then -101
-  else 1000000
+    else if ne-u64 rcs 0 then -101
+    else 1000000
 
 #[diverges]
 pop-one-m-loop: SpscRing -> U64 -> U64 -> [MVar] I64
 pop-one-m-loop r expected checksum =
   if ge-u64 expected total-one-m then wrapping-u64-to-i64 checksum
-  else
-    let pop = spsc-try-pop-unboxed r in
+  else do
+    pop <- spsc-try-pop-unboxed r
     if pop-envelope-is-some pop then
       if ne-u64 pop.pop-seq expected then -201
-      else if ne-u64 pop.pop-w0 (wrapping-mul-u64 expected 7) then -202
-      else if ne-u64 pop.pop-w1 (bit-xor-u64 expected 0x5A5A5A5A) then -203
-      else pop-one-m-loop r (wrapping-add-u64 expected 1) (wrapping-add-u64 checksum pop.pop-seq)
-    else
-      let _ = cpu-pause () in
-      pop-one-m-loop r expected checksum
+        else if ne-u64 pop.pop-w0 (wrapping-mul-u64 expected 7) then -202
+        else if ne-u64 pop.pop-w1 (bit-xor-u64 expected 0x5A5A5A5A) then -203
+        else pop-one-m-loop r (wrapping-add-u64 expected 1) (wrapping-add-u64 checksum pop.pop-seq)
+      else do
+        _ <- cpu-pause ()
+        pop-one-m-loop r expected checksum
 
 #[diverges]
 worker-spsc-cons-one-m: I64 -> [IO, MVar] I64
-worker-spsc-cons-one-m base =
-  let r = spsc-from-raw base in
-  let _ = engine-thread-counters-reset () in
-  let sum = pop-one-m-loop r 0 0 in
-  let allocs = engine-thread-alloc-count () in
-  let rcs = engine-thread-atomic-rc-count () in
+worker-spsc-cons-one-m base = do
+  r <- spsc-from-raw base
+  _ <- engine-thread-counters-reset ()
+  sum <- pop-one-m-loop r 0 0
+  allocs <- engine-thread-alloc-count ()
+  rcs <- engine-thread-atomic-rc-count ()
   if lt-i64 sum 0 then sum
-  else if ne-u64 allocs 0 then -210
-  else if ne-u64 rcs 0 then -211
-  else sum
+    else if ne-u64 allocs 0 then -210
+    else if ne-u64 rcs 0 then -211
+    else sum
 
 foreign export ccall "ring_spsc_prod_1m" worker-spsc-prod-one-m: I64 -> [IO, MVar, Diverge] I64
 foreign export ccall "ring_spsc_cons_1m" worker-spsc-cons-one-m: I64 -> [IO, MVar, Diverge] I64
@@ -689,98 +689,98 @@ foreign export ccall "ring_spsc_cons_1m" worker-spsc-cons-one-m: I64 -> [IO, MVa
 fill-batch-buf: I64 -> U64 -> U64 -> U64 -> [MVar] Unit
 fill-batch-buf buf base-seq i n =
   if ge-u64 i n then ()
-  else
-    let s = wrapping-add-u64 base-seq i in
-    let addr = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 i) 6) in
-    let msg = MsgEnvelope 2 0 1 s (wrapping-add-u64 s 42) 0 0 0 0 0 in
-    let _ = store-msg-envelope addr msg in
+  else do
+    let s = wrapping-add-u64 base-seq i
+    let addr = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 i) 6)
+    let msg = MsgEnvelope 2 0 1 s (wrapping-add-u64 s 42) 0 0 0 0 0
+    _ <- store-msg-envelope addr msg
     fill-batch-buf buf base-seq (wrapping-add-u64 i 1) n
 
 #[diverges]
 push-batch-exact: SpscRing -> I64 -> U64 -> [MVar] Unit
 push-batch-exact r buf rem =
   if eq-u64 rem 0 then ()
-  else
-    let pushed = spsc-try-push-batch r buf rem in
-    if eq-u64 pushed 0 then
-      let _ = cpu-pause () in
+  else do
+    pushed <- spsc-try-push-batch r buf rem
+    if eq-u64 pushed 0 then do
+      _ <- cpu-pause ()
       push-batch-exact r buf rem
-    else
-      let next-buf = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 pushed) 6) in
-      push-batch-exact r next-buf (wrapping-sub-u64 rem pushed)
+      else
+        let next-buf = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 pushed) 6) in
+        push-batch-exact r next-buf (wrapping-sub-u64 rem pushed)
 
 #[diverges]
 batch-prod-loop: SpscRing -> I64 -> U64 -> [MVar] Unit
 batch-prod-loop r scratch seq =
   if ge-u64 seq total-one-m then ()
-  else
-    let rem = wrapping-sub-u64 total-one-m seq in
-    let chunk = if lt-u64 rem 64 then rem else 64 in
-    let _f = fill-batch-buf scratch seq 0 chunk in
-    let _p = push-batch-exact r scratch chunk in
+  else do
+    let rem = wrapping-sub-u64 total-one-m seq
+    let chunk = if lt-u64 rem 64 then rem else 64
+    _ <- fill-batch-buf scratch seq 0 chunk
+    _ <- push-batch-exact r scratch chunk
     batch-prod-loop r scratch (wrapping-add-u64 seq chunk)
 
 #[diverges]
 worker-batch-prod-one-m: I64 -> [IO, MVar] I64
-worker-batch-prod-one-m base =
-  let r = spsc-from-raw base in
-  let scratch-u = engine-dma-alloc 4096 4096 in
+worker-batch-prod-one-m base = do
+  r <- spsc-from-raw base
+  scratch-u <- engine-dma-alloc 4096 4096
   if eq-u64 scratch-u 0 then -300
-  else
-    let scratch = wrapping-u64-to-i64 scratch-u in
-    let _ = engine-thread-counters-reset () in
-    let _ = batch-prod-loop r scratch 0 in
-    let allocs = engine-thread-alloc-count () in
-    let rcs = engine-thread-atomic-rc-count () in
-    let _fr = engine-dma-free scratch-u 4096 in
-    if ne-u64 allocs 0 then -301
-    else if ne-u64 rcs 0 then -302
-    else 1000000
+    else do
+      let scratch = wrapping-u64-to-i64 scratch-u
+      _ <- engine-thread-counters-reset ()
+      _ <- batch-prod-loop r scratch 0
+      allocs <- engine-thread-alloc-count ()
+      rcs <- engine-thread-atomic-rc-count ()
+      _ <- engine-dma-free scratch-u 4096
+      if ne-u64 allocs 0 then -301
+        else if ne-u64 rcs 0 then -302
+        else 1000000
 
 verify-batch-buf: I64 -> U64 -> U64 -> U64 -> U64 -> [MVar] I64
 verify-batch-buf buf expected i n acc =
   if ge-u64 i n then wrapping-u64-to-i64 acc
-  else
-    let addr = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 i) 6) in
-    let m = load-msg-envelope addr in
-    let want = wrapping-add-u64 expected i in
+  else do
+    let addr = wrapping-add-i64 buf (wrapping-shl-i64 (wrapping-u64-to-i64 i) 6)
+    m <- load-msg-envelope addr
+    let want = wrapping-add-u64 expected i
     if ne-u64 m.msg-seq want then -310
-    else if ne-u64 m.msg-w0 (wrapping-add-u64 want 42) then -311
-    else verify-batch-buf buf expected (wrapping-add-u64 i 1) n (wrapping-add-u64 acc m.msg-seq)
+      else if ne-u64 m.msg-w0 (wrapping-add-u64 want 42) then -311
+      else verify-batch-buf buf expected (wrapping-add-u64 i 1) n (wrapping-add-u64 acc m.msg-seq)
 
 #[diverges]
 batch-cons-loop: SpscRing -> I64 -> U64 -> U64 -> [MVar] I64
 batch-cons-loop r scratch expected acc =
   if ge-u64 expected total-one-m then wrapping-u64-to-i64 acc
-  else
-    let rem = wrapping-sub-u64 total-one-m expected in
-    let want = if lt-u64 rem 64 then rem else 64 in
-    let popped = spsc-try-pop-batch r scratch want in
-    if eq-u64 popped 0 then
-      let _ = cpu-pause () in
+  else do
+    let rem = wrapping-sub-u64 total-one-m expected
+    let want = if lt-u64 rem 64 then rem else 64
+    popped <- spsc-try-pop-batch r scratch want
+    if eq-u64 popped 0 then do
+      _ <- cpu-pause ()
       batch-cons-loop r scratch expected acc
-    else
-      let res = verify-batch-buf scratch expected 0 popped acc in
-      if lt-i64 res 0 then res
-      else batch-cons-loop r scratch (wrapping-add-u64 expected popped) (wrapping-i64-to-u64 res)
+      else do
+        res <- verify-batch-buf scratch expected 0 popped acc
+        if lt-i64 res 0 then res
+          else batch-cons-loop r scratch (wrapping-add-u64 expected popped) (wrapping-i64-to-u64 res)
 
 #[diverges]
 worker-batch-cons-one-m: I64 -> [IO, MVar] I64
-worker-batch-cons-one-m base =
-  let r = spsc-from-raw base in
-  let scratch-u = engine-dma-alloc 4096 4096 in
+worker-batch-cons-one-m base = do
+  r <- spsc-from-raw base
+  scratch-u <- engine-dma-alloc 4096 4096
   if eq-u64 scratch-u 0 then -320
-  else
-    let scratch = wrapping-u64-to-i64 scratch-u in
-    let _ = engine-thread-counters-reset () in
-    let sum = batch-cons-loop r scratch 0 0 in
-    let allocs = engine-thread-alloc-count () in
-    let rcs = engine-thread-atomic-rc-count () in
-    let _fr = engine-dma-free scratch-u 4096 in
-    if lt-i64 sum 0 then sum
-    else if ne-u64 allocs 0 then -321
-    else if ne-u64 rcs 0 then -322
-    else sum
+    else do
+      let scratch = wrapping-u64-to-i64 scratch-u
+      _ <- engine-thread-counters-reset ()
+      sum <- batch-cons-loop r scratch 0 0
+      allocs <- engine-thread-alloc-count ()
+      rcs <- engine-thread-atomic-rc-count ()
+      _ <- engine-dma-free scratch-u 4096
+      if lt-i64 sum 0 then sum
+        else if ne-u64 allocs 0 then -321
+        else if ne-u64 rcs 0 then -322
+        else sum
 
 foreign export ccall "ring_batch_prod_1m" worker-batch-prod-one-m: I64 -> [IO, MVar, Diverge] I64
 foreign export ccall "ring_batch_cons_1m" worker-batch-cons-one-m: I64 -> [IO, MVar, Diverge] I64
@@ -805,25 +805,25 @@ mp-total = 200000
 mp-prod-loop: Disruptor -> U32 -> U64 -> [MVar] Unit
 mp-prod-loop d pid i =
   if ge-u64 i mp-per-prod then ()
-  else
-    let seq = disruptor-claim-seq-blocking d WaitBusySpin in
-    let addr = disruptor-slot-addr d seq in
-    let msg = MsgEnvelope pid 0 2 (wrapping-i64-to-u64 seq) i 0 0 0 0 0 in
-    let _w = store-msg-envelope addr msg in
-    let _p = disruptor-publish-seq d seq in
+  else do
+    seq <- disruptor-claim-seq-blocking d WaitBusySpin
+    let addr = disruptor-slot-addr d seq
+    let msg = MsgEnvelope pid 0 2 (wrapping-i64-to-u64 seq) i 0 0 0 0 0
+    _ <- store-msg-envelope addr msg
+    _ <- disruptor-publish-seq d seq
     mp-prod-loop d pid (wrapping-add-u64 i 1)
 
 #[diverges]
 worker-mp-prod: I64 -> U32 -> [IO, MVar] I64
-worker-mp-prod base pid =
-  let d = disruptor-from-raw base in
-  let _ = engine-thread-counters-reset () in
-  let _ = mp-prod-loop d pid 0 in
-  let allocs = engine-thread-alloc-count () in
-  let rcs = engine-thread-atomic-rc-count () in
+worker-mp-prod base pid = do
+  d <- disruptor-from-raw base
+  _ <- engine-thread-counters-reset ()
+  _ <- mp-prod-loop d pid 0
+  allocs <- engine-thread-alloc-count ()
+  rcs <- engine-thread-atomic-rc-count ()
   if ne-u64 allocs 0 then -400
-  else if ne-u64 rcs 0 then -401
-  else 100000
+    else if ne-u64 rcs 0 then -401
+    else 100000
 
 #[diverges]
 worker-mp-prod-a: I64 -> [IO, MVar] I64
@@ -838,42 +838,42 @@ mp-drain-range d cur hi sum-a sum-b =
   if gt-i64 cur hi then
     -- Pack combined verification checksum `(sum-a + sum-b)`
     wrapping-u64-to-i64 (wrapping-add-u64 sum-a sum-b)
-  else
-    let m = disruptor-read-slot d cur in
+  else do
+    m <- disruptor-read-slot d cur
     if ne-u64 m.msg-seq (wrapping-i64-to-u64 cur) then -410
-    else if eq-u32 m.msg-kind 1 then
-      mp-drain-range d (wrapping-add-i64 cur 1) hi (wrapping-add-u64 sum-a m.msg-w0) sum-b
-    else if eq-u32 m.msg-kind 2 then
-      mp-drain-range d (wrapping-add-i64 cur 1) hi sum-a (wrapping-add-u64 sum-b m.msg-w0)
-    else -411
+      else if eq-u32 m.msg-kind 1 then
+        mp-drain-range d (wrapping-add-i64 cur 1) hi (wrapping-add-u64 sum-a m.msg-w0) sum-b
+      else if eq-u32 m.msg-kind 2 then
+        mp-drain-range d (wrapping-add-i64 cur 1) hi sum-a (wrapping-add-u64 sum-b m.msg-w0)
+      else -411
 
 #[diverges]
 mp-cons-loop: SequenceBarrier -> Disruptor -> WaitStrategy -> I64 -> U64 -> [MVar] I64
 mp-cons-loop bar d strat next-seq total-payload =
   if ge-i64 next-seq mp-total then wrapping-u64-to-i64 total-payload
-  else
-    let avail = barrier-wait-for bar strat next-seq in
-    let last = if lt-i64 avail mp-total then avail else wrapping-sub-i64 mp-total 1 in
-    let delta = mp-drain-range d next-seq last 0 0 in
+  else do
+    avail <- barrier-wait-for bar strat next-seq
+    let last = if lt-i64 avail mp-total then avail else wrapping-sub-i64 mp-total 1
+    delta <- mp-drain-range d next-seq last 0 0
     if lt-i64 delta 0 then delta
-    else
-      let _c = disruptor-commit-consumer d last in
-      mp-cons-loop bar d strat (wrapping-add-i64 last 1) (wrapping-add-u64 total-payload (wrapping-i64-to-u64 delta))
+      else do
+        _ <- disruptor-commit-consumer d last
+        mp-cons-loop bar d strat (wrapping-add-i64 last 1) (wrapping-add-u64 total-payload (wrapping-i64-to-u64 delta))
 
 #[diverges]
 worker-mp-cons: I64 -> [IO, MVar] I64
-worker-mp-cons base =
-  let d = disruptor-from-raw base in
-  let bar = barrier-new d Nil in
-  let strat = WaitAdaptivePark 32 in
-  let _ = engine-thread-counters-reset () in
-  let total = mp-cons-loop bar d strat 0 0 in
-  let allocs = engine-thread-alloc-count () in
-  let rcs = engine-thread-atomic-rc-count () in
+worker-mp-cons base = do
+  d <- disruptor-from-raw base
+  let bar = barrier-new d Nil
+  let strat = WaitAdaptivePark 32
+  _ <- engine-thread-counters-reset ()
+  total <- mp-cons-loop bar d strat 0 0
+  allocs <- engine-thread-alloc-count ()
+  rcs <- engine-thread-atomic-rc-count ()
   if lt-i64 total 0 then total
-  else if ne-u64 allocs 0 then -420
-  else if ne-u64 rcs 0 then -421
-  else total
+    else if ne-u64 allocs 0 then -420
+    else if ne-u64 rcs 0 then -421
+    else total
 
 foreign export ccall "ring_mp_prod_a" worker-mp-prod-a: I64 -> [IO, MVar, Diverge] I64
 foreign export ccall "ring_mp_prod_b" worker-mp-prod-b: I64 -> [IO, MVar, Diverge] I64
@@ -892,42 +892,49 @@ main =
   -- 1. Single-item 1M SPSC stress
   case spsc-new 4096 of
     None -> 1
-    Some r1 ->
-      let wp1 = engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 (getCloSpscProd ())) (spsc-base-addr r1) in
-      let wc1 = engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 (getCloSpscCons ())) (spsc-base-addr r1) in
-      let rp1 = engine-join wp1 in
-      let rc1 = engine-join wc1 in
-      let _f1 = spsc-destroy r1 in
+    Some r1 -> do
+      clo-p1 <- getCloSpscProd ()
+      clo-c1 <- getCloSpscCons ()
+      wp1 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-p1) (spsc-base-addr r1)
+      wc1 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-c1) (spsc-base-addr r1)
+      rp1 <- engine-join wp1
+      rc1 <- engine-join wc1
+      _ <- spsc-destroy r1
       if ne-i64 rp1 1000000 then 2
-      else if ne-i64 rc1 expected-sum-one-m then 3
-      else
-        -- 2. Batched 1M SPSC stress
-        case spsc-new 4096 of
-          None -> 4
-          Some r2 ->
-            let wp2 = engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 (getCloBatchProd ())) (spsc-base-addr r2) in
-            let wc2 = engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 (getCloBatchCons ())) (spsc-base-addr r2) in
-            let rp2 = engine-join wp2 in
-            let rc2 = engine-join wc2 in
-            let _f2 = spsc-destroy r2 in
-            if ne-i64 rp2 1000000 then 5
-            else if ne-i64 rc2 expected-sum-one-m then 6
-            else
-              -- 3. Multi-producer Disruptor stress (2 producers -> 1 consumer, WaitAdaptivePark)
-              case disruptor-new 4096 ProducerMulti of
-                None -> 7
-                Some d ->
-                  let wpa = engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 (getCloMpProdA ())) d.dis-base in
-                  let wpb = engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 (getCloMpProdB ())) d.dis-base in
-                  let wmc = engine-spawn-pinned (core-id 2) (wrapping-i64-to-u64 (getCloMpCons ())) d.dis-base in
-                  let rpa = engine-join wpa in
-                  let rpb = engine-join wpb in
-                  let rmc = engine-join wmc in
-                  let _fd = disruptor-destroy d in
-                  if ne-i64 rpa 100000 then 8
-                  else if ne-i64 rpb 100000 then 9
-                  else if ne-i64 rmc expected-mp-sum then 10
-                  else 0
+        else if ne-i64 rc1 expected-sum-one-m then 3
+        else
+          -- 2. Batched 1M SPSC stress
+          case spsc-new 4096 of
+            None -> 4
+            Some r2 -> do
+              clo-bp <- getCloBatchProd ()
+              clo-bc <- getCloBatchCons ()
+              wp2 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-bp) (spsc-base-addr r2)
+              wc2 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-bc) (spsc-base-addr r2)
+              rp2 <- engine-join wp2
+              rc2 <- engine-join wc2
+              _ <- spsc-destroy r2
+              if ne-i64 rp2 1000000 then 5
+                else if ne-i64 rc2 expected-sum-one-m then 6
+                else
+                  -- 3. Multi-producer Disruptor stress (2 producers -> 1 consumer, WaitAdaptivePark)
+                  case disruptor-new 4096 ProducerMulti of
+                    None -> 7
+                    Some d -> do
+                      clo-mpa <- getCloMpProdA ()
+                      clo-mpb <- getCloMpProdB ()
+                      clo-mpc <- getCloMpCons ()
+                      wpa <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-mpa) d.dis-base
+                      wpb <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-mpb) d.dis-base
+                      wmc <- engine-spawn-pinned (core-id 2) (wrapping-i64-to-u64 clo-mpc) d.dis-base
+                      rpa <- engine-join wpa
+                      rpb <- engine-join wpb
+                      rmc <- engine-join wmc
+                      _ <- disruptor-destroy d
+                      if ne-i64 rpa 100000 then 8
+                        else if ne-i64 rpb 100000 then 9
+                        else if ne-i64 rmc expected-mp-sum then 10
+                        else 0
 "#;
 
     let (elapsed, _stderr) =
@@ -1017,60 +1024,68 @@ push-n r i n =
 pop-verify-n: ShmRing -> U64 -> U64 -> [MVar] Bool
 pop-verify-n r i n =
   if ge-u64 i n then True
-  else
-    let pop = shm-ring-try-pop-unboxed r in
+  else do
+    pop <- shm-ring-try-pop-unboxed r
     if not (pop-envelope-is-some pop) then False
-    else if not (msg-envelope-eq (pop-envelope-msg pop) (make-ipc-msg i)) then False
-    else pop-verify-n r (wrapping-add-u64 i 1) n
+      else if not (msg-envelope-eq (pop-envelope-msg pop) (make-ipc-msg i)) then False
+      else pop-verify-n r (wrapping-add-u64 i 1) n
 
 run-shm-test: forall r. [IO r, MVar] I64
-run-shm-test =
-  let raw-fd = openShmFd () in
+run-shm-test = do
+  raw-fd <- openShmFd ()
   if lt-i32 raw-fd 0 then 1
-  else
-    let fd = fd-of raw-fd in
-    let region-bytes = 16384 in
-    -- 1. Attaching BEFORE init must fail (magic is 0, not "CINCHRIN")
-    case shm-ring-map-fd fd region-bytes 0 False of
-      Some bad ->
-        let _ = shm-ring-detach bad in
-        let _ = closeShmFd raw-fd in 2
-      None ->
-        -- 2. Producer maps + initializes SHM ring (cap = 128)
-        case shm-ring-map-fd fd region-bytes 128 True of
-          None ->
-            let _ = closeShmFd raw-fd in 3
-          Some prod-ring ->
-            -- 3. Consumer maps the SAME file independently at a distinct virtual address and attaches!
-            case shm-ring-map-fd fd region-bytes 0 False of
-              None ->
-                let _ = shm-ring-detach prod-ring in
-                let _ = closeShmFd raw-fd in 4
-              Some cons-ring ->
-                -- Verify two distinct virtual mappings backed by the same shared file
-                if eq-i64 prod-ring.shm-base cons-ring.shm-base then
-                  let _ = shm-ring-detach cons-ring in
-                  let _ = shm-ring-detach prod-ring in
-                  let _ = closeShmFd raw-fd in 5
-                else if ne-u64 (shm-ring-capacity cons-ring) 128 then
-                  let _ = shm-ring-detach cons-ring in
-                  let _ = shm-ring-detach prod-ring in
-                  let _ = closeShmFd raw-fd in 6
-                else
-                  -- 4. Push 100 messages via mapping #1, pop & verify bit-exact via mapping #2
-                  let ok-p1 = push-n prod-ring 0 100 in
-                  let len1 = shm-ring-len cons-ring in
-                  let ok-c1 = pop-verify-n cons-ring 0 100 in
-                  -- 5. Wrap around the 128-slot ring: push 100 more (indices 100..199)
-                  let ok-p2 = push-n prod-ring 100 200 in
-                  let ok-c2 = pop-verify-n cons-ring 100 200 in
-                  let empty-after = not (pop-envelope-is-some (shm-ring-try-pop-unboxed cons-ring)) in
-                  let d1 = shm-ring-detach cons-ring in
-                  let d2 = shm-ring-detach prod-ring in
-                  let _cl = closeShmFd raw-fd in
-                  if ok-p1 && eq-u64 len1 100 && ok-c1 && ok-p2 && ok-c2 && empty-after && io-error-is-ok d1 && io-error-is-ok d2
-                  then 0
-                  else 7
+    else
+      let fd = fd-of raw-fd in
+      let region-bytes = 16384 in
+      -- 1. Attaching BEFORE init must fail (magic is 0, not "CINCHRIN")
+      case shm-ring-map-fd fd region-bytes 0 False of
+        Some bad -> do
+          _ <- shm-ring-detach bad
+          _ <- closeShmFd raw-fd
+          2
+        None ->
+          -- 2. Producer maps + initializes SHM ring (cap = 128)
+          case shm-ring-map-fd fd region-bytes 128 True of
+            None -> do
+              _ <- closeShmFd raw-fd
+              3
+            Some prod-ring ->
+              -- 3. Consumer maps the SAME file independently at a distinct virtual address and attaches!
+              case shm-ring-map-fd fd region-bytes 0 False of
+                None -> do
+                  _ <- shm-ring-detach prod-ring
+                  _ <- closeShmFd raw-fd
+                  4
+                Some cons-ring ->
+                  -- Verify two distinct virtual mappings backed by the same shared file
+                  case eq-i64 prod-ring.shm-base cons-ring.shm-base of
+                    True -> do
+                      _ <- shm-ring-detach cons-ring
+                      _ <- shm-ring-detach prod-ring
+                      _ <- closeShmFd raw-fd
+                      5
+                    False -> case ne-u64 (shm-ring-capacity cons-ring) 128 of
+                      True -> do
+                        _ <- shm-ring-detach cons-ring
+                        _ <- shm-ring-detach prod-ring
+                        _ <- closeShmFd raw-fd
+                        6
+                      False -> do
+                        -- 4. Push 100 messages via mapping #1, pop & verify bit-exact via mapping #2
+                        ok-p1 <- push-n prod-ring 0 100
+                        len1 <- shm-ring-len cons-ring
+                        ok-c1 <- pop-verify-n cons-ring 0 100
+                        -- 5. Wrap around the 128-slot ring: push 100 more (indices 100..199)
+                        ok-p2 <- push-n prod-ring 100 200
+                        ok-c2 <- pop-verify-n cons-ring 100 200
+                        after-pop <- shm-ring-try-pop-unboxed cons-ring
+                        let empty-after = not (pop-envelope-is-some after-pop)
+                        d1 <- shm-ring-detach cons-ring
+                        d2 <- shm-ring-detach prod-ring
+                        _ <- closeShmFd raw-fd
+                        if ok-p1 && eq-u64 len1 100 && ok-c1 && ok-p2 && ok-c2 && empty-after && io-error-is-ok d1 && io-error-is-ok d2
+                          then 0
+                          else 7
 
 main: [IO r, MVar] Int
 main = int-from-i64 (run-shm-test)

@@ -447,9 +447,9 @@ main = 0
 update-cell: Mut region Nat -> Option (Fin 5)
 update-cell m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let _ = refSet m 9
-      in Some (Fin (copyOut m) bound)
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) bound)
     No _ -> None
 
 main: Int
@@ -463,9 +463,9 @@ Re-checking the predicate after the write establishes fresh evidence over the up
 update-cell: Mut region Nat -> Int
 update-cell m =
   case decide (copyOut m < 5) of
-    Yes _ ->
-      let _ = refSet m 9
-      in case decide (copyOut m < 5) of
+    Yes _ -> do
+      refSet m 9
+      case decide (copyOut m < 5) of
         Yes _ -> 1
         No _ -> 0
     No _ -> 0

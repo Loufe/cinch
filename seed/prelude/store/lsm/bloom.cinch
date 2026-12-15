@@ -81,16 +81,16 @@ na-or a b = if a then na-true else b
 zero-dma-tail: I64 -> U32 -> [MVar] Unit
 zero-dma-tail dst rem =
   if eq-u32 rem 0 then ()
-  else
-    let _ = raw-store-u8 dst 0 in
+  else do
+    _ <- raw-store-u8 dst 0
     zero-dma-tail (wrapping-add-i64 dst 1) (wrapping-sub-u32 rem 1)
 
 -- | Zero-fill `len` raw DMA bytes starting at `dst` (`#[no-alloc]`).
 #[no-alloc]
 zero-dma: I64 -> U32 -> [MVar] Unit
 zero-dma dst len =
-  if ge-u32 len 8 then
-    let _ = raw-store-u64 dst 0 in
+  if ge-u32 len 8 then do
+    _ <- raw-store-u64 dst 0
     zero-dma (wrapping-add-i64 dst 8) (wrapping-sub-u32 len 8)
   else zero-dma-tail dst len
 
@@ -99,18 +99,18 @@ zero-dma dst len =
 copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma-tail dst src rem =
   if eq-u32 rem 0 then ()
-  else
-    let b = raw-load-u8 src in
-    let _ = raw-store-u8 dst b in
+  else do
+    b <- raw-load-u8 src
+    _ <- raw-store-u8 dst b
     copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
 
 -- | Copy `len` raw DMA bytes from `src` to `dst` (`#[no-alloc]`).
 #[no-alloc]
 copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma dst src len =
-  if ge-u32 len 8 then
-    let w = raw-load-u64 src in
-    let _ = raw-store-u64 dst w in
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    _ <- raw-store-u64 dst w
     copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
   else copy-dma-tail dst src len
 
@@ -240,25 +240,28 @@ wyhash-u64 key seed =
 #[inline(always)]
 #[no-alloc]
 wyr3: I64 -> U32 -> [MVar] U64
-wyr3 p len =
-  let b0 = u8-to-u64 (raw-load-u8 p) in
-  let b1 = u8-to-u64 (raw-load-u8 (wrapping-add-i64 p (u32-to-i64 (wrapping-shr-u32 len 1)))) in
-  let b2 = u8-to-u64 (raw-load-u8 (wrapping-add-i64 p (u32-to-i64 (wrapping-sub-u32 len 1)))) in
+wyr3 p len = do
+  r0 <- raw-load-u8 p
+  r1 <- raw-load-u8 (wrapping-add-i64 p (u32-to-i64 (wrapping-shr-u32 len 1)))
+  r2 <- raw-load-u8 (wrapping-add-i64 p (u32-to-i64 (wrapping-sub-u32 len 1)))
+  let b0 = u8-to-u64 r0
+  let b1 = u8-to-u64 r1
+  let b2 = u8-to-u64 r2
   bit-or-u64 (bit-or-u64 (wrapping-shl-u64 b0 16) (wrapping-shl-u64 b1 8)) b2
 
 -- | Fold 16-byte chunks for `wyhash-raw` while `rem > 16`.
 #[no-alloc]
 wyhash-loop16: I64 -> U32 -> U64 -> [MVar] U64
 wyhash-loop16 p rem seed =
-  if gt-u32 rem 16 then
-    let w0 = raw-load-u64 p in
-    let w1 = raw-load-u64 (wrapping-add-i64 p 8) in
-    let next-seed = wyhash-mix (bit-xor-u64 w0 wy-secret1) (bit-xor-u64 w1 seed) in
+  if gt-u32 rem 16 then do
+    w0 <- raw-load-u64 p
+    w1 <- raw-load-u64 (wrapping-add-i64 p 8)
+    let next-seed = wyhash-mix (bit-xor-u64 w0 wy-secret1) (bit-xor-u64 w1 seed)
     wyhash-loop16 (wrapping-add-i64 p 16) (wrapping-sub-u32 rem 16) next-seed
-  else
-    let last0 = raw-load-u64 (wrapping-add-i64 p (wrapping-sub-i64 (u32-to-i64 rem) 16)) in
-    let last1 = raw-load-u64 (wrapping-add-i64 p (wrapping-sub-i64 (u32-to-i64 rem) 8)) in
-    let m = wyhash-mix (bit-xor-u64 last0 wy-secret1) (bit-xor-u64 last1 seed) in
+  else do
+    last0 <- raw-load-u64 (wrapping-add-i64 p (wrapping-sub-i64 (u32-to-i64 rem) 16))
+    last1 <- raw-load-u64 (wrapping-add-i64 p (wrapping-sub-i64 (u32-to-i64 rem) 8))
+    let m = wyhash-mix (bit-xor-u64 last0 wy-secret1) (bit-xor-u64 last1 seed)
     wyhash-mix (bit-xor-u64 m wy-secret2) (bit-xor-u64 seed wy-secret3)
 
 -- | Hash `len` raw DMA bytes starting at `addr` using 64-bit `wyhash` (`#[no-alloc]`).
@@ -269,22 +272,24 @@ wyhash-raw addr len seed =
   let len64 = u32-to-u64 len in
   if eq-u32 len 0 then
     wyhash-mix wy-secret1 (bit-xor-u64 s0 wy-secret2)
-  else if le-u32 len 3 then
-    let a = wyr3 addr len in
+  else if le-u32 len 3 then do
+    a <- wyr3 addr len
     wyhash-mix (bit-xor-u64 a wy-secret1) (bit-xor-u64 len64 s0)
-  else if le-u32 len 8 then
-    let lo = u32-to-u64 (raw-load-u32 addr) in
-    let hi = u32-to-u64 (raw-load-u32 (wrapping-add-i64 addr (u32-to-i64 (wrapping-sub-u32 len 4)))) in
-    let a = bit-or-u64 (wrapping-shl-u64 lo 32) hi in
-    let m = wyhash-mix (bit-xor-u64 a wy-secret1) (bit-xor-u64 len64 s0) in
+  else if le-u32 len 8 then do
+    rlo <- raw-load-u32 addr
+    rhi <- raw-load-u32 (wrapping-add-i64 addr (u32-to-i64 (wrapping-sub-u32 len 4)))
+    let lo = u32-to-u64 rlo
+    let hi = u32-to-u64 rhi
+    let a = bit-or-u64 (wrapping-shl-u64 lo 32) hi
+    let m = wyhash-mix (bit-xor-u64 a wy-secret1) (bit-xor-u64 len64 s0)
     wyhash-mix (bit-xor-u64 m wy-secret2) (bit-xor-u64 len64 wy-secret3)
-  else if le-u32 len 16 then
-    let a = raw-load-u64 addr in
-    let b = raw-load-u64 (wrapping-add-i64 addr (u32-to-i64 (wrapping-sub-u32 len 8))) in
-    let m = wyhash-mix (bit-xor-u64 a wy-secret1) (bit-xor-u64 b s0) in
+  else if le-u32 len 16 then do
+    a <- raw-load-u64 addr
+    b <- raw-load-u64 (wrapping-add-i64 addr (u32-to-i64 (wrapping-sub-u32 len 8)))
+    let m = wyhash-mix (bit-xor-u64 a wy-secret1) (bit-xor-u64 b s0)
     wyhash-mix (bit-xor-u64 m wy-secret2) (bit-xor-u64 len64 wy-secret3)
-  else
-    let h = wyhash-loop16 addr len s0 in
+  else do
+    h <- wyhash-loop16 addr len s0
     wyhash-mix (bit-xor-u64 h len64) wy-secret1
 
 -- =========================================================================
@@ -337,14 +342,15 @@ bloom-is-cacheline-aligned bf =
 bloom-create-blocks: U32 -> [IO, MVar] BlockedBloom
 bloom-create-blocks num-blocks =
   if eq-u32 num-blocks 0 then bloom-invalid ()
-  else
-    let raw-bytes = wrapping-shl-u64 (u32-to-u64 num-blocks) 6 in
-    let slab-bytes = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095) in
-    let slab-u64 = engine-dma-alloc slab-bytes 4096 in
-    if eq-u64 slab-u64 0 then bloom-invalid ()
-    else
-      let base = wrapping-u64-to-i64 slab-u64 in
-      BlockedBloom base base slab-bytes num-blocks 1
+  else do
+    let raw-bytes = wrapping-shl-u64 (u32-to-u64 num-blocks) 6
+    let slab-bytes = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    slab-u64 <- engine-dma-alloc slab-bytes 4096
+    case eq-u64 slab-u64 0 of
+      True -> bloom-invalid ()
+      False ->
+        let base = wrapping-u64-to-i64 slab-u64 in
+        BlockedBloom base base slab-bytes num-blocks 1
 
 -- | Allocate a zeroed `BlockedBloom` sized for `num-keys` at `bits-per-key`
 -- (`num-blocks = max(1, ceil(num-keys * bits-per-key / 512))`).
@@ -359,8 +365,8 @@ bloom-destroy bf =
   if eq-u32 bf.bloom-owned 0 then ()
   else if eq-i64 bf.bloom-slab-addr 0 then ()
   else if eq-u64 bf.bloom-slab-bytes 0 then ()
-  else
-    let _ = engine-dma-free (wrapping-i64-to-u64 bf.bloom-slab-addr) bf.bloom-slab-bytes in
+  else do
+    _ <- engine-dma-free (wrapping-i64-to-u64 bf.bloom-slab-addr) bf.bloom-slab-bytes
     ()
 
 -- | Reset all bits in `bf` to zero without reallocating (`#[no-alloc]`).
@@ -416,16 +422,16 @@ bloom-add-hash bf h1 =
   let base = bf.bloom-base-addr in
   let nb = bf.bloom-num-blocks in
   if na-or (eq-i64 base 0) (eq-u32 nb 0) then ()
-  else
-    let blk = bloom-block-addr-raw base nb h1 in
-    let h2 = bloom-lane-bits h1 in
-    let _0 = set-lane-bit blk 0 (lane-mask h2 16) in
-    let _1 = set-lane-bit blk 8 (lane-mask h2 22) in
-    let _2 = set-lane-bit blk 16 (lane-mask h2 28) in
-    let _3 = set-lane-bit blk 24 (lane-mask h2 34) in
-    let _4 = set-lane-bit blk 32 (lane-mask h2 40) in
-    let _5 = set-lane-bit blk 40 (lane-mask h2 46) in
-    let _6 = set-lane-bit blk 48 (lane-mask h2 52) in
+  else do
+    let blk = bloom-block-addr-raw base nb h1
+    let h2 = bloom-lane-bits h1
+    _ <- set-lane-bit blk 0 (lane-mask h2 16)
+    _ <- set-lane-bit blk 8 (lane-mask h2 22)
+    _ <- set-lane-bit blk 16 (lane-mask h2 28)
+    _ <- set-lane-bit blk 24 (lane-mask h2 34)
+    _ <- set-lane-bit blk 32 (lane-mask h2 40)
+    _ <- set-lane-bit blk 40 (lane-mask h2 46)
+    _ <- set-lane-bit blk 48 (lane-mask h2 52)
     set-lane-bit blk 56 (lane-mask h2 58)
 
 -- | Hash `key-len` raw DMA bytes at `key-addr` with `wyhash-raw` and insert
@@ -460,24 +466,24 @@ bloom-may-contain-hash bf h1 =
   let base = bf.bloom-base-addr in
   let nb = bf.bloom-num-blocks in
   if na-or (eq-i64 base 0) (eq-u32 nb 0) then na-false
-  else
-    let blk = bloom-block-addr-raw base nb h1 in
-    let h2 = bloom-lane-bits h1 in
-    let v0 = raw-load-u128 blk in
-    let v1 = raw-load-u128 (wrapping-add-i64 blk 16) in
-    let v2 = raw-load-u128 (wrapping-add-i64 blk 32) in
-    let v3 = raw-load-u128 (wrapping-add-i64 blk 48) in
-    let c0 = simd-u64x2-pack (wrapping-shr-u64 h2 16) (wrapping-shr-u64 h2 22) in
-    let c1 = simd-u64x2-shr c0 12 in
-    let c2 = simd-u64x2-shr c0 24 in
-    let c3 = simd-u64x2-shr c0 36 in
-    let r0 = simd-u64x2-shl-lanes v0 c0 in
-    let r1 = simd-u64x2-shl-lanes v1 c1 in
-    let r2 = simd-u64x2-shl-lanes v2 c2 in
-    let r3 = simd-u64x2-shl-lanes v3 c3 in
-    let r = bit-and-u128 (bit-and-u128 r0 r1) (bit-and-u128 r2 r3) in
-    let lo = wrapping-u128-to-u64 r in
-    let hi = wrapping-u128-to-u64 (wrapping-shr-u128 r 64) in
+  else do
+    let blk = bloom-block-addr-raw base nb h1
+    let h2 = bloom-lane-bits h1
+    v0 <- raw-load-u128 blk
+    v1 <- raw-load-u128 (wrapping-add-i64 blk 16)
+    v2 <- raw-load-u128 (wrapping-add-i64 blk 32)
+    v3 <- raw-load-u128 (wrapping-add-i64 blk 48)
+    let c0 = simd-u64x2-pack (wrapping-shr-u64 h2 16) (wrapping-shr-u64 h2 22)
+    let c1 = simd-u64x2-shr c0 12
+    let c2 = simd-u64x2-shr c0 24
+    let c3 = simd-u64x2-shr c0 36
+    let r0 = simd-u64x2-shl-lanes v0 c0
+    let r1 = simd-u64x2-shl-lanes v1 c1
+    let r2 = simd-u64x2-shl-lanes v2 c2
+    let r3 = simd-u64x2-shl-lanes v3 c3
+    let r = bit-and-u128 (bit-and-u128 r0 r1) (bit-and-u128 r2 r3)
+    let lo = wrapping-u128-to-u64 r
+    let hi = wrapping-u128-to-u64 (wrapping-shr-u128 r 64)
     lt-i64 (wrapping-u64-to-i64 (bit-and-u64 lo hi)) 0
 
 -- | Hash `key-len` raw DMA bytes at `key-addr` with `wyhash-raw` and probe
@@ -522,18 +528,19 @@ bloom-serialize-raw bf dst-addr dst-cap =
     let footer-off = wrapping-add-u32 bloom-header-bytes payload-bytes in
     let total = wrapping-add-u32 footer-off bloom-footer-bytes in
     if gt-u32 total dst-cap then 0
-    else
-      let _0 = raw-store-u32 dst-addr bloom-header-magic in
-      let _1 = raw-store-u32 (wrapping-add-i64 dst-addr 4) bloom-format-version in
-      let _2 = raw-store-u32 (wrapping-add-i64 dst-addr 8) bf.bloom-num-blocks in
-      let _3 = raw-store-u32 (wrapping-add-i64 dst-addr 12) bloom-k-lanes in
-      let _z = zero-dma (wrapping-add-i64 dst-addr 16) 48 in
-      let _cp = copy-dma (wrapping-add-i64 dst-addr 64) bf.bloom-base-addr payload-bytes in
-      let crc = crc32c-finish (crc32c-update-dma crc32c-init dst-addr footer-off) in
-      let fptr = wrapping-add-i64 dst-addr (u32-to-i64 footer-off) in
-      let _f0 = raw-store-u32 fptr bloom-footer-magic in
-      let _f1 = raw-store-u32 (wrapping-add-i64 fptr 4) crc in
-      let _f2 = raw-store-u64 (wrapping-add-i64 fptr 8) (u32-to-u64 total) in
+    else do
+      _ <- raw-store-u32 dst-addr bloom-header-magic
+      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 4) bloom-format-version
+      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 8) bf.bloom-num-blocks
+      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 12) bloom-k-lanes
+      _ <- zero-dma (wrapping-add-i64 dst-addr 16) 48
+      _ <- copy-dma (wrapping-add-i64 dst-addr 64) bf.bloom-base-addr payload-bytes
+      raw-crc <- crc32c-update-dma crc32c-init dst-addr footer-off
+      let crc = crc32c-finish raw-crc
+      let fptr = wrapping-add-i64 dst-addr (u32-to-i64 footer-off)
+      _ <- raw-store-u32 fptr bloom-footer-magic
+      _ <- raw-store-u32 (wrapping-add-i64 fptr 4) crc
+      _ <- raw-store-u64 (wrapping-add-i64 fptr 8) (u32-to-u64 total)
       total
 
 -- | Zero-copy attach a `BlockedBloom` directly onto a 64B/4KiB-aligned DMA
@@ -547,26 +554,31 @@ bloom-attach-raw src-addr src-len =
   if eq-i64 src-addr 0 then bloom-invalid ()
   else if ne-u64 (bit-and-u64 (wrapping-i64-to-u64 src-addr) 63) 0 then bloom-invalid ()
   else if lt-u32 src-len (wrapping-add-u32 bloom-header-bytes bloom-footer-bytes) then bloom-invalid ()
-  else
-    let magic = raw-load-u32 src-addr in
-    let ver = raw-load-u32 (wrapping-add-i64 src-addr 4) in
-    let num-blocks = raw-load-u32 (wrapping-add-i64 src-addr 8) in
-    let k-lanes = raw-load-u32 (wrapping-add-i64 src-addr 12) in
-    if na-or (ne-u32 magic bloom-header-magic) (ne-u32 ver bloom-format-version) then bloom-invalid ()
-    else if na-or (eq-u32 num-blocks 0) (ne-u32 k-lanes bloom-k-lanes) then bloom-invalid ()
-    else if gt-u32 num-blocks 67108864 then bloom-invalid ()
-    else
-      let payload-bytes = wrapping-shl-u32 num-blocks 6 in
-      let footer-off = wrapping-add-u32 bloom-header-bytes payload-bytes in
-      let total = wrapping-add-u32 footer-off bloom-footer-bytes in
-      if gt-u32 total src-len then bloom-invalid ()
-      else
-        let fptr = wrapping-add-i64 src-addr (u32-to-i64 footer-off) in
-        let fmagic = raw-load-u32 fptr in
-        let stored-crc = raw-load-u32 (wrapping-add-i64 fptr 4) in
-        let stored-total = raw-load-u64 (wrapping-add-i64 fptr 8) in
-        if na-or (ne-u32 fmagic bloom-footer-magic) (ne-u64 stored-total (u32-to-u64 total)) then bloom-invalid ()
+  else do
+    magic <- raw-load-u32 src-addr
+    ver <- raw-load-u32 (wrapping-add-i64 src-addr 4)
+    num-blocks <- raw-load-u32 (wrapping-add-i64 src-addr 8)
+    k-lanes <- raw-load-u32 (wrapping-add-i64 src-addr 12)
+    case na-or (ne-u32 magic bloom-header-magic) (ne-u32 ver bloom-format-version) of
+      True -> bloom-invalid ()
+      False ->
+        if na-or (eq-u32 num-blocks 0) (ne-u32 k-lanes bloom-k-lanes) then bloom-invalid ()
+        else if gt-u32 num-blocks 67108864 then bloom-invalid ()
         else
-          let calc-crc = crc32c-finish (crc32c-update-dma crc32c-init src-addr footer-off) in
-          if ne-u32 calc-crc stored-crc then bloom-invalid ()
-          else BlockedBloom (wrapping-add-i64 src-addr 64) 0 0 num-blocks 0
+          let payload-bytes = wrapping-shl-u32 num-blocks 6 in
+          let footer-off = wrapping-add-u32 bloom-header-bytes payload-bytes in
+          let total = wrapping-add-u32 footer-off bloom-footer-bytes in
+          if gt-u32 total src-len then bloom-invalid ()
+          else do
+            let fptr = wrapping-add-i64 src-addr (u32-to-i64 footer-off)
+            fmagic <- raw-load-u32 fptr
+            stored-crc <- raw-load-u32 (wrapping-add-i64 fptr 4)
+            stored-total <- raw-load-u64 (wrapping-add-i64 fptr 8)
+            case na-or (ne-u32 fmagic bloom-footer-magic) (ne-u64 stored-total (u32-to-u64 total)) of
+              True -> bloom-invalid ()
+              False -> do
+                raw-crc <- crc32c-update-dma crc32c-init src-addr footer-off
+                let calc-crc = crc32c-finish raw-crc
+                case ne-u32 calc-crc stored-crc of
+                  True -> bloom-invalid ()
+                  False -> BlockedBloom (wrapping-add-i64 src-addr 64) 0 0 num-blocks 0

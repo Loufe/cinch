@@ -12737,27 +12737,29 @@ compute-val: Int -> [Cancel r] Int
 compute-val x = if poll-cancel () then 0 else x
 
 slow-val: Unit -> [IO r, Cancel r] Int
-slow-val _ =
-  let _ = sleep-or-cancel 400
-  in 99
+slow-val _ = do
+  _ <- sleep-or-cancel 400
+  99
 
 fast-val: Int -> [IO r, Cancel r] Int
-fast-val v =
-  let _ = sleep-or-cancel 2
-  in v
+fast-val v = do
+  _ <- sleep-or-cancel 2
+  v
 
 main: [IO r] Int
-main =
-  let a = case timeout 200 (compute-val 15) of
-        None -> 0
-        Some 15 -> 15
-        Some _ -> 0
-      b = case timeout 10 (slow-val ()) of
-        None -> 5
-        Some _ -> 0
-      c = race (fast-val 10) (slow-val ())
-      d = race (slow-val ()) (fast-val 12)
-  in case (a, b, c, d) of
+main = do
+  ta <- timeout 200 (compute-val 15)
+  let a = case ta of
+            None -> 0
+            Some 15 -> 15
+            Some _ -> 0
+  tb <- timeout 10 (slow-val ())
+  let b = case tb of
+            None -> 5
+            Some _ -> 0
+  c <- race (fast-val 10) (slow-val ())
+  d <- race (slow-val ()) (fast-val 12)
+  case (a, b, c, d) of
     (15, 5, 10, 12) -> 42
     _ -> 1
 ";
@@ -12772,7 +12774,7 @@ spin-cancel: Runtime r => Nat -> [Cancel r] Int
 spin-cancel n = if poll-cancel () then 0 else spin-cancel n
 
 main: [IO r] Int
-main = with-background (let _ = spin-cancel 0 in ()) 42
+main = with-background (do { _ <- spin-cancel 0 ; () }) 42
 ";
         compile_and_run_d03(src, None, &["1", "4"]);
     }
@@ -12787,24 +12789,26 @@ foreign import ccall \"cinch.runtime.selectTryWait\" rt-sel-try-wait: SelectCell
 foreign import ccall \"cinch.runtime.selectTakeSend\" rt-sel-take-send: forall a. SelectCell -> I64 -> ChannelCell a -> [Channel] Option a
 
 push-msg: ChannelCell Int -> Int -> [Channel] Unit
-push-msg ch v =
-  let sel = rt-sel-new ()
-      idx = rt-sel-add-send @Int sel ch v
-      _ = rt-sel-try-wait sel
-      _ = rt-sel-take-send @Int sel idx ch
-  in ()
+push-msg ch v = do
+  sel <- rt-sel-new ()
+  idx <- rt-sel-add-send @Int sel ch v
+  _ <- rt-sel-try-wait sel
+  _ <- rt-sel-take-send @Int sel idx ch
+  ()
 
 main: [IO r, Channel] Int
-main =
-  let ch = rt-ch-new 4
-      _ = push-msg ch 35
-      got = case recv-or-cancel ch of
-        None -> 0
-        Some v -> v
-      cancelled = case timeout 15 (recv-or-cancel ch) of
-        None -> 7
-        Some _ -> 0
-  in case (got, cancelled) of
+main = do
+  ch <- rt-ch-new 4
+  _ <- push-msg ch 35
+  r1 <- recv-or-cancel ch
+  let got = case r1 of
+              None -> 0
+              Some v -> v
+  r2 <- timeout 15 (recv-or-cancel ch)
+  let cancelled = case r2 of
+                    None -> 7
+                    Some _ -> 0
+  case (got, cancelled) of
     (35, 7) -> 42
     _ -> 1
 ";
@@ -12865,15 +12869,16 @@ foreign import ccall \"test_fast_ok\" c-fast: I64 -> [Blocking] I64
 foreign import ccall \"test_hook_calls\" c-calls: Unit -> [IO r] I64
 
 main: [IO r] Int
-main =
-  let _ = c-reset ()
-      cancelled = case timeout 15 (run-blocking-with-cancel (c-trigger ()) (c-wait ())) of
-        None -> 20
-        Some _ -> 0
-      calls-after-cancel = c-calls ()
-      fast = run-blocking-with-cancel (c-trigger ()) (c-fast 20)
-      calls-after-fast = c-calls ()
-  in case (cancelled, calls-after-cancel, fast, calls-after-fast) of
+main = do
+  _ <- c-reset ()
+  rc <- timeout 15 (run-blocking-with-cancel (c-trigger ()) (c-wait ()))
+  let cancelled = case rc of
+                    None -> 20
+                    Some _ -> 0
+  calls-after-cancel <- c-calls ()
+  fast <- run-blocking-with-cancel (c-trigger ()) (c-fast 20)
+  calls-after-fast <- c-calls ()
+  case (cancelled, calls-after-cancel, fast, calls-after-fast) of
     (20, 1, 20, 1) -> 42
     _ -> 1
 ";
@@ -12888,12 +12893,13 @@ raw-block: Int -> [Blocking] Int
 raw-block x = x
 
 main: [IO r] Int
-main =
-  let a = run-blocking-with-cancel () (raw-block 23)
-      b = case run-blocking-or-abandon (raw-block 19) of
-        None -> 0
-        Some v -> v
-  in case (a, b) of
+main = do
+  a <- run-blocking-with-cancel () (raw-block 23)
+  rb <- run-blocking-or-abandon (raw-block 19)
+  let b = case rb of
+            None -> 0
+            Some v -> v
+  case (a, b) of
     (23, 19) -> 42
     _ -> 1
 ";
@@ -12918,16 +12924,18 @@ foreign import ccall \"test_slow_block\" c-slow: I64 -> [Blocking] I64
 foreign import ccall \"test_fast_block\" c-fast: I64 -> [Blocking] I64
 
 main: [IO r] Int
-main =
-  let a = case timeout 15 (run-blocking-or-abandon (c-slow 150)) of
-        None -> 12
-        Some (Some _) -> 0
-        Some None -> 1
-      b = case run-blocking-or-abandon (c-fast 30) of
-        None -> 0
-        Some 30 -> 30
-        Some _ -> 0
-  in case (a, b) of
+main = do
+  ra <- timeout 15 (run-blocking-or-abandon (c-slow 150))
+  let a = case ra of
+            None -> 12
+            Some (Some _) -> 0
+            Some None -> 1
+  rb <- run-blocking-or-abandon (c-fast 30)
+  let b = case rb of
+            None -> 0
+            Some 30 -> 30
+            Some _ -> 0
+  case (a, b) of
     (12, 30) -> 42
     _ -> 1
 ";
@@ -12984,9 +12992,9 @@ alloc-spin x =
     MkBox y -> alloc-spin y
 
 fast-pair: Int -> [IO r, Cancel r] Int
-fast-pair v =
-  let _ = sleep-or-cancel 2
-  in v
+fast-pair v = do
+  _ <- sleep-or-cancel 2
+  v
 
 main: [IO r] Int
 main = race (alloc-spin 1) (fast-pair 42)
@@ -13488,9 +13496,9 @@ h-braced: Int -> Result Int Int
 h-braced x = handle (if x == 0 then throw 6 else 1) with Throw Int { return v -> Ok v ; throw err resume _ -> Err err }
 
 work: Pair -> [Emit, Abort] Int
-work p =
-  let _ = emit p.a
-  in abort p.b
+work p = do
+  _ <- emit p.a
+  abort p.b
 
 with-emit: Pair -> [Abort] Int
 with-emit p = handle (work p) with Emit

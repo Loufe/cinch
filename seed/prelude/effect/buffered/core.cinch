@@ -168,20 +168,30 @@ source-proxy: forall r. Cell/IoCell r (BufferSource r) -> BufferSource r
 source-proxy cell = SourceProxyStep (\wanted -> source-proxy-read cell wanted) (source-proxy-query cell) (\write -> source-proxy-transfer cell write)
 
 -- | Advance the underlying source first, then return another view of the same coherent continuation cell.
+#[diverges]
 source-proxy-read: forall r. Cell/IoCell r (BufferSource r) -> U64 -> [IO r] (ReadEvent, BufferSource r)
-source-proxy-read cell wanted = let current = Cell/cell-read cell in
+source-proxy-read cell wanted = do
+  current <- Cell/cell-read cell
   case buffer-source-read current wanted of
-    (event, next) -> let stored = Cell/cell-write cell next in (event, source-proxy cell)
+    (event, next) -> do
+      _ <- Cell/cell-write cell next
+      (event, source-proxy cell)
 
 -- | Observe a source proxy's actual current optional capability.
 source-proxy-query: forall r. Cell/IoCell r (BufferSource r) -> [IO r] Bool
-source-proxy-query cell = let current = Cell/cell-read cell in buffer-source-has-transfer current
+source-proxy-query cell = do
+  current <- Cell/cell-read cell
+  buffer-source-has-transfer current
 
 -- | Preserve current source capabilities and progress when a retained transfer callback is invoked later.
+#[diverges]
 source-proxy-transfer: forall r. Cell/IoCell r (BufferSource r) -> (Bytes -> [IO r] WriteEvent) -> [IO r] (Option TransferEvent, BufferSource r)
-source-proxy-transfer cell write = let current = Cell/cell-read cell in
+source-proxy-transfer cell write = do
+  current <- Cell/cell-read cell
   case run-source-transfer current write of
-    (event, next) -> let stored = Cell/cell-write cell next in (event, source-proxy cell)
+    (event, next) -> do
+      _ <- Cell/cell-write cell next
+      (event, source-proxy cell)
 
 -- | Build a sink proxy whose callbacks keep the authoritative continuation in managed private storage.
 #[diverges]
@@ -189,20 +199,30 @@ sink-proxy: forall r. Cell/IoCell r (BufferSink r) -> BufferSink r
 sink-proxy cell = SinkProxyStep (\input -> sink-proxy-write cell input) (sink-proxy-query cell) (\read -> sink-proxy-transfer cell read) (sink-proxy-text-query cell) (\input -> sink-proxy-text cell input) (sink-proxy-flush-query cell) (sink-proxy-flush cell)
 
 -- | Advance the underlying sink without retaining a stale pre-callback continuation.
+#[diverges]
 sink-proxy-write: forall r. Cell/IoCell r (BufferSink r) -> Bytes -> [IO r] (WriteEvent, BufferSink r)
-sink-proxy-write cell input = let current = Cell/cell-read cell in
+sink-proxy-write cell input = do
+  current <- Cell/cell-read cell
   case buffer-sink-write current input of
-    (event, next) -> let stored = Cell/cell-write cell next in (event, sink-proxy cell)
+    (event, next) -> do
+      _ <- Cell/cell-write cell next
+      (event, sink-proxy cell)
 
 -- | Observe a sink proxy's actual current optional capability.
 sink-proxy-query: forall r. Cell/IoCell r (BufferSink r) -> [IO r] Bool
-sink-proxy-query cell = let current = Cell/cell-read cell in buffer-sink-has-transfer current
+sink-proxy-query cell = do
+  current <- Cell/cell-read cell
+  buffer-sink-has-transfer current
 
 -- | Keep a retained sink-transfer operation attached to its latest underlying continuation.
+#[diverges]
 sink-proxy-transfer: forall r. Cell/IoCell r (BufferSink r) -> (U64 -> [IO r] ReadEvent) -> [IO r] (Option TransferEvent, BufferSink r)
-sink-proxy-transfer cell read = let current = Cell/cell-read cell in
+sink-proxy-transfer cell read = do
+  current <- Cell/cell-read cell
   case run-sink-transfer current read of
-    (event, next) -> let stored = Cell/cell-write cell next in (event, sink-proxy cell)
+    (event, next) -> do
+      _ <- Cell/cell-write cell next
+      (event, sink-proxy cell)
 
 -- | Invoke a source's own transfer callback without introducing a negatively recursive sink field.
 run-source-transfer: forall r. BufferSource r -> (Bytes -> [IO r] WriteEvent) -> [IO r] (Option TransferEvent, BufferSource r)
@@ -230,18 +250,22 @@ source-event source wanted = case buffer-source-read source wanted of (event, ne
 
 -- | Invoke an optional source transfer; absence performs no transport I/O and returns the original handles.
 buffer-source-transfer: forall r. BufferSource r -> BufferSink r -> [IO r] (Option TransferEvent, BufferSource r, BufferSink r)
-buffer-source-transfer source sink = if buffer-source-has-transfer source then
-  let cell = Cell/cell-new sink in let proxy = sink-proxy cell in
-  case run-source-transfer source (\input -> sink-event proxy input) of
-    (event, next-source) -> (event, next-source, proxy)
+buffer-source-transfer source sink =
+  if buffer-source-has-transfer source then do
+    cell <- Cell/cell-new sink
+    let proxy = sink-proxy cell
+    case run-source-transfer source (\input -> sink-event proxy input) of
+      (event, next-source) -> (event, next-source, proxy)
   else (None, source, sink)
 
 -- | Invoke an optional sink transfer; retained read callbacks and the returned source share coherent progress.
 buffer-sink-transfer: forall r. BufferSink r -> BufferSource r -> [IO r] (Option TransferEvent, BufferSource r, BufferSink r)
-buffer-sink-transfer sink source = if buffer-sink-has-transfer sink then
-  let cell = Cell/cell-new source in let proxy = source-proxy cell in
-  case run-sink-transfer sink (\wanted -> source-event proxy wanted) of
-    (event, next-sink) -> (event, proxy, next-sink)
+buffer-sink-transfer sink source =
+  if buffer-sink-has-transfer sink then do
+    cell <- Cell/cell-new source
+    let proxy = source-proxy cell
+    case run-sink-transfer sink (\wanted -> source-event proxy wanted) of
+      (event, next-sink) -> (event, proxy, next-sink)
   else (None, source, sink)
 
 -- | Validate a source's signed report before using it as a byte count or buffer index.
@@ -263,6 +287,7 @@ buffer-write-accepted wanted event = case event of
 
 -- | Adapt an existing source while preserving its original failures and explicit next continuation.
 -- A successful empty positive read becomes end-of-input; a zero request remains nonterminal.
+#[diverges]
 buffer-source-from-stream: forall r. ByteReader r -> BufferSource r
 buffer-source-from-stream source = buffer-source (\wanted -> source-stream-step source wanted)
 
@@ -283,6 +308,7 @@ buffer-sink-from-stream: forall r. ByteWriter r -> BufferSink r
 buffer-sink-from-stream sink = buffer-sink (\input -> sink-stream-step sink input)
 
 -- | Translate one existing sink event without draining a positive short write or discarding its count.
+#[diverges]
 sink-stream-step: forall r. ByteWriter r -> Bytes -> [IO r] (WriteEvent, BufferSink r)
 sink-stream-step sink input = case stream-write sink input of
   (Err error, next) -> (WriteEvent 0 (Some (BufferSinkError error)), buffer-sink-from-stream next)
@@ -316,13 +342,19 @@ buffer-sink-write-text sink input = case sink of
 
 -- | Query the current underlying text capability through an advanced transfer proxy.
 sink-proxy-text-query: forall r. Cell/IoCell r (BufferSink r) -> [IO r] Bool
-sink-proxy-text-query cell = let current = Cell/cell-read cell in buffer-sink-has-text current
+sink-proxy-text-query cell = do
+  current <- Cell/cell-read cell
+  buffer-sink-has-text current
 
 -- | Advance a proxy's underlying text continuation before returning another coherent view of its shared cell.
+#[diverges]
 sink-proxy-text: forall r. Cell/IoCell r (BufferSink r) -> Bytes -> [IO r] (Option WriteEvent, BufferSink r)
-sink-proxy-text cell input = let current = Cell/cell-read cell in
+sink-proxy-text cell input = do
+  current <- Cell/cell-read cell
   case buffer-sink-write-text current input of
-    (event, next) -> let stored = Cell/cell-write cell next in (event, sink-proxy cell)
+    (event, next) -> do
+      _ <- Cell/cell-write cell next
+      (event, sink-proxy cell)
 
 -- | Attach an optional flush operation whose advanced sink remains authoritative on both success and failure.
 -- A callback flushes buffered output owned by that sink; custom transports define
@@ -352,13 +384,19 @@ buffer-sink-flush sink = case sink of
 
 -- | Query a transfer proxy's actual current flush capability, including later retained-callback advances.
 sink-proxy-flush-query: forall r. Cell/IoCell r (BufferSink r) -> [IO r] Bool
-sink-proxy-flush-query cell = let current = Cell/cell-read cell in buffer-sink-has-flush current
+sink-proxy-flush-query cell = do
+  current <- Cell/cell-read cell
+  buffer-sink-has-flush current
 
 -- | Update a proxy's authoritative continuation before returning the flush result and another coherent proxy view.
+#[diverges]
 sink-proxy-flush: forall r. Cell/IoCell r (BufferSink r) -> [IO r] (Option (Option BufferError), BufferSink r)
-sink-proxy-flush cell = let current = Cell/cell-read cell in
+sink-proxy-flush cell = do
+  current <- Cell/cell-read cell
   case buffer-sink-flush current of
-    (status, next) -> let stored = Cell/cell-write cell next in (status, sink-proxy cell)
+    (status, next) -> do
+      _ <- Cell/cell-write cell next
+      (status, sink-proxy cell)
 
 -- | Attach a current direct-transfer operation without dropping a proxy's independent text and flush queries.
 attached-sink-transfer: forall r. ((U64 -> [IO r] ReadEvent) -> [IO r] (TransferEvent, BufferSink r)) -> (U64 -> [IO r] ReadEvent) -> [IO r] (Option TransferEvent, BufferSink r)

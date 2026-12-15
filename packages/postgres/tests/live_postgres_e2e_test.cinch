@@ -370,8 +370,8 @@ run-step4-queries-copy-notify primary replica reg id1 =
                               Ok _ ->
                                 case conn-notify primary "pg19_live_chan" "cinch-pg19-payload" of
                                   Err _ -> 50
-                                  Ok _ ->
-                                    let _ = case conn-query-one primary "SELECT 1" Nil (decode-col 0: RowDecoder Postgres I32) of { _ -> () } in
+                                  Ok _ -> do
+                                    _ <- ignore (conn-query-one primary "SELECT 1" Nil (decode-col 0: RowDecoder Postgres I32))
                                     case conn-drain-notifications primary of
                                       Cons n _ ->
                                         if n.channel /= "pg19_live_chan" || n.payload /= "cinch-pg19-payload" then 52
@@ -408,123 +408,117 @@ run-step5-causal-replica primary replica reg =
                       Err _ -> 59
                       Ok (Some rep-tok) ->
                         if rep-tok.lsn < tok.lsn then 60
-                        else
+                        else do
                           -- 2. Verify `PgPool` primary + replica causal routing (`pg-replica-read-after`)!
-                          let
-                            rw-pool = open-pg-pool-rw pg-v19 (primary-config live-pass) 4 4 64
-                            rep-pool = open-pg-pool-replica pg-v19 (replica-config live-pass) 4 4 64
-                            step-res =
-                              case pg-pool-exec rw-pool "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param reg (888: I32), pg-param reg "pool-causal-ok"] of
-                                Err _ -> 62
-                                Ok _ ->
-                                  -- Execute same parameterized query twice on `rw-pool`: 1st prepares `cinch_s_1`, 2nd reuses `cinch_s_1` without re-parsing!
-                                  case (
-                                    pg-pool-query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (777: I32)] (decode-col 0: RowDecoder Postgres String),
-                                    pg-pool-query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)
-                                  ) of
-                                    (Ok (Some "replicated-lsn-barrier"), Ok (Some "pool-causal-ok")) ->
-                                      case conn-current-wal-lsn primary of
-                                        Err _ -> 63
-                                        Ok tok2 ->
-                                          case pg-replica-read-after rep-pool tok2 (\rc -> conn-query-opt rc "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)) of
-                                            Ok (Some "pool-causal-ok") -> 0
-                                            _ -> 64
-                                    _ -> 65
-                            _ = close-pg-pool rw-pool
-                            _ = close-pg-pool rep-pool
-                          in step-res
+                          rw-pool <- open-pg-pool-rw pg-v19 (primary-config live-pass) 4 4 64
+                          rep-pool <- open-pg-pool-replica pg-v19 (replica-config live-pass) 4 4 64
+                          step-res <- case pg-pool-exec rw-pool "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param reg (888: I32), pg-param reg "pool-causal-ok"] of
+                            Err _ -> 62
+                            Ok _ ->
+                              -- Execute same parameterized query twice on `rw-pool`: 1st prepares `cinch_s_1`, 2nd reuses `cinch_s_1` without re-parsing!
+                              case (
+                                pg-pool-query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (777: I32)] (decode-col 0: RowDecoder Postgres String),
+                                pg-pool-query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)
+                              ) of
+                                (Ok (Some "replicated-lsn-barrier"), Ok (Some "pool-causal-ok")) ->
+                                  case conn-current-wal-lsn primary of
+                                    Err _ -> 63
+                                    Ok tok2 ->
+                                      case pg-replica-read-after rep-pool tok2 (\rc -> conn-query-opt rc "SELECT v FROM copy_bench WHERE k = $1" [pg-param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)) of
+                                        Ok (Some "pool-causal-ok") -> 0
+                                        _ -> 64
+                                _ -> 65
+                          _ <- ignore (close-pg-pool rw-pool)
+                          _ <- ignore (close-pg-pool rep-pool)
+                          step-res
                       _ -> 59
                   _ -> 58
 
 #[diverges]
 main: [IO r, STM] Int
-main =
+main = do
   -- 1. Wrong password MUST be rejected during real SCRAM-SHA-256 handshake with SQLSTATE `28P01`!
-  let
-    bad-auth-ok = case connect-pg-rw pg-v19 (primary-config "wrong-password-123") None of
-      Err (ServerError se) -> se.sqlstate == "28P01"
-      _ -> False
-  in if not bad-auth-ok then 10
-  else
-    -- 2. `connect-pg-replica` against the primary (`in_hot_standby = off`) MUST fail closed!
-    let
-      rep-on-pri-rejected = case connect-pg-replica pg-v19 (primary-config live-pass) None of
+  bad-auth-ok <- case connect-pg-rw pg-v19 (primary-config "wrong-password-123") None of
+    Err (ServerError se) -> se.sqlstate == "28P01"
+    _ -> False
+  case not bad-auth-ok of
+    True -> 10
+    False -> do
+      -- 2. `connect-pg-replica` against the primary (`in_hot_standby = off`) MUST fail closed!
+      rep-on-pri-rejected <- case connect-pg-replica pg-v19 (primary-config live-pass) None of
         Err (ProtocolError _) -> True
         _ -> False
-    in if not rep-on-pri-rejected then 11
-    else
-      -- 3. `connect-pg-rw` against the streaming replica (`in_hot_standby = on`) MUST fail closed!
-      let
-        rw-on-rep-rejected = case connect-pg-rw pg-v19 (replica-config live-pass) None of
-          Err (ProtocolError _) -> True
-          _ -> False
-      in if not rw-on-rep-rejected then 12
-      else
-        -- 4. Open verified `PgReadWrite` primary, `PgReadOnly` session, and `PgReplica` hot standby!
-        case (
-          connect-pg-rw pg-v19 (primary-config live-pass) None,
-          connect-pg-ro pg-v19 (primary-config live-pass) None,
-          connect-pg-replica pg-v19 (replica-config live-pass) None
-        ) of
-          (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) ->
-            if conn-actual-version primary < 190000 || conn-actual-version replica < 190000 then
-              let
-                _ = case close-pg primary of { _ -> () }
-                _ = case close-pg ro-conn of { _ -> () }
-                _ = case close-pg replica of { _ -> () }
-              in 13
-            else
-              -- 5. Run real transactional + non-transactional (`CONCURRENTLY`) migrations under `pg_advisory_lock`!
-              let
-                ddl1 =
-                  "CREATE SCHEMA IF NOT EXISTS ext_reloc; "
-                    <> "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA ext_reloc; "
-                    <> "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA ext_reloc; "
-                    <> "CREATE TABLE sensor_events ("
-                    <> "id uuid PRIMARY KEY DEFAULT uuidv7(), "
-                    <> "account_id int8 NOT NULL, "
-                    <> "label text NOT NULL, "
-                    <> "reading numeric NOT NULL, "
-                    <> "tags int4[] NOT NULL, "
-                    <> "window_span int4range NOT NULL, "
-                    <> "meta jsonb NOT NULL, "
-                    <> "client_ip inet NOT NULL, "
-                    <> "created_on date NOT NULL, "
-                    <> "note text, "
-                    <> "embedding ext_reloc.vector(3) NOT NULL, "
-                    <> "loc ext_reloc.geometry(Point, 4326) NOT NULL); "
-                    <> "CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL)"
-                m1 = mk-migration 1 "0001_init_relocated_pg19" ddl1 "DROP TABLE copy_bench; DROP TABLE sensor_events"
-                m2 = mk-non-tx-migration 2 "0002_idx_concurrently" "CREATE INDEX CONCURRENTLY idx_sensor_acct ON sensor_events (account_id)" "DROP INDEX CONCURRENTLY idx_sensor_acct"
-                tampered-m1 = mk-migration 1 "0001_init_relocated_pg19" "CREATE TABLE tampered (x int4)" "DROP TABLE tampered"
-                rc =
-                  case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
-                    Err _ -> 20
-                    Ok rep1 ->
-                      if rep1.already-applied-count /= 0 || rep1.newly-applied /= [1, 2] then 21
-                      else
-                        case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
-                          Err _ -> 22
-                          Ok rep2 ->
-                            if rep2.already-applied-count /= 2 || rep2.newly-applied /= Nil then 23
-                            else
-                              let
-                                drift-caught = case run-pg-migrations "live_e2e_ns" primary [tampered-m1, m2] of
+      case not rep-on-pri-rejected of
+        True -> 11
+        False -> do
+          -- 3. `connect-pg-rw` against the streaming replica (`in_hot_standby = on`) MUST fail closed!
+          rw-on-rep-rejected <- case connect-pg-rw pg-v19 (replica-config live-pass) None of
+            Err (ProtocolError _) -> True
+            _ -> False
+          case not rw-on-rep-rejected of
+            True -> 12
+            False ->
+              -- 4. Open verified `PgReadWrite` primary, `PgReadOnly` session, and `PgReplica` hot standby!
+              case (
+                connect-pg-rw pg-v19 (primary-config live-pass) None,
+                connect-pg-ro pg-v19 (primary-config live-pass) None,
+                connect-pg-replica pg-v19 (replica-config live-pass) None
+              ) of
+                (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) ->
+                  if conn-actual-version primary < 190000 || conn-actual-version replica < 190000 then do
+                    _ <- ignore (close-pg primary)
+                    _ <- ignore (close-pg ro-conn)
+                    _ <- ignore (close-pg replica)
+                    13
+                  else do
+                    -- 5. Run real transactional + non-transactional (`CONCURRENTLY`) migrations under `pg_advisory_lock`!
+                    let ddl1 =
+                          "CREATE SCHEMA IF NOT EXISTS ext_reloc; "
+                            <> "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA ext_reloc; "
+                            <> "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA ext_reloc; "
+                            <> "CREATE TABLE sensor_events ("
+                            <> "id uuid PRIMARY KEY DEFAULT uuidv7(), "
+                            <> "account_id int8 NOT NULL, "
+                            <> "label text NOT NULL, "
+                            <> "reading numeric NOT NULL, "
+                            <> "tags int4[] NOT NULL, "
+                            <> "window_span int4range NOT NULL, "
+                            <> "meta jsonb NOT NULL, "
+                            <> "client_ip inet NOT NULL, "
+                            <> "created_on date NOT NULL, "
+                            <> "note text, "
+                            <> "embedding ext_reloc.vector(3) NOT NULL, "
+                            <> "loc ext_reloc.geometry(Point, 4326) NOT NULL); "
+                            <> "CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL)"
+                    let m1 = mk-migration 1 "0001_init_relocated_pg19" ddl1 "DROP TABLE copy_bench; DROP TABLE sensor_events"
+                    let m2 = mk-non-tx-migration 2 "0002_idx_concurrently" "CREATE INDEX CONCURRENTLY idx_sensor_acct ON sensor_events (account_id)" "DROP INDEX CONCURRENTLY idx_sensor_acct"
+                    let tampered-m1 = mk-migration 1 "0001_init_relocated_pg19" "CREATE TABLE tampered (x int4)" "DROP TABLE tampered"
+                    rc <- case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
+                      Err _ -> 20
+                      Ok rep1 ->
+                        if rep1.already-applied-count /= 0 || rep1.newly-applied /= [1, 2] then 21
+                        else
+                          case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
+                            Err _ -> 22
+                            Ok rep2 ->
+                              if rep2.already-applied-count /= 2 || rep2.newly-applied /= Nil then 23
+                              else do
+                                drift-caught <- case run-pg-migrations "live_e2e_ns" primary [tampered-m1, m2] of
                                   Err (ProtocolError _) -> True
                                   _ -> False
-                              in if not drift-caught then 24
-                              else
-                                -- Introspect real PG19 `pg_catalog` via `PgReadOnly` connection!
-                                case introspect-live-catalog ro-conn of
-                                  Err _ -> 25
-                                  Ok live-cat ->
-                                    case catalog-from-ddl "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL);" of
-                                      Err _ -> 26
-                                      Ok expected-sub ->
-                                        if not (is-empty (lint-schema-drift expected-sub.catalog live-cat)) then 27
-                                        else run-step3-types-and-extensions primary replica
-                _ = case close-pg primary of { _ -> () }
-                _ = case close-pg ro-conn of { _ -> () }
-                _ = case close-pg replica of { _ -> () }
-              in rc
-          _ -> 14
+                                if not drift-caught then 24
+                                  else
+                                    -- Introspect real PG19 `pg_catalog` via `PgReadOnly` connection!
+                                    case introspect-live-catalog ro-conn of
+                                      Err _ -> 25
+                                      Ok live-cat ->
+                                        case catalog-from-ddl "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL);" of
+                                          Err _ -> 26
+                                          Ok expected-sub ->
+                                            if not (is-empty (lint-schema-drift expected-sub.catalog live-cat)) then 27
+                                            else run-step3-types-and-extensions primary replica
+                    _ <- ignore (close-pg primary)
+                    _ <- ignore (close-pg ro-conn)
+                    _ <- ignore (close-pg replica)
+                    rc
+                _ -> 14

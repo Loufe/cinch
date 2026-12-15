@@ -66,13 +66,13 @@ deep-walk depth label =
   let s = label <> "-x" in
   let t = build-tree 4 in
   if depth <= 0 then throw (s <> "-boom")
-  else
-    let sub = deep-walk (depth - 1) s in
+  else do
+    sub <- deep-walk (depth - 1) s
     sub + tree-sum t
 
 lift-step: Int -> [Throw String] Int
-lift-step n =
-  let a = try-throw (if n > 0 then Ok (n * 2) else Err ("neg" <> "!")) in
+lift-step n = do
+  a <- try-throw (if n > 0 then Ok (n * 2) else Err ("neg" <> "!"))
   a + 1
 
 err-len: Result String Int -> Int
@@ -115,16 +115,16 @@ data StrList
 map-str: forall (r: Row). (String -> [..r] String) -> StrList -> [..r] StrList
 map-str f xs = case xs of
   SNil -> SNil
-  SCons h t ->
-    let h2 = f h in
-    let t2 = map-str f t in
+  SCons h t -> do
+    h2 <- f h
+    t2 <- map-str f t
     SCons h2 t2
 
 fold-str: forall a (r: Row). (a -> String -> [..r] a) -> a -> StrList -> [..r] a
 fold-str f acc xs = case xs of
   SNil -> acc
-  SCons h t ->
-    let acc2 = f acc h in
+  SCons h t -> do
+    acc2 <- f acc h
     fold-str f acc2 t
 
 check-nonempty: String -> [Throw String] String
@@ -181,9 +181,9 @@ ensure: forall e. Bool -> e -> [Throw e] Unit
 ensure ok err = if ok then () else throw err
 
 work: Bool -> Bool -> [Throw ParseErr, Throw IoErr] Int
-work ok-parse ok-io =
-  let _ = ensure ok-parse (BadSyntax ("bad" <> "!")) in
-  let _ = ensure ok-io (Disconnected 9) in
+work ok-parse ok-io = do
+  _ <- ensure ok-parse (BadSyntax ("bad" <> "!"))
+  _ <- ensure ok-io (Disconnected 9)
   100
 
 run-both: Bool -> Bool -> Result IoErr (Result ParseErr Int)
@@ -273,20 +273,22 @@ consume: Int %1 -> Int
 consume x = x
 
 use-ask: Int -> [Ask] Int
-use-ask x =
-  let v = ask in
+use-ask x = do
+  v <- ask
   v + x
 
 run-ask-linear: Int %1 -> Int
-run-ask-linear lin = handle (let v = ask in v + consume lin) with (handler Ask
+run-ask-linear lin = handle (do
+  v <- ask
+  v + consume lin) with (handler Ask
   return r -> r
   ask u resume k -> k 10)
 
 parse-step: Int -> [Parse] Int
-parse-step n =
-  let w = note ("tok" <> "!") in
+parse-step n = do
+  w <- note ("tok" <> "!")
   if n == 0 then fail-at 7 ("eof" <> "!")
-  else w + parse-step (n - 1)
+    else w + parse-step (n - 1)
 
 run-parse: Int -> Result Int Int
 run-parse n =
@@ -326,8 +328,8 @@ only-pos: (0 < x) => (x: Int) -> Int
 only-pos x = x + 1
 
 checked-pos: Int -> [Throw Int] Int
-checked-pos n =
-  let _ = if n <= 0 then throw 99 else () in
+checked-pos n = do
+  _ <- if n <= 0 then throw 99 else ()
   only-pos n
 
 ok-val: Result Int Int -> Int
@@ -359,8 +361,8 @@ consume: Int %1 -> Int
 consume x = x
 
 bad: Int %1 -> [Throw Int] Int
-bad lin =
-  let _ = throw 1 in
+bad lin = do
+  _ <- throw 1
   consume lin
 
 main: Int
@@ -398,8 +400,8 @@ consume: Int %1 -> Int
 consume x = x
 
 bad: Int %1 -> [Ask] Int
-bad lin =
-  let v = ask in
+bad lin = do
+  v <- ask
   v + consume lin
 
 main: Int
@@ -434,8 +436,8 @@ use-aff: Int %aff -> Int
 use-aff x = x
 
 bad: Int %aff -> [Amb] Int
-bad a =
-  let b = choose in
+bad a = do
+  b <- choose
   if b then use-aff a else 0
 
 main: Int
@@ -504,7 +506,9 @@ data Step
 
 bad: U64 -> Step
 bad x = withLocal x (\m ->
-  handle (let _ = yield (copyOut m) in copyOut m) with (handler Yield
+  handle (do
+    _ <- yield (copyOut m)
+    copyOut m) with (handler Yield
     return _ -> Done
     yield v resume k -> Paused v k))
 
@@ -530,8 +534,8 @@ helper: Int -> String -> [Shift] Int
 helper n tag =
   let prefix = tag <> "!" in
   if n == 0 then shift prefix
-  else
-    let sub = helper (n - 1) prefix in
+  else do
+    sub <- helper (n - 1) prefix
     sub + nat-to-int (string-length prefix)
 
 main: Int
@@ -566,10 +570,10 @@ effect Ask
 
 -- 1. Nested 2x2 cross-call branching with heap String captures
 pick-pair: String -> [Amb] Int
-pick-pair s =
-  let base = s <> "!" in
-  let a = if choose () then 1 else 2 in
-  let b = if choose () then 10 else 20 in
+pick-pair s = do
+  let base = s <> "!"
+  a <- if choose () then 1 else 2
+  b <- if choose () then 10 else 20
   a + b + nat-to-int (string-length base)
 
 sum-amb: ( [Amb] Int) -> Int
@@ -580,8 +584,8 @@ sum-amb f = handle f () with (handler Amb
 -- 2. Inner Throw/catch composed inside outer Amb (tests YieldRehandle)
 amb-with-throw: [Amb] Int
 amb-with-throw =
-  case catch (\() ->
-    let x = if choose () then 10 else 0 in
+  case catch (\() -> do
+    x <- if choose () then 10 else 0
     if x == 0 then throw ("bad" <> "!") else x + 5) of
     Ok v -> v
     Err msg -> nat-to-int (string-length msg)
@@ -589,9 +593,9 @@ amb-with-throw =
 -- 3. Inner tail-resumptive Ask composed inside outer Amb (tests YieldRehandle)
 amb-with-ask: [Amb] Int
 amb-with-ask =
-  handle (
-    let a = if choose () then ask else 1 in
-    let b = ask in
+  handle (do
+    a <- if choose () then ask else 1
+    b <- ask
     a + b) with (handler Ask
     return x -> x
     ask _ resume k -> k 3)
@@ -600,9 +604,9 @@ amb-with-ask =
 map-eff: forall (r: Row). (Int -> [..r] Int) -> List Int -> [..r] List Int
 map-eff f xs = case xs of
   Nil -> Nil
-  Cons h t ->
-    let h2 = f h in
-    let t2 = map-eff f t in
+  Cons h t -> do
+    h2 <- f h
+    t2 <- map-eff f t
     Cons h2 t2
 
 bump-list: List Int -> [Amb] List Int
@@ -646,12 +650,12 @@ data Step
   | Paused: Int -> (Unit -> Step) -> Step
 
 producer: String -> [Yield] Unit
-producer tag =
-  let s1 = tag <> "a" in
-  let _ = yield (10 + nat-to-int (string-length s1)) in
-  let s2 = s1 <> "b" in
-  let _ = yield (20 + nat-to-int (string-length s2)) in
-  let _ = yield 100 in
+producer tag = do
+  let s1 = tag <> "a"
+  _ <- yield (10 + nat-to-int (string-length s1))
+  let s2 = s1 <> "b"
+  _ <- yield (20 + nat-to-int (string-length s2))
+  _ <- yield 100
   ()
 
 start: ( [Yield] Unit) -> Step

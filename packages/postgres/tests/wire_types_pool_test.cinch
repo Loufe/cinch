@@ -254,79 +254,74 @@ check-dependent-versions-and-access _ =
   if parse-pg-server-version "19.2" /= 190002 then 10
   else if parse-pg-server-version "18.0 (Ubuntu 18.0-1)" /= 180000 then 11
   else if parse-pg-server-version "16.4" /= 160004 then 12
-  else
-    let
-      cfg = default-pg-config "cinch" "" "app_db"
-      -- 1. Fail-closed version mismatch: `pg-v19` (190000) vs 16.4 server
-      pipe-old = new-memory-pipe (bb-finish (mock-startup-bytes "16.4" "off" "off" (bb-new ()))) None
-      old-rejected = case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-old)) of
-        Err (ProtocolError _) -> True
-        _ -> False
-      -- 2. Fail-closed hot-standby safety: `connect-pg-rw` vs `in_hot_standby=on`
-      pipe-rep-bad = new-memory-pipe (bb-finish (mock-startup-bytes "19.1" "on" "on" (bb-new ()))) None
-      rep-rejected = case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-rep-bad)) of
-        Err (ProtocolError _) -> True
-        _ -> False
-      -- 3. Fail-closed standby verification: `connect-pg-replica` vs `in_hot_standby=off`
-      pipe-prim-bad = new-memory-pipe (bb-finish (mock-startup-bytes "19.1" "off" "off" (bb-new ()))) None
-      prim-rejected = case connect-pg-replica pg-v19 cfg (Some (memory-pipe-stream pipe-prim-bad)) of
-        Err (ProtocolError _) -> True
-        _ -> False
-    in if not old-rejected then 13
-    else if not rep-rejected then 14
-    else if not prim-rejected then 15
-    else
-      let
+  else do
+    let cfg = default-pg-config "cinch" "" "app_db"
+    -- 1. Fail-closed version mismatch: `pg-v19` (190000) vs 16.4 server
+    pipe-old <- new-memory-pipe (bb-finish (mock-startup-bytes "16.4" "off" "off" (bb-new ()))) None
+    old-rejected <- case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-old)) of
+      Err (ProtocolError _) -> True
+      _ -> False
+    -- 2. Fail-closed hot-standby safety: `connect-pg-rw` vs `in_hot_standby=on`
+    pipe-rep-bad <- new-memory-pipe (bb-finish (mock-startup-bytes "19.1" "on" "on" (bb-new ()))) None
+    rep-rejected <- case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-rep-bad)) of
+      Err (ProtocolError _) -> True
+      _ -> False
+    -- 3. Fail-closed standby verification: `connect-pg-replica` vs `in_hot_standby=off`
+    pipe-prim-bad <- new-memory-pipe (bb-finish (mock-startup-bytes "19.1" "off" "off" (bb-new ()))) None
+    prim-rejected <- case connect-pg-replica pg-v19 cfg (Some (memory-pipe-stream pipe-prim-bad)) of
+      Err (ProtocolError _) -> True
+      _ -> False
+    if not old-rejected then 13
+      else if not rep-rejected then 14
+      else if not prim-rejected then 15
+      else do
         -- 4. Primary PG 19.1 read-write session: binary query `(42, "Ada")` + `INSERT` + dynamic version upgrade!
-        srv-rw-script =
-          let
-            b0 = mock-startup-bytes "19.1" "off" "off" (bb-new ())
-            b1 = srv-rfq 73 (srv-cmd-complete "SELECT 1" (srv-one-user-row 42 "Ada" (srv-parse-bind-ok b0)))
-            b2 = bb-push-u32-be (bb-push-u8 (srv-parse-bind-ok b1) 110) 4
-            b3 = srv-rfq 73 (srv-cmd-complete "INSERT 0 1" b2)
-          in bb-finish b3
-        pipe-rw = new-memory-pipe srv-rw-script None
-      in case connect-pg-rw pg-v16 cfg (Some (memory-pipe-stream pipe-rw)) of
-        Err _ -> 16
-        Ok (conn16, ctok) ->
-          if conn-actual-version conn16 /= 190001 then 17
-          else if ctok.backend-pid /= 9001 || bytes-len-i64 ctok.secret-key /= 16 then 18
-          else
-            let
-              user-dec =
-                ((\i s -> (i, s)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, String))
-            in case conn-query-one conn16 "SELECT id, name FROM users WHERE id = $1" [pg-param empty-oid-registry (42: I32)] user-dec of
-              Err _ -> 19
-              Ok (uid, uname) ->
-                if uid /= 42 || uname /= "Ada" then 20
-                else
-                  case conn-exec conn16 "INSERT INTO users (name) VALUES ($1)" [pg-param empty-oid-registry "Grace"] of
-                    Err _ -> 21
-                    Ok emeta ->
-                      if emeta.rows-affected /= 1 then 22
-                      else
-                        let
-                          up19-ok = case require-pg-version pg-v19 conn16 of { Some _ -> True; None -> False }
-                          up20-none = case require-pg-version 200000 conn16 of { None -> True; Some _ -> False }
-                          _ = ignore (close-pg conn16)
-                        in if not up19-ok || not up20-none then 23
-                        else
-                          -- 5. Hot-standby PG 19.0 replica connection: `WAIT FOR LSN '0/16B3748'`!
-                          let
-                            srv-rep-script =
-                              bb-finish (srv-rfq 73 (srv-cmd-complete "WAIT" (mock-startup-bytes "19.0" "on" "on" (bb-new ()))))
-                            pipe-rep = new-memory-pipe srv-rep-script None
-                          in case connect-pg-replica pg-v19 cfg (Some (memory-pipe-stream pipe-rep)) of
-                            Err _ -> 24
-                            Ok (rep-conn, _) ->
-                              let causal = CausalToken { lsn = 0x16B3748, gtid = "0/16B3748" } in
-                              case conn-wait-for-lsn rep-conn causal of
-                                Err _ -> 25
-                                Ok _ ->
-                                  let
-                                    tx-bytes = memory-pipe-outbound pipe-rep
-                                    _ = ignore (close-pg rep-conn)
-                                  in if bytes-len-i64 tx-bytes > 20 then 0 else 26
+        let srv-rw-script =
+              let
+                b0 = mock-startup-bytes "19.1" "off" "off" (bb-new ())
+                b1 = srv-rfq 73 (srv-cmd-complete "SELECT 1" (srv-one-user-row 42 "Ada" (srv-parse-bind-ok b0)))
+                b2 = bb-push-u32-be (bb-push-u8 (srv-parse-bind-ok b1) 110) 4
+                b3 = srv-rfq 73 (srv-cmd-complete "INSERT 0 1" b2)
+              in bb-finish b3
+        pipe-rw <- new-memory-pipe srv-rw-script None
+        case connect-pg-rw pg-v16 cfg (Some (memory-pipe-stream pipe-rw)) of
+          Err _ -> 16
+          Ok (conn16, ctok) ->
+            if conn-actual-version conn16 /= 190001 then 17
+            else if ctok.backend-pid /= 9001 || bytes-len-i64 ctok.secret-key /= 16 then 18
+            else
+              let
+                user-dec =
+                  ((\i s -> (i, s)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, String))
+              in case conn-query-one conn16 "SELECT id, name FROM users WHERE id = $1" [pg-param empty-oid-registry (42: I32)] user-dec of
+                Err _ -> 19
+                Ok (uid, uname) ->
+                  if uid /= 42 || uname /= "Ada" then 20
+                  else
+                    case conn-exec conn16 "INSERT INTO users (name) VALUES ($1)" [pg-param empty-oid-registry "Grace"] of
+                      Err _ -> 21
+                      Ok emeta ->
+                        if emeta.rows-affected /= 1 then 22
+                        else do
+                          let up19-ok = case require-pg-version pg-v19 conn16 of { Some _ -> True; None -> False }
+                          let up20-none = case require-pg-version 200000 conn16 of { None -> True; Some _ -> False }
+                          _ <- ignore (close-pg conn16)
+                          if not up19-ok || not up20-none then 23
+                            else do
+                              -- 5. Hot-standby PG 19.0 replica connection: `WAIT FOR LSN '0/16B3748'`!
+                              let srv-rep-script =
+                                    bb-finish (srv-rfq 73 (srv-cmd-complete "WAIT" (mock-startup-bytes "19.0" "on" "on" (bb-new ()))))
+                              pipe-rep <- new-memory-pipe srv-rep-script None
+                              case connect-pg-replica pg-v19 cfg (Some (memory-pipe-stream pipe-rep)) of
+                                Err _ -> 24
+                                Ok (rep-conn, _) ->
+                                  let causal = CausalToken { lsn = 0x16B3748, gtid = "0/16B3748" } in
+                                  case conn-wait-for-lsn rep-conn causal of
+                                    Err _ -> 25
+                                    Ok _ -> do
+                                      tx-bytes <- memory-pipe-outbound pipe-rep
+                                      _ <- ignore (close-pg rep-conn)
+                                      if bytes-len-i64 tx-bytes > 20 then 0 else 26
 
 #[diverges]
 main: [IO r, STM] Int

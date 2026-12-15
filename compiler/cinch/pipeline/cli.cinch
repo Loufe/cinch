@@ -297,15 +297,16 @@ emit-admitted-object-client: forall r. Bool -> Bool -> Bool -> TargetProfile -> 
 emit-admitted-object-client inlining debug reclaim profile mode manifest object-config source ir =
   emit-admitted-object-client-tuned default-tuning inlining debug reclaim profile mode manifest object-config source ir
 emit-admitted-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO r, MVar] Int
-emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir =
-  let arena = arena-new phase-arena-first-chunk in
-  let status = (case load-object-client reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
+emit-admitted-object-client-tuned tuning inlining debug reclaim profile mode manifest object-config source ir = do
+  arena <- arena-new phase-arena-first-chunk
+  status <- case load-object-client reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
     Err message -> write-failure ir message pipeline-interface-failed
     Ok (checked, provider, metadata, object-path, code) ->
       if not (provider-matches-profile metadata profile) then
         write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
-      else emit-object-client-tuned tuning inlining debug reclaim profile mode checked provider source ir) in
-  case arena-leave arena of _ -> status
+      else emit-object-client-tuned tuning inlining debug reclaim profile mode checked provider source ir
+  _ <- arena-leave arena
+  status
 
 load-object-client: forall r. Bool -> Result String InterfaceInputs -> Result String RuntimeObjectConfig -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json, String, Bytes)
 load-object-client reclaim references configuration = case references of
@@ -316,13 +317,13 @@ load-object-client reclaim references configuration = case references of
       Err message -> Err ("bootstrap.interfaces: " <> message)
       Ok (checked, package-snapshot) -> (case configuration of
         Err message -> Err ("bootstrap.object: " <> message)
-        Ok config ->
-          let admitted = (case package-snapshot of
+        Ok config -> do
+          admitted <- case package-snapshot of
                 None -> admit-runtime-object-client-mode reclaim checked config
-                Some package -> admit-runtime-object-package-client reclaim checked config package) in
-          (case admitted of
+                Some package -> admit-runtime-object-package-client reclaim checked config package
+          case admitted of
             Err message -> Err ("bootstrap.object: " <> message)
-            Ok (provider, metadata, path, code) -> Ok (checked, provider, metadata, path, code))))
+            Ok (provider, metadata, path, code) -> Ok (checked, provider, metadata, path, code)))
 
 data IncrementalStep
   | StepSuccess: RuntimeOutput -> IncrementalSession -> String -> Nat -> Nat -> Nat -> Nat -> IncrementalStep
@@ -434,27 +435,27 @@ serve-object-client: forall r. Bool -> Bool -> Bool -> TargetProfile -> String -
 serve-object-client inlining debug reclaim profile manifest object-config source ir =
   serve-object-client-tuned default-tuning inlining debug reclaim profile manifest object-config source ir
 serve-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> String -> String -> String -> Path -> [IO r] Int
-serve-object-client-tuned requested-tuning inlining debug reclaim profile manifest object-config source ir =
-  let tuning = profile-tuning profile requested-tuning in
-  let references = read-interface-inputs manifest in
-  let configuration = read-runtime-object-config object-config in
-  let normalize = \name -> path-to-string (path-normalize (path-from-string name)) in
-  let outputs = map normalize [path-to-string ir, path-to-string (refusal-path ir)] in
-  let interface-files = case references of Ok inputs -> interface-input-files inputs; Err message -> [] in
-  let object-files = case configuration of Ok config -> runtime-object-input-files config; Err message -> [] in
+serve-object-client-tuned requested-tuning inlining debug reclaim profile manifest object-config source ir = do
+  let tuning = profile-tuning profile requested-tuning
+  references <- read-interface-inputs manifest
+  configuration <- read-runtime-object-config object-config
+  let normalize = \name -> path-to-string (path-normalize (path-from-string name))
+  let outputs = map normalize [path-to-string ir, path-to-string (refusal-path ir)]
+  let interface-files = case references of Ok inputs -> interface-input-files inputs; Err message -> []
+  let object-files = case configuration of Ok config -> runtime-object-input-files config; Err message -> []
   if object-input-overlaps outputs (map normalize ([manifest, object-config, source] <> interface-files <> object-files)) then pipeline-bad-args else
-  case load-object-client reclaim references configuration of
-    Err message -> write-failure ir message pipeline-interface-failed
-    Ok (checked, provider, metadata, object-path, code) ->
-      if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
-      let interfaces = checked.interfaces-members in
-      let headers = module-name-index (interface-fixity-headers interfaces) in
-      let admitted = canonical-interface-validation checked in
-      let resolve = prepare-admitted-resolution admitted in
-      let retain-current = (case admitted of Ok canonical -> prepare-admitted-check-dynamic canonical; Err message -> \cur-tuning retained -> check-and-retain-with-interfaces-tuned cur-tuning interfaces) in
-      let env = ServeEnv profile inlining debug reclaim interfaces headers provider resolve retain-current source (incremental-target-key profile) in
-      case ioWrite (string-to-bytes "ready\n") of
-        _ -> serve-object-builds (string-to-bytes "\n") (path-from-string source) ir tuning env None empty-incremental-session
+    case load-object-client reclaim references configuration of
+      Err message -> write-failure ir message pipeline-interface-failed
+      Ok (checked, provider, metadata, object-path, code) ->
+        if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
+        let interfaces = checked.interfaces-members in
+        let headers = module-name-index (interface-fixity-headers interfaces) in
+        let admitted = canonical-interface-validation checked in
+        let resolve = prepare-admitted-resolution admitted in
+        let retain-current = (case admitted of Ok canonical -> prepare-admitted-check-dynamic canonical; Err message -> \cur-tuning retained -> check-and-retain-with-interfaces-tuned cur-tuning interfaces) in
+        let env = ServeEnv profile inlining debug reclaim interfaces headers provider resolve retain-current source (incremental-target-key profile) in
+        case ioWrite (string-to-bytes "ready\n") of
+          _ -> serve-object-builds (string-to-bytes "\n") (path-from-string source) ir tuning env None empty-incremental-session
 
 #[diverges]
 serve-object-builds: forall r. Bytes -> Path -> Path -> CompileTuning -> ServeEnv -> Option (Bytes, RuntimeOutput) -> IncrementalSession -> [IO r] Int
@@ -503,27 +504,27 @@ read-stdin-line newline cr acc = case ioRead 1 of
 --   "stats"               -> emit current session cache and tuning stats
 --   "quit" or EOF         -> exit cleanly
 serve-stream-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> String -> String -> String -> Path -> [IO r] Int
-serve-stream-client-tuned requested-tuning inlining debug reclaim profile manifest object-config source ir =
-  let tuning = profile-tuning profile requested-tuning in
-  let references = read-interface-inputs manifest in
-  let configuration = read-runtime-object-config object-config in
-  let normalize = \name -> path-to-string (path-normalize (path-from-string name)) in
-  let outputs = map normalize [path-to-string ir, path-to-string (refusal-path ir)] in
-  let interface-files = case references of Ok inputs -> interface-input-files inputs; Err message -> [] in
-  let object-files = case configuration of Ok config -> runtime-object-input-files config; Err message -> [] in
+serve-stream-client-tuned requested-tuning inlining debug reclaim profile manifest object-config source ir = do
+  let tuning = profile-tuning profile requested-tuning
+  references <- read-interface-inputs manifest
+  configuration <- read-runtime-object-config object-config
+  let normalize = \name -> path-to-string (path-normalize (path-from-string name))
+  let outputs = map normalize [path-to-string ir, path-to-string (refusal-path ir)]
+  let interface-files = case references of Ok inputs -> interface-input-files inputs; Err message -> []
+  let object-files = case configuration of Ok config -> runtime-object-input-files config; Err message -> []
   if object-input-overlaps outputs (map normalize ([manifest, object-config, source] <> interface-files <> object-files)) then pipeline-bad-args else
-  case load-object-client reclaim references configuration of
-    Err message -> write-failure ir message pipeline-interface-failed
-    Ok (checked, provider, metadata, object-path, code) ->
-      if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
-      let interfaces = checked.interfaces-members in
-      let headers = module-name-index (interface-fixity-headers interfaces) in
-      let admitted = canonical-interface-validation checked in
-      let resolve = prepare-admitted-resolution admitted in
-      let retain-current = (case admitted of Ok canonical -> prepare-admitted-check-dynamic canonical; Err message -> \cur-tuning retained -> check-and-retain-with-interfaces-tuned cur-tuning interfaces) in
-      let env = ServeEnv profile inlining debug reclaim interfaces headers provider resolve retain-current source (incremental-target-key profile) in
-      case ioWrite (string-to-bytes (render-ready-event tuning)) of
-        _ -> serve-stream-loop (string-to-bytes "\n") (string-to-bytes "\r") (path-from-string source) ir env inlining tuning None empty-incremental-session
+    case load-object-client reclaim references configuration of
+      Err message -> write-failure ir message pipeline-interface-failed
+      Ok (checked, provider, metadata, object-path, code) ->
+        if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
+        let interfaces = checked.interfaces-members in
+        let headers = module-name-index (interface-fixity-headers interfaces) in
+        let admitted = canonical-interface-validation checked in
+        let resolve = prepare-admitted-resolution admitted in
+        let retain-current = (case admitted of Ok canonical -> prepare-admitted-check-dynamic canonical; Err message -> \cur-tuning retained -> check-and-retain-with-interfaces-tuned cur-tuning interfaces) in
+        let env = ServeEnv profile inlining debug reclaim interfaces headers provider resolve retain-current source (incremental-target-key profile) in
+        case ioWrite (string-to-bytes (render-ready-event tuning)) of
+          _ -> serve-stream-loop (string-to-bytes "\n") (string-to-bytes "\r") (path-from-string source) ir env inlining tuning None empty-incremental-session
 
 #[diverges]
 serve-stream-loop: forall r. Bytes -> Bytes -> Path -> Path -> ServeEnv -> Bool -> CompileTuning -> Option (Bytes, RuntimeOutput) -> IncrementalSession -> [IO r] Int
@@ -597,19 +598,19 @@ publish-object-client: forall r. Bool -> Bool -> Bool -> TargetProfile -> String
 publish-object-client inlining debug reclaim profile manifest object-config source ir =
   publish-object-client-tuned default-tuning inlining debug reclaim profile manifest object-config source ir
 publish-object-client-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> String -> String -> String -> Path -> [IO r] Int
-publish-object-client-tuned tuning inlining debug reclaim profile manifest object-config source ir =
-  let arena = arena-new phase-arena-first-chunk in
-  let status = (
+publish-object-client-tuned tuning inlining debug reclaim profile manifest object-config source ir = do
+  arena <- arena-new phase-arena-first-chunk
+  status <-
     let output = build-manifest-path ir
         normalize-name = \name -> path-to-string (path-normalize (path-from-string name))
         package = interface-output-path ir
         outputs = map normalize-name [path-to-string ir, path-to-string (refusal-path ir), path-to-string output, path-to-string package]
         direct = map normalize-name [manifest, object-config, source]
-    in if not (object-paths-distinct (outputs <> direct)) then pipeline-bad-args else
-      let references = read-interface-inputs manifest in
-      let configuration = read-runtime-object-config object-config in
-      let interface-inputs = (case references of Err message -> []; Ok rows -> interface-input-files rows) in
-      let object-inputs = (case configuration of Err message -> []; Ok config -> runtime-object-input-files config) in
+    in if not (object-paths-distinct (outputs <> direct)) then pipeline-bad-args else do
+      references <- read-interface-inputs manifest
+      configuration <- read-runtime-object-config object-config
+      let interface-inputs = (case references of Err message -> []; Ok rows -> interface-input-files rows)
+      let object-inputs = (case configuration of Err message -> []; Ok config -> runtime-object-input-files config)
       if object-input-overlaps outputs (map normalize-name (interface-inputs <> object-inputs)) then pipeline-bad-args else
         (case invalidate-interface-package package of
           Err message -> pipeline-write-failed
@@ -619,8 +620,9 @@ publish-object-client-tuned tuning inlining debug reclaim profile manifest objec
               Err message -> write-failure ir message pipeline-interface-failed
               Ok (checked, provider, metadata, object-path, code) ->
                 if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed else
-                  emit-object-client-tuned tuning inlining debug reclaim profile EmitWithInterfaces checked provider source ir))) in
-  case arena-leave arena of _ -> status
+                  emit-object-client-tuned tuning inlining debug reclaim profile EmitWithInterfaces checked provider source ir))
+  _ <- arena-leave arena
+  status
 
 object-input-overlaps: List String -> List String -> Bool
 object-input-overlaps outputs inputs = case inputs of
@@ -688,10 +690,10 @@ load-manifest-into-snaps source acc =
 expand-meta-io: forall r. String -> Program -> [IO r] Result (List Diagnostic) Program
 expand-meta-io source prog =
   if not (has-meta-work prog) then Ok prog
-  else
-    let snaps0 = load-manifest-into-snaps source hash-map-empty
-        snaps = load-snapshot-files source (collect-snapshot-paths prog) snaps0
-    in case run-meta-program prog snaps of
+  else do
+    snaps0 <- load-manifest-into-snaps source hash-map-empty
+    snaps <- load-snapshot-files source (collect-snapshot-paths prog) snaps0
+    case run-meta-program prog snaps of
       (updated, notes, errors) -> case emit-meta-notes notes of
         _ -> case errors of
           [] -> Ok updated
@@ -1173,10 +1175,11 @@ serialize-artifacts: forall r. List (String, List String) -> Json -> Json -> Lis
 serialize-artifacts generated primitives temporal repr-sites profile entry admitted rows =
   serialize-artifacts-hashed generated primitives temporal repr-sites profile entry admitted (map object-package-row rows)
 serialize-artifacts-hashed: forall r. List (String, List String) -> Json -> Json -> List (String, String) -> TargetProfile -> String -> List LoadedInterface -> List (String, String, Json) -> [IO r] Unit
-serialize-artifacts-hashed generated primitives temporal repr-sites profile entry admitted rows =
-  let arena = arena-new arena-first-chunk
-      written = ignore-artifact-outcome (write-build-artifacts-hashed generated primitives temporal repr-sites profile entry admitted rows)
-  in case arena-leave arena of _ -> written
+serialize-artifacts-hashed generated primitives temporal repr-sites profile entry admitted rows = do
+  arena <- arena-new arena-first-chunk
+  written <- ignore-artifact-outcome (write-build-artifacts-hashed generated primitives temporal repr-sites profile entry admitted rows)
+  _ <- arena-leave arena
+  written
 
 -- The artifact write's outcome is already reported through the files it
 -- left (the caller's exit code does not read it), and the value must
@@ -1375,9 +1378,9 @@ write-runtime-module-with-stats ir result = case result of
 compile-object-lss-stats-tuned: forall r. CompileTuning -> Bool -> Bool -> Bool -> Result String TargetProfile -> PipelineMode -> String -> String -> String -> Path -> [IO r] Int
 compile-object-lss-stats-tuned tuning inlining debug reclaim selection mode manifest object-config source ir = case selection of
   Err message -> write-failure ir message pipeline-bad-args
-  Ok profile ->
-    let arena = arena-new phase-arena-first-chunk in
-    let status = (case load-object-client reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
+  Ok profile -> do
+    arena <- arena-new phase-arena-first-chunk
+    status <- case load-object-client reclaim (read-interface-inputs manifest) (read-runtime-object-config object-config) of
       Err message -> write-failure ir message pipeline-interface-failed
       Ok (checked, provider, metadata, _, _) ->
         if not (provider-matches-profile metadata profile) then
@@ -1389,11 +1392,12 @@ compile-object-lss-stats-tuned tuning inlining debug reclaim selection mode mani
             Err error -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
             Ok src -> case checked-object-bytes profile (\name bytes -> parse-for-tuning tuning name bytes headers) (\bytes program -> check-object-client-tuned tuning profile bytes program checked) source src of
               Err (message, code) -> write-failure ir message code
-              Ok (_, prog) ->
-                case emit-redundant-diverges-warnings (elaboration-redundant-diverges (prog.elaboration)) of
-                  _ -> case emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration)) of
-                    _ -> write-runtime-module-with-stats ir (emit-runtime-program-for-profile-tuned-with-stats tuning profile (effective-inlining tuning inlining) debug reclaim prog (Some provider))) in
-    case arena-leave arena of _ -> status
+              Ok (_, prog) -> do
+                _ <- emit-redundant-diverges-warnings (elaboration-redundant-diverges (prog.elaboration))
+                _ <- emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration))
+                write-runtime-module-with-stats ir (emit-runtime-program-for-profile-tuned-with-stats tuning profile (effective-inlining tuning inlining) debug reclaim prog (Some provider))
+    _ <- arena-leave arena
+    status
 
 compile-source-lss-stats-tuned: forall r. CompileTuning -> Bool -> Bool -> Result String TargetProfile -> String -> Path -> [IO r] Int
 compile-source-lss-stats-tuned tuning inlining reclaim selection source ir = case selection of
@@ -1484,12 +1488,12 @@ object-path-member path paths = elem path paths
 -- Each writer owns a fresh staging directory on the destination volume.
 -- Another writer can never truncate an inode already published to readers.
 replace-object-package: forall r. Path -> Bytes -> [IO r] Result String Unit
-replace-object-package path bytes =
-  let entropy = package-stage-entropy 16
-      parent = path-from-string (path-dirname path)
-      staging-directory = path-join parent (path-from-string (".cinch-package-" <> sha256-hex entropy))
-      staging-path = string-to-bytes (path-to-string staging-directory)
-  in case make-package-stage staging-path False of
+replace-object-package path bytes = do
+  entropy <- package-stage-entropy 16
+  let parent = path-from-string (path-dirname path)
+  let staging-directory = path-join parent (path-from-string (".cinch-package-" <> sha256-hex entropy))
+  let staging-path = string-to-bytes (path-to-string staging-directory)
+  case make-package-stage staging-path False of
     0 -> let temp = path-join staging-directory (path-from-string "package") in
       (case (case fs-write temp bytes of
         Err error -> Err "cannot write object package"
@@ -1580,37 +1584,37 @@ run-qcc-check-bytes ctx src-bytes =
 run-qcc-check: QueryClientCtx -> String -> List String -> [MVar] Result String String
 run-qcc-check ctx src deps =
   case run-qcc-check-bytes ctx (string-to-bytes src) of
-    Err (msg, status) ->
-      let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, status)) in
+    Err (msg, status) -> do
+      _ <- mvar-swap (ctx.qcc-err-slot) (Some (msg, status))
       Err msg
-    Ok (view, checked) ->
-      let _ = mvar-swap (ctx.qcc-checked-slot) (Some (view, checked)) in
+    Ok (view, checked) -> do
+      _ <- mvar-swap (ctx.qcc-checked-slot) (Some (view, checked))
       Ok "checked"
 
 run-qcc-emit: QueryClientCtx -> LoweringScope -> String -> [MVar] Result String String
-run-qcc-emit ctx sc src =
-  let src-bytes = string-to-bytes src in
-  let checked-res = case mvar-swap (ctx.qcc-checked-slot) None of
+run-qcc-emit ctx sc src = do
+  let src-bytes = string-to-bytes src
+  checked-res <- case mvar-swap (ctx.qcc-checked-slot) None of
         Some pair -> Ok pair
         None ->
           case run-qcc-check-bytes ctx src-bytes of
-            Err (msg, status) ->
-              let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, status)) in
+            Err (msg, status) -> do
+              _ <- mvar-swap (ctx.qcc-err-slot) (Some (msg, status))
               Err msg
-            Ok pair -> Ok pair in
+            Ok pair -> Ok pair
   case checked-res of
     Err msg -> Err msg
     Ok (view, checked) ->
       let recheck = \next-view -> check-object-client-tuned (ctx.qcc-tuning) (ctx.qcc-profile) src-bytes next-view (ctx.qcc-admitted)
           emit-ir = \c -> emit-target-program-tuned (ctx.qcc-tuning) (ctx.qcc-profile) (ctx.qcc-inlining) (ctx.qcc-debug) (ctx.qcc-reclaim) c (Some (ctx.qcc-provider))
       in case emit-with-on-demand-instantiation view recheck emit-ir checked of
-        Err errors ->
-          let msg = render-diagnostics errors in
-          let _ = mvar-swap (ctx.qcc-err-slot) (Some (msg, pipeline-emit-refused)) in
+        Err errors -> do
+          let msg = render-diagnostics errors
+          _ <- mvar-swap (ctx.qcc-err-slot) (Some (msg, pipeline-emit-refused))
           Err msg
-        Ok ir-text ->
-          let ir-bytes = string-to-bytes ir-text in
-          let _ = mvar-swap (ctx.qcc-emitted-slot) (Some ir-bytes) in
+        Ok ir-text -> do
+          let ir-bytes = string-to-bytes ir-text
+          _ <- mvar-swap (ctx.qcc-emitted-slot) (Some ir-bytes)
           Ok ("ir-sha256:" <> sha256-hex ir-bytes)
 
 emit-object-client-query-cached-core: forall r. String
@@ -1624,35 +1628,35 @@ emit-object-client-query-cached-core: forall r. String
   -> String
   -> Path
   -> [IO r, MVar] (RuntimeOutput, Bool)
-emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug reclaim admitted provider source ir =
-  let interfaces = admitted.interfaces-members in
-  let headers = module-name-index (interface-fixity-headers interfaces) in
-  let snapshots = case fs-read (path-from-string source) of
+emit-object-client-query-cached-core cfg-epoch tuning profile inlining debug reclaim admitted provider source ir = do
+  let interfaces = admitted.interfaces-members
+  let headers = module-name-index (interface-fixity-headers interfaces)
+  snapshots <- case fs-read (path-from-string source) of
         Err _ -> hash-map-empty
         Ok initial-bytes -> case parse-for-tuning tuning source initial-bytes headers of
           Parsed initial-prog [] ->
-            if has-meta-work initial-prog then
-              let snaps0 = load-manifest-into-snaps source hash-map-empty in
+            if has-meta-work initial-prog then do
+              snaps0 <- load-manifest-into-snaps source hash-map-empty
               load-snapshot-files source (collect-snapshot-paths initial-prog) snaps0
             else hash-map-empty
-          _ -> hash-map-empty in
+          _ -> hash-map-empty
   let scope = tuning-lowering-scope tuning
-      cache-path = path-to-string ir <> ".query-cache.json"
-      checked-slot = mvar-new (None: Option (Program, CheckedProgram))
-      emitted-slot = mvar-new (None: Option Bytes)
-      err-slot = mvar-new (None: Option (String, Int))
-      ctx = QueryClientCtx tuning profile inlining debug reclaim admitted headers provider snapshots source checked-slot emitted-slot err-slot
-  in case query-cache-build-module-for-epoch cfg-epoch cache-path source [] scope
+  let cache-path = path-to-string ir <> ".query-cache.json"
+  checked-slot <- mvar-new (None: Option (Program, CheckedProgram))
+  emitted-slot <- mvar-new (None: Option Bytes)
+  err-slot <- mvar-new (None: Option (String, Int))
+  let ctx = QueryClientCtx tuning profile inlining debug reclaim admitted headers provider snapshots source checked-slot emitted-slot err-slot
+  case query-cache-build-module-for-epoch cfg-epoch cache-path source [] scope
     (\src deps -> run-qcc-check ctx src deps)
     (\sc src -> run-qcc-emit ctx sc src) of
     Ok tag ->
       case mvar-take emitted-slot of
         Some fresh-bytes -> (RuntimeOutput fresh-bytes (string-to-bytes "") pipeline-ok, False)
-        None ->
-          let existing-hit = case fs-read ir of
+        None -> do
+          existing-hit <- case fs-read ir of
                 Ok existing ->
                   if tag == "ir-sha256:" <> sha256-hex existing then Some existing else None
-                Err _ -> None in
+                Err _ -> None
           case existing-hit of
             Some existing -> (RuntimeOutput existing (string-to-bytes "") pipeline-ok, True)
             None ->

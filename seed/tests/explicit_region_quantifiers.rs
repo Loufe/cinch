@@ -55,13 +55,14 @@ import Actions
 import data/mutable/var
 -- | Every factory returns the original cell's value.
 main: [IO r, Mut r] Int
-main = let cell = var-new (41: Int) in
+main = do
+  cell <- var-new (41: Int)
   if run (identity (prepare cell)) () == 41
     && run (prepare-eta cell) () == 41
     && run (prepare-with-io cell) () == 41
     && run (apply-maker prepare cell) () == 41
     && run (apply-maker-flat prepare-extra cell) () == 41
-  then 0 else 1
+    then 0 else 1
 "#);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);

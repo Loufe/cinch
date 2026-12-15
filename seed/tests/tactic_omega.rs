@@ -229,14 +229,18 @@ fn omega_soundness_rejects_satisfiable_int_nonneg_wrapping_and_stale() {
     refuses_any(r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by omega))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by omega))
     No _ -> None
 "#, &["stale evidence"]);
 
     refuses_any(r#"
   unsafe-gcd: forall region. Mut region Nat -> Option (Fin 3)
   unsafe-gcd m = case decide (2 * copyOut m <= 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by omega))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by omega))
     No _ -> None
 "#, &["stale evidence"]);
 }

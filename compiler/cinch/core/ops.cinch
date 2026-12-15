@@ -342,7 +342,15 @@ core-mutable-writes term = case term of
   CApplyEff sp ty row f x -> child-writes [f, x] <> argument-writes sp x <> row-writes sp row <> opaque-call-writes sp f
   CErasedApply sp ty row f witness -> core-mutable-writes f <> row-writes sp row <> opaque-call-writes sp f
   CPrimitive sp ty operation (CArgument at place rest) ->
-    child-writes [place, rest] <> (if operation == "ref-set" || operation == "val-place-store" || operation == "val-fixed-set" then argument-writes sp place
+    if operation == "val-local-scope" then
+      (case place of
+        CLet _ _ _ _ lsc rhs body ->
+          let inner-writes = core-mutable-writes body in
+          core-mutable-writes rhs <> (case mutable-borrow (scheme-body lsc) of
+            Some (local-region, _) -> filter (\w -> case w of (_, Some r) -> not (same-shape r local-region); _ -> True) inner-writes
+            None -> inner-writes)
+        other -> child-writes [place, rest])
+    else child-writes [place, rest] <> (if operation == "ref-set" || operation == "val-place-store" || operation == "val-fixed-set" then argument-writes sp place
       else if operation == "thunk-force" then forced-thunk-writes sp place
       else if operation == "memo-demand" then [(sp, None)] else [])
   CIf sp ty condition yes no -> core-mutable-writes condition <> (case write-branch-literal condition of
@@ -427,7 +435,8 @@ label-writes sp labels = case labels of
 effect-writes: Span -> UType -> List (Span, Option UType)
 effect-writes sp label = case label of
   UCon name KEffect -> effect-head-writes sp name None
-  UApp (UCon name (KFun KRegion KEffect)) region -> effect-head-writes sp name (Some region)
+  UApp (UCon name (KFun KRegion KEffect)) region ->
+    effect-head-writes sp name (case region of UMeta _ _ -> None; _ -> Some region)
   other -> [(sp, None)]
 effect-head-writes: Span -> String -> Option UType -> List (Span, Option UType)
 effect-head-writes sp name region =

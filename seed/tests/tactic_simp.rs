@@ -358,7 +358,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
         r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by simp))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by simp))
     No _ -> None
 "#,
         "stale evidence",
@@ -368,7 +370,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
   unsafe: forall region. Mut region Nat -> (a: Nat) -> Option (Fin 5)
   unsafe m a = case decide (copyOut m == a) of
     Yes eq -> case decide (a < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (copyOut m) (by simp))
+      Yes lt -> do
+        refSet m 9
+        Some (Fin (copyOut m) (by simp))
       No _ -> None
     No _ -> None
 "#,
@@ -379,7 +383,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
   unsafe: forall region. Mut region Nat -> (a: Nat) -> Option (Fin 5)
   unsafe m a = case decide (a == copyOut m) of
     Yes eq -> case decide (a < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (copyOut m) (by simp))
+      Yes lt -> do
+        refSet m 9
+        Some (Fin (copyOut m) (by simp))
       No _ -> None
     No _ -> None
 "#,
@@ -390,7 +396,8 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
     checks(r#"
   safe: forall region. Mut region Nat -> (i: Nat) -> (n: Nat) -> Option (Fin n)
   safe m i n = case decide (copyOut m < 5) of
-    Yes stale -> let u = refSet m 9 in
+    Yes stale -> do
+      refSet m 9
       case decide (i < n) of
         Yes live -> Some (Fin i (by simp))
         No _ -> None

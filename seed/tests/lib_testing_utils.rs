@@ -562,17 +562,17 @@ extra-after-eof-reader step = stream-reader (\n ->
 
 -- | Verify IoTestExtraData detection, is-timeout-error, and io-test-error-message coverage.
 check-extra-data-and-messages: forall r. [IO r] Bool
-check-extra-data-and-messages =
-  let extra-ok = case test-reader (extra-after-eof-reader 0) (string-to-bytes "a") of
-        Err (IoTestExtraData b) -> bytes-eq-str b "!"
-        _ -> False in
-  let to-ok = is-timeout-error err-timeout && not (is-timeout-error (StreamClosed "x")) in
+check-extra-data-and-messages = do
+  extra-ok <- case test-reader (extra-after-eof-reader 0) (string-to-bytes "a") of
+    Err (IoTestExtraData b) -> bytes-eq-str b "!"
+    _ -> False
+  let to-ok = is-timeout-error err-timeout && not (is-timeout-error (StreamClosed "x"))
   let msgs-ok =
         io-test-error-message (IoTestStreamError err-timeout) /= "" &&
         io-test-error-message (IoTestContentMismatch (bytes-new 0) (bytes-new 0)) /= "" &&
         io-test-error-message (IoTestShortRead 5 2) /= "" &&
         io-test-error-message (IoTestExtraData (bytes-new 1)) /= "" &&
-        io-test-error-message (IoTestZeroReadNonEmpty (bytes-new 1)) /= "" in
+        io-test-error-message (IoTestZeroReadNonEmpty (bytes-new 1)) /= ""
   extra-ok && to-ok && msgs-ok
 "#;
 
@@ -717,21 +717,21 @@ check-fs-extra fixture =
 
 -- | Verify map-fs-open-reader interoperates with Effect.Test.Io test-reader and reports errors cleanly.
 check-fs-stream-interop: forall r. MapFs -> [IO r] Bool
-check-fs-stream-interop fixture =
-  let ok-read = case map-fs-open-reader fixture "a/b/c.txt" of
-        Err _ -> False
-        Ok r -> case test-reader (one-byte-reader r) (string-to-bytes "hello") of
-          Ok _ -> True
-          Err _ -> False in
+check-fs-stream-interop fixture = do
+  ok-read <- case map-fs-open-reader fixture "a/b/c.txt" of
+    Err _ -> False
+    Ok r -> case test-reader (one-byte-reader r) (string-to-bytes "hello") of
+      Ok _ -> True
+      Err _ -> False
   let err-dir = case map-fs-open-reader fixture "a" of
         Err (FsIsDirectory _) -> True
-        _ -> False in
+        _ -> False
   let err-miss = case map-fs-open-reader fixture "nope" of
         Err (FsNotFound _) -> True
-        _ -> False in
+        _ -> False
   let err-inv = case map-fs-open-reader fixture "/nope" of
         Err (FsInvalidPath _) -> True
-        _ -> False in
+        _ -> False
   ok-read && err-dir && err-miss && err-inv
 "#;
 

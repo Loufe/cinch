@@ -194,13 +194,13 @@ apply-one-migration conn m =
       Err e -> Err e
       Ok _ ->
         case conn-simple-exec conn m.up-sql of
-          Err e ->
-            let _ = case conn-simple-exec conn "ROLLBACK" of { _ -> () } in
+          Err e -> do
+            _ <- ignore (conn-simple-exec conn "ROLLBACK")
             Err e
           Ok _ ->
             case conn-exec conn ins-sql ins-params of
-              Err e ->
-                let _ = case conn-simple-exec conn "ROLLBACK" of { _ -> () } in
+              Err e -> do
+                _ <- ignore (conn-simple-exec conn "ROLLBACK")
                 Err e
               Ok _ ->
                 case conn-simple-exec conn "COMMIT" of
@@ -260,28 +260,25 @@ run-pg-migrations namespace conn specs =
     void-dec = RowDecoder { decode = \_ _ -> Ok () }
   in case conn-query conn "SELECT pg_advisory_lock($1)" key-param void-dec of
     Err e -> Err e
-    Ok _ ->
-      let
-        outcome =
-          case conn-simple-exec conn boot-sql of
+    Ok _ -> do
+      outcome <- case conn-simple-exec conn boot-sql of
+        Err e -> Err e
+        Ok _ ->
+          case conn-query conn read-sql Nil app-dec of
             Err e -> Err e
-            Ok _ ->
-              case conn-query conn read-sql Nil app-dec of
+            Ok applied ->
+              case verify-and-partition-migrations applied specs 0 Nil of
                 Err e -> Err e
-                Ok applied ->
-                  case verify-and-partition-migrations applied specs 0 Nil of
+                Ok (already-n, pending) ->
+                  case apply-pending-loop conn pending Nil of
                     Err e -> Err e
-                    Ok (already-n, pending) ->
-                      case apply-pending-loop conn pending Nil of
-                        Err e -> Err e
-                        Ok new-vers ->
-                          Ok (MigrationReport {
-                            already-applied-count = already-n,
-                            newly-applied = new-vers,
-                          })
-        _ = case conn-query conn "SELECT pg_advisory_unlock($1)" key-param (decode-col 0: RowDecoder Postgres Bool) of
-          _ -> ()
-      in outcome
+                    Ok new-vers ->
+                      Ok (MigrationReport {
+                        already-applied-count = already-n,
+                        newly-applied = new-vers,
+                      })
+      _ <- ignore (conn-query conn "SELECT pg_advisory_unlock($1)" key-param (decode-col 0: RowDecoder Postgres Bool))
+      outcome
 
 -- =========================================================================
 -- 3. Compile-Time & Pre-Deploy Safety Lints

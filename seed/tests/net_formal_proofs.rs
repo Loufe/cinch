@@ -263,12 +263,13 @@ import net/tls/fast
 import effect/net
 
 main: [IO, MVar] Int
-main =
-  let tls-ch = TlsChanClosed in
-  let p1 = tls-typed-phase tls-ch in
-  let p2 = tls-typed-phase (tls-typed-close tls-ch) in
-  let sock-cl = TypedSocketClosed in
-  let sp = net-typed-phase sock-cl in
+main = do
+  let tls-ch = TlsChanClosed
+  let p1 = tls-typed-phase tls-ch
+  closed-ch <- tls-typed-close tls-ch
+  let p2 = tls-typed-phase closed-ch
+  let sock-cl = TypedSocketClosed
+  let sp = net-typed-phase sock-cl
   if p1 == 2 && p2 == 2 && sp == 0 then 0 else 1
 "#;
     build_and_run_leak_checked("phase-indexed-handles", good, 0);
@@ -293,8 +294,8 @@ main = 0
 import net/tls/fast
 
 bad: TlsTypedChannel 2 -> Int
-bad ch =
-  let _ = tls-typed-seal-in-place ch 0 0 0 0 23 in
+bad ch = do
+  _ <- tls-typed-seal-in-place ch 0 0 0 0 23
   0
 
 main: Int
@@ -312,8 +313,8 @@ main = 0
 import effect/net
 
 bad: forall r. [IO r] Int
-bad =
-  let _ = net-typed-read TypedSocketClosed 64 in
+bad = do
+  _ <- net-typed-read TypedSocketClosed 64
   0
 
 main: Int
@@ -331,8 +332,8 @@ main = 0
 import effect/net
 
 bad: forall r. [IO r] Int
-bad =
-  let _ = net-typed-accept TypedSocketClosed in
+bad = do
+  _ <- net-typed-accept TypedSocketClosed
   0
 
 main: Int
@@ -435,21 +436,21 @@ make-big a b c d = Big32 a b c d
 
 #[inline(never)]
 write-two: I64 -> U32 -> U32 -> [MVar] Unit
-write-two base a b =
-  let _ = raw-store-u32 base a in
+write-two base a b = do
+  _ <- raw-store-u32 base a
   raw-store-u32 (wrapping-add-i64 base 4) b
 
 #[inline(never)]
 read-after-write: I64 -> U32 -> [MVar] U8
-read-after-write base value =
-  let _ = raw-store-u32 base value in
+read-after-write base value = do
+  _ <- raw-store-u32 base value
   raw-load-u8 (wrapping-add-i64 base 1)
 
 #[inline(never)]
 alias-roundtrip: I64 -> I64 -> U8 -> U8 -> [MVar] U8
-alias-roundtrip p q a b =
-  let _ = raw-store-u8 p a in
-  let _ = raw-store-u8 q b in
+alias-roundtrip p q a b = do
+  _ <- raw-store-u8 p a
+  _ <- raw-store-u8 q b
   raw-load-u8 p
 
 #[inline(never)]
@@ -459,9 +460,9 @@ branch-store choose base a b =
 
 #[inline(never)]
 pod-snapshot: Big32 -> I64 -> U64 -> [MVar] U64
-pod-snapshot p base value =
-  let saved = p.w0 in
-  let _ = raw-store-u64 base value in
+pod-snapshot p base value = do
+  let saved = p.w0
+  _ <- raw-store-u64 base value
   saved
 
 main: Int

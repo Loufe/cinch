@@ -17,35 +17,39 @@ hold-bytes b x = case bytes-len b of
 foreign import ccall "write" c-write: I32 -> I64 -> I64 -> [IO] I64
 
 say: String -> [IO] Unit
-say s =
-  let bs = string-to-bytes (s <> "\n") in
-  let _ = hold-bytes bs (c-write 1 (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs)))) in
+say s = do
+  let bs = string-to-bytes (s <> "\n")
+  wr <- c-write 1 (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs)))
+  let _ = hold-bytes bs wr
   ()
 
 abs-i64: I64 -> I64
 abs-i64 x = if lt-i64 x 0 then wrapping-sub-i64 0 x else x
 
 main: [Global, IO] Int
-main =
-  let v1-manifest = "build/v1/synth-dsp.hotpatch.json" in
-  let v2-manifest = "build/v2/synth-dsp.hotpatch.json" in
-  let m = evo-module-new "synth-dsp" in
-  let _ = ignore (evo-state-seed m 1 20000) in
-  let _ = ignore (evo-watch-poll m v1-manifest) in
-  let _ = evo-call-state m "synth_tick" 512 in
-  let _ = evo-call-state m "synth_tick" 512 in
-  let sample-before = evo-call1 m "synth_sample" (evo-state-payload m) in
-  let _ = say ("[V1 before swap] sample = " <> int-to-string (int-from-i64 sample-before)) in
-  let _ = ignore (evo-watch-poll m v2-manifest) in
-  let sample-at-swap = evo-call1 m "synth_sample" (evo-state-payload m) in
-  let _ = evo-call-state m "synth_tick" 512 in
-  let sample-after = evo-call1 m "synth_sample" (evo-state-payload m) in
-  let jump = abs-i64 (wrapping-sub-i64 sample-at-swap sample-before) in
-  let _ = say ("[V2 right after migration] sample = " <> int-to-string (int-from-i64 sample-at-swap) <> " (click delta = " <> int-to-string (int-from-i64 jump) <> ")") in
-  let _ = say ("[V2 next filtered tick] sample = " <> int-to-string (int-from-i64 sample-after)) in
-  let rb = evo-rollback m in
-  let phase-rb = evo-state-payload m in
-  let _ = say ("[Rollback -> V1] preserved phase = " <> int-to-string (int-from-i64 phase-rb)) in
+main = do
+  let v1-manifest = "build/v1/synth-dsp.hotpatch.json"
+  let v2-manifest = "build/v2/synth-dsp.hotpatch.json"
+  m <- evo-module-new "synth-dsp"
+  _ <- evo-state-seed m 1 20000
+  _ <- evo-watch-poll m v1-manifest
+  _ <- evo-call-state m "synth_tick" 512
+  _ <- evo-call-state m "synth_tick" 512
+  pay1 <- evo-state-payload m
+  sample-before <- evo-call1 m "synth_sample" pay1
+  say ("[V1 before swap] sample = " <> int-to-string (int-from-i64 sample-before))
+  _ <- evo-watch-poll m v2-manifest
+  pay2 <- evo-state-payload m
+  sample-at-swap <- evo-call1 m "synth_sample" pay2
+  _ <- evo-call-state m "synth_tick" 512
+  pay3 <- evo-state-payload m
+  sample-after <- evo-call1 m "synth_sample" pay3
+  let jump = abs-i64 (wrapping-sub-i64 sample-at-swap sample-before)
+  say ("[V2 right after migration] sample = " <> int-to-string (int-from-i64 sample-at-swap) <> " (click delta = " <> int-to-string (int-from-i64 jump) <> ")")
+  say ("[V2 next filtered tick] sample = " <> int-to-string (int-from-i64 sample-after))
+  rb <- evo-rollback m
+  phase-rb <- evo-state-payload m
+  say ("[Rollback -> V1] preserved phase = " <> int-to-string (int-from-i64 phase-rb))
   case rb of
     Ok _ -> if eq-i64 jump 0 && eq-i64 phase-rb 21536 then 0 else 1
     Err _ -> 2

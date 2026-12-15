@@ -565,8 +565,8 @@ data Outer = {
 }
 #[no-alloc]
 bumpInner: forall r. Mut r Inner -> [State r] Unit
-bumpInner m =
-  let _ = refSet m.x (wrapping-add-u64 m.x 10) in
+bumpInner m = do
+  refSet m.x (wrapping-add-u64 m.x 10)
   refSet m.y (wrapping-add-u64 m.y 20)
 
 #[no-alloc]
@@ -576,19 +576,20 @@ readInner r = wrapping-add-u64 r.x r.y
 #[no-alloc]
 runLocal: Unit -> U64
 runLocal _ =
-  let s = withLocal (5: U64) (\m ->
-    let _ = refSet m 12 in
+  let s = withLocal (5: U64) (\m -> do
+    refSet m 12
     copyOut m
   ) in
-  let v = withLocal (Outer (Inner 1 2) 3) (\m ->
-    let _ = refSet m.inner.x 100 in
-    let _ = refSet m.tag 7 in
-    let _ = bumpInner (mutBorrow m.inner) in
-    wrapping-add-u64 (readInner (borrow m.inner)) m.tag
+  let v = withLocal (Outer (Inner 1 2) 3) (\m -> do
+    refSet m.inner.x 100
+    refSet m.tag 7
+    bumpInner (mutBorrow m.inner)
+    r <- readInner (borrow m.inner)
+    wrapping-add-u64 r m.tag
   ) in
-  let arrSum = withLocal (fixedArrayRepeat 4 (1: U64)) (\buf ->
-    let _ = fixedArraySet buf 0 10 in
-    let _ = fixedArraySet buf 3 40 in
+  let arrSum = withLocal (fixedArrayRepeat 4 (1: U64)) (\buf -> do
+    fixedArraySet buf 0 10
+    fixedArraySet buf 3 40
     wrapping-add-u64 (wrapping-add-u64 (fixedArrayGet buf 0) (fixedArrayGet buf 1)) (fixedArrayGet buf 3)
   ) in
   wrapping-add-u64 (wrapping-add-u64 s v) arrSum

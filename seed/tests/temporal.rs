@@ -88,8 +88,8 @@ countdown: forall region. Mut region Nat -> Int -> Nat
 countdown m n =
   if n == 0
   then copyOut m
-  else
-    let u = refSet m 3 in
+  else do
+    refSet m 3
     countdown m (n - 1)
 "#;
 
@@ -155,8 +155,8 @@ countdown: forall region. Mut region Nat -> Int -> Nat
 countdown m n =
   if n == 0
   then copyOut m
-  else
-    let u = refSet m 9 in
+  else do
+    refSet m 9
     countdown m (n - 1)
 
 contract safety loopInv for countdown where
@@ -186,8 +186,8 @@ fn safety_undecidable_step_is_refused_never_trusted() {
         "safety-undecidable",
         r#"
 countdown: forall region. Mut region Nat -> Nat -> Nat
-countdown m x =
-  let u = refSet m x in
+countdown m x = do
+  refSet m x
   copyOut m
 
 contract safety undecidable for countdown where
@@ -263,9 +263,9 @@ writer: forall r. Mut r Nat -> Unit
 writer b = refSet b 7
 
 prog: forall r1 r2. Mut r1 Nat -> Mut r2 Nat -> Nat
-prog a b =
-  let u = writer b in
-  let v = refSet b 9 in
+prog a b = do
+  writer b
+  refSet b 9
   copyOut a
 
 contract stability stays for prog where
@@ -285,8 +285,8 @@ fn stability_facts_die_on_a_touching_write() {
         "stability-killed",
         r#"
 prog: forall r1 r2. Mut r1 Nat -> Mut r2 Nat -> Nat
-prog a b =
-  let u = refSet a 9 in
+prog a b = do
+  refSet a 9
   copyOut a
 
 contract stability stays for prog where
@@ -426,8 +426,8 @@ const WALK: &str = r#"
 walk: forall region. Mut region Nat -> List Nat -> Nat
 walk m xs = case xs of
   Nil -> copyOut m
-  Cons x rest ->
-    let u = refSet m 3 in
+  Cons x rest -> do
+    refSet m 3
     walk m rest
 "#;
 
@@ -576,8 +576,8 @@ countdown: forall region. Mut region Nat -> Int -> Nat
 countdown m n =
   if n == 0
   then copyOut m
-  else
-    let u = refSet m 3 in
+  else do
+    refSet m 3
     countdown m (n - 1)
 
 contract safety loopInv for countdown where
@@ -588,8 +588,8 @@ contract safety loopInv for countdown where
 walk: forall region. Mut region Nat -> List Nat -> Nat
 walk m xs = case xs of
   Nil -> copyOut m
-  Cons x rest ->
-    let u = refSet m 3 in
+  Cons x rest -> do
+    refSet m 3
     walk m rest
 
 contract recurrence marker for walk where

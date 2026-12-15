@@ -164,14 +164,15 @@ group-join-sync: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (L
 group-join-sync conn gcfg protocol assign member-id still-owned rejoins =
   case encode-subscription gcfg.topics still-owned of
     Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
-    Ok sub-bytes ->
+    Ok sub-bytes -> do
       let proto = JgReq/JoinGroupRequestProtocol {
         name = mk-kafka-string protocol,
         metadata = mk-kafka-bytes sub-bytes
-      } in
-      let jver = (case negotiate-for-meta (conn-api-versions (pool-bootstrap conn)) JgReq/join-group-request-meta 7 of
+      }
+      bav <- conn-api-versions (pool-bootstrap conn)
+      let jver = (case negotiate-for-meta bav JgReq/join-group-request-meta 7 of
         Ok v -> if gt-i16 v 7 then 7 else v
-        Err _ -> 7) in
+        Err _ -> 7)
       let jreq = JgReq/JoinGroupRequest {
         group-id = mk-kafka-string gcfg.consumer.group-id,
         session-timeout-ms = gcfg.consumer.session-timeout-ms,
@@ -181,7 +182,7 @@ group-join-sync conn gcfg protocol assign member-id still-owned rejoins =
         protocol-type = mk-kafka-string "consumer",
         protocols = mk-kafka-array [proto],
         reason = null-kafka-string
-      } in
+      }
       case JgReq/encode-join-group-request jver jreq of
         Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
         Ok jbody ->
@@ -211,14 +212,15 @@ sync-joined-group pool gcfg protocol assign joined =
       else Ok Nil) in
     case assignments of
       Err e -> Err e
-      Ok encoded ->
-        let ver = (case negotiate-for-meta (conn-api-versions (pool-bootstrap pool)) SgReq/sync-group-request-meta 5 of Ok v -> if gt-i16 v 5 then 5 else v; Err _ -> 5) in
+      Ok encoded -> do
+        bav <- conn-api-versions (pool-bootstrap pool)
+        let ver = (case negotiate-for-meta bav SgReq/sync-group-request-meta 5 of Ok v -> if gt-i16 v 5 then 5 else v; Err _ -> 5)
         let req = SgReq/SyncGroupRequest {
           group-id = mk-kafka-string gcfg.consumer.group-id, generation-id = joined.generation-id,
           member-id = mk-kafka-string mid, group-instance-id = null-kafka-string,
           protocol-type = mk-kafka-string "consumer", protocol-name = joined.protocol-name,
           assignments = mk-kafka-array encoded
-        } in
+        }
         case SgReq/encode-sync-group-request ver req of
           Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
           Ok body ->
@@ -234,16 +236,17 @@ sync-joined-group pool gcfg protocol assign joined =
                   })
 
 group-heartbeat: forall (r: Region). BrokerPool r -> GroupMembership -> [IO r, Mut r, Cancel r] Result KafkaError Unit
-group-heartbeat conn mem =
-  let ver = (case negotiate-for-meta (conn-api-versions (pool-bootstrap conn)) HbReq/heartbeat-request-meta 4 of
+group-heartbeat conn mem = do
+  bav <- conn-api-versions (pool-bootstrap conn)
+  let ver = (case negotiate-for-meta bav HbReq/heartbeat-request-meta 4 of
     Ok v -> if gt-i16 v 4 then 4 else v
-    Err _ -> 4) in
+    Err _ -> 4)
   let req = HbReq/HeartbeatRequest {
     group-id = mk-kafka-string mem.group-id,
     generation-id = mem.generation-id,
     member-id = mk-kafka-string mem.member-id,
     group-instance-id = null-kafka-string
-  } in
+  }
   case HbReq/encode-heartbeat-request ver req of
     Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
     Ok body ->
@@ -257,20 +260,21 @@ group-leave conn mem = group-leave-member conn mem.group-id mem.member-id
 -- | A real membership identity retained after an interrupted route refresh
 -- can be released without inventing an assignment or generation.
 group-leave-member: forall (r: Region). BrokerPool r -> String -> String -> [IO r, Mut r, Cancel r] Result KafkaError Unit
-group-leave-member conn gid mid =
-  let ver = (case negotiate-for-meta (conn-api-versions (pool-bootstrap conn)) LgReq/leave-group-request-meta 4 of
+group-leave-member conn gid mid = do
+  bav <- conn-api-versions (pool-bootstrap conn)
+  let ver = (case negotiate-for-meta bav LgReq/leave-group-request-meta 4 of
     Ok v -> if gt-i16 v 4 then 4 else v
-    Err _ -> 4) in
+    Err _ -> 4)
   let m = LgReq/MemberIdentity {
     member-id = mk-kafka-string mid,
     group-instance-id = null-kafka-string,
     reason = null-kafka-string
-  } in
+  }
   let req = LgReq/LeaveGroupRequest {
     group-id = mk-kafka-string gid,
     member-id = mk-kafka-string mid,
     members = mk-kafka-array [m]
-  } in
+  }
   case LgReq/encode-leave-group-request ver req of
     Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
     Ok body ->
@@ -323,17 +327,18 @@ consumer-group-v2-heartbeat conn gid mid epoch topics =
 
 -- | KIP-932 ShareGroupHeartbeat RPC.
 share-group-heartbeat: forall (r: Region). BrokerPool r -> String -> String -> I32 -> List String -> [IO r, Mut r, Cancel r] Result KafkaError ShareGroupState
-share-group-heartbeat conn gid mid epoch topics =
-  let ver = (case negotiate-for-meta (conn-api-versions (pool-bootstrap conn)) SghReq/share-group-heartbeat-request-meta 0 of
+share-group-heartbeat conn gid mid epoch topics = do
+  bav <- conn-api-versions (pool-bootstrap conn)
+  let ver = (case negotiate-for-meta bav SghReq/share-group-heartbeat-request-meta 0 of
     Ok v -> v
-    Err _ -> 0) in
+    Err _ -> 0)
   let req = SghReq/ShareGroupHeartbeatRequest {
     group-id = mk-kafka-string gid,
     member-id = mk-kafka-string mid,
     member-epoch = epoch,
     rack-id = null-kafka-string,
     subscribed-topic-names = mk-kafka-array (map-kstrs topics)
-  } in
+  }
   case SghReq/encode-share-group-heartbeat-request ver req of
     Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
     Ok body ->
@@ -385,23 +390,26 @@ service-membership: GroupService -> [MVar] Option GroupMembership
 service-membership (MkGroupService state _ _ _ _ _) = (mvar-read state).membership
 
 service-event: GroupService -> [MVar] Option GroupServiceEvent
-service-event (MkGroupService state _ _ _ _ _) =
-  let current = mvar-read state in
+service-event (MkGroupService state _ _ _ _ _) = do
+  current <- mvar-read state
   if current.running then current.pending
-  else Some (ServiceFailed (mk-kafka-error NetworkError "consumer group service is closed"))
+    else Some (ServiceFailed (mk-kafka-error NetworkError "consumer group service is closed"))
 
 -- | The first cleanup participant fixes one absolute budget. EOS abort,
 -- worker close, async drain, and LeaveGroup all use this same value, even
 -- when cleanup begins on an already-cancelled task.
 service-close-deadline: forall (r: Region). GroupService -> I32 -> [IO r, MVar] I64
-service-close-deadline (MkGroupService _ _ _ deadline _ _) close-ms =
-  let existing = mvar-take deadline in
-  if gt-i64 existing 0 then
-    let _ = mvar-put deadline existing in existing
-  else
-    -- The canonical helper uses the public Clock origin and saturation.
-    let chosen = conn-deadline-after-ms close-ms in
-    let _ = mvar-put deadline chosen in chosen
+service-close-deadline (MkGroupService _ _ _ deadline _ _) close-ms = do
+  existing <- mvar-take deadline
+  case gt-i64 existing 0 of
+    True -> do
+      _ <- mvar-put deadline existing
+      existing
+    False -> do
+      -- The canonical helper uses the public Clock origin and saturation.
+      chosen <- conn-deadline-after-ms close-ms
+      _ <- mvar-put deadline chosen
+      chosen
 
 terminal-event: Option GroupServiceEvent -> Option GroupServiceEvent
 terminal-event pending = case pending of
@@ -414,31 +422,34 @@ service-set-membership (MkGroupService state events heartbeats _ _ _) membership
   if lt-i32 membership.generation-id 0 || eq-i64 (string-compare membership.member-id "") 0
     || eq-i64 (string-compare membership.group-id "") 0 then
     Err (mk-kafka-error NetworkError "managed membership requires a real generation, group and member ID")
-  else
-    let current = mvar-take state in
-    if not current.running then
-      let _ = mvar-put state current in Err (mk-kafka-error NetworkError "consumer group service is closed")
-    else
-      let pending = terminal-event current.pending in
-      let _ = (case pending of None -> mvar-try-take events; Some _ -> None) in
-      let _ = mvar-try-take heartbeats in
-      let _ = mvar-put state (ServiceState { membership = Some membership, leave-membership = Some membership, pending = pending, running = True, queued = Nil, revision = wrapping-add-i64 current.revision 1 }) in
-      case pending of None -> Ok (); Some event -> Err (event-error event)
+  else do
+    current <- mvar-take state
+    case not current.running of
+      True -> do
+        _ <- mvar-put state current
+        Err (mk-kafka-error NetworkError "consumer group service is closed")
+      False -> do
+        let pending = terminal-event current.pending
+        _ <- case pending of None -> mvar-try-take events; Some _ -> None
+        _ <- mvar-try-take heartbeats
+        _ <- mvar-put state (ServiceState { membership = Some membership, leave-membership = Some membership, pending = pending, running = True, queued = Nil, revision = wrapping-add-i64 current.revision 1 })
+        case pending of None -> Ok (); Some event -> Err (event-error event)
 
 service-suspend-membership: GroupService -> [MVar] Unit
-service-suspend-membership (MkGroupService state _ _ _ _ _) =
-  let current = mvar-take state in
-  if not current.running then mvar-put state current else
-    mvar-put state (ServiceState { membership = None, leave-membership = current.leave-membership, pending = current.pending, running = current.running, queued = Nil, revision = wrapping-add-i64 current.revision 1 })
+service-suspend-membership (MkGroupService state _ _ _ _ _) = do
+  current <- mvar-take state
+  if not current.running then mvar-put state current
+    else mvar-put state (ServiceState { membership = None, leave-membership = current.leave-membership, pending = current.pending, running = current.running, queued = Nil, revision = wrapping-add-i64 current.revision 1 })
 
 service-request-stop: GroupService -> [MVar] Unit
-service-request-stop (MkGroupService state _ _ _ stop _) =
-  let current = mvar-take state in
-  let _ = mvar-put state (ServiceState {
+service-request-stop (MkGroupService state _ _ _ stop _) = do
+  current <- mvar-take state
+  _ <- mvar-put state (ServiceState {
     membership = current.membership, leave-membership = current.leave-membership,
     pending = current.pending, running = False, queued = current.queued, revision = current.revision
-  }) in
-  let _ = mvar-try-put stop () in ()
+  })
+  _ <- mvar-try-put stop ()
+  ()
 
 service-await-closed: GroupService -> [MVar] Result KafkaError Unit
 service-await-closed (MkGroupService _ _ _ _ _ closed) = mvar-read closed
@@ -453,13 +464,13 @@ service-confirm-left service revision membership left = case membership of
   Some departed ->
     let confirmed = (case left of Ok _ -> True; Err error -> eq-i16 error.error-code 25) in
     if not confirmed then () else case service of
-      MkGroupService state _ _ _ _ _ ->
-        let next = mvar-take state in
-        let owned = eq-i64 next.revision revision && (case next.leave-membership of Some held -> membership-eq held departed; None -> False) in
+      MkGroupService state _ _ _ _ _ -> do
+        next <- mvar-take state
+        let owned = eq-i64 next.revision revision && (case next.leave-membership of Some held -> membership-eq held departed; None -> False)
         let updated = (if owned then ServiceState {
           membership = None, leave-membership = None, pending = next.pending,
           running = next.running, queued = next.queued, revision = next.revision
-        } else next) in
+        } else next)
         mvar-put state updated
 
 -- Complete this service before returning, while leaving its foreground pool
@@ -468,22 +479,23 @@ service-leave-now: forall (r: Region). BrokerPool r -> GroupService -> I32 -> [I
 service-leave-now foreground service close-ms = case service of
   MkGroupService state _ _ _ _ _ ->
     if not (pool-is-prepared foreground) then Err (mk-kafka-error NetworkError "Leave requires a prepared foreground pool")
-    else
-      let deadline = service-close-deadline service close-ms in
-      let _ = service-request-stop service in
-      let worker-closed = service-await-closed service in
-      let bounded = pool-with-deadline foreground deadline False in
-      let drained = service-submit-commits bounded service True (service-take-commits service) in
-      let snapshot = mvar-read state in
-      let left = (case snapshot.leave-membership of None -> Ok (); Some membership -> group-leave bounded membership) in
-      let _ = service-confirm-left service snapshot.revision snapshot.leave-membership left in
+    else do
+      deadline <- service-close-deadline service close-ms
+      _ <- service-request-stop service
+      worker-closed <- service-await-closed service
+      let bounded = pool-with-deadline foreground deadline False
+      commits <- service-take-commits service
+      drained <- service-submit-commits bounded service True commits
+      snapshot <- mvar-read state
+      left <- case snapshot.leave-membership of None -> Ok (); Some membership -> group-leave bounded membership
+      _ <- service-confirm-left service snapshot.revision snapshot.leave-membership left
       let result = (case drained of
         Err error -> Err error
         Ok _ -> case worker-closed of
           Err error -> Err error
           Ok _ -> case left of
             Err error -> if eq-i16 error.error-code 25 then Ok () else Err error
-            Ok _ -> Ok ()) in
+            Ok _ -> Ok ())
       case result of
         Err error -> Err (unreleased-membership error snapshot.leave-membership left)
         Ok _ -> Ok ()
@@ -531,22 +543,26 @@ service-await-heartbeat: forall (r: Region). GroupService -> [MVar, Cancel r] Op
 service-await-heartbeat (MkGroupService _ _ heartbeats _ _ _) = mvar-take-or-cancel heartbeats
 
 service-commit-async: GroupService -> GroupMembership -> List (TopicPartition, I64) -> [MVar] Result KafkaError Unit
-service-commit-async (MkGroupService state _ _ _ _ _) membership offsets =
-  let current = mvar-take state in
+service-commit-async (MkGroupService state _ _ _ _ _) membership offsets = do
+  current <- mvar-take state
   case state-guard current membership False False of
-    Err error -> let _ = mvar-put state current in Err error
-    Ok _ ->
-      let queued = Cons (ManagedCommit { membership = membership, offsets = offsets, revision = current.revision }) current.queued in
-      let _ = mvar-put state (ServiceState {
+    Err error -> do
+      _ <- mvar-put state current
+      Err error
+    Ok _ -> do
+      let queued = Cons (ManagedCommit { membership = membership, offsets = offsets, revision = current.revision }) current.queued
+      _ <- mvar-put state (ServiceState {
         membership = current.membership, leave-membership = current.leave-membership, pending = current.pending, running = current.running, queued = queued, revision = current.revision
-      }) in Ok ()
+      })
+      Ok ()
 
 service-take-commits: GroupService -> [MVar] List ManagedCommit
-service-take-commits (MkGroupService state _ _ _ _ _) =
-  let current = mvar-take state in
-  let _ = mvar-put state (ServiceState {
+service-take-commits (MkGroupService state _ _ _ _ _) = do
+  current <- mvar-take state
+  _ <- mvar-put state (ServiceState {
     membership = current.membership, leave-membership = current.leave-membership, pending = current.pending, running = current.running, queued = Nil, revision = current.revision
-  }) in reverse current.queued
+  })
+  reverse current.queued
 
 -- A worker owns the removed tail until acknowledgement. Cancellation during
 -- shutdown hands only its unchanged subscription's tail back to the owner.
@@ -554,40 +570,41 @@ service-return-stopped-commits: GroupService -> List ManagedCommit -> [MVar] Uni
 service-return-stopped-commits service commits = case commits of
   Nil -> ()
   Cons first _ -> case service of
-    MkGroupService state _ _ _ _ _ ->
-      let current = mvar-take state in
+    MkGroupService state _ _ _ _ _ -> do
+      current <- mvar-take state
       let valid = (not current.running && eq-i64 current.revision first.revision
-        && (case current.membership of None -> False; Some active -> membership-eq active first.membership)) in
+        && (case current.membership of None -> False; Some active -> membership-eq active first.membership))
       let updated = (if valid then ServiceState {
         membership = current.membership, leave-membership = current.leave-membership,
         pending = current.pending, running = False,
         queued = foldr Cons (reverse commits) current.queued, revision = current.revision
-      } else current) in
+      } else current)
       mvar-put state updated
 
 service-submit-commits: forall (r: Region). BrokerPool r -> GroupService -> Bool -> List ManagedCommit -> [IO r, Mut r, Cancel r, MVar] Result KafkaError Unit
 service-submit-commits pool service allow-stopped commits = case commits of
   Nil -> Ok ()
   Cons commit rest -> case service of
-    MkGroupService state _ _ _ _ _ ->
-      let current = mvar-read state in
+    MkGroupService state _ _ _ _ _ -> do
+      current <- mvar-read state
       let permit = (if eq-i64 current.revision commit.revision then state-guard current commit.membership False allow-stopped
-        else Err (kafka-error-from-code 22 "async commit belongs to a previous subscription")) in
+        else Err (kafka-error-from-code 22 "async commit belongs to a previous subscription"))
       case permit of
-        Err error ->
-          let _ = if allow-stopped then () else service-return-stopped-commits service commits in
+        Err error -> do
+          _ <- if allow-stopped then () else service-return-stopped-commits service commits
           Err error
         Ok _ -> case group-commit-offsets pool (group-txn-metadata commit.membership) commit.offsets of
-          Err error ->
-            let _ = if allow-stopped then () else service-return-stopped-commits service commits in
-            let _ = service-record-outcome service commit.revision (Some commit.membership) error in Err error
+          Err error -> do
+            _ <- if allow-stopped then () else service-return-stopped-commits service commits
+            _ <- service-record-outcome service commit.revision (Some commit.membership) error
+            Err error
           Ok _ -> service-submit-commits pool service allow-stopped rest
 
 service-record-heartbeat: GroupService -> I64 -> GroupMembership -> [MVar] Unit
-service-record-heartbeat (MkGroupService state _ heartbeats _ _ _) revision membership =
-  let current = mvar-take state in
-  let permit = if eq-i64 current.revision revision then state-guard current membership False False else Err (kafka-error-from-code 22 "late heartbeat") in
-  let _ = (case permit of Err _ -> False; Ok _ -> mvar-try-put heartbeats membership) in
+service-record-heartbeat (MkGroupService state _ heartbeats _ _ _) revision membership = do
+  current <- mvar-take state
+  let permit = if eq-i64 current.revision revision then state-guard current membership False False else Err (kafka-error-from-code 22 "late heartbeat")
+  _ <- case permit of Err _ -> False; Ok _ -> mvar-try-put heartbeats membership
   mvar-put state current
 
 classify-service-error: KafkaError -> GroupServiceEvent
@@ -599,66 +616,72 @@ classify-service-error error = case error.kind of
     else ServiceFailed error
 
 service-record-outcome: GroupService -> I64 -> Option GroupMembership -> KafkaError -> [MVar] Unit
-service-record-outcome (MkGroupService state events _ _ _ _) revision sent error =
-  let current = mvar-take state in
+service-record-outcome (MkGroupService state events _ _ _ _) revision sent error = do
+  current <- mvar-take state
   let applies = (case sent of
     None -> True
-    Some membership -> eq-i64 revision current.revision && (case current.membership of None -> False; Some active -> membership-eq membership active)) in
-  let event = (case terminal-event current.pending of Some terminal -> terminal; None -> classify-service-error error) in
+    Some membership -> eq-i64 revision current.revision && (case current.membership of None -> False; Some active -> membership-eq membership active))
+  let event = (case terminal-event current.pending of Some terminal -> terminal; None -> classify-service-error error)
   let next = (if current.running && applies then
     ServiceState { membership = current.membership, leave-membership = current.leave-membership, pending = Some event, running = True, queued = current.queued, revision = current.revision }
-    else current) in
-  let _ = if current.running && applies then mvar-try-put events event else False in
+    else current)
+  _ <- if current.running && applies then mvar-try-put events event else False
   mvar-put state next
 
 #[diverges]
 service-worker: forall (r: Region). BrokerPool r -> GroupService -> Nat -> [IO r, Mut r, Cancel r, MVar] Unit
 service-worker pool service interval = case service of
-  MkGroupService state _ _ close-deadline _ _ ->
-    let before = mvar-read state in
-    if not before.running || pollCancel () then ()
-    else
-      let ceiling = mvar-read close-deadline in
-      let bounded = if gt-i64 ceiling 0 then pool-with-deadline pool ceiling True else pool in
-      let _ = ignore (service-submit-commits bounded service False (service-take-commits service)) in
-      let current = mvar-read state in
-      if not current.running || pollCancel () then ()
-      else
-        let _ = (case current.pending of
-          Some _ -> ()
-          None -> case current.membership of
-            None -> ()
-            Some membership -> case group-heartbeat bounded membership of
-              Ok _ -> service-record-heartbeat service current.revision membership
-              Err error -> service-record-outcome service current.revision (Some membership) error) in
-        let _ = ioSleep interval in
-        service-worker pool service interval
+  MkGroupService state _ _ close-deadline _ _ -> do
+    before <- mvar-read state
+    case not before.running || pollCancel () of
+      True -> ()
+      False -> do
+        ceiling <- mvar-read close-deadline
+        let bounded = if gt-i64 ceiling 0 then pool-with-deadline pool ceiling True else pool
+        commits <- service-take-commits service
+        _ <- ignore (service-submit-commits bounded service False commits)
+        current <- mvar-read state
+        case not current.running || pollCancel () of
+          True -> ()
+          False -> do
+            _ <- case current.pending of
+              Some _ -> ()
+              None -> case current.membership of
+                None -> ()
+                Some membership -> case group-heartbeat bounded membership of
+                  Ok _ -> service-record-heartbeat service current.revision membership
+                  Err error -> service-record-outcome service current.revision (Some membership) error
+            _ <- ioSleep interval
+            service-worker pool service interval
 
 service-io-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> MVar (Result KafkaError Unit) -> [IO r, Mut r, Cancel r, MVar] Result Unit Unit
 service-io-worker prepared service interval close-ms ready closed =
   case pool-open-prepared prepared of
-    Err error ->
-      let _ = service-record-outcome service -1 None error in
-      let _ = mvar-put ready (Err error) in
-      let _ = mvar-put closed (Ok ()) in Ok ()
-    Ok pool ->
-      let _ = mvar-put ready (Ok ()) in
-      let _ = service-worker pool service interval in
-      let deadline = service-close-deadline service close-ms in
-      let outcome = pool-close-until pool deadline in
-      let _ = mvar-put closed outcome in Ok ()
+    Err error -> do
+      _ <- service-record-outcome service -1 None error
+      _ <- mvar-put ready (Err error)
+      _ <- mvar-put closed (Ok ())
+      Ok ()
+    Ok pool -> do
+      _ <- mvar-put ready (Ok ())
+      _ <- service-worker pool service interval
+      deadline <- service-close-deadline service close-ms
+      outcome <- pool-close-until pool deadline
+      _ <- mvar-put closed outcome
+      Ok ()
 
 service-owned-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> [Async r, IO r, Mut r, Cancel r, MVar] Result Unit Unit
-service-owned-worker prepared service interval close-ms ready =
-  let closed = (mvar-new-empty: MVar (Result KafkaError Unit)) in
-  let _ = (withScope $ \scope -> do
+service-owned-worker prepared service interval close-ms ready = do
+  closed <- (mvar-new-empty: MVar (Result KafkaError Unit))
+  _ <- withScope $ \scope -> do
     worker <- spawn scope (\() -> service-io-worker prepared service interval close-ms ready closed)
     stop <- spawn scope (\() -> service-stop-task service)
-    ignore (joinAllOrCancel scope worker stop)) in
-  let outcome = mvar-take closed in
+    ignore (joinAllOrCancel scope worker stop)
+  outcome <- mvar-take closed
   case service of
-    MkGroupService _ _ _ _ _ finished ->
-      let _ = mvar-put finished outcome in Ok ()
+    MkGroupService _ _ _ _ _ finished -> do
+      _ <- mvar-put finished outcome
+      Ok ()
 
 unreleased-membership: KafkaError -> Option GroupMembership -> Result KafkaError Unit -> KafkaError
 unreleased-membership error membership left = case error.kind of
@@ -815,17 +838,18 @@ group-commit-offsets pool membership offsets =
   else send-group-offsets pool membership ordered
 
 send-group-offsets: forall (r: Region). BrokerPool r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO r, Mut r, Cancel r] Result KafkaError Unit
-send-group-offsets pool membership offsets =
-  let version = (case negotiate-for-meta (conn-api-versions (pool-bootstrap pool)) OcReq/offset-commit-request-meta 8 of
+send-group-offsets pool membership offsets = do
+  bav <- conn-api-versions (pool-bootstrap pool)
+  let version = (case negotiate-for-meta bav OcReq/offset-commit-request-meta 8 of
     Ok supported -> if gt-i16 supported 8 then 8 else supported
-    Err _ -> 8) in
+    Err _ -> 8)
   let request = OcReq/OffsetCommitRequest {
     group-id = mk-kafka-string membership.group-id,
     generation-id-or-member-epoch = membership.generation-id,
     member-id = mk-kafka-string membership.member-id,
     group-instance-id = (case membership.group-instance-id of None -> null-kafka-string; Some id -> mk-kafka-string id),
     retention-time-ms = -1, topics = mk-kafka-array (offset-topics offsets)
-  } in
+  }
   case OcReq/encode-offset-commit-request version request of
     Err error -> Err (mk-kafka-error NetworkError (wire-error-message error))
     Ok body -> pool-rpc-coordinator pool membership.group-id 0 OcReq/offset-commit-request-meta version body (\raw ->

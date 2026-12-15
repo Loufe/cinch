@@ -92,13 +92,13 @@ store-of: forall r a. Vec r a -> Array a
 store-of v = case v of
   MkVec m c -> slots-read c 0
 
-set-len: forall r a. Vec r a -> U64 -> Unit
+set-len: forall r a. Vec r a -> U64 -> [Mut r] Unit
 set-len v n = case v of
   MkVec m c -> slots-write m 0 n
 
 -- Move the live prefix into fresh storage of `cap` slots and install
 -- it; the old storage is left all empty and dies with its last word.
-relocate: forall r a. Vec r a -> Array a -> U64 -> U64 -> Array a
+relocate: forall r a. Vec r a -> Array a -> U64 -> U64 -> [Mut r] Array a
 relocate v s n cap = case v of
   MkVec m c ->
     let fresh = slots-new (clamp-alloc cap) in
@@ -108,7 +108,7 @@ relocate v s n cap = case v of
 
 -- Storage with room for `need` elements (the current one when it has
 -- room).
-room-for: forall r a. Vec r a -> U64 -> Array a
+room-for: forall r a. Vec r a -> U64 -> [Mut r] Array a
 room-for v need =
   let s = store-of v in
   let cap = slots-len s in
@@ -147,9 +147,9 @@ vec-is-empty v = eq-u64 (len-of v) 0
 vec-reserve: forall r a. Vec r a -> U64 -> [Mut r] Unit
 vec-reserve v extra =
   if eq-u64 extra 0 then ()
-  else
-    let need = case checked-add-u64 (len-of v) extra of Some w -> clamp-alloc w; None -> max-i64-u64 in
-    let s = room-for v need in
+  else do
+    let need = case checked-add-u64 (len-of v) extra of Some w -> clamp-alloc w; None -> max-i64-u64
+    _ <- room-for v need
     ()
 
 -- ------------------------------------------------------------------
@@ -157,21 +157,21 @@ vec-reserve v extra =
 -- ------------------------------------------------------------------
 
 vec-push: forall r a. Vec r a -> a -> [Mut r] Unit
-vec-push v x =
-  let n = len-of v in
-  let s = room-for v (inc n) in
-  let written = slots-write s n x in
+vec-push v x = do
+  let n = len-of v
+  s <- room-for v (inc n)
+  let _ = slots-write s n x
   set-len v (inc n)
 
 vec-pop: forall r a. Vec r a -> [Mut r] Option a
 vec-pop v =
   let n = len-of v in
   if eq-u64 n 0 then None
-  else
-    let last = dec n in
-    let s = store-of v in
-    let x = slots-take s last in
-    let shrunk = set-len v last in
+  else do
+    let last = dec n
+    let s = store-of v
+    let x = slots-take s last
+    set-len v last
     Some x
 
 vec-last: forall r a. Vec r a -> [Mut r] Option a
@@ -242,11 +242,11 @@ swap-slots s i j =
 vec-insert: forall r a. Vec r a -> U64 -> a -> [Mut r] Bool
 vec-insert v i x =
   let n = len-of v in
-  if le-u64 i n then
-    let s = room-for v (inc n) in
-    let shifted = slots-move s (inc i) s i (wrapping-sub-u64 n i) in
-    let written = slots-write s i x in
-    let grown-len = set-len v (inc n) in
+  if le-u64 i n then do
+    s <- room-for v (inc n)
+    let _ = slots-move s (inc i) s i (wrapping-sub-u64 n i)
+    let _ = slots-write s i x
+    set-len v (inc n)
     True
   else False
 
@@ -255,11 +255,11 @@ vec-insert v i x =
 vec-remove: forall r a. Vec r a -> U64 -> [Mut r] Option a
 vec-remove v i =
   let n = len-of v in
-  if lt-u64 i n then
-    let s = store-of v in
-    let x = slots-take s i in
-    let shifted = slots-move s i s (inc i) (wrapping-sub-u64 (dec n) i) in
-    let shrunk = set-len v (dec n) in
+  if lt-u64 i n then do
+    let s = store-of v
+    let x = slots-take s i
+    let _ = slots-move s i s (inc i) (wrapping-sub-u64 (dec n) i)
+    set-len v (dec n)
     Some x
   else None
 
@@ -268,21 +268,21 @@ vec-remove v i =
 vec-swap-remove: forall r a. Vec r a -> U64 -> [Mut r] Option a
 vec-swap-remove v i =
   let n = len-of v in
-  if lt-u64 i n then
-    let s = store-of v in
-    let last = dec n in
-    let x = slots-take s i in
-    let filled = if eq-u64 i last then () else slots-write s i (slots-take s last) in
-    let shrunk = set-len v last in
+  if lt-u64 i n then do
+    let s = store-of v
+    let last = dec n
+    let x = slots-take s i
+    let _ = if eq-u64 i last then () else slots-write s i (slots-take s last)
+    set-len v last
     Some x
   else None
 
 -- Drop every element; the capacity stays.
 vec-clear: forall r a. Vec r a -> [Mut r] Unit
-vec-clear v =
-  let n = len-of v in
-  let s = store-of v in
-  let cleared = slots-clear s 0 n in
+vec-clear v = do
+  let n = len-of v
+  let s = store-of v
+  let _ = slots-clear s 0 n
   set-len v 0
 
 -- Keep the first `k` elements (all of them when `k` is at least the
@@ -290,9 +290,9 @@ vec-clear v =
 vec-truncate: forall r a. Vec r a -> U64 -> [Mut r] Unit
 vec-truncate v k =
   let n = len-of v in
-  if lt-u64 k n then
-    let s = store-of v in
-    let cleared = slots-clear s k (wrapping-sub-u64 n k) in
+  if lt-u64 k n then do
+    let s = store-of v
+    let _ = slots-clear s k (wrapping-sub-u64 n k)
     set-len v k
   else ()
 
@@ -301,16 +301,16 @@ vec-truncate v k =
 -- ------------------------------------------------------------------
 
 vec-from-list: forall r a. List a -> [Mut r] Vec r a
-vec-from-list xs =
-  let v = vec-new in
-  let pushed = vec-push-all v xs in
+vec-from-list xs = do
+  v <- vec-new
+  vec-push-all v xs
   v
 
 vec-push-all: forall r a. Vec r a -> List a -> [Mut r] Unit
 vec-push-all v xs = case xs of
   Nil -> ()
-  Cons x rest ->
-    let pushed = vec-push v x in
+  Cons x rest -> do
+    vec-push v x
     vec-push-all v rest
 
 -- The elements in index order (built from the back, one cons each).
@@ -346,10 +346,10 @@ vec-for-each v act = each-from v act 0
 #[diverges]
 each-from: forall r a. Vec r a -> (a -> [Mut r] Unit) -> U64 -> [Mut r] Unit
 each-from v act i =
-  if lt-u64 i (len-of v) then
-    let s = store-of v in
-    let x = slots-read s i in
-    let done = act x in
+  if lt-u64 i (len-of v) then do
+    let s = store-of v
+    let x = slots-read s i
+    act x
     each-from v act (inc i)
   else ()
 
@@ -405,12 +405,12 @@ copy-into out s i n =
   else ()
 
 vec-from-array: forall r a. Array a -> [Mut r] Vec r a
-vec-from-array a =
-  let n = slots-len a in
-  let v = vec-with-capacity n in
-  let s = store-of v in
-  let copied = copy-into s a 0 n in
-  let sized = set-len v n in
+vec-from-array a = do
+  let n = slots-len a
+  v <- vec-with-capacity n
+  let s = store-of v
+  let _ = copy-into s a 0 n
+  set-len v n
   v
 
 -- ------------------------------------------------------------------

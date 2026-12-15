@@ -449,23 +449,23 @@ fn carrying_proofs_through_mutations() {
     | Fin: (i: Nat) -> (i < n) -> Fin n
 
   set-and-prove: forall r. (m: Mut r Nat) -> Fin 10
-  set-and-prove m =
-    let u = refSet m 3
-    in Fin (copyOut m) (by omega)
+  set-and-prove m = do
+    refSet m 3
+    Fin (copyOut m) (by omega)
 
   inc-bounded: forall r. (m: Mut r Nat) -> Option (Fin 10)
   inc-bounded m =
     let old = copyOut m
-    in if old < 9 then
-      let u = refSet m (old + 1)
-      in Some (Fin (copyOut m) (by omega))
+    in if old < 9 then do
+      refSet m (old + 1)
+      Some (Fin (copyOut m) (by omega))
     else None
 
   disjoint-frame: forall r1 r2. (m1: Mut r1 Nat) -> (m2: Mut r2 Nat) -> Option (Fin 5)
   disjoint-frame m1 m2 =
-    if copyOut m1 < 5 then
-      let u = refSet m2 99
-      in Some (Fin (copyOut m1) (by omega))
+    if copyOut m1 < 5 then do
+      refSet m2 99
+      Some (Fin (copyOut m1) (by omega))
     else None
 
   data BoundedSpan
@@ -495,10 +495,10 @@ fn carrying_proofs_through_mutations() {
     | Fin: (i: Nat) -> (i < n) -> Fin n
 
   stale-after-second-write: forall r. (m: Mut r Nat) -> Fin 10
-  stale-after-second-write m =
-    let u1 = refSet m 3
-    in let u2 = refSet m 99
-    in Fin (copyOut m) (by omega)
+  stale-after-second-write m = do
+    refSet m 3
+    refSet m 99
+    Fin (copyOut m) (by omega)
 "#, "");
 
     // 3. Negative soundness test: self-referential `refSet m (copyOut m + 1)`
@@ -508,9 +508,9 @@ fn carrying_proofs_through_mutations() {
     | Fin: (i: Nat) -> (i < n) -> Fin n
 
   no-self-contradiction: forall r. (m: Mut r Nat) -> Fin 0
-  no-self-contradiction m =
-    let u = refSet m (copyOut m + 1)
-    in Fin 0 (by omega)
+  no-self-contradiction m = do
+    refSet m (copyOut m + 1)
+    Fin 0 (by omega)
 "#, "");
 }
 

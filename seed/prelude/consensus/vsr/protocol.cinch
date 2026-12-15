@@ -448,18 +448,18 @@ vsr-replica-bit rid =
 vsr-copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
 vsr-copy-dma-tail dst src rem =
   if eq-u32 rem 0 then ()
-  else
-    let b = raw-load-u8 src in
-    let _ = raw-store-u8 dst b in
+  else do
+    b <- raw-load-u8 src
+    raw-store-u8 dst b
     vsr-copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
 
 -- | Copy `len` raw DMA bytes from `src` to `dst` using 8-byte + 1-byte transfers.
 #[no-alloc]
 vsr-copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 vsr-copy-dma dst src len =
-  if ge-u32 len 8 then
-    let w = raw-load-u64 src in
-    let _ = raw-store-u64 dst w in
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    raw-store-u64 dst w
     vsr-copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
   else vsr-copy-dma-tail dst src len
 
@@ -468,16 +468,16 @@ vsr-copy-dma dst src len =
 vsr-zero-dma-tail: I64 -> U32 -> [MVar] Unit
 vsr-zero-dma-tail dst rem =
   if eq-u32 rem 0 then ()
-  else
-    let _ = raw-store-u8 dst 0 in
+  else do
+    raw-store-u8 dst 0
     vsr-zero-dma-tail (wrapping-add-i64 dst 1) (wrapping-sub-u32 rem 1)
 
 -- | Zero-fill `len` raw DMA bytes starting at `dst` using 8-byte + 1-byte stores.
 #[no-alloc]
 vsr-zero-dma: I64 -> U32 -> [MVar] Unit
 vsr-zero-dma dst len =
-  if ge-u32 len 8 then
-    let _ = raw-store-u64 dst 0 in
+  if ge-u32 len 8 then do
+    raw-store-u64 dst 0
     vsr-zero-dma (wrapping-add-i64 dst 8) (wrapping-sub-u32 len 8)
   else vsr-zero-dma-tail dst len
 
@@ -486,9 +486,11 @@ vsr-zero-dma dst len =
 #[inline(always)]
 #[no-alloc]
 vsr-payload-hash-raw: I64 -> U32 -> [MVar] U64
-vsr-payload-hash-raw addr len =
-  let lo = crc32c-finish (crc32c-update-dma (hw-crc32c-u32 crc32c-init len) addr len) in
-  let hi = crc32c-finish (crc32c-update-dma (hw-crc32c-u32 0x9E3779B9 len) addr len) in
+vsr-payload-hash-raw addr len = do
+  c-lo <- crc32c-update-dma (hw-crc32c-u32 crc32c-init len) addr len
+  c-hi <- crc32c-update-dma (hw-crc32c-u32 0x9E3779B9 len) addr len
+  let lo = crc32c-finish c-lo
+  let hi = crc32c-finish c-hi
   bit-or-u64 (u32-to-u64 lo) (wrapping-shl-u64 (u32-to-u64 hi) 32)
 
 -- =========================================================================
@@ -500,56 +502,56 @@ vsr-payload-hash-raw addr len =
 #[inline(always)]
 #[no-alloc]
 vsr-compute-crc-raw: VsrHeader -> I64 -> U32 -> [MVar] U32
-vsr-compute-crc-raw hdr payload-addr payload-len =
-  let c0 = hw-crc32c-u32 crc32c-init hdr.vsr-magic in
-  let c1 = hw-crc32c-u32 c0 (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags) in
-  let c2 = hw-crc32c-u32 c1 hdr.vsr-cluster-id in
-  let c3 = hw-crc32c-u32 c2 hdr.vsr-replica-id in
-  let c4 = hw-crc32c-u64 c3 hdr.vsr-view in
-  let c5 = hw-crc32c-u64 c4 hdr.vsr-op in
-  let c6 = hw-crc32c-u64 c5 hdr.vsr-commit in
-  let c7 = hw-crc32c-u64 c6 hdr.vsr-normal-view in
-  let c8 = hw-crc32c-u32 c7 payload-len in
-  let c9 = hw-crc32c-u64 c8 hdr.vsr-aux in
-  let c10 = crc32c-update-dma c9 payload-addr payload-len in
+vsr-compute-crc-raw hdr payload-addr payload-len = do
+  let c0 = hw-crc32c-u32 crc32c-init hdr.vsr-magic
+  let c1 = hw-crc32c-u32 c0 (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags)
+  let c2 = hw-crc32c-u32 c1 hdr.vsr-cluster-id
+  let c3 = hw-crc32c-u32 c2 hdr.vsr-replica-id
+  let c4 = hw-crc32c-u64 c3 hdr.vsr-view
+  let c5 = hw-crc32c-u64 c4 hdr.vsr-op
+  let c6 = hw-crc32c-u64 c5 hdr.vsr-commit
+  let c7 = hw-crc32c-u64 c6 hdr.vsr-normal-view
+  let c8 = hw-crc32c-u32 c7 payload-len
+  let c9 = hw-crc32c-u64 c8 hdr.vsr-aux
+  c10 <- crc32c-update-dma c9 payload-addr payload-len
   crc32c-finish c10
 
 -- | Store a 64-byte `VsrHeader` directly into raw DMA address `dst`.
 #[inline(always)]
 #[no-alloc]
 vsr-encode-header-raw: I64 -> VsrHeader -> [MVar] Unit
-vsr-encode-header-raw dst hdr =
-  let _0 = raw-store-u32 dst hdr.vsr-magic in
-  let _1 = raw-store-u32 (wrapping-add-i64 dst 4) (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags) in
-  let _2 = raw-store-u32 (wrapping-add-i64 dst 8) hdr.vsr-cluster-id in
-  let _3 = raw-store-u32 (wrapping-add-i64 dst 12) hdr.vsr-replica-id in
-  let _4 = raw-store-u64 (wrapping-add-i64 dst 16) hdr.vsr-view in
-  let _5 = raw-store-u64 (wrapping-add-i64 dst 24) hdr.vsr-op in
-  let _6 = raw-store-u64 (wrapping-add-i64 dst 32) hdr.vsr-commit in
-  let _7 = raw-store-u64 (wrapping-add-i64 dst 40) hdr.vsr-normal-view in
-  let _8 = raw-store-u32 (wrapping-add-i64 dst 48) hdr.vsr-payload-len in
-  let _9 = raw-store-u32 (wrapping-add-i64 dst 52) hdr.vsr-crc32c in
+vsr-encode-header-raw dst hdr = do
+  raw-store-u32 dst hdr.vsr-magic
+  raw-store-u32 (wrapping-add-i64 dst 4) (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags)
+  raw-store-u32 (wrapping-add-i64 dst 8) hdr.vsr-cluster-id
+  raw-store-u32 (wrapping-add-i64 dst 12) hdr.vsr-replica-id
+  raw-store-u64 (wrapping-add-i64 dst 16) hdr.vsr-view
+  raw-store-u64 (wrapping-add-i64 dst 24) hdr.vsr-op
+  raw-store-u64 (wrapping-add-i64 dst 32) hdr.vsr-commit
+  raw-store-u64 (wrapping-add-i64 dst 40) hdr.vsr-normal-view
+  raw-store-u32 (wrapping-add-i64 dst 48) hdr.vsr-payload-len
+  raw-store-u32 (wrapping-add-i64 dst 52) hdr.vsr-crc32c
   raw-store-u64 (wrapping-add-i64 dst 56) hdr.vsr-aux
 
 -- | Load a 64-byte `VsrHeader` directly from raw DMA address `src`.
 #[inline(always)]
 #[no-alloc]
 vsr-decode-header-raw: I64 -> [MVar] VsrHeader
-vsr-decode-header-raw src =
-  let magic = raw-load-u32 src in
-  let vkf = raw-load-u32 (wrapping-add-i64 src 4) in
-  let ver = wrapping-u32-to-u8 vkf in
-  let kind = wrapping-u32-to-u8 (wrapping-shr-u32 vkf 8) in
-  let flags = wrapping-u32-to-u16 (wrapping-shr-u32 vkf 16) in
-  let cid = raw-load-u32 (wrapping-add-i64 src 8) in
-  let rid = raw-load-u32 (wrapping-add-i64 src 12) in
-  let view = raw-load-u64 (wrapping-add-i64 src 16) in
-  let op = raw-load-u64 (wrapping-add-i64 src 24) in
-  let commit = raw-load-u64 (wrapping-add-i64 src 32) in
-  let nview = raw-load-u64 (wrapping-add-i64 src 40) in
-  let plen = raw-load-u32 (wrapping-add-i64 src 48) in
-  let crc = raw-load-u32 (wrapping-add-i64 src 52) in
-  let aux = raw-load-u64 (wrapping-add-i64 src 56) in
+vsr-decode-header-raw src = do
+  magic <- raw-load-u32 src
+  vkf <- raw-load-u32 (wrapping-add-i64 src 4)
+  let ver = wrapping-u32-to-u8 vkf
+  let kind = wrapping-u32-to-u8 (wrapping-shr-u32 vkf 8)
+  let flags = wrapping-u32-to-u16 (wrapping-shr-u32 vkf 16)
+  cid <- raw-load-u32 (wrapping-add-i64 src 8)
+  rid <- raw-load-u32 (wrapping-add-i64 src 12)
+  view <- raw-load-u64 (wrapping-add-i64 src 16)
+  op <- raw-load-u64 (wrapping-add-i64 src 24)
+  commit <- raw-load-u64 (wrapping-add-i64 src 32)
+  nview <- raw-load-u64 (wrapping-add-i64 src 40)
+  plen <- raw-load-u32 (wrapping-add-i64 src 48)
+  crc <- raw-load-u32 (wrapping-add-i64 src 52)
+  aux <- raw-load-u64 (wrapping-add-i64 src 56)
   VsrHeader magic ver kind flags cid rid view op commit nview plen crc aux
 
 -- | Encode a complete VSR wire message (`64B` header with LRAT-verified
@@ -563,13 +565,13 @@ vsr-encode-msg-raw dst dst-cap hdr payload-addr payload-len =
   else
     let total = wrapping-add-u32 vsr-header-size payload-len in
     if gt-u32 total dst-cap then 0
-    else
-      let p-dst = wrapping-add-i64 dst 64 in
-      let _cp = if gt-u32 payload-len 0 then vsr-copy-dma p-dst payload-addr payload-len else () in
-      let h0 = VsrHeader vsr-wire-magic vsr-wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len 0 hdr.vsr-aux in
-      let crc = vsr-compute-crc-raw h0 p-dst payload-len in
-      let h1 = VsrHeader vsr-wire-magic vsr-wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len crc hdr.vsr-aux in
-      let _eh = vsr-encode-header-raw dst h1 in
+    else do
+      let p-dst = wrapping-add-i64 dst 64
+      _ <- if gt-u32 payload-len 0 then vsr-copy-dma p-dst payload-addr payload-len else ()
+      let h0 = VsrHeader vsr-wire-magic vsr-wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len 0 hdr.vsr-aux
+      crc <- vsr-compute-crc-raw h0 p-dst payload-len
+      let h1 = VsrHeader vsr-wire-magic vsr-wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len crc hdr.vsr-aux
+      vsr-encode-header-raw dst h1
       total
 
 -- | Validate an encoded VSR wire message at `src` (`buf-len` bytes), checking
@@ -580,19 +582,18 @@ vsr-encode-msg-raw dst dst-cap hdr payload-addr payload-len =
 vsr-validate-msg-raw: I64 -> U32 -> [MVar] U32
 vsr-validate-msg-raw src buf-len =
   if lt-u32 buf-len vsr-header-size then vsr-decode-truncated
-  else
-    let hdr = vsr-decode-header-raw src in
+  else do
+    hdr <- vsr-decode-header-raw src
     if ne-u32 hdr.vsr-magic vsr-wire-magic then vsr-decode-bad-magic
-    else if ne-u8 hdr.vsr-version vsr-wire-version then vsr-decode-bad-version
-    else if if vsr-kind-is-valid hdr.vsr-kind then na-false else na-true then vsr-decode-bad-kind
-    else if gt-u32 hdr.vsr-payload-len vsr-max-payload-bytes then vsr-decode-bad-length
-    else
-      let total = wrapping-add-u32 vsr-header-size hdr.vsr-payload-len in
-      if gt-u32 total buf-len then vsr-decode-truncated
+      else if ne-u8 hdr.vsr-version vsr-wire-version then vsr-decode-bad-version
+      else if if vsr-kind-is-valid hdr.vsr-kind then na-false else na-true then vsr-decode-bad-kind
+      else if gt-u32 hdr.vsr-payload-len vsr-max-payload-bytes then vsr-decode-bad-length
       else
-        let expect-crc = vsr-compute-crc-raw hdr (wrapping-add-i64 src 64) hdr.vsr-payload-len in
-        if eq-u32 hdr.vsr-crc32c expect-crc then vsr-decode-ok
-        else vsr-decode-bad-crc
+        let total = wrapping-add-u32 vsr-header-size hdr.vsr-payload-len in
+        if gt-u32 total buf-len then vsr-decode-truncated
+        else do
+          expect-crc <- vsr-compute-crc-raw hdr (wrapping-add-i64 src 64) hdr.vsr-payload-len
+          if eq-u32 hdr.vsr-crc32c expect-crc then vsr-decode-ok else vsr-decode-bad-crc
 
 -- | Validate and decode a VSR wire message at `src` (`buf-len` bytes).
 -- Returns the authenticated `VsrHeader` (`vsr-header-is-valid == True`) on
@@ -600,7 +601,6 @@ vsr-validate-msg-raw src buf-len =
 -- truncation, or CRC32C tamper.
 #[no-alloc]
 vsr-decode-msg-raw: I64 -> U32 -> [MVar] VsrHeader
-vsr-decode-msg-raw src buf-len =
-  let st = vsr-validate-msg-raw src buf-len in
-  if eq-u32 st vsr-decode-ok then vsr-decode-header-raw src
-  else vsr-header-invalid st
+vsr-decode-msg-raw src buf-len = do
+  st <- vsr-validate-msg-raw src buf-len
+  if eq-u32 st vsr-decode-ok then vsr-decode-header-raw src else vsr-header-invalid st

@@ -93,8 +93,8 @@ data ExpvarFunc (r: Region)
 
 -- | Create a new integer metric initialized to the supplied 64-bit value.
 expvar-new-int: forall (r: Region). I64 -> [Mut r] ExpvarInt r
-expvar-new-int initial =
-  let cell = var-new initial in
+expvar-new-int initial = do
+  cell <- var-new initial
   MkExpvarInt cell
 
 -- | Read the current 64-bit signed integer value of an integer metric.
@@ -105,8 +105,8 @@ expvar-int-value v = case v of
 -- | Add a signed 64-bit delta (wrapping on overflow) to an integer metric.
 expvar-int-add: forall (r: Region). ExpvarInt r -> I64 -> [Mut r] Unit
 expvar-int-add v delta = case v of
-  MkExpvarInt cell ->
-    let cur = var-read cell in
+  MkExpvarInt cell -> do
+    cur <- var-read cell
     var-write cell (wrapping-add-i64 cur delta)
 
 -- | Replace the current value of an integer metric.
@@ -116,8 +116,8 @@ expvar-int-set v next = case v of
 
 -- | Create a new floating-point metric initialized to the supplied F64 value.
 expvar-new-float: forall (r: Region). F64 -> [Mut r] ExpvarFloat r
-expvar-new-float initial =
-  let cell = var-new initial in
+expvar-new-float initial = do
+  cell <- var-new initial
   MkExpvarFloat cell
 
 -- | Read the current floating-point value of a float metric.
@@ -128,8 +128,8 @@ expvar-float-value v = case v of
 -- | Add a floating-point delta to a float metric.
 expvar-float-add: forall (r: Region). ExpvarFloat r -> F64 -> [Mut r] Unit
 expvar-float-add v delta = case v of
-  MkExpvarFloat cell ->
-    let cur = var-read cell in
+  MkExpvarFloat cell -> do
+    cur <- var-read cell
     var-write cell (add-f64 cur delta)
 
 -- | Replace the current value of a float metric.
@@ -139,8 +139,8 @@ expvar-float-set v next = case v of
 
 -- | Create a new string metric initialized to the supplied text.
 expvar-new-string: forall (r: Region). String -> [Mut r] ExpvarString r
-expvar-new-string initial =
-  let cell = var-new initial in
+expvar-new-string initial = do
+  cell <- var-new initial
   MkExpvarString cell
 
 -- | Read the current text value of a string metric.
@@ -260,24 +260,28 @@ expvar-map-set m key val =
 -- | Increment an integer metric under key by delta, creating a new integer metric when absent.
 -- If key currently holds a non-integer metric, the existing entry is left unchanged.
 expvar-map-add: forall (r: Region). ExpvarMap r -> String -> I64 -> [Mut r] Unit
-expvar-map-add m key delta = case expvar-map-get m key of
-  Some existing -> (case existing of
-    VarInt iv -> expvar-int-add iv delta
-    _ -> ())
-  None ->
-    let iv = expvar-new-int delta in
-    expvar-map-set m key (VarInt iv)
+expvar-map-add m key delta = do
+  found <- expvar-map-get m key
+  case found of
+    Some existing -> case existing of
+      VarInt iv -> expvar-int-add iv delta
+      _ -> ()
+    None -> do
+      iv <- expvar-new-int delta
+      expvar-map-set m key (VarInt iv)
 
 -- | Increment a floating-point metric under key by delta, creating a new float metric when absent.
 -- If key currently holds a non-float metric, the existing entry is left unchanged.
 expvar-map-add-float: forall (r: Region). ExpvarMap r -> String -> F64 -> [Mut r] Unit
-expvar-map-add-float m key delta = case expvar-map-get m key of
-  Some existing -> (case existing of
-    VarFloat fv -> expvar-float-add fv delta
-    _ -> ())
-  None ->
-    let fv = expvar-new-float delta in
-    expvar-map-set m key (VarFloat fv)
+expvar-map-add-float m key delta = do
+  found <- expvar-map-get m key
+  case found of
+    Some existing -> case existing of
+      VarFloat fv -> expvar-float-add fv delta
+      _ -> ()
+    None -> do
+      fv <- expvar-new-float delta
+      expvar-map-set m key (VarFloat fv)
 
 -- | Remove key and its associated metric variable from a metric map if present.
 expvar-map-delete: forall (r: Region). ExpvarMap r -> String -> [Mut r] Unit
@@ -302,15 +306,17 @@ expvar-map-entries: forall (r: Region). ExpvarMap r -> [Mut r] List (String, Exp
 expvar-map-entries m = entries-to-list (slots-read (map-cell m) 0)
 
 -- | Evaluate a sorted entry spine into a JSON object spine in key order.
+#[diverges]
 entries-to-json: forall (r: Region). ExpvarEntries r -> [Mut r] Json
 entries-to-json xs = case xs of
   ExpvarEntriesNil -> JObjEnd
-  ExpvarEntriesCons k v rest ->
-    let jv = expvar-var-to-json v in
-    let jrest = entries-to-json rest in
+  ExpvarEntriesCons k v rest -> do
+    jv <- expvar-var-to-json v
+    jrest <- entries-to-json rest
     JObj k jv jrest
 
 -- | Snapshot a metric map as a sorted JSON object.
+#[diverges]
 expvar-map-to-json: forall (r: Region). ExpvarMap r -> [Mut r] Json
 expvar-map-to-json m = entries-to-json (slots-read (map-cell m) 0)
 
@@ -339,8 +345,8 @@ data ExpvarRegistry (r: Region)
 
 -- | Create a fresh empty metric registry in region r.
 expvar-registry-new: forall (r: Region). [Mut r] ExpvarRegistry r
-expvar-registry-new =
-  let cell = var-new (Nil: List (String, ExpvarVar r)) in
+expvar-registry-new = do
+  cell <- var-new (Nil: List (String, ExpvarVar r))
   MkExpvarRegistry cell
 
 -- | Look up a metric name in a sorted association list.
@@ -370,13 +376,13 @@ assoc-insert-unique name val xs = case xs of
 -- | Publish a metric variable under name in the registry, rejecting duplicate names.
 expvar-publish: forall (r: Region). ExpvarRegistry r -> String -> ExpvarVar r -> [Mut r] Result ExpvarError Unit
 expvar-publish reg name v = case reg of
-  MkExpvarRegistry cell ->
-    let cur = var-read cell in
-    (case assoc-insert-unique name v cur of
+  MkExpvarRegistry cell -> do
+    cur <- var-read cell
+    case assoc-insert-unique name v cur of
       Err e -> Err e
-      Ok next ->
-        let written = var-write cell next in
-        Ok ())
+      Ok next -> do
+        var-write cell next
+        Ok ()
 
 -- | Retrieve a published metric variable by name from the registry.
 expvar-get: forall (r: Region). ExpvarRegistry r -> String -> [Mut r] Option (ExpvarVar r)
@@ -385,33 +391,37 @@ expvar-get reg name = case reg of
 
 -- | Create a zero-initialized integer metric and publish it under name.
 expvar-publish-int: forall (r: Region). ExpvarRegistry r -> String -> [Mut r] Result ExpvarError (ExpvarInt r)
-expvar-publish-int reg name =
-  let v = expvar-new-int 0 in
-  case expvar-publish reg name (VarInt v) of
+expvar-publish-int reg name = do
+  v <- expvar-new-int 0
+  res <- expvar-publish reg name (VarInt v)
+  case res of
     Err e -> Err e
     Ok _ -> Ok v
 
 -- | Create a zero-initialized floating-point metric and publish it under name.
 expvar-publish-float: forall (r: Region). ExpvarRegistry r -> String -> [Mut r] Result ExpvarError (ExpvarFloat r)
-expvar-publish-float reg name =
-  let v = expvar-new-float 0 in
-  case expvar-publish reg name (VarFloat v) of
+expvar-publish-float reg name = do
+  v <- expvar-new-float 0
+  res <- expvar-publish reg name (VarFloat v)
+  case res of
     Err e -> Err e
     Ok _ -> Ok v
 
 -- | Create an empty string metric and publish it under name.
 expvar-publish-string: forall (r: Region). ExpvarRegistry r -> String -> [Mut r] Result ExpvarError (ExpvarString r)
-expvar-publish-string reg name =
-  let v = expvar-new-string "" in
-  case expvar-publish reg name (VarString v) of
+expvar-publish-string reg name = do
+  v <- expvar-new-string ""
+  res <- expvar-publish reg name (VarString v)
+  case res of
     Err e -> Err e
     Ok _ -> Ok v
 
 -- | Create an empty metric map and publish it under name.
 expvar-publish-map: forall (r: Region). ExpvarRegistry r -> String -> [Mut r] Result ExpvarError (ExpvarMap r)
-expvar-publish-map reg name =
-  let v = expvar-new-map in
-  case expvar-publish reg name (VarMap v) of
+expvar-publish-map reg name = do
+  v <- expvar-new-map
+  res <- expvar-publish reg name (VarMap v)
+  case res of
     Err e -> Err e
     Ok _ -> Ok v
 
@@ -424,9 +434,9 @@ snapshot-list: forall (r: Region). List (String, ExpvarVar r) -> [Mut r] List (S
 snapshot-list xs = case xs of
   Nil -> Nil
   Cons pair rest -> case pair of
-    (k, v) ->
-      let jv = expvar-var-to-json v in
-      let jrest = snapshot-list rest in
+    (k, v) -> do
+      jv <- expvar-var-to-json v
+      jrest <- snapshot-list rest
       Cons (k, jv) jrest
 
 -- | Build a JSON object spine from a sorted list of (name, Json) entries.

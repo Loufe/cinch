@@ -809,18 +809,17 @@ enter-framebuffer st =
       , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
       , rs-needs-redraw = True
       }
-  else
-    let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
-    let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
-    let erase = inline-erase-seq st in
-    let hide = if st.rs-cfg.pc-hide-cursor then cursor-hide else "" in
+  else do
+    let sb = if st.rs-caps.tc-sync-output then sync-output-begin else ""
+    let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
+    let erase = inline-erase-seq st
+    let hide = if st.rs-cfg.pc-hide-cursor then cursor-hide else ""
     let seq = string-concat-all
           [ sb, erase, sgr-reset, alt-screen-enter
           , mouse-enable-seq st.rs-cfg
           , cursor-home, clear-screen, hide, se
           ]
-    in
-    let _u = term-write-str seq in
+    _ <- term-write-str seq
     RuntimeState
       { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = True
       , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -838,11 +837,11 @@ enter-framebuffer st =
 exit-framebuffer: forall r model msg. RuntimeState model msg -> [IO r] RuntimeState model msg
 exit-framebuffer st =
   if not st.rs-alt-screen then st
-  else
-    let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
-    let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
-    let cur = if st.rs-cfg.pc-hide-cursor then cursor-hide else cursor-show in
-    let flushed = format-scroll-lines st.rs-pending-scroll in
+  else do
+    let sb = if st.rs-caps.tc-sync-output then sync-output-begin else ""
+    let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
+    let cur = if st.rs-cfg.pc-hide-cursor then cursor-hide else cursor-show
+    let flushed = format-scroll-lines st.rs-pending-scroll
     let seq = string-concat-all
           [ sb, sgr-reset
           , mouse-disable-seq st.rs-cfg
@@ -850,8 +849,7 @@ exit-framebuffer st =
           , alt-screen-exit
           , flushed, se
           ]
-    in
-    let _u = term-write-str seq in
+    _ <- term-write-str seq
     RuntimeState
       { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = False
       , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -881,12 +879,12 @@ commit-scroll-lines ls st = case ls of
         , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
         , rs-needs-redraw = st.rs-needs-redraw
         }
-    else
-      let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
-      let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
-      let erase = inline-erase-seq st in
-      let payload = format-scroll-lines ls in
-      let _u = term-write-str (string-concat-all [sb, erase, payload, se]) in
+    else do
+      let sb = if st.rs-caps.tc-sync-output then sync-output-begin else ""
+      let se = if st.rs-caps.tc-sync-output then sync-output-end else ""
+      let erase = inline-erase-seq st
+      let payload = format-scroll-lines ls
+      _ <- term-write-str (string-concat-all [sb, erase, payload, se])
       RuntimeState
         { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
         , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -900,17 +898,17 @@ commit-scroll-lines ls st = case ls of
 
 -- Suspend the TUI, hand the foreground TTY to `prog args`, and restore cleanly.
 run-exec-foreground: forall r model msg. String -> List String -> (Int -> msg) -> RuntimeState model msg -> [IO r] RuntimeState model msg
-run-exec-foreground prog args on-done st =
-  let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st in
-  let _leave = term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False)) in
-  let _unraw = term-exit-raw st.rs-raw in
+run-exec-foreground prog args on-done st = do
+  let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st
+  _ <- term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
+  _ <- term-exit-raw st.rs-raw
   -- Release signal watcher before spawning child so vim/less/etc. get normal signals.
-  let _unwatch = term-unwatch-winch st.rs-winch in
-  let code = term-exec-foreground prog args in
-  let new-winch = term-watch-winch in
-  let new-raw = term-enter-raw in
-  let _reenter = term-write-str (term-enter-seq st.rs-cfg st.rs-alt-screen) in
-  let new-sz = term-size in
+  _ <- term-unwatch-winch st.rs-winch
+  code <- term-exec-foreground prog args
+  new-winch <- term-watch-winch
+  new-raw <- term-enter-raw
+  _ <- term-write-str (term-enter-seq st.rs-cfg st.rs-alt-screen)
+  new-sz <- term-size
   RuntimeState
     { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
     , rs-size = new-sz, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -925,16 +923,16 @@ run-exec-foreground prog args on-done st =
 
 -- Cleanly leave the TUI, stop the process (`SIGSTOP`), and restore on `SIGCONT` / `fg`.
 run-suspend-self: forall r model msg. App model msg -> RuntimeState model msg -> [IO r] RuntimeState model msg
-run-suspend-self app st =
-  let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st in
-  let _leave = term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False)) in
-  let _unraw = term-exit-raw st.rs-raw in
-  let _unwatch = term-unwatch-winch st.rs-winch in
-  let _stop = term-suspend-self in
-  let new-winch = term-watch-winch in
-  let new-raw = term-enter-raw in
-  let _reenter = term-write-str (term-enter-seq st.rs-cfg st.rs-alt-screen) in
-  let new-sz = term-size in
+run-suspend-self app st = do
+  let pre-erase = if st.rs-alt-screen then "" else inline-erase-seq st
+  _ <- term-write-str (string-concat pre-erase (term-leave-seq st.rs-cfg st.rs-alt-screen False))
+  _ <- term-exit-raw st.rs-raw
+  _ <- term-unwatch-winch st.rs-winch
+  _ <- term-suspend-self
+  new-winch <- term-watch-winch
+  new-raw <- term-enter-raw
+  _ <- term-write-str (term-enter-seq st.rs-cfg st.rs-alt-screen)
+  new-sz <- term-size
   let st1 = RuntimeState
         { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
         , rs-size = new-sz, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -945,7 +943,7 @@ run-suspend-self app st =
         , rs-caps = st.rs-caps, rs-input = input-parser-new, rs-esc-since = None
         , rs-needs-redraw = True
         }
-  in dispatch-events app [EventResize new-sz.ts-width new-sz.ts-height] st1
+  dispatch-events app [EventResize new-sz.ts-width new-sz.ts-height] st1
 
 -- ------------------------------------------------------------------
 -- Synchronous command executor (`run-program` / `run-program-with`)
@@ -971,14 +969,15 @@ exec-cmd app cmd cur-ms st = case cmd of
       , rs-needs-redraw = st.rs-needs-redraw
       }
   CmdMsg m -> rt-push-msg m st
-  CmdSetTitle title ->
-    let _u = term-write-str (set-window-title title) in st
+  CmdSetTitle title -> do
+    _ <- term-write-str (set-window-title title)
+    st
   CmdEnterAltScreen -> enter-framebuffer st
   CmdExitAltScreen -> exit-framebuffer st
   CmdToggleAltScreen ->
     if st.rs-alt-screen then exit-framebuffer st else enter-framebuffer st
-  CmdClearScreen ->
-    let _u = term-write-str (string-concat cursor-home clear-screen) in
+  CmdClearScreen -> do
+    _ <- term-write-str (string-concat cursor-home clear-screen)
     RuntimeState
       { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
       , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
@@ -991,26 +990,30 @@ exec-cmd app cmd cur-ms st = case cmd of
       }
   CmdPrintln line -> commit-scroll-lines [line] st
   CmdPrintLines ls -> commit-scroll-lines ls st
-  CmdCursorHide ->
-    let _u = term-write-str cursor-hide in st
-  CmdCursorShow ->
-    let _u = term-write-str cursor-show in st
-  CmdCopyClipboard text ->
-    let _u = term-write-str (term-wrap-passthrough st.rs-caps (osc52-copy text)) in st
-  CmdBell ->
-    let _u = term-write-str bell in st
+  CmdCursorHide -> do
+    _ <- term-write-str cursor-hide
+    st
+  CmdCursorShow -> do
+    _ <- term-write-str cursor-show
+    st
+  CmdCopyClipboard text -> do
+    _ <- term-write-str (term-wrap-passthrough st.rs-caps (osc52-copy text))
+    st
+  CmdBell -> do
+    _ <- term-write-str bell
+    st
   CmdSuspend ->
     run-suspend-self app st
   CmdExec prog args on-done ->
     run-exec-foreground prog args on-done st
-  CmdShell prog args on-done ->
-    let res = run-shell-io prog args in
+  CmdShell prog args on-done -> do
+    res <- run-shell-io prog args
     rt-push-msg (on-done res) st
-  CmdReadFile path on-done ->
-    let res = run-read-file-io path in
+  CmdReadFile path on-done -> do
+    res <- run-read-file-io path
     rt-push-msg (on-done res) st
-  CmdRequest tag payload on-done ->
-    let res = default-request-handler tag payload in
+  CmdRequest tag payload on-done -> do
+    res <- default-request-handler tag payload
     rt-push-msg (on-done res) st
 
 #[diverges]
@@ -1032,7 +1035,7 @@ drain-msgs fuel app cur-ms st =
             }
       in
       case app.app-update m st0.rs-model of
-        (next-model, cmd) ->
+        (next-model, cmd) -> do
           let st1 = RuntimeState
                 { rs-model = next-model, rs-quit = st0.rs-quit, rs-alt-screen = st0.rs-alt-screen
                 , rs-size = st0.rs-size, rs-profile = st0.rs-profile, rs-theme = st0.rs-theme
@@ -1043,8 +1046,7 @@ drain-msgs fuel app cur-ms st =
                 , rs-caps = st0.rs-caps, rs-input = st0.rs-input, rs-esc-since = st0.rs-esc-since
                 , rs-needs-redraw = st0.rs-needs-redraw
                 }
-          in
-          let st2 = exec-cmd app cmd cur-ms st1 in
+          st2 <- exec-cmd app cmd cur-ms st1
           drain-msgs (fuel - 1) app cur-ms st2
 
 -- Partition pending ticks into due vs remaining.
@@ -1096,74 +1098,75 @@ render-frame app st =
   let vw = app.app-view st.rs-model in
   case view-unwrap vw of
     (base-vw, cur-opt) ->
-      if st.rs-alt-screen then
-        let buf = view-to-buffer st.rs-size.ts-width st.rs-size.ts-height base-vw in
-        let diff = buf-diff-ansi-caps st.rs-profile st.rs-theme st.rs-caps.tc-sync-output st.rs-caps.tc-hyperlinks st.rs-caps.tc-styled-underline st.rs-prev-buf buf in
-        let cur-seq = render-cursor-seq st.rs-cfg.pc-hide-cursor cur-opt in
-        let _u = term-write-str (string-concat diff cur-seq) in
-        RuntimeState
-          { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
-          , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
-          , rs-prev-buf = Some buf, rs-inline-lines = st.rs-inline-lines
-          , rs-inline-cursor-row = st.rs-inline-cursor-row, rs-pending-scroll = st.rs-pending-scroll
-          , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
-          , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
-          , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
-          , rs-needs-redraw = False
-          }
-      else
-        let rendered = case base-vw of
-              ViewText s -> s
-              ViewCanvas draw ->
-                let b = draw (rect-new 0 0 st.rs-size.ts-width st.rs-size.ts-height) (buf-new st.rs-size.ts-width st.rs-size.ts-height) in
-                buf-to-ansi-with st.rs-profile st.rs-theme b
-              ViewWithCursor _ _ -> ""
-        in
-        let lines = split-lines rendered in
-        let n-lines = list-length lines in
-        let total-rows = lines-visual-rows st.rs-size.ts-width lines in
-        let bottom-row = saturating-sub total-rows 1 in
-        let max-vis = if st.rs-size.ts-height > 0 then saturating-sub st.rs-size.ts-height 1 else bottom-row in
-        let erase = inline-erase-seq st in
-        let body = string-join lines "\u{d}\n" in
-        let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
-        let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
-        case cur-opt of
-          None ->
-            let hide-seq = if st.rs-cfg.pc-hide-cursor then cursor-hide else "" in
-            let frame = string-concat-all [sb, erase, body, sgr-reset, hide-seq, se] in
-            let _u = term-write-str frame in
-            let cur-row = if bottom-row > max-vis then max-vis else bottom-row in
-            RuntimeState
-              { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
-              , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
-              , rs-prev-buf = None, rs-inline-lines = total-rows
-              , rs-inline-cursor-row = cur-row, rs-pending-scroll = st.rs-pending-scroll
-              , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
-              , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
-              , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
-              , rs-needs-redraw = False
-              }
-          Some cs ->
-            let last-logical = saturating-sub n-lines 1 in
-            let target-logical = if cs.cs-y > last-logical then last-logical else cs.cs-y in
-            let raw-vrow = logical-to-visual-row st.rs-size.ts-width lines target-logical in
-            let clamped-vrow = if raw-vrow > bottom-row then bottom-row else raw-vrow in
-            let up-n = saturating-sub bottom-row clamped-vrow in
-            let cur-move = string-concat-all [cursor-up up-n, "\u{d}", cursor-forward cs.cs-x, cursor-shape cs.cs-shape, cursor-show] in
-            let frame = string-concat-all [sb, erase, body, sgr-reset, cur-move, se] in
-            let _u = term-write-str frame in
-            let cur-row = if clamped-vrow > max-vis then max-vis else clamped-vrow in
-            RuntimeState
-              { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
-              , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
-              , rs-prev-buf = None, rs-inline-lines = total-rows
-              , rs-inline-cursor-row = cur-row, rs-pending-scroll = st.rs-pending-scroll
-              , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
-              , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
-              , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
-              , rs-needs-redraw = False
-              }
+      case st.rs-alt-screen of
+        True -> do
+          let buf = view-to-buffer st.rs-size.ts-width st.rs-size.ts-height base-vw
+          let diff = buf-diff-ansi-caps st.rs-profile st.rs-theme st.rs-caps.tc-sync-output st.rs-caps.tc-hyperlinks st.rs-caps.tc-styled-underline st.rs-prev-buf buf
+          let cur-seq = render-cursor-seq st.rs-cfg.pc-hide-cursor cur-opt
+          _ <- term-write-str (string-concat diff cur-seq)
+          RuntimeState
+            { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
+            , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
+            , rs-prev-buf = Some buf, rs-inline-lines = st.rs-inline-lines
+            , rs-inline-cursor-row = st.rs-inline-cursor-row, rs-pending-scroll = st.rs-pending-scroll
+            , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
+            , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
+            , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
+            , rs-needs-redraw = False
+            }
+        False ->
+          let rendered = case base-vw of
+                ViewText s -> s
+                ViewCanvas draw ->
+                  let b = draw (rect-new 0 0 st.rs-size.ts-width st.rs-size.ts-height) (buf-new st.rs-size.ts-width st.rs-size.ts-height) in
+                  buf-to-ansi-with st.rs-profile st.rs-theme b
+                ViewWithCursor _ _ -> ""
+          in
+          let lines = split-lines rendered in
+          let n-lines = list-length lines in
+          let total-rows = lines-visual-rows st.rs-size.ts-width lines in
+          let bottom-row = saturating-sub total-rows 1 in
+          let max-vis = if st.rs-size.ts-height > 0 then saturating-sub st.rs-size.ts-height 1 else bottom-row in
+          let erase = inline-erase-seq st in
+          let body = string-join lines "\u{d}\n" in
+          let sb = if st.rs-caps.tc-sync-output then sync-output-begin else "" in
+          let se = if st.rs-caps.tc-sync-output then sync-output-end else "" in
+          case cur-opt of
+            None -> do
+              let hide-seq = if st.rs-cfg.pc-hide-cursor then cursor-hide else ""
+              let frame = string-concat-all [sb, erase, body, sgr-reset, hide-seq, se]
+              _ <- term-write-str frame
+              let cur-row = if bottom-row > max-vis then max-vis else bottom-row
+              RuntimeState
+                { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
+                , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
+                , rs-prev-buf = None, rs-inline-lines = total-rows
+                , rs-inline-cursor-row = cur-row, rs-pending-scroll = st.rs-pending-scroll
+                , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
+                , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
+                , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
+                , rs-needs-redraw = False
+                }
+            Some cs -> do
+              let last-logical = saturating-sub n-lines 1
+              let target-logical = if cs.cs-y > last-logical then last-logical else cs.cs-y
+              let raw-vrow = logical-to-visual-row st.rs-size.ts-width lines target-logical
+              let clamped-vrow = if raw-vrow > bottom-row then bottom-row else raw-vrow
+              let up-n = saturating-sub bottom-row clamped-vrow
+              let cur-move = string-concat-all [cursor-up up-n, "\u{d}", cursor-forward cs.cs-x, cursor-shape cs.cs-shape, cursor-show]
+              let frame = string-concat-all [sb, erase, body, sgr-reset, cur-move, se]
+              _ <- term-write-str frame
+              let cur-row = if clamped-vrow > max-vis then max-vis else clamped-vrow
+              RuntimeState
+                { rs-model = st.rs-model, rs-quit = st.rs-quit, rs-alt-screen = st.rs-alt-screen
+                , rs-size = st.rs-size, rs-profile = st.rs-profile, rs-theme = st.rs-theme
+                , rs-prev-buf = None, rs-inline-lines = total-rows
+                , rs-inline-cursor-row = cur-row, rs-pending-scroll = st.rs-pending-scroll
+                , rs-ticks = st.rs-ticks, rs-queued-msgs = st.rs-queued-msgs
+                , rs-raw = st.rs-raw, rs-winch = st.rs-winch, rs-cfg = st.rs-cfg
+                , rs-caps = st.rs-caps, rs-input = st.rs-input, rs-esc-since = st.rs-esc-since
+                , rs-needs-redraw = False
+                }
 
 resolve-startup-theme: forall r. ProgramConfig -> [IO r] ColorTheme
 resolve-startup-theme cfg =
@@ -1190,48 +1193,45 @@ resolve-esc-timeout t1 prev-since raw-evs p1 =
 -- Shared streaming input + signal + resize step for both sync and async event loops.
 -- Returns `(should-continue, now-ms, updated-state)`.
 poll-stream-step: forall r model msg. Nat -> App model msg -> RuntimeState model msg -> [IO r] (Bool, Nat, RuntimeState model msg)
-poll-stream-step frame-ms app st =
-  let t0 = now-ms in
-  let wait-ms = effective-wait-ms t0 frame-ms st in
+poll-stream-step frame-ms app st = do
+  t0 <- now-ms
+  let wait-ms = effective-wait-ms t0 frame-ms st
   case term-wait-stream st.rs-winch st.rs-input wait-ms of
-    (sig, ev-opt, p1) ->
-      let t1 = now-ms in
+    (sig, ev-opt, p1) -> do
+      t1 <- now-ms
       case sig of
         SigTerminate -> (False, t1, rt-set-quit True st)
-        SigSuspend ->
-          let st-resumed = run-suspend-self app (rt-set-input p1 st.rs-esc-since st) in
-          (True, now-ms, st-resumed)
+        SigSuspend -> do
+          st-resumed <- run-suspend-self app (rt-set-input p1 st.rs-esc-since st)
+          t-resumed <- now-ms
+          (True, t-resumed, st-resumed)
         _ ->
           let sig-resized = case sig of SigWinch -> True; SigContinue -> True; _ -> False in
           case ev-opt of
             None -> (False, t1, rt-set-quit True (rt-set-input p1 None st))
             Some raw-evs ->
               case resolve-esc-timeout t1 st.rs-esc-since raw-evs p1 of
-                (evs, p2, next-esc) ->
-                  let st-inp = rt-set-input p2 next-esc st in
-                  let cur-sz = term-size in
-                  let size-changed = not (cur-sz.ts-width == st-inp.rs-size.ts-width && cur-sz.ts-height == st-inp.rs-size.ts-height) in
-                  let resized = sig-resized || size-changed in
-                  let all-evs = if resized then Cons (EventResize cur-sz.ts-width cur-sz.ts-height) evs else evs in
-                  let st-sz =
-                        if resized then
-                          let _erase = if not st-inp.rs-alt-screen && st-inp.rs-inline-lines > 0
-                                       then term-write-str (inline-erase-seq st-inp)
-                                       else ()
-                          in
-                          RuntimeState
-                            { rs-model = st-inp.rs-model, rs-quit = st-inp.rs-quit, rs-alt-screen = st-inp.rs-alt-screen
-                            , rs-size = cur-sz, rs-profile = st-inp.rs-profile, rs-theme = st-inp.rs-theme
-                            , rs-prev-buf = None, rs-inline-lines = 0
-                            , rs-inline-cursor-row = 0, rs-pending-scroll = st-inp.rs-pending-scroll
-                            , rs-ticks = st-inp.rs-ticks, rs-queued-msgs = st-inp.rs-queued-msgs
-                            , rs-raw = st-inp.rs-raw, rs-winch = st-inp.rs-winch, rs-cfg = st-inp.rs-cfg
-                            , rs-caps = st-inp.rs-caps, rs-input = st-inp.rs-input, rs-esc-since = st-inp.rs-esc-since
-                            , rs-needs-redraw = True
-                            }
-                        else st-inp
-                  in
-                  let st-ev = dispatch-events app all-evs st-sz in
+                (evs, p2, next-esc) -> do
+                  let st-inp = rt-set-input p2 next-esc st
+                  cur-sz <- term-size
+                  let size-changed = not (cur-sz.ts-width == st-inp.rs-size.ts-width && cur-sz.ts-height == st-inp.rs-size.ts-height)
+                  let resized = sig-resized || size-changed
+                  let all-evs = if resized then Cons (EventResize cur-sz.ts-width cur-sz.ts-height) evs else evs
+                  st-sz <- case resized of
+                    False -> st-inp
+                    True -> do
+                      _ <- if not st-inp.rs-alt-screen && st-inp.rs-inline-lines > 0 then term-write-str (inline-erase-seq st-inp) else ()
+                      RuntimeState
+                        { rs-model = st-inp.rs-model, rs-quit = st-inp.rs-quit, rs-alt-screen = st-inp.rs-alt-screen
+                        , rs-size = cur-sz, rs-profile = st-inp.rs-profile, rs-theme = st-inp.rs-theme
+                        , rs-prev-buf = None, rs-inline-lines = 0
+                        , rs-inline-cursor-row = 0, rs-pending-scroll = st-inp.rs-pending-scroll
+                        , rs-ticks = st-inp.rs-ticks, rs-queued-msgs = st-inp.rs-queued-msgs
+                        , rs-raw = st-inp.rs-raw, rs-winch = st-inp.rs-winch, rs-cfg = st-inp.rs-cfg
+                        , rs-caps = st-inp.rs-caps, rs-input = st-inp.rs-input, rs-esc-since = st-inp.rs-esc-since
+                        , rs-needs-redraw = True
+                        }
+                  st-ev <- dispatch-events app all-evs st-sz
                   (True, t1, st-ev)
 
 -- Main synchronous event loop with streaming input, 30ms ESC disambiguation, and instant OS signals.
@@ -1244,7 +1244,7 @@ event-loop frame-ms app st =
       (False, _t1, st-end) -> st-end
       (True, t1, st-ev) ->
         case split-due-ticks t1 st-ev.rs-ticks Nil Nil of
-          (due-msgs, rem-ticks) ->
+          (due-msgs, rem-ticks) -> do
             let st-tick = RuntimeState
                   { rs-model = st-ev.rs-model, rs-quit = st-ev.rs-quit, rs-alt-screen = st-ev.rs-alt-screen
                   , rs-size = st-ev.rs-size, rs-profile = st-ev.rs-profile, rs-theme = st-ev.rs-theme
@@ -1255,28 +1255,26 @@ event-loop frame-ms app st =
                   , rs-caps = st-ev.rs-caps, rs-input = st-ev.rs-input, rs-esc-since = st-ev.rs-esc-since
                   , rs-needs-redraw = st-ev.rs-needs-redraw || not (is-empty due-msgs)
                   }
-            in
-            let st-upd = drain-msgs 64 app t1 st-tick in
-            let st-ren = if st-upd.rs-needs-redraw && not st-upd.rs-quit then render-frame app st-upd else st-upd in
+            st-upd <- drain-msgs 64 app t1 st-tick
+            st-ren <- if st-upd.rs-needs-redraw && not st-upd.rs-quit then render-frame app st-upd else st-upd
             event-loop frame-ms app st-ren
 
 -- | Run a Bubble Tea / Ratatui app with custom `ProgramConfig`, returning the final model.
 run-program-with: forall r model msg. ProgramConfig -> App model msg -> [IO r] model
-run-program-with cfg app =
-  let caps = if cfg.pc-probe-caps then term-probe-capabilities else term-detect-capabilities in
-  let eff-cfg = if cfg.pc-auto-caps then config-from-capabilities caps cfg else cfg in
-  let theme = if eff-cfg.pc-probe-caps then caps.tc-theme else resolve-startup-theme eff-cfg in
-  let winch = term-watch-winch in
-  let raw = term-enter-raw in
+run-program-with cfg app = do
+  caps <- if cfg.pc-probe-caps then term-probe-capabilities else term-detect-capabilities
+  let eff-cfg = if cfg.pc-auto-caps then config-from-capabilities caps cfg else cfg
+  theme <- if eff-cfg.pc-probe-caps then caps.tc-theme else resolve-startup-theme eff-cfg
+  winch <- term-watch-winch
+  raw <- term-enter-raw
   let prof = case eff-cfg.pc-profile of
         Some p -> p
         None -> caps.tc-profile
-  in
-  let sz = term-size in
-  let _u0 = term-write-str (term-enter-seq eff-cfg eff-cfg.pc-alt-screen) in
-  let t0 = now-ms in
+  sz <- term-size
+  _ <- term-write-str (term-enter-seq eff-cfg eff-cfg.pc-alt-screen)
+  t0 <- now-ms
   case app.app-init of
-    (init-model, init-cmd) ->
+    (init-model, init-cmd) -> do
       let st0 = RuntimeState
             { rs-model = init-model
             , rs-quit = False
@@ -1298,17 +1296,16 @@ run-program-with cfg app =
             , rs-esc-since = None
             , rs-needs-redraw = True
             }
-      in
-      let st1 = exec-cmd app init-cmd t0 st0 in
-      let st2 = dispatch-events app [EventResize sz.ts-width sz.ts-height] st1 in
-      let st3 = drain-msgs 64 app t0 st2 in
-      let st4 = if st3.rs-quit then st3 else render-frame app st3 in
-      let fps = if eff-cfg.pc-fps == 0 then 60 else eff-cfg.pc-fps in
-      let frame-ms = case checked-div 1000 fps of Some v -> if v == 0 then 1 else v; None -> 16 in
-      let final-st = event-loop frame-ms app st4 in
-      let _u1 = term-teardown-final eff-cfg final-st in
-      let _u2 = term-exit-raw final-st.rs-raw in
-      let _u3 = term-unwatch-winch final-st.rs-winch in
+      st1 <- exec-cmd app init-cmd t0 st0
+      st2 <- dispatch-events app [EventResize sz.ts-width sz.ts-height] st1
+      st3 <- drain-msgs 64 app t0 st2
+      st4 <- if st3.rs-quit then st3 else render-frame app st3
+      let fps = if eff-cfg.pc-fps == 0 then 60 else eff-cfg.pc-fps
+      let frame-ms = case checked-div 1000 fps of Some v -> if v == 0 then 1 else v; None -> 16
+      final-st <- event-loop frame-ms app st4
+      _ <- term-teardown-final eff-cfg final-st
+      _ <- term-exit-raw final-st.rs-raw
+      _ <- term-unwatch-winch final-st.rs-winch
       final-st.rs-model
 
 -- | Run a Bubble Tea / Ratatui app with default fullscreen settings.
@@ -1353,13 +1350,13 @@ async-io-worker: forall r. TQueue BgTask
 async-io-worker io-q reply-q =
   case atomically (tqueue-read io-q) of
     BgStop -> ()
-    BgShell jid prog args ->
-      let res = run-shell-io prog args in
-      let _w = atomically (tqueue-write reply-q (BgShellDone jid res)) in
+    BgShell jid prog args -> do
+      res <- run-shell-io prog args
+      _ <- atomically (tqueue-write reply-q (BgShellDone jid res))
       async-io-worker io-q reply-q
-    BgReadFile jid path ->
-      let res = run-read-file-io path in
-      let _w = atomically (tqueue-write reply-q (BgReadFileDone jid res)) in
+    BgReadFile jid path -> do
+      res <- run-read-file-io path
+      _ <- atomically (tqueue-write reply-q (BgReadFileDone jid res))
       async-io-worker io-q reply-q
 
 #[diverges]
@@ -1370,9 +1367,9 @@ async-req-worker: forall r. (String -> String -> [IO r] Result String String)
 async-req-worker req-handler req-q reply-q =
   case atomically (tqueue-read req-q) of
     BgReqStop -> ()
-    BgRequest jid tag payload ->
-      let res = req-handler tag payload in
-      let _w = atomically (tqueue-write reply-q (BgReqDone jid res)) in
+    BgRequest jid tag payload -> do
+      res <- req-handler tag payload
+      _ <- atomically (tqueue-write reply-q (BgReqDone jid res))
       async-req-worker req-handler req-q reply-q
 
 cb-id: forall msg. PendingCallback msg -> Nat
@@ -1407,32 +1404,32 @@ exec-cmd-async: forall r model msg. App model msg -> TQueue BgTask -> TQueue BgR
 exec-cmd-async app io-q req-q cmd cur-ms ast = case cmd of
   CmdBatch a b -> exec-cmd-async app io-q req-q b cur-ms (exec-cmd-async app io-q req-q a cur-ms ast)
   CmdSequence a b -> exec-cmd-async app io-q req-q b cur-ms (exec-cmd-async app io-q req-q a cur-ms ast)
-  CmdShell prog args on-done ->
-    let jid = ast.ars-next-id in
-    let _w = atomically (tqueue-write io-q (BgShell jid prog args)) in
+  CmdShell prog args on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (tqueue-write io-q (BgShell jid prog args))
     AsyncRuntimeState
       { ars-rt = ast.ars-rt
       , ars-next-id = jid + 1
       , ars-callbacks = Cons (CbShell jid on-done) ast.ars-callbacks
       }
-  CmdReadFile path on-done ->
-    let jid = ast.ars-next-id in
-    let _w = atomically (tqueue-write io-q (BgReadFile jid path)) in
+  CmdReadFile path on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (tqueue-write io-q (BgReadFile jid path))
     AsyncRuntimeState
       { ars-rt = ast.ars-rt
       , ars-next-id = jid + 1
       , ars-callbacks = Cons (CbReadFile jid on-done) ast.ars-callbacks
       }
-  CmdRequest tag payload on-done ->
-    let jid = ast.ars-next-id in
-    let _w = atomically (tqueue-write req-q (BgRequest jid tag payload)) in
+  CmdRequest tag payload on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (tqueue-write req-q (BgRequest jid tag payload))
     AsyncRuntimeState
       { ars-rt = ast.ars-rt
       , ars-next-id = jid + 1
       , ars-callbacks = Cons (CbRequest jid on-done) ast.ars-callbacks
       }
-  _ ->
-    let rt1 = exec-cmd app cmd cur-ms ast.ars-rt in
+  _ -> do
+    rt1 <- exec-cmd app cmd cur-ms ast.ars-rt
     AsyncRuntimeState { ars-rt = rt1, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
 
 #[diverges]
@@ -1455,7 +1452,7 @@ drain-msgs-async io-q req-q fuel app cur-ms ast =
             }
       in
       case app.app-update m st0.rs-model of
-        (next-model, cmd) ->
+        (next-model, cmd) -> do
           let st1 = RuntimeState
                 { rs-model = next-model, rs-quit = st0.rs-quit, rs-alt-screen = st0.rs-alt-screen
                 , rs-size = st0.rs-size, rs-profile = st0.rs-profile, rs-theme = st0.rs-theme
@@ -1466,9 +1463,8 @@ drain-msgs-async io-q req-q fuel app cur-ms ast =
                 , rs-caps = st0.rs-caps, rs-input = st0.rs-input, rs-esc-since = st0.rs-esc-since
                 , rs-needs-redraw = st0.rs-needs-redraw
                 }
-          in
-          let ast1 = AsyncRuntimeState { ars-rt = st1, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks } in
-          let ast2 = exec-cmd-async app io-q req-q cmd cur-ms ast1 in
+          let ast1 = AsyncRuntimeState { ars-rt = st1, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
+          ast2 <- exec-cmd-async app io-q req-q cmd cur-ms ast1
           drain-msgs-async io-q req-q (fuel - 1) app cur-ms ast2
 
 #[diverges]
@@ -1480,13 +1476,13 @@ event-loop-async io-q req-q reply-q frame-ms app ast =
     case poll-stream-step frame-ms app st of
       (False, _t1, st-end) ->
         AsyncRuntimeState { ars-rt = st-end, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
-      (True, t1, st-ev) ->
-        let raw-replies = atomically (tqueue-flush reply-q) in
+      (True, t1, st-ev) -> do
+        raw-replies <- atomically (tqueue-flush reply-q)
         case resolve-bg-replies raw-replies ast.ars-callbacks Nil of
           (bg-msgs, rem-cbs) ->
             case split-due-ticks t1 st-ev.rs-ticks Nil Nil of
-              (due-msgs, rem-ticks) ->
-                let incoming = append-list bg-msgs due-msgs in
+              (due-msgs, rem-ticks) -> do
+                let incoming = append-list bg-msgs due-msgs
                 let st-tick = RuntimeState
                       { rs-model = st-ev.rs-model, rs-quit = st-ev.rs-quit, rs-alt-screen = st-ev.rs-alt-screen
                       , rs-size = st-ev.rs-size, rs-profile = st-ev.rs-profile, rs-theme = st-ev.rs-theme
@@ -1497,71 +1493,67 @@ event-loop-async io-q req-q reply-q frame-ms app ast =
                       , rs-caps = st-ev.rs-caps, rs-input = st-ev.rs-input, rs-esc-since = st-ev.rs-esc-since
                       , rs-needs-redraw = st-ev.rs-needs-redraw || not (is-empty incoming)
                       }
-                in
-                let ast-tick = AsyncRuntimeState { ars-rt = st-tick, ars-next-id = ast.ars-next-id, ars-callbacks = rem-cbs } in
-                let ast-upd = drain-msgs-async io-q req-q 64 app t1 ast-tick in
-                let rt-ren = if ast-upd.ars-rt.rs-needs-redraw && not ast-upd.ars-rt.rs-quit then render-frame app ast-upd.ars-rt else ast-upd.ars-rt in
-                let ast-ren = AsyncRuntimeState { ars-rt = rt-ren, ars-next-id = ast-upd.ars-next-id, ars-callbacks = ast-upd.ars-callbacks } in
+                let ast-tick = AsyncRuntimeState { ars-rt = st-tick, ars-next-id = ast.ars-next-id, ars-callbacks = rem-cbs }
+                ast-upd <- drain-msgs-async io-q req-q 64 app t1 ast-tick
+                rt-ren <- if ast-upd.ars-rt.rs-needs-redraw && not ast-upd.ars-rt.rs-quit then render-frame app ast-upd.ars-rt else ast-upd.ars-rt
+                let ast-ren = AsyncRuntimeState { ars-rt = rt-ren, ars-next-id = ast-upd.ars-next-id, ars-callbacks = ast-upd.ars-callbacks }
                 event-loop-async io-q req-q reply-q frame-ms app ast-ren
 
 run-ui-loop-async: forall r model msg. TQueue BgTask -> TQueue BgReqTask -> TQueue BgReply -> ProgramConfig -> App model msg -> [IO r, STM] model
-run-ui-loop-async io-q req-q reply-q cfg app =
-  let caps = if cfg.pc-probe-caps then term-probe-capabilities else term-detect-capabilities in
-  let eff-cfg = if cfg.pc-auto-caps then config-from-capabilities caps cfg else cfg in
-  let theme = if eff-cfg.pc-probe-caps then caps.tc-theme else resolve-startup-theme eff-cfg in
-  let winch = term-watch-winch in
-  let raw = term-enter-raw in
+run-ui-loop-async io-q req-q reply-q cfg app = do
+  caps <- if cfg.pc-probe-caps then term-probe-capabilities else term-detect-capabilities
+  let eff-cfg = if cfg.pc-auto-caps then config-from-capabilities caps cfg else cfg
+  theme <- if eff-cfg.pc-probe-caps then caps.tc-theme else resolve-startup-theme eff-cfg
+  winch <- term-watch-winch
+  raw <- term-enter-raw
   let prof = case eff-cfg.pc-profile of
         Some p -> p
         None -> caps.tc-profile
-  in
-  let sz = term-size in
-  let _u0 = term-write-str (term-enter-seq eff-cfg eff-cfg.pc-alt-screen) in
-  let t0 = now-ms in
-  let final-ast = case app.app-init of
-        (init-model, init-cmd) ->
-          let st0 = RuntimeState
-                { rs-model = init-model
-                , rs-quit = False
-                , rs-alt-screen = eff-cfg.pc-alt-screen
-                , rs-size = sz
-                , rs-profile = prof
-                , rs-theme = theme
-                , rs-prev-buf = None
-                , rs-inline-lines = 0
-                , rs-inline-cursor-row = 0
-                , rs-pending-scroll = Nil
-                , rs-ticks = Nil
-                , rs-queued-msgs = Nil
-                , rs-raw = raw
-                , rs-winch = winch
-                , rs-cfg = eff-cfg
-                , rs-caps = caps
-                , rs-input = input-parser-new
-                , rs-esc-since = None
-                , rs-needs-redraw = True
-                }
-          in
-          let ast0 = AsyncRuntimeState { ars-rt = st0, ars-next-id = 1, ars-callbacks = Nil } in
-          let ast1 = exec-cmd-async app io-q req-q init-cmd t0 ast0 in
-          let rt2 = dispatch-events app [EventResize sz.ts-width sz.ts-height] ast1.ars-rt in
-          let ast2 = AsyncRuntimeState { ars-rt = rt2, ars-next-id = ast1.ars-next-id, ars-callbacks = ast1.ars-callbacks } in
-          let ast3 = drain-msgs-async io-q req-q 64 app t0 ast2 in
-          let rt4 = if ast3.ars-rt.rs-quit then ast3.ars-rt else render-frame app ast3.ars-rt in
-          let ast4 = AsyncRuntimeState { ars-rt = rt4, ars-next-id = ast3.ars-next-id, ars-callbacks = ast3.ars-callbacks } in
-          let fps = if eff-cfg.pc-fps == 0 then 60 else eff-cfg.pc-fps in
-          let frame-ms = case checked-div 1000 fps of Some v -> if v == 0 then 1 else v; None -> 16 in
-          event-loop-async io-q req-q reply-q frame-ms app ast4
-  in
-  let final-st = final-ast.ars-rt in
-  let _u1 = term-teardown-final eff-cfg final-st in
-  let _u2 = term-exit-raw final-st.rs-raw in
-  let _u3 = term-unwatch-winch final-st.rs-winch in
-  let _stop = atomically (stm-then (tqueue-write io-q BgStop)
-                (stm-then (tqueue-write io-q BgStop)
-                  (stm-then (tqueue-write io-q BgStop)
-                    (stm-then (tqueue-write io-q BgStop)
-                      (tqueue-write req-q BgReqStop))))) in
+  sz <- term-size
+  _ <- term-write-str (term-enter-seq eff-cfg eff-cfg.pc-alt-screen)
+  t0 <- now-ms
+  final-ast <- case app.app-init of
+    (init-model, init-cmd) -> do
+      let st0 = RuntimeState
+            { rs-model = init-model
+            , rs-quit = False
+            , rs-alt-screen = eff-cfg.pc-alt-screen
+            , rs-size = sz
+            , rs-profile = prof
+            , rs-theme = theme
+            , rs-prev-buf = None
+            , rs-inline-lines = 0
+            , rs-inline-cursor-row = 0
+            , rs-pending-scroll = Nil
+            , rs-ticks = Nil
+            , rs-queued-msgs = Nil
+            , rs-raw = raw
+            , rs-winch = winch
+            , rs-cfg = eff-cfg
+            , rs-caps = caps
+            , rs-input = input-parser-new
+            , rs-esc-since = None
+            , rs-needs-redraw = True
+            }
+      let ast0 = AsyncRuntimeState { ars-rt = st0, ars-next-id = 1, ars-callbacks = Nil }
+      ast1 <- exec-cmd-async app io-q req-q init-cmd t0 ast0
+      rt2 <- dispatch-events app [EventResize sz.ts-width sz.ts-height] ast1.ars-rt
+      let ast2 = AsyncRuntimeState { ars-rt = rt2, ars-next-id = ast1.ars-next-id, ars-callbacks = ast1.ars-callbacks }
+      ast3 <- drain-msgs-async io-q req-q 64 app t0 ast2
+      rt4 <- if ast3.ars-rt.rs-quit then ast3.ars-rt else render-frame app ast3.ars-rt
+      let ast4 = AsyncRuntimeState { ars-rt = rt4, ars-next-id = ast3.ars-next-id, ars-callbacks = ast3.ars-callbacks }
+      let fps = if eff-cfg.pc-fps == 0 then 60 else eff-cfg.pc-fps
+      let frame-ms = case checked-div 1000 fps of Some v -> if v == 0 then 1 else v; None -> 16
+      event-loop-async io-q req-q reply-q frame-ms app ast4
+  let final-st = final-ast.ars-rt
+  _ <- term-teardown-final eff-cfg final-st
+  _ <- term-exit-raw final-st.rs-raw
+  _ <- term-unwatch-winch final-st.rs-winch
+  _ <- atomically (stm-then (tqueue-write io-q BgStop)
+         (stm-then (tqueue-write io-q BgStop)
+           (stm-then (tqueue-write io-q BgStop)
+             (stm-then (tqueue-write io-q BgStop)
+               (tqueue-write req-q BgReqStop)))))
   final-st.rs-model
 
 -- | Run a Bubble Tea / Ratatui app with a structured-concurrency background
@@ -1571,20 +1563,19 @@ run-program-async-with-handler: forall r model msg. ProgramConfig
   -> (String -> String -> [IO r] Result String String) %1
   -> App model msg
   -> [Async r, Cancel r, IO r, STM] model
-run-program-async-with-handler cfg req-handler app =
-  let io-q = (tqueue-new-io: TQueue BgTask) in
-  let req-q = (tqueue-new-io: TQueue BgReqTask) in
-  let reply-q = (tqueue-new-io: TQueue BgReply) in
-  let res = withScope $ \s -> do
-        w1 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
-        w2 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
-        w3 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
-        w4 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
-        wr <- spawn s (\() -> (Ok (async-req-worker req-handler req-q reply-q): Result Unit Unit))
-        final-model <- run-ui-loop-async io-q req-q reply-q cfg app
-        case joinAllOrCancel s w1 w2 w3 w4 wr of
-          _ -> (Ok final-model: Result Unit model)
-  in
+run-program-async-with-handler cfg req-handler app = do
+  io-q <- (tqueue-new-io: TQueue BgTask)
+  req-q <- (tqueue-new-io: TQueue BgReqTask)
+  reply-q <- (tqueue-new-io: TQueue BgReply)
+  res <- withScope $ \s -> do
+    w1 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w2 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w3 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w4 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    wr <- spawn s (\() -> (Ok (async-req-worker req-handler req-q reply-q): Result Unit Unit))
+    final-model <- run-ui-loop-async io-q req-q reply-q cfg app
+    case joinAllOrCancel s w1 w2 w3 w4 wr of
+      _ -> (Ok final-model: Result Unit model)
   case res of
     Ok m -> m
     Err _ -> case app.app-init of (m0, _) -> m0

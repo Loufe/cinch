@@ -159,9 +159,9 @@ data DmaSlice = {
 init-free-stack: I64 -> U32 -> U32 -> [MVar] Unit
 init-free-stack hdr count i =
   if ge-u32 i count then ()
-  else
-    let bid = wrapping-sub-u32 (wrapping-sub-u32 count 1) i in
-    let _ = raw-store-u32 (stack-slot-addr hdr i) bid in
+  else do
+    let bid = wrapping-sub-u32 (wrapping-sub-u32 count 1) i
+    _ <- raw-store-u32 (stack-slot-addr hdr i) bid
     init-free-stack hdr count (wrapping-add-u32 i 1)
 
 -- | Allocate a contiguous 4096-byte-aligned DMA buffer pool of `count` buffers,
@@ -177,43 +177,46 @@ dma-pool-new buf-size count =
       Some data-bytes ->
         if eq-u64 data-bytes 0 then None
         else if gt-u64 data-bytes max-i64-u64 then None
-        else
-          let hdr-bytes = wrapping-add-u64 64 (wrapping-mul-u64 (u32-to-u64 count) 4) in
-          let hdr-u64 = engine-dma-alloc hdr-bytes dma-page-align in
-          if eq-u64 hdr-u64 0 then None
-          else
-            let data-u64 = engine-dma-alloc data-bytes dma-page-align in
-            if eq-u64 data-u64 0 then
-              let _ = engine-dma-free hdr-u64 hdr-bytes in
-              None
-            else
-              let hdr = wrapping-u64-to-i64 hdr-u64 in
-              let data-addr = wrapping-u64-to-i64 data-u64 in
-              let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-count) count in
-              let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-buf-size) buf-size in
-              let _ = raw-store-u64 (wrapping-add-i64 hdr hdr-off-data-bytes) data-bytes in
-              let _ = raw-store-u64 (wrapping-add-i64 hdr hdr-off-hdr-bytes) hdr-bytes in
-              let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) count in
-              let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-destroyed) 0 in
-              let _ = init-free-stack hdr count 0 in
-              Some (MkDmaPool hdr data-addr)
+        else do
+          let hdr-bytes = wrapping-add-u64 64 (wrapping-mul-u64 (u32-to-u64 count) 4)
+          hdr-u64 <- engine-dma-alloc hdr-bytes dma-page-align
+          case eq-u64 hdr-u64 0 of
+            True -> None
+            False -> do
+              data-u64 <- engine-dma-alloc data-bytes dma-page-align
+              case eq-u64 data-u64 0 of
+                True -> do
+                  _ <- engine-dma-free hdr-u64 hdr-bytes
+                  None
+                False -> do
+                  let hdr = wrapping-u64-to-i64 hdr-u64
+                  let data-addr = wrapping-u64-to-i64 data-u64
+                  _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-count) count
+                  _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-buf-size) buf-size
+                  _ <- raw-store-u64 (wrapping-add-i64 hdr hdr-off-data-bytes) data-bytes
+                  _ <- raw-store-u64 (wrapping-add-i64 hdr hdr-off-hdr-bytes) hdr-bytes
+                  _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) count
+                  _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-destroyed) 0
+                  _ <- init-free-stack hdr count 0
+                  Some (MkDmaPool hdr data-addr)
 
 -- | Unmap both the DMA buffer data slab and header/free-stack slab.
 dma-pool-destroy: DmaPool -> [IO, MVar] Unit
 dma-pool-destroy pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then ()
-  else
-    let destroyed = raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed) in
-    if ne-u32 destroyed 0 then ()
-    else
-      let data-bytes = raw-load-u64 (wrapping-add-i64 hdr hdr-off-data-bytes) in
-      let hdr-bytes = raw-load-u64 (wrapping-add-i64 hdr hdr-off-hdr-bytes) in
-      let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-destroyed) 1 in
-      let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) 0 in
-      let _ = engine-dma-free (wrapping-i64-to-u64 (pool-data-addr pool)) data-bytes in
-      let _ = engine-dma-free (wrapping-i64-to-u64 hdr) hdr-bytes in
-      ()
+  else do
+    destroyed <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed)
+    case ne-u32 destroyed 0 of
+      True -> ()
+      False -> do
+        data-bytes <- raw-load-u64 (wrapping-add-i64 hdr hdr-off-data-bytes)
+        hdr-bytes <- raw-load-u64 (wrapping-add-i64 hdr hdr-off-hdr-bytes)
+        _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-destroyed) 1
+        _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) 0
+        _ <- engine-dma-free (wrapping-i64-to-u64 (pool-data-addr pool)) data-bytes
+        _ <- engine-dma-free (wrapping-i64-to-u64 hdr) hdr-bytes
+        ()
 
 -- =========================================================================
 -- 3. O(1) Acquire / Release & Linear (`%1`) Buffer Ownership
@@ -226,16 +229,17 @@ dma-pool-acquire: DmaPool -> [MVar] Option DmaBufHandle
 dma-pool-acquire pool =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then None
-  else
-    let top = raw-load-u32 (wrapping-add-i64 hdr hdr-off-top) in
-    if eq-u32 top 0 then None
-    else
-      let new-top = wrapping-sub-u32 top 1 in
-      let bid = raw-load-u32 (stack-slot-addr hdr new-top) in
-      let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) new-top in
-      let buf-size = raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size) in
-      let addr = wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 bid) (u32-to-i64 buf-size)) in
-      Some (MkDmaBufHandle bid addr buf-size)
+  else do
+    top <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-top)
+    case eq-u32 top 0 of
+      True -> None
+      False -> do
+        let new-top = wrapping-sub-u32 top 1
+        bid <- raw-load-u32 (stack-slot-addr hdr new-top)
+        _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) new-top
+        buf-size <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
+        let addr = wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 bid) (u32-to-i64 buf-size))
+        Some (MkDmaBufHandle bid addr buf-size)
 
 -- | Release an owned linear (`%1`) `DmaBufHandle` back to `pool` in O(1) time.
 #[inline(always)]
@@ -245,14 +249,14 @@ dma-pool-release pool buf =
     MkDmaBufHandle bid _ _ ->
       let hdr = pool-hdr-addr pool in
       if eq-i64 hdr 0 then ()
-      else
-        let count = raw-load-u32 (wrapping-add-i64 hdr hdr-off-count) in
-        let top = raw-load-u32 (wrapping-add-i64 hdr hdr-off-top) in
-        if ge-u32 bid count then ()
-        else if ge-u32 top count then ()
-        else
-          let _ = raw-store-u32 (stack-slot-addr hdr top) bid in
-          raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) (wrapping-add-u32 top 1)
+      else do
+        count <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-count)
+        top <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-top)
+        case ge-u32 bid count || ge-u32 top count of
+          True -> ()
+          False -> do
+            _ <- raw-store-u32 (stack-slot-addr hdr top) bid
+            raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) (wrapping-add-u32 top 1)
 
 -- | Acquire one 4 KiB-aligned DMA buffer and invoke `k pool state slice handle`
 -- with both its 24-byte POD `DmaSlice` and its `%1` linear `DmaBufHandle`,
@@ -266,19 +270,20 @@ dma-pool-with-buf: forall s a. DmaPool -> s -> a -> (DmaPool -> s -> DmaSlice ->
 dma-pool-with-buf pool st on-empty k =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then on-empty
-  else
-    let top = raw-load-u32 (wrapping-add-i64 hdr hdr-off-top) in
-    if eq-u32 top 0 then on-empty
-    else
-      let new-top = wrapping-sub-u32 top 1 in
-      let bid = raw-load-u32 (stack-slot-addr hdr new-top) in
-      let _ = raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) new-top in
-      let buf-size = raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size) in
-      let addr = wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 bid) (u32-to-i64 buf-size)) in
-      let sl = DmaSlice bid 0 buf-size buf-size addr in
-      let res = k pool st sl (MkDmaBufHandle bid addr buf-size) in
-      let _ = raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed) in
-      res
+  else do
+    top <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-top)
+    case eq-u32 top 0 of
+      True -> on-empty
+      False -> do
+        let new-top = wrapping-sub-u32 top 1
+        bid <- raw-load-u32 (stack-slot-addr hdr new-top)
+        _ <- raw-store-u32 (wrapping-add-i64 hdr hdr-off-top) new-top
+        buf-size <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
+        let addr = wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 bid) (u32-to-i64 buf-size))
+        let sl = DmaSlice bid 0 buf-size buf-size addr
+        res <- k pool st sl (MkDmaBufHandle bid addr buf-size)
+        _ <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed)
+        res
 
 -- | Linearly inspect a `DmaBufHandle` as a full-capacity 24-byte POD
 -- `DmaSlice`, returning both the slice and the linear handle intact so the
@@ -372,13 +377,13 @@ dma-slice-to-byte-span s = byte-span-make s.slice-buf-id s.slice-off s.slice-len
 fill-pbuf-loop: I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] U32
 fill-pbuf-loop data-base ring-addr buf-size limit i =
   if ge-u32 i limit then limit
-  else
-    let entry = wrapping-add-i64 ring-addr (wrapping-shl-i64 (u32-to-i64 i) 4) in
-    let buf-addr = wrapping-add-i64 data-base (wrapping-mul-i64 (u32-to-i64 i) (u32-to-i64 buf-size)) in
-    let _ = raw-store-u64 entry (wrapping-i64-to-u64 buf-addr) in
-    let _ = raw-store-u32 (wrapping-add-i64 entry 8) buf-size in
+  else do
+    let entry = wrapping-add-i64 ring-addr (wrapping-shl-i64 (u32-to-i64 i) 4)
+    let buf-addr = wrapping-add-i64 data-base (wrapping-mul-i64 (u32-to-i64 i) (u32-to-i64 buf-size))
+    _ <- raw-store-u64 entry (wrapping-i64-to-u64 buf-addr)
+    _ <- raw-store-u32 (wrapping-add-i64 entry 8) buf-size
     -- Little-endian 32-bit store writes `bid :: U16` at +12 and `resv = 0 :: U16` at +14.
-    let _ = raw-store-u32 (wrapping-add-i64 entry 12) (bit-and-u32 i 65535) in
+    _ <- raw-store-u32 (wrapping-add-i64 entry 12) (bit-and-u32 i 65535)
     fill-pbuf-loop data-base ring-addr buf-size limit (wrapping-add-u32 i 1)
 
 -- | Populate an `io_uring_buf` ring at `ring-addr` (capacity `ring-entries`
@@ -391,15 +396,16 @@ dma-pool-fill-pbuf-ring pool ring-addr ring-entries =
   if eq-i64 hdr 0 then 0
   else if eq-i64 ring-addr 0 then 0
   else if eq-u32 ring-entries 0 then 0
-  else
-    let destroyed = raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed) in
-    if ne-u32 destroyed 0 then 0
-    else
-      let count = raw-load-u32 (wrapping-add-i64 hdr hdr-off-count) in
-      let buf-size = raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size) in
-      let n0 = if lt-u32 count ring-entries then count else ring-entries in
-      let limit = if lt-u32 n0 65536 then n0 else 65536 in
-      fill-pbuf-loop (pool-data-addr pool) ring-addr buf-size limit 0
+  else do
+    destroyed <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-destroyed)
+    case ne-u32 destroyed 0 of
+      True -> 0
+      False -> do
+        count <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-count)
+        buf-size <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
+        let n0 = if lt-u32 count ring-entries then count else ring-entries
+        let limit = if lt-u32 n0 65536 then n0 else 65536
+        fill-pbuf-loop (pool-data-addr pool) ring-addr buf-size limit 0
 
 -- =========================================================================
 -- 6. Pool Telemetry
@@ -441,9 +447,10 @@ dma-pool-buf-addr: DmaPool -> U32 -> [MVar] I64
 dma-pool-buf-addr pool buf-id =
   let hdr = pool-hdr-addr pool in
   if eq-i64 hdr 0 then 0
-  else
-    let count = raw-load-u32 (wrapping-add-i64 hdr hdr-off-count) in
-    if ge-u32 buf-id count then 0
-    else
-      let buf-size = raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size) in
-      wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 buf-id) (u32-to-i64 buf-size))
+  else do
+    count <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-count)
+    case ge-u32 buf-id count of
+      True -> 0
+      False -> do
+        buf-size <- raw-load-u32 (wrapping-add-i64 hdr hdr-off-buf-size)
+        wrapping-add-i64 (pool-data-addr pool) (wrapping-mul-i64 (u32-to-i64 buf-id) (u32-to-i64 buf-size))

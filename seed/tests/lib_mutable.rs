@@ -34,7 +34,9 @@ const MAIN: &str = include_str!("fixtures/mutable_containers.cinch");
 /// The modules a client copies beside its entry file (the non-embedded
 /// source closure: `Data.Mutable.*` and `Data.Array`).
 const MODULES: &[(&str, &str)] = &[
+    ("data/mutable/internal/vec.cinch", include_str!("../prelude/data/mutable/internal/vec.cinch")),
     ("data/mutable/vec.cinch", include_str!("../prelude/data/mutable/vec.cinch")),
+    ("data/mutable/bytes.cinch", include_str!("../prelude/data/mutable/bytes.cinch")),
     ("data/mutable/hash-table.cinch", include_str!("../prelude/data/mutable/hash-table.cinch")),
     ("data/mutable/hash-set.cinch", include_str!("../prelude/data/mutable/hash-set.cinch")),
     ("data/mutable/deque.cinch", include_str!("../prelude/data/mutable/deque.cinch")),
@@ -101,17 +103,17 @@ fn every_container_check_passes() {
 fn a_later_use_fixes_one_monomorphic_hash_key() {
     let source = r#"import data/mutable/hash-table
 main: [Mut r] Int
-main =
-  let t = hash-table-new () in
-  let before = hash-table-member t 3 in
-  let put = hash-table-insert t (3: Nat) True in
+main = do
+  t <- hash-table-new
+  before <- hash-table-member t 3
+  hash-table-insert t (3: Nat) True
   if before then 1 else if hash-table-member t (3: Nat) then 0 else 2
 "#;
     let dir = project("mutable_inferred_hash_key", source);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);
 
-    let mixed = source.replace("else if hash-table-member t (3 :: Nat)", "else if hash-table-member t True");
+    let mixed = source.replace("else if hash-table-member t (3: Nat)", "else if hash-table-member t True");
     let dir = project("mutable_conflicting_hash_keys", &mixed);
     let error = common::check(&dir, "Main.cinch").expect_err("all uses share one hash-key type");
     common::cleanup(&dir);
@@ -127,25 +129,25 @@ import data/option
 import data/mutable
 
 main: [Mut r] Int
-main =
-  let v = vec-from-list (Cons (3: Nat) (Cons 1 (Cons 2 Nil))) in
-  let s = vec-sort v in
-  let t = hash-table-new () in
-  let i = hash-table-insert t "k" (1: Nat) in
-  let q = deque-new () in
-  let p = deque-push-front q (5: Nat) in
-  let h = heap-from-list (Cons (4: Nat) (Cons 2 Nil)) in
-  let c = var-new (0: Nat) in
-  let w = var-write c 9 in
-  let a = mut-array-new 2 (7: Nat) in
-  let hs = hash-set-from-list (Cons (1: Nat) (Cons 1 Nil)) in
-  let bt = btree-from-list (Cons ((2: Nat), "b") (Cons (1, "a") Nil)) in
-  let im = index-map-from-list (Cons ("z", (1: Nat)) Nil) in
-  let lru = lru-new 4 in
-  let put = lru-put lru (1: Nat) (2: Nat) in
-  let bits = bitset-from-list (Cons 3 Nil) in
-  let uf = union-find-new 3 in
-  let bs = btree-set-from-list (Cons (5: Nat) Nil) in
+main = do
+  v <- vec-from-list (Cons (3: Nat) (Cons 1 (Cons 2 Nil)))
+  vec-sort v
+  t <- hash-table-new
+  hash-table-insert t "k" (1: Nat)
+  q <- deque-new
+  deque-push-front q (5: Nat)
+  h <- heap-from-list (Cons (4: Nat) (Cons 2 Nil))
+  c <- var-new (0: Nat)
+  var-write c 9
+  a <- mut-array-new 2 (7: Nat)
+  hs <- hash-set-from-list (Cons (1: Nat) (Cons 1 Nil))
+  bt <- btree-from-list (Cons ((2: Nat), "b") (Cons (1, "a") Nil))
+  im <- index-map-from-list (Cons ("z", (1: Nat)) Nil)
+  lru <- lru-new 4
+  _ <- lru-put lru (1: Nat) (2: Nat)
+  bits <- bitset-from-list (Cons 3 Nil)
+  uf <- union-find-new 3
+  bs <- btree-set-from-list (Cons (5: Nat) Nil)
   if btree-size bt == 2 && index-map-size im == 1 && lru-size lru == 1 && bitset-count bits == 1
      && union-find-set-count uf == 3 && btree-set-size bs == 1 && vec-length v == 3 && hash-table-size t == 1 && deque-length q == 1 && heap-length h == 2
      && var-read c == 9 && mut-array-length a == 2 && hash-set-size hs == 1 then 0 else 1
@@ -166,9 +168,9 @@ fn a_pure_function_cannot_touch_a_container() {
 import data/mutable/vec
 
 sneaky: U64 -> U64
-sneaky n =
-  let v = vec-new () in
-  let p = vec-push v n in
+sneaky n = do
+  v <- vec-new
+  vec-push v n
   vec-length v
 
 main: [Mut r] Int
@@ -231,11 +233,11 @@ fn assert_mutable_exhausts_heap(tag: &str, main: &str) {
 fn oversized_mutable_capacities_exhaust_heap_cleanly() {
     let noop = r#"import data/mutable/vec
 main: [Mut r] Int
-main =
-  let v = vec-new () in
-  let r1 = vec-reserve v 0 in
-  let p = vec-push v (1: Int) in
-  let r2 = vec-reserve v 0 in
+main = do
+  v <- vec-new
+  vec-reserve v 0
+  vec-push v (1: Int)
+  vec-reserve v 0
   if vec-length v == 1 then 0 else 1
 "#;
     let dir = project("mut-vec-reserve-zero", noop);
@@ -246,10 +248,10 @@ main =
         "mut-vec-reserve-empty-2p63",
         r#"import data/mutable/vec
 main: [Mut r] Int
-main =
-  let v = vec-new () in
-  let r = vec-reserve v 9223372036854775808 in
-  let p = vec-push v (0: Int) in
+main = do
+  v <- vec-new
+  vec-reserve v 9223372036854775808
+  vec-push v (0: Int)
   0
 "#,
     );
@@ -258,9 +260,9 @@ main =
         "mut-vec-reserve-nonempty-overflow",
         r#"import data/mutable/vec
 main: [Mut r] Int
-main =
-  let v = vec-from-list (Cons (1: Int) (Cons 2 Nil)) in
-  let r = vec-reserve v 18446744073709551614 in
+main = do
+  v <- vec-from-list (Cons (1: Int) (Cons 2 Nil))
+  vec-reserve v 18446744073709551614
   0
 "#,
     );
@@ -269,9 +271,9 @@ main =
         "mut-deque-with-capacity-2p63",
         r#"import data/mutable/deque
 main: [Mut r] Int
-main =
-  let q = deque-with-capacity 9223372036854775808 in
-  let p = deque-push-back q (0: Int) in
+main = do
+  q <- deque-with-capacity 9223372036854775808
+  deque-push-back q (0: Int)
   0
 "#,
     );
@@ -280,9 +282,9 @@ main =
         "mut-heap-with-capacity-2p63",
         r#"import data/mutable/heap
 main: [Mut r] Int
-main =
-  let h = heap-with-capacity 9223372036854775808 in
-  let p = heap-push h (0: Int) in
+main = do
+  h <- heap-with-capacity 9223372036854775808
+  heap-push h (0: Int)
   0
 "#,
     );
@@ -291,8 +293,8 @@ main =
         "mut-array-new-2p63",
         r#"import data/mutable/array
 main: [Mut r] Int
-main =
-  let a = mut-array-new 9223372036854775808 (0: Int) in
+main = do
+  _ <- mut-array-new 9223372036854775808 (0: Int)
   0
 "#,
     );
@@ -301,8 +303,8 @@ main =
         "mut-union-find-new-2p63",
         r#"import data/mutable/union-find
 main: [Mut r] Int
-main =
-  let uf = union-find-new 9223372036854775808 in
+main = do
+  _ <- union-find-new 9223372036854775808
   0
 "#,
     );

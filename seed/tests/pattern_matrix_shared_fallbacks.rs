@@ -275,7 +275,7 @@ choose gate a b c value = case (a, b, c) of
 fn effectful_suffix_preserves_old_scrutinee_but_invalidates_mutable_evidence() {
     let snapshot = r#"
 write-false: forall r. Mut r Nat -> Bool
-write-false cell = let written = refSet cell 9 in False
+write-false cell = do { refSet cell 9; False }
 choose: forall r. Mut r Nat -> Bool -> Bool -> Bool -> Bool -> Int
 choose cell gate a b c = case (a, b, c, copyOut cell) of
   (True, _, _, _) | gate -> 0
@@ -284,7 +284,9 @@ choose cell gate a b c = case (a, b, c, copyOut cell) of
   (_, _, _, 0) -> 3
   _ -> 4
 exercise: forall r. Mut r Nat -> Int
-exercise cell = let result = choose cell False True True True in if result == 3 && copyOut cell == 9 then 0 else 1
+exercise cell = do
+  result <- choose cell False True True True
+  if result == 3 && copyOut cell == 9 then 0 else 1
 main: Int
 main = exercise (mutBorrow 0)
 "#;
@@ -293,7 +295,7 @@ main = exercise (mutBorrow 0)
 small: (x < 5) => (x: Nat) -> Nat
 small x = x
 write-false: forall r. Mut r Nat -> Bool
-write-false cell = let written = refSet cell 9 in False
+write-false cell = do { refSet cell 9; False }
 choose: forall r. Mut r Nat -> Bool -> Bool -> Bool -> Bool -> Nat
 choose cell gate a b c =
   if copyOut cell < 5 then

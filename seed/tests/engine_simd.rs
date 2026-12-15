@@ -261,8 +261,8 @@ check-nocase16-byte bv =
 -- Copy a Bytes buffer into a DMA slab at `base`.
 copy-bytes-to-dma: Bytes -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b base i =
-  if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i) in
+  if i < bytes-len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i)
     copy-bytes-to-dma b base (i + 1)
   else ()
 
@@ -317,26 +317,26 @@ fill-byte b i end v =
 -- with target placed at `rel-pos` (covering 16-byte boundary straddling, lone `\r`,
 -- `\r\r\n`, bare `\n`, NUL, `0x7F`, HTAB, obs-text `0x80`/`0xFF`).
 test-crlf-case: I64 -> Nat -> Nat -> Nat -> [MVar] Bool
-test-crlf-case dma start len rel =
-  let total = start + len in
-  let b = bytes-new total in
-  let _ = fill-byte b 0 total 65 in
+test-crlf-case dma start len rel = do
+  let total = start + len
+  let b = bytes-new total
+  let _ = fill-byte b 0 total 65
   -- Plant a decoy lone '\r' before `rel` if room permits.
-  let _ = if rel >= 3 && start + rel - 2 < bytes-len b then bytes-set-u8 b (start + rel - 2) 13 else () in
+  let _ = if rel >= 3 && start + rel - 2 < bytes-len b then bytes-set-u8 b (start + rel - 2) 13 else ()
   -- Plant '\r' at start+rel and '\n' at start+rel+1 when in bounds.
-  let _ = if rel < len && start + rel < bytes-len b then bytes-set-u8 b (start + rel) 13 else () in
-  let _ = if rel + 1 < len && start + rel + 1 < bytes-len b then bytes-set-u8 b (start + rel + 1) 10 else () in
-  let _ = copy-bytes-to-dma b dma 0 in
-  let s32 = wrapping-i64-to-u32 (nat-to-i64 start) in
-  let e32 = wrapping-i64-to-u32 (nat-to-i64 total) in
-  let s64 = to-u64 start in
-  let e64 = to-u64 total in
-  let exp-crlf = ref-find-crlf b start total in
-  let got-crlf-b = opt-u64-to-i32 (simd-find-crlf b s64 e64) in
-  let got-crlf-d = dma-find-crlf dma s32 e32 in
-  let exp-cr = ref-find-byte b start total 13 in
-  let got-cr-b = opt-u64-to-i32 (simd-find-byte b s64 e64 13) in
-  let got-cr-d = dma-find-byte dma s32 e32 13 in
+  let _ = if rel < len && start + rel < bytes-len b then bytes-set-u8 b (start + rel) 13 else ()
+  let _ = if rel + 1 < len && start + rel + 1 < bytes-len b then bytes-set-u8 b (start + rel + 1) 10 else ()
+  _ <- copy-bytes-to-dma b dma 0
+  let s32 = wrapping-i64-to-u32 (nat-to-i64 start)
+  let e32 = wrapping-i64-to-u32 (nat-to-i64 total)
+  let s64 = to-u64 start
+  let e64 = to-u64 total
+  let exp-crlf = ref-find-crlf b start total
+  let got-crlf-b = opt-u64-to-i32 (simd-find-crlf b s64 e64)
+  got-crlf-d <- dma-find-crlf dma s32 e32
+  let exp-cr = ref-find-byte b start total 13
+  let got-cr-b = opt-u64-to-i32 (simd-find-byte b s64 e64 13)
+  got-cr-d <- dma-find-byte dma s32 e32 13
   eq-i32 got-crlf-b exp-crlf
     && eq-i32 got-crlf-d exp-crlf
     && eq-i32 got-cr-b exp-cr
@@ -346,18 +346,18 @@ test-crlf-case dma start len rel =
 test-crlf-offsets: I64 -> Nat -> Nat -> [MVar] Bool
 test-crlf-offsets dma len off =
   if off >= 16 then True
-  else
+  else do
     -- Place CRLF at 0, 15 (straddling!), 16, len-2, len-1 (trailing lone CR), and none (len).
-    let ok0 = test-crlf-case dma off len 0 in
-    let ok15 = test-crlf-case dma off len 15 in
-    let ok16 = test-crlf-case dma off len 16 in
-    let ok31 = test-crlf-case dma off len 31 in
-    let ok-end2 = if len >= 2 then test-crlf-case dma off len (len - 2) else True in
-    let ok-end1 = if len >= 1 then test-crlf-case dma off len (len - 1) else True in
-    let ok-none = test-crlf-case dma off len len in
+    ok0 <- test-crlf-case dma off len 0
+    ok15 <- test-crlf-case dma off len 15
+    ok16 <- test-crlf-case dma off len 16
+    ok31 <- test-crlf-case dma off len 31
+    ok-end2 <- if len >= 2 then test-crlf-case dma off len (len - 2) else True
+    ok-end1 <- if len >= 1 then test-crlf-case dma off len (len - 1) else True
+    ok-none <- test-crlf-case dma off len len
     if ok0 && ok15 && ok16 && ok31 && ok-end2 && ok-end1 && ok-none then
       test-crlf-offsets dma len (off + 1)
-    else False
+      else False
 
 test-crlf-lengths: I64 -> Nat -> [MVar] Bool
 test-crlf-lengths dma len =
@@ -370,97 +370,102 @@ test-crlf-lengths dma len =
 
 -- Test `\r\r\n` straddling lane 14/15/16 specifically.
 test-double-cr-crlf: I64 -> [MVar] Bool
-test-double-cr-crlf dma =
-  let b = bytes-new 40 in
-  let _ = fill-byte b 0 40 88 in
+test-double-cr-crlf dma = do
+  let b = bytes-new 40
+  let _ = fill-byte b 0 40 88
   let _ = (if 17 < bytes-len b then
     let _ = bytes-set-u8 b 14 13 in
     let _ = bytes-set-u8 b 15 13 in
     bytes-set-u8 b 16 10
-    else ()) in
-  let _ = copy-bytes-to-dma b dma 0 in
-  let got-b = opt-u64-to-i32 (simd-find-crlf b 0 40) in
-  let got-d = dma-find-crlf dma 0 40 in
+    else ())
+  _ <- copy-bytes-to-dma b dma 0
+  let got-b = opt-u64-to-i32 (simd-find-crlf b 0 40)
+  got-d <- dma-find-crlf dma 0 40
   eq-i32 got-b 15 && eq-i32 got-d 15
 
 -- Differential test for `simd-scan-http-token` & `dma-scan-http-token` across all 256 byte values.
 test-token-all256: I64 -> U32 -> [MVar] Bool
 test-token-all256 dma bv =
   if ge-u32 bv 256 then True
-  else
-    let ch = wrapping-u32-to-u8 bv in
-    let pos = nat-from-i64 (u32-to-i64 (bit-and-u32 bv 31)) in
-    let total = 48 in
-    let b = bytes-new total in
-    let _ = fill-byte b 0 total 122 in
-    let _ = if pos < bytes-len b then bytes-set-u8 b pos ch else () in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let exp = ref-scan-token b 0 total in
-    let got-b = from-u64-nat (simd-scan-http-token b 0 48) in
-    let got-d = from-u32-nat (dma-scan-http-token dma 0 48) in
+  else do
+    let ch = wrapping-u32-to-u8 bv
+    let pos = nat-from-i64 (u32-to-i64 (bit-and-u32 bv 31))
+    let total = 48
+    let b = bytes-new total
+    let _ = fill-byte b 0 total 122
+    let _ = if pos < bytes-len b then bytes-set-u8 b pos ch else ()
+    _ <- copy-bytes-to-dma b dma 0
+    let exp = ref-scan-token b 0 total
+    let got-b = from-u64-nat (simd-scan-http-token b 0 48)
+    got-d0 <- dma-scan-http-token dma 0 48
+    let got-d = from-u32-nat got-d0
     if got-b == exp && got-d == exp then
       test-token-all256 dma (wrapping-add-u32 bv 1)
-    else False
+      else False
 
 -- Differential test for `simd-scan-field-value` & `dma-scan-field-value`:
 -- test every byte value 0..255 placed at positions 0..33 with HTAB and obs-text present before it.
 test-fv-all256: I64 -> U32 -> [MVar] Bool
 test-fv-all256 dma bv =
   if ge-u32 bv 256 then True
-  else
-    let ch = wrapping-u32-to-u8 bv in
-    let start = nat-from-i64 (u32-to-i64 (bit-and-u32 bv 15)) in
-    let rel = nat-from-i64 (u32-to-i64 (bit-and-u32 (wrapping-shr-u32 bv 1) 31)) in
-    let len = rel + 20 in
-    let total = start + len in
-    let b = bytes-new total in
-    let _ = fill-byte b 0 total 65 in
+  else do
+    let ch = wrapping-u32-to-u8 bv
+    let start = nat-from-i64 (u32-to-i64 (bit-and-u32 bv 15))
+    let rel = nat-from-i64 (u32-to-i64 (bit-and-u32 (wrapping-shr-u32 bv 1) 31))
+    let len = rel + 20
+    let total = start + len
+    let b = bytes-new total
+    let _ = fill-byte b 0 total 65
     -- Embed HTAB (0x09) and obs-text (0x80, 0xFF) before `rel` to verify they are accepted!
-    let _ = if rel >= 3 && start + 1 < bytes-len b then bytes-set-u8 b (start + 1) 9 else () in
-    let _ = if rel >= 3 && start + 2 < bytes-len b then bytes-set-u8 b (start + 2) 0x80 else () in
-    let _ = if rel >= 4 && start + 3 < bytes-len b then bytes-set-u8 b (start + 3) 0xFF else () in
-    let _ = if start + rel < bytes-len b then bytes-set-u8 b (start + rel) ch else () in
+    let _ = if rel >= 3 && start + 1 < bytes-len b then bytes-set-u8 b (start + 1) 9 else ()
+    let _ = if rel >= 3 && start + 2 < bytes-len b then bytes-set-u8 b (start + 2) 0x80 else ()
+    let _ = if rel >= 4 && start + 3 < bytes-len b then bytes-set-u8 b (start + 3) 0xFF else ()
+    let _ = if start + rel < bytes-len b then bytes-set-u8 b (start + rel) ch else ()
     -- Put a trailing '\r\n' after `rel` so valid bytes return `start + len - 2` while invalid bytes return `-2` (or `start + rel` if ch == '\r').
     let _ = (if start + len - 2 < bytes-len b && rel + 2 < len then
       let _ = bytes-set-u8 b (start + len - 2) 13 in
       if start + len - 1 < bytes-len b then bytes-set-u8 b (start + len - 1) 10 else ()
-      else ()) in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let s32 = wrapping-i64-to-u32 (nat-to-i64 start) in
-    let e32 = wrapping-i64-to-u32 (nat-to-i64 total) in
-    let exp = ref-scan-fv b start total in
-    let got-b = simd-scan-field-value b (to-u64 start) (to-u64 total) in
-    let got-d = dma-scan-field-value dma s32 e32 in
+      else ())
+    _ <- copy-bytes-to-dma b dma 0
+    let s32 = wrapping-i64-to-u32 (nat-to-i64 start)
+    let e32 = wrapping-i64-to-u32 (nat-to-i64 total)
+    let exp = ref-scan-fv b start total
+    let got-b = simd-scan-field-value b (to-u64 start) (to-u64 total)
+    got-d <- dma-scan-field-value dma s32 e32
     if eq-i32 got-b exp && eq-i32 got-d exp then
       test-fv-all256 dma (wrapping-add-u32 bv 1)
-    else False
+      else False
 
 -- Verify incomplete field value returns -1, bare '\n' / NUL / 0x7F return -2 at every offset 0..15.
 test-fv-specials: I64 -> Nat -> [MVar] Bool
 test-fv-specials dma off =
   if off >= 16 then True
-  else
-    let total = off + 40 in
-    let b = bytes-new total in
-    let _ = fill-byte b 0 total 72 in
-    let _ = if off + 5 < bytes-len b then bytes-set-u8 b (off + 5) 9 else () in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let s32 = wrapping-i64-to-u32 (nat-to-i64 off) in
-    let e32 = wrapping-i64-to-u32 (nat-to-i64 total) in
+  else do
+    let total = off + 40
+    let b = bytes-new total
+    let _ = fill-byte b 0 total 72
+    let _ = if off + 5 < bytes-len b then bytes-set-u8 b (off + 5) 9 else ()
+    _ <- copy-bytes-to-dma b dma 0
+    let s32 = wrapping-i64-to-u32 (nat-to-i64 off)
+    let e32 = wrapping-i64-to-u32 (nat-to-i64 total)
     -- Incomplete (no CR, no illegal) -> -1
-    let ok-inc = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-1) && eq-i32 (dma-scan-field-value dma s32 e32) (-1) in
+    d-inc <- dma-scan-field-value dma s32 e32
+    let ok-inc = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-1) && eq-i32 d-inc (-1)
     -- Bare '\n' at off + 19 -> -2
-    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 10 else () in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let ok-lf = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 (dma-scan-field-value dma s32 e32) (-2) in
+    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 10 else ()
+    _ <- copy-bytes-to-dma b dma 0
+    d-lf <- dma-scan-field-value dma s32 e32
+    let ok-lf = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 d-lf (-2)
     -- NUL at off + 19 -> -2
-    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 0 else () in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let ok-nul = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 (dma-scan-field-value dma s32 e32) (-2) in
+    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 0 else ()
+    _ <- copy-bytes-to-dma b dma 0
+    d-nul <- dma-scan-field-value dma s32 e32
+    let ok-nul = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 d-nul (-2)
     -- DEL (0x7F) at off + 19 -> -2
-    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 127 else () in
-    let _ = copy-bytes-to-dma b dma 0 in
-    let ok-del = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 (dma-scan-field-value dma s32 e32) (-2) in
+    let _ = if off + 19 < bytes-len b then bytes-set-u8 b (off + 19) 127 else ()
+    _ <- copy-bytes-to-dma b dma 0
+    d-del <- dma-scan-field-value dma s32 e32
+    let ok-del = eq-i32 (simd-scan-field-value b (to-u64 off) (to-u64 total)) (-2) && eq-i32 d-del (-2)
     if ok-inc && ok-lf && ok-nul && ok-del then test-fv-specials dma (off + 1) else False
 
 -- Differential test for `simd-ascii-eq-nocase` & `dma-ascii-eq-nocase` across lengths 0..64 and alignments.
@@ -481,46 +486,49 @@ fill-mixed-loop a b a-off b-off i len =
 test-ascii-eq-len: I64 -> I64 -> Nat -> [MVar] Bool
 test-ascii-eq-len dma-a dma-b len =
   if len > 65 then True
-  else
-    let a-off = nat-rem len 16 in
-    let b-off = nat-rem (len * 3 + 5) 16 in
-    let a = bytes-new (a-off + len + 4) in
-    let b = bytes-new (b-off + len + 4) in
-    let _ = fill-mixed-case a b a-off b-off len in
-    let _ = copy-bytes-to-dma a dma-a 0 in
-    let _ = copy-bytes-to-dma b dma-b 0 in
-    let ao32 = wrapping-i64-to-u32 (nat-to-i64 a-off) in
-    let bo32 = wrapping-i64-to-u32 (nat-to-i64 b-off) in
-    let l32 = wrapping-i64-to-u32 (nat-to-i64 len) in
-    let ok-eq = simd-ascii-eq-nocase a (to-u64 a-off) b (to-u64 b-off) (to-u64 len) && dma-ascii-eq-nocase dma-a ao32 dma-b bo32 l32 in
+  else do
+    let a-off = nat-rem len 16
+    let b-off = nat-rem (len * 3 + 5) 16
+    let a = bytes-new (a-off + len + 4)
+    let b = bytes-new (b-off + len + 4)
+    let _ = fill-mixed-case a b a-off b-off len
+    _ <- copy-bytes-to-dma a dma-a 0
+    _ <- copy-bytes-to-dma b dma-b 0
+    let ao32 = wrapping-i64-to-u32 (nat-to-i64 a-off)
+    let bo32 = wrapping-i64-to-u32 (nat-to-i64 b-off)
+    let l32 = wrapping-i64-to-u32 (nat-to-i64 len)
+    d-eq <- dma-ascii-eq-nocase dma-a ao32 dma-b bo32 l32
+    let ok-eq = simd-ascii-eq-nocase a (to-u64 a-off) b (to-u64 b-off) (to-u64 len) && d-eq
     -- Flip one byte near the end and confirm inequality for len > 0.
-    let ok-neq = (if len == 0 then True
-      else
-        let last = len - 1 in
-        let _ = if b-off + last < bytes-len b then bytes-set-u8 b (b-off + last) 64 else () in
-        let _ = copy-bytes-to-dma b dma-b 0 in
-        not (simd-ascii-eq-nocase a (to-u64 a-off) b (to-u64 b-off) (to-u64 len)) && not (dma-ascii-eq-nocase dma-a ao32 dma-b bo32 l32)) in
+    ok-neq <- case len == 0 of
+      True -> True
+      False -> do
+        let last = len - 1
+        let _ = if b-off + last < bytes-len b then bytes-set-u8 b (b-off + last) 64 else ()
+        _ <- copy-bytes-to-dma b dma-b 0
+        d-eq2 <- dma-ascii-eq-nocase dma-a ao32 dma-b bo32 l32
+        not (simd-ascii-eq-nocase a (to-u64 a-off) b (to-u64 b-off) (to-u64 len)) && not d-eq2
     if ok-eq && ok-neq then test-ascii-eq-len dma-a dma-b (len + 1) else False
 
 main: [IO, MVar] Int
 main =
   if not (check-classifiers-all-lanes 0) then 1
   else if not (check-nocase16-byte 0) then 2
-  else
-    let dma-u64 = engine-dma-alloc 4096 4096 in
+  else do
+    dma-u64 <- engine-dma-alloc 4096 4096
     if eq-u64 dma-u64 0 then 3
-    else
-      let dma = wrapping-u64-to-i64 dma-u64 in
-      let dma2 = wrapping-add-i64 dma 2048 in
-      let code = (if not (test-crlf-lengths dma 0) then 4
-        else if not (test-double-cr-crlf dma) then 5
-        else if not (test-token-all256 dma 0) then 6
-        else if not (test-fv-all256 dma 0) then 7
-        else if not (test-fv-specials dma 0) then 8
-        else if not (test-ascii-eq-len dma dma2 0) then 9
-        else 0) in
-      let _ = engine-dma-free dma-u64 4096 in
-      code
+      else do
+        let dma = wrapping-u64-to-i64 dma-u64
+        let dma2 = wrapping-add-i64 dma 2048
+        code <- (if not (test-crlf-lengths dma 0) then 4
+          else if not (test-double-cr-crlf dma) then 5
+          else if not (test-token-all256 dma 0) then 6
+          else if not (test-fv-all256 dma 0) then 7
+          else if not (test-fv-specials dma 0) then 8
+          else if not (test-ascii-eq-len dma dma2 0) then 9
+          else 0)
+        _ <- engine-dma-free dma-u64 4096
+        code
 "##;
     build_and_run_leak_checked("engine-simd-scan-diff", main_src, 0);
 }
@@ -569,8 +577,8 @@ fill-prng b i st =
 
 copy-to-dma: Bytes -> I64 -> Nat -> [MVar] Unit
 copy-to-dma b base i =
-  if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i) in
+  if i < bytes-len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i)
     copy-to-dma b base (i + 1)
   else ()
 
@@ -612,10 +620,11 @@ check-combine-splits b full split =
 check-dma-lengths: Bytes -> I64 -> Nat -> [MVar] Bool
 check-dma-lengths b dma len =
   if len > 129 then True
-  else
-    let off = nat-rem len 16 in
-    let cb = crc32c-finish (crc32c-update-bytes crc32c-init b off len) in
-    let cd = crc32c-finish (crc32c-update-dma crc32c-init (wrapping-add-i64 dma (nat-to-i64 off)) (wrapping-i64-to-u32 (nat-to-i64 len))) in
+  else do
+    let off = nat-rem len 16
+    let cb = crc32c-finish (crc32c-update-bytes crc32c-init b off len)
+    cd-raw <- crc32c-update-dma crc32c-init (wrapping-add-i64 dma (nat-to-i64 off)) (wrapping-i64-to-u32 (nat-to-i64 len))
+    let cd = crc32c-finish cd-raw
     if eq-u32 cb cd then check-dma-lengths b dma (len + 1) else False
 
 main: [IO, MVar] Int
@@ -626,26 +635,29 @@ main =
     let _ = fill-prng buf96 0 0xCAFEBABE in
     let full96 = crc32c-bytes buf96 in
     if not (check-combine-splits buf96 full96 0) then 2
-    else
-      let page = bytes-new 4096 in
-      let _ = fill-prng page 0 0x12345678 in
-      let dma-u64 = engine-dma-alloc 4096 4096 in
+    else do
+      let page = bytes-new 4096
+      let _ = fill-prng page 0 0x12345678
+      dma-u64 <- engine-dma-alloc 4096 4096
       if eq-u64 dma-u64 0 then 3
-      else
-        let dma = wrapping-u64-to-i64 dma-u64 in
-        let _ = copy-to-dma page dma 0 in
-        let c-page-b = crc32c-bytes page in
-        let c-page-d = crc32c-finish (crc32c-update-dma crc32c-init dma 4096) in
-        -- Also test `crc32c-combine` on a 4096-byte page split at 1337 / 2759.
-        let p1 = crc32c-finish (crc32c-update-dma crc32c-init dma 1337) in
-        let p2 = crc32c-finish (crc32c-update-dma crc32c-init (wrapping-add-i64 dma 1337) 2759) in
-        let p-comb = crc32c-combine p1 p2 2759 in
-        let ok-lens = check-dma-lengths page dma 0 in
-        let _ = engine-dma-free dma-u64 4096 in
-        if not (eq-u32 c-page-b c-page-d) then 4
-        else if not (eq-u32 p-comb c-page-b) then 5
-        else if not ok-lens then 6
-        else 0
+        else do
+          let dma = wrapping-u64-to-i64 dma-u64
+          _ <- copy-to-dma page dma 0
+          let c-page-b = crc32c-bytes page
+          cd-page-raw <- crc32c-update-dma crc32c-init dma 4096
+          let c-page-d = crc32c-finish cd-page-raw
+          -- Also test `crc32c-combine` on a 4096-byte page split at 1337 / 2759.
+          p1-raw <- crc32c-update-dma crc32c-init dma 1337
+          p2-raw <- crc32c-update-dma crc32c-init (wrapping-add-i64 dma 1337) 2759
+          let p1 = crc32c-finish p1-raw
+          let p2 = crc32c-finish p2-raw
+          let p-comb = crc32c-combine p1 p2 2759
+          ok-lens <- check-dma-lengths page dma 0
+          _ <- engine-dma-free dma-u64 4096
+          if not (eq-u32 c-page-b c-page-d) then 4
+            else if not (eq-u32 p-comb c-page-b) then 5
+            else if not ok-lens then 6
+            else 0
 "#;
     build_and_run_leak_checked("engine-simd-crc32c", main_src, 0);
 }
@@ -694,8 +706,8 @@ scalar-mask b off len mask i =
 
 copy-bytes-to-dma: Bytes -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma b base i =
-  if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i) in
+  if i < bytes-len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (nat-to-i64 i)) (bytes-get-u8 b i)
     copy-bytes-to-dma b base (i + 1)
   else ()
 
@@ -711,26 +723,26 @@ dma-eq-bytes b base i =
 -- 1) exact equality vs scalar RFC 6455 across entire buffer (including guard bytes outside [off, off+len))
 -- 2) involution: masking twice restores original buffer byte-for-byte
 test-one: I64 -> Nat -> Nat -> U32 -> [MVar] Bool
-test-one dma off len mask =
-  let total = off + len + 16 in
-  let orig = bytes-new total in
-  let _ = fill-pattern orig 0 in
-  let ref = bytes-new total in
-  let _ = bytes-copy-range ref orig 0 0 total in
-  let _ = scalar-mask ref off len mask 0 in
-  let got = bytes-new total in
-  let _ = bytes-copy-range got orig 0 0 total in
-  let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask in
-  let ok-bytes-masked = eq-i64 (bytes-compare got ref) 0 in
-  let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask in
-  let ok-bytes-inv = eq-i64 (bytes-compare got orig) 0 in
-  let _ = copy-bytes-to-dma orig dma 0 in
-  let dma-slice = wrapping-add-i64 dma (nat-to-i64 off) in
-  let len32 = wrapping-i64-to-u32 (nat-to-i64 len) in
-  let _ = ws-mask-dma-in-place dma-slice len32 mask in
-  let ok-dma-masked = dma-eq-bytes ref dma 0 in
-  let _ = ws-mask-dma-in-place dma-slice len32 mask in
-  let ok-dma-inv = dma-eq-bytes orig dma 0 in
+test-one dma off len mask = do
+  let total = off + len + 16
+  let orig = bytes-new total
+  let _ = fill-pattern orig 0
+  let ref = bytes-new total
+  let _ = bytes-copy-range ref orig 0 0 total
+  let _ = scalar-mask ref off len mask 0
+  let got = bytes-new total
+  let _ = bytes-copy-range got orig 0 0 total
+  let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask
+  let ok-bytes-masked = eq-i64 (bytes-compare got ref) 0
+  let _ = ws-mask-bytes-in-place got (to-u64 off) (to-u64 len) mask
+  let ok-bytes-inv = eq-i64 (bytes-compare got orig) 0
+  _ <- copy-bytes-to-dma orig dma 0
+  let dma-slice = wrapping-add-i64 dma (nat-to-i64 off)
+  let len32 = wrapping-i64-to-u32 (nat-to-i64 len)
+  _ <- ws-mask-dma-in-place dma-slice len32 mask
+  ok-dma-masked <- dma-eq-bytes ref dma 0
+  _ <- ws-mask-dma-in-place dma-slice len32 mask
+  ok-dma-inv <- dma-eq-bytes orig dma 0
   ok-bytes-masked && ok-bytes-inv && ok-dma-masked && ok-dma-inv
 
 test-offsets: I64 -> Nat -> Nat -> [MVar] Bool
@@ -749,47 +761,47 @@ test-lengths dma len =
 
 -- Test streaming phase rotation across uneven chunk splits (1, 2, 3, 5, 13, 17, 31, 28 = 100 bytes).
 test-phase-rotation: I64 -> [MVar] Bool
-test-phase-rotation dma =
-  let mask = 0xDEADBEEF in
-  let ref = bytes-new 100 in
-  let _ = fill-pattern ref 0 in
-  let chunked = bytes-new 100 in
-  let _ = bytes-copy-range chunked ref 0 0 100 in
-  let _ = copy-bytes-to-dma ref dma 0 in
-  let _ = ws-mask-bytes-in-place ref 0 100 mask in
+test-phase-rotation dma = do
+  let mask = 0xDEADBEEF
+  let ref = bytes-new 100
+  let _ = fill-pattern ref 0
+  let chunked = bytes-new 100
+  let _ = bytes-copy-range chunked ref 0 0 100
+  _ <- copy-bytes-to-dma ref dma 0
+  let _ = ws-mask-bytes-in-place ref 0 100 mask
   -- Bytes chunked masking with phase tracking
-  let m1 = ws-mask-bytes-in-place-at-phase chunked 0 1 mask 0 in
-  let m2 = ws-mask-bytes-in-place-at-phase chunked 1 2 m1 0 in
-  let m3 = ws-mask-bytes-in-place-at-phase chunked 3 3 m2 0 in
-  let m4 = ws-mask-bytes-in-place-at-phase chunked 6 5 m3 0 in
-  let m5 = ws-mask-bytes-in-place-at-phase chunked 11 13 m4 0 in
-  let m6 = ws-mask-bytes-in-place-at-phase chunked 24 17 m5 0 in
-  let m7 = ws-mask-bytes-in-place-at-phase chunked 41 31 m6 0 in
-  let _  = ws-mask-bytes-in-place-at-phase chunked 72 28 m7 0 in
-  let ok-bytes = eq-i64 (bytes-compare chunked ref) 0 in
+  let m1 = ws-mask-bytes-in-place-at-phase chunked 0 1 mask 0
+  let m2 = ws-mask-bytes-in-place-at-phase chunked 1 2 m1 0
+  let m3 = ws-mask-bytes-in-place-at-phase chunked 3 3 m2 0
+  let m4 = ws-mask-bytes-in-place-at-phase chunked 6 5 m3 0
+  let m5 = ws-mask-bytes-in-place-at-phase chunked 11 13 m4 0
+  let m6 = ws-mask-bytes-in-place-at-phase chunked 24 17 m5 0
+  let m7 = ws-mask-bytes-in-place-at-phase chunked 41 31 m6 0
+  let _  = ws-mask-bytes-in-place-at-phase chunked 72 28 m7 0
+  let ok-bytes = eq-i64 (bytes-compare chunked ref) 0
   -- DMA chunked masking with explicit initial phase offsets (testing non-zero `phase` param directly)
-  let _ = ws-mask-dma-in-place-at-phase dma 1 mask 0 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 1) 2 mask 1 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 3) 3 mask 3 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 6) 5 mask 2 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 11) 13 mask 3 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 24) 17 mask 0 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 41) 31 mask 1 in
-  let _ = ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 72) 28 mask 0 in
-  let ok-dma = dma-eq-bytes ref dma 0 in
+  _ <- ws-mask-dma-in-place-at-phase dma 1 mask 0
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 1) 2 mask 1
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 3) 3 mask 3
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 6) 5 mask 2
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 11) 13 mask 3
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 24) 17 mask 0
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 41) 31 mask 1
+  _ <- ws-mask-dma-in-place-at-phase (wrapping-add-i64 dma 72) 28 mask 0
+  ok-dma <- dma-eq-bytes ref dma 0
   ok-bytes && ok-dma
 
 main: [IO, MVar] Int
-main =
-  let dma-u64 = engine-dma-alloc 4096 4096 in
+main = do
+  dma-u64 <- engine-dma-alloc 4096 4096
   if eq-u64 dma-u64 0 then 1
-  else
-    let dma = wrapping-u64-to-i64 dma-u64 in
-    let code = (if not (test-lengths dma 0) then 2
-      else if not (test-phase-rotation dma) then 3
-      else 0) in
-    let _ = engine-dma-free dma-u64 4096 in
-    code
+    else do
+      let dma = wrapping-u64-to-i64 dma-u64
+      code <- (if not (test-lengths dma 0) then 2
+        else if not (test-phase-rotation dma) then 3
+        else 0)
+      _ <- engine-dma-free dma-u64 4096
+      code
 "#;
     build_and_run_leak_checked("engine-simd-mask", main_src, 0);
 }
@@ -814,8 +826,8 @@ import engine/simd/mask
 
 write-str-loop: Bytes -> I64 -> Nat -> [MVar] Unit
 write-str-loop b dma i =
-  if i < bytes-len b then
-    let _ = raw-store-u8 (wrapping-add-i64 dma (nat-to-i64 i)) (bytes-get-u8 b i) in
+  if i < bytes-len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dma (nat-to-i64 i)) (bytes-get-u8 b i)
     write-str-loop b dma (i + 1)
   else ()
 
@@ -823,37 +835,38 @@ write-str-loop b dma i =
 hot-loop: U32 -> Bytes -> Bytes -> I64 -> I64 -> U64 -> [MVar] U64
 hot-loop iters b1 b2 dma1 dma2 acc =
   if eq-u32 iters 0 then acc
-  else
+  else do
     -- 1. Pure U128 classifiers
-    let m1 = simd-mask-eq-byte 0x0D0A0D0A4142434445464748494A4B4C 13 in
-    let m2 = simd-mask-any-of4 0x0D0A0D0A4142434445464748494A4B4C 13 10 58 32 in
-    let m3 = simd-mask-http-tchar-invalid 0x3A20746E65746E6F432D797065582D41 in
-    let m4 = simd-mask-field-value-invalid 0x0D0A6170706C69636174696F6E2F6A73 in
-    let eq16 = simd-ascii-eq-nocase16 0x436F6E74656E742D547970653A206162 0x636F6E74656E742D747970653A204142 in
+    let m1 = simd-mask-eq-byte 0x0D0A0D0A4142434445464748494A4B4C 13
+    let m2 = simd-mask-any-of4 0x0D0A0D0A4142434445464748494A4B4C 13 10 58 32
+    let m3 = simd-mask-http-tchar-invalid 0x3A20746E65746E6F432D797065582D41
+    let m4 = simd-mask-field-value-invalid 0x0D0A6170706C69636174696F6E2F6A73
+    let eq16 = simd-ascii-eq-nocase16 0x436F6E74656E742D547970653A206162 0x636F6E74656E742D747970653A204142
     -- 2. DMA scanners (100% #[no-alloc])
-    let d-byte = dma-find-byte dma1 0 64 58 in
-    let d-crlf = dma-find-crlf dma1 0 64 in
-    let d-tok  = dma-scan-http-token dma1 0 64 in
-    let d-fv   = dma-scan-field-value dma1 14 64 in
-    let d-eq   = dma-ascii-eq-nocase dma1 0 dma2 0 64 in
+    d-byte <- dma-find-byte dma1 0 64 58
+    d-crlf <- dma-find-crlf dma1 0 64
+    d-tok  <- dma-scan-http-token dma1 0 64
+    d-fv   <- dma-scan-field-value dma1 14 64
+    d-eq   <- dma-ascii-eq-nocase dma1 0 dma2 0 64
     -- 3. Bytes #[no-alloc] scanners
-    let b-fv   = simd-scan-field-value b1 14 64 in
-    let b-eq   = simd-ascii-eq-nocase b1 0 b2 0 64 in
+    let b-fv   = simd-scan-field-value b1 14 64
+    let b-eq   = simd-ascii-eq-nocase b1 0 b2 0 64
     -- 4. CRC32C (Bytes, DMA, GF(2) combine)
-    let c-b    = crc32c-bytes b1 in
-    let c-u    = crc32c-finish (crc32c-update-bytes crc32c-init b1 0 64) in
-    let c-d    = crc32c-finish (crc32c-update-dma crc32c-init dma1 64) in
-    let c-comb = crc32c-combine c-b c-d 64 in
+    let c-b    = crc32c-bytes b1
+    let c-u    = crc32c-finish (crc32c-update-bytes crc32c-init b1 0 64)
+    cd-raw <- crc32c-update-dma crc32c-init dma1 64
+    let c-d    = crc32c-finish cd-raw
+    let c-comb = crc32c-combine c-b c-d 64
     -- 5. WebSocket Mask (Bytes & DMA double-apply involution so data stays invariant!)
-    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF in
-    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF in
-    let _ = ws-mask-dma-in-place dma1 64 0x13579BDF in
-    let _ = ws-mask-dma-in-place dma1 64 0x13579BDF in
+    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF
+    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF
+    _ <- ws-mask-dma-in-place dma1 64 0x13579BDF
+    _ <- ws-mask-dma-in-place dma1 64 0x13579BDF
     let step-sum = (wrapping-add-u64 (u32-to-u64 (bit-xor-u32 (bit-xor-u32 m1 m2) (bit-xor-u32 m3 m4)))
         (wrapping-add-u64 (u32-to-u64 (bit-xor-u32 c-b (bit-xor-u32 c-u (bit-xor-u32 c-d c-comb))))
           (wrapping-add-u64 (u32-to-u64 d-tok)
             (wrapping-add-u64 (wrapping-i64-to-u64 (i32-to-i64 (wrapping-add-i32 d-byte (wrapping-add-i32 d-crlf (wrapping-add-i32 d-fv b-fv)))))
-              (if eq16 then (if d-eq then (if b-eq then 1 else 0) else 0) else 0))))) in
+              (if eq16 then (if d-eq then (if b-eq then 1 else 0) else 0) else 0)))))
     hot-loop (wrapping-sub-u32 iters 1) b1 b2 dma1 dma2 (wrapping-add-u64 acc step-sum)
 
 fill-header: Bytes -> U8 -> Nat -> Unit
@@ -869,27 +882,27 @@ fill-header b delta i =
   else ()
 
 main: [IO, MVar] Int
-main =
-  let b1 = bytes-new 64 in
-  let b2 = bytes-new 64 in
-  let _ = fill-header b1 0 0 in
-  let _ = fill-header b2 32 0 in
-  let dma-u64 = engine-dma-alloc 4096 4096 in
+main = do
+  let b1 = bytes-new 64
+  let b2 = bytes-new 64
+  let _ = fill-header b1 0 0
+  let _ = fill-header b2 32 0
+  dma-u64 <- engine-dma-alloc 4096 4096
   if eq-u64 dma-u64 0 then 1
-  else
-    let dma1 = wrapping-u64-to-i64 dma-u64 in
-    let dma2 = wrapping-add-i64 dma1 1024 in
-    let _ = write-str-loop b1 dma1 0 in
-    let _ = write-str-loop b2 dma2 0 in
-    let _ = engine-thread-counters-reset () in
-    let checksum = hot-loop 5000 b1 b2 dma1 dma2 0 in
-    let allocs = engine-thread-alloc-count () in
-    let atomic-rcs = engine-thread-atomic-rc-count () in
-    let _ = engine-dma-free dma-u64 4096 in
-    if eq-u64 checksum 0 then 2
-    else if ne-u64 allocs 0 then 3
-    else if ne-u64 atomic-rcs 0 then 4
-    else 0
+    else do
+      let dma1 = wrapping-u64-to-i64 dma-u64
+      let dma2 = wrapping-add-i64 dma1 1024
+      _ <- write-str-loop b1 dma1 0
+      _ <- write-str-loop b2 dma2 0
+      _ <- engine-thread-counters-reset ()
+      checksum <- hot-loop 5000 b1 b2 dma1 dma2 0
+      allocs <- engine-thread-alloc-count ()
+      atomic-rcs <- engine-thread-atomic-rc-count ()
+      _ <- engine-dma-free dma-u64 4096
+      if eq-u64 checksum 0 then 2
+        else if ne-u64 allocs 0 then 3
+        else if ne-u64 atomic-rcs 0 then 4
+        else 0
 "#;
     build_and_run_leak_checked("engine-simd-zero-alloc", main_src, 0);
 }

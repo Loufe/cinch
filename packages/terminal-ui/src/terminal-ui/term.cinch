@@ -72,17 +72,16 @@ term-stdout-is-tty = os-isatty 1
 
 -- | Auto-detect the terminal's color capability from stdout TTY state and env vars.
 term-detect-profile: forall r. [IO r] ColorProfile
-term-detect-profile =
-  let tty = term-stdout-is-tty in
-  let nc = term-env "NO_COLOR" in
-  let fc = term-env "CLICOLOR_FORCE" in
-  let ct = term-env "COLORTERM" in
-  let tm = term-env "TERM" in
-  let wt = term-env "WT_SESSION" in
+term-detect-profile = do
+  tty <- term-stdout-is-tty
+  nc <- term-env "NO_COLOR"
+  fc <- term-env "CLICOLOR_FORCE"
+  ct <- term-env "COLORTERM"
+  tm <- term-env "TERM"
+  wt <- term-env "WT_SESSION"
   let ct-eff = case ct of
         Some _ -> ct
         None -> case wt of Some _ -> Some "truecolor"; None -> None
-  in
   profile-from-env tty nc fc ct-eff tm
 
 -- ------------------------------------------------------------------
@@ -264,21 +263,25 @@ merge-terminfo-capabilities base ti =
 -- | Detect full terminal capabilities from the live process environment AND
 -- compiled local `terminfo` binary database (`/usr/share/terminfo`, `$TERMINFO`, etc.).
 term-detect-capabilities: forall r. [IO r] TermCapabilities
-term-detect-capabilities =
-  let tty = term-stdout-is-tty in
-  let nc = term-env "NO_COLOR" in
-  let fc = term-env "CLICOLOR_FORCE" in
-  let ct = term-env "COLORTERM" in
-  let tm = term-env "TERM" in
-  let tp = term-env "TERM_PROGRAM" in
-  let ki = term-env "KITTY_WINDOW_ID" in
-  let wz = term-env "WEZTERM_EXECUTABLE" in
-  let wt = term-env "WT_SESSION" in
-  let lc = case term-env "LC_ALL" of Some v -> Some v; None -> term-env "LANG" in
-  let fgbg = term-env "COLORFGBG" in
-  let base = capabilities-from-env tty nc fc ct tm tp ki wz wt lc fgbg in
-  let in-tmux = base.tc-in-tmux || is-some-nonempty (term-env "TMUX") in
-  let in-screen = (not in-tmux) && (base.tc-in-screen || is-some-nonempty (term-env "STY")) in
+term-detect-capabilities = do
+  tty <- term-stdout-is-tty
+  nc <- term-env "NO_COLOR"
+  fc <- term-env "CLICOLOR_FORCE"
+  ct <- term-env "COLORTERM"
+  tm <- term-env "TERM"
+  tp <- term-env "TERM_PROGRAM"
+  ki <- term-env "KITTY_WINDOW_ID"
+  wz <- term-env "WEZTERM_EXECUTABLE"
+  wt <- term-env "WT_SESSION"
+  lc-all <- term-env "LC_ALL"
+  lang <- term-env "LANG"
+  let lc = case lc-all of Some v -> Some v; None -> lang
+  fgbg <- term-env "COLORFGBG"
+  let base = capabilities-from-env tty nc fc ct tm tp ki wz wt lc fgbg
+  tmux-env <- term-env "TMUX"
+  sty-env <- term-env "STY"
+  let in-tmux = base.tc-in-tmux || is-some-nonempty tmux-env
+  let in-screen = (not in-tmux) && (base.tc-in-screen || is-some-nonempty sty-env)
   let env-caps = TermCapabilities
         { tc-profile = base.tc-profile
         , tc-theme = base.tc-theme
@@ -295,7 +298,6 @@ term-detect-capabilities =
         , tc-in-tmux = in-tmux
         , tc-in-screen = in-screen
         }
-  in
   case tm of
     None -> env-caps
     Some term-name ->
@@ -471,33 +473,40 @@ probe-read-loop: forall r. Nat -> String -> [IO r] String
 probe-read-loop iters acc =
   if iters == 0 then acc
   else if has-da1-reply-at (string-to-bytes acc) 0 (string-byte-length acc) then acc
-  else if term-poll-stdin 20 then
-    let bs = term-read-stdin 512 in
-    if bytes-len bs == 0 then acc
-    else
-      let chunk = case string-from-bytes bs of Some s -> s; None -> "" in
-      probe-read-loop (iters - 1) (string-concat acc chunk)
-  else acc
+  else do
+    ready <- term-poll-stdin 20
+    case ready of
+      False -> acc
+      True -> do
+        bs <- term-read-stdin 512
+        case bytes-len bs == 0 of
+          True -> acc
+          False ->
+            let chunk = case string-from-bytes bs of Some s -> s; None -> "" in
+            probe-read-loop (iters - 1) (string-concat acc chunk)
 
 -- | Actively probe the live TTY for ground-truth capabilities (Kitty graphics,
 -- Kitty keyboard, DECRQM 2026 sync output, OSC 11 background theme, and DA1 Sixel).
 -- Uses DA1 as a sentinel so local terminals finish in <1ms; caps timeout at ~80ms.
 -- Safe on non-TTYs (returns `term-detect-capabilities` unchanged).
 term-probe-capabilities: forall r. [IO r] TermCapabilities
-term-probe-capabilities =
-  let base = term-detect-capabilities in
-  if not (term-stdin-is-tty) || not (term-stdout-is-tty) then base
-  else
-    let kitty-q = term-wrap-passthrough base "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\" in
-    let kbd-q = "\u{1b}[?u" in
-    let sync-q = "\u{1b}[?2026$p" in
-    let bg-q = term-wrap-passthrough base (string-concat-all [osc, "11;?", bel]) in
-    let da1-q = "\u{1b}[c" in
-    let raw = term-enter-raw in
-    let _w = term-write-str (string-concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q]) in
-    let reply = probe-read-loop 4 "" in
-    let _exit = term-exit-raw raw in
-    merge-probed-capabilities base reply
+term-probe-capabilities = do
+  base <- term-detect-capabilities
+  in-tty <- term-stdin-is-tty
+  out-tty <- term-stdout-is-tty
+  case not in-tty || not out-tty of
+    True -> base
+    False -> do
+      let kitty-q = term-wrap-passthrough base "\u{1b}_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u{1b}\\"
+      let kbd-q = "\u{1b}[?u"
+      let sync-q = "\u{1b}[?2026$p"
+      let bg-q = term-wrap-passthrough base (string-concat-all [osc, "11;?", bel])
+      let da1-q = "\u{1b}[c"
+      raw <- term-enter-raw
+      _ <- term-write-str (string-concat-all [kitty-q, kbd-q, sync-q, bg-q, da1-q])
+      reply <- probe-read-loop 4 ""
+      _ <- term-exit-raw raw
+      merge-probed-capabilities base reply
 
 -- ------------------------------------------------------------------
 -- OSC 11 background color parsing & dark/light theme auto-detection
@@ -604,28 +613,31 @@ theme-from-colorfgbg opt = case opt of
 -- with a short 60ms timeout. Automatically wraps in tmux/screen DCS passthrough
 -- when `$TMUX` or `$STY` is set. Safe on non-TTYs (returns `None`).
 term-query-bg: forall r. [IO r] Option (Nat, Nat, Nat)
-term-query-bg =
-  if not (term-stdin-is-tty) || not (term-stdout-is-tty) then None
-  else
-    let raw-q = string-concat-all [osc, "11;?", bel] in
-    let q =
-          if is-some-nonempty (term-env "TMUX") then tmux-passthrough raw-q
-          else if is-some-nonempty (term-env "STY") then screen-passthrough raw-q
-          else raw-q
-    in
-    let raw = term-enter-raw in
-    let _w = term-write-str q in
-    let ready = term-poll-stdin 60 in
-    let res =
-          if ready then
-            let bs = term-read-stdin 128 in
-            case string-from-bytes bs of
-              Some reply -> parse-osc11-rgb reply
-              None -> None
-          else None
-    in
-    let _exit = term-exit-raw raw in
-    res
+term-query-bg = do
+  in-tty <- term-stdin-is-tty
+  out-tty <- term-stdout-is-tty
+  case not in-tty || not out-tty of
+    True -> None
+    False -> do
+      let raw-q = string-concat-all [osc, "11;?", bel]
+      tmux-env <- term-env "TMUX"
+      sty-env <- term-env "STY"
+      let q =
+            if is-some-nonempty tmux-env then tmux-passthrough raw-q
+            else if is-some-nonempty sty-env then screen-passthrough raw-q
+            else raw-q
+      raw <- term-enter-raw
+      _ <- term-write-str q
+      ready <- term-poll-stdin 60
+      res <- case ready of
+        False -> None
+        True -> do
+          bs <- term-read-stdin 128
+          case string-from-bytes bs of
+            Some reply -> parse-osc11-rgb reply
+            None -> None
+      _ <- term-exit-raw raw
+      res
 
 -- | Auto-detect dark vs. light terminal background (`COLORFGBG` first, then
 -- OSC 11 probe when attached to a TTY, defaulting to `theme-dark-bg`).
@@ -662,15 +674,15 @@ term-size =
     None -> term-size-from-env
 
 term-size-from-env: forall r. [IO r] TermSize
-term-size-from-env =
-  let w = case term-env "COLUMNS" of
+term-size-from-env = do
+  cols-env <- term-env "COLUMNS"
+  lines-env <- term-env "LINES"
+  let w = case cols-env of
         Some s -> case parse-nat-str s of Some n -> if n > 0 then n else 80; None -> 80
         None -> 80
-  in
-  let h = case term-env "LINES" of
+  let h = case lines-env of
         Some s -> case parse-nat-str s of Some n -> if n > 0 then n else 24; None -> 24
         None -> 24
-  in
   TermSize { ts-width = w, ts-height = h }
 
 -- ------------------------------------------------------------------
@@ -732,14 +744,17 @@ term-suspend-self = os-suspend-self
 -- | Wait up to `timeout-ms` for stdin bytes or an instant `SIGWINCH` resize.
 term-poll-wait: forall r. WinchWatcher -> Nat -> [IO r] PollResult
 term-poll-wait w timeout-ms = case w of
-  WinchFd fd ->
-    let mask = os-poll-fds fd timeout-ms in
-    if mask == 3 then
-      let _d = os-winch-drain fd in PollBoth
-    else if mask == 2 then
-      let _d = os-winch-drain fd in PollWinch
-    else if mask == 1 then PollStdin
-    else PollTimeout
+  WinchFd fd -> do
+    mask <- os-poll-fds fd timeout-ms
+    case mask == 3 of
+      True -> do
+        _ <- os-winch-drain fd
+        PollBoth
+      False -> case mask == 2 of
+        True -> do
+          _ <- os-winch-drain fd
+          PollWinch
+        False -> if mask == 1 then PollStdin else PollTimeout
 
 -- ------------------------------------------------------------------
 -- Output, stdin reads, streaming input, and foreground TTY exec
@@ -752,19 +767,21 @@ term-write-str: forall r. String -> [IO r] Unit
 term-write-str s = os-write-bytes (string-to-bytes s)
 
 term-poll-stdin: forall r. Nat -> [IO r] Bool
-term-poll-stdin timeout-ms =
-  let mask = os-poll-fds (wrapping-i64-to-i32 (-1)) timeout-ms in
+term-poll-stdin timeout-ms = do
+  mask <- os-poll-fds (wrapping-i64-to-i32 (-1)) timeout-ms
   mask == 1 || mask == 3
 
 term-read-stdin: forall r. Nat -> [IO r] Bytes
 term-read-stdin max-bytes = os-read-stdin max-bytes
 
 term-read-events: forall r. Nat -> [IO r] Option (List Event)
-term-read-events timeout-ms =
-  if term-poll-stdin timeout-ms then
-    let bs = term-read-stdin 1024 in
-    if bytes-len bs == 0 then None else Some (parse-events bs)
-  else Some Nil
+term-read-events timeout-ms = do
+  ready <- term-poll-stdin timeout-ms
+  case ready of
+    True -> do
+      bs <- term-read-stdin 1024
+      if bytes-len bs == 0 then None else Some (parse-events bs)
+    False -> Some Nil
 
 -- | Wait up to `timeout-ms` for either stdin input or an instant `SIGWINCH`.
 -- Returns `(winch-fired, events-or-eof)` where `None` means EOF on stdin.
@@ -773,11 +790,11 @@ term-wait-events watcher timeout-ms =
   case term-poll-wait watcher timeout-ms of
     PollTimeout -> (False, Some Nil)
     PollWinch -> (True, Some Nil)
-    PollStdin ->
-      let bs = term-read-stdin 1024 in
+    PollStdin -> do
+      bs <- term-read-stdin 1024
       if bytes-len bs == 0 then (False, None) else (False, Some (parse-events bs))
-    PollBoth ->
-      let bs = term-read-stdin 1024 in
+    PollBoth -> do
+      bs <- term-read-stdin 1024
       if bytes-len bs == 0 then (True, None) else (True, Some (parse-events bs))
 
 -- | Streaming wait for stdin bytes or OS signals (`SIGWINCH`/`SIGTERM`/`SIGTSTP`/`SIGCONT`),
@@ -789,20 +806,26 @@ term-wait-stream: forall r. WinchWatcher
   -> Nat
   -> [IO r] (TermSignal, Option (List Event), InputParser)
 term-wait-stream w parser timeout-ms = case w of
-  WinchFd fd ->
-    let mask = os-poll-fds fd timeout-ms in
-    let sig = if mask == 2 || mask == 3 then signal-from-code (os-winch-drain fd) else SigNone in
-    if mask == 1 || mask == 3 then
-      let bs = term-read-stdin 4096 in
-      if bytes-len bs == 0 then
-        case input-parser-flush-esc parser of
-          (evs, p1) ->
-            if is-empty evs then (sig, None, p1)
-            else (sig, Some evs, p1)
-      else
-        case input-parser-feed bs parser of
-          (evs, p1) -> (sig, Some evs, p1)
-    else (sig, Some Nil, parser)
+  WinchFd fd -> do
+    mask <- os-poll-fds fd timeout-ms
+    sig <- case mask == 2 || mask == 3 of
+      True -> do
+        code <- os-winch-drain fd
+        signal-from-code code
+      False -> SigNone
+    case mask == 1 || mask == 3 of
+      True -> do
+        bs <- term-read-stdin 4096
+        case bytes-len bs == 0 of
+          True ->
+            case input-parser-flush-esc parser of
+              (evs, p1) ->
+                if is-empty evs then (sig, None, p1)
+                else (sig, Some evs, p1)
+          False ->
+            case input-parser-feed bs parser of
+              (evs, p1) -> (sig, Some evs, p1)
+      False -> (sig, Some Nil, parser)
 
 -- | Execute `prog args` attached to the live foreground TTY (e.g. `$EDITOR`,
 -- `git`, `less`), returning the process exit code (or `-1` on spawn error).

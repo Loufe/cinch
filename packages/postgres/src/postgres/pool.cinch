@@ -87,43 +87,41 @@ close-pg-prepared-on-wire:
 close-pg-prepared-on-wire conn prep =
   let raw = conn-raw conn in
   if raw-conn-is-broken raw then Ok ()
-  else
-    let cur = tvar-read-io raw.kstate in
+  else do
+    cur <- tvar-read-io raw.kstate
     case step-wire cur EvSendPipelineStep of
       None -> Ok ()
       Some s1 ->
         case step-wire s1 EvSendSync of
           None -> Ok ()
-          Some s2 ->
-            let
-              _ = atomically (tvar-write raw.kstate s2)
-              pkt = bb-finish (encode-sync (encode-close-stmt prep.wire-name (bb-new ())))
-            in case raw.stream.write-all pkt of
+          Some s2 -> do
+            _ <- atomically (tvar-write raw.kstate s2)
+            let pkt = bb-finish (encode-sync (encode-close-stmt prep.wire-name (bb-new ())))
+            case raw.stream.write-all pkt of
               Err e -> Err e
               Ok _ -> drain-until-rfq-loop raw
 
 -- | Read wire frames until `MsgReadyForQuery` restores `WireReady` via `step-wire`.
 #[diverges]
 drain-until-rfq-loop: forall (r: Region). PgRawConn r -> [IO r, STM] Result (BackendError PgServerError) Unit
-drain-until-rfq-loop raw =
-  let
-    buf = tvar-read-io raw.rx-buf
-    off = tvar-read-io raw.rx-off
-  in case decode-backend-frame buf off of
+drain-until-rfq-loop raw = do
+  buf <- tvar-read-io raw.rx-buf
+  off <- tvar-read-io raw.rx-off
+  case decode-backend-frame buf off of
     Err msg -> Err (ProtocolError msg)
-    Ok (Some (frame, next-off)) ->
-      let _ = atomically (tvar-write raw.rx-off next-off) in
+    Ok (Some (frame, next-off)) -> do
+      _ <- atomically (tvar-write raw.rx-off next-off)
       case frame of
-        MsgReadyForQuery tx-st ->
-          let
-            evt = case tx-st of
-              PgTxIdle -> EvRecvReadyIdle
-              PgTxInBlock -> EvRecvReadyTx
-              PgTxFailed -> EvRecvReadyFailed
-            cur = tvar-read-io raw.kstate
-          in case step-wire cur evt of
-            Some next ->
-              let _ = atomically (tvar-write raw.kstate next) in Ok ()
+        MsgReadyForQuery tx-st -> do
+          let evt = case tx-st of
+                PgTxIdle -> EvRecvReadyIdle
+                PgTxInBlock -> EvRecvReadyTx
+                PgTxFailed -> EvRecvReadyFailed
+          cur <- tvar-read-io raw.kstate
+          case step-wire cur evt of
+            Some next -> do
+              _ <- atomically (tvar-write raw.kstate next)
+              Ok ()
             None -> Err (ProtocolError "pg pool: unexpected ReadyForQuery state")
         _ -> drain-until-rfq-loop raw
     Ok None ->
@@ -132,41 +130,38 @@ drain-until-rfq-loop raw =
         Ok chunk ->
           if bytes-len-i64 chunk == 0 then
             Err (BadConn "pg pool: EOF draining CloseComplete")
-          else
-            let
-              prev = tvar-read-io raw.rx-buf
-              merged = bb-finish (bb-push-bytes (bb-push-bytes (bb-new ()) prev) chunk)
-              _ = atomically (tvar-write raw.rx-buf merged)
-            in drain-until-rfq-loop raw
+          else do
+            prev <- tvar-read-io raw.rx-buf
+            let merged = bb-finish (bb-push-bytes (bb-push-bytes (bb-new ()) prev) chunk)
+            _ <- atomically (tvar-write raw.rx-buf merged)
+            drain-until-rfq-loop raw
 
 -- | Reset dirty `LISTEN` channels and/or session GUCs strictly following `postgres/kernel.decide-pg-checkin`!
 #[diverges]
 reset-pg-session: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [IO r, STM] Result (BackendError PgServerError) Unit
-reset-pg-session conn =
-  let
-    raw = conn-raw conn
-    st = tvar-read-io raw.kstate
-    verdict = decide-pg-checkin False st
-    sql-opt = case verdict of
-      PgKeepClean -> None
-      PgUnlistenAndKeep -> Some "UNLISTEN *"
-      PgResetGucAndKeep -> Some "RESET ALL"
-      PgDiscardAllAndKeep -> Some "UNLISTEN *; RESET ALL"
-      PgRollbackAndDiscard -> Some "ROLLBACK; UNLISTEN *; RESET ALL"
-      PgDestroyConn -> None
-  in case sql-opt of
+reset-pg-session conn = do
+  let raw = conn-raw conn
+  st <- tvar-read-io raw.kstate
+  let verdict = decide-pg-checkin False st
+  let sql-opt = case verdict of
+        PgKeepClean -> None
+        PgUnlistenAndKeep -> Some "UNLISTEN *"
+        PgResetGucAndKeep -> Some "RESET ALL"
+        PgDiscardAllAndKeep -> Some "UNLISTEN *; RESET ALL"
+        PgRollbackAndDiscard -> Some "ROLLBACK; UNLISTEN *; RESET ALL"
+        PgDestroyConn -> None
+  case sql-opt of
     None -> Ok ()
     Some reset-sql ->
       case raw-simple-exec raw reset-sql of
         Err e -> Err e
-        Ok _ ->
-          let
-            cur = tvar-read-io raw.kstate
-            cleaned = case step-wire cur EvExecDiscardAll of
-              Some next -> next
-              None -> PgConnState { ..cur, dirty-listen = False, dirty-guc = False }
-            _ = atomically (tvar-write raw.kstate cleaned)
-          in Ok ()
+        Ok _ -> do
+          cur <- tvar-read-io raw.kstate
+          let cleaned = case step-wire cur EvExecDiscardAll of
+                Some next -> next
+                None -> PgConnState { ..cur, dirty-listen = False, dirty-guc = False }
+          _ <- atomically (tvar-write raw.kstate cleaned)
+          Ok ()
 
 -- | Construct a `BackendOps` dictionary parameterized by a typed `connect-fn` enforcing `(min_ver, access)` at handshake!
 #[diverges]
@@ -252,26 +247,26 @@ prepare-in-slot:
   String ->
   List PgParam ->
   [IO r, STM] (String, Bool)
-prepare-in-slot slot sql params =
-  let
-    key = PgStmtKey { sql = sql, param-oids = array-from-list ((\p -> (p: PgParam).oid) <$> params) }
-    cache0 = tvar-read-io slot.stmt-cache
-  in if cache0.capacity == 0 then ("", True)
-  else
-    case lookup-stmt key cache0 of
-      (Some hit, promoted) ->
-        let _ = atomically (tvar-write slot.stmt-cache promoted) in
-        (hit.wire-name, False)
-      (None, _) ->
-        let
-          wname = alloc-stmt-name slot.conn
-          prep = PgPreparedStmt { wire-name = wname, sql = sql, param-oids = key.param-oids }
-          (cache1, evicted-opt) = insert-stmt key prep cache0
-          _ = atomically (tvar-write slot.stmt-cache cache1)
-          _ = case evicted-opt of
-            Some old-p -> ignore (close-pg-prepared-on-wire slot.conn old-p)
-            None -> ()
-        in (wname, True)
+prepare-in-slot slot sql params = do
+  let key = PgStmtKey { sql = sql, param-oids = array-from-list ((\p -> (p: PgParam).oid) <$> params) }
+  cache0 <- tvar-read-io slot.stmt-cache
+  case cache0.capacity == 0 of
+    True -> ("", True)
+    False ->
+      case lookup-stmt key cache0 of
+        (Some hit, promoted) -> do
+          _ <- atomically (tvar-write slot.stmt-cache promoted)
+          (hit.wire-name, False)
+        (None, _) -> do
+          wname <- alloc-stmt-name slot.conn
+          let prep = PgPreparedStmt { wire-name = wname, sql = sql, param-oids = key.param-oids }
+          case insert-stmt key prep cache0 of
+            (cache1, evicted-opt) -> do
+              _ <- atomically (tvar-write slot.stmt-cache cache1)
+              _ <- case evicted-opt of
+                Some old-p -> ignore (close-pg-prepared-on-wire slot.conn old-p)
+                None -> ()
+              (wname, True)
 
 -- | Execute a cached read-only binary Extended Query on any `PgReadable` pool (`PgReadWrite`, `PgReadOnly`, or `PgReplica`).
 #[diverges]
@@ -285,13 +280,13 @@ pg-pool-query:
   [IO r, STM] Result (BackendError PgServerError) (List a)
 pg-pool-query pool sql params decoder =
   with-conn pool (\slot ->
-    let
-      (wname, needs-parse) = prepare-in-slot slot sql params
-      res = conn-query-prepared slot.conn wname sql needs-parse params decoder
-      _ = case res of
-        Err (ServerError se) | se.sqlstate == "0A000" -> ignore (bump-schema-epoch pool)
-        _ -> ()
-    in res)
+    case prepare-in-slot slot sql params of
+      (wname, needs-parse) -> do
+        res <- conn-query-prepared slot.conn wname sql needs-parse params decoder
+        _ <- case res of
+          Err (ServerError se) | se.sqlstate == "0A000" -> ignore (bump-schema-epoch pool)
+          _ -> ()
+        res)
 
 -- | Execute a cached read-only binary Extended Query returning `Option a` (`ZeroOrOne`).
 #[diverges]
@@ -351,8 +346,8 @@ pg-pool-exec:
   [IO r, STM] Result (BackendError PgServerError) PgExecMeta
 pg-pool-exec pool sql params =
   with-conn pool (\slot ->
-    let (wname, needs-parse) = prepare-in-slot slot sql params in
-    conn-exec-prepared slot.conn wname sql needs-parse params)
+    case prepare-in-slot slot sql params of
+      (wname, needs-parse) -> conn-exec-prepared slot.conn wname sql needs-parse params)
 
 -- | Version-gated cached mutating statement (`PgWritable access =>`, `(req-ver <= ver) =>`).
 #[diverges]

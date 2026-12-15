@@ -63,8 +63,8 @@ random-bytes n = raw-random-bytes (u64-to-nat n)
 -- one binding keeps the value read identical to the value drawn, and
 -- it preserves the explicit lifetime of the buffer during decoding.
 random-u64: forall r. [IO r] U64
-random-u64 =
-  let b = random-bytes 8 in
+random-u64 = do
+  b <- random-bytes 8
   if 8 <= bytes-len-i64 b then bytes-load-le64-at b 0 else 0
 
 -- | Draw a uniform value below `bound` by rejection sampling over
@@ -74,8 +74,8 @@ random-u64 =
 random-u64-below: forall r. U64 -> [IO r] Result RandomError U64
 random-u64-below bound =
   if eq-u64 bound 0 then Err EmptyBound
-  else if eq-u64 bound 1 then
-    let _ = random-bytes 0 in
+  else if eq-u64 bound 1 then do
+    _ <- random-bytes 0
     Ok 0
   else draw-below-u64 bound (byte-width-u64 bound)
 
@@ -112,37 +112,39 @@ random-hex n = hex-of-bytes (random-bytes n)
 -- Each residue then has the same number of accepted inputs.
 #[diverges]
 draw-below-u64: forall r. U64 -> U64 -> [IO r] Result RandomError U64
-draw-below-u64 bound w =
-  let buf = random-bytes w in
-  let v = bytes-to-u64 buf 0 (bytes-len-i64 buf) 0 in
-  if lt-u64 w 8 then
-    let bits = wrapping-mul-u32 (wrapping-u64-to-u32 w) 8 in
-    let top = wrapping-shl-u64 1 bits in
-    case checked-rem-u64 top bound of
-      None -> Err EmptyBound
-      Some r ->
-        let limit = wrapping-sub-u64 top r in
-        if lt-u64 v limit then
-          case checked-rem-u64 v bound of
-            Some res -> Ok res
-            None -> Err EmptyBound
-        else draw-below-u64 bound w
-  else
-    -- `w == 8` (`top = 2^64`): `2^64 % bound = (2^64 - bound) % bound`.
-    case checked-rem-u64 (wrapping-neg-u64 bound) bound of
-      None -> Err EmptyBound
-      Some r ->
-        if eq-u64 r 0 then
-          case checked-rem-u64 v bound of
-            Some res -> Ok res
-            None -> Err EmptyBound
-        else
-          let limit = wrapping-neg-u64 r in
+draw-below-u64 bound w = do
+  buf <- random-bytes w
+  let v = bytes-to-u64 buf 0 (bytes-len-i64 buf) 0
+  case lt-u64 w 8 of
+    True ->
+      let
+        bits = wrapping-mul-u32 (wrapping-u64-to-u32 w) 8
+        top = wrapping-shl-u64 1 bits
+      in case checked-rem-u64 top bound of
+        None -> Err EmptyBound
+        Some r ->
+          let limit = wrapping-sub-u64 top r in
           if lt-u64 v limit then
             case checked-rem-u64 v bound of
               Some res -> Ok res
               None -> Err EmptyBound
           else draw-below-u64 bound w
+    False ->
+      -- `w == 8` (`top = 2^64`): `2^64 % bound = (2^64 - bound) % bound`.
+      case checked-rem-u64 (wrapping-neg-u64 bound) bound of
+        None -> Err EmptyBound
+        Some r ->
+          if eq-u64 r 0 then
+            case checked-rem-u64 v bound of
+              Some res -> Ok res
+              None -> Err EmptyBound
+          else
+            let limit = wrapping-neg-u64 r in
+            if lt-u64 v limit then
+              case checked-rem-u64 v bound of
+                Some res -> Ok res
+                None -> Err EmptyBound
+            else draw-below-u64 bound w
 
 -- | Decode `[i, len)` big-endian bytes into an unsigned 64-bit accumulator.
 -- The first byte is the most significant, keeping a fresh draw uniform over `0 .. 256^n - 1`.

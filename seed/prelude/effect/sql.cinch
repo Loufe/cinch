@@ -337,16 +337,16 @@ data SqlDb r
 -- | Open a connection pool lazily for the given driver and DSN string.
 -- Does not open a backend connection until `sql-db-ping` or a query executes.
 sql-open: forall (r: Region). SqlDriver r -> String -> [STM] Result SqlError (SqlDb r)
-sql-open drv dsn =
-  let gate = sql-pool-gate-new in
-  let idle = tvar-new-io Nil in
+sql-open drv dsn = do
+  gate <- sql-pool-gate-new
+  idle <- tvar-new-io Nil
   Ok (MkSqlDb drv dsn gate idle False)
 
 -- | Open a pool handle participating in a shared `SqlPoolGate` across concurrent tasks.
 -- Connections checked out through a shared gate are closed on release so their slot returns immediately to waiting tasks.
 sql-open-with-gate: forall (r: Region). SqlPoolGate -> SqlDriver r -> String -> [STM] Result SqlError (SqlDb r)
-sql-open-with-gate gate drv dsn =
-  let idle = tvar-new-io Nil in
+sql-open-with-gate gate drv dsn = do
+  idle <- tvar-new-io Nil
   Ok (MkSqlDb drv dsn gate idle True)
 
 -- | Return a consistent snapshot of the pool's current statistics.
@@ -380,11 +380,9 @@ split-keep k xs kept =
 close-conns: forall r. List (SqlDriverConn r) -> Result SqlError Unit -> [IO r, STM] Result SqlError Unit
 close-conns conns first-err = case conns of
   Nil -> first-err
-  Cons c rest ->
-    let res = driver-conn-close c in
-    let next-err = (case first-err of
-      Err e -> Err e
-      Ok _ -> res) in
+  Cons c rest -> do
+    res <- driver-conn-close c
+    let next-err = case first-err of Err e -> Err e; Ok _ -> res
     close-conns rest next-err
 
 -- | STM transaction adjusting `max-idle` and draining excess idle connections.
@@ -430,8 +428,8 @@ stm-set-max-open gvar ivar n =
 #[diverges]
 sql-db-set-max-open-conns: forall r. SqlDb r -> U64 -> [IO r, STM] Unit
 sql-db-set-max-open-conns db n = case db of
-  MkSqlDb _ _ gate ivar _ ->
-    let evicted = atomically (stm-set-max-open (gate-var gate) ivar n) in
+  MkSqlDb _ _ gate ivar _ -> do
+    evicted <- atomically (stm-set-max-open (gate-var gate) ivar n)
     case close-conns evicted (Ok ()) of
       _ -> ()
 
@@ -440,8 +438,8 @@ sql-db-set-max-open-conns db n = case db of
 #[diverges]
 sql-db-set-max-idle-conns: forall r. SqlDb r -> U64 -> [IO r, STM] Unit
 sql-db-set-max-idle-conns db n = case db of
-  MkSqlDb _ _ gate ivar _ ->
-    let evicted = atomically (stm-set-max-idle (gate-var gate) ivar n) in
+  MkSqlDb _ _ gate ivar _ -> do
+    evicted <- atomically (stm-set-max-idle (gate-var gate) ivar n)
     case close-conns evicted (Ok ()) of
       _ -> ()
 
@@ -565,11 +563,11 @@ finish-acquire db step = case db of
 #[diverges]
 acquire-conn: forall r. SqlDb r -> Bool -> [IO r, STM] Result SqlError (SqlDriverConn r)
 acquire-conn db allow-cached = case db of
-  MkSqlDb _ _ gate ivar _ ->
-    let step = atomically (stm-try-acquire (gate-var gate) ivar allow-cached) in
+  MkSqlDb _ _ gate ivar _ -> do
+    step <- atomically (stm-try-acquire (gate-var gate) ivar allow-cached)
     case step of
-      AcquireMustWait ->
-        let awaited = atomically (stm-wait-acquire (gate-var gate) ivar allow-cached) in
+      AcquireMustWait -> do
+        awaited <- atomically (stm-wait-acquire (gate-var gate) ivar allow-cached)
         finish-acquire db awaited
       other -> finish-acquire db other
 
@@ -598,12 +596,12 @@ stm-release-conn gvar ivar shared-gate conn keep =
 #[diverges]
 release-conn: forall r. SqlDb r -> SqlDriverConn r -> Bool -> [IO r, STM] Unit
 release-conn db conn keep = case db of
-  MkSqlDb _ _ gate ivar shared-gate ->
-    let should-close = atomically (stm-release-conn (gate-var gate) ivar shared-gate conn keep) in
-    if should-close then
-      (case driver-conn-close conn of
-        _ -> ())
-    else ()
+  MkSqlDb _ _ gate ivar shared-gate -> do
+    should-close <- atomically (stm-release-conn (gate-var gate) ivar shared-gate conn keep)
+    case should-close of
+      True -> case driver-conn-close conn of
+        _ -> ()
+      False -> ()
 
 -- | STM transaction marking the pool closed and draining all idle connections.
 stm-close-pool: forall (r: Region). TVar PoolGateState -> TVar (List (SqlDriverConn r)) -> STM (List (SqlDriverConn r))
@@ -623,8 +621,8 @@ stm-close-pool gvar ivar =
 #[diverges]
 sql-db-close: forall r. SqlDb r -> [IO r, STM] Result SqlError Unit
 sql-db-close db = case db of
-  MkSqlDb _ _ gate ivar _ ->
-    let idle-conns = atomically (stm-close-pool (gate-var gate) ivar) in
+  MkSqlDb _ _ gate ivar _ -> do
+    idle-conns <- atomically (stm-close-pool (gate-var gate) ivar)
     close-conns idle-conns (Ok ())
 
 -- | Execute a non-query statement on a single connection, falling back to prepare on `SqlErrSkip`.
@@ -634,8 +632,8 @@ exec-on-conn conn query args =
     Err SqlErrSkip ->
       case driver-conn-prepare conn query of
         Err e -> Err e
-        Ok stmt ->
-          let res = driver-stmt-exec stmt args in
+        Ok stmt -> do
+          res <- driver-stmt-exec stmt args
           case driver-stmt-close stmt of
             _ -> res
     other -> other
@@ -709,9 +707,9 @@ make-sql-rows: forall r.
   SqlDriverRows r ->
   (Bool -> [IO r, STM] Result SqlError Unit) ->
   [IO r, STM] SqlRows r
-make-sql-rows drows on-close =
-  let cols = driver-rows-columns drows in
-  let closed-var = tvar-new-io False in
+make-sql-rows drows on-close = do
+  cols <- driver-rows-columns drows
+  closed-var <- tvar-new-io False
   MkSqlRows drows cols closed-var on-close
 
 -- | Atomically transition a boolean flag from `False` to `True`, returning `True` only on the first transition.
@@ -726,14 +724,16 @@ claim-close-flag flag =
 #[diverges]
 close-rows-internal: forall r. SqlRows r -> Bool -> [IO r, STM] Result SqlError Unit
 close-rows-internal rows healthy = case rows of
-  MkSqlRows drows _ closed-var on-close ->
-    if claim-close-flag closed-var then
-      let r1 = driver-rows-close drows in
-      let r2 = on-close healthy in
-      case r1 of
-        Err e -> Err e
-        Ok _ -> r2
-    else Ok ()
+  MkSqlRows drows _ closed-var on-close -> do
+    claimed <- claim-close-flag closed-var
+    case claimed of
+      True -> do
+        r1 <- driver-rows-close drows
+        r2 <- on-close healthy
+        case r1 of
+          Err e -> Err e
+          Ok _ -> r2
+      False -> Ok ()
 
 -- | Close a row cursor and return any associated connection to the pool. Idempotent.
 #[diverges]
@@ -789,14 +789,14 @@ db-query-attempt db query args attempt =
     Ok conn ->
       case query-on-conn conn query args of
         Ok pair -> case pair of
-          (drows, opt-stmt) ->
-            let cleanup = (\healthy ->
-              let stmt-res = (case opt-stmt of
+          (drows, opt-stmt) -> do
+            rows <- make-sql-rows drows (\healthy -> do
+              stmt-res <- case opt-stmt of
                 None -> Ok ()
-                Some stmt -> driver-stmt-close stmt) in
-              case release-conn db conn healthy of
-                _ -> stmt-res) in
-            Ok (make-sql-rows drows cleanup)
+                Some stmt -> driver-stmt-close stmt
+              release-conn db conn healthy
+              stmt-res)
+            Ok rows
         Err SqlErrBadConn ->
           case release-conn db conn False of
             _ -> if lt-u64 attempt max-bad-conn-retries then db-query-attempt db query args (wrapping-add-u64 attempt 1)
@@ -870,12 +870,12 @@ pool-stmt-query-attempt db query args attempt =
           _ -> Err e
         Ok drv-stmt ->
           case driver-stmt-query drv-stmt args of
-            Ok drows ->
-              let cleanup = (\healthy ->
-                let r1 = driver-stmt-close drv-stmt in
-                case release-conn db conn healthy of
-                  _ -> r1) in
-              Ok (make-sql-rows drows cleanup)
+            Ok drows -> do
+              rows <- make-sql-rows drows (\healthy -> do
+                r1 <- driver-stmt-close drv-stmt
+                release-conn db conn healthy
+                r1)
+              Ok rows
             Err SqlErrBadConn ->
               case driver-stmt-close drv-stmt of
                 _ -> case release-conn db conn False of
@@ -895,8 +895,8 @@ sql-stmt-exec stmt args = case stmt of
     else with-retry db 0 (\conn ->
       case driver-conn-prepare conn query of
         Err e -> Err e
-        Ok drv-stmt ->
-          let res = driver-stmt-exec drv-stmt args in
+        Ok drv-stmt -> do
+          res <- driver-stmt-exec drv-stmt args
           case driver-stmt-close drv-stmt of
             _ -> res)
   TxStmt tx-done drv-stmt closed-var ->
@@ -954,9 +954,9 @@ begin-tx-attempt db opts attempt =
     Err e -> Err e
     Ok conn ->
       case driver-conn-begin conn opts of
-        Ok drv-tx ->
-          let done-var = tvar-new-io False in
-          let stmts-var = tvar-new-io Nil in
+        Ok drv-tx -> do
+          done-var <- tvar-new-io False
+          stmts-var <- tvar-new-io Nil
           Ok (MkSqlTx db conn drv-tx done-var stmts-var)
         Err SqlErrBadConn ->
           case release-conn db conn False of
@@ -1000,11 +1000,11 @@ sql-tx-query tx query args = case tx of
     else case query-on-conn conn query args of
       Err e -> Err e
       Ok pair -> case pair of
-        (drows, opt-stmt) ->
-          let cleanup = (\_ -> case opt-stmt of
+        (drows, opt-stmt) -> do
+          rows <- make-sql-rows drows (\_ -> case opt-stmt of
             None -> Ok ()
-            Some stmt -> driver-stmt-close stmt) in
-          Ok (make-sql-rows drows cleanup)
+            Some stmt -> driver-stmt-close stmt)
+          Ok rows
 
 -- | Execute a single-row query within an active transaction, returning `SqlErrNoRows` when empty.
 #[diverges]
@@ -1021,46 +1021,45 @@ sql-tx-prepare tx query = case tx of
     if tvar-read-io done-var then Err SqlErrTxDone
     else case driver-conn-prepare conn query of
       Err e -> Err e
-      Ok drv-stmt ->
-        let stmt = TxStmt done-var drv-stmt (tvar-new-io False) in
-        case atomically (tvar-modify stmts-var (\xs -> Cons stmt xs)) of
-          _ -> Ok stmt
+      Ok drv-stmt -> do
+        closed-var <- tvar-new-io False
+        let stmt = TxStmt done-var drv-stmt closed-var
+        atomically (tvar-modify stmts-var (\xs -> Cons stmt xs))
+        Ok stmt
 
 -- | Commit an active transaction and release its connection back to the pool.
 -- Returns `Err SqlErrTxDone` if the transaction was already committed or rolled back.
 #[diverges]
 sql-tx-commit: forall r. SqlTx r -> [IO r, STM] Result SqlError Unit
 sql-tx-commit tx = case tx of
-  MkSqlTx db conn drv-tx done-var stmts-var ->
-    if not (claim-close-flag done-var) then Err SqlErrTxDone
-    else
-      let stmts = atomically (tvar-swap stmts-var Nil) in
-      case close-tx-stmts stmts of
-        _ ->
-          let res = driver-tx-commit drv-tx in
-          let healthy = (case res of
-            Err SqlErrBadConn -> False
-            _ -> True) in
-          case release-conn db conn healthy of
-            _ -> res
+  MkSqlTx db conn drv-tx done-var stmts-var -> do
+    claimed <- claim-close-flag done-var
+    case claimed of
+      False -> Err SqlErrTxDone
+      True -> do
+        stmts <- atomically (tvar-swap stmts-var Nil)
+        close-tx-stmts stmts
+        res <- driver-tx-commit drv-tx
+        let healthy = case res of Err SqlErrBadConn -> False; _ -> True
+        release-conn db conn healthy
+        res
 
 -- | Roll back an active transaction and release its connection back to the pool.
 -- Returns `Err SqlErrTxDone` if the transaction was already committed or rolled back.
 #[diverges]
 sql-tx-rollback: forall r. SqlTx r -> [IO r, STM] Result SqlError Unit
 sql-tx-rollback tx = case tx of
-  MkSqlTx db conn drv-tx done-var stmts-var ->
-    if not (claim-close-flag done-var) then Err SqlErrTxDone
-    else
-      let stmts = atomically (tvar-swap stmts-var Nil) in
-      case close-tx-stmts stmts of
-        _ ->
-          let res = driver-tx-rollback drv-tx in
-          let healthy = (case res of
-            Err SqlErrBadConn -> False
-            _ -> True) in
-          case release-conn db conn healthy of
-            _ -> res
+  MkSqlTx db conn drv-tx done-var stmts-var -> do
+    claimed <- claim-close-flag done-var
+    case claimed of
+      False -> Err SqlErrTxDone
+      True -> do
+        stmts <- atomically (tvar-swap stmts-var Nil)
+        close-tx-stmts stmts
+        res <- driver-tx-rollback drv-tx
+        let healthy = case res of Err SqlErrBadConn -> False; _ -> True
+        release-conn db conn healthy
+        res
 
 -- ---------------------------------------------------------------------------
 -- Shareable in-memory transactional driver
@@ -1769,8 +1768,8 @@ data MemTxState
 -- | Build a driver row cursor over materialized rows.
 #[diverges]
 make-mem-driver-rows: forall (r: Region). List String -> List SqlColumnType -> List (List SqlValue) -> [STM] SqlDriverRows r
-make-mem-driver-rows cols col-types rows =
-  let state-var = tvar-new-io (Some rows) in
+make-mem-driver-rows cols col-types rows = do
+  state-var <- tvar-new-io (Some rows)
   sql-driver-rows
     cols
     col-types
@@ -1807,17 +1806,21 @@ mem-conn-exec-cmd db-var closed-var tx-var cmd args =
 -- | Execute a parsed query command on an in-memory connection (autocommit or inside active tx).
 #[diverges]
 mem-conn-query-cmd: forall (r: Region). TVar MemDbState -> TVar Bool -> TVar (Option MemTxState) -> MemCmd -> List SqlNamedArg -> [STM] Result SqlError (SqlDriverRows r)
-mem-conn-query-cmd db-var closed-var tx-var cmd args =
-  if tvar-read-io closed-var then Err SqlErrConnDone
-  else
-    let tables = atomically (stm-bind (tvar-read tx-var) (\tx-opt -> case tx-opt of
-      Some (MkMemTxState snap _ _) -> stm-pure snap
-      None -> stm-bind (tvar-read db-var) (\db-st -> case db-st of
-        MkMemDbState ts _ _ -> stm-pure ts))) in
-    case apply-mem-query tables cmd args of
-      Err e -> Err e
-      Ok triple -> case triple of
-        (cols, col-types, rows) -> Ok (make-mem-driver-rows cols col-types rows)
+mem-conn-query-cmd db-var closed-var tx-var cmd args = do
+  closed <- tvar-read-io closed-var
+  case closed of
+    True -> Err SqlErrConnDone
+    False -> do
+      tables <- atomically (stm-bind (tvar-read tx-var) (\tx-opt -> case tx-opt of
+        Some (MkMemTxState snap _ _) -> stm-pure snap
+        None -> stm-bind (tvar-read db-var) (\db-st -> case db-st of
+          MkMemDbState ts _ _ -> stm-pure ts)))
+      case apply-mem-query tables cmd args of
+        Err e -> Err e
+        Ok triple -> case triple of
+          (cols, col-types, rows) -> do
+            drows <- make-mem-driver-rows cols col-types rows
+            Ok drows
 
 -- | Construct a driver connection backed by a shared `SqlMemoryStore`.
 #[diverges]
@@ -1825,72 +1828,71 @@ open-mem-conn: forall r. SqlMemoryStore -> String -> [IO r, STM] Result SqlError
 open-mem-conn store dsn =
   if dsn == "fail-open" then Err (SqlErrDriver "failed to open connection")
   else case store of
-    MkSqlMemoryStore db-var ->
-      let bump = atomically (tvar-modify db-var (\st -> case st of
-        MkMemDbState ts opens closes -> MkMemDbState ts (wrapping-add-i64 opens 1) closes)) in
-      case bump of
-        _ ->
-          let closed-var = tvar-new-io False in
-          let tx-var = tvar-new-io None in
-          let exec-fn = (\query args ->
+    MkSqlMemoryStore db-var -> do
+      atomically (tvar-modify db-var (\st -> case st of
+        MkMemDbState ts opens closes -> MkMemDbState ts (wrapping-add-i64 opens 1) closes))
+      closed-var <- tvar-new-io False
+      tx-var <- tvar-new-io None
+      let exec-fn = (\query args ->
             case parse-mem-cmd query of
               Err e -> Err e
-              Ok cmd -> mem-conn-exec-cmd db-var closed-var tx-var cmd args) in
-          let query-fn = (\query args ->
+              Ok cmd -> mem-conn-exec-cmd db-var closed-var tx-var cmd args)
+      let query-fn = (\query args ->
             case parse-mem-cmd query of
               Err e -> Err e
-              Ok cmd -> mem-conn-query-cmd db-var closed-var tx-var cmd args) in
-          let prepare-fn = (\query ->
+              Ok cmd -> mem-conn-query-cmd db-var closed-var tx-var cmd args)
+      let prepare-fn = (\query ->
             if tvar-read-io closed-var then Err SqlErrConnDone
             else case parse-mem-cmd query of
               Err e -> Err e
-              Ok cmd ->
-                let stmt-closed = tvar-new-io False in
+              Ok cmd -> do
+                stmt-closed <- tvar-new-io False
                 let s-exec = (\args ->
-                  if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
-                  else mem-conn-exec-cmd db-var closed-var tx-var cmd args) in
+                      if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
+                      else mem-conn-exec-cmd db-var closed-var tx-var cmd args)
                 let s-query = (\args ->
-                  if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
-                  else mem-conn-query-cmd db-var closed-var tx-var cmd args) in
-                Ok (sql-driver-stmt s-exec s-query (case atomically (tvar-write stmt-closed True) of { _ -> Ok () }) (cmd-num-input cmd))) in
-          let begin-fn = (\opts ->
+                      if tvar-read-io stmt-closed then Err (SqlErrDriver "sql: statement is closed")
+                      else mem-conn-query-cmd db-var closed-var tx-var cmd args)
+                Ok (sql-driver-stmt s-exec s-query (case atomically (tvar-write stmt-closed True) of { _ -> Ok () }) (cmd-num-input cmd)))
+      let begin-fn = (\opts ->
             if tvar-read-io closed-var then Err SqlErrConnDone
-            else
-              let started = atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
+            else do
+              started <- atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
                 Some _ -> stm-pure False
                 None -> stm-bind (tvar-read db-var) (\db-st -> case db-st of
                   MkMemDbState ts _ _ ->
-                    stm-then (tvar-write tx-var (Some (MkMemTxState ts (sql-tx-read-only opts) False))) (stm-pure True)))) in
-              if not started then Err (SqlErrDriver "transaction already active")
-              else
-                Ok (sql-driver-tx
-                  (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
-                    None -> stm-pure (Err SqlErrTxDone)
-                    Some (MkMemTxState snap _ dirty) ->
-                      stm-then
-                        (tvar-write tx-var None)
-                        (if dirty then
-                          stm-then
-                            (tvar-modify db-var (\db-st -> case db-st of
-                              MkMemDbState _ opens closes -> MkMemDbState snap opens closes))
-                            (stm-pure (Ok ()))
-                         else stm-pure (Ok ())))))
-                  (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
-                    None -> stm-pure (Err SqlErrTxDone)
-                    Some _ -> stm-then (tvar-write tx-var None) (stm-pure (Ok ()))))))) in
-          Ok (sql-driver-conn
-            (if tvar-read-io closed-var then Err SqlErrConnDone else Ok ())
-            exec-fn
-            query-fn
-            prepare-fn
-            begin-fn
-            (if claim-close-flag closed-var then
-              case atomically (stm-then
-                (tvar-write tx-var None)
-                (tvar-modify db-var (\st -> case st of
-                  MkMemDbState ts opens closes -> MkMemDbState ts opens (wrapping-add-i64 closes 1)))) of
-                _ -> Ok ()
-            else Ok ()))
+                    stm-then (tvar-write tx-var (Some (MkMemTxState ts (sql-tx-read-only opts) False))) (stm-pure True))))
+              case started of
+                False -> Err (SqlErrDriver "transaction already active")
+                True ->
+                  Ok (sql-driver-tx
+                    (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
+                      None -> stm-pure (Err SqlErrTxDone)
+                      Some (MkMemTxState snap _ dirty) ->
+                        stm-then
+                          (tvar-write tx-var None)
+                          (if dirty then
+                            stm-then
+                              (tvar-modify db-var (\db-st -> case db-st of
+                                MkMemDbState _ opens closes -> MkMemDbState snap opens closes))
+                              (stm-pure (Ok ()))
+                           else stm-pure (Ok ())))))
+                    (atomically (stm-bind (tvar-read tx-var) (\cur -> case cur of
+                      None -> stm-pure (Err SqlErrTxDone)
+                      Some _ -> stm-then (tvar-write tx-var None) (stm-pure (Ok ())))))))
+      Ok (sql-driver-conn
+        (if tvar-read-io closed-var then Err SqlErrConnDone else Ok ())
+        exec-fn
+        query-fn
+        prepare-fn
+        begin-fn
+        (if claim-close-flag closed-var then
+          case atomically (stm-then
+            (tvar-write tx-var None)
+            (tvar-modify db-var (\st -> case st of
+              MkMemDbState ts opens closes -> MkMemDbState ts opens (wrapping-add-i64 closes 1)))) of
+            _ -> Ok ()
+        else Ok ()))
 
 -- | Create an in-memory transactional driver backed by an explicit `SqlMemoryStore`.
 sql-memory-driver: forall (r: Region). SqlMemoryStore -> SqlDriver r

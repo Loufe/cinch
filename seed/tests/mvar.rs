@@ -170,8 +170,9 @@ produce m n x = if n == 0 then 0 else case mvar-put m [x, x + 1] of
 
 #[diverges]
 consume: MVar (List Nat) -> I64 -> Nat -> [MVar] Nat
-consume m n total = if n == 0 then total else
-  let xs = mvar-take m in consume m (wrapping-sub-i64 n 1) (total + sum-list 0 xs)
+consume m n total = if n == 0 then total else do
+  xs <- mvar-take m
+  consume m (wrapping-sub-i64 n 1) (total + sum-list 0 xs)
 
 #[diverges]
 work: forall r. MVar (List Nat) -> [Async r, Cancel r, MVar] Result LoadError (Nat, Nat, Nat, Nat)
@@ -184,7 +185,9 @@ work m = withScope $ \s -> do
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = let m = mvar-new-empty () in case work m of
+main = do
+  m <- mvar-new-empty ()
+  case work m of
     Ok p -> (case p of
       (a, b, _, _) -> if a + b == 4004000 then (if mvar-is-empty m then 0 else 3) else 1)
     Err _ -> 2

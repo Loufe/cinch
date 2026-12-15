@@ -160,9 +160,9 @@ read-io-error path reason =
 read-fd-chunks: forall r. I64 -> U64 -> List Bytes -> I64 -> [IO r] Result SysError Bytes
 read-fd-chunks fd limit chunks total =
   if eq-u64 limit 0 then Ok (concat-chunks (reverse chunks) total)
-  else
-    let buf = bytes-new 4096 in
-    let read-res = sys-read fd buf 0 4096 in
+  else do
+    let buf = bytes-new 4096
+    read-res <- sys-read fd buf 0 4096
     case read-res of
       Err err -> Err err
       Ok got ->
@@ -174,13 +174,13 @@ read-fd-chunks fd limit chunks total =
 
 -- | Read all bytes of `path` using streaming `Prim.Sys` reads without requiring `lseek`.
 read-streaming-bytes: forall r. String -> [IO r] Result UserError Bytes
-read-streaming-bytes path =
-  let opened = sys-open-read path in
+read-streaming-bytes path = do
+  opened <- sys-open-read path
   case opened of
     Err err -> Err (read-io-error path (sys-error-text err))
-    Ok fd ->
-      let body = read-fd-chunks fd 1024 Nil 0 in
-      let closed = sys-close fd in
+    Ok fd -> do
+      body <- read-fd-chunks fd 1024 Nil 0
+      closed <- sys-close fd
       case closed of
         _ -> case body of
           Err err -> Err (read-io-error path (sys-error-text err))
@@ -188,16 +188,16 @@ read-streaming-bytes path =
 
 -- | Read a regular or pseudo-file as UTF-8 text, falling back to streaming reads when `lseek` is unsupported.
 read-file-text: forall r. Path -> [IO r] Result UserError String
-read-file-text file-path =
-  let path-str = path-to-string file-path in
-  let read-res = fs-read file-path in
+read-file-text file-path = do
+  let path-str = path-to-string file-path
+  read-res <- fs-read file-path
   case read-res of
     Ok raw -> case string-from-bytes raw of
       Some text -> Ok text
       None -> Err (read-io-error path-str "invalid UTF-8")
     Err err -> case err of
-      InvalidName ->
-        let stream-res = read-streaming-bytes path-str in
+      InvalidName -> do
+        stream-res <- read-streaming-bytes path-str
         case stream-res of
           Err io-err -> Err io-err
           Ok raw -> case string-from-bytes raw of
@@ -207,8 +207,8 @@ read-file-text file-path =
 
 -- | Attempt to read and parse `/proc/self/status` into a `ProcIdentity`.
 read-proc-identity: forall r. [IO r] Option ProcIdentity
-read-proc-identity =
-  let res = read-streaming-bytes "/proc/self/status" in
+read-proc-identity = do
+  res <- read-streaming-bytes "/proc/self/status"
   case res of
     Err _ -> None
     Ok raw -> case string-from-bytes raw of
@@ -284,8 +284,8 @@ lookup-environ-scan buf pos total key-bytes =
 
 -- | Try to synthesize a `UserInfo` from `/proc/self/environ` `USER`/`LOGNAME` and `HOME` values.
 synthesize-from-proc-environ: forall r. String -> String -> [IO r] Option UserInfo
-synthesize-from-proc-environ uid gid =
-  let env-res = read-streaming-bytes "/proc/self/environ" in
+synthesize-from-proc-environ uid gid = do
+  env-res <- read-streaming-bytes "/proc/self/environ"
   case env-res of
     Err _ -> None
     Ok raw ->
@@ -314,8 +314,8 @@ synthesize-from-proc-environ uid gid =
 read-child-chunks: forall r. Child -> U64 -> List Bytes -> I64 -> [IO r] Option Bytes
 read-child-chunks child limit chunks total =
   if eq-u64 limit 0 then Some (concat-chunks (reverse chunks) total)
-  else
-    let chunk-res = child-read child Stdout 4096 in
+  else do
+    chunk-res <- child-read child Stdout 4096
     case chunk-res of
       Err _ -> None
       Ok chunk ->
@@ -325,18 +325,18 @@ read-child-chunks child limit chunks total =
 
 -- | Spawn a short-lived helper command, capture and trim its stdout, and always reap/close it.
 run-helper-stdout: forall r. String -> List String -> [IO r] Option String
-run-helper-stdout prog args =
-  let cmd = command (path-from-string prog) args in
-  let spawned = process-spawn None cmd in
+run-helper-stdout prog args = do
+  let cmd = command (path-from-string prog) args
+  spawned <- process-spawn None cmd
   case spawned of
     Err _ -> None
-    Ok child ->
-      let closed-in = child-close-stdin child in
+    Ok child -> do
+      closed-in <- child-close-stdin child
       case closed-in of
-        _ ->
-          let output = read-child-chunks child 256 Nil 0 in
-          let waited = child-wait child in
-          let closed = child-close child in
+        _ -> do
+          output <- read-child-chunks child 256 Nil 0
+          waited <- child-wait child
+          closed <- child-close child
           case closed of
             _ -> case waited of
               Err _ -> None
@@ -351,20 +351,20 @@ run-helper-stdout prog args =
 
 -- | Query a single environment variable via `printenv` when `/proc/self/environ` is unavailable.
 read-env-via-process: forall r. String -> [IO r] Option String
-read-env-via-process key =
-  let res = run-helper-stdout "printenv" (Cons key Nil) in
+read-env-via-process key = do
+  res <- run-helper-stdout "printenv" (Cons key Nil)
   case res of
     None -> None
     Some val -> if string-byte-length val > 0 then Some val else None
 
 -- | Fallback current-user resolution for systems without `/proc/self/status`.
 current-user-fallback: forall r. [IO r] Result UserError UserInfo
-current-user-fallback =
-  let uid-opt = run-helper-stdout "id" (Cons "-u" Nil) in
+current-user-fallback = do
+  uid-opt <- run-helper-stdout "id" (Cons "-u" Nil)
   case uid-opt of
     Some uid ->
-      if string-byte-length uid > 0 then
-        let by-uid = user-lookup-id uid in
+      if string-byte-length uid > 0 then do
+        by-uid <- user-lookup-id uid
         case by-uid of
           Ok info -> Ok info
           Err err -> current-user-from-env-or-err (Some uid) err
@@ -373,61 +373,45 @@ current-user-fallback =
 
 -- | Resolve the current user via `USER`/`LOGNAME` against `/etc/passwd`, or synthesize from environment variables.
 current-user-by-env-name: forall r. [IO r] Result UserError UserInfo
-current-user-by-env-name =
-  let uname-opt = first-env-username in
+current-user-by-env-name = do
+  uname-opt <- first-env-username
   case uname-opt of
     None -> Err (UserIoError "unable to determine current user")
-    Some uname ->
-      let by-name = user-lookup uname in
+    Some uname -> do
+      by-name <- user-lookup uname
       case by-name of
         Ok info -> Ok info
-        Err _ ->
-          let home-opt = read-env-via-process "HOME" in
-          let home = (
-            case home-opt of
-              Some h -> h
-              None -> empty-string
-          ) in
+        Err _ -> do
+          home-opt <- read-env-via-process "HOME"
+          let home = case home-opt of Some h -> h; None -> empty-string
           Ok (UserInfo empty-string empty-string uname uname home empty-string)
 
 -- | Try to synthesize a `UserInfo` when a known UID is absent from `/etc/passwd`.
 current-user-from-env-or-err: forall r. Option String -> UserError -> [IO r] Result UserError UserInfo
-current-user-from-env-or-err uid-opt fallback-err =
-  let uname-opt = first-env-username in
+current-user-from-env-or-err uid-opt fallback-err = do
+  uname-opt <- first-env-username
   case uname-opt of
     None -> Err fallback-err
-    Some uname ->
-      let gid-opt = run-helper-stdout "id" (Cons "-g" Nil) in
-      let home-opt = read-env-via-process "HOME" in
-      let uid = (
-        case uid-opt of
-          Some u -> u
-          None -> empty-string
-      ) in
-      let gid = (
-        case gid-opt of
-          Some g -> g
-          None -> empty-string
-      ) in
-      let home = (
-        case home-opt of
-          Some h -> h
-          None -> empty-string
-      ) in
+    Some uname -> do
+      gid-opt <- run-helper-stdout "id" (Cons "-g" Nil)
+      home-opt <- read-env-via-process "HOME"
+      let uid = case uid-opt of Some u -> u; None -> empty-string
+      let gid = case gid-opt of Some g -> g; None -> empty-string
+      let home = case home-opt of Some h -> h; None -> empty-string
       Ok (UserInfo uid gid uname uname home empty-string)
 
 -- | Read the first non-empty username from `USER`, `LOGNAME`, or `id -un`.
 first-env-username: forall r. [IO r] Option String
-first-env-username =
-  let user-val = read-env-via-process "USER" in
+first-env-username = do
+  user-val <- read-env-via-process "USER"
   case user-val of
     Some u -> Some u
-    None ->
-      let logname-val = read-env-via-process "LOGNAME" in
+    None -> do
+      logname-val <- read-env-via-process "LOGNAME"
       case logname-val of
         Some l -> Some l
-        None ->
-          let id-name = run-helper-stdout "id" (Cons "-un" Nil) in
+        None -> do
+          id-name <- run-helper-stdout "id" (Cons "-un" Nil)
           case id-name of
             Some n -> if string-byte-length n > 0 then Some n else None
             None -> None
@@ -466,18 +450,18 @@ merge-unique-acc extra rev-acc = case extra of
 -- falling back to `/proc/self/environ` synthesis when the UID is absent from `/etc/passwd`.
 -- On platforms without `/proc/self/status`, falls back to `id` / `printenv` and `/etc/passwd`.
 user-current: forall r. [IO r] Result UserError UserInfo
-user-current =
-  let ident-opt = read-proc-identity in
+user-current = do
+  ident-opt <- read-proc-identity
   case ident-opt of
     None -> current-user-fallback
-    Some ident ->
-      let uid = proc-real-uid ident in
-      let gid = proc-real-gid ident in
-      let found = user-lookup-id uid in
+    Some ident -> do
+      let uid = proc-real-uid ident
+      let gid = proc-real-gid ident
+      found <- user-lookup-id uid
       case found of
         Ok info -> Ok info
-        Err err ->
-          let synth = synthesize-from-proc-environ uid gid in
+        Err err -> do
+          synth <- synthesize-from-proc-environ uid gid
           case synth of
             Some info -> Ok info
             None -> Err err
@@ -502,12 +486,12 @@ user-lookup-group-id gid = user-lookup-group-id-in-file group-path gid
 -- Reads `/etc/group` and, when `info` matches the current process's UID, merges
 -- active supplementary group IDs reported by `/proc/self/status`.
 user-group-ids: forall r. UserInfo -> [IO r] Result UserError (List String)
-user-group-ids info =
-  let from-file = user-group-ids-in-file group-path info in
+user-group-ids info = do
+  from-file <- user-group-ids-in-file group-path info
   case from-file of
     Err err -> Err err
-    Ok base-gids ->
-      let ident-opt = read-proc-identity in
+    Ok base-gids -> do
+      ident-opt <- read-proc-identity
       case ident-opt of
         None -> Ok base-gids
         Some ident ->
@@ -518,40 +502,40 @@ user-group-ids info =
 
 -- | Look up a user by username in an explicit passwd-format file path.
 user-lookup-in-file: forall r. Path -> String -> [IO r] Result UserError UserInfo
-user-lookup-in-file file-path username =
-  let text-res = read-file-text file-path in
+user-lookup-in-file file-path username = do
+  text-res <- read-file-text file-path
   case text-res of
     Err err -> Err err
     Ok content -> lookup-user-in (parse-passwd content) username
 
 -- | Look up a user by numeric UID string in an explicit passwd-format file path.
 user-lookup-id-in-file: forall r. Path -> String -> [IO r] Result UserError UserInfo
-user-lookup-id-in-file file-path uid =
-  let text-res = read-file-text file-path in
+user-lookup-id-in-file file-path uid = do
+  text-res <- read-file-text file-path
   case text-res of
     Err err -> Err err
     Ok content -> lookup-user-id-in (parse-passwd content) uid
 
 -- | Look up a group by group name in an explicit group-format file path.
 user-lookup-group-in-file: forall r. Path -> String -> [IO r] Result UserError GroupInfo
-user-lookup-group-in-file file-path gname =
-  let text-res = read-file-text file-path in
+user-lookup-group-in-file file-path gname = do
+  text-res <- read-file-text file-path
   case text-res of
     Err err -> Err err
     Ok content -> lookup-group-in (parse-group content) gname
 
 -- | Look up a group by numeric GID string in an explicit group-format file path.
 user-lookup-group-id-in-file: forall r. Path -> String -> [IO r] Result UserError GroupInfo
-user-lookup-group-id-in-file file-path gid =
-  let text-res = read-file-text file-path in
+user-lookup-group-id-in-file file-path gid = do
+  text-res <- read-file-text file-path
   case text-res of
     Err err -> Err err
     Ok content -> lookup-group-id-in (parse-group content) gid
 
 -- | Return deduplicated group IDs for `info` computed strictly from an explicit group-format file path.
 user-group-ids-in-file: forall r. Path -> UserInfo -> [IO r] Result UserError (List String)
-user-group-ids-in-file file-path info =
-  let text-res = read-file-text file-path in
+user-group-ids-in-file file-path info = do
+  text-res <- read-file-text file-path
   case text-res of
     Err err -> Err err
     Ok content -> Ok (user-group-ids-in info (parse-group content))

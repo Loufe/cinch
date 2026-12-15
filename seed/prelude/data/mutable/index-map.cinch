@@ -141,7 +141,7 @@ len-of: forall r k v. IndexMap r k v -> U64
 len-of t = case t of
   MkIndexMap m d i -> slots-read m 0
 
-set-len: forall r k v. IndexMap r k v -> U64 -> Unit
+set-len: forall r k v. IndexMap r k v -> U64 -> [Mut r] Unit
 set-len t n = case t of
   MkIndexMap m d i -> slots-write m 0 n
 
@@ -391,15 +391,14 @@ write-value: forall k v. Dense k v -> U64 -> v -> Unit
 write-value dn e val = case dn of
   Dense ks vs hs -> slots-write vs e val
 
-append: forall r k v. IndexMap r k v -> k -> v -> U64 -> Unit
-append t key val d =
-  let n = len-of t in
-  let dn = dense-room t (inc n) in
-  let written = write-entry dn n key val d in
-  let sized = set-len t (inc n) in
-  let ix = index-room t (inc n) in
-  let placed = place-in ix n d in
-  ()
+append: forall r k v. IndexMap r k v -> k -> v -> U64 -> [Mut r] Unit
+append t key val d = do
+  let n = len-of t
+  dn <- dense-room t (inc n)
+  let _ = write-entry dn n key val d
+  set-len t (inc n)
+  ix <- index-room t (inc n)
+  place-in ix n d
 
 write-entry: forall k v. Dense k v -> U64 -> k -> v -> U64 -> Unit
 write-entry dn e key val d = case dn of
@@ -410,7 +409,7 @@ write-entry dn e key val d = case dn of
 
 -- Dense storage with room for `need` entries: doubling, moving each
 -- array's live prefix.
-dense-room: forall r k v. IndexMap r k v -> U64 -> Dense k v
+dense-room: forall r k v. IndexMap r k v -> U64 -> [Mut r] Dense k v
 dense-room t need = case t of
   MkIndexMap m cell i ->
     let dn = slots-read cell 0 in
@@ -436,7 +435,7 @@ move-dense old fresh n = case old of
 
 -- An index that takes `need` entries: the current one, or one rebuilt
 -- from the digests at twice the chunks (no key is rehashed).
-index-room: forall r k v. IndexMap r k v -> U64 -> Index
+index-room: forall r k v. IndexMap r k v -> U64 -> [Mut r] Index
 index-room t need = case t of
   MkIndexMap m dcell icell ->
     let ix = slots-read icell 0 in
@@ -462,16 +461,16 @@ rebuild-from dn n chunks = case dn of
 -- Remove `key` by moving the last entry into its place: O(1), and the
 -- moved entry changes position.
 index-map-swap-remove: forall r k v. (h: Hash k, eq: Eq k) => IndexMap r k v -> k -> [Mut r] Option v
-index-map-swap-remove t key =
-  let d = digest key in
-  let dn = dense-of t in
-  let ix = index-of t in
-  let n = len-of t in
-  let got = swap-remove-in dn ix key d n in
-  let shrunk = shrink-if t got in
+index-map-swap-remove t key = do
+  let d = digest key
+  let dn = dense-of t
+  let ix = index-of t
+  let n = len-of t
+  let got = swap-remove-in dn ix key d n
+  shrink-if t got
   got
 
-shrink-if: forall r k v. IndexMap r k v -> Option v -> Unit
+shrink-if: forall r k v. IndexMap r k v -> Option v -> [Mut r] Unit
 shrink-if t got = case got of
   None -> ()
   Some v -> set-len t (dec (len-of t))
@@ -504,13 +503,13 @@ move-last ks vs hs w pos e last =
 -- Remove `key` keeping the order of the rest: the tail moves down one
 -- place and every index slot past the hole is re-pointed (O(n)).
 index-map-shift-remove: forall r k v. (h: Hash k, eq: Eq k) => IndexMap r k v -> k -> [Mut r] Option v
-index-map-shift-remove t key =
-  let d = digest key in
-  let dn = dense-of t in
-  let ix = index-of t in
-  let n = len-of t in
-  let got = shift-remove-in dn ix key d n in
-  let shrunk = shrink-if t got in
+index-map-shift-remove t key = do
+  let d = digest key
+  let dn = dense-of t
+  let ix = index-of t
+  let n = len-of t
+  let got = shift-remove-in dn ix key d n
+  shrink-if t got
   got
 
 shift-remove-in: forall k v. (eq: Eq k) => Dense k v -> Index -> k -> U64 -> U64 -> Option v
@@ -556,11 +555,11 @@ index-map-pop: forall r k v. IndexMap r k v -> [Mut r] Option (k, v)
 index-map-pop t =
   let n = len-of t in
   if eq-u64 n 0 then None
-  else
-    let dn = dense-of t in
-    let ix = index-of t in
-    let got = pop-in dn ix (dec n) in
-    let shrunk = set-len t (dec n) in
+  else do
+    let dn = dense-of t
+    let ix = index-of t
+    let got = pop-in dn ix (dec n)
+    set-len t (dec n)
     Some got
 
 pop-in: forall k v. Dense k v -> Index -> U64 -> (k, v)
@@ -573,12 +572,12 @@ pop-in dn ix last = case dn of
       (slots-take ks last, slots-take vs last)
 
 index-map-clear: forall r k v. IndexMap r k v -> [Mut r] Unit
-index-map-clear t =
-  let dn = dense-of t in
-  let n = len-of t in
-  let cleared = clear-dense dn n in
-  let ix = index-of t in
-  let reset = clear-index ix in
+index-map-clear t = do
+  let dn = dense-of t
+  let n = len-of t
+  let _ = clear-dense dn n
+  let ix = index-of t
+  let _ = clear-index ix
   set-len t 0
 
 clear-dense: forall k v. Dense k v -> U64 -> Unit
@@ -649,15 +648,15 @@ seconds kvs = case kvs of
     (k, v) -> Cons v (seconds rest)
 
 index-map-from-list: forall r k v. (h: Hash k, eq: Eq k) => List (k, v) -> [Mut r] IndexMap r k v
-index-map-from-list kvs =
-  let t = index-map-new in
-  let filled = insert-all t kvs in
+index-map-from-list kvs = do
+  t <- index-map-new
+  insert-all t kvs
   t
 
 insert-all: forall r k v. (h: Hash k, eq: Eq k) => IndexMap r k v -> List (k, v) -> [Mut r] Unit
 insert-all t kvs = case kvs of
   Nil -> ()
   Cons p rest -> case p of
-    (k, v) ->
-      let inserted = index-map-insert t k v in
+    (k, v) -> do
+      index-map-insert t k v
       insert-all t rest

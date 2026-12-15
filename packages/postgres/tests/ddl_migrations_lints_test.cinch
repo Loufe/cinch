@@ -265,49 +265,46 @@ srv-startup-v19 bb =
 
 #[diverges]
 check-migration-runner: forall (r: Region). Unit -> [IO r, STM] Int
-check-migration-runner _ =
-  let
-    m1 = mk-migration 1 "0001_create_accounts" "CREATE TABLE accounts (id int8 PRIMARY KEY)" "DROP TABLE accounts"
-    -- 1. Happy path: 0 applied -> acquires advisory lock, bootstraps table, runs BEGIN + DDL + INSERT + COMMIT, releases lock!
-    s0 = srv-startup-v19 (bb-new ())
-    s1 = srv-one-void-row s0
-    s2 = srv-ok-no-rows "CREATE TABLE" s1
-    s3 = srv-applied-migrations-rows None s2
-    s4 = srv-ok-no-rows "BEGIN" s3
-    s5 = srv-ok-no-rows "CREATE TABLE" s4
-    s6 = srv-ok-no-rows "INSERT 0 1" s5
-    s7 = srv-ok-no-rows "COMMIT" s6
-    s8 = srv-one-bool-row s7
-    pipe-ok = new-memory-pipe (bb-finish s8) None
-    cfg = default-pg-config "cinch" "" "app_db"
-  in case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-ok)) of
+check-migration-runner _ = do
+  let m1 = mk-migration 1 "0001_create_accounts" "CREATE TABLE accounts (id int8 PRIMARY KEY)" "DROP TABLE accounts"
+  -- 1. Happy path: 0 applied -> acquires advisory lock, bootstraps table, runs BEGIN + DDL + INSERT + COMMIT, releases lock!
+  let s0 = srv-startup-v19 (bb-new ())
+  let s1 = srv-one-void-row s0
+  let s2 = srv-ok-no-rows "CREATE TABLE" s1
+  let s3 = srv-applied-migrations-rows None s2
+  let s4 = srv-ok-no-rows "BEGIN" s3
+  let s5 = srv-ok-no-rows "CREATE TABLE" s4
+  let s6 = srv-ok-no-rows "INSERT 0 1" s5
+  let s7 = srv-ok-no-rows "COMMIT" s6
+  let s8 = srv-one-bool-row s7
+  pipe-ok <- new-memory-pipe (bb-finish s8) None
+  let cfg = default-pg-config "cinch" "" "app_db"
+  case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-ok)) of
     Err _ -> 50
     Ok (conn1, _) ->
       case run-pg-migrations "billing" conn1 [m1] of
         Err _ -> 51
-        Ok rep ->
-          let
-            tx = memory-pipe-outbound pipe-ok
-            _ = case close-pg conn1 of { _ -> () }
-          in if rep.already-applied-count /= 0 || rep.newly-applied /= [1] || bytes-len-i64 tx < 50 then 52
-          else
-            -- 2. Checksum drift detection: DB reports tampered checksum `"deadbeef00000000"` for version 1 -> MUST fail closed!
-            let
-              t0 = srv-startup-v19 (bb-new ())
-              t1 = srv-one-void-row t0
-              t2 = srv-ok-no-rows "CREATE TABLE" t1
-              t3 = srv-applied-migrations-rows (Some (1, "0001_create_accounts", "deadbeef00000000")) t2
-              t4 = srv-one-bool-row t3
-              pipe-bad = new-memory-pipe (bb-finish t4) None
-            in case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-bad)) of
-              Err _ -> 53
-              Ok (conn2, _) ->
-                let
-                  drift-rejected = case run-pg-migrations "billing" conn2 [m1] of
+        Ok rep -> do
+          tx <- memory-pipe-outbound pipe-ok
+          _ <- ignore (close-pg conn1)
+          case rep.already-applied-count /= 0 || rep.newly-applied /= [1] || bytes-len-i64 tx < 50 of
+            True -> 52
+            False -> do
+              -- 2. Checksum drift detection: DB reports tampered checksum `"deadbeef00000000"` for version 1 -> MUST fail closed!
+              let t0 = srv-startup-v19 (bb-new ())
+              let t1 = srv-one-void-row t0
+              let t2 = srv-ok-no-rows "CREATE TABLE" t1
+              let t3 = srv-applied-migrations-rows (Some (1, "0001_create_accounts", "deadbeef00000000")) t2
+              let t4 = srv-one-bool-row t3
+              pipe-bad <- new-memory-pipe (bb-finish t4) None
+              case connect-pg-rw pg-v19 cfg (Some (memory-pipe-stream pipe-bad)) of
+                Err _ -> 53
+                Ok (conn2, _) -> do
+                  drift-rejected <- case run-pg-migrations "billing" conn2 [m1] of
                     Err (ProtocolError _) -> True
                     _ -> False
-                  _ = case close-pg conn2 of { _ -> () }
-                in if drift-rejected then 0 else 54
+                  _ <- ignore (close-pg conn2)
+                  if drift-rejected then 0 else 54
 
 #[diverges]
 main: [IO r, STM] Int

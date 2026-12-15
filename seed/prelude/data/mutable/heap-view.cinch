@@ -46,83 +46,97 @@ remove-slot view = case view of View size less swap append remove-last -> remove
 
 -- | Restore every subtree bottom-up in linear comparison work.
 heap-view-init: forall r a. HeapView r a -> [Mut r] Unit
-heap-view-init view = let count = heap-view-length view in build view count (wrapping-shr-u64 count 1)
+heap-view-init view = do
+  count <- heap-view-length view
+  build view count (wrapping-shr-u64 count 1)
 
 -- | Repair the subtree roots below a descending exclusive position.
 #[diverges]
 build: forall r a. HeapView r a -> U64 -> U64 -> [Mut r] Unit
-build view count remaining = if eq-u64 remaining 0 then () else
-  let index = wrapping-sub-u64 remaining 1 in
-  let repaired = down view index count False in
-  build view count index
+build view count remaining =
+  if eq-u64 remaining 0 then ()
+  else do
+    let index = wrapping-sub-u64 remaining 1
+    _ <- down view index count False
+    build view count index
 
 -- | Append an element and repair its path toward the root in logarithmic work.
 heap-view-push: forall r a. HeapView r a -> a -> [Mut r] Unit
-heap-view-push view value =
-  let index = heap-view-length view in
-  let appended = append-slot view value in
+heap-view-push view value = do
+  index <- heap-view-length view
+  append-slot view value
   up view index
 
 -- | Remove the first element, or return None without invoking swap/remove callbacks when empty.
 heap-view-pop: forall r a. HeapView r a -> [Mut r] Option a
-heap-view-pop view =
-  let count = heap-view-length view in
-  if eq-u64 count 0 then None else
-    let last = wrapping-sub-u64 count 1 in
-    let swapped = exchange view 0 last in
-    let repaired = down view 0 last False in
-    remove-slot view
+heap-view-pop view = do
+  count <- heap-view-length view
+  if eq-u64 count 0 then None
+    else do
+      let last = wrapping-sub-u64 count 1
+      exchange view 0 last
+      _ <- down view 0 last False
+      remove-slot view
 
 -- | Remove any existing position and repair the one displaced element.
 -- An out-of-range position returns None and invokes no mutation callback.
 heap-view-remove: forall r a. HeapView r a -> U64 -> [Mut r] Option a
-heap-view-remove view index =
-  let count = heap-view-length view in
-  if ge-u64 index count then None else
-    let last = wrapping-sub-u64 count 1 in
-    if eq-u64 index last then remove-slot view else
-      let swapped = exchange view index last in
-      let descended = down view index last False in
-      let repaired = if descended then () else up view index in
-      remove-slot view
+heap-view-remove view index = do
+  count <- heap-view-length view
+  if ge-u64 index count then None
+    else do
+      let last = wrapping-sub-u64 count 1
+      if eq-u64 index last then remove-slot view
+        else do
+          exchange view index last
+          descended <- down view index last False
+          if descended then () else up view index
+          remove-slot view
 
 -- | Repair a changed element in logarithmic work without removing or reappending it.
 -- False means the index was absent; no comparison or swap occurs in that case.
 heap-view-fix: forall r a. HeapView r a -> U64 -> [Mut r] Bool
-heap-view-fix view index =
-  let count = heap-view-length view in
-  if ge-u64 index count then False else
-    let descended = down view index count False in
-    let repaired = if descended then () else up view index in
-    True
+heap-view-fix view index = do
+  count <- heap-view-length view
+  if ge-u64 index count then False
+    else do
+      descended <- down view index count False
+      if descended then () else up view index
+      True
 
 -- | Exchange an element with its parent until it satisfies the rootward heap relation.
 up: forall r a. HeapView r a -> U64 -> [Mut r] Unit
-up view index = if eq-u64 index 0 then () else
-  let parent = wrapping-shr-u64 (wrapping-sub-u64 index 1) 1 in
-  let rises = before view index parent in
-  if rises then
-    let swapped = exchange view parent index in
-    up view parent
-  else ()
+up view index =
+  if eq-u64 index 0 then ()
+  else do
+    let parent = wrapping-shr-u64 (wrapping-sub-u64 index 1) 1
+    rises <- before view index parent
+    case rises of
+      True -> do
+        exchange view parent index
+        up view parent
+      False -> ()
 
 -- | Descend through the smaller child, returning whether at least one exchange occurred.
 #[diverges]
 down: forall r a. HeapView r a -> U64 -> U64 -> Bool -> [Mut r] Bool
 down view index count changed =
-  if lt-u64 count 2 || gt-u64 index (wrapping-shr-u64 (wrapping-sub-u64 count 2) 1) then changed else
-    let left = wrapping-add-u64 (wrapping-shl-u64 index 1) 1 in
-    let child = first-child view left count in
-    let falls = before view child index in
-    if falls then
-      let swapped = exchange view index child in
-      down view child count True
-    else changed
+  if lt-u64 count 2 || gt-u64 index (wrapping-shr-u64 (wrapping-sub-u64 count 2) 1) then changed
+  else do
+    let left = wrapping-add-u64 (wrapping-shl-u64 index 1) 1
+    child <- first-child view left count
+    falls <- before view child index
+    case falls of
+      True -> do
+        exchange view index child
+        down view child count True
+      False -> changed
 
 -- | Select the smaller existing child while comparing left and right only when both exist.
 first-child: forall r a. HeapView r a -> U64 -> U64 -> [Mut r] U64
-first-child view left count = if lt-u64 left (wrapping-sub-u64 count 1) then
-  let right = wrapping-add-u64 left 1 in
-  let right-first = before view right left in
-  if right-first then right else left
+first-child view left count =
+  if lt-u64 left (wrapping-sub-u64 count 1) then do
+    let right = wrapping-add-u64 left 1
+    right-first <- before view right left
+    if right-first then right else left
   else left

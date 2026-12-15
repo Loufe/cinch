@@ -88,8 +88,8 @@ exercise sock =
 main: [IO r, Cancel r] Int
 main = case net-connect-until "127.0.0.1" __PORT__ (deadline 5000000000) of
     Err _ -> 4
-    Ok sock ->
-      let result = exercise sock in
+    Ok sock -> do
+      result <- exercise sock
       case net-close sock of
         Ok _ -> result
         Err _ -> case result of
@@ -136,9 +136,9 @@ reader: forall r. Socket -> [IO r, Cancel r] Result LoadError Nat
 reader sock =
   let cfg = tls-config-with-curves [CurveX25519] (tls-config-with-server-name "broker.test" tls-config-default) in
   case tls-client-until sock cfg 9223372036854775807 True of
-    Err (TlsIoNet NetCancelled) ->
-      let sent = net-write-deadline sock (string-to-bytes "C") (deadline) in
-      let closed = net-close sock in
+    Err (TlsIoNet NetCancelled) -> do
+      sent <- net-write-deadline sock (string-to-bytes "C") (deadline)
+      closed <- net-close sock
       case (sent, closed) of
         (Ok 1, Ok _) -> case ioWrite (string-to-bytes "C") of
           _ -> Ok 0
@@ -148,16 +148,16 @@ reader sock =
     Ok conn -> case tls-abort conn of
       Ok _ -> Err (LoadError 3)
       Err _ -> Err (LoadError 3)
-    Err error ->
-      let _ = ioWrite (string-to-bytes (tls-io-error-message error)) in
+    Err error -> do
+      _ <- ioWrite (string-to-bytes (tls-io-error-message error))
       case net-close sock of
         Ok _ -> Err (LoadError 4)
         Err _ -> Err (LoadError 4)
 
 fail-after-partial: forall r. Socket -> [IO r, Cancel r] Result LoadError Nat
-fail-after-partial control =
-  let received = net-read-until control 1 (deadline) in
-  let closed = net-close control in
+fail-after-partial control = do
+  received <- net-read-until control 1 (deadline)
+  closed <- net-close control
   case (received, closed) of
     (Err _, _) -> Err (LoadError 9)
     (Ok _, Err _) -> Err (LoadError 13)

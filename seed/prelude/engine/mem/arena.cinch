@@ -108,12 +108,13 @@ bump-arena-new cap-bytes =
       Some raw-total ->
         let total-bytes = align-up-u64 raw-total 4096 in
         if eq-u64 total-bytes 0 then bump-arena-empty ()
-        else
-          let base = engine-dma-alloc total-bytes 4096 in
-          if eq-u64 base 0 then bump-arena-empty ()
-          else
-            let _ = raw-store-u64 (wrapping-u64-to-i64 base) 0 in
-            BumpArena base total-bytes (wrapping-add-u64 base arena-hdr-bytes) cap-bytes
+        else do
+          base <- engine-dma-alloc total-bytes 4096
+          case eq-u64 base 0 of
+            True -> bump-arena-empty ()
+            False -> do
+              _ <- raw-store-u64 (wrapping-u64-to-i64 base) 0
+              BumpArena base total-bytes (wrapping-add-u64 base arena-hdr-bytes) cap-bytes
 
 -- | Unmap the DMA region backing `arena`.
 bump-arena-destroy: BumpArena -> [IO] IoError
@@ -129,23 +130,26 @@ bump-arena-destroy a =
 bump-arena-alloc: BumpArena -> U64 -> U64 -> [MVar] U64
 bump-arena-alloc a size-bytes align-bytes =
   if eq-u64 a.arena-dma-base 0 then 0
-  else if is-pow2-u64 align-bytes then
-    let hdr = wrapping-u64-to-i64 a.arena-dma-base in
-    let cur = raw-load-u64 hdr in
-    let abs-cur = wrapping-add-u64 a.arena-data-base cur in
-    let mask = wrapping-sub-u64 align-bytes 1 in
-    if gt-u64 abs-cur (wrapping-sub-u64 18446744073709551615 mask) then 0
-    else
-      let aligned-addr = bit-and-u64 (wrapping-add-u64 abs-cur mask) (bit-not-u64 mask) in
-      let aligned-off = wrapping-sub-u64 aligned-addr a.arena-data-base in
-      if gt-u64 aligned-off a.arena-cap then 0
-      else
-        let avail = wrapping-sub-u64 a.arena-cap aligned-off in
-        if gt-u64 size-bytes avail then 0
-        else
-          let new-cur = wrapping-add-u64 aligned-off size-bytes in
-          let _ = raw-store-u64 hdr new-cur in
-          aligned-addr
+  else if is-pow2-u64 align-bytes then do
+    let hdr = wrapping-u64-to-i64 a.arena-dma-base
+    cur <- raw-load-u64 hdr
+    let abs-cur = wrapping-add-u64 a.arena-data-base cur
+    let mask = wrapping-sub-u64 align-bytes 1
+    case gt-u64 abs-cur (wrapping-sub-u64 18446744073709551615 mask) of
+      True -> 0
+      False -> do
+        let aligned-addr = bit-and-u64 (wrapping-add-u64 abs-cur mask) (bit-not-u64 mask)
+        let aligned-off = wrapping-sub-u64 aligned-addr a.arena-data-base
+        case gt-u64 aligned-off a.arena-cap of
+          True -> 0
+          False -> do
+            let avail = wrapping-sub-u64 a.arena-cap aligned-off
+            case gt-u64 size-bytes avail of
+              True -> 0
+              False -> do
+                let new-cur = wrapping-add-u64 aligned-off size-bytes
+                _ <- raw-store-u64 hdr new-cur
+                aligned-addr
   else 0
 
 -- | Snapshot the current bump cursor offset (bytes used) for a later
@@ -163,13 +167,14 @@ bump-arena-mark a =
 bump-arena-rewind: BumpArena -> U64 -> [MVar] Bool
 bump-arena-rewind a mark =
   if eq-u64 a.arena-dma-base 0 then bool-false
-  else
-    let hdr = wrapping-u64-to-i64 a.arena-dma-base in
-    let cur = raw-load-u64 hdr in
-    if le-u64 mark cur then
-      let _ = raw-store-u64 hdr mark in
-      bool-true
-    else bool-false
+  else do
+    let hdr = wrapping-u64-to-i64 a.arena-dma-base
+    cur <- raw-load-u64 hdr
+    case le-u64 mark cur of
+      True -> do
+        _ <- raw-store-u64 hdr mark
+        bool-true
+      False -> bool-false
 
 -- | Reset the entire bump arena in O(1) via a single 64-bit zero store to
 -- the cursor. Zero heap allocation.

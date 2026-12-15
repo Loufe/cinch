@@ -609,16 +609,17 @@ fn tls12_fast_hardware_offload_parity_and_handoff() {
   copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
   copy-bytes-to-dma src i dst n =
     if i >= n then ()
-    else if i < bytes-len src then
-      let _ = raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i) in
+    else if i < bytes-len src then do
+      _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
       copy-bytes-to-dma src (i + 1) dst n
     else ()
 
   copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
   copy-dma-to-bytes src dst i n =
     if i >= n then ()
-    else if i < bytes-len dst then
-      let _ = bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))) in
+    else if i < bytes-len dst then do
+      b <- raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))
+      let _ = bytes-set-u8 dst i b
       copy-dma-to-bytes src dst (i + 1) n
     else ()
 
@@ -626,46 +627,50 @@ fn tls12_fast_hardware_offload_parity_and_handoff() {
   check-parity-case suite key iv seq-n seq-u payload =
     case tls12-record-seal suite key iv seq-n 23 payload of
       Err _ -> False
-      Ok ref-wire ->
-        let k = tls-aead-key-new suite key iv in
-        if not (tls-aead-key-is-valid k) then False
-        else
-          let buf-dma = engine-dma-alloc 32768 4096 in
-          if eq-u64 buf-dma 0 then
-            let _ = tls-aead-key-destroy k in
-            False
-          else
-            let rec-addr = wrapping-u64-to-i64 buf-dma in
-            let hdr-len = tls-fast-tls12-header-len k in
-            let plen = bytes-len payload in
-            let plen-u32 = wrapping-i64-to-u32 (bytes-len-i64 payload) in
-            let _cp = copy-bytes-to-dma payload 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) plen in
-            let wire-len = tls-fast-record-seal-in-place-tls12 k seq-u rec-addr plen-u32 23 in
-            let wire-nat = u32-to-nat wire-len in
-            let fast-wire = bytes-new wire-nat in
-            let _c1 = copy-dma-to-bytes rec-addr fast-wire 0 wire-nat in
-            let seal-match = wire-nat == bytes-len ref-wire && bytes-eq fast-wire ref-wire in
-            -- Open the exact wire record back in-place via Fast
-            let opened = tls-fast-record-open-in-place-tls12 k seq-u rec-addr wire-len in
-            let open-ok = tls-fast-record-ok opened
-                  && eq-u8 (tls-fast-record-type opened) 23
-                  && eq-u32 (tls-fast-record-len opened) plen-u32 in
-            let out-pt = bytes-new plen in
-            let _c2 = copy-dma-to-bytes (tls-fast-record-addr opened) out-pt 0 plen in
-            let pt-match = bytes-eq out-pt payload in
-            -- Cross-open Fast wire using Crypto.Tls reference decoder
-            let ref-open-ok = (case tls12-record-open suite key iv seq-n fast-wire of
-              Ok (ct, pt) -> ct == 23 && bytes-eq pt payload
-              Err _ -> False) in
-            -- Flip last tag byte and verify Fast open rejects with rec-ok == 0!
-            let _cp2 = copy-bytes-to-dma fast-wire 0 rec-addr wire-nat in
-            let last-off = u32-to-i64 (if gt-u32 wire-len 0 then wrapping-sub-u32 wire-len 1 else 0) in
-            let last-addr = wrapping-add-i64 rec-addr last-off in
-            let _flip = raw-store-u8 last-addr (bit-xor-u8 (raw-load-u8 last-addr) 1) in
-            let tamper-rej = not (tls-fast-record-ok (tls-fast-record-open-in-place-tls12 k seq-u rec-addr wire-len)) in
-            let _f1 = engine-dma-free buf-dma 32768 in
-            let _f2 = tls-aead-key-destroy k in
-            seal-match && open-ok && pt-match && ref-open-ok && tamper-rej
+      Ok ref-wire -> do
+        k <- tls-aead-key-new suite key iv
+        case tls-aead-key-is-valid k of
+          False -> False
+          True -> do
+            buf-dma <- engine-dma-alloc 32768 4096
+            case eq-u64 buf-dma 0 of
+              True -> do
+                _ <- tls-aead-key-destroy k
+                False
+              False -> do
+                let rec-addr = wrapping-u64-to-i64 buf-dma
+                let hdr-len = tls-fast-tls12-header-len k
+                let plen = bytes-len payload
+                let plen-u32 = wrapping-i64-to-u32 (bytes-len-i64 payload)
+                _ <- copy-bytes-to-dma payload 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) plen
+                wire-len <- tls-fast-record-seal-in-place-tls12 k seq-u rec-addr plen-u32 23
+                let wire-nat = u32-to-nat wire-len
+                let fast-wire = bytes-new wire-nat
+                _ <- copy-dma-to-bytes rec-addr fast-wire 0 wire-nat
+                let seal-match = wire-nat == bytes-len ref-wire && bytes-eq fast-wire ref-wire
+                -- Open the exact wire record back in-place via Fast
+                opened <- tls-fast-record-open-in-place-tls12 k seq-u rec-addr wire-len
+                let open-ok = (tls-fast-record-ok opened
+                      && eq-u8 (tls-fast-record-type opened) 23
+                      && eq-u32 (tls-fast-record-len opened) plen-u32)
+                let out-pt = bytes-new plen
+                _ <- copy-dma-to-bytes (tls-fast-record-addr opened) out-pt 0 plen
+                let pt-match = bytes-eq out-pt payload
+                -- Cross-open Fast wire using Crypto.Tls reference decoder
+                let ref-open-ok = (case tls12-record-open suite key iv seq-n fast-wire of
+                  Ok (ct, pt) -> ct == 23 && bytes-eq pt payload
+                  Err _ -> False)
+                -- Flip last tag byte and verify Fast open rejects with rec-ok == 0!
+                _ <- copy-bytes-to-dma fast-wire 0 rec-addr wire-nat
+                let last-off = u32-to-i64 (if gt-u32 wire-len 0 then wrapping-sub-u32 wire-len 1 else 0)
+                let last-addr = wrapping-add-i64 rec-addr last-off
+                old-last <- raw-load-u8 last-addr
+                _ <- raw-store-u8 last-addr (bit-xor-u8 old-last 1)
+                tampered <- tls-fast-record-open-in-place-tls12 k seq-u rec-addr wire-len
+                let tamper-rej = not (tls-fast-record-ok tampered)
+                _ <- engine-dma-free buf-dma 32768
+                _ <- tls-aead-key-destroy k
+                seal-match && open-ok && pt-match && ref-open-ok && tamper-rej
 
   -- Live TLS 1.2 handshake -> tls-client-traffic-keys / tls-server-traffic-keys -> tls-fast-conn-from-tkm -> Fast seal/open <-> Crypto.Tls!
   check-live-tls12-handoff: TlsCipherSuite -> [IO, MVar] Bool
@@ -681,58 +686,61 @@ fn tls12_fast_hardware_offload_parity_and_handoff() {
               Err _ -> False
               Ok (cli1, srv1) ->
                 case (tls-client-traffic-keys cli1, tls-server-traffic-keys srv1) of
-                  (Ok ctkm, Ok stkm) ->
-                    let ver-ok = tls-version-equal (tls-tkm-version ctkm) Tls12 && tls-version-equal (tls-tkm-version stkm) Tls12 in
-                    let fcli = tls-fast-conn-from-tkm ctkm in
-                    let fsrv = tls-fast-conn-from-tkm stkm in
-                    if not (tls-fast-conn-is-valid fcli && tls-fast-conn-is-valid fsrv) then
-                      let _1 = tls-fast-conn-destroy fcli in
-                      let _2 = tls-fast-conn-destroy fsrv in
-                      False
-                    else
-                      let fver-ok = eq-u8 (tls-fast-conn-tls-version fcli) 1 && eq-u8 (tls-fast-conn-tls-version fsrv) 1 in
-                      let buf-dma = engine-dma-alloc 32768 4096 in
-                      let rec-addr = wrapping-u64-to-i64 buf-dma in
-                      let msg = bytes-repeat 64 (string-to-bytes "TLS12-FAST-0SPILL!") in
-                      let mlen = bytes-len msg in
-                      let hdr-len = tls-fast-tls12-header-len (tls-fast-conn-tx-key fcli) in
-                      let _cp = copy-bytes-to-dma msg 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) mlen in
-                      let wlen = http-server-tls-seal-record fcli rec-addr (wrapping-i64-to-u32 (bytes-len-i64 msg)) 23 in
-                      -- Exercise public server adapters in both directions over TLS 1.2.
-                      let rec = http-server-tls-open-record fsrv rec-addr wlen in
-                      let got = bytes-new (u32-to-nat (tls-fast-record-len rec)) in
-                      let _cg = copy-dma-to-bytes (tls-fast-record-addr rec) got 0 (u32-to-nat (tls-fast-record-len rec)) in
-                      let ok = ver-ok && fver-ok && tls-fast-record-ok rec && bytes-eq got msg in
-                      let _fb = engine-dma-free buf-dma 32768 in
-                      let _d1 = tls-fast-conn-destroy fcli in
-                      let _d2 = tls-fast-conn-destroy fsrv in
-                      ok
+                  (Ok ctkm, Ok stkm) -> do
+                    let ver-ok = tls-version-equal (tls-tkm-version ctkm) Tls12 && tls-version-equal (tls-tkm-version stkm) Tls12
+                    fcli <- tls-fast-conn-from-tkm ctkm
+                    fsrv <- tls-fast-conn-from-tkm stkm
+                    case tls-fast-conn-is-valid fcli && tls-fast-conn-is-valid fsrv of
+                      False -> do
+                        _ <- tls-fast-conn-destroy fcli
+                        _ <- tls-fast-conn-destroy fsrv
+                        False
+                      True -> do
+                        fv-cli <- tls-fast-conn-tls-version fcli
+                        fv-srv <- tls-fast-conn-tls-version fsrv
+                        let fver-ok = eq-u8 fv-cli 1 && eq-u8 fv-srv 1
+                        buf-dma <- engine-dma-alloc 32768 4096
+                        let rec-addr = wrapping-u64-to-i64 buf-dma
+                        let msg = bytes-repeat 64 (string-to-bytes "TLS12-FAST-0SPILL!")
+                        let mlen = bytes-len msg
+                        let hdr-len = tls-fast-tls12-header-len (tls-fast-conn-tx-key fcli)
+                        _ <- copy-bytes-to-dma msg 0 (wrapping-add-i64 rec-addr (u32-to-i64 hdr-len)) mlen
+                        wlen <- http-server-tls-seal-record fcli rec-addr (wrapping-i64-to-u32 (bytes-len-i64 msg)) 23
+                        -- Exercise public server adapters in both directions over TLS 1.2.
+                        rec <- http-server-tls-open-record fsrv rec-addr wlen
+                        let got = bytes-new (u32-to-nat (tls-fast-record-len rec))
+                        _ <- copy-dma-to-bytes (tls-fast-record-addr rec) got 0 (u32-to-nat (tls-fast-record-len rec))
+                        let ok = ver-ok && fver-ok && tls-fast-record-ok rec && bytes-eq got msg
+                        _ <- engine-dma-free buf-dma 32768
+                        _ <- tls-fast-conn-destroy fcli
+                        _ <- tls-fast-conn-destroy fsrv
+                        ok
                   _ -> False
           _ -> False
 
   main: [IO, MVar] Int
-  main _ =
-    let k16 = bytes-from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] in
-    let k32 = bytes-concat [k16, k16] in
-    let iv4 = bytes-from-u8s [0xaa, 0xbb, 0xcc, 0xdd] in
-    let iv12 = bytes-from-u8s [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b] in
-    let p0 = bytes-new 0 in
-    let p1 = string-to-bytes "A" in
-    let p13 = string-to-bytes "hello-tls-1.2" in
-    let p257 = bytes-concat [bytes-repeat 16 (string-to-bytes "0123456789abcdef"), string-to-bytes "!"] in
-    let p4096 = bytes-repeat 256 (string-to-bytes "0123456789abcdef") in
-    let r0 = check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 0 0 p0 in
-    let r1 = check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 1 1 p1 in
-    let r2 = check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 7 7 p257 in
-    let r3 = check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 42 42 p4096 in
-    let r4 = check-parity-case TlsEcdheEcdsaWithAes256GcmSha384 k32 iv4 0 0 p13 in
-    let r5 = check-parity-case TlsEcdheEcdsaWithAes256GcmSha384 k32 iv4 9 9 p4096 in
-    let r6 = check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 0 0 p0 in
-    let r7 = check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 5 5 p257 in
-    let r8 = check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 99 99 p4096 in
-    let r9 = check-live-tls12-handoff TlsEcdheEcdsaWithAes128GcmSha256 in
-    let r10 = check-live-tls12-handoff TlsEcdheEcdsaWithAes256GcmSha384 in
-    let r11 = check-live-tls12-handoff TlsEcdheEcdsaWithChacha20Poly1305Sha256 in
+  main _ = do
+    let k16 = bytes-from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let k32 = bytes-concat [k16, k16]
+    let iv4 = bytes-from-u8s [0xaa, 0xbb, 0xcc, 0xdd]
+    let iv12 = bytes-from-u8s [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]
+    let p0 = bytes-new 0
+    let p1 = string-to-bytes "A"
+    let p13 = string-to-bytes "hello-tls-1.2"
+    let p257 = bytes-concat [bytes-repeat 16 (string-to-bytes "0123456789abcdef"), string-to-bytes "!"]
+    let p4096 = bytes-repeat 256 (string-to-bytes "0123456789abcdef")
+    r0 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 0 0 p0
+    r1 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 1 1 p1
+    r2 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 7 7 p257
+    r3 <- check-parity-case TlsEcdheEcdsaWithAes128GcmSha256 k16 iv4 42 42 p4096
+    r4 <- check-parity-case TlsEcdheEcdsaWithAes256GcmSha384 k32 iv4 0 0 p13
+    r5 <- check-parity-case TlsEcdheEcdsaWithAes256GcmSha384 k32 iv4 9 9 p4096
+    r6 <- check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 0 0 p0
+    r7 <- check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 5 5 p257
+    r8 <- check-parity-case TlsEcdheEcdsaWithChacha20Poly1305Sha256 k32 iv12 99 99 p4096
+    r9 <- check-live-tls12-handoff TlsEcdheEcdsaWithAes128GcmSha256
+    r10 <- check-live-tls12-handoff TlsEcdheEcdsaWithAes256GcmSha384
+    r11 <- check-live-tls12-handoff TlsEcdheEcdsaWithChacha20Poly1305Sha256
     first-fail [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11] 0
 "#
     );

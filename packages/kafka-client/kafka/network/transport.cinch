@@ -227,10 +227,8 @@ bounded-tls-error fallback err =
 transport-connect-numeric: forall (r: Region). BrokerAddress -> BrokerAddress -> Option TlsConfig -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Transport r)
 transport-connect-numeric original numeric tls-cfg deadline honor-cancel =
   let p = i32-to-i64 numeric.port in
-  if 0 <= p then
-    let connected = (
-      if honor-cancel then net-connect-until numeric.host (wrapping-i64-to-u64 p) deadline
-      else net-connect-deadline numeric.host (wrapping-i64-to-u64 p) deadline) in
+  if 0 <= p then do
+    connected <- if honor-cancel then net-connect-until numeric.host (wrapping-i64-to-u64 p) deadline else net-connect-deadline numeric.host (wrapping-i64-to-u64 p) deadline
     case connected of
       Err ne -> Err (bounded-net-error ConnectError "numeric TCP connect failed" ne)
       Ok sock -> case tls-cfg of
@@ -238,8 +236,8 @@ transport-connect-numeric original numeric tls-cfg deadline honor-cancel =
         Some cfg ->
           case tls-client-until sock (tls-config-with-server-name original.host cfg) deadline honor-cancel of
             Ok conn -> Ok (TlsTransport conn)
-            Err e ->
-              let _ = transport-abort (TcpTransport sock) in
+            Err e -> do
+              _ <- transport-abort (TcpTransport sock)
               Err (bounded-tls-error ConnectError e)
   else Err (mk-kafka-error ConnectError "negative TCP port")
 
@@ -252,23 +250,21 @@ write-all-tcp-until sock buf deadline honor-cancel =
 write-all-tcp-until-from: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError Unit
 write-all-tcp-until-from sock buf pos remaining deadline honor-cancel =
   if eq-u64 remaining 0 then Ok ()
-  else
+  else do
     let chunk = (
-      if eq-u64 pos 0 then buf
-      else case (checked-u64-to-i64 pos, checked-u64-to-i64 remaining) of
-        (Some p, Some r) ->
-          if 0 <= p && 0 <= r then
-            let np = nat-from-i64 p in
-            let nr = nat-from-i64 r in
-            let sub = bytes-new nr in
-            if np + nr <= bytes-len buf && nr <= bytes-len sub then
-              let _ = bytes-copy-range sub buf 0 np nr in sub
-            else sub
-          else bytes-new 0
-        _ -> bytes-new 0) in
-    let written = (
-      if honor-cancel then net-write-until sock chunk deadline
-      else net-write-deadline sock chunk deadline) in
+          if eq-u64 pos 0 then buf
+          else case (checked-u64-to-i64 pos, checked-u64-to-i64 remaining) of
+            (Some p, Some r) ->
+              if 0 <= p && 0 <= r then
+                let np = nat-from-i64 p in
+                let nr = nat-from-i64 r in
+                let sub = bytes-new nr in
+                if np + nr <= bytes-len buf && nr <= bytes-len sub then
+                  let _ = bytes-copy-range sub buf 0 np nr in sub
+                else sub
+              else bytes-new 0
+            _ -> bytes-new 0)
+    written <- if honor-cancel then net-write-until sock chunk deadline else net-write-deadline sock chunk deadline
     case written of
       Err ne -> Err (bounded-net-error NetworkError "TCP frame write failed" ne)
       Ok n -> write-all-tcp-until-advance sock buf pos remaining n deadline honor-cancel
@@ -292,12 +288,10 @@ read-exact-until tr buffer deadline honor-cancel =
 read-exact-until-from: forall (r: Region). Transport r -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Bytes, Transport r)
 read-exact-until-from tr buffer pos rem deadline honor-cancel =
   if eq-u64 rem 0 then Ok (buffer, tr)
-  else
-    let read-result = (case tr of
-      TcpTransport sock ->
-        let received = (
-          if honor-cancel then net-read-until sock rem deadline
-          else net-read-deadline sock rem deadline) in
+  else do
+    read-result <- case tr of
+      TcpTransport sock -> do
+        received <- if honor-cancel then net-read-until sock rem deadline else net-read-deadline sock rem deadline
         case received of
           Err ne -> Err (bounded-net-error NetworkError "TCP frame read failed" ne)
           Ok chunk -> Ok (chunk, tr)
@@ -305,7 +299,7 @@ read-exact-until-from tr buffer pos rem deadline honor-cancel =
         case tls-read-until conn rem deadline honor-cancel of
           Err e -> Err (bounded-tls-error NetworkError e)
           Ok (chunk, next) -> Ok (chunk, TlsTransport next)
-      LoopbackTransport _ -> Err (mk-kafka-error NetworkError "loopback is not a byte stream")) in
+      LoopbackTransport _ -> Err (mk-kafka-error NetworkError "loopback is not a byte stream")
     case read-result of
       Err e -> Err e
       Ok (chunk, next) ->
@@ -348,8 +342,8 @@ read-response-until tr deadline honor-cancel =
 -- Loopback remains the immediate user callback; arbitrary callback I/O cannot
 -- be preempted by a transport deadline.
 transport-roundtrip-until: forall (r: Region). Transport r -> Bytes -> I64 -> Bool -> [IO r, Mut r, Cancel r] Result KafkaError (Bytes, Transport r)
-transport-roundtrip-until tr frame deadline honor-cancel =
-  let result = (case tr of
+transport-roundtrip-until tr frame deadline honor-cancel = do
+  result <- case tr of
     LoopbackTransport _ -> transport-roundtrip-frame tr frame
     TcpTransport sock ->
       case write-all-tcp-until sock frame deadline honor-cancel of
@@ -358,11 +352,11 @@ transport-roundtrip-until tr frame deadline honor-cancel =
     TlsTransport conn ->
       case tls-write-until conn frame deadline honor-cancel of
         Err e -> Err (bounded-tls-error NetworkError e)
-        Ok (_, next) -> read-response-until (TlsTransport next) deadline honor-cancel) in
+        Ok (_, next) -> read-response-until (TlsTransport next) deadline honor-cancel
   case result of
     Ok response -> Ok response
-    Err e ->
-      let _ = transport-abort tr in
+    Err e -> do
+      _ <- transport-abort tr
       Err e
 
 -- | Cleanup ignores task cancellation but retains the owner's finite deadline.

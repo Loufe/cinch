@@ -182,26 +182,26 @@ builder-graph: forall (r: Region). StreamsBuilder r -> [Mut r] StreamGraph
 builder-graph b = case b of MkStreamsBuilder v -> var-read v
 
 builder-topology: forall (r: Region). StreamsBuilder r -> [Mut r] Topology
-builder-topology b =
-  let g = builder-graph b in
+builder-topology b = do
+  g <- builder-graph b
   g.topology
 
 alloc-node-id: forall (r: Region). StreamsBuilder r -> String -> [Mut r] String
 alloc-node-id b prefix = case b of
-  MkStreamsBuilder v ->
-    let g = var-read v in
-    let nid = string-concat prefix (string-concat "-" (string-from-i64 (i32-to-i64 g.next-id))) in
-    let _ = var-write v (StreamGraph {
+  MkStreamsBuilder v -> do
+    g <- var-read v
+    let nid = string-concat prefix (string-concat "-" (string-from-i64 (i32-to-i64 g.next-id)))
+    _ <- var-write v (StreamGraph {
       topology = g.topology,
       actions = g.actions,
       next-id = wrapping-add-i32 g.next-id 1
-    }) in
+    })
     nid
 
 add-graph-node: forall (r: Region). StreamsBuilder r -> (Topology -> Topology) -> NodeAction -> [Mut r] Unit
 add-graph-node b topo-fn act = case b of
-  MkStreamsBuilder v ->
-    let g = var-read v in
+  MkStreamsBuilder v -> do
+    g <- var-read v
     var-write v (StreamGraph {
       topology = topo-fn g.topology,
       actions = list-append g.actions [act],
@@ -250,21 +250,21 @@ ktable-store-name tbl = tbl.store-name
 -- ---------------------------------------------------------------------------
 
 stream-from-topic: forall (r: Region) k v. StreamsBuilder r -> Topic k v -> [Mut r] KStream r k v
-stream-from-topic b top =
-  let nid = alloc-node-id b "KSTREAM-SOURCE" in
+stream-from-topic b top = do
+  nid <- alloc-node-id b "KSTREAM-SOURCE"
   let act = NodeAction {
     node-id = nid,
     source-topic = Some top.name,
     parents = Nil,
     step = (\rec rt -> Ok ([rec], rt))
-  } in
-  let _ = add-graph-node b (topology-add-source nid top.name) act in
+  }
+  _ <- add-graph-node b (topology-add-source nid top.name) act
   KStream { builder = b, node-id = nid, key-serde = top.key-serde, val-serde = top.val-serde }
 
 table-from-topic: forall (r: Region) k v. StreamsBuilder r -> Topic k v -> String -> [Mut r] KTable r k v
-table-from-topic b top store-name =
-  let src = stream-from-topic b top in
-  let nid = alloc-node-id b "KTABLE-MATERIALIZE" in
+table-from-topic b top store-name = do
+  src <- stream-from-topic b top
+  nid <- alloc-node-id b "KTABLE-MATERIALIZE"
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -276,10 +276,10 @@ table-from-topic b top store-name =
           let rt1 = runtime-put-kv store-name kb rec.val rt in
           Ok ([rec], rt1)
     )
-  } in
-  let _ = (add-graph-node b
+  }
+  _ <- add-graph-node b
     (\t -> topology-add-store store-name "kv" (Some top.name) (topology-add-processor nid "table-materialize" [src.node-id] [store-name] t))
-    act) in
+    act
   KTable { builder = b, node-id = nid, store-name = store-name, key-serde = top.key-serde, val-serde = top.val-serde }
 
 -- ---------------------------------------------------------------------------
@@ -298,10 +298,10 @@ decode-opt serde opt = case opt of
 -- ---------------------------------------------------------------------------
 
 kstream-filter: forall (r: Region) k v. (Option k -> v -> Bool) -> KStream r k v -> [Mut r] KStream r k v
-kstream-filter pred ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-FILTER" in
-  let kserde = ks.key-serde in
-  let vserde = ks.val-serde in
+kstream-filter pred ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-FILTER"
+  let kserde = ks.key-serde
+  let vserde = ks.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -317,17 +317,17 @@ kstream-filter pred ks =
                 Err e -> Err e
                 Ok v -> if pred k-opt v then Ok ([rec], rt) else Ok (Nil, rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "filter" [ks.node-id] Nil) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "filter" [ks.node-id] Nil) act
   KStream { builder = ks.builder, node-id = nid, key-serde = kserde, val-serde = vserde }
 
 kstream-filter-not: forall (r: Region) k v. (Option k -> v -> Bool) -> KStream r k v -> [Mut r] KStream r k v
 kstream-filter-not pred ks = kstream-filter (\k v -> not (pred k v)) ks
 
 kstream-map-values: forall (r: Region) k v v2. Serde v2 -> (v -> v2) -> KStream r k v -> [Mut r] KStream r k v2
-kstream-map-values v2serde f ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-MAPVALUES" in
-  let vserde = ks.val-serde in
+kstream-map-values v2serde f ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-MAPVALUES"
+  let vserde = ks.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -350,15 +350,15 @@ kstream-map-values v2serde f ks =
               } in
               Ok ([out-rec], rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "map-values" [ks.node-id] Nil) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "map-values" [ks.node-id] Nil) act
   KStream { builder = ks.builder, node-id = nid, key-serde = ks.key-serde, val-serde = v2serde }
 
 kstream-map: forall (r: Region) k v k2 v2. Serde k2 -> Serde v2 -> (Option k -> v -> (Option k2, v2)) -> KStream r k v -> [Mut r] KStream r k2 v2
-kstream-map k2serde v2serde f ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-MAP" in
-  let kserde = ks.key-serde in
-  let vserde = ks.val-serde in
+kstream-map k2serde v2serde f ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-MAP"
+  let kserde = ks.key-serde
+  let vserde = ks.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -387,8 +387,8 @@ kstream-map k2serde v2serde f ks =
                       } in
                       Ok ([out-rec], rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "map" [ks.node-id] Nil) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "map" [ks.node-id] Nil) act
   KStream { builder = ks.builder, node-id = nid, key-serde = k2serde, val-serde = v2serde }
 
 kstream-select-key: forall (r: Region) k v k2. Serde k2 -> (Option k -> v -> k2) -> KStream r k v -> [Mut r] KStream r k2 v
@@ -411,9 +411,9 @@ map-flat-vals base v2serde xs = case xs of
     Cons r (map-flat-vals base v2serde rest)
 
 kstream-flat-map-values: forall (r: Region) k v v2. Serde v2 -> (v -> List v2) -> KStream r k v -> [Mut r] KStream r k v2
-kstream-flat-map-values v2serde f ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-FLATMAPVALUES" in
-  let vserde = ks.val-serde in
+kstream-flat-map-values v2serde f ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-FLATMAPVALUES"
+  let vserde = ks.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -426,8 +426,8 @@ kstream-flat-map-values v2serde f ks =
             Err e -> Err e
             Ok v -> Ok (map-flat-vals rec v2serde (f v), rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "flat-map-values" [ks.node-id] Nil) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "flat-map-values" [ks.node-id] Nil) act
   KStream { builder = ks.builder, node-id = nid, key-serde = ks.key-serde, val-serde = v2serde }
 
 map-flat-kvs: forall k2 v2. RawStreamRecord -> Serde k2 -> Serde v2 -> List (Option k2, v2) -> List RawStreamRecord
@@ -447,10 +447,10 @@ map-flat-kvs base k2serde v2serde xs = case xs of
     Cons r (map-flat-kvs base k2serde v2serde rest)
 
 kstream-flat-map: forall (r: Region) k v k2 v2. Serde k2 -> Serde v2 -> (Option k -> v -> List (Option k2, v2)) -> KStream r k v -> [Mut r] KStream r k2 v2
-kstream-flat-map k2serde v2serde f ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-FLATMAP" in
-  let kserde = ks.key-serde in
-  let vserde = ks.val-serde in
+kstream-flat-map k2serde v2serde f ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-FLATMAP"
+  let kserde = ks.key-serde
+  let vserde = ks.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -466,34 +466,34 @@ kstream-flat-map k2serde v2serde f ks =
                 Err e -> Err e
                 Ok v -> Ok (map-flat-kvs rec k2serde v2serde (f k-opt v), rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "flat-map" [ks.node-id] Nil) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "flat-map" [ks.node-id] Nil) act
   KStream { builder = ks.builder, node-id = nid, key-serde = k2serde, val-serde = v2serde }
 
 -- | Split a stream into `(matching, non-matching)` branches.
 kstream-branch: forall (r: Region) k v. (Option k -> v -> Bool) -> KStream r k v -> [Mut r] (KStream r k v, KStream r k v)
-kstream-branch pred ks =
-  let left = kstream-filter pred ks in
-  let right = kstream-filter-not pred ks in
+kstream-branch pred ks = do
+  left <- kstream-filter pred ks
+  right <- kstream-filter-not pred ks
   (left, right)
 
 -- | Merge two streams with identical key/value types.
 kstream-merge: forall (r: Region) k v. KStream r k v -> KStream r k v -> [Mut r] KStream r k v
-kstream-merge a b =
-  let nid = alloc-node-id a.builder "KSTREAM-MERGE" in
+kstream-merge a b = do
+  nid <- alloc-node-id a.builder "KSTREAM-MERGE"
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
     parents = [a.node-id, b.node-id],
     step = (\rec rt -> Ok ([rec], rt))
-  } in
-  let _ = add-graph-node a.builder (topology-add-processor nid "merge" [a.node-id, b.node-id] Nil) act in
+  }
+  _ <- add-graph-node a.builder (topology-add-processor nid "merge" [a.node-id, b.node-id] Nil) act
   KStream { builder = a.builder, node-id = nid, key-serde = a.key-serde, val-serde = a.val-serde }
 
 -- | Sink a `KStream` to an output topic.
 kstream-to-topic: forall (r: Region) k v. String -> KStream r k v -> [Mut r] Unit
-kstream-to-topic out-topic ks =
-  let nid = alloc-node-id ks.builder "KSTREAM-SINK" in
+kstream-to-topic out-topic ks = do
+  nid <- alloc-node-id ks.builder "KSTREAM-SINK"
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -510,7 +510,7 @@ kstream-to-topic out-topic ks =
       } in
       Ok (Nil, runtime-append-output out-topic out-rec rt)
     )
-  } in
+  }
   add-graph-node ks.builder (topology-add-sink nid out-topic [ks.node-id]) act
 
 -- ---------------------------------------------------------------------------
@@ -522,15 +522,15 @@ kstream-group-by-key ks =
   KGroupedStream { builder = ks.builder, node-id = ks.node-id, key-serde = ks.key-serde, val-serde = ks.val-serde }
 
 kstream-group-by: forall (r: Region) k v k2. Serde k2 -> (Option k -> v -> k2) -> KStream r k v -> [Mut r] KGroupedStream r k2 v
-kstream-group-by k2serde key-fn ks =
-  let rekeyed = kstream-select-key k2serde key-fn ks in
+kstream-group-by k2serde key-fn ks = do
+  rekeyed <- kstream-select-key k2serde key-fn ks
   kstream-group-by-key rekeyed
 
 kgrouped-aggregate: forall (r: Region) k v agg. String -> Serde agg -> agg -> (k -> v -> agg -> agg) -> KGroupedStream r k v -> [Mut r] KTable r k agg
-kgrouped-aggregate store-name agg-serde init-val folder gs =
-  let nid = alloc-node-id gs.builder "KSTREAM-AGGREGATE" in
-  let kserde = gs.key-serde in
-  let vserde = gs.val-serde in
+kgrouped-aggregate store-name agg-serde init-val folder gs = do
+  nid <- alloc-node-id gs.builder "KSTREAM-AGGREGATE"
+  let kserde = gs.key-serde
+  let vserde = gs.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -568,10 +568,10 @@ kgrouped-aggregate store-name agg-serde init-val folder gs =
                           } in
                           Ok ([out-rec], rt1)
     )
-  } in
-  let _ = (add-graph-node gs.builder
+  }
+  _ <- add-graph-node gs.builder
     (\t -> topology-add-store store-name "kv" None (topology-add-processor nid "aggregate" [gs.node-id] [store-name] t))
-    act) in
+    act
   KTable { builder = gs.builder, node-id = nid, store-name = store-name, key-serde = kserde, val-serde = agg-serde }
 
 kgrouped-count: forall (r: Region) k v. String -> KGroupedStream r k v -> [Mut r] KTable r k I64
@@ -579,9 +579,9 @@ kgrouped-count store-name gs =
   kgrouped-aggregate store-name i64-serde 0 (\_ _ n -> wrapping-add-i64 n 1) gs
 
 kgrouped-reduce: forall (r: Region) k v. String -> (v -> v -> v) -> KGroupedStream r k v -> [Mut r] KTable r k v
-kgrouped-reduce store-name reducer gs =
-  let nid = alloc-node-id gs.builder "KSTREAM-REDUCE" in
-  let vserde = gs.val-serde in
+kgrouped-reduce store-name reducer gs = do
+  nid <- alloc-node-id gs.builder "KSTREAM-REDUCE"
+  let vserde = gs.val-serde
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -617,10 +617,10 @@ kgrouped-reduce store-name reducer gs =
                       } in
                       Ok ([out-rec], rt1)
     )
-  } in
-  let _ = (add-graph-node gs.builder
+  }
+  _ <- add-graph-node gs.builder
     (\t -> topology-add-store store-name "kv" None (topology-add-processor nid "reduce" [gs.node-id] [store-name] t))
-    act) in
+    act
   KTable { builder = gs.builder, node-id = nid, store-name = store-name, key-serde = gs.key-serde, val-serde = vserde }
 
 -- ---------------------------------------------------------------------------
@@ -664,11 +664,11 @@ apply-windows store-name agg-serde init-val folder k v kb rec wins rt = case win
           Ok (more, rt2) -> Ok (Cons out-rec more, rt2)
 
 windowed-aggregate: forall (r: Region) k v agg. String -> Serde agg -> agg -> (k -> v -> agg -> agg) -> TimeWindowedKStream r k v -> [Mut r] KStream r k agg
-windowed-aggregate store-name agg-serde init-val folder wks =
-  let nid = alloc-node-id wks.builder "KSTREAM-WINDOWED-AGG" in
-  let kserde = wks.key-serde in
-  let vserde = wks.val-serde in
-  let wspec = wks.window-spec in
+windowed-aggregate store-name agg-serde init-val folder wks = do
+  nid <- alloc-node-id wks.builder "KSTREAM-WINDOWED-AGG"
+  let kserde = wks.key-serde
+  let vserde = wks.val-serde
+  let wspec = wks.window-spec
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -689,10 +689,10 @@ windowed-aggregate store-name agg-serde init-val folder wks =
                       let wins = windows-for-timestamp wspec rec.timestamp in
                       apply-windows store-name agg-serde init-val folder k v kb rec wins rt
     )
-  } in
-  let _ = (add-graph-node wks.builder
+  }
+  _ <- add-graph-node wks.builder
     (\t -> topology-add-store store-name "window" None (topology-add-processor nid "windowed-aggregate" [wks.node-id] [store-name] t))
-    act) in
+    act
   KStream { builder = wks.builder, node-id = nid, key-serde = kserde, val-serde = agg-serde }
 
 windowed-count: forall (r: Region) k v. String -> TimeWindowedKStream r k v -> [Mut r] KStream r k I64
@@ -704,11 +704,11 @@ windowed-count store-name wks =
 -- ---------------------------------------------------------------------------
 
 kstream-join-table: forall (r: Region) k v1 v2 vr. Serde vr -> (v1 -> v2 -> vr) -> KStream r k v1 -> KTable r k v2 -> [Mut r] KStream r k vr
-kstream-join-table vr-serde joiner ks tbl =
-  let nid = alloc-node-id ks.builder "KSTREAM-JOIN-TABLE" in
-  let v1s = ks.val-serde in
-  let v2s = tbl.val-serde in
-  let sname = tbl.store-name in
+kstream-join-table vr-serde joiner ks tbl = do
+  nid <- alloc-node-id ks.builder "KSTREAM-JOIN-TABLE"
+  let v1s = ks.val-serde
+  let v2s = tbl.val-serde
+  let sname = tbl.store-name
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -740,16 +740,16 @@ kstream-join-table vr-serde joiner ks tbl =
                           } in
                           Ok ([out-rec], rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "stream-table-join" [ks.node-id] [sname]) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "stream-table-join" [ks.node-id] [sname]) act
   KStream { builder = ks.builder, node-id = nid, key-serde = ks.key-serde, val-serde = vr-serde }
 
 kstream-left-join-table: forall (r: Region) k v1 v2 vr. Serde vr -> (v1 -> Option v2 -> vr) -> KStream r k v1 -> KTable r k v2 -> [Mut r] KStream r k vr
-kstream-left-join-table vr-serde joiner ks tbl =
-  let nid = alloc-node-id ks.builder "KSTREAM-LEFTJOIN-TABLE" in
-  let v1s = ks.val-serde in
-  let v2s = tbl.val-serde in
-  let sname = tbl.store-name in
+kstream-left-join-table vr-serde joiner ks tbl = do
+  nid <- alloc-node-id ks.builder "KSTREAM-LEFTJOIN-TABLE"
+  let v1s = ks.val-serde
+  let v2s = tbl.val-serde
+  let sname = tbl.store-name
   let act = NodeAction {
     node-id = nid,
     source-topic = None,
@@ -783,8 +783,8 @@ kstream-left-join-table vr-serde joiner ks tbl =
                       } in
                       Ok ([out-rec], rt)
     )
-  } in
-  let _ = add-graph-node ks.builder (topology-add-processor nid "stream-table-left-join" [ks.node-id] [sname]) act in
+  }
+  _ <- add-graph-node ks.builder (topology-add-processor nid "stream-table-left-join" [ks.node-id] [sname]) act
   KStream { builder = ks.builder, node-id = nid, key-serde = ks.key-serde, val-serde = vr-serde }
 
 emit-win-joins: forall v1 v2 vr. RawStreamRecord -> Serde v2 -> Serde vr -> (v1 -> v2 -> vr) -> v1 -> List (Window, Bytes) -> Result String (List RawStreamRecord)
@@ -809,13 +809,13 @@ emit-win-joins base v2s vrs joiner v1 matches = case matches of
 
 -- | Symmetric windowed Stream-Stream inner join within `+/- window-ms`.
 kstream-join-windowed: forall (r: Region) k v1 v2 vr. String -> I64 -> Serde vr -> (v1 -> v2 -> vr) -> KStream r k v1 -> KStream r k v2 -> [Mut r] KStream r k vr
-kstream-join-windowed store-prefix window-ms vr-serde joiner left right =
-  let left-store = string-concat store-prefix "-left" in
-  let right-store = string-concat store-prefix "-right" in
-  let lnid = alloc-node-id left.builder "KSTREAM-JOIN-THIS" in
-  let rnid = alloc-node-id left.builder "KSTREAM-JOIN-OTHER" in
-  let v1s = left.val-serde in
-  let v2s = right.val-serde in
+kstream-join-windowed store-prefix window-ms vr-serde joiner left right = do
+  let left-store = string-concat store-prefix "-left"
+  let right-store = string-concat store-prefix "-right"
+  lnid <- alloc-node-id left.builder "KSTREAM-JOIN-THIS"
+  rnid <- alloc-node-id left.builder "KSTREAM-JOIN-OTHER"
+  let v1s = left.val-serde
+  let v2s = right.val-serde
   let lact = NodeAction {
     node-id = lnid,
     source-topic = None,
@@ -837,7 +837,7 @@ kstream-join-windowed store-prefix window-ms vr-serde joiner left right =
                     Err e -> Err e
                     Ok outs -> Ok (outs, rt1)
     )
-  } in
+  }
   let ract = NodeAction {
     node-id = rnid,
     source-topic = None,
@@ -859,17 +859,17 @@ kstream-join-windowed store-prefix window-ms vr-serde joiner left right =
                     Err e -> Err e
                     Ok outs -> Ok (outs, rt1)
     )
-  } in
-  let _ = (add-graph-node left.builder
+  }
+  _ <- add-graph-node left.builder
     (\t -> topology-add-store left-store "window" None
       (topology-add-store right-store "window" None
         (topology-add-processor lnid "stream-join-left" [left.node-id] [left-store, right-store] t)))
-    lact) in
-  let _ = (add-graph-node left.builder
+    lact
+  _ <- add-graph-node left.builder
     (topology-add-processor rnid "stream-join-right" [right.node-id] [right-store, left-store])
-    ract) in
-  let lstream = KStream { builder = left.builder, node-id = lnid, key-serde = left.key-serde, val-serde = vr-serde } in
-  let rstream = KStream { builder = left.builder, node-id = rnid, key-serde = left.key-serde, val-serde = vr-serde } in
+    ract
+  let lstream = KStream { builder = left.builder, node-id = lnid, key-serde = left.key-serde, val-serde = vr-serde }
+  let rstream = KStream { builder = left.builder, node-id = rnid, key-serde = left.key-serde, val-serde = vr-serde }
   kstream-merge lstream rstream
 
 -- ---------------------------------------------------------------------------

@@ -246,13 +246,13 @@ fn main_body(checks: &[String]) -> String {
     let mut body = String::new();
     let mut sum = String::new();
     for (i, c) in checks.iter().enumerate() {
-        body.push_str(&format!("    let c{i} = {c} in\n"));
+        body.push_str(&format!("    c{i} <- {c}\n"));
         if i > 0 {
             sum.push_str(" + ");
         }
         sum.push_str(&format!("c{i}"));
     }
-    format!("  main: [IO r] Int\n  main = {body}    {sum}\n")
+    format!("  main: [IO r] Int\n  main = do\n{body}    {sum}\n")
 }
 
 // ---------------------------------------------------------------- inflate
@@ -902,36 +902,36 @@ fn deflate_compresses_and_supports_levels_and_stored() {
       None -> 1
       Some words -> case read-bytes {rep_p} of
         None -> 2
-        Some rep ->
-          let z-def = deflate words in
-          let z-best = deflate-level FlateBestCompression words in
-          let z-fast = deflate-level FlateBestSpeed words in
-          let z-l3 = deflate-level (FlateLevel 3) words in
-          let z-huff = deflate-level FlateHuffmanOnly words in
-          let z-nocomp = deflate-level FlateNoCompression words in
-          let z-bad = deflate-level (FlateLevel 99) words in
-          let z-stored = deflate-stored words in
-          let z-rep = deflate rep in
-          let r-def = deflate-raw words in
-          let r-best = deflate-raw-level FlateBestCompression words in
-          let r-stored = deflate-raw-stored words in
-          let ok-rt = round-zlib words z-def && round-zlib words z-best && round-zlib words z-fast && round-zlib words z-l3 && round-zlib words z-huff && round-zlib words z-nocomp && round-zlib words z-bad && round-zlib words z-stored && round-zlib rep z-rep && round-raw words r-def && round-raw words r-best && round-raw words r-stored in
-          let ok-ratio = bytes-len z-def < bytes-len words && bytes-len z-best < bytes-len words && bytes-len z-rep < bytes-len rep && bytes-len r-def < bytes-len words in
-          let w1 = write-ok {out_def} z-def in
-          let w2 = write-ok {out_best} z-best in
-          let w3 = write-ok {out_fast} z-fast in
-          let w4 = write-ok {out_l3} z-l3 in
-          let w5 = write-ok {out_nocomp} z-nocomp in
-          let w6 = write-ok {out_bad} z-bad in
-          let w7 = write-ok {out_stored} z-stored in
-          let w8 = write-ok {out_rep} z-rep in
-          let w9 = write-ok {out_raw} r-def in
-          let w10 = write-ok {out_raw_stored} r-stored in
-          let ok-w = w1 && w2 && w3 && w4 && w5 && w6 && w7 && w8 && w9 && w10 in
+        Some rep -> do
+          let z-def = deflate words
+          let z-best = deflate-level FlateBestCompression words
+          let z-fast = deflate-level FlateBestSpeed words
+          let z-l3 = deflate-level (FlateLevel 3) words
+          let z-huff = deflate-level FlateHuffmanOnly words
+          let z-nocomp = deflate-level FlateNoCompression words
+          let z-bad = deflate-level (FlateLevel 99) words
+          let z-stored = deflate-stored words
+          let z-rep = deflate rep
+          let r-def = deflate-raw words
+          let r-best = deflate-raw-level FlateBestCompression words
+          let r-stored = deflate-raw-stored words
+          let ok-rt = round-zlib words z-def && round-zlib words z-best && round-zlib words z-fast && round-zlib words z-l3 && round-zlib words z-huff && round-zlib words z-nocomp && round-zlib words z-bad && round-zlib words z-stored && round-zlib rep z-rep && round-raw words r-def && round-raw words r-best && round-raw words r-stored
+          let ok-ratio = bytes-len z-def < bytes-len words && bytes-len z-best < bytes-len words && bytes-len z-rep < bytes-len rep && bytes-len r-def < bytes-len words
+          w1 <- write-ok {out_def} z-def
+          w2 <- write-ok {out_best} z-best
+          w3 <- write-ok {out_fast} z-fast
+          w4 <- write-ok {out_l3} z-l3
+          w5 <- write-ok {out_nocomp} z-nocomp
+          w6 <- write-ok {out_bad} z-bad
+          w7 <- write-ok {out_stored} z-stored
+          w8 <- write-ok {out_rep} z-rep
+          w9 <- write-ok {out_raw} r-def
+          w10 <- write-ok {out_raw_stored} r-stored
+          let ok-w = w1 && w2 && w3 && w4 && w5 && w6 && w7 && w8 && w9 && w10
           if not ok-rt then 3
-          else if not ok-ratio then 4
-          else if not ok-w then 5
-          else 0
+            else if not ok-ratio then 4
+            else if not ok-w then 5
+            else 0
 "#,
         words_p = path_lit(&dir, "words.txt"),
         rep_p = path_lit(&dir, "rep.txt"),
@@ -1022,24 +1022,24 @@ fn gzip_compresses_and_supports_levels_and_stored() {
   main: [IO r] Int
   main unit = case read-bytes {words_p} of
       None -> 1
-      Some words ->
-        let g-def = gzip-encode words in
-        let g-best = gzip-encode-level FlateBestCompression words in
-        let g-fast = gzip-encode-level FlateBestSpeed words in
-        let g-nocomp = gzip-encode-level FlateNoCompression words in
-        let g-stored = gzip-encode-stored words in
-        let ok-rt = round-gz words g-def && round-gz words g-best && round-gz words g-fast && round-gz words g-nocomp && round-gz words g-stored in
-        let ok-ratio = bytes-len g-def < bytes-len words && bytes-len g-best < bytes-len words in
-        let w1 = write-ok {out_def} g-def in
-        let w2 = write-ok {out_best} g-best in
-        let w3 = write-ok {out_fast} g-fast in
-        let w4 = write-ok {out_nocomp} g-nocomp in
-        let w5 = write-ok {out_stored} g-stored in
-        let ok-w = w1 && w2 && w3 && w4 && w5 in
+      Some words -> do
+        let g-def = gzip-encode words
+        let g-best = gzip-encode-level FlateBestCompression words
+        let g-fast = gzip-encode-level FlateBestSpeed words
+        let g-nocomp = gzip-encode-level FlateNoCompression words
+        let g-stored = gzip-encode-stored words
+        let ok-rt = round-gz words g-def && round-gz words g-best && round-gz words g-fast && round-gz words g-nocomp && round-gz words g-stored
+        let ok-ratio = bytes-len g-def < bytes-len words && bytes-len g-best < bytes-len words
+        w1 <- write-ok {out_def} g-def
+        w2 <- write-ok {out_best} g-best
+        w3 <- write-ok {out_fast} g-fast
+        w4 <- write-ok {out_nocomp} g-nocomp
+        w5 <- write-ok {out_stored} g-stored
+        let ok-w = w1 && w2 && w3 && w4 && w5
         if not ok-rt then 2
-        else if not ok-ratio then 3
-        else if not ok-w then 4
-        else 0
+          else if not ok-ratio then 3
+          else if not ok-w then 4
+          else 0
 "#,
         words_p = path_lit(&dir, "words.txt"),
         out_def = path_lit(&dir, "def.gz"),

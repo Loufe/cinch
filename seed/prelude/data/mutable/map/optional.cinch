@@ -36,24 +36,28 @@ optional-map-values input action = case input of None -> True; Some map -> mutab
 
 -- | Supply live pairs to a stop-obeying consumer; absence supplies none.
 optional-map-source: forall r k v ef. Option (MutableMap r k v) -> (k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit
-optional-map-source input yield = let exhausted = optional-map-all input yield in ()
+optional-map-source input yield = do
+  _ <- optional-map-all input yield
+  ()
 
 -- | Record that an absent destination received a binding, then refuse further yields.
 missing-yield: forall r k v ef. Var r MissingStatus -> k -> v -> [Mut r, ..ef] Bool
 missing-yield status key value = case var-read status of
   MissingAttempted -> False
   MissingClosed -> False
-  MissingReady -> let saved = var-write status MissingAttempted in False
+  MissingReady -> do
+    var-write status MissingAttempted
+    False
 
 -- | Consume an empty source successfully for an absent destination; refuse its first actual binding.
 optional-map-insert: forall r k v ef. Option (MutableMap r k v) -> ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result MapError Unit
 optional-map-insert destination source = case destination of
   Some map -> mutable-map-insert map source
-  None ->
-    let status = var-new MissingReady in
-    let consumed = source (missing-yield status) in
-    let final = var-read status in
-    let closed = var-write status MissingClosed in
+  None -> do
+    status <- var-new MissingReady
+    source (missing-yield status)
+    final <- var-read status
+    var-write status MissingClosed
     case final of MissingReady -> Ok (); MissingAttempted -> Err MapMissingDestination; MissingClosed -> Err MapIdentityViolation
 
 -- | Copy into the supplied destination; absence is unchanged for an empty source.

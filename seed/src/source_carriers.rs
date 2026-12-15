@@ -1474,7 +1474,7 @@ mod tests {
     #[test]
     fn actual_checked_closure_and_using_capability_producer() {
         let checked = checked_source(
-            "module Main\n  import data/machine\n  import effect/concurrent (LoadError)\n  work: forall r. Bool -> U8 -> [Async r, IO r, Cancel r] Result LoadError (Bool, U8)\n  work flag byte = withScope (\\scope -> let first = spawn scope (\\() -> Ok flag) in let second = spawn scope (\\() -> Ok byte) in joinAllOrCancel scope first second)\n");
+            "module Main\n  import data/machine\n  import effect/concurrent (LoadError)\n  work: forall r. Bool -> U8 -> [Async r, IO r, Cancel r] Result LoadError (Bool, U8)\n  work flag byte = withScope (\\scope -> do { first <- spawn scope (\\() -> Ok flag) ; second <- spawn scope (\\() -> Ok byte) ; joinAllOrCancel scope first second })\n");
         let mut calls = Vec::new();
         let mut closures = Vec::new();
         {
@@ -1554,7 +1554,7 @@ mod tests {
         assert_eq!(original.renamed(&renamed).unwrap().parameters, [LocalId(20), LocalId(21)]);
 
         let checked = checked_source(
-            "module Main\n  import data/machine\n  import effect/concurrent (LoadError)\n  work: forall r. Bool -> U8 -> [Async r, IO r, Cancel r] (Result LoadError Bool, Result LoadError U8)\n  work flag byte =\n    let run value = withScope (\\scope ->\n          let h = spawn scope (\\() -> Ok flag) in\n          case joinAllOrCancel scope h of\n            Ok _ -> Ok value\n            Err error -> Err error)\n    in (run flag, run byte)\n");
+            "module Main\n  import data/machine\n  import effect/concurrent (LoadError)\n  work: forall r. Bool -> U8 -> [Async r, IO r, Cancel r] (Result LoadError Bool, Result LoadError U8)\n  work flag byte =\n    let run value = withScope (\\scope -> do\n          h <- spawn scope (\\() -> Ok flag)\n          res <- joinAllOrCancel scope h\n          case res of\n            Ok _ -> Ok value\n            Err error -> Err error)\n    in (run flag, run byte)\n");
         let context = checked.context();
         let owner = GlobalId("Main.work".into());
         let original_flag = context.source_parameter(&owner, 0).unwrap().unwrap().0;

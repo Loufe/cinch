@@ -94,16 +94,16 @@ hash-str s = fnv-source-hash (string-to-bytes s)
 -- unchanged files hydrated after restore incur ZERO cancellation, ZERO
 -- revision bumps, and ZERO dirty writes.
 compiler-db-set-file: CompilerDb -> String -> String -> Durability -> [MVar] Bool
-compiler-db-set-file (MkCompilerDb qdb files projs _ _ _) file-id src dur =
-  let h = hash-str src in
-  let _ = cmap-insert files file-id src in
+compiler-db-set-file (MkCompilerDb qdb files projs _ _ _) file-id src dur = do
+  let h = hash-str src
+  _ <- cmap-insert files file-id src
   case query-db-get-input-hash qdb (QSourceFile file-id) of
     Some old-h | old-h == h -> False
-    _ ->
-      let _ = query-db-cancel qdb in
-      let _ = cmap-remove projs file-id in
-      let changed = query-db-set-input-meta qdb (QSourceFile file-id) dur h in
-      let _ = query-db-clear-cancel qdb in
+    _ -> do
+      query-db-cancel qdb
+      _ <- cmap-remove projs file-id
+      changed <- query-db-set-input-meta qdb (QSourceFile file-id) dur h
+      query-db-clear-cancel qdb
       changed
 
 compiler-db-get-file: CompilerDb -> String -> [MVar] Option String
@@ -130,11 +130,11 @@ ensure-projection (MkCompilerDb _ files projs reparses _ _) file-id =
     None ->
       case cmap-get files file-id of
         None -> None
-        Some src ->
-          let _ = atomic-fetch-add reparses (1: U64) SeqCst in
+        Some src -> do
+          _ <- atomic-fetch-add reparses (1: U64) SeqCst
           case parse-and-project-pure file-id src of
-            Some proj ->
-              let _ = cmap-insert projs file-id proj in
+            Some proj -> do
+              _ <- cmap-insert projs file-id proj
               Some proj
             None -> None
 
@@ -153,18 +153,18 @@ compiler-db-item-tree-hash (MkCompilerDb qdb files projs reparses _ _) file-id =
       Some proj ->
         let th = item-tree-hash (proj.proj-item-tree) in
         (th, th, deps, DurLow)
-      None ->
-        let _ = atomic-fetch-add reparses (1: U64) SeqCst in
+      None -> do
+        _ <- atomic-fetch-add reparses (1: U64) SeqCst
         case cmap-get files file-id of
           None -> ("<missing:" <> file-id <> ">", "<missing>", deps, DurLow)
           Some src ->
             case parse-program file-id (string-to-bytes src) of
               Parsed prog [] ->
                 case prog.modules of
-                  m : _ ->
-                    let proj = project-module m in
-                    let _ = cmap-insert projs file-id proj in
-                    let th = item-tree-hash (proj.proj-item-tree) in
+                  m : _ -> do
+                    let proj = project-module m
+                    _ <- cmap-insert projs file-id proj
+                    let th = item-tree-hash (proj.proj-item-tree)
                     (th, th, deps, DurLow)
                   [] ->
                     let h = hash-str ("<empty:" <> file-id <> ">") in
@@ -224,11 +224,13 @@ collect-stale-deps db deps acc = case db of
 store-parallel-projections: ConcurrentHashMap String ModuleProjection -> Atomic U64 -> List (String, Option ModuleProjection) -> [MVar] Unit
 store-parallel-projections projs reparses items = case items of
   [] -> ()
-  (file-id, opt-proj) : rest ->
-    let _ = atomic-fetch-add reparses (1: U64) SeqCst in
-    let _ = case opt-proj of
-              Some proj -> let _ = cmap-insert projs file-id proj in ()
-              None -> () in
+  (file-id, opt-proj) : rest -> do
+    _ <- atomic-fetch-add reparses (1: U64) SeqCst
+    case opt-proj of
+      Some proj -> do
+        _ <- cmap-insert projs file-id proj
+        ()
+      None -> ()
     store-parallel-projections projs reparses rest
 
 preparse-stale-deps-par: CompilerDb -> List String -> [MVar] Unit
@@ -252,8 +254,8 @@ ensure-dep-item-trees-seq db deps acc = case deps of
       _ -> ensure-dep-item-trees-seq db rest (query-key-id (QItemTree dep) : acc)
 
 ensure-dep-item-trees: CompilerDb -> List String -> List String -> [MVar] QueryOutcome (List String)
-ensure-dep-item-trees db deps acc =
-  let _ = preparse-stale-deps-par db deps in
+ensure-dep-item-trees db deps acc = do
+  preparse-stale-deps-par db deps
   ensure-dep-item-trees-seq db deps acc
 
 -- | Salsa query: `QItemBodyCore file_id "$module"`.
@@ -280,9 +282,10 @@ compiler-db-check-module db file-id dep-files check-fn =
                 QueryCycle c -> QueryCycle c
                 QueryHitFast dep-keys ->
                   let deps = query-key-id (QItemTree file-id) : (query-key-id (QItemBodyAst file-id "$all") : dep-keys) in
-                  query-db-eval qdb [] (QItemBodyCore file-id "$module") (
-                    let _ = atomic-fetch-add rechecks (1: U64) SeqCst in
-                    let src = case cmap-get files file-id of Some s -> s; None -> "" in
+                  query-db-eval qdb [] (QItemBodyCore file-id "$module") (do
+                    _ <- atomic-fetch-add rechecks (1: U64) SeqCst
+                    opt-src <- cmap-get files file-id
+                    let src = case opt-src of Some s -> s; None -> ""
                     case check-fn src dep-files of
                       Ok summary -> (summary, hash-str ("ok:" <> summary), deps, DurLow)
                       Err err -> ("ERR:" <> err, hash-str ("err:" <> err), deps, DurLow))
@@ -309,9 +312,10 @@ compiler-db-emit-ir db file-id dep-files scope emit-fn =
           let base-deps = query-key-id (QItemBodyCore file-id "$module") : dep-tree-keys
               deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
               ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> file-id)
-          in query-db-eval qdb [] ir-key (
-            let _ = atomic-fetch-add reemits (1: U64) SeqCst in
-            let src = case cmap-get files file-id of Some s -> s; None -> "" in
+          in query-db-eval qdb [] ir-key (do
+            _ <- atomic-fetch-add reemits (1: U64) SeqCst
+            opt-src <- cmap-get files file-id
+            let src = case opt-src of Some s -> s; None -> ""
             case emit-fn scope src of
               Ok ir -> (ir, hash-str ("ir:" <> ir), deps, DurLow)
               Err err -> ("ERR:" <> err, hash-str ("err:" <> err), deps, DurLow))
@@ -339,8 +343,8 @@ compiler-db-snapshot (MkCompilerDb qdb _ _ _ _ _) =
   CompilerDbSnapshot (query-db-snapshot qdb)
 
 compiler-db-restore: Nat -> CompilerDbSnapshot -> [MVar] CompilerDb
-compiler-db-restore lru-cap snap =
-  let qdb = query-db-restore lru-cap (snap.csnap-query) in
+compiler-db-restore lru-cap snap = do
+  qdb <- query-db-restore lru-cap (snap.csnap-query)
   MkCompilerDb
     qdb
     cmap-new

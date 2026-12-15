@@ -42,15 +42,17 @@ foreign import ccall "game_gfx_dump_ppm" gfx-dump-ppm: I64 -> I64 -> [Foreign, I
 foreign import ccall "game_gfx_shutdown" gfx-shutdown: [Foreign, IO] Unit
 
 say: String -> [IO] Unit
-say s =
-  let bs = string-to-bytes (s <> "\n") in
-  let _ = hold-bytes bs (c-write 1 (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs)))) in
+say s = do
+  let bs = string-to-bytes (s <> "\n")
+  wr <- c-write 1 (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs)))
+  let _ = hold-bytes bs wr
   ()
 
 dump-frame: String -> [Foreign, IO] I64
-dump-frame path =
-  let bs = string-to-bytes path in
-  hold-bytes bs (gfx-dump-ppm (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs))))
+dump-frame path = do
+  let bs = string-to-bytes path
+  rc <- gfx-dump-ppm (bytes-data bs) (int-to-i64 (nat-to-int (bytes-len bs)))
+  hold-bytes bs rc
 
 is-interactive: [Foreign, IO] Bool
 is-interactive = ne-i64 (gfx-is-interactive) 0
@@ -70,143 +72,151 @@ initial-v1-state =
 
 -- Render one OpenGL frame from the active hotpatched module's state & theme.
 render-frame: EvoModule -> I64 -> [Global, Foreign, IO] Unit
-render-frame m frame =
-  let state = evo-state-payload m in
-  let theme = evo-call1 m "game_render_theme" state in
-  let fx = evo-call1 m "game_visual_fx" state in
-  let hud = evo-call1 m "game_read_hud" state in
-  let bg-rgb = bit-and-i64 (wrapping-shr-i64 theme 24) 16777215 in
-  let ship-rgb = bit-and-i64 theme 16777215 in
-  let bg-r = chan-f32 bg-rgb 16 in
-  let bg-g = chan-f32 bg-rgb 8 in
-  let bg-b = chan-f32 bg-rgb 0 in
-  let sh-r = chan-f32 ship-rgb 16 in
-  let sh-g = chan-f32 ship-rgb 8 in
-  let sh-b = chan-f32 ship-rgb 0 in
+render-frame m frame = do
+  state <- evo-state-payload m
+  theme <- evo-call1 m "game_render_theme" state
+  fx <- evo-call1 m "game_visual_fx" state
+  hud <- evo-call1 m "game_read_hud" state
+  let bg-rgb = bit-and-i64 (wrapping-shr-i64 theme 24) 16777215
+  let ship-rgb = bit-and-i64 theme 16777215
+  let bg-r = chan-f32 bg-rgb 16
+  let bg-g = chan-f32 bg-rgb 8
+  let bg-b = chan-f32 bg-rgb 0
+  let sh-r = chan-f32 ship-rgb 16
+  let sh-g = chan-f32 ship-rgb 8
+  let sh-b = chan-f32 ship-rgb 0
   -- Clear via `cinch/opengl`'s Haskell-style `StateVar` + `OpenGL.Draw`!
-  let _ = gl-clear-color-frame (color4 bg-r bg-g bg-b 1.0) in
-  let _ = gfx-draw-grid sh-r sh-g sh-b 0.18 in
+  gl-clear-color-frame (color4 bg-r bg-g bg-b 1.0)
+  gfx-draw-grid sh-r sh-g sh-b 0.18
   -- Orbiting neon collectible orb
-  let ox = i64-div-f32 (wrapping-sub-i64 (raw-srem-i64 (wrapping-mul-i64 frame 37) 700) 350) 500.0 in
-  let oy = i64-div-f32 (wrapping-sub-i64 (raw-srem-i64 (wrapping-mul-i64 frame 53) 700) 350) 500.0 in
-  let _ = gfx-draw-orb ox oy 0.055 1.0 0.85 0.25 in
+  let ox = i64-div-f32 (wrapping-sub-i64 (raw-srem-i64 (wrapping-mul-i64 frame 37) 700) 350) 500.0
+  let oy = i64-div-f32 (wrapping-sub-i64 (raw-srem-i64 (wrapping-mul-i64 frame 53) 700) 350) 500.0
+  gfx-draw-orb ox oy 0.055 1.0 0.85 0.25
   -- Ship position, heading, thruster trail, and optional V3 hexagonal shield
-  let x = i64-div-f32 (wrapping-sub-i64 (bit-and-i64 state 2047) 500) 500.0 in
-  let y = i64-div-f32 (wrapping-sub-i64 (bit-and-i64 (wrapping-shr-i64 state 11) 2047) 500) 500.0 in
-  let h-deg = bit-and-i64 (wrapping-shr-i64 state 22) 511 in
-  let h-rad = i64-div-f32 h-deg 57.2957795 in
-  let shield-lvl = raw-sdiv-i64 fx 1000 in
-  let trail-pct = raw-srem-i64 fx 1000 in
-  let shield-rad = if gt-i64 shield-lvl 0 then 0.17 else 0.0 in
-  let trail-len = i64-div-f32 trail-pct 320.0 in
-  let _ = gfx-draw-ship x y h-rad sh-r sh-g sh-b shield-rad trail-len in
+  let x = i64-div-f32 (wrapping-sub-i64 (bit-and-i64 state 2047) 500) 500.0
+  let y = i64-div-f32 (wrapping-sub-i64 (bit-and-i64 (wrapping-shr-i64 state 11) 2047) 500) 500.0
+  let h-deg = bit-and-i64 (wrapping-shr-i64 state 22) 511
+  let h-rad = i64-div-f32 h-deg 57.2957795
+  let shield-lvl = raw-sdiv-i64 fx 1000
+  let trail-pct = raw-srem-i64 fx 1000
+  let shield-rad = if gt-i64 shield-lvl 0 then 0.17 else 0.0
+  let trail-len = i64-div-f32 trail-pct 320.0
+  gfx-draw-ship x y h-rad sh-r sh-g sh-b shield-rad trail-len
   -- HUD score & shield bars
-  let score = bit-and-i64 (wrapping-shr-i64 hud 16) 65535 in
-  let score-frac = i64-div-f32 score 1200.0 in
-  let _ = gfx-draw-hud-bar score-frac sh-r sh-g sh-b 0.93 in
-  let _ = if gt-i64 shield-lvl 0 then
-            gfx-draw-hud-bar (i64-div-f32 shield-lvl 10.0) 1.0 0.85 0.2 0.85
-          else () in
+  let score = bit-and-i64 (wrapping-shr-i64 hud 16) 65535
+  let score-frac = i64-div-f32 score 1200.0
+  gfx-draw-hud-bar score-frac sh-r sh-g sh-b 0.93
+  if gt-i64 shield-lvl 0 then
+    gfx-draw-hud-bar (i64-div-f32 shield-lvl 10.0) 1.0 0.85 0.2 0.85
+    else ()
   gfx-present
 
 step-frames: EvoModule -> I64 -> I64 -> [Global, Foreign, IO] Unit
 step-frames m start-frame remaining =
   if le-i64 remaining 0 then ()
-  else
-    let input = gfx-poll-input start-frame in
-    let _ = evo-call-state m "game_tick" input in
-    let _ = render-frame m start-frame in
+  else do
+    input <- gfx-poll-input start-frame
+    _ <- evo-call-state m "game_tick" input
+    render-frame m start-frame
     step-frames m (wrapping-add-i64 start-frame 1) (wrapping-sub-i64 remaining 1)
 
 interactive-loop: EvoModule -> String -> I64 -> [Global, Foreign, IO] Int
-interactive-loop m manifest frame =
-  let _ = case evo-watch-poll m manifest of
-        Ok (Some ep) -> say ("[HOTPATCH] activated live epoch " <> int-to-string (int-from-i64 ep) <> " (state_repr=" <> int-to-string (int-from-i64 (evo-state-repr m)) <> ")")
-        Ok None -> ()
-        Err e -> say ("[HOTPATCH] rejected (previous revision active): " <> evo-error-message e) in
-  let input = gfx-poll-input frame in
+interactive-loop m manifest frame = do
+  case evo-watch-poll m manifest of
+    Ok (Some ep) -> do
+      repr <- evo-state-repr m
+      say ("[HOTPATCH] activated live epoch " <> int-to-string (int-from-i64 ep) <> " (state_repr=" <> int-to-string (int-from-i64 repr) <> ")")
+    Ok None -> ()
+    Err e -> say ("[HOTPATCH] rejected (previous revision active): " <> evo-error-message e)
+  input <- gfx-poll-input frame
   if ne-i64 (bit-and-i64 input 64) 0 then 0
-  else
-    let _ = if ne-i64 (bit-and-i64 input 32) 0 then
-              case evo-rollback m of
-                Ok ep -> say ("[ROLLBACK] restored prior revision at epoch " <> int-to-string (int-from-i64 ep))
-                Err e -> say ("[ROLLBACK] refused: " <> evo-error-message e)
-            else () in
-    let _ = evo-call-state m "game_tick" input in
-    let _ = render-frame m frame in
-    interactive-loop m manifest (wrapping-add-i64 frame 1)
+    else do
+      if ne-i64 (bit-and-i64 input 32) 0 then
+        case evo-rollback m of
+          Ok ep -> say ("[ROLLBACK] restored prior revision at epoch " <> int-to-string (int-from-i64 ep))
+          Err e -> say ("[ROLLBACK] refused: " <> evo-error-message e)
+        else ()
+      _ <- evo-call-state m "game_tick" input
+      render-frame m frame
+      interactive-loop m manifest (wrapping-add-i64 frame 1)
 
 run-headless-showcase: [Global, Foreign, IO] Int
-run-headless-showcase =
-  let rc = gfx-init 320 240 1 in
-  if lt-i64 rc 0 then
-    let _ = say ("Headless EGL init failed: " <> int-to-string (int-from-i64 rc)) in
-    1
-  else
-    let _ = set-var viewport-var (mk-viewport 0 0 320 240) in
-    let m = evo-module-new "neon-arena" in
-    let _ = ignore (evo-state-seed m 1 initial-v1-state) in
+run-headless-showcase = do
+  rc <- gfx-init 320 240 1
+  case lt-i64 rc 0 of
+    True -> do
+      say ("Headless EGL init failed: " <> int-to-string (int-from-i64 rc))
+      1
+    False -> do
+      set-var viewport-var (mk-viewport 0 0 320 240)
+      m <- evo-module-new "neon-arena"
+      _ <- evo-state-seed m 1 initial-v1-state
 
-    -- Stage 1: Revision 1 (Neon Emerald Arena, state_repr = 1)
-    let p1 = evo-watch-poll m "build/v1/game.hotpatch.json" in
-    let _ = ignore p1 in
-    let _ = step-frames m 1 12 in
-    let hud1 = evo-call1 m "game_read_hud" (evo-state-payload m) in
-    let score1 = bit-and-i64 (wrapping-shr-i64 hud1 16) 65535 in
-    let hash1 = gfx-fb-hash in
-    let _ = dump-frame "frames/01_v1_neon_emerald.ppm" in
-    let _ = say ("[Stage 1: V1 Neon Emerald] repr=" <> int-to-string (int-from-i64 (evo-state-repr m)) <> " score=" <> int-to-string (int-from-i64 score1) <> " fb_hash=" <> int-to-string (int-from-i64 hash1)) in
+      -- Stage 1: Revision 1 (Neon Emerald Arena, state_repr = 1)
+      _ <- evo-watch-poll m "build/v1/game.hotpatch.json"
+      step-frames m 1 12
+      pay1 <- evo-state-payload m
+      hud1 <- evo-call1 m "game_read_hud" pay1
+      let score1 = bit-and-i64 (wrapping-shr-i64 hud1 16) 65535
+      hash1 <- gfx-fb-hash
+      _ <- dump-frame "frames/01_v1_neon_emerald.ppm"
+      repr1 <- evo-state-repr m
+      say ("[Stage 1: V1 Neon Emerald] repr=" <> int-to-string (int-from-i64 repr1) <> " score=" <> int-to-string (int-from-i64 score1) <> " fb_hash=" <> int-to-string (int-from-i64 hash1))
 
-    -- Stage 2: Live Same-Schema Hot-Swap -> Revision 2 (Cyberpunk Hyperdrive, state_repr = 1)
-    let p2 = evo-watch-poll m "build/v2/game.hotpatch.json" in
-    let _ = ignore p2 in
-    let _ = step-frames m 13 12 in
-    let hud2 = evo-call1 m "game_read_hud" (evo-state-payload m) in
-    let score2 = bit-and-i64 (wrapping-shr-i64 hud2 16) 65535 in
-    let hash2 = gfx-fb-hash in
-    let _ = dump-frame "frames/02_v2_cyberpunk_hyperdrive.ppm" in
-    let _ = say ("[Stage 2: V2 Cyberpunk Swap] repr=" <> int-to-string (int-from-i64 (evo-state-repr m)) <> " score=" <> int-to-string (int-from-i64 score2) <> " fb_hash=" <> int-to-string (int-from-i64 hash2)) in
+      -- Stage 2: Live Same-Schema Hot-Swap -> Revision 2 (Cyberpunk Hyperdrive, state_repr = 1)
+      _ <- evo-watch-poll m "build/v2/game.hotpatch.json"
+      step-frames m 13 12
+      pay2 <- evo-state-payload m
+      hud2 <- evo-call1 m "game_read_hud" pay2
+      let score2 = bit-and-i64 (wrapping-shr-i64 hud2 16) 65535
+      hash2 <- gfx-fb-hash
+      _ <- dump-frame "frames/02_v2_cyberpunk_hyperdrive.ppm"
+      repr2 <- evo-state-repr m
+      say ("[Stage 2: V2 Cyberpunk Swap] repr=" <> int-to-string (int-from-i64 repr2) <> " score=" <> int-to-string (int-from-i64 score2) <> " fb_hash=" <> int-to-string (int-from-i64 hash2))
 
-    -- Stage 3: Live Checked Schema Migration -> Revision 3 (Solar Overdrive, state_repr 1 -> 2)
-    let p3 = evo-watch-poll m "build/v3/game.hotpatch.json" in
-    let _ = ignore p3 in
-    let _ = step-frames m 25 12 in
-    let hud3 = evo-call1 m "game_read_hud" (evo-state-payload m) in
-    let score3 = bit-and-i64 (wrapping-shr-i64 hud3 16) 65535 in
-    let shield3 = bit-and-i64 (wrapping-shr-i64 hud3 8) 255 in
-    let combo3 = bit-and-i64 hud3 255 in
-    let hash3 = gfx-fb-hash in
-    let _ = dump-frame "frames/03_v3_solar_overdrive_migrated.ppm" in
-    let _ = say ("[Stage 3: V3 Schema Migration 1->2] repr=" <> int-to-string (int-from-i64 (evo-state-repr m)) <> " score=" <> int-to-string (int-from-i64 score3) <> " shield=" <> int-to-string (int-from-i64 shield3) <> " combo=" <> int-to-string (int-from-i64 combo3) <> " fb_hash=" <> int-to-string (int-from-i64 hash3)) in
+      -- Stage 3: Live Checked Schema Migration -> Revision 3 (Solar Overdrive, state_repr 1 -> 2)
+      _ <- evo-watch-poll m "build/v3/game.hotpatch.json"
+      step-frames m 25 12
+      pay3 <- evo-state-payload m
+      hud3 <- evo-call1 m "game_read_hud" pay3
+      let score3 = bit-and-i64 (wrapping-shr-i64 hud3 16) 65535
+      let shield3 = bit-and-i64 (wrapping-shr-i64 hud3 8) 255
+      let combo3 = bit-and-i64 hud3 255
+      hash3 <- gfx-fb-hash
+      _ <- dump-frame "frames/03_v3_solar_overdrive_migrated.ppm"
+      repr3 <- evo-state-repr m
+      say ("[Stage 3: V3 Schema Migration 1->2] repr=" <> int-to-string (int-from-i64 repr3) <> " score=" <> int-to-string (int-from-i64 score3) <> " shield=" <> int-to-string (int-from-i64 shield3) <> " combo=" <> int-to-string (int-from-i64 combo3) <> " fb_hash=" <> int-to-string (int-from-i64 hash3))
 
-    -- Stage 4: Live Authorized Rollback (GameStateV2 %1 -> GameStateV1, repr 2 -> 1)
-    let rb = evo-rollback m in
-    let _ = step-frames m 37 4 in
-    let hud4 = evo-call1 m "game_read_hud" (evo-state-payload m) in
-    let score4 = bit-and-i64 (wrapping-shr-i64 hud4 16) 65535 in
-    let hash4 = gfx-fb-hash in
-    let _ = dump-frame "frames/04_rollback_v2_restored.ppm" in
-    let err = gl-poll-error in
-    let _ = say ("[Stage 4: Live Rollback 2->1] repr=" <> int-to-string (int-from-i64 (evo-state-repr m)) <> " score=" <> int-to-string (int-from-i64 score4) <> " fb_hash=" <> int-to-string (int-from-i64 hash4) <> " gl=" <> gl-error-name err) in
-    let _ = gfx-shutdown in
+      -- Stage 4: Live Authorized Rollback (GameStateV2 %1 -> GameStateV1, repr 2 -> 1)
+      rb <- evo-rollback m
+      step-frames m 37 4
+      pay4 <- evo-state-payload m
+      hud4 <- evo-call1 m "game_read_hud" pay4
+      let score4 = bit-and-i64 (wrapping-shr-i64 hud4 16) 65535
+      hash4 <- gfx-fb-hash
+      _ <- dump-frame "frames/04_rollback_v2_restored.ppm"
+      err <- gl-poll-error
+      repr4 <- evo-state-repr m
+      say ("[Stage 4: Live Rollback 2->1] repr=" <> int-to-string (int-from-i64 repr4) <> " score=" <> int-to-string (int-from-i64 score4) <> " fb_hash=" <> int-to-string (int-from-i64 hash4) <> " gl=" <> gl-error-name err)
+      gfx-shutdown
 
-    let distinct = ne-i64 hash1 hash2 && ne-i64 hash2 hash3 && ne-i64 hash3 hash4 in
-    let scores-ok = eq-i64 score1 120 && eq-i64 score2 420 && eq-i64 shield3 10 && gt-i64 score4 score3 in
-    case rb of
-      Ok _ -> if distinct && scores-ok && gl-is-ok err then 0 else 2
-      Err _ -> 3
+      let distinct = ne-i64 hash1 hash2 && ne-i64 hash2 hash3 && ne-i64 hash3 hash4
+      let scores-ok = eq-i64 score1 120 && eq-i64 score2 420 && eq-i64 shield3 10 && gt-i64 score4 score3
+      case rb of
+        Ok _ -> if distinct && scores-ok && gl-is-ok err then 0 else 2
+        Err _ -> 3
 
 main: [Global, Foreign, IO] Int
 main =
-  if is-interactive then
-    let rc = gfx-init 800 600 0 in
+  if is-interactive then do
+    rc <- gfx-init 800 600 0
     if lt-i64 rc 0 then 1
-    else
-      let m = evo-module-new "neon-arena" in
-      let _ = ignore (evo-state-seed m 1 initial-v1-state) in
-      let _ = say "Interactive Cinch Live-Hotpatch Arena started! Polling build/live/game.hotpatch.json..." in
-      let code = interactive-loop m "build/live/game.hotpatch.json" 1 in
-      let _ = gfx-shutdown in
-      code
+      else do
+        m <- evo-module-new "neon-arena"
+        _ <- evo-state-seed m 1 initial-v1-state
+        say "Interactive Cinch Live-Hotpatch Arena started! Polling build/live/game.hotpatch.json..."
+        code <- interactive-loop m "build/live/game.hotpatch.json" 1
+        gfx-shutdown
+        code
   else
     run-headless-showcase

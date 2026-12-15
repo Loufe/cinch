@@ -61269,9 +61269,9 @@ export module base/eff
 import app/helper as helper
 
 run-q: Int -> [helper/Fail, helper/MyEff] Int
-run-q x =
-  let a = helper/fail-op x
-  in helper/ping a
+run-q x = do
+  a <- helper/fail-op x
+  helper/ping a
 
 main: Int
 main =
@@ -61283,9 +61283,9 @@ main =
 import app/helper
 
 run-u: Int -> [Fail, MyEff] Int
-run-u x =
-  let a = fail-op x
-  in ping a
+run-u x = do
+  a <- fail-op x
+  ping a
 
 main: Int
 main =
@@ -61733,10 +61733,10 @@ use-cap: (cap: Cap r) => a -> a
 use-cap x = x
 
 use-effects: (cap: Cap r) => Int -> [Ask Int] Int
-use-effects n =
-  let x = ask @Int ()
-  in let v = (VCons @Int @0 x (VNil @Int): Vec 1 Int)
-  in case v of
+use-effects n = do
+  x <- ask @Int ()
+  let v = (VCons @Int @0 x (VNil @Int): Vec 1 Int)
+  case v of
     VCons h _ -> id-total @Int (use-cap @{ cap = cap, a = Int } (h + n))
 
 main: Int
@@ -62143,14 +62143,16 @@ test-cps: (cap: Cap r) => Int
 test-cps =
   handle
     handle
-      let a = use-cap @{ cap = ask () } 1
-      in let b = use-cap-nullary @{ cap = ask () }
-      in let c = (higher (ask-int ())) @Int 10 20
-      in let d = (higher (ask-int ())) @Int 30 40
-      in let e = case (MkBox @Int (ask-int ())) of
-                   MkBox n -> n
-      in let f = curried @{ b = Bool } 5 True
-      in a + b + c + d + e + f
+      do
+        a <- use-cap @{ cap = ask () } 1
+        b <- use-cap-nullary @{ cap = ask () }
+        c <- (higher (ask-int ())) @Int 10 20
+        d <- (higher (ask-int ())) @Int 30 40
+        p <- ask-int ()
+        let e = case (MkBox @Int p) of
+                  MkBox n -> n
+        let f = curried @{ b = Bool } 5 True
+        a + b + c + d + e + f
     with Ask (Cap r)
       return x -> x
       ask _ resume k -> k cap
@@ -62521,12 +62523,12 @@ run-conc-io: Unit -> [IO r] Int
 run-conc-io _ = use-conc @[IO r] (\\_ -> 1)
 
 main: [IO r] Int
-main =
-  let a = run-conc-io ()
-      b = handle run-parsafe-ask () with Ask Int
-        return x -> x
-        ask _ resume k -> k 5
-  in a + b
+main = do
+  a <- run-conc-io ()
+  let b = handle run-parsafe-ask () with Ask Int
+            return x -> x
+            ask _ resume k -> k 5
+  a + b
 ";
         check_d03_m12c(ok_src).unwrap();
 
@@ -62818,7 +62820,7 @@ spin-cancel: Runtime r => Nat -> [Cancel r] Int
 spin-cancel n = if poll-cancel () then 0 else spin-cancel n
 
 main: [IO r] Int
-main = with-background (let _ = spin-cancel 10 in ()) 42
+main = with-background (do { _ <- spin-cancel 10 ; () }) 42
 ";
         let (_, ifaces) = check_d03_m12c(ok_cancel).unwrap();
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
@@ -62939,12 +62941,12 @@ raw-block: Int -> [Blocking] Int
 raw-block x = x
 
 main: [IO r] Int
-main =
-  let a = with-background (let _ = tick-loop 10 in ()) 1
-  in let b = run-blocking-with-cancel () (raw-block 2)
-  in let _ = decide (b > 0)
-  in let _ = decide (b < 100)
-  in a + b
+main = do
+  a <- with-background (do { _ <- tick-loop 10 ; () }) 1
+  b <- run-blocking-with-cancel () (raw-block 2)
+  let _d1 = decide (b > 0)
+  let _d2 = decide (b < 100)
+  a + b
 ";
         check_d03_m12c(jpl_ok).unwrap();
     }
@@ -63016,15 +63018,17 @@ id-int: Int -> Int
 id-int x = x
 
 linear-and-app: Runtime r => Box Int %1 -> Int -> [IO r, Async r, Cancel r] Int
-linear-and-app b x =
-  let a = case timeout 50 (compute x) of
-        None -> 0
-        Some v -> v
-      c = case timeout 50 ((compute x): [Cancel r] Int) of
-        None -> 0
-        Some v -> v
-      d = id-int (consume-box b)
-  in a + c + d
+linear-and-app b x = do
+  t1 <- timeout 50 (compute x)
+  let a = case t1 of
+            None -> 0
+            Some v -> v
+  t2 <- timeout 50 ((compute x): [Cancel r] Int)
+  let c = case t2 of
+            None -> 0
+            Some v -> v
+  let d = id-int (consume-box b)
+  a + c + d
 
 main: [IO r] Int
 main = linear-and-app (MkBox 5) 10
@@ -64551,9 +64555,9 @@ h-old-handler x = handle (throw x) with handler Throw Int
   throw err resume _ -> err
 
 work: Int -> [Emit, Abort] Int
-work x =
-  let _ = emit 12
-  in abort x
+work x = do
+  _ <- emit 12
+  abort x
 
 with-emit: Int -> [Abort] Int
 with-emit x = handle (work x) with Emit

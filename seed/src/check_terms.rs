@@ -6628,6 +6628,7 @@ impl Checker {
                     }
                 }
                 let saved_perf = self.enter_perf();
+                let local_writes_start = self.ev_writes.len();
                 self.active_regions.push(r_skolem.clone());
                 let res = self.infer(&mut env2, body_term);
                 self.active_regions.pop();
@@ -6635,6 +6636,17 @@ impl Checker {
                 let (body_core, body_ty) = res?;
                 let body_eff = self.uni.resolve_row(&body_eff);
                 let r_res = self.uni.resolve_region(&r_skolem);
+                // Writes solely to `withLocal`'s own stack region do not mutate any outer region.
+                let tail_writes: Vec<_> = self
+                    .ev_writes
+                    .drain(local_writes_start..)
+                    .filter(|w| {
+                        !w.loc
+                            .as_ref()
+                            .is_some_and(|loc| self.uni.resolve_region(loc) == r_res)
+                    })
+                    .collect();
+                self.ev_writes.extend(tail_writes);
                 let outer_labels: Vec<crate::types::EffLabel> = body_eff
                     .labels
                     .into_iter()
@@ -6666,6 +6678,7 @@ impl Checker {
                 Ok((ECore::Let(m_local, Box::new(alloc_expr), Box::new(body_core)), body_ty))
             }
             callback => {
+                let local_writes_start = self.ev_writes.len();
                 let m_local = self.fresh_local();
                 self.note_local_ty(m_local, &m_ty);
                 let (f_core, f_ty) = self.infer(env, callback)?;
@@ -6686,6 +6699,16 @@ impl Checker {
                 self.uni.unify(&dom, &m_ty).map_err(|m| Error::at(callback.span(), m))?;
                 let eff = self.uni.resolve_row(&eff);
                 let r_res = self.uni.resolve_region(&r_skolem);
+                let tail_writes: Vec<_> = self
+                    .ev_writes
+                    .drain(local_writes_start..)
+                    .filter(|w| {
+                        !w.loc
+                            .as_ref()
+                            .is_some_and(|loc| self.uni.resolve_region(loc) == r_res)
+                    })
+                    .collect();
+                self.ev_writes.extend(tail_writes);
                 let outer_labels: Vec<crate::types::EffLabel> = eff
                     .labels
                     .into_iter()
@@ -17026,16 +17049,15 @@ impl Checker {
         dspan: ast::Span,
         sig: Option<Ty>,
         form: LocalForm,
-        observe_effects: bool,
+        memo_group: Option<&MemoGroup>,
     ) -> Result<(ECore, Ty, Option<EffRow>)> {
         match form {
-            LocalForm::Plain | LocalForm::Proof => {
-                let saved = observe_effects.then(|| self.enter_perf());
+            LocalForm::Proof => {
+                let saved = memo_group.is_some().then(|| self.enter_perf());
                 let checked: Result<(ECore, Ty)> = (|| match sig {
                     Some(t) => Ok((self.check(env, body, &t)?, t)),
                     None => {
                         let (core, ty) = self.infer(env, body)?;
-                        // Inference alone is not evidence admission.
                         if let Ty::Prp(prop) = self.uni.zonk(&ty) {
                             Ok((self.check_proof(env, body, &prop)?, ty))
                         } else {
@@ -17050,7 +17072,51 @@ impl Checker {
                 }
                 Ok((core, ty, performed))
             }
+            LocalForm::Plain => {
+                let writes_before = self.ev_writes.len();
+                let saved = self.enter_perf();
+                let checked: Result<(ECore, Ty)> = (|| match sig {
+                    Some(t) => Ok((self.check(env, body, &t)?, t)),
+                    None => {
+                        let (core, ty) = self.infer(env, body)?;
+                        // Inference alone is not evidence admission.
+                        if let Ty::Prp(prop) = self.uni.zonk(&ty) {
+                            Ok((self.check_proof(env, body, &prop)?, ty))
+                        } else {
+                            Ok((core, ty))
+                        }
+                    }
+                })();
+                let performed = self.exit_perf(saved);
+                let (core, ty) = checked?;
+                let mut residual = self.uni.resolve_row(&performed);
+                if let Some(g) = memo_group {
+                    residual.labels.retain(|l| l != &g.label);
+                }
+                if self.uni.unify_rows(&residual, &EffRow::pure()).is_err() {
+                    return Err(Error::at(
+                        dspan,
+                        "a `let` or `where` binding must be pure (use `<-` or a `do` statement to sequence effectful computations)",
+                    ));
+                }
+                if let Some(w) = self.ev_writes[writes_before..]
+                    .iter()
+                    .find(|w| w.loc.as_deref().is_some_and(|loc| loc != BYTE_CONTENT_EPOCH))
+                {
+                    return Err(Error::at(
+                        w.span,
+                        "a `let` or `where` binding must be pure and cannot mutate a `Mut` borrow (sequence `refSet` and mutable updates inside a `do` block)",
+                    ));
+                }
+                if memo_group.is_some() {
+                    self.perform(&performed)?;
+                    Ok((core, ty, Some(performed)))
+                } else {
+                    Ok((core, ty, None))
+                }
+            }
             LocalForm::DoStmt { .. } => {
+                let writes_before = self.ev_writes.len();
                 let saved = self.enter_perf();
                 let checked = match sig {
                     Some(t) => self.check(env, body, &t).map(|c| (c, t)),
@@ -17058,15 +17124,33 @@ impl Checker {
                 };
                 let performed = self.exit_perf(saved);
                 let (core, ty) = checked?;
+                let mut residual = self.uni.resolve_row(&performed);
+                if let Some(g) = memo_group {
+                    residual.labels.retain(|l| l != &g.label);
+                }
                 self.uni
-                    .unify_rows(&performed, &EffRow::pure())
+                    .unify_rows(&residual, &EffRow::pure())
                     .map_err(|_| {
                         Error::at(
                             dspan,
                             "a `let` statement in `do` must be pure (its interpretation does not sequence effects)",
                         )
                     })?;
-                Ok((core, ty, None))
+                if let Some(w) = self.ev_writes[writes_before..]
+                    .iter()
+                    .find(|w| w.loc.as_deref().is_some_and(|loc| loc != BYTE_CONTENT_EPOCH))
+                {
+                    return Err(Error::at(
+                        w.span,
+                        "a `let` statement in `do` must be pure and cannot mutate a `Mut` borrow (write the mutation directly as a `do` statement)",
+                    ));
+                }
+                if memo_group.is_some() {
+                    self.perform(&performed)?;
+                    Ok((core, ty, Some(performed)))
+                } else {
+                    Ok((core, ty, None))
+                }
             }
         }
     }
@@ -17234,7 +17318,7 @@ impl Checker {
                             *span,
                             sigs.get(&name.text).cloned(),
                             form,
-                            group.is_some(),
+                            group.as_ref(),
                         )?;
                         if let Some(row) = effects {
                             strict_effects.push((out.len(), *span, row));
@@ -17285,7 +17369,7 @@ impl Checker {
                 }
                 ast::LocalDecl::Bind { pat, body, span } => {
                     let (bc, bt, effects) =
-                        self.elab_local_strict(env, body, *span, None, form, group.is_some())?;
+                        self.elab_local_strict(env, body, *span, None, form, group.as_ref())?;
                     if let Some(row) = effects {
                         strict_effects.push((out.len(), *span, row));
                     }
@@ -17780,6 +17864,7 @@ impl Checker {
                 let recursive_member = (!sigs.contains_key(&m.name)).then_some(m.l);
                 cores.push(self.check_lam_in_group(env, &lam, &m.ty, recursive_member)?);
             } else {
+                let writes_before = self.ev_writes.len();
                 let saved = std::mem::replace(&mut self.perf, EffRow::pure());
                 let checked = (|| match sigs.get(&m.name).filter(|_| form != LocalForm::Proof) {
                     Some(t) => self.check(env, m.body, t),
@@ -17793,6 +17878,27 @@ impl Checker {
                 })();
                 effects = self.exit_perf(saved);
                 let core = checked?;
+                if form != LocalForm::Proof {
+                    let mut residual = self.uni.resolve_row(&effects);
+                    if let Some(g) = &group {
+                        residual.labels.retain(|l| l != &g.label);
+                    }
+                    if self.uni.unify_rows(&residual, &EffRow::pure()).is_err() {
+                        return Err(Error::at(
+                            m.span,
+                            "a `letrec` value binding must be pure (use `<-` or a `do` statement to sequence effectful computations)",
+                        ));
+                    }
+                    if let Some(w) = self.ev_writes[writes_before..]
+                        .iter()
+                        .find(|w| w.loc.as_deref().is_some_and(|loc| loc != BYTE_CONTENT_EPOCH))
+                    {
+                        return Err(Error::at(
+                            w.span,
+                            "a `letrec` value binding must be pure and cannot mutate a `Mut` borrow (sequence `refSet` and mutable updates inside a `do` block)",
+                        ));
+                    }
+                }
                 self.note_value_alias(m.l, &core);
                 self.native_pending_locals.remove(&m.l);
                 self.note_native_pending_local(m.l, &core);
@@ -23847,10 +23953,39 @@ impl Checker {
                     let risky = self.term_may_dispatch(stmt);
                     let (stmt_core, payload) = self.infer(env, stmt)?;
                     let l = self.fresh_local();
+                    self.note_local_ty(l, &payload);
                     let mut env2 = env.clone();
+                    if let ast::Term::If { cond, then, els, .. } = stmt {
+                        let then_aborts = self.is_diverging_abort_term(env, then);
+                        let else_aborts = self.is_diverging_abort_term(env, els);
+                        if then_aborts != else_aborts {
+                            if let Ok((_, reading)) = self.cond_reading(env, cond) {
+                                let key = BranchKey::Bool(else_aborts);
+                                let facts = Self::branch_facts(&reading, &key);
+                                if !facts.is_empty() {
+                                    self.bind_facts(&mut env2, &facts, reading.end, sspan)?;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(wfact) = self.refset_post_write_fact(env, stmt, &stmt_core) {
+                        self.bind_facts(&mut env2, &[wfact], self.ev_writes.len(), sspan)?;
+                    }
                     match &bind_name {
                         Some(n) => {
-                            self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), None, sspan)?
+                            let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
+                            self.note_value_alias(l, &stmt_core);
+                            let mult = match &stmt_core {
+                                ECore::Var(source) => self.effective_mult(*source),
+                                _ => None,
+                            };
+                            self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
+                            if let Some(fact) = equation {
+                                self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
+                            }
+                            if let Some(ffact) = self.float_let_fact(&env2, &n.text, l, &stmt_core, stmt, sspan) {
+                                self.bind_facts(&mut env2, &[ffact], self.ev_writes.len(), sspan)?;
+                            }
                         }
                         None => {
                             if !stmt_ignored {
@@ -23873,10 +24008,26 @@ impl Checker {
                 Some(kv) if !self.term_may_dispatch(stmt) => {
                     let (stmt_core, payload) = self.infer(env, stmt)?;
                     let l = self.fresh_local();
+                    self.note_local_ty(l, &payload);
                     let mut env2 = env.clone();
+                    if let Some(wfact) = self.refset_post_write_fact(env, stmt, &stmt_core) {
+                        self.bind_facts(&mut env2, &[wfact], self.ev_writes.len(), sspan)?;
+                    }
                     match &bind_name {
                         Some(n) => {
-                            self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), None, sspan)?
+                            let equation = self.checked_nat_let_fact(&env2, &n.text, l, &stmt_core, &payload);
+                            self.note_value_alias(l, &stmt_core);
+                            let mult = match &stmt_core {
+                                ECore::Var(source) => self.effective_mult(*source),
+                                _ => None,
+                            };
+                            self.bind_syntax_local(&mut env2, n, l, Scheme::mono(payload), mult, sspan)?;
+                            if let Some(fact) = equation {
+                                self.bind_facts(&mut env2, &[fact], self.ev_writes.len(), sspan)?;
+                            }
+                            if let Some(ffact) = self.float_let_fact(&env2, &n.text, l, &stmt_core, stmt, sspan) {
+                                self.bind_facts(&mut env2, &[ffact], self.ev_writes.len(), sspan)?;
+                            }
                         }
                         None => {
                             if !stmt_ignored {

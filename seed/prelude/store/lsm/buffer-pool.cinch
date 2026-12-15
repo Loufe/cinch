@@ -105,16 +105,16 @@ na-or a b = if a then na-true else b
 zero-dma-tail: I64 -> U32 -> [MVar] Unit
 zero-dma-tail dst rem =
   if eq-u32 rem 0 then ()
-  else
-    let _ = raw-store-u8 dst 0 in
+  else do
+    _ <- raw-store-u8 dst 0
     zero-dma-tail (wrapping-add-i64 dst 1) (wrapping-sub-u32 rem 1)
 
 -- | Zero-fill `len` raw DMA bytes starting at `dst` (`#[no-alloc]`).
 #[no-alloc]
 zero-dma: I64 -> U32 -> [MVar] Unit
 zero-dma dst len =
-  if ge-u32 len 8 then
-    let _ = raw-store-u64 dst 0 in
+  if ge-u32 len 8 then do
+    _ <- raw-store-u64 dst 0
     zero-dma (wrapping-add-i64 dst 8) (wrapping-sub-u32 len 8)
   else zero-dma-tail dst len
 
@@ -123,18 +123,18 @@ zero-dma dst len =
 copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma-tail dst src rem =
   if eq-u32 rem 0 then ()
-  else
-    let b = raw-load-u8 src in
-    let _ = raw-store-u8 dst b in
+  else do
+    b <- raw-load-u8 src
+    _ <- raw-store-u8 dst b
     copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
 
 -- | Copy `len` raw DMA bytes from `src` to `dst` (`#[no-alloc]`).
 #[no-alloc]
 copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma dst src len =
-  if ge-u32 len 8 then
-    let w = raw-load-u64 src in
-    let _ = raw-store-u64 dst w in
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    _ <- raw-store-u64 dst w
     copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
   else copy-dma-tail dst src len
 
@@ -320,16 +320,18 @@ pm-inc-u64 pool-meta off =
 #[inline(always)]
 #[no-alloc]
 frame-ptr: I64 -> U32 -> [MVar] I64
-frame-ptr pool-meta idx =
-  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 (pm-load-u64 pool-meta 120)) in
+frame-ptr pool-meta idx = do
+  off <- pm-load-u64 pool-meta 120
+  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 off)
   wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 idx) 5)
 
 -- | Compute byte address of free-stack slot `idx` in the metadata slab.
 #[inline(always)]
 #[no-alloc]
 free-stack-slot: I64 -> U32 -> [MVar] I64
-free-stack-slot pool-meta idx =
-  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 (pm-load-u64 pool-meta 128)) in
+free-stack-slot pool-meta idx = do
+  off <- pm-load-u64 pool-meta 128
+  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 off)
   wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 idx) 2)
 
 -- | Return base address of the resident open-addressed page hash table.
@@ -342,8 +344,9 @@ ht-base pool-meta = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 (pm-load-u64
 #[inline(always)]
 #[no-alloc]
 ghost-ring-slot: I64 -> U32 -> [MVar] I64
-ghost-ring-slot pool-meta idx =
-  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 (pm-load-u64 pool-meta 144)) in
+ghost-ring-slot pool-meta idx = do
+  off <- pm-load-u64 pool-meta 144
+  let base = wrapping-add-i64 pool-meta (wrapping-u64-to-i64 off)
   wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 idx) 4)
 
 -- | Return base address of the Ghost FIFO open-addressed hash table.
@@ -384,12 +387,15 @@ ht-slot-ptr base slot = wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 slot
 ht-find-loop: I64 -> U32 -> U64 -> U32 -> U32 -> [MVar] U32
 ht-find-loop base mask key slot steps =
   if gt-u32 steps mask then s3fifo-invalid-idx
-  else
-    let p = ht-slot-ptr base slot in
-    let v = raw-load-u32 (wrapping-add-i64 p 8) in
-    if eq-u32 v s3fifo-invalid-idx then s3fifo-invalid-idx
-    else if eq-u64 (raw-load-u64 p) key then v
-    else ht-find-loop base mask key (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
+  else do
+    let p = ht-slot-ptr base slot
+    v <- raw-load-u32 (wrapping-add-i64 p 8)
+    case eq-u32 v s3fifo-invalid-idx of
+      True -> s3fifo-invalid-idx
+      False ->
+        case eq-u64 (raw-load-u64 p) key of
+          True -> v
+          False -> ht-find-loop base mask key (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
 
 -- | Look up `key` in open-addressed hash table at `base` with `mask`.
 #[inline(always)]
@@ -404,15 +410,16 @@ ht-lookup base mask key =
 ht-put-loop: I64 -> U32 -> U64 -> U32 -> U32 -> U32 -> [MVar] Bool
 ht-put-loop base mask key val slot steps =
   if gt-u32 steps mask then na-false
-  else
-    let p = ht-slot-ptr base slot in
-    let v = raw-load-u32 (wrapping-add-i64 p 8) in
-    if na-or (eq-u32 v s3fifo-invalid-idx) (eq-u64 (raw-load-u64 p) key) then
-      let _0 = raw-store-u64 p key in
-      let _1 = raw-store-u32 (wrapping-add-i64 p 8) val in
-      na-true
-    else
-      ht-put-loop base mask key val (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
+  else do
+    let p = ht-slot-ptr base slot
+    v <- raw-load-u32 (wrapping-add-i64 p 8)
+    case na-or (eq-u32 v s3fifo-invalid-idx) (eq-u64 (raw-load-u64 p) key) of
+      True -> do
+        _0 <- raw-store-u64 p key
+        _1 <- raw-store-u32 (wrapping-add-i64 p 8) val
+        na-true
+      False ->
+        ht-put-loop base mask key val (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
 
 -- | Insert or update `(key, val)` in open-addressed hash table at `base`.
 #[inline(always)]
@@ -425,25 +432,27 @@ ht-insert base mask key val =
 #[no-alloc]
 #[diverges]
 ht-backshift: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
-ht-backshift base mask hole cur =
-  let p-cur = ht-slot-ptr base cur in
-  let v-cur = raw-load-u32 (wrapping-add-i64 p-cur 8) in
-  if eq-u32 v-cur s3fifo-invalid-idx then
-    let p-hole = ht-slot-ptr base hole in
-    raw-store-u32 (wrapping-add-i64 p-hole 8) s3fifo-invalid-idx
-  else
-    let k-cur = raw-load-u64 p-cur in
-    let nat = bit-and-u32 (hash-page-key k-cur) mask in
-    let dist-hole = bit-and-u32 (wrapping-sub-u32 hole nat) mask in
-    let dist-cur = bit-and-u32 (wrapping-sub-u32 cur nat) mask in
-    let next = bit-and-u32 (wrapping-add-u32 cur 1) mask in
-    if lt-u32 dist-hole dist-cur then
+ht-backshift base mask hole cur = do
+  let p-cur = ht-slot-ptr base cur
+  v-cur <- raw-load-u32 (wrapping-add-i64 p-cur 8)
+  case eq-u32 v-cur s3fifo-invalid-idx of
+    True ->
       let p-hole = ht-slot-ptr base hole in
-      let _0 = raw-store-u64 p-hole k-cur in
-      let _1 = raw-store-u32 (wrapping-add-i64 p-hole 8) v-cur in
-      ht-backshift base mask cur next
-    else
-      ht-backshift base mask hole next
+      raw-store-u32 (wrapping-add-i64 p-hole 8) s3fifo-invalid-idx
+    False -> do
+      k-cur <- raw-load-u64 p-cur
+      let nat = bit-and-u32 (hash-page-key k-cur) mask
+      let dist-hole = bit-and-u32 (wrapping-sub-u32 hole nat) mask
+      let dist-cur = bit-and-u32 (wrapping-sub-u32 cur nat) mask
+      let next = bit-and-u32 (wrapping-add-u32 cur 1) mask
+      case lt-u32 dist-hole dist-cur of
+        True -> do
+          let p-hole = ht-slot-ptr base hole
+          _0 <- raw-store-u64 p-hole k-cur
+          _1 <- raw-store-u32 (wrapping-add-i64 p-hole 8) v-cur
+          ht-backshift base mask cur next
+        False ->
+          ht-backshift base mask hole next
 
 -- | Linear-probe deletion search loop invoking `ht-backshift` on match.
 #[no-alloc]
@@ -451,15 +460,18 @@ ht-backshift base mask hole cur =
 ht-del-loop: I64 -> U32 -> U64 -> U32 -> U32 -> [MVar] U32
 ht-del-loop base mask key slot steps =
   if gt-u32 steps mask then s3fifo-invalid-idx
-  else
-    let p = ht-slot-ptr base slot in
-    let v = raw-load-u32 (wrapping-add-i64 p 8) in
-    if eq-u32 v s3fifo-invalid-idx then s3fifo-invalid-idx
-    else if eq-u64 (raw-load-u64 p) key then
-      let _bs = ht-backshift base mask slot (bit-and-u32 (wrapping-add-u32 slot 1) mask) in
-      v
-    else
-      ht-del-loop base mask key (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
+  else do
+    let p = ht-slot-ptr base slot
+    v <- raw-load-u32 (wrapping-add-i64 p 8)
+    case eq-u32 v s3fifo-invalid-idx of
+      True -> s3fifo-invalid-idx
+      False ->
+        case eq-u64 (raw-load-u64 p) key of
+          True -> do
+            _bs <- ht-backshift base mask slot (bit-and-u32 (wrapping-add-u32 slot 1) mask)
+            v
+          False ->
+            ht-del-loop base mask key (bit-and-u32 (wrapping-add-u32 slot 1) mask) (wrapping-add-u32 steps 1)
 
 -- | Remove `key` from open-addressed hash table at `base`, returning its prior value or `s3fifo-invalid-idx`.
 #[inline(always)]
@@ -475,41 +487,43 @@ ht-remove base mask key =
 -- | Append frame `idx` to the tail of an intrusive doubly-linked FIFO queue.
 #[no-alloc]
 queue-push-tail: I64 -> I64 -> I64 -> I64 -> U8 -> U32 -> [MVar] Unit
-queue-push-tail pool-meta head-off tail-off len-off q-tag idx =
-  let tail = pm-load-u32 pool-meta tail-off in
-  let fp = frame-ptr pool-meta idx in
-  let _q = raw-store-u8 (wrapping-add-i64 fp 13) q-tag in
-  let _p = raw-store-u32 (wrapping-add-i64 fp 16) tail in
-  let _n = raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx in
-  let _link = (if eq-u32 tail s3fifo-invalid-idx then
-      pm-store-u32 pool-meta head-off idx
-    else
-      let tp = frame-ptr pool-meta tail in
-      raw-store-u32 (wrapping-add-i64 tp 20) idx) in
-  let _t = pm-store-u32 pool-meta tail-off idx in
+queue-push-tail pool-meta head-off tail-off len-off q-tag idx = do
+  tail <- pm-load-u32 pool-meta tail-off
+  fp <- frame-ptr pool-meta idx
+  _q <- raw-store-u8 (wrapping-add-i64 fp 13) q-tag
+  _p <- raw-store-u32 (wrapping-add-i64 fp 16) tail
+  _n <- raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx
+  _link <- case eq-u32 tail s3fifo-invalid-idx of
+    True -> pm-store-u32 pool-meta head-off idx
+    False -> do
+      tp <- frame-ptr pool-meta tail
+      raw-store-u32 (wrapping-add-i64 tp 20) idx
+  _t <- pm-store-u32 pool-meta tail-off idx
   pm-store-u32 pool-meta len-off (wrapping-add-u32 (pm-load-u32 pool-meta len-off) 1)
 
 -- | Unlink frame `idx` from an intrusive doubly-linked FIFO queue in O(1).
 #[no-alloc]
 queue-unlink: I64 -> I64 -> I64 -> I64 -> U32 -> [MVar] Unit
-queue-unlink pool-meta head-off tail-off len-off idx =
-  let fp = frame-ptr pool-meta idx in
-  let prev = raw-load-u32 (wrapping-add-i64 fp 16) in
-  let next = raw-load-u32 (wrapping-add-i64 fp 20) in
-  let _p = (if eq-u32 prev s3fifo-invalid-idx then
-      pm-store-u32 pool-meta head-off next
-    else
-      let pp = frame-ptr pool-meta prev in
-      raw-store-u32 (wrapping-add-i64 pp 20) next) in
-  let _n = (if eq-u32 next s3fifo-invalid-idx then
-      pm-store-u32 pool-meta tail-off prev
-    else
-      let np = frame-ptr pool-meta next in
-      raw-store-u32 (wrapping-add-i64 np 16) prev) in
-  let _c0 = raw-store-u32 (wrapping-add-i64 fp 16) s3fifo-invalid-idx in
-  let _c1 = raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx in
-  let cur-len = pm-load-u32 pool-meta len-off in
-  if gt-u32 cur-len 0 then pm-store-u32 pool-meta len-off (wrapping-sub-u32 cur-len 1) else ()
+queue-unlink pool-meta head-off tail-off len-off idx = do
+  fp <- frame-ptr pool-meta idx
+  prev <- raw-load-u32 (wrapping-add-i64 fp 16)
+  next <- raw-load-u32 (wrapping-add-i64 fp 20)
+  _p <- case eq-u32 prev s3fifo-invalid-idx of
+    True -> pm-store-u32 pool-meta head-off next
+    False -> do
+      pp <- frame-ptr pool-meta prev
+      raw-store-u32 (wrapping-add-i64 pp 20) next
+  _n <- case eq-u32 next s3fifo-invalid-idx of
+    True -> pm-store-u32 pool-meta tail-off prev
+    False -> do
+      np <- frame-ptr pool-meta next
+      raw-store-u32 (wrapping-add-i64 np 16) prev
+  _c0 <- raw-store-u32 (wrapping-add-i64 fp 16) s3fifo-invalid-idx
+  _c1 <- raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx
+  cur-len <- pm-load-u32 pool-meta len-off
+  case gt-u32 cur-len 0 of
+    True -> pm-store-u32 pool-meta len-off (wrapping-sub-u32 cur-len 1)
+    False -> ()
 
 -- | Append frame `idx` to the tail of Small FIFO queue `S`.
 #[inline(always)]
@@ -539,52 +553,59 @@ main-unlink pool-meta idx = queue-unlink pool-meta 44 48 52 idx
 -- ghost entry when `g-len == ghost-cap`).
 #[no-alloc]
 ghost-insert: I64 -> U64 -> [MVar] Unit
-ghost-insert pool-meta key =
-  let gcap = pm-load-u32 pool-meta 12 in
-  if eq-u32 gcap 0 then ()
-  else
-    let ght = ghost-ht-base pool-meta in
-    let gmask = pm-load-u32 pool-meta 20 in
-    let existing = ht-lookup ght gmask key in
-    if ne-u32 existing s3fifo-invalid-idx then ()
-    else
-      let ghead = pm-load-u32 pool-meta 56 in
-      let glen = pm-load-u32 pool-meta 60 in
-      let _ev = (if ge-u32 glen gcap then
-          let old-slot = ghost-ring-slot pool-meta ghead in
-          let old-valid = raw-load-u32 (wrapping-add-i64 old-slot 8) in
-          let _rm = if ne-u32 old-valid 0 then ht-remove ght gmask (raw-load-u64 old-slot) else s3fifo-invalid-idx in
-          let _z = raw-store-u32 (wrapping-add-i64 old-slot 8) 0 in
-          let next-head = wrapping-add-u32 ghead 1 in
-          let wrapped-head = if ge-u32 next-head gcap then 0 else next-head in
-          let _sh = pm-store-u32 pool-meta 56 wrapped-head in
-          pm-store-u32 pool-meta 60 (wrapping-sub-u32 glen 1)
-        else ()) in
-      let ghead2 = pm-load-u32 pool-meta 56 in
-      let glen2 = pm-load-u32 pool-meta 60 in
-      let sum = wrapping-add-u32 ghead2 glen2 in
-      let tail = if ge-u32 sum gcap then wrapping-sub-u32 sum gcap else sum in
-      let tslot = ghost-ring-slot pool-meta tail in
-      let _w0 = raw-store-u64 tslot key in
-      let _w1 = raw-store-u32 (wrapping-add-i64 tslot 8) 1 in
-      let _ins = ht-insert ght gmask key tail in
-      pm-store-u32 pool-meta 60 (wrapping-add-u32 glen2 1)
+ghost-insert pool-meta key = do
+  gcap <- pm-load-u32 pool-meta 12
+  case eq-u32 gcap 0 of
+    True -> ()
+    False -> do
+      ght <- ghost-ht-base pool-meta
+      gmask <- pm-load-u32 pool-meta 20
+      existing <- ht-lookup ght gmask key
+      case ne-u32 existing s3fifo-invalid-idx of
+        True -> ()
+        False -> do
+          ghead <- pm-load-u32 pool-meta 56
+          glen <- pm-load-u32 pool-meta 60
+          _ev <- case ge-u32 glen gcap of
+            True -> do
+              old-slot <- ghost-ring-slot pool-meta ghead
+              old-valid <- raw-load-u32 (wrapping-add-i64 old-slot 8)
+              _rm <- case ne-u32 old-valid 0 of
+                True -> ht-remove ght gmask (raw-load-u64 old-slot)
+                False -> s3fifo-invalid-idx
+              _z <- raw-store-u32 (wrapping-add-i64 old-slot 8) 0
+              let next-head = wrapping-add-u32 ghead 1
+              let wrapped-head = if ge-u32 next-head gcap then 0 else next-head
+              _sh <- pm-store-u32 pool-meta 56 wrapped-head
+              pm-store-u32 pool-meta 60 (wrapping-sub-u32 glen 1)
+            False -> ()
+          ghead2 <- pm-load-u32 pool-meta 56
+          glen2 <- pm-load-u32 pool-meta 60
+          let sum = wrapping-add-u32 ghead2 glen2
+          let tail = if ge-u32 sum gcap then wrapping-sub-u32 sum gcap else sum
+          tslot <- ghost-ring-slot pool-meta tail
+          _w0 <- raw-store-u64 tslot key
+          _w1 <- raw-store-u32 (wrapping-add-i64 tslot 8) 1
+          _ins <- ht-insert ght gmask key tail
+          pm-store-u32 pool-meta 60 (wrapping-add-u32 glen2 1)
 
 -- | Check if `key` is present in Ghost FIFO `G`; if so, remove it and return `True`.
 #[no-alloc]
 ghost-take: I64 -> U64 -> [MVar] Bool
-ghost-take pool-meta key =
-  let gcap = pm-load-u32 pool-meta 12 in
-  if eq-u32 gcap 0 then na-false
-  else
-    let ght = ghost-ht-base pool-meta in
-    let gmask = pm-load-u32 pool-meta 20 in
-    let pos = ht-remove ght gmask key in
-    if eq-u32 pos s3fifo-invalid-idx then na-false
-    else
-      let slot = ghost-ring-slot pool-meta pos in
-      let _z = raw-store-u32 (wrapping-add-i64 slot 8) 0 in
-      na-true
+ghost-take pool-meta key = do
+  gcap <- pm-load-u32 pool-meta 12
+  case eq-u32 gcap 0 of
+    True -> na-false
+    False -> do
+      ght <- ghost-ht-base pool-meta
+      gmask <- pm-load-u32 pool-meta 20
+      pos <- ht-remove ght gmask key
+      case eq-u32 pos s3fifo-invalid-idx of
+        True -> na-false
+        False -> do
+          slot <- ghost-ring-slot pool-meta pos
+          _z <- raw-store-u32 (wrapping-add-i64 slot 8) 0
+          na-true
 
 -- =========================================================================
 -- 4. S3-FIFO Eviction Engine (Respects `pin-count > 0`, Zero Allocations)
@@ -605,28 +626,30 @@ evict-from-small-loop: I64 -> U32 -> U32 -> Bool -> [MVar] U32
 evict-from-small-loop pool-meta cur rem-steps force-any =
   if na-or (eq-u32 cur s3fifo-invalid-idx) (eq-u32 rem-steps 0) then s3fifo-invalid-idx
   else if na-and (not force-any) (lt-u32 (pm-load-u32 pool-meta 40) (pm-load-u32 pool-meta 4)) then s3fifo-invalid-idx
-  else
-    let fp = frame-ptr pool-meta cur in
-    let next = raw-load-u32 (wrapping-add-i64 fp 20) in
-    let pins = raw-load-u32 (wrapping-add-i64 fp 8) in
-    if gt-u32 pins 0 then
-      evict-from-small-loop pool-meta next (wrapping-sub-u32 rem-steps 1) force-any
-    else
-      let freq = raw-load-u8 (wrapping-add-i64 fp 12) in
-      let _un = small-unlink pool-meta cur in
-      if gt-u8 freq 0 then
-        -- Promote warm frame from S -> tail of M (resetting freq = 0)
-        let _rf = raw-store-u8 (wrapping-add-i64 fp 12) 0 in
-        let _pm = main-push-tail pool-meta cur in
-        let _st = pm-inc-u64 pool-meta 88 in
+  else do
+    fp <- frame-ptr pool-meta cur
+    next <- raw-load-u32 (wrapping-add-i64 fp 20)
+    pins <- raw-load-u32 (wrapping-add-i64 fp 8)
+    case gt-u32 pins 0 of
+      True ->
         evict-from-small-loop pool-meta next (wrapping-sub-u32 rem-steps 1) force-any
-      else
-        -- Cold one-hit frame: evict from S and insert key into Ghost queue G!
-        let key = raw-load-u64 fp in
-        let _rm = ht-remove (ht-base pool-meta) (pm-load-u32 pool-meta 16) key in
-        let _gh = ghost-insert pool-meta key in
-        let _ev = pm-inc-u64 pool-meta 80 in
-        cur
+      False -> do
+        freq <- raw-load-u8 (wrapping-add-i64 fp 12)
+        _un <- small-unlink pool-meta cur
+        case gt-u8 freq 0 of
+          True -> do
+            -- Promote warm frame from S -> tail of M (resetting freq = 0)
+            _rf <- raw-store-u8 (wrapping-add-i64 fp 12) 0
+            _pm <- main-push-tail pool-meta cur
+            _st <- pm-inc-u64 pool-meta 88
+            evict-from-small-loop pool-meta next (wrapping-sub-u32 rem-steps 1) force-any
+          False -> do
+            -- Cold one-hit frame: evict from S and insert key into Ghost queue G!
+            key <- raw-load-u64 fp
+            _rm <- ht-remove (ht-base pool-meta) (pm-load-u32 pool-meta 16) key
+            _gh <- ghost-insert pool-meta key
+            _ev <- pm-inc-u64 pool-meta 80
+            cur
 
 -- | Evict from Main queue `M`:
 --   * Skips pinned frames (`pin-count > 0`).
@@ -639,25 +662,29 @@ evict-from-small-loop pool-meta cur rem-steps force-any =
 evict-from-main-loop: I64 -> U32 -> U32 -> [MVar] U32
 evict-from-main-loop pool-meta cur rem-steps =
   if na-or (eq-u32 cur s3fifo-invalid-idx) (eq-u32 rem-steps 0) then s3fifo-invalid-idx
-  else
-    let fp = frame-ptr pool-meta cur in
-    let next = raw-load-u32 (wrapping-add-i64 fp 20) in
-    let pins = raw-load-u32 (wrapping-add-i64 fp 8) in
-    if gt-u32 pins 0 then
-      evict-from-main-loop pool-meta next (wrapping-sub-u32 rem-steps 1)
-    else
-      let freq = raw-load-u8 (wrapping-add-i64 fp 12) in
-      let _un = main-unlink pool-meta cur in
-      if gt-u8 freq 0 then
-        let _df = raw-store-u8 (wrapping-add-i64 fp 12) (wrapping-sub-u8 freq 1) in
-        let _re = main-push-tail pool-meta cur in
-        let next-cur = if eq-u32 next s3fifo-invalid-idx then pm-load-u32 pool-meta 44 else next in
-        evict-from-main-loop pool-meta next-cur (wrapping-sub-u32 rem-steps 1)
-      else
-        let key = raw-load-u64 fp in
-        let _rm = ht-remove (ht-base pool-meta) (pm-load-u32 pool-meta 16) key in
-        let _ev = pm-inc-u64 pool-meta 80 in
-        cur
+  else do
+    fp <- frame-ptr pool-meta cur
+    next <- raw-load-u32 (wrapping-add-i64 fp 20)
+    pins <- raw-load-u32 (wrapping-add-i64 fp 8)
+    case gt-u32 pins 0 of
+      True ->
+        evict-from-main-loop pool-meta next (wrapping-sub-u32 rem-steps 1)
+      False -> do
+        freq <- raw-load-u8 (wrapping-add-i64 fp 12)
+        _un <- main-unlink pool-meta cur
+        case gt-u8 freq 0 of
+          True -> do
+            _df <- raw-store-u8 (wrapping-add-i64 fp 12) (wrapping-sub-u8 freq 1)
+            _re <- main-push-tail pool-meta cur
+            next-cur <- case eq-u32 next s3fifo-invalid-idx of
+              True -> pm-load-u32 pool-meta 44
+              False -> next
+            evict-from-main-loop pool-meta next-cur (wrapping-sub-u32 rem-steps 1)
+          False -> do
+            key <- raw-load-u64 fp
+            _rm <- ht-remove (ht-base pool-meta) (pm-load-u32 pool-meta 16) key
+            _ev <- pm-inc-u64 pool-meta 80
+            cur
 
 -- | Select one unpinned victim frame using the exact S3-FIFO policy.
 -- Returns the evicted frame index (still holding its old `key` and `dirty`
@@ -665,29 +692,32 @@ evict-from-main-loop pool-meta cur rem-steps =
 -- if every resident frame is pinned.
 #[no-alloc]
 s3fifo-evict-victim: I64 -> [MVar] U32
-s3fifo-evict-victim pool-meta =
-  let slen = pm-load-u32 pool-meta 40 in
-  let scap = pm-load-u32 pool-meta 4 in
+s3fifo-evict-victim pool-meta = do
+  slen <- pm-load-u32 pool-meta 40
+  scap <- pm-load-u32 pool-meta 4
   -- 1. If S is at or above its target capacity (~10%), try evicting/promoting from S first.
-  let v1 = (if ge-u32 slen scap then
-      evict-from-small-loop pool-meta (pm-load-u32 pool-meta 32) slen na-false
-    else s3fifo-invalid-idx) in
-  if ne-u32 v1 s3fifo-invalid-idx then v1
-  else
-    -- 2. Otherwise evict from M (allowing up to 4 * m-len passes since max freq is 3).
-    let mlen = pm-load-u32 pool-meta 52 in
-    let m-steps = wrapping-shl-u32 mlen 2 in
-    let v2 = evict-from-main-loop pool-meta (pm-load-u32 pool-meta 44) m-steps in
-    if ne-u32 v2 s3fifo-invalid-idx then v2
-    else
-      -- 3. Fallback: if all frames in M are pinned, try any unpinned frame in S.
-      let slen2 = pm-load-u32 pool-meta 40 in
-      let v3 = evict-from-small-loop pool-meta (pm-load-u32 pool-meta 32) slen2 na-true in
-      if ne-u32 v3 s3fifo-invalid-idx then v3
-      else
-        -- 4. One final pass on M in case step 3 promoted an unpinned frame from S -> M!
-        let mlen2 = pm-load-u32 pool-meta 52 in
-        evict-from-main-loop pool-meta (pm-load-u32 pool-meta 44) (wrapping-shl-u32 mlen2 2)
+  v1 <- case ge-u32 slen scap of
+    True -> evict-from-small-loop pool-meta (pm-load-u32 pool-meta 32) slen na-false
+    False -> s3fifo-invalid-idx
+  case ne-u32 v1 s3fifo-invalid-idx of
+    True -> v1
+    False -> do
+      -- 2. Otherwise evict from M (allowing up to 4 * m-len passes since max freq is 3).
+      mlen <- pm-load-u32 pool-meta 52
+      let m-steps = wrapping-shl-u32 mlen 2
+      v2 <- evict-from-main-loop pool-meta (pm-load-u32 pool-meta 44) m-steps
+      case ne-u32 v2 s3fifo-invalid-idx of
+        True -> v2
+        False -> do
+          -- 3. Fallback: if all frames in M are pinned, try any unpinned frame in S.
+          slen2 <- pm-load-u32 pool-meta 40
+          v3 <- evict-from-small-loop pool-meta (pm-load-u32 pool-meta 32) slen2 na-true
+          case ne-u32 v3 s3fifo-invalid-idx of
+            True -> v3
+            False -> do
+              -- 4. One final pass on M in case step 3 promoted an unpinned frame from S -> M!
+              mlen2 <- pm-load-u32 pool-meta 52
+              evict-from-main-loop pool-meta (pm-load-u32 pool-meta 44) (wrapping-shl-u32 mlen2 2)
 
 -- =========================================================================
 -- 5. S3-FIFO Pool Construction, Destruction & Public Operations
@@ -707,15 +737,15 @@ next-pow2-u32 cur want =
 init-free-stack: I64 -> U32 -> U32 -> [MVar] Unit
 init-free-stack pool-meta cap i =
   if ge-u32 i cap then ()
-  else
-    let fid = wrapping-sub-u32 (wrapping-sub-u32 cap 1) i in
-    let _0 = raw-store-u32 (free-stack-slot pool-meta i) fid in
-    let fp = frame-ptr pool-meta i in
-    let _1 = raw-store-u64 fp 0 in
-    let _2 = raw-store-u32 (wrapping-add-i64 fp 8) 0 in
-    let _3 = raw-store-u32 (wrapping-add-i64 fp 12) 0 in
-    let _4 = raw-store-u32 (wrapping-add-i64 fp 16) s3fifo-invalid-idx in
-    let _5 = raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx in
+  else do
+    let fid = wrapping-sub-u32 (wrapping-sub-u32 cap 1) i
+    _0 <- raw-store-u32 (free-stack-slot pool-meta i) fid
+    fp <- frame-ptr pool-meta i
+    _1 <- raw-store-u64 fp 0
+    _2 <- raw-store-u32 (wrapping-add-i64 fp 8) 0
+    _3 <- raw-store-u32 (wrapping-add-i64 fp 12) 0
+    _4 <- raw-store-u32 (wrapping-add-i64 fp 16) s3fifo-invalid-idx
+    _5 <- raw-store-u32 (wrapping-add-i64 fp 20) s3fifo-invalid-idx
     init-free-stack pool-meta cap (wrapping-add-u32 i 1)
 
 -- | Initialize all open-addressed hash table slots to `s3fifo-invalid-idx`.
@@ -723,10 +753,10 @@ init-free-stack pool-meta cap i =
 init-ht-slots: I64 -> U32 -> U32 -> [MVar] Unit
 init-ht-slots base cap i =
   if ge-u32 i cap then ()
-  else
-    let p = ht-slot-ptr base i in
-    let _0 = raw-store-u64 p 0 in
-    let _1 = raw-store-u32 (wrapping-add-i64 p 8) s3fifo-invalid-idx in
+  else do
+    let p = ht-slot-ptr base i
+    _0 <- raw-store-u64 p 0
+    _1 <- raw-store-u32 (wrapping-add-i64 p 8) s3fifo-invalid-idx
     init-ht-slots base cap (wrapping-add-u32 i 1)
 
 -- | Allocate a new 4 KiB-aligned S3-FIFO `O_DIRECT` page buffer pool with
@@ -736,63 +766,65 @@ init-ht-slots base cap i =
 s3fifo-pool-new: U32 -> [IO, MVar] S3FifoPool
 s3fifo-pool-new capacity =
   if lt-u32 capacity 2 then s3fifo-pool-invalid ()
-  else
-    let raw-s = div-u32 capacity 10 in
-    let small-cap = if eq-u32 raw-s 0 then 1 else raw-s in
-    let main-cap = wrapping-sub-u32 capacity small-cap in
-    let ghost-cap = main-cap in
-    let ht-cap = next-pow2-u32 8 (wrapping-shl-u32 capacity 1) in
-    let ght-cap = next-pow2-u32 8 (wrapping-shl-u32 ghost-cap 1) in
-    let off-frames = 192 in
-    let frames-bytes = wrapping-shl-u64 (u32-to-u64 capacity) 5 in
-    let off-free = wrapping-add-u64 off-frames frames-bytes in
-    let free-bytes = bit-and-u64 (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 capacity) 2) 15) (bit-not-u64 15) in
-    let off-ht = wrapping-add-u64 off-free free-bytes in
-    let ht-bytes = wrapping-shl-u64 (u32-to-u64 ht-cap) 4 in
-    let off-gring = wrapping-add-u64 off-ht ht-bytes in
-    let gring-bytes = wrapping-shl-u64 (u32-to-u64 ghost-cap) 4 in
-    let off-ght = wrapping-add-u64 off-gring gring-bytes in
-    let ght-bytes = wrapping-shl-u64 (u32-to-u64 ght-cap) 4 in
-    let meta-raw = wrapping-add-u64 off-ght ght-bytes in
-    let meta-bytes = bit-and-u64 (wrapping-add-u64 meta-raw 4095) (bit-not-u64 4095) in
-    let data-bytes = wrapping-shl-u64 (u32-to-u64 capacity) 12 in
-    let meta-u64 = engine-dma-alloc meta-bytes 4096 in
-    if eq-u64 meta-u64 0 then s3fifo-pool-invalid ()
-    else
-      let data-u64 = engine-dma-alloc data-bytes 4096 in
-      if eq-u64 data-u64 0 then
-        let _f = engine-dma-free meta-u64 meta-bytes in
-        s3fifo-pool-invalid ()
-      else
-        let pool-meta = wrapping-u64-to-i64 meta-u64 in
-        let data-addr = wrapping-u64-to-i64 data-u64 in
-        let _0 = pm-store-u32 pool-meta 0 capacity in
-        let _1 = pm-store-u32 pool-meta 4 small-cap in
-        let _2 = pm-store-u32 pool-meta 8 main-cap in
-        let _3 = pm-store-u32 pool-meta 12 ghost-cap in
-        let _4 = pm-store-u32 pool-meta 16 (wrapping-sub-u32 ht-cap 1) in
-        let _5 = pm-store-u32 pool-meta 20 (wrapping-sub-u32 ght-cap 1) in
-        let _6 = pm-store-u32 pool-meta 24 capacity in
-        let _7 = pm-store-u32 pool-meta 28 0 in
-        let _8 = pm-store-u32 pool-meta 32 s3fifo-invalid-idx in
-        let _9 = pm-store-u32 pool-meta 36 s3fifo-invalid-idx in
-        let _10 = pm-store-u32 pool-meta 40 0 in
-        let _11 = pm-store-u32 pool-meta 44 s3fifo-invalid-idx in
-        let _12 = pm-store-u32 pool-meta 48 s3fifo-invalid-idx in
-        let _13 = pm-store-u32 pool-meta 52 0 in
-        let _14 = pm-store-u32 pool-meta 56 0 in
-        let _15 = pm-store-u32 pool-meta 60 0 in
-        let _16 = pm-store-u64 pool-meta 104 meta-bytes in
-        let _17 = pm-store-u64 pool-meta 112 data-bytes in
-        let _18 = pm-store-u64 pool-meta 120 off-frames in
-        let _19 = pm-store-u64 pool-meta 128 off-free in
-        let _20 = pm-store-u64 pool-meta 136 off-ht in
-        let _21 = pm-store-u64 pool-meta 144 off-gring in
-        let _22 = pm-store-u64 pool-meta 152 off-ght in
-        let _fs = init-free-stack pool-meta capacity 0 in
-        let _h1 = init-ht-slots (ht-base pool-meta) ht-cap 0 in
-        let _h2 = init-ht-slots (ghost-ht-base pool-meta) ght-cap 0 in
-        S3FifoPool pool-meta data-addr
+  else do
+    let raw-s = div-u32 capacity 10
+    let small-cap = if eq-u32 raw-s 0 then 1 else raw-s
+    let main-cap = wrapping-sub-u32 capacity small-cap
+    let ghost-cap = main-cap
+    let ht-cap = next-pow2-u32 8 (wrapping-shl-u32 capacity 1)
+    let ght-cap = next-pow2-u32 8 (wrapping-shl-u32 ghost-cap 1)
+    let off-frames = 192
+    let frames-bytes = wrapping-shl-u64 (u32-to-u64 capacity) 5
+    let off-free = wrapping-add-u64 off-frames frames-bytes
+    let free-bytes = bit-and-u64 (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 capacity) 2) 15) (bit-not-u64 15)
+    let off-ht = wrapping-add-u64 off-free free-bytes
+    let ht-bytes = wrapping-shl-u64 (u32-to-u64 ht-cap) 4
+    let off-gring = wrapping-add-u64 off-ht ht-bytes
+    let gring-bytes = wrapping-shl-u64 (u32-to-u64 ghost-cap) 4
+    let off-ght = wrapping-add-u64 off-gring gring-bytes
+    let ght-bytes = wrapping-shl-u64 (u32-to-u64 ght-cap) 4
+    let meta-raw = wrapping-add-u64 off-ght ght-bytes
+    let meta-bytes = bit-and-u64 (wrapping-add-u64 meta-raw 4095) (bit-not-u64 4095)
+    let data-bytes = wrapping-shl-u64 (u32-to-u64 capacity) 12
+    meta-u64 <- engine-dma-alloc meta-bytes 4096
+    case eq-u64 meta-u64 0 of
+      True -> s3fifo-pool-invalid ()
+      False -> do
+        data-u64 <- engine-dma-alloc data-bytes 4096
+        case eq-u64 data-u64 0 of
+          True -> do
+            _f <- engine-dma-free meta-u64 meta-bytes
+            s3fifo-pool-invalid ()
+          False -> do
+            let pool-meta = wrapping-u64-to-i64 meta-u64
+            let data-addr = wrapping-u64-to-i64 data-u64
+            _0 <- pm-store-u32 pool-meta 0 capacity
+            _1 <- pm-store-u32 pool-meta 4 small-cap
+            _2 <- pm-store-u32 pool-meta 8 main-cap
+            _3 <- pm-store-u32 pool-meta 12 ghost-cap
+            _4 <- pm-store-u32 pool-meta 16 (wrapping-sub-u32 ht-cap 1)
+            _5 <- pm-store-u32 pool-meta 20 (wrapping-sub-u32 ght-cap 1)
+            _6 <- pm-store-u32 pool-meta 24 capacity
+            _7 <- pm-store-u32 pool-meta 28 0
+            _8 <- pm-store-u32 pool-meta 32 s3fifo-invalid-idx
+            _9 <- pm-store-u32 pool-meta 36 s3fifo-invalid-idx
+            _10 <- pm-store-u32 pool-meta 40 0
+            _11 <- pm-store-u32 pool-meta 44 s3fifo-invalid-idx
+            _12 <- pm-store-u32 pool-meta 48 s3fifo-invalid-idx
+            _13 <- pm-store-u32 pool-meta 52 0
+            _14 <- pm-store-u32 pool-meta 56 0
+            _15 <- pm-store-u32 pool-meta 60 0
+            _16 <- pm-store-u64 pool-meta 104 meta-bytes
+            _17 <- pm-store-u64 pool-meta 112 data-bytes
+            _18 <- pm-store-u64 pool-meta 120 off-frames
+            _19 <- pm-store-u64 pool-meta 128 off-free
+            _20 <- pm-store-u64 pool-meta 136 off-ht
+            _21 <- pm-store-u64 pool-meta 144 off-gring
+            _22 <- pm-store-u64 pool-meta 152 off-ght
+            _fs <- init-free-stack pool-meta capacity 0
+            _h1 <- init-ht-slots (ht-base pool-meta) ht-cap 0
+            _h2 <- init-ht-slots (ghost-ht-base pool-meta) ght-cap 0
+            S3FifoPool pool-meta data-addr
 
 -- | Unmap both the contiguous 4 KiB page-frame DMA slab and the metadata slab.
 s3fifo-pool-destroy: S3FifoPool -> [IO, MVar] Unit
@@ -800,12 +832,12 @@ s3fifo-pool-destroy pool =
   let pool-meta = pool.pool-meta-addr in
   if eq-i64 pool-meta 0 then ()
   else if ne-u32 (pm-load-u32 pool-meta 28) 0 then ()
-  else
-    let meta-bytes = pm-load-u64 pool-meta 104 in
-    let data-bytes = pm-load-u64 pool-meta 112 in
-    let _d = pm-store-u32 pool-meta 28 1 in
-    let _f1 = engine-dma-free (wrapping-i64-to-u64 pool.pool-data-addr) data-bytes in
-    let _f2 = engine-dma-free (wrapping-i64-to-u64 pool-meta) meta-bytes in
+  else do
+    meta-bytes <- pm-load-u64 pool-meta 104
+    data-bytes <- pm-load-u64 pool-meta 112
+    _d <- pm-store-u32 pool-meta 28 1
+    _f1 <- engine-dma-free (wrapping-i64-to-u64 pool.pool-data-addr) data-bytes
+    _f2 <- engine-dma-free (wrapping-i64-to-u64 pool-meta) meta-bytes
     ()
 
 -- | Compute the 4 KiB-aligned DMA address for frame index `idx` (`#[no-alloc]`).
@@ -826,21 +858,21 @@ pool-pin-hit: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
 pool-pin-hit pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then
     PoolPinResult pool-status-invalid s3fifo-invalid-idx 0 0 0 0 0
-  else
-    let pool-meta = pool.pool-meta-addr in
-    let key = s3fifo-pack-page-key file-id page-no in
-    let idx = ht-lookup (ht-base pool-meta) (pm-load-u32 pool-meta 16) key in
-    if eq-u32 idx s3fifo-invalid-idx then
-      PoolPinResult pool-status-miss s3fifo-invalid-idx 0 0 0 0 0
-    else
-      let fp = frame-ptr pool-meta idx in
-      let pins = raw-load-u32 (wrapping-add-i64 fp 8) in
-      let freq = raw-load-u8 (wrapping-add-i64 fp 12) in
-      let next-freq = if lt-u8 freq 3 then wrapping-add-u8 freq 1 else 3 in
-      let _p = raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1) in
-      let _f = raw-store-u8 (wrapping-add-i64 fp 12) next-freq in
-      let _h = pm-inc-u64 pool-meta 64 in
-      PoolPinResult pool-status-hit idx (frame-data-addr pool idx) 0 0 0 0
+  else do
+    let pool-meta = pool.pool-meta-addr
+    let key = s3fifo-pack-page-key file-id page-no
+    idx <- ht-lookup (ht-base pool-meta) (pm-load-u32 pool-meta 16) key
+    case eq-u32 idx s3fifo-invalid-idx of
+      True -> PoolPinResult pool-status-miss s3fifo-invalid-idx 0 0 0 0 0
+      False -> do
+        fp <- frame-ptr pool-meta idx
+        pins <- raw-load-u32 (wrapping-add-i64 fp 8)
+        freq <- raw-load-u8 (wrapping-add-i64 fp 12)
+        let next-freq = if lt-u8 freq 3 then wrapping-add-u8 freq 1 else 3
+        _p <- raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1)
+        _f <- raw-store-u8 (wrapping-add-i64 fp 12) next-freq
+        _h <- pm-inc-u64 pool-meta 64
+        PoolPinResult pool-status-hit idx (frame-data-addr pool idx) 0 0 0 0
 
 -- | Complete `#[no-alloc]` S3-FIFO pin operation for `(file-id, page-no)`:
 --   * **Hit**: pins frame, saturating-increments `freq` (`0..3`), returns `pool-status-hit`.
@@ -855,65 +887,70 @@ pool-pin: S3FifoPool -> U32 -> U32 -> [MVar] PoolPinResult
 pool-pin pool file-id page-no =
   if not (s3fifo-pool-is-valid pool) then
     PoolPinResult pool-status-invalid s3fifo-invalid-idx 0 0 0 0 0
-  else
-    let pool-meta = pool.pool-meta-addr in
-    let key = s3fifo-pack-page-key file-id page-no in
-    let hbase = ht-base pool-meta in
-    let hmask = pm-load-u32 pool-meta 16 in
-    let hit-idx = ht-lookup hbase hmask key in
-    if ne-u32 hit-idx s3fifo-invalid-idx then
-      let fp = frame-ptr pool-meta hit-idx in
-      let pins = raw-load-u32 (wrapping-add-i64 fp 8) in
-      let freq = raw-load-u8 (wrapping-add-i64 fp 12) in
-      let next-freq = if lt-u8 freq 3 then wrapping-add-u8 freq 1 else 3 in
-      let _p = raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1) in
-      let _f = raw-store-u8 (wrapping-add-i64 fp 12) next-freq in
-      let _h = pm-inc-u64 pool-meta 64 in
-      PoolPinResult pool-status-hit hit-idx (frame-data-addr pool hit-idx) 0 0 0 0
-    else
-      let _m = pm-inc-u64 pool-meta 72 in
-      let free-top = pm-load-u32 pool-meta 24 in
-      if gt-u32 free-top 0 then
-        let new-top = wrapping-sub-u32 free-top 1 in
-        let idx = raw-load-u32 (free-stack-slot pool-meta new-top) in
-        let _ft = pm-store-u32 pool-meta 24 new-top in
-        let in-ghost = ghost-take pool-meta key in
-        let fp = frame-ptr pool-meta idx in
-        let _k = raw-store-u64 fp key in
-        let _p = raw-store-u32 (wrapping-add-i64 fp 8) 1 in
-        let _fr = raw-store-u8 (wrapping-add-i64 fp 12) 0 in
-        let _dr = raw-store-u8 (wrapping-add-i64 fp 14) 0 in
-        let _vl = raw-store-u8 (wrapping-add-i64 fp 15) 1 in
-        let _ins = ht-insert hbase hmask key idx in
-        let _q = (if in-ghost then
-            let _gh = pm-inc-u64 pool-meta 96 in
-            let _pr = pm-inc-u64 pool-meta 88 in
-            main-push-tail pool-meta idx
-          else small-push-tail pool-meta idx) in
-        PoolPinResult pool-status-miss idx (frame-data-addr pool idx) 0 0 0 0
-      else
-        let victim = s3fifo-evict-victim pool-meta in
-        if eq-u32 victim s3fifo-invalid-idx then
-          PoolPinResult pool-status-full s3fifo-invalid-idx 0 0 0 0 0
-        else
-          let fp = frame-ptr pool-meta victim in
-          let ev-key = raw-load-u64 fp in
-          let ev-dirty = u8-to-u32 (raw-load-u8 (wrapping-add-i64 fp 14)) in
-          let ev-file = wrapping-u64-to-u32 (wrapping-shr-u64 ev-key 32) in
-          let ev-page = wrapping-u64-to-u32 ev-key in
-          let in-ghost = ghost-take pool-meta key in
-          let _k = raw-store-u64 fp key in
-          let _p = raw-store-u32 (wrapping-add-i64 fp 8) 1 in
-          let _fr = raw-store-u8 (wrapping-add-i64 fp 12) 0 in
-          let _dr = raw-store-u8 (wrapping-add-i64 fp 14) 0 in
-          let _vl = raw-store-u8 (wrapping-add-i64 fp 15) 1 in
-          let _ins = ht-insert hbase hmask key victim in
-          let _q = (if in-ghost then
-              let _gh = pm-inc-u64 pool-meta 96 in
-              let _pr = pm-inc-u64 pool-meta 88 in
-              main-push-tail pool-meta victim
-            else small-push-tail pool-meta victim) in
-          PoolPinResult pool-status-miss victim (frame-data-addr pool victim) 1 ev-dirty ev-file ev-page
+  else do
+    let pool-meta = pool.pool-meta-addr
+    let key = s3fifo-pack-page-key file-id page-no
+    hbase <- ht-base pool-meta
+    hmask <- pm-load-u32 pool-meta 16
+    hit-idx <- ht-lookup hbase hmask key
+    case ne-u32 hit-idx s3fifo-invalid-idx of
+      True -> do
+        fp <- frame-ptr pool-meta hit-idx
+        pins <- raw-load-u32 (wrapping-add-i64 fp 8)
+        freq <- raw-load-u8 (wrapping-add-i64 fp 12)
+        let next-freq = if lt-u8 freq 3 then wrapping-add-u8 freq 1 else 3
+        _p <- raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-add-u32 pins 1)
+        _f <- raw-store-u8 (wrapping-add-i64 fp 12) next-freq
+        _h <- pm-inc-u64 pool-meta 64
+        PoolPinResult pool-status-hit hit-idx (frame-data-addr pool hit-idx) 0 0 0 0
+      False -> do
+        _m <- pm-inc-u64 pool-meta 72
+        free-top <- pm-load-u32 pool-meta 24
+        case gt-u32 free-top 0 of
+          True -> do
+            let new-top = wrapping-sub-u32 free-top 1
+            idx <- raw-load-u32 (free-stack-slot pool-meta new-top)
+            _ft <- pm-store-u32 pool-meta 24 new-top
+            in-ghost <- ghost-take pool-meta key
+            fp <- frame-ptr pool-meta idx
+            _k <- raw-store-u64 fp key
+            _p <- raw-store-u32 (wrapping-add-i64 fp 8) 1
+            _fr <- raw-store-u8 (wrapping-add-i64 fp 12) 0
+            _dr <- raw-store-u8 (wrapping-add-i64 fp 14) 0
+            _vl <- raw-store-u8 (wrapping-add-i64 fp 15) 1
+            _ins <- ht-insert hbase hmask key idx
+            _q <- case in-ghost of
+              True -> do
+                _gh <- pm-inc-u64 pool-meta 96
+                _pr <- pm-inc-u64 pool-meta 88
+                main-push-tail pool-meta idx
+              False -> small-push-tail pool-meta idx
+            PoolPinResult pool-status-miss idx (frame-data-addr pool idx) 0 0 0 0
+          False -> do
+            victim <- s3fifo-evict-victim pool-meta
+            case eq-u32 victim s3fifo-invalid-idx of
+              True -> PoolPinResult pool-status-full s3fifo-invalid-idx 0 0 0 0 0
+              False -> do
+                fp <- frame-ptr pool-meta victim
+                ev-key <- raw-load-u64 fp
+                ev-dirty-b <- raw-load-u8 (wrapping-add-i64 fp 14)
+                let ev-dirty = u8-to-u32 ev-dirty-b
+                let ev-file = wrapping-u64-to-u32 (wrapping-shr-u64 ev-key 32)
+                let ev-page = wrapping-u64-to-u32 ev-key
+                in-ghost <- ghost-take pool-meta key
+                _k <- raw-store-u64 fp key
+                _p <- raw-store-u32 (wrapping-add-i64 fp 8) 1
+                _fr <- raw-store-u8 (wrapping-add-i64 fp 12) 0
+                _dr <- raw-store-u8 (wrapping-add-i64 fp 14) 0
+                _vl <- raw-store-u8 (wrapping-add-i64 fp 15) 1
+                _ins <- ht-insert hbase hmask key victim
+                _q <- case in-ghost of
+                  True -> do
+                    _gh <- pm-inc-u64 pool-meta 96
+                    _pr <- pm-inc-u64 pool-meta 88
+                    main-push-tail pool-meta victim
+                  False -> small-push-tail pool-meta victim
+                PoolPinResult pool-status-miss victim (frame-data-addr pool victim) 1 ev-dirty ev-file ev-page
 
 -- | Unpin frame `frame-idx`, optionally marking it dirty (`#[no-alloc]`).
 -- Returns `True` on success, `False` if invalid or already unpinned (`pin-count == 0`).
@@ -922,18 +959,22 @@ pool-pin pool file-id page-no =
 pool-unpin: S3FifoPool -> U32 -> Bool -> [MVar] Bool
 pool-unpin pool frame-idx mark-dirty =
   if not (s3fifo-pool-is-valid pool) then na-false
-  else
-    let pool-meta = pool.pool-meta-addr in
-    let cap = pm-load-u32 pool-meta 0 in
-    if ge-u32 frame-idx cap then na-false
-    else
-      let fp = frame-ptr pool-meta frame-idx in
-      let pins = raw-load-u32 (wrapping-add-i64 fp 8) in
-      if eq-u32 pins 0 then na-false
-      else
-        let _p = raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-sub-u32 pins 1) in
-        let _d = if mark-dirty then raw-store-u8 (wrapping-add-i64 fp 14) 1 else () in
-        na-true
+  else do
+    let pool-meta = pool.pool-meta-addr
+    cap <- pm-load-u32 pool-meta 0
+    case ge-u32 frame-idx cap of
+      True -> na-false
+      False -> do
+        fp <- frame-ptr pool-meta frame-idx
+        pins <- raw-load-u32 (wrapping-add-i64 fp 8)
+        case eq-u32 pins 0 of
+          True -> na-false
+          False -> do
+            _p <- raw-store-u32 (wrapping-add-i64 fp 8) (wrapping-sub-u32 pins 1)
+            _d <- case mark-dirty of
+              True -> raw-store-u8 (wrapping-add-i64 fp 14) 1
+              False -> ()
+            na-true
 
 -- | Explicitly evict one unpinned resident frame via S3-FIFO and return it to
 -- the free stack (`#[no-alloc]`). Returns the freed frame index, or
@@ -942,22 +983,23 @@ pool-unpin pool frame-idx mark-dirty =
 pool-evict-one: S3FifoPool -> [MVar] U32
 pool-evict-one pool =
   if not (s3fifo-pool-is-valid pool) then s3fifo-invalid-idx
-  else
-    let pool-meta = pool.pool-meta-addr in
-    let victim = s3fifo-evict-victim pool-meta in
-    if eq-u32 victim s3fifo-invalid-idx then s3fifo-invalid-idx
-    else
-      let fp = frame-ptr pool-meta victim in
-      let _0 = raw-store-u64 fp 0 in
-      let _1 = raw-store-u32 (wrapping-add-i64 fp 8) 0 in
-      let _2 = raw-store-u8 (wrapping-add-i64 fp 12) 0 in
-      let _3 = raw-store-u8 (wrapping-add-i64 fp 13) pool-queue-free in
-      let _4 = raw-store-u8 (wrapping-add-i64 fp 14) 0 in
-      let _5 = raw-store-u8 (wrapping-add-i64 fp 15) 0 in
-      let top = pm-load-u32 pool-meta 24 in
-      let _ps = raw-store-u32 (free-stack-slot pool-meta top) victim in
-      let _ft = pm-store-u32 pool-meta 24 (wrapping-add-u32 top 1) in
-      victim
+  else do
+    let pool-meta = pool.pool-meta-addr
+    victim <- s3fifo-evict-victim pool-meta
+    case eq-u32 victim s3fifo-invalid-idx of
+      True -> s3fifo-invalid-idx
+      False -> do
+        fp <- frame-ptr pool-meta victim
+        _0 <- raw-store-u64 fp 0
+        _1 <- raw-store-u32 (wrapping-add-i64 fp 8) 0
+        _2 <- raw-store-u8 (wrapping-add-i64 fp 12) 0
+        _3 <- raw-store-u8 (wrapping-add-i64 fp 13) pool-queue-free
+        _4 <- raw-store-u8 (wrapping-add-i64 fp 14) 0
+        _5 <- raw-store-u8 (wrapping-add-i64 fp 15) 0
+        top <- pm-load-u32 pool-meta 24
+        _ps <- raw-store-u32 (free-stack-slot pool-meta top) victim
+        _ft <- pm-store-u32 pool-meta 24 (wrapping-add-u32 top 1)
+        victim
 
 -- | Return the 4 KiB-aligned DMA address of frame `frame-idx` (or `0` if out of bounds).
 #[inline(always)]
@@ -1100,12 +1142,12 @@ pool-ghost-hits pool = if s3fifo-pool-is-valid pool then pm-load-u64 pool.pool-m
 pool-reset-stats: S3FifoPool -> [MVar] Unit
 pool-reset-stats pool =
   if not (s3fifo-pool-is-valid pool) then ()
-  else
-    let pool-meta = pool.pool-meta-addr in
-    let _0 = pm-store-u64 pool-meta 64 0 in
-    let _1 = pm-store-u64 pool-meta 72 0 in
-    let _2 = pm-store-u64 pool-meta 80 0 in
-    let _3 = pm-store-u64 pool-meta 88 0 in
+  else do
+    let pool-meta = pool.pool-meta-addr
+    _0 <- pm-store-u64 pool-meta 64 0
+    _1 <- pm-store-u64 pool-meta 72 0
+    _2 <- pm-store-u64 pool-meta 80 0
+    _3 <- pm-store-u64 pool-meta 88 0
     pm-store-u64 pool-meta 96 0
 
 -- =========================================================================
@@ -1283,24 +1325,24 @@ varint-u64-size v = varint-u64-size-loop v 0
 #[no-alloc]
 write-varint-u32: I64 -> U32 -> U32 -> [MVar] U32
 write-varint-u32 base off v =
-  if lt-u32 v 128 then
-    let _ = raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) (wrapping-u32-to-u8 v) in
+  if lt-u32 v 128 then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) (wrapping-u32-to-u8 v)
     wrapping-add-u32 off 1
-  else
-    let b = bit-or-u8 (wrapping-u32-to-u8 (bit-and-u32 v 127)) 128 in
-    let _ = raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) b in
+  else do
+    let b = bit-or-u8 (wrapping-u32-to-u8 (bit-and-u32 v 127)) 128
+    _ <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) b
     write-varint-u32 base (wrapping-add-u32 off 1) (wrapping-shr-u32 v 7)
 
 -- | Encode a `U64` as LEB128 at `base + off`, returning the next offset.
 #[no-alloc]
 write-varint-u64: I64 -> U32 -> U64 -> [MVar] U32
 write-varint-u64 base off v =
-  if lt-u64 v 128 then
-    let _ = raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) (wrapping-u64-to-u8 v) in
+  if lt-u64 v 128 then do
+    _ <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) (wrapping-u64-to-u8 v)
     wrapping-add-u32 off 1
-  else
-    let b = bit-or-u8 (wrapping-u64-to-u8 (bit-and-u64 v 127)) 128 in
-    let _ = raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) b in
+  else do
+    let b = bit-or-u8 (wrapping-u64-to-u8 (bit-and-u64 v 127)) 128
+    _ <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) b
     write-varint-u64 base (wrapping-add-u32 off 1) (wrapping-shr-u64 v 7)
 
 -- | Tail-recursive LEB128 `U32` decoder loop bounded by `limit`.
@@ -1309,13 +1351,14 @@ write-varint-u64 base off v =
 read-varint-u32-loop: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] VarintU32
 read-varint-u32-loop base off limit acc shift =
   if na-or (ge-u32 off limit) (gt-u32 shift 28) then VarintU32 0 off 0 0
-  else
-    let b = raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off)) in
-    let low = u8-to-u32 (bit-and-u8 b 127) in
-    let next-acc = bit-or-u32 acc (wrapping-shl-u32 low shift) in
-    let next-off = wrapping-add-u32 off 1 in
-    if eq-u8 (bit-and-u8 b 128) 0 then VarintU32 next-acc next-off 1 0
-    else read-varint-u32-loop base next-off limit next-acc (wrapping-add-u32 shift 7)
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off))
+    let low = u8-to-u32 (bit-and-u8 b 127)
+    let next-acc = bit-or-u32 acc (wrapping-shl-u32 low shift)
+    let next-off = wrapping-add-u32 off 1
+    case eq-u8 (bit-and-u8 b 128) 0 of
+      True -> VarintU32 next-acc next-off 1 0
+      False -> read-varint-u32-loop base next-off limit next-acc (wrapping-add-u32 shift 7)
 
 -- | Decode a bounds-checked LEB128 `U32` from `base + off` within `limit`.
 #[inline(always)]
@@ -1329,13 +1372,14 @@ read-varint-u32 base off limit = read-varint-u32-loop base off limit 0 0
 read-varint-u64-loop: I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] VarintU64
 read-varint-u64-loop base off limit acc shift =
   if na-or (ge-u32 off limit) (gt-u32 shift 63) then VarintU64 0 off 0
-  else
-    let b = raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off)) in
-    let low = u8-to-u64 (bit-and-u8 b 127) in
-    let next-acc = bit-or-u64 acc (wrapping-shl-u64 low shift) in
-    let next-off = wrapping-add-u32 off 1 in
-    if eq-u8 (bit-and-u8 b 128) 0 then VarintU64 next-acc next-off 1
-    else read-varint-u64-loop base next-off limit next-acc (wrapping-add-u32 shift 7)
+  else do
+    b <- raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off))
+    let low = u8-to-u64 (bit-and-u8 b 127)
+    let next-acc = bit-or-u64 acc (wrapping-shl-u64 low shift)
+    let next-off = wrapping-add-u32 off 1
+    case eq-u8 (bit-and-u8 b 128) 0 of
+      True -> VarintU64 next-acc next-off 1
+      False -> read-varint-u64-loop base next-off limit next-acc (wrapping-add-u32 shift 7)
 
 -- | Decode a bounds-checked LEB128 `U64` from `base + off` within `limit`.
 #[inline(always)]
@@ -1348,11 +1392,12 @@ read-varint-u64 base off limit = read-varint-u64-loop base off limit 0 0
 shared-prefix-loop: I64 -> I64 -> U32 -> U32 -> [MVar] U32
 shared-prefix-loop a b i limit =
   if ge-u32 i limit then i
-  else
-    let ca = raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i)) in
-    let cb = raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i)) in
-    if ne-u8 ca cb then i
-    else shared-prefix-loop a b (wrapping-add-u32 i 1) limit
+  else do
+    ca <- raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i))
+    cb <- raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i))
+    case ne-u8 ca cb of
+      True -> i
+      False -> shared-prefix-loop a b (wrapping-add-u32 i 1) limit
 
 -- | Lexicographically compare raw byte slices `a[0..a-len)` and `b[0..b-len)`,
 -- returning both `(-1 | 0 | 1)` and their common prefix length (`cl-lcp`).
@@ -1363,12 +1408,15 @@ cmp-dma-lcp-loop a a-len b b-len i min-len =
     if lt-u32 a-len b-len then CmpLcp (-1) min-len
     else if gt-u32 a-len b-len then CmpLcp 1 min-len
     else CmpLcp 0 min-len
-  else
-    let ca = raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i)) in
-    let cb = raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i)) in
-    if lt-u8 ca cb then CmpLcp (-1) i
-    else if gt-u8 ca cb then CmpLcp 1 i
-    else cmp-dma-lcp-loop a a-len b b-len (wrapping-add-u32 i 1) min-len
+  else do
+    ca <- raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i))
+    cb <- raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i))
+    case lt-u8 ca cb of
+      True -> CmpLcp (-1) i
+      False ->
+        case gt-u8 ca cb of
+          True -> CmpLcp 1 i
+          False -> cmp-dma-lcp-loop a a-len b b-len (wrapping-add-u32 i 1) min-len
 
 -- | Compare two raw DMA byte slices returning `(cmp, lcp)`.
 #[inline(always)]
@@ -1406,25 +1454,26 @@ sst-block-builder-is-valid b = ne-i64 b.builder-slab-addr 0
 
 -- | Allocate a reusable `SstBlockBuilder` targeting a 4 KiB DMA block at `block-addr`.
 sst-block-builder-new: I64 -> [IO, MVar] SstBlockBuilder
-sst-block-builder-new block-addr =
-  let slab-u64 = engine-dma-alloc 4096 4096 in
-  if eq-u64 slab-u64 0 then sst-block-builder-invalid ()
-  else
-    let slab = wrapping-u64-to-i64 slab-u64 in
-    let _0 = raw-store-i64 slab block-addr in
-    let _1 = raw-store-u32 (wrapping-add-i64 slab 8) 0 in
-    let _2 = raw-store-u32 (wrapping-add-i64 slab 12) 0 in
-    let _3 = raw-store-u32 (wrapping-add-i64 slab 16) 0 in
-    let _4 = raw-store-u32 (wrapping-add-i64 slab 20) 0 in
-    let _5 = raw-store-u32 (wrapping-add-i64 slab 24) 0 in
-    SstBlockBuilder slab
+sst-block-builder-new block-addr = do
+  slab-u64 <- engine-dma-alloc 4096 4096
+  case eq-u64 slab-u64 0 of
+    True -> sst-block-builder-invalid ()
+    False -> do
+      let slab = wrapping-u64-to-i64 slab-u64
+      _0 <- raw-store-i64 slab block-addr
+      _1 <- raw-store-u32 (wrapping-add-i64 slab 8) 0
+      _2 <- raw-store-u32 (wrapping-add-i64 slab 12) 0
+      _3 <- raw-store-u32 (wrapping-add-i64 slab 16) 0
+      _4 <- raw-store-u32 (wrapping-add-i64 slab 20) 0
+      _5 <- raw-store-u32 (wrapping-add-i64 slab 24) 0
+      SstBlockBuilder slab
 
 -- | Free the 4 KiB workspace slab of an `SstBlockBuilder`.
 sst-block-builder-destroy: SstBlockBuilder -> [IO, MVar] Unit
 sst-block-builder-destroy b =
   if eq-i64 b.builder-slab-addr 0 then ()
-  else
-    let _ = engine-dma-free (wrapping-i64-to-u64 b.builder-slab-addr) 4096 in
+  else do
+    _ <- engine-dma-free (wrapping-i64-to-u64 b.builder-slab-addr) 4096
     ()
 
 -- | Reset `b` to encode a fresh 4 KiB SSTable block at `new-block-addr` (`#[no-alloc]`).
@@ -1433,12 +1482,12 @@ sst-block-builder-reset: SstBlockBuilder -> I64 -> [MVar] Unit
 sst-block-builder-reset b new-block-addr =
   let slab = b.builder-slab-addr in
   if eq-i64 slab 0 then ()
-  else
-    let _0 = raw-store-i64 slab new-block-addr in
-    let _1 = raw-store-u32 (wrapping-add-i64 slab 8) 0 in
-    let _2 = raw-store-u32 (wrapping-add-i64 slab 12) 0 in
-    let _3 = raw-store-u32 (wrapping-add-i64 slab 16) 0 in
-    let _4 = raw-store-u32 (wrapping-add-i64 slab 20) 0 in
+  else do
+    _0 <- raw-store-i64 slab new-block-addr
+    _1 <- raw-store-u32 (wrapping-add-i64 slab 8) 0
+    _2 <- raw-store-u32 (wrapping-add-i64 slab 12) 0
+    _3 <- raw-store-u32 (wrapping-add-i64 slab 16) 0
+    _4 <- raw-store-u32 (wrapping-add-i64 slab 20) 0
     raw-store-u32 (wrapping-add-i64 slab 24) 0
 
 -- | Append one sorted `(key, value, seq-no, is-tombstone)` entry into the
@@ -1451,54 +1500,64 @@ sst-block-builder-add-raw b key-addr key-len val-addr val-len seq-no is-tombston
   let slab = b.builder-slab-addr in
   if eq-i64 slab 0 then na-false
   else if gt-u32 key-len 2048 then na-false
-  else
-    let blk = raw-load-i64 slab in
-    let fin = raw-load-u32 (wrapping-add-i64 slab 24) in
-    if na-or (eq-i64 blk 0) (ne-u32 fin 0) then na-false
-    else
-      let pos = raw-load-u32 (wrapping-add-i64 slab 8) in
-      let cnt = raw-load-u32 (wrapping-add-i64 slab 12) in
-      let nrest = raw-load-u32 (wrapping-add-i64 slab 16) in
-      let last-len = raw-load-u32 (wrapping-add-i64 slab 20) in
-      let is-restart = eq-u32 (bit-and-u32 cnt 15) 0 in
-      let next-nrest = if is-restart then wrapping-add-u32 nrest 1 else nrest in
-      if gt-u32 next-nrest 256 then na-false
-      else
-        let last-key-ptr = wrapping-add-i64 slab 1088 in
-        let shared = (if is-restart then 0
-          else
-            let lim = if lt-u32 last-len key-len then last-len else key-len in
-            shared-prefix-loop last-key-ptr key-addr 0 lim) in
-        let unshared = wrapping-sub-u32 key-len shared in
-        let hdr-a = wrapping-add-u32 (varint-u32-size shared) (varint-u32-size unshared) in
-        let hdr-b = wrapping-add-u32 (varint-u32-size val-len) (wrapping-add-u32 1 (varint-u64-size seq-no)) in
-        let hdr-len = wrapping-add-u32 hdr-a hdr-b in
-        let entry-len = wrapping-add-u32 hdr-len (wrapping-add-u32 unshared val-len) in
-        let trailer-reserve = wrapping-add-u32 (wrapping-shl-u32 next-nrest 2) sst-footer-size in
-        let new-pos = wrapping-add-u32 pos entry-len in
-        if gt-u32 (wrapping-add-u32 new-pos trailer-reserve) sst-block-size then na-false
-        else
-          -- Record restart offset every 16 entries
-          let _rr = (if is-restart then
-              raw-store-u32 (wrapping-add-i64 (wrapping-add-i64 slab 64) (wrapping-shl-i64 (u32-to-i64 nrest) 2)) pos
-            else ()) in
-          let p1 = write-varint-u32 blk pos shared in
-          let p2 = write-varint-u32 blk p1 unshared in
-          let p3 = write-varint-u32 blk p2 val-len in
-          let tomb-b = if is-tombstone then (1: U8) else (0: U8) in
-          let _t = raw-store-u8 (wrapping-add-i64 blk (u32-to-i64 p3)) tomb-b in
-          let p4 = write-varint-u64 blk (wrapping-add-u32 p3 1) seq-no in
-          let _ck = if gt-u32 unshared 0 then copy-dma (wrapping-add-i64 blk (u32-to-i64 p4)) (wrapping-add-i64 key-addr (u32-to-i64 shared)) unshared else () in
-          let p5 = wrapping-add-u32 p4 unshared in
-          let _cv = if gt-u32 val-len 0 then copy-dma (wrapping-add-i64 blk (u32-to-i64 p5)) val-addr val-len else () in
-          let p6 = wrapping-add-u32 p5 val-len in
-          -- Update cached last key in workspace
-          let _lk = if gt-u32 unshared 0 then copy-dma (wrapping-add-i64 last-key-ptr (u32-to-i64 shared)) (wrapping-add-i64 key-addr (u32-to-i64 shared)) unshared else () in
-          let _u0 = raw-store-u32 (wrapping-add-i64 slab 8) p6 in
-          let _u1 = raw-store-u32 (wrapping-add-i64 slab 12) (wrapping-add-u32 cnt 1) in
-          let _u2 = raw-store-u32 (wrapping-add-i64 slab 16) next-nrest in
-          let _u3 = raw-store-u32 (wrapping-add-i64 slab 20) key-len in
-          na-true
+  else do
+    blk <- raw-load-i64 slab
+    fin <- raw-load-u32 (wrapping-add-i64 slab 24)
+    case na-or (eq-i64 blk 0) (ne-u32 fin 0) of
+      True -> na-false
+      False -> do
+        pos <- raw-load-u32 (wrapping-add-i64 slab 8)
+        cnt <- raw-load-u32 (wrapping-add-i64 slab 12)
+        nrest <- raw-load-u32 (wrapping-add-i64 slab 16)
+        last-len <- raw-load-u32 (wrapping-add-i64 slab 20)
+        let is-restart = eq-u32 (bit-and-u32 cnt 15) 0
+        let next-nrest = if is-restart then wrapping-add-u32 nrest 1 else nrest
+        case gt-u32 next-nrest 256 of
+          True -> na-false
+          False -> do
+            let last-key-ptr = wrapping-add-i64 slab 1088
+            shared <- case is-restart of
+              True -> 0
+              False ->
+                let lim = if lt-u32 last-len key-len then last-len else key-len in
+                shared-prefix-loop last-key-ptr key-addr 0 lim
+            let unshared = wrapping-sub-u32 key-len shared
+            let hdr-a = wrapping-add-u32 (varint-u32-size shared) (varint-u32-size unshared)
+            let hdr-b = wrapping-add-u32 (varint-u32-size val-len) (wrapping-add-u32 1 (varint-u64-size seq-no))
+            let hdr-len = wrapping-add-u32 hdr-a hdr-b
+            let entry-len = wrapping-add-u32 hdr-len (wrapping-add-u32 unshared val-len)
+            let trailer-reserve = wrapping-add-u32 (wrapping-shl-u32 next-nrest 2) sst-footer-size
+            let new-pos = wrapping-add-u32 pos entry-len
+            case gt-u32 (wrapping-add-u32 new-pos trailer-reserve) sst-block-size of
+              True -> na-false
+              False -> do
+                -- Record restart offset every 16 entries
+                _rr <- case is-restart of
+                  True -> raw-store-u32 (wrapping-add-i64 (wrapping-add-i64 slab 64) (wrapping-shl-i64 (u32-to-i64 nrest) 2)) pos
+                  False -> ()
+                p1 <- write-varint-u32 blk pos shared
+                p2 <- write-varint-u32 blk p1 unshared
+                p3 <- write-varint-u32 blk p2 val-len
+                let tomb-b = if is-tombstone then (1: U8) else (0: U8)
+                _t <- raw-store-u8 (wrapping-add-i64 blk (u32-to-i64 p3)) tomb-b
+                p4 <- write-varint-u64 blk (wrapping-add-u32 p3 1) seq-no
+                _ck <- case gt-u32 unshared 0 of
+                  True -> copy-dma (wrapping-add-i64 blk (u32-to-i64 p4)) (wrapping-add-i64 key-addr (u32-to-i64 shared)) unshared
+                  False -> ()
+                let p5 = wrapping-add-u32 p4 unshared
+                _cv <- case gt-u32 val-len 0 of
+                  True -> copy-dma (wrapping-add-i64 blk (u32-to-i64 p5)) val-addr val-len
+                  False -> ()
+                let p6 = wrapping-add-u32 p5 val-len
+                -- Update cached last key in workspace
+                _lk <- case gt-u32 unshared 0 of
+                  True -> copy-dma (wrapping-add-i64 last-key-ptr (u32-to-i64 shared)) (wrapping-add-i64 key-addr (u32-to-i64 shared)) unshared
+                  False -> ()
+                _u0 <- raw-store-u32 (wrapping-add-i64 slab 8) p6
+                _u1 <- raw-store-u32 (wrapping-add-i64 slab 12) (wrapping-add-u32 cnt 1)
+                _u2 <- raw-store-u32 (wrapping-add-i64 slab 16) next-nrest
+                _u3 <- raw-store-u32 (wrapping-add-i64 slab 20) key-len
+                na-true
 
 -- | Finalize the 4 KiB SSTable block: zero-pad unused middle space, write the
 -- restart-offset table and 8-byte block metadata, and append the 4-byte
@@ -1509,25 +1568,31 @@ sst-block-builder-finish: SstBlockBuilder -> [MVar] U32
 sst-block-builder-finish b =
   let slab = b.builder-slab-addr in
   if eq-i64 slab 0 then 0
-  else
-    let blk = raw-load-i64 slab in
-    if eq-i64 blk 0 then 0
-    else
-      let pos = raw-load-u32 (wrapping-add-i64 slab 8) in
-      let cnt = raw-load-u32 (wrapping-add-i64 slab 12) in
-      let nrest = raw-load-u32 (wrapping-add-i64 slab 16) in
-      let rest-bytes = wrapping-shl-u32 nrest 2 in
-      let rest-off = wrapping-sub-u32 (wrapping-sub-u32 sst-block-size sst-footer-size) rest-bytes in
-      let pad-len = saturating-sub-u32 rest-off pos in
-      let _zp = if gt-u32 pad-len 0 then zero-dma (wrapping-add-i64 blk (u32-to-i64 pos)) pad-len else () in
-      let _cr = if gt-u32 rest-bytes 0 then copy-dma (wrapping-add-i64 blk (u32-to-i64 rest-off)) (wrapping-add-i64 slab 64) rest-bytes else () in
-      let meta-word = bit-or-u32 (bit-and-u32 cnt 65535) (wrapping-shl-u32 (bit-and-u32 pos 65535) 16) in
-      let _f0 = raw-store-u32 (wrapping-add-i64 blk 4084) nrest in
-      let _f1 = raw-store-u32 (wrapping-add-i64 blk 4088) meta-word in
-      let crc = crc32c-finish (crc32c-update-dma crc32c-init blk 4092) in
-      let _f2 = raw-store-u32 (wrapping-add-i64 blk 4092) crc in
-      let _fin = raw-store-u32 (wrapping-add-i64 slab 24) 1 in
-      sst-block-size
+  else do
+    blk <- raw-load-i64 slab
+    case eq-i64 blk 0 of
+      True -> 0
+      False -> do
+        pos <- raw-load-u32 (wrapping-add-i64 slab 8)
+        cnt <- raw-load-u32 (wrapping-add-i64 slab 12)
+        nrest <- raw-load-u32 (wrapping-add-i64 slab 16)
+        let rest-bytes = wrapping-shl-u32 nrest 2
+        let rest-off = wrapping-sub-u32 (wrapping-sub-u32 sst-block-size sst-footer-size) rest-bytes
+        let pad-len = saturating-sub-u32 rest-off pos
+        _zp <- case gt-u32 pad-len 0 of
+          True -> zero-dma (wrapping-add-i64 blk (u32-to-i64 pos)) pad-len
+          False -> ()
+        _cr <- case gt-u32 rest-bytes 0 of
+          True -> copy-dma (wrapping-add-i64 blk (u32-to-i64 rest-off)) (wrapping-add-i64 slab 64) rest-bytes
+          False -> ()
+        let meta-word = bit-or-u32 (bit-and-u32 cnt 65535) (wrapping-shl-u32 (bit-and-u32 pos 65535) 16)
+        _f0 <- raw-store-u32 (wrapping-add-i64 blk 4084) nrest
+        _f1 <- raw-store-u32 (wrapping-add-i64 blk 4088) meta-word
+        crc-st <- crc32c-update-dma crc32c-init blk 4092
+        let crc = crc32c-finish crc-st
+        _f2 <- raw-store-u32 (wrapping-add-i64 blk 4092) crc
+        _fin <- raw-store-u32 (wrapping-add-i64 slab 24) 1
+        sst-block-size
 
 -- | Return number of entries encoded so far in `b`.
 #[inline(always)]
@@ -1576,9 +1641,10 @@ sst-lookup-err status = SstLookupResult status 0 0 0 0 0
 sst-block-verify-crc: I64 -> [MVar] Bool
 sst-block-verify-crc block-addr =
   if eq-i64 block-addr 0 then na-false
-  else
-    let stored = raw-load-u32 (wrapping-add-i64 block-addr 4092) in
-    let calc = crc32c-finish (crc32c-update-dma crc32c-init block-addr 4092) in
+  else do
+    stored <- raw-load-u32 (wrapping-add-i64 block-addr 4092)
+    crc-st <- crc32c-update-dma crc32c-init block-addr 4092
+    let calc = crc32c-finish crc-st
     eq-u32 stored calc
 
 -- | Validate CRC32C and footer metadata of a 4 KiB SSTable block at `block-addr`,
@@ -1587,18 +1653,19 @@ sst-block-verify-crc block-addr =
 sst-block-open-raw: I64 -> [MVar] SstBlockReader
 sst-block-open-raw block-addr =
   if not (sst-block-verify-crc block-addr) then sst-reader-invalid ()
-  else
-    let nrest = raw-load-u32 (wrapping-add-i64 block-addr 4084) in
-    let pool-meta = raw-load-u32 (wrapping-add-i64 block-addr 4088) in
-    let cnt = bit-and-u32 pool-meta 65535 in
-    let data-end = wrapping-shr-u32 pool-meta 16 in
-    if gt-u32 nrest 256 then sst-reader-invalid ()
-    else
-      let rest-bytes = wrapping-shl-u32 nrest 2 in
-      let max-end = wrapping-sub-u32 (wrapping-sub-u32 sst-block-size sst-footer-size) rest-bytes in
-      if gt-u32 data-end max-end then sst-reader-invalid ()
-      else if na-and (gt-u32 cnt 0) (eq-u32 nrest 0) then sst-reader-invalid ()
-      else SstBlockReader block-addr data-end cnt nrest max-end
+  else do
+    nrest <- raw-load-u32 (wrapping-add-i64 block-addr 4084)
+    pool-meta <- raw-load-u32 (wrapping-add-i64 block-addr 4088)
+    let cnt = bit-and-u32 pool-meta 65535
+    let data-end = wrapping-shr-u32 pool-meta 16
+    case gt-u32 nrest 256 of
+      True -> sst-reader-invalid ()
+      False ->
+        let rest-bytes = wrapping-shl-u32 nrest 2 in
+        let max-end = wrapping-sub-u32 (wrapping-sub-u32 sst-block-size sst-footer-size) rest-bytes in
+        if gt-u32 data-end max-end then sst-reader-invalid ()
+        else if na-and (gt-u32 cnt 0) (eq-u32 nrest 0) then sst-reader-invalid ()
+        else SstBlockReader block-addr data-end cnt nrest max-end
 
 -- | Return `True` iff `r` refers to a valid CRC32C-verified SSTable block.
 #[inline(always)]
@@ -1609,26 +1676,30 @@ sst-block-reader-is-valid r = ne-i64 r.reader-block-addr 0
 -- | Decode one prefix-compressed entry header + offsets at `off` within `[0..limit)`.
 #[no-alloc]
 decode-entry: I64 -> U32 -> U32 -> [MVar] DecodedEntry
-decode-entry blk off limit =
-  let v-sh = read-varint-u32 blk off limit in
-  if eq-u32 v-sh.vu32-ok 0 then DecodedEntry 0 0 0 0 0 0 0 off 0
-  else
-    let v-un = read-varint-u32 blk v-sh.vu32-next limit in
-    if eq-u32 v-un.vu32-ok 0 then DecodedEntry 0 0 0 0 0 0 0 off 0
-    else
-      let v-vl = read-varint-u32 blk v-un.vu32-next limit in
-      if eq-u32 v-vl.vu32-ok 0 then DecodedEntry 0 0 0 0 0 0 0 off 0
-      else if ge-u32 v-vl.vu32-next limit then DecodedEntry 0 0 0 0 0 0 0 off 0
-      else
-        let tomb = u8-to-u32 (raw-load-u8 (wrapping-add-i64 blk (u32-to-i64 v-vl.vu32-next))) in
-        let v-sq = read-varint-u64 blk (wrapping-add-u32 v-vl.vu32-next 1) limit in
-        if eq-u32 v-sq.vu64-ok 0 then DecodedEntry 0 0 0 0 0 0 0 off 0
-        else
-          let key-off = v-sq.vu64-next in
-          let val-off = wrapping-add-u32 key-off v-un.vu32-val in
-          let next-off = wrapping-add-u32 val-off v-vl.vu32-val in
-          if na-or (gt-u32 val-off limit) (gt-u32 next-off limit) then DecodedEntry 0 0 0 0 0 0 0 off 0
-          else DecodedEntry 1 v-sh.vu32-val v-un.vu32-val v-vl.vu32-val tomb key-off val-off next-off v-sq.vu64-val
+decode-entry blk off limit = do
+  v-sh <- read-varint-u32 blk off limit
+  case eq-u32 v-sh.vu32-ok 0 of
+    True -> DecodedEntry 0 0 0 0 0 0 0 off 0
+    False -> do
+      v-un <- read-varint-u32 blk v-sh.vu32-next limit
+      case eq-u32 v-un.vu32-ok 0 of
+        True -> DecodedEntry 0 0 0 0 0 0 0 off 0
+        False -> do
+          v-vl <- read-varint-u32 blk v-un.vu32-next limit
+          case na-or (eq-u32 v-vl.vu32-ok 0) (ge-u32 v-vl.vu32-next limit) of
+            True -> DecodedEntry 0 0 0 0 0 0 0 off 0
+            False -> do
+              tomb-b <- raw-load-u8 (wrapping-add-i64 blk (u32-to-i64 v-vl.vu32-next))
+              let tomb = u8-to-u32 tomb-b
+              v-sq <- read-varint-u64 blk (wrapping-add-u32 v-vl.vu32-next 1) limit
+              case eq-u32 v-sq.vu64-ok 0 of
+                True -> DecodedEntry 0 0 0 0 0 0 0 off 0
+                False ->
+                  let key-off = v-sq.vu64-next in
+                  let val-off = wrapping-add-u32 key-off v-un.vu32-val in
+                  let next-off = wrapping-add-u32 val-off v-vl.vu32-val in
+                  if na-or (gt-u32 val-off limit) (gt-u32 next-off limit) then DecodedEntry 0 0 0 0 0 0 0 off 0
+                  else DecodedEntry 1 v-sh.vu32-val v-un.vu32-val v-vl.vu32-val tomb key-off val-off next-off v-sq.vu64-val
 
 -- | Load byte offset of restart anchor `idx` from the 4 KiB block's restart array.
 #[inline(always)]
@@ -1653,18 +1724,18 @@ entry-to-result blk e =
 bsearch-restarts: SstBlockReader -> I64 -> U32 -> U32 -> U32 -> [MVar] U32
 bsearch-restarts r key-addr key-len lo hi =
   if ge-u32 lo hi then lo
-  else
-    let diff = wrapping-sub-u32 hi lo in
-    let mid = wrapping-add-u32 lo (wrapping-shr-u32 (wrapping-add-u32 diff 1) 1) in
-    let roff = load-restart-off r mid in
-    let e = decode-entry r.reader-block-addr roff r.reader-data-end in
-    if na-or (eq-u32 e.de-ok 0) (ne-u32 e.de-shared 0) then lo
-    else
-      let cl = cmp-dma-lcp (wrapping-add-i64 r.reader-block-addr (u32-to-i64 e.de-key-off)) e.de-unshared key-addr key-len in
-      if le-i32 cl.cl-cmp 0 then
-        bsearch-restarts r key-addr key-len mid hi
-      else
-        bsearch-restarts r key-addr key-len lo (wrapping-sub-u32 mid 1)
+  else do
+    let diff = wrapping-sub-u32 hi lo
+    let mid = wrapping-add-u32 lo (wrapping-shr-u32 (wrapping-add-u32 diff 1) 1)
+    roff <- load-restart-off r mid
+    e <- decode-entry r.reader-block-addr roff r.reader-data-end
+    case na-or (eq-u32 e.de-ok 0) (ne-u32 e.de-shared 0) of
+      True -> lo
+      False -> do
+        cl <- cmp-dma-lcp (wrapping-add-i64 r.reader-block-addr (u32-to-i64 e.de-key-off)) e.de-unshared key-addr key-len
+        case le-i32 cl.cl-cmp 0 of
+          True -> bsearch-restarts r key-addr key-len mid hi
+          False -> bsearch-restarts r key-addr key-len lo (wrapping-sub-u32 mid 1)
 
 -- | Linearly scan at most 16 entries in `[off .. scan-end)` using zero-scratch
 -- LCP tracking (`prev-lcp`) against `(key-addr, key-len)`.
@@ -1674,27 +1745,32 @@ scan-restart-bucket: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] Sst
 scan-restart-bucket blk off scan-end key-addr key-len prev-lcp steps =
   if na-or (ge-u32 off scan-end) (gt-u32 steps sst-restart-interval) then
     sst-lookup-err sst-status-not-found
-  else
-    let e = decode-entry blk off scan-end in
-    if eq-u32 e.de-ok 0 then sst-lookup-err sst-status-corrupt
-    else if gt-u32 e.de-shared prev-lcp then
-      -- Current key shares more than `prev-lcp` with `prev-key < target`,
-      -- so `cur-key[prev-lcp] == prev-key[prev-lcp] < target[prev-lcp]` -> strictly < target!
-      scan-restart-bucket blk e.de-next-off scan-end key-addr key-len prev-lcp (wrapping-add-u32 steps 1)
-    else
-      -- `e.de-shared <= prev-lcp`: bytes `0 .. e.de-shared - 1` match `target`.
-      -- Compare `unshared` directly against `target[e.de-shared .. key-len)`!
-      let rem-key-len = saturating-sub-u32 key-len e.de-shared in
-      let rem-key-addr = wrapping-add-i64 key-addr (u32-to-i64 e.de-shared) in
-      let cl = cmp-dma-lcp (wrapping-add-i64 blk (u32-to-i64 e.de-key-off)) e.de-unshared rem-key-addr rem-key-len in
-      if eq-i32 cl.cl-cmp 0 then
-        entry-to-result blk e
-      else if gt-i32 cl.cl-cmp 0 then
-        -- Sorted keys exceeded target; definitely absent.
-        sst-lookup-err sst-status-not-found
-      else
-        let new-lcp = wrapping-add-u32 e.de-shared cl.cl-lcp in
-        scan-restart-bucket blk e.de-next-off scan-end key-addr key-len new-lcp (wrapping-add-u32 steps 1)
+  else do
+    e <- decode-entry blk off scan-end
+    case eq-u32 e.de-ok 0 of
+      True -> sst-lookup-err sst-status-corrupt
+      False ->
+        case gt-u32 e.de-shared prev-lcp of
+          True ->
+            -- Current key shares more than `prev-lcp` with `prev-key < target`,
+            -- so `cur-key[prev-lcp] == prev-key[prev-lcp] < target[prev-lcp]` -> strictly < target!
+            scan-restart-bucket blk e.de-next-off scan-end key-addr key-len prev-lcp (wrapping-add-u32 steps 1)
+          False -> do
+            -- `e.de-shared <= prev-lcp`: bytes `0 .. e.de-shared - 1` match `target`.
+            -- Compare `unshared` directly against `target[e.de-shared .. key-len)`!
+            let rem-key-len = saturating-sub-u32 key-len e.de-shared
+            let rem-key-addr = wrapping-add-i64 key-addr (u32-to-i64 e.de-shared)
+            cl <- cmp-dma-lcp (wrapping-add-i64 blk (u32-to-i64 e.de-key-off)) e.de-unshared rem-key-addr rem-key-len
+            case eq-i32 cl.cl-cmp 0 of
+              True -> entry-to-result blk e
+              False ->
+                case gt-i32 cl.cl-cmp 0 of
+                  True ->
+                    -- Sorted keys exceeded target; definitely absent.
+                    sst-lookup-err sst-status-not-found
+                  False ->
+                    let new-lcp = wrapping-add-u32 e.de-shared cl.cl-lcp in
+                    scan-restart-bucket blk e.de-next-off scan-end key-addr key-len new-lcp (wrapping-add-u32 steps 1)
 
 -- | Point lookup on an already-opened, CRC32C-verified `SstBlockReader`:
 -- O(log R) binary search over restart anchors + scan of at most 16 entries,
@@ -1704,30 +1780,35 @@ sst-block-reader-get-raw: SstBlockReader -> I64 -> U32 -> [MVar] SstLookupResult
 sst-block-reader-get-raw r key-addr key-len =
   if not (sst-block-reader-is-valid r) then sst-lookup-err sst-status-bad-crc
   else if eq-u32 r.reader-entry-count 0 then sst-lookup-err sst-status-not-found
-  else
-    let r0-off = load-restart-off r 0 in
-    let e0 = decode-entry r.reader-block-addr r0-off r.reader-data-end in
-    if na-or (eq-u32 e0.de-ok 0) (ne-u32 e0.de-shared 0) then sst-lookup-err sst-status-corrupt
-    else
-      let cl0 = cmp-dma-lcp (wrapping-add-i64 r.reader-block-addr (u32-to-i64 e0.de-key-off)) e0.de-unshared key-addr key-len in
-      if gt-i32 cl0.cl-cmp 0 then
-        sst-lookup-err sst-status-not-found
-      else if eq-i32 cl0.cl-cmp 0 then
-        entry-to-result r.reader-block-addr e0
-      else
-        let last-r = wrapping-sub-u32 r.reader-num-restarts 1 in
-        let bucket = bsearch-restarts r key-addr key-len 0 last-r in
-        let start-off = load-restart-off r bucket in
-        let next-bucket = wrapping-add-u32 bucket 1 in
-        let scan-end = if lt-u32 next-bucket r.reader-num-restarts then load-restart-off r next-bucket else r.reader-data-end in
-        scan-restart-bucket r.reader-block-addr start-off scan-end key-addr key-len 0 0
+  else do
+    r0-off <- load-restart-off r 0
+    e0 <- decode-entry r.reader-block-addr r0-off r.reader-data-end
+    case na-or (eq-u32 e0.de-ok 0) (ne-u32 e0.de-shared 0) of
+      True -> sst-lookup-err sst-status-corrupt
+      False -> do
+        cl0 <- cmp-dma-lcp (wrapping-add-i64 r.reader-block-addr (u32-to-i64 e0.de-key-off)) e0.de-unshared key-addr key-len
+        case gt-i32 cl0.cl-cmp 0 of
+          True -> sst-lookup-err sst-status-not-found
+          False ->
+            case eq-i32 cl0.cl-cmp 0 of
+              True -> entry-to-result r.reader-block-addr e0
+              False -> do
+                let last-r = wrapping-sub-u32 r.reader-num-restarts 1
+                bucket <- bsearch-restarts r key-addr key-len 0 last-r
+                start-off <- load-restart-off r bucket
+                let next-bucket = wrapping-add-u32 bucket 1
+                scan-end <- case lt-u32 next-bucket r.reader-num-restarts of
+                  True -> load-restart-off r next-bucket
+                  False -> r.reader-data-end
+                scan-restart-bucket r.reader-block-addr start-off scan-end key-addr key-len 0 0
 
 -- | Verify CRC32C on block load and perform an O(log R) binary-search +
 -- <= 16-entry scan lookup for `(key-addr, key-len)` inside a 4 KiB DMA
 -- SSTable block (`#[no-alloc]`).
 #[no-alloc]
 sst-block-get-raw: I64 -> I64 -> U32 -> [MVar] SstLookupResult
-sst-block-get-raw block-addr key-addr key-len =
-  let r = sst-block-open-raw block-addr in
-  if not (sst-block-reader-is-valid r) then sst-lookup-err sst-status-bad-crc
-  else sst-block-reader-get-raw r key-addr key-len
+sst-block-get-raw block-addr key-addr key-len = do
+  r <- sst-block-open-raw block-addr
+  case not (sst-block-reader-is-valid r) of
+    True -> sst-lookup-err sst-status-bad-crc
+    False -> sst-block-reader-get-raw r key-addr key-len

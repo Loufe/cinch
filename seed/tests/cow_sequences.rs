@@ -110,16 +110,16 @@ import data/machine
 import data/option
 
 sum-via-mut: Int -> Int
-sum-via-mut n = run-mut (\u ->
-  let v = vec-new () in
-  let _ = push-loop v 1 n in
-  let _ = vec-reverse v in
+sum-via-mut n = run-mut (\u -> do
+  v <- vec-new ()
+  _ <- push-loop v 1 n
+  _ <- vec-reverse v
   vec-fold (\acc x -> acc + x) 0 v)
 
 push-loop: forall (r: Region). Vec r Int -> Int -> Int -> [Mut r] Unit
 push-loop v i n =
-  if i <= n then
-    let _ = vec-push v i in
+  if i <= n then do
+    _ <- vec-push v i
     push-loop v (i + 1) n
   else ()
 
@@ -131,14 +131,14 @@ main: Int
 main =
   let s = sum-via-mut 10 in
   let b0 = bytes-new 4 in
-  let b1 = bytes-with-mut b0 (\mb ->
-    let u1 = mut-bytes-fill mb (7: U8) in
-    let u2 = mut-bytes-set mb 2 (99: U8) in
+  let b1 = bytes-with-mut b0 (\mb -> do
+    _ <- mut-bytes-fill mb (7: U8)
+    _ <- mut-bytes-set mb 2 (99: U8)
     ()) in
   -- Shared snapshot: b1 stays [7, 7, 99, 7] while b2 becomes [7, 42, 99, 7]
-  let pair = bytes-with-mut-result b1 (\mb ->
-    let prev = mut-bytes-get mb 2 in
-    let u1 = mut-bytes-set mb 1 (42: U8) in
+  let pair = bytes-with-mut-result b1 (\mb -> do
+    prev <- mut-bytes-get mb 2
+    _ <- mut-bytes-set mb 1 (42: U8)
     prev) in
   case pair of
     (b2, prev-opt) ->
@@ -232,9 +232,9 @@ main =
   let doubled = arraylist-map-in-place (\x -> x * 10) evens in
   let ok-bulk = (doubled == ([40, 20]: ArrayList Int)) in
   -- with-mut & with-mut-result
-  let wm = arraylist-with-mut ([10, 20]: ArrayList Int) (\v ->
-    let u1 = vec-push v 30 in
-    let u2 = vec-swap v 0 2 in
+  let wm = arraylist-with-mut ([10, 20]: ArrayList Int) (\v -> do
+    _ <- vec-push v 30
+    _ <- vec-swap v 0 2
     ()) in
   let ok-wm = (wm == ([30, 20, 10]: ArrayList Int)) in
   -- append (<>), pop, insert, remove
@@ -418,9 +418,9 @@ word n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (nat-to-i64 n) els
 mut-loop: forall (r: Region). Nat -> Nat -> Vec r Int -> [Mut r] Unit
 mut-loop k i v =
   if k == 0 then ()
-  else
-    let ni = if i + 17 < 4096 then i + 17 else (i + 17) - 4096 in
-    let _ = vec-set v (word i) (nat-to-int k) in
+  else do
+    let ni = if i + 17 < 4096 then i + 17 else (i + 17) - 4096
+    _ <- vec-set v (word i) (nat-to-int k)
     mut-loop (k - 1) ni v
 
 main: Int
@@ -1021,8 +1021,8 @@ import data/machine
 
 main: Int
 main =
-  let n = run-mut (\u ->
-    let mb = mut-bytes-new 9223372036854775808 in
+  let n = run-mut (\u -> do
+    mb <- mut-bytes-new 9223372036854775808
     mut-bytes-len mb) in
   if eq-u64 n 0 then 1 else 2
 "#,

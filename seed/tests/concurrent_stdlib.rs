@@ -172,8 +172,8 @@ import data/result
 #[diverges]
 worker: OnceCell Nat -> AtomicU64 -> [MVar] Nat
 worker cell calls =
-  once-cell-get-or-init cell (\() ->
-    let _ = atomic-u64-fetch-add calls 1 SeqCst in
+  once-cell-get-or-init cell (\() -> do
+    _ <- atomic-u64-fetch-add calls 1 SeqCst
     42)
 
 #[diverges]
@@ -187,12 +187,13 @@ run-all cell calls = withScope $ \s -> do
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = let cell = once-cell-new () in
-  let calls = atomic-u64-new 0 in
+main = do
+  cell <- once-cell-new
+  calls <- atomic-u64-new 0
   case run-all cell calls of
     Err _ -> 1
-    Ok (r1, r2, r3, r4) ->
-      let count = atomic-u64-load calls SeqCst in
+    Ok (r1, r2, r3, r4) -> do
+      count <- atomic-u64-load calls SeqCst
       if r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42 && count == 1 && once-cell-is-initialized cell then 0 else 2
 "#,
         4,
@@ -213,8 +214,8 @@ import data/option
 insert-range: ConcurrentHashMap Nat Nat -> Nat -> Nat -> [MVar] Nat
 insert-range m cur end =
   if cur >= end then 0
-  else
-    let _ = cmap-insert m cur (cur * 3) in
+  else do
+    _ <- cmap-insert m cur (cur * 3)
     insert-range m (cur + 1) end
 
 #[diverges]
@@ -236,14 +237,15 @@ run-writers m = withScope $ \s -> do
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = let m = cmap-new () in
+main = do
+  m <- cmap-new
   case run-writers m of
     Err _ -> 1
-    Ok _ ->
-      let sz = cmap-size m in
-      let ok = verify-range m 0 200 in
-      let removed = cmap-remove m 42 in
-      let sz2 = cmap-size m in
+    Ok _ -> do
+      sz <- cmap-size m
+      ok <- verify-range m 0 200
+      removed <- cmap-remove m 42
+      sz2 <- cmap-size m
       case removed of
         Some 126 -> if sz == 200 && ok && sz2 == 199 then 0 else 2
         _ -> 3
@@ -264,9 +266,9 @@ import data/option
 
 #[diverges]
 intern-many: ConcurrentInterner String -> [MVar] (Nat, Nat)
-intern-many it =
-  let id1 = interner-intern it "Cinch.Core.Syntax" in
-  let id2 = interner-intern it "Cinch.Infer.Expr" in
+intern-many it = do
+  id1 <- interner-intern it "Cinch.Core.Syntax"
+  id2 <- interner-intern it "Cinch.Infer.Expr"
   (id1, id2)
 
 #[diverges]
@@ -280,7 +282,8 @@ run-all it = withScope $ \s -> do
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = let it = interner-new () in
+main = do
+  it <- interner-new
   case run-all it of
     Err _ -> 1
     Ok ((a1, a2), (b1, b2), (c1, c2), (d1, d2)) ->
@@ -320,20 +323,21 @@ transfer m src-key dst-key amt =
 run-pair: forall r. TMap String Nat -> [Async r, Cancel r, STM] Result LoadError (Nat, Nat)
 run-pair m = withScope $ \s -> do
   waiter <- spawn s (\() -> Ok (atomically (tmap-await-key m "bob")))
-  sender <- spawn s (\() ->
-    let _ = atomically (transfer m "alice" "bob" 40) in
+  sender <- spawn s (\() -> do
+    atomically (transfer m "alice" "bob" 40)
     Ok 1)
   joinAllOrCancel s waiter sender
 
 #[diverges]
 main: [Async r, Cancel r, STM] Int
-main = let m = tmap-new-io () in
-  let _ = atomically (tmap-insert m "alice" 100) in
+main = do
+  m <- tmap-new-io
+  atomically (tmap-insert m "alice" 100)
   case run-pair m of
     Err _ -> 1
-    Ok (bob-val, _) ->
-      let alice-val = atomically (tmap-lookup m "alice") in
-      let sz = atomically (tmap-size m) in
+    Ok (bob-val, _) -> do
+      alice-val <- atomically (tmap-lookup m "alice")
+      sz <- atomically (tmap-size m)
       case alice-val of
         Some 60 -> if bob-val == 40 && sz == 2 then 0 else 2
         _ -> 3
@@ -352,14 +356,14 @@ import data/option
 
 #[diverges]
 main: [MVar] Int
-main =
-  let cache = lru-new 2 in
-  let _ = lru-insert cache "a" 1 in
-  let _ = lru-insert cache "b" 2 in
+main = do
+  cache <- lru-new 2
+  lru-insert cache "a" 1
+  lru-insert cache "b" 2
   -- Touch "a" so "b" becomes least-recently-used.
-  let hit-a = lru-get cache "a" in
-  let _ = lru-insert cache "c" 3 in
-  let sz = lru-size cache in
+  hit-a <- lru-get cache "a"
+  lru-insert cache "c" 3
+  sz <- lru-size cache
   case (hit-a, lru-get cache "a", lru-get cache "b", lru-get cache "c") of
     (Some 1, Some 1, None, Some 3) -> if sz == 2 then 0 else 2
     _ -> 3
@@ -383,8 +387,8 @@ import data/result
 mk-tasks: TMap Nat Nat -> Nat -> Nat -> List ( [STM] Result LoadError Nat)
 mk-tasks tbl cur end =
   if cur >= end then Nil
-  else Cons (\() ->
-    let _ = atomically (tmap-insert tbl cur (cur * 2)) in
+  else Cons (\() -> do
+    _ <- atomically (tmap-insert tbl cur (cur * 2))
     Ok (cur * 2)) (mk-tasks tbl (cur + 1) end)
 
 check-doubled: Nat -> List Nat -> Bool
@@ -398,11 +402,12 @@ run-par tbl = par-map-scope (mk-tasks tbl 0 32)
 
 #[diverges]
 main: [Async r, Cancel r, STM] Int
-main = let tbl = tmap-new-io () in
+main = do
+  tbl <- tmap-new-io
   case run-par tbl of
     Err _ -> 1
-    Ok ys ->
-      let sz = atomically (tmap-size tbl) in
+    Ok ys -> do
+      sz <- atomically (tmap-size tbl)
       if sz == 32 && check-doubled 0 ys then 0 else 2
 "#,
         4,
@@ -421,23 +426,24 @@ import data/result
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = let counter = atomic-new (0: U64) in
-  let flag = atomic-new False in
-  let signed = atomic-new (10: I64) in
+main = do
+  counter <- atomic-new (0: U64)
+  flag <- atomic-new False
+  signed <- atomic-new (10: I64)
   case par-both-scope
-    (\() ->
-      let _ = atomic-fetch-add counter (5: U64) SeqCst in
-      let _ = atomic-update signed (\x -> wrapping-add-i64 x (7: I64)) in
+    (\() -> do
+      _ <- atomic-fetch-add counter (5: U64) SeqCst
+      atomic-update signed (\x -> wrapping-add-i64 x (7: I64))
       Ok (atomic-fetch-or flag True SeqCst))
-    (\() ->
-      let _ = atomic-fetch-add counter (3: U64) SeqCst in
-      let _ = atomic-update signed (\x -> wrapping-add-i64 x (3: I64)) in
+    (\() -> do
+      _ <- atomic-fetch-add counter (3: U64) SeqCst
+      atomic-update signed (\x -> wrapping-add-i64 x (3: I64))
       Ok (atomic-load flag SeqCst)) of
     Err _ -> 1
-    Ok _ ->
-      let c = atomic-load counter SeqCst in
-      let s = atomic-load signed SeqCst in
-      let f = atomic-load flag SeqCst in
+    Ok _ -> do
+      c <- atomic-load counter SeqCst
+      s <- atomic-load signed SeqCst
+      f <- atomic-load flag SeqCst
       if c == (8: U64) && s == (20: I64) && f then 0 else 2
 "#,
         4,
@@ -461,8 +467,9 @@ import effect/det
 
 #[diverges]
 main: [Async r, Cancel r, MVar] Int
-main = -- 1. Promise: fulfill + await + idempotent fulfill + DetConflict refusal
-  let p = promise-new () in
+main = do
+  -- 1. Promise: fulfill + await + idempotent fulfill + DetConflict refusal
+  p <- promise-new
   case det-par-both
     (\() ->
       case promise-fulfill p 77 of
@@ -474,20 +481,20 @@ main = -- 1. Promise: fulfill + await + idempotent fulfill + DetConflict refusal
       if got /= 77 then 2
       else case promise-fulfill p 99 of
         Ok _ -> 3
-        Err (DetConflict _) ->
+        Err (DetConflict _) -> do
           -- 2. MemoMap: concurrent deduplicated compute
-          let mm = memo-map-new () in
+          mm <- memo-map-new
           case det-par-both
             (\() -> Ok (memo-map-get-or-compute mm "k" (\() -> 123)))
             (\() -> Ok (memo-map-get-or-compute mm "k" (\() -> 123))) of
             Err _ -> 4
             Ok (v1, v2) ->
               if v1 /= 123 || v2 /= 123 || memo-map-size mm /= 1 then 5
-              else
+              else do
                 -- 3. GrowMap + GrowSet + GrowCounter + FreezeConflict refusal
-                let gm = grow-map-new () in
-                let gs = grow-set-new () in
-                let gc = grow-counter-new () in
+                gm <- grow-map-new
+                gs <- grow-set-new
+                gc <- grow-counter-new
                 case det-par-both
                   (\() ->
                     case grow-map-insert gm "a" 1 of
@@ -502,22 +509,22 @@ main = -- 1. Promise: fulfill + await + idempotent fulfill + DetConflict refusal
                         Err e -> Err e
                         Ok _ -> grow-counter-add gc (15: U64)) of
                   Err _ -> 6
-                  Ok _ ->
-                    let _ = grow-counter-await-at-least gc (25: U64) in
-                    let total = grow-counter-freeze gc in
-                    let _ = grow-map-freeze gm in
-                    let _ = grow-set-freeze gs in
+                  Ok _ -> do
+                    grow-counter-await-at-least gc (25: U64)
+                    total <- grow-counter-freeze gc
+                    _ <- grow-map-freeze gm
+                    _ <- grow-set-freeze gs
                     case grow-counter-add gc (1: U64) of
                       Ok _ -> 7
-                      Err (DetFreezeConflict _) ->
+                      Err (DetFreezeConflict _) -> do
                         -- 4. LatticeCell over Any semilattice
-                        let lc = lattice-new () in
+                        lc <- lattice-new
                         case det-par-both
                           (\() -> lattice-put lc (Any False))
                           (\() -> lattice-put lc (Any True)) of
                           Err _ -> 8
-                          Ok _ ->
-                            let res = lattice-freeze lc in
+                          Ok _ -> do
+                            res <- lattice-freeze lc
                             if total == (25: U64) && grow-map-size gm == 2 && grow-set-size gs == 2 && res == Any True then 0 else 9
                       Err _ -> 10
         Err _ -> 11

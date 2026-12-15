@@ -112,6 +112,7 @@ copy-chunk-list out pos chunks = case chunks of
       None -> ()
 
 -- | Limit every positive read on the wrapped reader to at most one byte.
+#[diverges]
 one-byte-reader: forall r. ByteReader r -> ByteReader r
 one-byte-reader source = stream-reader (\n -> one-byte-step source n)
 
@@ -124,6 +125,7 @@ one-byte-step source n =
     (res, next) -> (res, one-byte-reader next)
 
 -- | Limit every positive read to half the requested length, rounding up so at least one byte is requested.
+#[diverges]
 half-reader: forall r. ByteReader r -> ByteReader r
 half-reader source = stream-reader (\n -> half-step source n)
 
@@ -148,6 +150,7 @@ data-err-state source unread pending eof =
   stream-reader (\n -> data-err-step source unread pending eof n)
 
 -- | Probe the underlying source once when the unread buffer has been drained so EOF or errors surface early.
+#[diverges]
 data-err-probe: forall r. ByteReader r -> Bytes -> [IO r] (Result StreamError Bytes, ByteReader r)
 data-err-probe source chunk =
   case stream-read source 1024 of
@@ -157,6 +160,7 @@ data-err-probe source chunk =
       else (Ok chunk, data-err-state next ahead None False)
 
 -- | Serve up to n bytes from buffered lookahead data, probing ahead when emptied.
+#[diverges]
 data-err-serve: forall r. ByteReader r -> Bytes -> Option StreamError -> Bool -> U64 -> [IO r] (Result StreamError Bytes, ByteReader r)
 data-err-serve source buf pending eof n =
   let avail = bytes-len-u64 buf in
@@ -172,6 +176,7 @@ data-err-serve source buf pending eof n =
       None -> data-err-probe source buf
 
 -- | Advance the lookahead reader state for one requested byte count.
+#[diverges]
 data-err-step: forall r. ByteReader r -> Bytes -> Option StreamError -> Bool -> U64 -> [IO r] (Result StreamError Bytes, ByteReader r)
 data-err-step source unread pending eof n =
   if eq-u64 n 0 then (Ok (bytes-new 0), data-err-state source unread pending eof)
@@ -194,6 +199,7 @@ timeout-reader: forall r. ByteReader r -> ByteReader r
 timeout-reader source = timeout-state source 0
 
 -- | Track how many positive reads have occurred on a timeout-reader.
+#[diverges]
 timeout-state: forall r. ByteReader r -> U64 -> ByteReader r
 timeout-state source count = stream-reader (\n -> timeout-step source count n)
 
@@ -208,6 +214,7 @@ timeout-step source count n =
       (res, next) -> (res, timeout-state next (if eq-u64 count 0 then 1 else 2))
 
 -- | Return the supplied stream error on every positive read without producing bytes.
+#[diverges]
 err-reader: forall r. StreamError -> ByteReader r
 err-reader err = stream-reader (\n -> err-step err n)
 
@@ -219,6 +226,7 @@ err-step err n =
   else (Err err, err-reader err)
 
 -- | Forward at most limit bytes to the underlying writer, then silently accept subsequent writes.
+#[diverges]
 truncate-writer: forall r. ByteWriter r -> U64 -> ByteWriter r
 truncate-writer sink limit = stream-writer (\chunk -> truncate-step sink limit chunk)
 
@@ -244,17 +252,19 @@ read-logger: forall r. String -> (String -> Bytes -> [IO r] Unit) -> ByteReader 
 read-logger prefix logger source = stream-reader (\n -> read-logger-step prefix logger source n)
 
 -- | Delegate a read and notify the logger before returning the result and advanced reader.
+#[diverges]
 read-logger-step: forall r. String -> (String -> Bytes -> [IO r] Unit) -> ByteReader r -> U64 -> [IO r] (Result StreamError Bytes, ByteReader r)
 read-logger-step prefix logger source n =
   case stream-read source n of
-    (Err e, next) ->
-      let logged = logger prefix (bytes-new 0) in
+    (Err e, next) -> do
+      _ <- logger prefix (bytes-new 0)
       (Err e, read-logger prefix logger next)
-    (Ok got, next) ->
-      let logged = logger prefix got in
+    (Ok got, next) -> do
+      _ <- logger prefix got
       (Ok got, read-logger prefix logger next)
 
 -- | Wrap a writer and invoke the supplied effectful logger with prefix and accepted bytes on every write.
+#[diverges]
 write-logger: forall r. String -> (String -> Bytes -> [IO r] Unit) -> ByteWriter r -> ByteWriter r
 write-logger prefix logger sink = stream-writer (\chunk -> write-logger-step prefix logger sink chunk)
 
@@ -263,12 +273,12 @@ write-logger prefix logger sink = stream-writer (\chunk -> write-logger-step pre
 write-logger-step: forall r. String -> (String -> Bytes -> [IO r] Unit) -> ByteWriter r -> Bytes -> [IO r] (Result StreamError U64, ByteWriter r)
 write-logger-step prefix logger sink chunk =
   case stream-write sink chunk of
-    (Err e, next) ->
-      let logged = logger prefix (bytes-new 0) in
+    (Err e, next) -> do
+      _ <- logger prefix (bytes-new 0)
       (Err e, write-logger prefix logger next)
-    (Ok wrote, next) ->
-      let accepted = slice-bytes chunk 0 wrote in
-      let logged = logger prefix accepted in
+    (Ok wrote, next) -> do
+      let accepted = slice-bytes chunk 0 wrote
+      _ <- logger prefix accepted
       (Ok wrote, write-logger prefix logger next)
 
 -- | Verify that a reader yields the expected bytes across zero-length reads, small reads, varied chunk sizes, and repeated EOF reads.
@@ -295,6 +305,7 @@ test-chunk-size step =
   else 1024
 
 -- | Drain the reader using varied chunk sizes, checking an interleaved zero-length read and final content match.
+#[diverges]
 test-reader-loop: forall r. ByteReader r -> Bytes -> U64 -> List Bytes -> U64 -> [IO r] Result IoTestError Unit
 test-reader-loop source expected total acc step =
   if eq-u64 step 2 then

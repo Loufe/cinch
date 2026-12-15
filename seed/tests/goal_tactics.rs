@@ -66,7 +66,9 @@ fn native_macro_contracts_preserve_goals_scope_and_checked_evidence() {
     refuses(&format!(r#"{macros}
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m < 5) of
-    Yes bound -> let unit = refSet m 9 in Some (Fin (copyOut m) (relay!(attempt!())))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (relay!(attempt!())))
     No _ -> None
 "#), "stale evidence");
     refuses(r#"
@@ -180,7 +182,9 @@ fn both_strategies_record_mutable_evidence_dependencies() {
         let body = format!(r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide ({fact}) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (Proof.search "{plan}"))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (Proof.search "{plan}"))
     No _ -> None
 "#);
         refuses(&body, "stale evidence");
@@ -279,7 +283,9 @@ fn expanded_tactics_refl_decide_omega_simp_grind_and_proof_combinators() {
         refuses(&format!(r#"
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (Proof.search "{plan}"))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (Proof.search "{plan}"))
     No _ -> None
 "#), "stale evidence");
     }
@@ -445,7 +451,9 @@ fn by_tactic_syntax_and_pluggable_macro_tactics() {
 
   unsafe: forall region. Mut region Nat -> Option (Fin 5)
   unsafe m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by my-bound))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by my-bound))
     No _ -> None
 "#, "stale evidence");
 

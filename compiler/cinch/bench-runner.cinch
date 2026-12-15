@@ -779,16 +779,16 @@ outcomes-baseline-json os = case os of
   Cons o rest -> JArr (outcome-baseline-json o) (outcomes-baseline-json rest)
 
 save-baseline-file: forall r. BenchCliConfig -> String -> List BenchOutcome -> [IO r] Result String Unit
-save-baseline-file cfg name outcomes =
-  let dir = cfg.baseline-dir in
-  let _ = bench-fs-mkdir (string-to-bytes dir) True in
-  let path = baseline-file-path cfg name in
+save-baseline-file cfg name outcomes = do
+  let dir = cfg.baseline-dir
+  _ <- bench-fs-mkdir (string-to-bytes dir) True
+  let path = baseline-file-path cfg name
   let doc = JObj "schema" (JNum 1)
             (JObj "baseline" (JStr name)
-            (JObj "benchmarks" (outcomes-baseline-json outcomes) JObjEnd)) in
+            (JObj "benchmarks" (outcomes-baseline-json outcomes) JObjEnd))
   let payload = case string-from-bytes (canonical-bytes doc) of
         Some s -> string-to-bytes (s <> "\n")
-        None -> canonical-bytes doc in
+        None -> canonical-bytes doc
   case fs-write (path-from-string path) payload of
     Ok _ -> Ok ()
     Err _ -> Err ("could not write baseline file: " <> path)
@@ -1200,28 +1200,28 @@ run-benches-seq: forall r. Path -> BenchCliConfig -> Option (HashMap String (Lis
   -> [IO r] (List BenchEntryResult, Nat)
 run-benches-seq exe-path cfg base-opt remaining acc errors = case remaining of
   Nil -> (acc, errors)
-  Cons b rest ->
-    let show-progress = case cfg.format of BenchFormatHuman -> True; other -> False in
-    let _ = if show-progress then
-              case ioWrite (string-to-bytes ("Benchmarking " <> b.display-name <> "...\n")) of _ -> ()
-            else () in
+  Cons b rest -> do
+    let show-progress = case cfg.format of BenchFormatHuman -> True; other -> False
+    if show-progress then
+      case ioWrite (string-to-bytes ("Benchmarking " <> b.display-name <> "...\n")) of _ -> ()
+      else ()
     case execute-one-bench exe-path cfg b of
-      Err msg ->
-        let _ = case ioWrite (string-to-bytes ("  ERROR: " <> msg <> "\n")) of _ -> () in
+      Err msg -> do
+        _ <- ioWrite (string-to-bytes ("  ERROR: " <> msg <> "\n"))
         run-benches-seq exe-path cfg base-opt rest acc (errors + 1)
-      Ok outcomes ->
-        let paired = attach-comparisons cfg base-opt outcomes in
-        let _ = if show-progress then emit-human-results cfg.color paired else () in
+      Ok outcomes -> do
+        let paired = attach-comparisons cfg base-opt outcomes
+        if show-progress then emit-human-results cfg.color paired else ()
         run-benches-seq exe-path cfg base-opt rest (acc <> paired) errors
 
 write-optional-reports: forall r. BenchCliConfig -> Nat -> Nat -> Nat -> Nat -> Nat -> List BenchEntryResult -> [IO r] Unit
-write-optional-reports cfg compile-ms total-ms imp reg skip results =
-  let _ = case cfg.json-report of
-        None -> ()
-        Some p -> case fs-write (path-from-string p) (string-to-bytes (render-json-report compile-ms total-ms imp reg skip results)) of _ -> () in
-  let _ = case cfg.csv-report of
-        None -> ()
-        Some p -> case fs-write (path-from-string p) (string-to-bytes (render-csv-report results)) of _ -> () in
+write-optional-reports cfg compile-ms total-ms imp reg skip results = do
+  case cfg.json-report of
+    None -> ()
+    Some p -> case fs-write (path-from-string p) (string-to-bytes (render-json-report compile-ms total-ms imp reg skip results)) of _ -> ()
+  case cfg.csv-report of
+    None -> ()
+    Some p -> case fs-write (path-from-string p) (string-to-bytes (render-csv-report results)) of _ -> ()
   case cfg.html-report of
     None -> ()
     Some p -> case fs-write (path-from-string p) (string-to-bytes (render-html-report compile-ms total-ms results)) of _ -> ()
@@ -1230,62 +1230,64 @@ run-benchmark-suite: forall r. BenchCliConfig -> String -> Nat -> List Discovere
 run-benchmark-suite cfg executable compile-ms all-benches =
   case parse-all-filter-exprs cfg.filter-exprs Nil of
     Err msg -> case ioWrite (string-to-bytes ("cinch bench: filter error: " <> msg <> "\n")) of _ -> 2
-    Ok exprs ->
-      let selected = filter-discovered-benches cfg exprs all-benches in
-      let (runnable, skipped) = partition-runnable cfg.run-ignored selected in
-      let base-res = case cfg.baseline of
-            None -> Ok None
-            Some bname -> case load-baseline-file cfg bname of
-              Err msg -> Err msg
-              Ok bmap -> Ok (Some bmap) in
-      case base-res of
-        Err msg -> case ioWrite (string-to-bytes ("cinch bench: " <> msg <> "\n")) of _ -> 2
-        Ok base-opt ->
-          let col = cfg.color in
-          let _ = case cfg.format of
+    Ok exprs -> do
+      let selected = filter-discovered-benches cfg exprs all-benches
+      case partition-runnable cfg.run-ignored selected of
+        (runnable, skipped) -> do
+          base-res <- case cfg.baseline of
+                None -> Ok None
+                Some bname -> case load-baseline-file cfg bname of
+                  Err msg -> Err msg
+                  Ok bmap -> Ok (Some bmap)
+          case base-res of
+            Err msg -> case ioWrite (string-to-bytes ("cinch bench: " <> msg <> "\n")) of _ -> 2
+            Ok base-opt -> do
+              let col = cfg.color
+              case cfg.format of
                 BenchFormatHuman ->
                   let hdr = ansi-wrap col "1;34" "    Running" <> " " <> nat-to-string (list-length runnable) <> " benchmark(s) (compiled in " <> nat-to-string compile-ms <> " ms, -O" <> nat-to-string cfg.opt-level <> ")\n\n" in
                   case ioWrite (string-to-bytes hdr) of _ -> ()
-                other -> () in
-          let prog = path-from-string executable
-              exe-path = if path-is-absolute prog then prog else path-from-string ("./" <> executable)
-              t0 = clock-monotonic-ns
-          in case run-benches-seq exe-path cfg base-opt runnable Nil 0 of
-            (results, errors) ->
-              let t1 = clock-monotonic-ns in
-              let total-ms = case checked-nat-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
-              let (imp, reg) = count-cmp-changes results (0, 0) in
-              let skip-n = list-length skipped in
-              let _ = write-optional-reports cfg compile-ms total-ms imp reg skip-n results in
-              let save-err = case cfg.save-baseline of
-                    None -> None
-                    Some sname -> case save-baseline-file cfg sname (map entry-outcome results) of
-                      Ok _ -> None
-                      Err msg -> Some msg in
-              let _ = case save-err of
-                    Some msg -> case ioWrite (string-to-bytes ("cinch bench: warning: " <> msg <> "\n")) of _ -> ()
-                    None -> () in
-              let _ = case cfg.format of
-                    BenchFormatJson ->
-                      case ioWrite (string-to-bytes (render-json-report compile-ms total-ms imp reg skip-n results)) of _ -> ()
-                    BenchFormatCsv ->
-                      case ioWrite (string-to-bytes (render-csv-report results)) of _ -> ()
-                    BenchFormatHuman ->
-                      let saved-note = case cfg.save-baseline of
-                            Some sname -> " (saved baseline `" <> sname <> "`)"
-                            None -> "" in
-                      let cmp-note = case cfg.baseline of
-                            Some bname -> ", " <> nat-to-string imp <> " improved, " <> nat-to-string reg <> " regressed vs `" <> bname <> "`"
-                            None -> "" in
-                      let skip-note = if skip-n > 0 then ", " <> nat-to-string skip-n <> " skipped" else "" in
-                      let err-note = if errors > 0 then ", " <> nat-to-string errors <> " failed" else "" in
-                      let summary =
-                            "------------\n"
-                            <> ansi-wrap col (if errors == 0 && (not cfg.fail-on-regression || reg == 0) then "1;32" else "1;31") "     Summary"
-                            <> " [" <> nat-to-string total-ms <> " ms] "
-                            <> nat-to-string (list-length results) <> " benchmarks measured"
-                            <> cmp-note <> skip-note <> err-note <> saved-note <> "\n" in
-                      case ioWrite (string-to-bytes summary) of _ -> () in
-              if errors > 0 then 1
-              else if cfg.fail-on-regression && reg > 0 then 3
-              else 0
+                other -> ()
+              let prog = path-from-string executable
+              let exe-path = if path-is-absolute prog then prog else path-from-string ("./" <> executable)
+              t0 <- clock-monotonic-ns
+              case run-benches-seq exe-path cfg base-opt runnable Nil 0 of
+                (results, errors) -> do
+                  t1 <- clock-monotonic-ns
+                  let total-ms = case checked-nat-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0
+                  case count-cmp-changes results (0, 0) of
+                    (imp, reg) -> do
+                      let skip-n = list-length skipped
+                      write-optional-reports cfg compile-ms total-ms imp reg skip-n results
+                      save-err <- case cfg.save-baseline of
+                            None -> None
+                            Some sname -> case save-baseline-file cfg sname (map entry-outcome results) of
+                              Ok _ -> None
+                              Err msg -> Some msg
+                      case save-err of
+                        Some msg -> case ioWrite (string-to-bytes ("cinch bench: warning: " <> msg <> "\n")) of _ -> ()
+                        None -> ()
+                      case cfg.format of
+                        BenchFormatJson ->
+                          case ioWrite (string-to-bytes (render-json-report compile-ms total-ms imp reg skip-n results)) of _ -> ()
+                        BenchFormatCsv ->
+                          case ioWrite (string-to-bytes (render-csv-report results)) of _ -> ()
+                        BenchFormatHuman ->
+                          let saved-note = case cfg.save-baseline of
+                                Some sname -> " (saved baseline `" <> sname <> "`)"
+                                None -> ""
+                              cmp-note = case cfg.baseline of
+                                Some bname -> ", " <> nat-to-string imp <> " improved, " <> nat-to-string reg <> " regressed vs `" <> bname <> "`"
+                                None -> ""
+                              skip-note = if skip-n > 0 then ", " <> nat-to-string skip-n <> " skipped" else ""
+                              err-note = if errors > 0 then ", " <> nat-to-string errors <> " failed" else ""
+                              summary =
+                                "------------\n"
+                                <> ansi-wrap col (if errors == 0 && (not cfg.fail-on-regression || reg == 0) then "1;32" else "1;31") "     Summary"
+                                <> " [" <> nat-to-string total-ms <> " ms] "
+                                <> nat-to-string (list-length results) <> " benchmarks measured"
+                                <> cmp-note <> skip-note <> err-note <> saved-note <> "\n"
+                          in case ioWrite (string-to-bytes summary) of _ -> ()
+                      if errors > 0 then 1
+                        else if cfg.fail-on-regression && reg > 0 then 3
+                        else 0

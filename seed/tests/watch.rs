@@ -168,9 +168,9 @@ hold-bytes b res =
   res
 
 println: String -> [Global, IO] Unit
-println s =
-  let bs = string-to-bytes (s <> "\n") in
-  let _ = hold-bytes bs (raw-c-write 1 (bytes-data bs) (bytes-len-i64 bs)) in
+println s = do
+  let bs = string-to-bytes (s <> "\n")
+  _ <- hold-bytes bs (raw-c-write 1 (bytes-data bs) (bytes-len-i64 bs))
   ()
 
 main: [Global, IO, IO r] Int
@@ -184,31 +184,31 @@ main =
         , load-project-config = True
         }} in
   case watch-open root-dir cfg of
-    Err e ->
-      let _ = println ("open failed: " <> watch-error-message e) in
+    Err e -> do
+      _ <- println ("open failed: " <> watch-error-message e)
       1
     Ok w ->
       case watch-clock w of
-        Err e ->
-          let _ = watch-close w in
+        Err e -> do
+          _ <- watch-close w
           2
-        Ok c0 ->
-          let _ = println ("clock0=" <> watch-clock-text c0) in
-          let _ = (ignore (fs-write (path-from-string (root-dir <> "/Live.cinch")) (string-to-bytes "module Live where\n"))) in
+        Ok c0 -> do
+          _ <- println ("clock0=" <> watch-clock-text c0)
+          _ <- ignore (fs-write (path-from-string (root-dir <> "/Live.cinch")) (string-to-bytes "module Live where\n"))
           case watch-sync w 2000 of
-            Err e ->
-              let _ = watch-close w in
+            Err e -> do
+              _ <- watch-close w
               3
-            Ok c1 ->
-              let _ = println ("clock1=" <> watch-clock-text c1) in
+            Ok c1 -> do
+              _ <- println ("clock1=" <> watch-clock-text c1)
               case watch-query-since w c0 (watch-filter-suffix "cinch") of
-                Err e ->
-                  let _ = watch-close w in
+                Err e -> do
+                  _ <- watch-close w
                   4
-                Ok batch ->
-                  let js = watch-batch-json batch in
-                  let _ = println ("batch=" <> js) in
-                  let _ = watch-close w in
+                Ok batch -> do
+                  let js = watch-batch-json batch
+                  _ <- println ("batch=" <> js)
+                  _ <- watch-close w
                   case string-index-of "Live.cinch" js of
                     Some _ -> 0
                     None -> 5

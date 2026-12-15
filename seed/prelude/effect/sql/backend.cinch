@@ -13,7 +13,7 @@ import category/monad (Monad, (>>=))
 import data/bool
 import data/bytes
 import data/bytes-builder
-import data/list
+import data/list hiding (foldl)
 import data/machine
 import data/nat
 import data/option hiding (or-else)
@@ -520,8 +520,8 @@ pool-stats:
   forall d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
   Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   [STM] PoolStats
-pool-stats pool =
-  let st = tvar-read-io pool.state in
+pool-stats pool = do
+  st <- tvar-read-io pool.state
   PoolStats {
     max-open = st.max-open,
     open-count = st.open-count,
@@ -554,8 +554,8 @@ close-prepared-list:
   [IO r, STM] Unit
 close-prepared-list ops conn ps = case ps of
   Nil -> ()
-  Cons p rest ->
-    let _ = ignore (ops.close-prepared conn p) in
+  Cons p rest -> do
+    _ <- ignore (ops.close-prepared conn p)
     close-prepared-list ops conn rest
 
 -- | Close a physical pooled slot and all its cached prepared statements.
@@ -565,13 +565,14 @@ destroy-slot:
   BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   PooledSlot conn stmt_key prepared cancel_tok ->
   [IO r, STM] Unit
-destroy-slot ops slot =
-  let
-    (stmts, empty-c) = drain-cache 0 (tvar-read-io slot.stmt-cache)
-    _ = atomically (tvar-write slot.stmt-cache empty-c)
-    _ = close-prepared-list ops slot.conn stmts
-    _ = ignore (ops.close-conn slot.conn)
-  in ()
+destroy-slot ops slot = do
+  cur-c <- tvar-read-io slot.stmt-cache
+  case drain-cache 0 cur-c of
+    (stmts, empty-c) -> do
+      _ <- atomically (tvar-write slot.stmt-cache empty-c)
+      _ <- close-prepared-list ops slot.conn stmts
+      _ <- ignore (ops.close-conn slot.conn)
+      ()
 
 -- | Close a list of pooled slots sequentially.
 #[diverges]
@@ -582,8 +583,8 @@ destroy-slots:
   [IO r, STM] Unit
 destroy-slots ops slots = case slots of
   Nil -> ()
-  Cons s rest ->
-    let _ = destroy-slot ops s in
+  Cons s rest -> do
+    _ <- destroy-slot ops s
     destroy-slots ops rest
 
 -- | Count list items as `U64` via `data/list.foldl`.
@@ -606,8 +607,8 @@ set-max-open:
   Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   U64 ->
   [IO r, STM] Unit
-set-max-open pool n =
-  let evicted = atomically $ stm-bind (tvar-read pool.state) (\st ->
+set-max-open pool n = do
+  evicted <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     let new-mi = if n > 0 && st.max-idle > n then n else st.max-idle in
     stm-bind (tvar-read pool.idle-slots) (\slots ->
       let
@@ -623,7 +624,7 @@ set-max-open pool n =
         }
       in stm-then
         (tvar-write pool.idle-slots keep)
-        (stm-then (tvar-write pool.state next-st) (stm-pure drop-slots)))) in
+        (stm-then (tvar-write pool.state next-st) (stm-pure drop-slots))))
   destroy-slots pool.ops evicted
 
 -- | Update `max-idle` limit on `pool`, evicting surplus idle connections immediately.
@@ -633,8 +634,8 @@ set-max-idle:
   Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   U64 ->
   [IO r, STM] Unit
-set-max-idle pool n =
-  let evicted = atomically $ stm-bind (tvar-read pool.state) (\st ->
+set-max-idle pool n = do
+  evicted <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     let new-mi = if st.max-open > 0 && n > st.max-open then st.max-open else n in
     stm-bind (tvar-read pool.idle-slots) (\slots ->
       let
@@ -649,7 +650,7 @@ set-max-idle pool n =
         }
       in stm-then
         (tvar-write pool.idle-slots keep)
-        (stm-then (tvar-write pool.state next-st) (stm-pure drop-slots)))) in
+        (stm-then (tvar-write pool.state next-st) (stm-pure drop-slots))))
   destroy-slots pool.ops evicted
 
 -- | Mark `pool` closed and destroy all currently idle connections.
@@ -658,8 +659,8 @@ close-pool:
   forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
   Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   [IO r, STM] Unit
-close-pool pool =
-  let drained = atomically $ stm-bind (tvar-read pool.state) (\st ->
+close-pool pool = do
+  drained <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     stm-bind (tvar-read pool.idle-slots) (\slots ->
       let
         n = count-u64 slots
@@ -671,7 +672,7 @@ close-pool pool =
         }
       in stm-then
         (tvar-write pool.idle-slots Nil)
-        (stm-then (tvar-write pool.state next-st) (stm-pure slots)))) in
+        (stm-then (tvar-write pool.state next-st) (stm-pure slots))))
   destroy-slots pool.ops drained
 
 -- | Internal STM acquisition outcome for `Pool`.
@@ -722,39 +723,40 @@ acquire-slot:
   forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
   Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   [IO r, STM] Result (BackendError srv_err) (PooledSlot conn stmt_key prepared cancel_tok)
-acquire-slot pool =
-  let
-    first = atomically (stm-acquire-step pool.state pool.idle-slots False)
-    outcome = case first of
-      AcqWait -> atomically (stm-acquire-step pool.state pool.idle-slots True)
-      other -> other
-  in case outcome of
+acquire-slot pool = do
+  first <- atomically (stm-acquire-step pool.state pool.idle-slots False)
+  outcome <- case first of
+    AcqWait -> atomically (stm-acquire-step pool.state pool.idle-slots True)
+    other -> other
+  case outcome of
     AcqClosed -> Err PoolClosed
     AcqWait -> Err PoolClosed
-    AcqReused slot cur-ep ->
-      let cache = tvar-read-io slot.stmt-cache in
-      if cache.epoch /= cur-ep then
-        let
-          (stale, fresh-c) = drain-cache cur-ep cache
-          _ = atomically (tvar-write slot.stmt-cache fresh-c)
-          _ = close-prepared-list pool.ops slot.conn stale
-        in Ok slot
-      else Ok slot
+    AcqReused slot cur-ep -> do
+      cache <- tvar-read-io slot.stmt-cache
+      case cache.epoch /= cur-ep of
+        True ->
+          case drain-cache cur-ep cache of
+            (stale, fresh-c) -> do
+              _ <- atomically (tvar-write slot.stmt-cache fresh-c)
+              _ <- close-prepared-list pool.ops slot.conn stale
+              Ok slot
+        False -> Ok slot
     AcqOpenNew sc cur-ep sid ->
       case pool.ops.connect pool.config of
-        Ok (conn, ctok) ->
+        Ok (conn, ctok) -> do
+          sc-var <- tvar-new-io (new-cache sc cur-ep)
           Ok (PooledSlot {
             conn = conn,
             cancel-token = ctok,
-            stmt-cache = tvar-new-io (new-cache sc cur-ep),
+            stmt-cache = sc-var,
             slot-id = sid,
           })
-        Err e ->
-          let _ = atomically $ tvar-modify pool.state (\st -> PoolState {
+        Err e -> do
+          _ <- atomically $ tvar-modify pool.state (\st -> PoolState {
             ..st,
             open-count = saturating-sub-u64 st.open-count 1,
             in-use = saturating-sub-u64 st.in-use 1,
-          }) in
+          })
           Err e
 
 -- | Release a checked-out slot strictly obeying `Kernel.decide-checkin`:
@@ -766,31 +768,30 @@ release-slot:
   PooledSlot conn stmt_key prepared cancel_tok ->
   Bool ->
   [IO r, STM] Unit
-release-slot pool slot force-drop =
-  let
-    ops = pool.ops
-    is-broken = if force-drop then True else ops.conn-is-broken slot.conn
-    tx-ph = if is-broken then kernel/Idle else ops.conn-tx-phase slot.conn
-    is-dirty = if is-broken then False else ops.conn-session-dirty slot.conn
-    snap = tvar-read-io pool.state
-    verdict = kernel/decide-checkin (kernel/CheckinInput {
-      pool-closed = snap.closed,
-      conn-broken = is-broken,
-      tx-phase = tx-ph,
-      session-dirty = is-dirty,
-      idle-count = snap.idle-count,
-      max-idle = snap.max-idle,
-    })
-    cleaned-ok = case verdict of
-      kernel/KeepClean -> True
-      kernel/RollbackThenKeep -> is-ok (ops.rollback-tx slot.conn)
-      kernel/ResetThenKeep -> is-ok (ops.reset-session slot.conn)
-      kernel/RollbackAndReset ->
-        is-ok $ do
-          _ <-? ops.rollback-tx slot.conn
-          ops.reset-session slot.conn
-      kernel/CloseConn -> False
-    should-destroy = atomically $ stm-bind (tvar-read pool.state) (\st ->
+release-slot pool slot force-drop = do
+  let ops = pool.ops
+  is-broken <- if force-drop then True else ops.conn-is-broken slot.conn
+  tx-ph <- if is-broken then kernel/Idle else ops.conn-tx-phase slot.conn
+  is-dirty <- if is-broken then False else ops.conn-session-dirty slot.conn
+  snap <- tvar-read-io pool.state
+  let verdict = kernel/decide-checkin (kernel/CheckinInput {
+        pool-closed = snap.closed,
+        conn-broken = is-broken,
+        tx-phase = tx-ph,
+        session-dirty = is-dirty,
+        idle-count = snap.idle-count,
+        max-idle = snap.max-idle,
+      })
+  cleaned-ok <- case verdict of
+    kernel/KeepClean -> True
+    kernel/RollbackThenKeep -> is-ok (ops.rollback-tx slot.conn)
+    kernel/ResetThenKeep -> is-ok (ops.reset-session slot.conn)
+    kernel/RollbackAndReset ->
+      is-ok $ do
+        _ <-? ops.rollback-tx slot.conn
+        ops.reset-session slot.conn
+    kernel/CloseConn -> False
+  should-destroy <- atomically $ stm-bind (tvar-read pool.state) (\st ->
       let
         next-iu = saturating-sub-u64 st.in-use 1
         final-act =
@@ -817,7 +818,7 @@ release-slot pool slot force-drop =
               idle-closed = if hit-cap then wrapping-add-i64 st.idle-closed 1 else st.idle-closed,
             }
           in stm-then (tvar-write pool.state next-st) (stm-pure True))
-  in if should-destroy then destroy-slot ops slot else ()
+  if should-destroy then destroy-slot ops slot else ()
 
 -- | Check out a pooled slot, run `body`, and guarantee verified hygiene checkin on every exit path.
 #[diverges]
@@ -828,13 +829,13 @@ with-conn:
   [IO r, STM] Result (BackendError srv_err) a
 with-conn pool body = do
   slot <-? acquire-slot pool
-  (let
-    res = body slot
-    drop-it = case res of
-      Err (BadConn _) -> True
-      _ -> False
-    _ = release-slot pool slot drop-it
-  in res)
+  (do
+    res <- body slot
+    let drop-it = case res of
+          Err (BadConn _) -> True
+          _ -> False
+    _ <- release-slot pool slot drop-it
+    res)
 
 -- =========================================================================
 -- 5. Verified Transaction & Nested Savepoint Bracket (`Kernel.step-tx`)
@@ -875,24 +876,26 @@ with-tx pool opts is-read-only body =
         let txh = TxHandle { ops = pool.ops, slot = slot, tx-state = kvar }
         case body txh of
           Ok val ->
-            case kernel/step-tx (tvar-read-io kvar) kernel/Commit of
-              None ->
-                let _ = ignore (pool.ops.rollback-tx slot.conn) in
-                Err TxAborted
-              Some committed ->
-                let _ = atomically (tvar-write kvar committed) in
-                do
-                  _ <-? pool.ops.commit-tx slot.conn
-                  Ok val
+            (do
+              cur-st <- tvar-read-io kvar
+              case kernel/step-tx cur-st kernel/Commit of
+                None -> do
+                  _ <- ignore (pool.ops.rollback-tx slot.conn)
+                  Err TxAborted
+                Some committed -> do
+                  _ <- atomically (tvar-write kvar committed)
+                  (do
+                    _ <-? pool.ops.commit-tx slot.conn
+                    Ok val))
           Err err ->
-            let
-              cur = tvar-read-io kvar
-              rolled = case kernel/step-tx cur kernel/Rollback of
-                Some next -> next
-                None -> kernel/tx-init
-              _ = atomically (tvar-write kvar rolled)
-              _ = ignore (pool.ops.rollback-tx slot.conn)
-            in Err err)
+            (do
+              cur <- tvar-read-io kvar
+              let rolled = case kernel/step-tx cur kernel/Rollback of
+                    Some next -> next
+                    None -> kernel/tx-init
+              _ <- atomically (tvar-write kvar rolled)
+              _ <- ignore (pool.ops.rollback-tx slot.conn)
+              Err err))
 
 -- | Execute `body` inside a nested `SAVEPOINT`: releases the savepoint on `Ok`,
 -- and executes `ROLLBACK TO SAVEPOINT` + `RELEASE SAVEPOINT` on `Err` (cleanly recovering
@@ -903,8 +906,8 @@ with-savepoint:
   TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
   (TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok -> [IO r, STM] Result (BackendError srv_err) a) ->
   [IO r, STM] Result (BackendError srv_err) a
-with-savepoint txh body =
-  let k0 = tvar-read-io txh.tx-state in
+with-savepoint txh body = do
+  k0 <- tvar-read-io txh.tx-state
   case kernel/step-tx k0 kernel/Savepoint of
     None -> Err (if k0.phase == kernel/Aborted then TxAborted else TxDone)
     Some k-sp ->
@@ -914,44 +917,44 @@ with-savepoint txh body =
         _ <-? Ok (atomically (tvar-write txh.tx-state k-sp))
         case body txh of
           Ok val ->
-            let k-cur = tvar-read-io txh.tx-state in
-            case kernel/step-tx k-cur kernel/ReleaseSavepoint of
-              Some k-rel ->
-                let _ = atomically (tvar-write txh.tx-state k-rel) in
-                do
-                  _ <-? txh.ops.release-savepoint txh.slot.conn sp-name
-                  Ok val
-              None ->
-                let
-                  _ = ignore (txh.ops.rollback-to txh.slot.conn sp-name)
-                  _ = ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
-                  recovered = case kernel/step-tx k-cur kernel/RollbackTo of
-                    Some kr -> case kernel/step-tx kr kernel/ReleaseSavepoint of
-                      Some kp -> kp
-                      None -> kr
-                    None -> k-cur
-                  _ = atomically (tvar-write txh.tx-state recovered)
-                in Err TxAborted
+            (do
+              k-cur <- tvar-read-io txh.tx-state
+              case kernel/step-tx k-cur kernel/ReleaseSavepoint of
+                Some k-rel -> do
+                  _ <- atomically (tvar-write txh.tx-state k-rel)
+                  (do
+                    _ <-? txh.ops.release-savepoint txh.slot.conn sp-name
+                    Ok val)
+                None -> do
+                  _ <- ignore (txh.ops.rollback-to txh.slot.conn sp-name)
+                  _ <- ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
+                  let recovered = case kernel/step-tx k-cur kernel/RollbackTo of
+                        Some kr -> case kernel/step-tx kr kernel/ReleaseSavepoint of
+                          Some kp -> kp
+                          None -> kr
+                        None -> k-cur
+                  _ <- atomically (tvar-write txh.tx-state recovered)
+                  Err TxAborted)
           Err err ->
-            let
-              k-cur = tvar-read-io txh.tx-state
-              k-fail =
-                if k-cur.phase == kernel/Active then
-                  case kernel/step-tx k-cur kernel/StmtFail of
-                    Some kf -> kf
-                    None -> k-cur
-                else k-cur
-            in do
-              _ <-? txh.ops.rollback-to txh.slot.conn sp-name
-              (let
-                k-pop = case kernel/step-tx k-fail kernel/RollbackTo of
-                  Some kr -> case kernel/step-tx kr kernel/ReleaseSavepoint of
-                    Some kp -> kp
-                    None -> kr
-                  None -> k-cur
-                _ = atomically (tvar-write txh.tx-state k-pop)
-                _ = ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
-              in Err err)
+            (do
+              k-cur <- tvar-read-io txh.tx-state
+              let k-fail =
+                    if k-cur.phase == kernel/Active then
+                      case kernel/step-tx k-cur kernel/StmtFail of
+                        Some kf -> kf
+                        None -> k-cur
+                    else k-cur
+              (do
+                _ <-? txh.ops.rollback-to txh.slot.conn sp-name
+                (do
+                  let k-pop = case kernel/step-tx k-fail kernel/RollbackTo of
+                        Some kr -> case kernel/step-tx kr kernel/ReleaseSavepoint of
+                          Some kp -> kp
+                          None -> kr
+                        None -> k-cur
+                  _ <- atomically (tvar-write txh.tx-state k-pop)
+                  _ <- ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
+                  Err err)))
 
 -- =========================================================================
 -- 6. Multi-Resultset Streaming & Causal Replication Tokens

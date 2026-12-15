@@ -326,8 +326,8 @@ write-lsp-frame payload =
 write-lsp-frames: forall r. List Json -> [IO r] Unit
 write-lsp-frames frames = case frames of
   [] -> ()
-  f : rest ->
-    let _ = write-lsp-frame f in
+  f : rest -> do
+    write-lsp-frame f
     write-lsp-frames rest
 
 -- ------------------------------------------------------ document store ops
@@ -1338,21 +1338,21 @@ handle-message st body = case parse-json "<lsp>" body of
     let id-opt = json-get "id" req in
     let method = case json-str "method" req of Some m -> m; None -> "" in
     let params = case json-get "params" req of Some p -> p; None -> JNull in
-    if method == "initialize" then
-      let root-uri = case json-str "rootUri" params of Some u -> u; None -> "" in
-      let root-path = uri-to-path root-uri in
-      let ifaces = if st.lsp-explicit-ifaces then st.lsp-interfaces
-                   else
-                     let candidates =
-                           if string-length root-path > 0 then
-                             [ string-concat (trim-trailing-slash root-path) "/build/bootstrap/stage3/base.cpk"
-                             , string-concat (trim-trailing-slash root-path) "/base.cpk"
-                             , "build/bootstrap/stage3/base.cpk"
-                             , "base.cpk"
-                             ]
-                           else ["build/bootstrap/stage3/base.cpk", "base.cpk"] in
-                     try-load-first-interfaces candidates in
-      let next = LspState root-uri root-path ifaces (st.lsp-explicit-ifaces) (st.lsp-docs) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (index-interface-schemes ifaces hash-map-empty) (st.lsp-fingerprints) False in
+    if method == "initialize" then do
+      let root-uri = case json-str "rootUri" params of Some u -> u; None -> ""
+      let root-path = uri-to-path root-uri
+      ifaces <- if st.lsp-explicit-ifaces then st.lsp-interfaces
+                  else
+                    let candidates =
+                          if string-length root-path > 0 then
+                            [ string-concat (trim-trailing-slash root-path) "/build/bootstrap/stage3/base.cpk"
+                            , string-concat (trim-trailing-slash root-path) "/base.cpk"
+                            , "build/bootstrap/stage3/base.cpk"
+                            , "base.cpk"
+                            ]
+                          else ["build/bootstrap/stage3/base.cpk", "base.cpk"] in
+                    try-load-first-interfaces candidates
+      let next = LspState root-uri root-path ifaces (st.lsp-explicit-ifaces) (st.lsp-docs) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (index-interface-schemes ifaces hash-map-empty) (st.lsp-fingerprints) False
       (next, [result-response id-opt initialize-result], False)
     else if method == "initialized" || method == "workspace/didChangeConfiguration" then
       (st, [], False)
@@ -1438,10 +1438,12 @@ handle-message st body = case parse-json "<lsp>" body of
 lsp-loop: forall r. Bytes -> Bytes -> LspState -> [IO r] Int
 lsp-loop nl cr st = case read-lsp-frame nl cr of
   None -> 0
-  Some body ->
-    let (next, replies, done) = handle-message st body in
-    let _ = write-lsp-frames replies in
-    if done then 0 else lsp-loop nl cr next
+  Some body -> do
+    msg-res <- handle-message st body
+    case msg-res of
+      (next, replies, done) -> do
+        write-lsp-frames replies
+        if done then 0 else lsp-loop nl cr next
 
 parse-lsp-interfaces-arg: Option String -> List String -> Option String
 parse-lsp-interfaces-arg current words = case words of
@@ -1450,15 +1452,17 @@ parse-lsp-interfaces-arg current words = case words of
   _ : rest -> parse-lsp-interfaces-arg current rest
 
 run-lsp: forall r. Option String -> List String -> [IO r] Int
-run-lsp manifest-opt extra-args =
-  let effective = parse-lsp-interfaces-arg manifest-opt extra-args in
-  let (ifaces, explicit) = case effective of
+run-lsp manifest-opt extra-args = do
+  let effective = parse-lsp-interfaces-arg manifest-opt extra-args
+  loaded-pair <- case effective of
         Some path -> case read-interfaces path of
           Ok loaded -> (loaded, True)
           Err _ -> ([], False)
-        None -> ([], False) in
-  let st = empty-lsp-state ifaces explicit in
-  lsp-loop (string-to-bytes "\n") (string-to-bytes "\r") st
+        None -> ([], False)
+  case loaded-pair of
+    (ifaces, explicit) -> do
+      let st = empty-lsp-state ifaces explicit
+      lsp-loop (string-to-bytes "\n") (string-to-bytes "\r") st
 
 data ProofStateArgs = {
   ps-file: Option String,
@@ -1512,19 +1516,22 @@ run-proof-state-cli manifest-opt extra-args =
         None -> do
           _ <- ioWrite (string-to-bytes (string-concat-all ["proof-state: invalid utf-8 in ", file-path, "\n"]))
           1
-        Some src ->
-          let (ifaces, explicit) = case parsed.ps-ifaces of
+        Some src -> do
+          loaded-pair <- case parsed.ps-ifaces of
                 Some path -> case read-interfaces path of
                   Ok loaded -> (loaded, True)
                   Err _ -> ([], False)
-                None -> ([], False) in
-          let st0 = LspState "" "" ifaces explicit [(file-path, src)] [] [] [] hash-map-empty hash-map-empty False
-              st1 = reanalyze st0
-              matched = filter-goals-line (parsed.ps-line) (st1.lsp-goals)
-          in if parsed.ps-json then do
-            _ <- ioWrite (canonical-bytes (located-goals-json matched))
-            _ <- ioWrite (string-to-bytes "\n")
-            0
-          else do
-            _ <- ioWrite (string-to-bytes (render-goals-text matched))
-            0
+                None -> ([], False)
+          case loaded-pair of
+            (ifaces, explicit) -> do
+              let st0 = LspState "" "" ifaces explicit [(file-path, src)] [] [] [] hash-map-empty hash-map-empty False
+              let st1 = reanalyze st0
+              let matched = filter-goals-line (parsed.ps-line) (st1.lsp-goals)
+              case parsed.ps-json of
+                True -> do
+                  _ <- ioWrite (canonical-bytes (located-goals-json matched))
+                  _ <- ioWrite (string-to-bytes "\n")
+                  0
+                False -> do
+                  _ <- ioWrite (string-to-bytes (render-goals-text matched))
+                  0

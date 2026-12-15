@@ -90,9 +90,9 @@ key-equal map first second = case policy-of map of KeyPolicy digest equal -> equ
 
 -- | Allocate fresh container cells with an explicit immutable key policy.
 mutable-map-new-with: forall r k v. MapKeyPolicy k -> [Mut r] MutableMap r k v
-mutable-map-new-with policy =
-  let index = hash-table-new in
-  let entries = list-new in
+mutable-map-new-with policy = do
+  index <- hash-table-new
+  entries <- list-new
   MapState policy index entries
 
 -- | Capture the current hashing and equality methods once in a fresh map.
@@ -120,8 +120,8 @@ find-entry map key bucket = case bucket of
 
 -- | Find a value under the captured key policy; a non-reflexive key may miss itself.
 mutable-map-lookup: forall r k v. MutableMap r k v -> k -> [Mut r] Option v
-mutable-map-lookup map key =
-  let bucket = bucket-at map (key-digest map key) in
+mutable-map-lookup map key = do
+  bucket <- bucket-at map (key-digest map key)
   case find-entry map key bucket of
     None -> None
     Some entry -> case list-element-value entry of (stored, value) -> Some value
@@ -149,16 +149,20 @@ entry-error error = case error of
 
 -- | Set one binding, retaining its identity on overwrite and storing the new key representative.
 mutable-map-set: forall r k v. MutableMap r k v -> k -> v -> [Mut r] Result MapError Unit
-mutable-map-set map key value =
-  let digest = key-digest map key in
-  let bucket = bucket-at map digest in
+mutable-map-set map key value = do
+  let digest = key-digest map key
+  bucket <- bucket-at map digest
   case find-entry map key bucket of
-    Some entry -> let written = list-element-set entry (key, value) in Ok ()
+    Some entry -> do
+      list-element-set entry (key, value)
+      Ok ()
     None ->
       if lt-u64 (mutable-map-size map) maximum-entries then
         case list-push-back (entries-of map) (key, value) of
           Err error -> Err (entry-error error)
-          Ok entry -> let indexed = hash-table-insert (index-of map) (u64-to-nat-exact digest) (Cons entry bucket) in Ok ()
+          Ok entry -> do
+            hash-table-insert (index-of map) (u64-to-nat-exact digest) (Cons entry bucket)
+            Ok ()
       else Err MapCapacityExceeded
 
 -- | Remove exactly one stable identity from a known collision bucket.
@@ -170,25 +174,29 @@ without-entry removed bucket = case bucket of
 -- | Install a nonempty collision bucket or remove its now-unused digest index.
 install-bucket: forall r k v. MutableMap r k v -> U64 -> List (ListElement r (k, v)) -> [Mut r] Unit
 install-bucket map digest bucket = case bucket of
-  Nil -> let deleted = hash-table-delete (index-of map) (u64-to-nat-exact digest) in ()
+  Nil -> do
+    _ <- hash-table-delete (index-of map) (u64-to-nat-exact digest)
+    ()
   Cons entry rest -> hash-table-insert (index-of map) (u64-to-nat-exact digest) bucket
 
 -- | Delete a key under ordinary key comparison; non-reflexive keys remain unfindable.
 mutable-map-delete: forall r k v. MutableMap r k v -> k -> [Mut r] Result MapError (Option v)
-mutable-map-delete map key =
-  let digest = key-digest map key in
-  let bucket = bucket-at map digest in
+mutable-map-delete map key = do
+  let digest = key-digest map key
+  bucket <- bucket-at map digest
   case find-entry map key bucket of
     None -> Ok None
     Some entry -> case list-remove (entries-of map) entry of
       Err error -> Err (entry-error error)
       Ok pair -> case pair of
-        (stored, value) -> let indexed = install-bucket map digest (without-entry entry bucket) in Ok (Some value)
+        (stored, value) -> do
+          install-bucket map digest (without-entry entry bucket)
+          Ok (Some value)
 
 -- | Clear both stores and invalidate every entry membership captured by older traversals.
 mutable-map-clear: forall r k v. MutableMap r k v -> [Mut r] Unit
-mutable-map-clear map =
-  let index-cleared = hash-table-clear (index-of map) in
+mutable-map-clear map = do
+  hash-table-clear (index-of map)
   list-clear (entries-of map)
 
 -- | Capture immutable bucket lists of identities, not keys, values or raw storage slots.
@@ -215,7 +223,9 @@ visit-buckets map action buckets = case buckets of
 -- Capture occurs on each invocation. Deleted entries skip, overwritten entries
 -- expose current values, and entries inserted during the invocation are excluded.
 mutable-map-all: forall r k v ef. MutableMap r k v -> (k -> v -> [..ef] Bool) -> [Mut r, ..ef] Bool
-mutable-map-all map action = let captured = capture-entries map in visit-buckets map action captured
+mutable-map-all map action = do
+  captured <- capture-entries map
+  visit-buckets map action captured
 
 -- | Visit current keys with the same identity, mutation and stop contract as pair traversal.
 mutable-map-keys: forall r k v ef. MutableMap r k v -> (k -> [..ef] Bool) -> [Mut r, ..ef] Bool
@@ -227,7 +237,9 @@ mutable-map-values map action = mutable-map-all map (\key value -> action value)
 
 -- | Supply the current map to a pair consumer, obeying its stop result.
 mutable-map-source: forall r k v ef. MutableMap r k v -> (k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit
-mutable-map-source map yield = let exhausted = mutable-map-all map yield in ()
+mutable-map-source map yield = do
+  _ <- mutable-map-all map yield
+  ()
 
 -- | Supply pairs in list order, ending immediately when the consumer returns False.
 map-source-from-list: forall k v ef. List (k, v) -> (k -> v -> [..ef] Bool) -> [..ef] Unit
@@ -241,23 +253,25 @@ insert-yield map status key value = case var-read status of
   InsertRejected error -> False
   InsertClosed -> False
   InsertAccepting -> case mutable-map-set map key value of
-    Err error -> let saved = var-write status (InsertRejected error) in False
+    Err error -> do
+      var-write status (InsertRejected error)
+      False
     Ok unit -> True
 
 -- | Consume a stop-obeying pair source; later equivalent keys win and errors preserve the applied prefix.
 -- Yield calls after refusal or after the source returns are inert and return False.
 mutable-map-insert: forall r k v ef. MutableMap r k v -> ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result MapError Unit
-mutable-map-insert map source =
-  let status = var-new InsertAccepting in
-  let consumed = source (insert-yield map status) in
-  let final = var-read status in
-  let closed = var-write status InsertClosed in
+mutable-map-insert map source = do
+  status <- var-new InsertAccepting
+  source (insert-yield map status)
+  final <- var-read status
+  var-write status InsertClosed
   case final of InsertRejected error -> Err error; InsertAccepting -> Ok (); InsertClosed -> Err MapIdentityViolation
 
 -- | Collect a pair source into fresh storage under an explicit captured policy, with last binding wins.
 mutable-map-collect-with: forall r k v ef. MapKeyPolicy k -> ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result MapError (MutableMap r k v)
-mutable-map-collect-with policy source =
-  let map = mutable-map-new-with policy in
+mutable-map-collect-with policy source = do
+  map <- mutable-map-new-with policy
   case mutable-map-insert map source of Err error -> Err error; Ok unit -> Ok map
 
 -- | Collect a pair source while capturing the current hashing and equality methods once.
@@ -286,14 +300,14 @@ copy-buckets destination source buckets = case buckets of
 
 -- | Copy source bindings into the destination, overwriting under its policy; self-copy visits original identities once.
 mutable-map-copy: forall r s k v. MutableMap r k v -> MutableMap s k v -> [Mut r, Mut s] Result MapError Unit
-mutable-map-copy destination source =
-  let captured = capture-entries source in
+mutable-map-copy destination source = do
+  captured <- capture-entries source
   copy-buckets destination source captured
 
 -- | Shallowly clone every entry into independent container cells, preserving non-reflexive key multiplicity.
 mutable-map-clone: forall r k v. MutableMap r k v -> [Mut r] Result MapError (MutableMap r k v)
-mutable-map-clone source =
-  let copy = mutable-map-new-with (policy-of source) in
+mutable-map-clone source = do
+  copy <- mutable-map-new-with (policy-of source)
   case mutable-map-copy copy source of Err error -> Err error; Ok unit -> Ok copy
 
 -- | Run a predicate, then delete its key from the current map when selected.
@@ -301,27 +315,29 @@ delete-selected: forall r k v ef. MutableMap r k v -> Var r (Result MapError Uni
 delete-selected map status predicate key value =
   if predicate key value then
     case mutable-map-delete map key of
-      Err error -> let saved = var-write status (Err error) in False
+      Err error -> do
+        var-write status (Err error)
+        False
       Ok removed -> True
   else True
 
 -- | Delete selected keys after each predicate call; non-reflexive keys remain, and callback replacements are deleted by key.
 mutable-map-delete-if: forall r k v ef. MutableMap r k v -> (k -> v -> [..ef] Bool) -> [Mut r, ..ef] Result MapError Unit
-mutable-map-delete-if map predicate =
-  let status = var-new (Ok (): Result MapError Unit) in
-  let exhausted = mutable-map-all map (delete-selected map status predicate) in
+mutable-map-delete-if map predicate = do
+  status <- var-new (Ok (): Result MapError Unit)
+  _ <- mutable-map-all map (delete-selected map status predicate)
   var-read status
 
 -- | Compare sizes and corresponding bindings under compatible key equivalences and an explicit value predicate.
 -- Values may have different types. Missing keys and False predicates stop
 -- immediately; map identity never shortcuts non-reflexive key or value tests.
 mutable-map-equal-by: forall r s k a b ef. (a -> b -> [..ef] Bool) -> MutableMap r k a -> MutableMap s k b -> [Mut r, Mut s, ..ef] Bool
-mutable-map-equal-by equal first second =
-  let first-size = mutable-map-size first in
-  let second-size = mutable-map-size second in
+mutable-map-equal-by equal first second = do
+  first-size <- mutable-map-size first
+  second-size <- mutable-map-size second
   if eq-u64 first-size second-size then
     mutable-map-all first (\key value -> case mutable-map-lookup second key of None -> False; Some other -> equal value other)
-  else False
+    else False
 
 -- | Compare bindings using value equality and compatible captured key equivalences.
 mutable-map-equal: forall r s k v. (values: Eq v) => MutableMap r k v -> MutableMap s k v -> [Mut r, Mut s] Bool

@@ -317,11 +317,11 @@ merge-walk: forall region. Mut region Nat -> List Nat -> List Nat -> Nat
 merge-walk m xs ys = case xs of
   Nil -> case ys of
     Nil -> copyOut m
-    Cons _ yrest ->
-      let u = refSet m 3 in
+    Cons _ yrest -> do
+      refSet m 3
       merge-walk m Nil yrest
-  Cons _ xrest ->
-    let u = refSet m 3 in
+  Cons _ xrest -> do
+    refSet m 3
     merge-walk m xrest ys
 
 #[recurrence(merge-walk)]
@@ -332,8 +332,8 @@ mergeRec m xs ys = copyOut m < 5
 rot-walk: forall region. Mut region Nat -> List Nat -> List Nat -> Nat
 rot-walk m xs ys = case xs of
   Nil -> copyOut m
-  Cons _ xrest ->
-    let u = refSet m 2 in
+  Cons _ xrest -> do
+    refSet m 2
     rot-walk m ys xrest
 
 #[recurrence(rot-walk)]
@@ -344,8 +344,8 @@ rotRec m xs ys = copyOut m < 5
 nat-walk: forall region. Mut region Nat -> Nat -> Nat
 nat-walk m n =
   if n == 0 then copyOut m
-  else
-    let u = refSet m 1 in
+  else do
+    refSet m 1
     nat-walk m (n - 1)
 
 #[recurrence(nat-walk)]
@@ -370,12 +370,12 @@ fn temporal_recurrence_rejects_oscillating_and_swapped_non_terminating_cycles() 
 #[diverges]
 ping-walk: forall region. Mut region Nat -> List Nat -> List Nat -> Nat
 ping-walk m xs ys = case xs of
-  Cons _ xrest ->
-    let u = refSet m 3 in
+  Cons _ xrest -> do
+    refSet m 3
     ping-walk m xrest (Cons 0 (Cons 0 ys))
   Nil -> case ys of
-    Cons _ yrest ->
-      let u = refSet m 3 in
+    Cons _ yrest -> do
+      refSet m 3
       ping-walk m (Cons 0 (Cons 0 xs)) yrest
     Nil -> copyOut m
 
@@ -395,8 +395,8 @@ main = 0
         r#"
 #[diverges]
 spin-walk: forall region. Mut region Nat -> List Nat -> List Nat -> Nat
-spin-walk m xs ys =
-  let u = refSet m 3 in
+spin-walk m xs ys = do
+  refSet m 3
   spin-walk m ys xs
 
 #[recurrence(spin-walk)]

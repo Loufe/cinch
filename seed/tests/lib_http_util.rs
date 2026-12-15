@@ -411,13 +411,13 @@ parse-dec-from b i n acc =
 #[diverges]
 run-listener-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-listener-scope listener port = withScope (\sc -> do
-  srv <- spawn sc (\() ->
+  srv <- spawn sc (\() -> do
     let h = http-handler-pure (\req ->
       let p = req-path req in
       let q = case req-query-param req "n" of Some v -> v; None -> "" in
-      http-response-text status-ok (string-concat-all ["tcp:", p, ":", q])) in
-    let sres = http-serve-listener-n http-server-config-default listener 2 h in
-    let u1 = net-listener-close listener in
+      http-response-text status-ok (string-concat-all ["tcp:", p, ":", q]))
+    sres <- http-serve-listener-n http-server-config-default listener 2 h
+    _ <- net-listener-close listener
     case sres of
       Ok 2 -> Ok 1
       _ -> Err 13)
@@ -439,14 +439,14 @@ run-listener-scope listener port = withScope (\sc -> do
 #[diverges]
 run-proxy-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
-  t-proxy <- spawn sc (\() ->
-    let p0 = reverse-proxy-single-host "http" "127.0.0.1" {back_port} "/v1" in
-    let p1 = reverse-proxy-with-client-ip p0 "203.0.113.9" in
-    let p2 = reverse-proxy-with-rewrite p1 (\q -> req-with-header q "X-Rewritten" "true") in
-    let p3 = reverse-proxy-with-modify-response p2 (\resp -> resp-with-header resp "X-Proxied" "cinch") in
-    let h = reverse-proxy-handler p3 in
-    let sres = http-serve-listener-n http-server-config-default proxy-ln 1 h in
-    let u1 = net-listener-close proxy-ln in
+  t-proxy <- spawn sc (\() -> do
+    let p0 = reverse-proxy-single-host "http" "127.0.0.1" {back_port} "/v1"
+    let p1 = reverse-proxy-with-client-ip p0 "203.0.113.9"
+    let p2 = reverse-proxy-with-rewrite p1 (\q -> req-with-header q "X-Rewritten" "true")
+    let p3 = reverse-proxy-with-modify-response p2 (\resp -> resp-with-header resp "X-Proxied" "cinch")
+    let h = reverse-proxy-handler p3
+    sres <- http-serve-listener-n http-server-config-default proxy-ln 1 h
+    _ <- net-listener-close proxy-ln
     case sres of
       Ok 1 -> Ok 1
       _ -> Err 22)
@@ -482,32 +482,38 @@ run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
 -- | Run TCP listener, ReverseProxy, and 502 error handling checks.
 #[diverges]
 main: [Async r, IO r, Cancel r] Int
-main = let ok-no-tls = (case http-get "https://example.com/" of
+main = do
+  ok-no-tls <- case http-get "https://example.com/" of
     Err HttpNoTls -> True
-    _ -> False) in
-  if not ok-no-tls then 10
-  else case net-listen "127.0.0.1" 0 of
-    Err _ -> 11
-    Ok ln1 -> case net-listener-addr ln1 of
-      Err _ -> let u1 = net-listener-close ln1 in 12
-      Ok a1 -> case run-listener-scope ln1 (parse-addr-port a1) of
-        Err e -> e
-        Ok (1, 1) -> case net-listen "127.0.0.1" 0 of
-          Err _ -> 20
-          Ok ln2 -> case net-listener-addr ln2 of
-            Err _ -> let u2 = net-listener-close ln2 in 21
-            Ok a2 -> case run-proxy-scope ln2 (parse-addr-port a2) of
-              Err e -> e
-              Ok (1, 1) ->
-                let bad-proxy = reverse-proxy-single-host "http" "127.0.0.1" 1 "" in
-                let bad-resp = reverse-proxy-forward bad-proxy (http-new-request method-get "/fail" (bytes-new 0)) in
-                let custom-proxy = reverse-proxy-with-error-handler bad-proxy (\msg -> http-response-text status-service-unavailable (string-concat "custom:" msg)) in
-                let custom-resp = reverse-proxy-forward custom-proxy (http-new-request method-get "/fail" (bytes-new 0)) in
-                if not (resp-status bad-resp == 502) then 26
-                else if not (resp-status custom-resp == 503 && contains-sub (text (resp-body custom-resp)) "custom:") then 27
-                else 200
-              _ -> 25
-        _ -> 18
+    _ -> False
+  case ok-no-tls of
+    False -> 10
+    True -> case net-listen "127.0.0.1" 0 of
+      Err _ -> 11
+      Ok ln1 -> case net-listener-addr ln1 of
+        Err _ -> do
+          _ <- net-listener-close ln1
+          12
+        Ok a1 -> case run-listener-scope ln1 (parse-addr-port a1) of
+          Err e -> e
+          Ok (1, 1) -> case net-listen "127.0.0.1" 0 of
+            Err _ -> 20
+            Ok ln2 -> case net-listener-addr ln2 of
+              Err _ -> do
+                _ <- net-listener-close ln2
+                21
+              Ok a2 -> case run-proxy-scope ln2 (parse-addr-port a2) of
+                Err e -> e
+                Ok (1, 1) -> do
+                  let bad-proxy = reverse-proxy-single-host "http" "127.0.0.1" 1 ""
+                  bad-resp <- reverse-proxy-forward bad-proxy (http-new-request method-get "/fail" (bytes-new 0))
+                  let custom-proxy = reverse-proxy-with-error-handler bad-proxy (\msg -> http-response-text status-service-unavailable (string-concat "custom:" msg))
+                  custom-resp <- reverse-proxy-forward custom-proxy (http-new-request method-get "/fail" (bytes-new 0))
+                  if not (resp-status bad-resp == 502) then 26
+                    else if not (resp-status custom-resp == 503 && contains-sub (text (resp-body custom-resp)) "custom:") then 27
+                    else 200
+                _ -> 25
+          _ -> 18
 "#
     );
 
@@ -617,8 +623,10 @@ parse-dec-from b i n acc =
 run-https-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-https-scope listener port = withScope (\sc -> do
   t-srv <- spawn sc (\() -> case server-tls-cfg () of
-    None -> let u1 = net-listener-close listener in Err 30
-    Some srv-tls ->
+    None -> do
+      _ <- net-listener-close listener
+      Err 30
+    Some srv-tls -> do
       let h = http-handler-pure (\req ->
         let p = req-path req in
         if p == "/hello" then http-response-text status-ok "tls-hello-ok"
@@ -632,9 +640,9 @@ run-https-scope listener port = withScope (\sc -> do
           http-response-text status-ok (string-concat "post:" (text (req-body req)))
         else if p == "/api/proxy-check" then
           http-response-text status-ok (string-concat "https-proxied:" (text (req-body req)))
-        else http-response-error status-not-found "missing") in
-      let sres = http-serve-tls-listener-n http-server-config-default srv-tls listener 5 h in
-      let u1 = net-listener-close listener in
+        else http-response-error status-not-found "missing")
+      sres <- http-serve-tls-listener-n http-server-config-default srv-tls listener 5 h
+      _ <- net-listener-close listener
       case sres of
         Ok 5 -> Ok 1
         _ -> Err 33)
@@ -659,12 +667,12 @@ run-https-scope listener port = withScope (\sc -> do
                   Err _ -> Err 38
                   Ok (r3, _) ->
                     if not (resp-status r3 == 200 && text (resp-body r3) == "post:tls-post-body") then Err 39
-                    else
-                      let skip-tls = tls-config-with-insecure-skip-verify True tls-config-client-default in
-                      let rp = reverse-proxy-with-tls (reverse-proxy-single-host "https" "127.0.0.1" port "/api") skip-tls in
-                      let r4 = reverse-proxy-forward-tls rp (http-new-request method-post "/proxy-check" (string-to-bytes "secret")) in
+                    else do
+                      let skip-tls = tls-config-with-insecure-skip-verify True tls-config-client-default
+                      let rp = reverse-proxy-with-tls (reverse-proxy-single-host "https" "127.0.0.1" port "/api") skip-tls
+                      r4 <- reverse-proxy-forward-tls rp (http-new-request method-post "/proxy-check" (string-to-bytes "secret"))
                       if resp-status r4 == 200 && text (resp-body r4) == "https-proxied:secret" then Ok 1
-                      else Err 40)
+                        else Err 40)
   joinAllOrCancel sc t-srv t-cli)
 
 -- | Entry point.
@@ -673,7 +681,9 @@ main: [Async r, IO r, Cancel r] Int
 main = case net-listen "127.0.0.1" 0 of
     Err _ -> 31
     Ok listener -> case net-listener-addr listener of
-      Err _ -> let u1 = net-listener-close listener in 32
+      Err _ -> do
+        _ <- net-listener-close listener
+        32
       Ok addr -> case run-https-scope listener (parse-addr-port addr) of
         Ok (1, 1) -> 200
         Err e -> e
@@ -827,8 +837,8 @@ tls-expect-data conn acc =
 
 -- | Run a minimal TLS SMTP server transcript after handshake.
 run-tls-smtp-session: forall r. TlsConn r -> Bool -> [IO r] Result Int Int
-run-tls-smtp-session conn0 send-banner =
-  let step0 = if send-banner then tls-send-line conn0 "220 mail.ecdsa.test ESMTP" else Ok conn0 in
+run-tls-smtp-session conn0 send-banner = do
+  step0 <- if send-banner then tls-send-line conn0 "220 mail.ecdsa.test ESMTP" else Ok conn0
   case step0 of
     Err _ -> Err 50
     Ok c1 -> case tls-read-cmd c1 (bytes-new 0) of
@@ -873,8 +883,8 @@ run-tls-smtp-session conn0 send-banner =
                                             if not (contains-sub quit-cmd "QUIT") then Err 70
                                             else case tls-send-line c14 "221 Bye" of
                                               Err _ -> Err 71
-                                              Ok c15 ->
-                                                let u1 = tls-close c15 in
+                                              Ok c15 -> do
+                                                _ <- tls-close c15
                                                 Ok 1
 
 -- | Implicit SMTPS scope over non-localhost 127.0.0.2 (proving PLAIN auth passes tls=True).
@@ -882,13 +892,19 @@ run-tls-smtp-session conn0 send-banner =
 run-smtps-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-smtps-scope ln port = withScope (\sc -> do
   t-srv <- spawn sc (\() -> case server-tls-cfg () of
-    None -> let u1 = net-listener-close ln in Err 40
+    None -> do
+      _ <- net-listener-close ln
+      Err 40
     Some srv-tls -> case net-accept ln of
-      Err _ -> let u1 = net-listener-close ln in Err 43
-      Ok sock ->
-        let u1 = net-listener-close ln in
+      Err _ -> do
+        _ <- net-listener-close ln
+        Err 43
+      Ok sock -> do
+        _ <- net-listener-close ln
         case tls-server sock srv-tls of
-          Err _ -> let u2 = net-close sock in Err 44
+          Err _ -> do
+            _ <- net-close sock
+            Err 44
           Ok conn -> run-tls-smtp-session conn True)
   t-cli <- spawn sc (\() ->
     let cli-tls = client-tls-cfg () in
@@ -903,26 +919,40 @@ run-smtps-scope ln port = withScope (\sc -> do
 run-starttls-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-starttls-scope ln port = withScope (\sc -> do
   t-srv <- spawn sc (\() -> case server-tls-cfg () of
-    None -> let u1 = net-listener-close ln in Err 80
+    None -> do
+      _ <- net-listener-close ln
+      Err 80
     Some srv-tls -> case net-accept ln of
-      Err _ -> let u1 = net-listener-close ln in Err 82
-      Ok sock ->
-        let u0 = net-listener-close ln in
-        let u1 = net-write sock (string-to-bytes "220 mail.ecdsa.test ESMTP\r\n") in
+      Err _ -> do
+        _ <- net-listener-close ln
+        Err 82
+      Ok sock -> do
+        _ <- net-listener-close ln
+        _ <- net-write sock (string-to-bytes "220 mail.ecdsa.test ESMTP\r\n")
         case net-read sock 4096 of
-          Err _ -> let u2 = net-close sock in Err 83
-          Ok ehlo1 ->
-            if not (contains-sub (text ehlo1) "EHLO ") then let u2 = net-close sock in Err 84
-            else
-              let u2 = net-write sock (string-to-bytes "250-mail.ecdsa.test\r\n250 STARTTLS\r\n") in
+          Err _ -> do
+            _ <- net-close sock
+            Err 83
+          Ok ehlo1 -> case contains-sub (text ehlo1) "EHLO " of
+            False -> do
+              _ <- net-close sock
+              Err 84
+            True -> do
+              _ <- net-write sock (string-to-bytes "250-mail.ecdsa.test\r\n250 STARTTLS\r\n")
               case net-read sock 4096 of
-                Err _ -> let u3 = net-close sock in Err 85
-                Ok st ->
-                  if not (contains-sub (text st) "STARTTLS") then let u3 = net-close sock in Err 86
-                  else
-                    let u3 = net-write sock (string-to-bytes "220 Ready to start TLS\r\n") in
+                Err _ -> do
+                  _ <- net-close sock
+                  Err 85
+                Ok st -> case contains-sub (text st) "STARTTLS" of
+                  False -> do
+                    _ <- net-close sock
+                    Err 86
+                  True -> do
+                    _ <- net-write sock (string-to-bytes "220 Ready to start TLS\r\n")
                     case tls-server sock srv-tls of
-                      Err _ -> let u4 = net-close sock in Err 87
+                      Err _ -> do
+                        _ <- net-close sock
+                        Err 87
                       Ok conn -> run-tls-smtp-session conn False)
   t-cli <- spawn sc (\() ->
     let cli-tls = client-tls-cfg () in
@@ -937,25 +967,27 @@ run-starttls-scope ln port = withScope (\sc -> do
 run-no-starttls-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-no-starttls-scope ln port = withScope (\sc -> do
   t-srv <- spawn sc (\() -> case net-accept ln of
-    Err _ -> let u1 = net-listener-close ln in Err 90
-    Ok sock ->
-      let u0 = net-listener-close ln in
-      let u1 = net-write sock (string-to-bytes "220 plain.test ESMTP\r\n") in
-      let u2 = net-read sock 4096 in
-      let u3 = net-write sock (string-to-bytes "250 plain.test\r\n") in
-      let u4 = net-read sock 4096 in
-      let u5 = net-close sock in
+    Err _ -> do
+      _ <- net-listener-close ln
+      Err 90
+    Ok sock -> do
+      _ <- net-listener-close ln
+      _ <- net-write sock (string-to-bytes "220 plain.test ESMTP\r\n")
+      _ <- net-read sock 4096
+      _ <- net-write sock (string-to-bytes "250 plain.test\r\n")
+      _ <- net-read sock 4096
+      _ <- net-close sock
       Ok 1)
   t-cli <- spawn sc (\() ->
     let cli-tls = client-tls-cfg () in
     case smtp-dial "127.0.0.1" port of
       Err _ -> Err 91
       Ok c -> case smtp-starttls c cli-tls of
-        Err (SmtpProtocolError _) ->
-          let u1 = smtp-close c in
+        Err (SmtpProtocolError _) -> do
+          _ <- smtp-close c
           Ok 1
-        _ ->
-          let u1 = smtp-close c in
+        _ -> do
+          _ <- smtp-close c
           Err 92)
   joinAllOrCancel sc t-srv t-cli)
 
@@ -965,19 +997,25 @@ main: [Async r, IO r, Cancel r] Int
 main = case net-listen "127.0.0.2" 0 of
     Err _ -> 41
     Ok ln1 -> case net-listener-addr ln1 of
-      Err _ -> let u1 = net-listener-close ln1 in 42
+      Err _ -> do
+        _ <- net-listener-close ln1
+        42
       Ok a1 -> case run-smtps-scope ln1 (parse-addr-port a1) of
         Err e -> e
         Ok (1, 1) -> case net-listen "127.0.0.2" 0 of
           Err _ -> 80
           Ok ln2 -> case net-listener-addr ln2 of
-            Err _ -> let u2 = net-listener-close ln2 in 81
+            Err _ -> do
+              _ <- net-listener-close ln2
+              81
             Ok a2 -> case run-starttls-scope ln2 (parse-addr-port a2) of
               Err e -> e
               Ok (1, 1) -> case net-listen "127.0.0.1" 0 of
                 Err _ -> 93
                 Ok ln3 -> case net-listener-addr ln3 of
-                  Err _ -> let u3 = net-listener-close ln3 in 94
+                  Err _ -> do
+                    _ <- net-listener-close ln3
+                    94
                   Ok a3 -> case run-no-starttls-scope ln3 (parse-addr-port a3) of
                     Ok (1, 1) -> 200
                     Err e -> e

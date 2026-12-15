@@ -863,18 +863,19 @@ first-fail xs i = case xs of
 
 -- | Run all 9 live TCP loopback interop scenarios under `IO r` (including X25519MLKEM768 & P-384).
 main: [IO r] Int
-main = let r0 = run-cinch-client {p1} {ca1_pem} [TlsAes128GcmSha256] [CurveX25519] ["h2", "http/1.1"] "h2" "TLS_AES_128_GCM_SHA256" in
-  let r1 = run-cinch-client {p2} {ca2_pem} [TlsAes256GcmSha384] [CurveP256] ["h2", "http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384" in
-  let r2 = run-cinch-client {p3} {ca3_pem} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "" "TLS_CHACHA20_POLY1305_SHA256" in
-  let r3 = run-cinch-server {cp1} {c1_chain_pem} {c1_key_pem} [TlsAes128GcmSha256] [CurveX25519MlKem768, CurveX25519, CurveP256] ["h2", "http/1.1"] "server.test" "h2" in
-  let r4 = run-cinch-server {cp2} {c2_chain_pem} {c2_key_pem} [TlsAes256GcmSha384] [CurveP256] ["http/1.1"] "ecdsa.live.test" "http/1.1" in
-  let r5 = run-cinch-server {cp3} {c3_chain_pem} {c3_key_pem} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "rsa.live.test" "" in
+main = do
+  r0 <- run-cinch-client {p1} {ca1_pem} [TlsAes128GcmSha256] [CurveX25519] ["h2", "http/1.1"] "h2" "TLS_AES_128_GCM_SHA256"
+  r1 <- run-cinch-client {p2} {ca2_pem} [TlsAes256GcmSha384] [CurveP256] ["h2", "http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
+  r2 <- run-cinch-client {p3} {ca3_pem} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "" "TLS_CHACHA20_POLY1305_SHA256"
+  r3 <- run-cinch-server {cp1} {c1_chain_pem} {c1_key_pem} [TlsAes128GcmSha256] [CurveX25519MlKem768, CurveX25519, CurveP256] ["h2", "http/1.1"] "server.test" "h2"
+  r4 <- run-cinch-server {cp2} {c2_chain_pem} {c2_key_pem} [TlsAes256GcmSha384] [CurveP256] ["http/1.1"] "ecdsa.live.test" "http/1.1"
+  r5 <- run-cinch-server {cp3} {c3_chain_pem} {c3_key_pem} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "rsa.live.test" ""
   -- 6: Cinch strict client (no 256-bit ECC!) -> Go 1.24 server over X25519MLKEM768 + P-384 chain!
-  let r6 = run-cinch-client-with tls-config-strict {p4} {ca4_pem} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "h2" "TLS_AES_256_GCM_SHA384" in
+  r6 <- run-cinch-client-with tls-config-strict {p4} {ca4_pem} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "h2" "TLS_AES_256_GCM_SHA384"
   -- 7: Cinch strict client -> Go 1.24 server over P-384 ECDHE + P-384 chain!
-  let r7 = run-cinch-client-with tls-config-strict {p5} {ca5_pem} [TlsAes256GcmSha384] [CurveP384] ["http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384" in
+  r7 <- run-cinch-client-with tls-config-strict {p5} {ca5_pem} [TlsAes256GcmSha384] [CurveP384] ["http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
   -- 8: Go 1.24 X25519MLKEM768-only client -> Cinch X25519MLKEM768-only server + P-384 chain!
-  let r8 = run-cinch-server {cp4} {c4_chain_pem} {c4_key_pem} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "pqc.live.test" "h2" in
+  r8 <- run-cinch-server {cp4} {c4_chain_pem} {c4_key_pem} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "pqc.live.test" "h2"
   first-fail [r0, r1, r2, r3, r4, r5, r6, r7, r8] 0
 "#,
         ca1_pem = lit(&ca1_pem),

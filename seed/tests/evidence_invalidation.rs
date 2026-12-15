@@ -60,8 +60,8 @@ fn derive_then_mutate_then_use_rejects_naming_both_sites() {
 prog: forall region. Mut region Nat -> Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = refSet m 9 in
+    Yes bound -> do
+      refSet m 9
       Some (Fin (copyOut m) bound)
     No _ -> None
 
@@ -101,8 +101,8 @@ fn re_derive_after_mutate_checks() {
 prog: forall region. Mut region Nat -> Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes _ ->
-      let u = refSet m 3 in
+    Yes _ -> do
+      refSet m 3
       case decide (copyOut m < 5) of
         Yes bound2 -> Some (Fin (copyOut m) bound2)
         No _ -> None
@@ -160,8 +160,8 @@ writer m = copyOut m
 prog: forall region. Mut region Nat -> Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = writer m in
+    Yes bound -> do
+      _ <- writer m
       Some (Fin (copyOut m) bound)
     No _ -> None
 
@@ -180,14 +180,14 @@ fn call_with_write_effect_invalidates() {
     expect_err(
         "effect-row-write",
         r#"
-writer: forall region. (io: Io region) => Nat -> [IO region] Nat
+writer: forall region. Nat -> [IO region] Nat
 writer n = n
 
-prog: forall region. (io: Io region) => Mut region Nat -> [IO region] Option (Fin 5)
+prog: forall region. Mut region Nat -> [IO region] Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = writer 7 in
+    Yes bound -> do
+      _ <- writer 7
       Some (Fin (copyOut m) bound)
     No _ -> None
 
@@ -234,8 +234,8 @@ fn immutable_evidence_never_invalidates() {
 prog: forall region. Mut region Nat -> Nat -> Option (Fin 5)
 prog m x =
   case decide (x < 5) of
-    Yes bound ->
-      let u = refSet m 9 in
+    Yes bound -> do
+      refSet m 9
       Some (Fin x bound)
     No _ -> None
 
@@ -309,8 +309,8 @@ consume n i bound = 0
 prog: forall region. Mut region Nat -> Nat
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = refSet m 9 in
+    Yes bound -> do
+      refSet m 9
       consume 5 (copyOut m) bound
     No _ -> 0
 
@@ -334,8 +334,8 @@ fn mutation_is_observable_through_the_borrow() {
 prog: forall region. Mut region Nat -> Int
 prog m =
   case decide (copyOut m < 5) of
-    Yes _ ->
-      let u = refSet m 9 in
+    Yes _ -> do
+      refSet m 9
       case decide (copyOut m < 5) of
         Yes _ -> 1
         No _ -> 0
@@ -360,13 +360,18 @@ preserve: forall region. Mut region Nat -> Unit
 preserve m = refSet m (copyOut m)
 
 through: forall region. Mut region Nat -> Nat
-through m = let first = overwrite m in let second = preserve m in copyOut m
+through m = do
+  _ <- overwrite m
+  _ <- preserve m
+  copyOut m
 
 overwriteRaw: forall region. Mut region I64 -> Unit
 overwriteRaw m = refSet m (7: I64)
 
 throughRaw: forall region. Mut region I64 -> I64
-throughRaw m = let u = overwriteRaw m in copyOut m
+throughRaw m = do
+  _ <- overwriteRaw m
+  copyOut m
 
 main: Int
 main = if through (mutBorrow 18446744073709551615) == 18446744073709551617 && throughRaw (mutBorrow (3: I64)) == (7: I64) then 0 else 1

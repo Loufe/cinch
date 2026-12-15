@@ -125,10 +125,10 @@ bump counter n = if n == 0 then 0 else case atomic-i64-fetch-add counter 1 AcqRe
 
 #[diverges]
 cas-add: AtomicI64 -> I64 -> [MVar] Unit
-cas-add counter delta =
-  let cur = atomic-i64-load counter Acquire in
+cas-add counter delta = do
+  cur <- atomic-i64-load counter Acquire
   if atomic-i64-cas counter cur (wrapping-add-i64 cur delta) AcqRel Acquire then ()
-  else cas-add counter delta
+    else cas-add counter delta
 
 #[diverges]
 cas-loop: AtomicI64 -> I64 -> [MVar] I64

@@ -337,16 +337,18 @@ broker-loop cluster = case read-exact 4 of
       else case read-exact (nat-from-i64 frame-size) of
         Err _ -> 1
         Ok None -> 1
-        Ok (Some payload) ->
-          let frame = bytes-concat [prefix, payload] in
-          let (next, response) = handle-frame (mock-cluster-read-state cluster) frame in
-          -- Commit the returned state even on Err: the handler may already
-          -- have appended Produce data or committed EndTxn before ACK loss.
-          let saved = mock-cluster-modify-state cluster (\_ -> next) in
-          let sent = (case response of
-            Ok bytes -> ioWrite bytes
-            Err _ -> ioWrite (dropped-ack-frame ())) in
-          broker-loop cluster
+        Ok (Some payload) -> do
+          let frame = bytes-concat [prefix, payload]
+          st <- mock-cluster-read-state cluster
+          case handle-frame st frame of
+            (next, response) -> do
+              -- Commit the returned state even on Err: the handler may already
+              -- have appended Produce data or committed EndTxn before ACK loss.
+              _ <- mock-cluster-modify-state cluster (\_ -> next)
+              _ <- case response of
+                Ok bytes -> ioWrite bytes
+                Err _ -> ioWrite (dropped-ack-frame ())
+              broker-loop cluster
 
 main: forall (r: Region). [IO r, Mut r] Int
 main =

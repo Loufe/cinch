@@ -93,12 +93,12 @@ conn-request-deadline: forall (r: Region). ConnectionConfig -> [IO r] I64
 conn-request-deadline cfg = conn-deadline-after-ms cfg.request-timeout-ms
 
 conn-deadline-after-ms: forall (r: Region). I32 -> [IO r] I64
-conn-deadline-after-ms timeout-ms =
-  let now = conn-monotonic-ns in
-  let ms = i32-to-i64 timeout-ms in
-  let ns = if gt-i64 ms 0 then wrapping-mul-i64 ms 1000000 else 0 in
+conn-deadline-after-ms timeout-ms = do
+  now <- conn-monotonic-ns
+  let ms = i32-to-i64 timeout-ms
+  let ns = if gt-i64 ms 0 then wrapping-mul-i64 ms 1000000 else 0
   if gt-i64 now (wrapping-sub-i64 9223372036854775807 ns) then 9223372036854775807
-  else wrapping-add-i64 now ns
+    else wrapping-add-i64 now ns
 
 conn-check-deadline: forall (r: Region). I64 -> Bool -> [IO r, Cancel r] Result KafkaError Unit
 conn-check-deadline deadline honor-cancel =
@@ -132,8 +132,8 @@ conn-resolve-address addr =
 
 conn-api-versions: forall (r: Region). BrokerConnection r -> [Mut r] BrokerApiVersions
 conn-api-versions c = case c of
-  MkBrokerConnection _ _ st-var ->
-    let st = var-read st-var in
+  MkBrokerConnection _ _ st-var -> do
+    st <- var-read st-var
     st.api-versions
 
 -- | Low-level RPC over a `BrokerConnection`: encodes request frame with exact
@@ -151,36 +151,36 @@ conn-send-rpc-until conn msg-meta api-ver body deadline honor-cancel =
 
 conn-send-rpc-checked: forall (r: Region). BrokerConnection r -> MessageMeta -> I16 -> Bytes -> I64 -> Bool -> [IO r, Mut r, Cancel r] Result KafkaError Bytes
 conn-send-rpc-checked conn msg-meta api-ver body deadline honor-cancel = case conn of
-  MkBrokerConnection _ cfg st-var ->
-    let st = var-read st-var in
+  MkBrokerConnection _ cfg st-var -> do
+    st <- var-read st-var
     if st.closed then Err (mk-kafka-error NetworkError "connection is closed")
-    else
-      let corr-id = st.next-corr-id in
-      let hdr-ver = request-header-version msg-meta api-ver in
-      let resp-hdr-ver = response-header-version msg-meta api-ver in
-      case encode-request-frame hdr-ver msg-meta.api-key api-ver corr-id (Some cfg.client-id) body of
-        Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
-        Ok framed ->
-          case transport-roundtrip-until st.transport framed deadline honor-cancel of
-            Err e ->
-              let _ = conn-abort conn in
-              Err e
-            Ok (resp-payload, next-tr) ->
-              let next-st = ConnState {
-                transport = next-tr,
-                next-corr-id = wrapping-add-i32 corr-id 1,
-                api-versions = st.api-versions,
-                closed = st.closed
-              } in
-              let _ = var-write st-var next-st in
-              case decode-response-frame resp-hdr-ver resp-payload of
-                Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
-                Ok (resp-corr, resp-body) ->
-                  if ne-i32 resp-corr corr-id then
-                    let _ = conn-abort conn in
-                    Err (mk-kafka-error NetworkError "correlation id mismatch")
-                  else
-                    Ok resp-body
+      else
+        let corr-id = st.next-corr-id in
+        let hdr-ver = request-header-version msg-meta api-ver in
+        let resp-hdr-ver = response-header-version msg-meta api-ver in
+        case encode-request-frame hdr-ver msg-meta.api-key api-ver corr-id (Some cfg.client-id) body of
+          Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
+          Ok framed ->
+            case transport-roundtrip-until st.transport framed deadline honor-cancel of
+              Err e -> do
+                _ <- conn-abort conn
+                Err e
+              Ok (resp-payload, next-tr) -> do
+                let next-st = ConnState {
+                      transport = next-tr,
+                      next-corr-id = wrapping-add-i32 corr-id 1,
+                      api-versions = st.api-versions,
+                      closed = st.closed
+                    }
+                _ <- var-write st-var next-st
+                case decode-response-frame resp-hdr-ver resp-payload of
+                  Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
+                  Ok (resp-corr, resp-body) ->
+                    if ne-i32 resp-corr corr-id then do
+                      _ <- conn-abort conn
+                      Err (mk-kafka-error NetworkError "correlation id mismatch")
+                    else
+                      Ok resp-body
 
 -- | Run the `ApiVersions` handshake (v3 with fallback to v0) and cache broker
 -- supported API version ranges on the connection.
@@ -225,15 +225,15 @@ negotiate-api-versions-until conn deadline honor-cancel =
 
 store-api-versions: forall (r: Region). BrokerConnection r -> AvResp/ApiVersionsResponse -> [Mut r] Result KafkaError BrokerApiVersions
 store-api-versions conn av = case conn of
-  MkBrokerConnection _ _ st-var ->
-    let bav = broker-api-versions-from-response av in
-    let st = var-read st-var in
-    let _ = var-write st-var (ConnState {
+  MkBrokerConnection _ _ st-var -> do
+    let bav = broker-api-versions-from-response av
+    st <- var-read st-var
+    _ <- var-write st-var (ConnState {
       transport = st.transport,
       next-corr-id = st.next-corr-id,
       api-versions = bav,
       closed = st.closed
-    }) in
+    })
     Ok bav
 
 send-sasl-auth-step: forall (r: Region). BrokerConnection r -> I64 -> Bool -> Bytes -> [IO r, Mut r, Cancel r] Result KafkaError Bytes
@@ -291,9 +291,10 @@ authenticate-sasl-until conn deadline honor-cancel = case conn of
                           case send-sasl-auth-step conn deadline honor-cancel (aws-msk-iam-auth-payload acfg) of
                             Err e -> Err e
                             Ok _ -> Ok ()
-                        SaslScram algo user pass ->
-                          let nonce = base64-encode (random-bytes 18) in
-                          let sess = scram-new-session algo user pass nonce in
+                        SaslScram algo user pass -> do
+                          rnd <- random-bytes 18
+                          let nonce = base64-encode rnd
+                          let sess = scram-new-session algo user pass nonce
                           case send-sasl-auth-step conn deadline honor-cancel (scram-client-first sess) of
                             Err e -> Err e
                             Ok sf-bytes ->
@@ -312,22 +313,22 @@ conn-from-transport: forall (r: Region). BrokerAddress -> ConnectionConfig -> Tr
 conn-from-transport addr cfg tr = from-transport-until addr cfg tr (conn-request-deadline cfg) True
 
 from-transport-until: forall (r: Region). BrokerAddress -> ConnectionConfig -> Transport r -> I64 -> Bool -> [IO r, Mut r, Cancel r] Result KafkaError (BrokerConnection r)
-from-transport-until addr cfg tr deadline honor-cancel =
-  let st-var = var-new (ConnState {
+from-transport-until addr cfg tr deadline honor-cancel = do
+  st-var <- var-new (ConnState {
     transport = tr,
     next-corr-id = 1,
     api-versions = empty-broker-api-versions,
     closed = False
-  }) in
-  let conn = MkBrokerConnection addr cfg st-var in
+  })
+  let conn = MkBrokerConnection addr cfg st-var
   case negotiate-api-versions-until conn deadline honor-cancel of
-    Err e ->
-      let _ = conn-abort conn in
+    Err e -> do
+      _ <- conn-abort conn
       Err e
     Ok _ ->
       case authenticate-sasl-until conn deadline honor-cancel of
-        Err e ->
-          let _ = conn-abort conn in
+        Err e -> do
+          _ <- conn-abort conn
           Err e
         Ok _ -> Ok conn
 
@@ -361,10 +362,10 @@ connect-endpoints addr numeric cfg deadline honor-cancel last-error =
     Err e -> Err e
     Ok _ -> case numeric of
       Nil -> Err last-error
-      Cons endpoint rest ->
-        let result = (case transport-connect-numeric addr endpoint cfg.tls deadline honor-cancel of
+      Cons endpoint rest -> do
+        result <- case transport-connect-numeric addr endpoint cfg.tls deadline honor-cancel of
           Err e -> Err e
-          Ok tr -> from-transport-until addr cfg tr deadline honor-cancel) in
+          Ok tr -> from-transport-until addr cfg tr deadline honor-cancel
         case result of
           Ok conn -> Ok conn
           Err e -> case e.kind of
@@ -375,28 +376,28 @@ connect-endpoints addr numeric cfg deadline honor-cancel last-error =
 
 conn-abort: forall (r: Region). BrokerConnection r -> [IO r, Mut r] Unit
 conn-abort conn = case conn of
-  MkBrokerConnection _ _ st-var ->
-    let st = var-read st-var in
+  MkBrokerConnection _ _ st-var -> do
+    st <- var-read st-var
     if st.closed then ()
-    else
-      let _ = transport-abort st.transport in
-      var-write st-var (ConnState {
-        transport = st.transport, next-corr-id = st.next-corr-id,
-        api-versions = st.api-versions, closed = True
-      })
+      else do
+        _ <- transport-abort st.transport
+        var-write st-var (ConnState {
+          transport = st.transport, next-corr-id = st.next-corr-id,
+          api-versions = st.api-versions, closed = True
+        })
 
 conn-close-until: forall (r: Region). BrokerConnection r -> I64 -> [IO r, Mut r, Cancel r] Result KafkaError Unit
 conn-close-until conn deadline = case conn of
-  MkBrokerConnection _ _ st-var ->
-    let st = var-read st-var in
+  MkBrokerConnection _ _ st-var -> do
+    st <- var-read st-var
     if st.closed then Ok ()
-    else
-      let result = transport-close-until st.transport deadline in
-      let _ = var-write st-var (ConnState {
-        transport = st.transport, next-corr-id = st.next-corr-id,
-        api-versions = st.api-versions, closed = True
-      }) in
-      result
+      else do
+        result <- transport-close-until st.transport deadline
+        _ <- var-write st-var (ConnState {
+          transport = st.transport, next-corr-id = st.next-corr-id,
+          api-versions = st.api-versions, closed = True
+        })
+        result
 
 conn-close: forall (r: Region). BrokerConnection r -> [IO r, Mut r, Cancel r] Unit
 conn-close conn =

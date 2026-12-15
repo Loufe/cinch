@@ -550,8 +550,8 @@ prim churn: I64 -> [IO] I64
 prog: forall region. Mut region Nat -> [IO] Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = churn 7 in
+    Yes bound -> do
+      u <- churn 7
       Some (Fin (copyOut m) bound)
     No _ -> None
 

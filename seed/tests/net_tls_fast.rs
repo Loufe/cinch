@@ -286,29 +286,32 @@ fill-pat b i n seed =
 copy-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then
-    let _ = raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i) in
-    copy-to-dma src (i + 1) dst n
-  else ()
+  else case i < bytes-len src of
+    True -> do
+      _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
+      copy-to-dma src (i + 1) dst n
+    False -> ()
 
 dma-eq-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
 dma-eq-bytes addr expected i n =
   if i >= n then True
-  else if i < bytes-len expected then
-    let got = raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i)) in
-    let exp = bytes-get-u8 expected i in
-    if eq-u8 got exp then dma-eq-bytes addr expected (i + 1) n
-    else False
-  else False
+  else case i < bytes-len expected of
+    True -> do
+      got <- raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))
+      let exp = bytes-get-u8 expected i
+      if eq-u8 got exp then dma-eq-bytes addr expected (i + 1) n
+        else False
+    False -> False
 
 dma-all-zero: I64 -> Nat -> Nat -> [MVar] Bool
 dma-all-zero addr i n =
   if i >= n then True
-  else if i <= 9223372036854775807 then
-    let b = raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i)) in
-    if eq-u8 b 0 then dma-all-zero addr (i + 1) n
-    else False
-  else False
+  else case i <= 9223372036854775807 of
+    True -> do
+      b <- raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))
+      if eq-u8 b 0 then dma-all-zero addr (i + 1) n
+        else False
+    False -> False
 
 check-one-case: TlsCipherSuite -> TlsAeadKey -> Bytes -> Bytes -> I64 -> Nat -> Nat -> U8 -> [MVar] Bool
 check-one-case suite fast-key raw-key iv dma-buf seq-nat plen inner-type =
@@ -317,30 +320,36 @@ check-one-case suite fast-key raw-key iv dma-buf seq-nat plen inner-type =
     let pt = make-pattern plen (wrapping-i64-to-u8 (nat-to-i64 (seq-nat + plen + 11))) in
     case tls-record-seal suite raw-key iv seq-nat (u8-to-nat inner-type) pt of
       Err _ -> False
-      Ok ref-wire ->
-        let _ = copy-to-dma pt 0 (wrapping-add-i64 dma-buf 5) plen in
-        let seq-u64 = wrapping-i64-to-u64 (nat-to-i64 seq-nat) in
-        let plen-u32 = wrapping-i64-to-u32 (nat-to-i64 plen) in
-        let wire-len = tls-fast-record-seal-in-place fast-key seq-u64 dma-buf plen-u32 inner-type in
-        let expected-wire-len = plen + 22 in
-        if u32-to-nat wire-len /= expected-wire-len || bytes-len ref-wire /= expected-wire-len then False
-        else if not (dma-eq-bytes dma-buf ref-wire 0 expected-wire-len) then False
-        else
-          -- Open in-place and verify exact plaintext + inner content type
-          let opened = tls-fast-record-open-in-place fast-key seq-u64 dma-buf wire-len in
-          if not (tls-fast-record-ok opened) then False
-          else if u32-to-nat (tls-fast-record-len opened) /= plen then False
-          else if ne-u8 (tls-fast-record-type opened) inner-type then False
-          else if not (dma-eq-bytes (tls-fast-record-addr opened) pt 0 plen) then False
-          else
-            -- Re-seal, flip one bit in the auth tag, verify open FAILS and zeroes plaintext region!
-            let w2 = tls-fast-record-seal-in-place fast-key seq-u64 dma-buf plen-u32 inner-type in
-            let tag-last = wrapping-add-i64 dma-buf (wrapping-sub-i64 (u32-to-i64 w2) 1) in
-            let orig-byte = raw-load-u8 tag-last in
-            let _ = raw-store-u8 tag-last (bit-xor-u8 orig-byte 1) in
-            let bad = tls-fast-record-open-in-place fast-key seq-u64 dma-buf w2 in
-            if tls-fast-record-ok bad then False
-            else dma-all-zero (wrapping-add-i64 dma-buf 5) 0 (plen + 1)
+      Ok ref-wire -> do
+        _ <- copy-to-dma pt 0 (wrapping-add-i64 dma-buf 5) plen
+        let seq-u64 = wrapping-i64-to-u64 (nat-to-i64 seq-nat)
+        let plen-u32 = wrapping-i64-to-u32 (nat-to-i64 plen)
+        wire-len <- tls-fast-record-seal-in-place fast-key seq-u64 dma-buf plen-u32 inner-type
+        let expected-wire-len = plen + 22
+        case u32-to-nat wire-len /= expected-wire-len || bytes-len ref-wire /= expected-wire-len of
+          True -> False
+          False -> do
+            eq-wire <- dma-eq-bytes dma-buf ref-wire 0 expected-wire-len
+            case not eq-wire of
+              True -> False
+              False -> do
+                -- Open in-place and verify exact plaintext + inner content type
+                opened <- tls-fast-record-open-in-place fast-key seq-u64 dma-buf wire-len
+                case not (tls-fast-record-ok opened) || u32-to-nat (tls-fast-record-len opened) /= plen || ne-u8 (tls-fast-record-type opened) inner-type of
+                  True -> False
+                  False -> do
+                    eq-pt <- dma-eq-bytes (tls-fast-record-addr opened) pt 0 plen
+                    case not eq-pt of
+                      True -> False
+                      False -> do
+                        -- Re-seal, flip one bit in the auth tag, verify open FAILS and zeroes plaintext region!
+                        w2 <- tls-fast-record-seal-in-place fast-key seq-u64 dma-buf plen-u32 inner-type
+                        let tag-last = wrapping-add-i64 dma-buf (wrapping-sub-i64 (u32-to-i64 w2) 1)
+                        orig-byte <- raw-load-u8 tag-last
+                        _ <- raw-store-u8 tag-last (bit-xor-u8 orig-byte 1)
+                        bad <- tls-fast-record-open-in-place fast-key seq-u64 dma-buf w2
+                        if tls-fast-record-ok bad then False
+                          else dma-all-zero (wrapping-add-i64 dma-buf 5) 0 (plen + 1)
 
 check-lengths: TlsCipherSuite -> TlsAeadKey -> Bytes -> Bytes -> I64 -> Nat -> List Nat -> [MVar] Bool
 check-lengths suite fast-key raw-key iv dma-buf seq lengths = case lengths of
@@ -351,30 +360,32 @@ check-lengths suite fast-key raw-key iv dma-buf seq lengths = case lengths of
     else False
 
 check-suite: TlsCipherSuite -> Nat -> U8 -> I64 -> [IO, MVar] Bool
-check-suite suite klen seed dma-buf =
-  let key = make-pattern klen seed in
-  let iv = make-pattern 12 (wrapping-add-u8 seed 99) in
-  let fk = tls-aead-key-new suite key iv in
-  if not (tls-aead-key-is-valid fk) then False
-  else
-    let ok = check-lengths suite fk key iv dma-buf 0 [0, 1, 15, 16, 17, 31, 48, 63, 64, 65, 80, 127, 128, 129, 255, 256, 271, 383, 384, 385, 511, 512, 513, 575, 576, 1023, 1024, 1025, 1167, 1168, 1535, 1536, 4096, 16384] in
-    let _ = tls-aead-key-destroy fk in
-    ok
+check-suite suite klen seed dma-buf = do
+  let key = make-pattern klen seed
+  let iv = make-pattern 12 (wrapping-add-u8 seed 99)
+  fk <- tls-aead-key-new suite key iv
+  case not (tls-aead-key-is-valid fk) of
+    True -> False
+    False -> do
+      ok <- check-lengths suite fk key iv dma-buf 0 [0, 1, 15, 16, 17, 31, 48, 63, 64, 65, 80, 127, 128, 129, 255, 256, 271, 383, 384, 385, 511, 512, 513, 575, 576, 1023, 1024, 1025, 1167, 1168, 1535, 1536, 4096, 16384]
+      _ <- tls-aead-key-destroy fk
+      ok
 
 main: [IO, MVar] Int
-main =
-  let dma = engine-dma-alloc 32768 4096 in
-  if eq-u64 dma 0 then 99
-  else
-    let buf = wrapping-u64-to-i64 dma in
-    let ok1 = check-suite TlsAes128GcmSha256 16 13 buf in
-    let ok2 = check-suite TlsAes256GcmSha384 32 41 buf in
-    let ok3 = check-suite TlsChacha20Poly1305Sha256 32 73 buf in
-    let _ = engine-dma-free dma 32768 in
-    if ok1 && ok2 && ok3 then 0
-    else if not ok1 then 1
-    else if not ok2 then 2
-    else 3
+main = do
+  dma <- engine-dma-alloc 32768 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      let buf = wrapping-u64-to-i64 dma
+      ok1 <- check-suite TlsAes128GcmSha256 16 13 buf
+      ok2 <- check-suite TlsAes256GcmSha384 32 41 buf
+      ok3 <- check-suite TlsChacha20Poly1305Sha256 32 73 buf
+      _ <- engine-dma-free dma 32768
+      if ok1 && ok2 && ok3 then 0
+        else if not ok1 then 1
+        else if not ok2 then 2
+        else 3
 "#;
     build_and_run_leak_checked("diff-aead", src, 0);
 }
@@ -542,26 +553,28 @@ main =
                   | ne-u64 dec.tp-active-connection-id-limit 8
                   | ne-u64 dec.tp-max-datagram-frame-size 1200
                 then 11
-                else
+                else do
                   -- 4. 0-RTT AntiReplayFilter: reject duplicates, survive 1 rotation, expire after 2, 0 allocs
-                  let ar = anti-replay-new 1024 1000000000 in
-                  if not (anti-replay-is-valid ar) then 12
-                  else
-                    let _ = engine-thread-counters-reset () in
-                    let hot-ok = check-anti-replay-hot ar 0 500 1000 in
-                    let allocs = engine-thread-alloc-count () in
-                    let rcs = engine-thread-atomic-rc-count () in
-                    -- After 1 window rotation: nonce 1000000 is in prev-gen -> STILL rejected!
-                    let still-rej = not (anti-replay-check-and-insert ar 1000000 1000001500) in
-                    -- After 2 full window rotations: both gens expired -> accepted fresh!
-                    let fresh-after2 = anti-replay-check-and-insert ar 1000000 4000001500 in
-                    let _ = anti-replay-destroy ar in
-                    if not hot-ok then 13
-                    else if ne-u64 allocs 0 then 14
-                    else if ne-u64 rcs 0 then 15
-                    else if not still-rej then 16
-                    else if not fresh-after2 then 17
-                    else 0
+                  ar <- anti-replay-new 1024 1000000000
+                  case not (anti-replay-is-valid ar) of
+                    True -> 12
+                    False -> do
+                      _ <- engine-thread-counters-reset ()
+                      hot-ok <- check-anti-replay-hot ar 0 500 1000
+                      allocs <- engine-thread-alloc-count ()
+                      rcs <- engine-thread-atomic-rc-count ()
+                      -- After 1 window rotation: nonce 1000000 is in prev-gen -> STILL rejected!
+                      ins1 <- anti-replay-check-and-insert ar 1000000 1000001500
+                      let still-rej = not ins1
+                      -- After 2 full window rotations: both gens expired -> accepted fresh!
+                      fresh-after2 <- anti-replay-check-and-insert ar 1000000 4000001500
+                      _ <- anti-replay-destroy ar
+                      if not hot-ok then 13
+                        else if ne-u64 allocs 0 then 14
+                        else if ne-u64 rcs 0 then 15
+                        else if not still-rej then 16
+                        else if not fresh-after2 then 17
+                        else 0
 "#;
     build_and_run_leak_checked("quic-bridge", src, 0);
 }
@@ -586,71 +599,78 @@ import prim/atomic
 
 #[no-alloc]
 write-payload: I64 -> U32 -> U32 -> U8 -> [MVar] Unit
-write-payload addr i len seed =
-  if ge-u32 i len then ()
-  else
-    let _ = raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) (wrapping-add-u8 (wrapping-u32-to-u8 i) seed) in
-    write-payload addr (wrapping-add-u32 i 1) len seed
+write-payload addr i len seed = do
+  case ge-u32 i len of
+    True -> ()
+    False -> do
+      _ <- raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) (wrapping-add-u8 (wrapping-u32-to-u8 i) seed)
+      write-payload addr (wrapping-add-u32 i 1) len seed
 
 #[no-alloc]
 verify-payload: I64 -> U32 -> U32 -> U8 -> [MVar] Bool
-verify-payload addr i len seed =
-  if ge-u32 i len then eq-u32 0 0
-  else
-    let got = raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i)) in
-    let exp = wrapping-add-u8 (wrapping-u32-to-u8 i) seed in
-    if eq-u8 got exp then verify-payload addr (wrapping-add-u32 i 1) len seed
-    else eq-u32 0 1
+verify-payload addr i len seed = do
+  case ge-u32 i len of
+    True -> eq-u32 0 0
+    False -> do
+      got <- raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))
+      let exp = wrapping-add-u8 (wrapping-u32-to-u8 i) seed
+      if eq-u8 got exp then verify-payload addr (wrapping-add-u32 i 1) len seed
+        else eq-u32 0 1
 
 #[no-alloc]
 hot-loop: TlsFastConn -> I64 -> U32 -> U32 -> [MVar] U32
-hot-loop conn rec-addr i total =
-  if ge-u32 i total then total
-  else
-    let plen = (256: U32) in
-    let seed = wrapping-u32-to-u8 i in
-    let body-addr = wrapping-add-i64 rec-addr 5 in
-    let _ = write-payload body-addr 0 plen seed in
-    let wire-len = tls-fast-conn-seal-in-place conn rec-addr plen 23 in
-    if ne-u32 wire-len 278 then 0
-    else
-      let opened = tls-fast-conn-open-in-place conn rec-addr wire-len in
-      if not (tls-fast-record-ok opened) then 0
-      else if ne-u32 (tls-fast-record-len opened) plen then 0
-      else if ne-u8 (tls-fast-record-type opened) 23 then 0
-      else if not (verify-payload (tls-fast-record-addr opened) 0 plen seed) then 0
-      else hot-loop conn rec-addr (wrapping-add-u32 i 1) total
+hot-loop conn rec-addr i total = do
+  case ge-u32 i total of
+    True -> total
+    False -> do
+      let plen = (256: U32)
+      let seed = wrapping-u32-to-u8 i
+      let body-addr = wrapping-add-i64 rec-addr 5
+      _ <- write-payload body-addr 0 plen seed
+      wire-len <- tls-fast-conn-seal-in-place conn rec-addr plen 23
+      case ne-u32 wire-len 278 of
+        True -> 0
+        False -> do
+          opened <- tls-fast-conn-open-in-place conn rec-addr wire-len
+          vok <- if not (tls-fast-record-ok opened) then eq-u32 0 1
+            else if ne-u32 (tls-fast-record-len opened) plen then eq-u32 0 1
+            else if ne-u8 (tls-fast-record-type opened) 23 then eq-u32 0 1
+            else verify-payload (tls-fast-record-addr opened) 0 plen seed
+          if not vok then 0
+            else hot-loop conn rec-addr (wrapping-add-u32 i 1) total
 
 run-suite5000: TlsCipherSuite -> Bytes -> Bytes -> I64 -> [IO, MVar] Int
-run-suite5000 suite key iv rec-addr =
-  let conn = tls-fast-conn-from-keys suite key iv key iv in
-  if not (tls-fast-conn-is-valid conn) then 10
-  else
-    let _ = engine-thread-counters-reset () in
-    let done = hot-loop conn rec-addr 0 5000 in
-    let allocs = engine-thread-alloc-count () in
-    let rcs = engine-thread-atomic-rc-count () in
-    let _ = tls-fast-conn-destroy conn in
-    if ne-u32 done 5000 then 11
-    else if ne-u64 allocs 0 then 12
-    else if ne-u64 rcs 0 then 13
-    else 0
+run-suite5000 suite key iv rec-addr = do
+  conn <- tls-fast-conn-from-keys suite key iv key iv
+  case not (tls-fast-conn-is-valid conn) of
+    True -> 10
+    False -> do
+      _ <- engine-thread-counters-reset ()
+      done <- hot-loop conn rec-addr 0 5000
+      allocs <- engine-thread-alloc-count ()
+      rcs <- engine-thread-atomic-rc-count ()
+      _ <- tls-fast-conn-destroy conn
+      if ne-u32 done 5000 then 11
+        else if ne-u64 allocs 0 then 12
+        else if ne-u64 rcs 0 then 13
+        else 0
 
 main: [IO, MVar] Int
-main =
-  let dma = engine-dma-alloc 4096 4096 in
-  if eq-u64 dma 0 then 99
-  else
-    let rec-addr = wrapping-u64-to-i64 dma in
-    let key16 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16] in
-    let key32 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32] in
-    let iv12 = bytes-from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0] in
-    let r1 = run-suite5000 TlsAes128GcmSha256 key16 iv12 rec-addr in
-    let r2 = run-suite5000 TlsChacha20Poly1305Sha256 key32 iv12 rec-addr in
-    let _ = engine-dma-free dma 4096 in
-    if r1 /= 0 then r1
-    else if r2 /= 0 then r2 + 20
-    else 0
+main = do
+  dma <- engine-dma-alloc 4096 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      let rec-addr = wrapping-u64-to-i64 dma
+      let key16 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]
+      let key32 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
+      let iv12 = bytes-from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0]
+      r1 <- run-suite5000 TlsAes128GcmSha256 key16 iv12 rec-addr
+      r2 <- run-suite5000 TlsChacha20Poly1305Sha256 key32 iv12 rec-addr
+      _ <- engine-dma-free dma 4096
+      if r1 /= 0 then r1
+        else if r2 /= 0 then r2 + 20
+        else 0
 "#;
     build_and_run_leak_checked("hot-5000-zero-alloc", src, 0);
 }
@@ -686,49 +706,56 @@ main =
     Err TlsSeqOverflow ->
       case tls-record-seal TlsAes128GcmSha256 key1 iv1 0 0 pt of
         Ok _ -> 2
-        Err _ ->
+        Err _ -> do
           -- 2. Net.Tls.Fast refuses inner-type == 0 and seq == 2^64 - 1
-          let dma = engine-dma-alloc 4096 4096 in
-          if eq-u64 dma 0 then 3
-          else
-            let rec = wrapping-u64-to-i64 dma in
-            let conn = tls-fast-conn-from-keys TlsAes128GcmSha256 key1 iv1 key1 iv1 in
-            if not (tls-fast-conn-is-valid conn) then
-              let _ = engine-dma-free dma 4096 in 4
-            else
-              let _ = raw-store-u32 (wrapping-add-i64 rec 5) 0x44434241 in
-              let bad-type = tls-fast-conn-seal-in-place conn rec 4 0 in
-              if ne-u32 bad-type 0 then
-                let _ = tls-fast-conn-destroy conn in
-                let _ = engine-dma-free dma 4096 in 5
-              else
-                let tx = tls-fast-conn-tx-key conn in
-                let rx = tls-fast-conn-rx-key conn in
-                let _ = tls-aead-key-set-seq tx tls-fast-max-seq in
-                let _ = tls-aead-key-set-seq rx tls-fast-max-seq in
-                let bad-seq-seal = tls-fast-conn-seal-in-place conn rec 4 23 in
-                let bad-seq-open = tls-fast-conn-open-in-place conn rec 26 in
-                if ne-u32 bad-seq-seal 0 || tls-fast-record-ok bad-seq-open then
-                  let _ = tls-fast-conn-destroy conn in
-                  let _ = engine-dma-free dma 4096 in 6
-                else
-                  -- 3. In-place KeyUpdate rotates keys and resets seq to 0 cleanly
-                  let u1 = tls-fast-conn-update-tx-key conn key2 iv2 in
-                  let u2 = tls-fast-conn-update-rx-key conn key2 iv2 in
-                  let s-tx = tls-aead-key-seq tx in
-                  let s-rx = tls-aead-key-seq rx in
-                  let _ = raw-store-u32 (wrapping-add-i64 rec 5) 0x55667788 in
-                  let wlen = tls-fast-conn-seal-in-place conn rec 4 23 in
-                  let opened = tls-fast-conn-open-in-place conn rec wlen in
-                  let got = raw-load-u32 (tls-fast-record-addr opened) in
-                  let _ = tls-fast-conn-destroy conn in
-                  let _ = engine-dma-free dma 4096 in
-                  if not u1 || not u2 then 7
-                  else if ne-u64 s-tx 0 || ne-u64 s-rx 0 then 8
-                  else if ne-u32 wlen 26 then 9
-                  else if not (tls-fast-record-ok opened) then 10
-                  else if ne-u32 got 0x55667788 then 11
-                  else 0
+          dma <- engine-dma-alloc 4096 4096
+          case eq-u64 dma 0 of
+            True -> 3
+            False -> do
+              let rec = wrapping-u64-to-i64 dma
+              conn <- tls-fast-conn-from-keys TlsAes128GcmSha256 key1 iv1 key1 iv1
+              case not (tls-fast-conn-is-valid conn) of
+                True -> do
+                  _ <- engine-dma-free dma 4096
+                  4
+                False -> do
+                  _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x44434241
+                  bad-type <- tls-fast-conn-seal-in-place conn rec 4 0
+                  case ne-u32 bad-type 0 of
+                    True -> do
+                      _ <- tls-fast-conn-destroy conn
+                      _ <- engine-dma-free dma 4096
+                      5
+                    False -> do
+                      let tx = tls-fast-conn-tx-key conn
+                      let rx = tls-fast-conn-rx-key conn
+                      _ <- tls-aead-key-set-seq tx tls-fast-max-seq
+                      _ <- tls-aead-key-set-seq rx tls-fast-max-seq
+                      bad-seq-seal <- tls-fast-conn-seal-in-place conn rec 4 23
+                      bad-seq-open <- tls-fast-conn-open-in-place conn rec 26
+                      case ne-u32 bad-seq-seal 0 || tls-fast-record-ok bad-seq-open of
+                        True -> do
+                          _ <- tls-fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          6
+                        False -> do
+                          -- 3. In-place KeyUpdate rotates keys and resets seq to 0 cleanly
+                          u1 <- tls-fast-conn-update-tx-key conn key2 iv2
+                          u2 <- tls-fast-conn-update-rx-key conn key2 iv2
+                          s-tx <- tls-aead-key-seq tx
+                          s-rx <- tls-aead-key-seq rx
+                          _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x55667788
+                          wlen <- tls-fast-conn-seal-in-place conn rec 4 23
+                          opened <- tls-fast-conn-open-in-place conn rec wlen
+                          got <- raw-load-u32 (tls-fast-record-addr opened)
+                          _ <- tls-fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          if not u1 || not u2 then 7
+                            else if ne-u64 s-tx 0 || ne-u64 s-rx 0 then 8
+                            else if ne-u32 wlen 26 then 9
+                            else if not (tls-fast-record-ok opened) then 10
+                            else if ne-u32 got 0x55667788 then 11
+                            else 0
     Err _ -> 12
 "#;
     build_and_run_leak_checked("seq-overflow-rekey", src, 0);
@@ -812,31 +839,33 @@ main =
                   Err _ -> 7
                   Ok (srv2, _, _, _) ->
                     if not (tls-fast-client-handshake-complete cli1) || not (tls-fast-server-handshake-complete srv2) then 8
-                    else
-                      let fcli = tls-fast-client-handoff cli1 in
-                      let fsrv = tls-fast-server-handoff srv2 in
-                      if not (tls-fast-conn-is-valid fcli) || not (tls-fast-conn-is-valid fsrv) then 9
-                      else
-                        let dma = engine-dma-alloc 4096 4096 in
-                        if eq-u64 dma 0 then 10
-                        else
-                          let rec = wrapping-u64-to-i64 dma in
-                          -- Client -> Server zero-copy in-place encrypted record
-                          let _ = raw-store-u64 (wrapping-add-i64 rec 5) 0x0102030405060708 in
-                          let w1 = tls-fast-conn-seal-in-place fcli rec 8 23 in
-                          let r1 = tls-fast-conn-open-in-place fsrv rec w1 in
-                          let v1 = raw-load-u64 (tls-fast-record-addr r1) in
-                          -- Server -> Client zero-copy in-place encrypted record
-                          let _ = raw-store-u64 (wrapping-add-i64 rec 5) 0x8877665544332211 in
-                          let w2 = tls-fast-conn-seal-in-place fsrv rec 8 23 in
-                          let r2 = tls-fast-conn-open-in-place fcli rec w2 in
-                          let v2 = raw-load-u64 (tls-fast-record-addr r2) in
-                          let _ = tls-fast-conn-destroy fcli in
-                          let _ = tls-fast-conn-destroy fsrv in
-                          let _ = engine-dma-free dma 4096 in
-                          if ne-u32 w1 30 || not (tls-fast-record-ok r1) || ne-u64 v1 0x0102030405060708 then 11
-                          else if ne-u32 w2 30 || not (tls-fast-record-ok r2) || ne-u64 v2 0x8877665544332211 then 12
-                          else 0
+                    else do
+                      fcli <- tls-fast-client-handoff cli1
+                      fsrv <- tls-fast-server-handoff srv2
+                      case not (tls-fast-conn-is-valid fcli) || not (tls-fast-conn-is-valid fsrv) of
+                        True -> 9
+                        False -> do
+                          dma <- engine-dma-alloc 4096 4096
+                          case eq-u64 dma 0 of
+                            True -> 10
+                            False -> do
+                              let rec = wrapping-u64-to-i64 dma
+                              -- Client -> Server zero-copy in-place encrypted record
+                              _ <- raw-store-u64 (wrapping-add-i64 rec 5) 0x0102030405060708
+                              w1 <- tls-fast-conn-seal-in-place fcli rec 8 23
+                              r1 <- tls-fast-conn-open-in-place fsrv rec w1
+                              v1 <- raw-load-u64 (tls-fast-record-addr r1)
+                              -- Server -> Client zero-copy in-place encrypted record
+                              _ <- raw-store-u64 (wrapping-add-i64 rec 5) 0x8877665544332211
+                              w2 <- tls-fast-conn-seal-in-place fsrv rec 8 23
+                              r2 <- tls-fast-conn-open-in-place fcli rec w2
+                              v2 <- raw-load-u64 (tls-fast-record-addr r2)
+                              _ <- tls-fast-conn-destroy fcli
+                              _ <- tls-fast-conn-destroy fsrv
+                              _ <- engine-dma-free dma 4096
+                              if ne-u32 w1 30 || not (tls-fast-record-ok r1) || ne-u64 v1 0x0102030405060708 then 11
+                                else if ne-u32 w2 30 || not (tls-fast-record-ok r2) || ne-u64 v2 0x8877665544332211 then 12
+                                else 0
 "#,
         ed_root = lit(ed["root_pem"].as_str().unwrap()),
         ed_chain = lit(ed["chain_pem"].as_str().unwrap()),
@@ -887,71 +916,82 @@ fill-pat b i n seed =
   else ()
 
 fill-dma: I64 -> U32 -> U32 -> U8 -> [MVar] Unit
-fill-dma dst i n seed =
-  if ge-u32 i n then ()
-  else
-    let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed in
-    let _ = raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 i)) v in
-    fill-dma dst (wrapping-add-u32 i 1) n seed
+fill-dma dst i n seed = do
+  case ge-u32 i n of
+    True -> ()
+    False -> do
+      let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed
+      _ <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 i)) v
+      fill-dma dst (wrapping-add-u32 i 1) n seed
 
 hash-dma: I64 -> U32 -> U32 -> U64 -> [MVar] U64
-hash-dma src i n acc =
-  if ge-u32 i n then acc
-  else
-    let b = u8-to-u64 (raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))) in
-    let next = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211 in
-    hash-dma src (wrapping-add-u32 i 1) n next
+hash-dma src i n acc = do
+  case ge-u32 i n of
+    True -> acc
+    False -> do
+      raw-b <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))
+      let b = u8-to-u64 raw-b
+      let next = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211
+      hash-dma src (wrapping-add-u32 i 1) n next
 
 check-dma-pattern: I64 -> U32 -> U32 -> U8 -> [MVar] Bool
-check-dma-pattern src i n seed =
-  if ge-u32 i n then True
-  else
-    let got = raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i)) in
-    let exp = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed in
-    if eq-u8 got exp then check-dma-pattern src (wrapping-add-u32 i 1) n seed
-    else False
+check-dma-pattern src i n seed = do
+  case ge-u32 i n of
+    True -> True
+    False -> do
+      got <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))
+      let exp = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed
+      if eq-u8 got exp then check-dma-pattern src (wrapping-add-u32 i 1) n seed
+        else False
 
 run-lengths: TlsAeadKey -> I64 -> U64 -> List U32 -> U64 -> [MVar] U64
 run-lengths fk buf seq lengths acc = case lengths of
   Nil -> acc
-  Cons plen rest ->
-    let seed = wrapping-add-u8 (wrapping-u64-to-u8 seq) 19 in
-    let _ = fill-dma (wrapping-add-i64 buf 5) 0 plen seed in
-    let wlen = tls-fast-record-seal-in-place fk seq buf plen 23 in
-    if ne-u32 wlen (wrapping-add-u32 plen 22) then 0
-    else
-      let acc2 = hash-dma buf 0 wlen acc in
-      let opened = tls-fast-record-open-in-place fk seq buf wlen in
-      if not (tls-fast-record-ok opened) || ne-u32 (tls-fast-record-len opened) plen || ne-u8 (tls-fast-record-type opened) 23 then 0
-      else if not (check-dma-pattern (tls-fast-record-addr opened) 0 plen seed) then 0
-      else run-lengths fk buf (wrapping-add-u64 seq 1) rest acc2
+  Cons plen rest -> do
+    let seed = wrapping-add-u8 (wrapping-u64-to-u8 seq) 19
+    _ <- fill-dma (wrapping-add-i64 buf 5) 0 plen seed
+    wlen <- tls-fast-record-seal-in-place fk seq buf plen 23
+    case ne-u32 wlen (wrapping-add-u32 plen 22) of
+      True -> 0
+      False -> do
+        acc2 <- hash-dma buf 0 wlen acc
+        opened <- tls-fast-record-open-in-place fk seq buf wlen
+        case not (tls-fast-record-ok opened) || ne-u32 (tls-fast-record-len opened) plen || ne-u8 (tls-fast-record-type opened) 23 of
+          True -> 0
+          False -> do
+            pok <- check-dma-pattern (tls-fast-record-addr opened) 0 plen seed
+            if not pok then 0
+              else run-lengths fk buf (wrapping-add-u64 seq 1) rest acc2
 
 run-suite: TlsCipherSuite -> Nat -> U8 -> I64 -> U64 -> [IO, MVar] U64
-run-suite suite klen seed buf acc =
-  let key = make-pattern klen seed in
-  let iv = make-pattern 12 (wrapping-add-u8 seed 99) in
-  let fk = tls-aead-key-new suite key iv in
-  if not (tls-aead-key-is-valid fk) then 0
-  else
-    let h = run-lengths fk buf 0 [0, 1, 15, 16, 17, 63, 64, 128, 255, 256, 257, 512, 1024, 4096, 16384] acc in
-    let _ = tls-aead-key-destroy fk in
-    h
+run-suite suite klen seed buf acc = do
+  let key = make-pattern klen seed
+  let iv = make-pattern 12 (wrapping-add-u8 seed 99)
+  fk <- tls-aead-key-new suite key iv
+  case not (tls-aead-key-is-valid fk) of
+    True -> 0
+    False -> do
+      h <- run-lengths fk buf 0 [0, 1, 15, 16, 17, 63, 64, 128, 255, 256, 257, 512, 1024, 4096, 16384] acc
+      _ <- tls-aead-key-destroy fk
+      h
 
 run-all: forall r. [IO r, IO, MVar] Int
-run-all =
-  let dma = engine-dma-alloc 32768 4096 in
-  if eq-u64 dma 0 then 99
-  else
-    let buf = wrapping-u64-to-i64 dma in
-    let h0 = (14695981039346656037: U64) in
-    let h1 = run-suite TlsAes128GcmSha256 16 13 buf h0 in
-    let h2 = if eq-u64 h1 0 then 0 else run-suite TlsAes256GcmSha384 32 41 buf h1 in
-    let h3 = if eq-u64 h2 0 then 0 else run-suite TlsChacha20Poly1305Sha256 32 73 buf h2 in
-    let _ = engine-dma-free dma 32768 in
-    if eq-u64 h3 0 then 1
-    else
-      let _ = ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat h3)) "\n")) in
-      0
+run-all = do
+  dma <- engine-dma-alloc 32768 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      let buf = wrapping-u64-to-i64 dma
+      let h0 = (14695981039346656037: U64)
+      h1 <- run-suite TlsAes128GcmSha256 16 13 buf h0
+      h2 <- if eq-u64 h1 0 then 0 else run-suite TlsAes256GcmSha384 32 41 buf h1
+      h3 <- if eq-u64 h2 0 then 0 else run-suite TlsChacha20Poly1305Sha256 32 73 buf h2
+      _ <- engine-dma-free dma 32768
+      case eq-u64 h3 0 of
+        True -> 1
+        False -> do
+          _ <- ioWrite (string-to-bytes (string-concat (nat-to-string (u64-to-nat h3)) "\n"))
+          0
 
 main: [IO r, IO, MVar] Int
 main = run-all

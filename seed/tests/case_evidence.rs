@@ -419,7 +419,7 @@ fn a_read_only_fact_survives_a_mutable_write() {
         &program(
             r#"
   probe: forall view changed. Ref view Nat -> Mut changed Nat -> Nat
-  probe r m = if copyOut r < 5 then (let u = refSet m 9 in small (copyOut r)) else 0
+  probe r m = if copyOut r < 5 then (do { refSet m 9; small (copyOut r) }) else 0
 "#,
             "0",
         ),
@@ -433,7 +433,7 @@ fn a_write_between_test_and_use_invalidates_the_fact() {
         &program(
             r#"
   probe: forall region. Mut region Nat -> Nat
-  probe m = if copyOut m < 5 then (let u = refSet m 9 in small (copyOut m)) else 0
+  probe m = if copyOut m < 5 then (do { refSet m 9; small (copyOut m) }) else 0
 "#,
             "0",
         ),
@@ -456,7 +456,7 @@ fn a_write_between_test_and_use_invalidates_the_fact() {
         &program(
             r#"
   probe: forall region. Mut region Nat -> Nat
-  probe m = if copyOut m < 5 then (let u = refSet m 3 in if copyOut m < 5 then small (copyOut m) else 0) else 0
+  probe m = if copyOut m < 5 then (do { refSet m 3; if copyOut m < 5 then small (copyOut m) else 0 }) else 0
 "#,
             "0",
         ),
@@ -798,7 +798,7 @@ first xs = case xs of
 fn case_facts_go_stale_on_the_path_only() {
     let defs = r#"
   poke: forall r. Mut r Nat -> Bool
-  poke m = let u = refSet m 9 in False
+  poke m = do { refSet m 9; False }
 "#;
     // A write between the match and the use invalidates the row fact.
     expect_err(
@@ -809,7 +809,7 @@ fn case_facts_go_stale_on_the_path_only() {
          \x20 probe: forall r. Mut r Nat -> Nat\n\
          \x20 probe m = case copyOut m of\n\
          \x20   0 -> 0\n\
-         \x20   _ -> let u = refSet m 0 in nat-div 10 (copyOut m)\n\
+         \x20   _ -> do { refSet m 0; nat-div 10 (copyOut m) }\n\
          "
             ),
             "0",
@@ -838,7 +838,7 @@ fn case_facts_go_stale_on_the_path_only() {
             &format!(
                 "{defs}\n\
          \x20 probe: forall r. Mut r Nat -> Nat\n\
-         \x20 probe m = if copyOut m >= 5 then (let u = refSet m 9 in 0) else small (copyOut m)\n\
+         \x20 probe m = if copyOut m >= 5 then (do {{ refSet m 9; 0 }}) else small (copyOut m)\n\
          "
             ),
             "0",

@@ -115,8 +115,9 @@ link-source-with-object-tuned tuning inlining debug reclaim profile manifest con
       normalize-path = \name -> path-to-string (path-normalize (path-from-string name))
       paths = map normalize-path [manifest, config, runtime, source, path-to-string ir, path-to-string (refusal-path ir), executable, object-copy]
   in if not (object-paths-distinct paths) then pipeline-bad-args
-  else let references = read-interface-inputs manifest in
-    let configuration = read-runtime-object-config config in
+  else do
+    references <- read-interface-inputs manifest
+    configuration <- read-runtime-object-config config
     case (references, configuration) of
       (Ok inputs, Ok settings) -> (case interface-package-file inputs of
         Some package | (package == settings.object-metadata-file) ->
@@ -142,23 +143,23 @@ link-uncached-client-tuned tuning inlining debug reclaim profile references conf
     Ok (checked, provider, metadata, object-path, object-bytes) ->
       if not (provider-matches-profile metadata profile) then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
       else if object-path-member (path-to-string (path-normalize (path-from-string object-path))) paths then pipeline-bad-args
-      else
-        let arena = arena-new phase-arena-first-chunk
-            cfg-epoch = query-cache-config-epoch tuning profile inlining debug reclaim (sha256-hex (canonical-bytes metadata)) (sha256-hex object-bytes)
-            output = emit-object-client-query-cached cfg-epoch tuning profile inlining debug reclaim checked provider source ir
-            emitted = write-runtime-output ir output
-        in case arena-leave arena of
-          _ -> case emitted of
-            0 -> finish-native-build-tuned tuning ir executable object-copy runtime (profile.triple) object-bytes clang run
-            code -> code
+      else do
+        arena <- arena-new phase-arena-first-chunk
+        let cfg-epoch = query-cache-config-epoch tuning profile inlining debug reclaim (sha256-hex (canonical-bytes metadata)) (sha256-hex object-bytes)
+        output <- emit-object-client-query-cached cfg-epoch tuning profile inlining debug reclaim checked provider source ir
+        emitted <- write-runtime-output ir output
+        _ <- arena-leave arena
+        case emitted of
+          0 -> finish-native-build-tuned tuning ir executable object-copy runtime (profile.triple) object-bytes clang run
+          code -> code
 
 prepare-packed-build: forall r. PackedClient -> TargetProfile -> Bool -> Bool -> Bool -> String -> Path -> Path -> [IO r, MVar] Int
 prepare-packed-build packed profile inlining debug reclaim source ir receipt =
   prepare-packed-build-tuned default-tuning packed profile inlining debug reclaim source ir receipt
 prepare-packed-build-tuned: forall r. CompileTuning -> PackedClient -> TargetProfile -> Bool -> Bool -> Bool -> String -> Path -> Path -> [IO r, MVar] Int
-prepare-packed-build-tuned tuning packed profile inlining debug reclaim source ir receipt =
-  let arena = arena-new phase-arena-first-chunk in
-  let status = (case packed-client-key packed of
+prepare-packed-build-tuned tuning packed profile inlining debug reclaim source ir receipt = do
+  arena <- arena-new phase-arena-first-chunk
+  status <- case packed-client-key packed of
     (triple, object-hash, package-hash) ->
       if triple /= profile.triple then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
       else case fs-read (path-from-string source) of
@@ -178,11 +179,12 @@ prepare-packed-build-tuned tuning packed profile inlining debug reclaim source i
             Err message -> write-failure ir message pipeline-interface-failed
             Ok (admitted, provider, metadata) -> if not (provider-matches-profile metadata profile)
               then write-failure ir "bootstrap.object: runtime object target mismatch" pipeline-interface-failed
-              else
+              else do
                 let cfg-epoch = query-cache-config-epoch tuning profile inlining debug reclaim package-hash object-hash
-                    output = emit-object-client-query-cached cfg-epoch tuning profile inlining debug reclaim admitted provider source ir
-                in write-native-ir ir receipt key output) in
-  case arena-leave arena of _ -> status
+                output <- emit-object-client-query-cached cfg-epoch tuning profile inlining debug reclaim admitted provider source ir
+                write-native-ir ir receipt key output
+  _ <- arena-leave arena
+  status
 
 write-native-ir: forall r. Path -> Path -> String -> RuntimeOutput -> [IO r] Int
 write-native-ir ir receipt key output = case output of
@@ -703,10 +705,10 @@ test-source-with-object-tuned tuning cfg inlining debug reclaim profile manifest
       test-tuning = if tuning-is-release tuning then tuning-with-strategy Throughput tuning else tuning
   in case fs-read (path-from-string source) of
     Err _ -> report-test-failure ir ("bootstrap.test: cannot read source: " <> source) pipeline-read-failed
-    Ok src ->
-      let references = read-interface-inputs manifest
-          configuration = read-runtime-object-config config
-      in case (references, configuration) of
+    Ok src -> do
+      references <- read-interface-inputs manifest
+      configuration <- read-runtime-object-config config
+      case (references, configuration) of
         (Ok inputs, Ok settings) -> (case interface-package-file inputs of
           Some package | package == settings.object-metadata-file ->
             (case read-packed-client settings of
@@ -879,11 +881,11 @@ bench-source-with-object-tuned tuning cfg inlining debug reclaim profile manifes
       bench-tuning = if tuning-is-release tuning then tuning-with-strategy Throughput tuning else tuning
   in case fs-read (path-from-string source) of
     Err _ -> report-bench-failure ir ("bootstrap.bench: cannot read source: " <> source) pipeline-read-failed
-    Ok raw-src ->
-      let src = maybe-bundle-benchmark-lib source raw-src
-          references = read-interface-inputs manifest
-          configuration = read-runtime-object-config config
-      in case (references, configuration) of
+    Ok raw-src -> do
+      src <- maybe-bundle-benchmark-lib source raw-src
+      references <- read-interface-inputs manifest
+      configuration <- read-runtime-object-config config
+      case (references, configuration) of
         (Ok inputs, Ok settings) -> (case interface-package-file inputs of
           Some package | package == settings.object-metadata-file ->
             (case read-packed-client settings of
@@ -941,8 +943,8 @@ bench-source-standalone-tuned tuning cfg inlining debug reclaim profile manifest
       bench-tuning = if tuning-is-release tuning then tuning-with-strategy Throughput tuning else tuning
   in case fs-read (path-from-string source) of
     Err _ -> report-bench-failure ir ("bootstrap.bench: cannot read source: " <> source) pipeline-read-failed
-    Ok raw-src ->
-      let src = maybe-bundle-benchmark-lib source raw-src in
+    Ok raw-src -> do
+      src <- maybe-bundle-benchmark-lib source raw-src
       case manifest-opt of
         None ->
           case parse-program-with-index-tuned bench-tuning source src hash-map-empty of
@@ -985,8 +987,8 @@ verify-codegen-all-verified: List TvReport -> Bool
 verify-codegen-all-verified reports = all (\report -> report.status == "verified") reports
 
 run-verify-codegen-checked: forall r. CompileTuning -> TargetProfile -> Option RuntimeObject -> Option SelectedRuntimeArtifact -> String -> Option String -> CheckedProgram -> [IO r] Int
-run-verify-codegen-checked tuning profile provider runtime-artifact module-name llvm-opt checked =
-  let emitted = case llvm-opt of
+run-verify-codegen-checked tuning profile provider runtime-artifact module-name llvm-opt checked = do
+  emitted <- case llvm-opt of
         None ->
           let selected = verify-codegen-roots (module-name <> ".") (elaboration-core (checked.elaboration)) in
           case selected of
@@ -998,7 +1000,7 @@ run-verify-codegen-checked tuning profile provider runtime-artifact module-name 
           Err _ -> Err ("cannot read LLVM override `" <> file <> "`")
           Ok bytes -> case string-from-bytes bytes of
             Some text -> Ok (text, None)
-            None -> Err ("LLVM override is not UTF-8: `" <> file <> "`") in
+            None -> Err ("LLVM override is not UTF-8: `" <> file <> "`")
   case emitted of
     Err message -> do
       _ <- ioWrite (string-to-bytes ("cinch verify-codegen: " <> message <> "\n"))
@@ -1030,10 +1032,10 @@ verify-codegen-source-tuned tuning profile manifest-opt object-opt module-name l
       _ <- ioWrite (string-to-bytes ("cinch verify-codegen: cannot read `" <> source <> "`\n"))
       2
     Ok src -> case (manifest-opt, object-opt) of
-      (Some manifest, Some config) ->
-        let references = read-interface-inputs manifest
-            configuration = read-runtime-object-config config
-        in case load-object-client True references configuration of
+      (Some manifest, Some config) -> do
+        references <- read-interface-inputs manifest
+        configuration <- read-runtime-object-config config
+        case load-object-client True references configuration of
           Err msg -> do
             _ <- ioWrite (string-to-bytes ("cinch verify-codegen: " <> msg <> "\n"))
             1
@@ -1046,8 +1048,8 @@ verify-codegen-source-tuned tuning profile manifest-opt object-opt module-name l
               Err (msg, _) -> do
                 _ <- ioWrite (string-to-bytes ("cinch verify-codegen: check failed:\n" <> msg <> "\n"))
                 1
-              Ok (view, checked) ->
-                let runtime-artifact = (case configuration of Ok actual -> read-object-runtime-artifact profile actual; Err message -> None) in
+              Ok (view, checked) -> do
+                runtime-artifact <- case configuration of Ok actual -> read-object-runtime-artifact profile actual; Err message -> None
                 run-verify-codegen-checked tuning profile (Some provider) runtime-artifact module-name llvm-opt checked
       (Some manifest, None) ->
         case read-validated-interfaces manifest of
@@ -1223,12 +1225,13 @@ run-mutate-parsed tuning profile provider-opt library-opt mode-verify mode-tests
                               None -> do
                                 _ <- ioWrite (string-to-bytes "cinch mutate: --tests requires a runtime archive (pass --runtime PATH or build runtime)\n")
                                 1
-                              Some rt-path ->
-                                let clang = case clang-opt of Some c -> c; None -> "clang" in
-                                let unique = string-from-u64 (clock-monotonic-ns)
-                                    ll-path = "/tmp/cinch_mutate_" <> unique <> ".ll"
-                                    bin-path = "/tmp/cinch_mutate_" <> unique <> "_bin"
-                                in case fs-write (path-from-string ll-path) (string-to-bytes ir-text) of
+                              Some rt-path -> do
+                                let clang = case clang-opt of Some c -> c; None -> "clang"
+                                tick <- clock-monotonic-ns
+                                let unique = string-from-u64 tick
+                                let ll-path = "/tmp/cinch_mutate_" <> unique <> ".ll"
+                                let bin-path = "/tmp/cinch_mutate_" <> unique <> "_bin"
+                                case fs-write (path-from-string ll-path) (string-to-bytes ir-text) of
                                   Err _ -> do
                                     _ <- ioWrite (string-to-bytes "cinch mutate: failed to write schemata IR\n")
                                     1

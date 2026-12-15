@@ -280,7 +280,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
         r#"
   unsafe-direct: forall region. Mut region Nat -> Option (Fin 5)
   unsafe-direct m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+    Yes bound -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by grind))
     No _ -> None
 "#,
         "stale evidence",
@@ -295,7 +297,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
   unsafe-congr: forall region. Mut region Nat -> (a: Nat) -> Option (Fin 5)
   unsafe-congr m a = case decide (copyOut m == a) of
     Yes eq -> case decide (bump a < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (bump (copyOut m)) (by grind))
+      Yes lt -> do
+        refSet m 9
+        Some (Fin (bump (copyOut m)) (by grind))
       No _ -> None
     No _ -> None
 "#,
@@ -307,7 +311,9 @@ fn soundness_negative_cases_and_stale_mutable_evidence() {
         r#"
   unsafe-eq-arith: forall region. Mut region Nat -> Option (Fin 5)
   unsafe-eq-arith m = case decide (copyOut m == 3) of
-    Yes eq -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+    Yes eq -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by grind))
     No _ -> None
 "#,
         "stale evidence",
@@ -396,7 +402,9 @@ fn constructor_soundness_negative_and_stale_cases() {
 
   unsafe-ctor-stale: forall region. Mut region Nat -> (a: Nat) -> (h: Eq (MkA a) (MkA 3)) -> Option (Fin 5)
   unsafe-ctor-stale m a h = case decide (copyOut m == a) of
-    Yes eq -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+    Yes eq -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by grind))
     No _ -> None
 "#,
         "stale evidence",
@@ -454,7 +462,9 @@ fn polynomial_ring_congruence_and_stale_evidence() {
   unsafe-ring-stale: forall region. Mut region Nat -> (b: Nat) -> Option (Fin 5)
   unsafe-ring-stale m b = case decide (copyOut m == b + 1) of
     Yes eq -> case decide (bump (b * b + 2 * b + 1) < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (bump (copyOut m * copyOut m)) (by grind))
+      Yes lt -> do
+        refSet m 9
+        Some (Fin (bump (copyOut m * copyOut m)) (by grind))
       No _ -> None
     No _ -> None
 "#,
@@ -502,7 +512,9 @@ fn gcd_deglex_monotonicity_and_int_promoted_parity() {
   unsafe-mono-stale: forall region. Mut region Nat -> (rows: Nat) -> (cols: Nat) -> (j: Nat) -> Option (Fin (rows * cols))
   unsafe-mono-stale m rows cols j = case decide (copyOut m < rows) of
     Yes hi -> case decide (j < cols) of
-      Yes hj -> let u = refSet m 9 in Some (Fin (copyOut m * cols + j) (by grind))
+      Yes hj -> do
+        refSet m 9
+        Some (Fin (copyOut m * cols + j) (by grind))
       No _ -> None
     No _ -> None
 "#,
@@ -563,7 +575,9 @@ fn groebner_spoly_cancellation_and_signed_nonlinear_parity() {
   unsafe-cancel-stale m x y = case decide (x /= 0) of
     Yes hnz -> case decide (x * copyOut m == x * y) of
       Yes hxy -> case decide (y < 5) of
-        Yes hlt -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+        Yes hlt -> do
+          refSet m 9
+          Some (Fin (copyOut m) (by grind))
         No _ -> None
       No _ -> None
     No _ -> None
@@ -603,7 +617,9 @@ fn nonmonic_spoly_scaled_amgm_and_multibinding_stale_parity() {
     Yes eq -> case decide (k * x == k * y) of
       Yes hxy -> case decide (copyOut m /= 0) of
         Yes hnz -> case decide (x < 5) of
-          Yes hlt -> let u = refSet m 0 in Some (Fin y (by grind))
+          Yes hlt -> do
+            refSet m 0
+            Some (Fin y (by grind))
           No _ -> None
         No _ -> None
       No _ -> None
@@ -647,7 +663,9 @@ fn symbolic_promoted_unfolding_in_grind_parity() {
 
   unsafe-sym-unfold-stale: forall region. Mut region Nat -> Option (Fin 5)
   unsafe-sym-unfold-stale m = case decide (double (copyOut m) < 10) of
-    Yes h -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
+    Yes h -> do
+      refSet m 9
+      Some (Fin (copyOut m) (by grind))
     No _ -> None
 "#,
         "stale evidence",

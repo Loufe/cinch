@@ -107,10 +107,14 @@ success-case mode size =
   let original = bytes-new size in let prepared = fill-input original 0 in
   let expected = part original 0 size in let out = bytes-new size in let stats = bytes-new 32 in
   case stream-write-all (fixture-sink mode size original out stats None 0) original of
-    (Err error, next) -> let logged = trace mode size stats in False
+    (Err error, next) -> do
+      _ <- trace mode size stats
+      False
     (Ok count, next) ->
       let checked = eq-u64 count (nat-to-u64 size) && success-state expected out stats size && (if size > 1 && not (eq-u32 mode 5) then counter stats 12 > 0 && counter stats 16 > 1 else True) in
-      let logged = trace mode size stats in checked
+      do
+        _ <- trace mode size stats
+        checked
 
 -- | Confirm a returned error keeps the new sink epoch instead of restoring the old handle.
 error-continuation: forall r. (io: Io r) => U32 -> ByteWriter r -> Bytes -> [IO r] Bool
@@ -141,8 +145,10 @@ error-case mode =
     (Err error, next) ->
       let prefix-ok = counter stats 0 == limit && same (part expected 0 limit) (part out 0 limit) in
       let error-ok = expected-error mode (nat-to-u64 size) (nat-to-u64 (counter stats 24)) error in
-      let continued = error-continuation mode next stats in
-      let logged = trace mode size stats in prefix-ok && error-ok && continued
+      do
+        continued <- error-continuation mode next stats
+        _ <- trace mode size stats
+        prefix-ok && error-ok && continued
 
 -- | Empty writes invoke no callback and preserve the original continuation epoch.
 empty-case: forall r. (io: Io r) => [IO r] Bool
@@ -152,16 +158,23 @@ empty-case unit =
     (Err error, next) -> False
     (Ok count, next) ->
       if count == 0 && counter stats 4 == 0 then case stream-write next original of
-        (Ok accepted, after) -> let logged = trace 6 0 stats in accepted == 1 && counter stats 4 == 1
+        (Ok accepted, after) -> do
+          _ <- trace 6 0 stats
+          accepted == 1 && counter stats 4 == 1
         other -> False
       else False
 
 -- | Run bounded regressions and print the first failing control group.
 main: [IO r] Int
-main unit = with (io = newIO ()) in
-  let large = u32-to-nat (runtime-size 65536) in
-  let one = success-case 0 large in let variable = success-case 1 large in
-  let full = success-case 5 (u32-to-nat (runtime-size 64)) in
-  let failed = error-case 2 in let zero = error-case 3 in let invalid = error-case 4 in let empty = empty-case () in
-  let result = if not one then (1: Nat) else if not variable then 2 else if not full then 3 else if not failed then 4 else if not zero then 5 else if not invalid then 6 else if not empty then 7 else 0 in
-  let written = ioWrite (string-to-bytes (string-concat (nat-to-string result) "\n")) in if result == 0 then 0 else 1
+main unit = with (io = newIO ()) in do
+  let large = u32-to-nat (runtime-size 65536)
+  one <- success-case 0 large
+  variable <- success-case 1 large
+  full <- success-case 5 (u32-to-nat (runtime-size 64))
+  failed <- error-case 2
+  zero <- error-case 3
+  invalid <- error-case 4
+  empty <- empty-case ()
+  let result = if not one then (1: Nat) else if not variable then 2 else if not full then 3 else if not failed then 4 else if not zero then 5 else if not invalid then 6 else if not empty then 7 else 0
+  _ <- ioWrite (string-to-bytes (string-concat (nat-to-string result) "\n"))
+  if result == 0 then 0 else 1

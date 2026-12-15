@@ -367,53 +367,55 @@ bump-tvar tv = atomically (tvar-modify tv (\n -> wrapping-add-u64 n 1))
 mock-ops: forall (r: Region). MockCounters -> BackendOps MockPg r MockConn Unit String String U64 String Unit U64
 mock-ops ctrs = BackendOps {
   dialect = MockPg,
-  connect = \_ ->
-    let
-      _ = bump-tvar ctrs.opened
-      conn = MockConn {
-        phase = tvar-new-io kernel/Idle,
-        dirty = tvar-new-io False,
-        broken = tvar-new-io False,
-        closed-stmts = ctrs.closed-stmts,
-        rollbacks = ctrs.rollbacks,
-        resets = ctrs.resets,
-        commits = ctrs.commits,
-        savepoints = ctrs.savepoints,
-      }
-    in Ok (conn, 1),
+  connect = \_ -> do
+    _ <- bump-tvar ctrs.opened
+    ph <- tvar-new-io kernel/Idle
+    dt <- tvar-new-io False
+    br <- tvar-new-io False
+    let conn = MockConn {
+      phase = ph,
+      dirty = dt,
+      broken = br,
+      closed-stmts = ctrs.closed-stmts,
+      rollbacks = ctrs.rollbacks,
+      resets = ctrs.resets,
+      commits = ctrs.commits,
+      savepoints = ctrs.savepoints,
+    }
+    Ok (conn, 1),
   ping = \c ->
     if tvar-read-io c.broken then Err (BadConn "broken") else Ok (),
-  close-conn = \_ ->
-    let _ = bump-tvar ctrs.closed in Ok (),
-  close-prepared = \c _ ->
-    let _ = bump-tvar c.closed-stmts in Ok (),
-  begin-tx = \c _ ->
-    let _ = atomically (tvar-write c.phase kernel/Active) in Ok (),
+  close-conn = \_ -> do
+    _ <- bump-tvar ctrs.closed
+    Ok (),
+  close-prepared = \c _ -> do
+    _ <- bump-tvar c.closed-stmts
+    Ok (),
+  begin-tx = \c _ -> do
+    _ <- atomically (tvar-write c.phase kernel/Active)
+    Ok (),
   commit-tx = \c ->
     if tvar-read-io c.phase == kernel/Aborted then Err TxAborted
-    else
-      let
-        _ = atomically (tvar-write c.phase kernel/Idle)
-        _ = bump-tvar c.commits
-      in Ok (),
-  rollback-tx = \c ->
-    let
-      _ = atomically (tvar-write c.phase kernel/Idle)
-      _ = bump-tvar c.rollbacks
-    in Ok (),
-  savepoint = \c _ ->
-    let _ = bump-tvar c.savepoints in Ok (),
-  rollback-to = \c _ ->
-    let
-      _ = atomically (tvar-write c.phase kernel/Active)
-      _ = bump-tvar c.rollbacks
-    in Ok (),
+    else do
+      _ <- atomically (tvar-write c.phase kernel/Idle)
+      _ <- bump-tvar c.commits
+      Ok (),
+  rollback-tx = \c -> do
+    _ <- atomically (tvar-write c.phase kernel/Idle)
+    _ <- bump-tvar c.rollbacks
+    Ok (),
+  savepoint = \c _ -> do
+    _ <- bump-tvar c.savepoints
+    Ok (),
+  rollback-to = \c _ -> do
+    _ <- atomically (tvar-write c.phase kernel/Active)
+    _ <- bump-tvar c.rollbacks
+    Ok (),
   release-savepoint = \_ _ -> Ok (),
-  reset-session = \c ->
-    let
-      _ = atomically (tvar-write c.dirty False)
-      _ = bump-tvar c.resets
-    in Ok (),
+  reset-session = \c -> do
+    _ <- atomically (tvar-write c.dirty False)
+    _ <- bump-tvar c.resets
+    Ok (),
   cancel-query = \_ -> Ok (),
   conn-is-broken = \c -> tvar-read-io c.broken,
   conn-tx-phase = \c -> tvar-read-io c.phase,
@@ -579,44 +581,41 @@ check-decoder-and-cache =
 -- | Verified STM Pool, nested Savepoint recovery of Aborted 'E' tx, dirty checkin hygiene, and schema-epoch drain.
 #[diverges]
 check-pool-and-tx: forall (r: Region). [IO r, STM] Bool
-check-pool-and-tx =
-  let
-    ctrs = new-counters
-    pool = open-pool (mock-ops ctrs) () 2 1 4
-    -- 1. Dirty session & uncommitted tx on raw with-conn triggers RollbackAndReset on checkin!
-    r1 = with-conn pool (\slot ->
-      let
-        _ = atomically (tvar-write slot.conn.phase kernel/Active)
-        _ = atomically (tvar-write slot.conn.dirty True)
-        _ = atomically (tvar-modify slot.stmt-cache (\sc ->
-          let (sc2, _) = insert-stmt "sql_1" "prep_1" sc in sc2))
-      in Ok (10: Int))
-    hygiene-ok = is-ok r1
-      && tvar-read-io ctrs.rollbacks == 1
-      && tvar-read-io ctrs.resets == 1
-      && (pool-stats pool).idle-count == 1
-    -- 2. Bump schema-epoch: next checkout drains stale cached statement prep_1!
-    new-ep = bump-schema-epoch pool
-    r2 = with-conn pool (\_ -> Ok (20: Int))
-    epoch-ok = new-ep == 2 && is-ok r2 && tvar-read-io ctrs.closed-stmts == 1
-    -- 3. with-tx + nested with-savepoint: inner savepoint fails (poisoning 'E'), recovers via ROLLBACK TO SAVEPOINT, outer tx COMMITS!
-    r3 = with-tx pool () False (\txh ->
-      let
-        inner-res: Result (BackendError String) Int
-        inner-res = with-savepoint txh (\inner ->
-          let _ = atomically (tvar-write (tx-conn inner).phase kernel/Aborted) in
-          Err (ServerError "23505 unique_violation"))
-      in if is-err inner-res then Ok (99: Int) else Err (ProtocolError "expected inner failure"))
-    sp-recover-ok =
-      (case r3 of { Ok v -> v == 99; Err _ -> False })
-      && tvar-read-io ctrs.savepoints == 1
-      && tvar-read-io ctrs.commits == 1
-    -- 4. Close pool cleanly drains all idle connections
-    _ = close-pool pool
-    st-end = pool-stats pool
-    closed-ok = st-end.open-count == 0 && st-end.idle-count == 0
-      && tvar-read-io ctrs.opened == tvar-read-io ctrs.closed
-  in hygiene-ok && epoch-ok && sp-recover-ok && closed-ok
+check-pool-and-tx = do
+  ctrs <- new-counters
+  pool <- open-pool (mock-ops ctrs) () 2 1 4
+  -- 1. Dirty session & uncommitted tx on raw with-conn triggers RollbackAndReset on checkin!
+  r1 <- with-conn pool (\slot -> do
+    _ <- atomically (tvar-write slot.conn.phase kernel/Active)
+    _ <- atomically (tvar-write slot.conn.dirty True)
+    _ <- atomically (tvar-modify slot.stmt-cache (\sc ->
+      let (sc2, _) = insert-stmt "sql_1" "prep_1" sc in sc2))
+    Ok (10: Int))
+  rb1 <- tvar-read-io ctrs.rollbacks
+  rs1 <- tvar-read-io ctrs.resets
+  st1 <- pool-stats pool
+  let hygiene-ok = is-ok r1 && rb1 == 1 && rs1 == 1 && st1.idle-count == 1
+  -- 2. Bump schema-epoch: next checkout drains stale cached statement prep_1!
+  new-ep <- bump-schema-epoch pool
+  r2 <- with-conn pool (\_ -> Ok (20: Int))
+  cs2 <- tvar-read-io ctrs.closed-stmts
+  let epoch-ok = new-ep == 2 && is-ok r2 && cs2 == 1
+  -- 3. with-tx + nested with-savepoint: inner savepoint fails (poisoning 'E'), recovers via ROLLBACK TO SAVEPOINT, outer tx COMMITS!
+  r3 <- with-tx pool () False (\txh -> do
+    inner-res <- with-savepoint txh (\inner -> do
+      _ <- atomically (tvar-write (tx-conn inner).phase kernel/Aborted)
+      (Err (ServerError "23505 unique_violation"): Result (BackendError String) Int))
+    if is-err inner-res then Ok (99: Int) else Err (ProtocolError "expected inner failure"))
+  sp3 <- tvar-read-io ctrs.savepoints
+  cm3 <- tvar-read-io ctrs.commits
+  let sp-recover-ok = (case r3 of { Ok v -> v == 99; Err _ -> False }) && sp3 == 1 && cm3 == 1
+  -- 4. Close pool cleanly drains all idle connections
+  _ <- close-pool pool
+  st-end <- pool-stats pool
+  op-end <- tvar-read-io ctrs.opened
+  cl-end <- tvar-read-io ctrs.closed
+  let closed-ok = st-end.open-count == 0 && st-end.idle-count == 0 && op-end == cl-end
+  hygiene-ok && epoch-ok && sp-recover-ok && closed-ok
 
 -- | Entry point returning exit status 200 when every check passes.
 #[diverges]

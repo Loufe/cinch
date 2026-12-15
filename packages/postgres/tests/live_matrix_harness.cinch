@@ -148,13 +148,16 @@ str-to-i64-or s fallback =
     None -> fallback
 
 load-harness-env: forall (r: Region). Unit -> [IO r] HarnessEnv
-load-harness-env _ =
-  let
-    p-str = case env-get-or "PG_LIVE_PRIMARY_PORT" "55419" of { Ok s -> s; Err _ -> "55419" }
-    r-str = case env-get-or "PG_LIVE_REPLICA_PORT" "55420" of { Ok s -> s; Err _ -> "55420" }
-    u-str = case env-get-or "PG_LIVE_UNIX_SOCK" "" of { Ok s -> s; Err _ -> "" }
-    m-str = case env-get-or "PG_LIVE_EXPECTED_MAJOR" "190000" of { Ok s -> s; Err _ -> "190000" }
-  in HarnessEnv {
+load-harness-env _ = do
+  p-res <- env-get-or "PG_LIVE_PRIMARY_PORT" "55419"
+  r-res <- env-get-or "PG_LIVE_REPLICA_PORT" "55420"
+  u-res <- env-get-or "PG_LIVE_UNIX_SOCK" ""
+  m-res <- env-get-or "PG_LIVE_EXPECTED_MAJOR" "190000"
+  let p-str = case p-res of { Ok s -> s; Err _ -> "55419" }
+  let r-str = case r-res of { Ok s -> s; Err _ -> "55420" }
+  let u-str = case u-res of { Ok s -> s; Err _ -> "" }
+  let m-str = case m-res of { Ok s -> s; Err _ -> "190000" }
+  HarnessEnv {
     primary-port = str-to-i64-or p-str 55419,
     replica-port = str-to-i64-or r-str 55420,
     unix-sock = u-str,
@@ -172,8 +175,8 @@ rep-cfg env pw =
   PgConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" env.replica-port }
 
 log-line: forall (r: Region). HarnessEnv -> String -> [IO r] Unit
-log-line env msg =
-  let _ = ioWrite (string-to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")) in
+log-line env msg = do
+  _ <- ignore (ioWrite (string-to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")))
   ()
 
 -- =========================================================================
@@ -344,8 +347,8 @@ probe-version-floor:
   [IO r, STM] Bool
 probe-version-floor env floor =
   case connect-pg-rw floor (pri-cfg env live-pass) None of
-    Ok (c, _) ->
-      let _ = case close-pg c of { _ -> () } in
+    Ok (c, _) -> do
+      _ <- ignore (close-pg c)
       floor <= env.expected-major
     Err (ProtocolError _) ->
       floor > env.expected-major
@@ -353,102 +356,96 @@ probe-version-floor env floor =
 
 #[diverges]
 check-transports-and-version-matrix: forall (r: Region). HarnessEnv -> [IO r, STM] Int
-check-transports-and-version-matrix env =
+check-transports-and-version-matrix env = do
   -- 1. Wrong SCRAM-SHA-256 password MUST fail with SQLSTATE 28P01 (`invalid_password`)
-  let
-    bad-pw-ok = case connect-pg-rw pg-v14 (pri-cfg env "wrong-scram-pass") None of
-      Err (ServerError se) -> se.sqlstate == "28P01"
-      _ -> False
-  in if not bad-pw-ok then 10
-  else
-    -- 2. `SslPrefer` handshake against non-SSL server sends `SSLRequest`, receives `'N'`, falls back cleanly
-    let
-      base = pri-cfg env live-pass
-      ssl-pref-cfg = PgConnectConfig { ..base, ssl-mode = SslPrefer }
-      ssl-pref-ok = case connect-pg-rw pg-v14 ssl-pref-cfg None of
-        Ok (c, _) ->
-          let
-            r = conn-query-one c "SELECT 7::int4" Nil (decode-col 0: RowDecoder Postgres I32)
-            _ = case close-pg c of { _ -> () }
-          in r == Ok 7
+  bad-pw-ok <- case connect-pg-rw pg-v14 (pri-cfg env "wrong-scram-pass") None of
+    Err (ServerError se) -> se.sqlstate == "28P01"
+    _ -> False
+  case not bad-pw-ok of
+    True -> 10
+    False -> do
+      -- 2. `SslPrefer` handshake against non-SSL server sends `SSLRequest`, receives `'N'`, falls back cleanly
+      let base = pri-cfg env live-pass
+      let ssl-pref-cfg = PgConnectConfig { ..base, ssl-mode = SslPrefer }
+      ssl-pref-ok <- case connect-pg-rw pg-v14 ssl-pref-cfg None of
+        Ok (c, _) -> do
+          r <- conn-query-one c "SELECT 7::int4" Nil (decode-col 0: RowDecoder Postgres I32)
+          _ <- ignore (close-pg c)
+          r == Ok 7
         Err _ -> False
-    in if not ssl-pref-ok then 11
-    else
-      -- 3. `UnixEndpoint` local domain socket transport (when `PG_LIVE_UNIX_SOCK` is provided)
-      let
-        unix-ok =
-          if env.unix-sock == "" then True
-          else
-            let ucfg = PgConnectConfig { ..base, endpoint = UnixEndpoint env.unix-sock } in
-            case connect-pg-rw pg-v14 ucfg None of
-              Ok (uc, _) ->
-                let
-                  db-res = conn-query-one uc "SELECT current_database()::text" Nil (decode-col 0: RowDecoder Postgres String)
-                  _ = case close-pg uc of { _ -> () }
-                in db-res == Ok "cinch_live"
-              Err _ -> False
-      in if not unix-ok then 12
-      else
-        -- 4. Wire v3.2 -> v3.0 `NegotiateProtocolVersion` & CancelKey width verification!
-        case connect-pg-any-rw base None of
-          Err _ -> 13
-          Ok (actual-v, (any-c, ctok)) ->
-            let
-              neg-minor = conn-negotiated-minor any-c
-              key-len = bytes-len ctok.secret-key
-              proto-ok =
-                if env.expected-major < 180000 then
-                  -- PG 15, 16, 17 MUST downgrade v3.2 -> v3.0 (`minor == 0`) with 4-byte cancel key!
-                  neg-minor == 0 && key-len == 4
-                else
-                  -- PG 18, 19 MUST accept Wire v3.2 (`minor == 2`) with >= 4-byte cancel key!
-                  neg-minor == 2 && key-len >= 4
-              -- Dynamic `require-pg-version` narrowing across all 6 version rungs!
-              narrow-ok =
-                (is-some (require-pg-version pg-v14 any-c) == (140000 <= env.expected-major))
-                  && (is-some (require-pg-version pg-v15 any-c) == (150000 <= env.expected-major))
-                  && (is-some (require-pg-version pg-v16 any-c) == (160000 <= env.expected-major))
-                  && (is-some (require-pg-version pg-v17 any-c) == (170000 <= env.expected-major))
-                  && (is-some (require-pg-version pg-v18 any-c) == (180000 <= env.expected-major))
-                  && (is-some (require-pg-version pg-v19 any-c) == (190000 <= env.expected-major))
-              _ = case close-pg any-c of { _ -> () }
-            in if actual-v < env.expected-major || actual-v >= env.expected-major + 10000 then 14
-            else if not proto-ok then 15
-            else if not narrow-ok then 16
-            else
-              let
-                _ = log-line env ("PASS 01: TCP + UnixSocket + SslPrefer + SCRAM-SHA-256 + Wire v3." <> show neg-minor <> " (cancel_key=" <> show key-len <> "B)")
-                -- 5. Handshake proof matrix across all 6 floors `pg-v14..pg-v19`!
-                f14 = probe-version-floor env pg-v14
-                f15 = probe-version-floor env pg-v15
-                f16 = probe-version-floor env pg-v16
-                f17 = probe-version-floor env pg-v17
-                f18 = probe-version-floor env pg-v18
-                f19 = probe-version-floor env pg-v19
-              in if not (f14 && f15 && f16 && f17 && f18 && f19) then 17
-              else
-                -- 6. Primary / ReadOnly / Replica fail-closed handshake separation!
-                let
-                  rep-on-pri-rejected = case connect-pg-replica pg-v14 (pri-cfg env live-pass) None of
-                    Err (ProtocolError _) -> True
-                    _ -> False
-                  rw-on-rep-rejected = case connect-pg-rw pg-v14 (rep-cfg env live-pass) None of
-                    Err (ProtocolError _) -> True
-                    _ -> False
-                  ro-enforced-on-server = case connect-pg-ro pg-v14 (pri-cfg env live-pass) None of
-                    Ok (roc, _) ->
-                      let
-                        -- Even if raw transport attempted a write, PostgreSQL rejects it with 25006 (`read_only_sql_transaction`)!
-                        res = raw-simple-exec (conn-raw roc) "CREATE TABLE ro_forbidden (x int4)"
-                        _ = case close-pg roc of { _ -> () }
-                      in case res of
-                        Err (ServerError se) -> se.sqlstate == "25006"
-                        _ -> False
-                    Err _ -> False
-                in if not (rep-on-pri-rejected && rw-on-rep-rejected && ro-enforced-on-server) then 18
-                else
-                  let _ = log-line env "PASS 02: Dependent version proof matrix (v14..v19) + PgReadWrite/PgReadOnly/PgReplica separation" in
-                  0
+      case not ssl-pref-ok of
+        True -> 11
+        False -> do
+          -- 3. `UnixEndpoint` local domain socket transport (when `PG_LIVE_UNIX_SOCK` is provided)
+          unix-ok <- case env.unix-sock == "" of
+            True -> True
+            False ->
+              let ucfg = PgConnectConfig { ..base, endpoint = UnixEndpoint env.unix-sock } in
+              case connect-pg-rw pg-v14 ucfg None of
+                Ok (uc, _) -> do
+                  db-res <- conn-query-one uc "SELECT current_database()::text" Nil (decode-col 0: RowDecoder Postgres String)
+                  _ <- ignore (close-pg uc)
+                  db-res == Ok "cinch_live"
+                Err _ -> False
+          case not unix-ok of
+            True -> 12
+            False ->
+              -- 4. Wire v3.2 -> v3.0 `NegotiateProtocolVersion` & CancelKey width verification!
+              case connect-pg-any-rw base None of
+                Err _ -> 13
+                Ok (actual-v, (any-c, ctok)) -> do
+                  neg-minor <- conn-negotiated-minor any-c
+                  let key-len = bytes-len ctok.secret-key
+                  let proto-ok =
+                        if env.expected-major < 180000 then
+                          -- PG 15, 16, 17 MUST downgrade v3.2 -> v3.0 (`minor == 0`) with 4-byte cancel key!
+                          neg-minor == 0 && key-len == 4
+                        else
+                          -- PG 18, 19 MUST accept Wire v3.2 (`minor == 2`) with >= 4-byte cancel key!
+                          neg-minor == 2 && key-len >= 4
+                  -- Dynamic `require-pg-version` narrowing across all 6 version rungs!
+                  let narrow-ok =
+                        (is-some (require-pg-version pg-v14 any-c) == (140000 <= env.expected-major))
+                          && (is-some (require-pg-version pg-v15 any-c) == (150000 <= env.expected-major))
+                          && (is-some (require-pg-version pg-v16 any-c) == (160000 <= env.expected-major))
+                          && (is-some (require-pg-version pg-v17 any-c) == (170000 <= env.expected-major))
+                          && (is-some (require-pg-version pg-v18 any-c) == (180000 <= env.expected-major))
+                          && (is-some (require-pg-version pg-v19 any-c) == (190000 <= env.expected-major))
+                  _ <- ignore (close-pg any-c)
+                  if actual-v < env.expected-major || actual-v >= env.expected-major + 10000 then 14
+                    else if not proto-ok then 15
+                    else if not narrow-ok then 16
+                    else do
+                      _ <- log-line env ("PASS 01: TCP + UnixSocket + SslPrefer + SCRAM-SHA-256 + Wire v3." <> show neg-minor <> " (cancel_key=" <> show key-len <> "B)")
+                      -- 5. Handshake proof matrix across all 6 floors `pg-v14..pg-v19`!
+                      f14 <- probe-version-floor env pg-v14
+                      f15 <- probe-version-floor env pg-v15
+                      f16 <- probe-version-floor env pg-v16
+                      f17 <- probe-version-floor env pg-v17
+                      f18 <- probe-version-floor env pg-v18
+                      f19 <- probe-version-floor env pg-v19
+                      if not (f14 && f15 && f16 && f17 && f18 && f19) then 17
+                        else do
+                          -- 6. Primary / ReadOnly / Replica fail-closed handshake separation!
+                          rep-on-pri-rejected <- case connect-pg-replica pg-v14 (pri-cfg env live-pass) None of
+                            Err (ProtocolError _) -> True
+                            _ -> False
+                          rw-on-rep-rejected <- case connect-pg-rw pg-v14 (rep-cfg env live-pass) None of
+                            Err (ProtocolError _) -> True
+                            _ -> False
+                          ro-enforced-on-server <- case connect-pg-ro pg-v14 (pri-cfg env live-pass) None of
+                            Ok (roc, _) -> do
+                              -- Even if raw transport attempted a write, PostgreSQL rejects it with 25006 (`read_only_sql_transaction`)!
+                              res <- raw-simple-exec (conn-raw roc) "CREATE TABLE ro_forbidden (x int4)"
+                              _ <- ignore (close-pg roc)
+                              case res of
+                                Err (ServerError se) -> se.sqlstate == "25006"
+                                _ -> False
+                            Err _ -> False
+                          if not (rep-on-pri-rejected && rw-on-rep-rejected && ro-enforced-on-server) then 18
+                            else do
+                              _ <- log-line env "PASS 02: Dependent version proof matrix (v14..v19) + PgReadWrite/PgReadOnly/PgReplica separation"
+                              0
 
 -- =========================================================================
 -- 4. Suite 03: Advisory-Lock Migrations & `pg_catalog` Drift Introspection
@@ -488,23 +485,22 @@ check-migrations-and-introspection env primary ro-conn =
           Err _ -> 22
           Ok rep2 ->
             if rep2.already-applied-count /= 2 || rep2.newly-applied /= Nil then 23
-            else
-              let
-                drift-rejected = case run-pg-migrations "matrix_ns" primary [tampered, m2] of
-                  Err (ProtocolError _) -> True
-                  _ -> False
-              in if not drift-rejected then 24
-              else
-                case introspect-live-catalog ro-conn of
-                  Err _ -> 25
-                  Ok live-cat ->
-                    case catalog-from-ddl "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE accounts (id int4 PRIMARY KEY, handle text NOT NULL, vip_note text, unused_blob bytea);" of
-                      Err _ -> 26
-                      Ok expected-b ->
-                        if not (is-empty (lint-schema-drift expected-b.catalog live-cat)) then 27
-                        else
-                          let _ = log-line env "PASS 03: Advisory-lock migrations (tx + CONCURRENTLY + drift guard) + pg_catalog introspection" in
-                          0
+            else do
+              drift-rejected <- case run-pg-migrations "matrix_ns" primary [tampered, m2] of
+                Err (ProtocolError _) -> True
+                _ -> False
+              if not drift-rejected then 24
+                else
+                  case introspect-live-catalog ro-conn of
+                    Err _ -> 25
+                    Ok live-cat ->
+                      case catalog-from-ddl "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE accounts (id int4 PRIMARY KEY, handle text NOT NULL, vip_note text, unused_blob bytea);" of
+                        Err _ -> 26
+                        Ok expected-b ->
+                          if not (is-empty (lint-schema-drift expected-b.catalog live-cat)) then 27
+                          else do
+                            _ <- log-line env "PASS 03: Advisory-lock migrations (tx + CONCURRENTLY + drift guard) + pg_catalog introspection"
+                            0
 
 -- =========================================================================
 -- 5. Suite 04: 20-Type Binary Wire Codec Torture Matrix
@@ -603,8 +599,8 @@ check-binary-codecs-torture env conn reg =
                 Err _ -> 34
                 Ok got3 ->
                   if got3 /= (((ip4, cidr4, ip6), (arr-empty, arr-nulls, arr-str)), ((rng-empty, rng-unb), (rng-i64, rng-dt))) then 35
-                  else
-                    let _ = log-line env "PASS 04: 20-type binary wire codec matrix (UTF-8, NUL-bytea, Numeric 0/-frac/NaN, IPv4/IPv6, empty/NULL Arrays & Ranges)" in
+                  else do
+                    _ <- log-line env "PASS 04: 20-type binary wire codec matrix (UTF-8, NUL-bytea, Numeric 0/-frac/NaN, IPv4/IPv6, empty/NULL Arrays & Ranges)"
                     0
 
 #[diverges]
@@ -669,16 +665,15 @@ check-custom-types-and-extensions env conn reg =
           Err _ -> 42
           Ok (got-pt3d, got-line, area, is-in, l2-self) ->
             if got-pt3d /= pt3d || got-line /= line1 || f64-bits area /= f64-bits 12.0 || not is-in || f64-bits l2-self /= f64-bits 0.0 then 43
-            else
+            else do
               -- Verify PostgreSQL domain CHECK constraint rejects `0` with SQLSTATE `23514` (`check_violation`)!
-              let
-                dom-chk-ok = case conn-query-one conn "SELECT ($1::int4)::pos_cents" [pg-param reg (0: I32)] (decode-col 0: RowDecoder Postgres PosCents) of
-                  Err (ServerError se) -> se.sqlstate == "23514"
-                  _ -> False
-              in if not dom-chk-ok then 44
-              else
-                let _ = log-line env "PASS 05: PgDomain (23514 check) + PgEnum + PgComposite + relocated pgvector & PostGIS EWKB (Point2D/3D/Line/Polygon)" in
-                0
+              dom-chk-ok <- case conn-query-one conn "SELECT ($1::int4)::pos_cents" [pg-param reg (0: I32)] (decode-col 0: RowDecoder Postgres PosCents) of
+                Err (ServerError se) -> se.sqlstate == "23514"
+                _ -> False
+              if not dom-chk-ok then 44
+                else do
+                  _ <- log-line env "PASS 05: PgDomain (23514 check) + PgEnum + PgComposite + relocated pgvector & PostGIS EWKB (Point2D/3D/Line/Polygon)"
+                  0
 
 -- =========================================================================
 -- 7. Suite 06: Relational Query Algebra (`LEFT JOIN`, `GROUP BY`, Upsert) & `sql!{}`
@@ -692,21 +687,20 @@ check-relational-algebra-and-islands:
   PgConn r ver PgReadWrite ->
   OidRegistry ->
   [IO r, STM] Int
-check-relational-algebra-and-islands env conn reg =
-  let
-    _ = case conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (1: I32), pg-param reg "ada", pg-opt-param reg "" (Some "founder")] of { _ -> () }
-    _ = case conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (2: I32), pg-param reg "grace", pg-opt-param reg "" (None: Option String)] of { _ -> () }
-    _ = case conn-exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [pg-param reg (101: I32), pg-param reg (1: I32), pg-param reg (3500: I64)] of { _ -> () }
-    _ = case conn-exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [pg-param reg (102: I32), pg-param reg (1: I32), pg-param reg (6500: I64)] of { _ -> () }
-    -- 1. HKD `LEFT JOIN` with `NullExprCtx` promoting `o.total-cents` (`NotNull` on `orders`) to `Option I64` for unmatched `"grace"`!
-    lj-q =
-      compile-select
-        (from-table accounts-table
-          |> left-join orders-table (\a o -> pg-eq a.id o.acct-id)
-          |> order-by (\(a, o) -> [asc a.id, asc (null-col-to-expr o.order-id)])
-          |> select-project (\(a, o) ->
-               (\h tc -> (h, (tc: Option I64))) <$> proj-col a.acct-handle <*> proj-nullable o.total-cents))
-  in case run-query conn lj-q of
+check-relational-algebra-and-islands env conn reg = do
+  _ <- ignore (conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (1: I32), pg-param reg "ada", pg-opt-param reg "" (Some "founder")])
+  _ <- ignore (conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (2: I32), pg-param reg "grace", pg-opt-param reg "" (None: Option String)])
+  _ <- ignore (conn-exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [pg-param reg (101: I32), pg-param reg (1: I32), pg-param reg (3500: I64)])
+  _ <- ignore (conn-exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [pg-param reg (102: I32), pg-param reg (1: I32), pg-param reg (6500: I64)])
+  -- 1. HKD `LEFT JOIN` with `NullExprCtx` promoting `o.total-cents` (`NotNull` on `orders`) to `Option I64` for unmatched `"grace"`!
+  let lj-q =
+        compile-select
+          (from-table accounts-table
+            |> left-join orders-table (\a o -> pg-eq a.id o.acct-id)
+            |> order-by (\(a, o) -> [asc a.id, asc (null-col-to-expr o.order-id)])
+            |> select-project (\(a, o) ->
+                 (\h tc -> (h, (tc: Option I64))) <$> proj-col a.acct-handle <*> proj-nullable o.total-cents))
+  case run-query conn lj-q of
     Err _ -> 50
     Ok lj-rows ->
       if lj-rows /= [("ada", Some (3500: I64)), ("ada", Some (6500: I64)), ("grace", None)] then 51
@@ -742,8 +736,8 @@ check-relational-algebra-and-islands env conn reg =
                 Err _ -> 54
                 Ok got-isl ->
                   if got-isl /= Some ("ada", (6500: I64), "dollar } body") then 55
-                  else
-                    let _ = log-line env "PASS 06: HKD LEFT JOIN (NullExprCtx) + GROUP BY Aggregator + multi-hole sql!{} raw syntax island" in
+                  else do
+                    _ <- log-line env "PASS 06: HKD LEFT JOIN (NullExprCtx) + GROUP BY Aggregator + multi-hole sql!{} raw syntax island"
                     0
 
 null-col-to-expr: forall s a. Expr Postgres s Null a -> Expr Postgres s Null a
@@ -800,35 +794,34 @@ check-pipeline-copy-notify-and-pool-lru env conn reg =
               Err _ -> 63
               Ok got-cp ->
                 if got-cp /= [((40: I32), Some "copied-40"), ((50: I32), (None: Option String))] then 64
-                else
+                else do
                   -- 3. 1-connection `PgPool` with `stmt-cache-cap = 2`: run 4 distinct queries to force
                   --    live wire `'C'` (`Close Statement`) LRU eviction + verify `UNLISTEN *` checkin hygiene!
-                  let
-                    pool1 = open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 1 1 2
-                    i-dec = (decode-col 0: RowDecoder Postgres I32)
-                    r-q1 = pg-pool-query-one pool1 "SELECT ($1::int4 + 1)::int4" [pg-param reg (10: I32)] i-dec
-                    r-q2 = pg-pool-query-one pool1 "SELECT ($1::int4 + 2)::int4" [pg-param reg (10: I32)] i-dec
-                    -- Cache hit on q1 (promotes q1, q2 becomes LRU victim)
-                    r-q1b = pg-pool-query-one pool1 "SELECT ($1::int4 + 1)::int4" [pg-param reg (20: I32)] i-dec
-                    -- q3 evicts q2 on the wire via `'C'` `Close Statement` + `'S'` `Sync`!
-                    r-q3 = pg-pool-query-one pool1 "SELECT ($1::int4 + 3)::int4" [pg-param reg (10: I32)] i-dec
-                    -- q4 evicts q1 on the wire!
-                    r-q4 = pg-pool-query-one pool1 "SELECT ($1::int4 + 4)::int4" [pg-param reg (10: I32)] i-dec
-                    -- Dirty the pooled connection with `LISTEN` inside a tx, commit (checkin triggers `UNLISTEN *`),
-                    -- then send `NOTIFY` from `conn` and verify the pooled slot does NOT receive stale notifications
-                    -- AND still executes cached `q4` without `26000` prepared-statement loss!
-                    listen-tx = pg-with-rw-tx pool1 PgReadCommitted (\tx -> conn-listen (tx-conn tx) "pool_hygiene_chan")
-                    _ = case conn-notify conn "pool_hygiene_chan" "should-not-leak" of { _ -> () }
-                    post-reset-check = pg-with-rw-tx pool1 PgReadCommitted (\tx ->
-                      let notes = conn-drain-notifications (tx-conn tx) in
-                      Ok (is-empty notes))
-                    r-q4b = pg-pool-query-one pool1 "SELECT ($1::int4 + 4)::int4" [pg-param reg (30: I32)] i-dec
-                    _ = close-pg-pool pool1
-                  in if r-q1 /= Ok 11 || r-q2 /= Ok 12 || r-q1b /= Ok 21 || r-q3 /= Ok 13 || r-q4 /= Ok 14 then 65
-                  else if is-err listen-tx || post-reset-check /= Ok True || r-q4b /= Ok 34 then 66
-                  else
-                    let _ = log-line env "PASS 07: Single-packet pipelining + binary COPY (with NULLs) + StmtCache wire Close eviction + UNLISTEN pool hygiene" in
-                    0
+                  pool1 <- open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 1 1 2
+                  let i-dec = (decode-col 0: RowDecoder Postgres I32)
+                  r-q1 <- pg-pool-query-one pool1 "SELECT ($1::int4 + 1)::int4" [pg-param reg (10: I32)] i-dec
+                  r-q2 <- pg-pool-query-one pool1 "SELECT ($1::int4 + 2)::int4" [pg-param reg (10: I32)] i-dec
+                  -- Cache hit on q1 (promotes q1, q2 becomes LRU victim)
+                  r-q1b <- pg-pool-query-one pool1 "SELECT ($1::int4 + 1)::int4" [pg-param reg (20: I32)] i-dec
+                  -- q3 evicts q2 on the wire via `'C'` `Close Statement` + `'S'` `Sync`!
+                  r-q3 <- pg-pool-query-one pool1 "SELECT ($1::int4 + 3)::int4" [pg-param reg (10: I32)] i-dec
+                  -- q4 evicts q1 on the wire!
+                  r-q4 <- pg-pool-query-one pool1 "SELECT ($1::int4 + 4)::int4" [pg-param reg (10: I32)] i-dec
+                  -- Dirty the pooled connection with `LISTEN` inside a tx, commit (checkin triggers `UNLISTEN *`),
+                  -- then send `NOTIFY` from `conn` and verify the pooled slot does NOT receive stale notifications
+                  -- AND still executes cached `q4` without `26000` prepared-statement loss!
+                  listen-tx <- pg-with-rw-tx pool1 PgReadCommitted (\tx -> conn-listen (tx-conn tx) "pool_hygiene_chan")
+                  _ <- ignore (conn-notify conn "pool_hygiene_chan" "should-not-leak")
+                  post-reset-check <- pg-with-rw-tx pool1 PgReadCommitted (\tx -> do
+                    notes <- conn-drain-notifications (tx-conn tx)
+                    Ok (is-empty notes))
+                  r-q4b <- pg-pool-query-one pool1 "SELECT ($1::int4 + 4)::int4" [pg-param reg (30: I32)] i-dec
+                  _ <- ignore (close-pg-pool pool1)
+                  if r-q1 /= Ok 11 || r-q2 /= Ok 12 || r-q1b /= Ok 21 || r-q3 /= Ok 13 || r-q4 /= Ok 14 then 65
+                    else if is-err listen-tx || post-reset-check /= Ok True || r-q4b /= Ok 34 then 66
+                    else do
+                      _ <- log-line env "PASS 07: Single-packet pipelining + binary COPY (with NULLs) + StmtCache wire Close eviction + UNLISTEN pool hygiene"
+                      0
 
 -- =========================================================================
 -- 9. Suite 08: Savepoint `'E'` Recovery, Concurrent `CancelRequest` (`57014`),
@@ -860,8 +853,8 @@ poll-until-pg-sleep-active obs pid tries =
     Ok cnt ->
       if cnt >= 1 then True
       else if tries >= 400 || pollCancel () then False
-      else
-        let _ = ioSleep 5 in
+      else do
+        _ <- ioSleep 5
         poll-until-pg-sleep-active obs pid (tries + 1)
     Err _ -> False
 
@@ -874,17 +867,17 @@ cancel-sleeper-worker:
 cancel-sleeper-worker env pub-slot =
   case connect-pg-rw pg-v14 (pri-cfg env live-pass) None of
     Err _ -> Ok False
-    Ok (c, ctok) ->
-      let
-        _ = atomically (tvar-write pub-slot (Some (ctok.backend-pid, ctok.secret-key)))
-        sleep-res = conn-query-one c "SELECT pg_sleep(10)::text" Nil (decode-col 0: RowDecoder Postgres String)
-        is-canceled-err = case sleep-res of
-          Err (ServerError se) -> se.sqlstate == "57014"
-          _ -> False
-        -- Connection MUST remain usable in `WireReady`/`PgTxIdle` immediately after query cancellation!
-        reuse-ok = conn-query-one c "SELECT 99::int4" Nil (decode-col 0: RowDecoder Postgres I32) == Ok 99
-        _ = case close-pg c of { _ -> () }
-      in Ok (is-canceled-err && reuse-ok)
+    Ok (c, ctok) -> do
+      _ <- atomically (tvar-write pub-slot (Some (ctok.backend-pid, ctok.secret-key)))
+      sleep-res <- conn-query-one c "SELECT pg_sleep(10)::text" Nil (decode-col 0: RowDecoder Postgres String)
+      let is-canceled-err = case sleep-res of
+            Err (ServerError se) -> se.sqlstate == "57014"
+            _ -> False
+      -- Connection MUST remain usable in `WireReady`/`PgTxIdle` immediately after query cancellation!
+      reuse-res <- conn-query-one c "SELECT 99::int4" Nil (decode-col 0: RowDecoder Postgres I32)
+      let reuse-ok = reuse-res == Ok 99
+      _ <- ignore (close-pg c)
+      Ok (is-canceled-err && reuse-ok)
 
 #[diverges]
 cancel-sender-worker:
@@ -898,17 +891,16 @@ cancel-sender-worker env pub-slot =
     Some (pid, secret) ->
       case connect-pg-rw pg-v14 (pri-cfg env live-pass) None of
         Err _ -> Ok False
-        Ok (obs, _) ->
-          let
-            active = poll-until-pg-sleep-active obs pid 0
-            tok = PgCancelToken {
-              endpoint = TcpEndpoint "127.0.0.1" env.primary-port,
-              backend-pid = pid,
-              secret-key = secret,
-            }
-            sent-ok = if active then is-ok (cancel-pg-query tok) else False
-            _ = case close-pg obs of { _ -> () }
-          in Ok sent-ok
+        Ok (obs, _) -> do
+          active <- poll-until-pg-sleep-active obs pid 0
+          let tok = PgCancelToken {
+                endpoint = TcpEndpoint "127.0.0.1" env.primary-port,
+                backend-pid = pid,
+                secret-key = secret,
+              }
+          sent-ok <- if active then is-ok (cancel-pg-query tok) else False
+          _ <- ignore (close-pg obs)
+          Ok sent-ok
 
 #[diverges]
 wait-ssi-barrier: TVar Nat -> [STM] Unit
@@ -924,23 +916,20 @@ ssi-skew-worker:
   TVar Nat ->
   TVar Nat ->
   [IO r, STM] Result LoadError Bool
-ssi-skew-worker env read-bucket write-bucket entered attempts-tv =
-  let
-    pool = open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 1 1 8
-    res = pg-with-serializable-retry pool 6 (\tx ->
-      let
-        _ = atomically (tvar-modify attempts-tv (\n -> n + 1))
-        tc = tx-conn tx
-      in case conn-query-one tc "SELECT COALESCE(SUM(amount), 0)::int4 FROM ssi_ledger WHERE bucket = $1" [pg-param empty-oid-registry read-bucket] (decode-col 0: RowDecoder Postgres I32) of
-        Err e -> Err e
-        Ok other-sum ->
-          let
-            _ = atomically (tvar-modify entered (\n -> n + 1))
-            _ = wait-ssi-barrier entered
-          in (\_ -> other-sum)
-               <$> conn-exec tc "INSERT INTO ssi_ledger (bucket, amount) VALUES ($1, $2)" [pg-param empty-oid-registry write-bucket, pg-param empty-oid-registry (wrapping-add-i32 other-sum 100)])
-    _ = close-pg-pool pool
-  in Ok (is-ok res)
+ssi-skew-worker env read-bucket write-bucket entered attempts-tv = do
+  pool <- open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 1 1 8
+  res <- pg-with-serializable-retry pool 6 (\tx -> do
+    _ <- atomically (tvar-modify attempts-tv (\n -> n + 1))
+    let tc = tx-conn tx
+    case conn-query-one tc "SELECT COALESCE(SUM(amount), 0)::int4 FROM ssi_ledger WHERE bucket = $1" [pg-param empty-oid-registry read-bucket] (decode-col 0: RowDecoder Postgres I32) of
+      Err e -> Err e
+      Ok other-sum -> do
+        _ <- atomically (tvar-modify entered (\n -> n + 1))
+        _ <- wait-ssi-barrier entered
+        (\_ -> other-sum)
+          <$> conn-exec tc "INSERT INTO ssi_ledger (bucket, amount) VALUES ($1, $2)" [pg-param empty-oid-registry write-bucket, pg-param empty-oid-registry (wrapping-add-i32 other-sum 100)])
+  _ <- ignore (close-pg-pool pool)
+  Ok (is-ok res)
 
 #[diverges]
 check-tx-savepoint-cancel-and-ssi:
@@ -949,55 +938,51 @@ check-tx-savepoint-cancel-and-ssi:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   [Async r, IO r, Cancel r, STM] Int
-check-tx-savepoint-cancel-and-ssi env conn =
-  let
-    pool = open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 2 2 16
-    -- 1. Rollback discards work; nested `pg-with-savepoint` recovers from real `23505` unique violation (`'E'` poisoned tx)!
-    rb-res = pg-with-rw-tx pool PgReadCommitted (\tx ->
-      let _ = case conn-exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (901: I32), pg-param empty-oid-registry "rolled-back"] of { _ -> () } in
-      Err (ProtocolError "intentional rollback"))
-    sp-res = pg-with-rw-tx pool PgReadCommitted (\tx ->
-      case conn-exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (902: I32), pg-param empty-oid-registry "outer-before-sp"] of
-        Err e -> Err e
-        Ok _ ->
-          let
-            -- Duplicate key `902` triggers real PostgreSQL `23505` (`'E'` failed transaction block);
-            -- `pg-with-savepoint` executes `ROLLBACK TO SAVEPOINT` so the outer tx stays alive!
-            inner-dup = pg-with-savepoint tx (\stx ->
-              conn-exec (tx-conn stx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (902: I32), pg-param empty-oid-registry "dup-boom"])
-          in if is-ok inner-dup then Err (ProtocolError "expected 23505 inside savepoint")
+check-tx-savepoint-cancel-and-ssi env conn = do
+  pool <- open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 2 2 16
+  -- 1. Rollback discards work; nested `pg-with-savepoint` recovers from real `23505` unique violation (`'E'` poisoned tx)!
+  rb-res <- pg-with-rw-tx pool PgReadCommitted (\tx -> do
+    _ <- ignore (conn-exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (901: I32), pg-param empty-oid-registry "rolled-back"])
+    Err (ProtocolError "intentional rollback"))
+  sp-res <- pg-with-rw-tx pool PgReadCommitted (\tx ->
+    case conn-exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (902: I32), pg-param empty-oid-registry "outer-before-sp"] of
+      Err e -> Err e
+      Ok _ -> do
+        -- Duplicate key `902` triggers real PostgreSQL `23505` (`'E'` failed transaction block);
+        -- `pg-with-savepoint` executes `ROLLBACK TO SAVEPOINT` so the outer tx stays alive!
+        inner-dup <- pg-with-savepoint tx (\stx ->
+          conn-exec (tx-conn stx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (902: I32), pg-param empty-oid-registry "dup-boom"])
+        if is-ok inner-dup then Err (ProtocolError "expected 23505 inside savepoint")
           else
             (\_ -> ()) <$> conn-exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (903: I32), pg-param empty-oid-registry "outer-after-sp"])
-    -- `SERIALIZABLE READ ONLY DEFERRABLE` snapshot read via `pg-with-ro-tx`
-    ro-snap = pg-with-ro-tx pool PgSerializable True (\ro ->
-      conn-query-hi900 (ro-tx-conn ro))
-    _ = close-pg-pool pool
-  in if is-ok rb-res || is-err sp-res || ro-snap /= Ok [(902: I32), (903: I32)] then 70
-  else
-    -- 2. Concurrent Fiber Out-of-Band `CancelRequest` (`pg_sleep(10)` -> `57014` `query_canceled`)!
-    let
-      cancel-slot = tvar-new-io (None: Option (I32, Bytes))
-      cancel-pair = withScope $ \s -> do
+  -- `SERIALIZABLE READ ONLY DEFERRABLE` snapshot read via `pg-with-ro-tx`
+  ro-snap <- pg-with-ro-tx pool PgSerializable True (\ro ->
+    conn-query-hi900 (ro-tx-conn ro))
+  _ <- ignore (close-pg-pool pool)
+  if is-ok rb-res || is-err sp-res || ro-snap /= Ok [(902: I32), (903: I32)] then 70
+    else do
+      -- 2. Concurrent Fiber Out-of-Band `CancelRequest` (`pg_sleep(10)` -> `57014` `query_canceled`)!
+      cancel-slot <- tvar-new-io (None: Option (I32, Bytes))
+      cancel-pair <- withScope $ \s -> do
         h1 <- spawn s (\() -> run-blocking-with-cancel () (cancel-sleeper-worker env cancel-slot))
         h2 <- spawn s (\() -> run-blocking-with-cancel () (cancel-sender-worker env cancel-slot))
         joinAllOrCancel s h1 h2
-    in if cancel-pair /= Ok (True, True) then 71
-    else
-      -- 3. Concurrent Fiber `SERIALIZABLE` Write-Skew (`40001`) + `pg-with-serializable-retry`!
-      let
-        _ = case conn-exec conn "INSERT INTO ssi_ledger (bucket, amount) VALUES (1, 10), (2, 20)" Nil of { _ -> () }
-        entered = tvar-new-io (0: Nat)
-        attempts = tvar-new-io (0: Nat)
-        ssi-pair = withScope $ \s -> do
-          w1 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 1 2 entered attempts))
-          w2 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 2 1 entered attempts))
-          joinAllOrCancel s w1 w2
-        total-attempts = tvar-read-io attempts
-        row-cnt = conn-query-one conn "SELECT COUNT(*)::int4 FROM ssi_ledger" Nil (decode-col 0: RowDecoder Postgres I32)
-      in if ssi-pair /= Ok (True, True) || total-attempts < 3 || row-cnt /= Ok 4 then 72
-      else
-        let _ = log-line env ("PASS 08: Savepoint 23505 recovery + concurrent CancelRequest (57014) + concurrent SSI 40001 retry (attempts=" <> show total-attempts <> ")") in
-        0
+      if cancel-pair /= Ok (True, True) then 71
+        else do
+          -- 3. Concurrent Fiber `SERIALIZABLE` Write-Skew (`40001`) + `pg-with-serializable-retry`!
+          _ <- ignore (conn-exec conn "INSERT INTO ssi_ledger (bucket, amount) VALUES (1, 10), (2, 20)" Nil)
+          entered <- tvar-new-io (0: Nat)
+          attempts <- tvar-new-io (0: Nat)
+          ssi-pair <- withScope $ \s -> do
+            w1 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 1 2 entered attempts))
+            w2 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 2 1 entered attempts))
+            joinAllOrCancel s w1 w2
+          total-attempts <- tvar-read-io attempts
+          row-cnt <- conn-query-one conn "SELECT COUNT(*)::int4 FROM ssi_ledger" Nil (decode-col 0: RowDecoder Postgres I32)
+          if ssi-pair /= Ok (True, True) || total-attempts < 3 || row-cnt /= Ok 4 then 72
+            else do
+              _ <- log-line env ("PASS 08: Savepoint 23505 recovery + concurrent CancelRequest (57014) + concurrent SSI 40001 retry (attempts=" <> show total-attempts <> ")")
+              0
 
 conn-query-hi900:
   forall (r: Region) (ver: Nat) access.
@@ -1024,13 +1009,13 @@ poll-replica-catchup rep target-lsn tries =
     Ok (Some rtok) ->
       if rtok.lsn >= target-lsn then True
       else if tries >= 400 then False
-      else
-        let _ = ioSleep 5 in
+      else do
+        _ <- ioSleep 5
         poll-replica-catchup rep target-lsn (tries + 1)
     _ ->
       if tries >= 400 then False
-      else
-        let _ = ioSleep 5 in
+      else do
+        _ <- ioSleep 5
         poll-replica-catchup rep target-lsn (tries + 1)
 
 #[diverges]
@@ -1048,17 +1033,16 @@ check-pg15-features env c =
     Ok _ ->
       case conn-simple-exec c mrg of
         Err _ -> 81
-        Ok _ ->
-          let
-            _ = case conn-simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (2, NULL)" of { _ -> () }
-            -- Second NULL MUST violate `UNIQUE NULLS NOT DISTINCT` (`23505`)!
-            dup-null-rejected = case conn-simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (3, NULL)" of
-              Err (ServerError se) -> se.sqlstate == "23505"
-              _ -> False
-          in if not dup-null-rejected then 82
-          else
-            let _ = log-line env "PASS 09a [PG>=15]: MERGE INTO + UNIQUE NULLS NOT DISTINCT (23505)" in
-            0
+        Ok _ -> do
+          _ <- ignore (conn-simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (2, NULL)")
+          -- Second NULL MUST violate `UNIQUE NULLS NOT DISTINCT` (`23505`)!
+          dup-null-rejected <- case conn-simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (3, NULL)" of
+            Err (ServerError se) -> se.sqlstate == "23505"
+            _ -> False
+          if not dup-null-rejected then 82
+            else do
+              _ <- log-line env "PASS 09a [PG>=15]: MERGE INTO + UNIQUE NULLS NOT DISTINCT (23505)"
+              0
 
 #[diverges]
 check-pg16-features: forall (r: Region) (ver: Nat). (160000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO r, STM] Int
@@ -1070,8 +1054,8 @@ check-pg16-features env c =
   in case conn-query-one c sql Nil dec of
     Ok (_, mil) ->
       if mil /= (1000000: I32) then 83
-      else
-        let _ = log-line env "PASS 09b [PG>=16]: SQL/JSON JSON_OBJECT + JSON_ARRAY + underscore integer literals" in
+      else do
+        _ <- log-line env "PASS 09b [PG>=16]: SQL/JSON JSON_OBJECT + JSON_ARRAY + underscore integer literals"
         0
     Err _ -> 83
 
@@ -1090,8 +1074,8 @@ check-pg17-features env c =
   in case (conn-query c jt-sql Nil jt-dec, conn-query-one c mr-sql Nil (decode-col 0: RowDecoder Postgres String)) of
     (Ok jt-rows, Ok mr-tag) ->
       if jt-rows /= [((10: I32), "x"), ((20: I32), "y")] || mr-tag /= "merged-v17" then 84
-      else
-        let _ = log-line env "PASS 09c [PG>=17]: SQL/JSON JSON_TABLE + MERGE ... RETURNING" in
+      else do
+        _ <- log-line env "PASS 09c [PG>=17]: SQL/JSON JSON_TABLE + MERGE ... RETURNING"
         0
     _ -> 84
 
@@ -1114,23 +1098,22 @@ check-pg18-features env c =
               <> "PRIMARY KEY (room, during WITHOUT OVERLAPS))"
         in case conn-simple-exec c ddl of
           Err _ -> 87
-          Ok _ ->
-            let
-              _ = case conn-simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[10,20)'::int4range, 50)" of { _ -> () }
-              -- Overlapping period `[15,25)` for room 1 MUST be rejected by `WITHOUT OVERLAPS` (`23P01` exclusion_violation)!
-              overlap-rejected = case conn-simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[15,25)'::int4range, 60)" of
-                Err (ServerError se) -> se.sqlstate == "23P01"
-                _ -> False
-              ret-sql =
-                "UPDATE pg18_features SET base_price = 75 WHERE room = 1 "
-                  <> "RETURNING WITH (OLD AS o, NEW AS n) o.taxed_price, n.taxed_price"
-              pair-dec = ((\a b -> (a, b)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, I32))
-            in case conn-query-one c ret-sql Nil pair-dec of
+          Ok _ -> do
+            _ <- ignore (conn-simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[10,20)'::int4range, 50)")
+            -- Overlapping period `[15,25)` for room 1 MUST be rejected by `WITHOUT OVERLAPS` (`23P01` exclusion_violation)!
+            overlap-rejected <- case conn-simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[15,25)'::int4range, 60)" of
+              Err (ServerError se) -> se.sqlstate == "23P01"
+              _ -> False
+            let ret-sql =
+                  "UPDATE pg18_features SET base_price = 75 WHERE room = 1 "
+                    <> "RETURNING WITH (OLD AS o, NEW AS n) o.taxed_price, n.taxed_price"
+            let pair-dec = ((\a b -> (a, b)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, I32))
+            case conn-query-one c ret-sql Nil pair-dec of
               Ok pair ->
                 if pair /= ((100: I32), (150: I32)) then 89
                 else if not overlap-rejected then 88
-                else
-                  let _ = log-line env "PASS 09d [PG>=18]: uuidv7() + VIRTUAL generated col + WITHOUT OVERLAPS temporal PK (23P01) + RETURNING WITH (OLD, NEW)" in
+                else do
+                  _ <- log-line env "PASS 09d [PG>=18]: uuidv7() + VIRTUAL generated col + WITHOUT OVERLAPS temporal PK (23P01) + RETURNING WITH (OLD, NEW)"
                   0
               Err _ -> 89
 
@@ -1178,8 +1161,8 @@ check-pg19-features env pri rep =
                             case conn-query-one rep "SELECT score FROM pg19_not_enforced WHERE id = 1" Nil (decode-col 0: RowDecoder Postgres I32) of
                               Ok sc ->
                                 if sc /= (-5: I32) then 96
-                                else
-                                  let _ = log-line env "PASS 09e [PG>=19]: LEAD() IGNORE NULLS + CHECK NOT ENFORCED + WAIT FOR LSN causal hot-standby read" in
+                                else do
+                                  _ <- log-line env "PASS 09e [PG>=19]: LEAD() IGNORE NULLS + CHECK NOT ENFORCED + WAIT FOR LSN causal hot-standby read"
                                   0
                               Err _ -> 96
         _ -> 91
@@ -1191,54 +1174,51 @@ check-version-ladder-and-replication:
   PgConn r ver PgReadWrite ->
   PgConn r ver PgReplica ->
   [IO r, Cancel r, STM] Int
-check-version-ladder-and-replication env pri rep =
-  let
-    rc15 = case require-pg-version pg-v15 pri of
-      Some c15 -> check-pg15-features env c15
-      None -> if env.expected-major >= 150000 then 80 else 0
-    rc16 = if rc15 /= 0 then rc15 else case require-pg-version pg-v16 pri of
-      Some c16 -> check-pg16-features env c16
-      None -> if env.expected-major >= 160000 then 83 else 0
-    rc17 = if rc16 /= 0 then rc16 else case require-pg-version pg-v17 pri of
-      Some c17 -> check-pg17-features env c17
-      None -> if env.expected-major >= 170000 then 84 else 0
-    rc18 = if rc17 /= 0 then rc17 else case require-pg-version pg-v18 pri of
-      Some c18 -> check-pg18-features env c18
-      None -> if env.expected-major >= 180000 then 85 else 0
-    rc19 = if rc18 /= 0 then rc18 else case (require-pg-version pg-v19 pri, require-pg-version pg-v19 rep) of
-      (Some c19, Some r19) -> check-pg19-features env c19 r19
-      _ -> if env.expected-major >= 190000 then 90 else 0
-  in if rc19 /= 0 then rc19
-  else
-    -- Universal primary -> hot-standby streaming replication check across ALL versions (PG 15..19)!
-    case conn-exec pri "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (9999: I32), pg-param empty-oid-registry ("replicated-" <> show env.expected-major)] of
-      Err _ -> 97
-      Ok _ ->
-        case conn-current-wal-lsn pri of
-          Err _ -> 98
-          Ok tok ->
-            if not (poll-replica-catchup rep tok.lsn 0) then 99
-            else
-              case conn-query-opt rep "SELECT v FROM copy_bench WHERE k = $1" [pg-param empty-oid-registry (9999: I32)] (decode-col 0: RowDecoder Postgres String) of
-                Ok (Some v) ->
-                  if v /= ("replicated-" <> show env.expected-major) then 100
-                  else
-                    let _ = log-line env ("PASS 10: Primary -> Hot-Standby WAL streaming replication verified at LSN " <> tok.gtid) in
-                    case capture-pg-catalog-snapshot pri of
-                      Err _ -> 101
-                      Ok snap-json ->
-                        if bytes-len (string-to-bytes snap-json) < 100 then 102
-                        else
-                          let
-                            out-p = case env-get-or "PG_LIVE_SNAPSHOT_OUT" "" of { Ok s -> s; Err _ -> "" }
-                            write-ok =
-                              if out-p == "" then True
-                              else is-ok (fs-write (path-from-string out-p) (string-to-bytes snap-json))
-                          in if not write-ok then 103
-                          else
-                            let _ = log-line env ("PASS 11: Captured live pg_catalog + information_schema snapshot (" <> show (bytes-len (string-to-bytes snap-json)) <> " bytes)") in
-                            0
-                _ -> 100
+check-version-ladder-and-replication env pri rep = do
+  rc15 <- case require-pg-version pg-v15 pri of
+    Some c15 -> check-pg15-features env c15
+    None -> if env.expected-major >= 150000 then 80 else 0
+  rc16 <- if rc15 /= 0 then rc15 else case require-pg-version pg-v16 pri of
+    Some c16 -> check-pg16-features env c16
+    None -> if env.expected-major >= 160000 then 83 else 0
+  rc17 <- if rc16 /= 0 then rc16 else case require-pg-version pg-v17 pri of
+    Some c17 -> check-pg17-features env c17
+    None -> if env.expected-major >= 170000 then 84 else 0
+  rc18 <- if rc17 /= 0 then rc17 else case require-pg-version pg-v18 pri of
+    Some c18 -> check-pg18-features env c18
+    None -> if env.expected-major >= 180000 then 85 else 0
+  rc19 <- if rc18 /= 0 then rc18 else case (require-pg-version pg-v19 pri, require-pg-version pg-v19 rep) of
+    (Some c19, Some r19) -> check-pg19-features env c19 r19
+    _ -> if env.expected-major >= 190000 then 90 else 0
+  if rc19 /= 0 then rc19
+    else
+      -- Universal primary -> hot-standby streaming replication check across ALL versions (PG 15..19)!
+      case conn-exec pri "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [pg-param empty-oid-registry (9999: I32), pg-param empty-oid-registry ("replicated-" <> show env.expected-major)] of
+        Err _ -> 97
+        Ok _ ->
+          case conn-current-wal-lsn pri of
+            Err _ -> 98
+            Ok tok ->
+              if not (poll-replica-catchup rep tok.lsn 0) then 99
+              else
+                case conn-query-opt rep "SELECT v FROM copy_bench WHERE k = $1" [pg-param empty-oid-registry (9999: I32)] (decode-col 0: RowDecoder Postgres String) of
+                  Ok (Some v) ->
+                    if v /= ("replicated-" <> show env.expected-major) then 100
+                    else do
+                      _ <- log-line env ("PASS 10: Primary -> Hot-Standby WAL streaming replication verified at LSN " <> tok.gtid)
+                      case capture-pg-catalog-snapshot pri of
+                        Err _ -> 101
+                        Ok snap-json ->
+                          if bytes-len (string-to-bytes snap-json) < 100 then 102
+                          else do
+                            out-res <- env-get-or "PG_LIVE_SNAPSHOT_OUT" ""
+                            let out-p = case out-res of { Ok s -> s; Err _ -> "" }
+                            write-ok <- if out-p == "" then True else is-ok (fs-write (path-from-string out-p) (string-to-bytes snap-json))
+                            if not write-ok then 103
+                              else do
+                                _ <- log-line env ("PASS 11: Captured live pg_catalog + information_schema snapshot (" <> show (bytes-len (string-to-bytes snap-json)) <> " bytes)")
+                                0
+                  _ -> 100
 
 -- =========================================================================
 -- 11. Top-Level Harness Entrypoint
@@ -1246,43 +1226,41 @@ check-version-ladder-and-replication env pri rep =
 
 #[diverges]
 main: [Async r, IO r, Cancel r, STM] Int
-main =
-  let
-    env = load-harness-env ()
-    r12 = check-transports-and-version-matrix env
-  in if r12 /= 0 then r12
-  else
-    case (
-      connect-pg-rw pg-v14 (pri-cfg env live-pass) None,
-      connect-pg-ro pg-v14 (pri-cfg env live-pass) None,
-      connect-pg-replica pg-v14 (rep-cfg env live-pass) None
-    ) of
-      (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) ->
-        let
-          rc =
-            let r3 = check-migrations-and-introspection env primary ro-conn in
+main = do
+  env <- load-harness-env ()
+  r12 <- check-transports-and-version-matrix env
+  if r12 /= 0 then r12
+    else
+      case (
+        connect-pg-rw pg-v14 (pri-cfg env live-pass) None,
+        connect-pg-ro pg-v14 (pri-cfg env live-pass) None,
+        connect-pg-replica pg-v14 (rep-cfg env live-pass) None
+      ) of
+        (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) -> do
+          rc <- do
+            r3 <- check-migrations-and-introspection env primary ro-conn
             if r3 /= 0 then r3
-            else
-              case refresh-oid-registry primary of
-                Err _ -> 29
-                Ok reg ->
-                  let r4 = check-binary-codecs-torture env primary reg in
-                  if r4 /= 0 then r4
-                  else
-                    let r5 = check-custom-types-and-extensions env primary reg in
-                    if r5 /= 0 then r5
-                    else
-                      let r6 = check-relational-algebra-and-islands env primary reg in
-                      if r6 /= 0 then r6
-                      else
-                        let r7 = check-pipeline-copy-notify-and-pool-lru env primary reg in
-                        if r7 /= 0 then r7
-                        else
-                          let r8 = check-tx-savepoint-cancel-and-ssi env primary in
-                          if r8 /= 0 then r8
-                          else check-version-ladder-and-replication env primary replica
-          _ = case close-pg primary of { _ -> () }
-          _ = case close-pg ro-conn of { _ -> () }
-          _ = case close-pg replica of { _ -> () }
-        in rc
-      _ -> 19
+              else
+                case refresh-oid-registry primary of
+                  Err _ -> 29
+                  Ok reg -> do
+                    r4 <- check-binary-codecs-torture env primary reg
+                    if r4 /= 0 then r4
+                      else do
+                        r5 <- check-custom-types-and-extensions env primary reg
+                        if r5 /= 0 then r5
+                          else do
+                            r6 <- check-relational-algebra-and-islands env primary reg
+                            if r6 /= 0 then r6
+                              else do
+                                r7 <- check-pipeline-copy-notify-and-pool-lru env primary reg
+                                if r7 /= 0 then r7
+                                  else do
+                                    r8 <- check-tx-savepoint-cancel-and-ssi env primary
+                                    if r8 /= 0 then r8
+                                      else check-version-ladder-and-replication env primary replica
+          _ <- ignore (close-pg primary)
+          _ <- ignore (close-pg ro-conn)
+          _ <- ignore (close-pg replica)
+          rc
+        _ -> 19

@@ -211,28 +211,30 @@ node-store-token base idx v = raw-store-u64 (addr-at (node-base base idx) 24) v
 #[inline(always)]
 bitmap-set: U64 -> U32 -> [MVar] Unit
 bitmap-set base b =
-  if ge-u32 b ovf-bucket then ()
-  else
-    let lvl = wrapping-shr-u32 b 8 in
-    let slot = bit-and-u32 b 255 in
-    let word = wrapping-shr-u32 slot 6 in
-    let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63) in
-    let a = bitmap-addr base lvl word in
-    let cur = raw-load-u64 a in
-    raw-store-u64 a (bit-or-u64 cur bit)
+  case ge-u32 b ovf-bucket of
+    True -> ()
+    False -> do
+      let lvl = wrapping-shr-u32 b 8
+      let slot = bit-and-u32 b 255
+      let word = wrapping-shr-u32 slot 6
+      let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63)
+      let a = bitmap-addr base lvl word
+      cur <- raw-load-u64 a
+      raw-store-u64 a (bit-or-u64 cur bit)
 
 #[inline(always)]
 bitmap-clear: U64 -> U32 -> [MVar] Unit
 bitmap-clear base b =
-  if ge-u32 b ovf-bucket then ()
-  else
-    let lvl = wrapping-shr-u32 b 8 in
-    let slot = bit-and-u32 b 255 in
-    let word = wrapping-shr-u32 slot 6 in
-    let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63) in
-    let a = bitmap-addr base lvl word in
-    let cur = raw-load-u64 a in
-    raw-store-u64 a (bit-and-u64 cur (bit-not-u64 bit))
+  case ge-u32 b ovf-bucket of
+    True -> ()
+    False -> do
+      let lvl = wrapping-shr-u32 b 8
+      let slot = bit-and-u32 b 255
+      let word = wrapping-shr-u32 slot 6
+      let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63)
+      let a = bitmap-addr base lvl word
+      cur <- raw-load-u64 a
+      raw-store-u64 a (bit-and-u64 cur (bit-not-u64 bit))
 
 -- Compute target bucket (0..1023 for L0..L3, 1024 for overflow) using XOR
 -- hierarchical placement so no level ever wraps past `now`.
@@ -256,82 +258,90 @@ compute-bucket now deadline =
 
 -- Append `idx` to the tail of bucket `b` in O(1) and mark occupancy bitmap.
 link-into-bucket: U64 -> U32 -> U32 -> [MVar] Unit
-link-into-bucket base idx b =
-  let ha = bucket-head-addr base b in
-  let ta = bucket-tail-addr base b in
-  let tail = raw-load-u32 ta in
-  let _ = node-store-prev base idx tail in
-  let _ = node-store-next base idx nil-idx in
-  let _ = node-store-bucket base idx b in
-  if eq-u32 tail nil-idx then
-    let _ = raw-store-u32 ha idx in
-    let _ = raw-store-u32 ta idx in
-    bitmap-set base b
-  else
-    let _ = node-store-next base tail idx in
-    raw-store-u32 ta idx
+link-into-bucket base idx b = do
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  tail <- raw-load-u32 ta
+  _ <- node-store-prev base idx tail
+  _ <- node-store-next base idx nil-idx
+  _ <- node-store-bucket base idx b
+  case eq-u32 tail nil-idx of
+    True -> do
+      _ <- raw-store-u32 ha idx
+      _ <- raw-store-u32 ta idx
+      bitmap-set base b
+    False -> do
+      _ <- node-store-next base tail idx
+      raw-store-u32 ta idx
 
 -- Unlink `idx` from its current bucket `b` in O(1), clearing bitmap bit when empty.
 unlink-from-bucket: U64 -> U32 -> U32 -> [MVar] Unit
-unlink-from-bucket base idx b =
-  let prev = node-load-prev base idx in
-  let nxt = node-load-next base idx in
-  let ha = bucket-head-addr base b in
-  let ta = bucket-tail-addr base b in
-  let _ = (if eq-u32 prev nil-idx then raw-store-u32 ha nxt else node-store-next base prev nxt) in
-  let _ = (if eq-u32 nxt nil-idx then raw-store-u32 ta prev else node-store-prev base nxt prev) in
-  let _ = node-store-prev base idx nil-idx in
-  let _ = node-store-next base idx nil-idx in
-  let _ = node-store-bucket base idx nil-idx in
-  if eq-u32 prev nil-idx then
-    if eq-u32 nxt nil-idx then bitmap-clear base b else ()
-  else ()
+unlink-from-bucket base idx b = do
+  prev <- node-load-prev base idx
+  nxt <- node-load-next base idx
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  _ <- if eq-u32 prev nil-idx then raw-store-u32 ha nxt else node-store-next base prev nxt
+  _ <- if eq-u32 nxt nil-idx then raw-store-u32 ta prev else node-store-prev base nxt prev
+  _ <- node-store-prev base idx nil-idx
+  _ <- node-store-next base idx nil-idx
+  _ <- node-store-bucket base idx nil-idx
+  case eq-u32 prev nil-idx of
+    True -> if eq-u32 nxt nil-idx then bitmap-clear base b else ()
+    False -> ()
 
 -- Return lowest occupied slot in `lvl` (`0..255`), or `256` if level is empty.
 level-first-slot: U64 -> U32 -> [MVar] U32
-level-first-slot base lvl =
-  let w0 = raw-load-u64 (bitmap-addr base lvl 0) in
-  if ne-u64 w0 0 then trailing-zeros-u64 w0
-  else
-    let w1 = raw-load-u64 (bitmap-addr base lvl 1) in
-    if ne-u64 w1 0 then wrapping-add-u32 64 (trailing-zeros-u64 w1)
-    else
-      let w2 = raw-load-u64 (bitmap-addr base lvl 2) in
-      if ne-u64 w2 0 then wrapping-add-u32 128 (trailing-zeros-u64 w2)
-      else
-        let w3 = raw-load-u64 (bitmap-addr base lvl 3) in
-        if ne-u64 w3 0 then wrapping-add-u32 192 (trailing-zeros-u64 w3)
-        else 256
+level-first-slot base lvl = do
+  w0 <- raw-load-u64 (bitmap-addr base lvl 0)
+  case ne-u64 w0 0 of
+    True -> trailing-zeros-u64 w0
+    False -> do
+      w1 <- raw-load-u64 (bitmap-addr base lvl 1)
+      case ne-u64 w1 0 of
+        True -> wrapping-add-u32 64 (trailing-zeros-u64 w1)
+        False -> do
+          w2 <- raw-load-u64 (bitmap-addr base lvl 2)
+          case ne-u64 w2 0 of
+            True -> wrapping-add-u32 128 (trailing-zeros-u64 w2)
+            False -> do
+              w3 <- raw-load-u64 (bitmap-addr base lvl 3)
+              if ne-u64 w3 0 then wrapping-add-u32 192 (trailing-zeros-u64 w3) else 256
 
 -- O(1) bitmap scan returning the earliest wake boundary across L0..L3 & overflow.
 find-next-wake: U64 -> U64 -> [MVar] WakeTarget
-find-next-wake base now =
-  let s0 = level-first-slot base 0 in
-  if lt-u32 s0 256 then
-    let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 255)) (u32-to-u64 s0) in
-    WakeTarget 0 s0 ms
-  else
-    let s1 = level-first-slot base 1 in
-    if lt-u32 s1 256 then
-      let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 65535)) (wrapping-shl-u64 (u32-to-u64 s1) 8) in
-      WakeTarget 1 s1 ms
-    else
-      let s2 = level-first-slot base 2 in
-      if lt-u32 s2 256 then
-        let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 16777215)) (wrapping-shl-u64 (u32-to-u64 s2) 16) in
-        WakeTarget 2 s2 ms
-      else
-        let s3 = level-first-slot base 3 in
-        if lt-u32 s3 256 then
-          let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 4294967295)) (wrapping-shl-u64 (u32-to-u64 s3) 24) in
-          WakeTarget 3 s3 ms
-        else
-          let ovf = raw-load-u32 (addr-at base off-ovf-head) in
-          if ne-u32 ovf nil-idx then
-            let ms = wrapping-shl-u64 (wrapping-add-u64 (wrapping-shr-u64 now 32) 1) 32 in
-            WakeTarget 4 0 ms
-          else
-            WakeTarget 5 0 max-bound-u64
+find-next-wake base now = do
+  s0 <- level-first-slot base 0
+  case lt-u32 s0 256 of
+    True ->
+      let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 255)) (u32-to-u64 s0) in
+      WakeTarget 0 s0 ms
+    False -> do
+      s1 <- level-first-slot base 1
+      case lt-u32 s1 256 of
+        True ->
+          let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 65535)) (wrapping-shl-u64 (u32-to-u64 s1) 8) in
+          WakeTarget 1 s1 ms
+        False -> do
+          s2 <- level-first-slot base 2
+          case lt-u32 s2 256 of
+            True ->
+              let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 16777215)) (wrapping-shl-u64 (u32-to-u64 s2) 16) in
+              WakeTarget 2 s2 ms
+            False -> do
+              s3 <- level-first-slot base 3
+              case lt-u32 s3 256 of
+                True ->
+                  let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 4294967295)) (wrapping-shl-u64 (u32-to-u64 s3) 24) in
+                  WakeTarget 3 s3 ms
+                False -> do
+                  ovf <- raw-load-u32 (addr-at base off-ovf-head)
+                  case ne-u32 ovf nil-idx of
+                    True ->
+                      let ms = wrapping-shl-u64 (wrapping-add-u64 (wrapping-shr-u64 now 32) 1) 32 in
+                      WakeTarget 4 0 ms
+                    False ->
+                      WakeTarget 5 0 max-bound-u64
 
 -- =========================================================================
 -- 3. TimerWheel lifecycle & public operations
@@ -339,22 +349,24 @@ find-next-wake base now =
 
 init-buckets-loop: U64 -> U32 -> [MVar] Unit
 init-buckets-loop base b =
-  if ge-u32 b 1024 then ()
-  else
-    let _ = raw-store-u32 (bucket-head-addr base b) nil-idx in
-    let _ = raw-store-u32 (bucket-tail-addr base b) nil-idx in
-    init-buckets-loop base (wrapping-add-u32 b 1)
+  case ge-u32 b 1024 of
+    True -> ()
+    False -> do
+      _ <- raw-store-u32 (bucket-head-addr base b) nil-idx
+      _ <- raw-store-u32 (bucket-tail-addr base b) nil-idx
+      init-buckets-loop base (wrapping-add-u32 b 1)
 
 init-nodes-loop: U64 -> U32 -> U32 -> [MVar] Unit
 init-nodes-loop base i cap =
-  if ge-u32 i cap then ()
-  else
-    let nxt = if lt-u32 (wrapping-add-u32 i 1) cap then wrapping-add-u32 i 1 else nil-idx in
-    let _ = node-store-prev base i nil-idx in
-    let _ = node-store-next base i nxt in
-    let _ = node-store-gen base i 1 in
-    let _ = node-store-bucket base i nil-idx in
-    init-nodes-loop base (wrapping-add-u32 i 1) cap
+  case ge-u32 i cap of
+    True -> ()
+    False -> do
+      let nxt = if lt-u32 (wrapping-add-u32 i 1) cap then wrapping-add-u32 i 1 else nil-idx
+      _ <- node-store-prev base i nil-idx
+      _ <- node-store-next base i nxt
+      _ <- node-store-gen base i 1
+      _ <- node-store-bucket base i nil-idx
+      init-nodes-loop base (wrapping-add-u32 i 1) cap
 
 -- | Allocate and initialize a 4-level hierarchical timer wheel with capacity
 -- `cap` timers starting at `start-now-ms`. Returns `None` if `cap == 0`,
@@ -363,31 +375,33 @@ timer-wheel-new: U32 -> U64 -> [IO, MVar] Option TimerWheel
 timer-wheel-new cap start-now-ms =
   if eq-u32 cap 0 then None
   else if gt-u32 cap max-wheel-cap then None
-  else
-    let raw-bytes = wrapping-add-u64 off-nodes (wrapping-shl-u64 (u32-to-u64 cap) 5) in
-    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095) in
-    let base = engine-dma-alloc aligned 4096 in
-    if eq-u64 base 0 then None
-    else
-      let _ = raw-store-u64 (addr-at base off-now-ms) start-now-ms in
-      let _ = raw-store-u32 (addr-at base off-capacity) cap in
-      let _ = raw-store-u32 (addr-at base off-active-count) 0 in
-      let _ = raw-store-u32 (addr-at base off-free-head) 0 in
-      let _ = raw-store-u32 (addr-at base off-ovf-head) nil-idx in
-      let _ = raw-store-u32 (addr-at base off-ovf-tail) nil-idx in
-      let _ = raw-store-u64 (addr-at base off-slab-size) aligned in
-      let _ = init-buckets-loop base 0 in
-      let _ = init-nodes-loop base 0 cap in
-      Some (TimerWheel base)
+  else do
+    let raw-bytes = wrapping-add-u64 off-nodes (wrapping-shl-u64 (u32-to-u64 cap) 5)
+    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
+    case eq-u64 base 0 of
+      True -> None
+      False -> do
+        _ <- raw-store-u64 (addr-at base off-now-ms) start-now-ms
+        _ <- raw-store-u32 (addr-at base off-capacity) cap
+        _ <- raw-store-u32 (addr-at base off-active-count) 0
+        _ <- raw-store-u32 (addr-at base off-free-head) 0
+        _ <- raw-store-u32 (addr-at base off-ovf-head) nil-idx
+        _ <- raw-store-u32 (addr-at base off-ovf-tail) nil-idx
+        _ <- raw-store-u64 (addr-at base off-slab-size) aligned
+        _ <- init-buckets-loop base 0
+        _ <- init-nodes-loop base 0 cap
+        Some (TimerWheel base)
 
 -- | Release the DMA slab owned by `tw`.
 timer-wheel-destroy: TimerWheel -> [IO, MVar] Unit
 timer-wheel-destroy tw =
-  if eq-u64 tw.tw-base 0 then ()
-  else
-    let sz = raw-load-u64 (addr-at tw.tw-base off-slab-size) in
-    let _ = engine-dma-free tw.tw-base sz in
-    ()
+  case eq-u64 tw.tw-base 0 of
+    True -> ()
+    False -> do
+      sz <- raw-load-u64 (addr-at tw.tw-base off-slab-size)
+      _ <- engine-dma-free tw.tw-base sz
+      ()
 
 -- | Return the wheel's current monotonic time in milliseconds.
 timer-wheel-now-ms: TimerWheel -> [MVar] U64
@@ -404,187 +418,200 @@ timer-wheel-active-count tw = raw-load-u32 (addr-at tw.tw-base off-active-count)
 -- | O(1) schedule a timer to fire at `deadline-ms` with payload `tok`.
 -- Returns a stale-proof `GenHandle`, or `gen-handle-null ()` if the wheel is full.
 timer-wheel-schedule: TimerWheel -> U64 -> IoToken -> [MVar] GenHandle
-timer-wheel-schedule tw deadline-ms tok =
-  let base = tw.tw-base in
-  let idx = raw-load-u32 (addr-at base off-free-head) in
-  if eq-u32 idx nil-idx then gen-handle-null ()
-  else
-    let nxt-free = node-load-next base idx in
-    let _ = raw-store-u32 (addr-at base off-free-head) nxt-free in
-    let gen = node-load-gen base idx in
-    let _ = node-store-deadline base idx deadline-ms in
-    let _ = node-store-token base idx tok.io-token-raw in
-    let now = raw-load-u64 (addr-at base off-now-ms) in
-    let b = compute-bucket now deadline-ms in
-    let _ = link-into-bucket base idx b in
-    let active = raw-load-u32 (addr-at base off-active-count) in
-    let _ = raw-store-u32 (addr-at base off-active-count) (wrapping-add-u32 active 1) in
-    gen-handle-pack gen idx
+timer-wheel-schedule tw deadline-ms tok = do
+  let base = tw.tw-base
+  idx <- raw-load-u32 (addr-at base off-free-head)
+  case eq-u32 idx nil-idx of
+    True -> gen-handle-null ()
+    False -> do
+      nxt-free <- node-load-next base idx
+      _ <- raw-store-u32 (addr-at base off-free-head) nxt-free
+      gen <- node-load-gen base idx
+      _ <- node-store-deadline base idx deadline-ms
+      _ <- node-store-token base idx tok.io-token-raw
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      let b = compute-bucket now deadline-ms
+      _ <- link-into-bucket base idx b
+      active <- raw-load-u32 (addr-at base off-active-count)
+      _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-add-u32 active 1)
+      gen-handle-pack gen idx
 
 -- | O(1) cancel an active timer handle, unlinking it and bumping its slot generation.
 -- Returns `False` for null, out-of-range, already-fired, or already-cancelled handles.
 timer-wheel-cancel: TimerWheel -> GenHandle -> [MVar] Bool
 timer-wheel-cancel tw h =
-  if gen-handle-is-null h then eq-u32 0 1
-  else
-    let base = tw.tw-base in
-    let idx = gen-handle-idx h in
-    let cap = raw-load-u32 (addr-at base off-capacity) in
-    if ge-u32 idx cap then eq-u32 0 1
-    else
-      let want-gen = gen-handle-gen h in
-      let cur-gen = node-load-gen base idx in
-      if ne-u32 cur-gen want-gen then eq-u32 0 1
-      else
-        let b = node-load-bucket base idx in
-        if eq-u32 b nil-idx then eq-u32 0 1
-        else
-          let _ = unlink-from-bucket base idx b in
-          let _ = node-store-gen base idx (next-gen cur-gen) in
-          let old-free = raw-load-u32 (addr-at base off-free-head) in
-          let _ = node-store-next base idx old-free in
-          let _ = raw-store-u32 (addr-at base off-free-head) idx in
-          let active = raw-load-u32 (addr-at base off-active-count) in
-          let _ = raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1) in
-          eq-u32 0 0
+  case gen-handle-is-null h of
+    True -> eq-u32 0 1
+    False -> do
+      let base = tw.tw-base
+      let idx = gen-handle-idx h
+      cap <- raw-load-u32 (addr-at base off-capacity)
+      case ge-u32 idx cap of
+        True -> eq-u32 0 1
+        False -> do
+          let want-gen = gen-handle-gen h
+          cur-gen <- node-load-gen base idx
+          case ne-u32 cur-gen want-gen of
+            True -> eq-u32 0 1
+            False -> do
+              b <- node-load-bucket base idx
+              case eq-u32 b nil-idx of
+                True -> eq-u32 0 1
+                False -> do
+                  _ <- unlink-from-bucket base idx b
+                  _ <- node-store-gen base idx (next-gen cur-gen)
+                  old-free <- raw-load-u32 (addr-at base off-free-head)
+                  _ <- node-store-next base idx old-free
+                  _ <- raw-store-u32 (addr-at base off-free-head) idx
+                  active <- raw-load-u32 (addr-at base off-active-count)
+                  _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1)
+                  eq-u32 0 0
 
 -- | O(1) reschedule an active timer in place (e.g. HTTP keep-alive refresh)
 -- without touching the freelist. Bumps slot generation so the old handle becomes
 -- stale and returns the refreshed `GenHandle` (or `gen-handle-null ()` if stale).
 timer-wheel-reschedule: TimerWheel -> GenHandle -> U64 -> [MVar] GenHandle
 timer-wheel-reschedule tw h new-deadline-ms =
-  if gen-handle-is-null h then gen-handle-null ()
-  else
-    let base = tw.tw-base in
-    let idx = gen-handle-idx h in
-    let cap = raw-load-u32 (addr-at base off-capacity) in
-    if ge-u32 idx cap then gen-handle-null ()
-    else
-      let want-gen = gen-handle-gen h in
-      let cur-gen = node-load-gen base idx in
-      if ne-u32 cur-gen want-gen then gen-handle-null ()
-      else
-        let old-b = node-load-bucket base idx in
-        if eq-u32 old-b nil-idx then gen-handle-null ()
-        else
-          let _ = unlink-from-bucket base idx old-b in
-          let g2 = next-gen cur-gen in
-          let _ = node-store-gen base idx g2 in
-          let _ = node-store-deadline base idx new-deadline-ms in
-          let now = raw-load-u64 (addr-at base off-now-ms) in
-          let new-b = compute-bucket now new-deadline-ms in
-          let _ = link-into-bucket base idx new-b in
-          gen-handle-pack g2 idx
+  case gen-handle-is-null h of
+    True -> gen-handle-null ()
+    False -> do
+      let base = tw.tw-base
+      let idx = gen-handle-idx h
+      cap <- raw-load-u32 (addr-at base off-capacity)
+      case ge-u32 idx cap of
+        True -> gen-handle-null ()
+        False -> do
+          let want-gen = gen-handle-gen h
+          cur-gen <- node-load-gen base idx
+          case ne-u32 cur-gen want-gen of
+            True -> gen-handle-null ()
+            False -> do
+              old-b <- node-load-bucket base idx
+              case eq-u32 old-b nil-idx of
+                True -> gen-handle-null ()
+                False -> do
+                  _ <- unlink-from-bucket base idx old-b
+                  let g2 = next-gen cur-gen
+                  _ <- node-store-gen base idx g2
+                  _ <- node-store-deadline base idx new-deadline-ms
+                  now <- raw-load-u64 (addr-at base off-now-ms)
+                  let new-b = compute-bucket now new-deadline-ms
+                  _ <- link-into-bucket base idx new-b
+                  gen-handle-pack g2 idx
 
 -- | Zero-alloc O(1) bitmap scan returning the next wake deadline in ms,
 -- or `max-bound-u64` when the wheel is empty.
 timer-wheel-next-deadline-raw: TimerWheel -> [MVar] U64
-timer-wheel-next-deadline-raw tw =
-  let base = tw.tw-base in
-  let active = raw-load-u32 (addr-at base off-active-count) in
-  if eq-u32 active 0 then max-bound-u64
-  else
-    let now = raw-load-u64 (addr-at base off-now-ms) in
-    let wt = find-next-wake base now in
-    wt.wake-ms
+timer-wheel-next-deadline-raw tw = do
+  let base = tw.tw-base
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> max-bound-u64
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      wt.wake-ms
 
 -- | O(1) bitmap scan returning the next wake deadline for `io_uring` / `kqueue`
 -- reactor wait timeouts (`None` iff no active timers). Exact for L0 timers;
 -- conservative bucket start (`now < d <= min-deadline`) for higher levels.
 timer-wheel-next-deadline-ms: TimerWheel -> [MVar] Option U64
-timer-wheel-next-deadline-ms tw =
-  let base = tw.tw-base in
-  let active = raw-load-u32 (addr-at base off-active-count) in
-  if eq-u32 active 0 then None
-  else
-    let now = raw-load-u64 (addr-at base off-now-ms) in
-    let wt = find-next-wake base now in
-    if ge-u32 wt.wake-level 5 then None
-    else Some wt.wake-ms
+timer-wheel-next-deadline-ms tw = do
+  let base = tw.tw-base
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> None
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      if ge-u32 wt.wake-level 5 then None else Some wt.wake-ms
 
 -- Re-insert every node from a detached higher-level list at `now`.
 #[diverges]
 cascade-chain: U64 -> U64 -> U32 -> [MVar] Unit
 cascade-chain base now idx =
-  if eq-u32 idx nil-idx then ()
-  else
-    let nxt = node-load-next base idx in
-    let dl = node-load-deadline base idx in
-    let dst-b = compute-bucket now dl in
-    let _ = link-into-bucket base idx dst-b in
-    cascade-chain base now nxt
+  case eq-u32 idx nil-idx of
+    True -> ()
+    False -> do
+      nxt <- node-load-next base idx
+      dl <- node-load-deadline base idx
+      let dst-b = compute-bucket now dl
+      _ <- link-into-bucket base idx dst-b
+      cascade-chain base now nxt
 
 -- Detach bucket `b` and cascade all of its nodes down to finer levels at `now`.
 cascade-bucket: U64 -> U64 -> U32 -> [MVar] Unit
-cascade-bucket base now b =
-  let ha = bucket-head-addr base b in
-  let ta = bucket-tail-addr base b in
-  let head = raw-load-u32 ha in
-  let _ = raw-store-u32 ha nil-idx in
-  let _ = raw-store-u32 ta nil-idx in
-  let _ = bitmap-clear base b in
+cascade-bucket base now b = do
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  head <- raw-load-u32 ha
+  _ <- raw-store-u32 ha nil-idx
+  _ <- raw-store-u32 ta nil-idx
+  _ <- bitmap-clear base b
   cascade-chain base now head
 
 -- Pop and fire all nodes in L0 bucket `slot` one-by-one (re-entrancy safe:
 -- callbacks may cancel or schedule other timers safely).
 #[diverges]
 drain-l0-bucket: U64 -> U32 -> (IoToken -> [MVar] Unit) -> U32 -> [MVar] U32
-drain-l0-bucket base slot cb fired =
-  let head = raw-load-u32 (bucket-head-addr base slot) in
-  if eq-u32 head nil-idx then fired
-  else
-    let tok-raw = node-load-token base head in
-    let cur-gen = node-load-gen base head in
-    let _ = unlink-from-bucket base head slot in
-    let _ = node-store-gen base head (next-gen cur-gen) in
-    let old-free = raw-load-u32 (addr-at base off-free-head) in
-    let _ = node-store-next base head old-free in
-    let _ = raw-store-u32 (addr-at base off-free-head) head in
-    let active = raw-load-u32 (addr-at base off-active-count) in
-    let _ = raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1) in
-    let _ = cb (IoToken tok-raw) in
-    drain-l0-bucket base slot cb (wrapping-add-u32 fired 1)
+drain-l0-bucket base slot cb fired = do
+  head <- raw-load-u32 (bucket-head-addr base slot)
+  case eq-u32 head nil-idx of
+    True -> fired
+    False -> do
+      tok-raw <- node-load-token base head
+      cur-gen <- node-load-gen base head
+      _ <- unlink-from-bucket base head slot
+      _ <- node-store-gen base head (next-gen cur-gen)
+      old-free <- raw-load-u32 (addr-at base off-free-head)
+      _ <- node-store-next base head old-free
+      _ <- raw-store-u32 (addr-at base off-free-head) head
+      active <- raw-load-u32 (addr-at base off-active-count)
+      _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1)
+      _ <- cb (IoToken tok-raw)
+      drain-l0-bucket base slot cb (wrapping-add-u32 fired 1)
 
 #[diverges]
 advance-loop: U64 -> U64 -> (IoToken -> [MVar] Unit) -> U32 -> [MVar] U32
-advance-loop base target-ms cb fired =
-  let active = raw-load-u32 (addr-at base off-active-count) in
-  if eq-u32 active 0 then
-    let _ = raw-store-u64 (addr-at base off-now-ms) target-ms in
-    fired
-  else
-    let now = raw-load-u64 (addr-at base off-now-ms) in
-    let wt = find-next-wake base now in
-    if ge-u32 wt.wake-level 5 then
-      let _ = raw-store-u64 (addr-at base off-now-ms) target-ms in
+advance-loop base target-ms cb fired = do
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> do
+      _ <- raw-store-u64 (addr-at base off-now-ms) target-ms
       fired
-    else if gt-u64 wt.wake-ms target-ms then
-      let _ = raw-store-u64 (addr-at base off-now-ms) target-ms in
-      fired
-    else
-      let next-now = wt.wake-ms in
-      let _ = raw-store-u64 (addr-at base off-now-ms) next-now in
-      if eq-u32 wt.wake-level 0 then
-        let fired2 = drain-l0-bucket base wt.wake-slot cb fired in
-        advance-loop base target-ms cb fired2
-      else if eq-u32 wt.wake-level 4 then
-        let _ = cascade-bucket base next-now ovf-bucket in
-        advance-loop base target-ms cb fired
-      else
-        let b = wrapping-add-u32 (wrapping-shl-u32 wt.wake-level 8) wt.wake-slot in
-        let _ = cascade-bucket base next-now b in
-        advance-loop base target-ms cb fired
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      case ge-u32 wt.wake-level 5 || gt-u64 wt.wake-ms target-ms of
+        True -> do
+          _ <- raw-store-u64 (addr-at base off-now-ms) target-ms
+          fired
+        False -> do
+          let next-now = wt.wake-ms
+          _ <- raw-store-u64 (addr-at base off-now-ms) next-now
+          case eq-u32 wt.wake-level 0 of
+            True -> do
+              fired2 <- drain-l0-bucket base wt.wake-slot cb fired
+              advance-loop base target-ms cb fired2
+            False ->
+              case eq-u32 wt.wake-level 4 of
+                True -> do
+                  _ <- cascade-bucket base next-now ovf-bucket
+                  advance-loop base target-ms cb fired
+                False -> do
+                  let b = wrapping-add-u32 (wrapping-shl-u32 wt.wake-level 8) wt.wake-slot
+                  _ <- cascade-bucket base next-now b
+                  advance-loop base target-ms cb fired
 
 -- | Advance the timer wheel to `target-now-ms`, cascading higher levels cleanly
 -- and invoking `cb` for every expired timer in deadline + FIFO order.
 -- Returns the number of expired timers fired. If `target-now-ms < now-ms`,
 -- returns `0` without moving the wheel backward.
 timer-wheel-advance: TimerWheel -> U64 -> (IoToken -> [MVar] Unit) -> [MVar] U32
-timer-wheel-advance tw target-now-ms cb =
-  let base = tw.tw-base in
-  let now = raw-load-u64 (addr-at base off-now-ms) in
-  if lt-u64 target-now-ms now then 0
-  else advance-loop base target-now-ms cb 0
+timer-wheel-advance tw target-now-ms cb = do
+  let base = tw.tw-base
+  now <- raw-load-u64 (addr-at base off-now-ms)
+  if lt-u64 target-now-ms now then 0 else advance-loop base target-now-ms cb 0
 
 -- =========================================================================
 -- 4. CoarseClockCache: 1-second cached RFC 9110 IMF-fixdate (29 bytes)
@@ -605,21 +632,23 @@ ccc-off-buf = 16
 
 -- | Allocate a DMA-backed `CoarseClockCache`.
 coarse-clock-new: [IO, MVar] Option CoarseClockCache
-coarse-clock-new =
-  let base = engine-dma-alloc 4096 4096 in
-  if eq-u64 base 0 then None
-  else
-    let _ = raw-store-u64 (addr-at base ccc-off-last-sec) max-bound-u64 in
-    let _ = raw-store-u64 (addr-at base ccc-off-valid) 0 in
-    Some (CoarseClockCache base)
+coarse-clock-new = do
+  base <- engine-dma-alloc 4096 4096
+  case eq-u64 base 0 of
+    True -> None
+    False -> do
+      _ <- raw-store-u64 (addr-at base ccc-off-last-sec) max-bound-u64
+      _ <- raw-store-u64 (addr-at base ccc-off-valid) 0
+      Some (CoarseClockCache base)
 
 -- | Free the DMA slab owned by `cache`.
 coarse-clock-destroy: CoarseClockCache -> [IO, MVar] Unit
 coarse-clock-destroy cache =
-  if eq-u64 cache.ccc-base 0 then ()
-  else
-    let _ = engine-dma-free cache.ccc-base 4096 in
-    ()
+  case eq-u64 cache.ccc-base 0 of
+    True -> ()
+    False -> do
+      _ <- engine-dma-free cache.ccc-base 4096
+      ()
 
 -- | Raw address of the 29-byte RFC 9110 IMF-fixdate buffer in DMA memory.
 #[no-alloc]
@@ -643,9 +672,9 @@ coarse-date-byte cache idx =
 
 #[inline(always)]
 store-ascii3: U64 -> U64 -> U8 -> U8 -> U8 -> [MVar] Unit
-store-ascii3 buf off c0 c1 c2 =
-  let _ = raw-store-u8 (addr-at buf off) c0 in
-  let _ = raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) c1 in
+store-ascii3 buf off c0 c1 c2 = do
+  _ <- raw-store-u8 (addr-at buf off) c0
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) c1
   raw-store-u8 (addr-at buf (wrapping-add-u64 off 2)) c2
 
 store-wday: U64 -> U64 -> [MVar] Unit
@@ -679,99 +708,101 @@ digit-u8 n = wrapping-add-u8 48 (wrapping-u64-to-u8 n)
 
 #[inline(always)]
 store-two-digits: U64 -> U64 -> U64 -> [MVar] Unit
-store-two-digits buf off v =
-  let hi = div-u64 v 10 in
-  let lo = rem-u64 v 10 in
-  let _ = raw-store-u8 (addr-at buf off) (digit-u8 hi) in
+store-two-digits buf off v = do
+  let hi = div-u64 v 10
+  let lo = rem-u64 v 10
+  _ <- raw-store-u8 (addr-at buf off) (digit-u8 hi)
   raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) (digit-u8 lo)
 
 #[inline(always)]
 store-four-digits: U64 -> U64 -> U64 -> [MVar] Unit
-store-four-digits buf off v =
-  let d0 = rem-u64 (div-u64 v 1000) 10 in
-  let d1 = rem-u64 (div-u64 v 100) 10 in
-  let d2 = rem-u64 (div-u64 v 10) 10 in
-  let d3 = rem-u64 v 10 in
-  let _ = raw-store-u8 (addr-at buf off) (digit-u8 d0) in
-  let _ = raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) (digit-u8 d1) in
-  let _ = raw-store-u8 (addr-at buf (wrapping-add-u64 off 2)) (digit-u8 d2) in
+store-four-digits buf off v = do
+  let d0 = rem-u64 (div-u64 v 1000) 10
+  let d1 = rem-u64 (div-u64 v 100) 10
+  let d2 = rem-u64 (div-u64 v 10) 10
+  let d3 = rem-u64 v 10
+  _ <- raw-store-u8 (addr-at buf off) (digit-u8 d0)
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) (digit-u8 d1)
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 2)) (digit-u8 d2)
   raw-store-u8 (addr-at buf (wrapping-add-u64 off 3)) (digit-u8 d3)
 
 -- Format `unix-sec` (seconds since 1970-01-01T00:00:00Z) as exact 29-byte
 -- RFC 9110 IMF-fixdate into `buf` using Howard Hinnant's civil-from-days.
 format-imf-fixdate: U64 -> U64 -> [MVar] Unit
-format-imf-fixdate buf unix-sec =
-  let days = div-u64 unix-sec 86400 in
-  let rem-day = rem-u64 unix-sec 86400 in
-  let hour = div-u64 rem-day 3600 in
-  let rem-hr = rem-u64 rem-day 3600 in
-  let minute = div-u64 rem-hr 60 in
-  let second = rem-u64 rem-hr 60 in
-  let wday = rem-u64 (wrapping-add-u64 days 4) 7 in
+format-imf-fixdate buf unix-sec = do
+  let days = div-u64 unix-sec 86400
+  let rem-day = rem-u64 unix-sec 86400
+  let hour = div-u64 rem-day 3600
+  let rem-hr = rem-u64 rem-day 3600
+  let minute = div-u64 rem-hr 60
+  let second = rem-u64 rem-hr 60
+  let wday = rem-u64 (wrapping-add-u64 days 4) 7
   -- Howard Hinnant civil-from-days (exact for all proleptic Gregorian dates >= 1970-01-01)
-  let z = wrapping-add-u64 days 719468 in
-  let era = div-u64 z 146097 in
-  let doe = wrapping-sub-u64 z (wrapping-mul-u64 era 146097) in
-  let yoe-num = wrapping-sub-u64 (wrapping-add-u64 (wrapping-sub-u64 doe (div-u64 doe 1460)) (div-u64 doe 36524)) (div-u64 doe 146096) in
-  let yoe = div-u64 yoe-num 365 in
-  let y0 = wrapping-add-u64 yoe (wrapping-mul-u64 era 400) in
-  let doy = wrapping-sub-u64 doe (wrapping-sub-u64 (wrapping-add-u64 (wrapping-mul-u64 365 yoe) (div-u64 yoe 4)) (div-u64 yoe 100)) in
-  let mp = div-u64 (wrapping-add-u64 (wrapping-mul-u64 5 doy) 2) 153 in
-  let day = wrapping-add-u64 (wrapping-sub-u64 doy (div-u64 (wrapping-add-u64 (wrapping-mul-u64 153 mp) 2) 5)) 1 in
-  let month = if lt-u64 mp 10 then wrapping-add-u64 mp 3 else wrapping-sub-u64 mp 9 in
-  let year = if le-u64 month 2 then wrapping-add-u64 y0 1 else y0 in
-  let _ = store-wday buf wday in
-  let _ = raw-store-u8 (addr-at buf 3) 44 in        -- ','
-  let _ = raw-store-u8 (addr-at buf 4) 32 in        -- ' '
-  let _ = store-two-digits buf 5 day in
-  let _ = raw-store-u8 (addr-at buf 7) 32 in        -- ' '
-  let _ = store-month buf month in
-  let _ = raw-store-u8 (addr-at buf 11) 32 in       -- ' '
-  let _ = store-four-digits buf 12 year in
-  let _ = raw-store-u8 (addr-at buf 16) 32 in       -- ' '
-  let _ = store-two-digits buf 17 hour in
-  let _ = raw-store-u8 (addr-at buf 19) 58 in       -- ':'
-  let _ = store-two-digits buf 20 minute in
-  let _ = raw-store-u8 (addr-at buf 22) 58 in       -- ':'
-  let _ = store-two-digits buf 23 second in
-  let _ = raw-store-u8 (addr-at buf 25) 32 in       -- ' '
-  store-ascii3 buf 26 71 77 84                      -- "GMT"
+  let z = wrapping-add-u64 days 719468
+  let era = div-u64 z 146097
+  let doe = wrapping-sub-u64 z (wrapping-mul-u64 era 146097)
+  let yoe-num = wrapping-sub-u64 (wrapping-add-u64 (wrapping-sub-u64 doe (div-u64 doe 1460)) (div-u64 doe 36524)) (div-u64 doe 146096)
+  let yoe = div-u64 yoe-num 365
+  let y0 = wrapping-add-u64 yoe (wrapping-mul-u64 era 400)
+  let doy = wrapping-sub-u64 doe (wrapping-sub-u64 (wrapping-add-u64 (wrapping-mul-u64 365 yoe) (div-u64 yoe 4)) (div-u64 yoe 100))
+  let mp = div-u64 (wrapping-add-u64 (wrapping-mul-u64 5 doy) 2) 153
+  let day = wrapping-add-u64 (wrapping-sub-u64 doy (div-u64 (wrapping-add-u64 (wrapping-mul-u64 153 mp) 2) 5)) 1
+  let month = if lt-u64 mp 10 then wrapping-add-u64 mp 3 else wrapping-sub-u64 mp 9
+  let year = if le-u64 month 2 then wrapping-add-u64 y0 1 else y0
+  _ <- store-wday buf wday
+  _ <- raw-store-u8 (addr-at buf 3) 44        -- ','
+  _ <- raw-store-u8 (addr-at buf 4) 32        -- ' '
+  _ <- store-two-digits buf 5 day
+  _ <- raw-store-u8 (addr-at buf 7) 32        -- ' '
+  _ <- store-month buf month
+  _ <- raw-store-u8 (addr-at buf 11) 32       -- ' '
+  _ <- store-four-digits buf 12 year
+  _ <- raw-store-u8 (addr-at buf 16) 32       -- ' '
+  _ <- store-two-digits buf 17 hour
+  _ <- raw-store-u8 (addr-at buf 19) 58       -- ':'
+  _ <- store-two-digits buf 20 minute
+  _ <- raw-store-u8 (addr-at buf 22) 58       -- ':'
+  _ <- store-two-digits buf 23 second
+  _ <- raw-store-u8 (addr-at buf 25) 32       -- ' '
+  store-ascii3 buf 26 71 77 84                -- "GMT"
 
 -- | Refresh the cached 29-byte RFC 9110 `Date:` value if and only if
 -- `unix-sec /= last-sec` (or on initial call). Returns `True` when reformatted
 -- and `False` immediately in 1 compare on a same-second cache hit. Zero-alloc.
 coarse-date-refresh: CoarseClockCache -> U64 -> [MVar] Bool
-coarse-date-refresh cache unix-sec =
-  let base = cache.ccc-base in
-  let last = raw-load-u64 (addr-at base ccc-off-last-sec) in
-  let valid = raw-load-u64 (addr-at base ccc-off-valid) in
-  if eq-u64 valid 1 then
-    if eq-u64 unix-sec last then eq-u32 0 1
-    else
-      let _ = format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec in
-      let _ = raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec in
+coarse-date-refresh cache unix-sec = do
+  let base = cache.ccc-base
+  last <- raw-load-u64 (addr-at base ccc-off-last-sec)
+  valid <- raw-load-u64 (addr-at base ccc-off-valid)
+  case eq-u64 valid 1 of
+    True ->
+      case eq-u64 unix-sec last of
+        True -> eq-u32 0 1
+        False -> do
+          _ <- format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec
+          _ <- raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec
+          eq-u32 0 0
+    False -> do
+      _ <- format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec
+      _ <- raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec
+      _ <- raw-store-u64 (addr-at base ccc-off-valid) 1
       eq-u32 0 0
-  else
-    let _ = format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec in
-    let _ = raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec in
-    let _ = raw-store-u64 (addr-at base ccc-off-valid) 1 in
-    eq-u32 0 0
 
 copy-date-loop: CoarseClockCache -> Bytes -> I64 -> [MVar] Unit
 copy-date-loop cache dst i =
   if i >= 29 then ()
-  else if i >= 0 && i < bytes-len-i64 dst then
-    let b = coarse-date-byte cache (wrapping-i64-to-u32 i) in
-    let _ = bytes-set-u8-at dst i b in
+  else if i >= 0 && i < bytes-len-i64 dst then do
+    b <- coarse-date-byte cache (wrapping-i64-to-u32 i)
+    let _ = bytes-set-u8-at dst i b
     copy-date-loop cache dst (wrapping-add-i64 i 1)
   else ()
 
 -- | Copy the cached 29-byte RFC 9110 IMF-fixdate into a `String` (helper for
 -- diagnostics and tests; steady-state HTTP writers read `coarse-date-addr`).
 coarse-date-to-string: CoarseClockCache -> [MVar] String
-coarse-date-to-string cache =
-  let buf = bytes-new 29 in
-  let _ = copy-date-loop cache buf 0 in
+coarse-date-to-string cache = do
+  let buf = bytes-new 29
+  _ <- copy-date-loop cache buf 0
   case string-from-bytes buf of
     Some s -> s
     None -> ""

@@ -224,21 +224,21 @@ serve-socket-loop cfg sock hdl pending served =
   else case read-next-request cfg sock pending of
     Err e -> case e of
       ServerProtoError HttpProtoIncomplete -> Ok served
-      ServerProtoError pe ->
-        let err-resp = resp-with-header (proto-error-response pe) "Connection" "close" in
-        let written = net-write sock (http-render-response err-resp) in
+      ServerProtoError pe -> do
+        let err-resp = resp-with-header (proto-error-response pe) "Connection" "close"
+        _ <- ignore (net-write sock (http-render-response err-resp))
         Err (ServerProtoError pe)
       other -> Err other
     Ok (None, _) -> Ok served
-    Ok (Some req, rest) ->
-      let resp0 = http-run-handler hdl req in
-      let next-served = served + 1 in
+    Ok (Some req, rest) -> do
+      resp0 <- http-run-handler hdl req
+      let next-served = served + 1
       let closing = (req-close req
-        || not (cfg-keep-alive cfg)
-        || resp-wants-close resp0
-        || (max-req > 0 && next-served >= max-req)) in
-      let resp1 = finalize-response req resp0 closing in
-      let wire = http-render-response-for (req-method req) resp1 in
+            || not (cfg-keep-alive cfg)
+            || resp-wants-close resp0
+            || (max-req > 0 && next-served >= max-req))
+      let resp1 = finalize-response req resp0 closing
+      let wire = http-render-response-for (req-method req) resp1
       case net-write sock wire of
         Err ne -> Err (ServerNetError ne)
         Ok _ ->
@@ -278,22 +278,22 @@ http-serve-socket-once: forall r. Socket -> HttpHandler r -> [IO r] Result HttpS
 http-serve-socket-once sock hdl =
   let cfg = http-server-config-with-keep-alive False (http-server-config-with-max-requests 1 http-server-config-default) in
   case read-next-request cfg sock (bytes-new 0) of
-    Err e ->
-      let closed = net-close sock in
+    Err e -> do
+      _ <- ignore (net-close sock)
       Err e
-    Ok (None, _) ->
-      let closed = net-close sock in
+    Ok (None, _) -> do
+      _ <- ignore (net-close sock)
       Err (ServerProtoError HttpProtoIncomplete)
-    Ok (Some req, _) ->
-      let resp0 = http-run-handler hdl req in
-      let resp1 = finalize-response req resp0 True in
-      let wire = http-render-response-for (req-method req) resp1 in
+    Ok (Some req, _) -> do
+      resp0 <- http-run-handler hdl req
+      let resp1 = finalize-response req resp0 True
+      let wire = http-render-response-for (req-method req) resp1
       case net-write sock wire of
-        Err ne ->
-          let closed = net-close sock in
+        Err ne -> do
+          _ <- ignore (net-close sock)
           Err (ServerNetError ne)
-        Ok _ ->
-          let closed = net-close sock in
+        Ok _ -> do
+          _ <- ignore (net-close sock)
           Ok resp1
 
 -- | Repeatedly accept sockets from a listener callback until Ok None signals graceful shutdown,
@@ -307,9 +307,9 @@ accept-loop: forall r. HttpServerConfig -> ( [IO r] Result NetError (Option Sock
 accept-loop cfg accept-fn hdl total = case accept-fn of
   Err ne -> Err (ServerNetError ne)
   Ok None -> Ok total
-  Ok (Some sock) ->
-    let served-res = http-serve-socket-with cfg sock hdl in
-    let closed = net-close sock in
+  Ok (Some sock) -> do
+    served-res <- http-serve-socket-with cfg sock hdl
+    _ <- ignore (net-close sock)
     case served-res of
       Err _ -> accept-loop cfg accept-fn hdl total
       Ok count -> accept-loop cfg accept-fn hdl (total + count)
@@ -330,18 +330,18 @@ serve-bytes-loop cfg buf hdl out-acc served =
     Err pe ->
       let err-resp = resp-with-header (proto-error-response pe) "Connection" "close" in
       Ok (bytes-concat (reverse (Cons (http-render-response err-resp) out-acc)), served)
-    Ok (req, used) ->
-      let resp0 = http-run-handler hdl req in
-      let next-served = served + 1 in
+    Ok (req, used) -> do
+      resp0 <- http-run-handler hdl req
+      let next-served = served + 1
       let closing = (req-close req
-        || not (cfg-keep-alive cfg)
-        || resp-wants-close resp0
-        || (max-req > 0 && next-served >= max-req)) in
-      let resp1 = finalize-response req resp0 closing in
-      let wire = http-render-response-for (req-method req) resp1 in
-      let rest = slice-bytes buf used (bytes-len buf) in
+            || not (cfg-keep-alive cfg)
+            || resp-wants-close resp0
+            || (max-req > 0 && next-served >= max-req))
+      let resp1 = finalize-response req resp0 closing
+      let wire = http-render-response-for (req-method req) resp1
+      let rest = slice-bytes buf used (bytes-len buf)
       if closing then Ok (bytes-concat (reverse (Cons wire out-acc)), next-served)
-      else serve-bytes-loop cfg rest hdl (Cons wire out-acc) next-served
+        else serve-bytes-loop cfg rest hdl (Cons wire out-acc) next-served
 
 -- ---------------------------------------------------------------------
 -- TCP Listener serving over Effect.Net.
@@ -363,12 +363,12 @@ serve-listener-loop cfg listener max-conns hdl conns total =
   if max-conns > 0 && conns >= max-conns then Ok total
   else case net-accept listener of
     Err ne -> Err (ServerNetError ne)
-    Ok sock ->
-      let served-res = http-serve-socket-with cfg sock hdl in
-      let closed = net-close sock in
+    Ok sock -> do
+      served-res <- http-serve-socket-with cfg sock hdl
+      _ <- ignore (net-close sock)
       let next-total = (case served-res of
-        Err _ -> total
-        Ok count -> total + count) in
+            Err _ -> total
+            Ok count -> total + count)
       serve-listener-loop cfg listener max-conns hdl (conns + 1) next-total
 
 -- | Bind a TCP listener on `host:port` and serve incoming HTTP/1.1 connections indefinitely.
@@ -386,9 +386,9 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
 http-listen-and-serve-with: forall r. HttpServerConfig -> String -> Nat -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
 http-listen-and-serve-with cfg host port max-conns hdl = case net-listen host (nat-to-u64-clamped port) of
   Err ne -> Err (ServerNetError ne)
-  Ok listener ->
-    let res = http-serve-listener-n cfg listener max-conns hdl in
-    let closed = net-listener-close listener in
+  Ok listener -> do
+    res <- http-serve-listener-n cfg listener max-conns hdl
+    _ <- ignore (net-listener-close listener)
     res
 
 -- ---------------------------------------------------------------------
@@ -406,8 +406,8 @@ http-serve-tls-with: forall r. HttpServerConfig -> TlsConfig -> Socket -> HttpHa
 http-serve-tls-with cfg tls-cfg sock hdl = case tls-server sock tls-cfg of
   Err te -> Err (ServerTlsError te)
   Ok conn -> case serve-tls-loop cfg conn hdl (bytes-new 0) 0 of
-    (res, conn-end) ->
-      let closed = tls-close conn-end in
+    (res, conn-end) -> do
+      _ <- ignore (tls-close conn-end)
       res
 
 -- | Tail-recursive HTTP/1.1 over TLS 1.3 connection loop reading decrypted bytes into a pending buffer.
@@ -419,23 +419,23 @@ serve-tls-loop cfg conn hdl pending served =
   else case read-next-tls-request cfg conn pending of
     (Err e, conn1) -> case e of
       ServerProtoError HttpProtoIncomplete -> (Ok served, conn1)
-      ServerProtoError pe ->
-        let err-resp = resp-with-header (proto-error-response pe) "Connection" "close" in
-        let conn2 = (case tls-write conn1 (http-render-response err-resp) of
+      ServerProtoError pe -> do
+        let err-resp = resp-with-header (proto-error-response pe) "Connection" "close"
+        conn2 <- (case tls-write conn1 (http-render-response err-resp) of
           Ok (_, c2) -> c2
-          Err _ -> conn1) in
+          Err _ -> conn1)
         (Err (ServerProtoError pe), conn2)
       other -> (Err other, conn1)
     (Ok (None, _), conn1) -> (Ok served, conn1)
-    (Ok (Some req, rest), conn1) ->
-      let resp0 = http-run-handler hdl req in
-      let next-served = served + 1 in
+    (Ok (Some req, rest), conn1) -> do
+      resp0 <- http-run-handler hdl req
+      let next-served = served + 1
       let closing = (req-close req
-        || not (cfg-keep-alive cfg)
-        || resp-wants-close resp0
-        || (max-req > 0 && next-served >= max-req)) in
-      let resp1 = finalize-response req resp0 closing in
-      let wire = http-render-response-for (req-method req) resp1 in
+            || not (cfg-keep-alive cfg)
+            || resp-wants-close resp0
+            || (max-req > 0 && next-served >= max-req))
+      let resp1 = finalize-response req resp0 closing
+      let wire = http-render-response-for (req-method req) resp1
       case tls-write conn1 wire of
         Err te -> (Err (ServerTlsError te), conn1)
         Ok (_, conn2) ->
@@ -484,15 +484,15 @@ serve-tls-listener-loop cfg tls-cfg listener max-conns hdl conns total =
   else case net-accept listener of
     Err ne -> Err (ServerNetError ne)
     Ok sock -> case tls-server sock tls-cfg of
-      Err _ ->
-        let closed = net-close sock in
+      Err _ -> do
+        _ <- ignore (net-close sock)
         serve-tls-listener-loop cfg tls-cfg listener max-conns hdl (conns + 1) total
       Ok conn -> case serve-tls-loop cfg conn hdl (bytes-new 0) 0 of
-        (served-res, conn-end) ->
-          let closed = tls-close conn-end in
+        (served-res, conn-end) -> do
+          _ <- ignore (tls-close conn-end)
           let next-total = (case served-res of
-            Err _ -> total
-            Ok count -> total + count) in
+                Err _ -> total
+                Ok count -> total + count)
           serve-tls-listener-loop cfg tls-cfg listener max-conns hdl (conns + 1) next-total
 
 -- | Bind a TCP listener on `host:port` and serve HTTPS (HTTP/1.1 over TLS 1.3) indefinitely.
@@ -505,9 +505,9 @@ http-listen-and-serve-tls host port tls-cfg hdl =
 http-listen-and-serve-tls-with: forall r. HttpServerConfig -> TlsConfig -> String -> Nat -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
 http-listen-and-serve-tls-with cfg tls-cfg host port max-conns hdl = case net-listen host (nat-to-u64-clamped port) of
   Err ne -> Err (ServerNetError ne)
-  Ok listener ->
-    let res = http-serve-tls-listener-n cfg tls-cfg listener max-conns hdl in
-    let closed = net-listener-close listener in
+  Ok listener -> do
+    res <- http-serve-tls-listener-n cfg tls-cfg listener max-conns hdl
+    _ <- ignore (net-listener-close listener)
     res
 
 -- ---------------------------------------------------------------------
@@ -719,33 +719,34 @@ client-step client req cur-url hops =
         let def-port = if is-https then (443: Nat) else (80: Nat) in
         case parse-port-or-default (url-port cur-url) def-port of
           None -> Err (ClientHttpError HttpBadUrl)
-          Some port ->
-            let now = client-now client in
-            let (jar-cookie-str, client1) = attach-jar-cookies client cur-url now in
-            let base-headers = filter-transport-headers (http-header-to-pairs (req-headers req)) Nil in
-            let send-headers = merge-cookie-pair base-headers jar-cookie-str in
-            let req-path-str = text-of (url-request-uri cur-url) in
-            let body-opt = if bytes-len (req-body req) == 0 then None else Some (req-body req) in
-            let max-b = case client1 of HttpClient _ _ mb _ _ -> mb in
-            let eff-req = MkHttpRequest (req-method req) host-name port req-path-str send-headers body-opt in
-            case send-client-hop is-https tls-opt max-b eff-req of
-              Err he -> Err (ClientHttpError he)
-              Ok eff-resp ->
-                let wire-resp = from-effect-response eff-resp in
-                let client2 = store-response-cookies client1 cur-url wire-resp now in
-                let max-redir = case client2 of HttpClient _ mr _ _ _ -> mr in
-                if max-redir > 0 && is-redirect-status (resp-status wire-resp) then
-                  case resp-header wire-resp "Location" of
-                    None -> Ok (wire-resp, client2)
-                    Some loc ->
-                      if hops >= max-redir then Err (ClientTooManyRedirects max-redir)
-                      else case url-parse-text loc of
-                        Err _ -> Err (ClientBadRedirectLocation loc)
-                        Ok ref-url ->
-                          let next-url = url-resolve-reference cur-url ref-url in
-                          let next-req = build-redirect-request req (resp-status wire-resp) cur-url next-url in
-                          client-step client2 next-req next-url (hops + 1)
-                else Ok (wire-resp, client2)
+          Some port -> do
+            now <- client-now client
+            case attach-jar-cookies client cur-url now of
+              (jar-cookie-str, client1) ->
+                let base-headers = filter-transport-headers (http-header-to-pairs (req-headers req)) Nil in
+                let send-headers = merge-cookie-pair base-headers jar-cookie-str in
+                let req-path-str = text-of (url-request-uri cur-url) in
+                let body-opt = if bytes-len (req-body req) == 0 then None else Some (req-body req) in
+                let max-b = case client1 of HttpClient _ _ mb _ _ -> mb in
+                let eff-req = MkHttpRequest (req-method req) host-name port req-path-str send-headers body-opt in
+                case send-client-hop is-https tls-opt max-b eff-req of
+                  Err he -> Err (ClientHttpError he)
+                  Ok eff-resp ->
+                    let wire-resp = from-effect-response eff-resp in
+                    let client2 = store-response-cookies client1 cur-url wire-resp now in
+                    let max-redir = case client2 of HttpClient _ mr _ _ _ -> mr in
+                    if max-redir > 0 && is-redirect-status (resp-status wire-resp) then
+                      case resp-header wire-resp "Location" of
+                        None -> Ok (wire-resp, client2)
+                        Some loc ->
+                          if hops >= max-redir then Err (ClientTooManyRedirects max-redir)
+                          else case url-parse-text loc of
+                            Err _ -> Err (ClientBadRedirectLocation loc)
+                            Ok ref-url ->
+                              let next-url = url-resolve-reference cur-url ref-url in
+                              let next-req = build-redirect-request req (resp-status wire-resp) cur-url next-url in
+                              client-step client2 next-req next-url (hops + 1)
+                    else Ok (wire-resp, client2)
 
 -- | Look up cookies to send for cur-url and return the formatted Cookie value and updated client.
 attach-jar-cookies: HttpClient -> Url -> Int -> (String, HttpClient)

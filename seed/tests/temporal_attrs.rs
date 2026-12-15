@@ -398,8 +398,8 @@ module Main
   walk: forall region. Mut region Nat -> List Nat -> Nat
   walk m xs = case xs of
     Nil -> copyOut m
-    Cons x rest ->
-      let u = refSet m 3 in
+    Cons x rest -> do
+      refSet m 3
       walk m rest
 ";
 
@@ -438,7 +438,7 @@ fn recurrence_on_a_definition_fails_when_a_cycle_does_not_re_establish() {
   main = 0
 "
         )
-        .replace("      let u = refSet m 3 in\n      walk m rest", "      walk m rest"),
+        .replace("    Cons x rest -> do\n      refSet m 3\n      walk m rest", "    Cons x rest ->\n      walk m rest"),
         &["temporal recurrence", "not witnessed at the recursive call", "no step of the cycle re-establishes"],
     );
 }
@@ -474,8 +474,8 @@ fn recurrence_on_a_definition_without_a_structural_bound_is_refused() {
         r#"
 module Main
   grow: forall region. Mut region Nat -> Nat -> Nat
-  grow m n =
-    let u = refSet m 3 in
+  grow m n = do
+    refSet m 3
     grow m (n + 1)
 
   #[recurrence(grow)]
@@ -498,7 +498,7 @@ fn recurrence_on_a_definition_needs_a_cycle() {
         r#"
 module Main
   once: forall region. Mut region Nat -> Nat
-  once m = let u = refSet m 3 in copyOut m
+  once m = do { refSet m 3; copyOut m }
 
   #[recurrence(once)]
   marker: forall region. Mut region Nat -> Bool

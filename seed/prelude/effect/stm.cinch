@@ -211,12 +211,12 @@ prim raw-store-i64: I64 -> I64 -> I64 -> [STM] I64
 -- writes either word; readers may still load the variable's, which is
 -- why that one store is atomic. The staging cell is private.
 value-swap: I64 -> I64 -> [STM] I64
-value-swap dest staged =
-  let old = raw-load-i64 dest 8 in
-  let val = raw-load-i64 staged 8 in
-  case word-store dest 8 val of
-    _ -> case raw-store-i64 staged 8 old of
-      _ -> 0
+value-swap dest staged = do
+  old <- raw-load-i64 dest 8
+  val <- raw-load-i64 staged 8
+  _ <- word-store dest 8 val
+  _ <- raw-store-i64 staged 8 old
+  0
 
 -- The version of a lock word, and the word with its pin bit cleared.
 word-version: I64 -> I64
@@ -434,12 +434,15 @@ seen-current-locked: List Seen -> List Staged -> I64 -> [STM] Bool
 seen-current-locked seen staged filter = case seen of
   Nil -> True
   Cons e rest -> case e of
-    MkSeen c v ->
-      let w = word-unpinned (lock-of c) in
-      if w == v then seen-current-locked rest staged filter
-      else if w == bit-or-i64 v 1 then
-        (if owns (cell-addr c) staged filter then seen-current-locked rest staged filter else False)
-      else False
+    MkSeen c v -> do
+      lk <- lock-of c
+      let w = word-unpinned lk
+      case w == v of
+        True -> seen-current-locked rest staged filter
+        False ->
+          if w == bit-or-i64 v 1 then
+            (if owns (cell-addr c) staged filter then seen-current-locked rest staged filter else False)
+          else False
 
 owns: I64 -> List Staged -> I64 -> Bool
 owns addr staged filter =
@@ -456,9 +459,10 @@ owns addr staged filter =
 -- staged for. The cell is private to the attempt, so no pin is needed;
 -- the caller's reference is a second one beside the cell's.
 staged-value: forall a. TVar a -> TVar Erased -> [STM] a
-staged-value tv box =
-  let w = value-of box in
-  if format-of box == 0 then cell-open tv w else cell-open tv (rt-keep w)
+staged-value tv box = do
+  w <- value-of box
+  fmt <- format-of box
+  if fmt == 0 then cell-open tv w else cell-open tv (rt-keep w)
 
 -- Read a variable into an attempt. Nothing waits: a cell a commit holds,
 -- a value replaced under the load, or a second version newer than the
@@ -466,38 +470,49 @@ staged-value tv box =
 -- `fuel` bounds the one absorption of a newer version, so the walk is a
 -- single step of bounded work rather than a spin on a holder.
 read-shared: forall a. TVar a -> I64 -> List Seen -> List Staged -> I64 -> Nat -> [STM] Step a
-read-shared tv tx-clock seen staged filter fuel =
-  let w1 = lock-of tv in
-  if bit-and-i64 w1 1 == 1 then
-    -- A commit is installing a value and holds the lock across its whole
-    -- write set, so this attempt gives it the processor: waiting here
-    -- would keep the commit that would release this cell from running.
-    Stale
-  else if tx-clock < word-version w1 then
-    -- Written since the tx-clock. The read can still stand if nothing
-    -- read so far has changed: the tx-clock moves to now, once.
-    (if fuel == 0 then Stale
-     else
-       (let now = clock-now in
-        if seen-current seen then read-shared tv now seen staged filter (fuel - 1) else Stale))
-  else
-    let x = value-of tv in
-    if (if format-of tv == 0 then True else uncounted x) then
-      -- No reference to take: the value stands if the cell did not
-      -- change around the load.
-      (if word-unpinned (lock-of tv) == word-unpinned w1 then
-         Done (cell-open tv x) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
-       else Stale)
-    else if (if bit-and-i64 w1 2 == 0 then cas-lock tv w1 (bit-or-i64 w1 2) else False) then
-      -- Pinned: no commit can replace the value until the pin goes, so
-      -- the reference is taken to a live block.
-      (let y = rt-keep (value-of tv) in
-       case set-lock tv w1 of
-         _ -> Done (cell-open tv y) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter))
-    else
-      -- Another reader holds the pin. A commit cannot replace the value
-      -- while it does, so this attempt runs again rather than wait.
+read-shared tv tx-clock seen staged filter fuel = do
+  w1 <- lock-of tv
+  case bit-and-i64 w1 1 == 1 of
+    True ->
+      -- A commit is installing a value and holds the lock across its whole
+      -- write set, so this attempt gives it the processor: waiting here
+      -- would keep the commit that would release this cell from running.
       Stale
+    False -> case tx-clock < word-version w1 of
+      True ->
+        -- Written since the tx-clock. The read can still stand if nothing
+        -- read so far has changed: the tx-clock moves to now, once.
+        case fuel == 0 of
+          True -> Stale
+          False -> do
+            now <- clock-now
+            cur <- seen-current seen
+            if cur then read-shared tv now seen staged filter (fuel - 1) else Stale
+      False -> do
+        x <- value-of tv
+        fmt <- format-of tv
+        case (if fmt == 0 then True else uncounted x) of
+          True -> do
+            -- No reference to take: the value stands if the cell did not
+            -- change around the load.
+            lk2 <- lock-of tv
+            case word-unpinned lk2 == word-unpinned w1 of
+              True -> Done (cell-open tv x) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
+              False -> Stale
+          False -> do
+            pinned <- if bit-and-i64 w1 2 == 0 then cas-lock tv w1 (bit-or-i64 w1 2) else False
+            case pinned of
+              True -> do
+                -- Pinned: no commit can replace the value until the pin goes, so
+                -- the reference is taken to a live block.
+                v2 <- value-of tv
+                y <- rt-keep v2
+                _ <- set-lock tv w1
+                Done (cell-open tv y) (MkTx tx-clock (Cons (MkSeen (cell-cast tv) (word-version w1)) seen) staged filter)
+              False ->
+                -- Another reader holds the pin. A commit cannot replace the value
+                -- while it does, so this attempt runs again rather than wait.
+                Stale
 
 read-var: forall a. TVar a -> Tx -> [STM] Step a
 read-var tv tx = case tx of
@@ -567,8 +582,8 @@ publish-pass: List Staged -> I64 -> [STM] I64
 publish-pass staged marked = case staged of
   Nil -> marked
   Cons e rest -> case e of
-    MkStaged dest box ->
-      let m = cell-hold dest (cell-hold box (rt-publish (cell-addr dest) (cell-addr box))) in
+    MkStaged dest box -> do
+      m <- cell-hold dest (cell-hold box (rt-publish (cell-addr dest) (cell-addr box)))
       publish-pass rest (wrapping-add-i64 marked m)
 
 -- Take one variable's write lock: the word must be free of both bits.
@@ -576,8 +591,8 @@ publish-pass staged marked = case staged of
 -- releases what it took and abandons the attempt, so no lock is ever
 -- held while another is waited on.
 lock-cell: TVar Erased -> [STM] Bool
-lock-cell c =
-  let w = lock-of c in
+lock-cell c = do
+  w <- lock-of c
   if bit-and-i64 w 3 == 0 then cas-lock c w (bit-or-i64 w 1) else False
 
 -- Lock every written variable, counting how many are held, or release
@@ -642,23 +657,27 @@ commit tx = case tx of
     -- Every read belonged to one tx-clock and nothing was written:
     -- the attempt already happened at that instant.
     Nil -> True
-    Cons _ _ ->
-      case publish-all staged of
-        _ ->
-          if lock-all staged staged 0 then
-            (let version = word-add (rt-state 0) 4 in
-             -- When the clock went straight from the tx-clock to this
-             -- commit, no other commit happened in between and the
-             -- reads need no second look.
-             if (if version == wrapping-add-i64 tx-clock 4 then True else seen-current-locked seen staged filter) then
-               (case install-all staged of
-                  _ -> case release-all staged version of
-                    _ -> case wake-waiters filter of
-                      _ -> True)
-             else
-               (case unlock-all staged of
-                  _ -> False))
-          else False
+    Cons _ _ -> do
+      _ <- publish-all staged
+      locked <- lock-all staged staged 0
+      case locked of
+        False -> False
+        True -> do
+          st <- rt-state 0
+          version <- word-add st 4
+          -- When the clock went straight from the tx-clock to this
+          -- commit, no other commit happened in between and the
+          -- reads need no second look.
+          ok <- if version == wrapping-add-i64 tx-clock 4 then True else seen-current-locked seen staged filter
+          case ok of
+            True -> do
+              _ <- install-all staged
+              _ <- release-all staged version
+              _ <- wake-waiters filter
+              True
+            False -> do
+              _ <- unlock-all staged
+              False
 
 -- ---------------------------------------------------------------------
 -- Running

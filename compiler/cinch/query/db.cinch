@@ -118,21 +118,21 @@ query-db-set-input db key dur new-hash val =
       case cmap-get metas k of
         Some old ->
           if old.meta-value-hash == new-hash then False
-          else
-            let prev-rev = atomic-fetch-add rev (1: U64) SeqCst in
-            let next-rev = wrapping-add-u64 prev-rev (1: U64) in
-            let _ = bump-durability db dur next-rev in
-            let _ = cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur []) in
-            let _ = lru-insert payloads k val in
-            let _ = mark-dirty dirty in
+          else do
+            prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
+            let next-rev = wrapping-add-u64 prev-rev (1: U64)
+            bump-durability db dur next-rev
+            _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+            lru-insert payloads k val
+            mark-dirty dirty
             True
-        None ->
-          let prev-rev = atomic-fetch-add rev (1: U64) SeqCst in
-          let next-rev = wrapping-add-u64 prev-rev (1: U64) in
-          let _ = bump-durability db dur next-rev in
-          let _ = cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur []) in
-          let _ = lru-insert payloads k val in
-          let _ = mark-dirty dirty in
+        None -> do
+          prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
+          let next-rev = wrapping-add-u64 prev-rev (1: U64)
+          bump-durability db dur next-rev
+          _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+          lru-insert payloads k val
+          mark-dirty dirty
           True
 
 -- | Mutate an input query key's metadata ONLY (no payload slot consumed in
@@ -146,19 +146,19 @@ query-db-set-input-meta db key dur new-hash =
       case cmap-get metas k of
         Some old ->
           if old.meta-value-hash == new-hash then False
-          else
-            let prev-rev = atomic-fetch-add rev (1: U64) SeqCst in
-            let next-rev = wrapping-add-u64 prev-rev (1: U64) in
-            let _ = bump-durability db dur next-rev in
-            let _ = cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur []) in
-            let _ = mark-dirty dirty in
+          else do
+            prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
+            let next-rev = wrapping-add-u64 prev-rev (1: U64)
+            bump-durability db dur next-rev
+            _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+            mark-dirty dirty
             True
-        None ->
-          let prev-rev = atomic-fetch-add rev (1: U64) SeqCst in
-          let next-rev = wrapping-add-u64 prev-rev (1: U64) in
-          let _ = bump-durability db dur next-rev in
-          let _ = cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur []) in
-          let _ = mark-dirty dirty in
+        None -> do
+          prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
+          let next-rev = wrapping-add-u64 prev-rev (1: U64)
+          bump-durability db dur next-rev
+          _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+          mark-dirty dirty
           True
 
 query-db-get-input-hash: forall a. QueryDb a -> QueryKey -> [MVar] Option String
@@ -171,23 +171,23 @@ query-db-get-input-hash (MkQueryDb _ _ _ _ _ _ _ metas _ _) key =
 -- (O(1) read-only check used to partition parallel work before parsing).
 query-db-is-fresh: forall a. QueryDb a -> QueryKey -> [MVar] Bool
 query-db-is-fresh db key = case db of
-  MkQueryDb rev _ _ _ _ _ _ metas payloads _ ->
+  MkQueryDb rev _ _ _ _ _ _ metas payloads _ -> do
     let k = query-key-id key
-        cur-rev = atomic-load rev Acquire
-    in case cmap-get metas k of
+    cur-rev <- atomic-load rev Acquire
+    case cmap-get metas k of
       None -> False
-      Some metadata ->
-        let dur-rev = last-changed-for db (metadata.meta-durability) in
+      Some metadata -> do
+        dur-rev <- last-changed-for db (metadata.meta-durability)
         if metadata.meta-verified-at == cur-rev || dur-rev <= metadata.meta-verified-at then
           case lru-get payloads k of
             Some _ -> True
             None -> False
-        else
-          if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
-            case lru-get payloads k of
-              Some _ -> True
-              None -> False
-          else False
+          else
+            if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
+              case lru-get payloads k of
+                Some _ -> True
+                None -> False
+            else False
 
 -- | Check whether any recorded dependency key has changed since `verified-at`
 -- OR has not yet been verified at `cur-rev` (transitive red-green soundness).
@@ -201,11 +201,7 @@ any-dep-changed db metas cur-rev deps verified-at = case deps of
         if dm.meta-changed-at > verified-at then True
         else
           let is-derived = case dm.meta-deps of [] -> False; _ : _ -> True in
-          let dep-stale =
-                is-derived
-                && dm.meta-verified-at < cur-rev
-                && last-changed-for db (dm.meta-durability) > dm.meta-verified-at in
-          if dep-stale then True
+          if is-derived && dm.meta-verified-at < cur-rev && last-changed-for db (dm.meta-durability) > dm.meta-verified-at then True
           else any-dep-changed db metas cur-rev rest verified-at
 
 -- | Evaluate or verify a derived query `key` using the Salsa red-green
@@ -221,30 +217,30 @@ query-db-eval db active-stack key compute =
     let k = query-key-id key in
     if elem k active-stack then QueryCycle k
     else case db of
-      MkQueryDb rev _ _ _ _ dirty next-id metas payloads inflight ->
-        let cur-rev = atomic-load rev Acquire in
+      MkQueryDb rev _ _ _ _ dirty next-id metas payloads inflight -> do
+        cur-rev <- atomic-load rev Acquire
         case cmap-get metas k of
-          Some metadata ->
+          Some metadata -> do
             -- 1. O(1) lock-free, write-free fast path: already verified or durability unchanged.
-            let dur-rev = last-changed-for db (metadata.meta-durability) in
+            dur-rev <- last-changed-for db (metadata.meta-durability)
             if metadata.meta-verified-at == cur-rev || dur-rev <= metadata.meta-verified-at then
               case lru-get payloads k of
                 Some cached -> QueryHitFast cached
                 None ->
                   recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
-            else
-              -- 2. Red-green dependency check: if all deps are verified and unchanged, stay GREEN!
-              if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
-                case lru-get payloads k of
-                  Some cached ->
-                    let _ = cmap-insert metas k (MemoMeta (metadata.meta-value-hash) cur-rev (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps)) in
-                    let _ = mark-dirty dirty in
-                    QueryHitGreen cached
-                  None ->
-                    recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
               else
-                -- 3. At least one dep is RED or unverified: recompute with singleflight & backdate.
-                recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
+                -- 2. Red-green dependency check: if all deps are verified and unchanged, stay GREEN!
+                if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
+                  case lru-get payloads k of
+                    Some cached -> do
+                      _ <- cmap-insert metas k (MemoMeta (metadata.meta-value-hash) cur-rev (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps))
+                      mark-dirty dirty
+                      QueryHitGreen cached
+                    None ->
+                      recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
+                else
+                  -- 3. At least one dep is RED or unverified: recompute with singleflight & backdate.
+                  recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
           None ->
             recompute-singleflight dirty next-id metas payloads inflight k cur-rev None compute
 
@@ -259,18 +255,18 @@ recompute-singleflight: forall a.
   -> Option MemoMeta
   -> ( [MVar] (a, String, List String, Durability))
   -> [MVar] QueryOutcome a
-recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev compute =
-  let my-id = atomic-fetch-add next-id (1: U64) Relaxed in
-  let my-cell = mvar-new-empty in
-  let chosen = cmap-modify inflight k (\existing -> case existing of
+recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev compute = do
+  my-id <- atomic-fetch-add next-id (1: U64) Relaxed
+  my-cell <- mvar-new-empty
+  chosen <- cmap-modify inflight k (\existing -> case existing of
         Some other -> Some other
-        None -> Some (MkInflight my-id my-cell)) in
+        None -> Some (MkInflight my-id my-cell))
   case chosen of
     Some (MkInflight owner-id cell) ->
-      if owner-id == my-id then
-        let outcome = recompute-and-backdate dirty metas payloads k cur-rev prev compute in
-        let _ = cmap-remove inflight k in
-        let _ = mvar-put cell outcome in
+      if owner-id == my-id then do
+        outcome <- recompute-and-backdate dirty metas payloads k cur-rev prev compute
+        _ <- cmap-remove inflight k
+        mvar-put cell outcome
         outcome
       else
         mvar-read cell
@@ -278,24 +274,26 @@ recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev comp
       recompute-and-backdate dirty metas payloads k cur-rev prev compute
 
 recompute-and-backdate: forall a. Atomic Bool -> ConcurrentHashMap String MemoMeta -> ConcurrentLru String a -> String -> U64 -> Option MemoMeta -> ( [MVar] (a, String, List String, Durability)) -> [MVar] QueryOutcome a
-recompute-and-backdate dirty metas payloads k cur-rev prev compute =
-  let (val, new-hash, deps, dur) = compute in
-  let _ = mark-dirty dirty in
-  case prev of
-    Some old ->
-      if old.meta-value-hash == new-hash then
-        -- EARLY CUTOFF (BACKDATE): keep `old.meta-changed-at`!
-        let _ = cmap-insert metas k (MemoMeta new-hash cur-rev (old.meta-changed-at) dur deps) in
-        let _ = lru-insert payloads k val in
-        QueryBackdated val
-      else
-        let _ = cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps) in
-        let _ = lru-insert payloads k val in
-        QueryRecomputed val
-    None ->
-      let _ = cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps) in
-      let _ = lru-insert payloads k val in
-      QueryRecomputed val
+recompute-and-backdate dirty metas payloads k cur-rev prev compute = do
+  computed <- compute
+  case computed of
+    (val, new-hash, deps, dur) -> do
+      mark-dirty dirty
+      case prev of
+        Some old ->
+          if old.meta-value-hash == new-hash then do
+            -- EARLY CUTOFF (BACKDATE): keep `old.meta-changed-at`!
+            _ <- cmap-insert metas k (MemoMeta new-hash cur-rev (old.meta-changed-at) dur deps)
+            lru-insert payloads k val
+            QueryBackdated val
+          else do
+            _ <- cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
+            lru-insert payloads k val
+            QueryRecomputed val
+        None -> do
+          _ <- cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
+          lru-insert payloads k val
+          QueryRecomputed val
 
 query-db-meta-count: forall a. QueryDb a -> [MVar] Nat
 query-db-meta-count (MkQueryDb _ _ _ _ _ _ _ metas _ _) = cmap-size metas
@@ -315,34 +313,35 @@ data QueryDbSnapshot a = {
 collect-snap-entries: forall a. ConcurrentLru String a -> List (String, MemoMeta) -> List (String, MemoMeta, Option a) -> [MVar] List (String, MemoMeta, Option a)
 collect-snap-entries payloads items acc = case items of
   [] -> acc
-  (k, metadata) : rest ->
-    let payload = lru-get payloads k in
+  (k, metadata) : rest -> do
+    payload <- lru-get payloads k
     collect-snap-entries payloads rest ((k, metadata, payload) : acc)
 
 query-db-snapshot: forall a. QueryDb a -> [MVar] QueryDbSnapshot a
-query-db-snapshot (MkQueryDb rev d-low d-med d-high _ _ _ metas payloads _) =
-  let r = atomic-load rev Acquire
-      dl = atomic-load d-low Acquire
-      dm = atomic-load d-med Acquire
-      dh = atomic-load d-high Acquire
-      entries = collect-snap-entries payloads (cmap-to-list metas) []
-  in QueryDbSnapshot r dl dm dh entries
+query-db-snapshot (MkQueryDb rev d-low d-med d-high _ _ _ metas payloads _) = do
+  r <- atomic-load rev Acquire
+  dl <- atomic-load d-low Acquire
+  dm <- atomic-load d-med Acquire
+  dh <- atomic-load d-high Acquire
+  meta-items <- cmap-to-list metas
+  entries <- collect-snap-entries payloads meta-items []
+  QueryDbSnapshot r dl dm dh entries
 
 restore-snap-entries: forall a. ConcurrentHashMap String MemoMeta -> ConcurrentLru String a -> List (String, MemoMeta, Option a) -> [MVar] Unit
 restore-snap-entries metas payloads entries = case entries of
   [] -> ()
-  (k, metadata, opt-val) : rest ->
-    let _ = cmap-insert metas k metadata in
-    let _ = case opt-val of
-              Some v -> let _ = lru-insert payloads k v in ()
-              None -> () in
+  (k, metadata, opt-val) : rest -> do
+    _ <- cmap-insert metas k metadata
+    case opt-val of
+      Some v -> lru-insert payloads k v
+      None -> ()
     restore-snap-entries metas payloads rest
 
 query-db-restore: forall a. Nat -> QueryDbSnapshot a -> [MVar] QueryDb a
-query-db-restore lru-cap snap =
-  let metas = cmap-new in
-  let payloads = lru-new lru-cap in
-  let _ = restore-snap-entries metas payloads (snap.snap-entries) in
+query-db-restore lru-cap snap = do
+  metas <- cmap-new
+  payloads <- lru-new lru-cap
+  restore-snap-entries metas payloads (snap.snap-entries)
   MkQueryDb
     (atomic-new (snap.snap-rev))
     (atomic-new (snap.snap-dur-low))

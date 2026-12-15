@@ -465,8 +465,8 @@ type Small = { n: Nat | n < 5 }
 prog: forall region. Mut region Nat -> Option Small
 prog m =
   case decide (copyOut m < 5) of
-    Yes w ->
-      let u = refSet m 9 in
+    Yes w -> do
+      refSet m 9
       Some (Small (copyOut m) w)
     No _ -> None
 

@@ -54,19 +54,29 @@ finish-field input end start = case start of
 
 -- | Scan only after the previous predicate returned; never cache future decoded bytes across callbacks.
 -- The current scalar and width are observed before invoking the predicate, so its byte mutations do not change that increment.
+#[diverges]
 scan-with: forall (e: Row). (Char -> [..e] Bool) -> ByteView -> U64 -> Option U64 -> [..e] Step ByteFieldsState ByteView
-scan-with predicate input position start = let end = byte-view-length input in
-  if ge-u64 position end then finish-field input end start else
-    let decoded = byte-view-utf8-at input position in let value = Utf8/utf8-step-char decoded in
-    let width = utf8-width-u64 decoded in let separator = predicate value in
-    let next = wrapping-add-u64 position width in
-    if separator then case start of
-      None -> scan-with predicate input next None
-      Some begin -> if lt-u64 begin position then let part = field-span input begin position in Yield part (FieldsState input next False)
-        else scan-with predicate input next None
-    else case start of
-      None -> scan-with predicate input next (Some position)
-      Some begin -> scan-with predicate input next (Some begin)
+scan-with predicate input position start =
+  let end = byte-view-length input in
+  if ge-u64 position end then finish-field input end start
+  else do
+    let
+      decoded = byte-view-utf8-at input position
+      value = Utf8/utf8-step-char decoded
+      width = utf8-width-u64 decoded
+      next = wrapping-add-u64 position width
+    separator <- predicate value
+    case separator of
+      True -> case start of
+        None -> scan-with predicate input next None
+        Some begin ->
+          if lt-u64 begin position then
+            let part = field-span input begin position in
+            Yield part (FieldsState input next False)
+          else scan-with predicate input next None
+      False -> case start of
+        None -> scan-with predicate input next (Some position)
+        Some begin -> scan-with predicate input next (Some begin)
 
 -- | Advance one field using a genuinely effectful scalar predicate and return explicit next progress.
 -- Current input mutations remain observable. Each malformed byte is one replacement-scalar predicate call.
@@ -132,6 +142,7 @@ collect-space state reversed = case next-space state of
   OneField part next -> let values = Cons part reversed in collect-space next values
 
 -- | Materialize predicate fields while preserving every callback effect in scan order.
+#[diverges]
 collect-with: forall (e: Row). (Char -> [..e] Bool) -> ByteFieldsState -> List ByteView -> [..e] List ByteView
 collect-with predicate state reversed = case byte-fields-next-with predicate state of
   Done -> reverse reversed
@@ -172,18 +183,26 @@ bytes-fields-func-producer: (Char -> Bool) -> Bytes -> Producer ByteFieldsState 
 bytes-fields-func-producer predicate input = byte-view-fields-func-producer predicate (bytes-view input)
 
 -- | Visit default fields in order, stopping immediately when the yield callback returns False.
+#[diverges]
 visit-space: forall (e: Row). (ByteView -> [..e] Bool) -> ByteFieldsState -> [..e] Unit
 visit-space output state = case next-space state of
   NoField -> ()
-  OneField part next -> if output part then visit-space output next else ()
+  OneField part next -> do
+    more <- output part
+    if more then visit-space output next else ()
 
 -- | Interleave predicate and yield effects without reading beyond a yielded boundary.
 -- The next state already consumes the decoded terminator width before the callback can mutate those bytes.
+#[diverges]
 visit-with: forall (e: Row). (Char -> [..e] Bool) -> (ByteView -> [..e] Bool) -> ByteFieldsState -> [..e] Unit
-visit-with predicate output state = case byte-fields-next-with predicate state of
-  Done -> ()
-  Skip next -> visit-with predicate output next
-  Yield part next -> let more = output part in if more then visit-with predicate output next else ()
+visit-with predicate output state = do
+  step <- byte-fields-next-with predicate state
+  case step of
+    Done -> ()
+    Skip next -> visit-with predicate output next
+    Yield part next -> do
+      more <- output part
+      if more then visit-with predicate output next else ()
 
 -- | Traverse default fields with an effectful yield callback and no materialized outer list.
 byte-view-fields-each: forall (e: Row). ByteView -> (ByteView -> [..e] Bool) -> [..e] Unit
