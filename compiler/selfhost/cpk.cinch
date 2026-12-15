@@ -8,10 +8,12 @@
 --   [16..20) Exported definition count
 --   [20..24) ADT count
 --   [24..28) Sealed verification receipt count
---   [28..32) Reserved flags (0)
+--   [28..32) Exported fixity count
 --   [32..)   Def entries:    (name_hash: u64, arity: u32, sig_ty_id: u32)  [16 B each]
 --   [...]    ADT entries:    (ctor_start: u32, ctor_len: u32)              [ 8 B each]
+--   [...]    Ctor hashes:    (ctor_name_hash: u64)                         [ 8 B each, count = sum(ctor_len)]
 --   [...]    Sealed receipts:(item_hash: u64, kind: u8, ok: u8, pad: u16, flags: u32) [16 B each]
+--   [...]    Fixity entries: (op_hash: u64, assoc: u8, prec: u8, pad: u16, flags: u32) [16 B each]
 --   [end-32..end) FIPS 180-4 SHA-256 digest of bytes `[0 .. end-32)`
 
 cpk-push-defs : Int -> AstSlab -> TypeSlab -> Int -> Int -> Int
@@ -48,6 +50,16 @@ cpk-push-adts out ms i n =
       _ = buf-push-u32 out (u32v-get ms.mg-adt-clen i)
     in cpk-push-adts out ms (i + 1) n
 
+cpk-push-ctors : Int -> TokSlab -> MatchSlab -> Int -> Int -> Int
+cpk-push-ctors out toks ms i n =
+  if i >= n then 0
+  else
+    let
+      ctok = u32v-get ms.mg-ctor-tok i
+      ch = if ctok /= 0xffffffff then u64v-get toks.ts-hash ctok else u64v-get ms.mg-ctor-hash i
+      _ = buf-push-u64 out ch
+    in cpk-push-ctors out toks ms (i + 1) n
+
 cpk-push-rcpts : Int -> VerifySlab -> Int -> Int -> Int
 cpk-push-rcpts out vf i n =
   if i >= n then 0
@@ -60,14 +72,32 @@ cpk-push-rcpts out vf i n =
       _ = buf-push-u32 out 0
     in cpk-push-rcpts out vf (i + 1) n
 
-build-cpk-interface : Int -> AstSlab -> TypeSlab -> MatchSlab -> VerifySlab -> Int
-build-cpk-interface n-mods aslab tys ms vf =
+cpk-push-fixities : Int -> OpHashes -> Int -> Int -> Int
+cpk-push-fixities out oh i n =
+  if i >= n then 0
+  else
+    let
+      fh = u64v-get oh.oh-fix-h i
+      fm = u32v-get oh.oh-fix-meta i
+      assoc = shr-u64 fm 8
+      prec = band-u64 fm 255
+      _ = buf-push-u64 out fh
+      _ = buf-push-u8 out assoc
+      _ = buf-push-u8 out prec
+      _ = buf-push-u16 out 0
+      _ = buf-push-u32 out 0
+    in cpk-push-fixities out oh (i + 1) n
+
+build-cpk-interface : Int -> TokSlab -> AstSlab -> TypeSlab -> MatchSlab -> VerifySlab -> OpHashes -> Int
+build-cpk-interface n-mods toks aslab tys ms vf oh =
   let
     ndecls = buf-len aslab.as-dkind
     ndefs = cpk-count-defs aslab 0 ndecls 0
     nadts = u32v-len ms.mg-adt-cstart
+    nctors = u32v-len ms.mg-ctor-adt
     nrcpts = u64v-len vf.vf-rcpt-h
-    est = 64 + shl-u64 ndefs 4 + shl-u64 nadts 3 + shl-u64 nrcpts 4
+    nfix = u64v-len oh.oh-fix-h
+    est = 64 + shl-u64 ndefs 4 + shl-u64 nadts 3 + shl-u64 nctors 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4
     out = buf-new est
     -- Magic "CINCHPK1"
     _ = buf-push-str out "CINCHPK1"
@@ -76,10 +106,12 @@ build-cpk-interface n-mods aslab tys ms vf =
     _ = buf-push-u32 out ndefs
     _ = buf-push-u32 out nadts
     _ = buf-push-u32 out nrcpts
-    _ = buf-push-u32 out 0
+    _ = buf-push-u32 out nfix
     _ = cpk-push-defs out aslab tys 0 ndecls
     _ = cpk-push-adts out ms 0 nadts
+    _ = cpk-push-ctors out toks ms 0 nctors
     _ = cpk-push-rcpts out vf 0 nrcpts
+    _ = cpk-push-fixities out oh 0 nfix
     body-len = buf-len out
     _ = buf-push-zeros out 32
     _ = crypto-sha256-page out 0 body-len out body-len
@@ -104,3 +136,131 @@ cpk-verify-buf cpk =
         ok-h = buf-slice-eq cpk body-len 32 dig
         _ = buf-free dig
       in ok-h
+
+-- ── `CINCHPK1` Binary Package Interface Reader ──────────────────────────────
+
+data CpkLoaded = {
+  cpkl-def-arity: FlatMap,    -- def_name_hash -> arity
+  cpkl-def-sig: FlatMap,      -- def_name_hash -> sig_ty_id
+  cpkl-rcpt-ok: FlatMap,      -- item_hash -> (kind << 8) | ok
+  cpkl-adt-cstart: Int,       -- U32Vec[nadts]
+  cpkl-adt-clen: Int,         -- U32Vec[nadts]
+  cpkl-ctor-h: Int,           -- U64Vec[nctors]
+  cpkl-stats: Int,            -- U64Vec[4]: [0]=mods [1]=defs [2]=adts [3]=rcpts
+}
+
+cpk-loaded-new : Int -> CpkLoaded
+cpk-loaded-new _ =
+  CpkLoaded
+    (fm-new 256)
+    (fm-new 256)
+    (fm-new 128)
+    (buf-new 256)
+    (buf-new 256)
+    (buf-new 1024)
+    (buf-resize-zero (buf-new 32) 32)
+
+cpk-read-defs-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
+cpk-read-defs-loop ld buf off i n =
+  if i >= n then off
+  else
+    let
+      dh = buf-get-u64 buf off
+      ar = buf-get-u32 buf (off + 8)
+      sty = buf-get-u32 buf (off + 12)
+      _ = fm-insert ld.cpkl-def-arity dh ar
+      _ = fm-insert ld.cpkl-def-sig dh sty
+    in cpk-read-defs-loop ld buf (off + 16) (i + 1) n
+
+cpk-read-rcpts-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
+cpk-read-rcpts-loop ld buf off i n =
+  if i >= n then off
+  else
+    let
+      ih = buf-get-u64 buf off
+      k = buf-get-u8 buf (off + 8)
+      ok = buf-get-u8 buf (off + 9)
+      _ = fm-insert ld.cpkl-rcpt-ok ih (bor-u64 (shl-u64 k 8) ok)
+    in cpk-read-rcpts-loop ld buf (off + 16) (i + 1) n
+
+cpk-read-fixities-loop : OpHashes -> Int -> Int -> Int -> Int -> Int
+cpk-read-fixities-loop oh buf off i n =
+  if i >= n then off
+  else
+    let
+      fh = buf-get-u64 buf off
+      assoc = buf-get-u8 buf (off + 8)
+      prec = buf-get-u8 buf (off + 9)
+      _ = op-register oh fh prec assoc
+    in cpk-read-fixities-loop oh buf (off + 16) (i + 1) n
+
+cpk-read-adts-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int -> Int
+cpk-read-adts-loop ld buf off i n ctor-base =
+  if i >= n then off
+  else
+    let
+      cs = buf-get-u32 buf off
+      cl = buf-get-u32 buf (off + 4)
+      _ = u32v-push ld.cpkl-adt-cstart (ctor-base + cs)
+      _ = u32v-push ld.cpkl-adt-clen cl
+    in cpk-read-adts-loop ld buf (off + 8) (i + 1) n ctor-base
+
+cpk-sum-adt-ctors : Int -> Int -> Int -> Int -> Int
+cpk-sum-adt-ctors buf off i n =
+  if i >= n then 0
+  else buf-get-u32 buf (off + 4) + cpk-sum-adt-ctors buf (off + 8) (i + 1) n
+
+cpk-read-ctors-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
+cpk-read-ctors-loop ld buf off i n =
+  if i >= n then off
+  else
+    let _ = u64v-push ld.cpkl-ctor-h (buf-get-u64 buf off)
+    in cpk-read-ctors-loop ld buf (off + 8) (i + 1) n
+
+-- Verify and load a `CINCHPK1` binary buffer into `CpkLoaded` + `OpHashes` fixity table!
+-- Returns 0 on success, -1 on magic/schema/SHA-256 verification failure.
+cpk-load-buf-into : CpkLoaded -> OpHashes -> Int -> Int
+cpk-load-buf-into ld oh buf =
+  if not (cpk-verify-buf buf) then -1
+  else
+    let
+      ver = buf-get-u32 buf 8
+    in if ver /= 1 then -1
+    else
+      let
+        nmods = buf-get-u32 buf 12
+        ndefs = buf-get-u32 buf 16
+        nadts = buf-get-u32 buf 20
+        nrcpts = buf-get-u32 buf 24
+        nfix = buf-get-u32 buf 28
+        base-need = 32 + shl-u64 ndefs 4 + shl-u64 nadts 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4 + 32
+      in if buf-len buf < base-need then -1
+      else
+        let
+          off1 = cpk-read-defs-loop ld buf 32 0 ndefs
+          nctors = cpk-sum-adt-ctors buf off1 0 nadts
+          need = base-need + shl-u64 nctors 3
+        in if buf-len buf < need then -1
+        else
+          let
+            cbase = u64v-len ld.cpkl-ctor-h
+            off2 = cpk-read-adts-loop ld buf off1 0 nadts cbase
+            off2b = cpk-read-ctors-loop ld buf off2 0 nctors
+            off3 = cpk-read-rcpts-loop ld buf off2b 0 nrcpts
+            _ = cpk-read-fixities-loop oh buf off3 0 nfix
+            _ = u64v-set ld.cpkl-stats 0 (u64v-get ld.cpkl-stats 0 + nmods)
+            _ = u64v-set ld.cpkl-stats 1 (u64v-get ld.cpkl-stats 1 + ndefs)
+            _ = u64v-set ld.cpkl-stats 2 (u64v-get ld.cpkl-stats 2 + nadts)
+            _ = u64v-set ld.cpkl-stats 3 (u64v-get ld.cpkl-stats 3 + nrcpts)
+          in 0
+
+cpk-load-file-into : CpkLoaded -> OpHashes -> Int -> Int
+cpk-load-file-into ld oh path =
+  let
+    fdata = fs-read-file path
+  in if fdata == 0 then -1
+  else
+    let
+      rc = cpk-load-buf-into ld oh fdata
+      _ = buf-free fdata
+    in rc

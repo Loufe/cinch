@@ -1114,12 +1114,36 @@ main =
     _ = io-print-int (cli-argc)
   in if s5 == 55 && tco == 500000500000 && ts == 150 && pv == 123 && cl == 42 && d0 == 0xbf1678ba then 0 else 1
 ";
+        // Build `prelude.cpk` from ALL 525 modules of `seed/prelude/` using pure-Cinch `S3`!
+        let prelude_dir = repo_root.join("seed/prelude");
+        let prelude_cpk = tmp_dir.join("prelude.cpk");
+        let out_pre = std::process::Command::new(&s3_path)
+            .args([
+                "build",
+                "--check-only",
+                prelude_dir.to_str().unwrap(),
+                "--emit-cpk",
+                prelude_cpk.to_str().unwrap(),
+            ])
+            .output()
+            .expect("S3 check 525 prelude modules");
+        assert!(
+            out_pre.status.success(),
+            "S3 failed to check 525-module seed/prelude: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_pre.stdout),
+            String::from_utf8_lossy(&out_pre.stderr)
+        );
+        let pre_cpk_bytes = std::fs::read(&prelude_cpk).expect("read prelude.cpk");
+        assert!(pre_cpk_bytes.starts_with(b"CINCHPK1") && pre_cpk_bytes.len() > 100_000);
+
         let user_src_path = tmp_dir.join("user_e2e.cinch");
         let user_exe_path = tmp_dir.join("user_e2e_bin");
         std::fs::write(&user_src_path, user_src).unwrap();
 
         let out_s3 = std::process::Command::new(&s3_path)
             .arg("build")
+            .arg("--import-cpk")
+            .arg(&prelude_cpk)
             .arg(&user_src_path)
             .arg("-o")
             .arg(&user_exe_path)
@@ -1191,6 +1215,8 @@ main = if fast-add 20 22 == 42 && count-down 10 == 0 && color-code Blue == 3 the
         let out_vok = std::process::Command::new(&s3_path)
             .args([
                 "build",
+                "--import-cpk",
+                prelude_cpk.to_str().unwrap(),
                 vok_path.to_str().unwrap(),
                 "-o",
                 vok_bin.to_str().unwrap(),
@@ -1247,7 +1273,14 @@ main = if fast-add 20 22 == 42 && count-down 10 == 0 && color-code Blue == 3 the
             let nb = tmp_dir.join(format!("{name}_bin"));
             std::fs::write(&np, src).unwrap();
             let o = std::process::Command::new(&s3_path)
-                .args(["build", np.to_str().unwrap(), "-o", nb.to_str().unwrap()])
+                .args([
+                    "build",
+                    "--import-cpk",
+                    prelude_cpk.to_str().unwrap(),
+                    np.to_str().unwrap(),
+                    "-o",
+                    nb.to_str().unwrap(),
+                ])
                 .output()
                 .expect("S3 negative mutation run");
             assert!(

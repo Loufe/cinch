@@ -117,15 +117,18 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
       flag-out = str-to-buf "--out"
       flag-tgt = str-to-buf "--target"
       flag-cpk = str-to-buf "--emit-cpk"
+      flag-icpk = str-to-buf "--import-cpk"
       flag-chk = str-to-buf "--check-only"
       is-o = buf-eq arg flag-o || buf-eq arg flag-out
       is-tgt = buf-eq arg flag-tgt
       is-cpk = buf-eq arg flag-cpk
+      is-icpk = buf-eq arg flag-icpk
       is-chk = buf-eq arg flag-chk
       _ = buf-free flag-o
       _ = buf-free flag-out
       _ = buf-free flag-tgt
       _ = buf-free flag-cpk
+      _ = buf-free flag-icpk
       _ = buf-free flag-chk
     in if is-o && i + 1 < argc then
       let
@@ -151,6 +154,13 @@ parse-cli-loop i argc src-buf mod-starts mod-ends out-slot =
         _ = buf-set-u64 out-slot 16 cpk-p
         _ = buf-free arg
       in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
+    else if is-icpk && i + 1 < argc then
+      let
+        icpk-p = cli-argv (i + 1)
+        icpk-list = buf-get-u64 out-slot 32
+        _ = u64v-push icpk-list icpk-p
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf mod-starts mod-ends out-slot
     else if is-chk then
       let
         _ = buf-set-u64 out-slot 24 1
@@ -172,6 +182,21 @@ lex-all-mods ts mod-starts mod-ends i n =
       _ = lex-module-into ts s0 s1
     in lex-all-mods ts mod-starts mod-ends (i + 1) n
 
+load-all-cpks : CpkLoaded -> OpHashes -> Int -> Int -> Int -> Int
+load-all-cpks ld oh list i n =
+  if i >= n then 0
+  else
+    let
+      p = u64v-get list i
+      rc = cpk-load-file-into ld oh p
+    in if rc < 0 then
+      let
+        _ = io-eprint-buf (str-to-buf "error: invalid or corrupted CINCHPK1 .cpk file: ")
+        _ = io-eprint-buf p
+        _ = io-eprint-buf (str-to-buf "\n")
+      in -1
+    else load-all-cpks ld oh list (i + 1) n
+
 -- ── Entry Point ─────────────────────────────────────────────────────────────
 
 main : Int
@@ -180,7 +205,7 @@ main =
     t0 = time-now-ns
     argc = cli-argc
   in if argc < 2 then
-    let _ = io-eprint-buf (str-to-buf "usage: cinch-selfhost build <file.cinch | dir>... -o <out_exe>\n")
+    let _ = io-eprint-buf (str-to-buf "usage: cinch-selfhost build <file.cinch | dir>... -o <out_exe> [--import-cpk <pkg.cpk>] [--emit-cpk <out.cpk>]\n")
     in 2
   else
     let
@@ -192,7 +217,9 @@ main =
       src-buf = buf-new 65536
       mod-starts = buf-new 256
       mod-ends = buf-new 256
-      out-slot = buf-resize-zero (buf-new 32) 32
+      icpk-list = buf-new 64
+      out-slot = buf-resize-zero (buf-new 40) 40
+      _ = buf-set-u64 out-slot 32 icpk-list
       _ = parse-cli-loop start-i argc src-buf mod-starts mod-ends out-slot
       out-ptr = buf-get-u64 out-slot 0
       target-isa = buf-get-u64 out-slot 8
@@ -211,14 +238,21 @@ main =
         t-lex = time-now-ns
         kw = kw-hashes-new 0
         oh = op-hashes-new 0
+        cpk-ld = cpk-loaded-new 0
+        cpk-rc = load-all-cpks cpk-ld oh icpk-list 0 (u64v-len icpk-list)
+      in if cpk-rc < 0 then 1
+      else
+        let
         aslab = parse-all-decls ts kw oh
         t-parse = time-now-ns
-        -- Full language & formal verification passes (HM/Pi/Refinement, Classes/Fundeps/Represent,
-        -- Row Effects, Maranget Exhaustiveness, Rewrite/Simplify, #[fip]/#[alloc]/Totality/bv_decide/machine BFS)
+        -- Full language & formal verification passes (Imports/.cpk, HM/Pi/Refinement,
+        -- Classes/Fundeps/Represent, Row Effects, Maranget Exhaustiveness, Rewrite/Simplify,
+        -- #[fip]/#[alloc]/Totality/bv_decide/machine BFS)
+        ims = run-imports-pass ts aslab cpk-ld
         tys = run-typecheck-pass ts aslab oh
         cs = run-classes-pass ts aslab
         es = run-effects-pass ts aslab
-        ms = run-match-pass ts aslab
+        ms = run-match-pass ts aslab cpk-ld.cpkl-adt-cstart cpk-ld.cpkl-adt-clen cpk-ld.cpkl-ctor-h
         rs = run-rewrite-pass ts aslab oh
         vf = run-verify-pass ts aslab oh
         hard-errs = u64v-get cs.cl-stats 5
@@ -227,14 +261,21 @@ main =
                   + u64v-get vf.vf-stats 5
         _ = if cpk-path /= 0 then
           let
-            cpk = build-cpk-interface n-mods aslab tys ms vf
+            cpk = build-cpk-interface n-mods ts aslab tys ms vf oh
             _ = fs-write-file cpk-path cpk
             _ = buf-free cpk
           in 0
         else 0
       in if hard-errs > 0 then
         let
-          _ = io-eprint-buf (str-to-buf "selfhost: compilation rejected due to verification/type/coherence/effect/match error(s)\n")
+          _ = io-eprint-buf (str-to-buf "selfhost: rejected (class=")
+          _ = io-print-int (u64v-get cs.cl-stats 5)
+          _ = io-eprint-buf (str-to-buf "eff=")
+          _ = io-print-int (u64v-get es.ef-stats 6)
+          _ = io-eprint-buf (str-to-buf "match=")
+          _ = io-print-int (u64v-get ms.mg-stats 5)
+          _ = io-eprint-buf (str-to-buf "verify=")
+          _ = io-print-int (u64v-get vf.vf-stats 5)
         in 1
       else if check-only /= 0 then
         let

@@ -1,0 +1,129 @@
+-- | Multi-Module Import/Export, Qualified Alias, Custom Fixity, Foreign FFI,
+-- and `CINCHPK1` Package Interface Resolution in Pure Self-Hosted Cinch.
+--
+-- Handles:
+--   * `import mod/path (sym1, sym2, ...)` / `import mod/path as Alias` / `hiding (...)`
+--   * `export sym1, sym2, ...`
+--   * `foreign import [c] "c_sym" cinch-name : T1 -> T2 -> Ret`
+--   * `CINCHPK1` `.cpk` prebuilt interface lookup (exported defs + sealed receipts)
+
+data ImportSlab = {
+  im-alias-mod: FlatMap,    -- alias_hash -> module_path_hash
+  im-exported: FlatMap,     -- exported_sym_hash -> 1
+  im-foreign-sym: FlatMap,  -- cinch_fn_hash -> c_sym_tok_idx
+  im-foreign-ar: FlatMap,   -- cinch_fn_hash -> arity
+  im-foreign-list: Int,     -- U32Vec of (cinch_decl_idx) for every `foreign import`
+  im-cpk: CpkLoaded,        -- Loaded `CINCHPK1` interfaces from `--import-cpk`
+  im-stats: Int,            -- U64Vec[5]: [0]=imports [1]=exports [2]=aliases [3]=foreigns [4]=cpk_defs
+}
+
+im-slab-new : CpkLoaded -> ImportSlab
+im-slab-new cpk =
+  ImportSlab
+    (fm-new 64)
+    (fm-new 256)
+    (fm-new 64)
+    (fm-new 64)
+    (buf-new 128)
+    cpk
+    (buf-resize-zero (buf-new 40) 40)
+
+im-scan-alias : TokSlab -> Int -> Int -> Int -> Int -> Int
+im-scan-alias ts pos e h-as mod-h =
+  if pos + 1 >= e then 0
+  else if buf-get-u8 ts.ts-kind pos == tk-word && u64v-get ts.ts-hash pos == h-as then
+    u64v-get ts.ts-hash (pos + 1)
+  else
+    im-scan-alias ts (pos + 1) e h-as mod-h
+
+im-collect-exports-loop : ImportSlab -> TokSlab -> Int -> Int -> Int
+im-collect-exports-loop im ts pos e =
+  if pos >= e then 0
+  else
+    let
+      k = buf-get-u8 ts.ts-kind pos
+      _ = if k == tk-word || k == tk-con then
+        let
+          _ = fm-insert im.im-exported (u64v-get ts.ts-hash pos) 1
+          _ = u64v-set im.im-stats 1 (u64v-get im.im-stats 1 + 1)
+        in 0
+      else 0
+    in im-collect-exports-loop im ts (pos + 1) e
+
+im-count-arrows : TokSlab -> Int -> Int -> Int -> Int -> Int -> Int
+im-count-arrows ts pos e h-arrow depth acc =
+  if pos >= e then acc
+  else
+    let
+      fl = buf-get-u8 ts.ts-flags pos
+      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
+           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
+           else depth
+      k = buf-get-u8 ts.ts-kind pos
+      h = u64v-get ts.ts-hash pos
+      na = if depth == 0 && k == tk-op && h == h-arrow then acc + 1 else acc
+    in im-count-arrows ts (pos + 1) e h-arrow nd na
+
+im-find-str-tok : TokSlab -> Int -> Int -> Int
+im-find-str-tok ts pos e =
+  if pos >= e then -1
+  else if buf-get-u8 ts.ts-kind pos == tk-str then pos
+  else im-find-str-tok ts (pos + 1) e
+
+im-find-colon-tok : TokSlab -> Int -> Int -> Int
+im-find-colon-tok ts pos e =
+  if pos >= e then -1
+  else if tok-is-colon ts pos then pos
+  else im-find-colon-tok ts (pos + 1) e
+
+im-collect-decls : ImportSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Int
+im-collect-decls im ts aslab i n h-as h-arrow =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      s = u32v-get aslab.as-droot i
+      e = u32v-get aslab.as-darity i
+      _ = if dk == dk-import then
+        let
+          _ = u64v-set im.im-stats 0 (u64v-get im.im-stats 0 + 1)
+          mod-h = u64v-get aslab.as-dname i
+          al-h = im-scan-alias ts (s + 1) e h-as mod-h
+          _ = if al-h /= 0 then
+            let
+              _ = fm-insert im.im-alias-mod al-h mod-h
+              _ = u64v-set im.im-stats 2 (u64v-get im.im-stats 2 + 1)
+            in 0
+          else 0
+        in 0
+      else if dk == dk-export then
+        im-collect-exports-loop im ts (s + 1) e
+      else if dk == dk-foreign then
+        let
+          ctok = im-find-str-tok ts (s + 1) e
+          colt = im-find-colon-tok ts (s + 1) e
+          fn-tok = if colt > s + 1 then colt - 1 else if ctok >= 0 && ctok + 1 < e then ctok + 1 else -1
+          _ = if fn-tok >= 0 && ctok >= 0 then
+            let
+              fh = u64v-get ts.ts-hash fn-tok
+              ar = if colt >= 0 then im-count-arrows ts (colt + 1) e h-arrow 0 0 else 0
+              _ = fm-insert im.im-foreign-sym fh ctok
+              _ = fm-insert im.im-foreign-ar fh ar
+              _ = u32v-push im.im-foreign-list i
+              _ = u64v-set im.im-stats 3 (u64v-get im.im-stats 3 + 1)
+            in 0
+          else 0
+        in 0
+      else 0
+    in im-collect-decls im ts aslab (i + 1) n h-as h-arrow
+
+run-imports-pass : TokSlab -> AstSlab -> CpkLoaded -> ImportSlab
+run-imports-pass ts aslab cpk =
+  let
+    im = im-slab-new cpk
+    ndecls = buf-len aslab.as-dkind
+    h-as = sh-hash-str "as"
+    h-arrow = sh-hash-str "->"
+    _ = im-collect-decls im ts aslab 0 ndecls h-as h-arrow
+    _ = u64v-set im.im-stats 4 (u64v-get cpk.cpkl-stats 1)
+  in im

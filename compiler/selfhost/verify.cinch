@@ -73,7 +73,7 @@ vf-index-decls vf i n =
           else 0
     in vf-index-decls vf (i + 1) n
 
--- ── 1. `#[fip]` & `#[alloc(...)]` Static Allocation Verifier ────────────────
+-- ── 1. `#[fip]` & `#[alloc(...)]` Static Path-Sensitive Perceus Reuse Verifier ─
 
 vf-count-allocs-extra : AstSlab -> Int -> Int -> Int -> Int -> Int
 vf-count-allocs-extra aslab ext off cnt acc =
@@ -85,6 +85,45 @@ vf-count-allocs-rec aslab ext off rem acc =
   if rem < 2 then acc
   else vf-count-allocs-rec aslab ext (off + 2) (rem - 2) (acc + vf-count-allocs aslab (u32v-get ext (off + 1)))
 
+vf-pat-reuse-credits : AstSlab -> Int -> Int
+vf-pat-reuse-credits aslab pat =
+  if pat == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag pat
+      a = u32v-get aslab.as-a pat
+      b = u32v-get aslab.as-b pat
+    in if tg == p-con && b > 0 then 1 + vf-pat-reuse-loop aslab aslab.as-extra a 0 b 0
+    else if tg == p-tuple then vf-pat-reuse-loop aslab aslab.as-extra a 0 b 0
+    else 0
+
+vf-pat-reuse-loop : AstSlab -> Int -> Int -> Int -> Int -> Int -> Int
+vf-pat-reuse-loop aslab ext off k cnt acc =
+  if k >= cnt then acc
+  else vf-pat-reuse-loop aslab ext off (k + 1) cnt (acc + vf-pat-reuse-credits aslab (u32v-get ext (off + k)))
+
+vf-count-let-allocs : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-let-allocs aslab ext off rem acc =
+  if rem <= 0 then acc
+  else if rem == 1 then acc + vf-count-allocs aslab (u32v-get ext off)
+  else
+    let
+      pat = u32v-get ext off
+      rhs = u32v-get ext (off + 1)
+      net = sh-max 0 (vf-count-allocs aslab rhs - vf-pat-reuse-credits aslab pat)
+    in vf-count-let-allocs aslab ext (off + 2) (rem - 2) (acc + net)
+
+vf-count-case-arms : AstSlab -> Int -> Int -> Int -> Int -> Int -> Int
+vf-count-case-arms aslab ext off k narms best =
+  if k >= narms then best
+  else
+    let
+      pat = u32v-get ext (off + 1 + shl-u64 k 1)
+      rhs = u32v-get ext (off + 2 + shl-u64 k 1)
+      credits = vf-pat-reuse-credits aslab pat
+      arm-net = sh-max 0 (vf-count-allocs aslab rhs - credits)
+    in vf-count-case-arms aslab ext off (k + 1) narms (sh-max best arm-net)
+
 vf-count-allocs : AstSlab -> Int -> Int
 vf-count-allocs aslab node =
   if node == n-none then 0
@@ -95,8 +134,10 @@ vf-count-allocs aslab node =
       b = u32v-get aslab.as-b node
     in if tg == n-record then
       1 + vf-count-allocs-rec aslab aslab.as-extra a b 0
-    else if tg == n-tuple || tg == n-list then
-      1 + vf-count-allocs-extra aslab aslab.as-extra a b 0
+    else if tg == n-tuple then
+      if b > 0 then 1 + vf-count-allocs-extra aslab aslab.as-extra a b 0 else 0
+    else if tg == n-list then
+      if b > 0 then b + vf-count-allocs-extra aslab aslab.as-extra a b 0 else 0
     else if tg == n-lam then
       1 + vf-count-allocs aslab b
     else if tg == n-app then
@@ -107,12 +148,49 @@ vf-count-allocs aslab node =
       vf-count-allocs aslab a + vf-count-allocs aslab b
     else if tg == n-neg || tg == n-proj then
       vf-count-allocs aslab a
+    else if tg == n-if && b >= 3 then
+      let
+        ca = vf-count-allocs aslab (u32v-get aslab.as-extra a)
+        ta = vf-count-allocs aslab (u32v-get aslab.as-extra (a + 1))
+        ea = vf-count-allocs aslab (u32v-get aslab.as-extra (a + 2))
+      in ca + sh-max ta ea
+    else if tg == n-let then
+      vf-count-let-allocs aslab aslab.as-extra a b 0
+    else if tg == n-case && b >= 1 then
+      let
+        sa = vf-count-allocs aslab (u32v-get aslab.as-extra a)
+        narms = shr-u64 (b - 1) 1
+      in sa + vf-count-case-arms aslab aslab.as-extra a 0 narms 0
+    else 0
+
+-- Strictly heap-only allocation check for `#[no-alloc]` (forbids non-empty lists and heap closures;
+-- stack-allocated/register-unboxed tuples and flat value constructors are zero-heap in Cinch).
+vf-count-heap-only-extra : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-heap-only-extra aslab ext off cnt acc =
+  if cnt <= 0 then acc
+  else vf-count-heap-only-extra aslab ext (off + 1) (cnt - 1) (acc + vf-count-heap-only-allocs aslab (u32v-get ext off))
+
+vf-count-heap-only-allocs : AstSlab -> Int -> Int
+vf-count-heap-only-allocs aslab node =
+  if node == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+    in if tg == n-list && b > 0 then 1
+    else if tg == n-lam then 1
+    else if tg == n-app || tg == n-binop then
+      vf-count-heap-only-allocs aslab a + vf-count-heap-only-allocs aslab b
+    else if tg == n-neg || tg == n-proj then
+      vf-count-heap-only-allocs aslab a
     else if tg == n-let || tg == n-if || tg == n-case then
-      vf-count-allocs-extra aslab aslab.as-extra a b 0
+      vf-count-heap-only-extra aslab aslab.as-extra a b 0
     else 0
 
 -- Parse `#[fip]`, `#[alloc(no_alloc)]`, `#[alloc(max = N)]`, `#[decreases(...)]`
--- Returns: `-1` = none, `0` = no_alloc/fip, `N > 0` = max N allocs, `-2` = decreases
+-- Returns: `-1` = none, `0` = fip/alloc(no_alloc), `-3` = #[no-alloc] (unboxed tuples/value ctors allowed),
+--          `N > 0` = max N allocs, `-2` = decreases
 vf-parse-attr-kind : TokSlab -> Int -> Int -> Int
 vf-parse-attr-kind toks s e =
   if s >= e then -1
@@ -120,8 +198,10 @@ vf-parse-attr-kind toks s e =
     let
       k = buf-get-u8 toks.ts-kind s
       h = u64v-get toks.ts-hash s
-    in if k == tk-word && (h == sh-hash-str "fip" || h == sh-hash-str "no_alloc" || h == sh-hash-str "no-alloc") then
+    in if k == tk-word && (h == sh-hash-str "fip" || h == sh-hash-str "no_alloc") then
       0
+    else if k == tk-word && h == sh-hash-str "no-alloc" then
+      -3
     else if k == tk-word && h == sh-hash-str "decreases" then
       -2
     else if k == tk-word && h == sh-hash-str "max" && s + 2 < e && buf-get-u8 toks.ts-kind (s + 2) == tk-int then
@@ -129,9 +209,33 @@ vf-parse-attr-kind toks s e =
     else
       vf-parse-attr-kind toks (s + 1) e
 
--- Check if recursive calls to `fn-h` appear only with a modified/decreasing argument
-vf-has-self-call-unchanged : TokSlab -> AstSlab -> Int -> Int -> Bool
-vf-has-self-call-unchanged toks aslab fn-h node =
+-- Check if a self-recursive call `fn-h p0 p1 ...` passes ALL original parameter names verbatim
+-- (zero decreasing argument), while allowing multi-arg calls where another arg decreases or
+-- structural subterm vars (like `xs` from `x : xs`) are passed!
+vf-call-all-same-params : TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Bool
+vf-call-all-same-params toks aslab node param-es idx arity =
+  if idx < 0 then True
+  else if buf-get-u8 aslab.as-tag node /= n-app then False
+  else
+    let
+      arg = u32v-get aslab.as-b node
+      pat = u32v-get aslab.as-extra (param-es + idx)
+      same = buf-get-u8 aslab.as-tag arg == n-var
+             && buf-get-u8 aslab.as-tag pat == p-var
+             && u64v-get toks.ts-hash (u32v-get aslab.as-tok arg) == u64v-get toks.ts-hash (u32v-get aslab.as-tok pat)
+    in same && vf-call-all-same-params toks aslab (u32v-get aslab.as-a node) param-es (idx - 1) arity
+
+vf-app-head-is : TokSlab -> AstSlab -> Int -> Int -> Bool
+vf-app-head-is toks aslab node fn-h =
+  if node == n-none then False
+  else if buf-get-u8 aslab.as-tag node == n-app then
+    vf-app-head-is toks aslab (u32v-get aslab.as-a node) fn-h
+  else
+    buf-get-u8 aslab.as-tag node == n-var
+    && u64v-get toks.ts-hash (u32v-get aslab.as-tok node) == fn-h
+
+vf-has-self-call-unchanged : TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Bool
+vf-has-self-call-unchanged toks aslab fn-h param-es arity node =
   if node == n-none then False
   else
     let
@@ -140,17 +244,21 @@ vf-has-self-call-unchanged toks aslab fn-h node =
       b = u32v-get aslab.as-b node
     in if tg == n-app then
       let
-        is-direct = buf-get-u8 aslab.as-tag a == n-var && u64v-get toks.ts-hash (u32v-get aslab.as-tok a) == fn-h
-        same-arg = is-direct && buf-get-u8 aslab.as-tag b == n-var
-      in same-arg || vf-has-self-call-unchanged toks aslab fn-h a || vf-has-self-call-unchanged toks aslab fn-h b
+        is-bad = arity > 0
+                 && vf-app-head-is toks aslab node fn-h
+                 && vf-call-all-same-params toks aslab node param-es (arity - 1) arity
+      in is-bad
+         || vf-has-self-call-unchanged toks aslab fn-h param-es arity a
+         || vf-has-self-call-unchanged toks aslab fn-h param-es arity b
     else if tg == n-binop || tg == n-lam then
-      vf-has-self-call-unchanged toks aslab fn-h a || vf-has-self-call-unchanged toks aslab fn-h b
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity a
+      || vf-has-self-call-unchanged toks aslab fn-h param-es arity b
     else if tg == n-neg || tg == n-proj then
-      vf-has-self-call-unchanged toks aslab fn-h a
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity a
     else if tg == n-if then
-      vf-has-self-call-unchanged toks aslab fn-h (u32v-get aslab.as-extra a)
-        || vf-has-self-call-unchanged toks aslab fn-h (u32v-get aslab.as-extra (a + 1))
-        || vf-has-self-call-unchanged toks aslab fn-h (u32v-get aslab.as-extra (a + 2))
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra a)
+        || vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra (a + 1))
+        || vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra (a + 2))
     else False
 
 vf-check-attrs-loop : VerifySlab -> Int -> Int -> Int -> Int
@@ -168,9 +276,11 @@ vf-check-attrs-loop vf i n pending-attr =
       vf-check-attrs-loop vf (i + 1) n pending-attr
     else if dk == dk-val-def && pending-attr /= (-1) then
       let
+        pes = u32v-get vf.vf-as.as-droot i
+        ar = u32v-get vf.vf-as.as-darity i
         body = u32v-get vf.vf-as.as-dbody i
         _ = if pending-attr == (-2) then
-          if vf-has-self-call-unchanged vf.vf-toks vf.vf-as dh body then
+          if vf-has-self-call-unchanged vf.vf-toks vf.vf-as dh pes ar body then
             let
               _ = vf-push-rcpt vf dh rcpt-total 0
             in vf-fail vf "error[totality]: #[decreases] recursive call does not decrease argument\n"
@@ -178,6 +288,17 @@ vf-check-attrs-loop vf i n pending-attr =
             let
               _ = u64v-set vf.vf-stats 6 (u64v-get vf.vf-stats 6 + 1)
             in vf-push-rcpt vf dh rcpt-total 1
+        else if pending-attr == (-3) then
+          -- `#[no-alloc]`: forbids heap list/closure allocations (unboxed tuples & flat value ctors are stack/register-allocated)
+          let allocs = vf-count-heap-only-allocs vf.vf-as body
+          in if allocs > 0 then
+            let
+              _ = vf-push-rcpt vf dh rcpt-alloc 0
+            in vf-fail vf "error[alloc]: #[no-alloc] heap allocation detected\n"
+          else
+            let
+              _ = u64v-set vf.vf-stats 0 (u64v-get vf.vf-stats 0 + 1)
+            in vf-push-rcpt vf dh rcpt-alloc 1
         else
           let allocs = vf-count-allocs vf.vf-as body
           in if allocs > pending-attr then
@@ -419,7 +540,7 @@ vf-parse-bv-params : TokSlab -> Int -> Int -> Int -> Int -> Int
 vf-parse-bv-params toks p e vh vw =
   if p + 4 >= e then p
   else if buf-get-u8 toks.ts-kind p == tk-punct && u64v-get toks.ts-hash p == sh-hash-str "("
-       && buf-get-u8 toks.ts-kind (p + 2) == tk-colon then
+       && tok-is-colon toks (p + 2) then
     let
       cl = tc-find-matching-close toks p e 0
       nh = u64v-get toks.ts-hash (p + 1)
@@ -467,7 +588,7 @@ vf-check-one-proof vf pname s e =
   if not (vf-has-bv-decide vf.vf-toks s e) then 0
   else
     let
-      colon-p = if s + 2 < e && buf-get-u8 vf.vf-toks.ts-kind (s + 2) == tk-colon then s + 3 else s + 2
+      colon-p = if s + 2 < e && tok-is-colon vf.vf-toks (s + 2) then s + 3 else s + 2
       by-p = vf-find-by-tok vf.vf-toks colon-p e
       vh = buf-new 64
       vw = buf-new 32

@@ -1,6 +1,17 @@
 -- | Flat SoA Arena Primitives, Open-Addressed `FlatMap` (`U64 -> U64`), and
 -- Shared Constants for the Self-Hosted Cinch Native Compiler.
 
+-- Operator fixity declarations (matching `seed/prelude/`, consumed by the parser's
+-- data-driven `FixityTable` with zero hardcoded parser operator tables).
+infixr 0 $
+infixr 1 ||
+infixr 2 &&
+infix 3 ==, /=, <, <=, >, >=
+infixr 5 :, ::
+infixr 6 <>
+infixl 8 +, -
+infixl 9 *, /, %
+
 -- ── Common Helpers ──────────────────────────────────────────────────────────
 
 -- Matches the 24-byte pthread worker arg struct in `re-emit-par-for`:
@@ -54,14 +65,16 @@ u64v-push b v =
     _ = buf-push-u64 b v
   in idx
 
--- ── Open-Addressed Linear-Probing `FlatMap` (`U64 -> U64`, power-of-2 cap) ──
--- Stores parallel `keys` (`U64Vec`, 0 = empty) and `vals` (`U64Vec`).
+-- ── Auto-Growing Open-Addressed Linear-Probing `FlatMap` (`U64 -> U64`) ────
+-- Header `fm-hdr` is a 32-byte `ByteBuf` (`U64Vec[4]`):
+--   [0] = keys ByteBuf (U64Vec, 0 = empty)
+--   [1] = vals ByteBuf (U64Vec)
+--   [2] = mask (cap - 1, power of 2)
+--   [3] = count (number of live keys; auto-doubles at 50% load factor!)
 -- Sentinel `-1` (`0xffffffffffffffff`) means not found.
 
 data FlatMap = {
-  fm-keys: Int,
-  fm-vals: Int,
-  fm-mask: Int,
+  fm-hdr: Int,
 }
 
 fm-not-found : Int
@@ -74,32 +87,80 @@ fm-next-pow2 cur target =
 fm-new : Int -> FlatMap
 fm-new expected =
   let
-    cap = fm-next-pow2 16 (shl-u64 expected 1)
+    cap = fm-next-pow2 16 (shl-u64 (sh-max expected 8) 1)
     ks = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
     vs = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
-  in FlatMap ks vs (cap - 1)
+    hdr = buf-resize-zero (buf-new 32) 32
+    _ = u64v-set hdr 0 ks
+    _ = u64v-set hdr 1 vs
+    _ = u64v-set hdr 2 (cap - 1)
+    _ = u64v-set hdr 3 0
+  in FlatMap hdr
 
 fm-clean-key : Int -> Int
 fm-clean-key k = if k == 0 then 1 else k
 
-fm-insert-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int
-fm-insert-loop ks vs mask key val idx =
+-- Returns 1 if a new key was inserted, 0 if an existing key was updated.
+fm-insert-raw : Int -> Int -> Int -> Int -> Int -> Int -> Int
+fm-insert-raw ks vs mask key val idx =
   let
     cur = u64v-get ks idx
-  in if cur == 0 || cur == key then
+  in if cur == 0 then
     let
       _ = u64v-set ks idx key
       _ = u64v-set vs idx val
+    in 1
+  else if cur == key then
+    let
+      _ = u64v-set vs idx val
     in 0
   else
-    fm-insert-loop ks vs mask key val (band-u64 (idx + 1) mask)
+    fm-insert-raw ks vs mask key val (band-u64 (idx + 1) mask)
+
+fm-rehash-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+fm-rehash-loop old-ks old-vs i old-cap new-ks new-vs new-mask =
+  if i >= old-cap then 0
+  else
+    let
+      k = u64v-get old-ks i
+      _ = if k /= 0 then
+        fm-insert-raw new-ks new-vs new-mask k (u64v-get old-vs i) (band-u64 k new-mask)
+      else 0
+    in fm-rehash-loop old-ks old-vs (i + 1) old-cap new-ks new-vs new-mask
+
+fm-grow : FlatMap -> Int
+fm-grow m =
+  let
+    hdr = m.fm-hdr
+    old-ks = u64v-get hdr 0
+    old-vs = u64v-get hdr 1
+    old-cap = u64v-get hdr 2 + 1
+    new-cap = shl-u64 old-cap 1
+    new-mask = new-cap - 1
+    new-ks = buf-resize-zero (buf-new (shl-u64 new-cap 3)) (shl-u64 new-cap 3)
+    new-vs = buf-resize-zero (buf-new (shl-u64 new-cap 3)) (shl-u64 new-cap 3)
+    _ = fm-rehash-loop old-ks old-vs 0 old-cap new-ks new-vs new-mask
+    _ = u64v-set hdr 0 new-ks
+    _ = u64v-set hdr 1 new-vs
+    _ = u64v-set hdr 2 new-mask
+    _ = buf-free old-ks
+    _ = buf-free old-vs
+  in 0
 
 fm-insert : FlatMap -> Int -> Int -> Int
 fm-insert m k v =
   let
+    hdr = m.fm-hdr
+    cnt = u64v-get hdr 3
+    cap = u64v-get hdr 2 + 1
+    _ = if shl-u64 (cnt + 1) 1 >= cap then fm-grow m else 0
+    ks = u64v-get hdr 0
+    vs = u64v-get hdr 1
+    mask = u64v-get hdr 2
     ck = fm-clean-key k
-    idx = band-u64 ck m.fm-mask
-  in fm-insert-loop m.fm-keys m.fm-vals m.fm-mask ck v idx
+    added = fm-insert-raw ks vs mask ck v (band-u64 ck mask)
+    _ = if added /= 0 then u64v-set hdr 3 (cnt + 1) else 0
+  in 0
 
 fm-get-loop : Int -> Int -> Int -> Int -> Int -> Int
 fm-get-loop ks vs mask key idx =
@@ -112,9 +173,16 @@ fm-get-loop ks vs mask key idx =
 fm-get : FlatMap -> Int -> Int
 fm-get m k =
   let
+    hdr = m.fm-hdr
+    ks = u64v-get hdr 0
+    vs = u64v-get hdr 1
+    mask = u64v-get hdr 2
     ck = fm-clean-key k
-    idx = band-u64 ck m.fm-mask
-  in fm-get-loop m.fm-keys m.fm-vals m.fm-mask ck idx
+    idx = band-u64 ck mask
+  in fm-get-loop ks vs mask ck idx
+
+fm-count : FlatMap -> Int
+fm-count m = u64v-get m.fm-hdr 3
 
 -- ── FNV-1a Hash Helper for Static Strings ───────────────────────────────────
 

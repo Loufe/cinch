@@ -30,6 +30,11 @@ tok-slab-new src =
 tok-count : TokSlab -> Int
 tok-count ts = buf-len ts.ts-kind
 
+tok-is-colon : TokSlab -> Int -> Bool
+tok-is-colon ts idx =
+  let k = buf-get-u8 ts.ts-kind idx
+  in k == tk-colon || (k == tk-op && u32v-get ts.ts-len idx == 1 && buf-get-u8 ts.ts-src (u32v-get ts.ts-off idx) == 58)
+
 tok-push : TokSlab -> Int -> Int -> Int -> Int -> Int -> Int
 tok-push ts kind flags col off len =
   let
@@ -96,6 +101,23 @@ scan-ident src pos end =
       -- Cinch kebab-case identifier `foo-bar-baz`!
       scan-ident src (pos + 1) end
     else pos
+
+scan-digits : Int -> Int -> Int -> Int
+scan-digits src pos end =
+  if pos >= end then pos
+  else
+    let c = buf-get-u8 src pos
+    in if is-digit c || c == 95 then scan-digits src (pos + 1) end
+    else pos
+
+scan-float-exp : Int -> Int -> Int -> Int
+scan-float-exp src pos end =
+  if pos < end && (buf-get-u8 src pos == 101 || buf-get-u8 src pos == 69) then
+    let
+      p1 = pos + 1
+      p2 = if p1 < end && (buf-get-u8 src p1 == 43 || buf-get-u8 src p1 == 45) then p1 + 1 else p1
+    in scan-digits src p2 end
+  else pos
 
 scan-number : Int -> Int -> Int -> Int
 scan-number src pos end =
@@ -166,8 +188,11 @@ lex-loop ts pos end line-start seen-on-line depth =
         in lex-loop ts e end line-start 1 depth
       else if is-digit c then
         let
-          e = scan-number src (pos + 1) end
-          _ = tok-push ts tk-int fl1 col pos (e - pos)
+          e0 = scan-number src (pos + 1) end
+          is-fl = e0 + 1 < end && buf-get-u8 src e0 == 46 && is-digit (buf-get-u8 src (e0 + 1))
+          e = if is-fl then scan-float-exp src (scan-digits src (e0 + 1) end) end else e0
+          nk = if is-fl then tk-float else tk-int
+          _ = tok-push ts nk fl1 col pos (e - pos)
         in lex-loop ts e end line-start 1 depth
       else if c == 34 then
         let
@@ -195,12 +220,14 @@ lex-loop ts pos end line-start seen-on-line depth =
         let _ = tok-push ts tk-punct fl1 col pos 1
         in lex-loop ts (pos + 1) end line-start 1 depth
       else if c == 58 then
-        -- ':' or '::'
+        -- ':' or '::' (tight ':' is type-sig `tk-colon`; whitespace-preceded ':' is cons `tk-op`!)
         if pos + 1 < end && buf-get-u8 src (pos + 1) == 58 then
           let _ = tok-push ts tk-op fl1 col pos 2
           in lex-loop ts (pos + 2) end line-start 1 depth
         else
-          let _ = tok-push ts tk-colon fl1 col pos 1
+          let
+            k-col = if pos > 0 && buf-get-u8 src (pos - 1) > 32 && buf-get-u8 src (pos - 1) /= 40 then tk-colon else tk-op
+            _ = tok-push ts k-col fl1 col pos 1
           in lex-loop ts (pos + 1) end line-start 1 depth
       else if is-op-char c then
         let

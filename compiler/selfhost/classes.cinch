@@ -49,7 +49,7 @@ cl-scan-sig-methods cs toks p e cid =
       k = buf-get-u8 toks.ts-kind p
       fl = buf-get-u8 toks.ts-flags p
       nk = buf-get-u8 toks.ts-kind (p + 1)
-      _ = if band-u64 fl fl-line-start /= 0 && k == tk-word && nk == tk-colon then
+      _ = if band-u64 fl fl-line-start /= 0 && k == tk-word && tok-is-colon toks (p + 1) then
         fm-insert cs.cl-method-cls (u64v-get toks.ts-hash p) cid
       else 0
     in cl-scan-sig-methods cs toks (p + 1) e cid
@@ -95,6 +95,16 @@ cl-inst-head-pos toks s e =
     fat = tc-find-top-arrow toks s e 0 (sh-hash-str "=>")
   in if fat >= 0 then fat + 1 else s
 
+-- Hash all type tokens in an instance head `[p .. hdr-e)` (distinguishing `Eq (List a)` vs `Eq (Option a)`!)
+cl-hash-head-toks : TokSlab -> Int -> Int -> Int -> Int
+cl-hash-head-toks toks p e acc =
+  if p >= e then acc
+  else
+    let
+      th = u64v-get toks.ts-hash p
+      next = cl-mix-key acc th
+    in cl-hash-head-toks toks (p + 1) e next
+
 cl-index-one-inst : ClassSlab -> TokSlab -> Int -> Int -> Int
 cl-index-one-inst cs toks s e =
   let
@@ -105,27 +115,27 @@ cl-index-one-inst cs toks s e =
   else
     let
       cls-h = u64v-get toks.ts-hash hp
+      full-head-h = cl-hash-head-toks toks (hp + 1) hdr-e cls-h
       t0-h = if hp + 1 < hdr-e then u64v-get toks.ts-hash (hp + 1) else 0
       t1-h = if hp + 2 < hdr-e then u64v-get toks.ts-hash (hp + 2) else 0
-      ikey = cl-mix-key cls-h t0-h
-      prev = fm-get cs.cl-inst-map ikey
+      prev = fm-get cs.cl-inst-map full-head-h
       iid = u64v-get cs.cl-stats 1
       _ = u64v-set cs.cl-stats 1 (iid + 1)
-      -- Coherence check #1: duplicate / overlapping instance for same `(Class, HeadType)`!
+      -- Coherence check #1: duplicate / overlapping instance for same `(Class, FullHead)`!
       _ = if prev >= 0 then
         let
           _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
           _ = io-eprint-buf (str-to-buf "error[coherence]: duplicate/overlapping instance detected\n")
         in 0
       else
-        fm-insert cs.cl-inst-map ikey iid
+        fm-insert cs.cl-inst-map full-head-h iid
       -- Coherence check #2: functional dependency violation (`Class a b | a -> b`)!
       cid = fm-get cs.cl-map cls-h
       _ = if cid >= 0 && cid < buf-len cs.cl-fundep && buf-get-u8 cs.cl-fundep cid /= 0 && t1-h /= 0 then
         let
           fd-key = cl-mix-key (bxor-u64 cls-h 0xfeed) t0-h
           prev-det = fm-get cs.cl-fd-map fd-key
-        in if prev-det >= 0 && prev-det /= t1-h then
+        in if prev-det /= (-1) && prev-det /= t1-h then
           let
             _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
             _ = io-eprint-buf (str-to-buf "error[fundep]: functional dependency conflict in instance\n")
