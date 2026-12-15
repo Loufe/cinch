@@ -20,7 +20,9 @@ usage:
                                    build executable (--fast uses direct SoA/RAGreedy + in-process linker)
   cinch run [--fast] <file.cinch> [args...] [--rebuild]
                                    compile and run (--fast uses MAP_JIT / fast native); exit code is the program's
-  cinch stage4 <build|run|dir> ... run the direct SoA + RAGreedy + Metal/Vulkan native engine
+  cinch stage4 <build|run|serve|dir> ... run the direct SoA + RAGreedy + Metal/Vulkan native engine
+  cinch --serve [ping|shutdown] [--socket <path>]
+                                   resident frontend daemon keeping base/interfaces hot in RAM
   cinch cxx <bindings.json> --out-dir <dir>  generate C++ bindings
   cinch cxx build <bindings.json> --out-dir <dir> [--godot-cpp <dir>]
                                    build native exports and classes
@@ -251,6 +253,7 @@ fn main() {
             exit(0);
         }
         Some("pkg") => exit(cinch::pkg::cli(&args[1..])),
+        Some("--serve") | Some("serve") => exit(cinch::serve_daemon::cli(&args[1..])),
         Some("stage4") => {
             let Some(bin) = find_fast_native_binary() else {
                 eprintln!(
@@ -944,6 +947,23 @@ fn main() {
         eprint!("{USAGE}");
         exit(2);
     };
+    if mode == Mode::Check {
+        if let Some(res) =
+            cinch::serve_daemon::try_check_via_configured_daemon(std::path::Path::new(file), &opts)
+        {
+            match res {
+                Ok(code) => {
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    exit(code);
+                }
+                Err(e) => {
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    eprintln!("cinch: {e}");
+                    exit(1);
+                }
+            }
+        }
+    }
     match driver_opts(
         mode,
         std::path::Path::new(file),

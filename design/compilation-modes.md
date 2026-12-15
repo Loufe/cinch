@@ -20,7 +20,7 @@ Normative module and interface rules live in [`compilation-and-interfaces.md`](c
 
 ## 2. Direct Native mode (fast SoA + `RAGreedy` + in-process linker)
 
-Implemented in both [`tools/cinch-stage4/`](../tools/cinch-stage4/) (Rust engine with full typeclass/effect/match/rewrite/verification/GPU support) and [`compiler/selfhost/`](../compiler/selfhost/) (pure-Cinch self-hosting native compiler reaching a bit-for-bit `S2 == S3` fixed point in `~12–14 ms`).
+Implemented in both [`tools/cinch-stage4/`](../tools/cinch-stage4/) (Rust engine with Metal/Vulkan GPU + 18-core SoA + `RAGreedy` + Mach-O/ELF64) and [`compiler/selfhost/`](../compiler/selfhost/) (pure-Cinch 17-module multi-core self-hosting native compiler reaching a bit-for-bit `S2 == S3` fixed point on both macOS ARM64 in `~11–14 ms` and Linux x86-64 in `~13–21 ms`).
 
 ### Architecture
 1. **Zero-copy flat SoA arenas:** All source bytes live in one contiguous buffer (`SourceSlab`); tokens, AST nodes, Core nodes, and per-function IR instructions live in parallel dense `U8`/`U32`/`U64` columns indexed by `u32` (zero pointer chasing, zero per-node heap allocations).
@@ -35,7 +35,7 @@ Implemented in both [`tools/cinch-stage4/`](../tools/cinch-stage4/) (Rust engine
 - **Runtime speed vs. LLVM `-O2`/`-O3`:** Generated code is clean and fast enough that the self-hosted compiler compiles itself in `12–14 ms` with zero frames `> 4080 B`, and runs 1M-iteration TCO loops in single-digit milliseconds. However, it intentionally omits expensive LLVM passes: auto-vectorization (NEON/SVE/AVX2), loop-invariant code motion, alias-analysis-driven GVN/SROA, cross-module inlining/LTO, and PGO branch layout. Use **Release mode** for CPU-bound production binaries and benchmarks.
 - **Static C/C++ archives (`.a` / `.o`):** Parsing arbitrary C/C++ static archives (`__eh_frame`, Objective-C metadata, weak/coalesced symbols, C++ static constructors) is deliberately kept out of the in-process linker. Dynamic C libraries (`.dylib` / `.so` / system frameworks) link natively in-process; static `.a` archives are either pre-bundled once per input hash into a cached sidecar `.dylib` for dev builds or statically linked in **Release mode**.
 - **Target coverage:** Direct emission currently supports `aarch64-apple-darwin` (Mach-O + `MAP_JIT`), `x86_64-unknown-linux-gnu` (ELF64), and `aarch64-unknown-linux-gnu` (ELF64). WebAssembly (`wasm32`), Windows, and other triples use the LLVM backend.
-- **Pure-Cinch `compiler/selfhost/` scope vs. full compiler:** `compiler/selfhost/` currently compiles the core imperative/functional subset needed to self-host and run standalone programs (ADTs, records, tuples, lists, `case`, `let`, `if`, lambdas/closures, self-TCO, scalar/bitwise prims, `ByteBuf`/POSIX/SHA-256/pthread runtime, `RAGreedy`, Mach-O linker). Full dependent/refinement types, typeclasses, algebraic effects, `bv_decide`/SMT, `machine`/`refines`, staging/macros, and `.cpk` interfaces are not yet ported from `tools/cinch-stage4/` and `compiler/cinch/` into `compiler/selfhost/`.
+- **Pure-Cinch `compiler/selfhost/` scope vs. full compiler:** `compiler/selfhost/` is a 17-module multi-core (`par-for` pthreads) self-hosting native compiler supporting both macOS ARM64 (Mach-O + hardware `CC_SHA256`) and Linux x86-64 (static zero-libc ELF64) with LLVM `RAGreedy`, HM/dependent/refinement checking (`types.cinch`), typeclass coherence/fundeps/associated types/`Represent` (`classes.cinch`), effect-row & handler checking (`effects.cinch`), Maranget match exhaustiveness/redundancy (`match.cinch`), rewrite rules & DCE (`rewrite.cinch`), `#[fip]`/`#[alloc]`/totality/`bv_decide`/uncapped `machine` BFS verification (`verify.cinch`), and `CINCHPK1` `.cpk` interface emission (`cpk.cinch`). Staging/macros and full 38-target LLVM codegen remain in `compiler/cinch/` and `seed/`.
 
 ---
 
@@ -59,7 +59,9 @@ Every optimization and lowering pass in the full compiler respects an explicit `
 
 - **When to use it:** Shipped production binaries, compute kernels needing SIMD/auto-vectorization, PGO-tuned tools (such as the full LLVM bootstrap compiler itself), static C/C++ `.a` linking, and WebAssembly or non-ARM64/x86-64 targets.
 - **Tradeoff:** Compile-and-link latency is dominated by LLVM IR parsing, middle-end/backend optimization, and system linking/signing — typically 10×–100× slower than Direct Native mode on small-to-medium edits.
-- **Future bridge (binary IR → resident LLVM daemon):** To cut LLVM's text-parsing and process-startup tax for release builds without baking `libLLVM` into the `cinch` binary, a resident `cinch-llvm-daemon` can consume the binary `IrSlab` opcode stream directly over shared memory via `LLVM::IRBuilder` + `lld` in-process while preserving deterministic release output.
+- **Resident daemons (`cinch --serve` & `cinch-llvm-daemon`):**
+  - `cinch --serve [--socket <path>]` (and `cinch stage4 serve` / Stage 3 `--serve-object`) keeps the checked base library and decoded `.cpk` interfaces hot in RAM inside one persistent Unix-socket process, avoiding per-module startup and `.cpk` re-decoding across multi-module builds and repeated `cinch check` calls (transparently enabled via `CINCH_SERVE_SOCK`, with automatic local fallback).
+  - [`tools/cinch-llvm-daemon/`](../tools/cinch-llvm-daemon/) streams compact binary `IRSLAB1` directly from `IrSlab` over a Unix socket into a resident LLVM backend (`cinch-stage4 build --opt-level 2|3` / `--release`) with content-addressed in-RAM caching, piped zero-disk-`.ll` lowering, and an optional native C++ `libLLVM`+`lld` backend (`cpp/llvm_daemon.cpp`) without linking `libLLVM` into the `cinch` binary.
 
 ---
 

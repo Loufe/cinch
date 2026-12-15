@@ -174,6 +174,8 @@ fn run_build_subcommand(args: &[String]) {
     let t0 = Instant::now();
     let mut out_path: Option<PathBuf> = None;
     let mut target_opt: Option<String> = None;
+    let mut opt_level: u8 = 0;
+    let mut llvm_daemon_sock: Option<PathBuf> = None;
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut native_objs: Vec<PathBuf> = Vec::new();
     let mut i = 2usize;
@@ -183,6 +185,18 @@ fn run_build_subcommand(args: &[String]) {
             i += 2;
         } else if args[i] == "--target" && i + 1 < args.len() {
             target_opt = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--opt-level" && i + 1 < args.len() {
+            opt_level = args[i + 1].parse::<u8>().unwrap_or(0);
+            i += 2;
+        } else if args[i] == "--release" || args[i] == "-O2" {
+            opt_level = 2;
+            i += 1;
+        } else if args[i] == "-O3" {
+            opt_level = 3;
+            i += 1;
+        } else if args[i] == "--llvm-daemon-sock" && i + 1 < args.len() {
+            llvm_daemon_sock = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else if args[i] == "--native-object" && i + 1 < args.len() {
             native_objs.push(PathBuf::from(&args[i + 1]));
@@ -196,7 +210,7 @@ fn run_build_subcommand(args: &[String]) {
     }
     if inputs.is_empty() {
         eprintln!(
-            "usage: cinch-stage4 build <file.cinch | dir>... [-o <out_exe>] [--native-object <lib.a|.o|.dylib>]"
+            "usage: cinch-stage4 build <file.cinch | dir>... [-o <out_exe>] [--opt-level 0|1|2|3|--release] [--native-object <lib.a|.o|.dylib>]"
         );
         std::process::exit(2);
     }
@@ -225,6 +239,49 @@ fn run_build_subcommand(args: &[String]) {
     let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
     let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
+
+    // Release path (`--opt-level 2|3` / `--release`): stream compact binary `IRSLAB1`
+    // directly into `cinch-llvm-daemon` (or piped zero-disk-`.ll` clang fallback).
+    if opt_level >= 2 {
+        let entry_idx = ir
+            .fns
+            .iter()
+            .rposition(|f| f.name_hash == main_h)
+            .unwrap_or_else(|| {
+                eprintln!("missing `main` entrypoint");
+                std::process::exit(1);
+            }) as u32;
+        let (exe_bytes, used_daemon) = cinch_stage4::daemon_bridge::compile_ir_slab_release(
+            &ir,
+            entry_idx,
+            opt_level,
+            llvm_daemon_sock.as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("cinch-stage4 build -O{opt_level} (IRSLAB1): {e}");
+            std::process::exit(1);
+        });
+        std::fs::write(&out_path, &exe_bytes).unwrap_or_else(|e| {
+            eprintln!("write {}: {e}", out_path.display());
+            std::process::exit(1);
+        });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755));
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mode = if used_daemon { "cinch-llvm-daemon" } else { "piped-llvm-fallback" };
+        println!(
+            "built {} [IRSLAB1 -O{opt_level} via {mode}] ({} mods, {} fns, {} B) in {:.2} ms",
+            out_path.display(),
+            mod_paths.len(),
+            ir.fns.len(),
+            exe_bytes.len(),
+            ms
+        );
+        return;
+    }
 
     let want_linux_x86_64 = match target_opt.as_deref() {
         Some("linux-x86_64") | Some("x86_64-unknown-linux-gnu") | Some("x86_64-linux") => true,
@@ -446,6 +503,34 @@ fn run_run_subcommand(args: &[String]) {
     }
 }
 
+fn run_serve_subcommand(args: &[String]) {
+    let mut sock = cinch_stage4::daemon_bridge::default_frontend_socket_path();
+    let mut prelude_dir: Option<PathBuf> = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        if args[i] == "--socket" && i + 1 < args.len() {
+            sock = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else if args[i] == "--prelude" && i + 1 < args.len() {
+            prelude_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if prelude_dir.is_none() {
+        let default_prelude = PathBuf::from("seed/prelude");
+        if default_prelude.is_dir() {
+            prelude_dir = Some(default_prelude);
+        }
+    }
+    eprintln!("cinch-stage4 serve: listening on {}", sock.display());
+    if let Err(e) = cinch_stage4::daemon_bridge::run_stage4_frontend_daemon(prelude_dir.as_deref(), &sock) {
+        eprintln!("cinch-stage4 serve: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let t_total = Instant::now();
     init_stage4_threads();
@@ -457,6 +542,10 @@ fn main() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("run") {
         run_run_subcommand(&args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("serve") {
+        run_serve_subcommand(&args);
         return;
     }
     let prelude_dir = args

@@ -5,6 +5,7 @@ pub mod check;
 pub mod classes;
 pub mod core_slab;
 pub mod cpu_lex;
+pub mod daemon_bridge;
 pub mod effects;
 pub mod elf_link;
 pub mod ffi;
@@ -1255,6 +1256,111 @@ main = if fast-add 20 22 == 42 && count-down 10 == 0 && color-code Blue == 3 the
             );
         }
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn stage4_irslab1_llvm_daemon_o2_compile_and_exec() {
+        let src = "\
+double : Int -> Int
+double x = x + x
+
+fib : Int -> Int
+fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
+
+main : Int
+main = fib 10 + double 12
+";
+        let s = slab::ingest_memory_modules(&[("main", src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        assert_eq!(a.error_count, 0);
+        let (_h, c) = check::check_and_lower_all(&s, &t, &a);
+        let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        let main_h = parser::fnv1a(b"main");
+        let entry_idx = ir
+            .fns
+            .iter()
+            .position(|f| f.name_hash == main_h)
+            .expect("main fn in IrSlab") as u32;
+
+        let sock = std::env::temp_dir().join(format!(
+            "cinch-stage4-llvm-daemon-test-{}.sock",
+            std::process::id()
+        ));
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = cinch_llvm_daemon::daemon::run_daemon(&sock_srv);
+        });
+        for _ in 0..80 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // First call: daemon cache miss -> IRSLAB1 -> LLVM -O2 executable
+        let (exe1, used1) =
+            daemon_bridge::compile_ir_slab_release(&ir, entry_idx, 2, Some(&sock))
+                .expect("IRSLAB1 -O2 compile via daemon");
+        assert!(used1, "expected live cinch-llvm-daemon hit");
+        // Second call: daemon in-RAM content-addressed cache hit!
+        let (exe2, used2) =
+            daemon_bridge::compile_ir_slab_release(&ir, entry_idx, 2, Some(&sock))
+                .expect("IRSLAB1 -O2 cached compile via daemon");
+        assert!(used2);
+        assert_eq!(exe1, exe2);
+
+        let ping = cinch_llvm_daemon::daemon::ping_daemon(&sock).expect("ping llvm daemon");
+        assert!(ping.contains("cached=1"), "unexpected ping: {ping}");
+        cinch_llvm_daemon::daemon::shutdown_daemon(&sock).expect("shutdown llvm daemon");
+        let _ = srv.join();
+
+        let bin = std::env::temp_dir().join(format!("cinch-stage4-irslab1-o2-{}", std::process::id()));
+        std::fs::write(&bin, &exe1).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755));
+        }
+        let st = std::process::Command::new(&bin).status().expect("exec IRSLAB1 -O2 binary");
+        let _ = std::fs::remove_file(&bin);
+        // fib 10 (55) + double 12 (24) = 79
+        assert_eq!(st.code(), Some(79));
+    }
+
+    #[test]
+    fn stage4_resident_frontend_serve_daemon_ping_check_shutdown() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cinch-stage4-serve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let src_file = tmp_dir.join("hello.cinch");
+        std::fs::write(&src_file, "add : Int -> Int -> Int\nadd a b = a + b\nmain : Int\nmain = add 20 22\n").unwrap();
+        let sock = tmp_dir.join("serve.sock");
+        let sock_srv = sock.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = daemon_bridge::run_stage4_frontend_daemon(None, &sock_srv);
+        });
+        for _ in 0..80 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let p1 = daemon_bridge::ping_frontend_daemon(&sock).expect("ping frontend daemon");
+        assert!(p1.contains("cached=0"), "unexpected ping: {p1}");
+
+        let c1 = daemon_bridge::check_file_via_frontend_daemon(&sock, &src_file).expect("first check");
+        assert!(c1.starts_with("ok ") && !c1.contains("cache_hit"), "unexpected c1: {c1}");
+
+        let c2 = daemon_bridge::check_file_via_frontend_daemon(&sock, &src_file).expect("cached check");
+        assert!(c2.contains("cache_hit"), "expected RAM cache_hit, got: {c2}");
+
+        daemon_bridge::shutdown_frontend_daemon(&sock).expect("shutdown frontend daemon");
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

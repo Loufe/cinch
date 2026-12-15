@@ -76,6 +76,7 @@ pub mod rc;
 pub mod runtime_abi;
 pub mod sct;
 pub mod sarif;
+pub mod serve_daemon;
 pub mod repl;
 #[cfg(not(target_os = "wasi"))]
 pub mod repl_tui;
