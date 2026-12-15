@@ -36,6 +36,7 @@ in
     pkgs.clang
     pkgs.llvm
     pkgs.llvmPackages.bintools
+    pkgs.llvmPackages_20.lld
     pkgs.tree-sitter
     pkgs.prek
     pkgs.vulkan-headers
@@ -48,6 +49,8 @@ in
     tooling.cinch-malleable
     tooling.cinch-unicode-tools
     tooling.cinch-base32-bench
+    tooling.cinch-llvm-daemon
+    tooling.cinch-llvm-daemon-native
     # Virtualization and cross-target VM testing (QEMU full-system + ISO/TPM/image tools)
     pkgs.qemu
     pkgs.jq
@@ -75,6 +78,8 @@ in
   env.CINCH_SHARD_IR_BIN = "${tooling.cinch-bootstrap-tools}/bin/cinch-shard-ir";
   env.CINCH_STAGE_TARGETS_BIN = "${tooling.cinch-bootstrap-tools}/bin/cinch-stage-targets";
   env.CINCH_MALLEABLE_BIN = "${tooling.cinch-malleable}/bin/cinch-malleable";
+  env.CINCH_LLVM_DAEMON_BIN = "${tooling.cinch-llvm-daemon}/bin/cinch-llvm-daemon";
+  env.CINCH_LLVM_DAEMON_NATIVE_BIN = "${tooling.cinch-llvm-daemon-native}/bin/cinch-llvm-daemon-native";
   env.CINCH_MALLEABLE_ROOT = config.env.DEVENV_ROOT;
   env.CINCH_ROOT = config.env.DEVENV_ROOT;
   # npm lets inherited environment settings override the project .npmrc.

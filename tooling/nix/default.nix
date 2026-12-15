@@ -150,6 +150,59 @@ let
   cinch-unicode-tools = stdTool "cinch-unicode-tools" [];
   cinch-base32-bench = stdTool "cinch-base32-bench" [];
 
+  # Pure-std Rust `cinch-llvm-daemon` frontend/socket orchestrator (zero external crates).
+  cinch-llvm-daemon = pkgs.stdenv.mkDerivation {
+    pname = "cinch-llvm-daemon";
+    version = "0.1.0";
+    src = select [ (crateSources "cinch-llvm-daemon") ];
+    nativeBuildInputs = [ pkgs.cargo pkgs.rustc ];
+    dontConfigure = true;
+    buildPhase = ''
+      export HOME=$TMPDIR/home; mkdir -p "$HOME"
+      cargo build --release --offline \
+        --manifest-path tools/cinch-llvm-daemon/Cargo.toml \
+        --target-dir "$TMPDIR/target" -j "$NIX_BUILD_CORES"
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      cp "$TMPDIR/target/release/cinch-llvm-daemon" "$out/bin/"
+    '';
+  };
+
+  # Native C++ `libLLVM` (`IRSLAB1` -> `llvm::IRBuilder` -> `PassBuilder` -> `TargetMachine`)
+  # resident daemon & one-shot `.o` emitter built strictly against Nix `llvmPackages.libllvm` + `lld`.
+  cinch-llvm-daemon-native = pkgs.stdenv.mkDerivation {
+    pname = "cinch-llvm-daemon-native";
+    version = "0.1.0";
+    src = select [ (src + "/tools/cinch-llvm-daemon/cpp") ];
+    nativeBuildInputs = [ llvmPackages.clang llvmPackages.libllvm.dev ];
+    buildInputs = [
+      llvmPackages.libllvm.lib
+      llvmPackages.lld
+      pkgs.zlib
+      pkgs.zstd
+      pkgs.libxml2
+    ] ++ lib.optionals pkgs.stdenv.isLinux [
+      pkgs.ncurses
+    ];
+    dontConfigure = true;
+    buildPhase = ''
+      LLVM_CFG="${llvmPackages.libllvm.dev}/bin/llvm-config"
+      LLVM_LIBS="$("$LLVM_CFG" --link-shared --libs 2>/dev/null || "$LLVM_CFG" --libs core passes native target)"
+      ${llvmPackages.clang}/bin/clang++ -std=c++17 -O2 \
+        tools/cinch-llvm-daemon/cpp/llvm_daemon.cpp \
+        $("$LLVM_CFG" --cxxflags --ldflags) \
+        $LLVM_LIBS \
+        $("$LLVM_CFG" --system-libs) \
+        -Wl,-rpath,${llvmPackages.libllvm.lib}/lib \
+        -o cinch-llvm-daemon-native
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      cp cinch-llvm-daemon-native $out/bin/cinch-llvm-daemon-native
+    '';
+  };
+
   # One release build of a pinned revision's compiler. Nothing from the
   # current tree enters it.
   #
@@ -313,5 +366,6 @@ let
 in
 {
   inherit cinch-bootstrap-tools cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable
-    cinch-unicode-tools cinch-base32-bench stdTool seed-compiler provider-compiler pins ladder;
+    cinch-unicode-tools cinch-base32-bench cinch-llvm-daemon cinch-llvm-daemon-native
+    stdTool seed-compiler provider-compiler pins ladder;
 }

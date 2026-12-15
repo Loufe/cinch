@@ -111,6 +111,8 @@
           cinch-malleable = ladder.cinch-malleable;
           cinch-unicode-tools = ladder.cinch-unicode-tools;
           cinch-base32-bench = ladder.cinch-base32-bench;
+          cinch-llvm-daemon = ladder.cinch-llvm-daemon;
+          cinch-llvm-daemon-native = ladder.cinch-llvm-daemon-native;
           cinch-seed = ladder.seed-compiler;
           cinch-provider = ladder.provider-compiler;
           cinch-pins = ladder.pins;
@@ -154,7 +156,10 @@
         });
 
       devShells = each (pkgs:
-        let gfx = mkGfxTools pkgs; in
+        let
+          gfx = mkGfxTools pkgs;
+          ladder = import ./tooling/nix { inherit pkgs; src = ./.; };
+        in
         {
           default = pkgs.mkShell {
             packages = [
@@ -163,6 +168,9 @@
               pkgs.clang
               pkgs.llvm
               pkgs.llvmPackages.bintools
+              pkgs.llvmPackages_20.lld
+              ladder.cinch-llvm-daemon
+              ladder.cinch-llvm-daemon-native
               pkgs.vulkan-headers
               pkgs.vulkan-loader
               pkgs.qemu
@@ -188,6 +196,8 @@
             CINCH_VK_XML = gfx.vkXml;
             CINCH_GL_HEADER = gfx.glHeader;
             CINCH_CLANG = "${pkgs.clang}/bin/clang";
+            CINCH_LLVM_DAEMON_BIN = "${ladder.cinch-llvm-daemon}/bin/cinch-llvm-daemon";
+            CINCH_LLVM_DAEMON_NATIVE_BIN = "${ladder.cinch-llvm-daemon-native}/bin/cinch-llvm-daemon-native";
             CINCH_QEMU_SHARE = "${pkgs.qemu}/share/qemu";
             shellHook = ''
               echo "cinch devShell: cinch-gfx-gen, qemu $(qemu-system-x86_64 --version | head -n1 | awk '{print $4}'), tooling/vm/cinch-vm.sh ready"
