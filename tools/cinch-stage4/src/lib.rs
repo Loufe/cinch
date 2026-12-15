@@ -1,8 +1,10 @@
+pub mod aarch64;
 pub mod ast_slab;
 pub mod check;
 pub mod core_slab;
 pub mod cpu_lex;
 pub mod ir_slab;
+pub mod macho_link;
 pub mod metal_gpu;
 pub mod parser;
 pub mod slab;

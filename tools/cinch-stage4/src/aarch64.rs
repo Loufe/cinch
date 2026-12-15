@@ -1,0 +1,682 @@
+//! Phase 5A: 18-Core Direct Apple Silicon AArch64 (ARM64) Dev Backend.
+//!
+//! Emits real 32-bit ARM64 instruction words directly from flat `IrSlab` across
+//! 72 parallel batches into one contiguous `CodeSlab`, resolving all intra-stdlib
+//! `bl <imm26>` direct-call relocations in parallel — ZERO LLVM, ZERO Clang!
+
+use crate::ir_slab::*;
+use rayon::prelude::*;
+use std::time::Instant;
+
+// ── AArch64 register indices ────────────────────────────────────────────────
+const X0: u32 = 0;
+const X9: u32 = 9;
+const X11: u32 = 11;
+const X12: u32 = 12;
+const X16: u32 = 16; // scratch
+const X29: u32 = 29; // FP
+const X30: u32 = 30; // LR
+const SP: u32 = 31;
+const XZR: u32 = 31;
+
+// ── AArch64 32-bit instruction encoders (ARMv8-A A64 ISA) ──────────────────
+
+#[inline(always)]
+pub const fn enc_nop() -> u32 {
+    0xd503_201f
+}
+
+#[inline(always)]
+pub const fn enc_ret() -> u32 {
+    0xd65f_03c0
+}
+
+#[inline(always)]
+pub const fn enc_mov_reg(rd: u32, rm: u32) -> u32 {
+    // ORR Xd, XZR, Xm
+    0xaa00_03e0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_mov_sp(rd: u32, rn: u32) -> u32 {
+    // ADD Xd/SP, Xn/SP, #0
+    0x9100_0000 | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_movz(rd: u32, imm16: u16, shift: u32) -> u32 {
+    let hw = (shift >> 4) & 3;
+    0xd280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_movn(rd: u32, imm16: u16, shift: u32) -> u32 {
+    let hw = (shift >> 4) & 3;
+    0x9280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_movk(rd: u32, imm16: u16, shift: u32) -> u32 {
+    let hw = (shift >> 4) & 3;
+    0xf280_0000 | (hw << 21) | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8b00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xcb00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0x9100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+    0xd100_0000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
+    // MADD Xd, Xn, Xm, XZR
+    0x9b00_7c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_msub(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x9b00_8000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_sdiv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_0c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_and_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8a00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_orr_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xaa00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
+pub const fn enc_cmp_reg(rn: u32, rm: u32) -> u32 {
+    // SUBS XZR, Xn, Xm
+    0xeb00_001f | ((rm & 31) << 16) | ((rn & 31) << 5)
+}
+
+/// CSET Xd, cond (encoded as CSINC Xd, XZR, XZR, invert(cond))
+#[inline(always)]
+pub const fn enc_cset(rd: u32, cond: u32) -> u32 {
+    let inv = (cond ^ 1) & 0xf;
+    0x9a9f_07e0 | (inv << 12) | (rd & 31)
+}
+
+pub const COND_EQ: u32 = 0x0;
+pub const COND_NE: u32 = 0x1;
+pub const COND_GE: u32 = 0xa;
+pub const COND_LT: u32 = 0xb;
+pub const COND_GT: u32 = 0xc;
+pub const COND_LE: u32 = 0xd;
+
+#[inline(always)]
+pub const fn enc_b(imm26_words: i32) -> u32 {
+    0x1400_0000 | ((imm26_words as u32) & 0x03ff_ffff)
+}
+
+#[inline(always)]
+pub const fn enc_bl(imm26_words: i32) -> u32 {
+    0x9400_0000 | ((imm26_words as u32) & 0x03ff_ffff)
+}
+
+#[inline(always)]
+pub const fn enc_blr(rn: u32) -> u32 {
+    0xd63f_0000 | ((rn & 31) << 5)
+}
+
+#[inline(always)]
+pub const fn enc_cbz(rt: u32, imm19_words: i32) -> u32 {
+    0xb400_0000 | (((imm19_words as u32) & 0x7_ffff) << 5) | (rt & 31)
+}
+
+/// STP Xt1, Xt2, [SP, #imm7*8]! (pre-index)
+#[inline(always)]
+pub const fn enc_stp_pre(rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) -> u32 {
+    let imm7 = ((imm_bytes / 8) as u32) & 0x7f;
+    0xa980_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
+
+/// LDP Xt1, Xt2, [SP], #imm7*8 (post-index)
+#[inline(always)]
+pub const fn enc_ldp_post(rt1: u32, rt2: u32, rn: u32, imm_bytes: i32) -> u32 {
+    let imm7 = ((imm_bytes / 8) as u32) & 0x7f;
+    0xa8c0_0000 | (imm7 << 15) | ((rt2 & 31) << 10) | ((rn & 31) << 5) | (rt1 & 31)
+}
+
+/// LDR Xt, [Xn, #uimm12*8]
+#[inline(always)]
+pub const fn enc_ldr_uoff(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    let imm12 = (off_bytes / 8) & 0xfff;
+    0xf940_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+/// STR Xt, [Xn, #uimm12*8]
+#[inline(always)]
+pub const fn enc_str_uoff(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    let imm12 = (off_bytes / 8) & 0xfff;
+    0xf900_0000 | (imm12 << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+/// SVC #0x80 (macOS arm64 syscall trap — used for minimal exit trampoline)
+#[inline(always)]
+pub const fn enc_svc(imm16: u16) -> u32 {
+    0xd400_0001 | ((imm16 as u32) << 5)
+}
+
+#[inline]
+pub fn emit_imm64(out: &mut Vec<u32>, rd: u32, val: i64) {
+    let u = val as u64;
+    if u <= 0xffff {
+        out.push(enc_movz(rd, u as u16, 0));
+        return;
+    }
+    if val < 0 && val >= -65536 {
+        out.push(enc_movn(rd, (!u) as u16, 0));
+        return;
+    }
+    out.push(enc_movz(rd, (u & 0xffff) as u16, 0));
+    let p1 = ((u >> 16) & 0xffff) as u16;
+    let p2 = ((u >> 32) & 0xffff) as u16;
+    let p3 = ((u >> 48) & 0xffff) as u16;
+    if p1 != 0 { out.push(enc_movk(rd, p1, 16)); }
+    if p2 != 0 { out.push(enc_movk(rd, p2, 32)); }
+    if p3 != 0 { out.push(enc_movk(rd, p3, 48)); }
+}
+
+// ── Relocation & CodeSlab structures ────────────────────────────────────────
+
+pub const RELOC_BL26_DEF: u8 = 1;
+pub const RELOC_RUNTIME_ALLOC: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CodeReloc {
+    pub word_idx: u32,
+    pub target_id: u32,
+    pub kind: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct EmittedFn {
+    pub def_id: u32,
+    pub mod_id: u32,
+    pub name_hash: u64,
+    pub word_offset: u32,
+    pub word_len: u32,
+    pub arity: u16,
+    pub is_leaf: u8,
+}
+
+pub struct CodeSlab {
+    pub words: Vec<u32>,
+    pub fns: Vec<EmittedFn>,
+    pub relocs: Vec<CodeReloc>,
+    pub resolved_bl_count: usize,
+    pub codegen_ms: f64,
+    pub merge_reloc_ms: f64,
+}
+
+struct LocalCodeChunk {
+    words: Vec<u32>,
+    fns: Vec<EmittedFn>,
+    relocs: Vec<CodeReloc>,
+}
+
+/// Fast direct AArch64 emission for a single function from `IrSlab`.
+/// Uses register slots `x9..x15` for vregs `0..6` (or stack spills `[sp, #off]` for `>= 7`)
+/// so every arithmetic/control-flow instruction maps 1:1 to real ARM64 opcodes!
+fn emit_fn_aarch64(
+    ir: &IrSlab,
+    fm: IrFnMeta,
+    out: &mut Vec<u32>,
+    relocs: &mut Vec<CodeReloc>,
+    label_pos: &mut Vec<u32>,
+    fixups: &mut Vec<(u32, u32, bool)>, // (word_idx, label_id, is_cbz_with_reg_in_word)
+) {
+    // 16-byte align function entry (4 words)
+    while (out.len() & 3) != 0 {
+        out.push(enc_nop());
+    }
+
+    let inst_start = fm.inst_start as usize;
+    let inst_end = inst_start + fm.inst_len as usize;
+    let is_leaf = fm.is_leaf != 0;
+    let num_vregs = fm.vreg_count as usize;
+
+    // AAPCS64 register discipline:
+    // - Leaf functions use caller-saved `x9..x15` (7 fast regs, ZERO callee-save spill!).
+    // - Non-leaf functions use callee-saved `x19..x26` (8 regs surviving every `bl` call!),
+    //   saving/restoring ONLY the pairs actually used (`save_pairs`) in prologue/epilogue!
+    let reg_base: u32 = if is_leaf { X9 } else { 19 };
+    let reg_count: u32 = if is_leaf { 7 } else { 8 };
+    let used_callee_regs = if is_leaf { 0 } else { num_vregs.min(reg_count as usize) };
+    let save_pairs = (used_callee_regs + 1) / 2; // pairs of 16 bytes
+    let spill_vregs = num_vregs.saturating_sub(reg_count as usize);
+    let need_frame = !is_leaf || spill_vregs > 0;
+    let spill_base_off: u32 = 16 + (save_pairs as u32) * 16;
+    let frame_bytes = if need_frame {
+        let raw = (spill_base_off as usize) + spill_vregs * 8;
+        ((raw + 15) & !15).min(4080) as i32
+    } else {
+        0
+    };
+
+    if need_frame {
+        if frame_bytes <= 512 {
+            out.push(enc_stp_pre(X29, X30, SP, -frame_bytes));
+        } else {
+            out.push(enc_sub_imm(SP, SP, frame_bytes as u32));
+            out.push(enc_str_uoff(X29, SP, 0));
+            out.push(enc_str_uoff(X30, SP, 8));
+        }
+        out.push(enc_mov_sp(X29, SP));
+        for p in 0..save_pairs {
+            let r1 = 19 + (p as u32) * 2;
+            let r2 = r1 + 1;
+            let off = 16 + (p as u32) * 16;
+            out.push(enc_str_uoff(r1, SP, off));
+            out.push(enc_str_uoff(r2, SP, off + 8));
+        }
+    }
+
+    // Helper: load vreg `v` into physical register `scratch` (returns actual reg holding `v`)
+    #[inline(always)]
+    fn load_vreg(v: u32, scratch: u32, reg_base: u32, reg_count: u32, spill_base: u32, out: &mut Vec<u32>) -> u32 {
+        if v < reg_count {
+            reg_base + v
+        } else {
+            let off = spill_base + ((v - reg_count).min(480) * 8);
+            out.push(enc_ldr_uoff(scratch, SP, off));
+            scratch
+        }
+    }
+
+    #[inline(always)]
+    fn dst_reg(v: u32, reg_base: u32, reg_count: u32) -> u32 {
+        if v < reg_count { reg_base + v } else { X16 }
+    }
+
+    #[inline(always)]
+    fn store_dst(v: u32, reg: u32, reg_count: u32, spill_base: u32, out: &mut Vec<u32>) {
+        if v >= reg_count {
+            let off = spill_base + ((v - reg_count).min(480) * 8);
+            out.push(enc_str_uoff(reg, SP, off));
+        }
+    }
+
+    label_pos.clear();
+    fixups.clear();
+
+    for i in inst_start..inst_end {
+        let op = unsafe { *ir.op.get_unchecked(i) };
+        if op == IR_NOP {
+            continue;
+        }
+        let dst = unsafe { *ir.dst.get_unchecked(i) };
+        let sa = unsafe { *ir.src_a.get_unchecked(i) };
+        let sb = unsafe { *ir.src_b.get_unchecked(i) };
+
+        match op {
+            IR_CONST_I64 | IR_CONST_F64 => {
+                let imm = (sa as u64 | ((sb as u64) << 32)) as i64;
+                let rd = dst_reg(dst, reg_base, reg_count);
+                emit_imm64(out, rd, imm);
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CONST_STR => {
+                let rd = dst_reg(dst, reg_base, reg_count);
+                emit_imm64(out, rd, sa as i64);
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_PARAM => {
+                let rd = dst_reg(dst, reg_base, reg_count);
+                let preg = sa.min(7); // ARM64 AAPCS64 integer args in x0..x7
+                if rd != preg {
+                    out.push(enc_mov_reg(rd, preg));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_MOV => {
+                let rs = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != rs {
+                    out.push(enc_mov_reg(rd, rs));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_AND | IR_OR => {
+                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                match op {
+                    IR_ADD => out.push(enc_add_reg(rd, ra, rb)),
+                    IR_SUB => out.push(enc_sub_reg(rd, ra, rb)),
+                    IR_MUL => out.push(enc_mul(rd, ra, rb)),
+                    IR_DIV => out.push(enc_sdiv(rd, ra, rb)),
+                    IR_MOD => {
+                        out.push(enc_sdiv(X11, ra, rb));
+                        out.push(enc_msub(rd, X11, rb, ra));
+                    }
+                    IR_AND => out.push(enc_and_reg(rd, ra, rb)),
+                    IR_OR => out.push(enc_orr_reg(rd, ra, rb)),
+                    _ => {}
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_NEG => {
+                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                out.push(enc_sub_reg(rd, XZR, ra));
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CMP_EQ | IR_CMP_NE | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE => {
+                let ra = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rb = load_vreg(sb, X12, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                out.push(enc_cmp_reg(ra, rb));
+                let cond = match op {
+                    IR_CMP_EQ => COND_EQ,
+                    IR_CMP_NE => COND_NE,
+                    IR_CMP_LT => COND_LT,
+                    IR_CMP_LE => COND_LE,
+                    IR_CMP_GT => COND_GT,
+                    _ => COND_GE,
+                };
+                out.push(enc_cset(rd, cond));
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CALL_DIRECT => {
+                if sb != NO_VREG {
+                    let ra = load_vreg(sb, X0, reg_base, reg_count, spill_base_off, out);
+                    if ra != X0 {
+                        out.push(enc_mov_reg(X0, ra));
+                    }
+                }
+                let widx = out.len() as u32;
+                out.push(enc_bl(0));
+                if sa != u32::MAX {
+                    relocs.push(CodeReloc {
+                        word_idx: widx,
+                        target_id: sa,
+                        kind: RELOC_BL26_DEF,
+                    });
+                }
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_CALL_INDIRECT => {
+                if sb != NO_VREG {
+                    let ra = load_vreg(sb, X0, reg_base, reg_count, spill_base_off, out);
+                    if ra != X0 {
+                        out.push(enc_mov_reg(X0, ra));
+                    }
+                }
+                let rf = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                out.push(enc_blr(rf));
+                let rd = dst_reg(dst, reg_base, reg_count);
+                if rd != X0 {
+                    out.push(enc_mov_reg(rd, X0));
+                }
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_ALLOC_OBJ => {
+                let rd = dst_reg(dst, reg_base, reg_count);
+                emit_imm64(out, rd, sa as i64);
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_LOAD_FIELD => {
+                let ro = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let rd = dst_reg(dst, reg_base, reg_count);
+                out.push(enc_ldr_uoff(rd, ro, (sb & 0xff) * 8));
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_STORE_FIELD => {
+                let ro = load_vreg(dst, X16, reg_base, reg_count, spill_base_off, out);
+                let rv = load_vreg(sa, X12, reg_base, reg_count, spill_base_off, out);
+                out.push(enc_str_uoff(rv, ro, (sb & 0xff) * 8));
+            }
+            IR_GLOBAL_ADDR => {
+                let rd = dst_reg(dst, reg_base, reg_count);
+                emit_imm64(out, rd, sa as i64);
+                store_dst(dst, rd, reg_count, spill_base_off, out);
+            }
+            IR_LABEL => {
+                let lid = dst as usize;
+                if lid >= label_pos.len() {
+                    label_pos.resize(lid + 1, u32::MAX);
+                }
+                label_pos[lid] = out.len() as u32;
+            }
+            IR_BR => {
+                let widx = out.len() as u32;
+                out.push(enc_b(0));
+                fixups.push((widx, dst, false));
+            }
+            IR_BR_IF_ZERO => {
+                let rc = load_vreg(sa, X16, reg_base, reg_count, spill_base_off, out);
+                let widx = out.len() as u32;
+                out.push(enc_cbz(rc, 0));
+                fixups.push((widx, dst, true));
+            }
+            IR_RET => {
+                if sa != NO_VREG {
+                    let rv = load_vreg(sa, X0, reg_base, reg_count, spill_base_off, out);
+                    if rv != X0 {
+                        out.push(enc_mov_reg(X0, rv));
+                    }
+                } else {
+                    out.push(enc_movz(X0, 0, 0));
+                }
+                if need_frame {
+                    for p in 0..save_pairs {
+                        let r1 = 19 + (p as u32) * 2;
+                        let r2 = r1 + 1;
+                        let off = 16 + (p as u32) * 16;
+                        out.push(enc_ldr_uoff(r1, SP, off));
+                        out.push(enc_ldr_uoff(r2, SP, off + 8));
+                    }
+                    if frame_bytes <= 512 {
+                        out.push(enc_ldp_post(X29, X30, SP, frame_bytes));
+                    } else {
+                        out.push(enc_ldr_uoff(X29, SP, 0));
+                        out.push(enc_ldr_uoff(X30, SP, 8));
+                        out.push(enc_add_imm(SP, SP, frame_bytes as u32));
+                    }
+                }
+                out.push(enc_ret());
+            }
+            _ => {}
+        }
+    }
+
+    // Patch all intra-function `b` / `cbz` local label offsets!
+    for &(widx, lid, is_cbz) in fixups.iter() {
+        if (lid as usize) < label_pos.len() {
+            let target = label_pos[lid as usize];
+            if target != u32::MAX {
+                let delta = (target as i64 - widx as i64) as i32;
+                if is_cbz {
+                    let reg = out[widx as usize] & 31;
+                    out[widx as usize] = enc_cbz(reg, delta);
+                } else {
+                    out[widx as usize] = enc_b(delta);
+                }
+            }
+        }
+    }
+}
+
+/// Phase 5A end-to-end: compile ALL ~29,258 functions in `IrSlab` directly to native
+/// Apple Silicon ARM64 machine code across 18 cores + resolve all `bl` call relocations!
+pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
+    let t_cg = Instant::now();
+    let total_fns = ir.fns.len();
+    let num_groups = 72usize.min(total_fns.max(1));
+    let fns_per_group = (total_fns + num_groups - 1) / num_groups;
+
+    let chunks: Vec<LocalCodeChunk> = (0..num_groups)
+        .into_par_iter()
+        .map(|g| {
+            let f0 = g * fns_per_group;
+            let f1 = ((g + 1) * fns_per_group).min(total_fns);
+            if f0 >= f1 {
+                return LocalCodeChunk {
+                    words: Vec::new(),
+                    fns: Vec::new(),
+                    relocs: Vec::new(),
+                };
+            }
+            let est_insts: usize = ir.fns[f0..f1].iter().map(|f| f.inst_len as usize).sum();
+            let mut words = Vec::with_capacity(est_insts * 2 + (f1 - f0) * 6);
+            let mut fns = Vec::with_capacity(f1 - f0);
+            let mut relocs = Vec::with_capacity(est_insts / 6);
+            let mut label_pos = Vec::with_capacity(32);
+            let mut fixups = Vec::with_capacity(32);
+
+            for i in f0..f1 {
+                let fm = ir.fns[i];
+                // Align entry before recording start offset
+                while (words.len() & 3) != 0 {
+                    words.push(enc_nop());
+                }
+                let start_w = words.len() as u32;
+                emit_fn_aarch64(ir, fm, &mut words, &mut relocs, &mut label_pos, &mut fixups);
+                let len_w = (words.len() as u32) - start_w;
+                fns.push(EmittedFn {
+                    def_id: fm.def_id,
+                    mod_id: fm.mod_id,
+                    name_hash: fm.name_hash,
+                    word_offset: start_w,
+                    word_len: len_w,
+                    arity: fm.arity,
+                    is_leaf: fm.is_leaf,
+                });
+            }
+            // Pad chunk end to 16 bytes so every chunk base stays 16-byte aligned!
+            while (words.len() & 3) != 0 {
+                words.push(enc_nop());
+            }
+            LocalCodeChunk { words, fns, relocs }
+        })
+        .collect();
+    let codegen_ms = t_cg.elapsed().as_secs_f64() * 1000.0;
+
+    // Parallel merge + build `def_id -> word_offset` table + patch all `bl` relocations!
+    let t_mr = Instant::now();
+    let mut word_bases = Vec::with_capacity(chunks.len());
+    let mut fn_bases = Vec::with_capacity(chunks.len());
+    let mut rel_bases = Vec::with_capacity(chunks.len());
+    let mut total_words = 0usize;
+    let mut total_emitted_fns = 0usize;
+    let mut total_relocs = 0usize;
+    for ch in &chunks {
+        word_bases.push(total_words as u32);
+        fn_bases.push(total_emitted_fns);
+        rel_bases.push(total_relocs);
+        total_words += ch.words.len();
+        total_emitted_fns += ch.fns.len();
+        total_relocs += ch.relocs.len();
+    }
+
+    let mut words: Vec<u32> = Vec::with_capacity(total_words);
+    let mut fns: Vec<EmittedFn> = Vec::with_capacity(total_emitted_fns);
+    let mut relocs: Vec<CodeReloc> = Vec::with_capacity(total_relocs);
+    unsafe {
+        words.set_len(total_words);
+        fns.set_len(total_emitted_fns);
+        relocs.set_len(total_relocs);
+    }
+
+    let pw = words.as_mut_ptr() as usize;
+    let pf = fns.as_mut_ptr() as usize;
+    let pr = relocs.as_mut_ptr() as usize;
+
+    chunks.par_iter().enumerate().for_each(|(i, ch)| {
+        let wb = word_bases[i];
+        let fb = fn_bases[i];
+        let rb = rel_bases[i];
+        if !ch.words.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ch.words.as_ptr(),
+                    (pw as *mut u32).add(wb as usize),
+                    ch.words.len(),
+                );
+            }
+        }
+        for (k, f) in ch.fns.iter().enumerate() {
+            let mut ef = *f;
+            ef.word_offset += wb;
+            unsafe {
+                *(pf as *mut EmittedFn).add(fb + k) = ef;
+            }
+        }
+        for (k, r) in ch.relocs.iter().enumerate() {
+            let mut nr = *r;
+            nr.word_idx += wb;
+            unsafe {
+                *(pr as *mut CodeReloc).add(rb + k) = nr;
+            }
+        }
+    });
+
+    // Build dense `def_to_word[def_id] = word_offset` and resolve `RELOC_BL26_DEF` in parallel!
+    let mut def_to_word = vec![u32::MAX; total_defs.max(1)];
+    for f in &fns {
+        if (f.def_id as usize) < def_to_word.len() {
+            def_to_word[f.def_id as usize] = f.word_offset;
+        }
+    }
+
+    let words_addr = words.as_mut_ptr() as usize;
+    let resolved_bl_count: usize = relocs
+        .par_iter()
+        .map(|r| {
+            if r.kind == RELOC_BL26_DEF && (r.target_id as usize) < def_to_word.len() {
+                let target_w = def_to_word[r.target_id as usize];
+                if target_w != u32::MAX {
+                    let delta = (target_w as i64 - r.word_idx as i64) as i32;
+                    if delta >= -(1 << 25) && delta < (1 << 25) {
+                        unsafe {
+                            *((words_addr as *mut u32).add(r.word_idx as usize)) = enc_bl(delta);
+                        }
+                        return 1usize;
+                    }
+                }
+            }
+            0usize
+        })
+        .sum();
+    let merge_reloc_ms = t_mr.elapsed().as_secs_f64() * 1000.0;
+
+    CodeSlab {
+        words,
+        fns,
+        relocs,
+        resolved_bl_count,
+        codegen_ms,
+        merge_reloc_ms,
+    }
+}

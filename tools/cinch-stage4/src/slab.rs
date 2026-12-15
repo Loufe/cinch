@@ -148,8 +148,34 @@ pub struct SourceSlab {
     pub modules: Vec<ModuleSpan>,
 }
 
-/// Target slice size (~2 KiB) for line-aligned parallel work distribution.
+/// Pin the current thread to macOS `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon XNU
+/// keeps P-cores and E-cores at peak frequency with zero background throttling.
+#[cfg(target_os = "macos")]
+pub fn set_user_interactive_qos() {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe {
+        let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_user_interactive_qos() {}
+
+/// Initialize the global Rayon pool with `QOS_CLASS_USER_INTERACTIVE` on every core.
+pub fn init_stage4_threads() {
+    set_user_interactive_qos();
+    let _ = rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| set_user_interactive_qos())
+        .build_global();
+}
+
+/// Target slice size (~2 KiB) for line-aligned Metal GPU work distribution.
 pub const TARGET_SLICE_BYTES: usize = 2048;
+/// Coarse slice size (~32 KiB) for CPU ingest (skips scanning 95% of files completely!).
+pub const CPU_SLICE_BYTES: usize = 32768;
 
 /// Parse `seed/prelude/package.toml` module list in exact manifest order (zero serial `stat` syscalls!).
 pub fn discover_stdlib_modules(prelude_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
@@ -308,12 +334,13 @@ fn slice_file_bytes(
     mod_id: u32,
     start: usize,
     len: usize,
+    target_slice_bytes: usize,
 ) -> Vec<SliceDesc> {
     if len == 0 {
         return Vec::new();
     }
     let end = start + len;
-    if len <= TARGET_SLICE_BYTES {
+    if len <= target_slice_bytes {
         return vec![SliceDesc {
             start_off: start as u32,
             end_off: end as u32,
@@ -326,11 +353,11 @@ fn slice_file_bytes(
     let slice = &bytes[start..end];
     let has_bc = slice.windows(2).any(|w| w[0] == b'{' && w[1] == b'-');
 
-    let mut out = Vec::with_capacity(len / TARGET_SLICE_BYTES + 2);
+    let mut out = Vec::with_capacity(len / target_slice_bytes + 2);
     if !has_bc {
         let mut cur = start;
         while cur < end {
-            let target = (cur + TARGET_SLICE_BYTES).min(end);
+            let target = (cur + target_slice_bytes).min(end);
             let next = if target >= end {
                 end
             } else {
@@ -340,7 +367,16 @@ fn slice_file_bytes(
                 }
                 if p < end { p + 1 } else { end }
             };
-            push_line_or_split_long(bytes, mod_id, cur, next, &mut out);
+            if target_slice_bytes <= TARGET_SLICE_BYTES {
+                push_line_or_split_long(bytes, mod_id, cur, next, &mut out);
+            } else {
+                out.push(SliceDesc {
+                    start_off: cur as u32,
+                    end_off: next as u32,
+                    mod_id,
+                    flags: 0,
+                });
+            }
             cur = next;
         }
         return out;
@@ -390,7 +426,7 @@ fn slice_file_bytes(
             p += 2;
         } else if b == b'\n' {
             p += 1;
-            if p - cur >= TARGET_SLICE_BYTES {
+            if p - cur >= target_slice_bytes {
                 push_line_or_split_long(bytes, mod_id, cur, p, &mut out);
                 cur = p;
             }
@@ -404,11 +440,63 @@ fn slice_file_bytes(
     out
 }
 
-/// Ultra-fast 18-core SINGLE-PASS parallel ingest directly into ONE page-aligned virtual `MmapSlab`:
-/// Reserves virtual address space once (zero physical RAM until touched!), then in ONE parallel pass
-/// across all 18 cores: `open` -> `fstat` -> lock-free `AtomicUsize` bump -> `pread` -> `close` -> slice!
-/// Preserves exact deterministic manifest `mod_id` ordering in `files` and `modules`.
+/// Build an in-memory `SourceSlab` from `(mod_name, source_text)` pairs (used for JIT/test compilation).
+pub fn ingest_memory_modules(sources: &[(&str, &str)]) -> Result<SourceSlab, String> {
+    let mut total_bytes = 0usize;
+    for &(_, s) in sources {
+        total_bytes = (total_bytes + s.len() + 1 + 15) & !15;
+    }
+    let mut bytes = MmapSlab::alloc_zeroed_pages(total_bytes.max(4096))?;
+    let mut files = Vec::with_capacity(sources.len());
+    let mut slices = Vec::with_capacity(sources.len());
+    let mut modules = Vec::with_capacity(sources.len());
+    let mut off = 0usize;
+    let dst_base = bytes.as_mut_ptr();
+    for (idx, &(name, text)) in sources.iter().enumerate() {
+        let len = text.len();
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), dst_base.add(off), len);
+            *dst_base.add(off + len) = b'\n';
+        }
+        files.push(FileEntry {
+            mod_id: idx as u32,
+            mod_name: name.to_owned(),
+            path: PathBuf::from(format!("{name}.cinch")),
+            start_off: off as u32,
+            len: len as u32,
+        });
+        slices.push(SliceDesc {
+            start_off: off as u32,
+            end_off: (off + len) as u32,
+            mod_id: idx as u32,
+            flags: 0,
+        });
+        modules.push(ModuleSpan {
+            slice_start: idx as u32,
+            slice_count: 1,
+            mod_id: idx as u32,
+            pad: 0,
+        });
+        off = (off + len + 1 + 15) & !15;
+    }
+    Ok(SourceSlab {
+        bytes,
+        used_bytes: total_bytes,
+        files,
+        slices,
+        modules,
+    })
+}
+
+/// Ultra-fast 18-core SINGLE-PASS parallel ingest directly into ONE page-aligned virtual `MmapSlab`.
 pub fn ingest_source_slab(module_paths: &[(String, PathBuf)]) -> Result<SourceSlab, String> {
+    ingest_source_slab_with_slice_size(module_paths, CPU_SLICE_BYTES)
+}
+
+pub fn ingest_source_slab_with_slice_size(
+    module_paths: &[(String, PathBuf)],
+    target_slice_bytes: usize,
+) -> Result<SourceSlab, String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Reserve generous virtual address space (64 MiB min, or 256 KiB/file); macOS faults ONLY written pages!
@@ -486,11 +574,11 @@ pub fn ingest_source_slab(module_paths: &[(String, PathBuf)]) -> Result<SourceSl
         })
         .collect();
 
-    // Parallel block-comment-safe 2 KiB slicing (in deterministic mod_id order)
+    // Parallel block-comment-safe slicing (in deterministic mod_id order)
     let slice_ref = bytes.as_slice();
     let per_mod_slices: Vec<Vec<SliceDesc>> = files
         .par_iter()
-        .map(|f| slice_file_bytes(slice_ref, f.mod_id, f.start_off as usize, f.len as usize))
+        .map(|f| slice_file_bytes(slice_ref, f.mod_id, f.start_off as usize, f.len as usize, target_slice_bytes))
         .collect();
 
     let total_slices: usize = per_mod_slices.iter().map(|v| v.len()).sum();

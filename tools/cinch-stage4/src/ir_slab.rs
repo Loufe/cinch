@@ -463,7 +463,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
     )
 }
 
-/// 64-bit bitvector backward liveness + DCE + Perceus RC dup/drop analysis over one function slice!
+/// 64-bit bitvector CFG backward fixed-point liveness + sound DCE + Perceus RC analysis!
 /// Returns `(max_live_regs, rc_dups, rc_drops, dce_removed)`.
 #[inline]
 fn run_bitvector_dataflow_fn(
@@ -473,6 +473,7 @@ fn run_bitvector_dataflow_fn(
     src_a: &[u32],
     src_b: &[u32],
     live_after: &mut [u64],
+    has_branches: bool,
 ) -> (u8, u16, u16, u16) {
     let n = op.len();
     if n == 0 {
@@ -481,8 +482,15 @@ fn run_bitvector_dataflow_fn(
 
     // Track which vregs (0..63) hold heap-allocated RC pointers (`CT_PTR` / `CT_CLOSURE`).
     let mut ptr_mask: u64 = 0;
+    let mut max_label: usize = 0;
     for i in 0..n {
-        if op_defines_dst_vreg(op[i]) {
+        let o = op[i];
+        if o == IR_LABEL {
+            let l = dst[i] as usize;
+            if l >= max_label {
+                max_label = l + 1;
+            }
+        } else if op_defines_dst_vreg(o) {
             let d = dst[i];
             if d < 64 && (rep[i] == CT_PTR || rep[i] == CT_CLOSURE) {
                 ptr_mask |= 1u64 << d;
@@ -490,7 +498,87 @@ fn run_bitvector_dataflow_fn(
         }
     }
 
-    let mut live: u64 = 0;
+    // 1. CFG backward fixed-point liveness (1 pass for branchless fns, 2-4 passes for CFG fns!)
+    let mut label_live = [0u64; 64];
+    let mut label_live_overflow: Vec<u64> = if max_label > 64 {
+        vec![0u64; max_label]
+    } else {
+        Vec::new()
+    };
+    let max_iters = if has_branches { 6 } else { 1 };
+    for _iter in 0..max_iters {
+        let mut changed = false;
+        let mut live: u64 = 0;
+        for i in (0..n).rev() {
+            let o = op[i];
+            if o == IR_BR {
+                let l = dst[i] as usize;
+                live = if l < 64 {
+                    label_live[l]
+                } else if l < label_live_overflow.len() {
+                    label_live_overflow[l]
+                } else {
+                    0
+                };
+            } else if o == IR_BR_IF_ZERO {
+                let l = dst[i] as usize;
+                let tgt = if l < 64 {
+                    label_live[l]
+                } else if l < label_live_overflow.len() {
+                    label_live_overflow[l]
+                } else {
+                    0
+                };
+                live |= tgt;
+            }
+            live_after[i] = live;
+
+            if o == IR_LABEL {
+                let l = dst[i] as usize;
+                if l < 64 {
+                    if (label_live[l] | live) != label_live[l] {
+                        label_live[l] |= live;
+                        changed = true;
+                    }
+                } else if l < label_live_overflow.len() {
+                    if (label_live_overflow[l] | live) != label_live_overflow[l] {
+                        label_live_overflow[l] |= live;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
+            if op_defines_dst_vreg(o) {
+                let d = dst[i];
+                if d < 64 {
+                    live &= !(1u64 << d);
+                }
+            }
+            if op_uses_src_a_vreg(o) {
+                let a = src_a[i];
+                if a < 64 {
+                    live |= 1u64 << a;
+                }
+            }
+            if op_uses_src_b_vreg(o) {
+                let b = src_b[i];
+                if b < 64 {
+                    live |= 1u64 << b;
+                }
+            }
+            if o == IR_STORE_FIELD {
+                let d = dst[i];
+                if d < 64 {
+                    live |= 1u64 << d;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Final sound DCE + Perceus RC dup/drop placement + max_live_regs using converged `live_after`!
     let mut max_live: u8 = 0;
     let mut rc_dups: u16 = 0;
     let mut rc_drops: u16 = 0;
@@ -498,13 +586,12 @@ fn run_bitvector_dataflow_fn(
 
     for i in (0..n).rev() {
         let o = op[i];
-        live_after[i] = live;
+        let live = live_after[i];
         let pop = live.count_ones() as u8;
         if pop > max_live {
             max_live = pop;
         }
 
-        // 1. Dead-code elimination for unused pure defs (within 0..63 tracked bitvector)
         if op_defines_dst_vreg(o) {
             let d = dst[i];
             if d < 64 {
@@ -515,15 +602,12 @@ fn run_bitvector_dataflow_fn(
                         dce_removed = dce_removed.saturating_add(1);
                         continue;
                     } else if (ptr_mask & bit) != 0 {
-                        // Allocated/returned heap pointer is immediately dead -> Perceus drop!
                         rc_drops = rc_drops.saturating_add(1);
                     }
                 }
-                live &= !bit;
             }
         }
 
-        // 2. Uses + Perceus RC dup check on consumed heap pointers that remain live!
         if op_uses_src_a_vreg(o) {
             let a = src_a[i];
             if a < 64 {
@@ -534,7 +618,6 @@ fn run_bitvector_dataflow_fn(
                 {
                     rc_dups = rc_dups.saturating_add(1);
                 }
-                live |= bit;
             }
         }
         if op_uses_src_b_vreg(o) {
@@ -547,13 +630,6 @@ fn run_bitvector_dataflow_fn(
                 {
                     rc_dups = rc_dups.saturating_add(1);
                 }
-                live |= bit;
-            }
-        }
-        if o == IR_STORE_FIELD {
-            let d = dst[i];
-            if d < 64 {
-                live |= 1u64 << d;
             }
         }
     }
@@ -645,6 +721,7 @@ pub fn lower_and_analyze_ir(core: &CoreSlab) -> IrSlab {
                 &ch.src_a[s..e],
                 &ch.src_b[s..e],
                 &mut ch.live_after[s..e],
+                fm.has_branches != 0,
             );
             fm.max_live_regs = max_live;
             fm.rc_dups = dups;
