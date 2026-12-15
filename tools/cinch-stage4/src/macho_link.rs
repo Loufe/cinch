@@ -1013,8 +1013,23 @@ pub fn build_standalone_macho_arm64(
     entry_fn_word_offset: u32,
     ident: &str,
 ) -> (MachoImage, MachoEmitStats) {
+    build_standalone_macho_arm64_with_dylibs(code, rodata, entry_fn_word_offset, ident, &[])
+}
+
+pub fn build_standalone_macho_arm64_with_dylibs(
+    code: &CodeSlab,
+    rodata: &[u8],
+    entry_fn_word_offset: u32,
+    ident: &str,
+    extra_dylibs: &[String],
+) -> (MachoImage, MachoEmitStats) {
     let t0 = Instant::now();
     let mut imports = DynamicImportTable::with_default_libc();
+    for dylib in extra_dylibs {
+        if !imports.libs.iter().any(|l| l == dylib) {
+            imports.libs.push(dylib.clone());
+        }
+    }
     imports.rodata = rodata.to_vec();
     let exit_sym = imports.add_import("exit", 1);
     let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports);
@@ -1560,6 +1575,63 @@ pub fn write_macho_image(img: &MachoImage, mut stats: MachoEmitStats, out_path: 
         .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), out_path.display()))?;
     stats.write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
     Ok(stats)
+}
+
+/// Incremental APFS `clonefile(2)` writer for `MachoImage`:
+/// - If `out_path` already matches `img` byte-for-byte, skips writing completely.
+/// - If `out_path` exists on macOS with identical length, performs an APFS `clonefile(2)`
+///   copy-on-write clone to a fresh inode (avoiding macOS stale code-signature caches)
+///   and overwrites ONLY the dirty 4 KiB pages before atomic `rename`.
+/// - Otherwise falls back to fresh atomic `write_macho_image`.
+pub fn write_macho_image_incremental(
+    img: &MachoImage,
+    mut stats: MachoEmitStats,
+    out_path: &Path,
+) -> Result<(MachoEmitStats, usize, bool), String> {
+    let t_w = Instant::now();
+    let new_bytes = img.as_slice();
+    if let Ok(prev_bytes) = fs::read(out_path) {
+        if prev_bytes == new_bytes {
+            stats.write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
+            return Ok((stats, 0, true));
+        }
+        #[cfg(target_os = "macos")]
+        if prev_bytes.len() == new_bytes.len() {
+            let tmp_path = out_path.with_extension("stage4.clone.tmp");
+            let _ = fs::remove_file(&tmp_path);
+            let c_src = CString::new(out_path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            let c_dst = CString::new(tmp_path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+            if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+                use std::io::{Seek, SeekFrom};
+                let mut dirty_pages = 0usize;
+                if let Ok(mut f) = OpenOptions::new().write(true).open(&tmp_path) {
+                    let mut off = 0usize;
+                    let mut ok = true;
+                    while off < new_bytes.len() {
+                        let end = (off + CS_PAGE_SIZE).min(new_bytes.len());
+                        if prev_bytes[off..end] != new_bytes[off..end] {
+                            dirty_pages += 1;
+                            if f.seek(SeekFrom::Start(off as u64)).is_err()
+                                || f.write_all(&new_bytes[off..end]).is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        off = end;
+                    }
+                    if ok && fs::rename(&tmp_path, out_path).is_ok() {
+                        stats.write_ms = t_w.elapsed().as_secs_f64() * 1000.0;
+                        return Ok((stats, dirty_pages, true));
+                    }
+                }
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
+    let st = write_macho_image(img, stats, out_path)?;
+    let total_pages = (new_bytes.len() + CS_PAGE_SIZE - 1) / CS_PAGE_SIZE;
+    Ok((st, total_pages, false))
 }
 
 /// Write signed Mach-O binary atomically (fresh inode via temp + rename so macOS never

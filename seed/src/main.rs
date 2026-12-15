@@ -16,10 +16,11 @@ usage:
   cinch emit-object <library.cinch> [-o <out.o>] [--object-roots <roots.json>] [--rebuild]
   cinch base-artifact [--out <dir>]  build (or find) the content-keyed base library
                                    artifact for the host and print its directory
-  cinch build <file.cinch> [-o <out>] [--rebuild]
-  cinch run <file.cinch> [args...] [--rebuild] compile and run; exit code is the program's
-  cinch stage4 <dir> [--emit-macho <out>] [--gpu-bench]
-                                   run the single-process 18-core + Metal GPU SoA Stage 4 compiler
+  cinch build [--fast] <file.cinch> [-o <out>] [--native-object <path>] [--rebuild]
+                                   build executable (--fast uses direct SoA/RAGreedy + in-process linker)
+  cinch run [--fast] <file.cinch> [args...] [--rebuild]
+                                   compile and run (--fast uses MAP_JIT / fast native); exit code is the program's
+  cinch stage4 <build|run|dir> ... run the direct SoA + RAGreedy + Metal/Vulkan native engine
   cinch cxx <bindings.json> --out-dir <dir>  generate C++ bindings
   cinch cxx build <bindings.json> --out-dir <dir> [--godot-cpp <dir>]
                                    build native exports and classes
@@ -220,8 +221,18 @@ fn main() {
         }
         Some("emit-ir") => (Mode::EmitIr, &args[1..]),
         Some("emit-object") => (Mode::EmitObject, &args[1..]),
-        Some("build") => (Mode::Build, &args[1..]),
-        Some("run") => (Mode::Run, &args[1..]),
+        Some("build") => {
+            if args[1..].iter().any(|a| a == "--fast") {
+                run_fast_native_cli("build", &args[1..]);
+            }
+            (Mode::Build, &args[1..])
+        }
+        Some("run") => {
+            if args[1..].iter().take_while(|a| a.as_str() != "--").any(|a| a == "--fast") {
+                run_fast_native_cli("run", &args[1..]);
+            }
+            (Mode::Run, &args[1..])
+        }
         Some("core") => exit(cinch::driver::core_cli(&args[1..])),
         Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
         Some("verify-prims") => exit(cinch::prim_verify::cli(&args[1..])),
@@ -241,13 +252,9 @@ fn main() {
         }
         Some("pkg") => exit(cinch::pkg::cli(&args[1..])),
         Some("stage4") => {
-            let candidates = [
-                std::path::PathBuf::from("tools/cinch-stage4/target/release/cinch-stage4"),
-                std::path::PathBuf::from("build/cinch-stage4"),
-            ];
-            let Some(bin) = candidates.into_iter().find(|p| p.is_file()) else {
+            let Some(bin) = find_fast_native_binary() else {
                 eprintln!(
-                    "cinch stage4: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4)"
+                    "cinch stage4: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4 or set CINCH_STAGE4_BIN)"
                 );
                 exit(1);
             };
@@ -950,6 +957,54 @@ fn main() {
         Err(e) => {
             let _ = std::io::Write::flush(&mut std::io::stdout());
             eprintln!("cinch: {e}");
+            exit(1);
+        }
+    }
+}
+
+fn find_fast_native_binary() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("CINCH_STAGE4_BIN") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates = vec![
+        PathBuf::from("tools/cinch-stage4/target/release/cinch-stage4"),
+        PathBuf::from("build/cinch-stage4"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("cinch-stage4"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn run_fast_native_cli(subcmd: &str, raw_args: &[String]) -> ! {
+    let Some(bin) = find_fast_native_binary() else {
+        eprintln!(
+            "cinch {subcmd} --fast: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4 or set CINCH_STAGE4_BIN)"
+        );
+        exit(1);
+    };
+    let mut fwd = Vec::with_capacity(raw_args.len() + 1);
+    fwd.push(subcmd.to_string());
+    let mut after_sep = false;
+    for a in raw_args {
+        if !after_sep && a == "--" {
+            after_sep = true;
+            fwd.push(a.clone());
+        } else if !after_sep && a == "--fast" {
+            continue;
+        } else {
+            fwd.push(a.clone());
+        }
+    }
+    match std::process::Command::new(&bin).args(&fwd).status() {
+        Ok(st) => exit(st.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("cinch {subcmd} --fast: failed to launch {}: {e}", bin.display());
             exit(1);
         }
     }

@@ -69,26 +69,89 @@ impl TargetKind {
     }
 }
 
-fn run_build_subcommand(args: &[String]) {
-    let t0 = Instant::now();
-    let mut out_path = PathBuf::from("a.out");
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut i = 2usize;
-    while i < args.len() {
-        if (args[i] == "-o" || args[i] == "--out") && i + 1 < args.len() {
-            out_path = PathBuf::from(&args[i + 1]);
-            i += 2;
+/// Cache-wrap static C dependencies (`.a`, `.o`, `.c`) once per content hash into a
+/// reusable sidecar dynamic library (`build/cache/c-deps-<hash>.dylib` / `.so`) so
+/// every subsequent fast Cinch edit links in-process in milliseconds without re-running ld64/lld!
+fn bundle_static_c_deps_sidecar(native_objs: &[PathBuf]) -> Result<Vec<String>, String> {
+    if native_objs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dynamic_libs = Vec::new();
+    let mut static_inputs: Vec<PathBuf> = Vec::new();
+    for p in native_objs {
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext == "dylib" || ext == "so" {
+            let abs = p.canonicalize().unwrap_or_else(|_| p.clone());
+            dynamic_libs.push(abs.to_string_lossy().into_owned());
         } else {
-            inputs.push(PathBuf::from(&args[i]));
-            i += 1;
+            static_inputs.push(p.clone());
         }
     }
-    if inputs.is_empty() {
-        eprintln!("usage: cinch-stage4 build <file.cinch | dir>... [-o <out_exe>]");
-        std::process::exit(2);
+    if static_inputs.is_empty() {
+        return Ok(dynamic_libs);
     }
+
+    // Content-hash all static inputs (FNV-1a 128-bit pair) for deterministic sidecar caching
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for p in &static_inputs {
+        let bytes = std::fs::read(p)
+            .map_err(|e| format!("read native-object {}: {e}", p.display()))?;
+        for &b in p.to_string_lossy().as_bytes() {
+            h1 = (h1 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for &b in &bytes {
+            h1 = (h1 ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = (h2.wrapping_add(b as u64 ^ 0x9e37_79b9_7f4a_7c15)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let cache_dir = PathBuf::from("build/cache");
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
+    let ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let sidecar = cache_dir.join(format!("c-deps-{h1:016x}{h2:016x}.{ext}"));
+    if !sidecar.is_file() {
+        let clang = std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".to_owned());
+        let mut cmd = std::process::Command::new(&clang);
+        cmd.arg("-shared");
+        if cfg!(target_os = "macos") {
+            cmd.arg("-undefined").arg("dynamic_lookup");
+            for p in &static_inputs {
+                if p.extension().and_then(|e| e.to_str()) == Some("a") {
+                    cmd.arg("-Wl,-force_load").arg(p);
+                } else {
+                    cmd.arg(p);
+                }
+            }
+        } else {
+            cmd.arg("-Wl,--allow-shlib-undefined");
+            for p in &static_inputs {
+                if p.extension().and_then(|e| e.to_str()) == Some("a") {
+                    cmd.arg("-Wl,--whole-archive").arg(p).arg("-Wl,--no-whole-archive");
+                } else {
+                    cmd.arg(p);
+                }
+            }
+        }
+        cmd.arg("-o").arg(&sidecar);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("launch {clang} for C sidecar: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "bundling static C dependencies into {} failed with {status}",
+                sidecar.display()
+            ));
+        }
+    }
+    let abs = sidecar.canonicalize().unwrap_or(sidecar);
+    dynamic_libs.push(abs.to_string_lossy().into_owned());
+    Ok(dynamic_libs)
+}
+
+fn collect_input_modules(inputs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut mod_paths: Vec<(String, PathBuf)> = Vec::new();
-    for inp in &inputs {
+    for inp in inputs {
         if inp.is_dir() {
             let discovered = discover_stdlib_modules(inp).unwrap_or_else(|e| {
                 eprintln!("discover {}: {e}", inp.display());
@@ -104,6 +167,47 @@ fn run_build_subcommand(args: &[String]) {
             mod_paths.push((name, inp.clone()));
         }
     }
+    mod_paths
+}
+
+fn run_build_subcommand(args: &[String]) {
+    let t0 = Instant::now();
+    let mut out_path: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut i = 2usize;
+    while i < args.len() {
+        if (args[i] == "-o" || args[i] == "--out") && i + 1 < args.len() {
+            out_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--native-object" && i + 1 < args.len() {
+            native_objs.push(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--fast" || args[i] == "--incremental" {
+            i += 1;
+        } else {
+            inputs.push(PathBuf::from(&args[i]));
+            i += 1;
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!(
+            "usage: cinch-stage4 build <file.cinch | dir>... [-o <out_exe>] [--native-object <lib.a|.o|.dylib>]"
+        );
+        std::process::exit(2);
+    }
+    let out_path = out_path.unwrap_or_else(|| {
+        let stem = inputs[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("a.out");
+        PathBuf::from(stem)
+    });
+    let extra_dylibs = bundle_static_c_deps_sidecar(&native_objs).unwrap_or_else(|e| {
+        eprintln!("cinch build --fast: {e}");
+        std::process::exit(1);
+    });
+    let mod_paths = collect_input_modules(&inputs);
     let slab = ingest_source_slab_with_slice_size(&mod_paths, CPU_SLICE_BYTES).unwrap_or_else(|e| {
         eprintln!("ingest: {e}");
         std::process::exit(1);
@@ -134,31 +238,164 @@ fn run_build_subcommand(args: &[String]) {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("cinch.out");
-        let (img, stats) = cinch_stage4::macho_link::build_standalone_macho_arm64(
+        let (img, stats) = cinch_stage4::macho_link::build_standalone_macho_arm64_with_dylibs(
             &code,
             &ir.rodata,
             main_fn.word_offset,
             ident,
+            &extra_dylibs,
         );
-        let stats = cinch_stage4::macho_link::write_macho_image(&img, stats, &out_path)
-            .unwrap_or_else(|e| {
-                eprintln!("write {}: {e}", out_path.display());
-                std::process::exit(1);
-            });
+        let (stats, dirty_pages, used_inc) =
+            cinch_stage4::macho_link::write_macho_image_incremental(&img, stats, &out_path)
+                .unwrap_or_else(|e| {
+                    eprintln!("write {}: {e}", out_path.display());
+                    std::process::exit(1);
+                });
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        println!(
-            "built {} ({} mods, {} fns, {} B) in {:.2} ms",
-            out_path.display(),
-            mod_paths.len(),
-            code.fns.len(),
-            stats.total_bytes,
-            ms
-        );
+        if used_inc {
+            println!(
+                "built {} ({} mods, {} fns, {} B, incremental {} dirty pages) in {:.2} ms",
+                out_path.display(),
+                mod_paths.len(),
+                code.fns.len(),
+                stats.total_bytes,
+                dirty_pages,
+                ms
+            );
+        } else {
+            println!(
+                "built {} ({} mods, {} fns, {} B) in {:.2} ms",
+                out_path.display(),
+                mod_paths.len(),
+                code.fns.len(),
+                stats.total_bytes,
+                ms
+            );
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (hdr, ir, main_h, out_path, t0);
+        let _ = (hdr, ir, main_h, out_path, t0, extra_dylibs);
         eprintln!("build subcommand standalone runtime is currently macOS arm64");
+        std::process::exit(1);
+    }
+}
+
+fn run_run_subcommand(args: &[String]) {
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut prog_args: Vec<String> = Vec::new();
+    let mut i = 2usize;
+    let mut in_prog_args = false;
+    while i < args.len() {
+        if in_prog_args {
+            prog_args.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            in_prog_args = true;
+            i += 1;
+        } else if args[i] == "--native-object" && i + 1 < args.len() {
+            native_objs.push(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--fast" {
+            i += 1;
+        } else if inputs.is_empty() {
+            inputs.push(PathBuf::from(&args[i]));
+            i += 1;
+        } else {
+            // Arguments after the entry file are forwarded to the program (`cinch run` convention)
+            prog_args.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if inputs.is_empty() {
+        eprintln!(
+            "usage: cinch-stage4 run <file.cinch | dir> [--native-object <lib>] [-- <args>...]"
+        );
+        std::process::exit(2);
+    }
+    let extra_dylibs = bundle_static_c_deps_sidecar(&native_objs).unwrap_or_else(|e| {
+        eprintln!("cinch run --fast: {e}");
+        std::process::exit(1);
+    });
+    let mod_paths = collect_input_modules(&inputs);
+    let slab = ingest_source_slab_with_slice_size(&mod_paths, CPU_SLICE_BYTES).unwrap_or_else(|e| {
+        eprintln!("ingest: {e}");
+        std::process::exit(1);
+    });
+    let tok = lex_and_split_cpu(&slab);
+    let ast = parse_all_decls_parallel(&tok);
+    if ast.error_count > 0 {
+        eprintln!("parse failed with {} error(s)", ast.error_count);
+        std::process::exit(1);
+    }
+    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
+    let main_h = fnv1a(b"main");
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use cinch_stage4::aarch64::RELOC_BL26_RT;
+        use cinch_stage4::runtime_abi::{RT_CLI_ARGC, RT_CLI_ARGV, RT_SYS_EXIT};
+
+        let code = compile_aarch64_parallel(&ir, hdr.defs.len());
+        let main_fn = code
+            .fns
+            .iter()
+            .rev()
+            .find(|f| f.name_hash == main_h)
+            .unwrap_or_else(|| {
+                eprintln!("missing `main` entrypoint");
+                std::process::exit(1);
+            });
+
+        // Fast path: in-process `MAP_JIT` execution (zero disk I/O, zero codesign, sub-ms!)
+        // when no CLI args / external dylibs / process-exit intrinsics are required.
+        let needs_process = !prog_args.is_empty()
+            || !extra_dylibs.is_empty()
+            || code.relocs.iter().any(|r| {
+                r.kind == RELOC_BL26_RT
+                    && matches!(r.target_id as u16, RT_CLI_ARGC | RT_CLI_ARGV | RT_SYS_EXIT)
+            });
+
+        if !needs_process {
+            if let Ok(jit) = cinch_stage4::macho_link::JitSlab::from_code_slab(&code, &ir.rodata) {
+                let rc = unsafe { jit.fn0_i64(main_fn.word_offset)() };
+                std::process::exit((rc & 0xff) as i32);
+            }
+        }
+
+        // Fallback for CLI args / dylibs / `sys-exit`: emit signed Mach-O into temp file and exec.
+        let pid = std::process::id();
+        let tmp_bin = std::env::temp_dir().join(format!("cinch-fast-run-{pid}"));
+        let (img, stats) = cinch_stage4::macho_link::build_standalone_macho_arm64_with_dylibs(
+            &code,
+            &ir.rodata,
+            main_fn.word_offset,
+            "cinch.fast.run",
+            &extra_dylibs,
+        );
+        let _ = cinch_stage4::macho_link::write_macho_image(&img, stats, &tmp_bin).unwrap_or_else(|e| {
+            eprintln!("write {}: {e}", tmp_bin.display());
+            std::process::exit(1);
+        });
+        let status = std::process::Command::new(&tmp_bin)
+            .args(&prog_args)
+            .status()
+            .unwrap_or_else(|e| {
+                let _ = std::fs::remove_file(&tmp_bin);
+                eprintln!("exec {}: {e}", tmp_bin.display());
+                std::process::exit(1);
+            });
+        let _ = std::fs::remove_file(&tmp_bin);
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    {
+        let _ = (hdr, ir, main_h, prog_args, extra_dylibs);
+        eprintln!("run --fast standalone runtime is currently macOS arm64");
         std::process::exit(1);
     }
 }
@@ -170,6 +407,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("build") {
         run_build_subcommand(&args);
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("run") {
+        run_run_subcommand(&args);
         return;
     }
     let prelude_dir = args
