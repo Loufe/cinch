@@ -202,6 +202,8 @@ struct FnLowerer<'a> {
     next_vreg: u32,
     next_label: u32,
     slot_to_vreg: Vec<u32>,
+    scratch_u32: Vec<u32>,
+    let_saved: Vec<(usize, u32)>,
     is_leaf: bool,
     has_branches: bool,
 }
@@ -401,17 +403,17 @@ impl<'a> FnLowerer<'a> {
             }
             CORE_APP => {
                 // Flatten multi-argument curried application spine `(((head a0) a1) ... a_{k-1})`!
-                // Dynamic Vec (no arbitrary fixed-size cap on constructor fields or call args!).
+                // Uses reusable `scratch_u32` (zero heap allocations AND zero fixed cap!).
                 let mut head = node;
-                let mut args_rev: Vec<u32> = Vec::with_capacity(8);
+                let rev_base = self.scratch_u32.len();
                 while head != NO_CORE
                     && (head as usize) < self.core.tag.len()
                     && self.core.tag[head as usize] == CORE_APP
                 {
-                    args_rev.push(self.core.data_b[head as usize]);
+                    self.scratch_u32.push(self.core.data_b[head as usize]);
                     head = self.core.data_a[head as usize];
                 }
-                let argc = args_rev.len();
+                let argc = self.scratch_u32.len() - rev_base;
 
                 // Case 1: Saturated constructor application `Cons h t`, `Some x`, `Rec a0..aN`!
                 if head != NO_CORE
@@ -419,16 +421,20 @@ impl<'a> FnLowerer<'a> {
                     && self.core.tag[head as usize] == CORE_CTOR
                 {
                     let ctor_tag = self.core.data_a[head as usize];
-                    let mut arg_vregs: Vec<u32> = Vec::with_capacity(argc);
+                    let vbase = self.scratch_u32.len();
                     for k in 0..argc {
-                        arg_vregs.push(self.lower_node(args_rev[argc - 1 - k], depth + 1, false));
+                        let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
+                        let av = self.lower_node(arg_node, depth + 1, false);
+                        self.scratch_u32.push(av);
                     }
                     self.is_leaf = false;
                     let obj = self.alloc_vreg();
                     self.chunk.emit(IR_ALLOC_OBJ, CT_PTR, obj, ctor_tag, argc as u32);
                     for k in 0..argc {
-                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, arg_vregs[k], k as u32);
+                        let av = self.scratch_u32[vbase + k];
+                        self.chunk.emit(IR_STORE_FIELD, CT_UNIT, obj, av, k as u32);
                     }
+                    self.scratch_u32.truncate(rev_base);
                     return obj;
                 }
 
@@ -438,68 +444,79 @@ impl<'a> FnLowerer<'a> {
                     && self.core.tag[head as usize] == CORE_GLOBAL
                 {
                     let target = self.core.data_a[head as usize];
-                    let mut arg_vregs: Vec<u32> = Vec::with_capacity(argc);
+                    let vbase = self.scratch_u32.len();
                     for k in 0..argc {
-                        arg_vregs.push(self.lower_node(args_rev[argc - 1 - k], depth + 1, false));
+                        let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
+                        let av = self.lower_node(arg_node, depth + 1, false);
+                        self.scratch_u32.push(av);
                     }
 
                     // Self-tail-call optimization: O(1) stack tight loop back to `IR_LABEL(0)`!
                     // Copy into fresh temps first so swapped arguments (e.g. `f b a`) never clobber!
                     if in_tail && target == self.fn_def_id && argc == self.fn_arity && argc > 0 && argc <= self.slot_to_vreg.len() {
                         self.has_branches = true;
-                        let mut tmps: Vec<u32> = Vec::with_capacity(argc);
+                        let tbase = self.scratch_u32.len();
                         for k in 0..argc {
                             let tv = self.alloc_vreg();
-                            self.chunk.emit(IR_MOV, CT_I64, tv, arg_vregs[k], NO_VREG);
-                            tmps.push(tv);
+                            let av = self.scratch_u32[vbase + k];
+                            self.chunk.emit(IR_MOV, CT_I64, tv, av, NO_VREG);
+                            self.scratch_u32.push(tv);
                         }
                         for k in 0..argc {
                             let pv = self.slot_to_vreg[k];
-                            self.chunk.emit(IR_MOV, CT_I64, pv, tmps[k], NO_VREG);
+                            let tv = self.scratch_u32[tbase + k];
+                            self.chunk.emit(IR_MOV, CT_I64, pv, tv, NO_VREG);
                         }
                         self.chunk.emit(IR_BR, CT_UNIT, 0, NO_VREG, NO_VREG);
+                        self.scratch_u32.truncate(rev_base);
                         return NO_VREG;
                     }
 
                     self.is_leaf = false;
                     if argc == 1 {
                         let v = self.alloc_vreg();
-                        self.chunk.emit(IR_CALL_DIRECT, rep, v, target, arg_vregs[0]);
+                        let a0 = self.scratch_u32[vbase];
+                        self.chunk.emit(IR_CALL_DIRECT, rep, v, target, a0);
+                        self.scratch_u32.truncate(rev_base);
                         return v;
                     }
                     let reg_argc = argc.min(8);
                     for k in 0..reg_argc {
-                        self.chunk.emit(IR_ARG, CT_I64, k as u32, arg_vregs[k], NO_VREG);
+                        let av = self.scratch_u32[vbase + k];
+                        self.chunk.emit(IR_ARG, CT_I64, k as u32, av, NO_VREG);
                     }
+                    self.scratch_u32.truncate(rev_base);
                     let v = self.alloc_vreg();
                     self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, reg_argc as u32);
                     return v;
                 }
 
                 // Case 3: Indirect closure call `clos a0 a1 ... a_{k-1}`!
-                // Closure struct layout: `[0] = fn_ptr, [1] = arity, [2..] = env`.
-                // Pass `x0 = clos`, `x1.. = args` and call `fn_ptr`!
                 self.is_leaf = false;
                 let vclos = self.lower_node(head, depth + 1, false);
-                let mut arg_vregs = [NO_VREG; 8];
                 let max_a = argc.min(7);
+                let vbase = self.scratch_u32.len();
                 for k in 0..max_a {
-                    arg_vregs[k] = self.lower_node(args_rev[argc - 1 - k], depth + 1, false);
+                    let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
+                    let av = self.lower_node(arg_node, depth + 1, false);
+                    self.scratch_u32.push(av);
                 }
                 let vfn = self.alloc_vreg();
                 self.chunk.emit(IR_LOAD_FIELD, CT_PTR, vfn, vclos, 0);
                 self.chunk.emit(IR_ARG, CT_PTR, 0, vclos, NO_VREG);
                 for k in 0..max_a {
-                    self.chunk.emit(IR_ARG, CT_I64, (1 + k) as u32, arg_vregs[k], NO_VREG);
+                    let av = self.scratch_u32[vbase + k];
+                    self.chunk.emit(IR_ARG, CT_I64, (1 + k) as u32, av, NO_VREG);
                 }
+                self.scratch_u32.truncate(rev_base);
                 let v = self.alloc_vreg();
                 self.chunk.emit(IR_CALL_INDIRECT_N, rep, v, vfn, (1 + max_a) as u32);
                 v
             }
             CORE_LET => {
-                // Flatten long `let` chains iteratively so 200+ sequential bindings use O(1) stack!
+                // Flatten long `let` chains iteratively using reusable `let_saved` (0 allocs!).
                 let mut cur = node;
-                let mut saved: Vec<(usize, u32)> = Vec::new();
+                let saved_base = self.let_saved.len();
                 while cur != NO_CORE
                     && (cur as usize) < self.core.tag.len()
                     && self.core.tag[cur as usize] == CORE_LET
@@ -511,14 +528,16 @@ impl<'a> FnLowerer<'a> {
                     if cslot >= self.slot_to_vreg.len() {
                         self.slot_to_vreg.resize(cslot + 1, NO_VREG);
                     }
-                    saved.push((cslot, self.slot_to_vreg[cslot]));
+                    self.let_saved.push((cslot, self.slot_to_vreg[cslot]));
                     self.slot_to_vreg[cslot] = val_v;
                     cur = cb;
                 }
                 let res = self.lower_node(cur, depth + 1, in_tail);
-                for (cslot, old) in saved.into_iter().rev() {
+                for idx in (saved_base..self.let_saved.len()).rev() {
+                    let (cslot, old) = self.let_saved[idx];
                     self.slot_to_vreg[cslot] = old;
                 }
+                self.let_saved.truncate(saved_base);
                 res
             }
             CORE_IF => {
@@ -646,18 +665,21 @@ impl<'a> FnLowerer<'a> {
             CORE_CLOSURE => {
                 self.is_leaf = false;
                 let ncaps = aux as usize;
-                let mut cap_vregs: Vec<u32> = Vec::with_capacity(ncaps);
+                let cbase = self.scratch_u32.len();
                 for k in 0..ncaps {
                     let cn = self.core.extra[b as usize + k];
-                    cap_vregs.push(self.lower_node(cn, depth + 1, false));
+                    let cv = self.lower_node(cn, depth + 1, false);
+                    self.scratch_u32.push(cv);
                 }
                 let vfn = self.alloc_vreg();
                 self.chunk.emit(IR_GLOBAL_ADDR, CT_PTR, vfn, a, 0);
                 let clos = self.alloc_vreg();
                 self.chunk.emit(IR_ALLOC_CLOSURE, CT_CLOSURE, clos, vfn, ncaps as u32);
                 for k in 0..ncaps {
-                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, clos, cap_vregs[k], (2 + k) as u32);
+                    let cv = self.scratch_u32[cbase + k];
+                    self.chunk.emit(IR_STORE_FIELD, CT_UNIT, clos, cv, (2 + k) as u32);
                 }
+                self.scratch_u32.truncate(cbase);
                 clos
             }
             CORE_LAM => {
@@ -1037,11 +1059,15 @@ pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
             }
             let mut chunk = LocalIrChunk::with_capacity((f1 - f0) * 16, f1 - f0);
             let mut slot_to_vreg = Vec::with_capacity(32);
+            let mut scratch_u32 = Vec::with_capacity(64);
+            let mut let_saved = Vec::with_capacity(64);
 
             for i in f0..f1 {
                 let fm = core.fns[i];
                 let inst_start = chunk.op.len() as u32;
                 slot_to_vreg.clear();
+                scratch_u32.clear();
+                let_saved.clear();
                 let arity = fm.arity.min(16) as usize;
                 slot_to_vreg.resize(arity, NO_VREG);
 
@@ -1054,6 +1080,8 @@ pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
                     next_vreg: 0,
                     next_label: 1, // label 0 is reserved for self-TCO loop header!
                     slot_to_vreg: std::mem::take(&mut slot_to_vreg),
+                    scratch_u32: std::mem::take(&mut scratch_u32),
+                    let_saved: std::mem::take(&mut let_saved),
                     is_leaf: fm.is_leaf != 0,
                     has_branches: false,
                 };
@@ -1071,6 +1099,8 @@ pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
                 let is_leaf = if low.is_leaf { 1 } else { 0 };
                 let has_branches = if low.has_branches { 1 } else { 0 };
                 slot_to_vreg = low.slot_to_vreg;
+                scratch_u32 = low.scratch_u32;
+                let_saved = low.let_saved;
 
                 let inst_len = (chunk.op.len() as u32) - inst_start;
                 chunk.fns.push(IrFnMeta {

@@ -5,7 +5,7 @@
 //! `bl <imm26>` direct-call relocations in parallel — ZERO LLVM, ZERO Clang!
 
 use crate::ir_slab::*;
-use crate::regalloc::{allocate_greedy_aarch64, VRegLoc};
+use crate::regalloc::{allocate_greedy_aarch64_in_place, RegAllocScratch, VRegLoc};
 use crate::runtime_abi::{
     RT_ALLOC_CLOSURE, RT_ALLOC_CTOR, RT_BUF_DATA, RT_BUF_GET_U32, RT_BUF_GET_U64, RT_BUF_GET_U8,
     RT_BUF_LEN, RT_BUF_SET_U32, RT_BUF_SET_U32_BE, RT_BUF_SET_U64, RT_BUF_SET_U8, RT_RC_DROP,
@@ -429,6 +429,7 @@ fn emit_fn_aarch64(
     relocs: &mut Vec<CodeReloc>,
     label_pos: &mut Vec<u32>,
     fixups: &mut Vec<(u32, u32, bool)>, // (word_idx, label_id, is_cbz_with_reg_in_word)
+    ra_scratch: &mut RegAllocScratch,
 ) {
     // 16-byte align function entry (4 words)
     while (out.len() & 3) != 0 {
@@ -470,10 +471,10 @@ fn emit_fn_aarch64(
     // - Call-crossing ranges allocate from callee-saved `x19..x28` (saved only for used pairs).
     // - Small constants rematerialize inline (`movz`/`movn`, 0 stack traffic).
     // - Spilled intervals are graph-colored onto shared stack slots (no frame cap!).
-    let plan = allocate_greedy_aarch64(ir, fm);
-    let locs = &plan.locs;
-    let save_pairs = plan.used_callee_pair_count;
-    let spill_slots = plan.num_spill_slots as usize;
+    allocate_greedy_aarch64_in_place(ir, fm, ra_scratch);
+    let locs = &ra_scratch.locs;
+    let save_pairs = ra_scratch.used_callee_pair_count;
+    let spill_slots = ra_scratch.num_spill_slots as usize;
     let need_frame = !is_leaf || save_pairs > 0 || spill_slots > 0;
     let spill_base_off: u64 = 16 + (save_pairs as u64) * 16;
     let frame_bytes: i64 = if need_frame {
@@ -1065,6 +1066,7 @@ pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
             let mut relocs = Vec::with_capacity(est_insts / 6);
             let mut label_pos = Vec::with_capacity(32);
             let mut fixups = Vec::with_capacity(32);
+            let mut ra_scratch = RegAllocScratch::new();
 
             for i in f0..f1 {
                 let fm = ir.fns[i];
@@ -1073,7 +1075,15 @@ pub fn compile_aarch64_parallel(ir: &IrSlab, total_defs: usize) -> CodeSlab {
                     words.push(enc_nop());
                 }
                 let start_w = words.len() as u32;
-                emit_fn_aarch64(ir, fm, &mut words, &mut relocs, &mut label_pos, &mut fixups);
+                emit_fn_aarch64(
+                    ir,
+                    fm,
+                    &mut words,
+                    &mut relocs,
+                    &mut label_pos,
+                    &mut fixups,
+                    &mut ra_scratch,
+                );
                 let len_w = (words.len() as u32) - start_w;
                 fns.push(EmittedFn {
                     def_id: fm.def_id,
