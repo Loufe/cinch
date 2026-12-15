@@ -992,7 +992,16 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
         for instance in &program.instances {
             defining.entry(instance.class.as_str()).or_insert(instance);
         }
-        let emitted: BTreeSet<_> = out.instances.iter().map(|i| &i.class).collect();
+        // A method root publishes its class's slot plan even when no
+        // dictionary of the class is reached yet: a consumer plans its
+        // method calls from the family and requests the dictionary it
+        // passes separately, so the two requests need not arrive in
+        // dependency order.
+        let rooted = roots.iter().filter_map(|root| match root {
+            ObjectRoot::Method { class, .. } if defining.contains_key(class.as_str()) => Some(class),
+            _ => None,
+        });
+        let emitted: BTreeSet<_> = out.instances.iter().map(|i| &i.class).chain(rooted).collect();
         for class in emitted {
             let inst = defining[class.as_str()];
             let mut entries: Vec<_> = (0..inst.method_count).map(|i|

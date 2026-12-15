@@ -19498,6 +19498,30 @@ int main(void) {{
     }
 
     #[test]
+    fn method_root_publishes_its_family_without_a_rooted_dictionary() {
+        // A consumer asks for a method slot and for the dictionary it passes
+        // in separate requests; the slot plan must not wait for the second.
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+            use crate::specialize::parse_object_roots;
+            let dir = std::env::temp_dir().join(format!("cinch_method_root_family_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = dir.join("Library.cinch");
+            std::fs::write(&input, "module Library\n  export Poly, keep, PolyInt\n  signature Poly a\n    keep: forall b. a -> b -> Unit -> b\n  named instance PolyInt: Poly Int\n    keep anchor value unit = value\n").unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let profile = crate::core::TargetProfile::native();
+            let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
+            let out = dir.join("library.o");
+            crate::driver::driver_with_profile_opts(crate::driver::Mode::EmitObject, crate::driver::StageMode::Refresh, &input, Some(&out), &profile, &opts).unwrap();
+            let manifest = crate::package_interfaces::read_abi(&out.with_extension("cpk")).unwrap();
+            let family = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly")
+                .expect("a rooted method publishes its class's family").as_object().unwrap();
+            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            let _ = std::fs::remove_dir_all(&dir);
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
     fn prim_fn_direct_call() {
         // A `foreign import` style primitive unit applied to two literals.
         let prog = main_prog(

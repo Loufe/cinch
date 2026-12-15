@@ -8,8 +8,8 @@ import cinch/type (scheme-params)
 import cinch/runtime-ir (runtime-library-unit-roots)
 import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned, discover-tests, emit-runtime-test-harness-for-profile-tuned, discover-benchmarks, emit-runtime-bench-harness-for-profile-tuned)
 import cinch/runtime-ir/discovery (DiscoveredTest)
-import cinch/instantiate (emit-with-on-demand-instantiation)
-import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-source)
+import cinch/instantiate (emit-with-on-demand-instantiation, library-roots-requested)
+import cinch/runtime-ir (emit-runtime-library-artifact-for-profile-tuned-with-source, library-partial-facts)
 import cinch/parallel (Throughput, CompileTuning, default-tuning, tuning-with-strategy, tuning-is-latency, tuning-is-release)
 import cinch/test-runner (TestCliConfig, config-list-only, config-no-run, config-leak-check, config-clang, parse-test-cli-args, run-mutation-suite, list-tests-output, run-test-suite)
 import cinch/bench-runner (BenchCliConfig, list-benchmarks-output, run-benchmark-suite)
@@ -59,7 +59,7 @@ import cinch/pipeline/cli (compile-source-interfaces-tuned, complete-build-inter
 import cinch/pipeline/cli (emit-object-client-query-cached, emit-object-client-tuned, emit-source-interfaces-tuned, emit-target-program-tuned, failure-output)
 import cinch/pipeline/cli (load-object-client, manifest-target, object-field, object-input-overlaps, object-package-row)
 import cinch/pipeline/cli (object-path-member, object-paths-distinct, object-set, overlay-interface-index, parse-for-tuning)
-import cinch/pipeline/cli (phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused)
+import cinch/pipeline/cli (phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused, pipeline-roots-requested)
 import cinch/pipeline/cli (pipeline-interface-failed, pipeline-ok, pipeline-parse-failed, pipeline-read-failed)
 import cinch/pipeline/cli (pipeline-write-failed, profile-tuning, provider-matches-profile, query-cache-config-epoch, refresh-resident-file, refusal-path)
 import cinch/pipeline/cli (replace-object-package, retain-resolved-source, serialize-exported-hashed)
@@ -541,7 +541,9 @@ emit-served-library-object-tuned tuning profile inlining requested view recheck 
       Ok exported -> case check-served-export-collisions exported (admitted.indexed) of
         Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
         Ok _ -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
-          Err errors -> write-failure ir (render-diagnostics errors) pipeline-emit-refused
+          Err errors -> if library-roots-requested errors
+            then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+            else write-failure ir (render-diagnostics errors) pipeline-emit-refused
           Ok (text, units, facts) ->
             if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
               write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
@@ -569,13 +571,30 @@ prepare-library-object-tuned-with-view tuning profile inlining requested view re
       Ok provider-rows -> object-interface-closure exported provider-rows) of
       Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
       Ok closure -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
-        Err errors -> write-failure ir (render-diagnostics errors) pipeline-emit-refused
+        Err errors -> if path-to-string object == "-" && library-roots-requested errors
+          then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+          else write-failure ir (render-diagnostics errors) pipeline-emit-refused
         Ok (text, units, facts) -> if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused else
           case index-object-output-units units provider hash-map-empty of
             None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
             Some indexed -> case object-conditional-methods exported indexed JObjEnd of
               Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
               Ok rows -> write-library-object profile document closure exported text units (object-set "dictionaries" rows facts) provider-code ir object abi
+-- A module whose only refusals ask the library object for variants it
+-- lacks is otherwise complete. Its package is published, so the modules
+-- that import it keep compiling and report their own requests in the same
+-- build, and the requests are its diagnostics, under their own status.
+-- Its IR is not written: it would call variants the library lacks.
+publish-with-root-requests: forall r. CompileTuning -> TargetProfile -> Bool -> CheckedProgram -> RuntimeObject -> List (String, List Nat, String) -> List (String, Json) -> List Diagnostic -> Path -> Path -> [IO r] Int
+publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi =
+  case library-partial-facts tuning profile inlining checked (Some provider) roots of
+    (units, facts) -> case index-object-output-units units provider hash-map-empty of
+      None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
+      Some indexed -> case object-conditional-methods exported indexed JObjEnd of
+        Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+        Ok rows -> case publish-library-package (map object-package-row exported) (JObj "facts" (object-set "dictionaries" rows facts) (JObj "units" units JObjEnd)) ir abi of
+          0 -> write-failure ir (render-diagnostics errors) pipeline-roots-requested
+          code -> code
 write-library-object: forall r. TargetProfile -> Json -> Json -> List (String, Json) -> String -> Json -> Json -> Bytes -> Path -> Path -> Path -> [IO r] Int
 write-library-object profile document closure exported text units facts provider-code ir object abi =
   case fs-write ir (string-to-bytes text) of

@@ -1225,7 +1225,21 @@ fn publish_shared_backend_objects(
 
 enum Front {
     Ready(Built),
+    /// The module's package, published although its code requests library
+    /// roots; the diagnostics name them.
+    Partial(Built, String),
     Refused(String),
+}
+
+/// The compiler's status for a module that checked and published its
+/// package but calls library variants the library object lacks
+/// (`pipeline-roots-requested`).
+const ROOTS_REQUESTED: i32 = 8;
+
+fn requested_diagnostics(directory: &Path, code: i32) -> Option<String> {
+    (code == ROOTS_REQUESTED).then(|| {
+        fs::read_to_string(directory.join("unit.ll.diagnostics")).unwrap_or_default()
+    })
 }
 
 fn build_one(
@@ -1380,8 +1394,8 @@ fn build_one(
         None
     };
 
-    let (delta, usage) = if let Some(code) = served {
-        if code != 0 {
+    let (delta, usage, requested) = if let Some(code) = served {
+        if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))
                     .ok()
@@ -1401,7 +1415,7 @@ fn build_one(
             &config.base.manifest,
             &dep_deltas,
         )?;
-        (delta, sys::ProcUsage::default())
+        (delta, sys::ProcUsage::default(), requested_diagnostics(&directory, code))
     } else {
         let previous = provider(config, &directory, &config.graph.closure[module], built)?;
         let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
@@ -1422,7 +1436,7 @@ fn build_one(
             "layer.cpk".into(),
         ]);
         let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
-        if code != 0 {
+        if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))
                     .ok()
@@ -1435,9 +1449,33 @@ fn build_one(
         if !config.keep {
             remove(&directory.join("provider.cpk"))?;
         }
-        (delta, usage)
+        (delta, usage, requested_diagnostics(&directory, code))
     };
     let (row, _) = layer(module, &packed)?;
+    if let Some(diagnostics) = requested {
+        // Checked and published, but its code calls library variants the
+        // library object lacks: dependents compile against its package
+        // while the requests are gathered. No IR, no stamp, no cache entry,
+        // so the next build compiles it again against the grown library.
+        let layer_sha256 = io(sha256::file_hash(&packed))?;
+        return Ok(Front::Partial(
+            Built {
+                key,
+                delta,
+                row,
+                ir_sha256: String::new(),
+                layer_sha256,
+                objects: Vec::new(),
+                shards: Vec::new(),
+                cache_entries: Vec::new(),
+                reused: false,
+                shared_hit: false,
+                seconds: started.elapsed().as_secs_f64(),
+                usage,
+            },
+            diagnostics,
+        ));
+    }
     let ir_sha256 = io(sha256::file_hash(&local_ir))?;
     let layer_sha256 = io(sha256::file_hash(&packed))?;
     let (shards, objects) = slice_ir_for_backend(module, &local_ir, &directory, bk)?;
@@ -1938,6 +1976,8 @@ impl Builder {
         let mut running = 0;
         let mut requested = Vec::new();
         let mut errors = Vec::new();
+        let mut library_requests = String::new();
+        let mut partial_modules = Vec::new();
         loop {
             if errors.is_empty() {
                 for name in &modules {
@@ -1980,7 +2020,18 @@ impl Builder {
                     running -= 1;
                     match result {
                         Err(e) => errors.push(e),
-                        Ok(Front::Refused(text)) => {
+                        Ok(Front::Partial(b, text)) if self.roots_from(&text).is_empty() => {
+                            // Only the library lacks what this module calls:
+                            // its dependents compile against its package, so
+                            // one build gathers every module's requests.
+                            library_requests.push_str(&text);
+                            library_requests.push('\n');
+                            partial_modules.push(name.clone());
+                            self.compiled += 1;
+                            self.built.insert(name.clone(), Arc::new(b));
+                            completed.insert(name);
+                        }
+                        Ok(Front::Partial(_, text)) | Ok(Front::Refused(text)) => {
                             let wanted = self.roots_from(&text);
                             if !wanted.is_empty() {
                                 for r in wanted {
@@ -2046,6 +2097,22 @@ impl Builder {
         }
         if !errors.is_empty() {
             return Err(errors.join("\n"));
+        }
+        if !partial_modules.is_empty() {
+            let wanted = bootstrap_objects::requested_roots(&library_requests);
+            let path = self.config.out.join("requested-library-roots.json");
+            write_json_atomic(&path, &wanted)?;
+            let count = |key: &str| wanted.get(key).and_then(Json::as_array).map_or(0, Vec::len);
+            return Err(format!(
+                "{} module(s) need roots the library object lacks ({} units, {} dictionaries, {} methods), gathered in one pass: {}\nadd them with `tooling/bootstrap.sh add-roots {}` and rebuild the library; modules: {}",
+                partial_modules.len(),
+                count("units"),
+                count("dictionaries"),
+                count("methods"),
+                path.display(),
+                path.display(),
+                partial_modules.join(", ")
+            ));
         }
         Ok(requested)
     }

@@ -51,7 +51,7 @@ import cinch/runtime-ir/workers (workers)
 import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-tuned)
 import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
-export LssStats, discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned, emit-runtime-library-artifact-for-profile, emit-runtime-library-artifact-for-profile-tuned, emit-runtime-library-artifact-for-profile-tuned-with-source, emit-runtime-library-artifact-for-target, emit-runtime-library-artifact-with-object, emit-runtime-library-artifact-with-object-mode, emit-runtime-library-object-with-object, emit-runtime-library-object-with-object-mode, emit-runtime-program, emit-runtime-program-counting, emit-runtime-program-counting-mode, emit-runtime-program-for-profile, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-source, emit-runtime-program-for-profile-tuned-with-stats, emit-runtime-program-for-target, emit-runtime-program-mode, emit-runtime-program-with-object, emit-runtime-program-with-object-mode, emit-runtime-test-harness-for-profile-tuned, lss-stats-summary, runtime-library-default-roots, runtime-library-unit-roots
+export LssStats, library-partial-facts, discover-benchmarks, discover-tests, emit-runtime-bench-harness-for-profile-tuned, emit-runtime-library-artifact-for-profile, emit-runtime-library-artifact-for-profile-tuned, emit-runtime-library-artifact-for-profile-tuned-with-source, emit-runtime-library-artifact-for-target, emit-runtime-library-artifact-with-object, emit-runtime-library-artifact-with-object-mode, emit-runtime-library-object-with-object, emit-runtime-library-object-with-object-mode, emit-runtime-program, emit-runtime-program-counting, emit-runtime-program-counting-mode, emit-runtime-program-for-profile, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned, emit-runtime-program-for-profile-tuned-with-source, emit-runtime-program-for-profile-tuned-with-stats, emit-runtime-program-for-target, emit-runtime-program-mode, emit-runtime-program-with-object, emit-runtime-program-with-object-mode, emit-runtime-test-harness-for-profile-tuned, lss-stats-summary, runtime-library-default-roots, runtime-library-unit-roots
 
 library-root-shape: Writer -> CoreDefinition -> List Nat -> Option (List Nat, Nat)
 library-root-shape w d classes = case definition-context d classes w of
@@ -505,6 +505,30 @@ emit-runtime-library-artifact-for-profile-tuned-with-source tuning profile artif
 emit-runtime-library-artifact-for-caps-with-source: Option SourceEmissionRequest -> CompileTuning -> String -> TargetCaps -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat, String) -> Result (List Diagnostic) (String, Json, Json, Option SourceEmission)
 emit-runtime-library-artifact-for-caps-with-source source-request tuning header caps artifact inlining checked provider roots =
   let wasm = is-wasm-arch (caps.caps-arch) in
+  case library-emission source-request tuning caps inlining checked provider roots of
+    (Writer next globals code [] layouts context blk, units, info, definitions) ->
+      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk) in
+      let has-vp = program-uses-view-proxies definitions in
+      let ir = assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code "" in
+      let emission = case (source-request, globals.source-trace) of
+            (Some request, Some trace) -> Some (source-emission-finish request trace ir)
+            other -> None in
+      Ok (ir, units, facts, emission)
+    (Writer next globals code errors layouts context blk, units, info, definitions) -> Err errors
+
+-- The units and object facts of a library module whose emission refused
+-- only because the library object lacks variants it calls: the module's
+-- own units and dictionaries are complete, so its package can be published
+-- for the modules that import it while the requested variants are added
+-- to the library (`pipeline-roots-requested`).
+library-partial-facts: CompileTuning -> TargetProfile -> Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat, String) -> (Json, Json)
+library-partial-facts tuning profile inlining checked provider roots =
+  case library-emission None tuning (target-caps-of-profile profile) inlining checked provider roots of
+    (Writer next globals code errors layouts context blk, units, info, definitions) ->
+      (units, library-object-facts (Writer next globals (sb-new ()) [] layouts context blk))
+
+library-emission: Option SourceEmissionRequest -> CompileTuning -> TargetCaps -> Bool -> CheckedProgram -> Option RuntimeObject -> List (String, List Nat, String) -> (Writer, Json, ProgramInfo, List CoreDefinition)
+library-emission source-request tuning caps inlining checked provider roots =
   let typed = checked.elaboration in
   let definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed) in
   let selected = library-selected-roots roots in
@@ -514,16 +538,7 @@ emit-runtime-library-artifact-for-caps-with-source source-request tuning header 
   let lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions in
   case library-bridges lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned tuning plan definitions (selected <> foreign-export-roots exports) info)) of
     (bridged, base-units) -> case library-dictionary-bridges (elaboration-instances typed) bridged base-units of
-      (dict-bridged, units) -> case workers definitions dict-bridged of
-        Writer next globals code [] layouts context blk ->
-          let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk) in
-          let has-vp = program-uses-view-proxies definitions in
-          let ir = assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code "" in
-          let emission = case (source-request, globals.source-trace) of
-                (Some request, Some trace) -> Some (source-emission-finish request trace ir)
-                other -> None in
-          Ok (ir, units, facts, emission)
-        Writer next globals code errors layouts context blk -> Err errors
+      (dict-bridged, units) -> (workers definitions dict-bridged, units, info, definitions)
 emit-runtime-program: CheckedProgram -> Result (List Diagnostic) String
 emit-runtime-program checked = emit-runtime-program-with-object checked None
 emit-runtime-program-mode: Bool -> Bool -> CheckedProgram -> Result (List Diagnostic) String
