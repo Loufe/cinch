@@ -3954,9 +3954,13 @@ poly-bundle definitions locals w sp ty ids body = case ty of
   UForall qs inner -> let binders = poly-class-binders (quants-list qs) ids in
     if list-length binders > 2 then unsupported w sp "a polymorphic value with more than two type binders needs an extended runtime descriptor (its 3^k bundle exceeds 16 words)" else
     case poly-components definitions locals w sp binders body (class-vectors (list-length binders)) of
+      -- The bundle is laid out as a dictionary: a raw component-count
+      -- word, then the components, so a seed-built library function
+      -- taking a polytype reads component i at word i + 1 as it reads a
+      -- `#poly` dictionary's method slot.
       (built, values, classes) -> if list-length (built.errors) > list-length (w.errors) then (built, "0") else
-        (case request-class-layout sp classes built of
-          (planned, descriptor) -> allocate planned descriptor values)
+        (case request-class-layout sp (0 : classes) built of
+          (planned, descriptor) -> allocate planned descriptor (nat-to-string (list-length values) : values))
   other -> unsupported w sp "a generalisation needs a polymorphic type"
 poly-components: List CoreDefinition -> List Local -> Writer -> Span -> List Nat -> CoreTerm -> List (List Nat) -> (Writer, List String, List Nat)
 poly-components definitions locals w sp binders body vectors = case vectors of
@@ -3978,7 +3982,7 @@ poly-project definitions locals w sp ty value args = case core-type value of
     Some v -> if wide-code v then unsupported w sp wide-refusal else if val-code v then unsupported w sp val-refusal else case expression definitions locals w value of
       (evaluated, bundle) -> let (named, pointer) = fresh evaluated "%poly" in
         let addressed = insn5 named "  " pointer " = inttoptr i64 " bundle " to ptr" in
-        case load-word addressed pointer (nat-to-string (vector-index v)) of
+        case load-word addressed pointer (nat-to-string (vector-index v + 1)) of
           -- The component outlives the bundle it came from.
           (loaded, selected) -> (count-op False (core-type value) bundle (count-op True ty selected loaded), selected))
   other -> unsupported w sp "an instantiation needs a polymorphic value"
