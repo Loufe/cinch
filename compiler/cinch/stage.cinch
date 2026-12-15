@@ -18,10 +18,10 @@ import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert)
 import data/char (is-ascii-upper)
 import cinch/document (JNull)
-import data/string (string-char-at)
+import data/string (string-char-at, string-concat-all)
 import text/scan (string-starts-with)
 import data/int (int-neg)
-import data/list (list-length, foldr, elem, filter-map)
+import data/list (list-length, foldr, elem, any, all, filter-map)
 import data/machine (ge-u64, lt-u64)
 import data/string (string-from-u64)
 import effect/sequencing (ResultSequencing)
@@ -67,8 +67,6 @@ explain-expansion-error sites error = let at = error.span in let notes = expansi
 stage-error: forall a. Span -> String -> Result (List Diagnostic) a
 stage-error site message = Err [Diagnostic "bootstrap.stage" site message]
 
-cat: List String -> String
-cat parts = string-concat-all parts
 
 -- A module has staging work when it declares a compile-time construct or
 -- when its ordinary code calls a macro. The second half matters for a
@@ -92,23 +90,20 @@ data CheckedStage = {
 
 }
 stage-work: List Decl -> Bool
-stage-work declarations = case declarations of
-  [] -> False
-  first : rest -> case first of
-    DMacro site body -> True
-    DDeclarationMacro site name patterns template -> True
-    DStage site body -> True
-    DGenerate site body -> True
-    other -> decl-has-macro-call other || stage-work rest
+stage-work declarations = any (\declaration -> case declaration of
+  DMacro site body -> True
+  DDeclarationMacro site name patterns template -> True
+  DStage site body -> True
+  DGenerate site body -> True
+  other -> decl-has-macro-call other) declarations
 
 -- Quotation macros substitute syntax directly. Only stage values and
 -- generators need an independently resolved and checked evaluator program.
 needs-stage-check: List Decl -> Bool
-needs-stage-check declarations = case declarations of
-  [] -> False
-  (DStage site body) : rest -> True
-  (DGenerate site actions) : rest -> True
-  other : rest -> needs-stage-check rest
+needs-stage-check declarations = any (\declaration -> case declaration of
+  DStage site body -> True
+  DGenerate site actions -> True
+  other -> False) declarations
 
 probe-name: Span -> String
 probe-name site = string-concat "#stage-probe-" (string-from-u64 (span-start site))
@@ -326,25 +321,21 @@ runtime-value-names declarations = filter-map runtime-value-name-of declarations
     DFun site name body -> Some name
     other -> None
 
-runtime-value-name: String -> List String -> Bool
-runtime-value-name name names = elem name names
-
 stage-exports: List String -> List ExportItem -> List ExportItem
 stage-exports runtime items = case items of
   [] -> []
   first : rest -> let tail = stage-exports runtime rest in case first of
-    ExportName site ([name]) -> if runtime-value-name name runtime then tail else first : tail
+    ExportName site ([name]) -> if elem name runtime then tail else first : tail
     other -> first : tail
 
 -- Unconditional generators that only declare nominal headers have no
 -- evaluator prerequisites. Their headers can be checked with the helpers
 -- a later generator calls, using the same declarations emitted at runtime.
 nominal-headers: List Decl -> Bool
-nominal-headers declarations = case declarations of
-  [] -> True
-  (DRecord site name parameters fields) : rest -> nominal-headers rest
-  (DData site name parameters constructors) : rest -> nominal-headers rest
-  other -> False
+nominal-headers declarations = all (\declaration -> case declaration of
+  DRecord site name parameters fields -> True
+  DData site name parameters constructors -> True
+  other -> False) declarations
 
 static-generator-headers: List Decl -> Option (List Decl)
 static-generator-headers actions = case actions of
@@ -366,7 +357,7 @@ generator-references declarations = case declarations of
 helper-definitions: String -> List Decl -> HashMap String (List (List Pat, Expr))
 helper-definitions owner declarations = case declarations of
   [] -> hash-map-empty
-  (DFun site name clauses) : rest -> hash-map-insert name clauses (hash-map-insert (cat [owner, ".", name]) clauses (helper-definitions owner rest))
+  (DFun site name clauses) : rest -> hash-map-insert name clauses (hash-map-insert (string-concat-all [owner, ".", name]) clauses (helper-definitions owner rest))
   other : rest -> helper-definitions owner rest
 
 #[diverges]
@@ -387,7 +378,7 @@ generator-helpers owner declarations = case generator-references declarations of
 needed-helper: String -> String -> HashMap String Unit -> Bool
 needed-helper owner name helpers = case hash-map-lookup name helpers of
   Some found -> True
-  None -> (case hash-map-lookup (cat [owner, ".", name]) helpers of Some found -> True; None -> False)
+  None -> (case hash-map-lookup (string-concat-all [owner, ".", name]) helpers of Some found -> True; None -> False)
 
 generator-needs-header: String -> HashMap String Unit -> List Decl -> Bool
 generator-needs-header home helpers headers = case headers of
@@ -416,11 +407,9 @@ quotation-bodied declaration = case declaration of
 -- signature is recognised by the definition's name rather than its own
 -- shape.
 quotation-signature-of: String -> List Decl -> Bool
-quotation-signature-of name all = case all of
-  [] -> False
-  first : rest -> case first of
-    DStage site body -> (quotation-bodied body && definition-name body == name) || quotation-signature-of name rest
-    other -> quotation-signature-of name rest
+quotation-signature-of name all = any (\declaration -> case declaration of
+  DStage site body -> quotation-bodied body && definition-name body == name
+  other -> False) all
 
 -- The name a marked declaration defines, whether it is the definition
 -- itself or its signature: both are `DStage`-wrapped, and both carry the
@@ -486,7 +475,7 @@ stage-class-member-list members = case members of
 stage-modules: String -> List String -> List Module -> Result (List Diagnostic) (List Module)
 stage-modules owner reachable modules = case modules of
   [] -> Ok []
-  first : rest | not (runtime-value-name (first.name) reachable) -> stage-modules owner reachable rest
+  first : rest | not (elem (first.name) reachable) -> stage-modules owner reachable rest
   first : rest -> let name = first.name in let body = module-decls first in
     let helpers = if owner == name then generator-helpers name body else hash-map-empty in
     case (stage-declarations name helpers (owner == name) (runtime-value-names body) body body, stage-modules owner reachable rest) of
@@ -600,7 +589,7 @@ apply-code-template checked owner scope home site parameters ty arguments names 
     None -> stage-error site "a quoted stage definition must return Code")
   ((PVar at name) : rest, argument : more, TFun arrow domain result) -> (case code-carrier domain of
     Some carrier -> (case expand-code checked owner scope (expr-span argument) argument fuel of
-      Ok (value, next) -> let key = cat ["#stage-operand-", string-from-u64 (span-start site), "-", nat-to-string (list-length rest)] in
+      Ok (value, next) -> let key = string-concat-all ["#stage-operand-", string-from-u64 (span-start site), "-", nat-to-string (list-length rest)] in
         (case apply-code-template checked owner scope home site rest result more ((name, key) : names) body next of
           Ok (expanded, remaining) ->
             let operand = EAnn site (EArgumentScope site value) carrier in
@@ -820,15 +809,15 @@ expand-call: MacroSite -> Span -> String -> List MacroToken -> Nat -> Result (Li
 expand-call caller site path tokens fuel = if fuel == 0 || fuel > macro-budget then expand-error site "macro expansion exhausted its work budget" else
   case caller of
     MacroSite owner fix modules names parent -> case lookup-macro names owner path of
-      None -> expand-error site (cat ["`", path, "` is not a macro (only `macro` definitions take `!(...)` token-tree arguments)"])
+      None -> expand-error site (string-concat-all ["`", path, "` is not a macro (only `macro` definitions take `!(...)` token-tree arguments)"])
       Some (home, name) -> case hash-map-lookup home modules of
-        None -> expand-error site (cat ["unavailable macro module ", home])
+        None -> expand-error site (string-concat-all ["unavailable macro module ", home])
         Some definition -> let declarations = module-decls definition in case syntax-template-of home (stage-operation-available names home) name declarations of
-          None -> expand-error site (cat ["macro `", path, "` has no quotation template; only a `[| ... |]` macro body expands in this rung"])
+          None -> expand-error site (string-concat-all ["macro `", path, "` has no quotation template; only a `[| ... |]` macro body expands in this rung"])
           Some template -> let parameters = macro-parameters name declarations in
             let groups = macro-argument-groups (thaw-macro-tokens tokens) (list-length parameters) in
             if list-length groups /= list-length parameters then
-              expand-error site (cat ["macro `", path, "` takes ", nat-to-string (list-length parameters), " token-tree argument(s), but the invocation supplies ", nat-to-string (list-length groups)])
+              expand-error site (string-concat-all ["macro `", path, "` takes ", nat-to-string (list-length parameters), " token-tree argument(s), but the invocation supplies ", nat-to-string (list-length groups)])
             else let (renamed, serial) = hygienic-term template (macro-budget - fuel) in
               if serial + 1 > macro-budget then expand-error site "macro expansion exhausted its work budget" else case macro-fill-splices renamed (zip-parameters parameters groups) fix of
                 Err errors -> Err errors
@@ -909,9 +898,9 @@ reify-declaration-name scope operands fix fuel site expression = case reify-name
 expand-declaration-call: MacroSite -> Span -> String -> List MacroToken -> Nat -> Result (List Diagnostic) (List Decl, Nat)
 expand-declaration-call caller site path tokens fuel = if fuel == 0 || fuel > macro-budget then expand-error site "macro expansion exhausted its work budget" else case caller of
   MacroSite owner fix modules names parent -> (case lookup-macro names owner path of
-    None -> expand-error site (cat ["declaration macro is not in scope: ", path])
+    None -> expand-error site (string-concat-all ["declaration macro is not in scope: ", path])
     Some (home, name) -> case hash-map-lookup home modules of
-      None -> expand-error site (cat ["unavailable macro module ", home])
+      None -> expand-error site (string-concat-all ["unavailable macro module ", home])
       Some definition -> case declaration-macro name (module-decls definition) of
         None -> expand-error site "emit requires a macro producing Declarations"
         Some (params, template) -> let groups = macro-argument-groups (thaw-macro-tokens tokens) (list-length params) in
@@ -1112,7 +1101,7 @@ data StageDependencies = {
 dependency-node: String -> String -> String -> List String -> StageDependencies -> StageDependencies
 dependency-node owner key label dependencies graph = case graph of
   StageDependencies nodes roots -> let row = (label, dependencies) in
-    StageDependencies (hash-map-insert (cat [owner, ".", key]) row (hash-map-insert key row nodes)) roots
+    StageDependencies (hash-map-insert (string-concat-all [owner, ".", key]) row (hash-map-insert key row nodes)) roots
 
 #[diverges]
 generator-outputs: String -> String -> List Decl -> StageDependencies -> StageDependencies
@@ -1136,14 +1125,14 @@ generated-members: String -> String -> List (String, TypeExpr) -> StageDependenc
 generated-members owner key members graph = foldr (\member found -> case member of (name, ty) -> generated-node owner key name found) graph members
 
 generated-node: String -> String -> String -> StageDependencies -> StageDependencies
-generated-node owner key name = dependency-node owner name (cat ["`", name, "`"]) [key]
+generated-node owner key name = dependency-node owner name (string-concat-all ["`", name, "`"]) [key]
 
 stage-dependency-graph: String -> List Decl -> StageDependencies
 stage-dependency-graph owner declarations = case declarations of
   [] -> StageDependencies hash-map-empty []
   declaration : rest -> let more = stage-dependency-graph owner rest in (case declaration of
-    DFun site name clauses -> dependency-node owner name (cat ["`", name, "`"]) (clause-dependencies True clauses []) more
-    DStage at (DFun site name clauses) -> (case dependency-node owner name (cat ["stage `", name, "`"]) (clause-dependencies True clauses []) more of
+    DFun site name clauses -> dependency-node owner name (string-concat-all ["`", name, "`"]) (clause-dependencies True clauses []) more
+    DStage at (DFun site name clauses) -> (case dependency-node owner name (string-concat-all ["stage `", name, "`"]) (clause-dependencies True clauses []) more of
       StageDependencies nodes roots -> StageDependencies nodes ((name, at) : roots))
     DGenerate site ds -> let key = generator-name site in let actions = decls-of ds in
       (case dependency-node owner key ("generate block at " <> render-position site)
@@ -1204,9 +1193,7 @@ expand-modules resolve program headers names modules fuel = case modules of
       Ok (tail, reports, done) -> Ok (expanded : tail, (case names-here of [] -> reports; other -> (first.name, names-here) : reports), done)
 
 modules-have-stage-work: List Module -> Bool
-modules-have-stage-work modules = case modules of
-  [] -> False
-  first : rest -> stage-work (module-decls first) || modules-have-stage-work rest
+modules-have-stage-work modules = any (\m -> stage-work (module-decls m)) modules
 
 expand-stages: (Program -> (Program, List Diagnostic)) -> Program -> Result (List Diagnostic) Program
 expand-stages resolve program = expand-stages-with resolve (\unit -> []) program
@@ -1228,7 +1215,7 @@ prepare-stage-code: String -> (String -> Bool) -> List Decl -> Decl -> Decl
 prepare-stage-code home available declarations declaration = case declaration of
   DStage site (DFun at name [(params, body)]) -> (case stage-signature name declarations of
     Some annotation -> (case stage-code-inputs params annotation of
-      Some inputs -> (case closed-code-template home available (\spelling -> runtime-value-name spelling inputs || (case stage-code-carrier spelling declarations of Some actual -> True; None -> False)) body of
+      Some inputs -> (case closed-code-template home available (\spelling -> elem spelling inputs || (case stage-code-carrier spelling declarations of Some actual -> True; None -> False)) body of
         Some template -> DStage site (DFun at name [(params, EQuote at template)])
         None -> declaration)
       None -> declaration)
@@ -1281,7 +1268,7 @@ stage-import-operation declarations spelling = case declarations of
 #[diverges]
 lower-stage-term: (String -> Bool) -> List Decl -> List String -> Expr -> Expr
 lower-stage-term available declarations bound term = case term of
-  EVar at name | not (runtime-value-name name bound) && available name -> (case stage-operation declarations name of
+  EVar at name | not (elem name bound) && available name -> (case stage-operation declarations name of
     Some operation -> EVar at operation
     None -> term)
   ELam at patterns body -> ELam at patterns (lower-stage-term available declarations (pattern-names-of patterns <> bound) body)

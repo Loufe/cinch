@@ -62,8 +62,6 @@ matching-version-classes: String -> Nat -> MethodVersion -> Option (List Nat)
 matching-version-classes owner slot version = case version of
   MethodVersion name index classes -> if owner == name && slot == index then Some classes else None
 
-selected-versions: String -> Nat -> List MethodVersion -> List (List Nat)
-selected-versions owner slot versions = filter-map (matching-version-classes owner slot) versions
 classes-before: List Nat -> List Nat -> Bool
 classes-before first second = case first of
   [] -> case second of b : more -> True; [] -> False
@@ -75,7 +73,7 @@ insert-version classes versions = case versions of
 sort-versions: List (List Nat) -> List (List Nat)
 sort-versions versions = case versions of [] -> []; first : rest -> insert-version first (sort-versions rest)
 member-versions: Writer -> String -> CoreClassMethod -> List (List Nat)
-member-versions w owner member = case selected-versions owner (class-method-slot member) ((writer-program w).versions) of
+member-versions w owner member = case filter-map (matching-version-classes owner (class-method-slot member)) ((writer-program w).versions) of
   [] -> [default-own (method-own-quants member)]
   found -> sort-versions found
 primary-method-slots: Writer -> String -> List CoreClassMethod -> List MethodSlot
@@ -133,20 +131,16 @@ definition-has-non-word context d types =
   not (all-i64-types context types)
   || definition-result-llvm context d /= "i64"
   || (case definition-sret-result context d of Some info -> True; None -> False)
-  || clauses-have-val-ops (d.clauses)
+  || any clause-has-val-ops (d.clauses)
 clause-has-val-ops: CoreClause -> Bool
 clause-has-val-ops clause = case clause of CoreClause sp ps body -> term-has-val-ops body
 
-clauses-have-val-ops: List CoreClause -> Bool
-clauses-have-val-ops clauses = any clause-has-val-ops clauses
 #[diverges]
 term-has-val-ops: CoreTerm -> Bool
 term-has-val-ops term = case term of
   CPrimitive sp ty op args -> string-starts-with "val-" op || term-has-val-ops args
-  other -> terms-have-val-ops (term-children other)
+  other -> any term-has-val-ops (term-children other)
 #[diverges]
-terms-have-val-ops: List CoreTerm -> Bool
-terms-have-val-ops terms = any term-has-val-ops terms
 definition-sret-result: RuntimeContext -> CoreDefinition -> Option (String, Nat, Nat)
 definition-sret-result context d = case d.clauses of
   (CoreClause sp patterns body) : rest -> (case proof-stage-arities patterns 0 of
@@ -201,23 +195,17 @@ is-frame-borrowed-id id locals = case locals of
   _ : rest -> is-frame-borrowed-id id rest
 
 args-have-frame-borrowed: List Local -> List CoreTerm -> Bool
-args-have-frame-borrowed locals args = case args of
-  [] -> False
-  a : rest ->
-    let hit = (case unwrap-let-var a of
-          Some id -> is-frame-borrowed-id id locals
-          None -> False) in
-    hit || args-have-frame-borrowed locals rest
+args-have-frame-borrowed locals args = any (\a -> case unwrap-let-var a of
+    Some id -> is-frame-borrowed-id id locals
+    None -> False) args
 
 -- Check if `needle` appears directly as `CLocal needle` in exactly one slot
 -- of `args`, and is NOT referenced anywhere in any other slot.
 quant-has-type-or-effect-kind: Quant -> Bool
 quant-has-type-or-effect-kind q = kind-equal (q.kind) KType || kind-equal (q.kind) KEffect
 
-has-type-or-effect-quant: List Quant -> Bool
-has-type-or-effect-quant qs = any quant-has-type-or-effect-kind qs
 definition-has-poly-ev: CoreDefinition -> Bool
-definition-has-poly-ev d = has-type-or-effect-quant (scheme-params (d.scheme)) && definition-uses-ev d
+definition-has-poly-ev d = any quant-has-type-or-effect-kind (scheme-params (d.scheme)) && definition-uses-ev d
 
 root-pair: Local -> Option (UType, String)
 root-pair l = case l of
@@ -1114,14 +1102,12 @@ worker-uses-arena: String -> Writer -> Bool
 worker-uses-arena name w =
   let info = writer-program w in
   info.reclaim && not (program-wasm info) && (case hash-map-lookup name (program-arena-phases info) of Some True -> True; other -> False)
-ev-lookup-opening: Nat -> List (Nat, UType) -> Option UType
-ev-lookup-opening id openings = lookup id openings
 ev-opening-rigid-pairs: List Quant -> List (Nat, UType) -> List UType -> List (Nat, UType)
 ev-opening-rigid-pairs qs openings actuals = case (qs, actuals) of
   (q : qrest, actual : arest) ->
     let more = ev-opening-rigid-pairs qrest openings arest in
     if kind-equal (q.kind) KType || kind-equal (q.kind) KEffect then
-      (case ev-lookup-opening (q.id) openings of
+      (case lookup (q.id) openings of
         Some (URigid rid rname rlvl rkind) -> (rid, actual) : more
         other -> more)
     else more
@@ -1139,9 +1125,8 @@ ev-subst-clauses f clauses = case clauses of
   (CoreClause sp pats body) : rest ->
     (CoreClause sp (map (map-pattern-types f) pats) (map-term-types f body)) : (ev-subst-clauses f rest)
 self-tail-present: String -> List Nat -> Nat -> List CoreClause -> Bool
-self-tail-present self classes arity clauses = case clauses of
-  [] -> False
-  (CoreClause sp patterns body) : rest -> term-has-self-tail self arity body || self-tail-present self classes arity rest
+self-tail-present self classes arity clauses = any (\clause -> case clause of
+    CoreClause sp patterns body -> term-has-self-tail self arity body) clauses
 term-has-self-tail: String -> Nat -> CoreTerm -> Bool
 term-has-self-tail self arity term = case term of
   CIf sp ty test yes no -> term-has-self-tail self arity yes || term-has-self-tail self arity no
@@ -1491,9 +1476,8 @@ alts-have-trmc w self classes arity alts = case alts of
   other -> False
 
 clauses-have-trmc: Writer -> String -> List Nat -> Nat -> List CoreClause -> Bool
-clauses-have-trmc w self classes arity clauses = case clauses of
-  [] -> False
-  (CoreClause _ _ body) : rest -> term-has-trmc w self classes arity body || clauses-have-trmc w self classes arity rest
+clauses-have-trmc w self classes arity clauses = any (\clause -> case clause of
+    CoreClause _ _ body -> term-has-trmc w self classes arity body) clauses
 
 trmc-worker-eligible: Writer -> CoreDefinition -> List Nat -> List CorePattern -> List UType -> Nat -> Bool
 trmc-worker-eligible scoped d classes patterns types arity =
@@ -1509,9 +1493,7 @@ trmc-worker-eligible scoped d classes patterns types arity =
     && clauses-have-trmc scoped (d.name) classes arity (d.clauses)
 
 trmc-nat-in: Nat -> List Nat -> Bool
-trmc-nat-in wanted xs = case xs of
-  [] -> False
-  x : rest -> x == wanted || trmc-nat-in wanted rest
+trmc-nat-in wanted xs = elem wanted xs
 
 trmc-term-local-id: CoreTerm -> Option Nat
 trmc-term-local-id term = case term of
@@ -1590,12 +1572,10 @@ trmc-borrow-term-safe w self classes arity mask borrowed-ids term = case trmc-st
       other -> True
 
 trmc-borrow-clauses-safe: Writer -> String -> List Nat -> Nat -> List Bool -> List CoreClause -> Bool
-trmc-borrow-clauses-safe w self classes arity mask clauses = case clauses of
-  [] -> True
-  (CoreClause _ patterns body) : rest ->
-    let borrowed-ids = trmc-param-borrow-ids (runtime-parameters patterns) mask in
-    trmc-borrow-term-safe w self classes arity mask borrowed-ids body
-      && trmc-borrow-clauses-safe w self classes arity mask rest
+trmc-borrow-clauses-safe w self classes arity mask clauses = all (\clause -> case clause of
+    CoreClause _ patterns body ->
+      let borrowed-ids = trmc-param-borrow-ids (runtime-parameters patterns) mask in
+      trmc-borrow-term-safe w self classes arity mask borrowed-ids body) clauses
 
 trmc-borrow-loop-safe: Writer -> CoreDefinition -> List Nat -> Nat -> List Bool -> Bool
 trmc-borrow-loop-safe w d classes arity mask =

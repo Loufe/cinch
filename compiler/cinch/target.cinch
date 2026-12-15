@@ -34,9 +34,9 @@ import cinch/ast
 import text/lex (Span, span-start, span-end, span-line, span-col)
 import cinch/host (host-triple, host-os, host-arch, host-libc)
 import data/char (is-ascii-digit)
-import data/list (reverse, elem, filter, find-map)
+import data/list (reverse, elem, filter, find-map, all, any)
 import data/option (Option, None, Some)
-import data/string (pack, unpack, string-concat, string-concat-all, string-compare, string-join)
+import data/string (pack, unpack, string-concat, string-concat-all, string-join)
 import effect/sequencing (ResultSequencing)
 import relation/eq (Eq)
 import text/show (Show, show, nat-to-string)
@@ -111,7 +111,7 @@ valid-prim-verify-mode mode = case mode of
 
 profile-capabilities: TargetProfile -> List String
 profile-capabilities profile = let required = profile.required in
-  required <> foldr (\feature rest -> if has-triple feature required then rest else feature : rest) [] (profile.features)
+  required <> foldr (\feature rest -> if elem feature required then rest else feature : rest) [] (profile.features)
 
 -- Portable instruction selection retains the target ABI, data layout and
 -- linker triple while compiling the source's architecture-neutral alternatives.
@@ -201,12 +201,6 @@ supported-targets =
   "powerpc64-ibm-aix",
   "wasm32-unknown-unknown", "wasm64-unknown-unknown"]
 
-has-triple: String -> List String -> Bool
-has-triple triple triples = elem triple triples
-
-join-with: String -> List String -> String
-join-with separator values = string-join values separator
-
 -- The components one supported triple names: architecture, operating
 -- system, C library. `None` is a triple this compiler does not emit for,
 -- and the caller names the supported set in its message.
@@ -257,7 +251,7 @@ triple-components triple =
 unsupported-target: String -> String
 unsupported-target triple = string-concat-all
   ["unknown target `", triple, "`: cross compilation supports exactly these triples: ",
-  join-with ", " supported-targets]
+  string-join supported-targets ", "]
 
 -- | Word size in bits implied by a target architecture name.
 arch-word-size: String -> Nat
@@ -412,12 +406,7 @@ atom-of kind value =
 string-is-digits: String -> Bool
 string-is-digits value = case unpack value of
   [] -> False
-  first : rest -> is-ascii-digit first && digits-rest rest
-
-digits-rest: List Char -> Bool
-digits-rest chars = case chars of
-  [] -> True
-  first : rest -> is-ascii-digit first && digits-rest rest
+  chars -> all is-ascii-digit chars
 
 -- The atom as written, without its negation.
 atom-render: WhenAtom -> String
@@ -437,7 +426,7 @@ atom-actual atom profile = case atom.kind of
   "target" -> string-concat-all ["the target's triple is `", profile.triple, "`"]
   _ -> case profile-capabilities profile of
     [] -> "the target profile carries no capability evidence"
-    caps -> string-concat "the target profile carries " (join-with ", " caps)
+    caps -> string-concat "the target profile carries " (string-join caps ", ")
 
 -- Does the atom name what the target profile is?
 atom-holds: WhenAtom -> TargetProfile -> Bool
@@ -449,7 +438,7 @@ atom-holds atom profile =
     "endian" -> atom.value == profile.endian
     "word-size" -> atom.value == nat-to-string profile.word-size
     "target" -> atom.value == profile.triple
-    "Available" -> has-triple atom.value (profile-capabilities profile)
+    "Available" -> elem atom.value (profile-capabilities profile)
     _ -> False) /= atom.negated
 
 -- Why this atom does not hold, naming the atom and what the profile is
@@ -507,9 +496,7 @@ condition-holds clauses profile = do
   Ok (atoms-hold atoms profile)
 
 atoms-hold: List WhenAtom -> TargetProfile -> Bool
-atoms-hold atoms profile = case atoms of
-  [] -> True
-  first : rest -> atom-holds first profile && atoms-hold rest profile
+atoms-hold atoms profile = all (\atom -> atom-holds atom profile) atoms
 
 -- The condition as written, its clauses joined as the conjunction they
 -- are: `os darwin and arch aarch64`.
@@ -586,7 +573,7 @@ isa-or-bit: Nat -> Nat -> Nat
 isa-or-bit mask bit = if bit == 0 || isa-bit-set mask bit then mask else mask + bit
 
 isa-add-feat: String -> List String -> List String
-isa-add-feat feat acc = if has-triple feat acc then acc else acc <> [feat]
+isa-add-feat feat acc = if elem feat acc then acc else acc <> [feat]
 
 isa-collect-features: Nat -> List (String, String) -> Nat -> List String -> List String
 isa-collect-features mask entries bit acc = case entries of
@@ -598,7 +585,7 @@ isa-collect-features mask entries bit acc = case entries of
 isa-llvm-features: String -> Nat -> String
 isa-llvm-features arch mask =
   if mask == 0 then ""
-  else join-with "," (isa-collect-features mask (isa-table-for-arch arch) 1 [])
+  else string-join (isa-collect-features mask (isa-table-for-arch arch) 1 []) ","
 
 atoms-runtime-isa-loop: List WhenAtom -> TargetProfile -> Nat -> Option Nat
 atoms-runtime-isa-loop atoms profile acc = case atoms of
@@ -658,14 +645,7 @@ overlap-reason clauses other = do
     else Ok (Some (overlap-account atoms others))
 
 atoms-disjoint: List WhenAtom -> List WhenAtom -> Bool
-atoms-disjoint atoms others = case atoms of
-  [] -> False
-  first : rest -> any-contradicts first others || atoms-disjoint rest others
-
-any-contradicts: WhenAtom -> List WhenAtom -> Bool
-any-contradicts atom others = case others of
-  [] -> False
-  first : rest -> atoms-contradict atom first || any-contradicts atom rest
+atoms-disjoint atoms others = any (\atom -> any (atoms-contradict atom) others) atoms
 
 -- The reason two conditions overlap, naming the atom that holds under
 -- both when one does, and the absence of a contradicting atom when none
@@ -818,7 +798,7 @@ primitive-target family clauses profile = case condition-atoms clauses of
   Ok atoms -> (case failed-atoms atoms profile of
     [] -> Ok ApplicablePrimitive
     reasons -> Ok (InapplicablePrimitive (string-concat-all ["the `", family, "` body's `when ", render-atoms atoms,
-      "` on ", profile.triple, ": ", join-with ", " reasons])))
+      "` on ", profile.triple, ": ", string-join reasons ", "])))
 
 failed-atoms: List WhenAtom -> TargetProfile -> List String
 failed-atoms atoms profile = case atoms of
@@ -900,7 +880,7 @@ export-dropped dropped item = case item of
 export-qualifier: List String -> String
 export-qualifier parts = case reverse parts of
   [] -> ""
-  last : rest -> join-with "." (reverse rest)
+  last : rest -> string-join (reverse rest) "."
 
 -- The target's view of every module in a program.
 target-view-program: TargetProfile -> Program -> Result String Program

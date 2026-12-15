@@ -18,7 +18,7 @@ import cinch/document
 import data/nat (nat-to-int)
 import data/char (is-ascii-alpha-numeric, is-ascii-digit)
 import category/foldable (all)
-import data/list (filter-map, find, elem)
+import data/list (filter-map, find, elem, any)
 import text/show (nat-to-string)
 import text/scan (string-contains, string-split-on, string-starts-with, string-ends-with, string-strip, string-words, string-unwords)
 import algebra/semigroup
@@ -110,20 +110,18 @@ foreign-llvm-type parameter =
     UCon name KType -> if name == "F32" then "float" else if name == "F64" then "double"
       else string-concat "i" (nat-to-string (parameter.width * 8))
     other -> string-concat "i" (nat-to-string (parameter.width * 8))
-has: String -> List String -> Bool
-has name names = elem name names
 -- Pointer and scalar sizes follow the target profile's pointer/word width
 -- (32-bit -> 4 bytes on wasm32/32-bit targets; 64-bit -> 8 bytes on 64-bit targets).
 ptr-byte-width: Nat -> Nat
 ptr-byte-width word-bits = if word-bits == 32 then 4 else 8
 scalar-for: Nat -> String -> Option (Nat, Bool)
-scalar-for word-bits name = if has name ["I8", "U8"] then Some (1, name == "I8")
-  else if has name ["I16", "U16"] then Some (2, name == "I16")
-  else if has name ["I32", "U32", "F32"] then Some (4, name == "I32")
-  else if has name ["Isize", "Usize"] then Some (ptr-byte-width word-bits, name == "Isize")
-  else if has name ["I64", "U64", "F64"] then Some (8, name == "I64")
+scalar-for word-bits name = if elem name ["I8", "U8"] then Some (1, name == "I8")
+  else if elem name ["I16", "U16"] then Some (2, name == "I16")
+  else if elem name ["I32", "U32", "F32"] then Some (4, name == "I32")
+  else if elem name ["Isize", "Usize"] then Some (ptr-byte-width word-bits, name == "Isize")
+  else if elem name ["I64", "U64", "F64"] then Some (8, name == "I64")
   -- C's `__int128`: LLVM `i128` (design/wide-scalars.md section 7).
-  else if has name ["I128", "U128"] then Some (16, name == "I128")
+  else if elem name ["I128", "U128"] then Some (16, name == "I128")
   else None
 scalar: String -> Option (Nat, Bool)
 scalar name = scalar-for 64 name
@@ -142,11 +140,11 @@ parameter-for word-bits abstracts aggregates ty =
         Some (width, signed) -> Ok (ForeignParameter ty "scalar" "value" width width signed False)
         None -> (case lookup-aggregate name aggregates of
           Some (sz, al) -> Ok (ForeignParameter ty "aggregate" "value" sz al False False)
-          None -> if not (has name ["Int", "Nat", "Bool", "Bytes", "String", "Char", "Symbol"]) && has name abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err (string-concat name " has no C representation at the foreign boundary")))
+          None -> if not (elem name ["Int", "Nat", "Bool", "Bytes", "String", "Char", "Symbol"]) && elem name abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err (string-concat name " has no C representation at the foreign boundary")))
     UApp (UCon name kind) pointee -> if foreign-pointer ty then
         Ok (ForeignParameter ty "ptr" (if name == "RawPtr" then "raw" else if name == "Borrowed" then "borrowed" else "maybe-null") pb pb False (name == "MaybeNull"))
-      else if has name ["Owned", "Retained", "Out"] then Err "foreign ownership, retention and out-cell protocols require their checked resource plans"
-      else (case head-name ty of Some owner -> if has owner abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err "aggregate or higher-order type has no supported C representation"; None -> Err "foreign carrier is not a recorded C representation")
+      else if elem name ["Owned", "Retained", "Out"] then Err "foreign ownership, retention and out-cell protocols require their checked resource plans"
+      else (case head-name ty of Some owner -> if elem owner abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err "aggregate or higher-order type has no supported C representation"; None -> Err "foreign carrier is not a recorded C representation")
     other -> Err "refined, polymorphic, proof and function values cannot be assumed to have a C representation"
 region-quantifiers: List Quant -> Bool
 region-quantifiers qs = all (\q -> kind-equal (q.kind) KRegion) qs
@@ -156,7 +154,7 @@ closed-row: UType -> Bool
 closed-row row = case row of URow labels -> closed-labels labels; other -> False
 accounted-labels: UType -> Bool
 accounted-labels labels = case labels of
-  UArg label rest -> (case head-name label of Some name -> has name ["Foreign", "IO", "#kernel.ForeignIO", "Global", "Blocking", "Diverge", "Fail", "Reentrant", "ThreadAffine"]; None -> False) || accounted-labels rest
+  UArg label rest -> (case head-name label of Some name -> elem name ["Foreign", "IO", "#kernel.ForeignIO", "Global", "Blocking", "Diverge", "Fail", "Reentrant", "ThreadAffine"]; None -> False) || accounted-labels rest
   other -> False
 -- Only the kernel Blocking label on a checked call arrow enters the scheduler.
 blocking-labels: UType -> Bool
@@ -342,15 +340,11 @@ primitive-domain-for word-bits domain rest backwards = case primitive-carrier-fo
   Ok argument -> primitive-parameters-for word-bits rest (argument : backwards)
   Err error -> Err error
 prim-allowed-quants: List Quant -> Bool
-prim-allowed-quants qs = case qs of
-  [] -> True
-  q : rest -> (kind-equal (q.kind) KType || kind-equal (q.kind) KRegion) && prim-allowed-quants rest
+prim-allowed-quants qs = all (\q -> kind-equal ((q: Quant).kind) KType || kind-equal ((q: Quant).kind) KRegion) qs
 immediate-indices-valid: Nat -> List Nat -> List Nat -> Bool
 immediate-indices-valid arity indices seen = case indices of
   [] -> True
-  first : rest -> first < arity && not (has-index first seen) && immediate-indices-valid arity rest (first : seen)
-has-index: Nat -> List Nat -> Bool
-has-index value values = case values of [] -> False; first : rest -> value == first || has-index value rest
+  first : rest -> first < arity && not (elem first seen) && immediate-indices-valid arity rest (first : seen)
 allowed-intrinsic: String -> Bool
 allowed-intrinsic symbol =
   string-starts-with "@llvm.bswap." symbol
@@ -405,9 +399,7 @@ ir-no-unsafe-punctuation line =
   not (string-contains "\"" line || string-contains "!" line || string-contains "\\" line || string-contains ":" line
     || string-contains "#" line)
 ir-has-word: List String -> List String -> Bool
-ir-has-word forbidden words = case words of
-  [] -> False
-  word : rest -> has word forbidden || ir-has-word forbidden rest
+ir-has-word forbidden words = any (\word -> elem word forbidden) words
 ir-instruction: List String -> List String
 ir-instruction words = case words of
   first : rest -> if string-starts-with "%" first then rest else words
@@ -423,7 +415,7 @@ register-asm-call line = case string-split-on "\"" line of
   other -> False
 
 machine-integer: String -> Bool
-machine-integer ty = has ty ["i8", "i16", "i32", "i64", "i128"]
+machine-integer ty = elem ty ["i8", "i16", "i32", "i64", "i128"]
 
 register-asm-prefix: String -> Bool
 register-asm-prefix prefix = case string-words prefix of
@@ -446,16 +438,14 @@ local-ir-name name = case unpack name of
   [] -> False
 
 all-ascii-digits: List Char -> Bool
-all-ascii-digits cs = case cs of
-  [] -> True
-  c : rest -> is-ascii-digit c && all-ascii-digits rest
+all-ascii-digits cs = all is-ascii-digit cs
 
 decimal-digits: String -> Bool
 decimal-digits value = string-length value /= 0 && all-ascii-digits (unpack value)
 
 register-constraint: String -> Bool
 register-constraint value = decimal-digits value ||
-  has value ["r", "=r", "=&r", "{ax}", "{bx}", "{cx}", "{dx}", "={ax}", "={bx}", "={cx}", "={dx}", "~{cc}"]
+  elem value ["r", "=r", "=&r", "{ax}", "{bx}", "{cx}", "{dx}", "={ax}", "={bx}", "={cx}", "={dx}", "~{cc}"]
 
 register-template: String -> Bool
 register-template template = case string-split-on "\\0A" template of
@@ -466,7 +456,7 @@ register-template template = case string-split-on "\\0A" template of
 register-instruction: String -> Bool
 register-instruction instruction = case string-words instruction of
   [op] -> op == "cpuid"
-  op : operands -> has op ["crc32b", "crc32w", "crc32l", "crc32q", "crc32x", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "crc32h"] &&
+  op : operands -> elem op ["crc32b", "crc32w", "crc32l", "crc32q", "crc32x", "crc32cb", "crc32ch", "crc32cw", "crc32cx", "crc32h"] &&
     all register-placeholder (string-split-on "," (string-unwords operands))
   [] -> False
 
@@ -527,9 +517,7 @@ first-ir-return result words =
     other -> False)
 -- | Helper for acyclic forward-only local LLVM labels and branches.
 valid-label-chars: List Char -> Bool
-valid-label-chars cs = case cs of
-  [] -> True
-  c : rest -> (is-ascii-alpha-numeric c || char-code c == 95 || char-code c == 46 || char-code c == 45 || char-code c == 36) && valid-label-chars rest
+valid-label-chars cs = all (\c -> is-ascii-alpha-numeric c || char-code c == 95 || char-code c == 46 || char-code c == 45 || char-code c == 36) cs
 
 ir-label-name: String -> Option String
 ir-label-name raw =
@@ -550,10 +538,10 @@ ir-remaining-labels ls = case ls of
 ir-valid-forward-br: List String -> List String -> Bool
 ir-valid-forward-br words future-labels = case words of
   ["br", "label", dst] ->
-    string-starts-with "%" dst && string-length dst > 1 && has (string-slice dst 1 (string-length dst)) future-labels
+    string-starts-with "%" dst && string-length dst > 1 && elem (string-slice dst 1 (string-length dst)) future-labels
   ["br", "i1", cond, "label", t-dst, "label", f-dst] ->
-    string-starts-with "%" t-dst && string-length t-dst > 1 && has (string-slice t-dst 1 (string-length t-dst)) future-labels
-      && string-starts-with "%" f-dst && string-length f-dst > 1 && has (string-slice f-dst 1 (string-length f-dst)) future-labels
+    string-starts-with "%" t-dst && string-length t-dst > 1 && elem (string-slice t-dst 1 (string-length t-dst)) future-labels
+      && string-starts-with "%" f-dst && string-length f-dst > 1 && elem (string-slice f-dst 1 (string-length f-dst)) future-labels
   other -> False
 
 -- | Pure register-only crypto/SIMD/CRC inline-asm whitelist modeled by `cinch/prim-verify`.
@@ -607,8 +595,8 @@ verified-register-asm-call raw-line =
   else case string-split-on "\"" code of
     [prefix, tpl-raw, comma, cons-raw, suffix] ->
       let pwords = string-words (pack (ir-token-chars (unpack prefix))) in
-      let is-intel = has "inteldialect" pwords in
-      let no-sideeffect = not (has "sideeffect" pwords) && not (string-contains "@" prefix) && not (string-contains "@" suffix) in
+      let is-intel = elem "inteldialect" pwords in
+      let no-sideeffect = not (elem "sideeffect" pwords) && not (string-contains "@" prefix) && not (string-contains "@" suffix) in
       let cons = string-strip cons-raw in
       let suf = string-strip suffix in
       let suf-ok = string-starts-with "(" suf && string-ends-with ")" suf && not (string-contains "asm" suf) && not (string-contains "call" suf) in
@@ -618,14 +606,14 @@ verified-register-asm-call raw-line =
            || (is-intel && ((compact == "pshufb $0, $2" && cons == "=x,0,x") || (compact == "vpshufb $0, $1, $2" && cons == "=x,x,x"))) then True
       else if (compact == "tbl $0.16b, {$1.16b}, $2.16b" || compact == "tbl $0.16b, { $1.16b }, $2.16b") && (cons == "=w,w,w" || cons == "=&w,w,w") then True
       else if (cons == "=r,0,r" || cons == "=r,0,q") && (
-        (not is-intel && has compact ["crc32b $2, $0", "crc32l $2, $0", "crc32q $2, $0"])
-        || (is-intel && has compact ["crc32b $0, $2", "crc32l $0, $2", "crc32q $0, $2", "crc32 $0, $2"])) then True
+        (not is-intel && elem compact ["crc32b $2, $0", "crc32l $2, $0", "crc32q $2, $0"])
+        || (is-intel && elem compact ["crc32b $0, $2", "crc32l $0, $2", "crc32q $0, $2", "crc32 $0, $2"])) then True
       else if (cons == "=r,r,r" || cons == "=r,0,r") && (
         (string-starts-with "crc32cb " compact && is-verified-arm-crc-ops 8 cons (string-slice compact 8 (string-length compact)))
         || (string-starts-with "crc32cw " compact && is-verified-arm-crc-ops 32 cons (string-slice compact 8 (string-length compact)))
         || (string-starts-with "crc32cx " compact && is-verified-arm-crc-ops 64 cons (string-slice compact 8 (string-length compact)))) then True
-      else if cons == "=x,0,x" && (has compact ["aesenc $2, $0", "aesenclast $2, $0", "aesdec $2, $0", "aesdeclast $2, $0"] || is-verified-pclmulqdq compact) then True
-      else if cons == "=w,0,w" && has compact ["aese $0.16b, $2.16b\\0Aaesmc $0.16b, $0.16b", "aese $0.16b, $2.16b", "aesd $0.16b, $2.16b\\0Aaesimc $0.16b, $0.16b", "aesd $0.16b, $2.16b"] then True
+      else if cons == "=x,0,x" && (elem compact ["aesenc $2, $0", "aesenclast $2, $0", "aesdec $2, $0", "aesdeclast $2, $0"] || is-verified-pclmulqdq compact) then True
+      else if cons == "=w,0,w" && elem compact ["aese $0.16b, $2.16b\\0Aaesmc $0.16b, $0.16b", "aese $0.16b, $2.16b", "aesd $0.16b, $2.16b\\0Aaesimc $0.16b, $0.16b", "aesd $0.16b, $2.16b"] then True
       else if cons == "=w,w,w" && compact == "pmull $0.1q, $1.1d, $2.1d" then True
       else False
     other -> False
@@ -647,7 +635,7 @@ vector-next-containment context = VectorContainmentContext (context.vector-unit)
   (context.vector-body-index + 1) (context.vector-scheme)
   (context.vector-proof-cache) (context.vector-replay-only) (context.vector-target-profile)
 allowed-vector-intrinsic: String -> Bool
-allowed-vector-intrinsic symbol = has symbol [
+allowed-vector-intrinsic symbol = elem symbol [
   "@llvm.vscale.i64", "@llvm.get.active.lane.mask.nxv16i1.i64",
   "@llvm.masked.load.nxv16i8.p0", "@llvm.masked.store.nxv16i8.p0"]
 contained-ir: String -> Bool -> Bool -> Bool -> Bool -> List String -> List String -> Bool -> List String -> Result String (List String)
@@ -669,7 +657,7 @@ contained-ir result pure trusted verified vector-certified use-symbols lines ret
                 || (not trusted && ir-has-word ["load", "store", "atomicrmw", "cmpxchg", "fence", "volatile"] words) then
               Err "containment (determinism of effects): this LLVM memory operation has no checked buffer contract"
             else if returned then Err "containment (grammar): an instruction follows the return"
-            else if operation == "call" && has "asm" arguments then
+            else if operation == "call" && elem "asm" arguments then
               if not trusted && not (verified && verified-register-asm-call line) then
                 Err "containment: mark an embedded assembly call unsafe to trust its effects"
               else contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
@@ -683,26 +671,26 @@ contained-ir result pure trusted verified vector-certified use-symbols lines ret
             else if operation == "ret" then
               if first-ir-return result words && list-length (ir-symbols arguments) == 0 then contained-ir result pure trusted verified vector-certified use-symbols rest True symbols
               else Err "containment (signature discipline): LLVM return disagrees with the declared result"
-            else if operation == "call" && not (has "call" arguments) then (case ir-symbols arguments of
+            else if operation == "call" && not (elem "call" arguments) then (case ir-symbols arguments of
               [symbol] -> if memory-intrinsic symbol then
                   (if not trusted || pure then Err "containment (determinism of effects): a memory intrinsic requires an unsafe body with a non-pure checked effect row"
                    else if not (contained-memory-call symbol line) then Err "containment (signature discipline): unsupported memory intrinsic ABI or volatile form"
-                   else contained-ir result pure trusted verified vector-certified use-symbols rest False (if has symbol symbols then symbols else symbol : symbols))
-                else if has symbol use-symbols then
+                   else contained-ir result pure trusted verified vector-certified use-symbols rest False (if elem symbol symbols then symbols else symbol : symbols))
+                else if elem symbol use-symbols then
                   (if trusted then contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
                    else Err "containment: mark a call through uses unsafe to trust its declared effect row")
                 else if allowed-intrinsic symbol || (vector-certified && allowed-vector-intrinsic symbol) then
-                  contained-ir result pure trusted verified vector-certified use-symbols rest False (if has symbol symbols then symbols else symbol : symbols)
+                  contained-ir result pure trusted verified vector-certified use-symbols rest False (if elem symbol symbols then symbols else symbol : symbols)
                 else Err "containment (no-escape): the call has no checked intrinsic or uses contract"
               other -> Err "containment (no-escape): an indirect or ambiguous call is forbidden")
-            else if has "call" arguments || list-length (ir-symbols arguments) /= 0 then
+            else if elem "call" arguments || list-length (ir-symbols arguments) /= 0 then
               Err "containment (no-escape): unchecked calls and symbols are forbidden"
-            else if has operation ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor",
+            else if elem operation ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor",
                 "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "icmp", "fcmp", "select", "phi", "extractvalue", "insertvalue",
                 "trunc", "zext", "sext", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp", "bitcast", "freeze",
                 "extractelement", "insertelement", "shufflevector"]
-                || (trusted && has operation ["inttoptr", "ptrtoint", "getelementptr", "load"])
-                || (trusted && not pure && has operation ["store", "atomicrmw", "cmpxchg", "fence"]) then
+                || (trusted && elem operation ["inttoptr", "ptrtoint", "getelementptr", "load"])
+                || (trusted && not pure && elem operation ["store", "atomicrmw", "cmpxchg", "fence"]) then
               contained-ir result pure trusted verified vector-certified use-symbols rest False symbols
             else Err (string-concat "containment (grammar): unsupported LLVM instruction " operation))
 vector-contained-ir: VectorContainmentContext -> Nat -> String -> Bool -> Bool -> Bool -> List Expr -> List Nat -> List String -> String -> Result String (List String)
@@ -775,9 +763,7 @@ contained-assembly fragment = let words = string-words (pack (ir-token-chars (un
   list-length words /= 0 && not (ir-has-word ["syscall", "svc", "int", "udf", "brk", "hlt", "ud2", "trap",
     "call", "callq", "bl", "blr", "ret", "jmp", "br"] words)
 has-variant-mask: Nat -> List RuntimePrimVariant -> Bool
-has-variant-mask mask vs = case vs of
-  [] -> False
-  (RuntimePrimVariant m f frag) : rest -> m == mask || has-variant-mask mask rest
+has-variant-mask mask vs = any (\variant -> (variant: RuntimePrimVariant).variant-mask == mask) vs
 
 #[diverges]
 isa-popcount: Nat -> Nat
@@ -858,7 +844,7 @@ checked-prim-bodies word-bits vector-context owner pure bodies body-uses arity r
     let (this-uses, rest-uses) = case body-uses of [] -> ([], []); u : us -> (u, us) in
     let bbits = body-word-bits-for word-bits when in
     if not (immediate-indices-valid arity immediates []) then Err "duplicate or out-of-range immarg parameter"
-    else if has family ["clr", "jvm"] then Err (string-concat family " target-IR family is reserved")
+    else if elem family ["clr", "jvm"] then Err (string-concat family " target-IR family is reserved")
     else if family == "asm" && not unverified then Err "an assembly fragment must mark it `unsafe`"
     else if family == "asm" && not (contained-assembly fragment) then Err "containment (no-escape): the assembly has an empty or escaping fragment"
     else (case check-prim-uses-for bbits this-uses of
@@ -892,10 +878,7 @@ verify-justification-word ev = case ev of
   other -> None
 
 bodies-use-verify: List PrimBody -> Bool
-bodies-use-verify bodies = case bodies of
-  [] -> False
-  (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
-    (case verify-justification-word justification of Some w -> True; None -> False) || bodies-use-verify rest
+bodies-use-verify bodies = any (\body -> case verify-justification-word ((body: PrimBody).field6) of Some w -> True; None -> False) bodies
 
 local-symbol-name: String -> String
 local-symbol-name sym = local-symbol-loop (unpack sym) []
@@ -985,11 +968,9 @@ spec-identity-string spec-opt = case spec-opt of
     Some (string-concat "inline-spec#" h)
 
 bodies-have-explicit-word-bits: Nat -> List PrimBody -> Bool
-bodies-have-explicit-word-bits want bodies = case bodies of
-  [] -> False
-  (PrimBody sp family fragment unverified when selected justification uses immediates) : rest ->
+bodies-have-explicit-word-bits want bodies = any (\body ->
     let other-default = if want == 32 then 64 else 32 in
-    (family == "llvm" && body-word-bits-for other-default when == want) || bodies-have-explicit-word-bits want rest
+    (body.field1) == "llvm" && body-word-bits-for other-default (body.field4) == want) bodies
 
 effective-fallback-word-bits: Nat -> List PrimBody -> Nat
 effective-fallback-word-bits default-bits bodies =
@@ -1057,7 +1038,7 @@ primitive-plan requested-profile word-bits name scheme spec-opt bodies body-uses
   case (export-global name, primitive-layout-for word-bits scheme) of
     (Ok symbol, Ok (arguments, result)) -> let arity = list-length arguments in
       let pure = pure-primitive-arrows (scheme-body scheme) in
-      let ptr-sized = case result.parameter-type of UCon rname KType -> has rname ["Usize", "Isize"]; other -> False in
+      let ptr-sized = case result.parameter-type of UCon rname KType -> elem rname ["Usize", "Isize"]; other -> False in
       let fb-bits = effective-fallback-word-bits word-bits bodies in
       let vector-context = VectorContainmentContext name symbol (primitive-identity symbol (primitive-body-text bodies)) 0
             scheme proof-cache replay-only requested-profile in
@@ -1145,7 +1126,7 @@ primitive-laws check-law bodies justified laws = case bodies of
     None -> primitive-laws check-law rest False laws
     Some citation -> (case check-law citation of
       Err message -> Err message
-      Ok identity -> primitive-laws check-law rest justified (if has identity laws then laws else identity : laws))
+      Ok identity -> primitive-laws check-law rest justified (if elem identity laws then laws else identity : laws))
 
 primitive-contract: String -> Scheme -> List PrimBody -> Bool -> List String -> Result String String
 primitive-contract symbol scheme bodies justified laws = if justified then (case export-display-scheme scheme of

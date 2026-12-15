@@ -31,8 +31,6 @@ keys allowed doc = case doc of
   JObj name value rest -> elem name allowed && keys allowed rest
   JObjEnd -> True
   other -> False
-same: Json -> Json -> Bool
-same a b = json-eq a b
 definition-reference: (String -> Option String) -> String -> Option String
 definition-reference globals name = case globals name of Some identity -> Some identity; None -> if default-local name then Some name else None
 reference: String -> Option String
@@ -121,15 +119,13 @@ native-key-order first second = case (first, second) of
 native-unkey: List (String, Json) -> Json
 native-unkey rows = foldr (\(key, row) acc -> JArr row acc) JArrEnd rows
 
-append-clauses: List (List Pat, Expr) -> List (List Pat, Expr) -> List (List Pat, Expr)
-append-clauses first second = foldr (:) second first
 collect-fun-clauses: List Decl -> HashMap String (List (List Pat, Expr))
 collect-fun-clauses declarations = case declarations of
   [] -> hash-map-empty
   (DFun sp name clauses) : rest ->
     let more = collect-fun-clauses rest in
     let existing = case hash-map-lookup name more of Some cs -> cs; None -> [] in
-    hash-map-insert name (append-clauses clauses existing) more
+    hash-map-insert name (clauses <> existing) more
   other : rest -> collect-fun-clauses rest
 collect-record-names: List Decl -> HashMap String () -> HashMap String ()
 collect-record-names declarations acc = case declarations of
@@ -321,7 +317,7 @@ native-source-closure: Span -> Json -> Result String (List Decl)
 native-source-closure sp doc = case field "native_module" (field "exports" doc) of
   JNull -> Ok []
   table -> if not (native-module-valid doc) then Err "invalid portable native module table" else
-    if same (field "schema" table) (JNum 2) && present "unsupported_headers" table then
+    if json-eq (field "schema" table) (JNum 2) && present "unsupported_headers" table then
       Ok (decode-schema2-declarations sp reference (field "declarations" table))
     else
       case decode-declarations sp reference (field "declarations" table) of
@@ -352,9 +348,9 @@ declaration-owned home declaration = case declaration of
 owned-name: String -> String -> Bool
 owned-name home name = case raw-interface-global name of Some identity -> owned home identity; None -> False
 fields-owned: String -> List (String, TypeExpr) -> Bool
-fields-owned home fields = case fields of [] -> True; (name, ty) : rest -> owned-name home name && fields-owned home rest
+fields-owned home fields = all (\(name, ty) -> owned-name home name) fields
 declarations-owned: String -> List Decl -> Bool
-declarations-owned home declarations = case declarations of [] -> True; first : rest -> declaration-owned home first && declarations-owned home rest
+declarations-owned home declarations = all (declaration-owned home) declarations
 class-members-owned: String -> String -> Decl -> Bool
 class-members-owned home owner declarations = case declarations of
   DDecl sp first rest -> (case first of
@@ -427,7 +423,7 @@ public-rows-map rows acc = case rows of
 public-binding-match-rows: Json -> List Json -> Bool
 public-binding-match-rows binding rows = case rows of
   [] -> True
-  row : rest -> same (field "resolved" binding) (field "resolved" row) && public-binding-match-rows binding rest
+  row : rest -> json-eq (field "resolved" binding) (field "resolved" row) && public-binding-match-rows binding rest
 bindings-match-map: Json -> HashMap String () -> HashMap String () -> HashMap String (List Json) -> Bool
 bindings-match-map rows funs markers public = case rows of
   JArr row rest ->
@@ -471,16 +467,13 @@ native-module-valid doc = case field "native_module" (field "exports" doc) of
   JNull -> not (present "native_module" (field "exports" doc))
   table -> let home = text (field "module" doc) in
     native-module-keys-valid table
-    && same (field "module" table) (field "module" doc)
-    && same (field "source_hash" table) (field "source_hash" doc)
-    && (if same (field "schema" table) (JNum 2) && present "unsupported_headers" table then
+    && json-eq (field "module" table) (field "module" doc) && json-eq (field "source_hash" table) (field "source_hash" doc) && (if json-eq (field "schema" table) (JNum 2) && present "unsupported_headers" table then
       native-tagged-declarations-p (field "declarations" table)
       && (case bindings-valid-map home (field "bindings" table) hash-map-empty of
         None -> False
         Some binding-map -> unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty)
     else
-      same (field "schema" table) (JNum 1)
-      && (case bindings-valid-map home (field "bindings" table) hash-map-empty of
+      json-eq (field "schema" table) (JNum 1) && (case bindings-valid-map home (field "bindings" table) hash-map-empty of
         None -> False
         Some binding-map ->
           unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty

@@ -52,13 +52,11 @@ nominal-header-params owner declarations quants = case declarations of
   other : rest -> nominal-header-params owner rest quants
 quant-is-region: Quant -> Bool
 quant-is-region q = kind-equal (q.kind) KRegion
-has-region-quant: List Quant -> Bool
-has-region-quant quants = any quant-is-region quants
 data-nominal-with: Bool -> List Decl -> CoreData -> Result String Json
 data-nominal-with allow-nominals declarations declaration =
   let owner = core-data-name declaration in
   let quants = core-data-params declaration in
-  let params = if has-region-quant quants then nominal-header-params owner declarations quants else quants in
+  let params = if any quant-is-region quants then nominal-header-params owner declarations quants else quants in
   let usage = if allow-nominals then usage-fields-json-with-nominals declaration else usage-fields-json declaration in
   case (export-global owner, export-parameters params, constructor-names (core-data-name declaration) (core-data-constructors declaration)) of
     (Ok name, Ok parameters, Ok constructors) -> Ok (JObj "identity" (JStr name)
@@ -119,8 +117,6 @@ effect-identity-insert: HashMap String String -> CoreEffect -> HashMap String St
 effect-identity-insert acc eff = case core-effect-identity eff of
   Some identity -> hash-map-insert (eff.effect-name) (interface-global identity) acc
   None -> acc
-effect-identity-map: List CoreEffect -> HashMap String String -> HashMap String String
-effect-identity-map effects acc = foldl effect-identity-insert acc effects
 #[diverges]
 qualify-effect-utype: HashMap String String -> UType -> UType
 qualify-effect-utype names ty = case ty of
@@ -131,7 +127,7 @@ qualify-effect-utype names ty = case ty of
 qualify-effect-scheme: List CoreEffect -> Scheme -> Scheme
 qualify-effect-scheme effects sc = case effects of
   [] -> sc
-  other -> let names = effect-identity-map effects hash-map-empty in
+  other -> let names = foldl effect-identity-insert hash-map-empty effects in
     map-scheme-types (qualify-effect-utype names) sc
 effect-nominal: String -> CoreEffect -> Result String Json
 effect-nominal identity eff = case export-parameters (eff.effect-params) of
@@ -275,7 +271,7 @@ source-nominal allow-nominals name declarations datas classes effects = case dat
 nominal-rows-closed: List String -> List String -> List Decl -> List CoreData -> List CoreClass -> List CoreEffect -> List LoadedInterface -> Json -> Result String Json
 nominal-rows-closed queue seen declarations datas classes effects interfaces acc = case queue of
   [] -> Ok acc
-  name : rest -> if has-name name seen then nominal-rows-closed rest seen declarations datas classes effects interfaces acc else
+  name : rest -> if elem name seen then nominal-rows-closed rest seen declarations datas classes effects interfaces acc else
     case imported-nominal name interfaces of
       Some row -> case insert-nominal row acc of
         Err error -> Err error
@@ -307,24 +303,18 @@ defining-refinement name declarations = case declarations of
         Ok identity -> if name == identity then Some declaration else defining-refinement name rest
         Err error -> defining-refinement name rest)
     other -> defining-refinement name rest
-has-name: String -> List String -> Bool
-has-name name names = elem name names
 type-param-name: TypeParam -> String
 type-param-name p = p.name
-source-parameter-names: List TypeParam -> List String
-source-parameter-names params = map type-param-name params
 primitive-observer-decl: String -> Decl -> Bool
 primitive-observer-decl name declaration = case declaration of
   DForeign sp direction abi symbol actual ty -> name == actual && direction == "import" && abi == "ccall" && (symbol == "cinch.runtime.bytesLen" || symbol == "cinch.runtime.bytesLenI64")
   other -> False
-primitive-observer: String -> List Decl -> Bool
-primitive-observer name declarations = any (primitive-observer-decl name) declarations
 template-text: List Decl -> List String -> TypeExpr -> Result String String
 template-text declarations locals syntax = case syntax of
-  TName sp name -> if has-name name locals || kernel-type-name name || has-name name ["Type", "Prop", "Region", "Effect", "Row", "True", "False", "NonZero", "NotNull", "NotNaN", "Finite"] then Ok name else export-global name
+  TName sp name -> if elem name locals || kernel-type-name name || elem name ["Type", "Prop", "Region", "Effect", "Row", "True", "False", "NonZero", "NotNull", "NotNaN", "Finite"] then Ok name else export-global name
   TIndex sp literal -> Ok literal
   TNegate sp body -> case template-text declarations locals body of Ok text -> Ok (string-concat "-" text); Err error -> Err error
-  TInfix sp op first second -> if has-name op ["+", "-", "*", "<", "<=", ">", ">=", "==", "/=", "&&", "||"] then
+  TInfix sp op first second -> if elem op ["+", "-", "*", "<", "<=", ">", ">=", "==", "/=", "&&", "||"] then
     (case (template-text declarations locals first, template-text declarations locals second) of
       (Ok a, Ok b) -> Ok (string-concat-all ["(", a, " ", op, " ", b, ")"])
       (Err error, other) -> Err error
@@ -363,9 +353,9 @@ template-text declarations locals syntax = case syntax of
       (case template-text declarations locals input of Ok value -> Ok (string-concat "Finite " value); Err error -> Err error)
     else if name == global-data-core-list then
       (case template-text declarations locals input of Ok value -> Ok (string-concat "data/core.List " value); Err error -> Err error)
-    else if has-name name ["toNat", "#kernel.toNat", "NonZero", "length", "#kernel.length", "#kernel.bytes-length"] || primitive-observer name declarations then
+    else if elem name ["toNat", "#kernel.toNat", "NonZero", "length", "#kernel.length", "#kernel.bytes-length"] || any (primitive-observer-decl name) declarations then
       (case template-text declarations locals input of
-        Ok value -> Ok (string-concat-all ["(", if name == "NonZero" then "NonZero" else if has-name name ["toNat", "#kernel.toNat"] then "b.toNat" else if has-name name ["length", "#kernel.length"] then "b.length" else "b.bytesLen", " ", value, ")"])
+        Ok value -> Ok (string-concat-all ["(", if name == "NonZero" then "NonZero" else if elem name ["toNat", "#kernel.toNat"] then "b.toNat" else if elem name ["length", "#kernel.length"] then "b.length" else "b.bytesLen", " ", value, ")"])
         Err error -> Err error)
     else Err "refinement application needs its retained defining contract"
   other -> Err "refinement template has no portable checked representation"
@@ -396,7 +386,7 @@ refinement-nominal: List Decl -> Decl -> Result String Json
 refinement-nominal declarations declaration = case declaration of
   DRefine sp name params binder predicate -> case binder.kind of
     None -> Err "checked refinement lost its declared carrier"
-    Some carrier -> let locals = source-parameter-names params in
+    Some carrier -> let locals = map type-param-name params in
       case (export-global name, template-parameters declarations [] params,
         template-text declarations locals carrier, template-predicate declarations ((binder.name) : locals) predicate) of
         (Ok identity, Ok parameters, Ok base, Ok condition) -> Ok (JObj "identity" (JStr identity)
@@ -436,13 +426,11 @@ type-family-param-kind mk = case mk of
   Some _ -> "Type"
 type-family-parameter-row: TypeParam -> (String, String, Bool)
 type-family-parameter-row p = (p.name, type-family-param-kind (p.kind), p.is-implicit)
-type-family-parameters: List TypeParam -> List (String, String, Bool)
-type-family-parameters params = map type-family-parameter-row params
 type-family-nominal: Decl -> Result String Json
 type-family-nominal declaration = case declaration of
   DTypeFamily sp name params rkind closed eqs -> case export-global name of
     Ok identity ->
-      let parameters = type-family-parameters params in
+      let parameters = map type-family-parameter-row params in
       Ok (JObj "identity" (JStr identity)
         (JObj "kind" (JStr "type_family") (JObj "parameters" (parameter-json parameters)
           (JObj "params" (parameter-names parameters) (JObj "constructors" JNull (JObj "refinement" JNull JObjEnd))))))
@@ -480,7 +468,7 @@ merge-nominals first second = case first of
 referenced-refinements: List Decl -> HashMap String Decl -> List String -> List String -> Result String Json
 referenced-refinements declarations refinements names seen = case names of
   [] -> Ok JArrEnd
-  name : rest -> if has-name name seen then referenced-refinements declarations refinements rest seen else
+  name : rest -> if elem name seen then referenced-refinements declarations refinements rest seen else
     (case hash-map-lookup name refinements of
       None -> referenced-refinements declarations refinements rest (name : seen)
       Some declaration -> case declaration of
@@ -496,16 +484,13 @@ referenced-refinements declarations refinements names seen = case names of
 #[diverges]
 reference-entries: Decl -> List (String, List String)
 reference-entries declaration = case declaration of
-  DClass sp actual params members -> reference-entries-of (decls-of members)
+  DClass sp actual params members -> concat-map reference-entries (decls-of members)
   DInstance sp flag actual params head-type members ->
-    (actual, declaration-references [DData sp actual params [], DSig sp actual head-type]) : (reference-entries-of (decls-of members))
+    (actual, declaration-references [DData sp actual params [], DSig sp actual head-type]) : (concat-map reference-entries (decls-of members))
   DData sp actual params constructors -> constructor-reference-entries constructors
   other -> case decl-name declaration of
     Some actual -> [(actual, declaration-references [declaration])]
     None -> []
-#[diverges]
-reference-entries-of: List Decl -> List (String, List String)
-reference-entries-of declarations = concat-map reference-entries declarations
 -- One entry per distinct constructor name, first occurrence winning: the
 -- walk this replaces stopped at the first matching constructor.
 constructor-reference-entries: List (String, TypeExpr) -> List (String, List String)

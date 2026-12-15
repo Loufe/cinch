@@ -20,10 +20,10 @@
 import text/lex (Span, span-line, span-col)
 import text/show (int-to-string, nat-to-string)
 import data/nat (nat-to-int)
-import data/string (unpack, string-char-at, string-length, string-slice, string-from-u64)
+import data/string (unpack, string-char-at, string-concat-all, string-length, string-slice, string-from-u64)
 import text/scan (string-starts-with)
 import data/char (digit-value, eq-char)
-import data/list (any, concat-map, elem, find, list-length)
+import data/list (any, concat-map, elem, find, is-empty, list-length)
 import algebra/semigroup
 import cinch/type/syntax (UType, UApp, index-of-type, type-text)
 import cinch/type/pretty (empty-store)
@@ -51,12 +51,9 @@ data Parameter = {
   ty: UType,
 
 }
-cat: List String -> String
-cat parts = string-concat-all parts
-
 -- `line:col`, the position a reader navigates to.
 position: Span -> String
-position sp = cat [string-from-u64 (span-line sp), ":", string-from-u64 (span-col sp)]
+position sp = string-concat-all [string-from-u64 (span-line sp), ":", string-from-u64 (span-col sp)]
 
 -- ------------------------------------------------------------- parameters
 
@@ -269,10 +266,7 @@ borrow-passthrough term = case term of
   other -> False
 
 arithmetic-method: CoreTerm -> Bool
-arithmetic-method head = operator-matches (method-operation head) ["+", "-", "*"]
-
-operator-matches: String -> List String -> Bool
-operator-matches name names = elem name names
+arithmetic-method head = elem (method-operation head) ["+", "-", "*"]
 
 -- The written value's arithmetic reading, when the value is one the proof
 -- vocabulary can name (a literal, a parameter, or arithmetic over them).
@@ -461,19 +455,19 @@ temporal-proposition-text: List Parameter -> Proposition -> String
 temporal-proposition-text params p = case p of
   PTruth -> "True"
   PFalsehood -> "False"
-  PCompare relation left right -> cat [arithmetic-text params left, " ", comparison-text relation, " ", arithmetic-text params right]
-  PBoth a b -> cat ["(", temporal-proposition-text params a, " && ", temporal-proposition-text params b, ")"]
-  PEither a b -> cat ["(", temporal-proposition-text params a, " || ", temporal-proposition-text params b, ")"]
-  PNegate a -> cat ["!", temporal-proposition-text params a]
+  PCompare relation left right -> string-concat-all [arithmetic-text params left, " ", comparison-text relation, " ", arithmetic-text params right]
+  PBoth a b -> string-concat-all ["(", temporal-proposition-text params a, " && ", temporal-proposition-text params b, ")"]
+  PEither a b -> string-concat-all ["(", temporal-proposition-text params a, " || ", temporal-proposition-text params b, ")"]
+  PNegate a -> string-concat-all ["!", temporal-proposition-text params a]
 
 arithmetic-text: List Parameter -> Arithmetic -> String
 arithmetic-text params a = case a of
   AInteger n -> int-to-string n
   AVariable name -> evidence-name params name
-  APlus x y -> cat ["(", arithmetic-text params x, " + ", arithmetic-text params y, ")"]
-  AMinus x y -> cat ["(", arithmetic-text params x, " - ", arithmetic-text params y, ")"]
-  ATimes x y -> cat ["(", arithmetic-text params x, " * ", arithmetic-text params y, ")"]
-  ACall name args -> cat [name, "(", arithmetic-text params args, ")"]
+  APlus x y -> string-concat-all ["(", arithmetic-text params x, " + ", arithmetic-text params y, ")"]
+  AMinus x y -> string-concat-all ["(", arithmetic-text params x, " - ", arithmetic-text params y, ")"]
+  ATimes x y -> string-concat-all ["(", arithmetic-text params x, " * ", arithmetic-text params y, ")"]
+  ACall name args -> string-concat-all [name, "(", arithmetic-text params args, ")"]
   AArgument first rest -> arithmetic-text params first
   AArgumentsEnd -> ""
 
@@ -483,7 +477,7 @@ arithmetic-text params a = case a of
 evidence-name: List Parameter -> String -> String
 evidence-name params name =
   if string-starts-with "#value:" name then named-by params (after-prefix 7 name) name
-  else if string-starts-with "#borrow-read:" name then cat ["copyOut ", named-by params (after-prefix 13 name) name]
+  else if string-starts-with "#borrow-read:" name then string-concat-all ["copyOut ", named-by params (after-prefix 13 name) name]
   else name
 
 after-prefix: Nat -> String -> String
@@ -548,10 +542,10 @@ verdict-message v = case v of
 verify-safety: String -> String -> List Parameter -> Proposition -> List TemporalStep -> List Proposition -> TemporalVerdict
 verify-safety claim-name display params prop steps assumed =
   if not (reads-borrowed prop params) then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal safety: the formula `always (", temporal-proposition-text params prop, ")` of the contract `", claim-name, "` reads no borrowed state of `", display, "`: an `always` claim is over the state transitions of core specification section 10 (name a `Mut` or `Ref` parameter)"])
   else if not (established prop assumed) then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal safety: the contract `", claim-name, "` on `", display, "` has no establishment for `always (", temporal-proposition-text params prop, ")`: state the entry condition `assume = (", temporal-proposition-text params prop, ")` (core specification section 10: an inductive invariant checks its initial state)"])
   else safety-steps claim-name display params prop steps
 
@@ -583,15 +577,15 @@ established: Proposition -> List Proposition -> Bool
 established prop assumed = any (\a -> proposition-equal a prop) assumed
 
 safety-steps: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
-safety-steps claim-name display params prop steps = safety-steps-with claim-name display (cat ["always (", temporal-proposition-text params prop, ")"]) params prop steps
+safety-steps claim-name display params prop steps = safety-steps-with claim-name display (string-concat-all ["always (", temporal-proposition-text params prop, ")"]) params prop steps
 
 safety-steps-with: String -> String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
 safety-steps-with claim-name display formula params prop steps = case steps of
-  [] -> TemporalVerified (cat
+  [] -> TemporalVerified (string-concat-all
     ["verified (the invariant reads only read-only borrow state: no transition of the definition can falsify it)"])
   first : rest -> case first of
     TemporalWrite sp written value -> case step-region-id written params of
-      None -> TemporalRefused (cat
+      None -> TemporalRefused (string-concat-all
         ["temporal safety: refused: the step at ", position sp, " writes state the invariant reads, but the written location names no parameter of the contract, so the obligation cannot be established (core specification section 10)"])
       Some subject -> case value of
         None -> refused-undecidable sp params prop
@@ -599,13 +593,13 @@ safety-steps-with claim-name display formula params prop steps = case steps of
           TemporalVerified result -> safety-steps-with claim-name display formula params prop rest
           TemporalRefused message -> TemporalRefused message
     TemporalDischarge sp -> safety-steps-with claim-name display formula params prop rest
-    TemporalCall sp callee -> TemporalRefused (cat
+    TemporalCall sp callee -> TemporalRefused (string-concat-all
       ["temporal safety: refused: the step at ", position sp, " (callee ", callee, ") is a call that may write the invariant's state and no contract discharges it (the checker discharges a step only from the definition's own recursion), and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
-    TemporalOpaque sp -> TemporalRefused (cat
+    TemporalOpaque sp -> TemporalRefused (string-concat-all
       ["temporal safety: refused: the step at ", position sp, " is an opaque write (an FFI / `RawPtr` write or `eval`) whose post-state is unknown, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
 refused-undecidable: Span -> List Parameter -> Proposition -> TemporalVerdict
-refused-undecidable sp params prop = TemporalRefused (cat
+refused-undecidable sp params prop = TemporalRefused (string-concat-all
   ["temporal safety: refused: the step at ", position sp, " leaves the state `", temporal-proposition-text params prop, "`, which the checker cannot decide, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
 -- The parameter a written region is the borrow of (borrow exclusivity gives
@@ -633,9 +627,9 @@ decide-step claim-name display formula sp subject written prop params =
   let post = temporal-substitute (subject.id) written prop in
   if proposition-equal post prop then TemporalVerified "restored"
   else if proved post then TemporalVerified "decided"
-  else if disproved post then TemporalRefused (cat
+  else if disproved post then TemporalRefused (string-concat-all
     ["temporal safety: the contract `", claim-name, "` on `", display, "` is falsified by the step at ", position sp, ": the write leaves the state `", temporal-proposition-text params post, "` false, so `", formula, "` fails at this transition (core specification section 10)"])
-  else TemporalRefused (cat
+  else TemporalRefused (string-concat-all
     ["temporal safety: refused: the step at ", position sp, " leaves the state `", temporal-proposition-text params post, "`, which the checker cannot decide, and an obligation that cannot be established is refused, never trusted (core specification section 10)"])
 
 proved: Proposition -> Bool
@@ -650,23 +644,23 @@ proved p = case prove [] p of Some evidence -> True; None -> False
 verify-stability: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
 verify-stability claim-name display params prop steps =
   if not (reads-borrowed prop params) then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal stability: the formula `stable (", temporal-proposition-text params prop, ")` of the contract `", claim-name, "` reads no borrowed state of `", display, "`: a stability claim is over a borrowed state's footprint (core specification section 10)"])
   else stability-steps claim-name display params prop steps
 
 stability-steps: String -> String -> List Parameter -> Proposition -> List TemporalStep -> TemporalVerdict
 stability-steps claim-name display params prop steps = case steps of
-  [] -> TemporalVerified (cat
+  [] -> TemporalVerified (string-concat-all
     ["verified (no write touches the fact's footprint: the definition performs no transition of the state it reads)"])
   first : rest -> case first of
     TemporalWrite sp written value -> case step-region-id written params of
-      None -> TemporalRefused (cat
+      None -> TemporalRefused (string-concat-all
         ["temporal stability: refused: the step at ", position sp, " writes state the fact reads, but the written location names no parameter of the contract (core specification section 10)"])
-      Some subject -> TemporalRefused (cat
+      Some subject -> TemporalRefused (string-concat-all
         ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": the write touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
-    TemporalCall sp callee -> TemporalRefused (cat
+    TemporalCall sp callee -> TemporalRefused (string-concat-all
       ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": the call touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
-    TemporalOpaque sp -> TemporalRefused (cat
+    TemporalOpaque sp -> TemporalRefused (string-concat-all
       ["temporal stability: the contract `", claim-name, "` on `", display, "` dies at the step at ", position sp, ": an opaque write touches the footprint of `stable (", temporal-proposition-text params prop, ")`, so the fact would be invalidated there (evidence invalidation over mutable state; core specification sections 5 and 10)"])
     TemporalDischarge sp -> stability-steps claim-name display params prop rest
 
@@ -680,13 +674,13 @@ stability-steps claim-name display params prop steps = case steps of
 verify-recurrence: String -> String -> List Parameter -> Proposition -> List TemporalStep -> Bool -> Bool -> TemporalVerdict
 verify-recurrence claim-name display params prop steps recursive has-descent =
   if not recursive then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal recurrence: the contract `", claim-name, "` on `", display, "` has no cycle: the definition does not recurse (core specification section 10: a recurrence claim is over the cycles of a recursion)"])
   else if not has-descent then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal recurrence: refused: the recursion of `", display, "` has no structural depth bound (no argument decreases structurally), and a recurrence claim's bound comes from structural recursion (core specification sections 8 and 10): refused, never trusted"])
   else if not (establishes params prop steps) then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal recurrence: the contract `", claim-name, "` on `", display, "` is not witnessed: no step of the cycle re-establishes `recur (", temporal-proposition-text params prop, ")` (core specification section 10: a state recurs at every cycle)"])
   else TemporalVerified "verified (the state recurs at every cycle of the structural recursion)"
 
@@ -784,28 +778,28 @@ scope-alternatives alternatives = case alternatives of
 verify-liveness: String -> String -> String -> String -> List String -> List String -> TemporalVerdict
 verify-liveness claim-name display claim formula assumptions sites =
   if claim == "unbounded" then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal liveness: refused: the contract `", claim-name, "` on `", display, "` claims `", formula, "`, an unbounded eventual claim: it needs a well-founded progress argument and stated fairness assumptions, which this checker does not derive (core specification section 10): refused, never trusted. The finite structured-concurrency obligations `eventually = (joined)` and `eventually = (cleanup)` verify within their scope"])
   else if claim == "fair_handoff" then
-    (if has-site sites "stm" then
+    (if elem "stm" sites then
       (if has-any assumptions then
         TemporalVerified "verified under explicit fairness assumption: Effect.Stm is optimistic/unfair by default, so progress relies on the stated assumption"
       else
-        TemporalRefused (cat
+        TemporalRefused (string-concat-all
           ["temporal liveness: the contract `", claim-name, "` on `", display, "` uses `Effect.Stm`, which does not guarantee fairness under contention (optimistic retries can starve); either switch to fair `MVar` or state an explicit fairness assumption (`assume = \"...\"`)"]))
-    else if has-site sites "mvar" then
+    else if elem "mvar" sites then
       TemporalVerified "verified from the fair MVar runtime guarantee: FIFO mutex acquisition and FIFO taker/putter handoff queues prevent contention starvation without extra fairness assumptions"
     else
-      TemporalRefused (cat
+      TemporalRefused (string-concat-all
         ["temporal liveness: the contract `", claim-name, "` on `", display, "` claims `fair_handoff` but finds neither an `MVar` nor an `STM` operation in the body"]))
   else if not (has-any assumptions) then
-    TemporalRefused (cat
+    TemporalRefused (string-concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` states no assumption: a liveness claim relies on the runtime's scheduling and cancellation policies and must state them (concurrency specification section 10; core specification section 10: temporal contracts state their assumptions when relied upon)"])
-  else if not (has-site sites "scope") || not (has-site sites "spawn") then
-    TemporalRefused (cat
+  else if not (elem "scope" sites) || not (elem "spawn" sites) then
+    TemporalRefused (string-concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` has no subject: the bounded claim `", formula, "` needs a structured `withScope` spawn/join in the definition (concurrency specification section 2)"])
-  else if claim == "joined" && not (has-site sites "join") then
-    TemporalRefused (cat
+  else if claim == "joined" && not (elem "join" sites) then
+    TemporalRefused (string-concat-all
       ["temporal liveness: the contract `", claim-name, "` on `", display, "` finds no join: the claim `", formula, "` needs a `joinAllOrCancel` in the definition's structured scope (concurrency specification section 2)"])
   else if claim == "joined" then
     TemporalVerified "verified from the P12 structured-scope guarantee: every spawned handle is joined before the scope exits, so the join completes within the scope's bound (concurrency specification section 2)"
@@ -813,7 +807,5 @@ verify-liveness claim-name display claim formula assumptions sites =
     TemporalVerified "verified from the P12 structured-scope guarantee: the scope's exit runs its spawned tasks' cleanup through the join/cancel discipline (concurrency specification section 2)"
 
 has-any: List String -> Bool
-has-any values = case values of [] -> False; first : rest -> True
+has-any values = not (is-empty values)
 
-has-site: List String -> String -> Bool
-has-site sites name = elem name sites

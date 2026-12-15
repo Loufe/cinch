@@ -16,7 +16,7 @@ import cinch/vector-memory-graph (VectorSort, VectorBool, VectorBv, VectorGraphO
 import data/bool
 import data/char (char-code, char-from-code)
 import data/int
-import data/list (reverse, filter, find, map, all)
+import data/list (all, elem, filter, find, map, reverse)
 import data/option (is-some)
 import data/machine
 import data/nat (saturating-sub)
@@ -31,7 +31,7 @@ import cinch/prim-verify/types (OutcomeVerified, PrimParamSpec, SBool, SBv, SFCo
 import cinch/prim-verify/types (SpecDef, SpecFields, SpecRecordDef, SpecShape, SpecVal, SvRecord, SvScalar, SvUnit, TrustReceipt)
 import cinch/prim-verify/types (VerifyOutcome, decode-ident-str, empty-sem-graph, g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp)
 import cinch/prim-verify/types (g-bv-concat, g-bv-extract, g-bv-mask, g-bv-pair, g-bv-tri, g-extract-bit-memo, g-implies, g-intern)
-import cinch/prim-verify/types (g-ite, g-not, g-or, g-var, graph-node, has-str, ir-words, lookup-spec-def, nat-half, nat-odd, nat-u64)
+import cinch/prim-verify/types (g-ite, g-not, g-or, g-var, graph-node, ir-words, lookup-spec-def, nat-half, nat-odd, nat-u64)
 import cinch/prim-verify/types (nm-empty, node-bv-width, parse-ir-u128, parse-nat-str, receipt-checker-id, receipt-tier)
 import cinch/prim-verify/types (strip-ir-comment, strip-module-prefix, sv-poison, sv-type, sv-val)
 import cinch/prim-verify/sem-graph (extract-quoted-two)
@@ -909,8 +909,6 @@ find-align-nat ws = case ws of
   Cons "align" (Cons nstr rest) -> parse-nat-str nstr
   Cons w rest -> find-align-nat rest
 
-find-orderings: List String -> List String
-find-orderings ws = filter (\w -> is-some (atomic-ord-rank w)) ws
 
 llvm-byte-width: Nat -> String -> Option Nat
 llvm-byte-width word-bits ty =
@@ -1056,12 +1054,6 @@ is-cl-pad-field: String -> Bool
 is-cl-pad-field nm =
   string-starts-with "_pad" nm || string-starts-with "pad_" nm || string-starts-with "padding" nm || nm == "pad"
 
-filter-cl-atomic: List CacheLineField -> List CacheLineField
-filter-cl-atomic xs = filter cl-field-atomic xs
-
-filter-cl-nonpad: List CacheLineField -> List CacheLineField
-filter-cl-nonpad xs = filter (\f -> not (is-cl-pad-field (cl-field-name f))) xs
-
 audit-cl-pair: String -> Nat -> CacheLineField -> CacheLineField -> List String
 audit-cl-pair sname spacing a b =
   let oa = cl-field-offset a in
@@ -1103,8 +1095,8 @@ audit-cache-line-layout layout min-spacing =
       let stride-v =
             if sz > 0 && stride-rem == 0 then Nil
             else [string-concat-all [sname, ": atomic ring struct size ", nat-to-string sz, " must be a positive multiple of ", nat-to-string spacing]] in
-      let explicit = filter-cl-atomic fields in
-      let cursors = case explicit of Nil -> filter-cl-nonpad fields; other -> explicit in
+      let explicit = filter cl-field-atomic fields in
+      let cursors = case explicit of Nil -> filter (\f -> not (is-cl-pad-field (cl-field-name f))) fields; other -> explicit in
       repr-v <> al-v <> stride-v <> audit-cl-all-pairs sname spacing cursors
 
 audit-boundary-line: Nat -> String -> Bool -> String -> List String
@@ -1113,22 +1105,22 @@ audit-boundary-line word-bits prim-name is-pure raw =
   let ws = ir-words clean in
   let ptr-bytes = if word-bits == 32 then 4 else 8 in
   let pure-v =
-        if is-pure && (has-str "store" ws || has-str "atomicrmw" ws || has-str "cmpxchg" ws || has-str "fence" ws || has-str "volatile" ws) then
+        if is-pure && (elem "store" ws || elem "atomicrmw" ws || elem "cmpxchg" ws || elem "fence" ws || elem "volatile" ws) then
           [string-concat prim-name ": pure prim body performs memory write/atomic/volatile effect"]
         else Nil in
   let ptr-v =
-        if (has-str "load" ws || has-str "store" ws || has-str "cmpxchg" ws || has-str "atomicrmw" ws) && not (has-str "ptr" ws) then
+        if (elem "load" ws || elem "store" ws || elem "cmpxchg" ws || elem "atomicrmw" ws) && not (elem "ptr" ws) then
           [string-concat prim-name ": memory/atomic op must operate on explicit LLVM `ptr` operand"]
         else Nil in
   let scope-v =
         if string-contains "syncscope(\"\")" clean then
           [string-concat prim-name ": atomic op forbids empty `syncscope(\"\")`"]
         else Nil in
-  let ords = find-orderings ws in
+  let ords = filter (\w -> is-some (atomic-ord-rank w)) ws in
   let align-opt = find-align-nat ws in
   let atomic-ty = first-atomic-ty ws in
   let atomic-v =
-        if has-str "load" ws && has-str "atomic" ws then
+        if elem "load" ws && elem "atomic" ws then
           let ord-errs = case ords of
                 Cons o rest | o == "release" || o == "acq_rel" ->
                   [string-concat-all [prim-name, ": `load atomic` forbids ordering `", o, "`"]]
@@ -1144,12 +1136,12 @@ audit-boundary-line word-bits prim-name is-pure raw =
                         Some sz | al < sz -> [string-concat-all [prim-name, ": `load atomic ", ty, "` requires align >= ", nat-to-string sz]]
                         other -> Nil)
                     None ->
-                      if has-str "i64" ws && al < 8 then [string-concat prim-name ": `load atomic i64` requires align >= 8"]
-                      else if has-str "i32" ws && al < 4 then [string-concat prim-name ": `load atomic i32` requires align >= 4"]
-                      else if has-str "ptr" ws && al < ptr-bytes then [string-concat-all [prim-name, ": `load atomic ptr` requires align >= ", nat-to-string ptr-bytes]]
+                      if elem "i64" ws && al < 8 then [string-concat prim-name ": `load atomic i64` requires align >= 8"]
+                      else if elem "i32" ws && al < 4 then [string-concat prim-name ": `load atomic i32` requires align >= 4"]
+                      else if elem "ptr" ws && al < ptr-bytes then [string-concat-all [prim-name, ": `load atomic ptr` requires align >= ", nat-to-string ptr-bytes]]
                       else Nil in
           ord-errs <> align-errs
-        else if has-str "store" ws && has-str "atomic" ws then
+        else if elem "store" ws && elem "atomic" ws then
           let ord-errs = case ords of
                 Cons o rest | o == "acquire" || o == "acq_rel" ->
                   [string-concat-all [prim-name, ": `store atomic` forbids ordering `", o, "`"]]
@@ -1165,24 +1157,24 @@ audit-boundary-line word-bits prim-name is-pure raw =
                         Some sz | al < sz -> [string-concat-all [prim-name, ": `store atomic ", ty, "` requires align >= ", nat-to-string sz]]
                         other -> Nil)
                     None ->
-                      if has-str "i64" ws && al < 8 then [string-concat prim-name ": `store atomic i64` requires align >= 8"]
-                      else if has-str "i32" ws && al < 4 then [string-concat prim-name ": `store atomic i32` requires align >= 4"]
-                      else if has-str "ptr" ws && al < ptr-bytes then [string-concat-all [prim-name, ": `store atomic ptr` requires align >= ", nat-to-string ptr-bytes]]
+                      if elem "i64" ws && al < 8 then [string-concat prim-name ": `store atomic i64` requires align >= 8"]
+                      else if elem "i32" ws && al < 4 then [string-concat prim-name ": `store atomic i32` requires align >= 4"]
+                      else if elem "ptr" ws && al < ptr-bytes then [string-concat-all [prim-name, ": `store atomic ptr` requires align >= ", nat-to-string ptr-bytes]]
                       else Nil in
           ord-errs <> align-errs
-        else if has-str "fence" ws then
+        else if elem "fence" ws then
           (case ords of
             Cons o rest | o == "unordered" || o == "monotonic" ->
               [string-concat-all [prim-name, ": `fence` forbids ordering `", o, "`"]]
             Nil -> [string-concat prim-name ": `fence` missing ordering"]
             other -> Nil)
-        else if has-str "atomicrmw" ws then
+        else if elem "atomicrmw" ws then
           let rmw-op-ok =
-                has-str "xchg" ws || has-str "add" ws || has-str "sub" ws
-                  || has-str "and" ws || has-str "nand" ws || has-str "or" ws || has-str "xor" ws
-                  || has-str "max" ws || has-str "min" ws || has-str "umax" ws || has-str "umin" ws
-                  || has-str "fadd" ws || has-str "fsub" ws || has-str "fmax" ws || has-str "fmin" ws
-                  || has-str "uinc_wrap" ws || has-str "udec_wrap" ws in
+                elem "xchg" ws || elem "add" ws || elem "sub" ws
+                  || elem "and" ws || elem "nand" ws || elem "or" ws || elem "xor" ws
+                  || elem "max" ws || elem "min" ws || elem "umax" ws || elem "umin" ws
+                  || elem "fadd" ws || elem "fsub" ws || elem "fmax" ws || elem "fmin" ws
+                  || elem "uinc_wrap" ws || elem "udec_wrap" ws in
           let op-errs = if rmw-op-ok then Nil else [string-concat prim-name ": invalid `atomicrmw` operation"] in
           let al-errs = case align-opt of
                 Some al | not (is-power-of-two-nat al) -> [string-concat prim-name ": `atomicrmw` alignment must be a power of two"]
@@ -1192,7 +1184,7 @@ audit-boundary-line word-bits prim-name is-pure raw =
                 Nil -> [string-concat prim-name ": `atomicrmw` missing ordering"]
                 other -> Nil in
           op-errs <> al-errs <> ord-errs
-        else if has-str "cmpxchg" ws then
+        else if elem "cmpxchg" ws then
           let al-errs = case align-opt of
                 Some al | not (is-power-of-two-nat al) -> [string-concat prim-name ": `cmpxchg` alignment must be a power of two"]
                 other -> Nil in

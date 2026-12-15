@@ -2,7 +2,7 @@
 -- obligations of the actual Source evaluator and its emission audit.
 import cinch/target (TargetProfile)
 import cinch/runtime-abi (SelectedRuntimeArtifact, RuntimeBuiltinCAbiLeaf, selected-runtime-builtin-cabi-leaf, runtime-builtin-cabi-leaf-runtime-symbol, runtime-builtin-cabi-leaf-llvm-declaration)
-import data/list (reverse, elem)
+import data/list (reverse, elem, all)
 import data/char (is-ascii-digit)
 import data/nat (nat-div, nat-rem)
 import data/string (pack, unpack, string-concat, string-slice, string-length)
@@ -90,15 +90,6 @@ link-lex-cons-f fuel token remaining =
 link-lex: List Char -> Result String (List String)
 link-lex chars = link-lex-f (link-char-len chars + 1) chars
 
-link-tokens-equal: List String -> List String -> Bool
-link-tokens-equal first second = case (first, second) of
-  ([], []) -> True
-  (a : aa, b : bb) -> a == b && link-tokens-equal aa bb
-  other -> False
-
-link-contains: String -> List String -> Bool
-link-contains wanted tokens = elem wanted tokens
-
 link-boundary: List String -> Bool
 link-boundary tokens = case tokens of
   [] -> True
@@ -183,8 +174,8 @@ link-scan-f fuel symbol expected tokens count =
     "declare" : rest -> case link-declaration rest [] of
       Err error -> Err error
       Ok (declaration, remaining) ->
-        if link-contains symbol declaration then
-          if link-tokens-equal ("declare" : declaration) expected then link-scan-f (fuel - 1) symbol expected remaining (count + 1)
+        if elem symbol declaration then
+          if ("declare" : declaration) == expected then link-scan-f (fuel - 1) symbol expected remaining (count + 1)
           else Err "Source runtime link: noncanonical runtime declaration or attributes"
         else link-scan-f (fuel - 1) symbol expected remaining count
     "define" : rest -> case link-definition-header symbol rest of
@@ -197,7 +188,7 @@ link-scan-f fuel symbol expected tokens count =
       case link-declaration rest [] of
         Err error -> Err error
         Ok (definition, remaining) ->
-          if (link-contains "alias" definition || link-contains "ifunc" definition) && link-contains symbol definition then
+          if (elem "alias" definition || elem "ifunc" definition) && elem symbol definition then
             Err "Source runtime link: runtime symbol participates in an alias or ifunc"
           else link-scan-f (fuel - 1) symbol expected remaining count
     "}" : rest -> Err "Source runtime link: unexpected module-scope function terminator"
@@ -207,14 +198,10 @@ link-scan-f fuel symbol expected tokens count =
 link-scan: String -> List String -> List String -> Nat -> Result String Nat
 link-scan symbol expected tokens count = link-scan-f (link-tok-len tokens + 1) symbol expected tokens count
 
-link-type-digits: List Char -> Bool
-link-type-digits digits = case digits of
-  [] -> True
-  digit : rest -> is-ascii-digit digit && link-type-digits rest
 link-scalar-type: String -> Bool
 link-scalar-type token =
   token == "void" || token == "ptr" || token == "half" || token == "bfloat" || token == "float" || token == "double" || token == "fp128" || token == "x86_fp80" || token == "ppc_fp128" || string-starts-with "%" token || (case unpack token of
-    first : digit : rest -> first == 'i' && is-ascii-digit digit && link-type-digits rest
+    first : digit : rest -> first == 'i' && is-ascii-digit digit && all is-ascii-digit rest
     other -> False)
 #[decreases(fuel)]
 link-type-f: Nat -> List String -> Result String (String, List String)
@@ -309,7 +296,7 @@ link-call-arguments-f fuel tokens =
       Ok ("void", _) -> Err "Source LLVM: void actual call parameter"
       Ok (ty, [value, ")"]) -> Ok ([ty], [value])
       Ok (ty, value : "," : rest) ->
-        if link-tokens-equal rest [")"] then Err "Source runtime link: trailing comma in actual call" else
+        if rest == [")"] then Err "Source runtime link: trailing comma in actual call" else
         case link-call-arguments-f (fuel - 1) rest of
           Err error -> Err error
           Ok (types, values) -> Ok (ty : types, value : values)
@@ -450,7 +437,7 @@ source-llvm-function-abi line = case link-lex (unpack line) of
 link-decimal-word: String -> Bool
 link-decimal-word word = case unpack word of
   [] -> False
-  first : rest -> if first == '-' then (case rest of [] -> False; digit : more -> is-ascii-digit digit && link-type-digits more) else is-ascii-digit first && link-type-digits rest
+  first : rest -> if first == '-' then (case rest of [] -> False; digit : more -> is-ascii-digit digit && all is-ascii-digit more) else is-ascii-digit first && all is-ascii-digit rest
 link-alignment-number: List Char -> Nat -> Option Nat
 link-alignment-number digits accumulated = case digits of
   [] -> Some accumulated
@@ -509,7 +496,7 @@ link-find-constant-f fuel symbol tokens found =
     "declare" : rest -> case link-declaration rest [] of
       Err error -> Err error
       Ok (declaration, remaining) ->
-        if link-contains symbol declaration then Err "Source LLVM: readonly data operand is a declared function" else link-find-constant-f (fuel - 1) symbol remaining found
+        if elem symbol declaration then Err "Source LLVM: readonly data operand is a declared function" else link-find-constant-f (fuel - 1) symbol remaining found
     actual : "=" : rest -> case link-declaration rest [] of
       Err error -> Err error
       Ok (row, remaining) ->
@@ -518,7 +505,7 @@ link-find-constant-f fuel symbol tokens found =
           None -> case link-constant-row row of
             Err error -> Err error
             Ok value -> link-find-constant-f (fuel - 1) symbol remaining (Some value)) else
-        if (link-contains "alias" row || link-contains "ifunc" row) && link-contains symbol row then Err "Source LLVM: readonly operand participates in an unsupported alias" else link-find-constant-f (fuel - 1) symbol remaining found
+        if (elem "alias" row || elem "ifunc" row) && elem symbol row then Err "Source LLVM: readonly operand participates in an unsupported alias" else link-find-constant-f (fuel - 1) symbol remaining found
     other : rest -> link-find-constant-f (fuel - 1) symbol rest found
 
 link-find-constant: String -> List String -> Option (List String, String) -> Result String (List String, String)

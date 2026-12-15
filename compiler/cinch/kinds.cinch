@@ -41,12 +41,8 @@ open-memo-region id scope = case add-rigid-kind id KRegion scope of
   None -> None
 in-memo-region: UType -> TypeScope -> Bool
 in-memo-region region scope = case region of
-  URigid id name level KRegion -> has-memo-id id (scope.memos)
+  URigid id name level KRegion -> elem id (scope.memos)
   other -> False
-has-memo-id: Nat -> List Nat -> Bool
-has-memo-id id memos = elem id memos
-lookup-id: Nat -> List (Nat, Kind) -> Option Kind
-lookup-id id entries = lookup id entries
 data KindIndex = {
   size: Nat,
   table: HashMap String Kind,
@@ -89,17 +85,15 @@ prefix-kind-declarations prefix declarations = case prefix of
 equal-type: UType -> UType -> Bool
 equal-type a b = valid-type a && valid-type b && (case store-errors (unify (Span 0 0 1 1) (without-index-levels a) (without-index-levels b) (empty-store "kind scope")) of [] -> True; other -> False)
 add-rigid-kind: Nat -> Kind -> TypeScope -> Option TypeScope
-add-rigid-kind id kind scope = case lookup-id id (scope.rigid) of
+add-rigid-kind id kind scope = case lookup id (scope.rigid) of
   Some prior -> None
-  None -> (case lookup-local id (scope.locals) of Some prior -> None; None -> Some (TypeScope (scope.bound) ((id, kind) : (scope.rigid)) (scope.locals) (scope.memos)))
+  None -> (case lookup id (scope.locals) of Some prior -> None; None -> Some (TypeScope (scope.bound) ((id, kind) : (scope.rigid)) (scope.locals) (scope.memos)))
 add-bound-kind: Nat -> Kind -> TypeScope -> Option TypeScope
-add-bound-kind id kind scope = case lookup-id id (scope.bound) of
+add-bound-kind id kind scope = case lookup id (scope.bound) of
   Some prior -> None
   None -> Some (TypeScope ((id, kind) : (scope.bound)) (scope.rigid) (scope.locals) (scope.memos))
-lookup-local: Nat -> List (Nat, Scheme) -> Option Scheme
-lookup-local id locals = lookup id locals
 add-local-scheme: Nat -> Scheme -> TypeScope -> Option TypeScope
-add-local-scheme id sc scope = case (lookup-id id (scope.rigid), lookup-local id (scope.locals)) of
+add-local-scheme id sc scope = case (lookup id (scope.rigid), lookup id (scope.locals)) of
   (None, None) -> if borrow-scope-conflict scope (scheme-body sc) then None
     else Some (TypeScope (scope.bound) (scope.rigid) ((id, sc) : (scope.locals)) (scope.memos))
   other -> None
@@ -115,7 +109,7 @@ borrow-local-conflict loans locals = case locals of
 -- A forall value has both its actual rigid index kind and a term binding
 -- at that kind's carrier. Ordinary locals still cannot shadow rigid ids.
 add-value-parameter: Nat -> UType -> TypeScope -> Option TypeScope
-add-value-parameter id carrier scope = case (lookup-id id (scope.rigid), lookup-local id (scope.locals)) of
+add-value-parameter id carrier scope = case (lookup id (scope.rigid), lookup id (scope.locals)) of
   (Some kind, None) -> if kind-equal kind (value-kind carrier) then Some (TypeScope (scope.bound) (scope.rigid) ((id, mono carrier) : (scope.locals)) (scope.memos)) else None
   other -> None
 highest: Nat -> Nat -> Nat
@@ -191,7 +185,7 @@ uquals-authorized kinds scope qs = case qs of
   UQCons name ty rest -> type-authorized kinds scope ty && uquals-authorized kinds scope rest
 #[diverges]
 local-carrier: UType -> Nat -> TypeScope -> Bool
-local-carrier carrier id scope = case lookup-local id (scope.locals) of
+local-carrier carrier id scope = case lookup id (scope.locals) of
   Some sc -> (case scheme-requirements sc of
     [] -> (case fresh-for-types [carrier, scheme-body sc] (restore-level (highest (type-level carrier) (type-level (scheme-body sc)) + 1) (empty-store "local index carrier")) of
       (fresh, prepared) -> case open-scheme False sc prepared of
@@ -218,7 +212,7 @@ kind-authorized kinds scope kind = case kind of
   KValue carrier -> type-authorized kinds scope carrier
   other -> True
 index-binding: UType -> Nat -> List (Nat, Kind) -> Bool
-index-binding carrier id entries = case lookup-id id entries of
+index-binding carrier id entries = case lookup id entries of
   Some kind -> (case value-carrier kind of Some expected -> equal-type expected carrier; None -> False)
   None -> False
 index-well-formed: KindIndex -> TypeScope -> UType -> IndexTerm -> Bool
@@ -245,13 +239,10 @@ nominal-name name = let bytes = string-to-bytes name in bytes-len bytes > 0 && b
 find-quant-kind: Nat -> List Quant -> Option Kind
 find-quant-kind wanted qs = map-option (\q -> q.kind) (find (\q -> q.id == wanted) qs)
 
-lookup-ctor-subst: Nat -> List (Nat, UType) -> Option UType
-lookup-ctor-subst key subs = lookup key subs
-
 ctor-instance-matches: List Quant -> UType -> UType -> List (Nat, UType) -> Option (List (Nat, UType))
 ctor-instance-matches qs pattern actual subs = case pattern of
   UBound id _ _ -> case find-quant-kind id qs of
-    Some k -> (case lookup-ctor-subst id subs of
+    Some k -> (case lookup id subs of
       Some bound -> if same-shape bound actual then Some subs else None
       None -> if kind-equal k (type-kind actual) then Some ((id, actual) : subs) else None)
     None -> if same-shape pattern actual then Some subs else None
@@ -290,8 +281,8 @@ type-authorized kinds scope ty = case ty of
     else if name == "Later" && (kind-equal actual later-kind || kind-equal actual clocked-later-kind) then True
     else if name == "Global" && kind-equal actual KRegion then True
     else (case kind-at name kinds of Some expected -> kind-equal actual expected && (case expected of KValue carrier -> nominal-name name; other -> True); None -> False)
-  UBound id name actual -> (case lookup-id id (scope.bound) of Some expected -> kind-equal actual expected; None -> False)
-  URigid id name level actual -> (case lookup-id id (scope.rigid) of Some expected -> kind-equal actual expected; None -> case value-carrier actual of Some carrier -> type-authorized kinds scope carrier && local-carrier carrier id scope; None -> False)
+  UBound id name actual -> (case lookup id (scope.bound) of Some expected -> kind-equal actual expected; None -> False)
+  URigid id name level actual -> (case lookup id (scope.rigid) of Some expected -> kind-equal actual expected; None -> case value-carrier actual of Some carrier -> type-authorized kinds scope carrier && local-carrier carrier id scope; None -> False)
   UMeta id kind -> False
   UError -> False
   UIndex carrier value -> type-authorized kinds scope carrier && index-runtime-admissible carrier value && index-well-formed kinds scope carrier value

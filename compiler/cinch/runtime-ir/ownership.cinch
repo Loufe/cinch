@@ -41,10 +41,7 @@ program-imported-borrows info = case info.object of
   Some provider -> ImportedBorrows (object-lent-fns provider) (object-lent-methods provider) (object-non-escape-fns provider)
   None -> empty-imported-borrows
 in-loop-locals: List Local -> Bool
-in-loop-locals locals = case locals of
-  [] -> False
-  LoopMarker : rest -> True
-  other : rest -> in-loop-locals rest
+in-loop-locals locals = any (\local -> case local of LoopMarker -> True; other -> False) locals
 foreign-symbol-plans: String -> ProgramInfo -> List ForeignPlan
 foreign-symbol-plans symbol info = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> case hash-map-lookup symbol symbols of
@@ -280,11 +277,10 @@ apply-word-batch w function values = case values of
     let (w4, result) = fresh w3 "%v" in
     (insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string count, ", ptr ", argv, ")"], result)
 is-plain-local: Nat -> List Local -> Bool
-is-plain-local id locals = case locals of
-  [] -> False
-  (Local key _ _) : rest -> if key == id then True else is-plain-local id rest
-  (Borrowed key _ _) : rest -> if key == id then True else is-plain-local id rest
-  other : rest -> is-plain-local id rest
+is-plain-local id locals = any (\local -> case local of
+    Local key _ _ -> key == id
+    Borrowed key _ _ -> key == id
+    other -> False) locals
 apply-atomic-arg: List Local -> CoreTerm -> Bool
 apply-atomic-arg locals term = case term of
   CLocal _ _ id _ [] -> is-plain-local id locals
@@ -518,9 +514,7 @@ foreign-abi-compatible: ForeignPlan -> ForeignPlan -> Bool
 foreign-abi-compatible first second = foreign-c-result ((first.boundary).result) == foreign-c-result ((second.boundary).result)
   && join (foreign-c-parameter-types ((first.boundary).parameters)) == join (foreign-c-parameter-types ((second.boundary).parameters))
 foreign-abi-coherent: ForeignPlan -> List ForeignPlan -> Bool
-foreign-abi-coherent plan plans = case plans of
-  [] -> True
-  other : rest -> foreign-abi-compatible plan other && foreign-abi-coherent plan rest
+foreign-abi-coherent plan plans = all (foreign-abi-compatible plan) plans
 foreign-pointer-head: UType -> Option String
 foreign-pointer-head ty = case base ty of
   UApp (UCon name kind) pointee | foreign-pointer ty -> Some name
@@ -596,9 +590,7 @@ primitive-immediate-arguments plan args = case plan of
   None -> True
   Some (InlinePrimitive owner family indices llvm assembly variants req-isa) -> immediate-operands indices args
 immediate-operands: List Nat -> List CoreTerm -> Bool
-immediate-operands indices args = case indices of
-  [] -> True
-  index : rest -> immediate-operand index args && immediate-operands rest args
+immediate-operands indices args = all (\index -> immediate-operand index args) indices
 immediate-operand: Nat -> List CoreTerm -> Bool
 immediate-operand index args = case args of
   [] -> False
@@ -875,9 +867,7 @@ inline-linear slots count = list-length slots == count &&
 inline-distinct: List Nat -> Nat -> Bool
 inline-distinct slots count = case slots of
   [] -> True
-  first : rest -> first < count && not (inline-slot-member first rest) && inline-distinct rest count
-inline-slot-member: Nat -> List Nat -> Bool
-inline-slot-member slot slots = elem slot slots
+  first : rest -> first < count && not (elem first rest) && inline-distinct rest count
 inline-distinct-indexed: List Nat -> Nat -> HashMap Nat Nat -> Bool
 inline-distinct-indexed slots count seen = case slots of
   [] -> True
@@ -1342,9 +1332,7 @@ deferred-value datas rhs = case erased-constructor-call rhs [] of
   Some (name, actuals, args) -> if trivial-arguments args && (case constructor name datas of Some found -> True; None -> False) then Some (name, actuals, args) else None
   None -> None
 trivial-arguments: List CoreTerm -> Bool
-trivial-arguments args = case args of
-  [] -> True
-  first : rest -> trivial-term first && trivial-arguments rest
+trivial-arguments args = all trivial-term args
 trivial-term: CoreTerm -> Bool
 trivial-term term = case term of
   CLocal sp ty id name [] -> True
@@ -1408,9 +1396,7 @@ inline-body-shape d = case d.givens of
     other -> None
   other -> None
 variable-patterns: List CorePattern -> Bool
-variable-patterns patterns = case patterns of
-  [] -> True
-  first : rest -> (case first of CPVar sp ty id name -> True; other -> False) && variable-patterns rest
+variable-patterns patterns = all (\first -> case first of CPVar sp ty id name -> True; other -> False) patterns
 name-listed: String -> List String -> Bool
 name-listed name names = elem name names
 call-spine: CoreTerm -> List CoreTerm -> Option (String, List UType, List CoreTerm)
@@ -1472,11 +1458,6 @@ tag-group-switch-entries base idx groups = case groups of
     cat ["\n  i64 ", nat-to-string tag, ", label %", base, ".", nat-to-string idx, tag-group-switch-entries base (idx + 1) rest]
 
 -- Format accumulated `(value, pred-block)` pairs (in reverse order) for an LLVM `phi`.
-string-arm-seen: String -> List (String, CoreTerm) -> Bool
-string-arm-seen needle rows = case rows of
-  [] -> False
-  (s, _) : rest -> s == needle || string-arm-seen needle rest
-
 collect-string-arms: CoreTerm -> List (String, CoreTerm) -> Option (List (String, CoreTerm), Option (CorePattern, CoreTerm))
 collect-string-arms alts acc = case alts of
   CAlternativesEnd _ -> Some (reverse acc, None)
@@ -1484,7 +1465,7 @@ collect-string-arms alts acc = case alts of
     if row-guarded body then None
     else case pat of
       CPString _ _ text ->
-        if string-arm-seen text acc then None
+        if any (\(seen, _) -> seen == text) acc then None
         else collect-string-arms rest ((text, body) : acc)
       CPVar _ _ _ _ -> case rest of CAlternativesEnd _ -> Some (reverse acc, Some (pat, body)); other -> None
       CPWild _ _ -> case rest of CAlternativesEnd _ -> Some (reverse acc, Some (pat, body)); other -> None

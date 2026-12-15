@@ -19,7 +19,7 @@ import data/string (string-compare, string-to-bytes)
 import prim/machine (wrapping-i64-to-u32, wrapping-i64-to-u64, wrapping-add-u32, wrapping-mul-u64, bit-and-u64, bit-or-u64, bit-xor-u64, wrapping-shl-u64, wrapping-shr-u64, eq-u64, ne-u64)
 import relation/eq (Eq)
 import text/show (Show)
-import data/list (all, map, foldl, zip, nth)
+import data/list (all, any, elem, map, foldl, zip, nth)
 
 export Arithmetic, AInteger, AVariable, APlus, AMinus, ATimes, Eq_Arithmetic
 export ACall, AArgument, AArgumentsEnd
@@ -154,9 +154,6 @@ valid-proposition p = case p of
   PEither a b -> valid-proposition a && valid-proposition b
   PNegate a -> valid-proposition a
   other -> True
-valid-hypotheses: List Proposition -> Bool
-valid-hypotheses hs = all valid-proposition hs
-
 -- Negation normal form. Strictness is interpreted over mathematical
 -- integers by atom-row, not rounded as if these were real inequalities.
 normal: Bool -> Proposition -> Proposition
@@ -314,7 +311,7 @@ check-normal-proof hypotheses goal evidence = case evidence of
     other -> False
   Refutation certificate -> check-refutation hypotheses goal [] [] 0 certificate
 check-proof: List Proposition -> Proposition -> Proof -> Bool
-check-proof hypotheses goal evidence = valid-hypotheses hypotheses && valid-proposition goal && check-normal-proof hypotheses goal evidence
+check-proof hypotheses goal evidence = all valid-proposition hypotheses && valid-proposition goal && check-normal-proof hypotheses goal evidence
 
 -- Untrusted dense-ID Fourier-Motzkin and Omega search. Elimination never
 -- becomes evidence until `check-proof` passes.
@@ -412,8 +409,6 @@ merge-scaled-terms x first y second = case (first, second) of
       let v = x * a + y * b in if v == 0 then merge-scaled-terms x r1 y r2 else (k1, v) : (merge-scaled-terms x r1 y r2)
 scale-dir: Int -> Bool -> List (Arithmetic, Int) -> List (Arithmetic, Int)
 scale-dir g neg terms = if g <= 0 then terms else map (\(k, a) -> let q = int-div a g in (k, if neg then 0 - q else q)) terms
-terms-equal: List (Arithmetic, Int) -> List (Arithmetic, Int) -> Bool
-terms-equal first second = list-length first == list-length second && all (\((k1, a1), (k2, a2)) -> a1 == a2 && arithmetic-equal k1 k2) (zip first second)
 weighted-add: Int -> Citation -> List (Int, Citation) -> List (Int, Citation)
 weighted-add by reference weights = case weights of
   [] -> [(by, reference)]
@@ -610,9 +605,6 @@ idir-hash-acc xs h = case xs of
 idir-hash: List (Int, Int) -> U64
 idir-hash xs = idir-hash-acc xs 14695981039346656037
 
-idir-eq: List (Int, Int) -> List (Int, Int) -> Bool
-idir-eq a b = list-length a == list-length b && all (\((v1, c1), (v2, c2)) -> v1 == v2 && c1 == c2) (zip a b)
-
 data PVarTab = {
   pvt-next: Int,
   pvt-by-id: PMap Arithmetic,
@@ -766,7 +758,7 @@ ib-update-bucket: List (Int, Int) -> Bool -> Int -> List (List (Int, Int), Optio
 ib-update-bucket dir neg floored xs = case xs of
   [] -> if neg then [(dir, Some (0 - floored), None)] else [(dir, None, Some floored)]
   (d, lo, hi) : rest ->
-    if idir-eq dir d then
+    if dir == d then
       if neg then
         let cand = 0 - floored in
         let nlo = case lo of Some old -> Some (if cand >= old then cand else old); None -> Some cand in
@@ -810,12 +802,12 @@ data IInsertRes
 irs-find-dir: List (Int, Int) -> List IDirBucket -> Option IDirBucket
 irs-find-dir dir xs = case xs of
   [] -> None
-  b : rest -> if idir-eq dir (b.idb-dir) then Some b else irs-find-dir dir rest
+  b : rest -> if dir == (b.idb-dir) then Some b else irs-find-dir dir rest
 
 irs-replace-dir: List (Int, Int) -> IDirBucket -> List IDirBucket -> List IDirBucket
 irs-replace-dir dir new-b xs = case xs of
   [] -> [new-b]
-  b : rest -> if idir-eq dir (b.idb-dir) then new-b : rest else b : (irs-replace-dir dir new-b rest)
+  b : rest -> if dir == (b.idb-dir) then new-b : rest else b : (irs-replace-dir dir new-b rest)
 
 irs-insert: Bool -> Nat -> IRowSet -> IDirBounds -> IFmRow -> IInsertRes
 irs-insert track-omega limit rs bounds row = case row.ifr-terms of
@@ -882,11 +874,6 @@ irs-subsumes-cut dir neg cut-c rs =
           Some (IDirSlot _ g2 c2 _) -> c2 <= cut-c * g2
           None -> False
 
-icut-seen-has: List (Int, Int) -> Bool -> Int -> List (List (Int, Int), Bool, Int) -> Bool
-icut-seen-has dir neg cut-c xs = case xs of
-  [] -> False
-  (d, n, c) : rest -> (neg == n && idir-eq dir d && c <= cut-c) || icut-seen-has dir neg cut-c rest
-
 iintern-rows: Bool -> Nat -> List SearchRow -> PVarTab -> IRowSet -> IDirBounds -> (PVarTab, IInsertRes)
 iintern-rows track-omega limit rows vt rs bounds = case rows of
   [] -> (vt, IInsertDone rs bounds)
@@ -922,15 +909,10 @@ icollect-pures v num-vars stats pbits phigh any-pure =
       icollect-pures (v + 1) num-vars stats (pbs-set v pbits) (if v >= 256 then v : phigh else phigh) True
     else icollect-pures (v + 1) num-vars stats pbits phigh any-pure
 
-iint-has: Int -> List Int -> Bool
-iint-has x xs = case xs of
-  [] -> False
-  y : rest -> x == y || iint-has x rest
-
 iterms-mention-any: List (Int, Int) -> List Int -> Bool
 iterms-mention-any terms high = case terms of
   [] -> False
-  (v, _) : rest -> iint-has v high || iterms-mention-any rest high
+  (v, _) : rest -> elem v high || iterms-mention-any rest high
 
 idrop-pure-rows: PBitSet -> List Int -> List IFmRow -> List IFmRow
 idrop-pure-rows pbits phigh rows = case rows of
@@ -1020,7 +1002,7 @@ ieliminate-one track-omega limit vt init-rs ap p neg rs bounds cuts cut-count cu
                   let cut-c = floor-div c g in
                   let ch = idir-hash dir in
                   let cbucket = case pm-lookup-u64 ch cut-seen of Some xs -> xs; None -> [] in
-                  if irs-subsumes-cut dir neg-flag cut-c init-rs || icut-seen-has dir neg-flag cut-c cbucket then
+                  if irs-subsumes-cut dir neg-flag cut-c init-rs || any (\(d, n, c) -> neg-flag == n && dir == d && c <= cut-c) cbucket then
                     (cuts, cut-count, cut-seen)
                   else
                     let oc = OmegaCut (normalize-weights (combined.ifr-weights)) g (Row (arith-terms-from-ids (vt.pvt-by-id) (idiv-iterms g (combined.ifr-terms))) cut-c) in
@@ -1159,12 +1141,8 @@ assumed-normal-refutation references wanted goal = case references of
       None -> assumed-normal-refutation rest wanted goal)
     else assumed-normal-refutation rest wanted goal
 
-already-split: Proposition -> List Proposition -> Bool
-already-split p seen = case seen of [] -> False; q : rest -> proposition-equal p q || already-split p rest
-has-atom: String -> List String -> Bool
-has-atom x xs = case xs of [] -> False; y : rest -> x == y || has-atom x rest
 add-atom: String -> List String -> List String
-add-atom x xs = if has-atom x xs then xs else x : xs
+add-atom x xs = if elem x xs then xs else x : xs
 arithmetic-atoms: Arithmetic -> List String -> List String
 arithmetic-atoms a acc = case a of
   AVariable name -> add-atom name acc
@@ -1182,9 +1160,7 @@ proposition-atoms p acc = case p of
   PNegate a -> proposition-atoms a acc
   other -> acc
 proposition-mentions-any: List String -> Proposition -> Bool
-proposition-mentions-any atoms p = any-atom-in atoms (proposition-atoms p [])
-any-atom-in: List String -> List String -> Bool
-any-atom-in atoms xs = case xs of [] -> False; x : rest -> has-atom x atoms || any-atom-in atoms rest
+proposition-mentions-any atoms p = any (\x -> elem x atoms) (proposition-atoms p [])
 expand-atoms-once: List (Citation, Proposition) -> List String -> List String
 expand-atoms-once references atoms = case references of
   [] -> atoms
@@ -1200,7 +1176,7 @@ find-matching-split: List String -> List (Citation, Proposition) -> List Proposi
 find-matching-split atoms references seen = case references of
   [] -> None
   (reference, PEither a b) : rest ->
-    if not (already-split (PEither a b) seen) && proposition-mentions-any atoms (PEither a b) then
+    if not (any (\q -> proposition-equal (PEither a b) q) seen) && proposition-mentions-any atoms (PEither a b) then
       Some (reference, a, b)
     else find-matching-split atoms rest seen
   pair : rest -> find-matching-split atoms rest seen
@@ -1213,7 +1189,7 @@ find-relevant-split atoms references seen = case find-goal-split references seen
 find-split: List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
 find-split references seen = case references of
   [] -> None
-  (reference, PEither a b) : rest -> if already-split (PEither a b) seen then find-split rest seen else Some (reference, a, b)
+  (reference, PEither a b) : rest -> if any (\q -> proposition-equal (PEither a b) q) seen then find-split rest seen else Some (reference, a, b)
   pair : rest -> find-split rest seen
 refute: Nat -> List Proposition -> Proposition -> List Proposition -> List Proposition -> Option Certificate
 refute fuel hypotheses goal alternatives seen = let references = all-references hypotheses goal alternatives in
@@ -1240,7 +1216,7 @@ search-normal hypotheses goal = case goal of
 search: List Proposition -> Proposition -> Option Proof
 search hypotheses goal = search-normal hypotheses (normal True goal)
 prove: List Proposition -> Proposition -> Option Proof
-prove hypotheses goal = if not (valid-hypotheses hypotheses && valid-proposition goal) then None else case search hypotheses goal of
+prove hypotheses goal = if not (all valid-proposition hypotheses && valid-proposition goal) then None else case search hypotheses goal of
   Some evidence -> if check-proof hypotheses goal evidence then Some evidence else None
   None -> None
 
@@ -1297,7 +1273,7 @@ find-goal-split: List (Citation, Proposition) -> List Proposition -> Option (Cit
 find-goal-split references seen = case references of
   [] -> None
   (NegatedGoal c, PEither a b) : rest ->
-    if already-split (PEither a b) seen then find-goal-split rest seen else Some (NegatedGoal c, a, b)
+    if any (\q -> proposition-equal (PEither a b) q) seen then find-goal-split rest seen else Some (NegatedGoal c, a, b)
   _ : rest -> find-goal-split rest seen
 
 omega-find-split: List (Citation, Proposition) -> List Proposition -> Option (Citation, Proposition, Proposition)
@@ -1374,7 +1350,7 @@ search-omega: List Proposition -> Proposition -> Option Proof
 search-omega hypotheses goal = search-omega-normal hypotheses (normal True goal)
 
 prove-omega: List Proposition -> Proposition -> Option Proof
-prove-omega hypotheses goal = if not (valid-hypotheses hypotheses && valid-proposition goal) then None else case search-omega hypotheses goal of
+prove-omega hypotheses goal = if not (all valid-proposition hypotheses && valid-proposition goal) then None else case search-omega hypotheses goal of
   Some evidence -> if check-proof hypotheses goal evidence then Some evidence else None
   None -> None
 -- A closed proposition (numerals only, no variable or call) whose

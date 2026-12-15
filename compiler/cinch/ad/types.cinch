@@ -22,10 +22,10 @@ export FPrec, JvpBinding, PF32, PF64, SOAbs, SOAdd, SOCos, SODiv, SOExp, SOLog, 
 export SOSub, ScalarOp, ad-add, ad-is-active, ad-list-from-list, ad-type-of, ad-zero, alpha-term, apply-args
 export bind-pat-arg, bind-pats-args-st, bool-mask-key, build-jvp-params, canonical-sym, cargs-to-terms
 export classify-scalar-op, core-pat-type, cpfields-to-pats, ctx-sym, def-is-recursive, defs-mention-ad
-export empty-ad-state, find-def, free-locals-in, fresh-ad-id, fresh-field-vars, fun-type-of, has-nat
+export empty-ad-state, find-def, free-locals-in, fresh-ad-id, fresh-field-vars, fun-type-of
 export head-use-info, instantiate-def-body, int-lit-value, interleave-jvp-args, is-ad-wrapper-name
 export is-array-ad-prim, is-jvp2-name, is-substitutable-fn, is-vjp2-name, jvp-active-ids, jvp-lookup
-export list-len, list-map, list-rev, make-tangent-pattern, mk-arr-add, mk-arr-call, mk-arr-dot, mk-arr-fill
+export make-tangent-pattern, mk-arr-add, mk-arr-call, mk-arr-dot, mk-arr-fill
 export mk-arr-len, mk-arr-neg, mk-arr-reduce, mk-arr-row-broadcast-f32, mk-arr-scale, mk-arr-scatter-add-f32
 export mk-arr-stencil2d-adj-f32, mk-arr-zip-binop-opt, mk-arr-zip-with-f32-opt, mk-fadd, mk-fcos, mk-fdiv
 export mk-fexp, mk-fge, mk-fmul, mk-fneg, mk-fsin, mk-fsub, mk-none, mk-pair, mk-prim-call, mk-some
@@ -40,18 +40,6 @@ zero-span = Span 0 0 1 1
 
 nat-str: Nat -> String
 nat-str n = int-to-string (nat-to-int n)
-
-has-nat: Nat -> List Nat -> Bool
-has-nat x xs = elem x xs
-
-list-len: forall a. List a -> Nat
-list-len xs = list-length xs
-
-list-rev: forall a. List a -> List a
-list-rev xs = reverse xs
-
-list-map: forall a b. (a -> b) -> List a -> List b
-list-map f xs = map f xs
 
 -- ---------------------------------------------------------------------------
 -- Standard Core types and symbol names
@@ -140,7 +128,7 @@ mk-tuple: Span -> List CoreTerm -> CoreTerm
 mk-tuple sp ts = case ts of
   [] -> CUnit sp ty-unit
   [a] -> a
-  other -> CTuple sp (ty-tuple-of (list-map core-type ts)) (terms-to-cargs sp ts)
+  other -> CTuple sp (ty-tuple-of (map core-type ts)) (terms-to-cargs sp ts)
 
 terms-to-cargs: Span -> List CoreTerm -> CoreTerm
 terms-to-cargs sp ts = foldr (\h acc -> CArgument sp h acc) (CArgumentsEnd sp) ts
@@ -436,7 +424,7 @@ ad-type-of-data ctx d actuals = case core-data-constructors d of
     let sc = ctor.constructor-scheme in
     let pairs = quant-pairs (scheme-params sc) actuals in
     let inst-ctor-ty = reduce-ad-type ctx (substitute-bound pairs (scheme-body sc)) in
-    let ftypes = list-map (\ft -> reduce-ad-type ctx (substitute-bound pairs ft)) (core-constructor-fields ctor) in
+    let ftypes = map (\ft -> reduce-ad-type ctx (substitute-bound pairs ft)) (core-constructor-fields ctor) in
     let fad = ad-types-of-list ctx ftypes in
     let fad-list = ad-list-from-list fad in
     if ad-list-any-active fad-list then
@@ -515,9 +503,6 @@ def-mentions-ad d = not (is-ad-wrapper-name (d.name)) && clauses-mention-ad (d.c
 -- Alpha-renaming & definition instantiation for clean inlining
 -- ---------------------------------------------------------------------------
 
-lookup-nat-map: Nat -> List (Nat, Nat) -> Option Nat
-lookup-nat-map k xs = lookup k xs
-
 alpha-pat: List (Nat, Nat) -> CorePattern -> AdState -> (CorePattern, List (Nat, Nat), AdState)
 alpha-pat env pat st = case pat of
   CPVar sp ty id name -> case fresh-ad-id st of
@@ -553,10 +538,10 @@ alpha-term env term st = case st.origin-position of
 alpha-term-inner: List (Nat, Nat) -> CoreTerm -> AdState -> (CoreTerm, AdState)
 alpha-term-inner env term st = case term of
   CLocal sp ty id name actuals ->
-    let nid = case lookup-nat-map id env of Some m -> m; None -> id in
+    let nid = case lookup id env of Some m -> m; None -> id in
     (CLocal sp ty nid name actuals, st)
   CProofRef sp ty id name ->
-    let nid = case lookup-nat-map id env of Some m -> m; None -> id in
+    let nid = case lookup id env of Some m -> m; None -> id in
     (CProofRef sp ty nid name, st)
   CProofComb sp ty rule args -> case alpha-child 0 env args st of
     (args1, s1) -> (CProofComb sp ty rule args1, s1)
@@ -629,7 +614,7 @@ alpha-rec-members env members st = case st.origin-position of
 alpha-rec-members-inner: List (Nat, Nat) -> CoreTerm -> AdState -> (CoreTerm, AdState)
 alpha-rec-members-inner env members st = case members of
   CRecursiveBinding id name val rest ->
-    let nid = case lookup-nat-map id env of Some m -> m; None -> id in
+    let nid = case lookup id env of Some m -> m; None -> id in
     case alpha-child 0 env val st of
       (v1, s1) -> case alpha-rec-child 1 env rest s1 of
         (r1, s2) -> (CRecursiveBinding nid name v1 r1, s2)
@@ -675,7 +660,7 @@ subst-local-term needle repl term st = case term of
     (f1, s1) -> case subst-local-term needle repl w s1 of
       (w1, s2) -> (CErasedApply sp ty row f1 w1, s2)
   CLambda sp ty pat body ->
-    if has-nat needle (pat-bound-ids pat) then (term, st)
+    if elem needle (pat-bound-ids pat) then (term, st)
     else case subst-local-term needle repl body st of (b1, s1) -> (CLambda sp ty pat b1, s1)
   CLet sp ty id name sc rhs body -> case subst-local-term needle repl rhs st of
     (r1, s1) ->
@@ -701,7 +686,7 @@ subst-local-term needle repl term st = case term of
   CGuard sp ty g body -> case subst-local-term needle repl g st of
     (g1, s1) -> case subst-local-term needle repl body s1 of (b1, s2) -> (CGuard sp ty g1 b1, s2)
   CRecursiveFunctions sp ty members body ->
-    if has-nat needle (recursive-function-ids members) then (term, st)
+    if elem needle (recursive-function-ids members) then (term, st)
     else case subst-local-rec needle repl members st of
       (m1, s1) -> case subst-local-term needle repl body s1 of (b1, s2) -> (CRecursiveFunctions sp ty m1 b1, s2)
   other -> (term, st)
@@ -709,7 +694,7 @@ subst-local-term needle repl term st = case term of
 subst-local-alts: Nat -> CoreTerm -> CoreTerm -> AdState -> (CoreTerm, AdState)
 subst-local-alts needle repl alts st = case alts of
   CAlternative sp pat body rest ->
-    let (b1, s1) = if has-nat needle (pat-bound-ids pat) then (body, st) else subst-local-term needle repl body st in
+    let (b1, s1) = if elem needle (pat-bound-ids pat) then (body, st) else subst-local-term needle repl body st in
     case subst-local-alts needle repl rest s1 of
       (r1, s2) -> (CAlternative sp pat b1 r1, s2)
   other -> (alts, st)
@@ -758,7 +743,7 @@ instantiate-def-body ctx def actuals st = case def.clauses of
   [CoreClause _ pats body] ->
     let rpairs = opening-rigid-pairs (scheme-params (def.scheme)) (def.openings) actuals in
     let subst-ty = (\t -> reduce-ad-type ctx (substitute-rigid-types rpairs t)) in
-    let spats = list-map (map-pattern-types subst-ty) pats in
+    let spats = map (map-pattern-types subst-ty) pats in
     case st.source-request of
       None -> instantiate-alpha-body def actuals spats (map-term-types subst-ty body) st
       Some request -> case map-term-types-with-origin subst-ty source-instantiation-type-node (source-instantiation def actuals request) body of
@@ -801,7 +786,7 @@ pat-bound-ids pat = case pat of
 #[diverges]
 free-locals-in: List Nat -> CoreTerm -> List Nat -> List Nat
 free-locals-in bound term acc = case term of
-  CLocal _ _ id _ _ -> if has-nat id bound || has-nat id acc then acc else id : acc
+  CLocal _ _ id _ _ -> if elem id bound || elem id acc then acc else id : acc
   CLambda _ _ pat body -> free-locals-in (pat-bound-ids pat <> bound) body acc
   CLet _ _ id _ _ rhs body -> free-locals-in (id : bound) body (free-locals-in bound rhs acc)
   CAlternative _ pat body rest -> free-locals-in bound rest (free-locals-in (pat-bound-ids pat <> bound) body acc)
@@ -818,7 +803,7 @@ term-uses-any-id: List Nat -> CoreTerm -> Bool
 term-uses-any-id ids term = any-nat-in ids (free-locals-in [] term [])
 
 any-nat-in: List Nat -> List Nat -> Bool
-any-nat-in needles haystack = any (\h -> has-nat h haystack) needles
+any-nat-in needles haystack = any (\h -> elem h haystack) needles
 
 -- ---------------------------------------------------------------------------
 -- Tangent algebra: ad-zero and ad-add on typed Core
@@ -868,22 +853,22 @@ ad-zero sp adty uty primal st = case adty of
     case primal of
       Some p ->
         case fresh-field-vars sp ftys "zp" st of
-          (fpats, fvars, s1) -> case ad-zero-list sp (ad-list-to-list fs) ftys (list-map Some fvars) s1 of
+          (fpats, fvars, s1) -> case ad-zero-list sp (ad-list-to-list fs) ftys (map Some fvars) s1 of
             (zterms, s2) ->
               let res = mk-tuple sp zterms in
               (CCase sp uty p (CAlternative sp (CPTuple sp uty (pats-to-cpfields sp fpats)) res (CAlternativesEnd sp)), s2)
-      None -> case ad-zero-list sp (ad-list-to-list fs) ftys (list-map (\_ -> (None: Option CoreTerm)) ftys) st of
+      None -> case ad-zero-list sp (ad-list-to-list fs) ftys (map (\_ -> (None: Option CoreTerm)) ftys) st of
         (zterms, s1) -> (mk-tuple sp zterms, s1)
   AdProduct cname _ actuals ftys cty fs ->
     case primal of
       Some p ->
         case fresh-field-vars sp ftys "zp" st of
-          (fpats, fvars, s1) -> case ad-zero-list sp (ad-list-to-list fs) ftys (list-map Some fvars) s1 of
+          (fpats, fvars, s1) -> case ad-zero-list sp (ad-list-to-list fs) ftys (map Some fvars) s1 of
             (zterms, s2) ->
               let rebuilt = apply-args sp (CUse sp cty cname "constructor" actuals) zterms in
               let pat = CPConstructor sp uty cname actuals cty (pats-to-cpfields sp fpats) in
               (CCase sp uty p (CAlternative sp pat rebuilt (CAlternativesEnd sp)), s2)
-      None -> case ad-zero-list sp (ad-list-to-list fs) ftys (list-map (\_ -> (None: Option CoreTerm)) ftys) st of
+      None -> case ad-zero-list sp (ad-list-to-list fs) ftys (map (\_ -> (None: Option CoreTerm)) ftys) st of
         (zterms, s1) -> (apply-args sp (CUse sp cty cname "constructor" actuals) zterms, s1)
   AdOption elem inner -> case primal of
     Some p -> case fresh-ad-id st of

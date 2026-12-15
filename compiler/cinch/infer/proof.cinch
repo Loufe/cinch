@@ -45,7 +45,7 @@ import cinch/elaboration (lookup-binding)
 import cinch/elaboration (predicate-syntax, same-type)
 import cinch/elaboration (starts-with-b-dot, starts-with-i-dot)
 import cinch/elaboration (starts-with-m-dot, zero)
-import cinch/infer/context (ArrayObservation, ByteObservation, IdentityObservation, MVarObservation, StringLengthObservation, TypeContext, canonical-identity, constructor-arity-in, context-byte-observation, context-identity-observation, context-kind, context-type-families, expect-type, field, find-refinement, index-observer-name, inferred-data-parameters, inferred-owner-parameters, is-nat-kind, is-promoted-cons-name, kind-result, latent-regions, local-value-names, lookup-local, lookup-promoted-ctor, max-arity, nominal-region-names, parameter-names-for-check, parse-promoted-data-kind, quant-locals, region-names, region-parameters, root-name, row-parameter-names, source-type-application, starts-with-dollar-under, string-length-binding, unshadowed-region-names)
+import cinch/infer/context (ArrayObservation, ByteObservation, IdentityObservation, MVarObservation, StringLengthObservation, TypeContext, canonical-identity, constructor-arity-in, context-byte-observation, context-identity-observation, context-kind, context-type-families, expect-type, field, find-refinement, index-observer-name, inferred-data-parameters, inferred-owner-parameters, is-nat-kind, is-promoted-cons-name, kind-result, latent-regions, local-value-names, lookup-promoted-ctor, max-arity, nominal-region-names, parameter-names-for-check, parse-promoted-data-kind, quant-locals, region-names, region-parameters, root-name, row-parameter-names, source-type-application, starts-with-dollar-under, string-length-binding, unshadowed-region-names)
 import cinch/infer/type-conv (atomic-kind, context-data-param-kinds, kind-form, lookup-data-param-kinds, primitive)
 import cinch/infer/promoted (carrier-kind, convert, convert-args-pdk, instantiate-refinement, kind-of, make-scheme, parameters)
 import cinch/infer/imports (bind-arrow-pattern, context-add-alias, context-add-bv-sig, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-data-families, context-set-data-families, context-set-type-families, duplicate-names-with, env-inventory, law-input-type, mutation-law-member, mutation-law-syntax, opened-locals, record-labels, reify-argument)
@@ -206,7 +206,7 @@ needs-decls ds = case ds of
     DFun s name clauses -> clauses-need clauses
     other -> False) || needs-decls rest
 clauses-need: List (List Pat, Expr) -> Bool
-clauses-need cs = case cs of [] -> False; (ps, body) : rest -> expression-needs body || clauses-need rest
+clauses-need cs = any (\(ps, body) -> expression-needs body) cs
 expression-needs: Expr -> Bool
 expression-needs e = case e of
   ELam s ps body -> True
@@ -241,7 +241,7 @@ expression-needs e = case e of
   EClosedMutationQuote s owner original operand -> True
   other -> False
 ctor-needs: List (String, TypeExpr) -> Bool
-ctor-needs cs = case cs of [] -> False; (name, ty) : rest -> needs-type ty || ctor-needs rest
+ctor-needs cs = any (\(name, ty) -> needs-type ty) cs
 needs-inference: Program -> Bool
 needs-inference p = module-needs (p.modules)
 module-needs: List Module -> Bool
@@ -250,19 +250,14 @@ module-needs ms = case ms of
   m : rest -> let ds = module-decls m in
     needs-decls ds || unknown-declaration-types ds (data-names ds) || module-needs rest
 unknown-type-names: List String -> List String -> Bool
-unknown-type-names names known = case names of
-  [] -> False
-  name : rest -> (not (primitive name) && not (elem name known)) || unknown-type-names rest known
+unknown-type-names names known = any (\name -> not (primitive name) && not (elem name known)) names
 unknown-constructor-types: List (String, TypeExpr) -> List String -> Bool
-unknown-constructor-types cs known = case cs of
-  [] -> False
-  (name, ty) : rest -> unknown-type-names (type-names ty) known || unknown-constructor-types rest known
+unknown-constructor-types cs known = any (\(name, ty) -> unknown-type-names (type-names ty) known) cs
 unknown-declaration-types: List Decl -> List String -> Bool
-unknown-declaration-types ds known = case ds of
-  [] -> False
-  (DSig s name ty) : rest -> unknown-type-names (type-names ty) known || unknown-declaration-types rest known
-  (DData s name ps cs) : rest -> unknown-constructor-types cs (parameter-names-for-check ps <> known) || unknown-declaration-types rest known
-  d : rest -> unknown-declaration-types rest known
+unknown-declaration-types ds known = any (\decl -> case decl of
+  DSig s name ty -> unknown-type-names (type-names ty) known
+  DData s name ps cs -> unknown-constructor-types cs (parameter-names-for-check ps <> known)
+  d -> False) ds
 find-data-param-kinds: String -> String -> List (String, List (Option PromotedDataKind)) -> List (Option PromotedDataKind)
 find-data-param-kinds raw canon entries = case entries of
   [] -> []
@@ -588,7 +583,7 @@ latent-regions-list: List TypeExpr -> List String
 latent-regions-list elems = concat-map latent-regions elems
 imported-parameter-kind: TypeContext -> List (String, UType) -> TypeExpr -> Store -> (Kind, Store)
 imported-parameter-kind kinds locals syntax st = case syntax of
-  TName sp name | not (kind-form syntax || kernel-type-name name) -> case lookup-local name locals of
+  TName sp name | not (kind-form syntax || kernel-type-name name) -> case lookup name locals of
     None -> let canonical = interface-global name in case context-kind canonical kinds of
       Some KType -> carrier-kind False kinds locals (TName sp canonical) st
       other -> kind-of True kinds locals syntax st

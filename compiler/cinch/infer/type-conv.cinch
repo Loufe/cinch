@@ -29,7 +29,7 @@ import cinch/elaboration (PromotedCtorInfo, PromotedDataKind)
 import data/list (elem, find, find-map, foldr, lookup, map, zip-with)
 
 import cinch/elaboration (primitive-type)
-import cinch/infer/context (ByteObservation, PayloadCertificate, RecordIndex, RecordShape, TypeContext, bad, canonical-identity, context-family-index, context-kind, context-promoted-ctors, context-records, empty-family-context, field, has-observations, is-scalar-carrier-name, literal-type, lookup-bisim-val-sig, lookup-local, lookup-promoted-fn-in, predicate-arithmetic-input, predicate-carrier, predicate-index-value, resolve-parent-carrier, root-name, source-constructor-arrow)
+import cinch/infer/context (ByteObservation, PayloadCertificate, RecordIndex, RecordShape, TypeContext, bad, canonical-identity, context-family-index, context-kind, context-promoted-ctors, context-records, empty-family-context, field, is-scalar-carrier-name, literal-type, lookup-bisim-val-sig, lookup-promoted-fn-in, predicate-arithmetic-input, predicate-carrier, predicate-index-value, resolve-parent-carrier, root-name, source-constructor-arrow)
 
 export abstract-predicate-carrier, apply-index-spine, atomic-kind, builtins, constructor-operand-carrier, context-data-param-kinds, context-enter-alias, convert-not-null, convert-structural, domains, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, lookup-typed-field, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, prelim-mod-nat, primitive, primitive-kinds, record-or-codata-field-of, record-storage-name, record-typed-fields, refinement-application, refinement-free-names, result-type, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, unwrap-codata-obs-domains, zip-domains-args
 
@@ -104,7 +104,7 @@ is-nonzero-predicate-arg kinds locals arg = case arg of
   TIndex _ _ -> True
   TInfix _ _ _ _ -> True
   TNegate _ _ -> True
-  TName _ v -> case lookup-local v locals of
+  TName _ v -> case lookup v locals of
     Some t -> case value-carrier (type-kind t) of Some _ -> True; None -> False
     None -> False
   TApp _ _ _ -> predicate-arithmetic-input kinds locals arg
@@ -148,7 +148,7 @@ no-dot-bytes bs idx =
 refinement-free-names: TypeContext -> List (String, UType) -> TypeExpr -> List String
 refinement-free-names kinds locals syntax = case syntax of
   TName s name -> if elem name ["True", "False"] || primitive name || not (unqualified-name name) then [] else
-    (case lookup-local name locals of Some value -> []; None -> case context-kind name kinds of Some kind -> []; None -> [name])
+    (case lookup name locals of Some value -> []; None -> case context-kind name kinds of Some kind -> []; None -> [name])
   TInfix s op first second -> unique-names (refinement-free-names kinds locals first <> refinement-free-names kinds locals second) []
   TNegate s input -> refinement-free-names kinds locals input
   -- A function head is never invented as the result binder. The typed
@@ -205,7 +205,7 @@ structural-type-actuals pairs st = foldr (\(id, ty) acc -> UArg (normalize st ty
 constructor-operand-carrier: TypeContext -> List (String, UType) -> TypeExpr -> Option UType
 constructor-operand-carrier kinds locals syntax = case syntax of
   TName at name | name == "True" || name == "False" -> Some (primitive-type "Bool")
-  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> (case lookup-local name locals of
+  TApp sp (TName at name) (TArg arg input (TArgsEnd end)) -> (case lookup name locals of
     None -> (case source-constructor-arrow kinds name of
       Some (UFun field result) -> Some result
       other -> predicate-carrier kinds locals syntax)
@@ -251,10 +251,10 @@ infer-sing-carrier kinds locals val st =
     UBound _ _ (KValue c) -> (c, st)
     URigid _ _ _ (KValue c) -> (c, st)
     UMeta _ (KValue c) -> (c, st)
-    UBound _ name KType -> case lookup-local ("#carrier:" <> name) locals of
+    UBound _ name KType -> case lookup ("#carrier:" <> name) locals of
       Some c -> (c, st)
       None -> fresh-meta KType st
-    URigid _ name _ KType -> case lookup-local ("#carrier:" <> name) locals of
+    URigid _ name _ KType -> case lookup ("#carrier:" <> name) locals of
       Some c -> (c, st)
       None -> fresh-meta KType st
     UMeta _ KType -> fresh-meta KType st
@@ -353,13 +353,13 @@ record-or-codata-field-of kinds sp carrier field st =
     Some owner -> case hash-map-lookup owner (context-records kinds) of
       Some (RecordShape name fields observations) ->
         if elem field fields then
-          let storage = record-storage-name (has-observations observations) owner in
+          let storage = record-storage-name (is-some observations) owner in
           (case lookup-bisim-val-sig kinds storage of
             Some sc ->
               let (opened, _, _, s1) = open-qualified False sc st in
               let s2 = unify sp (result-type opened) norm s1 in
               let raw-doms = domains (normalize s2 opened) in
-              let typed = if has-observations observations then unwrap-codata-obs-domains fields raw-doms else record-typed-fields fields raw-doms in
+              let typed = if is-some observations then unwrap-codata-obs-domains fields raw-doms else record-typed-fields fields raw-doms in
               (case typed of
                 Some pairs -> (lookup-typed-field field pairs, s2)
                 None -> (None, s2))
@@ -413,7 +413,7 @@ abstract-predicate-carrier carrier = case carrier of
   other -> False
 convert-not-null: Span -> List (String, UType) -> TypeExpr -> Store -> (UType, Store)
 convert-not-null sp locals syntax st = case syntax of
-  TName at name -> (case lookup-local name locals of
+  TName at name -> (case lookup name locals of
     Some value -> (case value-carrier (type-kind value) of
       Some (UApp (UCon owner (KFun KType KType)) element) -> if owner == global-data-core-list then
         (UPropNotNull value, st)
@@ -428,7 +428,7 @@ convert-not-null sp locals syntax st = case syntax of
 -- numeric lists). A wrong carrier is refused naming the predicate.
 convert-structural: Span -> List (String, UType) -> TypeExpr -> String -> (UType -> UType) -> Store -> (UType, Store)
 convert-structural sp locals syntax label former st = case syntax of
-  TName at name -> (case lookup-local name locals of
+  TName at name -> (case lookup name locals of
     Some value -> let predicate = former value in
       if valid-type predicate then (predicate, st)
       else bad sp (string-concat-all ["`", label, "` decides text values (`String`), lists of chars and lists of numerics, not `", display-type-text value, "` (a wrong predicate for this refinement's container is refused naming the predicate)"]) st

@@ -52,7 +52,7 @@ import data/option (Option, Some, None)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/path (path-from-string)
 import data/result (Result, Ok, Err)
-import data/string (empty-string, pack, string-char-at, string-compare, string-concat, string-concat-all, string-from-bytes, string-from-u64, string-length, string-slice, string-to-bytes, unpack)
+import data/string (empty-string, pack, string-char-at, string-compare, string-concat, string-concat-all, string-from-bytes, string-from-u64, string-join, string-length, string-slice, string-to-bytes, unpack)
 import effect/fs (fs-read)
 import prim/machine (lt-i64)
 import text/lex (Span, span-start, span-end, span-line, span-col, LToken, lt-span, lt-token, lt-virtual,
@@ -345,9 +345,6 @@ remove-doc key docs = case docs of
   (k, v) : rest ->
     if k == key then rest
     else (k, v) : remove-doc key rest
-
-lookup-doc: String -> List (String, String) -> Option String
-lookup-doc key docs = lookup key docs
 
 compare-str: String -> String -> Ordering
 compare-str a b =
@@ -679,16 +676,16 @@ render-type-expr ty = case ty of
     let xs = map render-type-expr (type-args-of args) in
     case xs of
       [] -> render-type-expr h
-      _ -> string-concat-all [render-type-expr h, " ", join-spaces xs]
+      _ -> string-concat-all [render-type-expr h, " ", string-join xs " "]
   TFun _ a b -> string-concat-all [render-type-expr a, " -> ", render-type-expr b]
   TFunEff _ a row b -> string-concat-all [render-type-expr a, " ->", render-type-expr row, " ", render-type-expr b]
   TUsageArrow _ u arr -> string-concat-all [u, " ", render-type-expr arr]
   TRow _ labels tail ->
     let ls = map render-type-expr (type-args-of labels) in
     let all = case tail of Some t -> ls <> [t]; None -> ls in
-    string-concat-all ["{", join-commas all, "}"]
-  TTuple _ xs -> string-concat-all ["(", join-commas (map render-type-expr (type-args-of xs)), ")"]
-  TList _ xs -> string-concat-all ["[", join-commas (map render-type-expr (type-args-of xs)), "]"]
+    string-concat-all ["{", string-join all ", ", "}"]
+  TTuple _ xs -> string-concat-all ["(", string-join (map render-type-expr (type-args-of xs)) ", ", ")"]
+  TList _ xs -> string-concat-all ["[", string-join (map render-type-expr (type-args-of xs)) ", ", "]"]
   TStrLit _ s -> string-concat-all ["\"", s, "\""]
   TSigma _ v d b -> string-concat-all ["Sigma (", v, " :: ", render-type-expr d, "). ", render-type-expr b]
   TExists _ v d b -> string-concat-all ["exists (", v, " :: ", render-type-expr d, "). ", render-type-expr b]
@@ -711,18 +708,6 @@ render-bound-pairs bs = case bs of
   [(n, t)] -> string-concat-all [n, " :: ", render-type-expr t]
   (n, t) : rest -> string-concat-all [n, " :: ", render-type-expr t, ", ", render-bound-pairs rest]
 
-join-spaces: List String -> String
-join-spaces xs = case xs of
-  [] -> ""
-  [x] -> x
-  x : rest -> string-concat-all [x, " ", join-spaces rest]
-
-join-commas: List String -> String
-join-commas xs = case xs of
-  [] -> ""
-  [x] -> x
-  x : rest -> string-concat-all [x, ", ", join-commas rest]
-
 render-scheme-text: Scheme -> String
 render-scheme-text sc =
   let params = scheme-params sc in
@@ -730,10 +715,10 @@ render-scheme-text sc =
   let body = display-type-text (scheme-body sc) in
   let pfx = case params of
         [] -> ""
-        ps -> string-concat-all ["forall ", join-spaces (map (\q -> (q: Quant).name) ps), ". "] in
+        ps -> string-concat-all ["forall ", string-join (map (\q -> (q: Quant).name) ps) " ", ". "] in
   let rfx = case reqs of
         [] -> ""
-        rs -> string-concat-all ["using (", join-commas (map (\r -> let req = (r: Requirement) in string-concat-all [req.name, " :: ", display-type-text (req.ty)]) rs), ") => "] in
+        rs -> string-concat-all ["using (", string-join (map (\r -> let req = (r: Requirement) in string-concat-all [req.name, " :: ", display-type-text (req.ty)]) rs) ", ", ") => "] in
   string-concat-all [pfx, rfx, body]
 
 -- LSP CompletionItemKind: Function=3, Method=2, Constructor=4, Field=5, Class=7, TypeParameter=25
@@ -1057,7 +1042,7 @@ hover-at st file line col =
         (JObj "kind" (JStr "markdown")
           (JObj "value" (JStr md) JObjEnd))
         (JObj "range" (range-json (g.loc-start-line) (g.loc-start-col) (g.loc-end-line) (g.loc-end-col)) JObjEnd)
-    [] -> case lookup-doc file (st.lsp-docs) of
+    [] -> case lookup file (st.lsp-docs) of
       None -> JNull
       Some text -> case ident-at-pos text line col of
         None -> JNull
@@ -1080,7 +1065,7 @@ hover-at st file line col =
                 JObjEnd
 
 definition-at: LspState -> String -> Nat -> Nat -> Json
-definition-at st file line col = case lookup-doc file (st.lsp-docs) of
+definition-at st file line col = case lookup file (st.lsp-docs) of
   None -> JNull
   Some text -> case ident-at-pos text line col of
     None -> JNull
@@ -1132,7 +1117,7 @@ comp-item-json item =
 
 completions-at: LspState -> String -> Nat -> Nat -> Json
 completions-at st file line col =
-  let raw-prefix = case lookup-doc file (st.lsp-docs) of
+  let raw-prefix = case lookup file (st.lsp-docs) of
         Some text -> prefix-before-pos text line col
         None -> "" in
   let bare-prefix = bare-ident raw-prefix in
@@ -1233,7 +1218,7 @@ encode-sem-tokens toks prev-line prev-col acc = case toks of
     encode-sem-tokens rest l0 c0 next
 
 semantic-tokens-for: LspState -> String -> Json
-semantic-tokens-for st file = case lookup-doc file (st.lsp-docs) of
+semantic-tokens-for st file = case lookup file (st.lsp-docs) of
   None -> JObj "data" JArrEnd JObjEnd
   Some text ->
     let lex-toks = case lex-source (string-to-bytes text) of
@@ -1332,9 +1317,6 @@ try-load-first-interfaces candidates = case candidates of
     Ok loaded -> loaded
     Err _ -> try-load-first-interfaces rest
 
-lookup-doc-text: String -> List (String, String) -> Option String
-lookup-doc-text key docs = lookup key docs
-
 lsp-semantic-fingerprint: String -> String -> Option (String, String)
 lsp-semantic-fingerprint key text = case parse-program key (string-to-bytes text) of
   Parsed prog [] -> case prog.modules of
@@ -1394,7 +1376,7 @@ handle-message st body = case parse-json "<lsp>" body of
             Some arr -> case json-last-change-text arr of Some t -> t; None -> ""
             None -> "" in
       let key = key-of-uri st uri in
-      let prev-text = lookup-doc-text key (st.lsp-docs) in
+      let prev-text = lookup key (st.lsp-docs) in
       let exact-same = case prev-text of Some old-t -> old-t == text; None -> False in
       if exact-same then (st, [], False)
       else

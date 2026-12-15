@@ -14,7 +14,8 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import text/lex (Span)
 import text/scan (string-starts-with)
 import data/string (pack, unpack)
-import data/list (elem)
+import data/list (all, elem)
+import algebra/semigroup
 
 export resolve-dictionary-definition, resolve-dictionary-term
 export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term, check-instance-coherence
@@ -356,7 +357,7 @@ resolve-term context scope term st = case term of
   CTuple sp ty fields -> case resolve-term context scope fields st of (out, checked) -> (CTuple sp ty out, checked)
   CPolyIntro sp ty ids body -> case resolve-term context scope body st of (out, checked) -> (CPolyIntro sp ty ids out, checked)
   CPolyElim sp ty value args -> case resolve-term context scope value st of (out, checked) -> (CPolyElim sp ty out args, checked)
-  CQualIntro sp ty givens body -> case resolve-term context (prepend-givens givens scope) body st of (out, checked) -> (CQualIntro sp ty givens out, checked)
+  CQualIntro sp ty givens body -> case resolve-term context (givens <> scope) body st of (out, checked) -> (CQualIntro sp ty givens out, checked)
   CQualElim sp ty value evidence -> case resolve-term context scope value st of
     (out, checked) -> case resolve-evidences context scope evidence checked of
       (resolved, done) -> (CQualElim sp ty out resolved, done)
@@ -378,23 +379,19 @@ resolve-term context scope term st = case term of
     (out, checked) -> case resolve-term context scope rest checked of (more, done) -> (CAlternative sp pattern out more, done)
   other -> (term, st)
 
-prepend-givens: List CoreGiven -> List CoreGiven -> List CoreGiven
-prepend-givens gs scope = case gs of [] -> scope; g : rest -> g : (prepend-givens rest scope)
 is-io-capability: UType -> Bool
 is-io-capability ty = case ty of UApp (UCon name kind) region -> name == "b.Io" && kind-equal (type-kind region) KRegion; other -> False
 capability-type: List String -> UType -> Bool
-capability-type caps ty = is-io-capability ty || (case class-root ty of Some (name, kind) -> symbol-seen name caps; None -> False)
+capability-type caps ty = is-io-capability ty || (case class-root ty of Some (name, kind) -> elem name caps; None -> False)
 
 check-givens: Resolution -> List Requirement -> List CoreGiven -> List String -> Store -> Store
 check-givens context requirements givens seen st = case (requirements, givens) of
   ([], []) -> st
   (requirement : rest, (CoreGiven sp name ty) : more) ->
-    if string-length name == 0 || symbol-seen name seen then add-error sp "dictionary definition has duplicate binder symbols" st
+    if string-length name == 0 || elem name seen then add-error sp "dictionary definition has duplicate binder symbols" st
     else if not (valid-goal (context.classes) (normalize st ty)) || not (valid-goal (context.classes) (normalize st (requirement.ty))) then add-error sp "dictionary definition has an invalid signature constraint" st
     else check-givens context rest more (name : seen) (unify sp ty (requirement.ty) st)
   other -> add-error (Span 0 0 1 1) "dictionary definition does not bind its declared constraints" st
-symbol-seen: String -> List String -> Bool
-symbol-seen name names = case names of [] -> False; first : rest -> name == first || symbol-seen name rest
 resolve-clauses: Resolution -> List CoreGiven -> List CoreClause -> Store -> (List CoreClause, Store)
 resolve-clauses context scope clauses st = case clauses of
   [] -> ([], st)
@@ -411,7 +408,7 @@ resolve-dictionary-definition-in context definition st = case definition of
 find-instance: String -> List (String, Scheme) -> Option Scheme
 find-instance name instances = case instances of [] -> None; (symbol, sc) : rest -> if name == symbol then Some sc else find-instance name rest
 instance-types: List (Nat, UType) -> Store -> List UType
-instance-types pairs st = case pairs of [] -> []; (id, ty) : rest -> (normalize st ty) : (instance-types rest st)
+instance-types pairs st = map (\(id, ty) -> normalize st ty) pairs
 #[diverges]
 instance-arguments: Resolution -> List CoreGiven -> Span -> List Requirement -> Store -> (CoreEvidence, Store)
 instance-arguments context allowed sp requirements st = case requirements of
@@ -425,10 +422,8 @@ law-context-resolves kinds instances sp requirements st =
     (evidence, checked) -> clean checked
 -- A factory may retain a type variable already present in the wanted
 -- head. It cannot introduce an unaccounted existential type argument.
-meta-in: Nat -> List Nat -> Bool
-meta-in id ids = case ids of [] -> False; first : rest -> id == first || meta-in id rest
 metas-in: List Nat -> List Nat -> Bool
-metas-in first second = case first of [] -> True; id : rest -> meta-in id second && metas-in rest second
+metas-in first second = all (\id -> elem id second) first
 instance-parameters-scoped: List UType -> UType -> Store -> Bool
 instance-parameters-scoped parameters wanted st = case parameters of
   [] -> True

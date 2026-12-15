@@ -14,7 +14,7 @@ import cinch/usage (UsageShape, usage-single-field)
 import cinch/document
 import algebra/semigroup
 import data/char (char-code)
-import data/list (reverse, elem, any, find, elem-index)
+import data/list (reverse, elem, any, find, elem-index, filter, filter-map)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (nat-from-int, nat-div, nat-rem, checked-div, checked-rem, nat-to-int, checked-nat-to-i64)
 import data/string (string-length, unpack)
@@ -58,8 +58,7 @@ is-c-repr-item raw =
 is-c-repr-items: List String -> Bool
 is-c-repr-items items = case items of
   [] -> False
-  [only] -> is-c-repr-item only
-  first : rest -> is-c-repr-item first && is-c-repr-items rest
+  other -> all is-c-repr-item items
 
 is-c-repr-str: String -> Bool
 is-c-repr-str repr = is-c-repr-items (string-split-on "," repr)
@@ -119,8 +118,6 @@ represented-field d shapes = case core-data-constructors d of
   [constructor] -> (case core-constructor-fields constructor of [payload] -> Some payload; other -> None)
   [] -> private-payload (core-data-name d) shapes
   other -> None
-member: String -> List String -> Bool
-member name names = elem name names
 unwrap-refined-carrier: UType -> UType
 unwrap-refined-carrier ty = case ty of
   URefine id name base pred -> unwrap-refined-carrier base
@@ -172,9 +169,9 @@ min-nat a b = if a <= b then a else b
 fixed-array-parts: UType -> Option (Nat, UType)
 fixed-array-parts ty = case refinement-view ty of
   URefine id name base pred -> fixed-array-parts base
-  UApp (UApp (UCon name kind) n-term) elem | (name == "FixedArray") ->
+  UApp (UApp (UCon name kind) n-term) element | (name == "FixedArray") ->
     (case n-term of
-      UIndex carrier (IInteger n) -> if n < 0 then None else Some (nat-from-int n, elem)
+      UIndex carrier (IInteger n) -> if n < 0 then None else Some (nat-from-int n, element)
       other -> None)
   other -> None
 
@@ -210,12 +207,12 @@ parse-value-repr-items items is-c align-opt packed-opt = case items of
 pod-scalar-layout: Nat -> String -> Option (Nat, Nat)
 pod-scalar-layout ptr-bytes name =
   if name == "Unit" then Some (0, 1)
-  else if member name ["Bool", "I8", "U8"] then Some (1, 1)
-  else if member name ["I16", "U16"] then Some (2, 2)
-  else if member name ["I32", "U32", "F32", "Char"] then Some (4, 4)
-  else if member name ["I64", "U64", "F64"] then Some (8, 8)
-  else if member name ["I128", "U128"] then Some (16, 16)
-  else if member name ["Usize", "Isize"] then Some (ptr-bytes, ptr-bytes)
+  else if elem name ["Bool", "I8", "U8"] then Some (1, 1)
+  else if elem name ["I16", "U16"] then Some (2, 2)
+  else if elem name ["I32", "U32", "F32", "Char"] then Some (4, 4)
+  else if elem name ["I64", "U64", "F64"] then Some (8, 8)
+  else if elem name ["I128", "U128"] then Some (16, 16)
+  else if elem name ["Usize", "Isize"] then Some (ptr-bytes, ptr-bytes)
   else None
 
 #[diverges]
@@ -224,7 +221,7 @@ pod-field-layout ptr-bytes layouts datas seen raw-ty =
   let ty = case refinement-view raw-ty of URefine id name base pred -> base; other -> raw-ty in
   if foreign-pointer ty then Ok (ptr-bytes, ptr-bytes)
   else case fixed-array-parts ty of
-    Some (n, elem) -> case pod-field-layout ptr-bytes layouts datas seen elem of
+    Some (n, element) -> case pod-field-layout ptr-bytes layouts datas seen element of
       Err msg -> Err msg
       Ok (esz, eal) -> let stride = align-up esz eal in Ok (n * stride, eal)
     None -> case ty of
@@ -276,7 +273,7 @@ value-fields-loop ptr-bytes layouts datas seen packed-opt labels field-tys ordin
 compute-value-data: Nat -> List Request -> List CoreData -> List String -> String -> List String -> CoreData -> Result String DataLayout
 compute-value-data ptr-bytes layouts datas seen repr labels d =
   let owner = core-data-name d in
-  if member owner seen then Err "repr(value) has a recursive layout"
+  if elem owner seen then Err "repr(value) has a recursive layout"
   else case parse-value-repr-items (string-split-on "," repr) False None None of
     Err msg -> Err msg
     Ok (is-c, align-opt, packed-opt) -> case core-data-constructors d of
@@ -297,12 +294,12 @@ compute-value-data ptr-bytes layouts datas seen repr labels d =
 
 scalar-layout: Nat -> String -> Option (Nat, Nat, Nat)
 scalar-layout ptr-bytes name = if name == "Unit" then Some (0, 0, 1)
-  else if member name ["Bool", "I8", "U8"] then Some (0, 1, 1)
-  else if member name ["I16", "U16"] then Some (0, 2, 2)
-  else if member name ["I32", "U32", "F32", "Char"] then Some (0, 4, 4)
-  else if member name ["Usize", "Isize", "RawPtr", "Ptr", "Owned", "Borrowed", "MaybeNull", "Out"] then Some (0, ptr-bytes, ptr-bytes)
-  else if member name ["I64", "U64", "F64", "Symbol"] then Some (0, 8, 8)
-  else if member name ["Int", "Nat"] then Some (2, 8, 8)
+  else if elem name ["Bool", "I8", "U8"] then Some (0, 1, 1)
+  else if elem name ["I16", "U16"] then Some (0, 2, 2)
+  else if elem name ["I32", "U32", "F32", "Char"] then Some (0, 4, 4)
+  else if elem name ["Usize", "Isize", "RawPtr", "Ptr", "Owned", "Borrowed", "MaybeNull", "Out"] then Some (0, ptr-bytes, ptr-bytes)
+  else if elem name ["I64", "U64", "F64", "Symbol"] then Some (0, 8, 8)
+  else if elem name ["Int", "Nat"] then Some (2, 8, 8)
   else if name == "Bytes" then Some (1, 8, 8)
   else None
 
@@ -311,7 +308,7 @@ physical-layout: Nat -> List Request -> List String -> List CoreData -> List Usa
 physical-layout word-bits layouts autos datas shapes seen d =
   let ptr-bytes = if word-bits == 32 then 4 else 8 in
   let owner = core-data-name d in
-  if member owner seen then Err "repr(unboxed) has a recursive layout" else case represented-field d shapes of
+  if elem owner seen then Err "repr(unboxed) has a recursive layout" else case represented-field d shapes of
     None -> Err "repr(unboxed) requires one constructor with exactly one represented field"
     Some payload -> (case head-name payload of
       Some name -> (case scalar-layout ptr-bytes name of
@@ -322,7 +319,7 @@ physical-layout word-bits layouts autos datas shapes seen d =
             (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
               Ok (word, ctors, dom) -> Ok (word, 8, 8)
               Err msg -> Err msg)
-          (None, Some nested) | member name autos ->
+          (None, Some nested) | elem name autos ->
             (case niche-layout word-bits layouts autos datas shapes (owner : seen) nested of
               Ok (word, ctors, dom) -> Ok (word, 8, 8)
               Err msg -> Err "repr(unboxed) requires a fixed single-word payload")
@@ -337,7 +334,7 @@ transparent-layout ptr-bytes d shapes = case represented-field d shapes of
   Some payload -> (case head-name payload of
     Some name -> (case scalar-layout ptr-bytes name of
       Some physical -> Ok physical
-      None -> if member name ["I128", "U128"] then Ok (3, 16, 16)
+      None -> if elem name ["I128", "U128"] then Ok (3, 16, 16)
         else Err "repr(transparent) field needs a known boundary layout")
     None -> Err "repr(transparent) field needs a fixed layout")
 
@@ -426,7 +423,7 @@ field-size-align word-bits layouts autos datas shapes seen ty =
     Err "a representation attribute fixes every field's layout, but this field's type is not fixed"
   else case head-name ty of
     Some name ->
-      if member name ["I128", "U128"] then Ok (16, 16)
+      if elem name ["I128", "U128"] then Ok (16, 16)
       else case scalar-layout ptr-bytes name of
         Some (_, sz, al) -> Ok (sz, al)
         None -> case (requested name layouts, data-for name datas) of
@@ -466,7 +463,7 @@ c-struct-fields-loop word-bits layouts autos datas shapes seen packed-opt names 
 c-struct-layout: Nat -> List Request -> List String -> List CoreData -> List UsageShape -> List String -> CoreData -> List String -> String -> Result String DataLayout
 c-struct-layout word-bits layouts autos datas shapes seen d labels repr =
   let owner = core-data-name d in
-  if member owner seen then Err "repr(C) has a recursive layout"
+  if elem owner seen then Err "repr(C) has a recursive layout"
   else case parse-c-repr-items (string-split-on "," repr) False None None of
     Err msg -> Err msg
     Ok (has-c, packed-opt, align-opt) ->
@@ -542,8 +539,6 @@ data NicheDomain
   | NicheNonZeroTObj: List Int -> NicheDomain
   | NicheF64Nan: List Int -> NicheDomain
 
-int-member: Int -> List Int -> Bool
-int-member x xs = elem x xs
 
 int-insert-sorted: Int -> List Int -> List Int
 int-insert-sorted x xs = case xs of
@@ -556,9 +551,7 @@ int-merge-sorted xs acc = case xs of
   first : rest -> int-merge-sorted rest (int-insert-sorted first acc)
 
 int-filter-range: Int -> Int -> List Int -> List Int
-int-filter-range lo hi xs = case xs of
-  [] -> []
-  first : rest -> if first >= lo && first <= hi then first : (int-filter-range lo hi rest) else int-filter-range lo hi rest
+int-filter-range lo hi xs = filter (\first -> first >= lo && first <= hi) xs
 
 niche-index-const: IndexTerm -> Option Int
 niche-index-const term = case term of
@@ -723,11 +716,11 @@ extract-niche-domain word-bits layouts autos datas shapes seen ty =
         _ -> if foreign-pointer ty then Err "repr(niche) cannot derive a niche from an opaque type"
           else case head-name ty of
             Some name ->
-              if member name ["I128", "U128", "Symbol", "FixedArray"] then
+              if elem name ["I128", "U128", "Symbol", "FixedArray"] then
                 Err "repr(niche) payload must be a single-word integer, float, refinement, pointer, or boxed value"
               else (case scalar-niche-domain word-bits name of
                 Some dom -> Ok dom
-                None -> if member name seen then Err "repr(niche) has a recursive layout"
+                None -> if elem name seen then Err "repr(niche) has a recursive layout"
                   else (case (requested name layouts, data-for name datas) of
                     (Some (Request at wrapper repr labels row), Some nested) | is-value-repr repr ->
                       Err "repr(niche) payload cannot be a repr(value) record"
@@ -741,7 +734,7 @@ extract-niche-domain word-bits layouts autos datas shapes seen ty =
                       (case represented-field nested shapes of
                         Some inner -> extract-niche-domain word-bits layouts autos datas shapes seen inner
                         None -> Err "repr(unboxed) requires one constructor with exactly one represented field")
-                    (None, Some nested) | member name autos ->
+                    (None, Some nested) | elem name autos ->
                       (case niche-layout word-bits layouts autos datas shapes seen nested of
                         Ok (w, ctors, dom) -> Ok dom
                         Err msg -> (case poly-niche-layout word-bits layouts autos datas shapes nested of
@@ -762,10 +755,7 @@ has-multi-field: List (String, List UType) -> Bool
 has-multi-field pays = any (\(cname, fs) -> niche-list-len fs >= 2) pays
 
 unwrap-single-payloads: List (String, List UType) -> List (String, UType)
-unwrap-single-payloads pays = case pays of
-  [] -> []
-  (cname, [pty]) : rest -> (cname, pty) : (unwrap-single-payloads rest)
-  other : rest -> unwrap-single-payloads rest
+unwrap-single-payloads pays = filter-map (\pay -> case pay of (cname, [pty]) -> Some (cname, pty); other -> None) pays
 
 #[diverges]
 extract-field-domains: Nat -> List Request -> List String -> List CoreData -> List UsageShape -> List String -> List UType -> Result String (List NicheDomain)
@@ -854,19 +844,19 @@ alloc-range-sentinels need min-b max-b lo hi excl acc =
 alloc-even-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-even-sentinels need cand used acc =
   if need == 0 then (acc, used)
-  else if int-member cand used then alloc-even-sentinels need (cand + 2) used acc
+  else if elem cand used then alloc-even-sentinels need (cand + 2) used acc
   else alloc-even-sentinels (need - 1) (cand + 2) (cand : used) (acc <> [cand])
 
 #[diverges]
 alloc-obj-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-obj-sentinels need next-odd used acc =
   if need == 0 then (acc, used)
-  else if not (int-member 0 used) then alloc-obj-sentinels (need - 1) next-odd (0 : used) (acc <> [0])
-  else if int-member next-odd used then alloc-obj-sentinels need (next-odd + 2) used acc
+  else if not (elem 0 used) then alloc-obj-sentinels (need - 1) next-odd (0 : used) (acc <> [0])
+  else if elem next-odd used then alloc-obj-sentinels need (next-odd + 2) used acc
   else alloc-obj-sentinels (need - 1) (next-odd + 2) (next-odd : used) (acc <> [next-odd])
 
 any-nonzero: List Int -> Bool
-any-nonzero xs = case xs of [] -> False; first : rest -> first /= 0 || any-nonzero rest
+any-nonzero xs = any (\first -> first /= 0) xs
 
 pair-nullaries: List String -> List Int -> List NicheCtor
 pair-nullaries names sentinels = case (names, sentinels) of
@@ -890,7 +880,7 @@ extract-multi-ranges want-unsigned word-bits layouts autos datas shapes seen pay
 
 ranges-disjoint-pair: Int -> Int -> List Int -> Int -> Int -> List Int -> Bool
 ranges-disjoint-pair lo1 hi1 ex1 lo2 hi2 ex2 =
-  hi1 < lo2 || hi2 < lo1 || (lo1 == hi1 && int-member lo1 ex2) || (lo2 == hi2 && int-member lo2 ex1)
+  hi1 < lo2 || hi2 < lo1 || (lo1 == hi1 && elem lo1 ex2) || (lo2 == hi2 && elem lo2 ex1)
 
 all-disjoint-against: Int -> Int -> List Int -> List (String, Int, Int, List Int) -> Bool
 all-disjoint-against lo1 hi1 ex1 rest = case rest of
@@ -986,14 +976,14 @@ alloc-tagged-sentinels need used-null next-odd used-odd odd-full acc =
   if need == 0 then Ok (acc, used-null, used-odd)
   else if not used-null then alloc-tagged-sentinels (need - 1) True next-odd used-odd odd-full (acc <> [0])
   else if odd-full then Err "repr(niche) cannot find enough unused niche values for nullary constructors"
-  else if int-member next-odd used-odd then alloc-tagged-sentinels need used-null (next-odd + 2) used-odd odd-full acc
+  else if elem next-odd used-odd then alloc-tagged-sentinels need used-null (next-odd + 2) used-odd odd-full acc
   else alloc-tagged-sentinels (need - 1) used-null (next-odd + 2) (next-odd : used-odd) odd-full (acc <> [next-odd])
 
 #[diverges]
 alloc-nan-sentinels: Nat -> Int -> List Int -> List Int -> (List Int, List Int)
 alloc-nan-sentinels need cand used acc =
   if need == 0 then (acc, used)
-  else if int-member cand used then alloc-nan-sentinels need (cand + 1) used acc
+  else if elem cand used then alloc-nan-sentinels need (cand + 1) used acc
   else alloc-nan-sentinels (need - 1) (cand + 1) (cand : used) (acc <> [cand])
 
 #[diverges]
@@ -1062,9 +1052,7 @@ make-ptr-ctors used-null next-tag names = case names of
     (ctors, tags) -> ((NichePtr cn next-tag (next-tag == 0 && used-null)) : ctors, next-tag : tags)
 
 all-fit-shift: Nat -> List (String, Nat, Bool, Int) -> Bool
-all-fit-shift shift arms = case arms of
-  [] -> True
-  (cn, bits, signed, bias) : rest -> bits + shift <= 64 && all-fit-shift shift rest
+all-fit-shift shift arms = all (\(cn, bits, signed, bias) -> bits + shift <= 64) arms
 
 max-small-bits: Nat -> List (String, Nat, Bool, Int) -> Nat
 max-small-bits cur arms = case arms of
@@ -1072,9 +1060,7 @@ max-small-bits cur arms = case arms of
   (cn, bits, signed, bias) : rest -> max-small-bits (if bits > cur then bits else cur) rest
 
 any-small-signed: List (String, Nat, Bool, Int) -> Bool
-any-small-signed arms = case arms of
-  [] -> False
-  (cn, bits, signed, bias) : rest -> signed || any-small-signed rest
+any-small-signed arms = any (\(cn, bits, signed, bias) -> signed) arms
 
 make-odd-shifted-ctors: Int -> Nat -> Int -> List (String, Nat, Bool, Int) -> List NicheCtor
 make-odd-shifted-ctors mask shift idx arms = case arms of
@@ -1146,7 +1132,7 @@ niche-multi-layout word-bits layouts autos datas shapes seen nulls all-pays =
 niche-layout: Nat -> List Request -> List String -> List CoreData -> List UsageShape -> List String -> CoreData -> Result String (Nat, List NicheCtor, NicheDomain)
 niche-layout word-bits layouts autos datas shapes seen d =
   let owner = core-data-name d in
-  if member owner seen then Err "repr(niche) has a recursive layout"
+  if elem owner seen then Err "repr(niche) has a recursive layout"
   else case core-data-constructors d of
     [] -> Err "repr(niche) requires at least one constructor"
     ctors -> case partition-all-niche-ctors ctors of
@@ -1186,7 +1172,7 @@ niche-layout word-bits layouts autos datas shapes seen d =
                       Ok (2, pair-nullaries nulls sents <> [NichePayload pname False False 0 0 []], NicheTaggedObj ptags used-null1 used-odd1 odd-full))
                 NicheNonZeroTObj used ->
                   if n == 0 then Ok (2, [NichePayload pname False False 0 0 []], NicheNonZeroTObj used)
-                  else if n == 1 && not (int-member 0 used) then
+                  else if n == 1 && not (elem 0 used) then
                     Ok (2, pair-nullaries nulls [0] <> [NichePayload pname False False 0 0 []], NicheNonZeroTObj (0 : used))
                   else Err "repr(niche) cannot find enough unused niche values for nullary constructors"
                 NicheF64Nan used ->
@@ -1225,7 +1211,7 @@ niche-layout word-bits layouts autos datas shapes seen d =
                       (case smalls of
                         [] ->
                           let (sents, used1) = alloc-obj-sentinels (niche-list-len nulls) 1 [] [] in
-                          let used-null = int-member 0 used1 in
+                          let used-null = elem 0 used1 in
                           let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
                           Ok (2, pair-nullaries nulls sents <> ptr-ctors, NicheTaggedObj ptags used-null used1 False)
                         _ ->
@@ -1279,14 +1265,10 @@ source-exported-symbols ds acc = case ds of
   other : rest -> source-exported-symbols rest acc
 
 all-ctors-exported: List CoreConstructor -> List String -> Bool
-all-ctors-exported ctors exported = case ctors of
-  [] -> True
-  c : rest -> member (c.constructor-name) exported && all-ctors-exported rest exported
+all-ctors-exported ctors exported = all (\c -> elem ((c: CoreConstructor).constructor-name) exported) ctors
 
 all-ktype-quants: List Quant -> Bool
-all-ktype-quants qs = case qs of
-  [] -> True
-  q : rest -> (case q.kind of KType -> all-ktype-quants rest; other -> False)
+all-ktype-quants qs = all (\q -> case (q: Quant).kind of KType -> True; other -> False) qs
 
 ctor-result-ty: UType -> UType
 ctor-result-ty ty = case ty of
@@ -1306,15 +1288,12 @@ result-args-are-ktype-vars owner ty seen-args = case ty of
   other -> False
 
 all-regular-ctors: String -> Nat -> List CoreConstructor -> Bool
-all-regular-ctors owner arity ctors = case ctors of
-  [] -> True
-  c : rest ->
-    let sc = c.constructor-scheme in
-    let qs = scheme-params sc in
-    niche-list-len qs <= arity
-      && all-ktype-quants qs
-      && result-args-are-ktype-vars owner (ctor-result-ty (scheme-body sc)) arity
-      && all-regular-ctors owner arity rest
+all-regular-ctors owner arity ctors =
+  all (\c -> let sc = (c: CoreConstructor).constructor-scheme in
+         let qs = scheme-params sc in
+         niche-list-len qs <= arity
+           && all-ktype-quants qs
+           && result-args-are-ktype-vars owner (ctor-result-ty (scheme-body sc)) arity) ctors
 
 unpack-owners: List Decl -> List String
 unpack-owners ds = case ds of
@@ -1327,7 +1306,7 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
   [] -> []
   (DData sp name params ctors) : rest ->
     let more = auto-niche-candidates rest layouts datas exported unpacks in
-    if is-builtin-data-name name || member name unpacks then more
+    if is-builtin-data-name name || elem name unpacks then more
     else (case requested name layouts of
       Some _ -> more
       None -> (case data-for name datas of
@@ -1336,7 +1315,7 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
           UniformData ->
             let cs = core-data-constructors d in
             let ps = core-data-params d in
-            let visible-ok = not (member name exported) || all-ctors-exported cs exported in
+            let visible-ok = not (elem name exported) || all-ctors-exported cs exported in
             let arity-ok = niche-list-len cs >= 2
                   || (case (ps, cs) of ([], [c0]) -> niche-list-len (core-constructor-fields c0) >= 2; other -> False) in
             if arity-ok
@@ -1348,7 +1327,7 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
           other -> more)))
   (DRecord sp name params fields) : rest ->
     let more = auto-niche-candidates rest layouts datas exported unpacks in
-    if is-builtin-data-name name || member name unpacks then more
+    if is-builtin-data-name name || elem name unpacks then more
     else (case requested name layouts of
       Some _ -> more
       None -> (case data-for name datas of
@@ -1357,7 +1336,7 @@ auto-niche-candidates ds layouts datas exported unpacks = case ds of
           UniformData ->
             let cs = core-data-constructors d in
             let ps = core-data-params d in
-            let visible-ok = not (member name exported) || all-ctors-exported cs exported in
+            let visible-ok = not (elem name exported) || all-ctors-exported cs exported in
             let arity-ok = (case (ps, cs) of ([], [c0]) -> niche-list-len (core-constructor-fields c0) >= 2; other -> False) in
             if arity-ok && visible-ok then name : more else more
           other -> more)))
@@ -1376,11 +1355,9 @@ check-layouts-for word-bits ds datas shapes st =
     ([], []) -> (datas, st)
     other -> attach-layouts word-bits layouts autos datas shapes datas st
 
-nat-member: Nat -> List Nat -> Bool
-nat-member x xs = elem x xs
 
 nat-insert-unique: Nat -> List Nat -> List Nat
-nat-insert-unique x xs = if nat-member x xs then xs else x : xs
+nat-insert-unique x xs = if elem x xs then xs else x : xs
 
 result-bound-ids: UType -> List Nat -> Option (List Nat)
 result-bound-ids ty acc = case ty of
@@ -1435,7 +1412,7 @@ poly-niche-layout word-bits layouts autos datas shapes d =
       else
         let ordered-ptrs = order-ptr-arms ptrs in
         let (sents, used1) = alloc-obj-sentinels (niche-list-len nulls) 1 [] [] in
-        let used-null = int-member 0 used1 in
+        let used-null = elem 0 used1 in
         let (ptr-ctors, ptags) = make-ptr-ctors used-null 0 ordered-ptrs in
         Some (req, pair-nullaries nulls sents <> ptr-ctors)
 
@@ -1447,7 +1424,7 @@ attach-layouts word-bits layouts autos all shapes todo st =
   d : rest -> case attach-layouts word-bits layouts autos all shapes rest st of
     (more, checked) -> (case requested (core-data-name d) layouts of
       None ->
-        if member (core-data-name d) autos then
+        if elem (core-data-name d) autos then
           (case niche-layout word-bits layouts autos all shapes [] d of
             Ok (word, ctors, dom) -> ((with-data-layout (NicheData word ctors) d) : more, checked)
             Err msg -> (case poly-niche-layout word-bits layouts autos all shapes d of

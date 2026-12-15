@@ -74,12 +74,10 @@ index-occurs id term = elem id (index-free-metas term)
 
 -- Both sides of the correspondence are checked: a free identity must
 -- not match a bound one, including under nested shadowing.
-left-name: Nat -> List (Nat, Nat) -> Option Nat
-left-name id pairs = lookup id pairs
 right-name: Nat -> List (Nat, Nat) -> Option Nat
 right-name id pairs = case pairs of [] -> None; (left, right) : rest -> if id == right then Some left else right-name id rest
 equal-bound: List (Nat, Nat) -> Nat -> Nat -> Bool
-equal-bound pairs a b = case (left-name a pairs, right-name b pairs) of
+equal-bound pairs a b = case (lookup a pairs, right-name b pairs) of
   (Some right, Some left) -> right == b && left == a
   (None, None) -> a == b
   other -> False
@@ -147,8 +145,6 @@ index-escapes level term = case term of
   ICodataField field value rest -> index-escapes level value || index-escapes level rest
   other -> False
 
-replacement: Nat -> List (Nat, IndexTerm) -> Option IndexTerm
-replacement id pairs = lookup id pairs
 mask: Nat -> List (Nat, IndexTerm) -> List (Nat, IndexTerm)
 mask id pairs = filter (\pair -> case pair of (key, value) -> id /= key) pairs
 captures: Nat -> List (Nat, IndexTerm) -> Bool
@@ -211,8 +207,8 @@ substitute-worker-f: Nat -> Bool -> List (Nat, IndexTerm) -> IndexTerm -> IndexT
 substitute-worker-f fuel metas pairs term =
   if fuel == 0 then term
   else case term of
-    IBound id name -> if metas then term else (case replacement id pairs of Some value -> value; None -> term)
-    IMeta id -> if metas then (case replacement id pairs of Some value -> value; None -> term) else term
+    IBound id name -> if metas then term else (case lookup id pairs of Some value -> value; None -> term)
+    IMeta id -> if metas then (case lookup id pairs of Some value -> value; None -> term) else term
     IApply f x -> IApply (substitute-worker-f (fuel - 1) metas pairs f) (substitute-worker-f (fuel - 1) metas pairs x)
     IAdd a b -> IAdd (substitute-worker-f (fuel - 1) metas pairs a) (substitute-worker-f (fuel - 1) metas pairs b)
     ISubtract a b -> ISubtract (substitute-worker-f (fuel - 1) metas pairs a) (substitute-worker-f (fuel - 1) metas pairs b)
@@ -264,37 +260,35 @@ index-tree term = case term of
   ICodata name fields -> index-node "codata" [JStr name, index-tree fields]
   ICodataField field value rest -> index-node "codata-field" [JStr field, index-tree value, index-tree rest]
   ICodataEnd -> index-node "codata-end" []
-same-index-tag: String -> String -> Bool
-same-index-tag a b = a == b
 index-natural: Json -> Option Nat
 index-natural doc = case doc of JNum n -> if n < 0 then None else Some (nat-from-int n); other -> None
 index-from-tree: Json -> Option IndexTerm
 index-from-tree doc = case doc of
   JArr (JStr tag) JArrEnd ->
-    if same-index-tag tag "codata-end" then Some ICodataEnd else None
+    if tag == "codata-end" then Some ICodataEnd else None
   JArr (JStr tag) (JArr value JArrEnd) ->
-    if same-index-tag tag "int" then (case value of JNum n -> Some (IInteger n); other -> None)
-    else if same-index-tag tag "char" then (case value of JStr text -> (case unpack text of [c] -> Some (ICharacter c); other -> None); other -> None)
-    else if same-index-tag tag "meta" then (case index-natural value of Some n -> Some (IMeta n); None -> None)
-    else if same-index-tag tag "global" then (case value of JStr identity -> Some (IGlobal identity); other -> None)
-    else if same-index-tag tag "force" then (case index-from-tree value of Some inner -> Some (IForce inner); None -> None)
-    else if same-index-tag tag "delay" then (case index-from-tree value of Some inner -> Some (IDelay inner); None -> None)
+    if tag == "int" then (case value of JNum n -> Some (IInteger n); other -> None)
+    else if tag == "char" then (case value of JStr text -> (case unpack text of [c] -> Some (ICharacter c); other -> None); other -> None)
+    else if tag == "meta" then (case index-natural value of Some n -> Some (IMeta n); None -> None)
+    else if tag == "global" then (case value of JStr identity -> Some (IGlobal identity); other -> None)
+    else if tag == "force" then (case index-from-tree value of Some inner -> Some (IForce inner); None -> None)
+    else if tag == "delay" then (case index-from-tree value of Some inner -> Some (IDelay inner); None -> None)
     else None
   JArr (JStr tag) (JArr a (JArr b JArrEnd)) ->
-    if same-index-tag tag "bound" then (case (index-natural a, b) of (Some id, JStr name) -> Some (IBound id name); other -> None)
-    else if same-index-tag tag "proj" then (case (index-from-tree a, b) of (Some base, JStr field) -> Some (IProj base field); other -> None)
-    else if same-index-tag tag "codata" then (case (a, index-from-tree b) of (JStr name, Some fields) -> Some (ICodata name fields); other -> None)
+    if tag == "bound" then (case (index-natural a, b) of (Some id, JStr name) -> Some (IBound id name); other -> None)
+    else if tag == "proj" then (case (index-from-tree a, b) of (Some base, JStr field) -> Some (IProj base field); other -> None)
+    else if tag == "codata" then (case (a, index-from-tree b) of (JStr name, Some fields) -> Some (ICodata name fields); other -> None)
     else case (index-from-tree a, index-from-tree b) of
-      (Some left, Some right) -> if same-index-tag tag "apply" then Some (IApply left right) else if same-index-tag tag "add" then Some (IAdd left right)
-        else if same-index-tag tag "sub" then Some (ISubtract left right) else if same-index-tag tag "mul" then Some (IMultiply left right) else None
+      (Some left, Some right) -> if tag == "apply" then Some (IApply left right) else if tag == "add" then Some (IAdd left right)
+        else if tag == "sub" then Some (ISubtract left right) else if tag == "mul" then Some (IMultiply left right) else None
       other -> None
   JArr (JStr tag) (JArr a (JArr b (JArr c JArrEnd))) ->
-    if same-index-tag tag "codata-field" then (case (a, index-from-tree b, index-from-tree c) of
+    if tag == "codata-field" then (case (a, index-from-tree b, index-from-tree c) of
       (JStr field, Some value, Some rest) -> Some (ICodataField field value rest)
       other -> None)
     else case (index-natural a, b) of
-      (Some id, JStr name) -> if same-index-tag tag "lambda" then (case index-from-tree c of Some body -> Some (ILambda id name body); None -> None)
-        else if same-index-tag tag "rigid" then (case index-natural c of Some level -> Some (IRigid id name level); None -> None) else None
+      (Some id, JStr name) -> if tag == "lambda" then (case index-from-tree c of Some body -> Some (ILambda id name body); None -> None)
+        else if tag == "rigid" then (case index-natural c of Some level -> Some (IRigid id name level); None -> None) else None
       other -> None
   other -> None
 

@@ -17,7 +17,7 @@ import cinch/parse/type (Ps, POk, PBad)
 import cinch/parse (parse-tree-term, parse-tree-value-fields)
 import cinch/report (Diagnostic)
 import text/lex (Span, span-start, LToken, Token, lt-span, lt-token, TPunct, TVar, TCon, TOp, TInt, TFloat, TWord, TTickName, TTickType)
-import data/string (empty-string, string-to-bytes, string-char-at, string-from-u64)
+import data/string (empty-string, string-concat-all, string-to-bytes, string-char-at, string-from-u64)
 import algebra/semigroup
 import data/char (is-ascii-upper, is-ascii-lower, is-ascii-digit)
 import data/list (list-length, foldr, find-map, lookup, concat-map, elem)
@@ -86,9 +86,6 @@ export expand-error
 
 expand-error: forall a. Span -> String -> Result (List Diagnostic) a
 expand-error site message = Err [Diagnostic "bootstrap.expand" site message]
-
-cat: List String -> String
-cat parts = string-concat-all parts
 
 -- ------------------------------------------------------------ detection
 
@@ -204,7 +201,7 @@ macro-signature name declarations = find-map (\d -> case d of
 stage-parameters: String -> TypeExpr -> List Pat -> Option (List (String, String))
 stage-parameters expected ty patterns = case (ty, patterns) of
   (TFun site (TName at domain) tail, (PVar arg param) : rest) | (domain == "Syntax") || domain == "Name" -> (case stage-parameters expected tail rest of
-    Some names -> if syntax-input param (map (\entry -> case entry of (name, sort) -> name) names) then None else Some ((param, domain) : names)
+    Some names -> if elem param (map (\entry -> case entry of (name, sort) -> name) names) then None else Some ((param, domain) : names)
     None -> None)
   (TName at result, []) | (result == expected) -> Some []
   other -> None
@@ -252,15 +249,15 @@ rename-quoted-declarations roles fix site source replacement template =
         first : rest -> (is-ascii-upper first || is-ascii-lower first || first == '_')
           && foldr (\char valid -> (is-ascii-upper char || is-ascii-lower char || is-ascii-digit char || char == '_' || char == '-' || char == '\'') && valid) True rest
         [] -> False in
-  if not (syntax-input source members) then expand-error site "a declaration rename requires an owned member of this quotation"
-  else if source /= replacement && syntax-input replacement members then expand-error site "a declaration rename collides with another member of this quotation"
+  if not (elem source members) then expand-error site "a declaration rename requires an owned member of this quotation"
+  else if source /= replacement && elem replacement members then expand-error site "a declaration rename collides with another member of this quotation"
   else if not (identifier replacement) || constructor source /= constructor replacement then expand-error site "a declaration rename must preserve its constructor/value identifier kind"
   else Ok (rename-quoted-member roles fix [(source, replacement), ("#declaration:" <> source, replacement)] template)
 
 renamed-reference: List (String, String) -> String -> String
-renamed-reference names name = case lookup-rename name names of Some replacement -> replacement; None -> name
+renamed-reference names name = case lookup name names of Some replacement -> replacement; None -> name
 renamed-declaration: List (String, String) -> String -> String
-renamed-declaration names name = case lookup-rename ("#declaration:" <> name) names of Some replacement -> replacement; None -> name
+renamed-declaration names name = case lookup ("#declaration:" <> name) names of Some replacement -> replacement; None -> name
 
 shadow-parameters: List TypeParam -> List (String, String) -> List (String, String)
 shadow-parameters params names = case params of
@@ -436,15 +433,12 @@ hygiene-arguments-f fuel roles fix sorts groups names serial =
 
 hygiene-source-token: List (U64, String) -> MacroToken -> MacroToken
 hygiene-source-token changes (MacroToken site virtual token) =
-  let replacement = spelling-at (span-start site) changes in
+  let replacement = lookup (span-start site) changes in
   MacroToken site virtual (case (token, replacement) of
     (MVar old, Some name) -> MVar name
     (MCon old, Some name) -> MCon name
     (MOp old, Some name) -> MOp name
     other -> token)
-spelling-at: U64 -> List (U64, String) -> Option String
-spelling-at position changes = lookup position changes
-
 pattern-spellings: Pat -> List (U64, String) -> List (U64, String)
 pattern-spellings pattern changes = case pattern of
   PVar at name -> (span-start at, name) : changes
@@ -573,9 +567,6 @@ syntax-inputs wanted ty patterns = case ty of
       other -> more)
   other -> []
 
-syntax-input: String -> List String -> Bool
-syntax-input name inputs = elem name inputs
-
 -- These stage operations construct scoped code directly. Their result is
 -- an ordinary term which the resolver and type checker visit at insertion.
 -- The key belongs to the allocating syntax node. The normal hygiene pass
@@ -583,21 +574,18 @@ syntax-input name inputs = elem name inputs
 data SyntaxHandle
   | SyntaxHandle: String -> BindingSpelling -> SyntaxHandle
   | SyntaxCode: Expr -> SyntaxHandle
-find-syntax-local: String -> List (String, SyntaxHandle) -> Option SyntaxHandle
-find-syntax-local name bindings = lookup name bindings
-
 find-handle: String -> List (String, SyntaxHandle) -> Option SyntaxHandle
-find-handle name bindings = case find-syntax-local name bindings of
+find-handle name bindings = case lookup name bindings of
   Some (SyntaxHandle key spelling) -> Some (SyntaxHandle key spelling)
   other -> None
 
 syntax-handle: (String -> Bool) -> List String -> List (String, SyntaxHandle) -> Expr -> Option SyntaxHandle
 syntax-handle available names handles value = case value of
   EVar at local -> find-handle local handles
-  EApp at (EVar site op) (EVar arg param) | (op == "Syntax.newBinding") && available op && syntax-input param names ->
-    Some (SyntaxHandle (cat ["#syntax-binding:", string-from-u64 (span-start at)]) (ParameterSpelling param))
+  EApp at (EVar site op) (EVar arg param) | (op == "Syntax.newBinding") && available op && elem param names ->
+    Some (SyntaxHandle (string-concat-all ["#syntax-binding:", string-from-u64 (span-start at)]) (ParameterSpelling param))
   EApp at (EVar site op) (EApp arg (EVar ref-site convert) (ELitSym lit name)) | (op == "Syntax.newBinding") && available op && convert == "sym-to-name" && available convert ->
-    Some (SyntaxHandle (cat ["#syntax-binding:", string-from-u64 (span-start at)]) (LiteralSpelling name))
+    Some (SyntaxHandle (string-concat-all ["#syntax-binding:", string-from-u64 (span-start at)]) (LiteralSpelling name))
   other -> None
 
 code-template: String -> (String -> Bool) -> List String -> List String -> Expr -> Option Expr
@@ -612,7 +600,7 @@ closed-code-template home available stage-value term = case term of
 
 template-name: (String -> Bool) -> List String -> Expr -> Option TemplateName
 template-name available inputs expr = case expr of
-  EVar at param | syntax-input param inputs -> Some (NameInput param)
+  EVar at param | elem param inputs -> Some (NameInput param)
   EApp at (EVar s op) (ELitSym lit spelling) | (op == "sym-to-name") && available op -> Some (NameText spelling)
   EApp at (EApp inner (EVar s op) (ELitStr lit prefix)) rest | (op == "Name.prefix") && available op ->
     (case template-name available inputs rest of Some name -> Some (NameJoin (NameText prefix) name); None -> None)
@@ -647,31 +635,31 @@ scoped-template-f fuel home available stage-value names inputs handles introduce
     EQuote at body -> (case fill-splices-with-mode (fuel - 1) (ReifyScoped home available stage-value names inputs handles introduced) body [] [] of
       Ok filled -> Some filled
       Err errors -> None)
-    EVar at name -> (case find-syntax-local name handles of
+    EVar at name -> (case lookup name handles of
       Some (SyntaxCode fragment) -> Some fragment
       None -> if stage-value name then Some (ESplice at rhs) else None
       other -> None)
     EMacroCall at path tokens -> Some rhs
     EApp at (EVar sp op) requested | (op == "Syntax.definition") && available op ->
       (case template-name available names requested of Some name -> Some (ESyntaxNamed at home name None); None -> None)
-    EApp at (EApp inner (EVar sp op) requested) (EVar fs fields) | (op == "Syntax.recordValue") && available op && syntax-input fields inputs ->
+    EApp at (EApp inner (EVar sp op) requested) (EVar fs fields) | (op == "Syntax.recordValue") && available op && elem fields inputs ->
       (case template-name available names requested of Some name -> Some (ESyntaxNamed at home name (Some fields)); None -> None)
-    EApp at (EVar sp op) (EVar arg param) | (op == "Syntax.capture") && available op && syntax-input param inputs ->
+    EApp at (EVar sp op) (EVar arg param) | (op == "Syntax.capture") && available op && elem param inputs ->
       Some (ESplice at (EVar arg param))
     EApp at (EVar site op) arg | (op == "Syntax.reference") && available op -> (case syntax-handle available names handles arg of
       Some (SyntaxHandle key name) -> Some (ESyntaxReference at key name)
       other -> None)
-    EApp at (EApp inner (EVar sp op) binding-value) (EVar arg param) | (op == "Syntax.captureUnder") && available op && syntax-input param inputs -> (case syntax-handle available names handles binding-value of
+    EApp at (EApp inner (EVar sp op) binding-value) (EVar arg param) | (op == "Syntax.captureUnder") && available op && elem param inputs -> (case syntax-handle available names handles binding-value of
       Some (SyntaxHandle key name) -> Some (ESyntaxCaptureUnder at key name (EVar arg param))
       other -> None)
     EApp at (EApp inner (EVar sp op) binding-value) body | (op == "Syntax.lambda") && available op -> (case syntax-handle available names handles binding-value of
-      Some (SyntaxHandle key name) -> if syntax-input key introduced then Some (EUnmodeled at "a syntax binding was introduced twice in the same lexical scope") else
+      Some (SyntaxHandle key name) -> if elem key introduced then Some (EUnmodeled at "a syntax binding was introduced twice in the same lexical scope") else
         (case scoped-template-f (fuel - 1) home available stage-value names inputs handles (key : introduced) body of
           Some result -> Some (ELam at [PVar at key] result)
           None -> None)
       other -> None)
     EApp at (EApp inner (EApp head (EVar sp op) binding-value) value) body | (op == "Syntax.letIn") && available op -> (case syntax-handle available names handles binding-value of
-      Some (SyntaxHandle key name) -> if syntax-input key introduced then Some (EUnmodeled at "a syntax binding was introduced twice in the same lexical scope") else
+      Some (SyntaxHandle key name) -> if elem key introduced then Some (EUnmodeled at "a syntax binding was introduced twice in the same lexical scope") else
         (case (scoped-template-f (fuel - 1) home available stage-value names inputs handles introduced value, scoped-template-f (fuel - 1) home available stage-value names inputs handles (key : introduced) body) of
           (Some bound, Some result) -> Some (ELet at (EBinding at key bound (EBindingsEnd at)) result)
           other -> None)
@@ -688,10 +676,7 @@ scoped-template-f fuel home available stage-value names inputs handles introduce
 -- identifier, so no source file can write this name and no caller
 -- binding can collide with it.
 internal-name: String -> Nat -> String
-internal-name base serial = cat ["#", base, "$", nat-to-string serial]
-
-lookup-rename: String -> List (String, String) -> Option String
-lookup-rename name renames = lookup name renames
+internal-name base serial = string-concat-all ["#", base, "$", nat-to-string serial]
 
 -- Rename every binder this template introduces. `serial` threads the
 -- fresh counter so two binders of one spelling never share an internal
@@ -739,7 +724,7 @@ hygienic-pattern p renames serial = case p of
   other -> (p, renames, serial)
 
 handle-identity: String -> List (String, String) -> String
-handle-identity key renames = case lookup-rename key renames of Some internal -> internal; None -> key
+handle-identity key renames = case lookup key renames of Some internal -> internal; None -> key
 
 -- The rename walk. A splice body is skipped: it is the caller's syntax,
 -- not the template's, and it is filled after this walk.
@@ -754,7 +739,7 @@ hygiene-f fuel roles fix e renames serial =
   else case e of
     ESyntaxReference s key name -> (ESyntaxReference s (handle-identity key renames) name, serial)
     ESyntaxCaptureUnder s key name operand -> (ESyntaxCaptureUnder s (handle-identity key renames) name operand, serial)
-    EVar s name -> case lookup-rename name renames of
+    EVar s name -> case lookup name renames of
       Some internal -> (EVar s internal, serial)
       None -> (e, serial)
     ECon s name args -> case hygiene-f (fuel - 1) roles fix args renames serial of
@@ -904,7 +889,7 @@ walk-recursive-f: Nat -> (String -> Option (List String)) -> List (String, Fix) 
 walk-recursive-f fuel roles fix bs group-renames serial =
   if fuel == 0 then (bs, group-renames, serial)
   else case bs of
-    EBinding s name rhs rest -> case lookup-rename name group-renames of
+    EBinding s name rhs rest -> case lookup name group-renames of
       Some internal -> case hygiene-f (fuel - 1) roles fix rhs group-renames serial of
         (renamed-rhs, more) -> case walk-recursive-f (fuel - 1) roles fix rest group-renames more of
           (renamed-rest, inner, after) -> (EBinding s internal renamed-rhs renamed-rest, inner, after)
@@ -931,7 +916,7 @@ parse-group-term: List LToken -> List (String, Fix) -> Result (List Diagnostic) 
 parse-group-term tokens fix = case parse-tree-term tokens (string-to-bytes "") fix of
   POk e rest -> case rest of
     [] -> Ok e
-    extra : more -> expand-error (lt-span extra) (cat ["a macro argument is not one expression: trailing `", token-text (lt-token extra), "`"])
+    extra : more -> expand-error (lt-span extra) (string-concat-all ["a macro argument is not one expression: trailing `", token-text (lt-token extra), "`"])
   PBad -> expand-error (group-span tokens) "a macro argument does not parse as an expression"
 
 group-span: List LToken -> Span
@@ -978,7 +963,7 @@ fill-name site name groups = case name of
     Some tokens -> macro-name-argument site tokens
     None -> expand-error site "missing Name argument for syntax construction")
   NameJoin first second -> (case (fill-name site first groups, fill-name site second groups) of
-    (Ok a, Ok b) -> Ok (cat [a, b])
+    (Ok a, Ok b) -> Ok (string-concat-all [a, b])
     (Err errors, other) -> Err errors
     (other, Err errors) -> Err errors)
 

@@ -3,12 +3,12 @@
 
 import algebra/semigroup ((<>))
 import cinch/ast (DData, DFun, DGeneratedGroup, DMeta, DRecord, Decl, EAnn, EApp, EAlt, EAltsEnd, EArg, EArgsEnd, EBin, EBind, EBinding, EBindingsEnd, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet, ELetScope, EList, ELitChar, ELitFloat, ELitInt, ELitStr, ELitSym, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict, ENeg, EOptic, EOpticEnd, EProject, EQuote, ERecord, ERecordField, ERecordInit, ERecordSpread, ESplice, ETuple, EUnit, EVar, Expr, MetaFnEq, Module, OpticField, PAnn, PArg, PArgsEnd, PAs, PCon, PCons, PList, PLitChar, PLitInt, PLitStr, PRecord, PRecordField, PTuple, PVar, PWild, Pat, Program, decls-of, expr-span, exprs-of, module-decls)
-import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-field, meta-val-render, normalize-table-name, table-insert-row, table-rows)
+import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, table-insert-row, table-rows)
 import data/bool (not)
 import data/char (char-code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int
-import data/list (List, Nil, Cons, map, reverse, any, find)
+import data/list (List, Nil, Cons, map, reverse, any, find, lookup)
 import data/nat (checked-nat-to-i64, nat-from-i64, nat-from-int, nat-to-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
@@ -225,7 +225,7 @@ match-record-pat: Pat -> MetaVal -> List (String, MetaVal) -> Option (List (Stri
 match-record-pat fields val env = case fields of
   PArgsEnd _ -> Some env
   PRecordField _ k vp rest -> case val of
-    MVRecord fvals -> case meta-val-field k fvals of
+    MVRecord fvals -> case lookup k fvals of
       Some v -> case match-pat vp v env of
         Some e1 -> match-record-pat rest val e1
         None -> None
@@ -295,9 +295,9 @@ eval-meta-expr fuel st env expr =
     EProject _ target field ->
       let (v, s1) = eval-meta-expr f st env target in
       case v of
-        MVRecord fvals -> case meta-val-field field fvals of
+        MVRecord fvals -> case lookup field fvals of
           Some fv -> (fv, s1)
-          None -> case meta-val-field (string-join "_" (string-split-on "-" field)) fvals of
+          None -> case lookup (string-join "_" (string-split-on "-" field)) fvals of
             Some fv2 -> (fv2, s1)
             None -> (MVUnit, s1)
         MVSpan ln col ->
@@ -658,7 +658,7 @@ apply-builtin fuel st name args =
   if string-starts-with "#proj:" name then case args of
     [MVRecord fs] ->
       let field = string-drop 6 name in
-      ((case meta-val-field field fs of Some v -> v; None -> MVUnit), st)
+      ((case lookup field fs of Some v -> v; None -> MVUnit), st)
     _ -> (MVUnit, st)
   else if name == "current-module" then (MVModulePath (site.site-module), st)
   else if name == "current-span" then (span-of-site (site.site-span), st)
@@ -855,8 +855,8 @@ apply-builtin fuel st name args =
 attr-matches-key: MetaVal -> String -> Bool
 attr-matches-key v key = case v of
   MVRecord fs ->
-    let aname = case meta-val-field "name" fs of Some (MVString s) -> s; _ -> "" in
-    let aargs = case meta-val-field "args" fs of Some (MVList xs) -> xs; _ -> [] in
+    let aname = case lookup "name" fs of Some (MVString s) -> s; _ -> "" in
+    let aargs = case lookup "args" fs of Some (MVList xs) -> xs; _ -> [] in
     aname == key || attr-flag-matches aname aargs key
   _ -> False
 
@@ -876,16 +876,16 @@ has-attr-for-symbol tgt key rows = any (row-has-attr-for-symbol tgt key) rows
 
 row-has-attr-for-symbol: String -> String -> List (String, MetaVal) -> Bool
 row-has-attr-for-symbol tgt key row =
-  let rtgt = case meta-val-field "target" row of Some x -> meta-val-render x; None -> "" in
+  let rtgt = case lookup "target" row of Some x -> meta-val-render x; None -> "" in
   rtgt == tgt && attr-matches-key (MVRecord row) key
 
 find-attr-keyed: List MetaVal -> String -> String -> MetaVal
 find-attr-keyed attrs aname key = case attrs of
   [] -> MVOption None
   MVRecord fs : rest ->
-    let rn = case meta-val-field "name" fs of Some (MVString s) -> s; _ -> "" in
+    let rn = case lookup "name" fs of Some (MVString s) -> s; _ -> "" in
     if rn == aname then
-      let aargs = case meta-val-field "args" fs of Some (MVList xs) -> xs; _ -> [] in
+      let aargs = case lookup "args" fs of Some (MVList xs) -> xs; _ -> [] in
       case find-keyed-arg aargs key of
         Some v -> MVOption (Some v)
         None -> find-attr-keyed rest aname key
@@ -1401,7 +1401,7 @@ render-scalar-splice v = case v of
 
 render-constraint-item: MetaVal -> String
 render-constraint-item v = case v of
-  MVRecord fs -> case meta-val-field "constraint" fs of
+  MVRecord fs -> case lookup "constraint" fs of
     Some (MVString s) -> s
     Some other -> render-scalar-splice other
     None -> render-scalar-splice v
@@ -1697,7 +1697,7 @@ filter-rows-by filters rows = case rows of
 row-matches-filters: List (String, MetaVal) -> List (String, MetaVal) -> Bool
 row-matches-filters filters row = case filters of
   [] -> True
-  (k, want) : rest -> case meta-val-field k row of
+  (k, want) : rest -> case lookup k row of
     Some actual -> meta-val-eq actual want && row-matches-filters rest row
     None -> False
 

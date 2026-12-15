@@ -11,7 +11,7 @@ import cinch/mutation-wire (native-source-closure, native-source-bindings, nativ
 import cinch/nominal (interface-global, resolved-entry-valid)
 import cinch/report (Diagnostic)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (any, all)
+import data/list (all, any, concat-map, filter, filter-map, foldr)
 import data/nat (nat-to-int)
 import text/lex (Span)
 
@@ -30,7 +30,7 @@ native-referenced-roots used declarations = case declarations of
   DInterface sp home hash doc : rest ->
     referenced-bindings used (native-source-bindings doc)
     <> referenced-primitives used (field "declarations" (field "native_module" (field "exports" doc)))
-    <> native-filter used (native-source-unsupported doc)
+    <> filter used (native-source-unsupported doc)
     <> native-referenced-roots used rest
   other : rest -> native-referenced-roots used rest
 referenced-bindings: (String -> Bool) -> Json -> List String
@@ -60,7 +60,7 @@ property-functions = map interface-global ["effect/test/property.gen-pure", "eff
 native-root-requested: (String -> Bool) -> List Decl -> Bool
 native-root-requested used declarations = case native-roots used declarations of [] -> False; other -> True
 native-roots: (String -> Bool) -> List Decl -> List String
-native-roots used declarations = native-filter used property-functions <> marked-roots used declarations
+native-roots used declarations = filter used property-functions <> marked-roots used declarations
 marked-roots: (String -> Bool) -> List Decl -> List String
 marked-roots used declarations = case declarations of
   [] -> []
@@ -93,10 +93,7 @@ native-declaration-names declaration = case declaration of
   DExternal sp name category syntax metadata -> []
   other -> case decl-name declaration of Some name -> [name]; None -> []
 native-member-names: List Decl -> List String
-native-member-names members = case members of
-  [] -> []
-  DMethod sp label name ty : rest -> name : native-member-names rest
-  other : rest -> native-member-names rest
+native-member-names members = filter-map (\member -> case member of DMethod sp label name ty -> Some name; other -> None) members
 declaration-index: List Decl -> HashMap String (List Decl) -> HashMap String (List Decl)
 declaration-index declarations index = case declarations of
   [] -> index
@@ -119,10 +116,6 @@ data NativePool = {
   types: HashMap String Json,
   headers: HashMap String Json,
 }
-native-filter: forall a. (a -> Bool) -> List a -> List a
-native-filter predicate values = case values of [] -> []; value : rest -> if predicate value then value : native-filter predicate rest else native-filter predicate rest
-native-concat-map: forall a b. (a -> List b) -> List a -> List b
-native-concat-map function values = case values of [] -> []; value : rest -> function value <> native-concat-map function rest
 native-pool: List Decl -> Result (List Diagnostic) NativePool
 native-pool declarations = native-pool-from declarations [] hash-map-empty hash-map-empty hash-map-empty hash-map-empty
 portable-native-declarations: List Decl -> List Decl
@@ -470,9 +463,7 @@ complete-constructor-names constructors rows = case (constructors, rows) of
 -- the same admitted family if a body needs a constructor omitted from the
 -- actual value-header inventory; user-facing resolution remains unchanged.
 complete-constructor-bindings: List (String, TypeExpr) -> List Decl -> Bool
-complete-constructor-bindings constructors declarations = case constructors of
-  [] -> True
-  (name, ty) : rest -> constructor-value-header name declarations && complete-constructor-bindings rest declarations
+complete-constructor-bindings constructors declarations = all (\(name, ty) -> constructor-value-header name declarations) constructors
 constructor-value-header: String -> List Decl -> Bool
 constructor-value-header name declarations = case declarations of
   [] -> False
@@ -591,7 +582,7 @@ native-expansion-partition source-view used references declarations explicit =
         case demand-native references viewed declarations pool source portable roots hash-map-empty [] [] of
           Err errors -> Err errors
           Ok (added, dependencies) ->
-            let owned = bool-index (native-concat-map native-declaration-names added) hash-map-empty in
+            let owned = bool-index (concat-map native-declaration-names added) hash-map-empty in
             let (retained, retired) = native-retention owned declarations in
             let requested = DSource (Span 0 0 1 1) "#mutation-plugin-roots" (JObj "symbols" (strings-document roots) JObjEnd) in
             case contract-declarations pool added of
@@ -620,7 +611,7 @@ native-proof-expansion-partition source-view used references declarations explic
           selected -> case demand-native references viewed declarations pool source portable selected hash-map-empty [] [] of
             Err errors -> Err errors
             Ok (added, dependencies) ->
-              let owned = bool-index (native-concat-map native-declaration-names added) hash-map-empty in
+              let owned = bool-index (concat-map native-declaration-names added) hash-map-empty in
               let (retained, retired) = native-retention owned declarations in
               let requested = DSource (Span 0 0 1 1) "#native-proof-roots" (JObj "symbols" (strings-document selected) JObjEnd) in
               case contract-declarations pool added of
@@ -644,13 +635,13 @@ demand-native references original retained pool source portable pending seen add
     let visited = hash-map-insert name True seen in
     let next = if canonical name == "effect/test/mutate.core-value" then reflection-roots original <> rest else rest in
     case hash-map-lookup name source of
-      Some declarations -> let reached = native-concat-map references declarations in
+      Some declarations -> let reached = concat-map references declarations in
         demand-native references original retained pool source portable (reached <> next) visited added (reached <> dependencies)
       None -> case hash-map-lookup name portable of
         Some declarations ->
-          let fresh = native-filter (source-needed original) declarations in
-          let names = native-concat-map native-declaration-names declarations in
-          let reached = native-concat-map references fresh <> contracted-type-names original declarations in
+          let fresh = filter (source-needed original) declarations in
+          let names = concat-map native-declaration-names declarations in
+          let reached = concat-map references fresh <> contracted-type-names original declarations in
           demand-native references original retained pool (declaration-index fresh source) portable (reached <> next) (bool-index names visited) (added <> fresh) (reached <> dependencies)
         None -> case demanded-foreign-header name original None of
           Err reason -> Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) reason]
@@ -677,32 +668,30 @@ native-mutation-targets declarations = case declarations of
 root-metadata: Decl -> Bool
 root-metadata declaration = case declaration of DSource sp tag metadata -> tag == "#mutation-plugin-roots" || tag == "#native-proof-roots"; other -> False
 strings-document: List String -> Json
-strings-document names = case names of [] -> JArrEnd; name : rest -> JArr (JStr name) (strings-document rest)
+strings-document names = foldr (\name rest -> JArr (JStr name) rest) JArrEnd names
 strings: Json -> List String
 strings rows = case rows of JArr (JStr name) rest -> name : strings rest; other -> []
 native-definition-roots: List Decl -> List String
 native-definition-roots declarations = native-mutation-targets declarations <> definition-roots declarations
 definition-roots: List Decl -> List String
-definition-roots declarations = case declarations of
-  [] -> []
-  DExternal sp name "native-contract" syntax metadata : rest -> name : definition-roots rest
-  DSource sp "#mutation-plugin-roots" metadata : rest -> strings (field "symbols" metadata) <> definition-roots rest
-  DSource sp "#native-proof-roots" metadata : rest -> strings (field "symbols" metadata) <> definition-roots rest
-  DInstance sp flag name params subject members : rest -> (if sample-target subject then [name] else []) <> definition-roots rest
-  other : rest -> definition-roots rest
+definition-roots declarations = concat-map (\declaration -> case declaration of
+  DExternal sp name "native-contract" syntax metadata -> [name]
+  DSource sp "#mutation-plugin-roots" metadata -> strings (field "symbols" metadata)
+  DSource sp "#native-proof-roots" metadata -> strings (field "symbols" metadata)
+  DInstance sp flag name params subject members -> if sample-target subject then [name] else []
+  other -> []) declarations
 native-mutation-definition-roots: List Decl -> List String
 native-mutation-definition-roots declarations = native-mutation-targets declarations <> mutation-definition-roots declarations
 mutation-definition-roots: List Decl -> List String
-mutation-definition-roots declarations = case declarations of
-  [] -> []
-  DSource sp "#mutation-plugin-roots" metadata : rest -> strings (field "symbols" metadata) <> mutation-definition-roots rest
-  DInstance sp flag name params subject members : rest -> (if sample-target subject then [name] else []) <> mutation-definition-roots rest
-  other : rest -> mutation-definition-roots rest
+mutation-definition-roots declarations = concat-map (\declaration -> case declaration of
+  DSource sp "#mutation-plugin-roots" metadata -> strings (field "symbols" metadata)
+  DInstance sp flag name params subject members -> if sample-target subject then [name] else []
+  other -> []) declarations
 
 -- Follow checked callees and concrete dictionary evidence, not class names.
 native-core-demands: List String -> List CoreDefinition -> List CoreInstance -> List String
 native-core-demands roots definitions instances =
-  let fields = native-concat-map (\dictionary -> map (\field -> field.field-definition) (dictionary.fields)) instances in
+  let fields = concat-map (\dictionary -> map (\field -> (field: CoreDictionaryField).field-definition) ((dictionary: CoreInstance).fields)) instances in
   core-demand-loop roots (definitions <> fields) instances hash-map-empty []
 #[diverges]
 core-demand-loop: List String -> List CoreDefinition -> List CoreInstance -> HashMap String Bool -> List String -> List String
@@ -727,9 +716,9 @@ terms-demands terms = case terms of [] -> []; first : rest -> term-demands first
 term-demands: CoreTerm -> List String
 term-demands term = (case term of
   CUse sp ty name role actuals -> if role == "intrinsic" || role == "constructor" then [] else [name]
-  CQualifiedUse sp ty name role actuals evidence -> name : native-concat-map evidence-demands evidence
-  CMethod sp ty name owner slot actuals evidence -> native-concat-map evidence-demands evidence
-  CQualElim sp ty body evidence -> native-concat-map evidence-demands evidence
+  CQualifiedUse sp ty name role actuals evidence -> name : concat-map evidence-demands evidence
+  CMethod sp ty name owner slot actuals evidence -> concat-map evidence-demands evidence
+  CQualElim sp ty body evidence -> concat-map evidence-demands evidence
   CScope sp ty region evidence callback -> evidence-demands evidence
   other -> []) <> terms-demands (core-term-children term)
 evidence-demands: CoreEvidence -> List String

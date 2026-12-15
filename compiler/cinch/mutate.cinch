@@ -21,7 +21,7 @@ import cinch/temporal-mc/types (McContext, MkMcContext, McValue, McInt, McBool, 
 import cinch/temporal-mc/eval (mc-eval-def)
 import data/char (char-code, char-from-code)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (reverse, elem, list-length, any, find, concat-map, map, filter-map)
+import data/list (reverse, elem, list-length, any, find, concat-map, map, filter, filter-map)
 import data/nat (nat-to-int)
 import data/option (Option, None, Some, maybe)
 import data/result (Result, Ok, Err)
@@ -59,9 +59,7 @@ ascii-lower-char ch =
   else ch
 
 ascii-lower-chars: List Char -> List Char
-ascii-lower-chars cs = case cs of
-  [] -> []
-  c : rest -> ascii-lower-char c : ascii-lower-chars rest
+ascii-lower-chars cs = map ascii-lower-char cs
 
 to-lower-ascii: String -> String
 to-lower-ascii s = pack (ascii-lower-chars (unpack s))
@@ -75,9 +73,6 @@ short-name-last segs fallback = case segs of
   [only] -> only
   _ : rest -> short-name-last rest fallback
 
-has-str: String -> List String -> Bool
-has-str wanted xs = elem wanted xs
-
 join-diags-text: List Diagnostic -> String
 join-diags-text ds = case ds of
   [] -> ""
@@ -86,11 +81,10 @@ join-diags-text ds = case ds of
 
 -- Quick scan to avoid extra work when a program has no #[compile_fail] or #[check_mutations].
 module-has-cf-or-mut: List Decl -> Bool
-module-has-cf-or-mut ds = case ds of
-  [] -> False
-  (DCompileFailAttr _ _ _) : _ -> True
-  (DMutateAttr _ _ (Ok attribute)) : rest -> case mutate-attr-kind attribute of MutateCheckKind -> True; other -> module-has-cf-or-mut rest
-  _ : rest -> module-has-cf-or-mut rest
+module-has-cf-or-mut ds = any (\d -> case d of
+  DCompileFailAttr _ _ _ -> True
+  DMutateAttr _ _ (Ok attribute) -> case mutate-attr-kind attribute of MutateCheckKind -> True; other -> False
+  other -> False) ds
 
 modules-have-cf-or-mut: List Module -> Bool
 modules-have-cf-or-mut ms = any (\m -> module-has-cf-or-mut (module-decls m)) ms
@@ -174,13 +168,9 @@ export-last-part parts = case parts of
   _ : rest -> export-last-part rest
 
 filter-cf-exports: HashMap String Bool -> List ExportItem -> List ExportItem
-filter-cf-exports keys items = case items of
-  [] -> []
-  item : rest ->
-    let more = filter-cf-exports keys rest in
-    case export-item-name item of
-      Some n | is-cf-key keys n -> more
-      other -> item : more
+filter-cf-exports keys items = filter (\item -> case export-item-name item of
+  Some n -> not (is-cf-key keys n)
+  other -> True) items
 
 partition-cf-decls: HashMap String Bool -> List Decl -> List Decl -> List Decl -> (List Decl, List Decl)
 partition-cf-decls keys ds clean-acc cf-acc = case ds of
@@ -431,7 +421,7 @@ collect-fallback-decls mname ds skipped plugins fn-filter extra-muts seen acc = 
     let qname = mname <> "." <> fname in
     let is-skip = case hash-map-lookup qname skipped of Some True -> True; other -> False in
     let is-seen = case hash-map-lookup qname seen of Some True -> True; other -> False in
-    let is-plug = has-str qname plugins in
+    let is-plug = elem qname plugins in
     let matches = case fn-filter of
           None -> True
           Some wanted -> fname == wanted || qname == wanted in
@@ -610,7 +600,7 @@ resolve-selected-mutators checked home selected = case selected of
   [] -> Ok []
   name : rest -> case resolve-checked-mutation-selector (checked.surface) home name of
     Err message -> Err message
-    Ok identity -> if not (has-str identity (collect-mutator-plugins (checked.surface.modules) [])) then
+    Ok identity -> if not (elem identity (collect-mutator-plugins (checked.surface.modules) [])) then
         Err ("selected native function is not marked #[mutator]: " <> name)
       else case resolve-selected-mutators checked home rest of
         Err message -> Err message
@@ -836,16 +826,10 @@ check-program-mutations clean-prog checked check-fn =
 -- ------------------------------------------------------------------
 
 mutants-for-fn: String -> String -> List GeneratedMutant -> List GeneratedMutant
-mutants-for-fn mname fname ms = case ms of
-  [] -> []
-  m : rest ->
-    let more = mutants-for-fn mname fname rest in
-    if mutant-module m == mname && mutant-fn m == fname then m : more else more
+mutants-for-fn mname fname ms = filter (\m -> mutant-module m == mname && mutant-fn m == fname) ms
 
 module-has-mutants: String -> List GeneratedMutant -> Bool
-module-has-mutants mname ms = case ms of
-  [] -> False
-  m : rest -> mutant-module m == mname || module-has-mutants mname rest
+module-has-mutants mname ms = any (\m -> mutant-module m == mname) ms
 
 build-schemata-body: Span -> List GeneratedMutant -> Expr -> Expr
 build-schemata-body sp ms orig-body = case ms of

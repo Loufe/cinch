@@ -11,6 +11,8 @@ import text/scan (string-starts-with, string-ends-with, string-drop, string-take
 import data/bytes (bytes-compare)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
+import data/list (any, elem, list-length)
+import function/combinators (snd)
 import cinch/document
 import algebra/semigroup
 
@@ -73,9 +75,6 @@ lookup-request name rows = find (\r -> case r of
   Fields sp n names wanted abi -> name == n) rows
 enabled: String -> List (String, Bool) -> Bool
 enabled label wanted = from-option False (lookup label wanted)
-needs-storage: List (String, Bool) -> Bool
-needs-storage wanted = any snd wanted
-
 product-type: UType -> List UType -> Option (String, List UType)
 product-type ty args = case ty of UCon name kind -> Some (name, args); UApp fn arg -> product-type fn (arg : args); other -> None
 find-data: String -> List CoreData -> Option CoreData
@@ -88,7 +87,7 @@ parameters qs args = case (qs, args) of
     None -> None)
   other -> None
 storage-requested: String -> List RecordRequest -> Bool
-storage-requested name rs = case lookup-request name rs of Some (Fields sp n names wanted abi) -> needs-storage wanted; Some (ObservationType owner) -> True; None -> False
+storage-requested name rs = case lookup-request name rs of Some (Fields sp n names wanted abi) -> any snd wanted; Some (ObservationType owner) -> True; None -> False
 product-slot: String -> UType -> List CoreData -> List RecordRequest -> Option RecordSlot
 product-slot label ty ds rs = case product-type ty [] of
   Some (name, args) -> (case find-data name ds of
@@ -140,7 +139,7 @@ checked-layout: RecordRequest -> CoreData -> List CoreData -> List RecordRequest
 checked-layout request d ds rs = case request of
   ObservationType owner -> Ok d
   Fields sp owner names wanted abi -> (case core-data-layout d of
-    UniformData -> if not (needs-storage wanted) then Ok d else
+    UniformData -> if not (any snd wanted) then Ok d else
       (case (core-data-params d, core-data-constructors d) of
         ([], [ctor]) -> (case record-slots names wanted (scheme-body (ctor.constructor-scheme)) ds rs of
           Err msg -> Err msg
@@ -157,12 +156,6 @@ attach rs ds remaining st = case remaining of
       Some (Fields sp owner labels wanted abi) -> (case checked-layout (Fields sp owner labels wanted abi) d ds rs of
         Err msg -> (d : more, add-error sp msg done)
         Ok laid-out -> (laid-out : more, done)))
-unpack-member: String -> List String -> Bool
-unpack-member x xs = elem x xs
-
-unpack-list-len: forall a. List a -> Nat
-unpack-list-len xs = list-length xs
-
 is-builtin-type-name: String -> Bool
 is-builtin-type-name name = string-starts-with "b." name
 
@@ -190,8 +183,6 @@ disabled label wanted = maybe False not (lookup label wanted)
 is-wide-type: UType -> Bool
 is-wide-type ty = case ty of UCon name kind -> name == "I128" || name == "U128"; other -> False
 
-any-wide-type: List UType -> Bool
-any-wide-type tys = any is-wide-type tys
 
 is-single-ctor-uniform: List CoreData -> List RecordRequest -> UType -> Bool
 is-single-ctor-uniform ds rs ty = case product-type ty [] of
@@ -207,16 +198,16 @@ any-nested-product ds rs tys = any (is-single-ctor-uniform ds rs) tys
 
 auto-product-slot: String -> Bool -> List String -> List String -> String -> UType -> List CoreData -> List RecordRequest -> Option RecordSlot
 auto-product-slot owner rec-exported locals exported label ty ds rs = case product-type ty [] of
-  Some (name, args) | name /= owner && unpack-member name locals -> (case find-data name ds of
+  Some (name, args) | name /= owner && elem name locals -> (case find-data name ds of
     Some d -> (case (core-data-layout d, core-data-constructors d) of
       (UniformData, [c]) | not (storage-requested name rs) ->
-        let vis-ok = not rec-exported || unpack-member (c.constructor-name) exported in
+        let vis-ok = not rec-exported || elem (c.constructor-name) exported in
         if not vis-ok then None
         else (case (parameters (scheme-params (c.constructor-scheme)) args, core-constructor-fields c) of
           (Some pairs, first : more) ->
             let slots = map (substitute-bound pairs) (first : more) in
-            let n = unpack-list-len slots in
-            if n >= 2 && n <= 4 && not (any-wide-type slots) && not (any-nested-product ds rs slots) then
+            let n = list-length slots in
+            if n >= 2 && n <= 4 && not (any is-wide-type slots) && not (any-nested-product ds rs slots) then
               Some (ProductSlot label ty c args slots)
             else None
           other -> None)
@@ -236,7 +227,7 @@ auto-step-slot: String -> Bool -> List String -> List String -> String -> UType 
 auto-step-slot owner rec-exported locals exported label ty rest wanted result ds rs =
   let (slot, did, count) = if disabled label wanted then (OrdinarySlot label ty, False, 1)
         else (case auto-product-slot owner rec-exported locals exported label ty ds rs of
-          Some ps -> (ps, True, unpack-list-len (slot-types ps))
+          Some ps -> (ps, True, list-length (slot-types ps))
           None -> (OrdinarySlot label ty, False, 1)) in
   case auto-record-slots owner rec-exported locals exported rest wanted result ds rs of
     None -> None
@@ -256,10 +247,10 @@ try-auto-unpack decls locals exported rs ds d =
       None -> d
       Some labels ->
         let wanted = (case lookup-request owner rs of Some (Fields _ _ _ w _) -> w; other -> []) in
-        if needs-storage wanted then d
+        if any snd wanted then d
         else (case (core-data-params d, core-data-constructors d) of
           ([], [ctor]) ->
-            let rec-exported = unpack-member owner exported in
+            let rec-exported = elem owner exported in
             (case auto-record-slots owner rec-exported locals exported labels wanted (scheme-body (ctor.constructor-scheme)) ds rs of
               Some (slots, True, total) | total <= 12 -> with-data-layout (UnpackedRecord slots) d
               other -> d)

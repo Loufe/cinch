@@ -199,14 +199,12 @@ effect-operations-closed name kind qs next names ops = case ops of
   [] -> True
   op : rest -> let sc = op.operation-scheme in let all = scheme-params sc in
     op.operation-slot == next
-    && not (effect-operation-seen (op.operation-name) names)
+    && not (elem (op.operation-name) names)
     && scheme-closed sc && valid-type (scheme-body sc) && scheme-index-scope [] sc && effect-quants-scoped all []
     && effect-parameter-prefix qs all && effect-type-scope all (scheme-body sc)
     && effect-requirements all (scheme-requirements sc)
     && operation-effects (effect-label name kind qs) (scheme-body sc)
     && effect-operations-closed name kind qs (next + 1) ((op.operation-name) : names) rest
-effect-operation-seen: String -> List String -> Bool
-effect-operation-seen name names = elem name names
 core-effect-closed: CoreEffect -> Bool
 core-effect-closed declaration = case declaration of
   CoreEffect s name kind qs ops -> string-length name > 0 && effect-quants-scoped qs []
@@ -293,9 +291,7 @@ constructor-fields ty = case ty of UPi id name a row b -> a : (constructor-field
 core-constructor-fields: CoreConstructor -> List UType
 core-constructor-fields c = constructor-fields (scheme-body (c.constructor-scheme))
 constructors-closed: List CoreConstructor -> Bool
-constructors-closed cs = case cs of
-  [] -> True
-  c : rest -> scheme-closed (c.constructor-scheme) && scheme-index-scope [] (c.constructor-scheme) && constructors-closed rest
+constructors-closed cs = all (\c -> scheme-closed ((c: CoreConstructor).constructor-scheme) && scheme-index-scope [] ((c: CoreConstructor).constructor-scheme)) cs
 core-data-closed: CoreData -> Bool
 core-data-closed d = constructors-closed (core-data-constructors d)
 
@@ -337,7 +333,7 @@ data CoreEvidence
 evidence-type: CoreEvidence -> UType
 evidence-type evidence = case evidence of CENeeded s ty scope -> ty; CEGiven s ty name -> ty; CECopy s carrier -> UApp (UCon "Copy" (KFun KType KType)) carrier; CEKernel s carrier -> UApp (UCon "Kernel" (KFun KType KType)) carrier; CEBoxed s carrier -> UApp (UCon "Boxed" (KFun KType KType)) carrier; CENonempty s carrier -> UApp (UCon "Nonempty" (KFun KType KType)) carrier; CEShare s carrier -> UApp (UCon "Share" (KFun KType KType)) carrier; CEProperty s ty -> ty; CEInstance s ty name actuals args -> ty; other -> UError
 map-givens: (UType -> UType) -> List CoreGiven -> List CoreGiven
-map-givens f givens = case givens of [] -> []; (CoreGiven s name ty) : rest -> (CoreGiven s name (f ty)) : (map-givens f rest)
+map-givens f givens = map (\(CoreGiven s name ty) -> CoreGiven s name (f ty)) givens
 map-evidence: (UType -> UType) -> CoreEvidence -> CoreEvidence
 map-evidence f evidence = case evidence of
   CENeeded s ty scope -> CENeeded s (f ty) (map-givens f scope)
@@ -352,7 +348,7 @@ map-evidence f evidence = case evidence of
   CEArgument s arg rest -> CEArgument s (map-evidence f arg) (map-evidence f rest)
   CEArgumentsEnd s -> evidence
 map-evidences: (UType -> UType) -> List CoreEvidence -> List CoreEvidence
-map-evidences f evidences = case evidences of [] -> []; evidence : rest -> (map-evidence f evidence) : (map-evidences f rest)
+map-evidences f evidences = map (map-evidence f) evidences
 
 data CoreTerm
   | CUse: Span -> UType -> String -> String -> List UType -> CoreTerm
@@ -524,11 +520,11 @@ handler-parts ty = case ty of
   UApp (UApp (UApp (UApp (UCon name kind) label) input) output) row -> if name == "#kernel.Handler" && kind-equal kind handler-kind then Some (label, input, output, row) else None
   other -> None
 map-handler-openings: (UType -> UType) -> List (Nat, UType) -> List (Nat, UType)
-map-handler-openings f entries = case entries of [] -> []; (key, ty) : rest -> (key, f ty) : (map-handler-openings f rest)
+map-handler-openings f entries = map (\(key, ty) -> (key, f ty)) entries
 handler-opening-metas: Store -> List (Nat, UType) -> List (Nat, Kind)
 handler-opening-metas st entries = case entries of [] -> []; (key, ty) : rest -> type-metas st ty <> handler-opening-metas st rest
 handler-openings-closed: List (Nat, UType) -> Bool
-handler-openings-closed entries = case entries of [] -> True; (key, ty) : rest -> closed-type ty && handler-openings-closed rest
+handler-openings-closed entries = all (\(key, ty) -> closed-type ty) entries
 handler-opening-values: List (Nat, UType) -> List Nat
 handler-opening-values entries = case entries of
   [] -> []
@@ -599,7 +595,7 @@ handler-label-present label labels = case labels of
   other -> False
 handler-direct-operation: List String -> CoreTerm -> Bool
 handler-direct-operation names term = case term of
-  CUse sp ty name role actuals -> role == "operation" && effect-operation-seen name names
+  CUse sp ty name role actuals -> role == "operation" && elem name names
   CApply sp ty f x -> handler-direct-operation names f
   CApplyEff sp ty row f x -> handler-direct-operation names f
   CDischarge sp ty evidence _ f -> handler-direct-operation names f
@@ -1292,7 +1288,7 @@ recursive-value-effects members continuation = case members of
   CRecursiveBinding id name value rest -> union-effects (core-effects value) (recursive-value-effects rest continuation)
   other -> UError
 map-types: (UType -> UType) -> List UType -> List UType
-map-types f types = case types of [] -> []; ty : rest -> (f ty) : (map-types f rest)
+map-types f types = map f types
 type-metas: Store -> UType -> List (Nat, Kind)
 type-metas st ty = collect-type-metas st (normalize st ty) []
 -- Walk the normalized type directly and prepend to the remaining

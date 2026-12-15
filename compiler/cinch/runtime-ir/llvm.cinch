@@ -51,10 +51,9 @@ program-foreign-binding name info = case info of
 program-concurrent: ProgramInfo -> Bool
 program-concurrent info = case program-ownership info of
   OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> concurrent
+-- Kept as a name for its importers; `List Nat` equality is structural.
 same-classes: List Nat -> List Nat -> Bool
-same-classes first second = case first of
-  [] -> case second of [] -> True; other -> False
-  a : rest -> case second of b : more -> a == b && same-classes rest more; [] -> False
+same-classes first second = first == second
 method-class-ids: CoreClassMethod -> List Nat
 method-class-ids member = case scheme-requirements (class-method-scheme member) of self : rest -> type-free-bound (self.ty); [] -> []
 id-present: Nat -> List Nat -> Bool
@@ -87,12 +86,8 @@ repr-param-count qs = case qs of [] -> 0; q : rest -> (if erased-kind (q.kind) t
 method-reference: String -> String -> Nat -> ProgramInfo -> Bool
 method-reference name owner slot info = case program-callable-bindings info of
   CallableBindings methods externals instances bodies natives -> case hash-map-lookup name methods of
-    Some bindings -> matches-method name owner slot bindings
+    Some bindings -> any (\binding -> checked-method-matches binding name owner slot) bindings
     None -> False
-matches-method: String -> String -> Nat -> List CheckedBinding -> Bool
-matches-method name owner slot bindings = case bindings of
-  [] -> False
-  binding : rest -> checked-method-matches binding name owner slot || matches-method name owner slot rest
 program-ptr-bytes: ProgramInfo -> Nat
 program-ptr-bytes info = if program-wasm32 info then 4 else 8
 val-size-words: Nat -> Nat
@@ -171,17 +166,12 @@ is-immortal-enum-type context ty = case type-head (base ty) of
   other -> False
 
 all-raw-fields: RuntimeContext -> List UType -> Bool
-all-raw-fields context fields = case fields of
-  [] -> True
-  fty : rest -> (case word-class context fty of Some 0 -> True; other -> False) && all-raw-fields context rest
+all-raw-fields context fields = all (\fty -> case word-class context fty of Some 0 -> True; other -> False) fields
 
 all-leaf-ctors: RuntimeContext -> List CoreConstructor -> Bool
-all-leaf-ctors context ctors = case ctors of
-  [] -> True
-  c : rest ->
+all-leaf-ctors context ctors = all (\c ->
     (case scheme-params (c.constructor-scheme) of [] -> True; other -> False)
-    && all-raw-fields context (core-constructor-fields c)
-    && all-leaf-ctors context rest
+      && all-raw-fields context (core-constructor-fields c)) ctors
 
 -- | True for types whose heap blocks never own counted children (`Nat`, `Int`,
 -- and monomorphic `UniformData` ADTs whose constructors only hold raw fields),
@@ -473,9 +463,7 @@ local-function-value value = case value of
 -- Generalization retains each metavariable's fresh id, so opening it here
 -- cannot capture a rigid variable in an enclosing function.
 erased-region-parameters: List Quant -> Bool
-erased-region-parameters parameters = case parameters of
-  [] -> True
-  parameter : rest -> kind-equal (parameter.kind) KRegion && erased-region-parameters rest
+erased-region-parameters parameters = all (\parameter -> kind-equal ((parameter: Quant).kind) KRegion) parameters
 
 -- | Instantiating only region identities does not change a local value's representation.
 scoped-function-alias: String -> Bool
@@ -778,9 +766,7 @@ handler-local-id locals = case locals of
   (Borrowed id ty value) : rest -> handler-largest id (handler-local-id rest)
   other : rest -> handler-local-id rest
 all-i64-llvms: List String -> Bool
-all-i64-llvms llvms = case llvms of
-  [] -> True
-  ty : rest -> ty == "i64" && all-i64-llvms rest
+all-i64-llvms llvms = all (\ty -> ty == "i64") llvms
 
 external-call-compatible: Writer -> RuntimeUnit -> Scheme -> Bool
 external-call-compatible w unit sc =
@@ -842,11 +828,9 @@ nat-arithmetic-builtin name = case nat-runtime-extern name of Some external -> T
 -- | Preserve the exact scalar arity and every established non-scalar ownership class.
 builtin-classes: String -> List Nat
 builtin-classes name = case scalar-intrinsic name of
-  Some operation -> scalar-argument-classes (operation.operation-arguments)
+  Some operation -> map (const 0) (operation.operation-arguments)
   None -> other-builtin-classes name
 -- | Retain one raw word per scalar argument, including unary and partially applied operations.
-scalar-argument-classes: List ScalarShape -> List Nat
-scalar-argument-classes arguments = map (const 0) arguments
 fast-bytes-classes: String -> List Nat
 fast-bytes-classes operation =
   if operation == "lenI64" then [1]
@@ -874,12 +858,9 @@ other-builtin-classes name = case fast-bytes-intrinsic name of
           else if name == "cinch.runtime.natToI64" then [2]
           else if name == "cinch.runtime.textF64ToDecimal" then [0]
           else case platform-intrinsic name of
-            Some (scheme, external, arguments, result) -> platform-classes arguments
+            Some (scheme, external, arguments, result) -> map platform-class arguments
             None -> [1]
 -- A Unit argument the extern does not take is still the worker's raw word.
-platform-classes: List Nat -> List Nat
-platform-classes codes = map platform-class codes
-
 platform-class: Nat -> Nat
 platform-class code = if code == 3 then 0 else if code == 4 then 2 else code
 external-binding: String -> ProgramInfo -> Option CheckedBinding
@@ -1101,15 +1082,11 @@ constructor-tag-inline w value =
   let loaded = insn5 address "  " header load-op slot load-ord in
   ((insn5 (insn5 loaded "  " layout " = lshr i64 " header ", 40") "  " tag " = and i64 " layout ", 255"), tag)
 all-single-word-types: RuntimeContext -> List UType -> Bool
-all-single-word-types ctx tys = case tys of
-  [] -> True
-  ty : rest -> not (wide-type ctx ty) && not (is-value-type ctx ty) && all-single-word-types ctx rest
+all-single-word-types ctx tys = all (\ty -> not (wide-type ctx ty) && not (is-value-type ctx ty)) tys
 all-ctors-inline-tag: RuntimeContext -> CoreData -> List CoreConstructor -> Bool
-all-ctors-inline-tag ctx d ctors = case ctors of
-  [] -> True
-  c : rest ->
+all-ctors-inline-tag ctx d ctors = all (\c ->
     let fields = storage-fields d c in
-    list-length fields <= 16 && all-single-word-types ctx fields && all-ctors-inline-tag ctx d rest
+    list-length fields <= 16 && all-single-word-types ctx fields) ctors
 is-source-dict-name: String -> Bool
 is-source-dict-name name =
   let bs = string-to-bytes name in
@@ -1198,9 +1175,7 @@ type-uses-rigid-index needle ty = case ty of
   other -> False
 
 types-use-rigid-index: Nat -> List UType -> Bool
-types-use-rigid-index needle ts = case ts of
-  [] -> False
-  t : rest -> type-uses-rigid-index needle t || types-use-rigid-index needle rest
+types-use-rigid-index needle ts = any (type-uses-rigid-index needle) ts
 
 -- Conservative check for whether local `needle` might be referenced via an
 -- implicit dependent index witness (`read-index-local`) inside `actuals`.
@@ -1446,11 +1421,6 @@ fvals-as-borrowed fields = case fields of
   (Some id, fty, val) : rest -> (Borrowed id fty val) : fvals-as-borrowed rest
   (None, _, _) : rest -> fvals-as-borrowed rest
 
-nat-in-list: Nat -> List Nat -> Bool
-nat-in-list wanted xs = case xs of
-  [] -> False
-  first : rest -> (first == wanted) || nat-in-list wanted rest
-
 flat-field-ids: List (Option Nat, UType, Nat) -> List Nat
 flat-field-ids flat = case flat of
   [] -> []
@@ -1460,7 +1430,7 @@ flat-field-ids flat = case flat of
 
 term-is-field-id: List Nat -> CoreTerm -> Bool
 term-is-field-id fids term = case term of
-  CLocal _ _ lid _ args -> list-null args && nat-in-list lid fids
+  CLocal _ _ lid _ args -> list-null args && elem lid fids
   CForget _ _ inner -> term-is-field-id fids inner
   CCast _ _ inner -> term-is-field-id fids inner
   other -> False

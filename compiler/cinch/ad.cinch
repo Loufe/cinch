@@ -14,9 +14,9 @@ import cinch/ad/types (SOSqrt, SOSub, ScalarOp, ad-add, ad-is-active, ad-list-fr
 import cinch/ad/types (apply-args, bind-pat-arg, bind-pats-args-st, bool-mask-key, build-jvp-params, canonical-sym)
 import cinch/ad/types (cargs-to-terms, classify-scalar-op, core-pat-type, cpfields-to-pats, ctx-sym, def-is-recursive)
 import cinch/ad/types (defs-mention-ad, empty-ad-state, find-def, free-locals-in, fresh-ad-id, fresh-field-vars, fun-type-of)
-import cinch/ad/types (has-nat, head-use-info, instantiate-def-body, int-lit-value, interleave-jvp-args, is-ad-wrapper-name)
+import cinch/ad/types (head-use-info, instantiate-def-body, int-lit-value, interleave-jvp-args, is-ad-wrapper-name)
 import cinch/ad/types (is-array-ad-prim, is-jvp2-name, is-substitutable-fn, is-vjp2-name, jvp-active-ids, jvp-lookup)
-import cinch/ad/types (list-len, list-map, list-rev, make-tangent-pattern, mk-arr-add, mk-arr-call, mk-arr-dot, mk-arr-fill)
+import cinch/ad/types (make-tangent-pattern, mk-arr-add, mk-arr-call, mk-arr-dot, mk-arr-fill)
 import cinch/ad/types (mk-arr-len, mk-arr-neg, mk-arr-reduce, mk-arr-row-broadcast-f32, mk-arr-scale, mk-arr-scatter-add-f32)
 import cinch/ad/types (mk-arr-stencil2d-adj-f32, mk-arr-zip-binop-opt, mk-arr-zip-with-f32-opt, mk-fadd, mk-fcos, mk-fdiv)
 import cinch/ad/types (mk-fexp, mk-fge, mk-fmul, mk-fneg, mk-fsin, mk-fsub, mk-none, mk-pair, mk-prim-call, mk-some, mk-tuple)
@@ -24,7 +24,7 @@ import cinch/ad/types (mk-unwrap-opt-arr, nat-str, open-ad-scope, pats-to-cpfiel
 import cinch/ad/types (state-add-def, state-add-memo, state-lookup-memo, strip-wrappers, term-mentions-ad, term-uses-any-id)
 import cinch/ad/types (ty-array, ty-array-f32, ty-array-f64, ty-array-i32, ty-f32, ty-f64, ty-i64, ty-nat, ty-option, ty-pair)
 import cinch/ad/types (ty-tuple-of, ty-unit, type-list-key, uarg-to-utype-list, unpack-jvp-pair, unwrap-core-app, zero-span)
-import data/list (any, filter, filter-map, find, foldl, lookup, map, map-accum, unzip, zip3)
+import data/list (any, elem, filter, filter-map, find, foldl, list-length, lookup, map, map-accum, reverse, unzip, zip3)
 import data/option (from-option, is-some)
 import function/combinators (identity)
 
@@ -463,7 +463,7 @@ jvp-user-call ctx env sp def actuals args out-ty out-ad st =
   if not (def-is-recursive def) then
     case instantiate-def-body ctx def actuals st of
       Some (pats, body, s1) ->
-        if list-len pats == list-len args then
+        if list-length pats == list-length args then
           case bind-pats-args-st sp pats args body s1 of
             (inlined, s2) -> jvp-term ctx env inlined s2
         else (CError sp, s1)
@@ -506,7 +506,7 @@ vjp-lookup-var: Nat -> List VjpVar -> Option VjpVar
 vjp-lookup-var id vs = find (\v -> v.var-id == id) vs
 
 filter-active-vars: List Nat -> List VjpVar -> List VjpVar
-filter-active-vars ids env = filter (\v -> has-nat (v.var-id) ids) env
+filter-active-vars ids env = filter (\v -> elem ((v: VjpVar).var-id) ids) env
 
 -- Forward pass bindings (stored in reverse order during construction, then wrapped outside-in)
 data FwdBind
@@ -655,8 +655,8 @@ vjp-fwd ctx raw-term fwds revs env st =
       let args = cargs-to-terms fields in
       case vjp-fwd-args ctx args fwds revs env st of
         (ps, oids, fwds1, revs1, env1, s1) ->
-          let ftys = list-map (\a -> reduce-ad-type ctx (core-type a)) ps in
-          let fads = list-map (ad-type-of ctx) ftys in
+          let ftys = map (\a -> reduce-ad-type ctx (core-type a)) ps in
+          let fads = map (ad-type-of ctx) ftys in
           case fresh-ad-id s1 of
             (tid, s2) ->
               let nm = "$vt_" <> nat-str tid in
@@ -689,7 +689,7 @@ vjp-fwd ctx raw-term fwds revs env st =
 vjp-make-pb-expr: AdCtx -> Span -> CoreTerm -> UType -> AdType -> List VjpVar -> List VjpVar -> AdState -> (CoreTerm, UType, AdState)
 vjp-make-pb-expr ctx sp body out-ty out-ad extra-env out-vars st =
   let full-env = extra-env in
-  let cot-tuple-ty = ty-tuple-of (list-map (\v -> case v of VjpVar _ _ _ u -> u) out-vars) in
+  let cot-tuple-ty = ty-tuple-of (map (\v -> case v of VjpVar _ _ _ u -> u) out-vars) in
   let pb-ty = UFun out-ty cot-tuple-ty in
   case vjp-fwd ctx body [] [] full-env st of
     VjpFwd pr oid fwds revs _ s1 ->
@@ -746,7 +746,7 @@ vjp-case ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st =
         CPTuple _ _ pfields ->
           let fpts = cpfields-to-pats pfields in
           let ftys = case sty of UTuple spine -> uarg-to-utype-list spine; other -> [] in
-          let fads = list-map (ad-type-of ctx) ftys in
+          let fads = map (ad-type-of ctx) ftys in
           let new-vars = collect-pat-vjp-vars fpts ftys fads in
           let fwds1 = (FwdCase scrut pat) : fwds in
           let revs1 = case sc-oid of
@@ -755,8 +755,8 @@ vjp-case ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st =
           vjp-fwd ctx body fwds1 revs1 (new-vars <> env) st
         CPConstructor _ _ cname actuals cty pfields ->
           let fpts = cpfields-to-pats pfields in
-          let ftys = list-map core-pat-type fpts in
-          let fads = list-map (ad-type-of ctx) ftys in
+          let ftys = map core-pat-type fpts in
+          let fads = map (ad-type-of ctx) ftys in
           let new-vars = collect-pat-vjp-vars fpts ftys fads in
           let fwds1 = (FwdCase scrut pat) : fwds in
           let revs1 = case sc-oid of
@@ -795,9 +795,9 @@ vjp-case-multi ctx sp ty adty sty sad scrut sc-oid alts fwds revs env st =
   else
     let fvs = filter-active-vars (free-locals-in [] alts []) env in
     let all-out-vars = case sc-oid of
-          Some sid -> if has-nat sid (vjp-var-ids fvs) then fvs else (VjpVar sid "$sc" sad sty) : fvs
+          Some sid -> if elem sid (vjp-var-ids fvs) then fvs else (VjpVar sid "$sc" sad sty) : fvs
           None -> fvs in
-    let cot-ty = ty-tuple-of (list-map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
+    let cot-ty = ty-tuple-of (map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
     let pb-ty = UFun ty cot-ty in
     case vjp-case-multi-alts ctx sp ty adty sty sad sc-oid fvs all-out-vars env alts st of
       (new-alts, s1) -> case fresh-ad-id s1 of
@@ -845,10 +845,10 @@ vjp-case-multi-alts ctx sp ty adty sty sad sc-oid fvs all-out-vars env alts st =
 
 wrap-option-some-pb: Span -> UType -> UType -> AdType -> List VjpVar -> List VjpVar -> Nat -> CoreTerm -> AdState -> (CoreTerm, AdState)
 wrap-option-some-pb sp out-ty elem ead fvs all-out-vars sid pair-b st =
-  let fvs-tys = list-map (\v -> case v of VjpVar _ _ _ u -> u) fvs in
+  let fvs-tys = map (\v -> case v of VjpVar _ _ _ u -> u) fvs in
   let old-cot-ty = ty-tuple-of (elem : fvs-tys) in
   let old-pb-ty = UFun out-ty old-cot-ty in
-  let new-cot-ty = ty-tuple-of (list-map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
+  let new-cot-ty = ty-tuple-of (map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
   let new-pb-ty = UFun out-ty new-cot-ty in
   case fresh-ad-id st of
     (yid, s1) -> case fresh-ad-id s1 of
@@ -869,10 +869,10 @@ wrap-option-some-pb sp out-ty elem ead fvs all-out-vars sid pair-b st =
 
 wrap-option-none-pb: Span -> UType -> UType -> List VjpVar -> List VjpVar -> Nat -> CoreTerm -> AdState -> (CoreTerm, AdState)
 wrap-option-none-pb sp out-ty elem fvs all-out-vars sid pair-b st =
-  let fvs-tys = list-map (\v -> case v of VjpVar _ _ _ u -> u) fvs in
+  let fvs-tys = map (\v -> case v of VjpVar _ _ _ u -> u) fvs in
   let old-cot-ty = ty-tuple-of fvs-tys in
   let old-pb-ty = UFun out-ty old-cot-ty in
-  let new-cot-ty = ty-tuple-of (list-map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
+  let new-cot-ty = ty-tuple-of (map (\v -> case v of VjpVar _ _ _ u -> u) all-out-vars) in
   let new-pb-ty = UFun out-ty new-cot-ty in
   case fresh-ad-id st of
     (yid, s1) -> case fresh-ad-id s1 of
@@ -958,8 +958,8 @@ vjp-app ctx sp term out-ty out-ad fwds revs env st =
               else
                 case vjp-fwd-args ctx args fwds revs env st of
                   (ps, oids, fwds1, revs1, env1, s1) ->
-                    let ftys = list-map (\a -> reduce-ad-type ctx (core-type a)) ps in
-                    let fads = list-map (ad-type-of ctx) ftys in
+                    let ftys = map (\a -> reduce-ad-type ctx (core-type a)) ps in
+                    let fads = map (ad-type-of ctx) ftys in
                     let cty = reduce-ad-type ctx (core-type head) in
                     case fresh-ad-id s1 of
                       (yid, s2) ->
@@ -1060,12 +1060,12 @@ vjp-user-call ctx sp def actuals args out-ty out-ad fwds revs env st =
   if not (ad-is-active out-ad) then
     case vjp-fwd-args ctx args fwds revs env st of
       (ps, _, fwds1, revs1, env1, s1) ->
-        let head = CUse sp (fun-type-of (list-map core-type ps) out-ty) (def.name) "value" actuals in
+        let head = CUse sp (fun-type-of (map core-type ps) out-ty) (def.name) "value" actuals in
         VjpFwd (apply-args sp head ps) None fwds1 revs1 env1 s1
   else if not (def-is-recursive def) then
     case instantiate-def-body ctx def actuals st of
       Some (pats, body, s1) ->
-        if list-len pats == list-len args then
+        if list-length pats == list-length args then
           case bind-pats-args-st sp pats args body s1 of
             (inlined, s2) -> vjp-fwd ctx inlined fwds revs env s2
         else VjpFwd (CError sp) None fwds revs env s1
@@ -1073,10 +1073,10 @@ vjp-user-call ctx sp def actuals args out-ty out-ad fwds revs env st =
   else
     case vjp-fwd-args ctx args fwds revs env st of
       (ps, oids, fwds1, revs1, env1, s1) ->
-        let acts = list-map (\o -> case o of Some _ -> True; None -> False) oids in
+        let acts = map (\o -> case o of Some _ -> True; None -> False) oids in
         let active-call-vars = collect-active-arg-vars ps oids env1 in
         let key = "vjp:" <> def.name <> ":" <> type-list-key actuals <> ":" <> bool-mask-key acts in
-        let cot-ty = ty-tuple-of (list-map (\v -> case v of VjpVar _ _ _ u -> u) active-call-vars) in
+        let cot-ty = ty-tuple-of (map (\v -> case v of VjpVar _ _ _ u -> u) active-call-vars) in
         let pb-ty = UFun out-ty cot-ty in
         let ret-pair-ty = ty-pair out-ty pb-ty in
         let (gname, gty, s2) = case state-lookup-memo key s1 of
@@ -1085,7 +1085,7 @@ vjp-user-call ctx sp def actuals args out-ty out-ad fwds revs env st =
                 Some (pats, body, s-inst) -> case fresh-ad-id s-inst of
                   (gid, s-id) ->
                     let gn = def.name <> "$vjp_" <> nat-str gid in
-                    let ptys = list-map core-pat-type pats in
+                    let ptys = map core-pat-type pats in
                     let gt = fun-type-of ptys ret-pair-ty in
                     let param-vars = build-vjp-param-vars ctx pats acts in
                     let s-memo = state-add-memo key gn gt s-id in
@@ -1199,9 +1199,9 @@ emit-rev-step ctx sp step cots binds st = case step of
   RevPullback yid pbid out-vars -> case cot-lookup yid cots of
     None -> (cots, binds, st)
     Some (CotEntry _ _ yty dy) ->
-      let out-tys = list-map (\v -> case v of VjpVar _ _ _ u -> u) out-vars in
-      let out-ads = list-map (\v -> case v of VjpVar _ _ a _ -> a) out-vars in
-      let out-oids = list-map (\v -> Some (v.var-id)) out-vars in
+      let out-tys = map (\v -> case v of VjpVar _ _ _ u -> u) out-vars in
+      let out-ads = map (\v -> case v of VjpVar _ _ a _ -> a) out-vars in
+      let out-oids = map (\v -> Some ((v: VjpVar).var-id)) out-vars in
       let cot-ty = ty-tuple-of out-tys in
       let pb-ty = UFun yty cot-ty in
       let call-pb = CApply sp cot-ty (CLocal sp pb-ty pbid "$pb" []) dy in
@@ -1541,7 +1541,7 @@ rewrite-app-once ctx lenv sp term st =
                   case find-def name (ctx.defs) of
                     Some def -> case instantiate-def-body ctx def actuals s2 of
                       Some (pats, body, s3) ->
-                        if list-len pats == list-len args1 then
+                        if list-length pats == list-length args1 then
                           case bind-pats-args-st sp pats args1 body s3 of
                             (inlined, s4) -> (inlined, True, s4)
                         else (rebuilt, ch-h || ch-a, s3)
@@ -1610,12 +1610,12 @@ rewrite-defs-once ctx ds st = case map-accum (rewrite-defs-once-step ctx) st ds 
 
 lower-ad-loop: Nat -> List CoreData -> List TypeFamilyRuleSet -> List PromotedFn -> List String -> List CoreDefinition -> AdState -> (List CoreDefinition, AdState)
 lower-ad-loop fuel datas fams proms syms defs st =
-  if fuel == 0 then (defs <> list-rev (st.gen-defs), st)
+  if fuel == 0 then (defs <> reverse (st.gen-defs), st)
   else
     let ctx = AdCtx datas fams proms (defs <> st.gen-defs) syms in
     case rewrite-defs-once ctx defs st of
       (defs1, True, s1) -> lower-ad-loop (fuel - 1) datas fams proms syms defs1 s1
-      (defs1, False, s1) -> (defs1 <> list-rev (s1.gen-defs), s1)
+      (defs1, False, s1) -> (defs1 <> reverse (s1.gen-defs), s1)
 
 -- Public entry point called from `cinch/runtime-ir` before binding indexing & codegen.
 lower-ad-program: List CoreData -> List TypeFamilyRuleSet -> List PromotedFn -> List String -> List CoreDefinition -> List CoreDefinition

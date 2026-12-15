@@ -194,10 +194,8 @@ valid-recursive-functions members = case members of
     CLambda sp ty pattern body -> valid-term value && valid-recursive-functions rest
     other -> False)
   other -> False
-valid-patterns: List CorePattern -> Bool
-valid-patterns ps = all valid-pattern ps
 valid-clauses: List CoreClause -> Bool
-valid-clauses clauses = all (\clause -> case clause of CoreClause s ps body -> valid-patterns ps && valid-term body) clauses
+valid-clauses clauses = all (\clause -> case clause of CoreClause s ps body -> all valid-pattern ps && valid-term body) clauses
 -- Local references use stable identities. Display names may shadow or
 -- change without changing binding. A let does not bind inside its RHS;
 -- lambda and case patterns extend only their own body scopes.
@@ -465,7 +463,7 @@ ordered-id id ids = case ids of [] -> [id]; key : rest -> if id == key then ids 
 natural-ids: List (Nat, UType) -> List Nat
 natural-ids gamma = case gamma of [] -> []; (id, ty) : rest -> if nat-type ty then ordered-id id (natural-ids rest) else natural-ids rest
 natural-facts: List Nat -> List Proposition
-natural-facts ids = case ids of [] -> []; id : rest -> (PCompare AtLeast (proof-variable id) (AInteger 0)) : (natural-facts rest)
+natural-facts ids = map (\id -> PCompare AtLeast (proof-variable id) (AInteger 0)) ids
 machine-ids: List (Nat, UType) -> List Nat
 machine-ids gamma = case gamma of
   [] -> []
@@ -491,9 +489,7 @@ byte-buffer-ids gamma = case gamma of
 -- ABI 5 byte buffers have a fixed nonnegative machine-sized length.
 -- Only the typed primitive observation reifier can name these atoms.
 byte-length-facts: List Nat -> List Proposition
-byte-length-facts ids = case ids of
-  [] -> []
-  id : rest -> (PCompare AtLeast (byte-length-variable id) (AInteger 0)) : (PCompare AtMost (byte-length-variable id) (AInteger 9223372036854775807)) : (byte-length-facts rest)
+byte-length-facts ids = concat-map (\id -> [PCompare AtLeast (byte-length-variable id) (AInteger 0), PCompare AtMost (byte-length-variable id) (AInteger 9223372036854775807)]) ids
 
 byte-length-variable: Nat -> Arithmetic
 byte-length-variable id = AVariable (string-concat "#bytes-length:" (nat-to-string id))
@@ -554,7 +550,7 @@ erasable-value-argument: CoreTerm -> Bool
 erasable-value-argument argument = contract-equal (core-effects argument) (URow UEnd)
   && (case core-mutable-writes argument of [] -> True; other -> False)
 refinement-gamma: List (Nat, UType) -> List (Nat, UType)
-refinement-gamma gamma = case gamma of [] -> []; (id, ty) : rest -> (id, numeric-carrier-view ty) : (refinement-gamma rest)
+refinement-gamma gamma = map (\(id, ty) -> (id, numeric-carrier-view ty)) gamma
 contract-equal-in: List TypeFamilyRuleSet -> List PromotedFn -> UType -> UType -> Bool
 contract-equal-in fams proms a b = case fams of
   [] -> case proms of
@@ -970,11 +966,7 @@ grind-empty-graph: GrindGraph
 grind-empty-graph = GrindGraph 0 [] gm-empty gm-empty gm-empty gm-empty gm-empty [] [] False gbs-empty
 
 grind-int-list-eq: List Int -> List Int -> Bool
-grind-int-list-eq xs ys = case xs of
-  [] -> (case ys of [] -> True; other -> False)
-  a : r1 -> case ys of
-    b : r2 -> a == b && grind-int-list-eq r1 r2
-    [] -> False
+grind-int-list-eq xs ys = xs == ys
 
 grind-node-eq: GrindNode -> GrindNode -> Bool
 grind-node-eq a b = case a of
@@ -1483,16 +1475,14 @@ core-byte-known-equality gamma predicate equalities = case equalities of
     Some current -> if body-types-equal original current && body-types-equal original predicate then Some (core-bytes-view-proposition left right) else core-byte-known-equality gamma predicate rest
     None -> core-byte-known-equality gamma predicate rest
 core-byte-remove-predicate: UType -> List (Nat, UType) -> List (Nat, UType)
-core-byte-remove-predicate predicate proofs = case proofs of
-  [] -> []
-  (id, current) : rest -> if body-types-equal current predicate then core-byte-remove-predicate predicate rest else (id, current) : core-byte-remove-predicate predicate rest
+core-byte-remove-predicate predicate proofs = filter (\(id, current) -> not (body-types-equal current predicate)) proofs
 core-byte-query-scope: ProofScope -> UType -> ProofScope
 core-byte-query-scope gamma predicate = case gamma of
   ProofScope types values proofs bodies guards effects sources observations -> ProofScope types values (core-byte-remove-predicate predicate proofs) bodies guards effects sources observations
 core-byte-zero-comparison-form: UType -> Bool
 core-byte-zero-comparison-form predicate = case predicate of UCompare relation left right -> (relation == "Eq" || relation == "==") && (core-byte-zero-index left || core-byte-zero-index right); other -> False
 core-byte-nonobserving-proofs: List (Nat, UType) -> List (Nat, UType)
-core-byte-nonobserving-proofs proofs = case proofs of [] -> []; (id, predicate) : rest -> if core-byte-zero-comparison-form predicate then core-byte-nonobserving-proofs rest else (id, predicate) : core-byte-nonobserving-proofs rest
+core-byte-nonobserving-proofs proofs = filter (\(id, predicate) -> not (core-byte-zero-comparison-form predicate)) proofs
 core-byte-evaluation-scope: ProofScope -> ProofScope
 core-byte-evaluation-scope gamma = case gamma of ProofScope types values proofs bodies guards effects sources observations -> ProofScope types values (core-byte-nonobserving-proofs proofs) bodies guards effects sources observations
 -- A required contract can supply bounds only after its proof parameters were
@@ -1505,11 +1495,8 @@ core-index-has-byte-input value = case value of
   UIndexByteLength input -> core-index-byte-observer input
   UIndexStringLength input -> core-index-byte-observer input
   other -> case typed-index-carrier value of
-    Some carrier -> byte-buffer-type carrier || core-indices-have-byte-input (proof-lemma-subterms value)
-    None -> core-indices-have-byte-input (proof-lemma-subterms value)
-#[diverges]
-core-indices-have-byte-input: List UType -> Bool
-core-indices-have-byte-input values = any core-index-has-byte-input values
+    Some carrier -> byte-buffer-type carrier || any core-index-has-byte-input (proof-lemma-subterms value)
+    None -> any core-index-has-byte-input (proof-lemma-subterms value)
 #[diverges]
 core-index-byte-observer: UType -> Bool
 core-index-byte-observer value = case value of

@@ -3,6 +3,7 @@ import cinch/ast
 import cinch/contracts (declaration-references, param-references, type-references)
 import cinch/source-body-order (source-body-order, source-body-waves)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (filter, filter-map, map)
 import data/machine (eq-u64)
 import text/lex (Span, span-start, span-end, span-line, span-col)
 import algebra/semigroup
@@ -44,8 +45,6 @@ source-unit-proofs: SourceBodyUnit -> List Decl
 source-unit-proofs unit = unit.proofs
 
 
-plan-empty: forall a. List a -> Bool
-plan-empty values = case values of [] -> True; first : rest -> False
 flatten-waves-rev: List (List (List String)) -> List (List String) -> List (List String)
 flatten-waves-rev waves acc = case waves of
   [] -> reverse acc
@@ -125,18 +124,12 @@ plan-header-name declaration = case declaration of
 plan-header-members: Decl -> List String
 plan-header-members declaration = case declaration of
   DData sp name params constructors -> map (\(name, ty) -> name) constructors
-  DClass sp name params members -> plan-member-names (decls-of members)
+  DClass sp name params members -> filter-map decl-name (decls-of members)
   DRecord sp name params fields -> []
   DCodata sp name params fields -> ["#codata:" <> name]
   DEffect sp name params fields -> map (\(name, ty) -> name) fields
   other -> []
 
-plan-member-names: List Decl -> List String
-plan-member-names declarations = case declarations of
-  [] -> []
-  declaration : rest -> case decl-name declaration of
-    None -> plan-member-names rest
-    Some name -> name : plan-member-names rest
 -- record-declarations retains the original metadata immediately after its
 -- generated data header. Coalesce only that exact lowering, not two source
 -- declarations sharing a name. Both headers keep their scheduling edges.
@@ -170,10 +163,7 @@ plan-record-params actual original = case (actual, original) of
       && plan-record-params rest more
   other -> False
 plan-record-evidence: List (String, TypeExpr) -> Bool
-plan-record-evidence fields = case fields of
-  [] -> False
-  (name, TEvidenceField sp label ty) : rest -> True
-  first : rest -> plan-record-evidence rest
+plan-record-evidence fields = any (\field -> case field of (name, TEvidenceField sp label ty) -> True; other -> False) fields
 plan-record-fields: Span -> String -> List TypeParam -> List (String, TypeExpr) -> Bool -> Bool -> TypeExpr -> Bool
 plan-record-fields sp owner params fields dependent observed constructor-type = case fields of
   [] -> plan-record-result sp owner params constructor-type
@@ -249,7 +239,7 @@ plan-add-headers: List Decl -> String -> List Decl -> Decl -> Nat -> HashMap Str
 plan-add-headers rest name headers declaration kind units names owners bindings =
   let prior = hash-map-lookup name units in
   let unit = case prior of None -> SourceBodyUnit name [] [] []; Some existing -> existing in
-  let duplicate = if kind == 0 || kind == 4 then not (plan-empty unit.headers) else if kind == 1 then False else plan-proof-duplicate kind unit.proofs in
+  let duplicate = if kind == 0 || kind == 4 then not (is-empty unit.headers) else if kind == 1 then False else plan-proof-duplicate kind unit.proofs in
   if duplicate then Err ("duplicate Source declaration unit: " <> name) else
   let runtime = case declaration of DSig sp value ty -> declaration : unit.runtime; other -> unit.runtime in
   let next = if kind == 0 then SourceBodyUnit name headers runtime unit.proofs
@@ -289,7 +279,7 @@ plan-body-seeds names units seeds = case names of
   [] -> seeds
   name : rest -> case hash-map-lookup name units of
     None -> plan-body-seeds rest units seeds
-    Some unit -> plan-body-seeds rest units (if plan-empty unit.runtime && plan-empty unit.proofs then seeds else hash-map-insert name () seeds)
+    Some unit -> plan-body-seeds rest units (if is-empty unit.runtime && is-empty unit.proofs then seeds else hash-map-insert name () seeds)
 
 plan-depends: List String -> HashMap String String -> HashMap String () -> Bool
 plan-depends references owners deferred = case references of
@@ -335,10 +325,7 @@ plan-header-references declarations = case declarations of
     DInstance sp flag name params head members -> param-references params <> type-references head
     other -> plan-references [declaration]) <> plan-header-references rest
 plan-class-headers: List Decl -> List Decl
-plan-class-headers declarations = case declarations of
-  [] -> []
-  DFun sp name clauses : rest -> plan-class-headers rest
-  declaration : rest -> declaration : plan-class-headers rest
+plan-class-headers declarations = filter (\declaration -> case declaration of DFun sp name clauses -> False; other -> True) declarations
 plan-base: List Decl -> HashMap String String -> HashMap String () -> List Decl
 plan-base declarations owners deferred = case declarations of
   [] -> []
@@ -352,9 +339,7 @@ plan-base declarations owners deferred = case declarations of
       Some name -> case hash-map-lookup name deferred of None -> declaration : more; Some present -> more
 
 plan-owned-references: List String -> HashMap String String -> List String
-plan-owned-references references owners = case references of
-  [] -> []
-  reference : rest -> (case hash-map-lookup reference owners of None -> reference; Some owner -> owner) : plan-owned-references rest owners
+plan-owned-references references owners = map (\reference -> case hash-map-lookup reference owners of None -> reference; Some owner -> owner) references
 
 plan-rows: List String -> HashMap String SourceBodyUnit -> HashMap String String -> List (String, List String, List String)
 plan-rows names units owners = case names of
@@ -374,16 +359,10 @@ plan-signature-references owner declarations owners = case declarations of
       other -> plan-without-owner owner references) <> plan-signature-references owner rest owners
 
 plan-without-owner: String -> List String -> List String
-plan-without-owner owner references = case references of
-  [] -> []
-  name : rest -> if name == owner then plan-without-owner owner rest else name : plan-without-owner owner rest
+plan-without-owner owner references = filter (\name -> name /= owner) references
 
 plan-proof-headers: List Decl -> List Decl
-plan-proof-headers declarations = case declarations of
-  [] -> []
-  declaration : rest -> case declaration of DProof sp (DSig at name ty) -> declaration : plan-proof-headers rest; other -> plan-proof-headers rest
+plan-proof-headers declarations = filter (\declaration -> case declaration of DProof sp (DSig at name ty) -> True; other -> False) declarations
 
 plan-proof-bodies: List Decl -> List Decl
-plan-proof-bodies declarations = case declarations of
-  [] -> []
-  declaration : rest -> case declaration of DProof sp (DFun at name clauses) -> declaration : plan-proof-bodies rest; other -> plan-proof-bodies rest
+plan-proof-bodies declarations = filter (\declaration -> case declaration of DProof sp (DFun at name clauses) -> True; other -> False) declarations

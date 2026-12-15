@@ -469,13 +469,6 @@ handler-fields fields index = case fields of
   CHandlerOperation sp slot openings row closure rest -> if slot /= index then None else
     (case handler-fields rest (index + 1) of Some more -> Some (CArgument sp closure more); None -> None)
   other -> None
-all-plain-captures: List Local -> Bool
-all-plain-captures xs = all (\x -> case x of
-  Local _ _ _ -> True
-  Borrowed _ _ _ -> True
-  GivenLocal _ _ _ -> True
-  SelfValue _ _ _ _ -> True
-  other -> False) xs
 
 
 unwrap-rhs-casts: CoreTerm -> CoreTerm
@@ -772,7 +765,12 @@ try-let-lambda definitions locals w sp id ty rhs body = case rhs of
               else
                 (case capture-values saved planned of
                   (captured, cap-vals) ->
-                    let mode = (if not ((writer-program captured).reclaim) || in-loop-locals locals || not (all-plain-captures saved) then 0
+                    let mode = (if not ((writer-program captured).reclaim) || in-loop-locals locals || not (all (\x -> case x of
+                          Local _ _ _ -> True
+                          Borrowed _ _ _ -> True
+                          GivenLocal _ _ _ -> True
+                          SelfValue _ _ _ _ -> True
+                          other -> False) saved) then 0
                           else (
                             let pinfo = writer-program captured in
                             frame-let-mode id body (program-frame-borrows pinfo) (program-consumed-params pinfo) (program-imported-borrows pinfo) False)) in
@@ -3650,8 +3648,8 @@ given-uses name term = case term of
   CErasedApply sp ty row f witness -> given-uses name f
   CLambda sp ty pattern body -> given-uses name body
   CLet sp ty key symbol sc rhs body -> given-uses name rhs || given-uses name body
-  CRecursiveFunctions sp ty members body -> recursive-given-uses name (body : (recursive-functions members))
-  CRecursiveValues sp ty region members body -> recursive-given-uses name (body : (recursive-functions members))
+  CRecursiveFunctions sp ty members body -> any (given-uses name) (body : (recursive-functions members))
+  CRecursiveValues sp ty region members body -> any (given-uses name) (body : (recursive-functions members))
   CScope sp ty region evidence callback -> evidence-uses name evidence || given-uses name callback
   CMemoScope sp ty region body -> given-uses name body
   CSpawn sp ty token body -> given-uses name token || given-uses name body
@@ -3678,8 +3676,6 @@ given-uses name term = case term of
   CArgument sp first rest -> given-uses name first || given-uses name rest
   CAlternative sp pattern body rest -> given-uses name body || given-uses name rest
   other -> False
-recursive-given-uses: String -> List CoreTerm -> Bool
-recursive-given-uses name terms = any (given-uses name) terms
 self-context-uses: String -> CoreTerm -> List Local -> Bool
 self-context-uses name body locals = any (\l -> case l of
   KnownSelf key owner classes context -> given-uses key body && given-in name context

@@ -115,9 +115,6 @@ row-bindings equal list-type tuple-fields types patterns = case (types, patterns
       (Some first, Some tail) -> Some (first <> tail)
       other -> None
   other -> None
-keys: forall a. List (Nat, a) -> List Nat
-keys values = map fst values
-
 -- A product's components keep their own original argument path. A tail
 -- decreases only that component; every other component must be unchanged
 -- or decreased. Repacking or projecting a tuple cannot swap origins.
@@ -128,11 +125,6 @@ data Descent
 data Descents
   | DescentField: Descent -> Descents -> Descents
   | DescentsEnd: Descents
-same-path: List Nat -> List Nat -> Bool
-same-path first second = case (first, second) of
-  ([], []) -> True
-  (a : rest, b : more) -> a == b && same-path rest more
-  other -> False
 descent-field: Nat -> Descents -> Descent
 descent-field slot fields = case fields of
   DescentsEnd -> NoDescent
@@ -170,7 +162,7 @@ expressions-descents descents expressions = case expressions of
   SArgument first rest -> DescentField (expression-descents descents first) (expressions-descents descents rest)
 descent-order: Nat -> List Nat -> Descent -> (Bool, Bool)
 descent-order column path value = case value of
-  Original origin actual depth -> let same = origin == column && same-path path actual in (same, same && depth > 0)
+  Original origin actual depth -> let same = origin == column && path == actual in (same, same && depth > 0)
   ProductDescent fields -> fields-order column path 0 fields
   NoDescent -> (False, False)
 fields-order: Nat -> List Nat -> Nat -> Descents -> (Bool, Bool)
@@ -243,11 +235,11 @@ type-expression equal list-type list-element tuple-fields number-valid arithmeti
         None -> None
       None -> None
   SLet id rhs body -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals rhs of
-    Some ty -> if elem id (keys locals) then None else type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((id, ty) : locals) body
+    Some ty -> if elem id (map fst locals) then None else type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((id, ty) : locals) body
     None -> None
   SListCase value nil head tail cons -> case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals value of
     Some ty -> case list-element ty of
-      Some element -> if head == tail || elem head (keys locals) || elem tail (keys locals) then None else
+      Some element -> if head == tail || elem head (map fst locals) || elem tail (map fst locals) then None else
         case (type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals nil,
               type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies ((head, element) : (tail, ty) : locals) cons) of
           (Some left, Some right) -> if equal left right then Some left else None
@@ -266,7 +258,7 @@ type-expression equal list-type list-element tuple-fields number-valid arithmeti
 type-case: forall a. (a -> a -> Bool) -> (a -> a) -> (a -> Option a) -> (a -> Option (List a)) -> (a -> Int -> Bool) -> (String -> a -> Bool) -> (List (Nat, a) -> a -> a) -> String -> List Nat -> List a -> a -> List (StructuralFunction a) -> List (Nat, a) -> a -> List (StructuralClause a) -> Option a
 type-case equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies locals input clauses = case clauses of
   SClause [pattern] body : rest -> case row-bindings equal list-type tuple-fields [input] [pattern] of
-    Some bindings -> let scope = bindings <> locals in if not (all-distinct (keys scope)) then None else
+    Some bindings -> let scope = bindings <> locals in if not (all-distinct (map fst scope)) then None else
       case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize self ids parameters result dependencies scope body of
         Some ty -> case rest of
           [] -> Some ty
@@ -286,10 +278,6 @@ expression-arguments equal list-type list-element tuple-fields number-valid arit
 -- Tuple columns expand into their fields; List columns split in two.
 irrefutable: forall a. StructuralPattern a -> Bool
 irrefutable pattern = case pattern of SBind id ty -> True; SWild ty -> True; other -> False
-all-irrefutable: forall a. List (StructuralPattern a) -> Bool
-all-irrefutable patterns = all irrefutable patterns
-covers-all: forall a. List (List (StructuralPattern a)) -> Bool
-covers-all rows = any all-irrefutable rows
 split-column: forall a. Nat -> List (StructuralPattern a) -> Option Nat
 split-column column patterns = case patterns of [] -> None; first : rest -> if irrefutable first then split-column (column + 1) rest else Some column
 choose-column: forall a. List (List (StructuralPattern a)) -> Option Nat
@@ -337,7 +325,7 @@ tuple-rows tuple-fields column rows = case rows of
 complete-rows-f: forall a. Nat -> (a -> Option a) -> (a -> Option (List a)) -> List (List (StructuralPattern a)) -> Bool
 complete-rows-f fuel list-element tuple-fields rows =
   if fuel == 0 then False
-  else if covers-all rows then True else case choose-column rows of
+  else if any (all irrefutable) rows then True else case choose-column rows of
     Some column -> case column-pattern column rows of
       Some (STuplePattern ty fields) -> complete-rows-f (fuel - 1) list-element tuple-fields (tuple-rows tuple-fields column rows)
       Some (SNilPattern element) -> complete-rows-f (fuel - 1) list-element tuple-fields (specialize-rows list-element column False rows)
@@ -355,7 +343,7 @@ checked-clauses: forall a. (a -> a -> Bool) -> (a -> a) -> (a -> Option a) -> (a
 checked-clauses equal list-type list-element tuple-fields number-valid arithmetic-valid specialize name ids parameters result dependencies clauses = case clauses of
   [] -> True
   SClause patterns body : rest -> (case row-bindings equal list-type tuple-fields parameters patterns of
-    Some locals -> all-distinct (keys locals) && (case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize name ids parameters result dependencies locals body of Some actual -> equal actual result; None -> False)
+    Some locals -> all-distinct (map fst locals) && (case type-expression equal list-type list-element tuple-fields number-valid arithmetic-valid specialize name ids parameters result dependencies locals body of Some actual -> equal actual result; None -> False)
       && total-expression name dependencies (row-descents 0 patterns) body
     None -> False) && checked-clauses equal list-type list-element tuple-fields number-valid arithmetic-valid specialize name ids parameters result dependencies rest
 check-structural-function: forall a. (a -> a -> Bool) -> (a -> a) -> (a -> Option a) -> (a -> Option (List a)) -> (a -> Int -> Bool) -> (String -> a -> Bool) -> (List (Nat, a) -> a -> a) -> String -> List Nat -> List a -> a -> List (StructuralClause a) -> List (StructuralFunction a) -> Option (StructuralFunction a)

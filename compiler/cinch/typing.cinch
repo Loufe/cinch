@@ -446,8 +446,6 @@ task-evidence-regions evidence = case evidence of
   CEInstance sp ty symbol actuals args -> task-regions ty <> task-evidence-regions args
   CEArgument sp first rest -> task-evidence-regions first <> task-evidence-regions rest
   other -> []
-task-evidences-regions: List CoreEvidence -> List UType
-task-evidences-regions evidence = concat-map task-evidence-regions evidence
 #[diverges]
 task-scoped-type: UType -> Bool
 task-scoped-type ty = case (scope-parameters (task-base ty), task-parts (task-base ty)) of (None, None) -> False; other -> True
@@ -596,8 +594,6 @@ task-free-evidences bound evidence = case evidence of [] -> []; first : rest -> 
 #[diverges]
 task-free-evidence-list: List String -> List CoreTerm -> List UType
 task-free-evidence-list bound terms = concat-map (task-free-evidence bound) terms
-task-capture-types: List UType -> List UType
-task-capture-types types = concat-map task-regions types
 task-active-regions: List UType -> List UType -> List UType
 task-active-regions scopes regions = filter (\region -> task-region-present region scopes) regions
 -- A checked source forwarder delegates its capture and lifetime checks to
@@ -657,7 +653,7 @@ task-global-trace: TypingContext -> List TaskLocal -> List UType -> Span -> UTyp
 task-global-trace context env scopes sp ty term evidence =
   let required = first-task-error (arena-escape-error context sp term)
         (require-task (not (task-reference-forwarder context term)) sp "a task forwarding helper must be fully applied in its source compilation") in
-  task-result-trace context ty (task-traces-merge (TaskTrace required (task-evidences-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
+  task-result-trace context ty (task-traces-merge (TaskTrace required (concat-map task-evidence-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
 #[diverges]
 task-type-holds-mut: UType -> Bool
 task-type-holds-mut ty = let base = task-base ty in case mutable-borrow base of
@@ -681,8 +677,6 @@ uquals-hold-mut qs = case qs of UQEnd -> False; UQCons name ty rest -> task-type
 #[diverges]
 uquals-hold-memo: UQuals -> Bool
 uquals-hold-memo qs = case qs of UQEnd -> False; UQCons name ty rest -> task-type-holds-memo ty || uquals-hold-memo rest
-task-types-hold-mut: List UType -> Bool
-task-types-hold-mut types = any task-type-holds-mut types
 task-free-holds-mut: List (Nat, UType) -> Bool
 task-free-holds-mut free = any (\(id, ty) -> task-type-holds-mut ty) free
 #[diverges]
@@ -704,8 +698,6 @@ task-type-holds-memo ty = let base = task-base ty in case lazy-parts base of
     other -> False)
 task-free-holds-memo: List (Nat, UType) -> Bool
 task-free-holds-memo free = any (\(id, ty) -> task-type-holds-memo ty) free
-task-evidence-holds-memo: List UType -> Bool
-task-evidence-holds-memo types = any task-type-holds-memo types
 -- | Check the instantiated fields before moving a constructor into a task.
 -- Borrowed fields can refer outside the task. An opaque imported datatype
 -- without field evidence cannot establish transfer safety from its handle alone.
@@ -721,9 +713,9 @@ task-callable context env scopes spawning site callback = case callback of
     let inside = task-trace context (task-pattern-env p [] False (transfer-parameter ty) env) scopes True body in
     let captured-evidence = task-free-evidence [] body in
     let capture-error = (if not spawning then None else
-      if task-free-holds-memo free || task-evidence-holds-memo captured-evidence then
+      if task-free-holds-memo free || any task-type-holds-memo captured-evidence then
         Some (sp, "a thread-shared memo cell cannot cross a task boundary")
-      else if task-free-holds-mut free || task-types-hold-mut captured-evidence then Some (sp, "an exclusive `Mut` borrow cannot cross a task boundary")
+      else if task-free-holds-mut free || any task-type-holds-mut captured-evidence then Some (sp, "an exclusive `Mut` borrow cannot cross a task boundary")
       else None) in
     let allow-many = case ty of UUsageArrow UsageMany _ -> True; other -> False in
     let task-failure = first-task-error (task-pattern-use-error-with allow-many p body) (first-task-error (inside.trace-error) capture-error) in
@@ -741,16 +733,14 @@ knot-region-name region = case region of
       first : rest -> if char-code first == 35 then Some (pack rest) else None
       [] -> None)
   other -> None
-first-knot-name: List UType -> Option String
-first-knot-name regions = find-map knot-region-name regions
 knot-escape: Span -> List UType -> Option (Span, String)
-knot-escape sp regions = case first-knot-name regions of
+knot-escape sp regions = case find-map knot-region-name regions of
   Some name -> Some (sp, "region escape: a value retains recursive binding `" <> name <> "`")
   None -> None
 remove-knot-regions: List UType -> List UType
 remove-knot-regions regions = filter (\region -> is-none (knot-region-name region)) regions
 knot-local-regions: TypingContext -> UType -> List UType -> List UType
-knot-local-regions context ty regions = case first-knot-name regions of
+knot-local-regions context ty regions = case find-map knot-region-name regions of
   Some name -> if task-region-free-type context [] 64 ty then remove-knot-regions regions else regions
   None -> regions
 
@@ -830,7 +820,7 @@ task-trace context env scopes consuming term =
       let allow-many = case ty of UUsageArrow UsageMany _ -> True; other -> False in
       let task-failure = first-task-error (task-pattern-use-error-with allow-many p body) (first-task-error escape (inside.trace-error)) in
       let failure = first-task-error (pattern-usage-error context sp ty p body) task-failure in
-      TaskTrace failure (task-free-regions env free <> task-active-regions scopes (task-capture-types (task-free-evidence [] body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] body))
+      TaskTrace failure (task-free-regions env free <> task-active-regions scopes (concat-map task-regions (task-free-evidence [] body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] body))
     CLet sp ty id name sc rhs body -> let value = task-trace context env scopes True rhs in
       let result = task-trace context ((TaskLocal id (scheme-body sc) (value.trace-regions) (value.trace-shared) (transferred-alias env rhs)) : env) scopes consuming body in
       let failure = first-task-error (task-bound-error sp id (scheme-body sc) body) (first-task-error (value.trace-error) (result.trace-error)) in
@@ -839,7 +829,7 @@ task-trace context env scopes consuming term =
       let functions = recursive-functions members in
       let free = task-free-children (recursive-function-ids members) functions in
       let evidence = task-free-evidence-list [] functions in
-      let regions = task-free-regions env free <> task-active-regions scopes (task-capture-types evidence) in
+      let regions = task-free-regions env free <> task-active-regions scopes (concat-map task-regions evidence) in
       let shareable = task-free-sharing context free && task-types-property context True [] 64 evidence in
       let bound = task-recursive-locals members regions shareable env in
       let values = task-trace-list context bound scopes False functions in
@@ -849,7 +839,7 @@ task-trace context env scopes consuming term =
       let ids = recursive-function-ids members in
       let values = recursive-functions members in
       let free = task-free-children ids values in
-      let outer = task-free-regions env free <> task-active-regions scopes (task-capture-types (task-free-evidence-list [] values)) in
+      let outer = task-free-regions env free <> task-active-regions scopes (concat-map task-regions (task-free-evidence-list [] values)) in
       let slots = recursive-box-slots members in
       let bound = task-knot-locals members region slots (knot-taints members slots) outer env in
       let active = region : scopes in
@@ -871,7 +861,7 @@ task-trace context env scopes consuming term =
       TaskTrace (first-task-error (input.trace-error) (result.trace-error)) (result.trace-regions) (result.trace-shared)
     CUse sp ty name role actuals -> task-global-trace context env scopes sp ty term []
     CQualifiedUse sp ty name role actuals evidence -> task-global-trace context env scopes sp ty term evidence
-    CMethod sp ty name owner slot actuals evidence -> task-result-trace context ty (task-traces-merge (TaskTrace None (task-evidences-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
+    CMethod sp ty name owner slot actuals evidence -> task-result-trace context ty (task-traces-merge (TaskTrace None (concat-map task-evidence-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
     CWith sp ty given value body -> let supplied = task-trace context env scopes False value in
       let result = task-trace (with-copy-givens context [given]) env scopes consuming body in
       let failure = first-task-error (supplied.trace-error) (first-task-error (knot-escape sp (supplied.trace-regions)) (result.trace-error)) in
@@ -887,7 +877,7 @@ task-recursive-locals members regions shareable env = case members of
 task-spawn-trace: TypingContext -> List TaskLocal -> List UType -> Span -> CoreTerm -> CoreTerm -> TaskTrace
 task-spawn-trace context env scopes sp token callback = let scope-value = task-trace context env scopes False token in
   let inside = task-callable context env scopes True sp callback in
-  let regions = (case callback of CLambda at ft p body -> task-free-regions env (task-free (task-pattern-ids p) body) <> task-capture-types (task-free-evidence [] body); other -> (task-trace context env scopes False callback).trace-regions) in
+  let regions = (case callback of CLambda at ft p body -> task-free-regions env (task-free (task-pattern-ids p) body) <> concat-map task-regions (task-free-evidence [] body); other -> (task-trace context env scopes False callback).trace-regions) in
   let lifetime = case scope-parameters (core-type token) of Some (owner, destination) -> task-capture-regions scopes owner destination regions; None -> False in
   let escape = require-task lifetime sp "region escape: a task capture does not outlive the destination scope" in
   let crossing = first-task-error (knot-escape sp regions) escape in

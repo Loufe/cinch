@@ -69,9 +69,7 @@ sg-compose g1 g2 = case (g1, g2) of
     else None
 
 sg-has-strict-diag: List SGEdge -> Bool
-sg-has-strict-diag edges = case edges of
-  [] -> False
-  (SGEdge i j s) : rest -> (i == j && s) || sg-has-strict-diag rest
+sg-has-strict-diag edges = any (\(SGEdge i j s) -> i == j && s) edges
 
 data SctResult
   | SctOk: SctResult
@@ -126,12 +124,9 @@ data SctState
 sct-arities-valid: List Nat -> Bool
 sct-arities-valid arities = all (\a -> a <= 32) arities
 
-sct-nth-arity: Nat -> List Nat -> Option Nat
-sct-nth-arity idx arities = nth idx arities
-
 sct-graph-fits: List Nat -> SizeGraph -> Bool
 sct-graph-fits arities g = case g of
-  SizeGraph c k sa da _ -> case (sct-nth-arity c arities, sct-nth-arity k arities) of
+  SizeGraph c k sa da _ -> case (nth c arities, nth k arities) of
     (Some ea, Some eb) -> ea == sa && eb == da
     other -> False
 
@@ -198,9 +193,6 @@ sct-verify arities calls = case sct-verify-witness arities calls of
 sct-nth-name: Nat -> List String -> String
 sct-nth-name idx names = from-option "function" (nth idx names)
 
-sct-join-sep: String -> List String -> String
-sct-join-sep sep items = string-join items sep
-
 sct-targets-for: Nat -> List SGEdge -> List String
 sct-targets-for src edges = filter-map (\e -> case e of SGEdge s d st -> if s == src then Some ("param#" <> nat-to-string d <> (if st then " (<)" else " (<=)")) else None) edges
 
@@ -210,7 +202,7 @@ sct-describe-params col arity edges =
   if col >= arity then []
   else
     let targets = sct-targets-for col edges in
-    let desc = case targets of [] -> "param#" <> nat-to-string col <> " -> unbounded"; _ : _ -> "param#" <> nat-to-string col <> " -> " <> sct-join-sep "/" targets in
+    let desc = case targets of [] -> "param#" <> nat-to-string col <> " -> unbounded"; _ : _ -> "param#" <> nat-to-string col <> " -> " <> string-join targets "/" in
     desc : sct-describe-params (col + 1) arity edges
 
 sct-describe-failure: List String -> SctResult -> String
@@ -224,16 +216,14 @@ sct-describe-failure names res = case res of
       let mappings = sct-describe-params 0 sa edges in
       case mappings of
         [] -> "idempotent call cycle on `" <> fn-name <> "` has no parameters to decrease"
-        _ : _ -> "idempotent call cycle on `" <> fn-name <> "` has no strictly decreasing parameter (" <> sct-join-sep ", " mappings <> ")"
+        _ : _ -> "idempotent call cycle on `" <> fn-name <> "` has no strictly decreasing parameter (" <> string-join mappings ", " <> ")"
 
 -- Core proof subcomponent origin, constructor reconstruction, and SCC helpers.
 data CoreCtorOrigin
   | CoreCtorOrigin: String -> List Nat -> List (Nat, Bool) -> CoreCtorOrigin
 
 strictify-origins: List (Nat, Bool) -> List (Nat, Bool)
-strictify-origins xs = case xs of
-  [] -> []
-  (col, _) : rest -> (col, True) : strictify-origins rest
+strictify-origins xs = map (\(col, _) -> (col, True)) xs
 
 core-proof-lookup-origin: Nat -> List (Nat, List (Nat, Bool)) -> List (Nat, Bool)
 core-proof-lookup-origin id origins = from-option [] (lookup id origins)
@@ -390,13 +380,10 @@ core-proof-index-scc definitions names idx entries arities = case names of
         None -> None
         Some (es, ars, defs) -> Some (es, ars, def : defs)
 
-core-proof-lookup-callee: List (String, (Nat, Nat)) -> String -> Option (Nat, Nat)
-core-proof-lookup-callee entries name = lookup name entries
-
 core-proof-collect-group: (CoreDefinition -> (String -> Option (Nat, Nat)) -> Nat -> Option (List SizeGraph)) -> List (String, (Nat, Nat)) -> (String -> Option (Nat, Nat)) -> List CoreDefinition -> Option (List SizeGraph)
 core-proof-collect-group collect-def entries callees defs = case defs of
   [] -> Some []
-  first : rest -> case core-proof-lookup-callee entries (first.name) of
+  first : rest -> case lookup (first.name) entries of
     None -> None
     Some (self-idx, _) -> case collect-def first callees self-idx of
       None -> None
@@ -412,13 +399,13 @@ core-proof-verify-scc collect-def definitions forward members = case members of
     (case core-proof-index-scc definitions [single] 0 [] [] of
       None -> False
       Some (entries, arities, defs) ->
-        case core-proof-collect-group collect-def entries (\n -> if has-self then core-proof-lookup-callee entries n else None) defs of
+        case core-proof-collect-group collect-def entries (\n -> if has-self then lookup n entries else None) defs of
           None -> False
           Some graphs -> not has-self || sct-verify arities graphs)
   many -> case core-proof-index-scc definitions many 0 [] [] of
     None -> False
     Some (entries, arities, defs) ->
-      case core-proof-collect-group collect-def entries (\n -> core-proof-lookup-callee entries n) defs of
+      case core-proof-collect-group collect-def entries (\n -> lookup n entries) defs of
         None -> False
         Some graphs -> sct-verify arities graphs
 

@@ -3,7 +3,7 @@ import algebra/semigroup
 import cinch/document
 import data/bool
 import data/int
-import data/list (any, find, find-index, lookup, map, reverse)
+import data/list (any, elem, find, find-index, lookup, map, reverse)
 import category/traversable (traverse)
 import data/machine
 import data/nat (saturating-sub)
@@ -14,7 +14,7 @@ import text/scan (string-contains, string-split-on, string-starts-with, string-e
 import cinch/prim-verify/types (LlvmEnv, MkLlvmEnv, MkSemPair, MkSemVal, MkSemVec, NBvBin, NBvCast, NBvConcat, NBvExtract, NBvTri)
 import cinch/prim-verify/types (NBvUn, NEqBool, NFpBin, NFpCast, NFpCmp, NFpUn, NXor, SBool, SBv, SFp, SVec, SemGraph, SemType, SemVal)
 import cinch/prim-verify/types (env-lookup, g-and, g-bool, g-bv, g-bv-bin, g-bv-cast, g-bv-cmp, g-bv-concat, g-bv-extract, g-bv-mask)
-import cinch/prim-verify/types (g-bv-pair, g-bv-smin, g-intern, g-ite, g-or, has-str, ir-words, join-str, nat-u64, parse-llvm-type)
+import cinch/prim-verify/types (g-bv-pair, g-bv-smin, g-intern, g-ite, g-or, ir-words, join-str, nat-u64, parse-llvm-type)
 import cinch/prim-verify/types (parse-nat-str, resolve-operand, sem-type-width, strip-ir-comment, strip-ir-flags, sv-poison)
 import cinch/prim-verify/types (sv-type, sv-val)
 
@@ -113,25 +113,25 @@ lower-binop lhs op args env =
                       let (base-p, g3) = g-or (sv-poison va) (sv-poison vb) g2 in
                       (case ty of
                         SBv w ->
-                          if has-str op ["add", "sub", "mul"] then
+                          if elem op ["add", "sub", "mul"] then
                             let (res, g4) = g-bv-bin op w (sv-val va) (sv-val vb) g3 in
                             let (ov-p, g5) = arith-overflow-poison op w nsw nuw (sv-val va) (sv-val vb) res g4 in
                             let (p, g6) = g-or base-p ov-p g5 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p ty) binds) ub g6 ret)
-                          else if has-str op ["and", "or", "xor"] then
+                          else if elem op ["and", "or", "xor"] then
                             let (res, g4) = g-bv-bin op w (sv-val va) (sv-val vb) g3 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub g4 ret)
-                          else if has-str op ["shl", "lshr", "ashr"] then
+                          else if elem op ["shl", "lshr", "ashr"] then
                             let (res, p, g4) = shift-result op w nsw nuw exact (sv-val va) (sv-val vb) base-p g3 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res p ty) binds) ub g4 ret)
-                          else if has-str op ["udiv", "urem"] then
+                          else if elem op ["udiv", "urem"] then
                             let (zero, g4) = g-bv w 0 g3 in
                             let (div0, g5) = g-bv-cmp "eq" w (sv-val vb) zero g4 in
                             let (ub1, g6) = g-or ub div0 g5 in
                             let (ub2, g7) = g-or ub1 (sv-poison vb) g6 in
                             let (res, g8) = g-bv-bin op w (sv-val va) (sv-val vb) g7 in
                             Ok (MkLlvmEnv (Cons (lhs, MkSemVal res base-p ty) binds) ub2 g8 ret)
-                          else if has-str op ["sdiv", "srem"] then
+                          else if elem op ["sdiv", "srem"] then
                             let (zero, g4) = g-bv w 0 g3 in
                             let (div0, g5) = g-bv-cmp "eq" w (sv-val vb) zero g4 in
                             let (smin, g6) = g-bv-smin w g5 in
@@ -174,19 +174,19 @@ lower-vec-binop-lanes op ew nsw nuw exact la lb g = case (la, lb) of
   (Nil, Nil) -> Ok (Nil, g)
   (Cons (va, pa) ra, Cons (vb, pb) rb) ->
     let (base-p, g1) = g-or pa pb g in
-    if has-str op ["add", "sub", "mul"] then
+    if elem op ["add", "sub", "mul"] then
       let (res, g2) = g-bv-bin op ew va vb g1 in
       let (ov-p, g3) = arith-overflow-poison op ew nsw nuw va vb res g2 in
       let (p, g4) = g-or base-p ov-p g3 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g4 of
         Err e -> Err e
         Ok (rest, g5) -> Ok (Cons (res, p) rest, g5))
-    else if has-str op ["and", "or", "xor"] then
+    else if elem op ["and", "or", "xor"] then
       let (res, g2) = g-bv-bin op ew va vb g1 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g2 of
         Err e -> Err e
         Ok (rest, g3) -> Ok (Cons (res, base-p) rest, g3))
-    else if has-str op ["shl", "lshr", "ashr"] then
+    else if elem op ["shl", "lshr", "ashr"] then
       let (res, p, g2) = shift-result op ew nsw nuw exact va vb base-p g1 in
       (case lower-vec-binop-lanes op ew nsw nuw exact ra rb g2 of
         Err e -> Err e
@@ -677,9 +677,9 @@ lower-ir-line ws env = case ws of
     else if second == "=" then
       (case rest of
         Cons op op-args ->
-          if has-str op ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "frem"] then
+          if elem op ["add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub", "fmul", "fdiv", "frem"] then
             lower-binop head op op-args env
-          else if has-str op ["zext", "sext", "trunc", "bitcast", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp"] then
+          else if elem op ["zext", "sext", "trunc", "bitcast", "fptrunc", "fpext", "fptoui", "fptosi", "uitofp", "sitofp"] then
             lower-cast head op op-args env
           else if op == "icmp" then
             lower-icmp head op-args env
@@ -954,12 +954,10 @@ parse-asm-ret-type rhs =
         other -> None)
     Nil -> None
 
-split-comma-stripped: String -> List String
-split-comma-stripped s = map string-strip (string-split-on "," s)
 
 is-arm-crc-operands: Nat -> String -> String -> Bool
 is-arm-crc-operands dbits cons ops-str =
-  case split-comma-stripped ops-str of
+  case map string-strip (string-split-on "," ops-str) of
     Cons o0 (Cons o1 (Cons o2 Nil)) ->
       let d-ok = o0 == "$0" || o0 == "${0:w}" in
       let a-ok = o1 == "$1" || o1 == "${1:w}" || (cons == "=r,0,r" && (o1 == "$0" || o1 == "${0:w}")) in
@@ -1134,7 +1132,7 @@ is-cfg-line line =
   if string-length t == 0 then False
   else if string-ends-with ":" t then True
   else case ir-words t of
-    Cons w rest -> w == "br" || has-str "phi" rest
+    Cons w rest -> w == "br" || elem "phi" rest
     Nil -> False
 
 has-cfg-lines: List String -> Bool

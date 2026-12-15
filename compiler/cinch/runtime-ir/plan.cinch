@@ -29,7 +29,7 @@ import data/list (is-empty)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
 import data/string (string-compare, string-byte-length, string-utf8-first, string-to-bytes, string-slice, StringBuilder, sb-with-capacity, sb-len, sb-push-str, sb-push-ascii, sb-push-i64, sb-push-line, sb-push-line-strs, sb-push-builder, sb-finish, string-join)
-import data/list (foldl, elem, lookup, map, find, drop, take, any)
+import data/list (foldl, elem, lookup, map, find, drop, take, any, all)
 import data/option (is-some)
 import data/bytes (bytes-len, bytes-get)
 import prim/machine (ge-i64, lt-i64, wrapping-add-i64)
@@ -332,9 +332,7 @@ raw-integer ty = named ty "I8" || named ty "I16" || named ty "I32" || named ty "
 writer-program: Writer -> ProgramInfo
 writer-program w = case w.context of RuntimeContext info bounds rigids queue inlining -> info
 is-type-family-name: String -> List TypeFamilyRuleSet -> Bool
-is-type-family-name name families = case families of
-  [] -> False
-  fs : rest -> name == fs.identity || is-type-family-name name rest
+is-type-family-name name families = any (\fs -> name == (fs: TypeFamilyRuleSet).identity) families
 foreign-pointer-types: ProgramInfo -> List UType
 foreign-pointer-types info = case info of
   ProgramInfo datas descriptions instances (BindingIndex callable (ForeignBindings names symbols pointers isa-masks) hints definitions borrows) versions provider exposed effects tail-groups reclaim wasm32 families promoted source-request -> pointers
@@ -380,9 +378,7 @@ decision-word-type ty = case base ty of
 foreign-type-equal: UType -> UType -> Bool
 foreign-type-equal first second = valid-type first && valid-type second && list-null (store-errors (unify (Span 0 0 1 1) first second (empty-store "foreign ABI type")))
 opaque-foreign-word: UType -> List UType -> Bool
-opaque-foreign-word ty pointers = case pointers of
-  [] -> False
-  first : rest -> foreign-type-equal ty first || opaque-foreign-word ty rest
+opaque-foreign-word ty pointers = any (foreign-type-equal ty) pointers
 checked-string-word: String -> ProgramInfo -> Bool
 checked-string-word name info = case info.object of
   Some provider -> case object-string-layout name provider of Some descriptor -> True; None -> False
@@ -964,9 +960,8 @@ term-uses-ev term = case term of
   CUse sp ty name role actuals -> role == "operation"
   other -> terms-use-ev (term-children term)
 clauses-use-ev: List CoreClause -> Bool
-clauses-use-ev clauses = case clauses of
-  [] -> False
-  (CoreClause sp pats body) : rest -> term-uses-ev body || clauses-use-ev rest
+clauses-use-ev clauses = any (\clause -> case clause of
+    CoreClause sp pats body -> term-uses-ev body) clauses
 definition-uses-ev: CoreDefinition -> Bool
 definition-uses-ev d = clauses-use-ev (d.clauses)
 is-operation-head: CoreTerm -> Bool
@@ -1019,12 +1014,10 @@ term-can-yield term = case term of
   other -> False
 
 ev-in-ev-function: List Local -> Bool
-ev-in-ev-function locals = case locals of
-  [] -> False
-  first : rest -> case first of
+ev-in-ev-function locals = any (\local -> case local of
     EvFunction ret-llvm roots -> True
     EvScope label -> True
-    other -> ev-in-ev-function rest
+    other -> False) locals
 
 definition-parameters: CoreDefinition -> List CorePattern
 definition-parameters d = runtime-prefix (definition-all-parameters d)
@@ -1053,10 +1046,8 @@ definition-context d classes w = case class-bindings (scheme-params (d.scheme)) 
     Some rigids -> Some (RuntimeContext (writer-program w) bounds rigids empty-queue NoInline)
 array-symbol: String -> List Nat -> String
 array-symbol name classes = specialized-name name classes
-field-named: String -> List CoreDictionaryField -> Option CoreDictionaryField
-field-named name fields = find (\first -> name == first.field-definition.name) fields
 field-owner: String -> List CoreInstance -> Option CoreInstance
-field-owner name instances = find (\first -> is-some (field-named name (first.fields))) instances
+field-owner name instances = find (\first -> is-some (find (\field -> name == (field: CoreDictionaryField).field-definition.name) ((first: CoreInstance).fields))) instances
 drop-givens: Nat -> List CoreGiven -> List CoreGiven
 drop-givens count givens = drop count givens
 remove-given: Nat -> List CoreGiven -> List CoreGiven
@@ -1074,12 +1065,10 @@ given-bindings: List CoreGiven -> Nat -> List Local
 given-bindings givens index = case givens of [] -> []; first : rest -> (GivenLocal (first.symbol) (first.ty) (cat ["%arg", nat-to-string index])) : (given-bindings rest (index + 1))
 given-roots: List CoreGiven -> Nat -> List Local
 given-roots givens index = case givens of [] -> []; first : rest -> (Discard (first.ty) (cat ["%arg", nat-to-string index])) : (given-roots rest (index + 1))
-field-present: Nat -> List CoreDictionaryField -> Bool
-field-present slot fields = any (\first -> first.field-slot == slot) fields
 merge-value-fields: List CoreDictionaryField -> List CoreDictionaryField -> List CoreDictionaryField
 merge-value-fields first second = case first of
   [] -> second
-  field : rest -> if field-present (field.field-slot) second then merge-value-fields rest second else field : (merge-value-fields rest second)
+  field : rest -> if any (\other -> (other: CoreDictionaryField).field-slot == field.field-slot) second then merge-value-fields rest second else field : (merge-value-fields rest second)
 method-seen: String -> List String -> Bool
 method-seen name names = elem name names
 #[diverges]
@@ -1399,19 +1388,17 @@ ww-check-product scoped cname cfields =
         Some dd | k >= 1 && k <= 3 && list-is-singleton (core-data-constructors dd) && list-length (core-constructor-fields ctor) == k ->
           let uniform = (case core-data-layout dd of UniformData -> True; other -> False) in
           let ftys = map (\entry -> case entry of (_, fty, _) -> fty) flat in
-          if uniform && not (wide-types (scoped.context) ftys) then
+          if uniform && not (any (wide-type (scoped.context)) ftys) then
             Some (flat, value-llvms (scoped.context) ftys)
           else None
         other -> None)
     other -> None
 
-wide-types: RuntimeContext -> List UType -> Bool
-wide-types ctx tys = any (wide-type ctx) tys
 
 ww-peel-cases: Writer -> List (Nat, CorePattern) -> CoreTerm -> (List (Nat, String, List (Option Nat, UType, Nat), List String), CoreTerm)
 ww-peel-cases scoped var-pats body = case body of
   CCase csp cty (CLocal lsp lty sid sname []) (CAlternative asp (CPConstructor psp pty cname cact csc cfields) arm-body (CAlternativesEnd esp)) ->
-    if has-var-pat sid var-pats && not (term-uses-id sid arm-body) then
+    if any (\(id, _) -> id == sid) var-pats && not (term-uses-id sid arm-body) then
       (case ww-check-product scoped cname cfields of
         Some (flat, llvms) ->
           let (more, inner) = ww-peel-cases scoped (drop-var-pat sid var-pats) arm-body in
@@ -1420,8 +1407,6 @@ ww-peel-cases scoped var-pats body = case body of
     else ([], body)
   other -> ([], body)
 
-has-var-pat: Nat -> List (Nat, CorePattern) -> Bool
-has-var-pat needle ps = any (\(id, _) -> id == needle) ps
 
 drop-var-pat: Nat -> List (Nat, CorePattern) -> List (Nat, CorePattern)
 drop-var-pat needle ps = case ps of
@@ -1509,9 +1494,9 @@ word-aliases-unused word locals terms = case locals of
   (Borrowed id ty w) : rest -> (w /= word || not (term-local-use-any id terms)) && word-aliases-unused word rest terms
   other : rest -> word-aliases-unused word rest terms
 bool-at: Nat -> List Bool -> Bool
-bool-at wanted-idx flags = case flags of
+bool-at wanted-idx flags = case drop wanted-idx flags of
+  first : rest -> first
   [] -> False
-  first : rest -> if wanted-idx == 0 then first else bool-at (wanted-idx - 1) rest
 
 other-aliases-unused: String -> Nat -> List Local -> List CoreTerm -> Bool
 other-aliases-unused word self-id locals terms = case locals of

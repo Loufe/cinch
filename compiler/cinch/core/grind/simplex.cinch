@@ -21,7 +21,7 @@ import data/machine (wrapping-i64-to-u64, max-bound-u64)
 import data/int (int-div, int-rem)
 import data/string (string-compare, string-to-bytes)
 import prim/machine (lt-i64)
-import data/list (all, any, filter, map)
+import data/list (all, any, elem, filter, filter-map, map)
 import text/scan (string-starts-with, string-ends-with, string-contains, string-drop, string-take, string-strip, string-split-on, string-words)
 import algebra/semigroup
 import cinch/structural hiding (SAtom)
@@ -181,15 +181,10 @@ patterns-subsume ps1 ps2 = case (ps1, ps2) of
   other -> None
 
 keep-covering-clauses: List PriorClause -> List PriorClause
-keep-covering-clauses earlier = case earlier of
-  [] -> []
-  (PriorCovering ps) : rest -> (PriorCovering ps) : (keep-covering-clauses rest)
-  (PriorGuarded _ _ _) : rest -> keep-covering-clauses rest
+keep-covering-clauses earlier = filter (\clause -> case clause of PriorCovering ps -> True; other -> False) earlier
 
 refutable-equation-proofs: List CorePattern -> Bool
-refutable-equation-proofs patterns = case patterns of
-  [] -> False
-  first : rest -> case-pattern-may-prove first False || refutable-equation-proofs rest
+refutable-equation-proofs patterns = any (\first -> case-pattern-may-prove first False) patterns
 single-refutable-column: List CorePattern -> List CorePattern -> Option (CorePattern, CorePattern) -> Option (CorePattern, CorePattern)
 single-refutable-column before current found = case before of
   [] -> case current of [] -> found; other -> None
@@ -286,9 +281,7 @@ simp-body-function-name binding = case export-global (binding-name binding) of
   Err _ -> body-call-key binding
 
 simp-props-to-sprops: List Proposition -> List SProp
-simp-props-to-sprops ps = case ps of
-  [] -> []
-  first : rest -> (sprop-from-prop first) : (simp-props-to-sprops rest)
+simp-props-to-sprops ps = map sprop-from-prop ps
 
 simp-collect-type-sorts: List (Nat, UType) -> List String -> List String -> (List String, List String)
 simp-collect-type-sorts types nats ints = case types of
@@ -341,23 +334,15 @@ sprop-mentions-svar v sp = case sp of
   SOr a b -> sprop-mentions-svar v a || sprop-mentions-svar v b
 
 sprops-mention-svar: String -> List SProp -> Bool
-sprops-mention-svar v ps = case ps of
-  [] -> False
-  p : rest -> sprop-mentions-svar v p || sprops-mention-svar v rest
+sprops-mention-svar v ps = any (\p -> sprop-mentions-svar v p) ps
 
 all-spres-bound-by-term: STerm -> List SProp -> List (String, SParamSort) -> Bool
-all-spres-bound-by-term lhs pres params = case params of
-  [] -> True
-  (p, _) : rest ->
-    (not (sprops-mention-svar p pres) || sterm-mentions-var p lhs)
-      && all-spres-bound-by-term lhs pres rest
+all-spres-bound-by-term lhs pres params =
+  all (\(p, _) -> not (sprops-mention-svar p pres) || sterm-mentions-var p lhs) params
 
 all-spres-bound-by-prop: SProp -> List SProp -> List (String, SParamSort) -> Bool
-all-spres-bound-by-prop body pres params = case params of
-  [] -> True
-  (p, _) : rest ->
-    (not (sprops-mention-svar p pres) || sprop-mentions-svar p body)
-      && all-spres-bound-by-prop body pres rest
+all-spres-bound-by-prop body pres params =
+  all (\(p, _) -> not (sprops-mention-svar p pres) || sprop-mentions-svar p body) params
 
 #[decreases(bytes-len bs - idx)]
 parse-nat-bytes: Bytes -> Nat -> Nat -> Option Nat
@@ -413,16 +398,10 @@ parse-lemma-item-specs parts = case parts of
       Some more -> Some (item : more)
 
 sprop-hyps-to-props: List SProp -> List Proposition
-sprop-hyps-to-props hs = case hs of
-  [] -> []
-  first : rest -> case sprop-to-prop first of
-    Some p -> p : (sprop-hyps-to-props rest)
-    None -> sprop-hyps-to-props rest
+sprop-hyps-to-props hs = filter-map sprop-to-prop hs
 
 sprop-in-list: SProp -> List SProp -> Bool
-sprop-in-list wanted xs = case xs of
-  [] -> False
-  first : rest -> sprop-equal wanted first || sprop-in-list wanted rest
+sprop-in-list wanted xs = any (sprop-equal wanted) xs
 
 apply-rw-rules-seq: SSorts -> List (String, SLemma) -> SProp -> Result String SProp
 apply-rw-rules-seq sorts rules cur = case rules of
@@ -446,9 +425,7 @@ apply-rw-to-goals sorts rules is-last goals = case goals of
       else Ok ((ng, hyps, None) : rest)
 
 strip-lemma-names: List (String, SLemma) -> List SLemma
-strip-lemma-names xs = case xs of
-  [] -> []
-  (_, l) : rest -> l : (strip-lemma-names rest)
+strip-lemma-names xs = map (\(_, l) -> l) xs
 
 apply-simp-to-goals: (String -> List STerm -> Option STerm) -> List SLemma -> SSorts -> Bool -> List (SProp, List SProp, Option UType) -> List (SProp, List SProp, Option UType)
 apply-simp-to-goals unfold lemmas sorts is-last goals = case goals of
@@ -615,21 +592,13 @@ parse-int-digits bs i acc =
   else Some acc
 
 hyp-has-false: List UType -> Bool
-hyp-has-false hs = case hs of
-  [] -> False
-  UPropLit False : _ -> True
-  _ : rest -> hyp-has-false rest
+hyp-has-false hs = any (\h -> case h of UPropLit False -> True; other -> False) hs
 
 hyp-has-contradiction: List UType -> List UType -> Bool
-hyp-has-contradiction hs all-hs = case hs of
-  [] -> False
-  (UPropNot p) : rest -> has-utype-text (type-text p) all-hs || hyp-has-contradiction rest all-hs
-  _ : rest -> hyp-has-contradiction rest all-hs
+hyp-has-contradiction hs all-hs = any (\h -> case h of UPropNot p -> has-utype-text (type-text p) all-hs; other -> False) hs
 
 has-utype-text: String -> List UType -> Bool
-has-utype-text needle hs = case hs of
-  [] -> False
-  h : rest -> (type-text h == needle) || has-utype-text needle rest
+has-utype-text needle hs = any (\h -> type-text h == needle) hs
 
 subst-eq-hyps: List UType -> UType -> UType
 subst-eq-hyps hs goal = case hs of
@@ -656,9 +625,7 @@ any-eq-hyp-nonneg hs all-hs diff nat-keys = case hs of
   _ : rest -> any-eq-hyp-nonneg rest all-hs diff nat-keys
 
 map-ring-norm-list: List UType -> List UType
-map-ring-norm-list hs = case hs of
-  [] -> []
-  h : rest -> ring-normalize-prop h : map-ring-norm-list rest
+map-ring-norm-list hs = map ring-normalize-prop hs
 
 collect-index-terms: UType -> IndexTerm -> List UType
 collect-index-terms c idx =
@@ -701,13 +668,9 @@ dedup-grind-terms xs seen limit =
     [] -> []
     x : rest ->
       let k = type-text x in
-      if string-in-list k seen then dedup-grind-terms rest seen limit
+      if elem k seen then dedup-grind-terms rest seen limit
       else x : dedup-grind-terms rest (k : seen) (limit - 1)
 
-string-in-list: String -> List String -> Bool
-string-in-list s xs = case xs of
-  [] -> False
-  x : rest -> (x == s) || string-in-list s rest
 
 fold-index-arith: IndexTerm -> IndexTerm
 fold-index-arith idx = case idx of
@@ -1239,9 +1202,7 @@ core-proof-spine term arguments = case term of
   other -> (term, arguments)
 
 core-llvm-token-chars: List Char -> List Char
-core-llvm-token-chars chars = case chars of
-  [] -> []
-  c : rest -> (if c == ',' || c == '(' || c == ')' || c == '=' then ' ' else c) : core-llvm-token-chars rest
+core-llvm-token-chars chars = map (\c -> if c == ',' || c == '(' || c == ')' || c == '=' then ' ' else c) chars
 core-llvm-lines: List String -> List (List String)
 core-llvm-lines lines = case lines of
   [] -> []
@@ -1548,7 +1509,7 @@ core-bytes-canonical-read gamma facts ops source index original equalities = cas
     let best = case candidate of Some reading -> if lt-i64 (string-compare (core-bytes-read-key reading) (core-bytes-read-key original)) 0 then reading else original; None -> original in
     core-bytes-canonical-read gamma facts ops source index best rest
 map-patterns-types: (UType -> UType) -> List CorePattern -> List CorePattern
-map-patterns-types transform patterns = case patterns of [] -> []; first : rest -> map-pattern-types transform first : map-patterns-types transform rest
+map-patterns-types transform patterns = map (map-pattern-types transform) patterns
 
 -- Static provenance for an actual runtime node. This is not a reachability,
 -- allocation, permission, or lease certificate. The memory evaluator must
