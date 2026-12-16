@@ -14608,6 +14608,8 @@ impl CoreEmitter<'_, '_> {
                 if let Core::Prim(PrimOp::Value(op)) = &**f {
                     return match op {
                         crate::core::ValOp::StackAlloc { .. }
+                        | crate::core::ValOp::StackBorrowMut
+                        | crate::core::ValOp::ValBorrowPtr { .. }
                         | crate::core::ValOp::PlaceGep { .. }
                         | crate::core::ValOp::PlaceIndex { .. }
                         | crate::core::ValOp::RefAsPtr
@@ -15271,6 +15273,8 @@ impl CoreEmitter<'_, '_> {
         use crate::core::{ValOp, ValueLayoutKind};
         match op {
             ValOp::StackAlloc { .. }
+            | ValOp::StackBorrowMut
+            | ValOp::ValBorrowPtr { .. }
             | ValOp::PlaceGep { .. }
             | ValOp::PlaceIndex { .. }
             | ValOp::RefAsPtr
@@ -15282,6 +15286,19 @@ impl CoreEmitter<'_, '_> {
                 let w = Cross::PTR.widen(self.b, &p);
                 self.ptr_vals.insert(w.clone(), p);
                 Ok(w)
+            }
+            ValOp::RawCellBorrowMut => {
+                let p = self.b.reg();
+                self.b.line(&format!("{p} = call ptr @cinch_alloc_ctor_8(i64 0)"));
+                let init_w = self.emit_expr(&args[0])?;
+                self.b.line(&format!("store i64 {init_w}, ptr {p}, align 8"));
+                let w = Cross::PTR.widen(self.b, &p);
+                self.ptr_vals.insert(w.clone(), p);
+                Ok(w)
+            }
+            ValOp::Touch => {
+                let _ = self.emit_expr(&args[0])?;
+                Ok("0".to_string())
             }
             ValOp::Proj { layout, field_layout, offset } => {
                 let fl = self.reg.value_layouts[field_layout as usize].clone();
@@ -15366,6 +15383,9 @@ impl CoreEmitter<'_, '_> {
                     self.b.line(&format!("{p} = load ptr, ptr {pslot}"));
                     return Ok(p);
                 }
+                if let Some((vbuf, _)) = self.val_slots.get(x).cloned() {
+                    return Ok(vbuf);
+                }
             }
             Core::App(f, args) => {
                 if let Core::Prim(PrimOp::Value(op)) = &**f {
@@ -15405,6 +15425,31 @@ impl CoreEmitter<'_, '_> {
                         }
                         ValOp::RefAsPtr => {
                             return self.emit_as_ptr(&args[0]);
+                        }
+                        ValOp::StackBorrowMut => {
+                            self.has_local_alloca = true;
+                            let raw = self.b.alloca_bytes(16, 8);
+                            self.b.line(&format!("store i64 0, ptr {raw}, align 8"));
+                            let payload = self.b.gep(&raw, 8);
+                            let init_w = self.emit_expr(&args[0])?;
+                            self.b.line(&format!("store i64 {init_w}, ptr {payload}, align 8"));
+                            return Ok(payload);
+                        }
+                        ValOp::ValBorrowPtr { layout, is_mut } => {
+                            if let Core::Var(x) = &args[0] {
+                                if let Some((vbuf, (sz, al))) = self.val_slots.get(x).cloned() {
+                                    if is_mut && vbuf.starts_with("%p") {
+                                        let alloc_sz = val_alloc_size(sz, al);
+                                        let buf = self.b.alloca_bytes(alloc_sz, al.max(8));
+                                        self.has_local_alloca = true;
+                                        emit_val_memcpy(self.b, &buf, &vbuf, sz, 1);
+                                        self.val_slots.insert(*x, (buf.clone(), (sz, al)));
+                                        return Ok(buf);
+                                    }
+                                    return Ok(vbuf);
+                                }
+                            }
+                            return self.emit_val_ptr(&args[0], layout);
                         }
                         ValOp::StaticAddr { id } => {
                             let st = &self.reg.statics[id as usize];

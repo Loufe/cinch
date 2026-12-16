@@ -66,7 +66,7 @@ import cinch/elaboration (source-class-default-clauses, source-class-default-sym
 import cinch/elaboration (source-method-symbol, starts-with-i-dot)
 import cinch/elaboration (zero)
 import cinch/infer/context (TypeContext, byte-length-binding, checked-class-type, context-aliases, context-kind, context-total-observation, ctor-has-type-universe-field, field, filter-quants-not-in-forall, inferred-data-parameters, inferred-forall-parameters, inferred-owner-parameters, literal-type, predicate-base-carrier, proof-context, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, region-names, region-parameters, root-name, runtime-constructors-complete)
-import cinch/infer/type-conv (domains, primitive-kinds, record-storage-name, result-type)
+import cinch/infer/type-conv (desugar-elided-borrows-sig, domains, primitive-kinds, record-storage-name, result-type)
 import cinch/infer/promoted (constructor-scheme, imported-scheme, make-explicit-scheme, make-scheme, parameters, scheme-body-from)
 import cinch/infer/imports (bind-arrow-pattern, context-with-source-class, contract-text, declared-cited-law, duplicate-names, env-inventory, indexed, law-input-type, live-proof-env-after-writes, mapped-local, opened-locals, positive, proof-env-invalidatable, source-method)
 import cinch/infer/singleton (MatrixComplete, MatrixIncomplete, MixedFieldBinders, constructor-pattern, contains-meta, coverage-refusal, defaults, matrix-coverage, mixed-field-error, prepend-proof-facts, wildcard)
@@ -1294,10 +1294,15 @@ class-member-names members = map class-method-name members
 member-annotation: String -> List Decl -> Option TypeExpr
 member-annotation name ds = case ds of [] -> None; (DSig sp member ty) : rest -> if member == name then Some ty else member-annotation name rest; other : rest -> member-annotation name rest
 member-annotation-scheme: List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
-member-annotation-scheme classes kinds inherited ty st = case ty of
-  TForall sp binders body -> case parameters False kinds (quant-locals inherited) (inferred-forall-parameters kinds (quant-locals inherited) (region-parameters (forall-params-of binders) (region-names body)) body) (quant-next inherited) (quant-names inherited) (if quantifiers-ok binders then st else add-error sp "malformed instance method quantifiers" st) of
-    (local, checked) -> scheme-body-from False classes kinds (inherited <> local) body checked
-  other -> scheme-body-from False classes kinds inherited ty st
+member-annotation-scheme classes kinds inherited orig-ty st0 =
+  let (ty, elided, st) = desugar-elided-borrows-sig (quant-names inherited) orig-ty st0 in
+  case ty of
+    TForall sp binders body -> case parameters False kinds (quant-locals inherited) (inferred-forall-parameters kinds (quant-locals inherited) (region-parameters (forall-params-of binders) (region-names body)) body) (quant-next inherited) (quant-names inherited) (if quantifiers-ok binders then st else add-error sp "malformed instance method quantifiers" st) of
+      (local, checked) -> scheme-body-from False classes kinds (inherited <> local) body checked
+    other -> case elided of
+      [] -> scheme-body-from False classes kinds inherited ty st
+      _ -> case parameters False kinds (quant-locals inherited) (inferred-forall-parameters kinds (quant-locals inherited) (region-parameters elided (region-names ty)) ty) (quant-next inherited) (quant-names inherited) st of
+        (local, checked) -> scheme-body-from False classes kinds (inherited <> local) ty checked
 checked-member-annotation: List (String, Kind) -> TypeContext -> Scheme -> Scheme -> Option TypeExpr -> Store -> (Scheme, Store)
 checked-member-annotation classes kinds factory expected annotation st = case annotation of
   None -> (expected, st)

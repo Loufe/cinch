@@ -628,6 +628,14 @@ impl ServeWorker {
         for (k, v) in &config.env {
             cmd.env(k, v);
         }
+        // Prevent `N x N` nested thread-pool oversubscription and `cinch_mark_mt`
+        // atomic marking overhead across parallel `module_build` workers unless
+        // `CINCH_THREADS` was explicitly requested.
+        if std::env::var_os("CINCH_THREADS").is_none()
+            && !config.env.contains_key("CINCH_THREADS")
+        {
+            cmd.env("CINCH_THREADS", "1");
+        }
         let started = Instant::now();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1435,7 +1443,13 @@ fn build_one(
             "-".into(),
             "layer.cpk".into(),
         ]);
-        let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
+        let mut sub_env = config.env.clone();
+        if std::env::var_os("CINCH_THREADS").is_none()
+            && !sub_env.contains_key("CINCH_THREADS")
+        {
+            sub_env.insert("CINCH_THREADS".into(), "1".into());
+        }
+        let (code, log, usage) = capture_measured(&argv, &directory, Some(&sub_env))?;
         if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))

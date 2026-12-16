@@ -3,20 +3,20 @@
 -- classification for Perceus RC and `cinch_mark_mt` elision.
 
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-lookup)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (all, any, elem, foldl, list-length, map)
-import text/lex (Span)
+import text/lex/token (Span)
 import text/scan (string-starts-with)
 import cinch/builtin (array-type-name, cell-type-name)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (CoreConstructor, CoreData, CoreTerm, core-constructor-fields, core-data-constructors, core-data-params, core-type)
 import cinch/type (clocked-later-parts, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound, thunk-parts)
-import cinch/type/subst (borrow-type-parts, refinement-view, same-shape, valid-type)
+import cinch/type/subst (borrow-type-parts, refinement-view)
 import cinch/type/syntax (ArrowUsage, KType, Quant, UApp, UArg, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQual, URefine, URequire, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, type-text)
 import cinch/usage (UsageShape, mult-usage-key, usage-fields-for)
 
 export join-runtime-usage, usage-at-least-as-strict
-export usage-has-type-mults, declared-nominal-mult, structural-type-mult
+export usage-has-type-mults, annotate-usage-restriction-certificate, declared-nominal-mult, structural-type-mult
 export structural-type-is-restricted, structural-type-is-unique-resource, structural-type-is-deep-unique
 export signature-honesty-def-error, signature-honesty-call-error
 
@@ -41,6 +41,11 @@ usage-has-type-mults usage = case hash-map-lookup "#mult" usage of
   Some _ -> True
   None -> False
 
+usage-has-no-nominal-restrict: HashMap String UsageShape -> Bool
+usage-has-no-nominal-restrict usage = case hash-map-lookup "#no-nominal-restrict" usage of
+  Some _ -> True
+  None -> False
+
 declared-nominal-mult: HashMap String UsageShape -> String -> ArrowUsage
 declared-nominal-mult usage name =
   if name == "b.Task" then UsageOne
@@ -49,6 +54,7 @@ declared-nominal-mult usage name =
     Some (UsageShape _ _ [("%aff", [])]) -> UsageAffine
     _ -> UsageMany
 
+#[diverges]
 mult-base-type: UType -> UType
 mult-base-type ty = case refinement-view (strip-via ty) of
   URefine _ _ carrier _ -> mult-base-type carrier
@@ -56,13 +62,11 @@ mult-base-type ty = case refinement-view (strip-via ty) of
   UVia inner _ -> mult-base-type inner
   other -> other
 
+#[diverges]
 mult-type-spine: UType -> List UType -> (UType, List UType)
 mult-type-spine ty args = case mult-base-type ty of
   UApp f x -> mult-type-spine f (x : args)
   other -> (other, args)
-
-mult-seen-type: UType -> List UType -> Bool
-mult-seen-type ty seen = any (\old -> same-shape ty old && valid-type ty) seen
 
 mult-actual-pairs: List Quant -> List UType -> List (Nat, UType)
 mult-actual-pairs qs args = case (qs, args) of
@@ -74,93 +78,204 @@ is-many-handle-head name =
   cell-type-name name
     || name == "b.Io"
     || name == "b.Scope"
-    || elem name ["RawPtr", "Ptr", "Borrowed", "MaybeNull", "Out", "AtomicCell", "SelectCell"]
+    || elem name [
+      "Int", "Nat", "Bool", "Unit", "Char", "Symbol",
+      "String", "data/string.String", "Bytes", "data/bytes.Bytes",
+      "I8", "I16", "I32", "I64", "I128", "Isize",
+      "U8", "U16", "U32", "U64", "U128", "Usize",
+      "F32", "F64",
+      "RawPtr", "Ptr", "Borrowed", "MaybeNull", "Out",
+      "AtomicCell", "SelectCell"
+    ]
 
+-- Purely syntactic scan for `b.Task` (`%1`) or unclocked `Later` (`%aff`)
+-- inside a type expression without crossing arrow/borrow/thunk boundaries.
 #[diverges]
-structural-tuple-mult: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> ArrowUsage
-structural-tuple-mult datas usage seen fuel fields = case fields of
+syntactic-only-tuple-mult: UType -> ArrowUsage
+syntactic-only-tuple-mult fields = case fields of
   UEnd -> UsageMany
   UArg first rest ->
-    let m1 = structural-type-mult datas usage seen fuel first in
+    let m1 = syntactic-only-type-mult first in
     case m1 of
       UsageOne -> UsageOne
-      _ -> join-runtime-usage m1 (structural-tuple-mult datas usage seen fuel rest)
+      _ -> join-runtime-usage m1 (syntactic-only-tuple-mult rest)
   _ -> UsageMany
 
 #[diverges]
-structural-list-mult: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> ArrowUsage -> List UType -> ArrowUsage
-structural-list-mult datas usage seen fuel acc tys = case tys of
+syntactic-only-list-mult: ArrowUsage -> List UType -> ArrowUsage
+syntactic-only-list-mult acc tys = case tys of
   [] -> acc
   t : rest ->
-    let next = join-runtime-usage acc (structural-type-mult datas usage seen fuel t) in
+    let next = join-runtime-usage acc (syntactic-only-type-mult t) in
     case next of
       UsageOne -> UsageOne
-      _ -> structural-list-mult datas usage seen fuel next rest
+      _ -> syntactic-only-list-mult next rest
 
 #[diverges]
-structural-ctors-mult: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> List (Nat, UType) -> ArrowUsage -> List CoreConstructor -> ArrowUsage
-structural-ctors-mult datas usage seen fuel pairs acc ctors = case ctors of
-  [] -> acc
-  c : rest ->
-    let ftys = map (substitute-bound pairs) (core-constructor-fields c)
-        next = structural-list-mult datas usage seen fuel acc ftys
+syntactic-only-type-mult: UType -> ArrowUsage
+syntactic-only-type-mult raw-ty =
+  let base = mult-base-type raw-ty in
+  case (clocked-later-parts base, thunk-parts base, later-parts base, borrow-type-parts base) of
+    (Some _, _, _, _) -> UsageMany
+    (_, Some _, _, _) -> UsageMany
+    (_, _, Some inner, _) -> join-runtime-usage UsageAffine (syntactic-only-type-mult inner)
+    (_, _, _, Some _) -> UsageMany
+    (None, None, None, None) -> case base of
+      UFun _ _ -> UsageMany
+      UFunEff _ _ _ -> UsageMany
+      UPi _ _ _ _ _ -> UsageMany
+      UUsageArrow _ _ -> UsageMany
+      UProofFun _ _ _ -> UsageMany
+      UForall _ _ -> UsageMany
+      UQual _ _ -> UsageMany
+      UTuple fields -> syntactic-only-tuple-mult fields
+      USigma _ _ dom body ->
+        join-runtime-usage (syntactic-only-type-mult dom) (syntactic-only-type-mult body)
+      _ -> case mult-type-spine base [] of
+        (UCon name _, args) ->
+          if name == "b.Task" then UsageOne
+          else if is-many-handle-head name then UsageMany
+          else syntactic-only-list-mult UsageMany args
+        (_, args) -> syntactic-only-list-mult UsageMany args
+
+type-mentions-builtin-restricted: UType -> Bool
+type-mentions-builtin-restricted ty =
+  case syntactic-only-type-mult ty of
+    UsageMany -> False
+    _ -> True
+
+core-data-mentions-builtin-restricted: CoreData -> Bool
+core-data-mentions-builtin-restricted d =
+  any (\c -> any type-mentions-builtin-restricted (core-constructor-fields c)) (core-data-constructors d)
+
+usage-shape-mentions-builtin-restricted: UsageShape -> Bool
+usage-shape-mentions-builtin-restricted shape = case shape of
+  UsageShape _ _ rows ->
+    any (\pair -> case pair of (_, ftys) -> any type-mentions-builtin-restricted ftys) rows
+
+annotate-usage-restriction-certificate: List CoreData -> List UsageShape -> HashMap String UsageShape -> HashMap String UsageShape
+annotate-usage-restriction-certificate datas shapes indexed =
+  if usage-has-type-mults indexed
+    || any core-data-mentions-builtin-restricted datas
+    || any usage-shape-mentions-builtin-restricted shapes then
+    indexed
+  else
+    hash-map-insert "#no-nominal-restrict" (UsageShape "#no-nominal-restrict" [] []) indexed
+
+mult-visit-key: UType -> String -> List UType -> String
+mult-visit-key base name args = case args of
+  [] -> name
+  _ -> type-text base
+
+-- `join-runtime-usage` is associative, commutative, and idempotent over
+-- `UsageMany < UsageAffine < UsageOne`, so structural multiplicity is pure
+-- graph reachability. Threading a monotonic `visited` set visits each
+-- reachable nominal instantiation at most once in O(|V| + |E|) time.
+#[diverges]
+structural-tuple-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
+structural-tuple-mult-step datas usage visited fuel fields = case fields of
+  UEnd -> (UsageMany, visited)
+  UArg first rest ->
+    let (m1, v1) = structural-type-mult-step datas usage visited fuel first in
+    case m1 of
+      UsageOne -> (UsageOne, v1)
+      _ ->
+        let (m2, v2) = structural-tuple-mult-step datas usage v1 fuel rest in
+        (join-runtime-usage m1 m2, v2)
+  _ -> (UsageMany, visited)
+
+#[diverges]
+structural-list-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> ArrowUsage -> List UType -> (ArrowUsage, HashMap String ())
+structural-list-mult-step datas usage visited fuel acc tys = case tys of
+  [] -> (acc, visited)
+  t : rest ->
+    let (mt, v1) = structural-type-mult-step datas usage visited fuel t
+        next = join-runtime-usage acc mt
     in case next of
-      UsageOne -> UsageOne
-      _ -> structural-ctors-mult datas usage seen fuel pairs next rest
+      UsageOne -> (UsageOne, v1)
+      _ -> structural-list-mult-step datas usage v1 fuel next rest
 
 #[diverges]
-structural-type-mult: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> ArrowUsage
-structural-type-mult datas usage seen fuel raw-ty =
-  if fuel == 0 then UsageMany
+structural-ctors-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> List (Nat, UType) -> ArrowUsage -> List CoreConstructor -> (ArrowUsage, HashMap String ())
+structural-ctors-mult-step datas usage visited fuel pairs acc ctors = case ctors of
+  [] -> (acc, visited)
+  c : rest ->
+    let raw-fields = core-constructor-fields c
+        ftys = case pairs of [] -> raw-fields; _ -> map (substitute-bound pairs) raw-fields
+        (next, v1) = structural-list-mult-step datas usage visited fuel acc ftys
+    in case next of
+      UsageOne -> (UsageOne, v1)
+      _ -> structural-ctors-mult-step datas usage v1 fuel pairs next rest
+
+#[diverges]
+structural-type-mult-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (ArrowUsage, HashMap String ())
+structural-type-mult-step datas usage visited fuel raw-ty =
+  if fuel == 0 then (UsageMany, visited)
   else
     let base = mult-base-type raw-ty
         rem = fuel - 1
-    in if mult-seen-type base seen then UsageMany
-    else case (clocked-later-parts base, thunk-parts base, later-parts base, borrow-type-parts base) of
-      (Some _, _, _, _) -> UsageMany
-      (_, Some _, _, _) -> UsageMany
-      (_, _, Some _, _) -> UsageAffine
-      (_, _, _, Some _) -> UsageMany
+    in case (clocked-later-parts base, thunk-parts base, later-parts base, borrow-type-parts base) of
+      (Some _, _, _, _) -> (UsageMany, visited)
+      (_, Some _, _, _) -> (UsageMany, visited)
+      (_, _, Some inner, _) ->
+        let (mi, v1) = structural-type-mult-step datas usage visited rem inner in
+        (join-runtime-usage UsageAffine mi, v1)
+      (_, _, _, Some _) -> (UsageMany, visited)
       (None, None, None, None) -> case base of
-            UFun _ _ -> UsageMany
-            UFunEff _ _ _ -> UsageMany
-            UPi _ _ _ _ _ -> UsageMany
-            UUsageArrow _ _ -> UsageMany
-            UProofFun _ _ _ -> UsageMany
-            UForall _ _ -> UsageMany
-            UQual _ _ -> UsageMany
-            UTuple fields -> structural-tuple-mult datas usage seen rem fields
-            USigma _ _ dom body ->
-              join-runtime-usage
-                (structural-type-mult datas usage seen rem dom)
-                (structural-type-mult datas usage seen rem body)
-            _ -> case mult-type-spine base [] of
-              (UCon name _, args) ->
-                if is-many-handle-head name then UsageMany
-                else if array-type-name name || name == "FixedArray" then
-                  structural-list-mult datas usage (base : seen) rem UsageMany args
-                else
-                  let decl = declared-nominal-mult usage name in
-                  case decl of
-                    UsageOne -> UsageOne
+        UFun _ _ -> (UsageMany, visited)
+        UFunEff _ _ _ -> (UsageMany, visited)
+        UPi _ _ _ _ _ -> (UsageMany, visited)
+        UUsageArrow _ _ -> (UsageMany, visited)
+        UProofFun _ _ _ -> (UsageMany, visited)
+        UForall _ _ -> (UsageMany, visited)
+        UQual _ _ -> (UsageMany, visited)
+        UTuple fields -> structural-tuple-mult-step datas usage visited rem fields
+        USigma _ _ dom body ->
+          let (m1, v1) = structural-type-mult-step datas usage visited rem dom in
+          case m1 of
+            UsageOne -> (UsageOne, v1)
+            _ ->
+              let (m2, v2) = structural-type-mult-step datas usage v1 rem body in
+              (join-runtime-usage m1 m2, v2)
+        _ -> case mult-type-spine base [] of
+          (UCon name _, args) ->
+            if is-many-handle-head name then (UsageMany, visited)
+            else if name == "b.Task" then (UsageOne, visited)
+            else if array-type-name name || name == "FixedArray" then
+              structural-list-mult-step datas usage visited rem UsageMany args
+            else
+              let key = mult-visit-key base name args in
+              case hash-map-lookup key visited of
+                Some _ -> (UsageMany, visited)
+                None ->
+                  let v-here = hash-map-insert key () visited
+                      decl = declared-nominal-mult usage name
+                  in case decl of
+                    UsageOne -> (UsageOne, v-here)
                     _ -> case hash-map-lookup name datas of
                       Some d ->
                         if list-length args == list-length (core-data-params d) then
                           case core-data-constructors d of
                             [] -> (case hash-map-lookup name usage of
                               Some shape -> (case usage-fields-for shape args of
-                                Some fields -> structural-list-mult datas usage (base : seen) rem decl fields
-                                None -> decl)
-                              None -> decl)
+                                Some fields -> structural-list-mult-step datas usage v-here rem decl fields
+                                None -> (decl, v-here))
+                              None -> (decl, v-here))
                             ctors ->
-                              structural-ctors-mult datas usage (base : seen) rem (mult-actual-pairs (core-data-params d) args) decl ctors
-                        else decl
+                              structural-ctors-mult-step datas usage v-here rem (mult-actual-pairs (core-data-params d) args) decl ctors
+                        else (decl, v-here)
                       None -> (case hash-map-lookup name usage of
                         Some shape -> (case usage-fields-for shape args of
-                          Some fields -> structural-list-mult datas usage (base : seen) rem decl fields
-                          None -> decl)
-                        None -> decl)
-              _ -> UsageMany
+                          Some fields -> structural-list-mult-step datas usage v-here rem decl fields
+                          None -> (decl, v-here))
+                        None -> (decl, v-here))
+          (_, args) -> structural-list-mult-step datas usage visited rem UsageMany args
+
+structural-type-mult: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> ArrowUsage
+structural-type-mult datas usage _ fuel raw-ty =
+  if usage-has-no-nominal-restrict usage then syntactic-only-type-mult raw-ty
+  else
+    let (m, _) = structural-type-mult-step datas usage hash-map-empty fuel raw-ty in m
 
 structural-type-is-restricted: HashMap String CoreData -> HashMap String UsageShape -> UType -> Bool
 structural-type-is-restricted datas usage ty =
@@ -185,53 +300,83 @@ is-uncounted-word-scalar name =
   elem name ["Bool", "Unit", "Char", "Symbol", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "F32", "F64", "RawPtr", "Ptr", "Borrowed", "MaybeNull", "Out"]
 
 #[diverges]
-deep-unique-field-ok: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> Bool
-deep-unique-field-ok datas usage seen fuel ty =
-  if fuel == 0 then False
+deep-unique-field-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (Bool, HashMap String ())
+deep-unique-field-step datas usage visited fuel ty =
+  if fuel == 0 then (False, visited)
   else
     let base = mult-base-type ty in
     case mult-type-spine base [] of
-      (UCon name _, _) | is-uncounted-word-scalar name -> True
-      _ -> structural-type-is-deep-unique datas usage seen (fuel - 1) base
+      (UCon name _, _) | is-uncounted-word-scalar name -> (True, visited)
+      _ -> deep-unique-step datas usage visited (fuel - 1) base
 
 #[diverges]
-deep-unique-tuple-ok: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> Bool
-deep-unique-tuple-ok datas usage seen fuel fields = case fields of
-  UEnd -> True
+deep-unique-tuple-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (Bool, HashMap String ())
+deep-unique-tuple-step datas usage visited fuel fields = case fields of
+  UEnd -> (True, visited)
   UArg first rest ->
-    deep-unique-field-ok datas usage seen fuel first
-      && deep-unique-tuple-ok datas usage seen fuel rest
-  _ -> False
+    let (ok1, v1) = deep-unique-field-step datas usage visited fuel first in
+    if not ok1 then (False, v1)
+    else deep-unique-tuple-step datas usage v1 fuel rest
+  _ -> (False, visited)
+
+#[diverges]
+deep-unique-fields-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> List UType -> (Bool, HashMap String ())
+deep-unique-fields-step datas usage visited fuel tys = case tys of
+  [] -> (True, visited)
+  t : rest ->
+    let (ok1, v1) = deep-unique-field-step datas usage visited fuel t in
+    if not ok1 then (False, v1)
+    else deep-unique-fields-step datas usage v1 fuel rest
+
+#[diverges]
+deep-unique-ctors-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> List (Nat, UType) -> List CoreConstructor -> (Bool, HashMap String ())
+deep-unique-ctors-step datas usage visited fuel pairs ctors = case ctors of
+  [] -> (True, visited)
+  c : rest ->
+    let raw-fields = core-constructor-fields c
+        ftys = case pairs of [] -> raw-fields; _ -> map (substitute-bound pairs) raw-fields
+        (ok1, v1) = deep-unique-fields-step datas usage visited fuel ftys
+    in if not ok1 then (False, v1)
+       else deep-unique-ctors-step datas usage v1 fuel pairs rest
 
 -- True when `ty` is `%1` or `%aff` AND its entire transitive heap graph
 -- consists exclusively of fixed uncounted scalars and `DeepUnique` blocks,
 -- so transferring ownership across a task/channel boundary requires zero
 -- `cinch_mark_mt` traversal.
 #[diverges]
-structural-type-is-deep-unique: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> Bool
-structural-type-is-deep-unique datas usage seen fuel raw-ty =
-  if fuel == 0 then False
+deep-unique-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (Bool, HashMap String ())
+deep-unique-step datas usage visited fuel raw-ty =
+  if fuel == 0 then (False, visited)
   else
     let base = mult-base-type raw-ty in
-    if mult-seen-type base seen then True
-    else if not (structural-type-is-unique-resource datas usage base) then False
-    else case base of
-      UTuple fields -> deep-unique-tuple-ok datas usage (base : seen) (fuel - 1) fields
+    case base of
+      UTuple fields ->
+        if not (structural-type-is-unique-resource datas usage base) then (False, visited)
+        else deep-unique-tuple-step datas usage visited (fuel - 1) fields
       _ -> case mult-type-spine base [] of
         (UCon name _, args) ->
-          if is-many-handle-head name || name == "b.Task" then False
-          else case hash-map-lookup name datas of
-            Some d ->
-              let ctors = core-data-constructors d in
-              case ctors of
-                [] -> False
-                _ ->
-                  list-length args == list-length (core-data-params d)
-                    && (let pairs = mult-actual-pairs (core-data-params d) args in
-                        all (\c -> all (deep-unique-field-ok datas usage (base : seen) (fuel - 1))
-                          (map (substitute-bound pairs) (core-constructor-fields c))) ctors)
-            None -> False
-        _ -> False
+          if is-many-handle-head name || name == "b.Task" then (False, visited)
+          else
+            let key = mult-visit-key base name args in
+            case hash-map-lookup key visited of
+              Some _ -> (True, visited)
+              None ->
+                let v-here = hash-map-insert key () visited in
+                if not (structural-type-is-unique-resource datas usage base) then (False, v-here)
+                else case hash-map-lookup name datas of
+                  Some d ->
+                    let ctors = core-data-constructors d in
+                    case ctors of
+                      [] -> (False, v-here)
+                      _ ->
+                        if list-length args /= list-length (core-data-params d) then (False, v-here)
+                        else deep-unique-ctors-step datas usage v-here (fuel - 1) (mult-actual-pairs (core-data-params d) args) ctors
+                  None -> (False, v-here)
+        _ -> (False, visited)
+
+structural-type-is-deep-unique: HashMap String CoreData -> HashMap String UsageShape -> List UType -> Nat -> UType -> Bool
+structural-type-is-deep-unique datas usage _ fuel raw-ty =
+  let (ok, _) = deep-unique-step datas usage hash-map-empty fuel raw-ty in ok
 
 def-first-span: CoreDefinition -> Span
 def-first-span d = case d.clauses of
@@ -280,6 +425,7 @@ signature-honesty-def-error datas usage is-ctor d =
   if is-ctor || is-generated-def-name (d.name) || not (usage-has-type-mults usage) then None
   else check-honesty-arrows datas usage (def-first-span d) (scheme-body (d.scheme))
 
+#[diverges]
 callee-arrow-usage: UType -> ArrowUsage
 callee-arrow-usage ty = case mult-base-type ty of
   UUsageArrow u _ -> u

@@ -6,7 +6,7 @@ import cinch/type (Requirement, Scheme, arrow-shape, borrow-regions, boxed-marke
 import cinch/promote (PromotedFn)
 import cinch/target (TargetProfile)
 import cinch/usage (UsageShape, usage-fields-for, usage-shape-closed, UsageConstructor, usage-constructor-claims, usage-constructor-key, usage-constructor-agrees)
-import cinch/typing/mult (declared-nominal-mult, structural-type-is-restricted, structural-type-is-unique-resource, structural-type-mult, usage-has-type-mults)
+import cinch/typing/mult (annotate-usage-restriction-certificate, declared-nominal-mult, structural-type-is-restricted, structural-type-is-unique-resource, structural-type-mult, usage-has-type-mults)
 import cinch/index
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CMemoScope, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CUse, CoreConstructor, CoreData, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-constructor-fields, core-data-closed, core-data-constructors, core-data-kind, core-data-name, core-data-params, core-effect-closed, core-effects, core-type, evidence-type, handler-kind, handler-operation-scheme, handler-parts, handler-resumption-count-for, mutable-borrow, recursive-function-ids, recursive-functions, runtime-term-children, scope-parameters, task-body-parts)
 import cinch/core/ops (CoreClause, CoreDefinition, ProofScope, borrowed-carrier, copy-out-type, core-builtin-constructor-value, memo-demand-type, opening-value-types, scope-region-closed, task-parts, task-type, thunk-function-parts)
@@ -30,7 +30,7 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import algebra/semigroup
 
 export CountingPlace, MayInterrupt, ResumingContext, TypingContext (..), Uninterrupted, UseInterruptions, actual-types, add-type-rigids, application-result
-export arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive, checked-spawn
+export arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive, checked-spawn, mut-reborrow-checked
 export checked-term-carrier, close-typing-context, close-typing-context-with-data
 export close-typing-context-with-definitions, close-typing-context-with-effects
 export close-typing-context-with-indexes, close-typing-context-with-usage, closure-refusal, context-bodies
@@ -352,7 +352,9 @@ close-typing-context-using kinds declarations effects datas definitions usage re
   in if nominal-index-closed defined (kinds.kinds) && global-types all declarations && effects-registered all registered hash-map-empty effects && task-data-closed all datas then
     (case index-checked-usage all usage hash-map-empty of
       Some owners | usage-schemes-closed usage declarations datas -> (case close () of
-        Some globals -> Some (TypingContext all globals effects datas (task-forwarder-names definitions) owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) hash-map-empty))
+        Some globals ->
+          let certified-owners = annotate-usage-restriction-certificate datas usage owners in
+          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) hash-map-empty))
         None -> None)
       other -> None)
   else None
@@ -720,6 +722,14 @@ borrow-checked scope mutable result args = case (borrow-type-parts result, args)
   (Some (actual, region, carrier), CArgument sp value (CArgumentsEnd end)) ->
     actual == mutable && equal-type carrier (core-type value) && not (borrow-scope-conflict scope result)
   other -> False
+mut-reborrow-checked: TypingContext -> TypeScope -> UType -> CoreTerm -> Bool
+mut-reborrow-checked context scope result args = case (borrow-type-parts result, args) of
+  (Some (False, dst-r, dst-c), CArgument sp value (CArgumentsEnd end)) ->
+    (case mutable-borrow (core-type value) of
+      Some (src-r, src-c) ->
+        wf context scope result && equal-type-in context dst-c src-c && equal-type-in context dst-r src-r
+      None -> False)
+  other -> False
 ref-set-checked: UType -> CoreTerm -> Bool
 ref-set-checked result args = type-is "Unit" result && (case args of
   CArgument sp (CLocal at ty id name actuals) (CArgument bt value (CArgumentsEnd end)) ->
@@ -1020,15 +1030,19 @@ resuming-kernel-effect label = case label of
   UCon name KEffect -> has name ["#kernel.MVar", "#kernel.Channel", "#kernel.STM", "#kernel.ForeignIO", "MVar", "Channel", "STM", "Diverge", "Blocking", "Global", "Reentrant", "ThreadAffine"]
   UApp (UCon name _) _ -> has name ["IO", "Foreign", "Async", "Eval"]
   other -> False
-labels-non-interrupting: UType -> UType -> Bool
-labels-non-interrupting labels allowed = case labels of
+is-direct-user-effect: TypingContext -> UType -> Bool
+is-direct-user-effect context label = case handler-label-name label of
+  Some name -> (case hash-map-lookup ("#direct:" <> name) (context.usage) of Some _ -> True; None -> False)
+  None -> False
+labels-non-interrupting: TypingContext -> UType -> UType -> Bool
+labels-non-interrupting context labels allowed = case labels of
   UEnd -> True
-  UArg label rest -> (resuming-kernel-effect label || effects-fit (URow (UArg label UEnd)) allowed) && labels-non-interrupting rest allowed
+  UArg label rest -> (resuming-kernel-effect label || is-direct-user-effect context label || effects-fit (URow (UArg label UEnd)) allowed) && labels-non-interrupting context rest allowed
   other -> effects-fit (URow other) allowed
-row-non-interrupting: UType -> UType -> Bool
-row-non-interrupting performed allowed = case performed of
-  URow labels -> labels-non-interrupting labels allowed
-  URowJoin a b -> row-non-interrupting a allowed && row-non-interrupting b allowed
+row-non-interrupting: TypingContext -> UType -> UType -> Bool
+row-non-interrupting context performed allowed = case performed of
+  URow labels -> labels-non-interrupting context labels allowed
+  URowJoin a b -> row-non-interrupting context a allowed && row-non-interrupting context b allowed
   UEnd -> True
   other -> effects-fit performed allowed
 interrupts-usage: UseInterruptions -> UType -> Bool
@@ -1036,7 +1050,7 @@ interrupts-usage policy performed = case policy of
   CountingPlace path inner -> interrupts-usage inner performed
   Uninterrupted -> False
   MayInterrupt -> not (effects-fit performed empty-row)
-  ResumingContext context allowed -> not (row-non-interrupting performed allowed)
+  ResumingContext context allowed -> not (row-non-interrupting context performed allowed)
 -- Only a checked inline handler that resumes on every path can make
 -- its label non-interrupting. Its clause effects still escape.
 resuming-context: Span -> UseInterruptions -> UType -> CoreTerm -> UseInterruptions
@@ -1187,6 +1201,10 @@ use-count-term interrupted id term = case term of
   CScope sp ty region evidence callback -> use-count-once interrupted id callback
   CPrimitive sp ty op (CArgument at cell (CArgument bt callback (CArgumentsEnd end))) | (op == "memo-init") ->
     use-count-sequence (use-count interrupted id cell) (use-count-choice (Some (0, 0)) (use-count-once interrupted id callback))
+  CPrimitive sp ty op (CArgument at _ (CArgumentsEnd end)) | (op == "auto-borrow-ref" || op == "auto-borrow-mut" || op == "auto-borrow-mut-esc" || op == "mut-reborrow-ref") ->
+    Some (0, 0)
+  CPrimitive sp ty op (CArgument at place (CArgument bt (CString _ _ _) (CArgumentsEnd end))) | (op == "val-place-subborrow") ->
+    use-count interrupted id place
   CPrimitive sp ty op (CArgument at callback (CArgumentsEnd end)) | op == "thunk-delay" ->
     use-count-choice (Some (0, 0)) (use-count-once interrupted id callback)
   CSpawn sp ty token callback ->

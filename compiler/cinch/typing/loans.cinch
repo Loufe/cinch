@@ -1,0 +1,1045 @@
+-- Path-sensitive loan & liveness checker (`Live -> Borrowed -> Consumed`)
+-- for the self-hosted compiler (`Proposal §4.3`), mirroring `seed/src/check_loans.rs`.
+--
+-- Performance invariants:
+--   1. Fast-path gate (`clause-needs-loan-check`) skips definitions with zero
+--      borrows and zero `%1`/`%aff` restricted types in O(N) with zero allocations.
+--   2. `HashMap Nat LocalMeta` gives O(1) per-binder metadata lookup.
+--   3. `extract-term-loans-acc` uses a reverse accumulator (zero `<>` appends).
+--   4. `walk-loan-seq` passes `cont-stack: List (List LoanNode)` (`O(1)` cons push,
+--      zero continuation list copying) and skips loan filtering when `loans == []`.
+
+import cinch/type/syntax (KRegion, KType, Quant, UApp, UBound, UCon, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URigid, UType, UUsageArrow, UsageAffine, UsageOne, quants-list)
+import cinch/type/subst (borrow-type-parts, kind-equal)
+import cinch/type (Scheme, lazy-parts, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CMemoScope, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPrimitive, CProved, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CUse, CoreData, CorePattern, CoreTerm, core-data-constructors, core-data-name, core-type, mutable-borrow, runtime-term-children)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/typing/context (TypingContext, context-type-is-restricted, has, with-copy-givens)
+import cinch/global (GlobalBody, GlobalGuardedBody, GlobalMethod, GlobalValue, global-scheme)
+import data/list (all, any, concat-map, elem, filter, foldl, lookup, map, reverse, take)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/nat
+import text/lex/token (Span)
+import text/scan (string-split-on, string-starts-with, string-drop)
+import text/show (nat-to-string)
+import algebra/semigroup
+
+export loans-definition-error
+
+data AccessKind
+  | SharedAccess
+  | ExclusiveAccess
+  | ConsumeAccess
+
+data DirectAccess = {
+  da-local: Nat,
+  da-name: String,
+  da-path: List String,
+  da-kind: AccessKind,
+  da-span: Span,
+}
+
+data LoanNode
+  | LNUse: Nat -> String -> List String -> Span -> LoanNode
+  | LNBorrow: Nat -> String -> List String -> Bool -> String -> Bool -> Span -> LoanNode
+  | LNCall: List LoanNode -> List (List LoanNode) -> List DirectAccess -> List String -> Bool -> Span -> LoanNode
+  | LNBindRetained: Nat -> List String -> LoanNode
+  | LNBranch: List (List LoanNode) -> LoanNode
+
+data LocalMeta = {
+  lm-id: Nat,
+  lm-name: String,
+  lm-restricted: Bool,
+  lm-regions: List String,
+}
+
+type MetaMap = HashMap Nat LocalMeta
+
+data LiveState
+  | StateLive
+  | StateConsumed: Span -> LiveState
+  | StatePossiblyConsumed: Span -> LiveState
+  | StatePartialFields: List (List String, Span) -> LiveState
+
+data ActiveLoan = {
+  al-local: Nat,
+  al-name: String,
+  al-path: List String,
+  al-mut: Bool,
+  al-region: String,
+}
+
+add-str: String -> List String -> List String
+add-str s xs = if s == "" || elem s xs then xs else s : xs
+
+union-strs: List String -> List String -> List String
+union-strs a b = case a of
+  [] -> b
+  x : rest -> union-strs rest (add-str x b)
+
+add-nat: Nat -> List Nat -> List Nat
+add-nat x xs = if elem x xs then xs else x : xs
+
+paths-overlap: List String -> List String -> Bool
+paths-overlap a b = case (a, b) of
+  ([], _) -> True
+  (_, []) -> True
+  (x : xs, y : ys) -> x == y && paths-overlap xs ys
+
+join-dots: List String -> String
+join-dots xs = case xs of
+  [] -> ""
+  [single] -> single
+  first : rest -> first <> "." <> join-dots rest
+
+format-place: String -> List String -> String
+format-place name path = case path of
+  [] -> name
+  more -> name <> "." <> join-dots more
+
+region-key-of: UType -> Option String
+region-key-of ty = case ty of
+  URigid id _ _ KRegion -> Some ("#r:" <> nat-to-string id)
+  UCon name KRegion -> Some ("#c:" <> name)
+  UMeta id KRegion -> Some ("#m:" <> nat-to-string id)
+  UBound id _ KRegion -> Some ("#b:" <> nat-to-string id)
+  _ -> None
+
+#[diverges]
+collect-utype-regions: UType -> List String -> List String
+collect-utype-regions ty acc = case region-key-of ty of
+  Some k -> add-str k acc
+  None -> case ty of
+    UApp a b -> collect-utype-regions b (collect-utype-regions a acc)
+    UFun a b -> collect-utype-regions b (collect-utype-regions a acc)
+    UFunEff a _ b -> collect-utype-regions b (collect-utype-regions a acc)
+    UPi _ _ a _ b -> collect-utype-regions b (collect-utype-regions a acc)
+    UProofFun _ _ b -> collect-utype-regions b acc
+    UUsageArrow _ inner -> collect-utype-regions inner acc
+    UForall _ inner -> collect-utype-regions inner acc
+    UQual _ inner -> collect-utype-regions inner acc
+    _ -> acc
+
+utype-may-retain-closure: UType -> Bool
+utype-may-retain-closure ty = case ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UUsageArrow _ _ -> True
+  UForall _ _ -> True
+  UQual _ _ -> True
+  other -> (case thunk-parts other of
+    Some _ -> True
+    None -> case lazy-parts other of
+      Some _ -> True
+      None -> False)
+
+borrow-region-key: UType -> String
+borrow-region-key ty = case borrow-type-parts ty of
+  Some (_, r, _) -> (case region-key-of r of Some k -> k; None -> "")
+  None -> ""
+
+-- ----------------------------------------------------------------------
+-- Fast-path O(N) zero-allocation gate for borrow-free `%many` functions
+-- ----------------------------------------------------------------------
+
+#[diverges]
+utype-has-borrow: UType -> Bool
+utype-has-borrow ty = case borrow-type-parts ty of
+  Some _ -> True
+  None -> case ty of
+    UApp a b -> utype-has-borrow a || utype-has-borrow b
+    UFun a b -> utype-has-borrow a || utype-has-borrow b
+    UFunEff a _ b -> utype-has-borrow a || utype-has-borrow b
+    UPi _ _ a _ b -> utype-has-borrow a || utype-has-borrow b
+    UProofFun _ _ b -> utype-has-borrow b
+    UUsageArrow u inner -> (case u of UsageOne -> True; UsageAffine -> True; _ -> False) || utype-has-borrow inner
+    UForall _ inner -> utype-has-borrow inner
+    UQual _ inner -> utype-has-borrow inner
+    _ -> False
+
+utype-needs-loan-check: TypingContext -> UType -> Bool
+utype-needs-loan-check context ty =
+  utype-has-borrow ty || context-type-is-restricted context ty
+
+#[diverges]
+pattern-needs-loan-check: TypingContext -> CorePattern -> Bool
+pattern-needs-loan-check context pat = case pat of
+  CPVar _ ty _ _ -> utype-needs-loan-check context ty
+  CPAs _ ty _ _ inner -> utype-needs-loan-check context ty || pattern-needs-loan-check context inner
+  CPConstructor _ _ _ _ _ fields -> pattern-needs-loan-check context fields
+  CPTuple _ _ fields -> pattern-needs-loan-check context fields
+  CPField _ first rest -> pattern-needs-loan-check context first || pattern-needs-loan-check context rest
+  _ -> False
+
+is-loan-prim-op: String -> Bool
+is-loan-prim-op op =
+  op == "auto-borrow-ref"
+    || op == "auto-borrow-mut"
+    || op == "auto-borrow-mut-esc"
+    || op == "mut-reborrow-ref"
+    || op == "val-place-subborrow"
+    || op == "val-local-scope"
+    || op == "borrow"
+    || op == "mut-borrow"
+    || op == "ref-set"
+    || op == "val-place-store"
+
+#[diverges]
+term-needs-loan-check: TypingContext -> CoreTerm -> Bool
+term-needs-loan-check context term = case term of
+  CPrimitive _ pty op args ->
+    is-loan-prim-op op || utype-has-borrow pty || term-list-needs-loan-check context (runtime-term-children term)
+  CLet _ _ _ _ sc rhs body ->
+    utype-needs-loan-check context (scheme-body sc)
+      || term-needs-loan-check context rhs
+      || term-needs-loan-check context body
+  CLambda _ lty pat body ->
+    utype-has-borrow lty
+      || pattern-needs-loan-check context pat
+      || term-needs-loan-check context body
+  CAlternative _ pat body rest ->
+    pattern-needs-loan-check context pat
+      || term-needs-loan-check context body
+      || term-needs-loan-check context rest
+  CRecursiveBinding _ _ rhs rest ->
+    utype-needs-loan-check context (core-type rhs)
+      || term-needs-loan-check context rhs
+      || term-needs-loan-check context rest
+  CLocal _ lty _ _ _ -> utype-has-borrow lty
+  other -> term-list-needs-loan-check context (runtime-term-children other)
+
+#[diverges]
+term-list-needs-loan-check: TypingContext -> List CoreTerm -> Bool
+term-list-needs-loan-check context terms = case terms of
+  [] -> False
+  t : rest -> term-needs-loan-check context t || term-list-needs-loan-check context rest
+
+-- ----------------------------------------------------------------------
+-- O(1) HashMap binder metadata table
+-- ----------------------------------------------------------------------
+
+insert-meta: LocalMeta -> MetaMap -> MetaMap
+insert-meta m metas = hash-map-insert (m.lm-id) m metas
+
+#[diverges]
+pattern-bind-metas: TypingContext -> Bool -> CorePattern -> MetaMap -> MetaMap
+pattern-bind-metas context force-restricted pat acc = case pat of
+  CPVar _ ty id name ->
+    let rest-flag = force-restricted || context-type-is-restricted context ty
+        regs = collect-utype-regions ty []
+    in insert-meta (LocalMeta id name rest-flag regs) acc
+  CPAs _ ty id name inner ->
+    let rest-flag = force-restricted || context-type-is-restricted context ty
+        regs = collect-utype-regions ty []
+    in pattern-bind-metas context force-restricted inner (insert-meta (LocalMeta id name rest-flag regs) acc)
+  CPConstructor _ _ _ _ _ fields -> pattern-bind-metas context False fields acc
+  CPTuple _ _ fields -> pattern-bind-metas context False fields acc
+  CPField _ first rest -> pattern-bind-metas context False rest (pattern-bind-metas context False first acc)
+  _ -> acc
+
+pattern-bound-ids: CorePattern -> List Nat -> List Nat
+pattern-bound-ids pat acc = case pat of
+  CPVar _ _ id _ -> add-nat id acc
+  CPAs _ _ id _ inner -> pattern-bound-ids inner (add-nat id acc)
+  CPConstructor _ _ _ _ _ fields -> pattern-bound-ids fields acc
+  CPTuple _ _ fields -> pattern-bound-ids fields acc
+  CPField _ first rest -> pattern-bound-ids rest (pattern-bound-ids first acc)
+  _ -> acc
+
+clause-param-metas: TypingContext -> UType -> List CorePattern -> MetaMap -> MetaMap
+clause-param-metas context fn-ty pats acc = case pats of
+  [] -> acc
+  p : rest ->
+    let (force-rest, next-fn) = case fn-ty of
+          UUsageArrow UsageOne (UFun _ b) -> (True, b)
+          UUsageArrow UsageOne (UFunEff _ _ b) -> (True, b)
+          UUsageArrow UsageOne (UPi _ _ _ _ b) -> (True, b)
+          UUsageArrow UsageAffine (UFun _ b) -> (True, b)
+          UUsageArrow UsageAffine (UFunEff _ _ b) -> (True, b)
+          UUsageArrow UsageAffine (UPi _ _ _ _ b) -> (True, b)
+          UUsageArrow _ (UFun _ b) -> (False, b)
+          UUsageArrow _ (UFunEff _ _ b) -> (False, b)
+          UUsageArrow _ (UPi _ _ _ _ b) -> (False, b)
+          UFun _ b -> (False, b)
+          UFunEff _ _ b -> (False, b)
+          UPi _ _ _ _ b -> (False, b)
+          UProofFun _ _ b -> (False, b)
+          other -> (False, other)
+    in clause-param-metas context next-fn rest (pattern-bind-metas context force-rest p acc)
+
+opening-metas: TypingContext -> List (Nat, UType) -> MetaMap -> MetaMap
+opening-metas context pairs acc = case pairs of
+  [] -> acc
+  (_, ty) : rest -> case ty of
+    URigid rid name _ kind | not (kind-equal kind KType) && not (kind-equal kind KRegion) ->
+      opening-metas context rest (insert-meta (LocalMeta rid name (context-type-is-restricted context ty) (collect-utype-regions ty [])) acc)
+    _ -> opening-metas context rest acc
+
+#[diverges]
+collect-term-metas: TypingContext -> CoreTerm -> MetaMap -> MetaMap
+collect-term-metas context term acc = case term of
+  CLet _ _ lid lname sc rhs body ->
+    let ty = scheme-body sc
+        m = LocalMeta lid lname (context-type-is-restricted context ty) (collect-utype-regions ty [])
+    in collect-term-metas context body (collect-term-metas context rhs (insert-meta m acc))
+  CLambda _ _ pat body ->
+    collect-term-metas context body (pattern-bind-metas context False pat acc)
+  CCase _ _ scrut alts ->
+    collect-term-metas context alts (collect-term-metas context scrut acc)
+  CAlternative _ pat body rest ->
+    collect-term-metas context rest (collect-term-metas context body (pattern-bind-metas context False pat acc))
+  CRecursiveFunctions _ _ defs body ->
+    collect-term-metas context body (collect-term-metas context defs acc)
+  CRecursiveValues _ _ _ defs body ->
+    collect-term-metas context body (collect-term-metas context defs acc)
+  CRecursiveBinding lid lname rhs rest ->
+    let ty = core-type rhs
+        m = LocalMeta lid lname (context-type-is-restricted context ty) (collect-utype-regions ty [])
+    in collect-term-metas context rest (collect-term-metas context rhs (insert-meta m acc))
+  other -> collect-term-list-metas context (runtime-term-children other) acc
+
+#[diverges]
+collect-term-list-metas: TypingContext -> List CoreTerm -> MetaMap -> MetaMap
+collect-term-list-metas context terms acc = case terms of
+  [] -> acc
+  t : rest -> collect-term-list-metas context rest (collect-term-metas context t acc)
+
+lookup-local-meta: Nat -> MetaMap -> Option LocalMeta
+lookup-local-meta target metas = hash-map-lookup target metas
+
+local-is-restricted: Nat -> MetaMap -> Bool
+local-is-restricted id metas = case hash-map-lookup id metas of
+  Some m -> m.lm-restricted
+  None -> False
+
+local-name-of: Nat -> String -> MetaMap -> String
+local-name-of id fallback metas = case hash-map-lookup id metas of
+  Some m -> if m.lm-name == "" then fallback else m.lm-name
+  None -> if fallback == "" then "local#" <> nat-to-string id else fallback
+
+-- Detect synthetic `#record-field:<label>` single-arm CCase projections (`x.label`).
+extract-record-field-place: CoreTerm -> Option (Nat, String, List String, Span)
+extract-record-field-place term = case term of
+  CCase sp _ scrut (CAlternative _ pat (CLocal _ _ sel-id sel-name []) (CAlternativesEnd _))
+    | string-starts-with "#record-field:" sel-name && elem sel-id (pattern-bound-ids pat []) ->
+      let label = string-drop 14 sel-name in
+      (case scrut of
+        CLocal _ _ lid lname [] -> Some (lid, lname, [label], sp)
+        other -> case extract-record-field-place other of
+          Some (lid, lname, prefix, _) -> Some (lid, lname, prefix <> [label], sp)
+          None -> None)
+  CForget _ _ inner -> extract-record-field-place inner
+  CCast _ _ inner -> extract-record-field-place inner
+  _ -> None
+
+unwrap-core-wrappers: CoreTerm -> CoreTerm
+unwrap-core-wrappers term = case term of
+  CForget _ _ inner -> unwrap-core-wrappers inner
+  CCast _ _ inner -> unwrap-core-wrappers inner
+  CProved _ _ _ inner -> unwrap-core-wrappers inner
+  CRefine _ _ _ inner -> unwrap-core-wrappers inner
+  CRefineProof _ _ _ inner -> unwrap-core-wrappers inner
+  other -> other
+
+-- Check task/parallel/escaping-closure auto-borrow capture errors.
+#[diverges]
+scan-closure-borrow-capture: Bool -> List Nat -> MetaMap -> CoreTerm -> Option (Span, String)
+scan-closure-borrow-capture in-task-or-par inner-ids metas term = case term of
+  CPrimitive sp _ op (CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _))
+    | elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] ->
+      if elem lid inner-ids then None
+      else
+        let is-mut = op /= "auto-borrow-ref"
+            dname = local-name-of lid lname metas
+        in if in-task-or-par && is-mut then
+             Some (sp, "cannot borrow `" <> dname <> "` as `Mut` across a concurrent task or parallel boundary")
+           else if not in-task-or-par && local-is-restricted lid metas then
+             Some (sp, "cannot capture linear or affine resource `" <> dname <> "` by borrow inside an escaping or multi-shot closure")
+           else None
+  CLambda _ _ pat body ->
+    scan-closure-borrow-capture in-task-or-par (pattern-bound-ids pat inner-ids) metas body
+  CLet _ _ lid _ _ rhs body ->
+    case scan-closure-borrow-capture in-task-or-par inner-ids metas rhs of
+      Some err -> Some err
+      None -> scan-closure-borrow-capture in-task-or-par (add-nat lid inner-ids) metas body
+  CAlternative _ pat body rest ->
+    case scan-closure-borrow-capture in-task-or-par (pattern-bound-ids pat inner-ids) metas body of
+      Some err -> Some err
+      None -> scan-closure-borrow-capture in-task-or-par inner-ids metas rest
+  other -> scan-closure-list in-task-or-par inner-ids metas (runtime-term-children other)
+
+#[diverges]
+scan-closure-list: Bool -> List Nat -> MetaMap -> List CoreTerm -> Option (Span, String)
+scan-closure-list in-task-or-par inner-ids metas terms = case terms of
+  [] -> None
+  t : rest -> case scan-closure-borrow-capture in-task-or-par inner-ids metas t of
+    Some err -> Some err
+    None -> scan-closure-list in-task-or-par inner-ids metas rest
+
+uninhabited-return-data: List CoreData -> UType -> Bool
+uninhabited-return-data datas ty = case ty of
+  UCon name _ -> any (\d -> core-data-name d == name && (case core-data-constructors d of [] -> True; _ -> False)) datas
+  UApp f _ -> uninhabited-return-data datas f
+  _ -> False
+
+callee-diverges: TypingContext -> CoreTerm -> Nat -> UType -> Bool
+callee-diverges context head n-args ret-ty =
+  if uninhabited-return-data (context.datas) ret-ty then True
+  else if n-args == 0 then False
+  else
+    let name-opt = case head of
+          CUse _ _ n _ _ -> Some n
+          CQualifiedUse _ _ n _ _ _ -> Some n
+          _ -> None
+    in case name-opt of
+      None -> False
+      Some n ->
+        if n == "b.panic" || string-starts-with "effect/throw.throw" n || n == "throw" then True
+        else case hash-map-lookup n ((context.globals).index) of
+          Some g -> scheme-returns-fresh-unconstrained (global-scheme g) n-args
+          None -> False
+
+#[diverges]
+peel-scheme-arrows: Nat -> UType -> List UType -> Option (List UType, UType)
+peel-scheme-arrows rem ty doms =
+  if rem == 0 then Some (doms, ty)
+  else case ty of
+    UFun a b -> peel-scheme-arrows (rem - 1) b (a : doms)
+    UFunEff a _ b -> peel-scheme-arrows (rem - 1) b (a : doms)
+    UPi _ _ a _ b -> peel-scheme-arrows (rem - 1) b (a : doms)
+    UProofFun _ _ b -> peel-scheme-arrows rem b doms
+    UUsageArrow _ inner -> peel-scheme-arrows rem inner doms
+    _ -> None
+
+scheme-returns-fresh-unconstrained: Scheme -> Nat -> Bool
+scheme-returns-fresh-unconstrained sc n-args =
+  case scheme-requirements sc of
+    _ : _ -> False
+    [] -> case peel-scheme-arrows n-args (scheme-body sc) [] of
+      Some (doms, ret) ->
+        any (\q -> kind-equal (q.kind) KType && same-bound-id (q.id) ret && not (any (bound-occurs (q.id)) doms)) (scheme-params sc)
+      None -> False
+
+same-bound-id: Nat -> UType -> Bool
+same-bound-id target ty =
+  case substitute-bound [(target, UCon "#diverges-probe" KType)] ty of
+    UCon "#diverges-probe" KType -> True
+    _ -> False
+
+bound-occurs: Nat -> UType -> Bool
+bound-occurs target ty = not (same-probe-unchanged target ty)
+
+#[diverges]
+same-probe-unchanged: Nat -> UType -> Bool
+same-probe-unchanged target ty =
+  case substitute-bound [(target, UCon "#diverges-probe" KType)] ty of
+    UCon "#diverges-probe" KType -> False
+    UApp a b -> not (contains-probe a) && not (contains-probe b)
+    UFun a b -> not (contains-probe a) && not (contains-probe b)
+    UFunEff a _ b -> not (contains-probe a) && not (contains-probe b)
+    UPi _ _ a _ b -> not (contains-probe a) && not (contains-probe b)
+    UUsageArrow _ inner -> not (contains-probe inner)
+    _ -> True
+
+#[diverges]
+contains-probe: UType -> Bool
+contains-probe ty = case ty of
+  UCon "#diverges-probe" KType -> True
+  UApp a b -> contains-probe a || contains-probe b
+  UFun a b -> contains-probe a || contains-probe b
+  UFunEff a _ b -> contains-probe a || contains-probe b
+  UPi _ _ a _ b -> contains-probe a || contains-probe b
+  UUsageArrow _ inner -> contains-probe inner
+  _ -> False
+
+flatten-app-spine: CoreTerm -> List CoreTerm -> (CoreTerm, List CoreTerm)
+flatten-app-spine term acc = case term of
+  CApply _ _ f x -> flatten-app-spine f (x : acc)
+  CApplyEff _ _ _ f x -> flatten-app-spine f (x : acc)
+  CErasedApply _ _ _ f _ -> flatten-app-spine f acc
+  other -> (other, acc)
+
+-- ----------------------------------------------------------------------
+-- O(N) accumulator-based LoanNode extraction (zero `<>` list appends)
+-- ----------------------------------------------------------------------
+
+#[diverges]
+extract-call-arg: TypingContext -> MetaMap -> UType -> Bool -> CoreTerm -> Result (Span, String) (List LoanNode, Option DirectAccess, List String)
+extract-call-arg context metas call-ret-ty ret-retains arg =
+  let ret-regs = collect-utype-regions call-ret-ty []
+      unwrapped = unwrap-core-wrappers arg
+  in case unwrapped of
+    CPrimitive sp bty op (CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _))
+      | elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] ->
+        let is-mut = op /= "auto-borrow-ref"
+            rkey = borrow-region-key bty
+            esc = (op == "auto-borrow-mut-esc") || ret-retains || (rkey /= "" && elem rkey ret-regs)
+            ak = if is-mut then ExclusiveAccess else SharedAccess
+        in if is-mut && not (local-is-restricted lid metas) then
+             Err (sp, "cannot auto-borrow shared (`%many`) binding `" <> local-name-of lid lname metas <> "` as `Mut` — only uniquely-owned (`%1` or `%aff`) resources or `Mut` locations (`withLocal` / `mutBorrow`) can be borrowed mutably")
+           else Ok ([LNBorrow lid lname [] is-mut rkey esc sp], Some (DirectAccess lid lname [] ak sp), if rkey == "" then [] else [rkey])
+    CPrimitive sp bty "mut-reborrow-ref" (CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _)) ->
+      let rkey = borrow-region-key bty
+          esc = ret-retains || (rkey /= "" && elem rkey ret-regs)
+      in Ok ([LNBorrow lid lname [] False rkey esc sp], Some (DirectAccess lid lname [] SharedAccess sp), if rkey == "" then [] else [rkey])
+    CPrimitive sp bty "val-place-subborrow" (CArgument _ place (CArgument _ (CString _ _ path-str) (CArgumentsEnd _))) ->
+      let path = string-split-on "." path-str
+          is-mut = (case borrow-type-parts bty of Some (m, _, _) -> m; None -> False)
+          rkey = borrow-region-key bty
+          esc = ret-retains || (rkey /= "" && elem rkey ret-regs)
+          ak = if is-mut then ExclusiveAccess else SharedAccess
+      in (case unwrap-core-wrappers place of
+        CPrimitive _ _ rop (CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _))
+          | elem rop ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] ->
+            let esc2 = esc || rop == "auto-borrow-mut-esc" in
+            if is-mut && not (local-is-restricted lid metas) then
+              Err (sp, "cannot auto-borrow shared (`%many`) binding `" <> local-name-of lid lname metas <> "` as `Mut` — only uniquely-owned (`%1` or `%aff`) resources or `Mut` locations (`withLocal` / `mutBorrow`) can be borrowed mutably")
+            else Ok ([LNBorrow lid lname path is-mut rkey esc2 sp], Some (DirectAccess lid lname path ak sp), if rkey == "" then [] else [rkey])
+        CLocal _ _ lid lname _ ->
+          Ok ([LNBorrow lid lname path is-mut rkey esc sp], Some (DirectAccess lid lname path ak sp), if rkey == "" then [] else [rkey])
+        _ ->
+          case extract-term-loans context metas arg of
+            Err e -> Err e
+            Ok ns -> Ok (ns, None, []))
+    CLocal sp lty lid lname _ ->
+      case borrow-type-parts lty of
+        Some (src-mut, _, _) ->
+          let rkey = borrow-region-key lty
+              esc = ret-retains || (rkey /= "" && elem rkey ret-regs)
+              ak = if src-mut then ExclusiveAccess else SharedAccess
+          in Ok ([LNBorrow lid lname [] src-mut rkey esc sp], Some (DirectAccess lid lname [] ak sp), if rkey == "" then [] else [rkey])
+        None ->
+          Ok ([LNUse lid lname [] sp], Some (DirectAccess lid lname [] ConsumeAccess sp), [])
+    _ ->
+      case extract-record-field-place unwrapped of
+        Some (lid, lname, path, fsp) ->
+          Ok ([LNUse lid lname path fsp], Some (DirectAccess lid lname path ConsumeAccess fsp), [])
+        None ->
+          case extract-term-loans context metas arg of
+            Err e -> Err e
+            Ok ns ->
+              let sub-ret = foldl (\acc n -> case n of LNCall _ _ _ r _ _ -> union-strs r acc; _ -> acc) [] ns in
+              Ok (ns, None, sub-ret)
+
+#[diverges]
+extract-call-args: TypingContext -> MetaMap -> UType -> Bool -> List CoreTerm -> List (List LoanNode) -> List DirectAccess -> List String -> Result (Span, String) (List (List LoanNode), List DirectAccess, List String)
+extract-call-args context metas call-ret-ty ret-retains args acc-ns acc-da acc-br = case args of
+  [] -> Ok (reverse acc-ns, reverse acc-da, acc-br)
+  a : rest ->
+    case extract-call-arg context metas call-ret-ty ret-retains a of
+      Err e -> Err e
+      Ok (ns, mb-da, br) ->
+        let next-da = case mb-da of Some d -> d : acc-da; None -> acc-da in
+        extract-call-args context metas call-ret-ty ret-retains rest (ns : acc-ns) next-da (union-strs br acc-br)
+
+#[diverges]
+extract-oneshot-callback-acc: TypingContext -> Bool -> MetaMap -> CoreTerm -> List LoanNode -> Result (Span, String) (List LoanNode)
+extract-oneshot-callback-acc context is-task-or-par metas cb rev-acc =
+  let inner-ids = case cb of CLambda _ _ pat _ -> pattern-bound-ids pat []; _ -> [] in
+  case (if is-task-or-par then scan-closure-borrow-capture True inner-ids metas cb else None) of
+    Some err -> Err err
+    None -> case cb of
+      CLambda _ _ _ body -> extract-term-loans-acc context metas body rev-acc
+      other -> extract-term-loans-acc context metas other rev-acc
+
+extract-term-loans: TypingContext -> MetaMap -> CoreTerm -> Result (Span, String) (List LoanNode)
+extract-term-loans context metas term =
+  case extract-term-loans-acc context metas term [] of
+    Err e -> Err e
+    Ok rev-nodes -> Ok (reverse rev-nodes)
+
+#[diverges]
+extract-term-loans-acc: TypingContext -> MetaMap -> CoreTerm -> List LoanNode -> Result (Span, String) (List LoanNode)
+extract-term-loans-acc context metas term rev-acc = case extract-record-field-place term of
+  Some (lid, lname, path, fsp) -> Ok (LNUse lid lname path fsp : rev-acc)
+  None -> case term of
+    CLocal sp _ lid lname _ -> Ok (LNUse lid lname [] sp : rev-acc)
+    CForget _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CCast _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CRequire _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CProved _ _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CRefine _ _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CRefineProof _ _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CDischarge _ _ _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CMemoScope _ _ _ inner -> extract-term-loans-acc context metas inner rev-acc
+    CGuard _ _ g b ->
+      case extract-term-loans-acc context metas g rev-acc of
+        Err e -> Err e
+        Ok acc1 -> extract-term-loans-acc context metas b acc1
+    CLet _ _ lid _ _ rhs body ->
+      case extract-term-loans-acc context metas rhs rev-acc of
+        Err e -> Err e
+        Ok acc1 ->
+          let acc2 = case acc1 of
+                (LNCall _ _ _ (_ : _) _ _) : _ ->
+                  (case acc1 of (LNCall _ _ _ regs _ _) : _ -> LNBindRetained lid regs : acc1; _ -> acc1)
+                _ -> acc1
+          in extract-term-loans-acc context metas body acc2
+    CIf _ _ cond yes no ->
+      case extract-term-loans-acc context metas cond rev-acc of
+        Err e -> Err e
+        Ok acc1 -> case extract-term-loans context metas yes of
+          Err e -> Err e
+          Ok yn -> case extract-term-loans context metas no of
+            Err e -> Err e
+            Ok nn -> Ok (LNBranch [yn, nn] : acc1)
+    CCase _ _ scrut alts ->
+      case extract-term-loans-acc context metas scrut rev-acc of
+        Err e -> Err e
+        Ok acc1 -> case extract-alts-loans context metas alts [] of
+          Err e -> Err e
+          Ok [] -> Ok acc1
+          Ok [single] -> Ok (foldl (\a n -> n : a) acc1 single)
+          Ok more -> Ok (LNBranch more : acc1)
+    CLambda _ lty pat body ->
+      case scan-closure-borrow-capture False (pattern-bound-ids pat []) metas body of
+        Some err -> Err err
+        None ->
+          let inner-metas = pattern-bind-metas context False pat metas in
+          case extract-term-loans context inner-metas body of
+            Err e -> Err e
+            Ok [] -> Ok rev-acc
+            Ok inner-nodes ->
+              let inner-extra = extend-bound-retained inner-nodes hash-map-empty
+                  inner-exit = collect-utype-regions lty []
+              in case walk-loan-seq inner-nodes [] inner-exit [] inner-metas inner-extra [] [] of
+                Err e -> Err e
+                Ok _ -> Ok rev-acc
+    CScope _ _ _ _ cb ->
+      extract-oneshot-callback-acc context False metas cb rev-acc
+    CSpawn _ _ tok cb ->
+      case extract-term-loans-acc context metas tok rev-acc of
+        Err e -> Err e
+        Ok acc1 -> extract-oneshot-callback-acc context True metas cb acc1
+    CPrimitive sp pty op args ->
+      if elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] then
+        (case args of
+          CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _) ->
+            let is-mut = op /= "auto-borrow-ref"
+                rkey = borrow-region-key pty
+            in if is-mut && not (local-is-restricted lid metas) then
+                 Err (sp, "cannot auto-borrow shared (`%many`) binding `" <> local-name-of lid lname metas <> "` as `Mut` — only uniquely-owned (`%1` or `%aff`) resources or `Mut` locations (`withLocal` / `mutBorrow`) can be borrowed mutably")
+               else Ok (LNBorrow lid lname [] is-mut rkey True sp : rev-acc)
+          _ -> extract-term-list-loans-acc context metas (runtime-term-children term) rev-acc)
+      else if op == "ref-set" || op == "val-place-store" then
+        (case args of
+          CArgument _ cell _ ->
+            (case mutable-borrow (core-type cell) of
+              Some (_, carrier) | context-type-is-restricted context carrier ->
+                Err (sp, "cannot overwrite linear or affine resource with `refSet`; consume or transform the resource explicitly")
+              _ -> extract-term-list-loans-acc context metas (runtime-term-children term) rev-acc)
+          _ -> extract-term-list-loans-acc context metas (runtime-term-children term) rev-acc)
+      else if op == "mut-reborrow-ref" then
+        (case args of
+          CArgument _ (CLocal _ _ lid lname _) (CArgumentsEnd _) ->
+            Ok (LNBorrow lid lname [] False (borrow-region-key pty) True sp : rev-acc)
+          _ -> extract-term-list-loans-acc context metas (runtime-term-children term) rev-acc)
+      else if op == "val-local-scope" then
+        (case args of
+          CArgument _ inner (CArgumentsEnd _) -> extract-term-loans-acc context metas inner rev-acc
+          _ -> Ok rev-acc)
+      else if op == "thunk-delay" then
+        (case args of
+          CArgument _ cb (CArgumentsEnd _) -> extract-oneshot-callback-acc context False metas cb rev-acc
+          _ -> Ok rev-acc)
+      else if op == "par-both" then
+        (case args of
+          CArgument _ f (CArgument _ g (CArgumentsEnd _)) ->
+            case extract-oneshot-callback-acc context True metas f rev-acc of
+              Err e -> Err e
+              Ok acc1 -> extract-oneshot-callback-acc context True metas g acc1
+          _ -> Ok rev-acc)
+      else if op == "par-map" then
+        (case args of
+          CArgument _ cb (CArgument _ arr (CArgumentsEnd _)) ->
+            let inner-ids = case cb of CLambda _ _ pat _ -> pattern-bound-ids pat []; _ -> [] in
+            case scan-closure-borrow-capture True inner-ids metas cb of
+              Some err -> Err err
+              None -> extract-term-loans-acc context metas arr rev-acc
+          _ -> Ok rev-acc)
+      else if op == "par-tabulate" then
+        (case args of
+          CArgument _ n (CArgument _ cb (CArgumentsEnd _)) ->
+            let inner-ids = case cb of CLambda _ _ pat _ -> pattern-bound-ids pat []; _ -> [] in
+            case scan-closure-borrow-capture True inner-ids metas cb of
+              Some err -> Err err
+              None -> extract-term-loans-acc context metas n rev-acc
+          _ -> Ok rev-acc)
+      else extract-term-list-loans-acc context metas (runtime-term-children term) rev-acc
+    CApply sp ret-ty _ _ -> extract-application-loans-acc context metas sp ret-ty term rev-acc
+    CApplyEff sp ret-ty _ _ _ -> extract-application-loans-acc context metas sp ret-ty term rev-acc
+    CErasedApply _ _ _ f _ -> extract-term-loans-acc context metas f rev-acc
+    other -> extract-term-list-loans-acc context metas (runtime-term-children other) rev-acc
+
+#[diverges]
+extract-application-loans-acc: TypingContext -> MetaMap -> Span -> UType -> CoreTerm -> List LoanNode -> Result (Span, String) (List LoanNode)
+extract-application-loans-acc context metas sp ret-ty term rev-acc =
+  let (head, args) = flatten-app-spine term []
+      ret-retains = utype-may-retain-closure ret-ty
+  in case (case head of
+       CUse _ _ _ _ _ -> Ok []
+       CQualifiedUse _ _ _ _ _ _ -> Ok []
+       other -> extract-term-loans context metas other) of
+    Err e -> Err e
+    Ok head-ns ->
+      case extract-call-args context metas ret-ty ret-retains args [] [] [] of
+        Err e -> Err e
+        Ok (arg-nss, direct-accs, borrowed-regs) ->
+          let ret-regs = collect-utype-regions ret-ty []
+              retained = if ret-retains then union-strs borrowed-regs ret-regs else ret-regs
+              div = callee-diverges context head (list-length args) ret-ty
+          in Ok (LNCall head-ns arg-nss direct-accs retained div sp : rev-acc)
+
+#[diverges]
+extract-alts-loans: TypingContext -> MetaMap -> CoreTerm -> List (List LoanNode) -> Result (Span, String) (List (List LoanNode))
+extract-alts-loans context metas alts rev-acc = case alts of
+  CAlternative _ _ body rest ->
+    case extract-term-loans context metas body of
+      Err e -> Err e
+      Ok bn -> extract-alts-loans context metas rest (bn : rev-acc)
+  _ -> Ok (reverse rev-acc)
+
+#[diverges]
+extract-term-list-loans-acc: TypingContext -> MetaMap -> List CoreTerm -> List LoanNode -> Result (Span, String) (List LoanNode)
+extract-term-list-loans-acc context metas terms rev-acc = case terms of
+  [] -> Ok rev-acc
+  t : rest ->
+    case extract-term-loans-acc context metas t rev-acc of
+      Err e -> Err e
+      Ok acc1 -> extract-term-list-loans-acc context metas rest acc1
+
+-- ----------------------------------------------------------------------
+-- Forward liveness & NLL loan verification walk (zero continuation copying)
+-- ----------------------------------------------------------------------
+
+extend-bound-retained: List LoanNode -> HashMap Nat (List String) -> HashMap Nat (List String)
+extend-bound-retained nodes acc = case nodes of
+  [] -> acc
+  n : rest ->
+    let acc1 = case n of
+          LNBindRetained lid regs ->
+            let prev = case hash-map-lookup lid acc of Some rs -> rs; None -> [] in
+            hash-map-insert lid (union-strs regs prev) acc
+          LNCall hns anss _ _ _ _ ->
+            fold-list-retained anss (extend-bound-retained hns acc)
+          LNBranch arms -> fold-list-retained arms acc
+          _ -> acc
+    in extend-bound-retained rest acc1
+
+fold-list-retained: List (List LoanNode) -> HashMap Nat (List String) -> HashMap Nat (List String)
+fold-list-retained xss acc = case xss of
+  [] -> acc
+  xs : rest -> fold-list-retained rest (extend-bound-retained xs acc)
+
+local-all-regions: Nat -> MetaMap -> HashMap Nat (List String) -> List String
+local-all-regions id metas extra =
+  let base-regs = case hash-map-lookup id metas of Some m -> m.lm-regions; None -> []
+      ext-regs = case hash-map-lookup id extra of Some rs -> rs; None -> []
+  in union-strs ext-regs base-regs
+
+#[diverges]
+used-by-other-in-seq: Nat -> String -> List LoanNode -> MetaMap -> HashMap Nat (List String) -> Bool
+used-by-other-in-seq root reg nodes metas extra = case nodes of
+  [] -> False
+  n : rest ->
+    let hit = case n of
+          LNUse lid _ _ _ -> lid /= root && elem reg (local-all-regions lid metas extra)
+          LNBorrow lid _ _ _ _ _ _ -> lid /= root && elem reg (local-all-regions lid metas extra)
+          LNCall hns anss _ _ _ _ ->
+            used-by-other-in-seq root reg hns metas extra
+            || any (\a -> used-by-other-in-seq root reg a metas extra) anss
+          LNBranch arms -> any (\arm -> used-by-other-in-seq root reg arm metas extra) arms
+          LNBindRetained _ _ -> False
+    in hit || used-by-other-in-seq root reg rest metas extra
+
+active-loan-live-stack: ActiveLoan -> List LoanNode -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> Bool
+active-loan-live-stack loan cur-seq cont-stack exit-regs pinned-regs metas extra =
+  if elem (loan.al-region) pinned-regs then True
+  else
+    let root-has-reg = elem (loan.al-region) (local-all-regions (loan.al-local) metas extra) in
+    (not root-has-reg && elem (loan.al-region) exit-regs)
+    || used-by-other-in-seq (loan.al-local) (loan.al-region) cur-seq metas extra
+    || any (\seg -> used-by-other-in-seq (loan.al-local) (loan.al-region) seg metas extra) cont-stack
+
+prune-active-loans: List ActiveLoan -> List LoanNode -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> List ActiveLoan
+prune-active-loans loans cur-seq cont-stack exit-regs pinned-regs metas extra = case loans of
+  [] -> []
+  _ -> filter (\l -> active-loan-live-stack l cur-seq cont-stack exit-regs pinned-regs metas extra) loans
+
+push-nonempty-seq: List LoanNode -> List (List LoanNode) -> List (List LoanNode)
+push-nonempty-seq seg stack = case seg of
+  [] -> stack
+  _ -> seg : stack
+
+push-nonempty-seqs: List (List LoanNode) -> List (List LoanNode) -> List (List LoanNode)
+push-nonempty-seqs segs stack = case segs of
+  [] -> stack
+  s : rest -> push-nonempty-seq s (push-nonempty-seqs rest stack)
+
+lookup-live-state: Nat -> List (Nat, LiveState) -> LiveState
+lookup-live-state id states = case lookup id states of
+  Some st -> st
+  None -> StateLive
+
+set-live-state: Nat -> LiveState -> List (Nat, LiveState) -> List (Nat, LiveState)
+set-live-state id st states = (id, st) : filter (\p -> case p of (k, _) -> k /= id) states
+
+check-not-consumed: List (Nat, LiveState) -> MetaMap -> Nat -> String -> List String -> String -> Span -> Option (Span, String)
+check-not-consumed states metas lid fallback path action sp =
+  let place = format-place (local-name-of lid fallback metas) path in
+  case lookup-live-state lid states of
+    StateLive -> None
+    StateConsumed _ ->
+      Some (sp, "use of consumed value `" <> place <> "`: cannot " <> action <> " `" <> place <> "` after it was consumed")
+    StatePossiblyConsumed _ ->
+      Some (sp, "use of potentially consumed value `" <> place <> "`: `" <> place <> "` may have been consumed in an earlier branch and cannot be " <> action <> " here")
+    StatePartialFields consumed ->
+      if any (\p -> case p of (cp, _) -> paths-overlap cp path) consumed then
+        Some (sp, "use of consumed value `" <> place <> "`: cannot " <> action <> " `" <> place <> "` after an overlapping field was consumed")
+      else None
+
+check-active-conflict: List ActiveLoan -> MetaMap -> Nat -> String -> List String -> AccessKind -> Span -> Option (Span, String)
+check-active-conflict loans metas lid fallback path ak sp = case loans of
+  [] -> None
+  loan : rest ->
+    if loan.al-local /= lid || not (paths-overlap (loan.al-path) path) then
+      check-active-conflict rest metas lid fallback path ak sp
+    else
+      let conflicts = case ak of
+            ConsumeAccess -> True
+            ExclusiveAccess -> True
+            SharedAccess -> loan.al-mut
+      in if not conflicts then
+           check-active-conflict rest metas lid fallback path ak sp
+         else
+           let place = format-place (local-name-of lid fallback metas) path
+               lkind = if loan.al-mut then "`Mut`" else "`Ref`"
+               msg = case ak of
+                 ConsumeAccess -> "cannot consume `" <> place <> "` while it is still borrowed (active " <> lkind <> " borrow)"
+                 ExclusiveAccess -> "conflicting borrow of `" <> place <> "`: cannot borrow `" <> place <> "` as `Mut` while an active " <> lkind <> " borrow is still live"
+                 SharedAccess -> "conflicting borrow of `" <> place <> "`: cannot borrow `" <> place <> "` as `Ref` while an active `Mut` borrow is still live"
+           in Some (sp, msg)
+
+check-same-call-conflicts: List DirectAccess -> MetaMap -> Option (Span, String)
+check-same-call-conflicts accs metas = case accs of
+  [] -> None
+  a : rest ->
+    case find-direct-conflict a rest metas of
+      Some err -> Some err
+      None -> check-same-call-conflicts rest metas
+
+find-direct-conflict: DirectAccess -> List DirectAccess -> MetaMap -> Option (Span, String)
+find-direct-conflict a bs metas = case bs of
+  [] -> None
+  b : rest ->
+    if a.da-local /= b.da-local || not (paths-overlap (a.da-path) (b.da-path)) then
+      find-direct-conflict a rest metas
+    else
+      let conflict = case (a.da-kind, b.da-kind) of
+            (SharedAccess, SharedAccess) -> False
+            (ConsumeAccess, ConsumeAccess) -> False
+            (ConsumeAccess, SharedAccess) -> local-is-restricted (a.da-local) metas
+            (SharedAccess, ConsumeAccess) -> local-is-restricted (a.da-local) metas
+            _ -> True
+      in if not conflict then find-direct-conflict a rest metas
+         else
+           let place = format-place (local-name-of (a.da-local) (b.da-name) metas) (b.da-path)
+               msg = case (a.da-kind, b.da-kind) of
+                 (ExclusiveAccess, ExclusiveAccess) ->
+                   "conflicting arguments in call: cannot borrow `" <> place <> "` exclusively (`Mut`) more than once in the same call"
+                 (ConsumeAccess, _) ->
+                   "conflicting arguments in call: cannot pass `" <> place <> "` by value (consumed) and borrow it in the same call"
+                 (_, ConsumeAccess) ->
+                   "conflicting arguments in call: cannot pass `" <> place <> "` by value (consumed) and borrow it in the same call"
+                 _ ->
+                   "conflicting arguments in call: cannot borrow `" <> place <> "` exclusively (`Mut`) and as `Ref` in the same call"
+           in Some (b.da-span, msg)
+
+#[diverges]
+walk-loan-seq: List LoanNode -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> List (Nat, LiveState) -> List ActiveLoan -> Result (Span, String) (Bool, List (Nat, LiveState), List ActiveLoan)
+walk-loan-seq nodes cont-stack exit-regs pinned-regs metas extra states loans = case nodes of
+  [] -> Ok (False, states, loans)
+  node : rest ->
+    let loans-at = prune-active-loans loans nodes cont-stack exit-regs pinned-regs metas extra in
+    case step-loan-node node rest cont-stack exit-regs pinned-regs metas extra states loans-at of
+      Err e -> Err e
+      Ok (step-div, states1, loans1) ->
+        let loans-after = prune-active-loans loans1 rest cont-stack exit-regs pinned-regs metas extra in
+        case walk-loan-seq rest cont-stack exit-regs pinned-regs metas extra states1 loans-after of
+          Err e -> Err e
+          Ok (rest-div, states2, loans2) -> Ok (step-div || rest-div, states2, loans2)
+
+#[diverges]
+step-loan-node: LoanNode -> List LoanNode -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> List (Nat, LiveState) -> List ActiveLoan -> Result (Span, String) (Bool, List (Nat, LiveState), List ActiveLoan)
+step-loan-node node rest cont-stack exit-regs pinned-regs metas extra states loans = case node of
+  LNUse lid lname path sp ->
+    if local-is-restricted lid metas then
+      (case check-not-consumed states metas lid lname path "use" sp of
+        Some err -> Err err
+        None -> case check-active-conflict loans metas lid lname path ConsumeAccess sp of
+          Some err -> Err err
+          None ->
+            let next-st = case path of
+                  [] -> StateConsumed sp
+                  _ -> (case lookup-live-state lid states of
+                    StatePartialFields prev -> StatePartialFields ((path, sp) : prev)
+                    _ -> StatePartialFields [(path, sp)])
+            in Ok (False, set-live-state lid next-st states, loans))
+    else
+      (case check-active-conflict loans metas lid lname path SharedAccess sp of
+        Some err -> Err err
+        None -> Ok (False, states, loans))
+  LNBorrow lid lname path is-mut reg esc sp ->
+    let root-has-reg = reg /= "" && elem reg (local-all-regions lid metas extra) in
+    if not root-has-reg && reg /= "" && elem reg exit-regs then
+      Err (sp, "region escape: cannot auto-borrow local `" <> local-name-of lid lname metas <> "` at signature region because `" <> local-name-of lid lname metas <> "` does not outlive the function body")
+    else
+      let ak = if is-mut then ExclusiveAccess else SharedAccess in
+      case check-not-consumed states metas lid lname path "borrow" sp of
+        Some err -> Err err
+        None -> case check-active-conflict loans metas lid lname path ak sp of
+          Some err -> Err err
+          None ->
+            let loans1 = if esc && reg /= "" then (ActiveLoan lid lname path is-mut reg) : loans else loans in
+            Ok (False, states, loans1)
+  LNCall head-ns arg-nss direct-accs retained call-div _ ->
+    let call-pinned = union-strs retained pinned-regs
+        tail-stack = push-nonempty-seq rest cont-stack
+        head-stack = push-nonempty-seqs arg-nss tail-stack
+    in case walk-loan-seq head-ns head-stack exit-regs call-pinned metas extra states loans of
+      Err e -> Err e
+      Ok (h-div, st1, ln1) ->
+        case walk-call-arg-seqs arg-nss tail-stack exit-regs call-pinned metas extra st1 ln1 of
+          Err e -> Err e
+          Ok (a-div, st2, ln2) ->
+            case check-same-call-conflicts direct-accs metas of
+              Some err -> Err err
+              None -> Ok (h-div || a-div || call-div, st2, ln2)
+  LNBindRetained _ _ -> Ok (False, states, loans)
+  LNBranch arms ->
+    let branch-stack = push-nonempty-seq rest cont-stack in
+    case walk-branch-arms arms branch-stack exit-regs pinned-regs metas extra states loans [] [] of
+      Err e -> Err e
+      Ok ([], _) -> Ok (True, states, loans)
+      Ok (cont-states, cont-loans) ->
+        let all-ids = collect-state-ids cont-states (map (\p -> case p of (k, _) -> k) states)
+            joined-st = join-arm-states all-ids cont-states
+            joined-ln = dedup-active-loans (concat-map (\x -> x) cont-loans) []
+        in Ok (False, joined-st, joined-ln)
+
+#[diverges]
+walk-call-arg-seqs: List (List LoanNode) -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> List (Nat, LiveState) -> List ActiveLoan -> Result (Span, String) (Bool, List (Nat, LiveState), List ActiveLoan)
+walk-call-arg-seqs arg-nss tail-stack exit-regs pinned-regs metas extra states loans = case arg-nss of
+  [] -> Ok (False, states, loans)
+  a : more ->
+    let arg-stack = push-nonempty-seqs more tail-stack in
+    case walk-loan-seq a arg-stack exit-regs pinned-regs metas extra states loans of
+      Err e -> Err e
+      Ok (d1, st1, ln1) ->
+        case walk-call-arg-seqs more tail-stack exit-regs pinned-regs metas extra st1 ln1 of
+          Err e -> Err e
+          Ok (d2, st2, ln2) -> Ok (d1 || d2, st2, ln2)
+
+#[diverges]
+walk-branch-arms: List (List LoanNode) -> List (List LoanNode) -> List String -> List String -> MetaMap -> HashMap Nat (List String) -> List (Nat, LiveState) -> List ActiveLoan -> List (List (Nat, LiveState)) -> List (List ActiveLoan) -> Result (Span, String) (List (List (Nat, LiveState)), List (List ActiveLoan))
+walk-branch-arms arms branch-stack exit-regs pinned-regs metas extra states loans acc-st acc-ln = case arms of
+  [] -> Ok (acc-st, acc-ln)
+  arm : rest ->
+    case walk-loan-seq arm branch-stack exit-regs pinned-regs metas extra states loans of
+      Err e -> Err e
+      Ok (arm-div, st1, ln1) ->
+        if arm-div then walk-branch-arms rest branch-stack exit-regs pinned-regs metas extra states loans acc-st acc-ln
+        else walk-branch-arms rest branch-stack exit-regs pinned-regs metas extra states loans (st1 : acc-st) (ln1 : acc-ln)
+
+collect-state-ids: List (List (Nat, LiveState)) -> List Nat -> List Nat
+collect-state-ids maps acc = case maps of
+  [] -> acc
+  m : rest -> collect-state-ids rest (fold-map-ids m acc)
+
+fold-map-ids: List (Nat, LiveState) -> List Nat -> List Nat
+fold-map-ids pairs acc = case pairs of
+  [] -> acc
+  (k, _) : rest -> fold-map-ids rest (add-nat k acc)
+
+join-arm-states: List Nat -> List (List (Nat, LiveState)) -> List (Nat, LiveState)
+join-arm-states ids maps = case ids of
+  [] -> []
+  id : rest ->
+    let more = join-arm-states rest maps in
+    case join-one-local-state id maps False None True [] of
+      StateLive -> more
+      st -> (id, st) : more
+
+join-one-local-state: Nat -> List (List (Nat, LiveState)) -> Bool -> Option Span -> Bool -> List (List String, Span) -> LiveState
+join-one-local-state id maps any-live cons-sp all-cons partial = case maps of
+  [] ->
+    if all-cons then (case cons-sp of Some sp -> StateConsumed sp; None -> StateLive)
+    else (case cons-sp of
+      Some sp -> if any-live || (case partial of _ : _ -> True; [] -> False) then StatePossiblyConsumed sp else StateLive
+      None -> case partial of _ : _ -> StatePartialFields partial; [] -> StateLive)
+  m : rest ->
+    case lookup-live-state id m of
+      StateLive -> join-one-local-state id rest True cons-sp False partial
+      StateConsumed sp ->
+        let csp = case cons-sp of Some s -> Some s; None -> Some sp in
+        join-one-local-state id rest any-live csp all-cons partial
+      StatePossiblyConsumed sp ->
+        let csp = case cons-sp of Some s -> Some s; None -> Some sp in
+        join-one-local-state id rest True csp False partial
+      StatePartialFields ps ->
+        join-one-local-state id rest any-live cons-sp False (ps <> partial)
+
+dedup-active-loans: List ActiveLoan -> List ActiveLoan -> List ActiveLoan
+dedup-active-loans items acc = case items of
+  [] -> acc
+  l : rest ->
+    let exists = any (\e -> e.al-local == l.al-local && e.al-mut == l.al-mut && e.al-region == l.al-region && same-str-list (e.al-path) (l.al-path)) acc in
+    dedup-active-loans rest (if exists then acc else l : acc)
+
+same-str-list: List String -> List String -> Bool
+same-str-list a b = case (a, b) of
+  ([], []) -> True
+  (x : xs, y : ys) -> x == y && same-str-list xs ys
+  _ -> False
+
+opening-exit-regions: List (Nat, UType) -> List String -> List String
+opening-exit-regions pairs acc = case pairs of
+  [] -> acc
+  (_, ty) : rest -> opening-exit-regions rest (collect-utype-regions ty acc)
+
+clause-loan-error: TypingContext -> Bool -> UType -> List (Nat, UType) -> List String -> CoreClause -> Option (Span, String)
+clause-loan-error context sig-relevant opened-ty openings exit-regs clause = case clause of
+  CoreClause _ patterns body ->
+    if not sig-relevant && not (any (pattern-needs-loan-check context) patterns) && not (term-needs-loan-check context body) then
+      None
+    else
+      let m0 = opening-metas context openings hash-map-empty
+          m1 = clause-param-metas context opened-ty patterns m0
+          metas = collect-term-metas context body m1
+      in case extract-term-loans context metas body of
+        Err err -> Some err
+        Ok root-nodes ->
+          case root-nodes of
+            [] -> None
+            _ ->
+              let extra = extend-bound-retained root-nodes hash-map-empty in
+              case walk-loan-seq root-nodes [] exit-regs [] metas extra [] [] of
+                Err err -> Some err
+                Ok _ -> None
+
+clauses-loan-error: TypingContext -> Bool -> UType -> List (Nat, UType) -> List String -> List CoreClause -> Option (Span, String)
+clauses-loan-error context sig-relevant opened-ty openings exit-regs clauses = case clauses of
+  [] -> None
+  c : rest -> case clause-loan-error context sig-relevant opened-ty openings exit-regs c of
+    Some err -> Some err
+    None -> clauses-loan-error context sig-relevant opened-ty openings exit-regs rest
+
+loans-definition-error: TypingContext -> CoreDefinition -> Option (Span, String)
+loans-definition-error raw-context d =
+  let context = with-copy-givens raw-context (d.givens)
+      declared = scheme-body (d.scheme)
+      opened = substitute-bound (d.openings) declared
+      sig-relevant = utype-needs-loan-check context opened || any (\p -> case p of (_, t) -> utype-needs-loan-check context t) (d.openings)
+      exit-regs = collect-utype-regions opened (opening-exit-regions (d.openings) [])
+  in clauses-loan-error context sig-relevant opened (d.openings) exit-regs (d.clauses)

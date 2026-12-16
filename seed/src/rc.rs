@@ -730,6 +730,12 @@ fn callee_modes<'m>(modes: &'m Modes, head: &Core, args: usize) -> Option<&'m [b
         Core::Prim(crate::core::PrimOp::ViewProxyNew { .. }) if args == 2 => Some(&VIEW_NEW_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyIs) if args == 2 => Some(&VIEW_IS_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyCarrier { .. }) if args == 1 => Some(&VIEW_CARRIER_MODES[..]),
+        Core::Prim(crate::core::PrimOp::Value(
+            crate::core::ValOp::StackBorrowMut
+            | crate::core::ValOp::RawCellBorrowMut
+            | crate::core::ValOp::ValBorrowPtr { .. }
+            | crate::core::ValOp::Touch,
+        )) if args == 1 => Some(&VIEW_CARRIER_MODES[..]),
         Core::Prim(op) => modes.get(&op.symbol()).map(Vec::as_slice),
         _ => None,
     }
@@ -3331,6 +3337,31 @@ fn expr_class_in(e: &Core, classes: &HashMap<usize, Class>) -> Option<Class> {
             Some(concrete(*c))
         }
         Core::App(f, _) if matches!(**f, Core::Ctor(..)) => Some(Class::Obj),
+        Core::App(f, _)
+            if matches!(
+                **f,
+                Core::Prim(crate::core::PrimOp::Value(crate::core::ValOp::RawCellBorrowMut))
+            ) =>
+        {
+            Some(Class::Obj)
+        }
+        Core::App(f, _)
+            if matches!(
+                **f,
+                Core::Prim(crate::core::PrimOp::Value(
+                    crate::core::ValOp::StackBorrowMut
+                        | crate::core::ValOp::ValBorrowPtr { .. }
+                        | crate::core::ValOp::StackAlloc { .. }
+                        | crate::core::ValOp::PlaceGep { .. }
+                        | crate::core::ValOp::PlaceIndex { .. }
+                        | crate::core::ValOp::RefAsPtr
+                        | crate::core::ValOp::StaticAddr { .. }
+                        | crate::core::ValOp::Touch
+                ))
+            ) =>
+        {
+            Some(Class::Raw)
+        }
         _ => None,
     }
 }

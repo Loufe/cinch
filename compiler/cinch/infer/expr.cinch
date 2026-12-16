@@ -41,13 +41,13 @@ import cinch/elaboration (MkLocalBinding, MkMemoBinding)
 import cinch/elaboration (MkProofDefinition)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-role, checked-scheme)
-import data/list (elem)
-
+import data/list (elem, map)
 import cinch/elaboration (lookup-binding, mutation-global-bindings)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (source-method-symbol)
 import cinch/infer/context (RecordShape, TypeContext, byte-length-binding, canonical-ctor-name, checked-class-type, context-aliases, context-records, context-total-observation, expect-type, field, function-type, implicit-row-regions, index-number, inferred-forall-parameters, is-codata-carrier, latent-regions, literal-type, lookup-promoted-fn-in, math-carrier, predicate-base-carrier, proof-context, quant-locals, quantifiers-ok, record-proposition-type, region-names, region-parameters, root-name, string-length-binding)
-import cinch/infer/type-conv (domains, later-or-clocked-inner, lookup-typed-field, peel-pure-index-arrow, record-storage-name, record-typed-fields, result-type, ty-contains-erased-universe)
+import cinch/infer/type-conv (desugar-elided-borrows-local, desugar-elided-borrows-nested, domains, later-or-clocked-inner, lookup-typed-field, peel-pure-index-arrow, record-storage-name, record-typed-fields, result-type, ty-contains-erased-universe)
+import cinch/infer/borrow-elab (call-arg-borrow-escapes, try-auto-borrow-arg)
 import cinch/infer/promoted (convert, convert-effect, parameters)
 import cinch/infer/imports (LocalStep, MemoLocal, StrictValueStep, actual-types, annotation-substitution, arrow-parts, bind-arrow-pattern, bind-pattern, bind-pattern-refined, bind-qual-givens, bind-sing-pattern, check-borrow-binding, check-local-steps, check-pure-let-term, check-recursive-pure-values, checked-literal, checked-local-signature, comparison-refinement, duplicate-names, env-givens, env-inventory, expected-constructor, gadt-refine-match, group-signature, group-signatures, handler-patterns-simple, handling-context, indexed, introduce-facts, normalized-intrinsic-origins, open-memo-locals, opened-locals, pair-types, pattern-names, prepend-sing-rebinds, proof-branch, proof-facts, provider-owners, refine-env-locals, reify-argument, rigid-ids, select-provider, sing-ctor-promoted-kind, source-handler-clause, source-handler-shape, source-operation-names, substitute-rigids, synthesizes-qual, term-annotation-parameters, term-error, tuple-type, types-coverage-apart, unbound-annotation-regions, value-locals, wrap-sing-rebinds)
 import cinch/infer/singleton (application-spine, arrow-row-of, bind-group-values, bind-local-term, check-contextual-float-literal, check-contextual-literal, check-discard, checked-float-literal, decision-syntax-head, discharge-call, disproved-predicate, emit-sing-eq-bool, ensure-coverage, env-metas, erased-argument-domain, expr-at, fresh-tuple-elements, has-kernel-evidence, hint-application-result, law-domain-text, let-binding, let-chain-mentions, let-result-escapes, local-step-terms, memo-allocation-terms, memo-demand-term, memo-links, method-arrow-at, obligation-text, par-method-head, par-spelling-of, parallel-callback-literal, parallel-callback-refusal, parallel-safe-row, prepend-proof-facts, proof-abort-narrowing, proof-case-env, proof-case-rest-env, proof-env-after-term, proof-env-after-writes, proof-let-env, reify-bisim-argument, relocate-local-index, schedule-memo-steps, stale-evidence-message, strict-syntactic-value, strict-value-pure, strict-value-scheme, par-method-head?)
@@ -62,10 +62,10 @@ infer-forall-annotation: List (String, Kind) -> TypeContext -> ConstructorFamili
 infer-forall-annotation classes kinds families env locals sp expression binders body st =
   infer-forall-annotation-with False classes kinds families env locals sp expression binders body st
 
--- | Retain a strict binding's explicit forall as a pure polymorphic value; ordinary uses instantiate it immediately.
 infer-forall-annotation-with: Bool -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> TypeExpr -> TypeExpr -> Store -> (CoreTerm, Store)
-infer-forall-annotation-with retain classes kinds families env locals sp expression binders body st =
+infer-forall-annotation-with retain classes kinds families env locals sp expression orig-binders orig-body st0 =
   let visible = value-locals env locals
+      (binders, body, st) = desugar-elided-borrows-nested (map (\p -> case p of (n, _) -> n) visible) sp orig-binders orig-body st0
       explicit = region-parameters (forall-params-of binders) (region-names body)
   in case parameters False kinds visible (inferred-forall-parameters kinds visible explicit body) 0 [] st of
     (declared, parsed) -> let params = implicit-row-regions declared (unbound-annotation-regions visible (latent-regions body)) in
@@ -851,11 +851,6 @@ check-monotype classes kinds families env locals expr expected st = case expr of
     None -> (case refinement-view (normalize st expected) of
       URefine id name carrier predicate -> check-refined classes kinds families env locals expr expected carrier st
       other -> case type-kind other of
-        -- A goal in proposition position takes a proof term, not a value:
-        -- `same value = case value of True -> refl; False -> refl` returns
-        -- `refl` from each branch of a proof former, and the seed elaborates
-        -- that body as evidence. A value expression is still checked the
-        -- ordinary way so a genuine type error keeps its own message.
         KProp -> case proof-goal classes kinds families env locals expr other st of
           Some elaborated -> elaborated
           None -> check-unrefined classes kinds families env locals expr expected st
@@ -920,22 +915,22 @@ check-tuple-elements classes kinds families env locals sp fields types st = case
     other -> term-error sp "tuple literal arity disagrees with its expected type" st)
   other -> term-error sp "tuple literal arity disagrees with its expected type" st
 check-inferred: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store)
-check-inferred classes kinds families env locals expr expected st = case infer-expected classes kinds families env locals expr expected st of
-  (term, ss) -> case auto-force-thunk-for (expr-span expr) env expr expected term ss of
-    (forced, ready) -> subsume-term (expr-span expr) forced expected ready
--- Constrain a known application result before its arguments are checked.
--- This is ordinary bidirectional type information, not proof evidence.
--- A dependent arrow still waits for its actual argument witness.
+check-inferred classes kinds families env locals expr expected st =
+  case try-auto-borrow-arg kinds env expr expected True st of
+    Some done -> done
+    None -> case infer-expected classes kinds families env locals expr expected st of
+      (term, ss) -> case auto-force-thunk-for (expr-span expr) env expr expected term ss of
+        (forced, ready) -> subsume-term (expr-span expr) forced expected ready
 apply-spine: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> CoreTerm -> List Expr -> Store -> (CoreTerm, Store)
 apply-spine classes kinds families env locals fun args st = case args of
   [] -> (fun, st)
-  arg : rest -> case apply-argument classes kinds families env locals (expr-span arg) fun arg st of
+  arg : rest -> case apply-argument-rem (list-length rest) classes kinds families env locals (expr-span arg) fun arg st of
     (applied, checked) -> apply-spine classes kinds families env locals applied rest checked
 apply-spine-at: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> CoreTerm -> List (Span, Expr) -> Store -> (CoreTerm, Store)
 apply-spine-at classes kinds families env locals fun args st = case args of
   [] -> (fun, st)
   (site, arg) : rest -> case prime-lambda-domains env locals site fun arg rest st of
-    (primed, ready) -> case apply-argument classes kinds families env locals site primed arg ready of
+    (primed, ready) -> case apply-argument-rem (list-length rest) classes kinds families env locals site primed arg ready of
       (applied, checked) -> apply-spine-at classes kinds families env locals applied rest checked
 #[diverges]
 infer-expected: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store)
@@ -1079,29 +1074,26 @@ check-lambda owned classes kinds families env locals ps body expected st = case 
         (rhs, sr) -> (CLambda (pat-span p) expected pattern rhs, inferred-lambda-effects owned (expr-span body) (core-effects rhs) row sr)
 #[diverges]
 apply-argument: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
-apply-argument classes kinds families env locals sp fun arg st = case normalize st (core-type fun) of
-  -- A call whose result is a polytype or qualified type is instantiated
-  -- before the next argument applies (design/rank-n-polymorphism.md section 3).
+apply-argument classes kinds families env locals sp fun arg st = apply-argument-rem 0 classes kinds families env locals sp fun arg st
+#[diverges]
+apply-argument-rem: Nat -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
+apply-argument-rem rem classes kinds families env locals sp fun arg st = case normalize st (core-type fun) of
   UForall qs inner -> (case poly-elim-all sp env fun st of
-    (opened, next) -> apply-argument classes kinds families env locals sp opened arg next)
+    (opened, next) -> apply-argument-rem rem classes kinds families env locals sp opened arg next)
   UQual qs inner -> (case poly-elim-all sp env fun st of
-    (opened, next) -> apply-argument classes kinds families env locals sp opened arg next)
-  other -> apply-monotype-argument classes kinds families env locals sp fun arg st
-apply-monotype-argument: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
-apply-monotype-argument classes kinds families env locals sp fun arg st = case fun of
-  -- Continue a curried call inside the scopes created for its previous
-  -- strict argument. The argument's equation and declaration stay in
-  -- scope until the remaining preconditions are checked. Hidden names
-  -- keep an inner function-expression let from capturing source args.
+    (opened, next) -> apply-argument-rem rem classes kinds families env locals sp opened arg next)
+  other -> apply-monotype-argument rem classes kinds families env locals sp fun arg st
+apply-monotype-argument: Nat -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
+apply-monotype-argument rem classes kinds families env locals sp fun arg st = case fun of
   CLet at ty id name sc rhs body ->
     let hidden = string-concat "#application-let:" (int-to-string (nat-to-int id))
         binding = MkLocalBinding hidden sc id (st.level)
         bound = proof-let-env env binding id sc rhs st
-    in case apply-argument classes kinds families bound locals sp body arg st of
+    in case apply-argument-rem rem classes kinds families bound locals sp body arg st of
       (call, checked) -> (CLet at (core-type call) id name sc rhs call, checked)
-  other -> apply-open-argument classes kinds families env locals sp fun arg st
-apply-open-argument: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
-apply-open-argument classes kinds families original locals sp fun arg st =
+  other -> apply-open-argument rem classes kinds families env locals sp fun arg st
+apply-open-argument: Nat -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> Store -> (CoreTerm, Store)
+apply-open-argument rem classes kinds families original locals sp fun arg st =
   let env = proof-env-after-term original fun st
       function = normalize st (core-type fun)
   in if erased-value-arrow function then
@@ -1137,11 +1129,15 @@ apply-open-argument classes kinds families original locals sp fun arg st =
           (witness, checked) -> discharge-call classes sp env (CErasedApply sp result effects fun witness) checked)
       other -> case erased-argument-checked classes kinds families env locals sp arg predicate st of
         (witness, checked) -> discharge-call classes sp env (CErasedApply sp result effects fun witness) checked
-    UPi id name domain effects result -> case check classes kinds families env locals arg domain st of
-      (value, checked) -> apply-source-argument classes kinds families env locals sp fun arg value st checked
+    UPi id name domain effects result ->
+      let (value, checked) = case try-auto-borrow-arg kinds env arg domain (call-arg-borrow-escapes st domain result rem) st of
+            Some b -> b; None -> check classes kinds families env locals arg domain st
+      in apply-source-argument classes kinds families env locals sp fun arg value st checked
     other -> case arrow-parts sp (core-type fun) st of
-      (a, row, b, sf) -> case check classes kinds families env locals arg a sf of
-        (value, checked) -> apply-source-argument classes kinds families env locals sp fun arg value sf checked
+      (a, row, b, sf) ->
+        let (value, checked) = case try-auto-borrow-arg kinds env arg a (call-arg-borrow-escapes sf a b rem) sf of
+              Some br -> br; None -> check classes kinds families env locals arg a sf
+        in apply-source-argument classes kinds families env locals sp fun arg value sf checked
 apply-source-argument: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> Expr -> CoreTerm -> Store -> Store -> (CoreTerm, Store)
 apply-source-argument classes kinds families env locals sp fun arg value before checked =
   if not (let-chain-mentions (type-all-ids (normalize checked (core-type fun))) value) then
@@ -2090,11 +2086,16 @@ check-memo-demand classes kinds families env locals sp input st = case infer cla
       None -> term-error sp "demand expects a checked Lazy cell" checked)
 
 infer-group-rhs: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> List (String, TypeExpr) -> Pat -> Expr -> Store -> (CoreTerm, Store)
-infer-group-rhs classes kinds families env locals signatures pattern syntax st =
+infer-group-rhs classes kinds families env locals signatures pattern syntax st0 =
   case (case pattern of PVar sp name -> group-signature name signatures; other -> None) of
-    Some annotation -> (case checked-local-signature kinds env locals annotation st of
-      (ty, checked) -> check classes kinds families env locals syntax ty checked)
-    None -> infer-strict-rhs classes kinds families env locals syntax st
+    Some orig-ann ->
+      let vnames = map (\p -> case p of (n, _) -> n) (value-locals env locals)
+          (ann, st) = desugar-elided-borrows-local vnames orig-ann st0
+      in (case ann of
+        TForall at binders body -> infer-forall-annotation-with True classes kinds families env locals (expr-span syntax) syntax binders body st
+        _ -> case checked-local-signature kinds env locals ann st of
+          (ty, checked) -> check classes kinds families env locals syntax ty checked)
+    None -> infer-strict-rhs classes kinds families env locals syntax st0
 -- | Retain each local group RHS's actual value restriction when binding its result.
 infer-group-strict: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> List (String, TypeExpr) -> Expr -> Store -> (List CheckedBinding, List LocalStep, Store)
 infer-group-strict classes kinds families env locals signatures bindings st = case bindings of

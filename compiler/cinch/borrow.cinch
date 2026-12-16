@@ -17,6 +17,7 @@ import data/list
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/option (from-option)
 import function/combinators (identity)
+import cinch/type/syntax (KEffect, KProp, KRegion, KRow, Kind, URigid, UType)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CErasedApply, CForget, CGuard, CIf, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPrimitive, CProved, CQualifiedUse, CRefine, CRefineProof, CRequire, CSymbol, CUnit, CUse, CorePattern, CoreTerm, runtime-term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/grind/simplex (erased-pattern)
@@ -90,13 +91,24 @@ in-multi-tail-group name tail-groups counts = case hash-map-lookup name tail-gro
     None -> False)
   None -> False
 
+erased-opening-kind: Kind -> Bool
+erased-opening-kind k = case k of
+  KRegion -> True
+  KEffect -> True
+  KRow -> True
+  KProp -> True
+  _ -> False
+
+all-erased-openings: List (Nat, UType) -> Bool
+all-erased-openings openings = all (\p -> case p of (_, URigid _ _ _ k) -> erased-opening-kind k; _ -> False) openings
+
 borrow-eligible-definition: CoreDefinition -> HashMap String (Nat, Nat) -> HashMap String Nat -> Option Nat
 borrow-eligible-definition d tail-groups group-counts =
   let name = d.name in
   if name == "main" || name == "Main.main" || string-ends-with "$proxy_step" name || string-ends-with "_repr_proxy_step" name then None
   else if in-multi-tail-group name tail-groups group-counts then None
-  else case (d.givens, d.openings, d.clauses) of
-    ([], [], (CoreClause sp patterns body) : rest) ->
+  else case (d.givens, d.clauses) of
+    ([], (CoreClause sp patterns body) : rest) | all-erased-openings (d.openings) ->
       if not (borrow-single-stage patterns False) then None
       else
         let arity = list-length (borrow-runtime-params patterns) in
@@ -199,6 +211,15 @@ local-var-id term = case term of
   CForget sp ty inner -> local-var-id inner
   CCast sp ty inner -> local-var-id inner
   other -> None
+
+-- Unwrap a borrowed call argument (`auto-borrow-ref` or `auto-borrow-mut`).
+borrowed-arg-var-id: CoreTerm -> Option Nat
+borrowed-arg-var-id term = case term of
+  CPrimitive _ _ op (CArgument _ inner (CArgumentsEnd _)) | op == "auto-borrow-ref" || op == "auto-borrow-mut" ->
+    local-var-id inner
+  CForget _ _ inner -> borrowed-arg-var-id inner
+  CCast _ _ inner -> borrowed-arg-var-id inner
+  other -> local-var-id term
 
 -- Collect all binder ids introduced by a pattern (for borrowed-field tracking).
 pattern-binder-ids: CorePattern -> List Nat -> List Nat
@@ -320,6 +341,10 @@ analyze-term self arity self-mask modes imported in-tail pids bvars term owned =
     (case local-var-id clo of
       Some _ -> owned
       None -> analyze-term self arity self-mask modes imported False pids bvars clo owned)
+  CPrimitive sp ty op (CArgument _ inner (CArgumentsEnd _)) | op == "auto-borrow-ref" || op == "auto-borrow-mut" || op == "auto-borrow-mut-esc" || op == "mut-reborrow-ref" ->
+    (case local-var-id inner of
+      Some _ -> owned
+      None -> analyze-term self arity self-mask modes imported False pids bvars inner owned)
   other -> analyze-term-list self arity self-mask modes imported False pids bvars (runtime-term-children term) owned
 
 #[diverges]
@@ -377,7 +402,7 @@ analyze-readonly-args: String -> Nat -> List Bool -> HashMap String (List Bool) 
 analyze-readonly-args self arity self-mask modes imported pids bvars args owned = case args of
   [] -> owned
   arg : rest ->
-    let o1 = (case local-var-id arg of
+    let o1 = (case borrowed-arg-var-id arg of
           Some id -> owned
           None -> analyze-term self arity self-mask modes imported False pids bvars arg owned) in
     analyze-readonly-args self arity self-mask modes imported pids bvars rest o1
@@ -387,7 +412,7 @@ analyze-call-args: String -> Nat -> List Bool -> HashMap String (List Bool) -> I
 analyze-call-args self arity self-mask modes imported pids bvars args callee-mask owned = case (args, callee-mask) of
   (arg : rest, is-borrowed : more) ->
     let o1 = (if is-borrowed then
-          (case local-var-id arg of
+          (case borrowed-arg-var-id arg of
             Some id -> owned
             None -> case closure-env-var-id arg of
               Some id -> owned

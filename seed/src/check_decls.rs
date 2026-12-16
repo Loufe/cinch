@@ -4906,6 +4906,7 @@ impl Checker {
             }
         }
         self.record_temporal_attrs(&module, &name.text, decl_attrs)?;
+        let (desugared_ty, _) = self.desugar_elided_borrows_sig(ty, &[])?;
         let s = self.conv_scheme(ty)?;
         let mut conclusion = &s.ty;
         while let Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } = conclusion {
@@ -4921,7 +4922,7 @@ impl Checker {
         } else {
             SchemeSubject::Value
         };
-        self.remember_source_scheme(&module, &name.text, ty, &s, &[], None, subject);
+        self.remember_source_scheme(&module, &name.text, &desugared_ty, &s, &[], None, subject);
         if logical == Some("proof") {
             // A `proof` declaration constructs erased
             // evidence: its type is a proposition or a chain
@@ -8148,8 +8149,9 @@ impl Checker {
                         if !f.is_import {
                             return Err(Error::at(f.span, "a compiler intrinsic cannot be exported"));
                         }
+                        let (desugared_fty, _) = self.desugar_elided_borrows_sig(&f.ty, &[])?;
                         let s = self.conv_scheme(&f.ty)?;
-                        self.remember_interface_scheme(&module, &f.name.text, &f.ty, &s, &[]);
+                        self.remember_interface_scheme(&module, &f.name.text, &desugared_fty, &s, &[]);
                         let expected = prim_scheme(op);
                         if s.params.len() != expected.params.len() || !s.ctx.is_empty()
                             || !s.con_params.is_empty() || !s.idx_params.is_empty()
@@ -8313,8 +8315,9 @@ impl Checker {
                         // checked here; the binding contract is built once
                         // every type's layout is known
                         // (`build_foreign_contracts`).
+                        let (desugared_fty, _) = self.desugar_elided_borrows_sig(&f.ty, &[])?;
                         let s = self.conv_scheme(&f.ty)?;
-                        self.remember_interface_scheme(&module, &f.name.text, &f.ty, &s, &[]);
+                        self.remember_interface_scheme(&module, &f.name.text, &desugared_fty, &s, &[]);
                         let only_host_root_region = s.params.is_empty()
                             && s.ctx.is_empty()
                             && s.con_params.is_empty()
@@ -8535,7 +8538,8 @@ impl Checker {
                         },
                         p.span,
                     )?;
-                    self.remember_interface_scheme(&module, &p.name.text, &p.ty, &s, &[]);
+                    let (desugared_pty, _) = self.desugar_elided_borrows_sig(&p.ty, &[])?;
+                    self.remember_interface_scheme(&module, &p.name.text, &desugared_pty, &s, &[]);
                     self.pending_prims.push((module.clone(), p.clone(), s));
                 }
                 _ => {}
@@ -9641,11 +9645,15 @@ impl Checker {
                     self.kind_constraints.borrow_mut().clear();
                     let mut methods: Vec<(String, Scheme)> = Vec::new();
                     let mut method_contracts: Vec<Option<Scheme>> = Vec::new();
+                    let mut desugared_method_sources: Vec<ast::Type> = Vec::new();
                     let mut class_kind_uses = Vec::new();
-                    for (idx, (mname, mty)) in sig.methods.iter().enumerate() {
+                    for (idx, (mname, orig_mty)) in sig.methods.iter().enumerate() {
                         // Method schemes quantify over the signature's
                         // parameters plus their own; the class constraint is
                         // always `ctx[0]`.
+                        let (desugared_mty, elided_mty_binders) =
+                            self.desugar_elided_borrows_sig(orig_mty, &params)?;
+                        let mty = &desugared_mty;
                         let mut extra: Vec<String> = Vec::new();
                         let mut own_binders: Vec<ast::TypeBinder> = Vec::new();
                         // Deduplication belongs to this member's binder scope.
@@ -9653,9 +9661,13 @@ impl Checker {
                         let mut rest = mty;
                         let mut own_ctx: Vec<(String, ClassApp)> = Vec::new();
                         if !Self::has_explicit_top_forall(mty) {
-                            for b in self.collect_free_auto_binders(mty, &params) {
+                            for b in self.collect_free_auto_binders(orig_mty, &params) {
                                 extra.push(b.name.text.clone());
                                 own_binders.push(b);
+                            }
+                            for b in &elided_mty_binders {
+                                extra.push(b.name.text.clone());
+                                own_binders.push(b.clone());
                             }
                         }
                         loop {
@@ -9704,6 +9716,7 @@ impl Checker {
                         class_kind_uses.extend(notes.iter().filter(|(name, _)| params.contains(name)).cloned());
                         let scheme = self.quantified_member_scheme(&sig.params, &own_binders, ty, ctx, &notes)?;
                         methods.push((mname.text.clone(), scheme));
+                        desugared_method_sources.push(desugared_mty.clone());
                         // Keep method-local kind inference scoped to this
                         // method. Another method may quantify the same name
                         // with a different kind. This metadata copy does not
@@ -9950,11 +9963,16 @@ impl Checker {
                         }).collect();
                         self.class_law_contracts.insert((module.clone(), sig.name.text.clone()), contracts);
                     }
-                    for ((name, source), contract) in sig.methods.iter().zip(method_contracts) {
+                    for (((name, _), desugared_source), contract) in sig
+                        .methods
+                        .iter()
+                        .zip(desugared_method_sources.iter())
+                        .zip(method_contracts)
+                    {
                         if let Some(mut contract) = contract {
                             contract.con_params.extend(higher_kinded_parameters(&info.params, &info.param_kinds));
                             self.remember_source_scheme(&module, &format!("{}.{}", sig.name.text, name.text),
-                                source, &contract, &sig.params, Some(&info), SchemeSubject::Value);
+                                desugared_source, &contract, &sig.params, Some(&info), SchemeSubject::Value);
                         }
                     }
                 }
@@ -9986,16 +10004,24 @@ impl Checker {
                         }
                     };
                     let mut ops: Vec<(String, Scheme)> = Vec::new();
+                    let mut desugared_op_sources: Vec<ast::Type> = Vec::new();
                     let mut op_multishot: Vec<bool> = Vec::with_capacity(eff.ops.len());
-                    for (op_idx, (mname, mty)) in eff.ops.iter().enumerate() {
+                    for (op_idx, (mname, orig_mty)) in eff.ops.iter().enumerate() {
                         let is_multishot = eff.op_multishot.get(op_idx).copied().unwrap_or(false);
+                        let (desugared_mty, elided_op_binders) =
+                            self.desugar_elided_borrows_sig(orig_mty, &base_vars)?;
+                        let mty = &desugared_mty;
                         let mut extra: Vec<String> = Vec::new();
                         let mut own_binders: Vec<ast::TypeBinder> = Vec::new();
                         let mut rest = mty;
                         if !Self::has_explicit_top_forall(mty) {
-                            for b in self.collect_free_auto_binders(mty, &base_vars) {
+                            for b in self.collect_free_auto_binders(orig_mty, &base_vars) {
                                 extra.push(b.name.text.clone());
                                 own_binders.push(b);
+                            }
+                            for b in &elided_op_binders {
+                                extra.push(b.name.text.clone());
+                                own_binders.push(b.clone());
                             }
                         }
                         loop {
@@ -10123,6 +10149,7 @@ impl Checker {
                         self.add_value(info, mname.span)?;
                         self.effect_ops.insert((module.clone(), mname.text.clone()), ());
                         ops.push((mname.text.clone(), scheme));
+                        desugared_op_sources.push(desugared_mty);
                         op_multishot.push(is_multishot);
                     }
                     let ops_for_iface = ops.clone();
@@ -10152,8 +10179,13 @@ impl Checker {
                         ann: None,
                         specificity: ast::Specificity::Specified,
                     }).collect();
-                    for ((mname, mty), (_, op_scheme)) in eff.ops.iter().zip(ops_for_iface.iter()) {
-                        self.remember_interface_scheme(&module, &mname.text, mty, op_scheme, &inherited);
+                    for (((mname, _), desugared_mty), (_, op_scheme)) in eff
+                        .ops
+                        .iter()
+                        .zip(desugared_op_sources.iter())
+                        .zip(ops_for_iface.iter())
+                    {
+                        self.remember_interface_scheme(&module, &mname.text, desugared_mty, op_scheme, &inherited);
                     }
                 }
                 ast::Decl::OpenData(od) => {

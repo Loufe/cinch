@@ -1979,6 +1979,14 @@ pub enum ValOp {
     PlaceIndex { stride: u64 },
     /// Extract a native LLVM `ptr` (`Borrowed a` / `RawPtr a`) from a place-backed `Ref`/`Mut`.
     RefAsPtr,
+    /// Borrow the stack buffer pointer of an owned `#[repr(value)]` / `FixedArray` local (`layout`).
+    ValBorrowPtr { layout: u32, is_mut: bool },
+    /// Stack-allocate a 16-byte `[0 | payload_word]` cell for a call-scoped `Mut` auto-borrow.
+    StackBorrowMut,
+    /// Heap-allocate a 1-word raw `KIND_CTOR` cell `[header(mask=0) | payload_word]` for an escaping `Mut` auto-borrow.
+    RawCellBorrowMut,
+    /// Zero-instruction Perceus keep-alive touch of a borrowed local after a `StackBorrowMut` call.
+    Touch,
     /// Address of a zero-initialized POD static or thread-local global (`Program::statics[id]`).
     StaticAddr { id: u32 },
 }
@@ -1993,6 +2001,10 @@ impl ValOp {
             | ValOp::PlaceLoad { .. }
             | ValOp::PlaceGep { .. }
             | ValOp::RefAsPtr
+            | ValOp::ValBorrowPtr { .. }
+            | ValOp::StackBorrowMut
+            | ValOp::RawCellBorrowMut
+            | ValOp::Touch
             | ValOp::StaticAddr { .. } => 1,
             ValOp::FixedArrayGet { .. }
             | ValOp::PlaceStore { .. }
@@ -2004,6 +2016,9 @@ impl ValOp {
         matches!(
             self,
             ValOp::StackAlloc { .. }
+                | ValOp::StackBorrowMut
+                | ValOp::RawCellBorrowMut
+                | ValOp::Touch
                 | ValOp::PlaceLoad { .. }
                 | ValOp::PlaceStore { .. }
                 | ValOp::StaticAddr { .. }
@@ -2022,6 +2037,12 @@ impl ValOp {
             ValOp::PlaceGep { offset } => format!("cinch.val.gep.{offset}"),
             ValOp::PlaceIndex { stride } => format!("cinch.val.idx.{stride}"),
             ValOp::RefAsPtr => "cinch.val.refAsPtr".to_string(),
+            ValOp::ValBorrowPtr { layout, is_mut } => {
+                format!("cinch.val.borrowPtr.{layout}.{}", u8::from(is_mut))
+            }
+            ValOp::StackBorrowMut => "cinch.val.stackBorrowMut".to_string(),
+            ValOp::RawCellBorrowMut => "cinch.val.rawCellBorrowMut".to_string(),
+            ValOp::Touch => "cinch.val.touch".to_string(),
             ValOp::StaticAddr { id } => format!("cinch.val.static.{id}"),
         }
     }

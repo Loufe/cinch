@@ -259,7 +259,9 @@ ping: forall r. Unit %0 -> [IO r] Unit
 ping _ = ioWrite (string-to-bytes "ping")
 
 main: [IO r] Int
-main = let unused = ping () in 0
+main = do
+  _ <- ping ()
+  pure 0
 "#;
     let (code, stdout) = run_source_io(src, b"").expect("run erased IO call");
     assert_eq!((code, stdout.as_str()), (0, "ping"));

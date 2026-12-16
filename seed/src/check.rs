@@ -6550,6 +6550,7 @@ impl Count {
 struct UseNode {
     occ: Count,
     kids: Vec<(String, UseNode)>,
+    loans: Option<Box<Vec<LoanNode>>>,
 }
 
 impl UseNode {
@@ -6578,6 +6579,11 @@ impl UseNode {
                 Some((_, mine)) => mine.seq_add(k),
                 None => self.kids.push((n.clone(), k.clone())),
             }
+        }
+        if let Some(other_loans) = &other.loans {
+            self.loans
+                .get_or_insert_with(Default::default)
+                .extend(other_loans.iter().cloned());
         }
     }
 
@@ -8391,11 +8397,11 @@ struct Checker {
     /// Monomorphic single-constructor `%1`/`%aff` wrappers eligible for automatic headerless unboxing.
     auto_unbox_candidates: Vec<(String, String, ast::Span)>,
     /// Per lowered unit, local IDs whose static type is `%1` or `%aff`.
-    #[snap(skip)]
     type_unique_locals_acc: RefCell< std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> >,
     /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
-    #[snap(skip)]
     deep_unique_spawn_closures_acc: RefCell<std::collections::BTreeSet<String>>,
+    /// Memoized 0-ary nominal `type_mult` results keyed by `(types.len(), type_mults.len())`.
+    type_mult_0ary_cache: RefCell<(usize, usize, HashMap<(String, String), Mult>)>,
     /// Effect operations by `(module, name)`, for the dispatch gate.
     effect_ops: HashMap<(String, String), ()>,
     /// Continuation closures currently being elaborated (usage counting).
@@ -9547,6 +9553,7 @@ impl Checker {
             auto_unbox_candidates: Vec::new(),
             type_unique_locals_acc: RefCell::new(Default::default()),
             deep_unique_spawn_closures_acc: RefCell::new(Default::default()),
+            type_mult_0ary_cache: RefCell::new(Default::default()),
             effect_ops: HashMap::new(),
             conts: Vec::new(),
             cont_depth: 0,
@@ -13866,6 +13873,11 @@ impl Checker {
             Count::ONE
         };
         self.uses.entry(l).or_default().add(path, c);
+        self.push_loan_node(LoanNode::Use {
+            local: l,
+            path: path.to_vec(),
+            span,
+        });
         if self.cont_depth > created_cont && self.effective_mult(l) == Some(Mult::One) {
             // The `%1` capture is consumed in a continuation body: mark
             // the enclosing frames so a resumption capture over them can
@@ -13988,7 +14000,9 @@ impl Checker {
         if out.is_ok() {
             // Locals born inside an arm have their own lexical obligation.
             // Only pre-existing locals participate in the enclosing branch join.
-            self.uses.extend(inner.extract_if(|local, _| local.0 >= first_local));
+            self.uses.extend(
+                inner.extract_if(|local, _| *local != LOAN_SENTINEL && local.0 >= first_local),
+            );
         }
         out.map(|t| (t, inner))
     }
@@ -13998,10 +14012,28 @@ impl Checker {
     /// (zero where an arm does not use it) and the join composes
     /// sequentially with the enclosing scope's uses.
     fn merge_branches(&mut self, branches: Vec<HashMap<LocalId, UseNode>>) {
+        let arms: Vec<Vec<LoanNode>> = branches
+            .iter()
+            .map(|b| {
+                b.get(&LOAN_SENTINEL)
+                    .and_then(|u| u.loans.as_ref())
+                    .map(|l| (**l).clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if arms.iter().any(|a| !a.is_empty()) {
+            if arms.len() == 1 {
+                for node in arms.into_iter().next().unwrap_or_default() {
+                    self.push_loan_node(node);
+                }
+            } else {
+                self.push_loan_node(LoanNode::Branch { arms });
+            }
+        }
         let mut all: Vec<LocalId> = Vec::new();
         for b in &branches {
             for l in b.keys() {
-                if !all.contains(l) {
+                if *l != LOAN_SENTINEL && !all.contains(l) {
                     all.push(*l);
                 }
             }
@@ -14125,6 +14157,7 @@ impl Checker {
                 }
             }
         }
+        self.check_loans()?;
         Ok(())
     }
 
@@ -14592,7 +14625,34 @@ impl Checker {
 
     /// Structural intrinsic runtime multiplicity `type_mult(τ)` over the
     /// strictness lattice `%many < %aff < %1`.
+    ///
+    /// `join_runtime` is associative, commutative, and idempotent over
+    /// `Many < Aff < One`, so structural multiplicity is pure graph
+    /// reachability: `seen` is monotonic (never popped) so each reachable
+    /// type is visited at most once in O(|V| + |E|) time, and closed 0-ary
+    /// nominal ADTs are cached across the module.
     pub(crate) fn type_mult(&self, ty: &Ty) -> Mult {
+        match ty {
+            Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Sym
+            | Ty::Prim(_)
+            | Ty::Ptr { .. }
+            | Ty::Fun(..)
+            | Ty::Pi { .. }
+            | Ty::Forall(_)
+            | Ty::Qual(_, _)
+            | Ty::Ref(_, _)
+            | Ty::Mut(_, _)
+            | Ty::Region(_)
+            | Ty::Row(_)
+            | Ty::Idx(_)
+            | Ty::Prp(_)
+            | Ty::Sort(_) => return Mult::Many,
+            _ => {}
+        }
         self.type_mult_walk(ty, &mut Vec::new(), 64)
     }
 
@@ -14602,35 +14662,78 @@ impl Checker {
             return default_mult(ty);
         }
         let ty = self.uni.zonk(ty);
+        match &ty {
+            Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Sym
+            | Ty::Prim(_)
+            | Ty::Ptr { .. }
+            | Ty::Fun(..)
+            | Ty::Pi { .. }
+            | Ty::Forall(_)
+            | Ty::Qual(_, _)
+            | Ty::Ref(_, _)
+            | Ty::Mut(_, _)
+            | Ty::Region(_)
+            | Ty::Row(_)
+            | Ty::Idx(_)
+            | Ty::Prp(_)
+            | Ty::Sort(_)
+            | Ty::Thunk { .. }
+            | Ty::Later { clock: Some(_), .. } => return Mult::Many,
+            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel - 1),
+            Ty::Later { clock: None, inner } => {
+                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1));
+            }
+            _ => {}
+        }
         if seen.contains(&ty) {
             return Mult::Many;
         }
         match &ty {
-            Ty::Via(inner, _) => self.type_mult_walk(inner, seen, fuel - 1),
-            Ty::Thunk { .. } | Ty::Later { clock: Some(_), .. } => Mult::Many,
-            Ty::Later { clock: None, inner } => {
-                Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1))
-            }
-            Ty::Mut(_, _) | Ty::Ref(_, _) => Mult::Many,
             Ty::Tuple(items) => items.iter().fold(Mult::Many, |acc, item| {
-                acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+                if acc == Mult::One {
+                    Mult::One
+                } else {
+                    acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+                }
             }),
-            Ty::Sigma { dom, cod, .. } => self
-                .type_mult_walk(dom, seen, fuel - 1)
-                .join_runtime(self.type_mult_walk(cod, seen, fuel - 1)),
+            Ty::Sigma { dom, cod, .. } => {
+                let d = self.type_mult_walk(dom, seen, fuel - 1);
+                if d == Mult::One {
+                    Mult::One
+                } else {
+                    d.join_runtime(self.type_mult_walk(cod, seen, fuel - 1))
+                }
+            }
             Ty::Adt(name, args) => {
                 if name == "Task" {
                     return Mult::One;
                 }
                 if matches!(
                     name.as_str(),
-                    "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "AtomicCell" | "SelectCell" | "Scope"
+                    "String"
+                        | "Bytes"
+                        | "Char"
+                        | "TVar"
+                        | "MVarCell"
+                        | "RwLockCell"
+                        | "ChannelCell"
+                        | "AtomicCell"
+                        | "SelectCell"
+                        | "Scope"
                 ) {
                     return Mult::Many;
                 }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
                     return args.iter().fold(Mult::Many, |acc, arg| {
-                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                        if acc == Mult::One {
+                            Mult::One
+                        } else {
+                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                        }
                     });
                 }
                 let Ok(info) = self.lookup_known_type(name) else {
@@ -14638,49 +14741,75 @@ impl Checker {
                         acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
                     });
                 };
+                let cache_key = if args.is_empty() && seen.is_empty() {
+                    let epoch = (self.types.len(), self.type_mults.len());
+                    let mut guard = self.type_mult_0ary_cache.borrow_mut();
+                    if (guard.0, guard.1) != epoch {
+                        *guard = (epoch.0, epoch.1, HashMap::new());
+                    } else if let Some(&cached) = guard.2.get(&(info.module.clone(), info.name.clone())) {
+                        return cached;
+                    }
+                    Some((epoch, (info.module.clone(), info.name.clone())))
+                } else {
+                    if args.is_empty() {
+                        let epoch = (self.types.len(), self.type_mults.len());
+                        let guard = self.type_mult_0ary_cache.borrow();
+                        if (guard.0, guard.1) == epoch {
+                            if let Some(&cached) = guard.2.get(&(info.module.clone(), info.name.clone())) {
+                                return cached;
+                            }
+                        }
+                    }
+                    None
+                };
                 let mut m = self
                     .type_mults
                     .get(&(info.module.clone(), info.name.clone()))
                     .copied()
                     .unwrap_or(if info.name == "Task" { Mult::One } else { Mult::Many });
-                if let Some(r) = &info.refine {
-                    let map: HashMap<String, Ty> = r
-                        .params
-                        .iter()
-                        .cloned()
-                        .zip(args.iter().cloned())
-                        .collect();
-                    let base = Self::subst_ty(&r.base, &map);
-                    seen.push(ty.clone());
-                    let inner = self.type_mult_walk(&base, seen, fuel - 1);
-                    seen.pop();
-                    return m.join_runtime(inner);
-                }
-                if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
-                    || info.ctors.is_empty()
-                {
-                    for (i, arg) in args.iter().enumerate() {
-                        if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
-                            m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
-                        }
-                    }
-                    return m;
-                }
                 seen.push(ty.clone());
-                for (cname, _) in &info.ctors {
-                    let Ok(ctor) = self.ctor_of_type(&info, cname) else { continue };
-                    let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
-                    for (_, field, erased) in &parts.fields {
-                        if !*erased {
-                            m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
-                            if m == Mult::One {
-                                seen.pop();
-                                return Mult::One;
+                if m != Mult::One {
+                    if let Some(r) = &info.refine {
+                        let map: HashMap<String, Ty> = r
+                            .params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        let base = Self::subst_ty(&r.base, &map);
+                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1));
+                    } else if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
+                        || info.ctors.is_empty()
+                    {
+                        for (i, arg) in args.iter().enumerate() {
+                            if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
+                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
+                                if m == Mult::One {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        'ctors: for (cname, _) in &info.ctors {
+                            let Ok(ctor) = self.ctor_of_type(&info, cname) else { continue };
+                            let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
+                            for (_, field, erased) in &parts.fields {
+                                if !*erased {
+                                    m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
+                                    if m == Mult::One {
+                                        break 'ctors;
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                seen.pop();
+                if let Some((epoch, key)) = cache_key {
+                    let mut guard = self.type_mult_0ary_cache.borrow_mut();
+                    if (guard.0, guard.1) == epoch {
+                        guard.2.insert(key, m);
+                    }
+                }
                 m
             }
             _ => {
@@ -14772,21 +14901,17 @@ impl Checker {
                 seen.push(ty.clone());
                 for (cname, _) in &info.ctors {
                     let Ok(ctor) = self.ctor_of_type(&info, cname) else {
-                        seen.pop();
                         return false;
                     };
                     let Ok(parts) = self.ctor_parts(&ctor, args) else {
-                        seen.pop();
                         return false;
                     };
                     for (_, field, erased) in &parts.fields {
                         if !*erased && !self.deep_unique_subfields_ok(field, seen, fuel - 1) {
-                            seen.pop();
                             return false;
                         }
                     }
                 }
-                seen.pop();
                 true
             }
             _ => false,
@@ -23109,6 +23234,9 @@ impl Checker {
                         Ty::Mut(region.into(), Box::new(inner))
                     });
                 }
+                (["Ref"] | ["Mut"], [Arg::Ty(_)]) => {
+                    return Err(Error::at(head_span, ELIDED_BORROW_RETURN_ERR));
+                }
                 (["Ref"] | ["Mut"], _) => {
                     return Err(Error::at(
                         head_span,
@@ -24655,6 +24783,9 @@ impl Checker {
     /// apart so no later substitution can capture them.
     #[crate::grows_stack]
     fn conv_nested_forall(&self, binders: &[ast::TypeBinder], body: &ast::Type, vars: &[String], span: ast::Span) -> Result<Ty> {
+        let (binders_owned, body_owned) = self.desugar_elided_borrows_nested_forall(binders, body, vars)?;
+        let binders = binders_owned.as_slice();
+        let body = &body_owned;
         let mut bound: Vec<String> = binders.iter().map(|binder| binder.name.text.clone()).collect();
         let mut rest = body;
         while let ast::Type::Forall(more, inner, _) = rest {
@@ -25236,11 +25367,13 @@ impl Checker {
 
     /// Convert a signature with its explicit roles scoped over both constraints and body.
     #[crate::grows_stack]
-    fn conv_scheme(&self, ty: &ast::Type) -> Result<Scheme> {
+    fn conv_scheme(&self, orig_ty: &ast::Type) -> Result<Scheme> {
+        let (desugared, elided) = self.desugar_elided_borrows_sig(orig_ty, &[])?;
+        let ty = &desugared;
         // A source signature starts a new note set, as before explicit nominal
         // roles were introduced. Earlier declarations cannot classify its binders.
         self.kind_constraints.borrow_mut().clear();
-        let mut binders = Vec::new();
+        let mut binders = elided.clone();
         let mut rest = ty;
         loop {
             match rest {
@@ -25249,12 +25382,25 @@ impl Checker {
                 _ => break,
             }
         }
-        self.with_declared_parameter_kinds(&binders, |checker| checker.conv_scheme_scoped(ty))
+        self.with_declared_parameter_kinds(&binders, |checker| {
+            checker.conv_scheme_scoped_with_elided(orig_ty, ty, &elided)
+        })
     }
 
     /// Check a signature after installing its explicit lexical binder roles.
     #[crate::grows_stack]
     fn conv_scheme_scoped(&self, ty: &ast::Type) -> Result<Scheme> {
+        let (desugared, elided) = self.desugar_elided_borrows_sig(ty, &[])?;
+        self.conv_scheme_scoped_with_elided(ty, &desugared, &elided)
+    }
+
+    #[crate::grows_stack]
+    fn conv_scheme_scoped_with_elided(
+        &self,
+        orig_ty: &ast::Type,
+        ty: &ast::Type,
+        elided: &[ast::TypeBinder],
+    ) -> Result<Scheme> {
         self.kind_constraints.borrow_mut().clear();
         let mut params: Vec<String> = Vec::new();
         let mut ctx: Vec<(String, ClassApp)> = Vec::new();
@@ -25268,9 +25414,14 @@ impl Checker {
         let mut explicit_regions = Vec::new();
         let has_explicit_forall = Self::has_explicit_top_forall(ty);
         if !has_explicit_forall {
-            for b in self.collect_free_auto_binders(ty, &[]) {
+            for b in self.collect_free_auto_binders(orig_ty, &[]) {
                 params.push(b.name.text.clone());
                 binders.push((b.name.text, None, b.name.span, Specificity::Specified));
+            }
+            for b in elided {
+                explicit_regions.push(b.name.text.clone());
+                params.push(b.name.text.clone());
+                binders.push((b.name.text.clone(), None, b.name.span, Specificity::Inferred));
             }
         }
         let mut rest = ty;
@@ -28042,6 +28193,7 @@ include!("check_interface.rs");
 include!("check_total.rs");
 include!("check_erasure.rs");
 include!("check_promote.rs");
+include!("check_loans.rs");
 include!("check_sing.rs");
 include!("check_family_layout.rs");
 #[path = "check_templates.rs"]

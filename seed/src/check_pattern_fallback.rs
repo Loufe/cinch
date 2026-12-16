@@ -302,7 +302,7 @@ impl Checker {
         let settled = self.matrix_body_is_settled(&body, &frame.outer, frame.usage_boundary);
         if candidate && !scope_read && scope_matches && free_ok && settled && self.ev_writes.len() == writes {
             let (outer_uses, inner_uses): (HashMap<_, _>, HashMap<_, _>) = uses.into_iter()
-                .partition(|(local, _)| local.0 < frame.usage_boundary);
+                .partition(|(local, _)| *local == LOAN_SENTINEL || local.0 < frame.usage_boundary);
             for (local, usage) in &outer_uses {
                 self.uses.entry(*local).or_default().seq_add(usage);
             }

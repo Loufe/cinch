@@ -154,7 +154,6 @@ pub struct WrapRow {
 /// One `compiler/WrapOrder` row ordering `outer` outside `inner` globally
 /// (`target == None`) or on a specific unit (`target == Some(unit)`).
 #[derive(Clone, Debug)]
-#[derive(crate::Snap)]
 pub struct WrapOrderRow {
     pub outer: String,
     pub inner: String,

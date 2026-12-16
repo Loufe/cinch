@@ -27,13 +27,13 @@ import algebra/semigroup
 import data/array
 import cinch/elaboration (PDKArg, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedDataKind)
-import data/list (any, concat-map, elem, filter, foldl)
+import data/list (any, concat-map, elem, filter, foldl, map)
 
 import cinch/elaboration (predicate-syntax, primitive-type, same-type)
 import cinch/elaboration (starts-with-i-dot)
 import cinch/elaboration (zero)
 import cinch/infer/context (ParsedImport, QualifiedImport, TypeContext, abstract-refinement-ids, apply-refinement-types, bad, builtin-index-measure, bv-fn-kind, byte-length-binding, cached-import-scheme, canonical-identity, check-usage-arrow, checked-class-type, checked-source-index, checked-typed-source-index, compile-type-expr-to-pexpr, constant-index, context-aliases, context-checked-bodies, context-identity-observation, context-kind, context-total-observation, context-type-families, ctor-has-type-universe-field, expect-declared, expect-type, field, filter-quants-not-in-forall, find-refinement, function-type, has-ctor-named, implicit-row-regions, index-number, inferred-data-parameters, inferred-forall-parameters, is-codata-carrier, is-nat-kind, is-nonzero-name, is-promoted-cons-name, is-promoted-length-call, is-promoted-value-utype, is-type-family-in, known-observation-input-type, latent-regions, layout-lookup-field, layout-min-nat, layout-parse-repr-items, literal-type, local-types, local-value-names, lookup-bisim-val-sig, lookup-bv-index-sig, lookup-promoted-ctor, lookup-promoted-fn-in, lookup-promoted-rejection, math-carrier, next-bound-id, param-carrier-locals, parse-promoted-data-kind, pdk-arity, pdk-ctor-kind, pdk-text, predicate-arithmetic-input, predicate-base-carrier, predicate-carrier, predicate-comparison-carrier, predicate-index-value, predicate-math-carrier, predicate-syntax-in, promoted-ctor-ok-for-pdk, proof-domain, prop-contains-bisim, pure-constructor-arrow, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, record-proposition-type, reduced-fits-pdk, region-names, region-parameters, reject-byte-application, requirement-free-parameters, runtime-constructors-complete, source-index-view, source-type-application, string-length-binding, symbolic-effect-name, wrap-prop-forall)
-import cinch/infer/type-conv (abstract-predicate-carrier, apply-index-spine, atomic-kind, constructor-operand-carrier, context-enter-alias, convert-not-null, convert-structural, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, primitive, primitive-kinds, record-or-codata-field-of, refinement-application, refinement-free-names, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, zip-domains-args)
+import cinch/infer/type-conv (abstract-predicate-carrier, apply-index-spine, atomic-kind, constructor-operand-carrier, context-enter-alias, convert-not-null, convert-structural, desugar-elided-borrows-nested, desugar-elided-borrows-sig, elided-borrow-return-err, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, primitive, primitive-kinds, record-or-codata-field-of, refinement-application, refinement-free-names, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, zip-domains-args)
 
 export carrier-kind, constructor-scheme, convert, convert-args-pdk, convert-effect, convert-index, convert-predicate, convert-promoted, imported-scheme, instantiate-refinement, kind-of, make-explicit-scheme, make-scheme, parameters, scheme-body-from, unfold-refinement
 
@@ -339,6 +339,8 @@ convert external kinds locals ty st = case ty of
         Some _ -> True
         None -> case lookup-promoted-ctor kinds name of Some _ -> True; None -> False)) ->
       convert-promoted external kinds locals None ty st
+    (TName at name, actuals) | (name == "Ref" || name == "Mut") && list-length (type-args-of actuals) == 1 ->
+      bad s elided-borrow-return-err st
     (function, actuals) -> case convert-type-head external kinds locals function st of
       (h, sh) -> if later-arguments-valid h actuals then
           let head-ty = later-head-for-args h actuals in
@@ -389,7 +391,11 @@ convert-nested-bounds kinds locals bounds seen st = case bounds of
 -- never meet one.
 #[diverges]
 convert-nested-forall: Bool -> TypeContext -> List (String, UType) -> Span -> TypeExpr -> TypeExpr -> Store -> (UType, Store)
-convert-nested-forall external kinds locals sp binders body st =
+convert-nested-forall external kinds locals sp orig-binders orig-body st0 =
+  let (binders, body, st) =
+        if external then (orig-binders, orig-body, st0)
+        else desugar-elided-borrows-nested (map (\pair -> case pair of (n, _) -> n) locals) sp orig-binders orig-body st0
+  in
   if not (quantifiers-ok binders) then bad sp "malformed quantified parameter spine" st else
     let params = inferred-forall-parameters kinds locals (region-parameters (forall-params-of binders) (region-names body)) body in
     case shadowed-parameter locals params of
@@ -1179,23 +1185,48 @@ make-explicit-scheme external classes kinds inherited ty st = case ty of
 
 #[diverges]
 make-scheme: Bool -> List (String, Kind) -> TypeContext -> List Quant -> TypeExpr -> Store -> (Scheme, Store)
-make-scheme external classes kinds inherited ty st = case ty of
+make-scheme external classes kinds inherited orig-ty st0 =
+  let (ty, elided, st) =
+        if external then (orig-ty, [], st0)
+        else desugar-elided-borrows-sig (quant-names inherited) orig-ty st0
+  in case ty of
   TForall _ _ _ -> make-explicit-scheme external classes kinds inherited ty st
-  TUsing _ _ _ -> make-explicit-scheme external classes kinds inherited ty st
+  TUsing s _ _ ->
+    if external then make-explicit-scheme external classes kinds inherited ty st
+    else
+      let region-bound = collect-all-binder-names orig-ty (quant-names inherited <> latent-regions orig-ty)
+          raw-vars = reverse-vars (collect-using-free-vars kinds orig-ty region-bound []) []
+          raw-ps = make-implicit-params s raw-vars <> elided
+      in case raw-ps of
+        [] -> scheme-body-from False classes kinds (case inherited of [] -> implicit-row-regions [] (latent-regions ty); more -> inherited) ty st
+        _ ->
+          let clocals = param-carrier-locals kinds raw-ps in
+          case parameters False kinds (quant-locals inherited)
+            (inferred-forall-parameters kinds (quant-locals inherited) (region-parameters raw-ps (region-names ty)) ty)
+            (quant-next inherited) (quant-names inherited) st of
+              (local, checked) -> scheme-body-from-with False classes kinds clocals (implicit-row-regions (inherited <> local) (latent-regions ty)) ty checked
   other -> case (external, inherited) of
     (False, []) ->
-      let region-bound = collect-all-binder-names ty (latent-regions ty)
-          raw-vars = reverse-vars (collect-using-free-vars kinds ty region-bound []) []
-      in case raw-vars of
+      let region-bound = collect-all-binder-names orig-ty (latent-regions orig-ty)
+          raw-vars = reverse-vars (collect-using-free-vars kinds orig-ty region-bound []) []
+          s = type-expr-span ty
+          raw-ps = make-implicit-params s raw-vars <> elided
+      in case raw-ps of
         [] -> scheme-body-from False classes kinds (implicit-row-regions [] (latent-regions ty)) ty st
         _ ->
-          let s = type-expr-span ty
-              raw-ps = make-implicit-params s raw-vars
-              clocals = param-carrier-locals kinds raw-ps
+          let clocals = param-carrier-locals kinds raw-ps
           in case parameters False kinds []
             (inferred-forall-parameters kinds [] (region-parameters raw-ps (region-names ty)) ty)
             0 [] st of
               (local, checked) -> scheme-body-from-with False classes kinds clocals (implicit-row-regions local (latent-regions ty)) ty checked
+    (False, _) ->
+      case elided of
+        [] -> make-explicit-scheme external classes kinds inherited ty st
+        _ ->
+          case parameters False kinds (quant-locals inherited)
+            (inferred-forall-parameters kinds (quant-locals inherited) (region-parameters elided (region-names ty)) ty)
+            (quant-next inherited) (quant-names inherited) st of
+              (local, checked) -> scheme-body-from False classes kinds (inherited <> local) ty checked
     _ -> make-explicit-scheme external classes kinds inherited ty st
 
 #[diverges]

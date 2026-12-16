@@ -1,7 +1,7 @@
 
 import cinch/ast
 import cinch/kinds (kind-declarations)
-import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UIndexMath, UMeta, UPi, UProofFun, UPropNotNull, URefine, URigid, URow, UTuple, UType, index-of-type, later-kind, promoted-cons-name, promoted-ctor-name, promoted-nil-name, promoted-str-name, quants-of, value-carrier)
+import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UIndexMath, UMeta, UPi, UProofFun, UPropNotNull, URefine, URigid, URow, UTuple, UType, add-error, index-of-type, later-kind, promoted-cons-name, promoted-ctor-name, promoted-nil-name, promoted-str-name, quants-of, value-carrier)
 import cinch/type/pretty (arrow-constructor-kind, display-type-text, unwrap-app-spine)
 import cinch/type/subst (fresh-meta, kind-equal, normalize, refinement-view, type-kind, unify, valid-type)
 import cinch/type (MkScheme, arrow-shape, clocked-later-kind, clocked-later-parts, later-parts, make-same-type, mono, open-qualified)
@@ -20,18 +20,19 @@ import cinch/builtin (array-type-name, cell-type-name, primitive-type-names)
 import cinch/nominal (interface-global, global-data-core-list)
 import cinch/document
 import text/lex/token (Span)
+import text/show (nat-to-string)
 import algebra/semigroup
 import data/array
 import data/hash-map (hash-map-empty, hash-map-lookup)
 import cinch/elaboration (CheckedBinding)
 import cinch/elaboration (MkCheckedBinding)
 import cinch/elaboration (PromotedCtorInfo, PromotedDataKind)
-import data/list (elem, find, find-map, foldr, lookup, map, zip-with)
+import data/list (elem, find, find-map, foldr, lookup, map, reverse, zip-with)
 
 import cinch/elaboration (primitive-type)
 import cinch/infer/context (ByteObservation, PayloadCertificate, RecordIndex, RecordShape, TypeContext, bad, canonical-identity, context-family-index, context-kind, context-promoted-ctors, context-records, empty-family-context, field, is-scalar-carrier-name, literal-type, lookup-bisim-val-sig, lookup-promoted-fn-in, predicate-arithmetic-input, predicate-carrier, predicate-index-value, resolve-parent-carrier, root-name, source-constructor-arrow)
 
-export abstract-predicate-carrier, apply-index-spine, atomic-kind, builtins, constructor-operand-carrier, context-data-param-kinds, context-enter-alias, convert-not-null, convert-structural, domains, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, lookup-typed-field, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, prelim-mod-nat, primitive, primitive-kinds, record-or-codata-field-of, record-storage-name, record-typed-fields, refinement-application, refinement-free-names, result-type, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, unwrap-codata-obs-domains, zip-domains-args
+export abstract-predicate-carrier, apply-index-spine, atomic-kind, builtins, constructor-operand-carrier, context-data-param-kinds, context-enter-alias, convert-not-null, convert-structural, desugar-elided-borrows-local, desugar-elided-borrows-nested, desugar-elided-borrows-sig, domains, elided-borrow-return-err, infer-sing-carrier, is-index-lambda-expr, is-nonzero-predicate-arg, kind-form, later-arguments-valid, later-head-for-args, later-or-clocked-inner, layout-find-imported, layout-find-record-fields, layout-find-wrapper, layout-head-name, layout-is-erased-field, lookup-data-param-kinds, lookup-type-local, lookup-typed-field, nested-forall-type, nested-value-binder, none-slots, peel-n-pure-arrows, peel-pure-index-arrow, prelim-align-up, prelim-max-nat, prelim-mod-nat, primitive, primitive-kinds, record-or-codata-field-of, record-storage-name, record-typed-fields, refinement-application, refinement-free-names, result-type, shadowed-parameter, structural-type-actuals, ty-contains-erased-universe, unify-expected-index, unwrap-codata-obs-domains, zip-domains-args
 
 context-enter-alias: String -> TypeContext -> Option TypeContext
 context-enter-alias name context = case context of
@@ -438,3 +439,218 @@ convert-structural sp locals syntax label former st = case syntax of
 -- Apply a checked refinement declaration as a predicate. The caller
 -- supplies value indices and the subject. Type parameters are inferred
 -- from the subject, and the predicate is interpreted in its defining scope.
+
+elided-borrow-return-err: String
+elided-borrow-return-err = "region-elided `Ref` / `Mut` is only allowed in function input parameter positions; specify an explicit region variable in return or data types (e.g. `Ref r T`)"
+
+add-elided-used-name: String -> List String -> List String
+add-elided-used-name n used = if n == "" || elem n used then used else n : used
+
+#[diverges]
+collect-type-expr-names: TypeExpr -> List String -> List String
+collect-type-expr-names ty used = case ty of
+  TName _ n -> add-elided-used-name n used
+  TNegate _ inner -> collect-type-expr-names inner used
+  TIndexLambda _ n body -> collect-type-expr-names body (add-elided-used-name n used)
+  TProj _ base _ -> collect-type-expr-names base used
+  TInfix _ _ a b -> collect-type-expr-names b (collect-type-expr-names a used)
+  TRefined _ pred carrier -> collect-type-expr-names carrier (collect-type-expr-names pred used)
+  TApp _ h args -> collect-type-expr-names args (collect-type-expr-names h used)
+  TFun _ a b -> collect-type-expr-names b (collect-type-expr-names a used)
+  TFunEff _ a row b -> collect-type-expr-names b (collect-type-expr-names row (collect-type-expr-names a used))
+  TUsageArrow _ _ inner -> collect-type-expr-names inner used
+  TRow _ labels tail ->
+    let u1 = collect-type-expr-names labels used in
+    case tail of
+      Some t -> add-elided-used-name t u1
+      None -> u1
+  TTuple _ xs -> collect-type-expr-names xs used
+  TList _ xs -> collect-type-expr-names xs used
+  TSigma _ n dom body -> collect-type-expr-names body (collect-type-expr-names dom (add-elided-used-name n used))
+  TExists _ n dom body -> collect-type-expr-names body (collect-type-expr-names dom (add-elided-used-name n used))
+  TForall _ vs body -> collect-type-expr-names body (collect-type-expr-names vs used)
+  TQuantifier _ n _ k rest -> collect-type-expr-names rest (collect-type-expr-names k (add-elided-used-name n used))
+  TUsing _ bounds body -> collect-type-expr-names body (collect-type-expr-names bounds used)
+  TArg _ x rest -> collect-type-expr-names rest (collect-type-expr-names x used)
+  TBound _ n x rest -> collect-type-expr-names rest (collect-type-expr-names x (add-elided-used-name n used))
+  TVia _ base _ -> collect-type-expr-names base used
+  TMultishotOp _ inner -> collect-type-expr-names inner used
+  _ -> used
+
+#[diverges]
+fresh-elided-region: List String -> Nat -> (String, List String, Nat)
+fresh-elided-region used counter =
+  let cand = if counter == 0 then "s" else "s" <> nat-to-string counter
+      next = counter + 1
+  in if elem cand used then fresh-elided-region used next
+     else (cand, cand : used, next)
+
+flatten-tapp-elided: TypeExpr -> List TypeExpr -> (TypeExpr, List TypeExpr)
+flatten-tapp-elided ty acc = case ty of
+  TApp _ h args -> flatten-tapp-elided h (type-args-of args <> acc)
+  other -> (other, acc)
+
+make-inferred-region-param: Span -> String -> TypeParam
+make-inferred-region-param sp name =
+  TypeParam { span = sp, name = name, kind = Some (TName sp "Region"), is-implicit = True }
+
+append-elided-quantifiers: TypeExpr -> List TypeParam -> Span -> TypeExpr
+append-elided-quantifiers binders extra sp = case binders of
+  TQuantifiersEnd end-sp -> forall-param-spine end-sp extra
+  TQuantifier qsp qname qimp qkind rest -> TQuantifier qsp qname qimp qkind (append-elided-quantifiers rest extra sp)
+  other -> forall-param-spine sp (forall-params-of other <> extra)
+
+has-explicit-top-forall-elided: TypeExpr -> Bool
+has-explicit-top-forall-elided ty = case ty of
+  TForall _ _ _ -> True
+  _ -> False
+
+append-top-forall-params: TypeExpr -> List TypeParam -> TypeExpr
+append-top-forall-params ty extra = case extra of
+  [] -> ty
+  _ -> case ty of
+    TForall sp binders body -> TForall sp (append-elided-quantifiers binders extra sp) body
+    other -> other
+
+#[diverges]
+rewrite-elided-spine: TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-spine ty acc used counter st = case ty of
+  TForall sp binders body ->
+    let (body2, acc2, used2, c2, st2) = rewrite-elided-spine body acc used counter st in
+    (TForall sp binders body2, acc2, used2, c2, st2)
+  TUsing sp bounds body ->
+    let (body2, acc2, used2, c2, st2) = rewrite-elided-spine body acc used counter st in
+    (TUsing sp bounds body2, acc2, used2, c2, st2)
+  TUsageArrow sp u arrow ->
+    let (arrow2, acc2, used2, c2, st2) = rewrite-elided-spine arrow acc used counter st in
+    (TUsageArrow sp u arrow2, acc2, used2, c2, st2)
+  TFun sp arg res ->
+    let (arg2, acc1, used1, c1, st1) = rewrite-elided-domain arg acc used counter st
+        (res2, acc2, used2, c2, st2) = rewrite-elided-result res acc1 used1 c1 st1
+    in (TFun sp arg2 res2, acc2, used2, c2, st2)
+  TFunEff sp arg row res ->
+    let (arg2, acc1, used1, c1, st1) = rewrite-elided-domain arg acc used counter st
+        (res2, acc2, used2, c2, st2) = rewrite-elided-result res acc1 used1 c1 st1
+    in (TFunEff sp arg2 row res2, acc2, used2, c2, st2)
+  TMultishotOp sp inner ->
+    let (inner2, acc2, used2, c2, st2) = rewrite-elided-spine inner acc used counter st in
+    (TMultishotOp sp inner2, acc2, used2, c2, st2)
+  other -> rewrite-elided-type False other acc used counter st
+
+#[diverges]
+rewrite-elided-domain: TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-domain arg acc used counter st = case arg of
+  TBound sp name carrier (TBoundsEnd end-sp) ->
+    let (carrier2, acc2, used2, c2, st2) = rewrite-elided-type True carrier acc used counter st in
+    (TBound sp name carrier2 (TBoundsEnd end-sp), acc2, used2, c2, st2)
+  other -> rewrite-elided-type True other acc used counter st
+
+#[diverges]
+rewrite-elided-result: TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-result res acc used counter st = case res of
+  TFun _ _ _ -> rewrite-elided-spine res acc used counter st
+  TFunEff _ _ _ _ -> rewrite-elided-spine res acc used counter st
+  TUsageArrow _ _ _ -> rewrite-elided-spine res acc used counter st
+  other -> rewrite-elided-type False other acc used counter st
+
+#[diverges]
+rewrite-elided-arg-list: Bool -> List TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (List TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-arg-list allow xs acc used counter st = case xs of
+  [] -> ([], acc, used, counter, st)
+  first : rest ->
+    let (f2, acc1, used1, c1, st1) = rewrite-elided-type allow first acc used counter st
+        (r2, acc2, used2, c2, st2) = rewrite-elided-arg-list allow rest acc1 used1 c1 st1
+    in (f2 : r2, acc2, used2, c2, st2)
+
+#[diverges]
+rewrite-elided-spine-nodes: Bool -> TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-spine-nodes allow items acc used counter st = case items of
+  TArgsEnd sp -> (TArgsEnd sp, acc, used, counter, st)
+  TArg sp first rest ->
+    let (f2, acc1, used1, c1, st1) = rewrite-elided-type allow first acc used counter st
+        (r2, acc2, used2, c2, st2) = rewrite-elided-spine-nodes allow rest acc1 used1 c1 st1
+    in (TArg sp f2 r2, acc2, used2, c2, st2)
+  other -> rewrite-elided-type allow other acc used counter st
+
+#[diverges]
+rewrite-elided-type: Bool -> TypeExpr -> List TypeParam -> List String -> Nat -> Store -> (TypeExpr, List TypeParam, List String, Nat, Store)
+rewrite-elided-type allow ty acc used counter st = case ty of
+  TRow _ _ _ -> (ty, acc, used, counter, st)
+  TForall sp binders body ->
+    let (body2, inner-rev, used2, c2, st2) = rewrite-elided-spine body [] used counter st
+        inner = reverse inner-rev
+        binders2 = case inner of [] -> binders; _ -> append-elided-quantifiers binders inner sp
+    in (TForall sp binders2 body2, acc, used2, c2, st2)
+  TUsing sp bounds body ->
+    let (body2, acc2, used2, c2, st2) =
+          if allow then rewrite-elided-spine body acc used counter st
+          else rewrite-elided-type False body acc used counter st
+    in (TUsing sp bounds body2, acc2, used2, c2, st2)
+  TApp sp head args -> case flatten-tapp-elided head (type-args-of args) of
+    (TName hsp bname, [r-arg, a-arg]) | bname == "Ref" || bname == "Mut" ->
+      let (a2, acc2, used2, c2, st2) = rewrite-elided-type allow a-arg acc used counter st in
+      (TApp sp (TName hsp bname) (TArg hsp r-arg (TArg (type-expr-span a2) a2 (TArgsEnd sp))), acc2, used2, c2, st2)
+    (TName hsp bname, [a-arg]) | bname == "Ref" || bname == "Mut" ->
+      if not allow then
+        (TUnmodeled sp elided-borrow-return-err, acc, used, counter, add-error sp elided-borrow-return-err st)
+      else
+        let (reg, used1, c1) = fresh-elided-region used counter
+            param = make-inferred-region-param hsp reg
+            (a2, acc2, used2, c2, st2) = rewrite-elided-type True a-arg (param : acc) used1 c1 st
+        in (TApp sp (TName hsp bname) (TArg hsp (TName hsp reg) (TArg (type-expr-span a2) a2 (TArgsEnd sp))), acc2, used2, c2, st2)
+    (flat-head, flat-args) ->
+      let (h2, acc1, used1, c1, st1) = rewrite-elided-type allow flat-head acc used counter st
+          (as2, acc2, used2, c2, st2) = rewrite-elided-arg-list allow flat-args acc1 used1 c1 st1
+      in (TApp sp h2 (type-arg-spine sp as2), acc2, used2, c2, st2)
+  TFun sp _ _ ->
+    let (fn2, inner-rev, used2, c2, st2) = rewrite-elided-spine ty [] used counter st
+        wrapped = case reverse inner-rev of [] -> fn2; inner -> TForall sp (forall-param-spine sp inner) fn2
+    in (wrapped, acc, used2, c2, st2)
+  TFunEff sp _ _ _ ->
+    let (fn2, inner-rev, used2, c2, st2) = rewrite-elided-spine ty [] used counter st
+        wrapped = case reverse inner-rev of [] -> fn2; inner -> TForall sp (forall-param-spine sp inner) fn2
+    in (wrapped, acc, used2, c2, st2)
+  TUsageArrow sp _ _ ->
+    let (fn2, inner-rev, used2, c2, st2) = rewrite-elided-spine ty [] used counter st
+        wrapped = case reverse inner-rev of [] -> fn2; inner -> TForall sp (forall-param-spine sp inner) fn2
+    in (wrapped, acc, used2, c2, st2)
+  TSigma sp name dom body ->
+    let (dom2, acc1, used1, c1, st1) = rewrite-elided-type allow dom acc used counter st
+        (body2, acc2, used2, c2, st2) = rewrite-elided-type allow body acc1 used1 c1 st1
+    in (TSigma sp name dom2 body2, acc2, used2, c2, st2)
+  TTuple sp items ->
+    let (items2, acc2, used2, c2, st2) = rewrite-elided-spine-nodes allow items acc used counter st in
+    (TTuple sp items2, acc2, used2, c2, st2)
+  TRefined sp pred carrier ->
+    let (c2, acc2, used2, cnt2, st2) = rewrite-elided-type allow carrier acc used counter st in
+    (TRefined sp pred c2, acc2, used2, cnt2, st2)
+  TVia sp base inst ->
+    let (b2, acc2, used2, c2, st2) = rewrite-elided-type allow base acc used counter st in
+    (TVia sp b2 inst, acc2, used2, c2, st2)
+  other -> (other, acc, used, counter, st)
+
+desugar-elided-borrows-sig: List String -> TypeExpr -> Store -> (TypeExpr, List TypeParam, Store)
+desugar-elided-borrows-sig inherited ty st =
+  let used = collect-type-expr-names ty inherited
+      (rewritten, elided-rev, _, _, st2) = rewrite-elided-spine ty [] used 0 st
+      elided = reverse elided-rev
+  in if (case elided of [] -> False; _ -> True) && has-explicit-top-forall-elided rewritten then
+       (append-top-forall-params rewritten elided, [], st2)
+     else (rewritten, elided, st2)
+
+desugar-elided-borrows-nested: List String -> Span -> TypeExpr -> TypeExpr -> Store -> (TypeExpr, TypeExpr, Store)
+desugar-elided-borrows-nested outer-names sp binders body st =
+  let used = collect-type-expr-names body (collect-type-expr-names binders outer-names)
+      (body2, elided-rev, _, _, st2) = rewrite-elided-spine body [] used 0 st
+      elided = reverse elided-rev
+      binders2 = case elided of [] -> binders; _ -> append-elided-quantifiers binders elided sp
+  in (binders2, body2, st2)
+
+desugar-elided-borrows-local: List String -> TypeExpr -> Store -> (TypeExpr, Store)
+desugar-elided-borrows-local outer-names ty st =
+  let (rewritten, elided, st2) = desugar-elided-borrows-sig outer-names ty st in
+  case elided of
+    [] -> (rewritten, st2)
+    more ->
+      let sp = type-expr-span ty in
+      (TForall sp (forall-param-spine sp more) rewritten, st2)

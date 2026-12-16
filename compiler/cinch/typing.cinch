@@ -25,7 +25,7 @@ import algebra/semigroup
 import data/list (all, any, concat-map, filter, filter-map, find, find-map, foldr, map)
 import data/option (is-none, is-some)
 import cinch/typing/context (MayInterrupt, TypingContext, Uninterrupted, actual-types, add-type-rigids, application-result)
-import cinch/typing/context (arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive, checked-spawn)
+import cinch/typing/context (arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-memo-primitive, checked-spawn, mut-reborrow-checked)
 import cinch/typing/context (checked-term-carrier, context-bodies, context-body-context, context-guarded-bodies)
 import cinch/typing/context (context-task-forwarder, copy-out-checked, copyable-type, effect-for-label, effects-fit, element-of)
 import cinch/typing/context (empty-row, equal-type, equal-type-in, equal-type-scoped, evidence-types, evidences-types)
@@ -41,6 +41,7 @@ import cinch/typing/context (typing-fixed-array-elem, typing-ptr-decays, typing-
 import cinch/typing/context (use-count-after, wf, with-copy-givens, with-typing-core-sources)
 import cinch/typing/context (alias-usage-error, context-has-type-mults, context-type-is-restricted, context-type-mult, local-use-count, record-linear-fields-error, use-count-fits)
 import cinch/typing/mult (signature-honesty-call-error, signature-honesty-def-error)
+import cinch/typing/loans (loans-definition-error)
 
 export checked-definition-error, mutation-copyable, par-definition-error, task-definition-error
 export task-definition-safe, typing-definition-closed
@@ -219,7 +220,8 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
       && checked-term context scope gamma facts value
     other -> False)
   CPrimitive sp ty name args -> (if name == "copy-out" then copy-out-checked context ty args
-    else if has name ["borrow", "mut-borrow"] then borrow-checked scope (name == "mut-borrow") ty args
+    else if has name ["borrow", "mut-borrow", "auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] then borrow-checked scope (name == "mut-borrow" || name == "auto-borrow-mut" || name == "auto-borrow-mut-esc") ty args
+    else if name == "mut-reborrow-ref" then mut-reborrow-checked context scope ty args
     else if name == "ref-set" then ref-set-checked ty args
     else if has name ["memo-alloc", "memo-init", "memo-demand"] then checked-memo-primitive context scope ty name args
     else if string-starts-with "val-" name then checked-value-primitive context scope gamma facts ty name args
@@ -372,6 +374,7 @@ task-region-free-type context seen fuel ty = case task-region-free-walk context 
 data TaskLocal
   | TaskLocal: Nat -> UType -> List UType -> Bool -> Bool -> TaskLocal
   | TaskKnotLocal: Nat -> UType -> UType -> List UType -> TaskLocal
+  | TaskOneshotResume: Nat -> TaskLocal
 data TaskTrace = {
   trace-error: Option (Span, String),
   trace-regions: List UType,
@@ -388,7 +391,8 @@ task-drop-error sp = Some (sp, "task handle must be joined exactly once")
 task-local: Nat -> List TaskLocal -> Option TaskLocal
 task-local id env = find (\entry -> case entry of
   TaskLocal key ty regions shared owned -> id == key
-  TaskKnotLocal key ty region regions -> id == key) env
+  TaskKnotLocal key ty region regions -> id == key
+  TaskOneshotResume _ -> False) env
 task-pattern-env: CorePattern -> List UType -> Bool -> Bool -> List TaskLocal -> List TaskLocal
 task-pattern-env p regions shared owned env = case p of
   CPVar sp ty id name -> (TaskLocal id ty regions shared owned) : env
@@ -455,14 +459,14 @@ task-free-regions: List TaskLocal -> List (Nat, UType) -> List UType
 task-free-regions env free = concat-map (\(id, ty) -> task-regions ty <> (case task-local id env of
   Some (TaskLocal key declared regions shared owned) -> regions
   Some (TaskKnotLocal key declared region regions) -> region : regions
-  None -> [])) free
+  _ -> [])) free
 task-free-sharing: TypingContext -> List (Nat, UType) -> Bool
 task-free-sharing context free = all (\(id, ty) -> task-handle-type ty || task-shareable context [] 64 ty) free
 task-free-scopes: List TaskLocal -> List (Nat, UType) -> Bool
 task-free-scopes env free = all (\(id, ty) -> not (task-scoped-type ty) && (case task-local id env of
   Some (TaskLocal key declared regions shared owned) -> no-ordinary-scope regions
   Some (TaskKnotLocal key declared region regions) -> no-ordinary-scope regions
-  None -> True)) free
+  _ -> True)) free
 no-ordinary-scope: List UType -> Bool
 no-ordinary-scope regions = all (\region -> is-some (knot-region-name region)) regions
 -- The bounds describe the least and most uses on the reachable paths.
@@ -810,7 +814,7 @@ task-trace context env scopes consuming term =
     CLocal sp ty id name actuals -> (case task-local id env of
       Some (TaskLocal key declared regions shared owned) -> TaskTrace None (knot-local-regions context ty regions) shared
       Some (TaskKnotLocal key declared region regions) -> TaskTrace None (knot-local-regions context ty (region : regions)) False
-      None -> TaskTrace None [] False)
+      _ -> TaskTrace None [] False)
     CScope sp ty region evidence callback -> let inside = task-callable context env (region : scopes) False sp callback in
       let escape = require-task (not (task-region-present region (inside.trace-regions))) sp "region escape: a scoped capture leaves its `withScope`"
           failure = first-task-error (inside.trace-error) escape
@@ -888,7 +892,80 @@ task-trace context env scopes consuming term =
       let result = task-trace (with-copy-givens context [given]) env scopes consuming body
           failure = first-task-error (supplied.trace-error) (first-task-error (knot-escape sp (supplied.trace-regions)) (result.trace-error))
       in TaskTrace failure (result.trace-regions) (result.trace-shared)
+    CHandler sp ty returned clauses ->
+      let ret-env = (case returned of CLambda _ _ (CPVar _ _ rid _) _ -> (TaskOneshotResume rid) : env; _ -> env)
+          ret-tr = task-handler-closure-trace context ret-env scopes returned
+          ops-env = collect-oneshot-handler-resumes context ty clauses env
+          ops-tr = task-handler-clauses-trace context ops-env scopes clauses
+      in task-result-trace context ty (task-traces-merge ret-tr ops-tr)
     other -> task-result-trace context (core-type term) (task-trace-list context env scopes False (term-children term))
+
+peel-handler-closure-lambdas: CoreTerm -> (List (Span, UType, CorePattern), CoreTerm)
+peel-handler-closure-lambdas term = case term of
+  CLambda sp ty p rest ->
+    let (more, body) = peel-handler-closure-lambdas rest in
+    ((sp, ty, p) : more, body)
+  other -> ([], other)
+
+#[diverges]
+check-handler-closure-params: TypingContext -> List (Span, UType, CorePattern) -> CoreTerm -> List TaskLocal -> (Option (Span, String), List Nat, List TaskLocal)
+check-handler-closure-params context params inner-body env = case params of
+  [] -> (None, [], env)
+  (sp, ty, p) : rest ->
+    let allow-many = case ty of UUsageArrow UsageMany _ -> True; other -> False
+        err1 = first-task-error (pattern-usage-error context sp ty p inner-body) (task-pattern-use-error-with context allow-many p inner-body)
+        env1 = task-pattern-env p [] False (transfer-parameter ty) env
+        (err2, rest-ids, env2) = check-handler-closure-params context rest inner-body env1
+    in (first-task-error err1 err2, task-pattern-ids p <> rest-ids, env2)
+
+#[diverges]
+task-handler-closure-trace: TypingContext -> List TaskLocal -> List UType -> CoreTerm -> TaskTrace
+task-handler-closure-trace context env scopes closure =
+  let (params, inner-body) = peel-handler-closure-lambdas closure in
+  case params of
+    [] -> task-trace context env scopes False closure
+    (first-sp, _, _) : _ ->
+      let (param-err, bound-ids, bound-env) = check-handler-closure-params context params inner-body env
+          free = task-free bound-ids inner-body
+          inside = task-trace context bound-env scopes True inner-body
+          escape = require-task (task-free-scopes env free) first-sp "region escape: a closure captures a value from a structured scope"
+          failure = first-task-error param-err (first-task-error escape (inside.trace-error))
+      in TaskTrace failure (task-free-regions env free <> task-active-regions scopes (concat-map task-regions (task-free-evidence [] inner-body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] inner-body))
+
+#[diverges]
+task-handler-clauses-trace: TypingContext -> List TaskLocal -> List UType -> CoreTerm -> TaskTrace
+task-handler-clauses-trace context env scopes clauses = case clauses of
+  CHandlerOperation _ _ _ _ closure more ->
+    task-traces-merge (task-handler-closure-trace context env scopes closure) (task-handler-clauses-trace context env scopes more)
+  _ -> TaskTrace None [] True
+
+last-lambda-binder-id: CoreTerm -> Option Nat
+last-lambda-binder-id term = case term of
+  CLambda _ _ pat (CLambda sp2 ty2 pat2 body2) -> last-lambda-binder-id (CLambda sp2 ty2 pat2 body2)
+  CLambda _ _ (CPVar _ _ kid _) _ -> Some kid
+  _ -> None
+
+collect-oneshot-ops: List CoreOperation -> CoreTerm -> List TaskLocal -> List TaskLocal
+collect-oneshot-ops ops clauses env = case (ops, clauses) of
+  (op : rest, CHandlerOperation _ _ _ _ closure more) ->
+    let env1 = if op.operation-multishot then env
+               else (case last-lambda-binder-id closure of Some kid -> (TaskOneshotResume kid) : env; None -> env)
+    in collect-oneshot-ops rest more env1
+  _ -> env
+
+collect-oneshot-handler-resumes: TypingContext -> UType -> CoreTerm -> List TaskLocal -> List TaskLocal
+collect-oneshot-handler-resumes context hty clauses env = case handler-parts hty of
+  Some (label, _, _, _) -> case effect-for-label label (context.effects) of
+    Some decl -> collect-oneshot-ops (decl.effect-operations) clauses env
+    None -> env
+  None -> env
+
+is-oneshot-resume-call: List TaskLocal -> CoreTerm -> Bool
+is-oneshot-resume-call env term = case term of
+  CLocal _ _ id _ _ -> any (\e -> case e of TaskOneshotResume rid -> rid == id; _ -> False) env
+  CForget _ _ f -> is-oneshot-resume-call env f
+  CCast _ _ f -> is-oneshot-resume-call env f
+  _ -> False
 task-recursive-locals: CoreTerm -> List UType -> Bool -> List TaskLocal -> List TaskLocal
 task-recursive-locals members regions shareable env = case members of
   CRecursiveBindingsEnd -> env
@@ -912,7 +989,8 @@ task-call-trace context env scopes sp result f x = case task-forwarded-scope con
   None -> let function = task-trace context env scopes False f in
     let input = task-trace context env scopes False x
         is-ctor = task-constructor-call f
-        honesty = signature-honesty-call-error (context.data-map) (context.usage) sp is-ctor (core-type f) x
+        skip-honesty = is-ctor || is-oneshot-resume-call env f
+        honesty = signature-honesty-call-error (context.data-map) (context.usage) sp skip-honesty (core-type f) x
         escapes = if is-ctor then None else knot-escape sp (input.trace-regions)
         failure = first-task-error (function.trace-error) (first-task-error (input.trace-error) (first-task-error honesty escapes))
     in task-result-trace context result (TaskTrace failure
@@ -1015,8 +1093,10 @@ task-definition-error context d =
     Some error -> Some error
     None -> case (if annotated then usage-equations-error context opened clauses else None) of
       Some error -> Some error
-      None -> if context-task-forwarder context (d.name) && task-source-forwarder d then None
-        else task-clauses-error (with-copy-givens context (d.givens)) (opening-value-patterns (Span 0 0 1 1) (d.openings)) opened clauses
+      None ->
+        let task-err = if context-task-forwarder context (d.name) && task-source-forwarder d then None
+              else task-clauses-error (with-copy-givens context (d.givens)) (opening-value-patterns (Span 0 0 1 1) (d.openings)) opened clauses
+        in first-task-error task-err (loans-definition-error context d)
 -- The capture rule for parallel callbacks (design/parallel-evaluation.md
 -- section 2.3), applied at the definition's end where the checked data
 -- declarations that decide Share are in scope. The seed's
@@ -1418,6 +1498,22 @@ checked-scope context scope gamma facts expected region evidence callback = case
     && (case add-rigid-kind id KRegion scope of Some opened -> checked-term context opened gamma facts callback; None -> False)
   other -> False
 #[diverges]
+checked-handler-closure: TypingContext -> TypeScope -> ProofScope -> List Proposition -> CoreTerm -> CoreTerm -> Bool
+checked-handler-closure context scope gamma facts inner-body term = case term of
+  CLambda sp ty pattern body ->
+    checked-term-carrier ty && wf context scope ty
+    && (case (arrow-domain (reduce-in context ty), pattern-result (reduce-in context ty) pattern) of
+      (Some (domain, row), Some result) -> (case arrow-pattern-scope context scope ty domain pattern of
+        Some bound ->
+          let writes = [(sp, (None: Option UType))] in
+          equal-type-in context result (core-type body)
+          && checked-handler-closure context bound (proof-pattern pattern (proof-after-writes gamma writes)) (facts-after-writes gamma facts writes) inner-body body
+          && effects-fit (core-effects body) row
+          && pattern-usage-allowed context ty pattern inner-body
+        None -> False)
+      other -> False)
+  other -> checked-term context scope gamma facts other
+#[diverges]
 handler-operations-typed: TypingContext -> TypeScope -> ProofScope -> List Proposition -> CoreEffect -> UType -> UType -> List CoreOperation -> CoreTerm -> Bool
 handler-operations-typed context scope gamma facts declaration label output expected operations = case (expected, operations) of
   ([], CHandlerEnd sp) -> True
@@ -1426,8 +1522,9 @@ handler-operations-typed context scope gamma facts declaration label output expe
       Some sc -> handler-openings-match (scheme-params sc) openings []
         && (case openings-scope context scope openings of
           Some opened -> let actual = substitute-bound openings (scheme-body sc) in
+            let (_, inner-body) = peel-handler-closure-lambdas closure in
             wf context opened row && equal-type (handler-clause-type actual output row) (core-type closure)
-              && checked-term context opened gamma facts closure && handler-resumption-safe-for (operation.operation-multishot) actual closure
+              && checked-handler-closure context opened gamma facts inner-body closure && handler-resumption-safe-for (operation.operation-multishot) actual closure
           None -> False)
       None -> False)
     && handler-operations-typed context scope gamma facts declaration label output more rest

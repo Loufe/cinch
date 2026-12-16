@@ -2482,6 +2482,7 @@ impl Checker {
                     usize::from(matches!(base_f, ast::Term::Var(_))),
                 );
                 let mut callee_head: Option<(GlobalId, usize, bool)> = None;
+                let call_loan_start = self.current_loans_len();
                 let inferred = match base_f {
                     ast::Term::Var(path) => {
                         let scope = self.compile_time.then(|| self.code_quantifiers.clone());
@@ -2513,6 +2514,12 @@ impl Checker {
                 self.app_callee_depth = saved_depth;
                 let app_exp = self.app_expected.take();
                 let (mut core, mut ty, callee_obligs, concurrent, source_builtin) = inferred?;
+                let call_head_events = self.drain_loans_from(call_loan_start);
+                let callee_ty_before_args = ty.clone();
+                let mut call_arg_events: Vec<Vec<LoanNode>> = Vec::with_capacity(args.len());
+                let mut call_direct_accesses: Vec<CallArgAccess> = Vec::new();
+                let mut call_keep_alive_locals: Vec<LocalId> = Vec::new();
+                let mut call_borrowed_regions: Vec<String> = Vec::new();
                 let cancel_checkpoint_arity = match &core {
                     ECore::Prim(PrimOp::Conc(
                         op @ (ConcOp::PollCancel
@@ -2601,6 +2608,7 @@ impl Checker {
                 // its own write, with the oldest evidence each captures.
                 let mut callback_carriers: Vec<(LocalId, ast::Span)> = Vec::new();
                 for (position, a) in args.iter().enumerate() {
+                    let arg_loan_start = self.current_loans_len();
                     ty = self.uni.zonk_arrow_head(ty);
                     if matches!(ty, Ty::Forall(_) | Ty::Qual(_, _)) {
                         let (c, t) = self.poly_elim_all(env, core, ty, a.span());
@@ -2649,12 +2657,56 @@ impl Checker {
                             let (c, reading) = if apply_erased {
                                 (None, self.check_erased_value_argument(env, a, &dom, false)?)
                             } else {
-                                let (c, reading) = self.check_call_argument(
-                                    env, a, &dom,
-                                    &|| Ty::Fun(dom.clone(), m, eff.clone(), cod.clone()), &mut core,
-                                    &mut call_binds, &mut retained_method,
-                                    !callee_obligs.is_empty() || Checker::has_positional_result(&cod),
-                                )?;
+                                let escapes_call = {
+                                    let dom_z = self.uni.zonk(&dom);
+                                    match &dom_z {
+                                        Ty::Ref(r, _) | Ty::Mut(r, _) => {
+                                            let mut rem = self.uni.zonk(&cod);
+                                            for _ in (position + 1)..args.len() {
+                                                match rem {
+                                                    Ty::Fun(_, _, _, next) | Ty::Pi { cod: next, .. } => {
+                                                        rem = self.uni.zonk(&next);
+                                                    }
+                                                    _ => break,
+                                                }
+                                            }
+                                            let mut rem_regs = HashSet::new();
+                                            self.resolved_regions_in_ty(&rem, &mut rem_regs);
+                                            rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
+                                                || self.ty_may_retain_borrow_closure(&rem)
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                let (c, reading) = if let Some((auto_c, keep_alive, access)) =
+                                    self.try_auto_borrow_place(env, a, &dom, escapes_call)?
+                                {
+                                    if let Some(kl) = keep_alive {
+                                        call_keep_alive_locals.push(kl);
+                                    }
+                                    if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
+                                        call_borrowed_regions.push(r.to_string());
+                                    }
+                                    call_direct_accesses.push(access);
+                                    (auto_c, self.idx_of_term(a, env).ok())
+                                } else {
+                                    if !matches!(self.uni.zonk(&dom), Ty::Ref(..) | Ty::Mut(..)) {
+                                        if let Some((local, _, path, _)) = self.inspect_local_place(env, a) {
+                                            call_direct_accesses.push(CallArgAccess {
+                                                local,
+                                                path,
+                                                kind: CallArgAccessKind::Consume,
+                                                span: a.span(),
+                                            });
+                                        }
+                                    }
+                                    self.check_call_argument(
+                                        env, a, &dom,
+                                        &|| Ty::Fun(dom.clone(), m, eff.clone(), cod.clone()), &mut core,
+                                        &mut call_binds, &mut retained_method,
+                                        !callee_obligs.is_empty() || Checker::has_positional_result(&cod),
+                                    )?
+                                };
                                 let c = if logical {
                                     self.retain_native_call_proof(c, &mut core, &call_args, &mut call_binds, a.span())?
                                 } else { c };
@@ -2694,11 +2746,55 @@ impl Checker {
                             let (c, reading) = if apply_erased {
                                 (None, self.check_erased_value_argument(env, a, &dom, true)?)
                             } else {
-                                let (c, reading) = self.check_call_argument(
-                                    env, a, &dom,
-                                    &|| Ty::Pi { var: var.clone(), dom: dom.clone(), mult, eff: eff.clone(), cod: cod.clone() }, &mut core,
-                                    &mut call_binds, &mut retained_method, true,
-                                )?;
+                                let escapes_call = {
+                                    let dom_z = self.uni.zonk(&dom);
+                                    match &dom_z {
+                                        Ty::Ref(r, _) | Ty::Mut(r, _) => {
+                                            let mut rem = self.uni.zonk(&cod);
+                                            for _ in (position + 1)..args.len() {
+                                                match rem {
+                                                    Ty::Fun(_, _, _, next) | Ty::Pi { cod: next, .. } => {
+                                                        rem = self.uni.zonk(&next);
+                                                    }
+                                                    _ => break,
+                                                }
+                                            }
+                                            let mut rem_regs = HashSet::new();
+                                            self.resolved_regions_in_ty(&rem, &mut rem_regs);
+                                            rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
+                                                || self.ty_may_retain_borrow_closure(&rem)
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                let (c, reading) = if let Some((auto_c, keep_alive, access)) =
+                                    self.try_auto_borrow_place(env, a, &dom, escapes_call)?
+                                {
+                                    if let Some(kl) = keep_alive {
+                                        call_keep_alive_locals.push(kl);
+                                    }
+                                    if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
+                                        call_borrowed_regions.push(r.to_string());
+                                    }
+                                    call_direct_accesses.push(access);
+                                    (auto_c, self.idx_of_term(a, env).ok())
+                                } else {
+                                    if !matches!(self.uni.zonk(&dom), Ty::Ref(..) | Ty::Mut(..)) {
+                                        if let Some((local, _, path, _)) = self.inspect_local_place(env, a) {
+                                            call_direct_accesses.push(CallArgAccess {
+                                                local,
+                                                path,
+                                                kind: CallArgAccessKind::Consume,
+                                                span: a.span(),
+                                            });
+                                        }
+                                    }
+                                    self.check_call_argument(
+                                        env, a, &dom,
+                                        &|| Ty::Pi { var: var.clone(), dom: dom.clone(), mult, eff: eff.clone(), cod: cod.clone() }, &mut core,
+                                        &mut call_binds, &mut retained_method, true,
+                                    )?
+                                };
                                 let c = if logical {
                                     self.retain_native_call_proof(c, &mut core, &call_args, &mut call_binds, a.span())?
                                 } else { c };
@@ -2791,6 +2887,7 @@ impl Checker {
                     }
                     per_arg_formals.push(arg_formals);
                     per_arg_cores.push(arg_core.clone());
+                    call_arg_events.push(self.drain_loans_from(arg_loan_start));
                     // An argument the callee may send to another task: its
                     // signature carries a `Concurrent` computation here, so
                     // what is passed must be shareable across tasks (surface
@@ -3069,6 +3166,41 @@ impl Checker {
                 self.maybe_upgrade_finite_float_op(env, &mut core, args, *span);
                 if let Some(callee_ty) = &source_call_type {
                     core = self.capture_checked_ordinary_call(core, callee_ty, &ty, source_call_domains, source_builtin.as_ref());
+                }
+                {
+                    let final_ty = self.uni.zonk(&ty);
+                    let mut retained_set = HashSet::new();
+                    self.resolved_regions_in_ty(&final_ty, &mut retained_set);
+                    if self.ty_may_retain_borrow_closure(&final_ty) {
+                        for r in &call_borrowed_regions {
+                            retained_set.insert(self.uni.resolve_region(r).to_string());
+                        }
+                    }
+                    let retained_regions: Vec<String> = retained_set.into_iter().collect();
+                    let diverges = self.callee_scheme_diverges(&callee_ty_before_args, args.len());
+                    self.push_loan_node(LoanNode::Call {
+                        head_events: call_head_events,
+                        arg_events: call_arg_events,
+                        direct_accesses: call_direct_accesses,
+                        retained_regions,
+                        diverges,
+                        span: *span,
+                    });
+                    if !call_keep_alive_locals.is_empty() {
+                        let res_local = self.fresh_local();
+                        self.note_local_ty(res_local, &final_ty);
+                        let mut tail = ECore::Var(res_local);
+                        for kl in call_keep_alive_locals.into_iter().rev() {
+                            let touch_local = self.fresh_local();
+                            self.note_local_ty(touch_local, &Ty::Unit);
+                            let touch_call = app_spine(
+                                ECore::Prim(PrimOp::Value(crate::core::ValOp::Touch)),
+                                vec![ECore::Var(kl)],
+                            );
+                            tail = ECore::Let(touch_local, Box::new(touch_call), Box::new(tail));
+                        }
+                        core = ECore::Let(res_local, Box::new(core), Box::new(tail));
+                    }
                 }
                 let call = wrap_lets(call_binds, core);
                 if self.cur_def_id.is_some() {
@@ -4807,6 +4939,11 @@ impl Checker {
                 Ok(core)
             }
             _ => {
+                if matches!(self.uni.zonk(expected), Ty::Ref(..) | Ty::Mut(..)) {
+                    if let Some((bcore, _, _)) = self.try_auto_borrow_place(env, term, expected, true)? {
+                        return Ok(bcore);
+                    }
+                }
                 let (mut core, mut ty) = self.infer(env, term)?;
                 let exp_z = self.uni.zonk(expected);
                 if !matches!(exp_z, Ty::Thunk { .. } | Ty::Meta(_)) {
@@ -6447,6 +6584,15 @@ impl Checker {
                 ))
             }
         };
+        if matches!(self.type_mult(&root_inner), Mult::One | Mult::Aff) {
+            return Err(Error::at(
+                span,
+                crate::diagnostic!(
+                    "cannot overwrite linear or affine resource of type {} with `refSet`; consume or transform the resource explicitly",
+                    root_inner
+                ),
+            ));
+        }
         if proj_fields.is_empty() && !self.is_unboxed_value_ty(&root_inner) {
             let v_core = self.check(env, &args[1], &root_inner)?;
             let m_local = match m_core {
@@ -10009,6 +10155,9 @@ impl Checker {
             span, "an erased proof let must be pure: its bindings cannot perform effects or diverge",
         ))?;
         for (local, usage) in uses {
+            if local == LOAN_SENTINEL {
+                continue;
+            }
             if outer.contains(&local) {
                 if usage.consumptions().max > 0
                     && matches!(self.effective_mult(local), Some(Mult::One | Mult::Aff))
@@ -11061,6 +11210,9 @@ impl Checker {
         self.uni.unify_rows(&performed, &EffRow::pure()).map_err(|_| Error::at(
             span, "an erased proof must be pure: its values cannot perform effects or diverge"))?;
         for (local, usage) in uses {
+            if local == LOAN_SENTINEL {
+                continue;
+            }
             if outer.contains(&local) {
                 if usage.consumptions().max > 0
                     && matches!(self.effective_mult(local), Some(Mult::One | Mult::Aff)) {
@@ -17342,6 +17494,13 @@ impl Checker {
                     };
                     if matches!(self.uni.zonk(&ty), Ty::Prp(_)) {
                         self.mark_native_proof_root(l, &core);
+                    }
+                    let retained_regs = self.last_loan_retained_regions();
+                    if !retained_regs.is_empty() {
+                        self.push_loan_node(LoanNode::BindRetained {
+                            local: l,
+                            regions: retained_regs,
+                        });
                     }
                     let scheme = self.generalize_local(env, l, &ty, is_value.then_some(&core));
                     let equation = self.checked_nat_let_fact(env, &name.text, l, &core, &ty);
@@ -23977,6 +24136,13 @@ impl Checker {
                     let risky = self.term_may_dispatch(stmt);
                     let (stmt_core, payload) = self.infer(env, stmt)?;
                     let l = self.fresh_local();
+                    let retained_regs = self.last_loan_retained_regions();
+                    if !retained_regs.is_empty() {
+                        self.push_loan_node(LoanNode::BindRetained {
+                            local: l,
+                            regions: retained_regs,
+                        });
+                    }
                     self.note_local_ty(l, &payload);
                     let mut env2 = env.clone();
                     if let ast::Term::If { cond, then, els, .. } = stmt {
@@ -24032,6 +24198,13 @@ impl Checker {
                 Some(kv) if !self.term_may_dispatch(stmt) => {
                     let (stmt_core, payload) = self.infer(env, stmt)?;
                     let l = self.fresh_local();
+                    let retained_regs = self.last_loan_retained_regions();
+                    if !retained_regs.is_empty() {
+                        self.push_loan_node(LoanNode::BindRetained {
+                            local: l,
+                            regions: retained_regs,
+                        });
+                    }
                     self.note_local_ty(l, &payload);
                     let mut env2 = env.clone();
                     if let Some(wfact) = self.refset_post_write_fact(env, stmt, &stmt_core) {
@@ -24716,7 +24889,8 @@ impl Checker {
             let op_arg_tys = param_tys.clone();
             // Everything past the label arrow is the operation's result.
             let result = ty;
-            let k_ty = Ty::fun_mult(result, Mult::Many, k_eff.clone(), output.clone());
+            let k_dom_mult = if is_multishot { Mult::Many } else { Mult::Flex };
+            let k_ty = Ty::fun_mult(result, k_dom_mult, k_eff.clone(), output.clone());
             param_tys.push(k_ty.clone());
             let k_mult = if is_multishot { Mult::Many } else { Mult::Aff };
             let k = match &slot_clause.resume {

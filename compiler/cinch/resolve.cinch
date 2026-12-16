@@ -12,10 +12,10 @@ import cinch/parse/token (indexed-exported-fixities)
 import cinch/parse/island (try-resolve-syntax-island)
 import text/lex (span-start, span-end)
 import text/lex/token (Span)
-import text/scan (string-drop, string-starts-with)
+import text/scan (string-drop, string-starts-with, string-strip)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (find-map, foldl, reverse)
+import data/list (any, find-map, foldl, reverse)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64)
 import algebra/semigroup
@@ -718,7 +718,15 @@ rename-decl home visible declarations methods d = case d of
   DNamedDeclaration s hole body -> ([], fail s "a name splice is only meaningful inside a `quoteDecls` template")
   DGeneratedGroup s owner macro-name template ->
     if owner == "__cinch_meta_attr__" then
-      rename-decls home visible (decls-of template)
+      let (inner, errs) = rename-decls home visible (decls-of template) in
+      if string-strip macro-name == "direct" then
+        case inner of
+          [DEffect es eff-name ps ops] ->
+            let has-ms = any (\p -> case p of (_, TMultishotOp _ _) -> True; _ -> False) ops in
+            if has-ms then ([], errs <> fail es ("effect `" <> short-name eff-name <> "` cannot carry `#[direct]` when one of its operations is `#[multishot]`"))
+            else ([DEffect es eff-name ps ops, DDataMult es eff-name "#direct"], errs)
+          _ -> (inner, errs)
+      else (inner, errs)
     else (case visible of
       Visible insertion homes caller scopes abstracts -> case find-home owner homes of
         None -> ([], fail s (cat ["macro definition module is unavailable: ", owner]))
