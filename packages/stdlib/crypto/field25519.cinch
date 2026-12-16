@@ -15,6 +15,7 @@ import data/machine
 import data/wide
 
 export Fe (..), fe-zero, fe-one, fe-from-u64, fe-square, fe-mul-small
+export Loose, fe-sum, fe-difference, loose-mul, loose-square, loose-scale
 export fe-invert, fe-pow22523, fe-swap, fe-select, fe-from-bytes, fe-from-halves, fe-to-bytes, fe-is-negative, fe-is-zero, fe-equal, fe-limbs
 
 -- | A field element as five limbs, each normally below 2^52.
@@ -101,6 +102,55 @@ fe-sub a b =
 -- | Negation.
 fe-neg: Fe -> Fe
 fe-neg a = fe-sub (fe-zero ()) a
+
+-- | A sum or difference of two elements whose carries have not been taken:
+-- limbs below 2^54, which a product or a square accepts and reduces. It is a
+-- type of its own so that it can only be multiplied, squared or scaled. Adding
+-- two of them, or subtracting one from an element, would overflow the bound,
+-- and neither is expressible. The X25519 ladder is built from these: eight
+-- carries a step is a tenth of its time.
+#[repr(C, value)]
+data Loose = {
+  loose0: U64,
+  loose1: U64,
+  loose2: U64,
+  loose3: U64,
+  loose4: U64,
+
+}
+
+-- | a + b, carries pending.
+fe-sum: Fe -> Fe -> Loose
+fe-sum a b =
+  with (add = WrappingAddU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 -> Loose (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
+
+-- | a - b as a + 4p - b, carries pending.
+fe-difference: Fe -> Fe -> Loose
+fe-difference a b =
+  with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 ->
+        Loose ((a0 + 9007199254740916) - b0) ((a1 + 9007199254740988) - b1)
+          ((a2 + 9007199254740988) - b2) ((a3 + 9007199254740988) - b3)
+          ((a4 + 9007199254740988) - b4)
+
+-- | The reduced product of two pending values.
+loose-mul: Loose -> Loose -> Fe
+loose-mul a b = case a of
+  Loose a0 a1 a2 a3 a4 -> case b of
+    Loose b0 b1 b2 b3 b4 -> fe-mul (Fe a0 a1 a2 a3 a4) (Fe b0 b1 b2 b3 b4)
+
+-- | The reduced square of a pending value.
+loose-square: Loose -> Fe
+loose-square a = case a of Loose a0 a1 a2 a3 a4 -> fe-square (Fe a0 a1 a2 a3 a4)
+
+-- | A pending value times a constant below 2^13, reduced.
+loose-scale: Loose -> U64 -> Fe
+loose-scale a k = case a of Loose a0 a1 a2 a3 a4 -> fe-mul-small (Fe a0 a1 a2 a3 a4) k
 
 -- | Product: five 128-bit columns, then one carry chain. Limbs of either
 -- operand may be as large as 2^54. The terms that wrap past 2^255 carry a
