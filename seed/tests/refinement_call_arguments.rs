@@ -888,7 +888,7 @@ main = 0
 "), &["stale evidence", "`$byte-content`"]);
     expect_checks("imported-from-list-touching-no-buffer", "
 module Lib
-  export Count, FromList_Count
+  export Count (..), FromList_Count
   import data/from-list
   import data/list
 

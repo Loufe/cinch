@@ -7,13 +7,13 @@ import cinch/report (Diagnostic)
 import cinch/load (LoadedInterface, loaded-names)
 import cinch/contracts (public-global, reference-index, referenced)
 import cinch/contracts (PreparedExternals)
-import text/lex (Span)
+import text/lex/token (Span)
 import text/scan (string-starts-with, string-ends-with, string-contains, string-drop, string-take, string-strip, string-split-on, string-join)
 import cinch/document
 import category/foldable (elem, find, foldl, foldr)
 import cinch/soa/table (index-by, index-by-into)
 import data/array (array-from-list, array-get)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/list (map)
 import data/machine (max-bound-u64, wrapping-i64-to-u64)
 import data/nat (checked-nat-to-i64)
@@ -27,12 +27,12 @@ export annotation-type-locals, binding-index, bound-names, branch-literal, branc
 export build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros
 export defining-symbol, duplicate-group-sites, export-items, exports-identity, fail, find-home, global-name
 export group-binding-sites, group-memo-names, group-signature-sites, group-site-name, has-export-declaration
-export has-name, hide-mutation-selectors, instance-head-names, interface-bindings, lookup-binding
+export abstract-field-message, abstract-surface, abstract-symbols, exported-full, has-name, hide-mutation-selectors, imported-abstracts, instance-head-names, interface-bindings, lookup-binding
 export macro-binding, method-scopes, module-order, module-visibility, name-qualifier, opaque-name-reserved
 export orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat, rename-pats
 export rename-predicate, rename-proof-bounds, rename-type, resolve-tactic-plan, resolve-use, scope-index
 export select-phase, short-name, source-effect-name, stage-type-name, type-name, validate-modules
-export vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes, split-symbol-slash
+export vector-alternative, view-index, visible-abstracts, visible-lookup, visible-origin, visible-scopes, split-symbol-slash
 
 data Binding = {
   name: String,
@@ -53,12 +53,16 @@ data View = {
   selected: List Binding,
 
 }
--- An already processed module's export surface and elaborated body.
+-- An already processed module's export surface and elaborated body, plus
+-- the type symbols it exports abstractly: a plain `export T` names the
+-- type alone, so its constructor, `{ ..x }` update, constructor patterns
+-- and field reads stay the declaring module's own.
 data Scoped = {
   name: String,
   surface: List Binding,
   body: List Decl,
   bindings: List Binding,
+  abstract: HashMap String (String, String),
 
 }
 data PreparedDeclarations = {
@@ -144,11 +148,17 @@ data LexicalScope = {
 data CallerScopes
   | NoCaller: CallerScopes
   | CallerScope: LexicalScope -> List String -> CallerScopes -> CallerScopes
+-- A type the declaring module exports abstractly: importers may name it
+-- in signatures but cannot construct it, update it, match on it, or read
+-- its fields. Keyed by the type's global symbol, holding the module that
+-- declared it and the name it wrote, so a facade re-export keeps the
+-- declaring module's answer and its diagnostics name both.
 data Visible = {
   lexical: LexicalScope,
   homes: List (String, LexicalScope),
   caller: CallerScopes,
   scopes: HashMap String Scoped,
+  abstracts: HashMap String (String, String),
 
 }
 binding-index: List Binding -> HashMap String Binding
@@ -156,16 +166,19 @@ binding-index = index-by (\(Binding n _ _) -> n)
 
 visible-lookup: String -> Visible -> Option Binding
 visible-lookup name entries = case entries of
-  Visible (LexicalScope origin captured order index bindings) homes caller scopes -> hash-map-lookup name index
+  Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> hash-map-lookup name index
 
 visible-order: Visible -> List Binding
-visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller scopes -> order
+visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> order
 
 visible-origin: Visible -> String
-visible-origin entries = case entries of Visible (LexicalScope origin _ _ _ _) _ _ _ -> origin
+visible-origin entries = case entries of Visible (LexicalScope origin _ _ _ _) _ _ _ _ -> origin
 
 visible-scopes: Visible -> HashMap String Scoped
-visible-scopes entries = case entries of Visible _ _ _ scopes -> scopes
+visible-scopes entries = case entries of Visible _ _ _ scopes abstracts -> scopes
+
+visible-abstracts: Visible -> HashMap String (String, String)
+visible-abstracts entries = case entries of Visible _ _ _ scopes abstracts -> abstracts
 
 kernel-bindings: List (String, String) -> List Binding
 kernel-bindings = map (\(name, symbol) -> Binding name "<builtin>" symbol)
@@ -481,7 +494,7 @@ collect-implicit-ctors ds done = case ds of
     DImport sp path mods None members [] args ->
       let is-stage = case mods of ["stage"] -> True; other -> False in
       let here = if is-stage then [] else case (members, hash-map-lookup path done) of
-            (first : more, Some (Scoped shome surface body sbindings)) -> member-implicit-ctors members body (binding-index surface)
+            (first : more, Some (Scoped shome surface body sbindings sabstract)) -> member-implicit-ctors members body (binding-index surface)
             other -> [] in
       here <> collect-implicit-ctors rest done
     other -> collect-implicit-ctors rest done
@@ -518,7 +531,7 @@ select-members sp path members surface done = case members of
       None ->
         let sub-path = cat [path, "/", name] in
         (case hash-map-lookup sub-path done of
-          Some (Scoped _ child-surface _ _) ->
+          Some (Scoped _ child-surface _ _ _) ->
             let qual-name = case alias of None -> name; Some renamed -> renamed in
             (qualify qual-name child-surface <> others, errors)
           None ->
@@ -564,7 +577,7 @@ import-views ds done = case ds of
     (views, errors) -> case d of
       DImport s path mods alias members hidden args -> case hash-map-lookup path done of
         None -> (views, fail s (cat ["module was not resolved before its importer: ", path]) <> errors)
-        Some (Scoped home surface body bindings) -> case import-surface s path members hidden surface done of
+        Some (Scoped home surface body bindings sabstract) -> case import-surface s path members hidden surface done of
           (selected, failures) ->
             ((View s path (case alias of None -> short-name path; Some qualifier -> qualifier)
               (case alias of None -> False; Some qualifier -> case members of [] -> True; item : more -> False) (case mods of [mode] | (mode == "stage") -> select-phase True selected; other -> selected)) : views, failures <> errors)
@@ -607,9 +620,87 @@ qualified-duplicates sp incoming seen = case incoming of
     Some old -> (if same-declaration old b then [] else fail sp (cat ["ambiguous qualified import: ", b.name]))
       <> qualified-duplicates sp rest seen
 
+-- A type another module exports abstractly: its constructor, its
+-- `{ ..x }` update and its constructor patterns are that module's own.
+first-of: (String, String) -> String
+first-of pair = case pair of (first, second) -> first
+second-of: (String, String) -> String
+second-of pair = case pair of (first, second) -> second
+
+-- The constructor's identity is the declaring module and the written
+-- name, which is how a checked type names its declaration.
+abstract-constructor-message: String -> String -> String
+abstract-constructor-message declaring named =
+  cat ["constructor ", named, " is not exported by ", declaring, ": ", declaring, ".", named,
+    " is exported abstractly; write `export ", named, " (..)` in ", declaring, " to export its constructors"]
+
+-- A field read on a value of such a type names the same remedy.
+abstract-field-message: String -> String -> String -> String
+abstract-field-message declaring field named = cat ["field ", field, " of ", named,
+  " is not readable here: ", declaring, " exports ", named, " abstractly; write `export ", named, " (..)` in ",
+  declaring, " to export its fields"]
+
+-- A type whose declaring module exports it abstractly: importers may
+-- name it in signatures but cannot construct it, update it, match on it,
+-- or read its fields. `inherited` holds the declaring answer for every
+-- symbol already exported abstractly by some module of this program.
+inherited-abstract: String -> HashMap String (String, String) -> Option (String, String)
+inherited-abstract symbol inherited = hash-map-lookup symbol inherited
+
+-- One binding's contribution. `declared-full` is what this module wrote
+-- for the name in its own export list; a name it re-exports keeps the
+-- declaring module's abstract answer, so `(..)` cannot widen it.
+abstract-binding: String -> HashMap String Bool -> HashMap String Scoped -> Binding -> Option (String, (String, String))
+abstract-binding home exposure scopes binding = case binding of
+  Binding name owner symbol ->
+    if owner == home then
+      (if exported-full name exposure then None else Some (symbol, (home, short-name name)))
+    else case hash-map-lookup owner scopes of
+      Some (Scoped _ _ _ _ inherited) -> (case inherited-abstract symbol inherited of
+        Some declared -> Some (symbol, declared)
+        None -> None)
+      None -> None
+
+-- What this module's export surface tells its importers: its own plain
+-- items, plus whatever it re-exports of a type some module keeps abstract.
+abstract-surface: String -> List Binding -> HashMap String Bool -> HashMap String Scoped -> HashMap String (String, String)
+abstract-surface home bindings exposure scopes = foldl (add exposure) hash-map-empty bindings
+  where
+    add declared acc binding = case abstract-binding home declared scopes binding of
+      Some (symbol, declaring) -> hash-map-insert symbol declaring acc
+      None -> acc
+
+-- The rows the checker consumes: one `module|type|symbol` per abstract
+-- type, so membership and the diagnostic both come from recorded data.
+abstract-symbols: HashMap String (String, String) -> List String
+abstract-symbols abstracts = map render (hash-map-to-list abstracts)
+  where
+    render entry = case entry of
+      (symbol, (declaring, named)) -> cat [declaring, "|", named, "|", symbol]
+
+-- What this module's own body must respect: every abstract type it sees
+-- from elsewhere. Its own types are absent, so the declaring module uses
+-- its type freely.
+imported-abstracts: String -> List Binding -> HashMap String Scoped -> HashMap String (String, String)
+imported-abstracts home bindings scopes = foldl add hash-map-empty bindings
+  where
+    add acc binding = case binding of
+      Binding name owner symbol ->
+        if owner == home then acc
+        else (case abstract-binding home hash-map-empty scopes binding of
+          Some (symbol, declaring) -> hash-map-insert symbol declaring acc
+          None -> acc)
+
 export-items: List Decl -> List ExportItem
 export-items ds = concat-map (\d -> case d of DExport s text items -> items; other -> []) ds
 
+
+-- A name absent from the export list is full: a module with no `export`
+-- declaration exports everything it declares.
+exported-full: String -> HashMap String Bool -> Bool
+exported-full name exposure = case hash-map-lookup name exposure of
+  Some full -> full
+  None -> True
 
 has-export-declaration: List Decl -> Bool
 has-export-declaration declarations = any (\d -> case d of DExport site text items -> True; other -> False) declarations
@@ -641,15 +732,15 @@ add-exports sp incoming acc = case incoming of
       Some old -> case add-exports sp rest acc of
         (entries, errors) -> (entries, (if same-declaration old b then [] else fail sp (cat ["duplicate export: ", b.name])) <> errors)
 
-build-exports: String -> HashMap String Bool -> List Decl -> List ExportItem -> HashMap String Binding -> HashMap String View -> BindingRows -> (List Binding, List Diagnostic)
-build-exports home all-sources declarations items visible views acc = case items of
+build-exports: String -> HashMap String Bool -> List Decl -> List ExportItem -> HashMap String Binding -> HashMap String View -> BindingRows -> HashMap String Scoped -> (List Binding, List Diagnostic)
+build-exports home all-sources declarations items visible views acc scopes = case items of
   [] -> case acc of BindingRows rows index -> (reverse rows, [])
   item : rest -> case item of
     ExportName s parts -> let name = join-parts parts in case hash-map-lookup name visible of
-      None -> case build-exports home all-sources declarations rest visible views acc of
+      None -> case build-exports home all-sources declarations rest visible views acc scopes of
         (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export"]) <> errors)
       Some (Binding name home-owner symbol) -> case add-exports s ([Binding (last-part parts) home-owner symbol]) acc of
-        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
+        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
           (surface, more) -> (surface, errors <> more)
     -- `T (..)` names the type and everything that names it: the
     -- constructors of a data type declared here, and for a record its
@@ -658,24 +749,63 @@ build-exports home all-sources declarations items visible views acc = case items
     -- A name that is not a type declaration is refused with the remedy,
     -- because `(..)` has no constructors to add to it.
     ExportFull s parts -> let name = join-parts parts in case hash-map-lookup name visible of
-      None -> case build-exports home all-sources declarations rest visible views acc of
+      None -> case build-exports home all-sources declarations rest visible views acc scopes of
         (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export with `(..)`"]) <> errors)
       Some (Binding name home-owner symbol) ->
-        if not (type-declaration-name (last-part parts) declarations) then
-          case build-exports home all-sources declarations rest visible views acc of
+        if not (exported-type-name home (last-part parts) home-owner symbol declarations scopes) then
+          case build-exports home all-sources declarations rest visible views acc scopes of
             (entries, errors) -> (entries, fail s (cat ["`", name, " (..)` names a value, not a type; write `export ", name, "` to export it, since `(..)` exports a type's constructors"]) <> errors)
-        else case add-exports s ([Binding (last-part parts) home-owner symbol] <> full-export-constructors (last-part parts) declarations visible) acc of
-          (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
+        else case add-exports s ([Binding (last-part parts) home-owner symbol] <> full-export-constructors home (last-part parts) home-owner symbol declarations visible scopes) acc of
+          (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
             (surface, more) -> (surface, errors <> more)
     ExportModule s name -> case hash-map-lookup name views of
       None ->
         if referenced (cat [home, "/", name]) all-sources then
-          build-exports home all-sources declarations rest visible views acc
-        else case build-exports home all-sources declarations rest visible views acc of
+          build-exports home all-sources declarations rest visible views acc scopes
+        else case build-exports home all-sources declarations rest visible views acc scopes of
           (entries, errors) -> (entries, fail s (cat ["module is not imported to export: ", name]) <> errors)
       Some (View sp path qualifier only selected) -> case add-exports s selected acc of
-        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries of
+        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
           (surface, more) -> (surface, errors <> more)
+
+-- A dependency's elaborated body names its declarations globally, so a
+-- type is matched by the short name it was written with.
+declared-name: String -> String -> Bool
+declared-name owner name = owner == name || short-name owner == name
+
+-- Whether an interface row in this scope names `name` as a type. The row
+-- is spelled by its global symbol, so its last segment is the name.
+#[diverges]
+imported-type-row: String -> List Decl -> Bool
+imported-type-row name declarations = case declarations of
+  [] -> False
+  (DExternal sp owner category declared-type metadata) : rest ->
+    if (category == "type" || category == "data") && short-name owner == name then True
+    else imported-type-row name rest
+  other : rest -> imported-type-row name rest
+
+-- Whether `name` names a type here: one this module declares, or one it
+-- imported from a module that exports it. `(..)` adds that type's
+-- constructors; a value, a class, or a constructor is not a type.
+exported-type-name: String -> String -> String -> String -> List Decl -> HashMap String Scoped -> Bool
+exported-type-name home name owner symbol declarations scopes =
+  let local = short-name name
+  in if type-declaration-name local declarations then True
+  else if owner == home then False
+  else case hash-map-lookup owner scopes of
+    -- A module loaded from an interface has external rows for a body,
+    -- so a type row answers as well as a source declaration.
+    Some (Scoped _ _ body _ _) -> type-declaration-name local body || imported-type-row local body || capitalized local
+    -- A single-module build sees its imports as interface rows, so the
+    -- declaring body is absent and the row itself answers for the name.
+    -- Those rows reach the resolver without their kind, so an imported
+    -- capitalized name is taken as the type it names; a value never is.
+    None -> imported-type-row local declarations || capitalized local
+
+capitalized: String -> Bool
+capitalized name = case unpack name of
+  c : _ -> 65 <= char-code c && char-code c <= 90
+  [] -> False
 
 -- Whether this module declares `name` as a type. `(..)` adds constructors
 -- to a type declaration; a value, a class, or an imported name has none
@@ -685,36 +815,54 @@ type-declaration-name: String -> List Decl -> Bool
 type-declaration-name name declarations = case declarations of
   [] -> False
   declaration : rest -> case declaration of
-    DData sp owner params ctors -> owner == name || type-declaration-name name rest
-    DRecord sp owner params fields -> owner == name || type-declaration-name name rest
-    DCodata sp owner params observations -> owner == name || type-declaration-name name rest
-    DOpenData sp owner scope params ctors -> owner == name || type-declaration-name name rest
-    DRefine sp owner params binder predicate -> owner == name || type-declaration-name name rest
-    DOpaque sp owner params kind -> owner == name || type-declaration-name name rest
-    DTypeFamily sp owner params rkind closed eqs -> owner == name || type-declaration-name name rest
-    DDataFamily sp owner params -> owner == name || type-declaration-name name rest
-    DEffect sp owner params ops -> owner == name || type-declaration-name name rest
+    DData sp owner params ctors -> declared-name owner name || type-declaration-name name rest
+    DRecord sp owner params fields -> declared-name owner name || type-declaration-name name rest
+    DCodata sp owner params observations -> declared-name owner name || type-declaration-name name rest
+    DOpenData sp owner scope params ctors -> declared-name owner name || type-declaration-name name rest
+    DRefine sp owner params binder predicate -> declared-name owner name || type-declaration-name name rest
+    DOpaque sp owner params kind -> declared-name owner name || type-declaration-name name rest
+    DTypeFamily sp owner params rkind closed eqs -> declared-name owner name || type-declaration-name name rest
+    DDataFamily sp owner params -> declared-name owner name || type-declaration-name name rest
+    DEffect sp owner params ops -> declared-name owner name || type-declaration-name name rest
+    -- An imported type reaches a scope as its interface row, not as a
+    -- source declaration.
+    -- An interface row names its type by its global symbol, so the
+    -- written name is the last path segment of that symbol.
+    DExternal sp owner category declared-type metadata | category == "type" || category == "data" ->
+      short-name owner == name || type-declaration-name name rest
     DGeneratedGroup sp owner tag inner -> type-declaration-name name (decls-of inner <> rest)
     other -> type-declaration-name name rest
 
 -- The constructor bindings `T (..)` adds beside `T`. Only a data
 -- declaration contributes names: a record's constructor is the type's
 -- own name, already in the surface, and a codata type's observations
--- are methods.
+-- are methods. A re-export takes the constructors from the declaring
+-- module's own body, so `export T (..)` of an imported type is full.
 #[diverges]
-full-export-constructors: String -> List Decl -> HashMap String Binding -> List Binding
-full-export-constructors name declarations visible = case declarations of
+full-export-constructors: String -> String -> String -> String -> List Decl -> HashMap String Binding -> HashMap String Scoped -> List Binding
+full-export-constructors home name owner symbol declarations visible scopes =
+  if owner == "" || owner == home then full-export-constructors-in (short-name name) declarations visible
+  else case hash-map-lookup owner scopes of
+    Some (Scoped _ _ body _ _) -> full-export-constructors-in (short-name name) body visible
+    None -> []
+#[diverges]
+full-export-constructors-in: String -> List Decl -> HashMap String Binding -> List Binding
+full-export-constructors-in name declarations visible = case declarations of
   [] -> []
   declaration : rest -> case declaration of
-    DData sp owner params ctors -> if owner == name then ctor-bindings ctors visible else full-export-constructors name rest visible
-    DGeneratedGroup sp owner tag inner -> full-export-constructors name (decls-of inner <> rest) visible
-    other -> full-export-constructors name rest visible
+    DData sp owner params ctors -> if declared-name owner name then ctor-bindings ctors visible else full-export-constructors-in name rest visible
+    DGeneratedGroup sp owner tag inner -> full-export-constructors-in name (decls-of inner <> rest) visible
+    other -> full-export-constructors-in name rest visible
 ctor-bindings: List (String, TypeExpr) -> HashMap String Binding -> List Binding
 ctor-bindings ctors visible = case ctors of
   [] -> []
-  (ctor, ty) : rest -> case hash-map-lookup ctor visible of
-    Some binding -> binding : ctor-bindings rest visible
-    None -> ctor-bindings rest visible
+  (ctor, ty) : rest ->
+    let more = ctor-bindings rest visible in
+    -- The declaration names its constructors globally; the surface
+    -- indexes the spelling the source wrote.
+    (case hash-map-lookup (last-dot-seg ctor) visible of
+      Some binding -> binding : more
+      None -> more)
 
 -- A base source home may share a signature with its object consumers only
 -- after the driver has rechecked its full interface against the provider.
@@ -760,7 +908,7 @@ module-visibility m done base checked =
           None -> []
         None -> [] in
   let prelude-bindings = case hash-map-lookup "prelude" done of
-        Some (Scoped n surface body bindings) -> surface
+        Some (Scoped n surface body bindings sabstract) -> surface
         None -> base in
   let implicit-mutation = if mutation-requested (module-decls m) then mutation-api-bindings done checked else []
       visible = declared <> qualify home declared <> bare <> implicit-ctors <> qualified <> parent-bindings <> prelude-bindings <> implicit-mutation <> kernel-bindings builtin-bindings
@@ -840,7 +988,7 @@ lookup-qualified-type-symbol visible mod-part mem-part =
         Some b -> Some (b.symbol)
         None -> None)
   else case hash-map-lookup mod-part (visible-scopes visible) of
-    Some (Scoped _ surface _ _) -> case lookup-binding mem-part surface of
+    Some (Scoped _ surface _ _ _) -> case lookup-binding mem-part surface of
       Some b -> Some (b.symbol)
       None -> None
     None -> case visible-lookup mem-part visible of
@@ -920,16 +1068,16 @@ rename-proof-bounds visible locals syntax = case syntax of
 -- supply the missing type or index, even if it has the expected kind.
 insertion-only-name: Visible -> List String -> String -> Bool
 insertion-only-name visible locals name = case visible of
-  Visible definition homes (CallerScope insertion captured parent) scopes -> (case visible-lookup name visible of
+  Visible definition homes (CallerScope insertion captured parent) scopes abstracts -> (case visible-lookup name visible of
     Some binding -> False
-    None -> case visible-lookup name (Visible insertion homes parent scopes) of
+    None -> case visible-lookup name (Visible insertion homes parent scopes abstracts) of
       Some binding -> not (has-name name locals || has-name (annotation-type-local name) locals || opaque-name-reserved name)
       None -> False)
   other -> False
 
 scope-diagnostic: Visible -> String -> String
 scope-diagnostic visible message = case visible of
-  Visible (LexicalScope origin True order index aliases) homes caller scopes -> message <> " (not bound in captured source scope " <> origin <> ")"
+  Visible (LexicalScope origin True order index aliases) homes caller scopes abstracts -> message <> " (not bound in captured source scope " <> origin <> ")"
   other -> message
 
 rename-type: Visible -> List String -> TypeExpr -> TypeExpr
@@ -1016,14 +1164,20 @@ visible-qualifier qualifier bindings = any (\binding -> qualifier == name-qualif
 resolve-use: Span -> Bool -> Visible -> List String -> String -> (String, List Diagnostic)
 resolve-use sp constructor visible locals name = if has-name name locals && not constructor then (name, [])
   else case visible of
-    Visible (LexicalScope origin captured order index aliases) homes caller scopes -> (case (constructor, lookup name aliases) of
+    Visible (LexicalScope origin captured order index aliases) homes caller scopes abstracts -> (case (constructor, lookup name aliases) of
       (False, Some key) -> (key, [])
       other -> resolve-global-use sp constructor visible name)
 
 resolve-global-use: Span -> Bool -> Visible -> String -> (String, List Diagnostic)
 resolve-global-use sp constructor visible name = case visible-lookup name visible of
     Some b | macro-binding b -> (name, fail sp (cat ["compile-time macro requires an invocation: ", name]))
-    Some b -> (b.symbol, [])
+    -- A type another module exports abstractly keeps its name here and
+    -- nothing else: construction, `{ ..x }` update and constructor
+    -- patterns all resolve the constructor, so they are refused together.
+    -- The declaring module itself uses its own type freely.
+    Some b -> case hash-map-lookup (b.symbol) (visible-abstracts visible) of
+      Some declared | constructor -> (b.symbol, fail sp (abstract-constructor-message (first-of declared) (second-of declared)))
+      other -> (b.symbol, [])
     None | has-name name ["Syntax.apply", "Syntax.capture", "Syntax.captureUnder", "Syntax.newBinding", "Syntax.reference", "Syntax.letIn", "Syntax.definition", "Syntax.recordValue", "Syntax.recordDeclaration", "Syntax.lambda", "Syntax.captureType"] ->
       (name, fail sp (cat [name, " is compile-time only"]))
     None -> if constructor && (name == "True" || name == "False" || name == "Refl") then (name, [])

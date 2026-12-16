@@ -19,7 +19,9 @@ import cinch/instance
 import cinch/global
 import cinch/nominal (global-data-string-string)
 import cinch/document
-import text/lex (Span)
+import cinch/resolve/scope (abstract-field-message)
+import text/lex/token (Span)
+import text/scan (string-join, string-split-on)
 import data/machine (le-u64, lt-u64)
 import algebra/semigroup
 import data/array
@@ -36,7 +38,7 @@ import data/option (is-some)
 import function/combinators (snd)
 
 import cinch/elaboration (lookup-binding)
-import cinch/infer/context (AmbiguousRecordField, RecordField, RecordIndex, RecordScope, RecordShape, TypeContext, UniqueRecordField, context-records, field, function-type, proof-context, proof-gamma, root-name)
+import cinch/infer/context (AbstractType, AmbiguousRecordField, RecordField, RecordIndex, RecordScope, RecordShape, TypeContext, UniqueRecordField, context-record-scopes, context-records, field, function-type, proof-context, proof-gamma, root-name)
 import cinch/infer/type-conv (record-storage-name, result-type)
 import cinch/infer/promoted (convert-predicate)
 import cinch/infer/imports (LocalStep, StrictValueStep, bind-pattern, comparison-refinement, indexed, poly-head, proof-branch, proof-facts, rigid-ids, term-error)
@@ -493,8 +495,25 @@ record-scope-contains outer inner = case outer of
 -- and counting repeated candidate records just as the scope list did.
 index-record-scopes: List Decl -> HashMap String RecordShape -> List RecordScope
 index-record-scopes declarations records = filter-map (\d -> case d of
-    DSource at name metadata -> Some (RecordScope at (index-visible-fields (field "record_scope" metadata) records 0 hash-map-empty))
+    DSource at name metadata -> Some (RecordScope { span = at, fields = index-visible-fields (field "record_scope" metadata) records 0 hash-map-empty, abstracts = abstract-types metadata })
     other -> None) declarations
+abstract-row: String -> Option AbstractType
+abstract-row row = case string-split-on "|" row of
+  first : second : rest -> Some (AbstractType first second (string-join "|" rest))
+  other -> None
+abstract-rows: List String -> List AbstractType
+abstract-rows rows = filter-map abstract-row rows
+abstract-row-present: String -> List AbstractType -> Option AbstractType
+abstract-row-present symbol rows = find (\row -> symbol == (row: AbstractType).symbol) rows
+abstract-projection-message: AbstractType -> String -> String
+abstract-projection-message row field = abstract-field-message (row.declaring) field (row.named)
+
+abstract-types: Json -> List AbstractType
+abstract-types metadata = abstract-rows (abstract-type-text (field "abstract_types" metadata))
+abstract-type-text: Json -> List String
+abstract-type-text rows = case rows of
+  JArr (JStr name) rest -> name : (abstract-type-text rest)
+  other -> []
 
 index-visible-fields: Json -> HashMap String RecordShape -> Nat -> HashMap String RecordField -> HashMap String RecordField
 index-visible-fields visible records ordinal indexed = case visible of
@@ -514,8 +533,27 @@ add-visible-fields fields ordinal owner observed indexed = foldl (\acc label ->
 record-field-in-scope: Span -> String -> List RecordScope -> Option RecordField
 record-field-in-scope sp label scopes = case scopes of
   [] -> None
-  (RecordScope at fields) : rest ->
+  (RecordScope { span = at, fields = fields, abstracts = abstracts }) : rest ->
     if record-scope-contains at sp then hash-map-lookup label fields else record-field-in-scope sp label rest
+
+-- A field read on a type another module exports abstractly names that
+-- module and the remedy. The receiver's nominal root is the type symbol
+-- the resolver recorded, so the refusal is decided without a field table.
+abstract-projection-refusal: Span -> TypeContext -> CoreTerm -> String -> Store -> Option String
+abstract-projection-refusal sp kinds scrutinee label st = case root-name (normalize st (core-type scrutinee)) of
+  None -> None
+  Some owner -> case record-scope-at sp (context-record-scopes kinds) of
+    None -> None
+    Some scope -> case abstract-row-present owner ((scope: RecordScope).abstracts) of
+      Some row -> Some (abstract-projection-message row label)
+      None -> None
+
+-- The scope that contains this position, with the types it may not reach
+-- into. A projection on one of those is refused before it reads a field.
+record-scope-at: Span -> List RecordScope -> Option RecordScope
+record-scope-at sp scopes = case scopes of
+  [] -> None
+  first : rest -> if record-scope-contains (first: RecordScope).span sp then Some first else record-scope-at sp rest
 
 context-record-field: Span -> String -> TypeContext -> Option RecordField
 context-record-field sp label context = case context of
@@ -539,7 +577,16 @@ infer-record-projection-with: RecordUpdateHooks -> List (String, Kind) -> TypeCo
 infer-record-projection-with hooks classes kinds families env locals sp value label st =
   let infer-fn = hooks.ru-infer in
   case infer-fn classes kinds families env locals value st of
-    (scrutinee, inferred) ->
+    (scrutinee, inferred) -> projected-field hooks classes kinds families env locals sp scrutinee label inferred
+
+-- The projection itself, once the receiver is inferred. A receiver of a
+-- type another module exports abstractly is refused first, so the field
+-- table never answers for it.
+projected-field: RecordUpdateHooks -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> CoreTerm -> String -> Store -> (CoreTerm, Store)
+projected-field hooks classes kinds families env locals sp scrutinee label inferred =
+  case abstract-projection-refusal sp kinds scrutinee label inferred of
+    Some refusal -> term-error sp refusal inferred
+    None ->
       let norm-scrut = normalize inferred (core-type scrutinee) in
       case borrow-type-parts norm-scrut of
         Some (is-mut, region, carrier) ->

@@ -4,23 +4,24 @@ import cinch/export-type (export-global)
 import cinch/nominal (stage-quotation-module, interface-global, global-data-bool-not)
 import cinch/builtin (builtin-declarations, finite-index-declaration, vector-declaration, box-declaration, unbox-declarations, represent-class-declaration)
 import cinch/report (Diagnostic)
-import cinch/load (LoadedInterface, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
+import cinch/load (LoadedInterface, loaded-entry, validate-interface-set, ValidatedInterfaces, canonical-interface-validation)
 import cinch/inputs (embedded-library-home)
 import cinch/contracts (public-global, interface-fixity-header, interface-declarations, overload-references, materialize-externals, reference-index, reference-index-from, referenced, declaration-references, imported-class-references, kernel-references)
 import cinch/contracts (prepare-externals, prepared-externals-all, select-externals, has-native-proof-roots)
 import cinch/parse/token (indexed-exported-fixities)
 import cinch/parse/island (try-resolve-syntax-island)
-import text/lex (Span, span-start, span-end)
+import text/lex (span-start, span-end)
+import text/lex/token (Span)
 import text/scan (string-drop, string-starts-with)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (find-map, foldl)
+import data/list (find-map, foldl, reverse)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64)
 import algebra/semigroup
 import cinch/resolve/scope (Binding, BindingRows, CallerScope, LexicalScope, NoCaller, PreparedDeclarations, Scoped, Visible)
 import cinch/resolve/scope (annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former)
-import cinch/resolve/scope (build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros)
+import cinch/resolve/scope (abstract-surface, abstract-symbols, build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros, exported-full, imported-abstracts)
 import cinch/resolve/scope (defining-symbol, duplicate-group-sites, export-items, exports-identity, fail, find-home, global-name)
 import cinch/resolve/scope (group-binding-sites, group-memo-names, group-signature-sites, group-site-name, has-export-declaration)
 import cinch/resolve/scope (has-name, hide-mutation-selectors, instance-head-names, interface-bindings, lookup-binding)
@@ -42,12 +43,13 @@ build-scope all-sources m done base earlier checked =
   let indexed = binding-index visible in
   let (surface, export-errors) = case export-items (module-decls m) of
         [] -> (if has-export-declaration (module-decls m) then [] else declared, [])
-        first : rest -> build-exports home all-sources (module-decls m) (first : rest) indexed (view-index views) (BindingRows [] hash-map-empty) in
+        first : rest -> build-exports home all-sources (module-decls m) (first : rest) indexed (view-index views) (BindingRows [] hash-map-empty) done in
   let lexical = LexicalScope home False visible indexed [] in
   let has-macro = declares-macros (module-decls m) in
   let homes = (home, lexical) : earlier in
-  let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller done) (module-decls m) in
-  (Scoped home (hide-mutation-selectors body surface) body visible, if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
+  let abstracts = imported-abstracts home visible done in
+  let (body, body-errors) = rename-decls home (Visible lexical homes NoCaller done abstracts) (module-decls m) in
+  (Scoped home (hide-mutation-selectors body surface) body visible (abstract-surface home surface (export-exposure (module-decls m)) done), if has-macro then homes else earlier, visibility-errors <> export-errors <> body-errors)
 data MacroNamespaces = {
   field0: HashMap String (List Binding),
 }
@@ -63,7 +65,7 @@ external-macro-headers sources headers = case headers of
   [] -> []
   m : rest -> let home = m.name in
     if referenced home sources then external-macro-headers sources rest else
-      (Scoped home (external-names home (module-decls m)) [] []) : (external-macro-headers sources rest)
+      (Scoped home (external-names home (module-decls m)) [] [] hash-map-empty) : (external-macro-headers sources rest)
 external-names: String -> List Decl -> List Binding
 external-names home declarations = case declarations of
   [] -> []
@@ -86,8 +88,8 @@ macro-scope-order all-sources ordered done scopes = case ordered of
     let home = m.name in
     let (surface, errors) = (case export-items (module-decls m) of
       [] -> (if has-export-declaration (module-decls m) then [] else declared, [])
-      first : more -> build-exports home all-sources (module-decls m) (first : more) (binding-index visible) (view-index views) (BindingRows [] hash-map-empty)) in
-    macro-scope-order all-sources rest (hash-map-insert home (Scoped home surface [] visible) done) (hash-map-insert home visible scopes)
+      first : more -> build-exports home all-sources (module-decls m) (first : more) (binding-index visible) (view-index views) (BindingRows [] hash-map-empty) done) in
+    macro-scope-order all-sources rest (hash-map-insert home (Scoped home surface [] visible hash-map-empty) done) (hash-map-insert home visible scopes)
 lookup-macro: MacroNamespaces -> String -> String -> Option (String, String)
 lookup-macro names owner spelling = case macro-site-binding names owner spelling of
   Some binding | macro-binding binding -> Some (binding.owner, string-drop 7 (binding.symbol))
@@ -145,7 +147,7 @@ cycle-pieces chain = case chain of
 scoped-decls: List Scoped -> List Decl
 scoped-decls modules = case modules of
   [] -> []
-  (Scoped home surface ds bindings) : rest -> ds <> scoped-decls rest
+  (Scoped home surface ds bindings abstracts) : rest -> ds <> scoped-decls rest
 
 -- C ABI spellings denote the same machine types as in the native checker.
 -- Pointer-sized aliases retain their target-dependent width.
@@ -367,7 +369,7 @@ resolve-quote-ref sp visible sym =
           Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
           None -> (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not defined in `", target-mod, "`"]))
       else case hash-map-lookup target-mod scopes of
-        Some (Scoped _ surface _ _) -> case lookup-binding member surface of
+        Some (Scoped _ surface _ _ _) -> case lookup-binding member surface of
           Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
           None ->
             (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not exported from `", target-mod, "` and so is not visible in `", origin, "`"]))
@@ -508,23 +510,23 @@ rename-expr visible locals e = case e of
   ESyntaxReference s key (LiteralSpelling name) -> if has-name key locals then (EVar s key, [])
     else (e, fail s (cat ["captured local `", name, "` is not in scope"]))
   ESyntaxCaptureUnder s key (LiteralSpelling name) body -> if not (has-name key locals) then (e, fail s (cat ["captured local `", name, "` is not in scope"])) else (case visible of
-    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes ->
+    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes abstracts ->
       let extended = LexicalScope origin True order index ((name, key) : aliases) in
-      rename-expr (Visible extended homes remaining scopes) (without-spelling name names) body
+      rename-expr (Visible extended homes remaining scopes abstracts) (without-spelling name names) body
     other -> (e, fail s "Syntax.captureUnder outside its expansion"))
   ESyntaxNamed s home spelling fields -> (e, fail s "unexpanded syntax constructor")
   EDefinitionName s home spelling -> (case visible of
-    Visible lexical homes (CallerScope previous names parent) scopes -> (case visible-lookup spelling visible of
+    Visible lexical homes (CallerScope previous names parent) scopes abstracts -> (case visible-lookup spelling visible of
       Some binding | not (macro-binding binding) -> (EVar s (binding.symbol), [])
       other -> (e, fail s (cat ["name `", spelling, "` is not bound in captured source scope ", home])))
     other -> (e, fail s "macro definition reference outside its expansion"))
   ETemplateScope s home body -> (case visible of
-    Visible lexical homes caller scopes -> case find-home home homes of
-      Some definition -> rename-expr (Visible definition homes (CallerScope lexical locals caller) scopes) [] body
+    Visible lexical homes caller scopes abstracts -> case find-home home homes of
+      Some definition -> rename-expr (Visible definition homes (CallerScope lexical locals caller) scopes abstracts) [] body
       None -> (e, fail s (cat ["macro definition module is unavailable: ", home])))
   EArgumentScope s body -> (case visible of
-    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes ->
-      rename-expr (Visible (LexicalScope origin True order index aliases) homes remaining scopes) names body
+    Visible lexical homes (CallerScope (LexicalScope origin captured order index aliases) names remaining) scopes abstracts ->
+      rename-expr (Visible (LexicalScope origin True order index aliases) homes remaining scopes abstracts) names body
     other -> (e, fail s "macro argument outside its expansion"))
   ESplice s expression -> (e, fail s "a splice is only meaningful inside a quotation")
   EOptic s seg rest -> case optic-field-proj (EVar s "__optic_arg") (EOptic s seg rest) of
@@ -718,7 +720,7 @@ rename-decl home visible declarations methods d = case d of
     if owner == "__cinch_meta_attr__" then
       rename-decls home visible (decls-of template)
     else (case visible of
-      Visible insertion homes caller scopes -> case find-home owner homes of
+      Visible insertion homes caller scopes abstracts -> case find-home owner homes of
         None -> ([], fail s (cat ["macro definition module is unavailable: ", owner]))
         Some (LexicalScope origin captured order index aliases) ->
           let group = decls-of template
@@ -729,10 +731,10 @@ rename-decl home visible declarations methods d = case d of
             let combined = declared <> order <> ins-order
                 merged-index = extend-generated (declared <> order) ins-index
                 scoped = LexicalScope home False combined merged-index (aliases <> ins-aliases)
-            in rename-decls home (Visible scoped homes NoCaller scopes) group
+            in rename-decls home (Visible scoped homes NoCaller scopes abstracts) group
           else
             let scoped = LexicalScope origin captured (declared <> order) (extend-generated declared index) aliases in
-            rename-decls home (Visible scoped homes (CallerScope insertion [] caller) scopes) group)
+            rename-decls home (Visible scoped homes (CallerScope insertion [] caller) scopes abstracts) group)
   DMacroBinding s name -> ([], [])
   DMacro s body -> ([], fail s "a macro declaration requires compile-time expansion")
   DStage s body -> ([], fail s "a stage declaration requires compile-time checking")
@@ -1060,7 +1062,7 @@ index-import-targets declarations targets = case declarations of
 -- surface. Keep every admitted contract for defining identities and laws.
 interface-scope: LoadedInterface -> Bool -> (Scoped, Module)
 interface-scope i exposed =
-  (Scoped (i.name) (if exposed then interface-bindings i else []) (interface-declarations i) [], interface-fixity-header i)
+  (Scoped (i.name) (if exposed then interface-bindings i else []) (interface-declarations i) [] (interface-abstracts i), interface-fixity-header i)
 
 interface-contexts: HashMap String Bool -> List LoadedInterface -> (List Scoped, List Module)
 interface-contexts targets interfaces = case interfaces of
@@ -1068,10 +1070,30 @@ interface-contexts targets interfaces = case interfaces of
   i : rest -> case (interface-scope i (referenced (i.name) targets), interface-contexts targets rest) of
     ((built, header), (more, headers)) -> (built : more, header : headers)
 
+-- The type symbols an interface's own module exports abstractly, each
+-- with that module and its written name. A facade's row for a re-exported
+-- type does not count: the declaring module owns the form, as in the
+-- seed, so importing a type through a facade and from its home gives the
+-- same access.
+interface-abstracts: LoadedInterface -> HashMap String (String, String)
+interface-abstracts i = foldl abstract-row hash-map-empty (i.exports)
+  where
+    abstract-row acc entry = case entry of
+      (name, kind, identity) ->
+        let owner = identity-owner (reverse (unpack identity))
+        in if kind == "type" && owner == i.name && exports-abstractly i identity
+          then hash-map-insert (interface-global identity) (owner, name) acc
+          else acc
+exports-abstractly: LoadedInterface -> String -> Bool
+exports-abstractly i identity = case loaded-entry i "type" identity of
+  Some row -> case context-field "exposure" row of
+    JStr spelling -> spelling == "abstract"
+    other -> False
+  None -> False
 export-references: List Scoped -> List String
 export-references scopes = case scopes of
   [] -> []
-  (Scoped home surface body bindings) : rest -> binding-references surface <> export-references rest
+  (Scoped home surface body bindings abstracts) : rest -> binding-references surface <> export-references rest
 
 binding-references: List Binding -> List String
 binding-references bindings = case bindings of
@@ -1281,7 +1303,7 @@ source-scopes sources done = case done of
 scoped-references: List Scoped -> List String
 scoped-references scopes = case scopes of
   [] -> []
-  (Scoped home surface body bindings) : rest -> declaration-references body <> scoped-references rest
+  (Scoped home surface body bindings abstracts) : rest -> declaration-references body <> scoped-references rest
 
 -- The fragment backend uses one aggregate, but checked interface output
 -- must still know each source module's public aliases and declarations.
@@ -1293,7 +1315,7 @@ resolve-u64-to-nat u = case checked-u64-to-i64 u of
 source-contexts: HashMap String Module -> HashMap String Scoped -> List Scoped -> Option String -> (List String, HashMap String Bool) -> List Binding -> List Decl
 source-contexts available all-scopes scopes prelude records base = case scopes of
   [] -> []
-  (Scoped name surface body bindings) : rest ->
+  (Scoped name surface body bindings abstracts) : rest ->
     let source = hash-map-lookup name available in
     let at = (case source of Some m -> m.span; None -> Span 0 0 1 1) in
     let declarations = (case source of Some m -> module-decls m; None -> []) in
@@ -1313,9 +1335,8 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
 -- What each exported name was written with. `T (..)` marks the name
 -- full; a plain `export T` marks it abstract. A name absent from the
 -- export list is full: a module with no `export` declaration exports
--- everything. Phase one only records the spelling; the abstract reading
--- is enforced later, so both forms still grant today's access. Full wins
--- over abstract, so repeating a name in two export lists cannot narrow it.
+-- everything. Full wins over abstract, so repeating a name in two export
+-- lists cannot narrow it.
 export-exposure: List Decl -> HashMap String Bool
 export-exposure declarations = case declarations of
   [] -> hash-map-empty
@@ -1461,9 +1482,22 @@ visible-record-index records bindings found = case bindings of
     visible-record-index records rest
       (if referenced symbol records then hash-map-insert symbol True found else found)
 record-source-context: Option Module -> HashMap String Scoped -> (List String, HashMap String Bool) -> List Binding -> Json -> Json
-record-source-context source scopes records base document = case records of
+record-source-context source scopes records base document =
+  JObj "abstract_types" (strings-json (module-abstract-types source scopes base)) (record-scope-context source scopes records base document)
+record-scope-context: Option Module -> HashMap String Scoped -> (List String, HashMap String Bool) -> List Binding -> Json -> Json
+record-scope-context source scopes records base document = case records of
   ([], index) -> document
   (names, index) -> JObj "record_scope" (strings-json (module-record-scope source scopes names index base)) document
+
+-- The type symbols this module's body may not construct, update, match on
+-- or read fields of: everything it sees from another module whose
+-- declaring module exports it abstractly. A facade re-export inherits the
+-- declaring answer, so this is the same set every importer computes.
+module-abstract-types: Option Module -> HashMap String Scoped -> List Binding -> List String
+module-abstract-types source scopes base = case source of
+  None -> []
+  Some m -> case module-visibility m scopes base [] of
+    (declared, visible, views, errors) -> abstract-symbols (imported-abstracts (m.name) visible scopes)
 module-record-scope: Option Module -> HashMap String Scoped -> List String -> HashMap String Bool -> List Binding -> List String
 module-record-scope source scopes names records base = case source of
   None -> []
