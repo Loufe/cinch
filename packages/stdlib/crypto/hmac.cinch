@@ -5,12 +5,14 @@ import algebra/bits
 import crypto/constant-time
 import data/bytes
 import data/bytes/build
+import data/bytes/word
 import data/list
 import data/machine
 import data/nat
 import text/digest
+import text/sha256 (sha256-sum)
 
-export HmacAlgorithm, HmacSha256, HmacSha512, HmacKey, hmac-key, hmac-tag, hmac-verify
+export HmacAlgorithm, HmacSha256, HmacSha512, HmacKey, hmac-key, hmac-tag, hmac-verify, hmac-sha256
 export HmacState, hmac-state, hmac-update, hmac-sum, hmac-append, hmac-reset
 export hmac-size, hmac-block-size
 
@@ -35,9 +37,11 @@ hmac-size algorithm = case algorithm of HmacSha256 -> 32; HmacSha512 -> 64
 hmac-block-size: HmacAlgorithm -> Nat
 hmac-block-size algorithm = case algorithm of HmacSha256 -> 64; HmacSha512 -> 128
 
+-- SHA-256 is `Text.Sha256`, which runs on the processor's SHA instructions
+-- when it has them, not the runtime's portable digest.
 digest: HmacAlgorithm -> Bytes -> Bytes
 digest algorithm input = case algorithm of
-  HmacSha256 -> sha256-bytes input
+  HmacSha256 -> sha256-sum input
   HmacSha512 -> digest-bytes DigestSha512 input
 
 -- | Normalize an arbitrary key and precompute its two pads. The caller
@@ -47,18 +51,27 @@ hmac-key algorithm key = do
   let
     size = hmac-block-size algorithm
     short = if bytes-len key > size then digest algorithm key else key
+    block = bytes-new size
     inner = bytes-new size
     outer = bytes-new size
-  prepare-pads short inner outer 0
+  if bytes-len short <= bytes-len block then bytes-copy-range block short 0 0 (bytes-len short) else ()
+  prepare-pads block inner outer 0
   Key algorithm inner outer
 
+-- | The one-shot HMAC-SHA-256 tag of a message under a key.
+hmac-sha256: Bytes -> Bytes -> Bytes
+hmac-sha256 key message = hmac-tag (hmac-key HmacSha256 key) message
+
+-- The zero-padded key block XORed with 0x36 and 0x5c, eight bytes at a time
+-- (block sizes are multiples of eight).
+#[decreases(bytes-len block - at)]
 prepare-pads: Bytes -> Bytes -> Bytes -> Nat -> Unit
-prepare-pads key inner outer at =
-  if at < bytes-len inner && at < bytes-len outer then do
-    let byte = if at < bytes-len key then wrapping-i64-to-u8 (nat-to-i64 (bytes-get key at)) else (0: U8)
-    bytes-set inner at (u8-to-nat (byte ^ 54))
-    bytes-set outer at (u8-to-nat (byte ^ 92))
-    prepare-pads key inner outer (at + 1)
+prepare-pads block inner outer at =
+  if at + 8 <= bytes-len block && at + 8 <= bytes-len inner && at + 8 <= bytes-len outer then do
+    let word = bytes-read-le64 block (nat-to-i64 at)
+    bytes-write-le64 inner (nat-to-i64 at) (word ^ 3906369333256140342)
+    bytes-write-le64 outer (nat-to-i64 at) (word ^ 6655295901103053916)
+    prepare-pads block inner outer (at + 8)
   else ()
 
 -- | Compute an independent full-width tag with a reusable prepared key.
