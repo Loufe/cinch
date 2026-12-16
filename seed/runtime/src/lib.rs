@@ -586,6 +586,7 @@ mod cycle;
 pub mod bytes;
 pub mod arrays;
 pub mod par_arrays;
+pub mod device_recycle;
 pub mod metal;
 pub mod opencl;
 pub mod cuda;
