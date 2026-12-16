@@ -19708,8 +19708,10 @@ impl Checker {
             if !has_root_io {
                 return row.clone();
             }
+            // `IO` takes no region and is already in the row; the regioned
+            // capabilities are granted at the root region.
             let mut out = row.clone();
-            for head in ["IO", "Fs", "Net", "Clock", "Async", "Cancel"] {
+            for head in ["Fs", "Net", "Clock", "Async", "Cancel"] {
                 let lbl = EffLabel::with_arg(head, root_r);
                 if !out.labels.contains(&lbl) {
                     out.labels.push(lbl);
@@ -19933,7 +19935,11 @@ impl Checker {
                         ),
                     ));
                 }
-                if lbl.head.as_str() != "Blocking"
+                // `IO` and `Blocking` take no region; every other host
+                // capability must name the test's root region.
+                let regionless = matches!(lbl.head.as_str(), "IO" | "Blocking") && lbl.arg.is_none();
+                if !regionless
+                    && lbl.head.as_str() != "Blocking"
                     && (main_root_region.is_none() || lbl.arg.as_deref() != main_root_region.as_deref())
                 {
                     return Err(Error::at(
@@ -63534,10 +63540,10 @@ world app {
     fn host_boundaries_foreign_region_test_row_and_entry_main() {
         // `foreign export ccall` mentioning region `r` is rejected.
         let bad_export_region = "\
-exp: (Unit -> [IO r] Int) -> Int
+exp: (Unit -> [Fs r] Int) -> Int
 exp _ = 0
 
-foreign export ccall \"bad_exp\" exp: (Unit -> [IO r] Int) -> Int
+foreign export ccall \"bad_exp\" exp: (Unit -> [Fs r] Int) -> Int
 
 main: Int
 main = 0
@@ -63929,7 +63935,7 @@ fn check_meta_on_base(
     let mut base_srcs: Vec<(&str, String)> = Vec::new();
     for (module, wanted) in [("meta/compiler", derive || uses("meta/compiler")), ("meta/derive", derive)] {
         if wanted {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("prelude/{module}.cinch"));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../packages/stdlib/{module}.cinch"));
             let src = std::fs::read_to_string(&path).map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
             base_srcs.push((module, src));
         }
