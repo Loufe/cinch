@@ -15,6 +15,7 @@ import crypto/field25519
 import text/sha512
 import data/bytes
 import data/bytes/build
+import data/bytes/word
 import data/machine
 import data/wide
 import data/nat
@@ -23,6 +24,7 @@ import data/result
 import data/string
 
 export Ed25519Error, InvalidEd25519SeedSize, Ed25519PrivateKey, ed25519-private-key, ed25519-seed, ed25519-public-key
+export Curve25519Base, curve25519-base-table, curve25519-base-empty, curve25519-base-montgomery
 export ed25519-sign, ed25519-verify, ed25519-error-message, ed25519-seed-size, ed25519-public-key-size, ed25519-sig-size
 
 -- | Seed size in bytes, 32.
@@ -209,6 +211,163 @@ ladder scalar p acc t =
     next = point-select (bit scalar t) doubled (point-add doubled p)
   in
   if t == 0 then next else ladder scalar p next (t - 1)
+
+-- ---------------------------------------------------------------------
+-- A table of multiples of the base point.
+-- ---------------------------------------------------------------------
+
+-- | Multiples of the base point B, for multiplying B by many scalars. Holding
+-- one turns a multiplication into 64 additions with no doublings. It is a value
+-- to build once and keep (a top-level constant would be rebuilt at every use).
+data Curve25519Base
+  -- | The table bytes, or an empty buffer for no table.
+  | BaseTable: Bytes -> Curve25519Base
+
+-- | Build the table: 64 windows of 16 slots, slot i of window w holding
+-- i * 16^w B as the 32-byte encodings of y + x, y - x and 2 d x y of its affine
+-- coordinates. Slot 0 is the identity, so the lookup needs no special case.
+-- About 1,000 point additions and as many inversions.
+curve25519-base-table: Unit -> Curve25519Base
+curve25519-base-table _ = do
+  let table = bytes-new 98304
+  fill-table table 0 (base-point ())
+  BaseTable table
+
+-- | No table: multiplications fall back to double and add.
+curve25519-base-empty: Unit -> Curve25519Base
+curve25519-base-empty _ = BaseTable (bytes-new 0)
+
+-- | The Montgomery u-coordinate of [scalar]B for a 32-byte little-endian
+-- scalar, as 32 bytes: X25519's public key for a clamped scalar, by the map
+-- u = (1 + y) / (1 - y) from this curve to Curve25519.
+curve25519-base-montgomery: Curve25519Base -> Bytes -> Bytes
+curve25519-base-montgomery base scalar = case base of
+  BaseTable table ->
+    let
+      product =
+        if 98304 <= bytes-len-i64 table && 32 <= bytes-len-i64 scalar then
+          base-windows table (bytes-load-u128-at scalar 0) (bytes-load-u128-at scalar 16) 0
+            (fe-zero ()) (fe-one ()) (fe-one ()) (fe-zero ())
+        else scalar-mult scalar (base-point ())
+    in case product of
+      Point _ y z _ -> fe-to-bytes ((z + y) * fe-invert (z - y))
+
+fill-table: Bytes -> Nat -> Point -> Unit
+fill-table table w p =
+  if w >= 64 then ()
+  else do
+    store-entry table (w * 1536) (fe-one ()) (fe-one ()) (fe-zero ())
+    fill-window table (w * 1536) p 1 p
+    fill-table table (w + 1) (point-double (point-double (point-double (point-double p))))
+
+-- | Store iP .. 15P in slots i .. 15 of the window that starts at a byte offset.
+fill-window: Bytes -> Nat -> Point -> Nat -> Point -> Unit
+fill-window table base p i cur =
+  if i >= 16 then ()
+  else do
+    store-affine table (base + i * 96) cur
+    fill-window table base p (i + 1) (point-add cur p)
+
+store-affine: Bytes -> Nat -> Point -> Unit
+store-affine table off pt = case pt of
+  Point x y z _ ->
+    let
+      zi = fe-invert z
+      ax = x * zi
+      ay = y * zi
+    in store-entry table off (ay + ax) (ay - ax) (ax * ay * curve-d2 ())
+
+store-entry: Bytes -> Nat -> Fe -> Fe -> Fe -> Unit
+store-entry table off ypx ymx t2d = do
+  store-fe table off ypx
+  store-fe table (off + 32) ymx
+  store-fe table (off + 64) t2d
+
+store-fe: Bytes -> Nat -> Fe -> Unit
+store-fe table off a = do
+  let encoded = fe-to-bytes a
+  if off + 32 <= bytes-len table && 32 <= bytes-len encoded then bytes-copy-range table encoded off 0 32 else ()
+
+-- | Add the table entry for each four-bit digit of the scalar (its halves lo
+-- and hi), from window w up, to the point (x : y : z : t). The addition is the
+-- complete one above with the second point affine. Offsets and digits are
+-- machine integers and the table's size is a precondition, so the loop reads no
+-- length and touches no reference count: the table is usually shared between
+-- threads, where each of those would be an atomic operation.
+#[diverges]
+base-windows: (98304 <= bytes-len-i64 table) => (table: Bytes) -> U128 -> U128 -> I64 -> Fe -> Fe -> Fe -> Fe -> Point
+base-windows table lo hi w x y z t =
+  if w >= 64 then Point x y z t
+  else
+    let
+      digit = window-digit lo hi w
+      base = wrapping-mul-i64 w 1536
+      ypx = scan-fe table base digit
+      ymx = scan-fe table (wrapping-add-i64 base 32) digit
+      t2d = scan-fe table (wrapping-add-i64 base 64) digit
+      a = (y - x) * ymx
+      b = (y + x) * ypx
+      c = t * t2d
+      d = z + z
+      e = b - a
+      f = d - c
+      g = d + c
+      h = b + a
+    in base-windows table lo hi (wrapping-add-i64 w 1) (e * f) (g * h) (f * g) (e * h)
+
+-- | The four bits of the scalar for window w.
+#[inline(always)]
+window-digit: U128 -> U128 -> I64 -> I64
+window-digit lo hi w =
+  let
+    half = if w < 32 then lo else hi
+    shift = wrapping-i64-to-u32 (wrapping-mul-i64 (bit-and-i64 w 31) 4)
+  in wrapping-u64-to-i64 (wrapping-u128-to-u64 (half >> shift) & 15)
+
+-- | One field element of slot `digit` of the window, from the byte offset of
+-- that element in slot 0. Every slot is read and masked, so neither the
+-- branches taken nor the memory touched depend on the digit.
+#[inline(always)]
+scan-fe: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Fe
+scan-fe table off digit = fe-from-halves (scan-word table off digit) (scan-word table (wrapping-add-i64 off 16) digit)
+
+-- | Sixteen bytes of slot `digit`: the same bytes of all sixteen slots, each masked.
+#[inline(always)]
+scan-word: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-word table off digit =
+  pick table off digit 0
+    | pick table off digit 1
+    | pick table off digit 2
+    | pick table off digit 3
+    | pick table off digit 4
+    | pick table off digit 5
+    | pick table off digit 6
+    | pick table off digit 7
+    | pick table off digit 8
+    | pick table off digit 9
+    | pick table off digit 10
+    | pick table off digit 11
+    | pick table off digit 12
+    | pick table off digit 13
+    | pick table off digit 14
+    | pick table off digit 15
+
+-- | Sixteen bytes at an offset within slot i, or zero when i is not the digit.
+#[inline(always)]
+pick: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+pick table off digit i = table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 96)) & equal-mask i digit
+
+-- | Sixteen bytes of the table (zero outside it, which the scan never reaches).
+#[inline(always)]
+table-word: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
+table-word table off = if 0 <= off && off <= 98288 then bytes-load-u128-at table off else 0
+
+-- | All ones when two indices are equal, else zero.
+#[inline(always)]
+equal-mask: I64 -> I64 -> U128
+equal-mask a b =
+  with (sub = WrappingSubU128) in
+  (0: U128) - (if a == b then 1 else 0)
 
 -- | Encode a point as y with the sign of x in the top bit.
 encode: Point -> Bytes

@@ -90,7 +90,7 @@ p256-base-mult-for: P256PrivateKey -> P256Scalar -> P256Point
 p256-base-mult-for k s = case k of
   P256PrivateKey _ _ table -> case s of
     P256Scalar v ->
-      if bytes-len table == base-table-bytes then case v * (sc-raw-one ()) of
+      if 176128 <= bytes-len-i64 table then case v * (sc-raw-one ()) of
         Sc k0 k1 k2 k3 -> P256Point (base-windows (join64 k0 k1) (join64 k2 k3) table 0 (identity ()))
       else P256Point (base-mult (sc-to-bytes v))
 
@@ -863,13 +863,14 @@ store-affine-at table off pt =
 -- significant) selects from window w. Offsets are machine integers because this
 -- loop and the scan under it run once per signature.
 #[diverges]
-base-windows: U128 -> U128 -> Bytes -> I64 -> Point -> Point
+base-windows: (176128 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
 base-windows lo hi table w acc =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
   if w >= 43 then acc
   else base-windows lo hi table (w + 1) (point-add acc (lookup-window table (w * 4096) (window-digit lo hi (w * 6))))
 
 -- | The six bits of a 256-bit value that start at a bit position.
+#[inline(always)]
 window-digit: U128 -> U128 -> I64 -> I64
 window-digit lo hi bit =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
@@ -883,13 +884,13 @@ window-digit lo hi bit =
 -- | The point in slot `digit` of the window at a byte offset, the identity for
 -- digit zero. Every slot is read and masked, so neither the branches taken nor
 -- the memory touched depend on the digit.
-lookup-window: Bytes -> I64 -> I64 -> Point
+lookup-window: (176128 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point
 lookup-window table base digit =
   point-select (if digit == 0 then 1 else 0) (identity ()) (scan-window table base digit 1 0 0 0 0)
 
 -- | OR together the slots from i on, each masked by whether it is the wanted one.
 #[diverges]
-scan-window: Bytes -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> Point
+scan-window: (176128 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> Point
 scan-window table base digit i x-lo x-hi y-lo y-hi =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
   if i < 64 then
@@ -905,12 +906,16 @@ scan-window table base digit i x-lo x-hi y-lo y-hi =
   else Point (fe-of x-lo x-hi) (fe-of y-lo y-hi) (fe-one ())
 
 -- | Sixteen bytes of the base-point table at a byte offset (zero outside it,
--- which a table of the right size never reaches).
-table-word: Bytes -> I64 -> U128
+-- which the scan never reaches). The table's size is a precondition of the
+-- whole scan instead of a length read per word: reading the length of a buffer
+-- that other threads can see costs an atomic reference count each time.
+#[inline(always)]
+table-word: (176128 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
 table-word table off =
-  if 0 <= off && off <= 176112 && 176128 <= bytes-len-i64 table then bytes-load-u128-at table off else 0
+  if 0 <= off && off <= 176112 then bytes-load-u128-at table off else 0
 
 -- | All ones when two indices are equal, else zero.
+#[inline(always)]
 equal-mask: I64 -> I64 -> U128
 equal-mask a b =
   with (sub = WrappingSubU128) in

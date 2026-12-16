@@ -23,7 +23,7 @@ cargo rustc --release --lib --crate-type staticlib --target "$target" \
 runtime="$root/seed/runtime/target/$target/release/libcinchruntime.a"
 
 # The base artifact covers the host target only, so emit the whole program.
-CINCH_BASE="$root/packages/stdlib" CINCH_BASE_ARTIFACT=0 \
+CINCH_BASE="${CINCH_BASE:-$root/packages/stdlib}" CINCH_BASE_ARTIFACT=0 \
   "$cinch" emit-ir "$here/server.cinch" --target "$target" -o "$out/server.ll"
 
 # LLVM 18 to 21 use ZMM registers only when `evex512` accompanies an AVX-512 feature.

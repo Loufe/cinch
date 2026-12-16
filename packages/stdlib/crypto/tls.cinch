@@ -721,8 +721,8 @@ default-safe-cipher-suites =
 
 -- | Configuration for TLS 1.3 and safe-subset TLS 1.2 client and server handshakes.
 data TlsConfig
-  -- | Server name (SNI/hostname), root CA pool, insecure-skip-verify flag, optional identity certificate, enabled versions, cipher suites, curves, signature schemes, ALPN protocols, current Unix timestamp, and feature policy.
-  | MkTlsConfig: String -> CertPool -> Bool -> Option TlsCertificate -> List TlsVersion -> List TlsCipherSuite -> List TlsCurve -> List TlsSignatureScheme -> List String -> I64 -> TlsFeaturePolicy -> TlsConfig
+  -- | Server name (SNI/hostname), root CA pool, insecure-skip-verify flag, optional identity certificate, enabled versions, cipher suites, curves, signature schemes, ALPN protocols, current Unix timestamp, feature policy, and a table of multiples of the Curve25519 base point for X25519 key generation (empty until a certificate is attached).
+  | MkTlsConfig: String -> CertPool -> Bool -> Option TlsCertificate -> List TlsVersion -> List TlsCipherSuite -> List TlsCurve -> List TlsSignatureScheme -> List String -> I64 -> TlsFeaturePolicy -> Curve25519Base -> TlsConfig
 
 -- | Default TLS configuration: TLS 1.3 only, prefers post-quantum hybrid `X25519MLKEM768` and `SecP384r1MLKEM1024` first with P-384/X25519/P-256 fallback, ML-DSA + P-384 + classical signatures.
 tls-config-default: TlsConfig
@@ -739,6 +739,7 @@ tls-config-default =
     Nil
     0
     tls-feature-policy-default
+    (curve25519-base-empty ())
 
 -- | Default TLS client configuration: prefers TLS 1.3 with safe-subset TLS 1.2 fallback (`[Tls13, Tls12]`).
 tls-config-client-default: TlsConfig
@@ -764,6 +765,7 @@ tls-config-strict =
     Nil
     0
     tls-feature-policy-strict
+    (curve25519-base-empty ())
 
 -- | CNSA 2.0 / pure post-quantum TLS configuration: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, ML-KEM-1024 / hybrid ML-KEM key exchange, and ML-DSA-only certificate chains and signatures.
 tls-config-pqc: TlsConfig
@@ -780,116 +782,123 @@ tls-config-pqc =
     Nil
     0
     tls-feature-policy-pqc
+    (curve25519-base-empty ())
 
 -- | Set the expected server hostname (used for SNI when non-IP and X.509 hostname verification).
 tls-config-with-server-name: String -> TlsConfig -> TlsConfig
 tls-config-with-server-name name cfg = case cfg of
-  MkTlsConfig _ roots skip cert vers suites curves sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig _ roots skip cert vers suites curves sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Set the trusted root CA `CertPool` used to verify peer certificates.
 tls-config-with-roots: CertPool -> TlsConfig -> TlsConfig
 tls-config-with-roots roots cfg = case cfg of
-  MkTlsConfig name _ skip cert vers suites curves sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name _ skip cert vers suites curves sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Enable or disable certificate chain and hostname verification (testing only).
 tls-config-with-insecure-skip-verify: Bool -> TlsConfig -> TlsConfig
 tls-config-with-insecure-skip-verify skip cfg = case cfg of
-  MkTlsConfig name roots _ cert vers suites curves sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots _ cert vers suites curves sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Attach a local certificate chain and private key (required for servers, optional for mTLS clients).
+-- A configuration with a certificate answers handshakes, so it also gains the
+-- table that makes each X25519 key share cheap (a few milliseconds to build, once).
 tls-config-with-certificate: TlsCertificate -> TlsConfig -> TlsConfig
 tls-config-with-certificate cert cfg = case cfg of
-  MkTlsConfig name roots skip _ vers suites curves sigs alpn now fp ->
-    MkTlsConfig name roots skip (Some cert) vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip _ vers suites curves sigs alpn now fp _ ->
+    MkTlsConfig name roots skip (Some cert) vers suites curves sigs alpn now fp (curve25519-base-table ())
 
 -- | Override the ordered list of allowed TLS protocol versions.
 tls-config-with-versions: List TlsVersion -> TlsConfig -> TlsConfig
 tls-config-with-versions vers cfg = case cfg of
-  MkTlsConfig name roots skip cert _ suites curves sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert _ suites curves sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Override the ordered list of allowed AEAD cipher suites.
 tls-config-with-cipher-suites: List TlsCipherSuite -> TlsConfig -> TlsConfig
 tls-config-with-cipher-suites suites cfg = case cfg of
-  MkTlsConfig name roots skip cert vers _ curves sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers _ curves sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Override the ordered list of allowed ECDHE/KEM key-exchange groups.
 tls-config-with-curves: List TlsCurve -> TlsConfig -> TlsConfig
 tls-config-with-curves curves cfg = case cfg of
-  MkTlsConfig name roots skip cert vers suites _ sigs alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers suites _ sigs alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Override the ordered list of allowed signature schemes.
 tls-config-with-signature-schemes: List TlsSignatureScheme -> TlsConfig -> TlsConfig
 tls-config-with-signature-schemes sigs cfg = case cfg of
-  MkTlsConfig name roots skip cert vers suites curves _ alpn now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers suites curves _ alpn now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Set the ordered list of supported ALPN application protocols (e.g. `["h2", "http/1.1"]`).
 tls-config-with-alpn: List String -> TlsConfig -> TlsConfig
 tls-config-with-alpn alpn cfg = case cfg of
-  MkTlsConfig name roots skip cert vers suites curves sigs _ now fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers suites curves sigs _ now fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Set the verification wall-clock timestamp in Unix seconds.
 tls-config-with-now: I64 -> TlsConfig -> TlsConfig
 tls-config-with-now now cfg = case cfg of
-  MkTlsConfig name roots skip cert vers suites curves sigs alpn _ fp ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers suites curves sigs alpn _ fp kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Override the `TlsFeaturePolicy` hardening flags.
 tls-config-with-feature-policy: TlsFeaturePolicy -> TlsConfig -> TlsConfig
 tls-config-with-feature-policy fp cfg = case cfg of
-  MkTlsConfig name roots skip cert vers suites curves sigs alpn now _ ->
-    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp
+  MkTlsConfig name roots skip cert vers suites curves sigs alpn now _ kx ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp kx
 
 -- | Return the configured server name.
 tls-config-server-name: TlsConfig -> String
-tls-config-server-name cfg = case cfg of MkTlsConfig name _ _ _ _ _ _ _ _ _ _ -> name
+tls-config-server-name cfg = case cfg of MkTlsConfig name _ _ _ _ _ _ _ _ _ _ _ -> name
 
 -- | Return the configured root CA pool.
 tls-config-roots: TlsConfig -> CertPool
-tls-config-roots cfg = case cfg of MkTlsConfig _ roots _ _ _ _ _ _ _ _ _ -> roots
+tls-config-roots cfg = case cfg of MkTlsConfig _ roots _ _ _ _ _ _ _ _ _ _ -> roots
 
 -- | Return whether certificate verification is skipped.
 tls-config-insecure-skip-verify: TlsConfig -> Bool
-tls-config-insecure-skip-verify cfg = case cfg of MkTlsConfig _ _ skip _ _ _ _ _ _ _ _ -> skip
+tls-config-insecure-skip-verify cfg = case cfg of MkTlsConfig _ _ skip _ _ _ _ _ _ _ _ _ -> skip
 
 -- | Return the configured local certificate chain and key, if any.
 tls-config-certificate: TlsConfig -> Option TlsCertificate
-tls-config-certificate cfg = case cfg of MkTlsConfig _ _ _ cert _ _ _ _ _ _ _ -> cert
+tls-config-certificate cfg = case cfg of MkTlsConfig _ _ _ cert _ _ _ _ _ _ _ _ -> cert
 
 -- | Return the configured ordered list of allowed TLS versions.
 tls-config-versions: TlsConfig -> List TlsVersion
-tls-config-versions cfg = case cfg of MkTlsConfig _ _ _ _ vers _ _ _ _ _ _ -> vers
+tls-config-versions cfg = case cfg of MkTlsConfig _ _ _ _ vers _ _ _ _ _ _ _ -> vers
 
 -- | Return the configured list of cipher suites.
 tls-config-cipher-suites: TlsConfig -> List TlsCipherSuite
-tls-config-cipher-suites cfg = case cfg of MkTlsConfig _ _ _ _ _ suites _ _ _ _ _ -> suites
+tls-config-cipher-suites cfg = case cfg of MkTlsConfig _ _ _ _ _ suites _ _ _ _ _ _ -> suites
 
 -- | Return the configured list of ECDHE/KEM key-exchange groups.
 tls-config-curves: TlsConfig -> List TlsCurve
-tls-config-curves cfg = case cfg of MkTlsConfig _ _ _ _ _ _ curves _ _ _ _ -> curves
+tls-config-curves cfg = case cfg of MkTlsConfig _ _ _ _ _ _ curves _ _ _ _ _ -> curves
 
 -- | Return the configured list of allowed signature schemes.
 tls-config-signature-schemes: TlsConfig -> List TlsSignatureScheme
-tls-config-signature-schemes cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ sigs _ _ _ -> sigs
+tls-config-signature-schemes cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ sigs _ _ _ _ -> sigs
 
 -- | Return the configured list of ALPN protocols.
 tls-config-alpn: TlsConfig -> List String
-tls-config-alpn cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ alpn _ _ -> alpn
+tls-config-alpn cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ alpn _ _ _ -> alpn
 
 -- | Return the configured Unix timestamp in seconds.
 tls-config-now: TlsConfig -> I64
-tls-config-now cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ now _ -> now
+tls-config-now cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ now _ _ -> now
 
 -- | Return the configured `TlsFeaturePolicy`.
 tls-config-feature-policy: TlsConfig -> TlsFeaturePolicy
-tls-config-feature-policy cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ fp -> fp
+tls-config-feature-policy cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ fp _ -> fp
+
+-- | The table of multiples of the Curve25519 base point (empty without a certificate).
+tls-config-curve25519-base: TlsConfig -> Curve25519Base
+tls-config-curve25519-base cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ _ base -> base
 
 -- | Filter a list by a predicate, preserving order.
 filter-list: forall a. (a -> Bool) -> List a -> List a -> List a
@@ -2051,13 +2060,13 @@ keypair-ecdh kp peer-bytes = case kp of
           Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
           Ok ss-kem -> Ok (join2 ss-p ss-kem)
 
--- | Server-side TLS 1.3 key exchange: given `(curve, client_share, entropy_seed)`, return `(server_share, shared_secret)`.
-server-key-exchange: TlsCurve -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes)
-server-key-exchange curve client-share seed =
+-- | Server-side TLS 1.3 key exchange: given `(base_table, curve, client_share, entropy_seed)`, return `(server_share, shared_secret)`.
+server-key-exchange: Curve25519Base -> TlsCurve -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes)
+server-key-exchange base curve client-share seed =
   case derive-entropy seed (string-concat "srv-kex-" (nat-to-string (tls-curve-id curve))) 128 of
     Err e -> Err e
     Ok raw -> case curve of
-      CurveX25519 -> case x25519-private-key (slice raw 0 32) of
+      CurveX25519 -> case x25519-private-key-with base (slice raw 0 32) of
         Err _ -> Err (TlsKeyExchangeFailed "X25519 key generation failed")
         Ok priv -> case x25519-shared priv client-share of
           Err xe -> Err (TlsKeyExchangeFailed (x25519-error-message xe))
@@ -4465,7 +4474,7 @@ server-complete-flight: TlsConfig -> Bytes -> Bytes -> Bytes -> Bytes -> Bool ->
 server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-scheme sess-id sni alpn after-hrr =
   case derive-entropy seed "srv-sh-random" 32 of
     Err e -> Err e
-    Ok sh-rand -> case server-key-exchange curve peer-pub seed of
+    Ok sh-rand -> case server-key-exchange (tls-config-curve25519-base cfg) curve peer-pub seed of
       Err e -> Err e
       Ok (srv-share, shared) ->
         let sh-exts = bytes-concat [encode-sh-supported-versions-ext, encode-sh-key-share-raw curve srv-share] in
