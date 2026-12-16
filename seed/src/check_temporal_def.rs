@@ -503,6 +503,19 @@ impl Checker {
                 }
                 flag = join;
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                flag = self.recur_walk(body, flag, calls, establishes, predicate, formula, display)?;
+                let mut join = true;
+                for arm in arms {
+                    let mut arm_flag = flag;
+                    if let Some(guard) = &arm.guard {
+                        arm_flag = self.recur_walk(guard, arm_flag, calls, establishes, predicate, formula, display)?;
+                    }
+                    arm_flag = self.recur_walk(&arm.body, arm_flag, calls, establishes, predicate, formula, display)?;
+                    join = join && arm_flag;
+                }
+                flag = join;
+            }
             ast::Term::Lam(_, body, _) => {
                 // The body runs on its own cycles: a fresh segment.
                 let _ = self.recur_walk(body, false, calls, establishes, predicate, formula, display)?;

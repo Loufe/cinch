@@ -520,6 +520,16 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
             walk_term(body, visit)?;
             walk_term(handler, visit)?;
         }
+        Term::TryCatch { body, arms, .. } => {
+            walk_term(body, visit)?;
+            for arm in arms {
+                walk_pat(&arm.pat, visit)?;
+                if let Some(guard) = &arm.guard {
+                    walk_term(guard, visit)?;
+                }
+                walk_term(&arm.body, visit)?;
+            }
+        }
         Term::Handler(handler) => {
             if let Some((ret_pat, ret_body)) = &handler.ret_clause {
                 walk_pat(ret_pat, visit)?;

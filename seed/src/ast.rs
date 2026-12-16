@@ -778,6 +778,19 @@ pub struct OpClause {
     pub span: Span,
 }
 
+/// One `catch` arm of `try ... catch`.
+#[derive(crate::StackClone, Debug)]
+pub struct CatchArm {
+    /// An explicit error-type annotation on a binder arm (`e: FsError -> ...`).
+    pub error_ty: Option<Type>,
+    pub pat: Pat,
+    pub guard: Option<Term>,
+    /// `with tr -> ...` trace binder.
+    pub trace: Option<Name>,
+    pub body: Term,
+    pub span: Span,
+}
+
 /// `handler Effect [r] { [return p -> e;] op ... -> e }` or inline
 /// `handle body with Effect [r] ...`.
 #[derive(crate::StackClone, Debug)]
@@ -1011,6 +1024,12 @@ pub enum Term {
     },
     /// `handle e with h` (or inline `handle e with Eff ...`).
     Handle(Box<Term>, Box<Term>, Span),
+    /// `try body catch { arms }`.
+    TryCatch {
+        body: Box<Term>,
+        arms: Vec<CatchArm>,
+        span: Span,
+    },
     /// `handler L { ... }`, a handler value.
     Handler(Box<HandlerExpr>),
     /// `with (x = e) in body`, a lexical capability supply.
@@ -1085,6 +1104,7 @@ impl Term {
             | Term::Record { span: s, .. }
             | Term::Do { span: s, .. }
             | Term::Handle(_, _, s)
+            | Term::TryCatch { span: s, .. }
             | Term::With { span: s, .. }
             | Term::WithRepr { span: s, .. }
             | Term::TypeApp(_, _, s)
@@ -1353,6 +1373,15 @@ impl Term {
             Term::Handle(body, handler, _) | Term::With { value: body, body: handler, .. } => {
                 body.visit_types_mut(visit);
                 handler.visit_types_mut(visit);
+            }
+            Term::TryCatch { body, arms, .. } => {
+                body.visit_types_mut(visit);
+                for arm in arms {
+                    if let Some(ty) = &mut arm.error_ty { ty.visit_mut(visit); }
+                    visit_pat_types_mut(&mut arm.pat, visit);
+                    if let Some(guard) = &mut arm.guard { guard.visit_types_mut(visit); }
+                    arm.body.visit_types_mut(visit);
+                }
             }
             Term::WithRepr { ty, body, .. } => {
                 ty.visit_mut(visit);
@@ -2439,6 +2468,15 @@ pub fn collect_term_refs(t: &Term, out: &mut Vec<RefSite>) {
         Term::Handle(e, h, _) => {
             collect_term_refs(e, out);
             collect_term_refs(h, out);
+        }
+        Term::TryCatch { body, arms, .. } => {
+            collect_term_refs(body, out);
+            for arm in arms {
+                if let Some(ty) = &arm.error_ty { collect_type_refs(ty, out); }
+                collect_pat_refs(&arm.pat, out);
+                if let Some(guard) = &arm.guard { collect_term_refs(guard, out); }
+                collect_term_refs(&arm.body, out);
+            }
         }
         Term::Handler(h) => {
             out.push(ref_of_path(RefKind::Effect, &h.effect.segments, h.effect.span()));
@@ -4141,6 +4179,33 @@ fn hyg_term_scoped(t: &Term, cx: &mut HygCx, sc: &mut HygScope) -> Result<Term> 
             Box::new(hyg_term(h, cx, sc)?),
             *s,
         ),
+        Term::TryCatch { body, arms, span } => {
+            let body = hyg_term(body, cx, sc)?;
+            let mut out = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut arm_scope = sc.clone();
+                let error_ty = match &arm.error_ty {
+                    Some(ty) => Some(hyg_type(ty, cx, &mut arm_scope)?),
+                    None => None,
+                };
+                let pat = hyg_pat(&arm.pat, cx, &mut arm_scope)?;
+                let guard = match &arm.guard {
+                    Some(g) => Some(hyg_term(g, cx, &mut arm_scope)?),
+                    None => None,
+                };
+                let trace = match &arm.trace {
+                    Some(n) => {
+                        let f = fresh_value_name(cx, &mut arm_scope, n);
+                        arm_scope.bind_value(n, &f);
+                        Some(f)
+                    }
+                    None => None,
+                };
+                let body = hyg_term(&arm.body, cx, &mut arm_scope)?;
+                out.push(CatchArm { error_ty, pat, guard, trace, body, span: arm.span });
+            }
+            Term::TryCatch { body: Box::new(body), arms: out, span: *span }
+        }
         Term::Handler(h) => {
             let mut h = (**h).clone();
             h.effect = hyg_effect_path(&h.effect, cx, sc)?;
@@ -5413,6 +5478,21 @@ pub fn subst_holes(t: &Term, vals: &[Term]) -> Term {
             Box::new(subst_holes(h, vals)),
             *s,
         ),
+        Term::TryCatch { body, arms, span } => {
+            let body = Box::new(subst_holes(body, vals));
+            let arms = arms
+                .iter()
+                .map(|arm| CatchArm {
+                    error_ty: arm.error_ty.clone(),
+                    pat: subst_holes_pat(&arm.pat, vals),
+                    guard: arm.guard.as_ref().map(|g| subst_holes(g, vals)),
+                    trace: arm.trace.clone(),
+                    body: subst_holes(&arm.body, vals),
+                    span: arm.span,
+                })
+                .collect();
+            Term::TryCatch { body, arms, span: *span }
+        }
         Term::Handler(h) => {
             let mut h = (**h).clone();
             h.ret_clause = h
@@ -6121,6 +6201,16 @@ fn collect_template_holes_with_macros(t: &mut Term, holes: &mut Vec<HoleExpr>, m
         Term::Handle(e, h, _) => {
             collect_template_holes_with_macros(e, holes, macros);
             collect_template_holes_with_macros(h, holes, macros);
+        }
+        Term::TryCatch { body, arms, .. } => {
+            collect_template_holes_with_macros(body, holes, macros);
+            for arm in arms {
+                collect_pat_holes(&mut arm.pat, holes);
+                if let Some(guard) = &mut arm.guard {
+                    collect_template_holes_with_macros(guard, holes, macros);
+                }
+                collect_template_holes_with_macros(&mut arm.body, holes, macros);
+            }
         }
         Term::Handler(h) => {
             if let Some((ret_pat, ret_body)) = &mut h.ret_clause {

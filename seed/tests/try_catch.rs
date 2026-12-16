@@ -1,0 +1,148 @@
+//! Slice 6: paired `try ... catch`, multi-error row discharge, partial arm
+//! re-bubbling, and cleanup ordering before catch arms.
+
+mod common;
+
+use common::source_frontend::check_sources;
+use std::process::Command;
+
+fn expect_err(name: &str, src: &str, needles_any: &[&str]) {
+    match check_sources(src, name) {
+        Ok(()) => panic!("{name}: expected a compile error matching one of {needles_any:?}, but checked"),
+        Err(e) => assert!(
+            needles_any.iter().any(|n| e.contains(n)),
+            "{name}: error {e:?} did not contain any of {needles_any:?}"
+        ),
+    }
+}
+
+fn run_program(tag: &str, source: &str) -> i32 {
+    let dir = common::project(tag, &[("Main.cinch", source)]);
+    let exe = common::build(&dir, "Main.cinch", "prog").expect("build try/catch program");
+    let out = Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .expect("run try/catch program");
+    assert!(
+        out.status.success() || out.status.code().is_some(),
+        "program did not return an exit code"
+    );
+    out.status.code().expect("exit code")
+}
+
+#[test]
+fn try_catch_dispatches_multiple_error_types_and_annotated_binders() {
+    let source = r#"
+import effect/throw (Throw, throw)
+
+data ErrA
+  | A
+
+data ErrB
+  | B: Int -> ErrB
+
+run: Bool -> Int
+run fail-a = try
+    if fail-a then throw A else throw (B 7)
+  catch
+    A -> 41
+    B n -> n + 1
+
+run-annotated: Int
+run-annotated = try
+    throw (B 9)
+  catch
+    e: ErrB -> case e of
+      B n -> n + 2
+
+main: Int
+main = run True + run False + run-annotated
+"#;
+    assert_eq!(run_program("try-catch-multi-error", source), 60);
+}
+
+#[test]
+fn try_catch_partial_arms_keep_unmatched_throw() {
+    let source = r#"
+import effect/throw (Throw, throw, try-result)
+
+data ErrA
+  | A
+
+data ErrB
+  | B: Int -> ErrB
+
+partial-a: Bool -> [Throw ErrB] Int
+partial-a fail = try
+    if fail then throw (B 4) else 8
+  catch
+    A -> 0
+
+partial-b: Bool -> [Throw ErrB] Int
+partial-b fail = try
+    if fail then throw (B 5) else 8
+  catch
+    B 0 -> 99
+
+main: Int
+main =
+  case try-result (partial-a True) of
+    Ok v -> v
+    Err (B n) ->
+      case try-result (partial-b True) of
+        Ok v2 -> v2
+        Err (B m) -> n + m
+"#;
+    assert_eq!(run_program("try-catch-partial", source), 9);
+}
+
+#[test]
+fn try_catch_runs_using_cleanup_before_catch_and_handles_inline_layout() {
+    let source = r#"
+import effect/throw (Throw, throw)
+import data/mutable
+import data/mutable/var
+
+data ErrA
+  | A
+
+labeled: Bool -> Int
+labeled fail = run-mut (do
+  v <- var-new 0
+  res <- try
+    using x <- 1 with (\_ -> var-write v 7)
+    if fail then throw A else 5
+  catch
+    A -> var-read v
+  res)
+
+inline-catch: Bool -> Int
+inline-catch fail = try (if fail then throw A else 9) catch A -> 3
+
+main: Int
+main = labeled True + inline-catch False
+"#;
+    assert_eq!(run_program("try-catch-cleanup", source), 16);
+}
+
+#[test]
+fn try_catch_rejects_untagged_binder_arm() {
+    let source = r#"
+import effect/throw (Throw, throw)
+
+data ErrA
+  | A
+
+main: Int
+main = try
+    throw A
+  catch
+    e -> 1
+"#;
+    expect_err(
+        "try-catch-untagged-binder",
+        source,
+        &["catch arm binder", "error type annotation"],
+    );
+}

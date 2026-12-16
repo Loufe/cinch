@@ -69,7 +69,7 @@ main: Int
 main =
   run-mut (do
     v <- var-new 0
-    res <- catch (do
+    res <- try-result (do
       using x <- 1 with (\_ -> var-write v 1)
       throw (7: Int)
       0)
@@ -98,7 +98,7 @@ main: Int
 main =
   run-mut (do
     v <- var-new 0
-    res <- catch (do
+    res <- try-result (do
       using x <- MkRes 5 with (\_ -> var-write v 1)
       consume-res x
       throw (7: Int)

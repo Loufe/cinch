@@ -752,6 +752,15 @@ fn collect_in_term(t: &Term, out: &mut Vec<ExtractedIsland>) {
             collect_in_term(a, out);
             collect_in_term(b, out);
         }
+        Term::TryCatch { body, arms, .. } => {
+            collect_in_term(body, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_in_term(guard, out);
+                }
+                collect_in_term(&arm.body, out);
+            }
+        }
         Term::Handler(h) => {
             if let Some((_, rb)) = &h.ret_clause {
                 collect_in_term(rb, out);

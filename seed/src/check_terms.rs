@@ -2190,6 +2190,10 @@ impl Checker {
         self.recent_call_head = None;
         self.recent_field_call_heads.clear();
         match term {
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.infer_inner(env, &desugared)
+            }
             // Haskell-style polymorphic numeric literals: in inference
             // position, allocate a fresh type metavariable and defer the
             // constant through `literal_pends` so surrounding calls, lists,
@@ -4624,6 +4628,10 @@ impl Checker {
                     Error::at(*span, "internal error: continuation wrapper outside a continuation")
                 })?;
                 self.cps(env, body, &cont)
+            }
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.check_inner(env, &desugared, expected)
             }
             ast::Term::Do { provider, stmts, span } => {
                 let mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
@@ -22673,6 +22681,15 @@ impl Checker {
                         }
                     }
                 }
+                ast::Term::TryCatch { body, arms, .. } => {
+                    walk(chk, body, found);
+                    for arm in arms {
+                        if let Some(guard) = &arm.guard {
+                            walk(chk, guard, found);
+                        }
+                        walk(chk, &arm.body, found);
+                    }
+                }
                 ast::Term::App(f, args, _) => {
                     walk(chk, f, found);
                     for a in args {
@@ -22842,6 +22859,10 @@ impl Checker {
         // continuation, and this elaboration checks the continuation first.
         self.note_deferred_run(term.span());
         match term {
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.cps(env, &desugared, kv)
+            }
             ast::Term::App(f, args, span) => self.cps_app(env, f, args, kv, *span),
             ast::Term::Neg(e, span) => {
                 let negate = ast::Term::Var(ast::VarPath {
@@ -24876,6 +24897,240 @@ impl Checker {
     /// vtable, its type, the `resume k` binders per operation slot, and
     /// whether those binders may still be promoted to `%1`.
     #[crate::grows_stack]
+    fn resolved_prelude_value(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::VarPath> {
+        let v = self
+            .prelude_value(module, name)
+            .map_err(|e| Error::at(span, e.message))?;
+        let resolved = ast::Name::new(name, span);
+        resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
+        Ok(ast::VarPath { quals: Vec::new(), name: resolved })
+    }
+
+    fn resolved_prelude_con(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::ConPath> {
+        let v = self
+            .prelude_value(module, name)
+            .map_err(|e| Error::at(span, e.message))?;
+        let resolved = ast::Name::new(name, span);
+        resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
+        Ok(ast::ConPath { segments: vec![resolved] })
+    }
+
+    fn catch_arm_error_ty(&mut self, env: &mut Env, arm: &ast::CatchArm) -> Result<Ty> {
+        if let Some(error_ty) = &arm.error_ty {
+            return self.annotation_type(env, error_ty);
+        }
+        match Self::strip_pattern_wrappers(&arm.pat) {
+            ast::Pat::Con(path, _, span) => {
+                let ctor = self.resolve_con(path, *span)?;
+                let (mut ty, _, _, _) = self.instantiate_at(&ctor.scheme);
+                let ty = loop {
+                    match self.uni.zonk(&ty) {
+                        Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => ty = *cod,
+                        other => break other,
+                    }
+                };
+                Ok(ty)
+            }
+            ast::Pat::Int(..) => Ok(Ty::Int),
+            ast::Pat::Str(..) => Ok(Ty::Adt(crate::known::STRING.into(), Vec::new())),
+            ast::Pat::Unit(_) => Ok(Ty::Unit),
+            ast::Pat::Var(name, span) => Err(Error::at(
+                *span,
+                format!(
+                    "catch arm binder `{}` needs an error type annotation (`{}: ErrorType -> ...`)",
+                    name.text, name.text
+                ),
+            )),
+            ast::Pat::Wild(span) => Err(Error::at(
+                *span,
+                "a catch-all catch arm needs an error type annotation (`_: ErrorType -> ...`)",
+            )),
+            other => Err(Error::at(
+                other.span(),
+                "cannot infer this catch arm's error type; annotate its pattern with `pat: ErrorType`",
+            )),
+        }
+    }
+
+    fn catch_group_exhaustive(&mut self, arms: &[ast::CatchArm], ty: &Ty, span: ast::Span) -> Result<bool> {
+        let mut prior: Vec<Vec<ast::Pat>> = Vec::new();
+        for arm in arms {
+            if arm.guard.is_none() {
+                prior.push(vec![self.expand_pat(&arm.pat)?]);
+            }
+        }
+        let wild = ast::Pat::Wild(span);
+        let ty = self.uni.zonk(ty);
+        Ok(!self.is_pattern_useful(&prior, &[wild], &[ty]))
+    }
+
+    fn desugar_try_catch(
+        &mut self,
+        env: &mut Env,
+        body: &ast::Term,
+        arms: &[ast::CatchArm],
+        span: ast::Span,
+    ) -> Result<ast::Term> {
+        let mut groups: Vec<(Ty, Vec<ast::CatchArm>)> = Vec::new();
+        for arm in arms {
+            if arm.trace.is_some() {
+                return Err(Error::at(
+                    arm.span,
+                    "catch trace binders (`with tr`) are not supported yet",
+                ));
+            }
+            let ty = self.catch_arm_error_ty(env, arm)?;
+            let mut matched = false;
+            for (group_ty, group_arms) in groups.iter_mut() {
+                let trial = self.uni.snapshot();
+                if self.uni.unify(group_ty, &ty).is_ok() {
+                    group_arms.push(arm.clone());
+                    matched = true;
+                    break;
+                }
+                self.uni.rollback_to(trial);
+            }
+            if !matched {
+                groups.push((ty, vec![arm.clone()]));
+            }
+        }
+        if groups.is_empty() {
+            return Err(Error::at(span, "a try expression needs a catch arm"));
+        }
+        let try_result = self.resolved_prelude_value("effect/throw", "try-result", span)?;
+        let throw_path = self.resolved_prelude_value("effect/throw", "throw", span)?;
+        let ok_path = self.resolved_prelude_con("data/core", "Ok", span)?;
+        let err_path = self.resolved_prelude_con("data/core", "Err", span)?;
+        let mut nested: Option<ast::Term> = None;
+        for (group_ty, _) in groups.iter().rev() {
+            let arg = nested.take().unwrap_or_else(|| body.clone());
+            let typed = ast::Term::TypeApp(
+                Box::new(ast::Term::Var(try_result.clone())),
+                ast::TypeArg::Ty(ast::Type::Elaborated(
+                    Box::new(Scheme::mono(group_ty.clone())),
+                    span,
+                )),
+                span,
+            );
+            nested = Some(ast::Term::App(Box::new(typed), vec![arg], span));
+        }
+        let nested = nested.expect("try/catch has at least one error group");
+        fn build_error_match(
+            group: &(Ty, Vec<ast::CatchArm>),
+            err_name: &ast::Name,
+            throw_path: &ast::VarPath,
+            exhaustive: bool,
+            span: ast::Span,
+        ) -> ast::Term {
+            let mut alts: Vec<ast::Alt> = group
+                .1
+                .iter()
+                .map(|arm| {
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: arm.pat.clone(),
+                        guard: arm.guard.clone(),
+                        guard_attrs: Vec::new(),
+                        body: arm.body.clone(),
+                        span: arm.span,
+                    })
+                })
+                .collect();
+            if !exhaustive {
+                let err_var = ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: err_name.clone(),
+                });
+                alts.push(ast::Alt::Arm(ast::AltArm {
+                    attrs: Vec::new(),
+                    pat: ast::Pat::Wild(span),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: ast::Term::App(
+                        Box::new(ast::Term::Var(throw_path.clone())),
+                        vec![err_var],
+                        span,
+                    ),
+                    span,
+                }));
+            }
+            ast::Term::Case(
+                Box::new(ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: err_name.clone(),
+                })),
+                alts,
+                span,
+            )
+        }
+        fn dispatch_result(
+            expr: ast::Term,
+            groups: &[(Ty, Vec<ast::CatchArm>)],
+            exhaustive: &[bool],
+            ok_path: &ast::ConPath,
+            err_path: &ast::ConPath,
+            throw_path: &ast::VarPath,
+            span: ast::Span,
+            level: usize,
+        ) -> ast::Term {
+            let Some((group, rest)) = groups.split_first() else {
+                return expr;
+            };
+            let ex = exhaustive.first().copied().unwrap_or(false);
+            let ex_rest = if exhaustive.is_empty() { &[][..] } else { &exhaustive[1..] };
+            let ok_name = ast::Name::new(format!("$try-ok-{level}"), span);
+            let err_name = ast::Name::new(format!("$try-err-{level}"), span);
+            let ok_var = ast::Term::Var(ast::VarPath { quals: Vec::new(), name: ok_name.clone() });
+            let ok_body = dispatch_result(
+                ok_var,
+                rest,
+                ex_rest,
+                ok_path,
+                err_path,
+                throw_path,
+                span,
+                level + 1,
+            );
+            let err_body = build_error_match(group, &err_name, throw_path, ex, span);
+            ast::Term::Case(
+                Box::new(expr),
+                vec![
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: ast::Pat::Con(ok_path.clone(), vec![ast::Pat::Var(ok_name, span)], span),
+                        guard: None,
+                        guard_attrs: Vec::new(),
+                        body: ok_body,
+                        span,
+                    }),
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: ast::Pat::Con(err_path.clone(), vec![ast::Pat::Var(err_name, span)], span),
+                        guard: None,
+                        guard_attrs: Vec::new(),
+                        body: err_body,
+                        span,
+                    }),
+                ],
+                span,
+            )
+        }
+        let mut exhaustive = Vec::with_capacity(groups.len());
+        for (ty, group_arms) in &groups {
+            exhaustive.push(self.catch_group_exhaustive(group_arms, ty, span)?);
+        }
+        Ok(dispatch_result(
+            nested,
+            &groups,
+            &exhaustive,
+            &ok_path,
+            &err_path,
+            &throw_path,
+            span,
+            0,
+        ))
+    }
+
     fn handler_value_full(
         &mut self,
         env: &mut Env,

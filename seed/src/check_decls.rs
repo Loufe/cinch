@@ -783,6 +783,15 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
                 }
             }
         }
+        ast::Term::TryCatch { body, arms, .. } => {
+            for_each_subterm(body, f);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    for_each_subterm(guard, f);
+                }
+                for_each_subterm(&arm.body, f);
+            }
+        }
         ast::Term::Ann(e, _, _) | ast::Term::Proj(e, _, _) => for_each_subterm(e, f),
         ast::Term::ProjSplice { base, field_expr, .. } => {
             for_each_subterm(base, f);
@@ -17367,6 +17376,33 @@ impl Checker {
             }
             // Traverse subexpressions with path-sensitive hypotheses.
             match term {
+                ast::Term::TryCatch { body, arms, .. } => {
+                    walk_decreases(
+                        checker, module, self_name, group, param_names,
+                        measures, body, env, shadow_seq, dec_span,
+                    )?;
+                    for arm in arms {
+                        let mut arm_env = env.clone();
+                        let mut bound = Vec::new();
+                        collect_pat_bound_vars(&arm.pat, &mut bound);
+                        for b in &bound {
+                            arm_env.shadow_var(b, shadow_seq);
+                        }
+                        if let Some(trace) = &arm.trace {
+                            arm_env.shadow_var(&trace.text, shadow_seq);
+                        }
+                        if let Some(guard) = &arm.guard {
+                            walk_decreases(
+                                checker, module, self_name, group, param_names,
+                                measures, guard, &arm_env, shadow_seq, dec_span,
+                            )?;
+                        }
+                        walk_decreases(
+                            checker, module, self_name, group, param_names,
+                            measures, &arm.body, &arm_env, shadow_seq, dec_span,
+                        )?;
+                    }
+                }
                 ast::Term::If { cond, then, els, .. } => {
                     walk_decreases(
                         checker, module, self_name, group, param_names,
@@ -18651,6 +18687,20 @@ impl Checker {
                     }
                 }
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.walk_guard(body, pos, group, mode, bound)?;
+                for arm in arms {
+                    let mut bound2 = bound.clone();
+                    pat_names(&arm.pat, &mut bound2);
+                    if let Some(trace) = &arm.trace {
+                        bound2.push(trace.text.clone());
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.walk_guard(g, pos, group, mode, &mut bound2)?;
+                    }
+                    self.walk_guard(&arm.body, pos, group, mode, &mut bound2)?;
+                }
+            }
             ast::Term::Ann(e, _, _) | ast::Term::Neg(e, _) | ast::Term::Proj(e, _, _) => {
                 self.walk_guard(e, pos, group, mode, bound)?
             }
@@ -19112,6 +19162,20 @@ impl Checker {
                     }
                 }
                 self.walk_bisim_guard(body, guarded, codata_ty, group, &mut bound2)?;
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.walk_bisim_guard(body, guarded, codata_ty, group, bound)?;
+                for arm in arms {
+                    let mut bound2 = bound.clone();
+                    pat_names(&arm.pat, &mut bound2);
+                    if let Some(trace) = &arm.trace {
+                        bound2.push(trace.text.clone());
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.walk_bisim_guard(g, false, None, group, &mut bound2)?;
+                    }
+                    self.walk_bisim_guard(&arm.body, guarded, codata_ty, group, &mut bound2)?;
+                }
             }
             ast::Term::Ann(e, _, _) => {
                 self.walk_bisim_guard(e, guarded, codata_ty, group, bound)?;
@@ -31541,6 +31605,23 @@ impl<'a> FactWalk<'a> {
                 }
                 self.pos_vars.truncate(pos_len);
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let saved = self.tail;
+                self.walk_term(body);
+                for arm in arms {
+                    let depth = self.frames.len();
+                    self.bind_pat(&arm.pat, None);
+                    if let Some(trace) = &arm.trace {
+                        self.bind(&trace.text);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.walk_child(guard);
+                    }
+                    self.walk_term(&arm.body);
+                    self.frames.truncate(depth);
+                }
+                self.tail = saved;
+            }
             ast::Term::Ann(e, _, _) => {
                 let saved = self.tail;
                 self.walk_term(e);
@@ -32430,6 +32511,22 @@ impl<'a> AllocWalk<'a> {
                 }
                 AllocExpr::Seq(vec![sc, AllocExpr::Branch(branches)])
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let mut seq = vec![self.walk_term(body)];
+                for arm in arms {
+                    let depth = self.scopes.len();
+                    self.push_pat(&arm.pat);
+                    if let Some(trace) = &arm.trace {
+                        self.scopes.last_mut().unwrap().push(trace.text.clone());
+                    }
+                    if let Some(guard) = &arm.guard {
+                        seq.push(self.walk_term(guard));
+                    }
+                    seq.push(self.walk_term(&arm.body));
+                    self.scopes.truncate(depth);
+                }
+                AllocExpr::Seq(seq)
+            }
             ast::Term::Ann(e, _, _)
             | ast::Term::Forget { value: e, .. }
             | ast::Term::Neg(e, _)
@@ -32756,6 +32853,27 @@ fn term_uses_var(t: &ast::Term, name: &str) -> bool {
                             return true;
                         }
                     }
+                }
+            }
+            false
+        }
+        ast::Term::TryCatch { body, arms, .. } => {
+            if term_uses_var(body, name) {
+                return true;
+            }
+            for arm in arms {
+                let mut bound = Vec::new();
+                collect_pat_names(&arm.pat, &mut bound);
+                if bound.iter().any(|b| b == name) {
+                    continue;
+                }
+                if arm.trace.as_ref().is_some_and(|t| t.text == name) {
+                    continue;
+                }
+                if arm.guard.as_ref().is_some_and(|g| term_uses_var(g, name))
+                    || term_uses_var(&arm.body, name)
+                {
+                    return true;
                 }
             }
             false
@@ -33471,6 +33589,24 @@ impl<'a> FipWalk<'a> {
                     self.used_before.insert(v);
                 }
                 FipNode::Seq(vec![sc_node, FipNode::Branch(branches)])
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let mut seq = vec![self.walk_term(body)];
+                for arm in arms {
+                    let depth = self.scopes.len();
+                    let saved_used = self.used_before.clone();
+                    self.push_pat(&arm.pat);
+                    if let Some(trace) = &arm.trace {
+                        self.scopes.last_mut().unwrap().push(trace.text.clone());
+                    }
+                    if let Some(guard) = &arm.guard {
+                        seq.push(self.walk_term(guard));
+                    }
+                    seq.push(self.walk_term(&arm.body));
+                    self.scopes.truncate(depth);
+                    self.used_before = saved_used;
+                }
+                FipNode::Seq(seq)
             }
             ast::Term::Ann(e, _, _)
             | ast::Term::Forget { value: e, .. }
@@ -35897,6 +36033,17 @@ impl Checker {
                 f(s);
                 self.for_each_span(e, f);
                 self.for_each_span(h, f);
+            }
+            ast::Term::TryCatch { body, arms, span: s } => {
+                f(s);
+                self.for_each_span(body, f);
+                for arm in arms {
+                    f(&arm.span);
+                    if let Some(guard) = &arm.guard {
+                        self.for_each_span(guard, f);
+                    }
+                    self.for_each_span(&arm.body, f);
+                }
             }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &h.ret_clause {
@@ -45633,6 +45780,16 @@ impl Checker {
                 self.expand_macros_in_term(cx, module, e)?;
                 self.expand_macros_in_term(cx, module, h)
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.expand_macros_in_term(cx, module, body)?;
+                for arm in arms {
+                    if let Some(guard) = &mut arm.guard {
+                        self.expand_macros_in_term(cx, module, guard)?;
+                    }
+                    self.expand_macros_in_term(cx, module, &mut arm.body)?;
+                }
+                Ok(())
+            }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &mut h.ret_clause {
                     self.expand_macros_in_term(cx, module, ret_body)?;
@@ -46279,6 +46436,15 @@ fn term_has_macro_call(t: &ast::Term) -> bool {
                 walk(a, found);
                 walk(b, found);
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                walk(body, found);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        walk(guard, found);
+                    }
+                    walk(&arm.body, found);
+                }
+            }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &h.ret_clause {
                     walk(ret_body, found);
@@ -46604,6 +46770,18 @@ fn stamp_term_spans(t: &mut ast::Term, site: &crate::lexer::ExpSite) {
             stamp(s);
             stamp_term_spans(a, site);
             stamp_term_spans(b, site);
+        }
+        ast::Term::TryCatch { body, arms, span: s } => {
+            stamp(s);
+            stamp_term_spans(body, site);
+            for arm in arms {
+                stamp(&mut arm.span);
+                let _ = &mut arm.error_ty;
+                if let Some(guard) = &mut arm.guard {
+                    stamp_term_spans(guard, site);
+                }
+                stamp_term_spans(&mut arm.body, site);
+            }
         }
         ast::Term::Handler(h) => {
             stamp(&mut h.span);

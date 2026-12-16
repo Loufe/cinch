@@ -784,6 +784,8 @@ pub(crate) fn token_as_ident_segment(tok: &Tok) -> Option<String> {
         Tok::Where => Some("where".into()),
         Tok::Handle => Some("handle".into()),
         Tok::With => Some("with".into()),
+        Tok::Try => Some("try".into()),
+        Tok::Catch => Some("catch".into()),
         Tok::Resume => Some("resume".into()),
         Tok::Return => Some("return".into()),
         Tok::Forall => Some("forall".into()),
@@ -4626,6 +4628,8 @@ impl<'a> Parser<'a> {
             Tok::VarId(s) if s == "have" && self.starts_have_by() => self.parse_have_by(),
             Tok::Handle => self.parse_handle(),
             Tok::With => self.parse_with(),
+            Tok::Try => self.parse_try_catch(),
+            Tok::Catch => Err(self.err("`catch` must follow a `try` block")),
             Tok::Forall => Err(self.err(
                 "forall terms are not supported in the bootstrap slice; write the quantifier in a type",
             )),
@@ -5619,6 +5623,7 @@ impl<'a> Parser<'a> {
         let first = match self.peek_tok() {
             Tok::Case => self.parse_case()?,
             Tok::Do => self.parse_do()?,
+            Tok::Try => self.parse_try_catch()?,
             _ => self.parse_application()?,
         };
         let mut terms = vec![first];
@@ -5655,6 +5660,7 @@ impl<'a> Parser<'a> {
             match self.peek_tok() {
                 Tok::Case => terms.push(self.parse_case()?),
                 Tok::Do => terms.push(self.parse_do()?),
+                Tok::Try => terms.push(self.parse_try_catch()?),
                 Tok::Backslash
                 | Tok::Let
                 | Tok::Letrec
@@ -6510,6 +6516,50 @@ impl<'a> Parser<'a> {
             Ok(Alt::Arm(AltArm { attrs, pat, guard, guard_attrs, body, span }))
         })?;
         Ok(Term::Case(Box::new(scrut), alts, span))
+    }
+
+    /// `try { stmts } catch { arm -> term; ... }`.
+    #[crate::grows_stack]
+    fn parse_try_catch(&mut self) -> Result<Term> {
+        let span = self.expect(&Tok::Try, "`try`")?.span;
+        let stmts = self.parse_block_items("the try block", |p| p.parse_do_stmt())?;
+        if stmts.is_empty() {
+            return Err(Error::at(span, "a try block needs at least one statement"));
+        }
+        let body = Term::Do { provider: None, stmts, span };
+        self.expect(&Tok::Catch, "`catch` after the try block")?;
+        let arms = self.parse_block_items("the catch block", |p| p.parse_catch_arm())?;
+        if arms.is_empty() {
+            return Err(Error::at(span, "a catch block needs at least one arm"));
+        }
+        Ok(Term::TryCatch { body: Box::new(body), arms, span })
+    }
+
+    #[crate::grows_stack]
+    fn parse_catch_arm(&mut self) -> Result<crate::ast::CatchArm> {
+        let span = self.peek().span;
+        let pat = self.parse_pattern_cons()?;
+        let error_ty = if self.at(&Tok::Colon) {
+            self.bump();
+            Some(self.parse_type_atom()?)
+        } else {
+            None
+        };
+        let guard = if self.at(&Tok::Pipe) {
+            self.bump();
+            Some(self.parse_term()?)
+        } else {
+            None
+        };
+        let trace = if self.at(&Tok::With) {
+            self.bump();
+            Some(self.parse_value_name()?)
+        } else {
+            None
+        };
+        self.expect(&Tok::Arrow, "`->` after the catch arm pattern")?;
+        let body = self.parse_term()?;
+        Ok(crate::ast::CatchArm { error_ty, pat, guard, trace, body, span })
     }
 
     /// `do [(Provider)] { stmts }`.
@@ -8445,6 +8495,19 @@ fn resolve_term(t: &mut Term, fix: &FixityTable) -> Result<()> {
                     }
                     Alt::Splice(tm, _) => resolve_term(tm, fix)?,
                 }
+            }
+        }
+        Term::TryCatch { body, arms, .. } => {
+            resolve_term(body, fix)?;
+            for arm in arms {
+                if let Some(ty) = &mut arm.error_ty {
+                    resolve_type(ty, fix)?;
+                }
+                resolve_pat(&mut arm.pat, fix)?;
+                if let Some(guard) = &mut arm.guard {
+                    resolve_term(guard, fix)?;
+                }
+                resolve_term(&mut arm.body, fix)?;
             }
         }
         Term::Ann(e, ty, _) => {

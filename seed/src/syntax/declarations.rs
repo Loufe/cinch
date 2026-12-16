@@ -474,6 +474,15 @@ fn term(body: &mut Term, visit: &mut impl FnMut(&mut Name, RefKind)) {
             for stmt in stmts { statement(stmt, visit); }
         }
         Term::Handle(body, handler, _) => { term(body, visit); term(handler, visit); }
+        Term::TryCatch { body, arms, .. } => {
+            term(body, visit);
+            for arm in arms {
+                if let Some(ty) = &mut arm.error_ty { type_node(ty, visit); }
+                pattern(&mut arm.pat, visit);
+                if let Some(guard) = &mut arm.guard { term(guard, visit); }
+                term(&mut arm.body, visit);
+            }
+        }
         Term::Handler(handler) => {
             path(&mut handler.effect, RefKind::Effect, visit);
             if let Some((ret_pat, ret_body)) = &mut handler.ret_clause {
