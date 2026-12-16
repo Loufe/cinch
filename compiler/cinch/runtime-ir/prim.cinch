@@ -1,0 +1,1322 @@
+import cinch/runtime-ir/cache
+import cinch/runtime-ir/discovery
+import cinch/elaboration (scalar-intrinsic-scheme)
+import cinch/body-contract (ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
+import cinch/object (object-unit, llvm-object-symbol, llvm-data-bytes)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-type, mutable-borrow)
+import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier)
+import cinch/foreign
+import cinch/source-emission
+import cinch/layout (fixed-array-parts, pod-type-layout)
+import cinch/builtin (array-plan, mvar-plan, mvar-arity, mvar-optional, fast-bytes-intrinsic, platform-intrinsic, ScalarOperation, scalar-intrinsic)
+import cinch/index
+import cinch/nominal (global-data-core-err, global-data-core-none, global-data-core-ok, global-data-core-option, global-data-core-result, global-data-core-some)
+import cinch/instance
+import cinch/type/syntax (KType, UApp, UCon, UType, cell, mapped)
+import cinch/type/subst (borrow-type-parts, float-carrier)
+import cinch/type (scheme-body)
+import cinch/report
+import algebra/semigroup
+import text/show (nat-to-string)
+import text/scan (string-split-on, string-starts-with)
+import data/string (string-to-bytes)
+import data/list (all)
+import text/lex/token (Span)
+import data/array
+import cinch/document
+import cinch/target (isa-llvm-features)
+import cinch/runtime-ir/plan (Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration, decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts, insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities, raw-integer, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage, worker-open, writer-program)
+import cinch/runtime-ir/llvm (builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, load-word, machine-integer-builtin, nat-runtime-extern, request-data, runtime-number, shape-description, store-fields, term-uses, unsupported, val-code, wide-code, wrapping-worker-plan)
+import cinch/runtime-ir/ownership (any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique)
+import cinch/runtime-ir/array (array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi, atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker, bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word, mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry, pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic, prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields, scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower, starts-with-dot-range, utf8-count-chars-worker-ex, utf8-validate-worker-ex, wrapping-word-worker)
+import cinch/runtime-ir/foreign (ascii-word, comparison, emit-prim-runtime-dispatcher, float-nonneg-word, float-nonzero-word, float-positive-word, float-pred-word, foreign-parameter-types, machine-ordering, ordered-word, primitive-register, primitive-registers, resolve-runtime-value-path, scalar, stack-cell-local, val-array-element, value-align-up, wide-array-element, wide-parallel-refusal)
+import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, borrowed-operand, closure, closure-with, demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word, inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift, shaped-allocation)
+
+export allocate-constructor-fields, array-call, array-worker, builtin-borrow-worker, builtin-call, builtin-worker, flatten-unpacked-terms, foreign-worker, fuse-array-case, memo-scope, mvar-call, mvar-worker, primitive, primitive-intrinsic-worker, store-value-fields
+
+array-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
+array-call hooks definitions locals w sp name actuals givens args = case array-plan name of
+  Some (operation, format, scheme) ->
+    let class-actuals = if operation == 106 then (case actuals of _ : tail -> tail; [] -> []) else actuals in
+    case class-vector (w.context) class-actuals of
+    -- An array element is one scanned word.
+    Some classes -> if wide-code classes then
+      unsupported w sp (if operation == 13 then "`columnarZip` requires a wide tuple layout bridge for an I128/U128 tuple field" else wide-refusal)
+      else if val-code classes then unsupported w sp val-refusal
+      else if list-non-empty givens || list-length classes /= (if format /= 0 then 0 else if operation == 13 || operation == 17 || operation == 18 then 2 else 1) then
+      unsupported w sp "array intrinsic needs its exact checked representation parameters" else
+      let parameters = array-argument-classes operation classes
+          count = list-length parameters
+          worker = array-symbol name classes
+      in case hooks.hook-exprs definitions locals (request-demand (ArrayDemand name classes) w) (take-terms count args) of
+        (ready, values) -> if list-length values < count then closure sp worker parameters values ready else
+          case call ready (symbol worker) values of (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms count args)
+    None -> unsupported w sp "array element needs a checked runtime representation"
+  None -> unsupported w sp "array operation is unavailable in the selected ABI"
+array-option: Writer -> Span -> Nat -> String -> String -> List String -> (Writer, String)
+array-option w sp payload-class invalid runtime arguments =
+  case (constructor (global-data-core-some) (writer-program w), constructor (global-data-core-none) (writer-program w)) of
+    (Some (owner, some-tag, some-constructor), Some (none-owner, none-tag, none-constructor)) ->
+      if not (owner == global-data-core-option && owner == none-owner) || some-tag /= 1 || none-tag /= 0 || list-length (core-constructor-fields some-constructor) /= 1 || list-non-empty (core-constructor-fields none-constructor) then unsupported w sp "array result needs its checked Option declaration" else
+      (case data-declaration owner (writer-program w) of
+        Some d -> if list-length (core-data-constructors d) /= 2 || not (case core-constructor-fields some-constructor of [field] -> array-binder-field d field; other -> False) then unsupported w sp "array Option payload disagrees with its checked parameter" else (case request-data sp d [payload-class] w of
+          (planned, descriptor) ->
+            let (one, failure) = fresh planned "arraynone" in let (two, success) = fresh one "arraysome" in
+            let (three, end) = fresh two "arraydone" in let (four, slot) = fresh three "%ptr" in
+            let (five, predicate) = fresh four "%v" in
+            let split = insn6 (insn5 (insn3 five "  " slot " = alloca i64") "  " predicate " = icmp ne i64 " invalid ", 0") "  br i1 " predicate ", label %" failure ", label %" success in
+            case allocate (line-label split failure) (data-descriptor descriptor none-tag) [] of
+              (absent, none) -> let next = line-label (insn2 (insn4 absent "  store i64 " none ", ptr " slot) "  br label %" end) success in
+                case (if runtime == "" then (next, case arguments of value : rest -> value; [] -> "0") else call next runtime arguments) of
+                  (read, payload) -> case allocate read (data-descriptor descriptor some-tag) [payload] of
+                    (present, some) -> let joined = line-label (insn2 (insn4 present "  store i64 " some ", ptr " slot) "  br label %" end) end in
+                      let (ready, value) = fresh joined "%v" in (insn4 ready "  " value " = load i64, ptr " slot, value))
+        None -> unsupported w sp "array result has no defining Option family")
+    other -> unsupported w sp "array result has no checked Option constructors"
+array-null-option: Writer -> Span -> String -> String -> List String -> (Writer, String)
+array-null-option w sp runtime result arguments = case call w runtime arguments of
+  (made, value) -> case compare-word made "eq" value "0" of
+    (checked, invalid) -> array-option checked sp 1 invalid "" [value]
+array-nonneg-option: Writer -> Span -> Nat -> String -> List String -> (Writer, String)
+array-nonneg-option w sp payload-class runtime arguments = case call w runtime arguments of
+  (made, value) -> case compare-word made "slt" value "0" of
+    (checked, invalid) -> array-option checked sp payload-class invalid "" [value]
+array-lower: Writer -> Nat -> Nat -> List Nat -> (Writer, String)
+array-lower w operation format classes =
+  let sp = Span 0 0 1 1 in let element = array-head-class classes in
+  let storage = nat-to-string (if format == 0 then element else format) in
+  if operation == 0 then (if array-list-abi w then call w "@cinch_array_from_list" ["%arg0", storage] else unsupported w sp "array input disagrees with the checked List ABI")
+  else if operation == 1 then (case call w "@cinch_nat_to_len" ["%arg0"] of (ready, count) -> call ready "@cinch_array_replicate" [count, "%arg1", storage])
+  else if operation == 2 || operation == 14 || operation == 15 then
+    (case call w (if operation == 2 then "@cinch_array_len" else if operation == 14 then "@cinch_columnar_rows" else "@cinch_columnar_columns") ["%arg0"] of
+      (measured, count) -> call measured "@cinch_nat_from_i64" [count])
+  else if operation == 3 || operation == 16 then
+    (case call w "@cinch_nat_to_len" ["%arg1"] of
+      (indexed, index) -> case (if operation == 3 then
+        (case call indexed "@cinch_array_has" ["%arg0", index] of (ready, valid) -> compare-word ready "eq" valid "0")
+        else case call indexed "@cinch_columnar_rows" ["%arg0"] of (ready, count) -> compare-word ready "uge" index count) of
+        (checked, invalid) -> array-option checked sp element invalid (if operation == 3 then "@cinch_array_get" else "@cinch_columnar_get") ["%arg0", index])
+  else if operation == 4 then (case call w "@cinch_nat_to_len" ["%arg1"] of
+    (ready, index) -> array-null-option ready sp "@cinch_array_set_cow" "" ["%arg0", index, "%arg2"])
+  else if operation == 5 then (case call w "@cinch_nat_to_len" ["%arg1"] of
+    (indexed, index) -> case call indexed "@cinch_nat_to_len" ["%arg2"] of
+      (ready, count) -> array-null-option ready sp "@cinch_array_slice" "" ["%arg0", index, count])
+  else if operation == 6 then call w "@cinch_array_append" ["%arg0", "%arg1"]
+  else if operation == 7 then array-null-option w sp "@cinch_tensor_reshape" "" ["%arg0", "%arg1"]
+  else if operation == 8 || operation == 9 then call w (if operation == 8 then "@cinch_tensor_shape" else "@cinch_tensor_data") ["%arg0"]
+  else if operation == 10 || operation == 11 then
+    (case call w "@cinch_tensor_index" ["%arg0", "%arg1"] of
+      (indexed, index) -> case compare-word indexed "slt" index "0" of
+        (checked, invalid) -> array-option checked sp (if operation == 10 then element else 1) invalid
+          (if operation == 10 then "@cinch_tensor_get" else "@cinch_tensor_set") (if operation == 10 then ["%arg0", index] else ["%arg0", index, "%arg2"]))
+  else if operation == 12 then call w "@cinch_columnar_column" ["%arg0"]
+  else if operation == 13 then (case request-tuple-shape sp classes w of
+    (ready, descriptor) -> case description-word ready descriptor of
+      (described, word) -> array-null-option described sp "@cinch_columnar_zip" "" ["%arg0", "%arg1", word])
+  else if operation == 17 || operation == 18 then array-null-option w sp "@cinch_columnar_child" "" ["%arg0", if operation == 18 then "1" else "0"]
+  else if operation == 19 then array-null-option w sp "@cinch_columnar_array" "" ["%arg0"]
+  else if operation == 103 then call w "@cinch_array_ensure_unique" ["%arg0"]
+  else if operation == 104 then
+    (case call w "@cinch_nat_to_len" ["%arg1"] of
+      (indexed, index) -> case call indexed "@cinch_array_has" ["%arg0", index] of
+        (ready, valid) -> case compare-word ready "eq" valid "0" of
+          (checked, invalid) -> array-option checked sp element invalid "@cinch_array_take_slot" ["%arg0", index])
+  else if operation == 105 then (case call w "@cinch_nat_to_len" ["%arg1"] of
+    (ready, index) -> array-null-option ready sp "@cinch_array_put_slot" "" ["%arg0", index, "%arg2"])
+  else if operation == 106 then call w "@cinch_run_mut" ["%arg0"]
+  else if operation >= 30 then array-compute-lower w sp operation storage
+  else if operation >= 20 then slot-lower w operation element
+  else unsupported w sp "unknown checked array operation"
+array-compute-lower: Writer -> Span -> Nat -> String -> (Writer, String)
+array-compute-lower w sp operation storage =
+  if operation >= 30 && operation <= 33 then (case call w "@cinch_nat_to_len" ["%arg0"] of (ready, count) -> call ready "@cinch_array_tabulate_packed" [count, "%arg1", storage])
+  else if operation == 34 then array-null-option w sp "@cinch_array_zip_binop_f32" "" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 35 then array-null-option w sp "@cinch_array_zip_binop_i32" "" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 36 then call w "@cinch_array_reduce_f32" ["%arg0", "%arg1"]
+  else if operation == 37 then call w "@cinch_array_reduce_i32" ["%arg0", "%arg1"]
+  else if operation == 38 then call w "@cinch_array_dot_f32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 39 then call w "@cinch_array_dot_i32" ["%arg0", "%arg1"]
+  else if operation == 40 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, m) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, n) -> array-null-option r2 sp "@cinch_array_row_reduce_f32" "" ["%arg0", m, n, "%arg3"])
+  else if operation == 41 then call w "@cinch_array_scan_i32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 42 then call w "@cinch_array_filter_i32_gt" ["%arg0", "%arg1"]
+  else if operation == 43 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, bins) -> call r1 "@cinch_array_histogram_u8" ["%arg0", bins])
+  else if operation == 44 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg7"] of (r4, steps) -> array-null-option r4 sp "@cinch_array_stencil2d_u8" "" ["%arg0", f, h, wd, "%arg4", "%arg5", "%arg6", steps])
+  else if operation == 45 then call w "@cinch_array_spmv_csr_f32" ["%arg0", "%arg1", "%arg2", "%arg3", "%arg4"]
+  else if operation == 46 then call w "@cinch_array_set_exec_mode" ["%arg0"]
+  else if operation == 47 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg4"] of (r4, bins) -> array-null-option r4 sp "@cinch_array_histogram_batch_u8" "" ["%arg0", f, h, wd, bins])
+  else if operation == 48 then call w "@cinch_array_map_unary_f32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 49 then call w "@cinch_array_fused_map_reduce_f32" ["%arg0", "%arg1", "%arg2", "%arg3"]
+  else if operation == 50 then (case call w "@cinch_nat_to_len" ["%arg0"] of (ready, count) -> call ready "@cinch_array_tabulate_packed" [count, "%arg1", storage])
+  else if operation >= 51 && operation <= 55 then call w "@cinch_array_map_packed" ["%arg0", "%arg1", storage]
+  else if operation == 56 || operation == 57 then array-null-option w sp "@cinch_array_zip_with_packed" "" ["%arg0", "%arg1", "%arg2", storage]
+  else if operation == 58 || operation == 59 then call w "@cinch_array_foldl_packed" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 60 then call w "@cinch_array_reduce_u32" ["%arg0", "%arg1"]
+  else if operation == 61 then call w "@cinch_array_reduce_i64" ["%arg0", "%arg1"]
+  else if operation == 62 then call w "@cinch_array_reduce_f64" ["%arg0", "%arg1"]
+  else if operation == 63 then call w "@cinch_array_dot_f64" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 64 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, oa) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, sa) -> case call r2 "@cinch_nat_to_len" ["%arg4"] of (r3, ob) -> case call r3 "@cinch_nat_to_len" ["%arg5"] of (r4, sb) -> case call r4 "@cinch_nat_to_len" ["%arg6"] of (r5, n) -> call r5 "@cinch_array_strided_dot_f32" ["%arg0", oa, sa, "%arg3", ob, sb, n, "%arg7"])
+  else if operation == 65 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, m) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, n) -> array-null-option r2 sp "@cinch_array_row_reduce_i32" "" ["%arg0", m, n, "%arg3"])
+  else if operation == 66 then call w "@cinch_array_scan_u32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 67 then call w "@cinch_array_filter_packed" ["%arg0", "%arg1"]
+  else if operation == 68 then call w "@cinch_array_gather_f32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 69 then call w "@cinch_array_gather_i32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 70 then call w "@cinch_array_scatter_unique_u32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 71 then call w "@cinch_array_scatter_combine_i32" ["%arg0", "%arg1", "%arg2", "%arg3"]
+  else if operation == 72 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, bins) -> call r1 "@cinch_array_histogram_u32" ["%arg0", bins])
+  else if operation == 73 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg6"] of (r4, steps) -> array-null-option r4 sp "@cinch_array_stencil2d_f32" "" ["%arg0", f, h, wd, "%arg4", "%arg5", steps])
+  else if operation == 74 then call w "@cinch_array_segmented_reduce_f32" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 75 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, off) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, len) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, st) -> array-null-option r3 sp "@cinch_array_pack_strided_1d" "" ["%arg0", off, len, st])
+  else if operation == 76 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, off) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, r) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, c) -> case call r3 "@cinch_nat_to_len" ["%arg4"] of (r4, sr) -> case call r4 "@cinch_nat_to_len" ["%arg5"] of (r5, sc) -> array-null-option r5 sp "@cinch_array_pack_strided_2d" "" ["%arg0", off, r, c, sr, sc])
+  else if operation == 77 then call w "@cinch_array_last_report_bytes" []
+  else if operation == 78 then call w "@cinch_device_open" ["%arg0"]
+  else if operation == 79 then call w "@cinch_device_close" ["%arg0"]
+  else if operation == 80 then call w "@cinch_device_reset_telemetry" ["%arg0"]
+  else if operation == 81 then call w "@cinch_device_upload_array" ["%arg0", "%arg1"]
+  else if operation >= 82 && operation <= 85 then array-null-option w sp "@cinch_device_download_array" "" ["%arg0", "%arg1", storage]
+  else if operation == 86 then call w "@cinch_device_buffer_free" ["%arg0"]
+  else if operation == 87 then call w "@cinch_device_buffer_bytes" ["%arg0"]
+  else if operation == 88 then (case call w "@cinch_nat_to_len" ["%arg3"] of (r1, n) -> array-nonneg-option r1 sp 0 "@cinch_device_dot_f32_bits" ["%arg0", "%arg1", "%arg2", n, "%arg4"])
+  else if operation == 89 then (case call w "@cinch_nat_to_len" ["%arg2"] of (r1, n) -> call r1 "@cinch_device_scan_i32" ["%arg0", "%arg1", n, "%arg3"])
+  else if operation == 90 then (case call w "@cinch_nat_to_len" ["%arg2"] of (r1, n) -> call r1 "@cinch_device_filter_i32_gt_handle" ["%arg0", "%arg1", n, "%arg3"])
+  else if operation == 91 then (case call w "@cinch_nat_to_len" ["%arg2"] of (r1, r) -> case call r1 "@cinch_nat_to_len" ["%arg3"] of (r2, c) -> call r2 "@cinch_device_row_reduce_f32" ["%arg0", "%arg1", r, c])
+  else if operation == 92 then (case call w "@cinch_nat_to_len" ["%arg2"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg3"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg4"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg8"] of (r4, steps) -> case call r4 "@cinch_nat_to_len" ["%arg9"] of (r5, bins) -> call r5 "@cinch_device_stencil_histogram_u8_arr" ["%arg0", "%arg1", f, h, wd, "%arg5", "%arg6", "%arg7", steps, bins])
+  else if operation == 93 then (case call w "@cinch_nat_to_len" ["%arg2"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg3"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg4"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg7"] of (r4, steps) -> call r4 "@cinch_device_stencil2d_f32_arr" ["%arg0", "%arg1", f, h, wd, "%arg5", "%arg6", steps])
+  else if operation == 94 then (case call w "@cinch_nat_to_len" ["%arg5"] of (r1, rows) -> case call r1 "@cinch_nat_to_len" ["%arg6"] of (r2, nnz) -> call r2 "@cinch_device_spmv_csr_f32" ["%arg0", "%arg1", "%arg2", "%arg3", "%arg4", rows, nnz, "%arg7"])
+  else if operation == 95 then call w "@cinch_device_report_bytes" ["%arg0"]
+  else if operation == 96 then (case call w "@cinch_nat_to_len" ["%arg0"] of (r1, n) -> call r1 "@cinch_array_fill_f32" [n, "%arg1"])
+  else if operation == 97 then (case call w "@cinch_nat_to_len" ["%arg0"] of (r1, n) -> call r1 "@cinch_array_fill_f64" [n, "%arg1"])
+  else if operation == 98 then array-null-option w sp "@cinch_array_zip_binop_f64" "" ["%arg0", "%arg1", "%arg2"]
+  else if operation == 99 then call w "@cinch_array_scale_f64" ["%arg0", "%arg1"]
+  else if operation == 100 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, r) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, c) -> call r2 "@cinch_array_row_broadcast_f32" ["%arg0", r, c])
+  else if operation == 101 then (case call w "@cinch_nat_to_len" ["%arg0"] of (r1, n) -> call r1 "@cinch_array_scatter_add_f32" [n, "%arg1", "%arg2", "%arg3"])
+  else if operation == 102 then (case call w "@cinch_nat_to_len" ["%arg1"] of (r1, f) -> case call r1 "@cinch_nat_to_len" ["%arg2"] of (r2, h) -> case call r2 "@cinch_nat_to_len" ["%arg3"] of (r3, wd) -> case call r3 "@cinch_nat_to_len" ["%arg6"] of (r4, steps) -> array-null-option r4 sp "@cinch_array_stencil2d_adjoint_f32" "" ["%arg0", f, h, wd, "%arg4", "%arg5", steps])
+  else unsupported w sp "unknown checked array compute operation"
+-- Producer-consumer fusion for packed array operations, resolving thin
+-- single-clause wrappers and imported helper functions before lowering.
+fuse-array-case: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> Option (Writer, String)
+fuse-array-case hooks definitions locals w sp scrutinee alts = case extract-option-alts alts of
+  None -> None
+  Some (some-id, some-body, none-body) -> case resolve-array-op w 4 scrutinee of
+    None -> None
+    Some (prod-name, prod-args) -> case resolve-array-op w 4 some-body of
+      None -> None
+      Some (cons-name, cons-args) ->
+        if prod-name == "cinch.runtime.arrayZipBinopF32" && cons-name == "cinch.runtime.arrayReduceF32" then
+          (case (prod-args, cons-args) of
+            ([arg-a, arg-b, op-term], [arg-p, mode-term]) ->
+              if is-int-const op-term "2" && is-local-id arg-p some-id && not (term-uses some-id mode-term) then
+                Some ((emit-fused-dot-f32 hooks) definitions locals w arg-a arg-b mode-term none-body)
+              else None
+            other -> None)
+        else if prod-name == "cinch.runtime.arrayZipBinopI32" && cons-name == "cinch.runtime.arrayReduceI32" then
+          (case (prod-args, cons-args) of
+            ([arg-a, arg-b, op-term], [arg-p, red-term]) ->
+              if is-int-const op-term "2" && is-int-const red-term "0" && is-local-id arg-p some-id then
+                Some ((emit-fused-dot-i32 hooks) definitions locals w arg-a arg-b none-body)
+              else None
+            other -> None)
+        else None
+emit-fused-dot-f32: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreTerm -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
+emit-fused-dot-f32 hooks definitions locals w arg-a arg-b mode-term none-body =
+  let noted = line w "  ; cinch-array-fusion: fused arrayZipBinopF32(MUL) -> arrayReduceF32 into @cinch_array_dot_f32 (eliminated product Array F32)" in
+  case hooks.hook-expr definitions locals noted arg-a of
+    (wa, va) -> case hooks.hook-expr definitions locals wa arg-b of
+      (wb, vb) -> case hooks.hook-expr definitions locals wb mode-term of
+        (wm, vm) -> case call wm "@cinch_array_len" [va] of
+          (wl1, la) -> case call wl1 "@cinch_array_len" [vb] of
+            (wl2, lb) ->
+              let (w1, slot) = fresh wl2 "%ptr" in
+              let (w2, eq) = fresh w1 "%v" in
+              let (w3, ok-lbl) = fresh w2 "fuseok" in
+              let (w4, bad-lbl) = fresh w3 "fusebad" in
+              let (w5, end-lbl) = fresh w4 "fusedone" in
+              let split = insn6 (insn6 (insn3 w5 "  " slot " = alloca i64") "  " eq " = icmp eq i64 " la ", " lb) "  br i1 " eq ", label %" ok-lbl ", label %" bad-lbl in
+              case call (line-label split ok-lbl) "@cinch_array_dot_f32" [va, vb, vm] of
+                (wdot, vdot) ->
+                  let wdot-clean = count-line False vb (count-line False va wdot)
+                      wbad-start = line-label (insn2 (insn4 wdot-clean "  store i64 " vdot ", ptr " slot) "  br label %" end-lbl) bad-lbl
+                      wbad-clean = count-line False vb (count-line False va wbad-start)
+                  in case hooks.hook-expr definitions locals wbad-clean none-body of
+                    (wnone, vnone) ->
+                      let wjoin = line-label (insn2 (insn4 wnone "  store i64 " vnone ", ptr " slot) "  br label %" end-lbl) end-lbl in
+                      let (wfin, vres) = fresh wjoin "%v" in
+                      (insn4 wfin "  " vres " = load i64, ptr " slot, vres)
+emit-fused-dot-i32: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreTerm -> CoreTerm -> CoreTerm -> (Writer, String)
+emit-fused-dot-i32 hooks definitions locals w arg-a arg-b none-body =
+  let noted = line w "  ; cinch-array-fusion: fused arrayZipBinopI32(MUL) -> arrayReduceI32(ADD_WRAP) into @cinch_array_dot_i32 (eliminated product Array I32)" in
+  case hooks.hook-expr definitions locals noted arg-a of
+    (wa, va) -> case hooks.hook-expr definitions locals wa arg-b of
+      (wb, vb) -> case call wb "@cinch_array_len" [va] of
+        (wl1, la) -> case call wl1 "@cinch_array_len" [vb] of
+          (wl2, lb) ->
+            let (w1, slot) = fresh wl2 "%ptr" in
+            let (w2, eq) = fresh w1 "%v" in
+            let (w3, ok-lbl) = fresh w2 "fuseok" in
+            let (w4, bad-lbl) = fresh w3 "fusebad" in
+            let (w5, end-lbl) = fresh w4 "fusedone" in
+            let split = insn6 (insn6 (insn3 w5 "  " slot " = alloca i64") "  " eq " = icmp eq i64 " la ", " lb) "  br i1 " eq ", label %" ok-lbl ", label %" bad-lbl in
+            case call (line-label split ok-lbl) "@cinch_array_dot_i32" [va, vb] of
+              (wdot, vdot) ->
+                let wdot-clean = count-line False vb (count-line False va wdot)
+                    wbad-start = line-label (insn2 (insn4 wdot-clean "  store i64 " vdot ", ptr " slot) "  br label %" end-lbl) bad-lbl
+                    wbad-clean = count-line False vb (count-line False va wbad-start)
+                in case hooks.hook-expr definitions locals wbad-clean none-body of
+                  (wnone, vnone) ->
+                    let wjoin = line-label (insn2 (insn4 wnone "  store i64 " vnone ", ptr " slot) "  br label %" end-lbl) end-lbl in
+                    let (wfin, vres) = fresh wjoin "%v" in
+                    (insn4 wfin "  " vres " = load i64, ptr " slot, vres)
+-- The mutable slot family (seed/src/slots.rs and slots_codegen.rs,
+-- the same IR): a slot array is an Array block with a word format, the
+-- length at payload word 1 and the elements from word 2. The worker owns
+-- its arguments and drops the counted ones at its end, which is why a
+-- write's value is listed as uncounted (array-argument-classes): the
+-- slot takes that reference over.
+array-worker: String -> List Nat -> Writer -> Writer
+array-worker name classes w = case array-plan name of
+  None -> refuse w (Span 0 0 1 1) "array worker unavailable in selected ABI"
+  Some (operation, format, scheme) ->
+    let parameters = array-argument-classes operation classes
+        drop-params = array-drop-classes operation classes
+        started = line (line w (cat ["define ", worker-linkage w (array-symbol name classes), "i64 ", symbol (array-symbol name classes), "(", join (argument-words (value-parameters (list-length parameters) 0)), ")", worker-open w])) "entry:"
+    in case array-lower started operation format classes of
+      (made, result) -> let done = array-drop-arguments drop-params 0 made in line (insn2 done "  ret i64 " result) "}"
+
+-- | Keep actual payload classes in partial closures; consumption is a separate worker rule.
+mvar-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
+mvar-call hooks definitions locals w sp name actuals givens args = case mvar-plan name of
+  Some (operation, scheme) ->
+    if mvar-monomorphic operation then
+      if list-non-empty actuals || list-non-empty givens then unsupported w sp "Monomorphic concurrency intrinsic takes no representation parameters"
+      else let parameters = mvar-argument-classes operation 0 in
+        let count = mvar-arity operation in let worker = specialized-name name [0] in
+        (case hooks.hook-exprs definitions locals (request-demand (MVarDemand name [0]) w) (take-terms count args) of
+          (ready, values) -> if list-length values < count then closure sp worker parameters values ready else
+            (case call ready (symbol worker) values of
+              (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms count args)))
+    else case class-vector (w.context) actuals of
+      Some [element] -> if element == 3 then unsupported w sp "MVar I128/U128 payload requires a checked boxed-wide bridge; it is not lowered yet"
+        else if is-val-class element then unsupported w sp val-refusal
+        else if element > 2 || list-non-empty givens then unsupported w sp "MVar intrinsic needs its exact checked representation parameter"
+        else
+          let eff-elem = if operation == 31 && element == 2 && (case actuals of [a0] -> writer-type-is-deep-unique w a0; _ -> False) then 3 else element
+              parameters = mvar-argument-classes operation element
+              count = mvar-arity operation
+              worker = specialized-name name [eff-elem]
+          in (case hooks.hook-exprs definitions locals (request-demand (MVarDemand name [eff-elem]) w) (take-terms count args) of
+            (ready, values) -> if list-length values < count then closure sp worker parameters values ready else
+              (case call ready (symbol worker) values of
+                (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms count args)))
+      other -> unsupported w sp "MVar payload needs one checked runtime representation"
+  None -> unsupported w sp "MVar operation is unavailable in the selected ABI"
+
+-- | Drop borrowed counted arguments after access while skipping values consumed on every outcome.
+mvar-option: Writer -> Nat -> String -> String -> (Writer, String)
+mvar-option w element status output = let sp = Span 0 0 1 1 in
+  case (constructor (global-data-core-some) (writer-program w), constructor (global-data-core-none) (writer-program w)) of
+    (Some (owner, some-tag, some-constructor), Some (none-owner, none-tag, none-constructor)) ->
+      if not (owner == global-data-core-option && owner == none-owner) || some-tag /= 1 || none-tag /= 0 || list-length (core-constructor-fields some-constructor) /= 1 || list-non-empty (core-constructor-fields none-constructor) then unsupported w sp "MVar result needs its checked Option declaration" else
+      (case data-declaration owner (writer-program w) of
+        Some d -> if list-length (core-data-constructors d) /= 2 || not (case core-constructor-fields some-constructor of [field] -> array-binder-field d field; other -> False) then unsupported w sp "MVar Option payload disagrees with its checked parameter" else
+          (case request-data sp d [element] w of
+            (planned, descriptor) ->
+              let (one, failure) = fresh planned "mvarnone" in let (two, success) = fresh one "mvarsome" in
+              let (three, end) = fresh two "mvardone" in let (four, slot) = fresh three "%ptr" in
+              let (five, predicate) = fresh four "%v" in
+              let split = insn6 (insn5 (insn3 five "  " slot " = alloca i64") "  " predicate " = icmp eq i64 " status ", 0") "  br i1 " predicate ", label %" failure ", label %" success in
+              (case allocate (line-label split failure) (data-descriptor descriptor none-tag) [] of
+                (absent, none) ->
+                  let next = line-label (insn2 (insn4 absent "  store i64 " none ", ptr " slot) "  br label %" end) success in
+                  let (loaded, payload) = fresh next "%v" in
+                  let read = insn5 loaded "  " payload " = load i64, ptr " output ", align 8" in
+                  (case allocate read (data-descriptor descriptor some-tag) [payload] of
+                    (present, some) ->
+                      let joined = line-label (insn2 (insn4 present "  store i64 " some ", ptr " slot) "  br label %" end) end in
+                      let (ready, value) = fresh joined "%v" in (insn4 ready "  " value " = load i64, ptr " slot, value))))
+        None -> unsupported w sp "MVar result has no defining Option family")
+    other -> unsupported w sp "MVar result has no checked Option constructors"
+
+-- | Select the exact runtime access opcode without treating zero as an absent payload.
+mvar-lower: Writer -> Nat -> Nat -> (Writer, String)
+mvar-lower w operation element =
+  if operation >= 42 then
+    if operation == 42 then call w "@cinch_select_new" []
+    else if operation == 43 then call w "@cinch_select_wait" ["%arg0", "%arg1", "%arg2"]
+    else call w "@cinch_select_try_wait" ["%arg0"]
+  else if operation >= 31 then
+    if operation == 31 then call w "@cinch_channel_new" ["%arg0", nat-to-string element]
+    else if operation == 32 then (case call w "@cinch_channel_close" ["%arg0"] of (done, _) -> (done, "0"))
+    else if operation == 33 then call w "@cinch_channel_len" ["%arg0"]
+    else if operation == 34 then call w "@cinch_channel_is_closed" ["%arg0"]
+    else if operation == 35 then
+      let (one, output) = fresh w "%ptr" in let (two, status) = fresh one "%v" in
+      let access-line = cat ["  ", status, " = call i64 @cinch_channel_send(i64 %arg0, i64 %arg1, ptr ", output, ")"]
+          accessed = line (insn3 two "  " output " = alloca i64, align 8") access-line
+      in mvar-option accessed element status output
+    else if operation == 36 then
+      let (one, output) = fresh w "%ptr" in let (two, status) = fresh one "%v" in
+      let access-line = cat ["  ", status, " = call i64 @cinch_channel_recv(i64 %arg0, ptr ", output, ")"]
+          accessed = line (insn3 two "  " output " = alloca i64, align 8") access-line
+      in mvar-option accessed element status output
+    else if operation == 37 then call w "@cinch_select_add_recv" ["%arg0", "%arg1"]
+    else if operation == 38 then call w "@cinch_select_add_send" ["%arg0", "%arg1", "%arg2"]
+    else if operation == 39 || operation == 40 then
+      let (one, output) = fresh w "%ptr" in let (two, status) = fresh one "%v" in
+      let fn-name = if operation == 39 then "@cinch_select_take_recv" else "@cinch_select_take_send"
+          access-line = cat ["  ", status, " = call i64 ", fn-name, "(i64 %arg0, i64 %arg1, ptr ", output, ")"]
+          accessed = line (insn3 two "  " output " = alloca i64, align 8") access-line
+      in mvar-option accessed element status output
+    else call w "@cinch_select_take_send_must" ["%arg0", "%arg1"]
+  else if operation >= 20 then
+    let args = value-parameters (mvar-arity operation) 0 in
+    (case call w (atomic-runtime-extern operation) args of
+      (done, result) -> if operation == 22 || operation == 30 then (done, "0") else (done, result))
+  else if operation == 14 then call w "@cinch_rwlock_new" ["%arg0", nat-to-string element]
+  else if operation >= 15 && operation <= 19 then
+    let (one, output) = fresh w "%ptr" in let (two, status) = fresh one "%v" in
+    let value = if mvar-arity operation == 2 then "%arg1" else "0"
+        rw-op = operation - 15
+        access-line = cat ["  ", status, " = call i64 @cinch_rwlock_access(i64 %arg0, i64 ", value, ", i64 ", nat-to-string rw-op, ", ptr ", output, ")"]
+        accessed = line (insn3 two "  " output " = alloca i64, align 8") access-line
+    in if operation == 18 then mvar-option accessed element status output
+    else if operation == 19 then (accessed, status)
+    else if operation == 16 then (accessed, "0") else
+      let (ready, result) = fresh accessed "%v" in (insn5 ready "  " result " = load i64, ptr " output ", align 8", result)
+  else if operation == 0 || operation == 1 then call w "@cinch_mvar_new" [if operation == 0 then "%arg0" else "0", nat-to-string element, if operation == 0 then "1" else "0"]
+  else
+    let (one, output) = fresh w "%ptr" in let (two, status) = fresh one "%v" in
+    let value = if mvar-arity operation == 2 then "%arg1" else "0"
+        access-line = cat ["  ", status, " = call i64 @cinch_mvar_access(i64 %arg0, i64 ", value, ", i64 ", nat-to-string (mvar-runtime-operation operation), ", i64 ", nat-to-string (mvar-runtime-mode operation), ", ptr ", output, ")"]
+        accessed = line (insn3 two "  " output " = alloca i64, align 8") access-line
+    in if mvar-optional operation then mvar-option accessed element status output
+    else if operation == 7 || operation == 9 || operation == 11 then (accessed, status)
+    else if operation == 3 then (accessed, "0") else
+      let (ready, result) = fresh accessed "%v" in (insn5 ready "  " result " = load i64, ptr " output ", align 8", result)
+
+-- | Emit a concrete MVar/RwLock/Atomic/Channel/Select worker, with runtime-consumed inputs excluded from the final drops.
+mvar-worker: String -> List Nat -> Writer -> Writer
+mvar-worker name classes w = case (mvar-plan name, classes) of
+  (Some (operation, scheme), [element]) -> if element > 2 then refuse w (Span 0 0 1 1) "MVar I128/U128 payload requires a checked boxed-wide bridge; it is not lowered yet" else
+    let parameters = mvar-argument-classes operation element
+        worker = specialized-name name classes
+        started = line (line w (cat ["define ", worker-linkage w worker, "i64 ", symbol worker, "(", join (argument-words (value-parameters (mvar-arity operation) 0)), ")", worker-open w])) "entry:"
+    in (case mvar-lower started operation element of
+      (made, result) -> let done = mvar-drop-arguments operation parameters 0 made in line (insn2 done "  ret i64 " result) "}")
+  other -> refuse w (Span 0 0 1 1) "MVar worker needs an available canonical operation and one checked payload class"
+platform-worker: Writer -> String -> List Nat -> Nat -> (Writer, String)
+platform-worker w external codes result = platform-worker-ex w external codes result True
+platform-worker-ex: Writer -> String -> List Nat -> Nat -> Bool -> (Writer, String)
+platform-worker-ex w external codes result drop-args =
+  if program-wasm (writer-program w) && (external == "cinch_net_tcp_connect_until" || external == "cinch_net_read_until" || external == "cinch_net_write_until") then
+    unsupported w (Span 0 0 1 1) "bounded TCP requires a native target"
+  else case platform-arguments w codes 0 of
+    (converted, values) -> case call converted (cat ["@", external]) values of
+      (called, raw) -> let dropped = if drop-args then platform-drops called codes 0 else called in
+        if result == 0 then (dropped, raw)
+        else if result == 1 then call dropped "@cinch_nat_from_i64" [raw]
+        else platform-result dropped raw result
+platform-result: Writer -> String -> Nat -> (Writer, String)
+platform-result w raw result = let sp = Span 0 0 1 1 in
+  case (constructor (global-data-core-err) (writer-program w), constructor (global-data-core-ok) (writer-program w)) of
+    (Some (owner, err-tag, err-constructor), Some (ok-owner, ok-tag, ok-constructor)) ->
+      if not (owner == global-data-core-result && owner == ok-owner) || err-tag /= 0 || ok-tag /= 1 then unsupported w sp "runtime result needs its checked Result declaration" else
+      (case data-declaration owner (writer-program w) of
+        Some d -> if list-length (core-data-constructors d) /= 2 || not (result-binder-fields d err-constructor ok-constructor) then unsupported w sp "runtime Result fields disagree with their checked parameters" else
+          (case request-data sp d [0, if result == 3 then 2 else if result == 4 then 1 else 0] w of
+            (planned, descriptor) ->
+              let (one, failure) = fresh planned "resulterr" in let (two, success) = fresh one "resultok" in
+              let (three, end) = fresh two "resultdone" in let (four, slot) = fresh three "%ptr" in
+              let (five, negative) = fresh four "%v" in let (six, code) = fresh five "%v" in
+              let split = (insn4 (line-label (insn6 (insn5 (insn3 six "  " slot " = alloca i64") "  " negative " = icmp slt i64 " raw ", 0") "  br i1 " negative ", label %" failure ", label %" success) failure) "  " code " = sub i64 0, " raw) in
+              case allocate split (data-descriptor descriptor err-tag) [code] of
+                (failed, err-word) -> let next = (line-label (insn2 (insn4 failed "  store i64 " err-word ", ptr " slot) "  br label %" end) success) in
+                  case (if result == 3 then call next "@cinch_nat_from_i64" [raw] else (next, if result == 5 then "0" else raw)) of
+                    (ready, payload) -> case allocate ready (data-descriptor descriptor ok-tag) [payload] of
+                      (succeeded, value) -> let joined = (line-label (insn2 (insn4 succeeded "  store i64 " value ", ptr " slot) "  br label %" end) end) in
+                        let (done, loaded) = fresh joined "%v" in (insn4 done "  " loaded " = load i64, ptr " slot, loaded))
+        None -> unsupported w sp "runtime result has no defining Result family")
+    other -> unsupported w sp "runtime result has no checked Result constructors"
+builtin-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
+builtin-call hooks definitions locals w sp name actuals givens args =
+  let classes = builtin-classes name
+      count = list-length classes
+      supplied = list-length givens
+  in if supplied > count then unsupported w sp "builtin context exceeds its checked ABI arity"
+  else if supplied == 0 && count >= 1 && list-length args >= count then
+    (case builtin-borrow-mask name count of
+      Some mask | any-borrowed-local locals (take-terms count args) mask ->
+        let prepared = request-demand (BuiltinBorrowDemand name) w in
+        (case (eval-borrow-args hooks) definitions locals prepared (take-terms count args) mask of
+          (ready, values, post-drops) -> case typed-call ready (builtin-result-llvm name) (symbol (cat [name, "#borrow"])) (builtin-arguments name values) of
+            (called, result) -> hooks.hook-apply-terms definitions locals (drop-locals post-drops called) result (drop-terms count args))
+      other -> (builtin-call-owned hooks) definitions locals w sp name classes count supplied givens args)
+  else (builtin-call-owned hooks) definitions locals w sp name classes count supplied givens args
+builtin-call-owned: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List Nat -> Nat -> Nat -> List String -> List CoreTerm -> (Writer, String)
+builtin-call-owned hooks definitions locals w sp name classes count supplied givens args =
+  if supplied > count then unsupported w sp "builtin context exceeds its checked ABI arity" else
+  let prepared = request-demand (BuiltinDemand name) w
+      missing = count - supplied
+  in (case hooks.hook-exprs definitions locals prepared (take-terms missing args) of
+    (ready, values) -> let all = givens <> values in
+      if list-length all < list-length classes then closure-with sp name classes (builtin-result-class name) (builtin-saved-tys classes all) all ready else
+        (case typed-call ready (builtin-result-llvm name) (symbol name) (builtin-arguments name all) of
+          (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms missing args)))
+-- | Inline fast path for decoding a tagged immediate Nat to i64 (odd word >> 1), falling back to cinch_nat_to_len.
+builtin-borrow-worker: String -> Writer -> Writer
+builtin-borrow-worker name w =
+  let classes = builtin-classes name in
+  let bname = cat [name, "#borrow"] in
+  let started = line (line w (cat ["define private ", builtin-result-attr name, builtin-result-llvm name, " ", symbol bname, "(", join (typed-arguments (builtin-arguments name (value-parameters (list-length classes) 0))), ") alwaysinline", worker-open w])) "entry:" in
+  let lowered = (if fast-bytes-builtin name then (case fast-bytes-intrinsic name of
+      Some (scheme, operation) -> bytes-access-worker-ex started operation False
+      None -> unsupported started (Span 0 0 1 1) "checked borrowed Bytes worker has no operation")
+    else if name == "cinch.runtime.bytesLen" then bytes-access-worker-ex started "len" False
+    else if name == "cinch.runtime.bytesGet" then bytes-access-worker-ex started "get" False
+    else if name == "cinch.runtime.utf8Validate" then utf8-validate-worker-ex started False
+    else if name == "cinch.runtime.utf8CountChars" then utf8-count-chars-worker-ex started False
+    else if name == "cinch.runtime.bytesCopy" then (case platform-worker-ex started "cinch_bytes_copy" [1, 1, 2, 2, 2] 0 False of
+      (copied, result) -> (platform-drops copied [0, 0, 2, 2, 2] 0, result))
+    else if name == "cinch.runtime.natToI64" then call started "@cinch_nat_to_i64" ["%arg0"]
+    else if name == "cinch.runtime.bytesEnsureUnique" then call (count-line True "%arg0" started) "@cinch_bytes_ensure_unique" ["%arg0"]
+    else case platform-intrinsic name of
+      Some (scheme, external, arguments, result) -> platform-worker-ex started external arguments result False
+      None -> if name == "cinch.runtime.natMul" then inline-nat-mul started "%arg0" False "%arg1" False
+        else case nat-runtime-extern name of
+          Some external -> call started (cat ["@", external]) ["%arg0", "%arg1"]
+          None -> unsupported started (Span 0 0 1 1) "checked borrowed worker is not a supported read-only builtin") in
+  case lowered of (done, value) -> line (insn4 done "  ret " (builtin-result-llvm name) " " value) "}"
+-- | Emit a checked intrinsic worker without importing executable text from interface metadata.
+builtin-worker: String -> Writer -> Writer
+builtin-worker name w =
+  let classes = builtin-classes name in
+  let started = line (line w (cat ["define ", worker-linkage w name, builtin-result-attr name, builtin-result-llvm name, " ", symbol name, "(", join (typed-arguments (builtin-arguments name (value-parameters (list-length classes) 0))), ")", builtin-inline-attr name, worker-open w])) "entry:" in
+  let lowered = (if name == "b.newIO" then (started, "0")
+    else if fast-bytes-builtin name then (case fast-bytes-intrinsic name of
+      Some (scheme, operation) -> bytes-access-worker started operation
+      None -> unsupported started (Span 0 0 1 1) "checked Bytes worker has no operation")
+    else if (case scalar-intrinsic name of Some operation -> True; None -> False) then
+      (case scalar-intrinsic name of
+        Some operation -> scalar-intrinsic-worker started operation
+        None -> unsupported started (Span 0 0 1 1) "checked scalar worker has no operation")
+    else if name == "cinch.prim.eqI64" then compare-word started "eq" "%arg0" "%arg1"
+    else if name == "cinch.prim.neI64" then compare-word started "ne" "%arg0" "%arg1"
+    else if machine-integer-builtin name then
+      (case wrapping-worker-plan name of
+        Some (operation, unsigned-narrow) -> wrapping-word-worker started operation unsigned-narrow
+        None -> unsupported started (Span 0 0 1 1) "checked machine worker has no wrapping operation")
+    else if name == "b.ioWrite" then (case call started "@cinch_io_write" ["%arg0"] of (done, result) -> (count-line False "%arg0" done, "0"))
+    else if name == "b.ioRead" then (case call started "@cinch_nat_to_len" ["%arg0"] of
+      (converted, length) -> case call converted "@cinch_io_read" [length] of
+        (read, bytes) -> case compare-word (count-line False "%arg0" read) "eq" bytes "0" of
+          (checked, absent) -> array-option checked (Span 0 0 1 1) 1 absent "" [bytes])
+    else if name == "b.ioSleep" then (case call started "@cinch_nat_to_len" ["%arg0"] of
+      (converted, length) -> case call converted "@cinch_io_sleep" [length] of (done, result) -> (count-line False "%arg0" done, "0"))
+    else if name == "b.pollCancel" then call started "@cinch_task_poll_cancel" []
+    else if name == "cinch.runtime.bytesNew" then (case call started "@cinch_nat_to_len" ["%arg0"] of
+      (converted, length) -> case call converted "@cinch_bytes_new" [length] of (done, result) -> (count-line False "%arg0" done, result))
+    else if name == "cinch.runtime.natFromI64" then call started "@cinch_nat_from_i64" ["%arg0"]
+    else if name == "cinch.runtime.natToI64" then (case call started "@cinch_nat_to_i64" ["%arg0"] of (done, result) -> (count-op False (UCon "Nat" KType) "%arg0" done, result))
+    else if name == "cinch.runtime.bytesLen" then bytes-access-worker started "len"
+    else if name == "cinch.runtime.bytesGet" then bytes-access-worker started "get"
+    else if name == "cinch.runtime.utf8Validate" then utf8-validate-worker-ex started True
+    else if name == "cinch.runtime.utf8CountChars" then utf8-count-chars-worker-ex started True
+    else if name == "cinch.runtime.textF64ToDecimal" then
+      (let (one, value) = fresh started "%float" in
+       let converted = insn3 one "  " value " = bitcast i64 %arg0 to double" in
+       let (two, result) = fresh converted "%v" in
+       (insn5 two "  " result " = call i64 @cinch_text_f64_to_decimal(double " value ")", result))
+    else if name == "cinch.runtime.slotsFoldNat" then (case call started "@cinch_nat_low_word" ["%arg0"] of
+      (done, result) -> (line done (count-call False "%arg0"), result))
+    else if name == "cinch.runtime.textF64FromDecimal" then
+      (let (one, value) = fresh started "%float" in
+       let decoded = insn3 one "  " value " = call double @cinch_text_f64_from_decimal(i64 %arg0)" in
+       let (two, result) = fresh (count-line False "%arg0" decoded) "%v" in
+       (insn5 two "  " result " = bitcast double " value " to i64", result))
+    else if name == "cinch.runtime.bytesEnsureUnique" then call started "@cinch_bytes_ensure_unique" ["%arg0"]
+    else case platform-intrinsic name of
+      Some (scheme, external, arguments, result) -> platform-worker started external arguments result
+      None -> if name == "cinch.runtime.natMul" then inline-nat-mul started "%arg0" True "%arg1" True
+        else case nat-runtime-extern name of
+          Some external -> case call started (cat ["@", external]) ["%arg0", "%arg1"] of
+            (done, result) ->
+              let nat = UCon "Nat" KType in
+              (count-op False nat "%arg1" (count-op False nat "%arg0" done), result)
+          None -> bytes-access-worker started "len") in
+  case lowered of (done, result) -> line (insn4 done "  ret " (builtin-result-llvm name) " " result) "}"
+flatten-unpacked-terms: ExprHooks -> List CoreDefinition -> List Local -> Writer -> List RecordSlot -> List CoreTerm -> (Writer, List (String, String))
+flatten-unpacked-terms hooks definitions locals w slots args = case (slots, args) of
+  ([], []) -> (w, [])
+  ((OrdinarySlot label ty) : more, arg : rest) ->
+    (case hooks.hook-expr definitions locals w arg of
+      (w1, val) -> case (flatten-unpacked-terms hooks) definitions locals w1 more rest of
+        (w2, tail) -> (w2, (value-llvm (w1.context) (core-type arg), val) : tail))
+  ((ProductSlot label ty ctor actuals fields) : more, arg : rest) ->
+    let direct = (case erased-constructor-call arg [] of
+          Some (cname, _, cargs) | cname == ctor.constructor-name && list-length cargs == list-length fields -> Some cargs
+          other -> case arg of
+            CLocal _ _ id _ [] -> (case deferred-constructor id locals of
+              Some (cname, _, cargs) | cname == ctor.constructor-name && list-length cargs == list-length fields -> Some cargs
+              other2 -> None)
+            other2 -> None) in
+    (case direct of
+      Some cargs -> (case hooks.hook-exprs definitions locals w cargs of
+        (w1, cvals) -> case (flatten-unpacked-terms hooks) definitions locals w1 more rest of
+          (w2, tail) -> (w2, typed-values (value-llvms (w1.context) (term-types cargs)) cvals <> tail))
+      None -> (case hooks.hook-expr definitions locals w arg of
+        (w1, word) ->
+          let (one, ptr) = fresh w1 "%ptr" in
+          (case owned-payload fields ptr 0 (insn5 one "  " ptr " = inttoptr i64 " word " to ptr") of
+            (loaded, physical) -> case (flatten-unpacked-terms hooks) definitions locals (count-op False ty word loaded) more rest of
+              (ready, tail) -> (ready, physical <> tail))))
+  other -> (refuse w (Span 0 0 1 1) "logical constructor arity disagrees with unpack layout", [])
+allocate-constructor-fields: CoreData -> Writer -> Nat -> List UType -> List String -> (Writer, String)
+allocate-constructor-fields d w descriptor tys values = case core-data-layout d of
+  UnpackedRecord slots -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
+  TransparentData label bytes align | bytes < 8 -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
+  other -> allocate-typed-fields w descriptor tys values
+allocate-constructor: CoreData -> Writer -> Nat -> List (String, String) -> (Writer, String)
+allocate-constructor d w descriptor values = case core-data-layout d of
+  UnpackedRecord slots -> (case flatten-values slots values w of (ready, physical) -> allocate-typed ready descriptor physical)
+  TransparentData label bytes align | bytes < 8 -> (case values of
+    [(_, value)] -> let (one, ptr) = fresh w "%ptr" in
+      let allocated = shaped-allocation one ptr (nat-to-string bytes) 1 descriptor in
+      let filled = (if bytes == 0 then allocated else
+        let ty = "i" <> nat-to-string (8 * bytes) in
+        let (two, bits) = fresh allocated "%v" in
+        insn-parts (insn6 two "  " bits " = trunc i64 " value " to " ty) ["  store ", ty, " ", bits, ", ptr ", ptr, ", align ", nat-to-string align]) in
+      let (done, result) = fresh filled "%v" in
+      (insn5 done "  " result " = ptrtoint ptr " ptr " to i64", result)
+    other -> unsupported w (Span 0 0 1 1) "transparent constructor lacks its checked field")
+  other -> allocate-typed w descriptor values
+-- The source constructor consumes every argument. A flattened product
+-- transfers one owned reference per slot before releasing its old block.
+flatten-values: List RecordSlot -> List (String, String) -> Writer -> (Writer, List (String, String))
+flatten-values slots values w = case (slots, values) of
+  ([], []) -> (w, [])
+  ((OrdinarySlot label ty) : more, value : rest) -> (case flatten-values more rest w of
+    (ready, tail) -> (ready, value : tail))
+  ((ProductSlot label ty ctor args fields) : more, (llvm, word) : rest) ->
+    let (one, ptr) = fresh w "%ptr" in
+    (case owned-payload fields ptr 0 (insn5 one "  " ptr " = inttoptr i64 " word " to ptr") of
+      (loaded, physical) -> case flatten-values more rest (count-op False ty word loaded) of
+        (ready, tail) -> (ready, physical <> tail))
+  other -> (refuse w (Span 0 0 1 1) "logical constructor arity disagrees with unpack layout", [])
+owned-payload: List UType -> String -> Nat -> Writer -> (Writer, List (String, String))
+owned-payload fields pointer index w = case fields of
+  [] -> (w, [])
+  ty : rest -> case read-slot ty pointer index w of
+    (loaded, llvm, value, next) -> case owned-payload rest pointer next (count-op True ty value loaded) of
+      (ready, more) -> (ready, (llvm, value) : more)
+foreign-worker: ForeignPlan -> Writer -> Writer
+foreign-worker plan w = let result = foreign-llvm-type ((plan.boundary).result) in
+  let arguments = foreign-parameter-types ((plan.boundary).parameters)
+      symbol = (plan.boundary).symbol
+      arch = program-arch (writer-program w)
+  in case foreign-inline plan of
+    None ->
+      let res = (plan.boundary).result
+          res-sret = res.class == "aggregate" && res.width > 16
+          sret-prefix = if res-sret then [cat ["ptr sret([", nat-to-string (res.width), " x i8]) align ", nat-to-string (res.align)]] else []
+          c-params = sret-prefix <> foreign-c-parameter-types-for arch ((plan.boundary).parameters)
+      in global-parts w ["declare ", foreign-c-result res, " ", llvm-object-symbol symbol, "(", join c-params, ")"]
+    Some (InlinePrimitive owner family selected llvm assembly variants req-isa) ->
+      let base-feats = if req-isa == 0 then "" else isa-llvm-features arch req-isa in
+      let defined = case llvm of
+            None -> w
+            Some (PrimitiveFragment fragment symbols indices contracts) ->
+              primitive-worker-isa (cat [owner, ".llvm"]) result arguments fragment indices "alwaysinline" base-feats (primitive-uses contracts (primitive-intrinsics symbols w)) in
+      let with-variants =
+            if program-wasm (writer-program defined) then defined
+            else emit-prim-runtime-variants owner result arguments variants (emit-prim-runtime-dispatcher owner result arguments variants defined) in
+      case assembly of
+        None -> with-variants
+        Some (PrimitiveFragment template symbols indices contracts) ->
+          let constraints = string-concat-all ["=", primitive-register result, primitive-registers arguments] in
+          let body = cat ["  call void @llvm.sideeffect()\n  %asmresult = call ", result, " asm sideeffect \"",
+            llvm-data-bytes template, "\", \"", constraints, "\"(", join (primitive-arguments arguments 0), ")\n  ret ", result, " %asmresult"] in
+          primitive-worker-isa (cat [owner, ".asm"]) result arguments body indices "alwaysinline" base-feats (primitive-uses contracts (request-demand (PrimitiveIntrinsicDemand "@llvm.sideeffect") with-variants))
+emit-prim-runtime-variants: String -> String -> List String -> List RuntimePrimVariant -> Writer -> Writer
+emit-prim-runtime-variants owner result arguments variants w = case variants of
+  [] -> w
+  (RuntimePrimVariant mask feats (PrimitiveFragment fragment symbols indices contracts)) : rest ->
+    let w0 = primitive-uses contracts (primitive-intrinsics symbols w)
+        suffix = nat-to-string mask
+        w1 = primitive-worker-isa (cat [owner, ".llvm_isa_", suffix]) result arguments fragment indices "noinline" feats w0
+        w2 = primitive-worker-isa (cat [owner, ".hw_", suffix, ".llvm"]) result arguments fragment indices "alwaysinline" feats w1
+    in emit-prim-runtime-variants owner result arguments rest w2
+primitive-intrinsics: List String -> Writer -> Writer
+primitive-intrinsics symbols w = case symbols of
+  [] -> w
+  symbol : rest -> primitive-intrinsics rest (request-demand (PrimitiveIntrinsicDemand symbol) w)
+primitive-uses: List PrimUseContract -> Writer -> Writer
+primitive-uses contracts w = case contracts of
+  [] -> w
+  c : rest ->
+    let sym = c.use-symbol in
+    let next = if prelude-declared-use sym then w
+          else let decl = cat ["declare ", foreign-llvm-type (c.use-result), " ", llvm-object-symbol sym, "(", join (foreign-parameter-types (c.use-params)), ")"] in
+            request-demand (PrimitiveUseDemand sym decl) w in
+    primitive-uses rest next
+primitive-intrinsic-worker: String -> Writer -> Writer
+primitive-intrinsic-worker symbol w =
+  if prelude-declared-intrinsic symbol then w
+  else if symbol == "@llvm.memset.p0.i64" then request-demand MemsetDemand w
+  else if symbol == "@llvm.memmove.p0.p0.i64" then global w "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg)"
+  else if symbol == "@llvm.sideeffect" then global w "declare void @llvm.sideeffect()"
+  else if symbol == "@llvm.vector.reduce.add.v16i32" then global w "declare i32 @llvm.vector.reduce.add.v16i32(<16 x i32>)"
+  else if symbol == "@llvm.aarch64.crypto.aese" then global w "declare <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8>, <16 x i8>)"
+  else if symbol == "@llvm.aarch64.crypto.aesmc" then global w "declare <16 x i8> @llvm.aarch64.crypto.aesmc(<16 x i8>)"
+  else if symbol == "@llvm.vscale.i64" then global w "declare i64 @llvm.vscale.i64()"
+  else if symbol == "@llvm.get.active.lane.mask.nxv16i1.i64" then global w "declare <vscale x 16 x i1> @llvm.get.active.lane.mask.nxv16i1.i64(i64, i64)"
+  else if symbol == "@llvm.masked.load.nxv16i8.p0" then global w "declare <vscale x 16 x i8> @llvm.masked.load.nxv16i8.p0(ptr, i32 immarg, <vscale x 16 x i1>, <vscale x 16 x i8>)"
+  else if symbol == "@llvm.masked.store.nxv16i8.p0" then global w "declare void @llvm.masked.store.nxv16i8.p0(<vscale x 16 x i8>, ptr, i32 immarg, <vscale x 16 x i1>)"
+  else (case reverse (string-split-on "." symbol) of
+    ty : rest ->
+      if starts-with-dot-range "@llvm.sadd.sat." "@llvm.sadd.sat/" symbol || starts-with-dot-range "@llvm.uadd.sat." "@llvm.uadd.sat/" symbol
+          || starts-with-dot-range "@llvm.ssub.sat." "@llvm.ssub.sat/" symbol || starts-with-dot-range "@llvm.usub.sat." "@llvm.usub.sat/" symbol then
+        global-parts w ["declare ", ty, " ", symbol, "(", ty, ", ", ty, ")"]
+      else global-parts w ["declare { ", ty, ", i1 } ", symbol, "(", ty, ", ", ty, ")"]
+    [] -> refuse w (Span 0 0 1 1) "inline intrinsic is missing its checked result width")
+scalar-intrinsic-worker: Writer -> ScalarOperation -> (Writer, String)
+scalar-intrinsic-worker w operation = case primitive-layout (scalar-intrinsic-scheme operation) of
+  Err error -> unsupported w (Span 0 0 1 1) (string-concat "checked scalar ABI is not representable: " error)
+  Ok (arguments, result) -> case scalar-worker-operands w arguments 0 of
+    (ready, values) -> scalar-worker-operation ready operation arguments result values
+-- | Normalize each already evaluated machine word exactly once at its declared integer width.
+scalar-worker-operation: Writer -> ScalarOperation -> List ForeignParameter -> ForeignParameter -> List String -> (Writer, String)
+scalar-worker-operation w operation arguments result values =
+  let code = operation.operation-code in
+  case (arguments, values) of
+    ([source], [value]) -> let ty = foreign-llvm-type source in
+      if code == "convert" || code == "widen" then scalar-worker-convert w source result value
+      else if code == "not" then
+        (let (ready, computed) = fresh w "%scalar" in
+         foreign-result-word (insn-parts ready ["  ", computed, " = xor ", ty, " ", value, ", -1"]) result computed)
+      else if code == "neg" then
+        (let (ready, computed) = fresh w "%scalar" in
+         foreign-result-word (insn6 ready "  " computed " = sub " ty " 0, " value) result computed)
+      else if code == "bswap" then
+        if source.width == 1 then foreign-result-word w result value
+        else (let (ready, computed) = fresh w "%scalar" in
+          foreign-result-word (insn-parts ready ["  ", computed, " = call ", ty, " @llvm.bswap.", ty, "(", ty, " ", value, ")"]) result computed)
+      else if code == "bitrev" then
+        (let (ready, computed) = fresh w "%scalar" in
+         foreign-result-word (insn-parts ready ["  ", computed, " = call ", ty, " @llvm.bitreverse.", ty, "(", ty, " ", value, ")"]) result computed)
+      else if code == "ctpop" then
+        (let (ready, computed) = fresh w "%scalar" in
+         let called = insn-parts ready ["  ", computed, " = call ", ty, " @llvm.ctpop.", ty, "(", ty, " ", value, ")"] in
+         scalar-worker-to-u32 called source computed)
+      else if code == "ctlz" || code == "cttz" then
+        (let (ready, computed) = fresh w "%scalar" in
+         let called = insn-parts ready ["  ", computed, " = call ", ty, " @llvm.", code, ".", ty, "(", ty, " ", value, ", i1 false)"] in
+         scalar-worker-to-u32 called source computed)
+      else unsupported w (Span 0 0 1 1) "unary scalar operation is outside its checked subset"
+    ([first, second], [left, right]) ->
+      if operation.operation-result.shape-name == "Bool" then
+        compare-typed w (foreign-llvm-type first) (scalar-comparison-predicate code (first.signed)) left right
+      else if code == "shl" || code == "shr" then scalar-worker-shift w code first second result left right
+      else if code == "rotl" || code == "rotr" then scalar-worker-rotate w code first second result left right
+      else if code == "udiv" || code == "urem" then
+        (let ty = foreign-llvm-type first in
+         let (w1, z) = fresh w "%scalar" in let (w2, safe) = fresh w1 "%scalar" in
+         let (w3, q) = fresh w2 "%scalar" in let (w4, out) = fresh w3 "%scalar" in
+         let body = (insn-parts (insn-parts (insn-parts (insn-parts w4 ["  ", z, " = icmp eq ", ty, " ", right, ", 0"]) ["  ", safe, " = select i1 ", z, ", ", ty, " 1, ", ty, " ", right]) ["  ", q, " = ", code, " ", ty, " ", left, ", ", safe]) ["  ", out, " = select i1 ", z, ", ", ty, " 0, ", ty, " ", q]) in
+         foreign-result-word body result out)
+      else if code == "add" || code == "sub" || code == "mul" || code == "and" || code == "or" || code == "xor" then
+        (let (ready, computed) = fresh w "%scalar" in
+         foreign-result-word (insn-parts ready ["  ", computed, " = ", code, " ", foreign-llvm-type first, " ", left, ", ", right]) result computed)
+      else unsupported w (Span 0 0 1 1) "binary scalar operation is outside its checked subset"
+    other -> unsupported w (Span 0 0 1 1) "scalar argument vector differs from its checked operation"
+-- | Zero-extend or truncate a bit-count result into a canonical U32 word.
+scalar-worker-rotate: Writer -> String -> ForeignParameter -> ForeignParameter -> ForeignParameter -> String -> String -> (Writer, String)
+scalar-worker-rotate w code source count result value amount =
+  let ty = foreign-llvm-type source
+      intr = if code == "rotl" then "fshl" else "fshr"
+  in case foreign-result-word w count amount of
+    (ready, word) -> case foreign-marshal-one ready source word of
+      (narrowed, sh) -> let (done, computed) = fresh narrowed "%scalar" in
+        foreign-result-word (insn-parts done ["  ", computed, " = call ", ty, " @llvm.", intr, ".", ty, "(", ty, " ", value, ", ", ty, " ", value, ", ", ty, " ", sh, ")"]) result computed
+-- | Keep equality neutral and choose the declared signed ordering for relational comparisons.
+scalar-worker-convert: Writer -> ForeignParameter -> ForeignParameter -> String -> (Writer, String)
+scalar-worker-convert w source destination value =
+  if source.width == destination.width then foreign-result-word w destination value
+  else let operation = (if destination.width < source.width then "trunc" else if source.signed then "sext" else "zext") in
+    let (ready, converted) = fresh w "%scalar" in
+    foreign-result-word (line ready (cat ["  ", converted, " = ", operation, " ", foreign-llvm-type source,
+      " ", value, " to ", foreign-llvm-type destination])) destination converted
+-- | Mask the canonical U32 shift count before any LLVM shift can observe an oversized operand.
+view-proxy-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
+view-proxy-primitive hooks definitions locals w sp ty op args = case args of
+  CArgument _ carrier (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-new-obj" || op == "view-proxy-new-raw" ->
+    case hooks.hook-expr definitions locals w carrier of
+      (w1, carrier-w) ->
+        let w2 = demand-worker step-name [] w1 in
+        let (w3, step-w) = fresh w2 "%vpstep" in
+        let w4 = insn-parts w3 ["  ", step-w, " = ptrtoint ptr ", symbol step-name, " to i64"]
+            desc = if op == "view-proxy-new-obj" then 1022 else 766
+        in allocate w4 desc [carrier-w, "0", step-w]
+  CArgument _ scrut (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-is" ->
+    case hooks.hook-expr definitions locals w scrut of
+      (w1, sv) ->
+        let w2 = demand-worker step-name [] w1 in
+        let (w3, nz) = fresh w2 "%vpnz" in
+        let (w4, low) = fresh w3 "%vplo" in
+        let (w5, even) = fresh w4 "%vpev" in
+        let (w6, isblk) = fresh w5 "%vpblk" in
+        let (w7, lptr) = fresh w6 "vpisp" in
+        let (w8, ltag) = fresh w7 "vpist" in
+        let (w9, lfalse) = fresh w8 "vpisf" in
+        let (w10, ljoin) = fresh w9 "vpisj" in
+        let (w11, sp-reg) = fresh w10 "%vpsp" in
+        let (w12, hp) = fresh w11 "%vphp" in
+        let (w13, hdr) = fresh w12 "%vph" in
+        let (w14, sh) = fresh w13 "%vps" in
+        let (w15, tag) = fresh w14 "%vpt" in
+        let (w16, isvp) = fresh w15 "%vpq" in
+        let (w17, sptr) = fresh w16 "%vpsf" in
+        let (w18, sraw) = fresh w17 "%vpsr" in
+        let (w19, exp) = fresh w18 "%vpse" in
+        let (w20, matched) = fresh w19 "%vpm" in
+        let (w21, res64) = fresh w20 "%vpr" in
+        let (w22, out) = fresh w21 "%vpout" in
+        let b1 = insn-parts (insn6 (insn5 (insn5 (insn5 w22
+                   "  " nz " = icmp ne i64 " sv ", 0")
+                   "  " low " = and i64 " sv ", 1")
+                   "  " even " = icmp eq i64 " low ", 0")
+                   "  " isblk " = and i1 " nz ", " even)
+                   ["  br i1 ", isblk, ", label %", lptr, ", label %", lfalse] in
+        let b2 = insn-parts (insn5 (insn5 (insn5 (insn5 (insn5 (line-label b1 lptr)
+                   "  " sp-reg " = inttoptr i64 " sv " to ptr")
+                   "  " hp " = getelementptr inbounds i8, ptr " sp-reg ", i64 -8")
+                   "  " hdr " = load atomic i64, ptr " hp " monotonic, align 8, !tbaa !10")
+                   "  " sh " = lshr i64 " hdr ", 40")
+                   "  " tag " = and i64 " sh ", 255")
+                   ["  ", isvp, " = icmp eq i64 ", tag, ", 254\n  br i1 ", isvp, ", label %", ltag, ", label %", lfalse] in
+        let b3 = insn-parts (line-label b2 ltag)
+                   [ "  ", sptr, " = getelementptr inbounds i8, ptr ", sp-reg, ", i64 16\n"
+                   , "  ", sraw, " = load i64, ptr ", sptr, ", align 8\n"
+                   , "  ", exp, " = ptrtoint ptr ", symbol step-name, " to i64\n"
+                   , "  ", matched, " = icmp eq i64 ", sraw, ", ", exp, "\n"
+                   , "  ", res64, " = zext i1 ", matched, " to i64\n"
+                   , "  br label %", ljoin
+                   ] in
+        let b4 = insn2 (line-label b3 lfalse) "  br label %" ljoin in
+        let b5 = insn-parts (line-label b4 ljoin)
+                   ["  ", out, " = phi i64 [ 0, %", lfalse, " ], [ ", res64, ", %", ltag, " ]"] in
+        (count-op False (core-type scrut) sv b5, out)
+  CArgument _ proxy (CArgumentsEnd _) | op == "view-proxy-carrier-obj" || op == "view-proxy-carrier-raw" ->
+    case hooks.hook-expr definitions locals w proxy of
+      (w1, sv) ->
+        let (w2, sp-reg) = fresh w1 "%vpcp" in
+        let (w3, c) = fresh w2 "%vpc" in
+        let w4 = insn5 (insn5 w3 "  " sp-reg " = inttoptr i64 " sv " to ptr") "  " c " = load i64, ptr " sp-reg ", align 8"
+            w5 = if op == "view-proxy-carrier-obj" then count-op True ty c w4 else w4
+        in (count-op False (core-type proxy) sv w5, c)
+  other -> unsupported w sp "malformed view-proxy primitive"
+closure-is-impl: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> String -> Option String -> (Writer, String)
+closure-is-impl hooks definitions locals w sp clo fn-name env-opt =
+  case worker-definition fn-name w of
+    Some d -> case definition-context d [] w of
+      Some context ->
+        let all-types = pattern-types (definition-parameters d) in
+        let target-name = specialized-name (d.name) [] in
+        let def-ret-class = (case d.clauses of
+          (CoreClause _ pats body) : _ -> (case proof-stage-arities pats 0 of
+            [_] -> (case word-class context (core-type body) of Some c -> c; None -> 0)
+            other -> 0)
+          [] -> 0) in
+        (case class-vector context all-types of
+          Some param-classes ->
+            let w1 = request-demand (StubDemand target-name param-classes def-ret-class) (demand-worker (d.name) [] w) in
+            (case (borrowed-operand hooks) definitions locals w1 clo of
+              (w2, clo-word, clo-drop) ->
+                let (w3, ptr-reg) = fresh w2 "%clop" in
+                let w4 = insn5 w3 "  " ptr-reg " = inttoptr i64 " clo-word " to ptr" in
+                (case load-word w4 ptr-reg "0" of
+                  (w5, code-word) ->
+                    let (w6, want-word) = fresh w5 "%clow" in
+                    let w7 = insn5 w6 "  " want-word " = ptrtoint ptr " (symbol (cat [target-name, ".app"])) " to i64" in
+                    let (w8, eq-code) = fresh w7 "%cloeq" in
+                    let w9 = insn6 w8 "  " eq-code " = icmp eq i64 " code-word ", " want-word in
+                    (case env-opt of
+                      None ->
+                        let (w10, res) = fresh w9 "%clor" in
+                        let w11 = insn5 w10 "  " res " = zext i1 " eq-code " to i64" in
+                        (drop-if clo-drop (core-type clo) clo-word w11, res)
+                      Some env-text ->
+                        (case load-word w9 ptr-reg "2" of
+                          (w10, nf-word) ->
+                            let (w11, eq-nf) = fresh w10 "%clonf" in
+                            let w12 = insn6 w11 "  " eq-nf " = icmp eq i64 " nf-word ", " env-text in
+                            let (w13, both) = fresh w12 "%clob" in
+                            let w14 = insn6 w13 "  " both " = and i1 " eq-code ", " eq-nf in
+                            let (w15, res) = fresh w14 "%clor" in
+                            let w16 = insn5 w15 "  " res " = zext i1 " both " to i64" in
+                            (drop-if clo-drop (core-type clo) clo-word w16, res)))))
+          None -> unsupported w sp "closure-is target needs known closure parameter classes")
+      None -> unsupported w sp "closure-is target has no monomorphic context"
+    None -> case (writer-program w).object of
+      Some provider -> (case object-unit fn-name provider of
+        Some unit ->
+          let w1 = request-demand (ExternalDemand unit) w in
+          (case (borrowed-operand hooks) definitions locals w1 clo of
+            (w2, clo-word, clo-drop) ->
+              let (w3, ptr-reg) = fresh w2 "%clop" in
+              let w4 = insn5 w3 "  " ptr-reg " = inttoptr i64 " clo-word " to ptr" in
+              (case load-word w4 ptr-reg "0" of
+                (w5, code-word) ->
+                  let (w6, ext-clo) = call w5 (llvm-object-symbol (unit.closure)) [] in
+                  let (w7, ext-ptr) = fresh w6 "%cloep" in
+                  let w8 = insn5 w7 "  " ext-ptr " = inttoptr i64 " ext-clo " to ptr" in
+                  (case load-word w8 ext-ptr "0" of
+                    (w9, want-word) ->
+                      let (w10, eq-code) = fresh w9 "%cloeq" in
+                      let w11 = insn6 w10 "  " eq-code " = icmp eq i64 " code-word ", " want-word in
+                      (case env-opt of
+                        None ->
+                          let (w12, res) = fresh w11 "%clor" in
+                          let w13 = insn5 w12 "  " res " = zext i1 " eq-code " to i64" in
+                          (drop-if clo-drop (core-type clo) clo-word w13, res)
+                        Some env-text ->
+                          (case load-word w11 ptr-reg "2" of
+                            (w12, nf-word) ->
+                              let (w13, eq-nf) = fresh w12 "%clonf" in
+                              let w14 = insn6 w13 "  " eq-nf " = icmp eq i64 " nf-word ", " env-text in
+                              let (w15, both) = fresh w14 "%clob" in
+                              let w16 = insn6 w15 "  " both " = and i1 " eq-code ", " eq-nf in
+                              let (w17, res) = fresh w16 "%clor" in
+                              let w18 = insn5 w17 "  " res " = zext i1 " both " to i64" in
+                              (drop-if clo-drop (core-type clo) clo-word w18, res))))))
+        None -> unsupported w sp "closure-is target definition not found")
+      None -> unsupported w sp "closure-is target definition not found"
+closure-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
+closure-primitive hooks definitions locals w sp ty op args = case args of
+  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgument _ (CInt _ _ env-text) (CArgumentsEnd _))) | op == "#closure-is" ->
+    (closure-is-impl hooks) definitions locals w sp clo fn-name (Some env-text)
+  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgumentsEnd _)) | op == "#closure-is-fn" ->
+    (closure-is-impl hooks) definitions locals w sp clo fn-name None
+  CArgument _ clo (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _)) | op == "#closure-env" ->
+    if wide-type (w.context) ty then unsupported w sp wide-refusal
+    else if is-value-type (w.context) ty then unsupported w sp val-refusal
+    else case (borrowed-operand hooks) definitions locals w clo of
+      (w1, clo-word, clo-drop) ->
+        let (w2, ptr-reg) = fresh w1 "%clop" in
+        let w3 = insn5 w2 "  " ptr-reg " = inttoptr i64 " clo-word " to ptr" in
+        (case load-word w3 ptr-reg slot-text of
+          (w4, field-word) ->
+            let w5 = count-op True ty field-word w4 in
+            (drop-if clo-drop (core-type clo) clo-word w5, field-word))
+  other -> unsupported w sp "malformed closure primitive"
+primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
+
+primitive hooks definitions locals w sp ty op args =
+  if string-starts-with "val-" op then (value-primitive hooks) definitions locals w sp ty op args
+  else if string-starts-with "view-proxy-" op then (view-proxy-primitive hooks) definitions locals w sp ty op args
+  else if op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" then (closure-primitive hooks) definitions locals w sp ty op args
+  else case args of
+  CArgumentsEnd at | (op == "#unhandled-operation") -> let (ready, dead) = fresh w "afterfault" in
+    (line (line (line ready "  call void @cinch_blackhole()") "  unreachable") (dead <> ":"), "poison")
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.ordered") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> ordered-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.ascii") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> ascii-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.not-nan") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> float-pred-word ready sp (core-type input) False value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.finite") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> float-pred-word ready sp (core-type input) True value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.float-nonzero") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> float-nonzero-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.float-positive") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> float-positive-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.float-nonneg") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> float-nonneg-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) | (op == "#kernel.length") -> (case hooks.hook-expr definitions locals w input of
+    (ready, value) -> length-word ready sp (core-type input) value)
+  CArgument at input (CArgumentsEnd end) -> if op == "copy-out" then (copy-out-word hooks) definitions locals w ty input
+    else if op == "mut-reborrow-ref" then (if value-llvm (w.context) ty == "ptr" then (eval-place-ptr hooks) definitions locals w input else (copy-out-word hooks) definitions locals w ty input)
+    else if op == "auto-borrow-ref" then (if value-llvm (w.context) ty == "ptr" then (eval-place-ptr hooks) definitions locals w (CPrimitive sp ty op args) else hooks.hook-expr definitions locals w input)
+    else if op == "auto-borrow-mut" then (if value-llvm (w.context) ty == "ptr" then (eval-place-ptr hooks) definitions locals w (CPrimitive sp ty op args) else case borrowed-local-word locals input of Some bw -> emit-stack-borrow-mut w bw; None -> case hooks.hook-expr definitions locals w input of (w1, vw) -> emit-stack-borrow-mut w1 vw)
+    else if op == "auto-borrow-mut-esc" then (if value-llvm (w.context) ty == "ptr" then (eval-place-ptr hooks) definitions locals w (CPrimitive sp ty op args) else case borrowed-local-word locals input of Some bw -> allocate-typed w (shape-description 1 0 [0]) [("i64", bw)]; None -> case hooks.hook-expr definitions locals w input of (w1, vw) -> allocate-typed w1 (shape-description 1 0 [0]) [("i64", vw)])
+    else if op == "memo-demand" then (memo-demand hooks) definitions locals w sp ty input
+    else if op == "borrow" || op == "thunk-delay" then hooks.hook-expr definitions locals w input
+    else if op == "thunk-force" then (case hooks.hook-expr definitions locals w input of
+      (ready, closure-word) -> apply-one ready closure-word "0")
+    else if wide-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp wide-refusal
+    else if wide-type (w.context) ty && (op == "thunk-force" || op == "memo-demand") then unsupported w sp wide-refusal
+    else if is-value-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp val-refusal
+    else if is-value-type (w.context) ty && (op == "thunk-force" || op == "memo-demand") then unsupported w sp val-refusal
+    else if op == "mut-borrow" then (case hooks.hook-expr definitions locals w input of
+      (ready, value) -> let (planned, descriptor) = request-layout sp [input] ready in allocate planned descriptor [value])
+    else if op == "negate" && named (core-type input) "Int" then
+    (case hooks.hook-expr definitions locals w input of
+      (ready, value) -> case call ready "@cinch_int_neg" [value] of (done, result) -> (count-op False (core-type input) value done, result))
+    else if op == "par-workers" then (par-workers hooks) definitions locals w sp input
+    else unsupported w sp "unary primitive needs runtime lowering"
+  CArgument at first (CArgument bt second (CArgumentsEnd end)) ->
+    if op == "par-both" then (case pair-classes (w.context) ty of
+      Some classes | wide-code classes -> unsupported w sp wide-parallel-refusal
+      Some classes | val-code classes -> unsupported w sp val-refusal
+      other -> (par-both hooks) definitions locals w sp ty first second)
+    else if op == "par-tabulate" then
+      (if wide-array-element (w.context) ty then unsupported w sp wide-parallel-refusal
+       else if val-array-element (w.context) ty then unsupported w sp val-refusal
+       else (par-tabulate hooks) definitions locals w sp ty first second)
+    else if op == "par-map" then
+      (if wide-array-element (w.context) (core-type second) || wide-array-element (w.context) ty then unsupported w sp wide-parallel-refusal
+       else if val-array-element (w.context) (core-type second) || val-array-element (w.context) ty then unsupported w sp val-refusal
+       else (par-map hooks) definitions locals w sp ty first second)
+    else if op == "#handler-field" && wide-type (w.context) ty then unsupported w sp wide-refusal
+    else if op == "#handler-field" then
+      (case second of
+        CInt offset offset-type slot -> case hooks.hook-expr definitions locals w first of
+          (ready, frame) -> let (one, pointer) = fresh ready "%ptr" in
+            (case load-word (insn5 one "  " pointer " = inttoptr i64 " frame " to ptr") pointer slot of
+              (loaded, field) -> (count-op False (core-type first) frame (count-op True ty field loaded), field))
+        other -> unsupported w sp "handler field has no checked slot")
+    else if op == "memo-init" then (memo-init hooks) definitions locals w sp first second
+    else if op == "ref-set" then (write-borrow-word hooks) definitions locals w sp first second
+    else if number (core-type first) then (binary hooks) definitions locals w sp op first second
+    else if (op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "/=") && float-carrier (core-type first) then
+      (case hooks.hook-exprs definitions locals w [first, second] of
+        (ready, [a, b]) -> float-compare-word ready sp (core-type first) op a b
+        other -> unsupported w sp "malformed float comparison arguments")
+    else if (op == "<" || op == "<=" || op == ">" || op == ">=") && (raw-integer (core-type first) || wide-scalar (core-type first)) then
+      (case hooks.hook-exprs definitions locals w [first, second] of
+        (ready, [a, b]) -> compare-typed ready (if wide-scalar (core-type first) then "i128" else "i64") (machine-ordering (core-type first) op) a b
+        other -> unsupported w sp "malformed machine ordering arguments")
+    else if (op == "==" || op == "/=") && scalar (core-type first) then
+      (case hooks.hook-exprs definitions locals w [first, second] of
+        (ready, [a, b]) -> compare-word ready (if op == "==" then "eq" else "ne") a b
+        other -> unsupported w sp "malformed scalar equality arguments")
+    -- Kernel equality on a wide scalar is one `i128` comparison.
+    else if (op == "==" || op == "/=") && wide-scalar (core-type first) then
+      (case hooks.hook-exprs definitions locals w [first, second] of
+        (ready, [a, b]) -> compare-typed ready "i128" (if op == "==" then "eq" else "ne") a b
+        other -> unsupported w sp "malformed wide equality arguments")
+    else unsupported w sp "primitive carrier needs runtime lowering"
+  CArgumentsEnd end -> if op == "decision-true" then (w, "1") else if op == "decision-false" then (w, "0") else unsupported w sp "nullary primitive needs runtime lowering"
+  other -> unsupported w sp "primitive arity needs runtime lowering"
+-- Deterministic pure parallelism (design/parallel-evaluation.md sections
+-- 2 and 4.3): the units wrap the runtime's work-stealing entries of
+-- `seed/runtime/src/par.rs`, or their sequential readings on the
+-- cooperative backend (`cinch_coop_par_*`). The callback closures are
+-- borrowed (the caller drops them after the call) and the runtime
+-- duplicates one reference per invocation, marking at publication.
+-- Every class here is an immediate baked into the body, so the emission
+-- depends only on the checked program, never on a schedule.
+par-both: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+par-both hooks definitions locals w sp ty f g = case hooks.hook-exprs definitions locals w [f, g] of
+  (ready, f-word : ([g-word])) -> case pair-classes (w.context) ty of
+    None -> unsupported ready sp "parBoth result needs its checked pair representation"
+    Some classes ->
+      let (one, out) = fresh ready "%out" in
+      let (two, out-word) = fresh one "%v" in
+      let pointed = insn3 two "  " out " = alloca [2 x i64]"
+      in let addressed = insn5 pointed "  " out-word " = ptrtoint ptr " out " to i64"
+      in case call addressed (par-entry w "par_both") [f-word, g-word, out-word] of
+        (called, _) ->
+          -- The callbacks are borrowed: the caller keeps them alive across
+          -- the call and drops them afterwards (section 3.3).
+          let released = count-op False (core-type f) f-word (count-op False (core-type g) g-word called) in
+          case load-word released out "0" of
+            (first-loaded, first) -> case load-word first-loaded out "1" of
+              (second-loaded, second) -> case request-tuple-shape sp classes second-loaded of
+                (planned, descriptor) -> allocate planned descriptor [first, second]
+  (ready, other) -> unsupported ready sp "parBoth takes exactly two callbacks"
+par-tabulate: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+par-tabulate hooks definitions locals w sp ty count callback = case hooks.hook-expr definitions locals w count of
+  (counted, count-word) -> case hooks.hook-expr definitions locals counted callback of
+    (ready, closure) -> case array-element-class (w.context) ty of
+      None -> unsupported ready sp "parTabulate result needs its checked element representation"
+      Some class ->
+        case call ready "@cinch_nat_to_len" [count-word] of
+          (converted, length) -> case call converted (par-entry w "par_tabulate") [length, closure, nat-to-string class] of
+            -- The callback is borrowed and dropped after the call.
+            (called, built) -> (count-op False (core-type count) count-word (count-op False (core-type callback) closure called), built)
+-- `parMap`'s array primitive: the elaboration has already put
+-- `array-from-list` in front and `array-to-list` behind it, so the
+-- runtime never builds list cells.
+par-map: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+par-map hooks definitions locals w sp ty callback array = case hooks.hook-exprs definitions locals w [callback, array] of
+  (ready, closure : ([input])) -> case array-element-class (w.context) ty of
+    None -> unsupported ready sp "parMap result needs its checked element representation"
+    Some class -> case call ready (par-entry w "par_map_array") [closure, input, nat-to-string class] of
+      -- Both the callback and the input array are borrowed; the caller
+      -- drops them after the call, and owns the result.
+      (called, mapped) -> (count-op False (core-type callback) closure (count-op False (core-type array) input called), mapped)
+  (ready, other) -> unsupported ready sp "parMap takes a callback and one array"
+-- The participant budget: `cinch_par_set_workers(n)` and nothing else. The
+-- method answers `Unit`, so the call's result is discarded and the value is
+-- the one every `Unit` primitive produces. `n` crosses as a length.
+par-workers: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> (Writer, String)
+par-workers hooks definitions locals w sp count = case hooks.hook-expr definitions locals w count of
+  (counted, count-word) -> case call counted "@cinch_nat_to_len" [count-word] of
+    (converted, workers) -> case call converted (par-entry w "par_set_workers") [workers] of
+      (called, ignored) -> (count-op False (core-type count) count-word called, "0")
+-- The element class of an `Array a` result, as the scan code the array
+-- constructors take.
+memo-scope: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+memo-scope hooks definitions locals w term = case term of
+  CLet sp ty id name sc (CPrimitive at cell op (CArgumentsEnd end)) body ->
+    if op == "memo-alloc" then
+      (case call w "@cinch_alloc" ["24", "4"] of
+        (allocated, word) -> case (memo-scope hooks) definitions ((Local id cell word) : locals) allocated body of
+          (done, result) -> let (one, pointer) = fresh done "%ptr" in
+            let pointed = insn5 one "  " pointer " = inttoptr i64 " word " to ptr" in
+            (case load-word pointed pointer "1" of
+              (loaded, owned) -> let cleared = store-fields loaded pointer 1 ["0"] in
+                let released = count-line False owned cleared in
+                (count-op False cell word released, result)))
+    else hooks.hook-expr definitions locals w term
+  other -> hooks.hook-expr definitions locals w term
+memo-init: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
+memo-init hooks definitions locals w sp cell callback = case hooks.hook-exprs definitions locals w [cell, callback] of
+  (ready, [word, closure]) -> let (one, pointer) = fresh ready "%ptr" in
+    let pointed = insn5 one "  " pointer " = inttoptr i64 " word " to ptr" in
+    (count-op False (core-type cell) word (store-fields pointed pointer 1 [closure]), "0")
+  other -> unsupported w sp "memo initialization needs a cell and a closure"
+memo-demand: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> CoreTerm -> (Writer, String)
+memo-demand hooks definitions locals w sp result cell = case word-class (w.context) result of
+  None -> unsupported w sp "memo demand needs a checked result representation"
+  Some 3 -> unsupported w sp wide-refusal
+  Some code | is-val-class code -> unsupported w sp val-refusal
+  Some code -> case hooks.hook-expr definitions locals (request-demand MemoWorker w) cell of
+    (ready, word) -> case call ready "@cinch.typed.memo.demand" [word, if code == 0 then "0" else "1"] of
+      (loaded, value) -> (count-op False (core-type cell) word (count-op True result value loaded), value)
+store-value-fields: Writer -> String -> List ValueField -> List String -> Writer
+store-value-fields w buf fields vals = case (fields, vals) of
+  (vf : rest, v : more) -> store-value-fields (emit-store-at w buf (vf.vf-offset) (vf.vf-type) v) buf rest more
+  other -> w
+eval-place-ptr: ExprHooks -> List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
+eval-place-ptr hooks definitions locals w place = case place of
+  CLocal sp ty id name [] -> (case stack-cell-local id locals of
+    Some (declared, ptr-reg) -> (w, ptr-reg)
+    None -> case hooks.hook-expr definitions locals w place of
+      (w1, val) -> if value-llvm (w1.context) (core-type place) == "ptr" then (w1, val)
+        else let (w2, p) = fresh w1 "%ptr" in (insn5 w2 "  " p " = inttoptr i64 " val " to ptr", p))
+  CPrimitive _ _ op (CArgument _ inner (CArgumentsEnd _)) | (op == "auto-borrow-ref" || op == "auto-borrow-mut" || op == "auto-borrow-mut-esc") ->
+    (case inner of
+      CLocal _ lty id _ [] -> case stack-cell-local id locals of
+        Some (_, ptr-reg) -> (w, ptr-reg)
+        None -> case hooks.hook-expr definitions locals w inner of (w1, val) -> materialize-value-ptr w1 lty val
+      other -> case hooks.hook-expr definitions locals w inner of (w1, val) -> materialize-value-ptr w1 (core-type inner) val)
+  other -> case hooks.hook-expr definitions locals w place of
+    (w1, val) -> if value-llvm (w1.context) (core-type place) == "ptr" then (w1, val)
+      else let (w2, p) = fresh w1 "%ptr" in (insn5 w2 "  " p " = inttoptr i64 " val " to ptr", p)
+#[diverges]
+emit-fixed-fill: Writer -> String -> Nat -> Nat -> Nat -> UType -> String -> Writer
+emit-fixed-fill w buf idx count stride elem val =
+  if idx >= count then w
+  else emit-fixed-fill (emit-store-at w buf (idx * stride) elem val) buf (idx + 1) count stride elem val
+value-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
+value-primitive hooks definitions locals w sp ty op args =
+  let datas = (writer-program w).index-of.datas
+      word-bits = program-word-bits (writer-program w)
+  in if op == "val-local-scope" then
+    (case args of
+      CArgument at (CLet lt lty lid lname lsc (CPrimitive sat smty "val-stack-alloc" (CArgument iat init (CArgumentsEnd iend))) body) (CArgumentsEnd end) ->
+        (case mutable-borrow (scheme-body lsc) of
+          Some (region, carrier) -> case hooks.hook-expr definitions locals w init of
+            (w1, init-val) -> case type-value-size-align (w1.context) carrier of
+              Some (sz, al) ->
+                let alloc-sz = if sz == 0 then 1 else sz in
+                let (w2, buf) = fresh w1 "%local" in
+                let w3 = insn6 w2 "  " buf " = alloca [" (nat-to-string alloc-sz) " x i8], align " (nat-to-string al)
+                    w4 = emit-store-at w3 buf 0 carrier init-val
+                in hooks.hook-expr definitions ((Local lid (scheme-body lsc) buf) : locals) w4 body
+              None ->
+                let (w2, buf) = fresh w1 "%local" in
+                let (w3, cell) = fresh w2 "%cell" in
+                let init-ty = value-llvm (w3.context) carrier
+                    w4 = (insn-parts (insn5 (insn3 (insn3 w3 "  " buf " = alloca [2 x i64], align 8") "  store i64 0, ptr " buf ", align 8") "  " cell " = getelementptr inbounds i8, ptr " buf ", i64 8") ["  store ", init-ty, " ", init-val, ", ptr ", cell, ", align 8"])
+                in hooks.hook-expr definitions ((StackCell lid (scheme-body lsc) cell) : locals) w4 body
+          None -> unsupported w sp "val-local-scope requires a Mut carrier")
+      other -> unsupported w sp "malformed val-local-scope")
+  else if op == "val-ref-as-ptr" || op == "val-mut-as-ptr" then
+    (case args of
+      CArgument at place (CArgumentsEnd end) -> (eval-place-ptr hooks) definitions locals w place
+      other -> unsupported w sp "refAsPtr/mutAsPtr takes one place argument")
+  else if op == "val-static-addr" then
+    (case (args, base ty) of
+      (CArgument _ (CString _ _ sname) (CArgument _ (CInt _ _ tls-str) (CArgument _ (CInt _ _ align-str) (CArgumentsEnd _))), UApp (UCon "RawPtr" _) elem) ->
+        (case pod-type-layout word-bits datas elem of
+          Some (sz, nat-al) ->
+            let req-al = (case decimal-bytes (string-to-bytes align-str) 0 0 of Some n -> n; None -> 0) in
+            let eff-sz = if sz == 0 then 1 else sz
+                nat-al1 = if nat-al == 0 then 1 else nat-al
+                eff-al = if req-al > nat-al1 then req-al else nat-al1
+                tls-pfx = if tls-str == "1" && not (program-wasm (writer-program w)) then "thread_local " else ""
+                gsym = symbol ("cinch.static." <> sname)
+                gline = cat [gsym, " = internal ", tls-pfx, "global [", nat-to-string eff-sz, " x i8] zeroinitializer, align ", nat-to-string eff-al]
+            in (global w gline, gsym)
+          None -> unsupported w sp "static declaration requires a POD (non-refcounted) type")
+      other -> unsupported w sp "malformed val-static-addr")
+  else if op == "val-place-load" then
+    (case args of
+      CArgument at place (CArgument bt (CString st sty path) (CArgumentsEnd end)) ->
+        (case borrow-type-parts (base (core-type place)) of
+          Some (is-mut, region, carrier) -> (case resolve-runtime-value-path (w.context.info.index-of.value-layouts) carrier (string-split-on "." path) 0 of
+            Some (off, fty) -> case (eval-place-ptr hooks) definitions locals w place of
+              (w1, base-ptr) -> emit-load-at w1 base-ptr off fty
+            None -> unsupported w sp ("unknown value field path: " <> path))
+          None -> unsupported w sp "val-place-load requires a borrowed place")
+      other -> unsupported w sp "malformed val-place-load")
+  else if op == "val-place-store" then
+    (case args of
+      CArgument at place (CArgument bt (CString st sty path) (CArgument ct val-term (CArgumentsEnd end))) ->
+        (case mutable-borrow (base (core-type place)) of
+          Some (region, carrier) -> (case resolve-runtime-value-path (w.context.info.index-of.value-layouts) carrier (string-split-on "." path) 0 of
+            Some (off, fty) -> case (eval-place-ptr hooks) definitions locals w place of
+              (w1, base-ptr) -> case hooks.hook-expr definitions locals w1 val-term of
+                (w2, val-reg) -> (emit-store-at w2 base-ptr off fty val-reg, "0")
+            None -> unsupported w sp ("unknown value field path: " <> path))
+          None -> unsupported w sp "val-place-store requires a Mut place")
+      other -> unsupported w sp "malformed val-place-store")
+  else if op == "val-place-subborrow" then
+    (case args of
+      CArgument at place (CArgument bt (CString st sty path) (CArgumentsEnd end)) ->
+        (case borrow-type-parts (base (core-type place)) of
+          Some (is-mut, region, carrier) -> (case resolve-runtime-value-path (w.context.info.index-of.value-layouts) carrier (string-split-on "." path) 0 of
+            Some (off, fty) -> case (eval-place-ptr hooks) definitions locals w place of
+              (w1, base-ptr) ->
+                if not (is-value-type (w1.context) fty) then emit-load-at w1 base-ptr off fty
+                else case emit-gep-offset w1 base-ptr off of
+                  (w2, sub-ptr) ->
+                    if value-llvm (w2.context) ty == "ptr" then (w2, sub-ptr)
+                    else let (w3, wval) = fresh w2 "%v" in (insn5 w3 "  " wval " = ptrtoint ptr " sub-ptr " to i64", wval)
+            None -> unsupported w sp ("unknown value field path: " <> path))
+          None -> unsupported w sp "val-place-subborrow requires a borrowed place")
+      other -> unsupported w sp "malformed val-place-subborrow")
+  else if op == "val-fixed-repeat" then
+    (case (fixed-array-parts (base ty), args) of
+      (Some (count, elem), CArgument at init-term (CArgumentsEnd end)) ->
+        (case pod-type-layout word-bits datas elem of
+          Some (esz, eal) ->
+            let stride = value-align-up esz eal
+                total = count * stride
+                alloc-sz = if total == 0 then 1 else total
+            in case hooks.hook-expr definitions locals w init-term of
+              (w1, init-val) ->
+                let (w2, buf) = fresh w1 "%farr" in
+                let w3 = insn6 w2 "  " buf " = alloca [" (nat-to-string alloc-sz) " x i8], align " (nat-to-string eal)
+                    w4 = emit-fixed-fill w3 buf 0 count stride elem init-val
+                in if total > 16 || eal > 16 then (w4, buf)
+                else emit-load-at w4 buf 0 ty
+          None -> unsupported w sp "FixedArray element must be POD")
+      other -> unsupported w sp "malformed val-fixed-repeat")
+  else if op == "val-fixed-get" then
+    (case args of
+      CArgument at arr-term (CArgument bt idx-term (CArgumentsEnd end)) ->
+        let raw-ty = base (core-type arr-term) in
+        let (is-borrowed, arr-ty) = case borrowed-carrier raw-ty of Some c -> (True, c); None -> (False, raw-ty) in
+        (case fixed-array-parts arr-ty of
+          Some (count, elem) -> (case pod-type-layout word-bits datas elem of
+            Some (esz, eal) ->
+              let stride = value-align-up esz eal in
+              let (w1, base-ptr) = if is-borrowed then (eval-place-ptr hooks) definitions locals w arr-term
+                    else (case hooks.hook-expr definitions locals w arr-term of
+                      (wa, val) -> materialize-value-ptr wa arr-ty val) in
+              case hooks.hook-expr definitions locals w1 idx-term of
+                (w2, idx-val) ->
+                  let (w3, byte-off) = fresh w2 "%off" in
+                  let (w4, ep) = fresh w3 "%ep" in
+                  let w5 = (insn6 (insn6 w4 "  " byte-off " = mul i64 " idx-val ", " (nat-to-string stride)) "  " ep " = getelementptr inbounds i8, ptr " base-ptr ", i64 " byte-off) in
+                  emit-load-at w5 ep 0 elem
+            None -> unsupported w sp "FixedArray element must be POD")
+          None -> unsupported w sp "val-fixed-get requires a FixedArray")
+      other -> unsupported w sp "malformed val-fixed-get")
+  else if op == "val-fixed-set" then
+    (case args of
+      CArgument at place (CArgument bt idx-term (CArgument ct val-term (CArgumentsEnd end))) ->
+        (case mutable-borrow (base (core-type place)) of
+          Some (region, arr-ty) -> (case fixed-array-parts arr-ty of
+            Some (count, elem) -> (case pod-type-layout word-bits datas elem of
+              Some (esz, eal) ->
+                let stride = value-align-up esz eal in
+                case (eval-place-ptr hooks) definitions locals w place of
+                  (w1, base-ptr) -> case hooks.hook-expr definitions locals w1 idx-term of
+                    (w2, idx-val) -> case hooks.hook-expr definitions locals w2 val-term of
+                      (w3, val-reg) ->
+                        let (w4, byte-off) = fresh w3 "%off" in
+                        let (w5, ep) = fresh w4 "%ep" in
+                        let w6 = (insn6 (insn6 w5 "  " byte-off " = mul i64 " idx-val ", " (nat-to-string stride)) "  " ep " = getelementptr inbounds i8, ptr " base-ptr ", i64 " byte-off) in
+                        (emit-store-at w6 ep 0 elem val-reg, "0")
+              None -> unsupported w sp "FixedArray element must be POD")
+            None -> unsupported w sp "val-fixed-set requires a Mut FixedArray")
+          None -> unsupported w sp "val-fixed-set requires a Mut FixedArray")
+      other -> unsupported w sp "malformed val-fixed-set")
+  else if op == "val-fixed-ref" || op == "val-fixed-mut" then
+    (case args of
+      CArgument at place (CArgument bt idx-term (CArgumentsEnd end)) ->
+        (case borrow-type-parts (base (core-type place)) of
+          Some (is-mut, region, arr-ty) -> (case fixed-array-parts arr-ty of
+            Some (count, elem) -> (case pod-type-layout word-bits datas elem of
+              Some (esz, eal) ->
+                let stride = value-align-up esz eal in
+                case (eval-place-ptr hooks) definitions locals w place of
+                  (w1, base-ptr) -> case hooks.hook-expr definitions locals w1 idx-term of
+                    (w2, idx-val) ->
+                      let (w3, byte-off) = fresh w2 "%off" in
+                      let (w4, ep) = fresh w3 "%ep" in
+                      let w5 = (insn6 (insn6 w4 "  " byte-off " = mul i64 " idx-val ", " (nat-to-string stride)) "  " ep " = getelementptr inbounds i8, ptr " base-ptr ", i64 " byte-off) in
+                      if value-llvm (w5.context) ty == "ptr" then (w5, ep)
+                      else let (w6, wval) = fresh w5 "%v" in (insn5 w6 "  " wval " = ptrtoint ptr " ep " to i64", wval)
+              None -> unsupported w sp "FixedArray element must be POD")
+            None -> unsupported w sp "val-fixed-ref/mut requires a FixedArray borrow")
+          None -> unsupported w sp "val-fixed-ref/mut requires a borrow")
+      other -> unsupported w sp "malformed val-fixed-ref/mut")
+  else unsupported w sp ("unsupported value primitive: " <> op)
+copy-out-word: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> CoreTerm -> (Writer, String)
+copy-out-word hooks definitions locals w ty input = case input of
+  CLocal sp lty id name [] -> (case stack-cell-local id locals of
+    Some (declared, ptr-reg) ->
+      let (w1, val) = fresh w "%v" in
+      (insn-parts w1 ["  ", val, " = load ", value-llvm (w1.context) ty, ", ptr ", ptr-reg, ", align 8"], val)
+    None -> (copy-out-word-general hooks) definitions locals w ty input)
+  other -> (copy-out-word-general hooks) definitions locals w ty input
+copy-out-word-general: ExprHooks -> List CoreDefinition -> List Local -> Writer -> UType -> CoreTerm -> (Writer, String)
+copy-out-word-general hooks definitions locals w ty input = case borrow-type-parts (base (core-type input)) of
+  Some (is-mut, region, carrier) | is-value-type (w.context) carrier ->
+    (case (eval-place-ptr hooks) definitions locals w input of
+      (w1, ptr-reg) -> emit-load-at w1 ptr-reg 0 carrier)
+  other -> case mutable-borrow (core-type input) of
+    None -> hooks.hook-expr definitions locals w input
+    Some place -> if wide-type (w.context) ty then unsupported w (Span 0 0 1 1) wide-refusal else case hooks.hook-expr definitions locals w input of
+      (ready, cell) -> let (one, pointer) = fresh ready "%ptr" in
+        (case load-word (insn5 one "  " pointer " = inttoptr i64 " cell " to ptr") pointer "0" of
+          (loaded, value) -> (count-op False (core-type input) cell (count-op True ty value loaded), value))
+write-borrow-word: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
+write-borrow-word hooks definitions locals w sp cell-term input = case cell-term of
+  CLocal lsp lty id name [] -> (case stack-cell-local id locals of
+    Some (declared, ptr-reg) -> (case mutable-borrow (base declared) of
+      Some (region, carrier) -> case hooks.hook-expr definitions locals w input of
+        (ready, value) -> (insn-parts ready ["  store ", value-llvm (ready.context) carrier, " ", value, ", ptr ", ptr-reg, ", align 8"], "0")
+      None -> (write-borrow-word-general hooks) definitions locals w sp cell-term input)
+    None -> (write-borrow-word-general hooks) definitions locals w sp cell-term input)
+  other -> (write-borrow-word-general hooks) definitions locals w sp cell-term input
+write-borrow-word-general: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
+write-borrow-word-general hooks definitions locals w sp cell-term input = case mutable-borrow (core-type cell-term) of
+  None -> unsupported w sp "mutable write needs a checked cell carrier"
+  Some (region, carrier) ->
+    if is-value-type (w.context) carrier then
+      (case (eval-place-ptr hooks) definitions locals w cell-term of
+        (w1, ptr-reg) -> case hooks.hook-expr definitions locals w1 input of
+          (w2, value) -> (emit-store-at w2 ptr-reg 0 carrier value, "0"))
+    else if wide-type (w.context) carrier then unsupported w sp wide-refusal else case hooks.hook-expr definitions locals w cell-term of
+      (held, cell) -> case hooks.hook-expr definitions locals held input of
+        (ready, value) -> let (one, pointer) = fresh ready "%ptr" in
+          (case load-word (insn5 one "  " pointer " = inttoptr i64 " cell " to ptr") pointer "0" of
+            (loaded, old) -> let replaced = store-fields loaded pointer 0 [value] in
+              (count-op False (core-type cell-term) cell (count-op False carrier old replaced), "0"))
+binary: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> CoreTerm -> CoreTerm -> (Writer, String)
+binary hooks definitions locals w sp op first second = case hooks.hook-exprs definitions locals w [first, second] of
+  (ready, [a, b]) ->
+    let ty = core-type first in
+    let prefix = cat ["@cinch_", runtime-number ty, "_"] in
+    let operation = if op == "+" then Some "add" else if op == "-" then Some "sub" else if op == "*" then Some "mul" else if op == "/" then Some "div" else None in
+    let lowered = (case operation of
+          Some suffix -> call ready (cat [prefix, suffix]) [a, b]
+          None -> case comparison op of
+            Some predicate -> case call ready (cat [prefix, "cmp"]) [a, b] of (compared, order) -> compare-word compared predicate order "0"
+            None -> unsupported ready sp "numeric primitive needs runtime lowering") in
+    case lowered of (done, result) -> (count-op False ty b (count-op False ty a done), result)
+  other -> unsupported w sp "malformed numeric arguments"

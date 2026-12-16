@@ -2104,7 +2104,9 @@ impl Builder {
                                 self.compiled += 1;
                                 println!("{name}: checked and emitted in {:.1} s", b.seconds);
                             }
-                            self.schedule_objects(&name, &b);
+                            if !(self.config.skip_link && self.config.compare_modules.is_some()) {
+                                self.schedule_objects(&name, &b);
+                            }
                             self.built.insert(name.clone(), Arc::new(b));
                             completed.insert(name);
                         }
@@ -2237,28 +2239,33 @@ impl Builder {
                         .collect::<Vec<_>>(),
                 ),
             ]));
+            let skip_objects = c.skip_link && c.compare_main_ir.is_some();
             let link_key = hash(&array([
                 s(&main_front_key),
                 n(c.opt),
                 s(&c.clang_toolchain),
                 s(c.flags_key.as_deref().unwrap_or("__uncached__")),
-                array(
-                    modules
-                        .iter()
-                        .map(|name| {
-                            let b = &self.built[name];
-                            Ok(array([
-                                s(name),
-                                array(
-                                    b.objects
-                                        .iter()
-                                        .map(|p| io(sha256::file_hash(p)).map(s))
-                                        .collect::<Result<Vec<_>, String>>()?,
-                                ),
-                            ]))
-                        })
-                        .collect::<Result<Vec<_>, String>>()?,
-                ),
+                if skip_objects {
+                    array([])
+                } else {
+                    array(
+                        modules
+                            .iter()
+                            .map(|name| {
+                                let b = &self.built[name];
+                                Ok(array([
+                                    s(name),
+                                    array(
+                                        b.objects
+                                            .iter()
+                                            .map(|p| io(sha256::file_hash(p)).map(s))
+                                            .collect::<Result<Vec<_>, String>>()?,
+                                    ),
+                                ]))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?,
+                    )
+                },
             ]));
             let directory = c.out.join("modules/Main");
             io(fs::create_dir_all(&directory))?;
@@ -2272,13 +2279,18 @@ impl Builder {
                 && fs::read_to_string(&link_stamp).ok().as_deref() == Some(&link_key)
                 && (c.skip_link || output.is_file())
                 && main_ll.is_file()
-                && main_o.is_file()
-                && link_objects_path.is_file()
+                && (skip_objects || (main_o.is_file() && link_objects_path.is_file()))
                 && (!c.publish_interfaces || main_cpk.is_file())
             {
                 println!("entry: reused");
                 let main_row = if c.publish_interfaces {
-                    Some(layer("Main", &main_cpk)?.0)
+                    let bytes = io(fs::read(&main_cpk))?;
+                    let docs = PackedInterfaces::parse(&bytes)?.documents()?;
+                    let row = docs
+                        .into_iter()
+                        .find(|(m, _, _)| m == "Main")
+                        .ok_or("main.ll.cpk missing Main interface row")?;
+                    Some(row)
                 } else {
                     None
                 };
@@ -2353,82 +2365,84 @@ impl Builder {
             } else {
                 None
             };
-            let mut compile_main = vec![
-                c.clang.clone(),
-                format!("-O{}", c.opt),
-                "-Wno-override-module".into(),
-            ];
-            if sys::host_system() == "Linux" {
-                compile_main.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
-            }
-            compile_main.extend(c.clang_flags.iter().cloned());
-            compile_main.extend(["-c".into(), "main.ll".into(), "-o".into(), "main.o".into()]);
-            let (cc_code, cc_log, cc_usage) = capture_measured(&compile_main, &directory, None)?;
-            merge_usage(&mut self.clang_usage, &cc_usage);
-            self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&cc_log);
-            if cc_code != 0 {
-                return Err(format!("clang refused main.ll:\n{}", tail(&cc_log, 3000)));
-            }
-
-            let mut link_objs: Vec<PathBuf> = vec![main_o.clone()];
-            for name in &modules {
-                link_objs.extend(self.built[name].objects.iter().cloned());
-            }
-            let rel_objs: Vec<Json> = link_objs
-                .iter()
-                .map(|p| {
-                    let rel = p.strip_prefix(&c.out).unwrap_or(p);
-                    s(path_str(rel))
-                })
-                .collect();
-            write_json_atomic(
-                &link_objects_path,
-                &json::obj([
-                    ("schema", n(1)),
-                    ("target", s(&c.base.target)),
-                    ("base_object", s(path_str(&c.base.object))),
-                    ("objects", Json::Array(rel_objs)),
-                ]),
-            )?;
-            if !c.skip_link {
-                let mut argv = vec![
+            if !(c.skip_link && c.compare_main_ir.is_some()) {
+                let mut compile_main = vec![
                     c.clang.clone(),
                     format!("-O{}", c.opt),
                     "-Wno-override-module".into(),
                 ];
-                let tgt = c.target_triple.as_deref().unwrap_or(&c.base.target);
-                if tgt.contains("-apple-") || tgt.contains("-darwin") {
-                    argv.push("-Wl,-dead_strip".into());
-                } else if tgt.contains("-linux-") {
-                    argv.push("-Wl,--gc-sections".into());
+                if sys::host_system() == "Linux" {
+                    compile_main.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
                 }
-                argv.extend(c.clang_flags.iter().cloned());
-                for obj in &link_objs {
-                    argv.push(path_str(obj));
+                compile_main.extend(c.clang_flags.iter().cloned());
+                compile_main.extend(["-c".into(), "main.ll".into(), "-o".into(), "main.o".into()]);
+                let (cc_code, cc_log, cc_usage) = capture_measured(&compile_main, &directory, None)?;
+                merge_usage(&mut self.clang_usage, &cc_usage);
+                self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&cc_log);
+                if cc_code != 0 {
+                    return Err(format!("clang refused main.ll:\n{}", tail(&cc_log, 3000)));
                 }
-                argv.extend([
-                    path_str(&c.base.object),
-                    path_str(&c.base.runtime),
-                    "-o".into(),
-                    path_str(output),
-                ]);
-                if tgt.contains("-linux-") {
-                    argv.extend(["-ldl".into(), "-lpthread".into(), "-lm".into()]);
-                } else if tgt.contains("-freebsd")
-                    || tgt.contains("-openbsd")
-                    || tgt.contains("-netbsd")
-                    || tgt.contains("-dragonfly")
-                {
-                    argv.extend(["-lpthread".into(), "-lm".into()]);
-                } else if tgt.contains("-illumos") || tgt.contains("-solaris") {
-                    argv.extend(["-lsocket".into(), "-lnsl".into(), "-lpthread".into(), "-lm".into()]);
+
+                let mut link_objs: Vec<PathBuf> = vec![main_o.clone()];
+                for name in &modules {
+                    link_objs.extend(self.built[name].objects.iter().cloned());
                 }
-                argv.extend(c.link_flags.iter().cloned());
-                let (code, log, l_usage) = capture_measured(&argv, &directory, None)?;
-                merge_usage(&mut self.link_usage, &l_usage);
-                self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&log);
-                if code != 0 {
-                    return Err(format!("the link failed:\n{}", tail(&log, 3000)));
+                let rel_objs: Vec<Json> = link_objs
+                    .iter()
+                    .map(|p| {
+                        let rel = p.strip_prefix(&c.out).unwrap_or(p);
+                        s(path_str(rel))
+                    })
+                    .collect();
+                write_json_atomic(
+                    &link_objects_path,
+                    &json::obj([
+                        ("schema", n(1)),
+                        ("target", s(&c.base.target)),
+                        ("base_object", s(path_str(&c.base.object))),
+                        ("objects", Json::Array(rel_objs)),
+                    ]),
+                )?;
+                if !c.skip_link {
+                    let mut argv = vec![
+                        c.clang.clone(),
+                        format!("-O{}", c.opt),
+                        "-Wno-override-module".into(),
+                    ];
+                    let tgt = c.target_triple.as_deref().unwrap_or(&c.base.target);
+                    if tgt.contains("-apple-") || tgt.contains("-darwin") {
+                        argv.push("-Wl,-dead_strip".into());
+                    } else if tgt.contains("-linux-") {
+                        argv.push("-Wl,--gc-sections".into());
+                    }
+                    argv.extend(c.clang_flags.iter().cloned());
+                    for obj in &link_objs {
+                        argv.push(path_str(obj));
+                    }
+                    argv.extend([
+                        path_str(&c.base.object),
+                        path_str(&c.base.runtime),
+                        "-o".into(),
+                        path_str(output),
+                    ]);
+                    if tgt.contains("-linux-") {
+                        argv.extend(["-ldl".into(), "-lpthread".into(), "-lm".into()]);
+                    } else if tgt.contains("-freebsd")
+                        || tgt.contains("-openbsd")
+                        || tgt.contains("-netbsd")
+                        || tgt.contains("-dragonfly")
+                    {
+                        argv.extend(["-lpthread".into(), "-lm".into()]);
+                    } else if tgt.contains("-illumos") || tgt.contains("-solaris") {
+                        argv.extend(["-lsocket".into(), "-lnsl".into(), "-lpthread".into(), "-lm".into()]);
+                    }
+                    argv.extend(c.link_flags.iter().cloned());
+                    let (code, log, l_usage) = capture_measured(&argv, &directory, None)?;
+                    merge_usage(&mut self.link_usage, &l_usage);
+                    self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&log);
+                    if code != 0 {
+                        return Err(format!("the link failed:\n{}", tail(&log, 3000)));
+                    }
                 }
             }
             if cacheable {
@@ -2627,7 +2641,11 @@ pub fn diff_passes(a: &PassSummary, b: &PassSummary) -> Vec<String> {
     if a.main_ll_sha256 != b.main_ll_sha256 {
         diffs.push("Main (main.ll differs)".into());
     }
-    if a.executable_sha256 != b.executable_sha256 && diffs.is_empty() {
+    if !a.executable_sha256.is_empty()
+        && !b.executable_sha256.is_empty()
+        && a.executable_sha256 != b.executable_sha256
+        && diffs.is_empty()
+    {
         diffs.push("cinch (linked executable differs)".into());
     }
     diffs

@@ -261,7 +261,7 @@ pub fn main(argv: &[String]) -> Result<i32> {
                     compare_modules: Some(pass2.module_digests.clone()),
                     compare_main_ir: Some(pass2.main_ll_sha256.clone()),
                     target_triple: None,
-                    skip_link: false,
+                    skip_link: true,
                     link_flags: Vec::new(),
                 },
             )?;
@@ -281,7 +281,10 @@ pub fn main(argv: &[String]) -> Result<i32> {
                     diffs.join(", ")
                 ));
             }
-            pass3
+            // Pass 3 verified every module IR, interface, and main.ll hash
+            // matches Pass 2 byte-for-byte, so pass2's linked binary is
+            // already the exact fixed-point executable.
+            pass2
         };
 
         let out_bin = out.join("cinch");

@@ -8,9 +8,7 @@ const SKIP:&[&str]=&[".git",".jj","node_modules","target","build","dist",".astro
 pub const DEFAULT_MODULE_MAX_LOC:usize=2000;
 const SPECIAL_MODULE_MAX_LOC:&[(&str,usize)]=&[
  // Irreducible mutual-recursion cores (all other 180+ modules are strictly <= 2,000 LOC):
- ("cinch/infer/expr",2600),
  ("cinch/core/reduce",4210),
- ("cinch/runtime-ir/expr",7640),
 ];
 pub fn category_of(name:&str)->&'static str{for prefix in ["stdlib","current","native","runtime"]{if name.starts_with(&format!("{prefix}-")){return prefix;}}"other"}
 fn entries(path:&Path)->Result<Vec<std::path::PathBuf>>{let mut entries=io(fs::read_dir(path))?.map(|e|e.map(|e|e.path())).collect::<std::io::Result<Vec<_>>>().map_err(|e|e.to_string())?;entries.sort();Ok(entries)}

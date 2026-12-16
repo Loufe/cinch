@@ -1280,26 +1280,34 @@ remove-discard-word word roots = case roots of
   first : rest -> first : remove-discard-word word rest
 has-discard-word: String -> List Local -> Bool
 has-discard-word word roots = any (\root -> case root of Discard _ w -> w == word; other -> False) roots
-move-case-scrut-locals: List Local -> List Local -> CoreTerm -> CoreTerm -> (List Local, List Local)
-move-case-scrut-locals locals roots scrut alts = case locals of
+has-live-unowned-local: Nat -> List Local -> List Local -> CoreTerm -> Bool
+has-live-unowned-local skip-id locals roots alts =
+  any (\loc -> case loc of
+    Local lid _ lw -> lid /= skip-id && not (has-discard-word lw roots) && term-uses-id lid alts
+    Borrowed lid _ lw -> lid /= skip-id && not (has-discard-word lw roots) && term-uses-id lid alts
+    other -> False) locals
+move-case-scrut-locals-go: List Local -> List Local -> List Local -> List Local -> CoreTerm -> CoreTerm -> (List Local, List Local)
+move-case-scrut-locals-go all-locals all-roots locals roots scrut alts = case locals of
   [] -> ([], roots)
   (Local id ty word) : rest ->
-    if has-discard-word word roots && scrut-movable-id id scrut alts then
-      let (rest-locals, rest-roots) = move-case-scrut-locals rest (remove-discard-word word roots) scrut alts in
+    if has-discard-word word roots && scrut-movable-id id scrut alts && not (has-live-unowned-local id all-locals all-roots alts) then
+      let (rest-locals, rest-roots) = move-case-scrut-locals-go all-locals all-roots rest (remove-discard-word word roots) scrut alts in
       ((MovedLocal id ty word) : rest-locals, rest-roots)
     else
-      let (rest-locals, rest-roots) = move-case-scrut-locals rest roots scrut alts in
+      let (rest-locals, rest-roots) = move-case-scrut-locals-go all-locals all-roots rest roots scrut alts in
       ((Local id ty word) : rest-locals, rest-roots)
   (Borrowed id ty word) : rest ->
-    if has-discard-word word roots && scrut-movable-id id scrut alts then
-      let (rest-locals, rest-roots) = move-case-scrut-locals rest (remove-discard-word word roots) scrut alts in
+    if has-discard-word word roots && scrut-movable-id id scrut alts && not (has-live-unowned-local id all-locals all-roots alts) then
+      let (rest-locals, rest-roots) = move-case-scrut-locals-go all-locals all-roots rest (remove-discard-word word roots) scrut alts in
       ((MovedLocal id ty word) : rest-locals, rest-roots)
     else
-      let (rest-locals, rest-roots) = move-case-scrut-locals rest roots scrut alts in
+      let (rest-locals, rest-roots) = move-case-scrut-locals-go all-locals all-roots rest roots scrut alts in
       ((Borrowed id ty word) : rest-locals, rest-roots)
   first : rest ->
-    let (rest-locals, rest-roots) = move-case-scrut-locals rest roots scrut alts in
+    let (rest-locals, rest-roots) = move-case-scrut-locals-go all-locals all-roots rest roots scrut alts in
     (first : rest-locals, rest-roots)
+move-case-scrut-locals: List Local -> List Local -> CoreTerm -> CoreTerm -> (List Local, List Local)
+move-case-scrut-locals locals roots scrut alts = move-case-scrut-locals-go locals roots locals roots scrut alts
 
 trmc-arm-direct-step: Writer -> String -> List Nat -> Nat -> CoreTerm -> Option TrmcStep
 trmc-arm-direct-step w self classes arity term = case trmc-step-parts w self classes arity term of
