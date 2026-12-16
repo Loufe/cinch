@@ -19,7 +19,7 @@ fn typed_terms_retain_instantiation_patterns_and_polymorphic_scope() {
     let exe = common::build_executable(&dir, "Main.cinch", "core").expect("build Cinch typed-core reader");
     let mut cases = vec![
         ("evidence", "main: Int\nmain = 0\n", None),
-        ("data", "export Empty, Box, Wrap, main\ndata Empty a\ndata Box a\n  | Hide: a -> Box a\n  | Keep: Box a\ndata Wrap (f: Type -> Type) a\n  | Wrap: f a -> Wrap f a\nmain: Int\nmain = 0\n", None),
+        ("data", "export Empty, Box, Wrap (..), main\ndata Empty a\ndata Box a\n  | Hide: a -> Box a\n  | Keep: Box a\ndata Wrap (f: Type -> Type) a\n  | Wrap: f a -> Wrap f a\nmain: Int\nmain = 0\n", None),
         ("shadow", "main: Int\nmain = let x = 1 in (\\x -> x) x\n", None),
         ("as", "keep: (Int, Bool) -> (Int, Bool)\nkeep whole@(x, flag) = whole\nmain: Int\nmain = 0\n", None),
         ("rejected", "bad: (Int, Bool) -> (Int, Bool)\nbad whole@(whole, flag) = whole\nmain: Int\nmain = 0\n", Some("duplicate pattern binder")),

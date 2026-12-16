@@ -372,7 +372,7 @@ fn source_interfaces_preserve_private_nominals_and_defining_fixities() {
 /// test compared the two producers across families.
 #[test]
 fn every_interface_family_agrees_with_the_seed_for_a_cross_module_use() {
-    let dep = r#"export Box, Wrapped, Pos, Handle, Mapper
+    let dep = r#"export Box (..), Wrapped (..), Pos, Handle, Mapper
 data Box a
   | Box: a -> Box a
 data Wrapped = {

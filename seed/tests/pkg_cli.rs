@@ -141,7 +141,7 @@ const MATH: &str = r#"import cli
 import algebra/semigroup ((<>))
 import data/string (string-to-bytes)
 
-export Operands, add
+export Operands (..), add
 
 data Operands deriving (CliOptions) = {
   #[positional]
@@ -162,7 +162,7 @@ add x = do
 const DB: &str = r#"import cli
 import data/string (string-to-bytes)
 
-export Migrate, migrate
+export Migrate (..), migrate
 
 data Migrate deriving (CliOptions) = {
   #[short("n")]

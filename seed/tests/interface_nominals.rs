@@ -6,7 +6,7 @@ use cinch::interface::{Iface, ResolvedScheme};
 #[test]
 fn resolved_record_contracts_keep_defining_fields_and_erasure() {
     let dir = common::project("record_nominals", &[("Records.cinch", r#"
-export Packet, keep, secret-api
+export Packet (..), keep, secret-api
 
 data Packet = {
   count: Nat,

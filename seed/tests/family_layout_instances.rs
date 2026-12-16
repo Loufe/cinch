@@ -32,7 +32,7 @@ data Account ctx = {
   balance: Col ctx Required Int,
 }
 
-export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef, Col, Account
+export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef (..), Col, Account (..)
 "#;
 
 /// A class with an instance over `Account ctx`, in a module of its own, so
@@ -244,7 +244,7 @@ import data/string
 import effect/throw (Throw, throw, catch)
 import relation/eq ((==))
 
-export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef, Col, Account, Label, label, account-id, IdText, id-text, attempt
+export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef (..), Col, Account (..), Label, label, account-id, IdText, id-text, attempt
 
 data Nullity | Required | Optional
 data ResultCtx | ResultCtx

@@ -1532,7 +1532,7 @@ row = Row 42
 main: Int
 main = project row
 ", "\
-export Row, Field, project
+export Row (..), Field, project
 
 type family Field a: Type {
   Field Int = Int;
@@ -1830,7 +1830,7 @@ fn a_class_polymorphic_dependency_function_runs_identically_from_its_interface()
 /// the program at concrete types: field resolution needs every imported
 /// record's field names, types and order.
 const UTIL_RECORDS: &str = "\
-export Box, Crate
+export Box (..), Crate (..)
 
 data Box = {
   size: Int,

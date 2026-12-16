@@ -745,7 +745,7 @@ main = lib-val
 
 const VISIBILITY_LIB: &str = r#"import meta/compiler (local, package, world)
 
-export Describe, describe, Pub, Abs, Rec, lib-pub
+export Describe, describe, Pub, Abs, Rec (..), lib-pub
 
 signature Describe a
   describe: a -> Int

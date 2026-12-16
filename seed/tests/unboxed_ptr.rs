@@ -177,7 +177,7 @@ main =
 #[test]
 fn wasm32_target_pointer_and_usize_width() {
     let src = r#"
-export PtrPair
+export PtrPair (..)
 
 #[repr(C, value)]
 data PtrPair = {
@@ -322,7 +322,7 @@ main _ =
 #[test]
 fn repr_value_packed_and_nested_layout() {
     let src = r#"
-export PackedHdr, Outer
+export PackedHdr (..), Outer (..)
 
 #[repr(C, value, packed(2))]
 data PackedHdr = {

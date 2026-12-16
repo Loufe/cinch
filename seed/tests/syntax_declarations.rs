@@ -59,7 +59,7 @@ main = inspect (Envelope {payload = 42})
 #[test]
 fn generated_types_keep_export_and_import_ownership() {
     let source = r#"module Library
-  export Envelope, make, inspect
+  export Envelope (..), make, inspect
   generate do
     emit (quoteDecls where
       data Envelope = {
@@ -146,7 +146,7 @@ main = 42
 #[test]
 fn generated_types_support_selected_renamed_imports_and_reexports() {
     run(r#"module Library
-  export Envelope, make, inspect
+  export Envelope (..), make, inspect
   generate do
     emit (quoteDecls where
       data Envelope = {

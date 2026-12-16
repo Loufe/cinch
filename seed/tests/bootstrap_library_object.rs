@@ -380,7 +380,7 @@ fn cinch_cli_emits_a_closed_object_that_another_cinch_invocation_can_consume() {
   import data/array
   import data/tensor
   import data/columnar
-  export make, peek, column, Box, wrap, unwrap, discard-word, mixed, successor
+  export make, peek, column, Box (..), wrap, unwrap, discard-word, mixed, successor
   prim successor: U32 -> U32
     llvm {
       %next = add i32 %0, 1

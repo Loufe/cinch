@@ -30,7 +30,7 @@ fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 const PETS: &str = "\
-export Pet, Owner
+export Pet (..), Owner (..)
 
 data Pet = { name: String, legs: Int }
 

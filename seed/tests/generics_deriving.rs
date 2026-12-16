@@ -322,7 +322,7 @@ data Batch ctx = {
 }
   deriving (Eq)
 
-export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef, Col, Account, Batch
+export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef (..), Col, Account (..), Batch (..)
 "#;
     let main = r#"
 import data/option
@@ -393,7 +393,7 @@ main =
 #[test]
 fn cross_module_deriving_works_cleanly() {
     let models = r#"
-export Point, Shape, Circle, Rect
+export Point (..), Shape, Circle, Rect
 
 data Point = { coord-x: Int, coord-y: Int }
   deriving (Generic, Eq, Show)

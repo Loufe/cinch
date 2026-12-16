@@ -156,7 +156,7 @@ data Change ctx
   | Opened (Col ctx Required I32) (Col ctx Required String)
   | Closed (Col ctx Required I32)
 
-export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef, Col, Account, Change, Opened, Closed
+export Nullity, Required, Optional, ResultCtx, ExprCtx, ColRef (..), Col, Account (..), Change, Opened, Closed
 "#;
 
 /// A record or sum whose field types are type family applications over
