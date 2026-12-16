@@ -75,9 +75,9 @@ p256-private-scalar: P256PrivateKey -> P256Scalar
 p256-private-scalar k = case k of P256PrivateKey s b _ -> P256Scalar s
 
 -- | The same key carrying a table of multiples of the base point, which makes
--- every signature under it about four times cheaper to start. Worth it for a
--- key that signs many times (a server certificate's); the table is 96 KiB and
--- takes about a thousand point operations to build.
+-- every signature under it several times cheaper to start. Worth it for a
+-- key that signs many times (a server certificate's): the table is 172 KiB and
+-- takes about 2,700 point additions and as many field inversions to build.
 p256-private-key-precompute: P256PrivateKey -> P256PrivateKey
 p256-private-key-precompute k = case k of
   P256PrivateKey s b _ -> do
@@ -90,7 +90,8 @@ p256-base-mult-for: P256PrivateKey -> P256Scalar -> P256Point
 p256-base-mult-for k s = case k of
   P256PrivateKey _ _ table -> case s of
     P256Scalar v ->
-      if bytes-len table == base-table-bytes then P256Point (base-windows (sc-to-bytes v) table 0 (identity ()))
+      if bytes-len table == base-table-bytes then case v * (sc-raw-one ()) of
+        Sc k0 k1 k2 k3 -> P256Point (base-windows (join64 k0 k1) (join64 k2 k3) table 0 (identity ()))
       else P256Point (base-mult (sc-to-bytes v))
 
 -- | The public key d * G.
@@ -202,7 +203,7 @@ p256-scalar-add a b = case a of P256Scalar x -> case b of P256Scalar y -> P256Sc
 
 -- | Inverse modulo n (zero maps to zero).
 p256-scalar-inverse: P256Scalar -> P256Scalar
-p256-scalar-inverse a = case a of P256Scalar x -> P256Scalar (sc-pow x (n-minus-two ()))
+p256-scalar-inverse a = case a of P256Scalar x -> P256Scalar (sc-invert x)
 
 -- | A curve point (projective).
 data P256Point
@@ -623,6 +624,27 @@ sc-to-bytes a = case a * (sc-raw-one ()) of Sc lo-l lo-h hi-l hi-h -> pair-bytes
 sc-pow: Sc -> Sc -> Sc
 sc-pow a e = case e of Sc lo-l lo-h hi-l hi-h -> sc-pow-from a (join64 lo-l lo-h) (join64 hi-l hi-h) 255 (sc-one ())
 
+-- | a^(n - 2), the inverse of a nonzero scalar. The high half of n - 2 is
+-- thirty-two ones, thirty-two zeros and sixty-four ones, which three powers of
+-- a^(2^32 - 1) cover; the low half has no such shape and is taken bit by bit.
+sc-invert: Sc -> Sc
+sc-invert a =
+  let
+    x2 = sc-sq-times a 1 * a
+    x3 = sc-sq-times x2 1 * a
+    x6 = sc-sq-times x3 3 * x3
+    x12 = sc-sq-times x6 6 * x6
+    x15 = sc-sq-times x12 3 * x3
+    x30 = sc-sq-times x15 15 * x15
+    x32 = sc-sq-times x30 2 * x2
+    high = sc-sq-times (sc-sq-times x32 64 * x32) 32 * x32
+  in case n-minus-two () of
+    Sc lo-l lo-h _ _ -> sc-pow-from a (join64 lo-l lo-h) 0 127 high
+
+-- | a squared n times.
+sc-sq-times: Sc -> Nat -> Sc
+sc-sq-times a n = if n == 0 then a else sc-sq-times (a * a) (n - 1)
+
 -- | Exponentiation from bit i down.
 sc-pow-from: Sc -> U128 -> U128 -> Nat -> Sc -> Sc
 sc-pow-from a lo hi i acc =
@@ -799,43 +821,100 @@ windows k table i acc =
         shifted = point-double (point-double (point-double (point-double acc)))
     in windows k table (i + 1) (point-add shifted (lookup-point table nibble 0 (identity ())))
 
--- | Bytes of the base-point table: 64 windows of 16 projective points.
+-- | Bytes of the base-point table: 43 windows of 64 affine slots of 64 bytes.
 base-table-bytes: Nat
-base-table-bytes = 98304
+base-table-bytes = 176128
 
--- | Fill windows w .. 63 of the base-point table: window w holds 0 .. 15 times 16^w G.
+-- | Fill windows w .. 42 of the base-point table. Slot i of window w holds the
+-- affine coordinates of i * 64^w G; slot 0 is unused, since a zero digit adds
+-- the identity.
 fill-base-table: Bytes -> Nat -> Point -> Unit
 fill-base-table table w p =
-  if w >= 64 then ()
+  if w >= 43 then ()
   else do
-    fill-window table (w * 1536) p 0 (identity ())
-    fill-base-table table (w + 1) (point-double (point-double (point-double (point-double p))))
+    fill-window table (w * 4096) p 1 p
+    fill-base-table table (w + 1) (point-double (point-double (point-double (point-double (point-double (point-double p))))))
 
--- | Store 0P .. 15P in the sixteen slots that start at a byte offset.
+-- | Store iP .. 63P in slots i .. 63 of the window that starts at a byte offset.
 fill-window: Bytes -> Nat -> Point -> Nat -> Point -> Unit
 fill-window table base p i cur =
-  if i >= 16 then ()
+  if i >= 64 then ()
   else do
-    store-point-at table (base + i * 96) cur
+    store-affine-at table (base + i * 64) cur
     fill-window table base p (i + 1) (point-add cur p)
 
--- | k * G from the base-point table: one addition per nibble and no doublings.
--- Nibble i (0 is the most significant) selects from window 63 - i.
-base-windows: Bytes -> Bytes -> Nat -> Point -> Point
-base-windows k table i acc =
-  if i >= 64 then acc
-  else
-    let byte = at k (nat-div i 2)
-        nibble = if nat-rem i 2 == 0 then nat-div byte 16 else nat-rem byte 16
-    in base-windows k table (i + 1) (point-add acc (lookup-window table ((63 - i) * 1536) nibble 0 (identity ())))
+-- | Store the affine coordinates of a point other than the identity at a byte offset.
+store-affine-at: Bytes -> Nat -> Point -> Unit
+store-affine-at table off pt =
+  if off + 64 <= bytes-len table then case pt of
+    Point x y z ->
+      let zi = fe-invert z in
+      case x * zi of
+        Fe x0 x1 x2 x3 -> case y * zi of
+          Fe y0 y1 y2 y3 -> do
+            bytes-store-u128 table off (join64 x0 x1)
+            bytes-store-u128 table (off + 16) (join64 x2 x3)
+            bytes-store-u128 table (off + 32) (join64 y0 y1)
+            bytes-store-u128 table (off + 48) (join64 y2 y3)
+  else ()
 
--- | The entry at an index within the window at a byte offset, scanning every slot in constant time.
-lookup-window: Bytes -> Nat -> Nat -> Nat -> Point -> Point
-lookup-window table base index i acc =
-  if i >= 16 then acc
-  else
-    let q = load-point-at table (base + i * 96) in
-    lookup-window table base index (i + 1) (point-select (if i == index then 1 else 0) q acc)
+-- | k * G from the base-point table: one addition per six-bit digit and no
+-- doublings. `lo` and `hi` are the halves of k; digit w (0 is the least
+-- significant) selects from window w. Offsets are machine integers because this
+-- loop and the scan under it run once per signature.
+#[diverges]
+base-windows: U128 -> U128 -> Bytes -> I64 -> Point -> Point
+base-windows lo hi table w acc =
+  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
+  if w >= 43 then acc
+  else base-windows lo hi table (w + 1) (point-add acc (lookup-window table (w * 4096) (window-digit lo hi (w * 6))))
+
+-- | The six bits of a 256-bit value that start at a bit position.
+window-digit: U128 -> U128 -> I64 -> I64
+window-digit lo hi bit =
+  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
+  let
+    bits =
+      if bit + 6 <= 128 then lo >> wrapping-i64-to-u32 bit
+      else if bit >= 128 then hi >> wrapping-i64-to-u32 (bit - 128)
+      else (lo >> wrapping-i64-to-u32 bit) | (hi << wrapping-i64-to-u32 (128 - bit))
+  in wrapping-u64-to-i64 (low64 bits & 63)
+
+-- | The point in slot `digit` of the window at a byte offset, the identity for
+-- digit zero. Every slot is read and masked, so neither the branches taken nor
+-- the memory touched depend on the digit.
+lookup-window: Bytes -> I64 -> I64 -> Point
+lookup-window table base digit =
+  point-select (if digit == 0 then 1 else 0) (identity ()) (scan-window table base digit 1 0 0 0 0)
+
+-- | OR together the slots from i on, each masked by whether it is the wanted one.
+#[diverges]
+scan-window: Bytes -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> Point
+scan-window table base digit i x-lo x-hi y-lo y-hi =
+  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
+  if i < 64 then
+    let
+      off = base + i * 64
+      mask = equal-mask i digit
+    in
+    scan-window table base digit (i + 1)
+      (x-lo | (table-word table off & mask))
+      (x-hi | (table-word table (off + 16) & mask))
+      (y-lo | (table-word table (off + 32) & mask))
+      (y-hi | (table-word table (off + 48) & mask))
+  else Point (fe-of x-lo x-hi) (fe-of y-lo y-hi) (fe-one ())
+
+-- | Sixteen bytes of the base-point table at a byte offset (zero outside it,
+-- which a table of the right size never reaches).
+table-word: Bytes -> I64 -> U128
+table-word table off =
+  if 0 <= off && off <= 176112 && 176128 <= bytes-len-i64 table then bytes-load-u128-at table off else 0
+
+-- | All ones when two indices are equal, else zero.
+equal-mask: I64 -> I64 -> U128
+equal-mask a b =
+  with (sub = WrappingSubU128) in
+  (0: U128) - (if a == b then 1 else 0)
 
 -- | The table entry at an index, scanning every slot in constant time.
 lookup-point: Bytes -> Nat -> Nat -> Point -> Point

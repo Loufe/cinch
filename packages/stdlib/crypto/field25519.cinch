@@ -14,7 +14,7 @@ import data/bytes
 import data/machine
 import data/wide
 
-export Fe (..), fe-zero, fe-one, fe-from-u64, fe-add, fe-sub, fe-neg, fe-mul, fe-square, fe-mul-small
+export Fe (..), fe-zero, fe-one, fe-from-u64, fe-square, fe-mul-small
 export fe-invert, fe-pow22523, fe-swap, fe-select, fe-from-bytes, fe-to-bytes, fe-is-negative, fe-is-zero, fe-equal, fe-limbs
 
 -- | A field element as five limbs, each normally below 2^52.
@@ -46,44 +46,55 @@ fe-from-u64 value = Fe (value & 2251799813685247) 0 0 0 0
 fe-limbs: Fe -> (U64, U64, U64, U64, U64)
 fe-limbs a = case a of Fe a0 a1 a2 a3 a4 -> (a0, a1, a2, a3, a4)
 
--- | Propagate carries so every limb is below 2^51 plus a small excess folded through 19.
-carry: U64 -> U64 -> U64 -> U64 -> U64 -> Fe
-carry a0 a1 a2 a3 a4 =
+-- | One round of carries, every limb at once: each limb keeps its low 51 bits
+-- and takes the excess of the limb below (the top limb's excess wraps to the
+-- bottom through 19). For limbs below 2^54 the result is below 2^51 + 2^8.
+weak-carry: U64 -> U64 -> U64 -> U64 -> U64 -> Fe
+weak-carry a0 a1 a2 a3 a4 =
   with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
-  let
-    c0 = a0 >> (51: U32)
-    b1 = a1 + c0
-    c1 = b1 >> (51: U32)
-    b2 = a2 + c1
-    c2 = b2 >> (51: U32)
-    b3 = a3 + c2
-    c3 = b3 >> (51: U32)
-    b4 = a4 + c3
-    c4 = b4 >> (51: U32)
-    b0 = low51 a0 + c4 * 19
-  in
-  Fe (low51 b0) (low51 b1 + (b0 >> (51: U32))) (low51 b2) (low51 b3) (low51 b4)
+  Fe (low51 a0 + (a4 >> (51: U32)) * 19) (low51 a1 + (a0 >> (51: U32))) (low51 a2 + (a1 >> (51: U32)))
+    (low51 a3 + (a2 >> (51: U32))) (low51 a4 + (a3 >> (51: U32)))
 
 -- | The low 51 bits.
 low51: U64 -> U64
 low51 value = value & 2251799813685247
 
--- | Sum with an immediate carry.
+-- Arithmetic is the operators: `a + b`, `a - b`, `a * b` and `negate a`. The
+-- instances name their arguments because a method bound to a bare function
+-- name is called through a closure, which puts every result on the heap.
+
+-- | Sum modulo p.
+instance FeAdd: Add Fe
+  (+) a b = fe-add a b
+
+-- | Difference modulo p.
+instance FeSub: Sub Fe
+  (-) a b = fe-sub a b
+
+-- | Product modulo p.
+instance FeMul: Mul Fe
+  (*) a b = fe-mul a b
+
+-- | The additive inverse modulo p.
+instance FeNeg: Neg Fe
+  negate a = fe-neg a
+
+-- | Sum with one round of carries.
 fe-add: Fe -> Fe -> Fe
 fe-add a b =
   with (add = WrappingAddU64) in
   case a of
     Fe a0 a1 a2 a3 a4 -> case b of
-      Fe b0 b1 b2 b3 b4 -> carry (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
+      Fe b0 b1 b2 b3 b4 -> weak-carry (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
 
--- | Difference, computed as a + 4p - b so no limb underflows, with an immediate carry.
+-- | Difference, computed as a + 4p - b so no limb underflows, with one round of carries.
 fe-sub: Fe -> Fe -> Fe
 fe-sub a b =
   with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
   case a of
     Fe a0 a1 a2 a3 a4 -> case b of
       Fe b0 b1 b2 b3 b4 ->
-        carry ((a0 + 9007199254740916) - b0) ((a1 + 9007199254740988) - b1)
+        weak-carry ((a0 + 9007199254740916) - b0) ((a1 + 9007199254740988) - b1)
           ((a2 + 9007199254740988) - b2) ((a3 + 9007199254740988) - b3)
           ((a4 + 9007199254740988) - b4)
 
@@ -91,32 +102,48 @@ fe-sub a b =
 fe-neg: Fe -> Fe
 fe-neg a = fe-sub (fe-zero ()) a
 
--- | Product: five 128-bit columns, then one carry chain.
+-- | Product: five 128-bit columns, then one carry chain. Limbs of either
+-- operand may be as large as 2^54. The terms that wrap past 2^255 carry a
+-- factor of 19, applied to the limbs of b before the wide multiplies so it
+-- costs four 64-bit products instead of four 128-bit ones.
 fe-mul: Fe -> Fe -> Fe
-fe-mul a b = case a of
-  Fe a0 a1 a2 a3 a4 -> case b of
-    Fe b0 b1 b2 b3 b4 ->
-      let
-        t0 = column0 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4
-        t1 = column1 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4
-        t2 = column2 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4
-        t3 = column3 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4
-        t4 = column4 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4
-      in
-      settle t0 t1 t2 t3 t4
+fe-mul a b =
+  with (add = WrappingAddU128) in with (mul = WrappingMulU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 ->
+        let
+          c1 = b1 * 19
+          c2 = b2 * 19
+          c3 = b3 * 19
+          c4 = b4 * 19
+          t0 = wide-mul a0 b0 + wide-mul a1 c4 + wide-mul a2 c3 + wide-mul a3 c2 + wide-mul a4 c1
+          t1 = wide-mul a0 b1 + wide-mul a1 b0 + wide-mul a2 c4 + wide-mul a3 c3 + wide-mul a4 c2
+          t2 = wide-mul a0 b2 + wide-mul a1 b1 + wide-mul a2 b0 + wide-mul a3 c4 + wide-mul a4 c3
+          t3 = wide-mul a0 b3 + wide-mul a1 b2 + wide-mul a2 b1 + wide-mul a3 b0 + wide-mul a4 c4
+          t4 = wide-mul a0 b4 + wide-mul a1 b3 + wide-mul a2 b2 + wide-mul a3 b1 + wide-mul a4 b0
+        in
+        settle t0 t1 t2 t3 t4
 
--- | Square using symmetric cross-product doubling (15 wide multiplies instead of 25).
+-- | Square: 15 wide multiplies instead of 25, the doubled cross products and
+-- the factors of 19 folded into 64-bit limbs first. Limbs may be as large as 2^54.
 fe-square: Fe -> Fe
 fe-square a =
-  with (add = WrappingAddU128) in with (mul = WrappingMulU128) in
+  with (add = WrappingAddU128) in with (mul = WrappingMulU64) in
   case a of
     Fe a0 a1 a2 a3 a4 ->
       let
-        t0 = wide-mul a0 a0 + (wide-mul a1 a4 + wide-mul a2 a3) * 38
-        t1 = (wide-mul a0 a1 << (1: U32)) + ((wide-mul a2 a4 << (1: U32)) + wide-mul a3 a3) * 19
-        t2 = (wide-mul a0 a2 << (1: U32)) + wide-mul a1 a1 + wide-mul a3 a4 * 38
-        t3 = ((wide-mul a0 a3 + wide-mul a1 a2) << (1: U32)) + wide-mul a4 a4 * 19
-        t4 = ((wide-mul a0 a4 + wide-mul a1 a3) << (1: U32)) + wide-mul a2 a2
+        d0 = a0 * 2
+        d1 = a1 * 2
+        e3 = a3 * 19
+        e4 = a4 * 19
+        f3 = a3 * 38
+        f4 = a4 * 38
+        t0 = wide-mul a0 a0 + wide-mul a1 f4 + wide-mul a2 f3
+        t1 = wide-mul d0 a1 + wide-mul a2 f4 + wide-mul a3 e3
+        t2 = wide-mul d0 a2 + wide-mul a1 a1 + wide-mul a3 f4
+        t3 = wide-mul d0 a3 + wide-mul d1 a2 + wide-mul a4 e4
+        t4 = wide-mul d0 a4 + wide-mul d1 a3 + wide-mul a2 a2
       in
       settle t0 t1 t2 t3 t4
 
@@ -147,56 +174,6 @@ low-limb value = low51 (wrapping-u128-to-u64 value)
 high-limb: U128 -> U64
 high-limb value = wrapping-u128-to-u64 (value >> (51: U32))
 
--- | Column 0: a0 b0 + 19 (a1 b4 + a2 b3 + a3 b2 + a4 b1).
-column0: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128
-column0 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 =
-  with (add = WrappingAddU128) in with (mul = WrappingMulU128) in
-  let
-    s1 = wide-mul a1 b4 + wide-mul a2 b3
-    s2 = wide-mul a3 b2 + wide-mul a4 b1
-  in
-  wide-mul a0 b0 + (s1 + s2) * 19
-
--- | Column 1: a0 b1 + a1 b0 + 19 (a2 b4 + a3 b3 + a4 b2).
-column1: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128
-column1 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 =
-  with (add = WrappingAddU128) in with (mul = WrappingMulU128) in
-  let
-    d = wide-mul a0 b1 + wide-mul a1 b0
-    s = wide-mul a2 b4 + wide-mul a3 b3 + wide-mul a4 b2
-  in
-  d + s * 19
-
--- | Column 2: a0 b2 + a1 b1 + a2 b0 + 19 (a3 b4 + a4 b3).
-column2: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128
-column2 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 =
-  with (add = WrappingAddU128) in with (mul = WrappingMulU128) in
-  let
-    d = wide-mul a0 b2 + wide-mul a1 b1 + wide-mul a2 b0
-    s = wide-mul a3 b4 + wide-mul a4 b3
-  in
-  d + s * 19
-
--- | Column 3: a0 b3 + a1 b2 + a2 b1 + a3 b0 + 19 a4 b4.
-column3: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128
-column3 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 =
-  with (add = WrappingAddU128) in with (mul = WrappingMulU128) in
-  let
-    d1 = wide-mul a0 b3 + wide-mul a1 b2
-    d2 = wide-mul a2 b1 + wide-mul a3 b0
-  in
-  d1 + d2 + wide-mul a4 b4 * 19
-
--- | Column 4: a0 b4 + a1 b3 + a2 b2 + a3 b1 + a4 b0.
-column4: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U128
-column4 a0 a1 a2 a3 a4 b0 b1 b2 b3 b4 =
-  with (add = WrappingAddU128) in
-  let
-    d1 = wide-mul a0 b4 + wide-mul a1 b3
-    d2 = wide-mul a2 b2 + wide-mul a3 b1
-  in
-  d1 + d2 + wide-mul a4 b0
-
 -- | Multiply by a constant below 2^13 (such as 121665): one carry chain over 128-bit limbs.
 fe-mul-small: Fe -> U64 -> Fe
 fe-mul-small a k = case a of
@@ -217,26 +194,26 @@ chain250: Fe -> (Fe, Fe)
 chain250 z =
   let
     z2 = fe-square z
-    z9 = fe-mul (square-times z2 2) z
-    z11 = fe-mul z9 z2
-    z5 = fe-mul (fe-square z11) z9
-    z10 = fe-mul (square-times z5 5) z5
-    z20 = fe-mul (square-times z10 10) z10
-    z40 = fe-mul (square-times z20 20) z20
-    z50 = fe-mul (square-times z40 10) z10
-    z100 = fe-mul (square-times z50 50) z50
-    z200 = fe-mul (square-times z100 100) z100
-    z250 = fe-mul (square-times z200 50) z50
+    z9 = square-times z2 2 * z
+    z11 = z9 * z2
+    z5 = fe-square z11 * z9
+    z10 = square-times z5 5 * z5
+    z20 = square-times z10 10 * z10
+    z40 = square-times z20 20 * z20
+    z50 = square-times z40 10 * z10
+    z100 = square-times z50 50 * z50
+    z200 = square-times z100 100 * z100
+    z250 = square-times z200 50 * z50
   in
   (z250, z11)
 
 -- | Multiplicative inverse a^(p - 2) by the fixed addition chain; the inverse of zero is zero.
 fe-invert: Fe -> Fe
-fe-invert z = case chain250 z of (z250, z11) -> fe-mul (square-times z250 5) z11
+fe-invert z = case chain250 z of (z250, z11) -> square-times z250 5 * z11
 
 -- | a^((p - 5) / 8), used to compute square roots.
 fe-pow22523: Fe -> Fe
-fe-pow22523 z = case chain250 z of (z250, z11) -> fe-mul (square-times z250 2) z
+fe-pow22523 z = case chain250 z of (z250, z11) -> square-times z250 2 * z
 
 -- | All-ones when the bit is set, zero otherwise.
 mask: U64 -> U64
@@ -349,4 +326,4 @@ fe-is-zero a =
 
 -- | One when the two values are equal modulo p, otherwise zero.
 fe-equal: Fe -> Fe -> U64
-fe-equal a b = fe-is-zero (fe-sub a b)
+fe-equal a b = fe-is-zero (a - b)

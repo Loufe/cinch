@@ -161,16 +161,16 @@ point-add p q = case p of
   Point x1 y1 z1 t1 -> case q of
     Point x2 y2 z2 t2 ->
       let
-        a = fe-mul (fe-sub y1 x1) (fe-sub y2 x2)
-        b = fe-mul (fe-add y1 x1) (fe-add y2 x2)
-        c = fe-mul (fe-mul t1 (curve-d2 ())) t2
-        d = fe-mul (fe-add z1 z1) z2
-        e = fe-sub b a
-        f = fe-sub d c
-        g = fe-add d c
-        h = fe-add b a
+        a = (y1 - x1) * (y2 - x2)
+        b = (y1 + x1) * (y2 + x2)
+        c = t1 * curve-d2 () * t2
+        d = (z1 + z1) * z2
+        e = b - a
+        f = d - c
+        g = d + c
+        h = b + a
       in
-      Point (fe-mul e f) (fe-mul g h) (fe-mul f g) (fe-mul e h)
+      Point (e * f) (g * h) (f * g) (e * h)
 
 -- | Doubling in extended coordinates.
 point-double: Point -> Point
@@ -179,17 +179,17 @@ point-double p = case p of
     let
       a = fe-square x1
       b = fe-square y1
-      c = fe-add (fe-square z1) (fe-square z1)
-      h = fe-add a b
-      e = fe-sub h (fe-square (fe-add x1 y1))
-      g = fe-sub a b
-      f = fe-add c g
+      c = fe-square z1 + fe-square z1
+      h = a + b
+      e = h - fe-square (x1 + y1)
+      g = a - b
+      f = c + g
     in
-    Point (fe-mul e f) (fe-mul g h) (fe-mul f g) (fe-mul e h)
+    Point (e * f) (g * h) (f * g) (e * h)
 
 -- | Negation: (-x, y).
 point-neg: Point -> Point
-point-neg p = case p of Point x y z t -> Point (fe-neg x) y z (fe-neg t)
+point-neg p = case p of Point x y z t -> Point (negate x) y z (negate t)
 
 -- | Choose q when the low bit of choice is set and p otherwise, without branching.
 point-select: U64 -> Point -> Point -> Point
@@ -216,8 +216,8 @@ encode p = case p of
   Point x y z t -> do
     let
       inverse = fe-invert z
-      out = fe-to-bytes (fe-mul y inverse)
-      sign = fe-is-negative (fe-mul x inverse)
+      out = fe-to-bytes (y * inverse)
+      sign = fe-is-negative (x * inverse)
     if 31 < bytes-len out then bytes-set out 31 (u8-to-nat (byte-at out 31 | wrapping-u64-to-u8 (sign << (7: U32))))
       else ()
     out
@@ -228,23 +228,23 @@ decode: Bytes -> Option Point
 decode input =
   let
     y = fe-from-bytes input 0
-    u = fe-sub (fe-square y) (fe-one ())
-    v = fe-add (fe-mul (curve-d ()) (fe-square y)) (fe-one ())
-    v3 = fe-mul (fe-square v) v
-    x = fe-mul (fe-mul u v3) (fe-pow22523 (fe-mul u (fe-mul (fe-square v3) v)))
+    u = fe-square y - fe-one ()
+    v = curve-d () * fe-square y + fe-one ()
+    v3 = fe-square v * v
+    x = u * v3 * fe-pow22523 (u * (fe-square v3 * v))
     -- The square root of u / v is x itself, x times the square root of -1, or absent.
-    check = fe-mul v (fe-square x)
+    check = v * fe-square x
     direct = fe-equal check u == (1: U64)
-    twisted = fe-equal check (fe-neg u) == (1: U64)
+    twisted = fe-equal check (negate u) == (1: U64)
   in
   if not (direct || twisted) then None
   else
     let
-      found = if direct then x else fe-mul x (sqrt-minus-one ())
+      found = if direct then x else x * sqrt-minus-one ()
       want = u8-to-u64 (byte-at input 31) >> (7: U32)
-      signed = fe-select (fe-is-negative found ^ want) found (fe-neg found)
+      signed = fe-select (fe-is-negative found ^ want) found (negate found)
     in
-    Some (Point signed y (fe-one ()) (fe-mul signed y))
+    Some (Point signed y (fe-one ()) (signed * y))
 
 -- | A scalar modulo L as four little-endian 64-bit limbs.
 data Scalar
