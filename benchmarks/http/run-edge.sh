@@ -19,6 +19,10 @@
 #   --rounds N         rounds of the whole matrix, interleaved (default: 3)
 #   --duration SECS    timed run length in seconds (default: 10)
 #   --warmup SECS      discarded warm-up run length (default: 2)
+#   --server-cpus LIST CPUs the server under test is pinned to (default: 0,1,8,9)
+#   --client-cpus LIST CPUs wrk is pinned to (default: 2-7,10-15)
+#   --workers N        worker processes or threads per server (default: 4)
+#   --wrk-threads N    wrk threads (default: 12)
 #   --out FILE         output JSON (default: ~/cinch-http/edge/results/edge.json)
 #   --root DIR         benchmark root holding www/, tls/, run/, results/
 #                      (default: ~/cinch-http/edge)
@@ -26,8 +30,13 @@
 #                      (default: <script dir>/reference, else <root>/src)
 #
 # Everything the runner needs comes from nixpkgs; nothing is assumed installed.
-# Servers are pinned with taskset -c 0-3,8-11 and wrk with taskset -c 4-7,12-15,
-# which on this box are disjoint sets of SMT siblings.
+#
+# The CPU layout exists so that the server, not the generator, is the limit. The
+# default gives the server two physical cores (four hardware threads, cpu N and
+# its SMT sibling N+8) and gives wrk six physical cores. The previous layout,
+# which gave the server four physical cores and wrk two, is reachable with
+#   --server-cpus 0-3,8-11 --client-cpus 4-7,12-15 --workers 8 --wrk-threads 8
+# and is what the "the generator was the limit" note in the README refers to.
 
 set -uo pipefail
 
@@ -40,6 +49,10 @@ SCENARIOS_ARG=""
 ROUNDS=3
 DURATION=10
 WARMUP=2
+SERVER_CPUS="0,1,8,9"
+CLIENT_CPUS="2-7,10-15"
+WORKERS=4
+WRK_THREADS=12
 ROOT="${HOME}/cinch-http/edge"
 OUT=""
 REFS=""
@@ -56,6 +69,10 @@ while [ $# -gt 0 ]; do
         --rounds) ROUNDS="${2:-}"; shift 2 ;;
         --duration) DURATION="${2:-}"; shift 2 ;;
         --warmup) WARMUP="${2:-}"; shift 2 ;;
+        --server-cpus) SERVER_CPUS="${2:-}"; shift 2 ;;
+        --client-cpus) CLIENT_CPUS="${2:-}"; shift 2 ;;
+        --workers) WORKERS="${2:-}"; shift 2 ;;
+        --wrk-threads) WRK_THREADS="${2:-}"; shift 2 ;;
         --out) OUT="${2:-}"; shift 2 ;;
         --root) ROOT="${2:-}"; shift 2 ;;
         --refs) REFS="${2:-}"; shift 2 ;;
@@ -64,12 +81,16 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for value_name in ROUNDS DURATION WARMUP; do
+for value_name in ROUNDS DURATION WARMUP WORKERS WRK_THREADS; do
     value="${!value_name}"
     case "${value}" in
         ''|*[!0-9]*) echo "--${value_name,,} must be a positive integer, got '${value}'" >&2; exit 2 ;;
     esac
 done
+if [ "${WORKERS}" -lt 1 ] || [ "${WRK_THREADS}" -lt 1 ]; then
+    echo "--workers and --wrk-threads must be at least 1" >&2
+    exit 2
+fi
 
 ROOT="$(cd "${ROOT}" 2>/dev/null && pwd)" || {
     echo "root directory does not exist: ${ROOT}" >&2
@@ -103,8 +124,8 @@ fi
 
 mkdir -p "${RUN}" "${RESULTS}" "${WWW}" "${TLS}"
 
-SERVER_CPUS="0-3,8-11"
-CLIENT_CPUS="4-7,12-15"
+# Both CPU lists and both counts reach the servers through the config templates
+# and the environment, so a run records exactly the layout it measured.
 
 # ---------------------------------------------------------------------------
 # Toolchain: everything from nixpkgs, resolved once
@@ -185,13 +206,28 @@ server_port() {
     esac
 }
 
+# Where the Pingora responder binary is. The crate is built wherever it was
+# copied to, so accept the benchmark root's own copy or the one that ships next
+# to the templates.
+pingora_binary() {
+    local candidate
+    for candidate in "${ROOT}/src/pingora/target/release/edge-pingora" \
+                     "${REFS}/pingora/target/release/edge-pingora"; do
+        if [ -x "${candidate}" ]; then
+            echo "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
 server_version() {
     case "$1" in
         nginx) nginx -v 2>&1 | sed 's/^nginx version: //' ;;
         h2o) h2o --version 2>&1 | sed -n 's/^h2o version //p' | head -1 ;;
         pingora)
-            if [ -x "${ROOT}/src/pingora/target/release/edge-pingora" ]; then
-                "${ROOT}/src/pingora/target/release/edge-pingora" --version 2>&1 | head -1
+            if binary="$(pingora_binary)"; then
+                "${binary}" --version 2>&1 | head -1
             else
                 echo "edge-pingora (not built)"
             fi
@@ -211,8 +247,8 @@ server_tls_library() {
         nginx) nginx -V 2>&1 | sed -n 's/^built with \(OpenSSL[^ ]*\).*/\1/p' | head -1 ;;
         h2o) h2o --version 2>&1 | sed -n 's/^OpenSSL: //p' | head -1 ;;
         pingora)
-            if [ -x "${ROOT}/src/pingora/target/release/edge-pingora" ]; then
-                "${ROOT}/src/pingora/target/release/edge-pingora" --version 2>&1 | sed -n 's/^tls: //p' | head -1
+            if binary="$(pingora_binary)"; then
+                "${binary}" --version 2>&1 | sed -n 's/^tls: //p' | head -1
             else
                 echo "unknown"
             fi
@@ -237,6 +273,7 @@ server_config() {
                 -e "s|@TLS@|${TLS}|g" \
                 -e "s|@RUN@|${RUN}|g" \
                 -e "s|@MIME@|${mime}|g" \
+                -e "s|@WORKERS@|${WORKERS}|g" \
                 "${REFS}/nginx.conf.in" > "${out}" || return 1
             echo "${out}"
             ;;
@@ -246,6 +283,7 @@ server_config() {
                 -e "s|@WWW@|${WWW}|g" \
                 -e "s|@TLS@|${TLS}|g" \
                 -e "s|@RUN@|${RUN}|g" \
+                -e "s|@WORKERS@|${WORKERS}|g" \
                 "${REFS}/h2o.conf.in" > "${out}" || return 1
             echo "${out}"
             ;;
@@ -253,53 +291,84 @@ server_config() {
     esac
 }
 
+# True when nothing is listening on the port, so a stale process from an earlier
+# run cannot make a failed start look like a successful one.
+port_free() {
+    local port="$1"
+    curl -sk --http1.1 --max-time 1 -o /dev/null \
+        "https://127.0.0.1:${port}/api.json" 2>/dev/null
+    [ "$?" -ne 0 ] && return 0
+    return 1
+}
+
 # Start a server in the background. Sets SERVER_PID on success; returns non-zero
-# when the start command itself fails.
+# when the start command itself fails or the port was already taken.
 start_server() {
-    local name="$1" port log
+    local name="$1" port log pidfile
     port="$(server_port "${name}")"
     log="${RUN}/${name}-${port}.log"
+    pidfile="${RUN}/${name}-${port}.pid"
+    rm -f "${pidfile}"
     : > "${log}"
+
+    if ! port_free "${port}"; then
+        echo "port ${port} already answers before ${name} started" >> "${log}"
+        return 1
+    fi
 
     case "${name}" in
         nginx)
             local conf
             conf="$(server_config nginx)" || return 1
-            setsid taskset -c "${SERVER_CPUS}" nginx -c "${conf}" \
+            # setsid forks, so $! is the short lived parent. The child writes its
+            # own pid, which is the session and process group id every worker
+            # inherits; that is the group the CPU sampler sums over.
+            setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+                taskset -c "${SERVER_CPUS}" nginx -c "${conf}" \
                 -e "${RUN}/nginx-error.log" -g "daemon off;" \
                 >> "${log}" 2>&1 &
             ;;
         h2o)
             local conf
             conf="$(server_config h2o)" || return 1
-            setsid taskset -c "${SERVER_CPUS}" h2o -m worker -c "${conf}" \
+            setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+                taskset -c "${SERVER_CPUS}" h2o -m worker -c "${conf}" \
                 >> "${log}" 2>&1 &
             ;;
         pingora)
-            local bin="${ROOT}/src/pingora/target/release/edge-pingora"
-            [ -x "${bin}" ] || return 1
-            EDGE_RUN_DIR="${RUN}" setsid taskset -c "${SERVER_CPUS}" \
+            local bin
+            bin="$(pingora_binary)" || return 1
+            # The responder takes its worker count from EDGE_WORKERS, so the
+            # binary needs no rebuild when the layout changes.
+            EDGE_RUN_DIR="${RUN}" EDGE_WORKERS="${WORKERS}" \
+                setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+                taskset -c "${SERVER_CPUS}" \
                 "${bin}" "${port}" "${WWW}" "${TLS}/cert.pem" "${TLS}/key.pem" \
                 >> "${log}" 2>&1 &
             ;;
         cinch)
             local bin="${HOME}/cinch-http/server"
             [ -x "${bin}" ] || return 1
-            # The start command for the Cinch server is fixed by the benchmark
-            # contract; only the port is substituted.
-            EDGE_RUN_DIR="${RUN}" setsid taskset -c "${SERVER_CPUS}" bash -c \
-                "exec ~/cinch-http/server ${port} 8 ${WWW} ${TLS}/cert.pem ${TLS}/key.pem" \
+            # The Cinch server takes its worker count as the second argument.
+            setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+                taskset -c "${SERVER_CPUS}" \
+                "${HOME}/cinch-http/server" "${port}" "${WORKERS}" "${WWW}" \
+                "${TLS}/cert.pem" "${TLS}/key.pem" \
                 >> "${log}" 2>&1 &
             ;;
         *) return 1 ;;
     esac
 
-    SERVER_PID=$!
-    # A start command that dies immediately (missing binary, bad config) shows
-    # up as a dead pid before the probe loop even runs.
-    sleep 0.2
-    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
-        wait "${SERVER_PID}" 2>/dev/null
+    # Wait for the child to publish its pid, then check that it is still alive:
+    # a start command that dies immediately (missing binary, bad config) shows up
+    # here rather than in the TLS probe.
+    local waited=0
+    while [ "${waited}" -lt 50 ] && [ ! -s "${pidfile}" ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    SERVER_PID="$(cat "${pidfile}" 2>/dev/null)"
+    if [ -z "${SERVER_PID}" ] || ! kill -0 "${SERVER_PID}" 2>/dev/null; then
         return 1
     fi
     return 0
@@ -334,8 +403,22 @@ stop_server() {
     done
     kill -KILL "${pid}" 2>/dev/null
     kill -KILL -- "-${pid}" 2>/dev/null
-    wait "${pid}" 2>/dev/null
     return 0
+}
+
+# Wait for a pid that is not this shell's child. `wait` cannot see those, since
+# setsid forked, so poll /proc. Echoes the last CPU reading taken while the
+# process was still alive, because /proc/<pid>/stat disappears with the process
+# and a post-exit read would report zero.
+wait_and_sample_cpu() {
+    local pid="$1" last=0 current
+    [ -n "${pid}" ] || { echo 0; return 0; }
+    while kill -0 "${pid}" 2>/dev/null; do
+        current="$(group_cpu_ticks "${pid}")"
+        [ -n "${current}" ] && last="${current}"
+        sleep 0.25
+    done
+    echo "${last}"
 }
 
 # ---------------------------------------------------------------------------
@@ -458,6 +541,8 @@ workload_facts() {
         --argjson request_bytes "${REQUEST_BYTES:-0}" \
         --arg server_cpus "${SERVER_CPUS}" \
         --arg client_cpus "${CLIENT_CPUS}" \
+        --argjson workers "${WORKERS}" \
+        --argjson wrk_threads "${WRK_THREADS}" \
         '{
           protocol: "HTTP/1.1 over TLS 1.3, keep-alive, no pipelining",
           tls: {version: "TLS 1.3", ciphersuite: "TLS_AES_128_GCM_SHA256", group: "X25519"},
@@ -465,9 +550,10 @@ workload_facts() {
           duration_seconds: $duration,
           warmup_seconds: $warmup,
           request_bytes: $request_bytes,
+          workers: $workers,
           server_cpus: $server_cpus,
           client_cpus: $client_cpus,
-          wrk: {threads: 8, latency: true},
+          wrk: {threads: $wrk_threads, latency: true},
           assets: $assets,
           scenarios: [
             {name: "keepalive-1k", path: "/api.json", connections: 512, mode: "keepalive"},
@@ -478,17 +564,63 @@ workload_facts() {
         }'
 }
 
-# Run wrk once and echo "key=value" lines.
-run_wrk() {
-    local port="$1" scenario="$2" duration="$3" output
+# CPU accounting. Both sides of the benchmark are process groups: the server is
+# started under setsid, and so is wrk, so each group's utime+stime is exactly the
+# CPU that side consumed. Reading /proc/<pid>/stat fields 14 and 15 and summing
+# them over the group covers worker processes as well as threads, because a
+# process's utime/stime already include all of its threads.
+CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+
+# Total utime+stime, in clock ticks, for every process in a process group.
+group_cpu_ticks() {
+    local pgid="$1"
+    awk -v pgid="${pgid}" '
+        {
+            # Field 2 is the command name in parentheses and may contain spaces
+            # or parentheses, so drop everything through the last ")" first.
+            sub(/^[^)]*\) */, "")
+            # Now $1 is state, $3 is pgrp, $12 is utime, $13 is stime.
+            if ($3 == pgid) total += $12 + $13
+        }
+        END { print total + 0 }
+    ' /proc/[0-9]*/stat 2>/dev/null
+}
+
+# Ticks converted to "cores busy over the window".
+ticks_to_cores() {
+    local ticks="$1" window="$2"
+    awk -v t="${ticks}" -v hz="${CLK_TCK}" -v w="${window}" \
+        'BEGIN { if (w <= 0) { print "0.0000" } else { printf "%.4f", t / hz / w } }'
+}
+
+# Launch wrk in its own process group and echo nothing. Sets WRK_PID and
+# WRK_OUT_FILE so the caller can sample CPU while it runs and then wait.
+launch_wrk() {
+    local port="$1" scenario="$2" duration="$3" out_file="$4"
     local url="https://127.0.0.1:${port}$(scenario_path "${scenario}")"
-    output="$(taskset -c "${CLIENT_CPUS}" wrk -t8 -c"$(scenario_connections "${scenario}")" \
+    local pidfile="${RUN}/wrk.pid"
+    rm -f "${pidfile}"
+    # Same reason as the servers: setsid forks, so the pid that matters is the
+    # session leader's, which is also wrk's process group.
+    setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+        taskset -c "${CLIENT_CPUS}" wrk -t"${WRK_THREADS}" \
+        -c"$(scenario_connections "${scenario}")" \
         -d"${duration}" --latency -s "${REFS}/browser.lua" \
-        "${url}" "$(scenario_mode "${scenario}")" 2>&1)"
-    printf '%s\n' "${output}" > "${RUN}/wrk-last.txt"
+        "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
+    local waited=0
+    while [ "${waited}" -lt 50 ] && [ ! -s "${pidfile}" ]; do
+        sleep 0.05
+        waited=$((waited + 1))
+    done
+    WRK_PID="$(cat "${pidfile}" 2>/dev/null)"
+}
+
+# Parse one wrk report into "key=value" lines.
+parse_wrk() {
+    local report="$1"
     # wrk pads its latency distribution lines with leading spaces, so match the
     # percentile token rather than a column position.
-    printf '%s\n' "${output}" | awk '
+    awk '
         /^Requests\/sec:/       { print "rps=" $2 }
         /^Transfer\/sec:/       { print "transfer=" $2 }
         /^ +[0-9]+ requests in/ { print "requests=" $1 }
@@ -498,13 +630,21 @@ run_wrk() {
         /^ +Socket errors:/     { gsub(/,/, ""); print "err_connect=" $4; print "err_read=" $6; print "err_write=" $8; print "err_timeout=" $10 }
         /^ +Non-2xx or 3xx responses:/ { print "non2xx=" $NF }
         /^ +Request bytes:/ { print "request_bytes=" $2 }
-    '
+    ' "${report}"
+}
+
+# Run wrk to completion and echo "key=value" lines parsed from its report.
+run_wrk() {
+    local port="$1" scenario="$2" duration="$3"
+    launch_wrk "${port}" "${scenario}" "${duration}" "${RUN}/wrk-last.txt"
+    wait_and_sample_cpu "${WRK_PID}" > /dev/null
+    parse_wrk "${RUN}/wrk-last.txt"
 }
 
 record_run() {
     local server="$1" scenario="$2" round="$3" loadavg="$4" wrk_fields="$5" \
         verify_status="$6" verify_bytes="$7" expected_bytes="$8" headers_file="$9" \
-        tls_line="${10}"
+        tls_line="${10}" server_cores="${11}" client_cores="${12}"
 
     local rps=0 transfer=0 requests=0 p50=0 p90=0 p99=0
     local err_connect=0 err_read=0 err_write=0 err_timeout=0 non2xx=0
@@ -546,6 +686,8 @@ record_run() {
         --argjson verify_bytes "${verify_bytes:-0}" \
         --argjson expected_bytes "${expected_bytes:-0}" \
         --arg tls "${tls_line}" \
+        --argjson server_cores "${server_cores:-0}" \
+        --argjson client_cores "${client_cores:-0}" \
         --rawfile headers "${headers_file}" \
         '{
           server: $server, scenario: $scenario, round: $round,
@@ -554,7 +696,12 @@ record_run() {
           transfer_per_sec_bytes: $transfer,
           requests_total: $requests,
           latency_ms: {p50: $p50, p90: $p90, p99: $p99},
+          server_cpu_cores: $server_cores,
+          client_cpu_cores: $client_cores,
+          requests_per_server_core_second:
+            (if $server_cores > 0 then ($rps / $server_cores) else 0 end),
           socket_errors: {connect: $err_connect, read: $err_read, write: $err_write, timeout: $err_timeout},
+          socket_errors_total: ($err_connect + $err_read + $err_write + $err_timeout),
           non_2xx: $non2xx,
           verify: {
             status: $verify_status,
@@ -644,6 +791,7 @@ echo "templates:      ${REFS}" >&2
 echo "servers:        ${SERVERS[*]}" >&2
 echo "scenarios:      ${SCENARIOS[*]}" >&2
 echo "rounds:         ${ROUNDS} (duration ${DURATION}s, warm-up ${WARMUP}s)" >&2
+echo "layout:         server cpus ${SERVER_CPUS} x ${WORKERS} workers, client cpus ${CLIENT_CPUS} x ${WRK_THREADS} wrk threads" >&2
 echo "request bytes:  ${REQUEST_BYTES}" >&2
 
 for round in $(seq 1 "${ROUNDS}"); do
@@ -683,7 +831,22 @@ for round in $(seq 1 "${ROUNDS}"); do
             run_wrk "${port}" "${scenario}" "${WARMUP}" > /dev/null
 
             loadavg="$(awk '{print $1}' /proc/loadavg)"
-            wrk_fields="$(run_wrk "${port}" "${scenario}" "${DURATION}")"
+
+            # Timed run, with both sides' CPU measured over the same window. The
+            # server's group is its pid (it is a session leader); wrk is launched
+            # the same way, so both pgids are their own leader pids.
+            server_ticks_before="$(group_cpu_ticks "${pid}")"
+            timed_start="$(date +%s.%N)"
+            launch_wrk "${port}" "${scenario}" "${DURATION}" "${RUN}/wrk-last.txt"
+            wrk_ticks_before="$(group_cpu_ticks "${WRK_PID}")"
+            wrk_ticks_after="$(wait_and_sample_cpu "${WRK_PID}")"
+            timed_end="$(date +%s.%N)"
+            server_ticks_after="$(group_cpu_ticks "${pid}")"
+
+            window="$(awk -v a="${timed_start}" -v b="${timed_end}" 'BEGIN { printf "%.4f", b - a }')"
+            server_cores="$(ticks_to_cores "$((server_ticks_after - server_ticks_before))" "${window}")"
+            client_cores="$(ticks_to_cores "$((wrk_ticks_after - wrk_ticks_before))" "${window}")"
+            wrk_fields="$(parse_wrk "${RUN}/wrk-last.txt")"
 
             # Verification: one plain curl gives the status, the body length and
             # the header block; a second one records the negotiated TLS
@@ -701,10 +864,11 @@ for round in $(seq 1 "${ROUNDS}"); do
 
             record_run "${server}" "${scenario}" "${round}" "${loadavg}" \
                 "${wrk_fields}" "${verify_status}" "${verify_bytes}" \
-                "${expected_bytes}" "${headers_file}" "${tls_line}"
+                "${expected_bytes}" "${headers_file}" "${tls_line}" \
+                "${server_cores}" "${client_cores}"
 
             rps_line="$(printf '%s\n' "${wrk_fields}" | sed -n 's/^rps=//p')"
-            echo "${label}: ${rps_line} req/s, load ${loadavg}" >&2
+            echo "${label}: ${rps_line} req/s, server ${server_cores} cores, client ${client_cores} cores, load ${loadavg}" >&2
 
             stop_server "${pid}"
             # Drop the pid from the active list.
@@ -733,6 +897,14 @@ SUMMARY="$(jq -c '
               max: (map(.requests_per_sec) | max),
               rounds: (map(.requests_per_sec)),
               median_p99_ms: (map(.latency_ms.p99) | sort | .[length / 2 | floor]),
+              median_server_cpu_cores:
+                (map(.server_cpu_cores) | sort | .[length / 2 | floor]),
+              median_client_cpu_cores:
+                (map(.client_cpu_cores) | sort | .[length / 2 | floor]),
+              median_requests_per_server_core_second:
+                (map(.requests_per_server_core_second) | sort | .[length / 2 | floor]),
+              socket_errors_total: (map(.socket_errors_total) | add),
+              non_2xx_total: (map(.non_2xx) | add),
               all_bodies_matched: (map(.verify.body_matches) | all)
             }
         }) | from_entries)

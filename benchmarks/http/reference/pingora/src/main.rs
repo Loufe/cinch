@@ -193,6 +193,7 @@ fn main() {
     let key_path = args[4].clone();
 
     let documents = DocumentSet::load(&www);
+    eprintln!("workers: {}", std::env::var("EDGE_WORKERS").unwrap_or_else(|_| "4".into()));
     for (path, document) in &documents.documents {
         eprintln!(
             "loaded {path}: {} bytes, {}",
@@ -202,7 +203,13 @@ fn main() {
     }
 
     let mut conf = ServerConf::default();
-    conf.threads = 8;
+    // The worker count comes from the runner so the layout can change without a
+    // rebuild. Each service runtime gets this many threads.
+    conf.threads = std::env::var("EDGE_WORKERS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(4);
     // Keep the pid and upgrade socket inside the run directory instead of the
     // /tmp defaults, so parallel benchmark servers cannot collide.
     let run_dir = std::env::var("EDGE_RUN_DIR").unwrap_or_else(|_| "/tmp".to_string());

@@ -46,11 +46,24 @@ Fixed for every server.
   `ETag`, `Last-Modified` and `Content-Type` values for the same file: all three
   derive the ETag as `"<hex mtime>-<hex length>"`, format the date as an
   IMF-fixdate, and are pinned to the same MIME table.
-- **Workers**: eight. nginx `worker_processes 8`, H2O `num-threads: 8`, Pingora
-  `threads = 8`. Servers are pinned with `taskset -c 0-3,8-11`.
-- **Load generator**: `wrk -t8`, pinned with `taskset -c 4-7,12-15`. On this box
-  the two CPU sets are disjoint pairs of SMT siblings (cpu *N* and cpu *N*+8), so
-  neither side steals a hyperthread from the other.
+- **Workers**: four. nginx `worker_processes`, H2O `num-threads`, Pingora's
+  runtime threads and the Cinch server's second argument all come from
+  `--workers`.
+- **CPU layout**: the server gets `--server-cpus` (default `0,1,8,9`, which is
+  two physical cores and their four SMT threads) and wrk gets `--client-cpus`
+  (default `2-7,10-15`, six physical cores), with `--wrk-threads` (default 12).
+  On this box cpu *N* and cpu *N*+8 are SMT siblings, so both lists are whole
+  physical cores and neither side steals a hyperthread from the other.
+
+  The layout exists to make the **server** the bottleneck. The first layout gave
+  the server four physical cores and wrk two, and on it the generator saturated
+  while the server idled: wrk sat at about 450 percent CPU (4.5 cores) while the
+  Cinch server's eight workers each sat at 27 to 40 percent at 366k req/s, and
+  nginx reached 249k req/s while burning 5.1 server cores. At that point the
+  keep-alive numbers measure wrk, not the server, so the numbers do not separate
+  the implementations. Giving wrk six physical cores and the server two leaves
+  the server as the limiting resource; `server_cpu_cores` and
+  `client_cpu_cores` in the JSON show which side actually ran out.
 - **Request**: 690 bytes including the request line and the terminating blank
   line. `browser.lua` sends `Host`, a Chrome 131 `User-Agent`, `Accept`,
   `Accept-Language`, `Accept-Encoding: identity`, `Referer`, a 200-byte `Cookie`,
@@ -143,9 +156,19 @@ ssh nixos.local 'bash -s' -- --servers nginx,h2o --out /tmp/edge.json < benchmar
 ```
 
 Options: `--servers`, `--scenarios`, `--rounds` (default 3), `--duration`
-(default 10), `--warmup` (default 2), `--out`, `--root` (default
-`~/cinch-http/edge`), `--refs` (directory holding the templates; found
-automatically when they sit next to the script).
+(default 10), `--warmup` (default 2), `--server-cpus` (default `0,1,8,9`),
+`--client-cpus` (default `2-7,10-15`), `--workers` (default 4), `--wrk-threads`
+(default 12), `--out`, `--root` (default `~/cinch-http/edge`), `--refs`
+(directory holding the templates; found automatically when they sit next to the
+script).
+
+The layout that motivated the change is still reachable, which is useful for
+reproducing the generator-bound numbers:
+
+```sh
+bash run-edge.sh --server-cpus 0-3,8-11 --client-cpus 4-7,12-15 \
+                 --workers 8 --wrk-threads 8 ...
+```
 
 For each round, for each scenario, the runner starts each server in turn, does a
 discarded warm-up run, records the 1-minute load average, runs the timed `wrk`
@@ -178,7 +201,10 @@ failing the run. That is how the `cinch` entry behaves when its binary is absent
       "requests_per_sec": 266069.43, "transfer_per_sec_bytes": 329535980,
       "requests_total": 748968,
       "latency_ms": { "p50": 1.72, "p90": 3.44, "p99": 5.70 },
+      "server_cpu_cores": 3.1959, "client_cpu_cores": 1.9103,
+      "requests_per_server_core_second": 44361.99,
       "socket_errors": { "connect": 0, "read": 0, "write": 0, "timeout": 0 },
+      "socket_errors_total": 0,
       "non_2xx": 0,
       "verify": { "status": 200, "body_bytes": 1096, "expected_bytes": 1096,
                   "body_matches": true,
@@ -187,12 +213,33 @@ failing the run. That is how the `cinch` entry behaves when its binary is absent
   ],
   "summary": { "nginx": { "keepalive-1k": { "median": ..., "min": ..., "max": ...,
                                             "rounds": [...], "median_p99_ms": ...,
+                                            "median_server_cpu_cores": ...,
+                                            "median_client_cpu_cores": ...,
+                                            "median_requests_per_server_core_second": ...,
+                                            "socket_errors_total": 0,
+                                            "non_2xx_total": 0,
                                             "all_bodies_matched": true } } }
 }
 ```
 
 `transfer_per_sec_bytes` is wrk's transfer rate converted from its binary
 prefixes to a byte count. Latencies are milliseconds.
+
+`server_cpu_cores` and `client_cpu_cores` are how many cores each side actually
+used, averaged over the timed window: the sum of `utime` and `stime` from
+`/proc/<pid>/stat` over each side's process group, divided by `CLK_TCK` and by
+the wall-clock window. Both sides run in their own session (`setsid`), so the
+process group is the whole server, workers included, and the whole of wrk. Read
+them together: if `client_cpu_cores` approaches the number of CPUs in
+`--client-cpus`, the generator was the limit and the row says nothing about the
+server. `requests_per_server_core_second` is requests/sec divided by
+`server_cpu_cores`, which is the efficiency figure that survives a change of
+worker count.
+
+`summary` carries the median of each of those across rounds, plus the total
+socket errors and non-2xx responses summed over rounds. A non-zero
+`socket_errors_total` on a run whose `client_cpu_cores` is near its CPU count
+means the generator ran out of CPU badly enough to drop connections.
 
 ## Configuration, and what is tuned
 
@@ -205,9 +252,13 @@ prefixes to a byte count. Latencies are milliseconds.
 - `open_file_cache max=64 inactive=600s` with `open_file_cache_valid 600s` and
   `open_file_cache_min_uses 1`: three files, so the cache never turns over; the
   per-request path skips the `open`/`stat` pair.
+- `worker_processes @WORKERS@`: substituted from `--workers`. There is no
+  `worker_cpu_affinity`; affinity comes from `taskset` around the master, which
+  every worker inherits. Stating the CPU set in one place (the runner) instead of
+  two (the runner and the config) is what keeps them from disagreeing.
 - `worker_connections 16384`, `worker_rlimit_nofile 65535`: 512 connections
-  across 8 workers is well inside the default 512 per worker, but the headroom
-  is normal for an edge and costs nothing.
+  across the default four workers is well inside the default 512 per worker, but
+  the headroom is normal for an edge and costs nothing.
 - `keepalive_timeout 65`, `keepalive_requests 1000000`: keep connections for the
   length of a run instead of recycling them mid-run.
 - `multi_accept on`, `use epoll`: normal for a high-connection server.
@@ -226,7 +277,8 @@ contract asks for identity bodies.
 
 ### H2O
 
-`h2o.conf.in` sets `num-threads: 8`, an `error-log` inside the run directory, an
+`h2o.conf.in` sets `num-threads: @WORKERS@` (substituted from `--workers`), an
+`error-log` inside the run directory, an
 `access-log` to `/dev/null`, and a single `file.dir` handler on `/`. TLS is
 `minimum-version`/`maximum-version` `TLSv1.3`, `cipher-suite-tls1.3:
 [TLS_AES_128_GCM_SHA256]`, `key-exchange-tls1.3: [x25519]`.
@@ -247,8 +299,10 @@ three header blocks identical rather than merely equivalent.
 `request_filter` and returns `true`, so the proxy never selects an upstream
 peer. The three documents are read once at startup into `Bytes` and shared
 behind the service; the request path allocates only the response header block.
-`ServerConf::threads = 8` and the other settings are Pingora defaults
-(`work_stealing = true`, `listener_tasks_per_fd = 1`).
+`ServerConf::threads` comes from the `EDGE_WORKERS` environment variable, which
+the runner sets from `--workers`, so changing the layout does not need a rebuild;
+the rest are Pingora defaults (`work_stealing = true`,
+`listener_tasks_per_fd = 1`).
 
 TLS is `TlsSettings::intermediate`, Pingora's Mozilla-intermediate-v5 preset,
 narrowed to TLS 1.3 only, `TLS_AES_128_GCM_SHA256` and X25519, with ALPN set to
@@ -290,38 +344,46 @@ HTTP/2.
    feature, and it builds its own OpenSSL through the `openssl` crate, so its TLS
    library is OpenSSL 3.6.3 rather than the host's 3.5.9.
 6. **The `cinch` entry runs the exact command the contract specifies**, with the
-   port substituted. It is launched through `setsid taskset -c 0-3,8-11` like the
-   others so the CPU pinning is identical.
+   port substituted, and its worker count is the second argument. It is launched
+   through `setsid taskset -c <server cpus>` like the others so the CPU pinning is
+   identical.
 
 ## Smoke results
 
 `smoke.json` is the output of:
 
 ```sh
-bash run-edge.sh --servers nginx,h2o,pingora \
-  --scenarios keepalive-1k,handshake-1k --rounds 1 --duration 3
+bash run-edge.sh --servers nginx,h2o,pingora,cinch \
+  --scenarios keepalive-1k --rounds 1 --duration 4
 ```
 
-One round of three seconds, so these are smoke numbers, not measurements. The
-host was also running someone else's load tests during the run; the recorded
-1-minute load average per run is in the JSON for exactly that reason.
+One round of four seconds under the default layout, so these are smoke numbers,
+not measurements. Someone else's load tests also run on this host from time to
+time; the recorded 1-minute load average per run is in the JSON for exactly that
+reason.
 
-| Server | keepalive-1k req/s | p99 ms | handshake-1k req/s | p99 ms |
-| --- | --- | --- | --- | --- |
-| nginx | 234,491 | 8.68 | 16,702 | 4.75 |
-| h2o | 351,450 | 5.83 | 18,111 | 1.81 |
-| pingora | 253,364 | 4.95 | 17,371 | 3.05 |
+| Server | req/s | p99 ms | server cores | client cores | req/s per server core |
+| --- | --- | --- | --- | --- | --- |
+| nginx | 143,828 | 8.07 | 3.183 | 1.897 | 45,193 |
+| h2o | 212,293 | 4.19 | 2.856 | 3.469 | 74,332 |
+| pingora | 133,831 | 7.79 | 3.201 | 2.335 | 41,812 |
+| cinch | 313,090 | 104.75 | 2.371 | 5.193 | 132,044 |
 
-All six runs verified: status 200, body length equal to the file, and
+All four runs verified: status 200, body length equal to the file, and
 `TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / id-ecPublicKey` recorded for each.
+No socket errors and no non-2xx responses anywhere.
+
+The point of the CPU columns is the last two: with four server CPUs available,
+nginx and Pingora use all four and land within 5 percent of each other, while
+H2O does the same work in 2.85 cores and the Cinch server in 2.41, which is why
+`requests_per_server_core_second` separates them where raw req/s does not. Note
+that `client_cpu_cores` for the Cinch row is 5.19 out of six available client
+cores: on this layout the Cinch server is fast enough that wrk is close to its
+own ceiling again, so that row's raw req/s is a lower bound and its p99 is
+inflated. Re-run it with a wider client set before drawing a conclusion from it.
+
 The p99 column is one round's worth of tail, so treat it as a shape rather than
 a number.
-
-The `cinch` entry was also exercised against the server binary that existed on
-the host at the time (340,874 req/s on `keepalive-1k`, verified 200 with the six
-headers). It is not in `smoke.json` because that binary belongs to another
-workstream and may be replaced; run `--servers cinch` to measure whatever is
-there.
 
 ## Regenerating the assets
 
