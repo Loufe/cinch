@@ -36,10 +36,17 @@ sha224-size = 28
 sha256-block-size: U64
 sha256-block-size = 64
 
--- | Private complete chaining value; raw word pairs permit ordinary constructor reuse.
-data Sha256Words
-  -- | Eight unsigned 32-bit words, packed first word low in each U64 pair.
-  | ShaWords: U64 -> U64 -> U64 -> U64 -> Sha256Words
+-- | Private complete chaining value: eight unsigned 32-bit words, packed first
+-- word low in each U64 pair. A value record, so a compression returns it in
+-- place instead of allocating a block per call.
+#[repr(C, value)]
+data Sha256Words = {
+  words-ab: U64,
+  words-cd: U64,
+  words-ef: U64,
+  words-gh: U64,
+
+}
 
 -- | An immutable variant, wrapping byte count, copied partial block and chaining value.
 data Sha256State
@@ -213,7 +220,7 @@ put-pair out pos pair = if pos + 8 <= bytes-len out then bytes-store-le64 out po
 -- | Render all eight chaining words into an existing complete network-order interval.
 put-words: Bytes -> Nat -> Sha256Words -> Unit
 put-words out pos words = case words of
-  ShaWords ab cd ef gh -> do
+  Sha256Words ab cd ef gh -> do
     put-pair out pos ab
     put-pair out (pos + 8) cd
     put-pair out (pos + 16) ef
@@ -228,7 +235,7 @@ sha256-state-sum state = case state of
       size = digest-size short
       out = bytes-new size
     in case final of
-      ShaWords ab cd ef gh -> do
+      Sha256Words ab cd ef gh -> do
         put-pair out 0 ab
         put-pair out 8 cd
         put-pair out 16 ef
@@ -242,7 +249,7 @@ render-words short words = if short then render-short words else render-full wor
 -- | Render all eight finalized words into a fresh buffer with statically complete store bounds.
 render-full: Sha256Words -> Bytes
 render-full words = case words of
-  ShaWords ab cd ef gh -> do
+  Sha256Words ab cd ef gh -> do
     let out = bytes-new 32
     bytes-store-le64 out 0 (wire-pair ab)
     bytes-store-le64 out 8 (wire-pair cd)
@@ -253,7 +260,7 @@ render-full words = case words of
 -- | Render the first seven finalized words with an exact four-byte final store.
 render-short: Sha256Words -> Bytes
 render-short words = case words of
-  ShaWords ab cd ef gh -> do
+  Sha256Words ab cd ef gh -> do
     let out = bytes-new 28
     bytes-store-le64 out 0 (wire-pair ab)
     bytes-store-le64 out 8 (wire-pair cd)
@@ -316,7 +323,7 @@ sha256-state-load template input = case template of
           Ok count ->
             let
               n = u8-to-nat (wrapping-u64-to-u8 (count & 63))
-              words = ShaWords (read-pair input 4) (read-pair input 12) (read-pair input 20) (read-pair input 28)
+              words = Sha256Words (read-pair input 4) (read-pair input 12) (read-pair input 20) (read-pair input 28)
             in Ok (State256 short count (part input 36 n) words)
         else Err (InvalidSha256StateSize 108 actual)
       else Err InvalidSha256StateIdentifier
@@ -494,7 +501,7 @@ blocks-from-arm words input offset =
       lim16-n = nn - 16
       lim16 = nat-to-i64 lim16-n
     in case words of
-      ShaWords ab cd ef gh ->
+      Sha256Words ab cd ef gh ->
         sha256-arm-loop input lim16-n lim16 offset (simd-u64x2-pack ab cd) (simd-u64x2-pack ef gh)
   else words
 
@@ -591,7 +598,7 @@ sha256-arm-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
     in sha256-arm-loop input lim16-n lim16 (pos + 64)
       (simd-u32x4-add h0 a16) (simd-u32x4-add h1 e16)
   else
-    ShaWords
+    Sha256Words
       (wrapping-u128-to-u64 h0)
       (wrapping-u128-to-u64 (h0 >> 64))
       (wrapping-u128-to-u64 h1)
@@ -606,7 +613,7 @@ blocks-from-shani words input offset =
       lim16-n = nn - 16
       lim16 = nat-to-i64 lim16-n
     in case words of
-      ShaWords ab cd ef gh ->
+      Sha256Words ab cd ef gh ->
         let
           s0 = simd-u32x4-pack (word-high ef) (word-low ef) (word-high ab) (word-low ab)
           s1 = simd-u32x4-pack (word-high gh) (word-low gh) (word-high cd) (word-low cd)
@@ -706,7 +713,7 @@ sha256-shani-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
     in sha256-shani-loop input lim16-n lim16 (pos + 64)
       (simd-u32x4-add h0 a16) (simd-u32x4-add h1 t16)
   else
-    ShaWords
+    Sha256Words
       (pack-pair (lane3 h0) (lane2 h0))
       (pack-pair (lane3 h1) (lane2 h1))
       (pack-pair (lane1 h0) (lane0 h0))
@@ -715,7 +722,7 @@ sha256-shani-loop input lim16-n lim16 pos h0 h1 = with (add = WrappingAddI64) in
 -- | Portable baseline multi-block compression entry.
 blocks-from-portable: Sha256Words -> Bytes -> I64 -> Sha256Words
 blocks-from-portable words input offset = case words of
-  ShaWords ab cd ef gh ->
+  Sha256Words ab cd ef gh ->
     blocks-loop input offset (bytes-len-i64 input)
       (word-low ab) (word-high ab) (word-low cd) (word-high cd)
       (word-low ef) (word-high ef) (word-low gh) (word-high gh)
@@ -734,7 +741,7 @@ blocks-loop input offset len h0 h1 h2 h3 h4 h5 h6 h7 =
       h0 h1 h2 h3 h4 h5 h6 h7
       h0 h1 h2 h3 h4 h5 h6 h7
       g0 g1 g2 g3
-  else ShaWords (pack-pair h0 h1) (pack-pair h2 h3) (pack-pair h4 h5) (pack-pair h6 h7)
+  else Sha256Words (pack-pair h0 h1) (pack-pair h2 h3) (pack-pair h4 h5) (pack-pair h6 h7)
 
 -- | Inner four-round compression loop over the sliding SIMD schedule window, returning to blocks-loop.
 #[diverges]
@@ -776,5 +783,5 @@ sha256-rounds input next-off len r h0 h1 h2 h3 h4 h5 h6 h7 a b c d e f g h g0 g1
 -- | Initial chaining words derived from the exact FIPS 180-4 prime-root definitions.
 sha256-initial-words: Bool -> Sha256Words
 sha256-initial-words short =
-  if short then ShaWords 3926247204440088280 17802264479202860311 7518782744944446257 13761399178871279527
-  else ShaWords 13503953895726638695 11912009169889063794 11170449402626986623 6620516960021240235
+  if short then Sha256Words 3926247204440088280 17802264479202860311 7518782744944446257 13761399178871279527
+  else Sha256Words 13503953895726638695 11912009169889063794 11170449402626986623 6620516960021240235
