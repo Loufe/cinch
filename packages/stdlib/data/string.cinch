@@ -29,6 +29,7 @@
 
 import algebra/arithmetic
 import data/nat
+import data/int
 import data/option
 import data/list
 import data/bytes
@@ -168,34 +169,133 @@ utf8-char cp w =
     None -> None
     Some c -> Some (c, w)
 
--- Runtime SIMD UTF-8 validator (`seed/runtime/src/string.rs`, Keiser-Lemire lookup4).
--- Private to Data.String so callers observe only the pure reference API.
-foreign import ccall "cinch.runtime.utf8Validate" utf8-validate-bytes: Bytes -> Bool
+-- | Validate one plausible multibyte sequence from a four-byte little-endian
+-- word, returning its width, or zero when it is not a shortest-form encoding.
+-- The continuation masks check all three trailing bytes at once; the lead-byte
+-- rules reject overlongs (0xC0, 0xC1, 0xE0 0x80..0x9F, 0xF0 0x80..0x8F),
+-- surrogates (0xED 0xA0..0xBF) and values above U+10FFFF (0xF4 0x90..0xBF and
+-- every lead above 0xF4). Machine offsets keep the walk unboxed.
+utf8-word-width: U32 -> { w: I64 | 0 <= w }
+utf8-word-width word =
+  let first = bit-and-u32 word 255 in
+  let second = bit-and-u32 (wrapping-shr-u32 word 8) 255 in
+  let cont2 = eq-u32 (bit-and-u32 word 49152) 32768 in
+  let cont3 = eq-u32 (bit-and-u32 word 12632064) 8421376 in
+  let cont4 = eq-u32 (bit-and-u32 word 3233857536) 2155905024 in
+  let two = lt-u32 first 224 in
+  let three = lt-u32 first 240 in
+  let e0valid = if eq-u32 first 224 then ge-u32 second 160 else True in
+  let edvalid = if eq-u32 first 237 then lt-u32 second 160 else True in
+  let f0valid = if eq-u32 first 240 then ge-u32 second 144 else True in
+  let f4valid = if eq-u32 first 244 then lt-u32 second 144 else True in
+  let lead = ge-u32 first 194 && le-u32 first 244 in
+  let tail-valid = if two then cont2 else if three then (cont3 && e0valid && edvalid) else (cont4 && f0valid && f4valid) in
+  if lead && tail-valid then (if two then 2 else if three then 3 else 4) else 0
 
--- | Validate UTF-8 from a byte boundary. Full-buffer validation (i == 0)
--- dispatches to the runtime's SIMD validator; non-zero offsets use 8-byte
--- SWAR for ASCII runs and scalar validation for non-ASCII sequences and tails.
--- `i` advances by the sequence width `utf8-at` reports, which is at
--- least one, so the walk is bounded by `bytes-len b - i`. The measure
--- cannot be proved as written: the `i + w` step needs `1 <= w`, a fact
--- about `utf8-at`'s result the measure prover does not see, so the
--- bootstrap admits the walk with the explicit marker.
+-- | Validate the last three bytes of a buffer, where no four-byte lookahead
+-- exists. Every read carries its own bound, so no caller obligation leaks in.
+-- A sequence that would run past the end is malformed, which is the truncated
+-- tail rule. Returns the width, or zero when malformed.
+utf8-tail-width: Bytes -> I64 -> I64 -> I64
+utf8-tail-width b end at =
+  if 0 <= at && at < end && end <= bytes-len-i64 b then
+    let first = bytes-get-u8-at b at in
+    let at1 = wrapping-add-i64 at 1 in
+    let second = if 0 <= at1 && at1 < end then bytes-get-u8-at b at1 else 0 in
+    let at2 = wrapping-add-i64 at 2 in
+    let third = if 0 <= at2 && at2 < end then bytes-get-u8-at b at2 else 0 in
+    let at3 = wrapping-add-i64 at 3 in
+    let fourth = if 0 <= at3 && at3 < end then bytes-get-u8-at b at3 else 0 in
+    let two = lt-u8 first 224 in
+    let three = lt-u8 first 240 in
+    let need = if two then (2: I64) else if three then 3 else 4 in
+    let available = le-i64 (wrapping-add-i64 at need) end in
+    let cont2 = eq-u8 (bit-and-u8 second 192) 128 in
+    let cont3 = eq-u8 (bit-and-u8 third 192) 128 in
+    let cont4 = eq-u8 (bit-and-u8 fourth 192) 128 in
+    let e0valid = if eq-u8 first 224 then ge-u8 second 160 else True in
+    let edvalid = if eq-u8 first 237 then lt-u8 second 160 else True in
+    let f0valid = if eq-u8 first 240 then ge-u8 second 144 else True in
+    let f4valid = if eq-u8 first 244 then lt-u8 second 144 else True in
+    let tail-valid =
+          if two then cont2
+          else if three then (cont2 && cont3 && e0valid && edvalid)
+          else (cont2 && cont3 && cont4 && e0valid && edvalid && f0valid && f4valid) in
+    if available && tail-valid then need else 0
+  else 0
+
+-- | The sign bit of each of the sixteen bytes at `at`, or zero when the block
+-- does not fit. A set bit means that byte is not ASCII, and the lanes arrive
+-- in memory order, so the lowest set bit is the first non-ASCII offset.
+block-mask-at: Bytes -> I64 -> U32
+block-mask-at b at =
+  if 0 <= at then
+    if nat-from-i64 at + 16 <= bytes-len b
+    then simd-u8x16-movemask (bytes-load-u128 b (nat-from-i64 at))
+    else 0
+  else 0
+
+-- | Four little-endian bytes at `at`, or zero when they do not fit.
+word-at: Bytes -> I64 -> U32
+word-at b at =
+  if 0 <= at then
+    if nat-from-i64 at + 4 <= bytes-len b
+    then bytes-load-le32 b (nat-from-i64 at)
+    else 0
+  else 0
+
+-- | Validate one sequence at `at` and continue the walk past it. `at` is a
+-- proved in-bounds byte offset; a width of zero is a malformed sequence.
+utf8-step-checked: (0 <= at, at < bytes-len-i64 b) => (b: Bytes) -> (end: I64) -> (at: I64) -> Bool
+utf8-step-checked b end at =
+  let first = bytes-get-u8-at b at in
+  if lt-u8 first 128 then utf8-valid-loop b end (wrapping-add-i64 at 1)
+  else if lt-u8 first 194 || gt-u8 first 244 then False
+  else if le-i64 (wrapping-add-i64 at 4) end then
+    let width = utf8-word-width (word-at b at) in
+    if eq-i64 width 0 then False else utf8-valid-loop b end (wrapping-add-i64 at width)
+  else
+    let width = utf8-tail-width b end at in
+    if eq-i64 width 0 then False else utf8-valid-loop b end (wrapping-add-i64 at width)
+
+-- | Validate one sequence at `at`, repeating the offset's bound so the walk's
+-- own fact does not have to reach across the call.
+utf8-valid-step: Bytes -> I64 -> I64 -> Bool
+utf8-valid-step b end at =
+  if 0 <= at && at < bytes-len-i64 b then utf8-step-checked b end at else False
+
+-- | The validation walk over `b[0..end)` from I64 offset `at`. One sixteen-byte
+-- load covers sixteen bytes: when every lane is ASCII the walk advances
+-- sixteen at once, and otherwise the lowest non-ASCII lane gives the exact
+-- offset of the next sequence, so no byte is loaded twice. The last fifteen
+-- bytes take the scalar path, which bounds-checks every read.
+-- The walk advances by at least one, so it is bounded by `end - at`. The
+-- measure cannot be proved as written: the step needs `0 < width`, which the
+-- prover does not see through the width helpers, so the bootstrap admits the
+-- walk with the explicit marker.
 #[diverges]
+utf8-valid-loop: Bytes -> I64 -> I64 -> Bool
+utf8-valid-loop b end at =
+  if 0 <= at && at < end && end <= bytes-len-i64 b then
+    if le-i64 (wrapping-add-i64 at 16) end then
+      let mask = block-mask-at b at in
+      if eq-u32 mask 0 then utf8-valid-loop b end (wrapping-add-i64 at 16)
+      else utf8-valid-step b end (wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask)))
+    else utf8-valid-step b end at
+  else True
+
+-- | Validate UTF-8 from a byte boundary, returning whether every byte from
+-- `i` participates in a shortest-form scalar encoding.
 utf8-valid-from: Bytes -> Nat -> Bool
 utf8-valid-from b i =
-  if i == 0 then utf8-validate-bytes b
-  else if i >= bytes-len b then True
-  else if i + 8 <= bytes-len b && ascii-block b i then utf8-valid-from b (i + 8)
-  else case utf8-at b i of
-    None -> False
-    Some p -> case p of
-      (c, w) -> utf8-valid-from b (i + w)
+  if i <= bytes-len b then utf8-valid-loop b (bytes-len-i64 b) (nat-to-i64 i)
+  else False
 
 string-from-bytes: Bytes -> Option String
 string-from-bytes b =
   -- The conversion in copies (the wrap/copy discipline): after
   -- wrapping, no alias of the caller's buffer can mutate the string.
-  if utf8-validate-bytes b then Some (StrBuf (bytes-copy b)) else None
+  if utf8-valid-from b 0 then Some (StrBuf (bytes-copy b)) else None
 
 empty-string: String
 empty-string = StrBuf (bytes-new 0)
@@ -252,10 +352,62 @@ string-from-u64 v = StrBuf (format-u64-dec-bytes v)
 string-from-i64: I64 -> String
 string-from-i64 x = StrBuf (format-i64-dec-bytes x)
 
-foreign import ccall "cinch.runtime.textNatToDecimal" nat-decimal-bytes: Nat -> Bytes
-foreign import ccall "cinch.runtime.textIntToDecimal" int-decimal-bytes: Int -> Bytes
+-- Decimal formatting of the mathematical integers. A value inside the
+-- machine range is written by the 4-digit SWAR writer in one exact-length
+-- allocation; a larger one splits off 18 digits per `Nat` division, which
+-- is 18 times fewer bignum divisions than dividing by ten.
+-- The digits are raw ASCII bytes (48..=57), so sealing the buffer needs no
+-- UTF-8 scan or copy.
 
--- These primitives return fresh ASCII buffers, so sealing them needs no
+-- | Decimal digit count of a `Nat`: the `clz` path for machine-range
+-- values, 10^18 chunks above it.
+nat-decimal-len: Nat -> Nat
+nat-decimal-len n =
+  if n <= 9223372036854775807 then
+    let d = u64-dec-len (wrapping-i64-to-u64 (nat-to-i64 n)) in
+    if 0 <= d then nat-from-i64 d else 1
+  else 18 + nat-decimal-len (nat-div n 1000000000000000000)
+
+-- | Write the decimal digits of `n` as exactly `count` places ending at
+-- exclusive `end-pos`, zero-padded on the left. `count` is the value's
+-- digit count (plus any sign slot the caller reserved), so every 18-digit
+-- chunk has its places. A chunk is below 10^18, so it is always inside the
+-- machine range and takes the padded writer directly.
+nat-decimal-fill: Bytes -> I64 -> I64 -> Nat -> Unit
+nat-decimal-fill buf end-pos count n =
+  if count <= 0 then ()
+  else if n <= 9223372036854775807 then
+    write-u64-dec-padded buf end-pos count (wrapping-i64-to-u64 (nat-to-i64 n))
+  else
+    let chunk = nat-rem n 1000000000000000000 in
+    let rest = nat-div n 1000000000000000000 in
+    let _ = write-u64-dec-padded buf end-pos 18 (wrapping-i64-to-u64 (nat-to-i64 chunk)) in
+    nat-decimal-fill buf (wrapping-sub-i64 end-pos 18) (wrapping-sub-i64 count 18) rest
+
+-- | Decimal ASCII bytes of an arbitrary-precision `Nat`.
+nat-decimal-bytes: Nat -> Bytes
+nat-decimal-bytes n =
+  if n <= 9223372036854775807 then format-u64-dec-bytes (wrapping-i64-to-u64 (nat-to-i64 n))
+  else
+    let buf = bytes-new (nat-decimal-len n) in
+    let width = bytes-len-i64 buf in
+    let _ = nat-decimal-fill buf width width n in
+    buf
+
+-- | Decimal ASCII bytes of an arbitrary-precision `Int`, sign included.
+int-decimal-bytes: Int -> Bytes
+int-decimal-bytes x =
+  if x < 0 then
+    let magnitude = nat-from-int (0 - x) in
+    let buf = bytes-new (nat-decimal-len magnitude + 1) in
+    let width = bytes-len-i64 buf in
+    let _ = if 0 < width then bytes-set-u8-at buf 0 45 else () in
+    let _ = nat-decimal-fill buf width (wrapping-sub-i64 width 1) magnitude in
+    buf
+  else if -9223372036854775808 <= x && x <= 9223372036854775807 then format-i64-dec-bytes (int-to-i64 x)
+  else nat-decimal-bytes (nat-from-int x)
+
+-- Both conversions build a fresh ASCII buffer, so sealing it needs no
 -- UTF-8 scan or copy.
 string-from-nat: Nat -> String
 string-from-nat n = StrBuf (nat-decimal-bytes n)
@@ -665,6 +817,11 @@ instance Hash_String: Hash String
 -- No byte beyond the proved range is touched; the high-bit mask works in either host byte order.
 ascii-block: (i + 8 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> Bool
 ascii-block b i = eq-u64 (bit-and-u64 (bytes-load-le64 b i) 9259542123273814144) 0
+
+-- | Validate exactly sixteen available ASCII bytes: every lane's sign bit
+-- is clear, which the movemask reduction reports as a zero mask.
+ascii-block-sixteen: (i + 16 <= bytes-len b) => (b: Bytes) -> (i: Nat) -> Bool
+ascii-block-sixteen b i = eq-u32 (simd-u8x16-movemask (bytes-load-u128 b i)) 0
 
 -- | Add bounded private machine counters without imported object calls inside scans.
 string-count-add: I64 -> I64 -> I64
