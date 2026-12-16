@@ -1,6 +1,6 @@
 # Self-hosted Cinch compiler (`compiler/`)
 
-`compiler/` contains the Cinch compiler written in Cinch: 390 `cinch/**/*.cinch` modules implementing lexing, layout, parsing, macro expansion, module and interface loading, type/effect/refinement/proof/tactic/ownership/temporal checking, formal primitive verification, Core verification, interactive LSP proof goals, and typed LLVM IR + native object emission (including multi-tier CPU ISA multiversioning).
+`compiler/` contains the Cinch compiler written in Cinch: 232 `cinch/**/*.cinch` modules implementing lexing, layout, parsing, macro expansion, module and interface loading, type/effect/refinement/proof/tactic/ownership/temporal checking, formal primitive verification, Core verification, interactive LSP proof goals, and typed LLVM IR + native object emission (including multi-tier CPU ISA multiversioning).
 
 Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and **runtime ABI 10** (`cinch/runtime-abi.cinch`), including memory-mapped packed interfaces (`.cpk`).
 
