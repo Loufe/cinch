@@ -6,6 +6,37 @@
 
 /// Expected type of a compiler primitive, used to validate `foreign import`
 /// declarations of `cinch.prim.*` and `cinch.runtime.*` intrinsics.
+/// The exact checked scheme of a finalized-resource intrinsic, including the
+/// `%1` arrows (`OwnedNew`/`IntoRaw`) and the open callback row (`WithMut`).
+fn managed_prim_scheme_ty(op: crate::managed::ManagedOp) -> Ty {
+    use crate::managed::ManagedOp;
+    use crate::types::{EffRow, Mult, RowTail};
+    let (args, result) = op.sig();
+    match op {
+        ManagedOp::OwnedNew => {
+            let mut it = args.into_iter();
+            let a = it.next().expect("payload parameter");
+            let rest = Ty::funs(&it.collect::<Vec<_>>(), result);
+            Ty::fun_mult(a, Mult::One, EffRow::pure(), rest)
+        }
+        ManagedOp::IntoRaw => {
+            let a = args.into_iter().next().expect("owned parameter");
+            Ty::fun_mult(a, Mult::One, EffRow::pure(), result)
+        }
+        ManagedOp::WithMut => {
+            let mut it = args.into_iter();
+            let cell = it.next().expect("owned borrow parameter");
+            let callback = it.next().expect("callback parameter");
+            let row = EffRow {
+                labels: Vec::new(),
+                tail: RowTail::Rigid("e".into()),
+            };
+            Ty::fun(cell, Ty::fun_eff(callback, row, result))
+        }
+        _ => Ty::funs(&args, result),
+    }
+}
+
 fn prim_scheme(op: PrimOp) -> Scheme {
     let (args, res) = op.sig();
     let ty = if let PrimOp::MVar { op, .. } = op {
@@ -58,6 +89,12 @@ fn prim_scheme(op: PrimOp) -> Scheme {
             if op == crate::slots::SlotOp::RunMut {
                 scheme.region_params = vec!["r".into()];
             }
+        }
+        PrimOp::Managed { op, .. } => {
+            scheme.params = op.params();
+            scheme.region_params = op.region_params();
+            scheme.row_params = op.row_params();
+            scheme.ty = managed_prim_scheme_ty(op);
         }
         PrimOp::Alloc { op, .. } => scheme.params = op.params(),
         PrimOp::Platform(crate::core::PlatformOp::ArenaEscapeRun) => {
@@ -475,7 +512,7 @@ fn builtin_type_name(name: &str) -> bool {
     }
     matches!(
         name,
-        "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Type" | "Prop" | "True" | "False"
+        "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Managed" | "LocalManaged" | "Type" | "Prop" | "True" | "False"
             | "Code" | "Syntax" | "SyntaxBinding" | "Declarations" | "Name" | "Secret"
             | "ReifiedField" | "ReifiedCtor" | "ReifiedType"
             | "IoCap" | "FileReadCap" | "FileWriteCap" | "ProcCap"
@@ -500,6 +537,7 @@ fn reserved_data_type_name(name: &str) -> bool {
     Scalar::parse(name).is_some() || matches!(name,
         "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol"
             | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell"
+            | "Managed" | "LocalManaged" | "Owned"
             | "Code" | "Syntax"
             | "SyntaxBinding" | "Declarations" | "Name" | "Secret"
             | "ReifiedField" | "ReifiedCtor" | "ReifiedType"
@@ -1102,6 +1140,18 @@ impl Checker {
         ] {
             self.types.entry(name.into()).or_default().push(TypeKind {
                 strict_positive_payload: payload,
+                data_family: false,
+                module: "<builtin>".into(), name: name.into(), identity: name.into(), arity: 1,
+                param_kinds: vec![ParamKind::Type], ctors: Vec::new(), fields: None,
+                field_erased: Vec::new(), opaque: false, refine: None,
+            });
+        }
+        // Finalized external resources: each value is one `KIND_FINALIZED`
+        // block carrying its payload and reclaimer closure. `Owned a` is
+        // affine (`%aff`); the managed handles are `%many`.
+        for name in ["Managed", "LocalManaged", "Owned"] {
+            self.types.entry(name.into()).or_default().push(TypeKind {
+                strict_positive_payload: None,
                 data_family: false,
                 module: "<builtin>".into(), name: name.into(), identity: name.into(), arity: 1,
                 param_kinds: vec![ParamKind::Type], ctors: Vec::new(), fields: None,
@@ -8177,7 +8227,7 @@ impl Checker {
                         if s.params.len() != expected.params.len() || !s.ctx.is_empty()
                             || !s.con_params.is_empty() || !s.idx_params.is_empty()
                             || !s.val_params.is_empty() || !s.prop_params.is_empty()
-                            || !s.row_params.is_empty()
+                            || s.row_params != expected.row_params
                             || s.region_params.len() != expected.region_params.len() {
                             return Err(Error::at(f.span, "intrinsic quantifiers do not match its checked signature"));
                         }
@@ -8215,13 +8265,13 @@ impl Checker {
                                 .map_err(|m| Error::at(f.span, crate::diagnostic!("intrinsic {} is declared {}, but {}", f.symbol, s.ty, m)))?;
                         }
                         let rendered = render_scheme(&s);
-                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
                             let (args, result) = op.sig();
                             let repr_params = args.iter().map(|t| crate::repr::repr_of(t, &expected.params, self, &mut |_| {})).collect();
                             // A cell read answers the value's own class,
                             // which the unit's copies resolve per vector;
                             // every array operation answers a block.
-                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. })
+                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. })
                                 .then(|| crate::repr::repr_of(&result, &expected.params, self, &mut |_| {}));
                             self.fns.push(FnDef {
                                 id: fn_id(&module, &f.name.text),

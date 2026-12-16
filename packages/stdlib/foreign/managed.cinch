@@ -1,0 +1,57 @@
+-- Foreign.Managed: payload-polymorphic external reclamation.
+--
+-- `Managed a` / `LocalManaged a` are Perceus-refcounted `KIND_FINALIZED`
+-- handles: their reclaimer closure runs when the last reference drops.
+-- `Managed a` may cross a task boundary when `a` is Share; `LocalManaged a`
+-- never does. `Owned a` is affine (`%aff`): its single owner deterministically
+-- reclaims or disarms it with `owned-into-raw`.
+--
+-- `with-managed` / `with-owned` lend `Ref a` to their callback, so the
+-- carrier stays alive across the whole call; `with-owned-mut` provides an
+-- exclusive `Mut a` view whose mutations persist in the payload.
+
+export managed-new, local-managed-new, owned-new
+export with-managed, with-local-managed, with-owned, with-owned-mut
+export owned-into-raw
+
+foreign import ccall "cinch.runtime.managedNew" prim-managed-new: forall a. a -> (a -> Unit) -> Managed a
+foreign import ccall "cinch.runtime.localManagedNew" prim-local-managed-new: forall a. a -> (a -> Unit) -> LocalManaged a
+foreign import ccall "cinch.runtime.ownedNew" prim-owned-new: forall a. a %1 -> (a -> Unit) -> Owned a
+foreign import ccall "cinch.runtime.managedBorrow" prim-managed-borrow: forall (r: Region) a. Ref r (Managed a) -> Ref r a
+foreign import ccall "cinch.runtime.localManagedBorrow" prim-local-managed-borrow: forall (r: Region) a. Ref r (LocalManaged a) -> Ref r a
+foreign import ccall "cinch.runtime.ownedBorrow" prim-owned-borrow: forall (r: Region) a. Ref r (Owned a) -> Ref r a
+foreign import ccall "cinch.runtime.ownedWithMut" prim-owned-with-mut: forall (r: Region) (s: Region) (e: Row) a b. Mut r (Owned a) -> (Mut s a -> [..e] b) -> [..e] b
+foreign import ccall "cinch.runtime.ownedIntoRaw" prim-owned-into-raw: forall a. Owned a %1 -> a
+
+-- | Construct a shared managed resource. Requires `Share a` so a task that
+-- receives the handle can also mark its payload subgraph atomic.
+managed-new: forall a. (Share a) => a -> (a -> Unit) -> Managed a
+managed-new x reclaim = prim-managed-new x reclaim
+
+-- | Construct a thread-local managed resource (`!Share`).
+local-managed-new: forall a. a -> (a -> Unit) -> LocalManaged a
+local-managed-new x reclaim = prim-local-managed-new x reclaim
+
+-- | Construct an affine (`%aff`) owned resource.
+owned-new: forall a. a %1 -> (a -> Unit) -> Owned a
+owned-new x reclaim = prim-owned-new x reclaim
+
+-- | Borrow a managed resource's payload for the duration of `f`.
+with-managed: forall (r: Region) (e: Row) a b. Ref r (Managed a) -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-managed m f = f (prim-managed-borrow m)
+
+-- | Borrow a local managed resource's payload for the duration of `f`.
+with-local-managed: forall (r: Region) (e: Row) a b. Ref r (LocalManaged a) -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-local-managed m f = f (prim-local-managed-borrow m)
+
+-- | Borrow an owned resource's payload for the duration of `f`.
+with-owned: forall (r: Region) (e: Row) a b. Ref r (Owned a) -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-owned m f = f (prim-owned-borrow m)
+
+-- | Mutably borrow an owned resource's payload for the duration of `f`.
+with-owned-mut: forall (r: Region) (e: Row) a b. Mut r (Owned a) -> (forall s. Mut s a -> [..e] b) -> [..e] b
+with-owned-mut m f = prim-owned-with-mut m f
+
+-- | Disarm an owned resource's reclaimer and return its payload.
+owned-into-raw: forall a. Owned a %1 -> a
+owned-into-raw o = prim-owned-into-raw o

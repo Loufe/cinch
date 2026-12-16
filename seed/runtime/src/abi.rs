@@ -725,6 +725,9 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
     ) {
         return;
     }
+    if crate::block::kind(h) == crate::block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
         drop_box_payload(p, crate::block::kind(h));
         crate::block::free(p);

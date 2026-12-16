@@ -2023,6 +2023,10 @@ pub enum PrimOp {
     /// `cinch_slots_*`), specialized by the element's representation
     /// (`crate::slots`).
     Slots { op: crate::slots::SlotOp, classes: [Class; 2] },
+    /// Finalized-resource primitives (`cinch.runtime.managed*`/`owned*`;
+    /// `KIND_FINALIZED` blocks, `seed/runtime/src/finalized.rs`),
+    /// specialized by payload/result representation (`crate::managed`).
+    Managed { op: crate::managed::ManagedOp, classes: [Class; 2] },
     /// Scoped explicit allocator capability intrinsics (`Effect.Allocator`).
     Alloc { op: AllocOp, classes: [Class; 2] },
     /// Mathematical `Nat` operations on opaque runtime words
@@ -2362,6 +2366,11 @@ impl PrimOp {
                     return Some(Self::Slots { op, classes: [Class::Param(0), Class::Param(1)] });
                 }
             }
+            for op in crate::managed::ManagedOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Managed { op, classes: [Class::Param(0), Class::Param(1)] });
+                }
+            }
             for op in AllocOp::ALL {
                 if name == op.name() {
                     return Some(Self::Alloc { op, classes: [Class::Param(0), Class::Param(1)] });
@@ -2633,6 +2642,7 @@ impl PrimOp {
             Channel { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Select(op) => return format!("cinch.runtime.{}", op.name()),
             Slots { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Managed { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Alloc { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Nat(op) => return format!("cinch.runtime.nat{}", op.name()),
             Int(op) => return format!("cinch.runtime.int{}", op.name()),
@@ -2762,6 +2772,7 @@ impl PrimOp {
             Channel { op, .. } => op.sig().0.len(),
             Select(op) => op.sig().0.len(),
             Slots { op, .. } => op.sig().0.len(),
+            Managed { op, .. } => op.sig().0.len(),
             Alloc { op, .. } => op.sig().0.len(),
             Bound { .. } => 0,
             Nat(NatOp::FromI64 | NatOp::ToI64 | NatOp::FromU128 | NatOp::ToU128)
@@ -2863,6 +2874,7 @@ impl PrimOp {
             Channel { op, .. } => op.sig(),
             Select(op) => op.sig(),
             Slots { op, .. } => op.sig(),
+            Managed { op, .. } => op.sig(),
             Alloc { op, .. } => op.sig(),
             Value(_) => (Vec::new(), Ty::Unit),
             Nat(NatOp::Add | NatOp::Sub | NatOp::Cmp | NatOp::FromI64 | NatOp::ToI64)
@@ -10894,6 +10906,9 @@ impl PrimOp {
         }
         if let PrimOp::Slots { op, classes } = self {
             return op != crate::slots::SlotOp::FoldNat && classes[0] == Class::Wide;
+        }
+        if let PrimOp::Managed { op, classes } = self {
+            return op.params().iter().enumerate().any(|(i, _)| classes.get(i) == Some(&Class::Wide));
         }
         prim_touches_wide(self)
     }

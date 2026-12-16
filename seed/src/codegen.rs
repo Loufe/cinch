@@ -78,6 +78,8 @@
 mod arrays_codegen;
 #[path = "slots_codegen.rs"]
 mod slots_codegen;
+#[path = "managed_codegen.rs"]
+mod managed_codegen;
 #[path = "mvar_codegen.rs"]
 mod mvar_codegen;
 #[path = "sync_codegen.rs"]
@@ -959,6 +961,10 @@ fn emit_module_cow(
         crate::slots::DECLARES[5],
         crate::slots::DECLARES[6],
         crate::slots::DECLARES[7],
+        crate::managed::DECLARES[0],
+        crate::managed::DECLARES[1],
+        crate::managed::DECLARES[2],
+        crate::managed::DECLARES[3],
         "declare i64 @cinch_tensor_reshape(i64, i64)",
         "declare i64 @cinch_tensor_shape(i64)",
         "declare i64 @cinch_tensor_data(i64)",
@@ -3524,6 +3530,7 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::RwLock { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Channel { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Slots { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
+        PrimOp::Managed { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Alloc { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Ev { op, class } => Some(match op {
             crate::core::EvOp::VtableSlot
@@ -3578,6 +3585,14 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
                 .collect()
         }
         PrimOp::Slots { op, classes } => {
+            let params = op.params();
+            op.sig()
+                .0
+                .iter()
+                .map(|t| crate::repr::repr_of(t, &params, &SigTypes, &mut |_| {}).subst(&classes))
+                .collect()
+        }
+        PrimOp::Managed { op, classes } => {
             let params = op.params();
             op.sig()
                 .0
@@ -3680,6 +3695,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Channel { op, .. } => op.consumes(i),
         PrimOp::Select(op) => op.consumes(i),
         PrimOp::Slots { op, .. } => op.consumes(i),
+        PrimOp::Managed { op, .. } => op.consumes(i),
         PrimOp::Array {
             op: crate::arrays::ArrayOp::Set
                 | crate::arrays::ArrayOp::EnsureUnique
@@ -3723,7 +3739,7 @@ fn prim_payload_classes(op: PrimOp) -> Vec<Class> {
     if let PrimOp::Channel { op, classes } = op {
         return if op.returns_option() { vec![classes[0]] } else { vec![] };
     }
-    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
         return vec![];
     }
     if op == PrimOp::Conc(ConcOp::IoRead) {
@@ -7378,7 +7394,7 @@ impl NarrowSig {
         if !op.touches_wide() {
             return None;
         }
-        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Array { packed: None, .. }) {
+        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Array { packed: None, .. }) {
             let cross = |c| if c == Class::Wide { Cross::WIDE } else { Cross::WORD };
             return Some(NarrowSig { params: prim_param_classes(op).into_iter().map(cross).collect(),
                 ret: cross(prim_result_class(op).unwrap_or(Class::Raw)) });
@@ -8340,6 +8356,13 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
             return refuse("a boundary-layout (`repr(C)`) field");
         }
         if let Some(op) = f.prim {
+            if let PrimOp::Managed { op, classes } = op {
+                if let Some(reason) = op.refusals(classes) {
+                    return err(format!(
+                        "`{unit}` cannot hold {reason}"
+                    ));
+                }
+            }
             let val_cell = match op {
                 PrimOp::Stm { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("a `TVar` cell"),
                 PrimOp::MVar { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("an `MVar` cell"),
@@ -8829,6 +8852,12 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
     if let Slots { op: slot_op, classes } = op {
         slots_codegen::emit(b, reg, slot_op, classes);
         return Ok(());
+    }
+    if let Managed { op: managed_op, .. } = op {
+        return err(format!(
+            "`{}` cannot hold an `I128`/`U128` value (design/wide-scalars.md section 10)",
+            managed_op.name()
+        ));
     }
     if let Array { op: array_op, classes, packed: None } = op {
         // A columnar zip synthesizes tuple fields inside the word-only
@@ -10726,6 +10755,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             arrays_codegen::emit_compute(b, reg, name, op, compute_op)
         }
         Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, slot_op, classes),
+        Managed { op: managed_op, classes } => managed_codegen::emit(b, reg, managed_op, classes),
         Alloc { op: alloc_op, classes } => {
             use crate::core::AllocOp::*;
             let ret_code = scan_code(classes[0]);

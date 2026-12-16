@@ -4940,6 +4940,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         PrimOp::RwLock { .. } => Some("an `RwLock` cell"),
                         PrimOp::Channel { .. } => Some("a `Channel` cell"),
                         PrimOp::Slots { .. } => Some("a uniform slot table"),
+                        PrimOp::Managed { .. } => Some("a finalized resource"),
                         PrimOp::Par { .. } => Some("a parallel task payload"),
                         PrimOp::Array { packed: None, .. } => Some("a uniform `Array` element slot"),
                         _ => None,
@@ -14750,6 +14751,12 @@ impl Checker {
                 if name == "Task" {
                     return Mult::One;
                 }
+                if matches!(name.as_str(), "Managed" | "LocalManaged") {
+                    return Mult::Many;
+                }
+                if name == "Owned" {
+                    return Mult::Aff;
+                }
                 if matches!(
                     name.as_str(),
                     "String"
@@ -15106,6 +15113,23 @@ impl Checker {
                 .iter()
                 .all(|i| self.structural_usage(i, scope, seen, usage)),
             Ty::Adt(name, args) => {
+                if name == "Managed" {
+                    return usage == StructuralUsage::Share
+                        && args.iter().all(|a| {
+                            self.structural_usage(
+                                a,
+                                scope,
+                                &mut Vec::new(),
+                                StructuralUsage::Share,
+                            )
+                        });
+                }
+                if name == "LocalManaged" {
+                    return false;
+                }
+                if name == "Owned" {
+                    return transferring;
+                }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
                     return args.iter().all(|a| self.structural_usage(a, scope, seen, usage));
                 }
@@ -23295,6 +23319,18 @@ impl Checker {
                 (["Runtime"], _) => {
                     return Err(Error::at(head_span, "Runtime must be fully applied as `Runtime r`"));
                 }
+                (["Managed"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Managed".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["LocalManaged"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("LocalManaged".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["Managed"] | ["LocalManaged"], _) => {
+                    return Err(Error::at(
+                        head_span,
+                        "Managed and LocalManaged must be fully applied to one type (`Managed a`, `LocalManaged a`)",
+                    ));
+                }
                 (["Scope"], [Arg::Ty(r), Arg::Ty(s)]) => {
                     // `Scope r s`: a structured scope of runtime identity
                     // `r`, bounding the tasks of scope region `s`
@@ -23361,6 +23397,9 @@ impl Checker {
                         role: PtrRole::Out,
                         pointee: Box::new(self.conv_type(a, vars)?),
                     });
+                }
+                (["Owned"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Owned".into(), vec![self.conv_type(a, vars)?]));
                 }
                 (["Owned"], [Arg::Ty(tok), Arg::Ty(a)]) => {
                     let alloc = match tok {

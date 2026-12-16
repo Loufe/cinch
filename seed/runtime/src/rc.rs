@@ -861,7 +861,7 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
 #[inline]
 unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     let local = crate::small::local();
-    if unsafe { is_leaf_block(root, h) } {
+    if block::kind(h) == block::KIND_FINALIZED || unsafe { is_leaf_block(root, h) } {
         unsafe { dispose(root, h, debug, local) };
         return;
     }
@@ -935,7 +935,7 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         unsafe { dispose(c, ch, debug, local) };
                         continue;
                     }
@@ -1007,7 +1007,7 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         // Leaf child: dispose directly without parking `cur`.
                         unsafe { dispose(c, ch, debug, local) };
                         continue;
@@ -1077,6 +1077,9 @@ unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::
             v.push(p as usize);
         }
     });
+    if block::kind(h) == block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
         crate::abi::drop_box_payload(p, block::kind(h));
         block::free_in(p, h, debug, local);

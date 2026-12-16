@@ -835,6 +835,7 @@ fn lower_prim_app(prim: &PrimOp, mut args: Vec<CExpr>, st: &mut LowerState) -> C
             apply_excess(CExpr::Ctor(0, vec![primal, tangent]), args)
         }
         PrimOp::Slots { .. }
+        | PrimOp::Managed { .. }
         | PrimOp::Array { .. }
         | PrimOp::Stm { .. }
         | PrimOp::MVar { .. }

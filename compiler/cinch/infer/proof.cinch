@@ -1,6 +1,6 @@
 
 import cinch/ast
-import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, Store, TypeFamilyRule, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexMath, URigid, URow, USigma, UTuple, UType, add-error, kind-free-bound, promoted-ctor-name, promoted-str-name, store-error-count, value-carrier)
+import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, TypeFamilyRule, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexMath, URigid, URow, USigma, UTuple, UType, add-error, kind-free-bound, promoted-ctor-name, promoted-str-name, store-error-count, value-carrier)
 import cinch/type/pretty (display-type-text, empty-store, enter-level, fresh-id, restore-level)
 import cinch/type/subst (include-effects, kind-equal, normalize, read-carrier-tree, read-kind-tree, unify)
 import cinch/type (Requirement, Scheme, finish-numbers, map-requirements, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound)
@@ -19,7 +19,7 @@ import cinch/core/ops (CoreClause, CoreDefinition, normalize-pattern-types, norm
 import cinch/instance
 import cinch/global
 import cinch/contracts (ImportedClasses)
-import cinch/load (nominal-owner)
+import cinch/load (json-rows, nominal-owner)
 import cinch/builtin (array-plan, ad-plan, mvar-plan, cell-effect-name)
 import cinch/dictionary (resolve-inventory-term)
 import cinch/parse/type (parse-scheme)
@@ -38,8 +38,9 @@ import cinch/elaboration (MkIntrinsicBinding)
 import cinch/elaboration (PDKArg, PDKData, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind)
 import cinch/elaboration (family-ctors)
-import data/list (any, concat-map, elem, filter-map)
-import data/option (is-some)
+import data/list (any, concat-map, elem, filter-map, foldr, map, zip)
+import data/option (from-option, is-some)
+import function/combinators (snd)
 
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (predicate-syntax, same-type)
@@ -919,13 +920,60 @@ import-promoted-fns-list: List PromotedFn -> TypeContext -> TypeContext
 import-promoted-fns-list fns kinds = case fns of
   [] -> kinds
   f : rest -> import-promoted-fns-list rest (context-add-promoted-fn f kinds)
+row-string: String -> Json -> Option String
+row-string key row = case field key row of
+  JStr value -> Some value
+  other -> None
+alias-string-list: Json -> List String
+alias-string-list doc =
+  filter-map (\item -> case item of JStr name -> Some name; other -> None) (json-rows doc)
+alias-param-kind: String -> Kind
+alias-param-kind name =
+  from-option (if name == "Nat" then KValue (UCon "Nat" KType) else KType) (atomic-kind name)
+alias-zip-params: List String -> List Kind -> Option (List (String, Kind))
+alias-zip-params names kinds =
+  if list-length names == list-length kinds then Some (zip names kinds) else None
+alias-kind-string: Json -> Kind
+alias-kind-string doc = case doc of
+  JStr name -> from-option KType (atomic-kind name)
+  other -> KType
+alias-family-defined: String -> TypeFamilyRuleSet -> Bool
+alias-family-defined name family = family.identity == name
+import-one-type-alias: Json -> TypeContext -> TypeContext
+import-one-type-alias row kinds = case (row-string "identity" row, row-string "rhs" row) of
+  (Some identity, Some rhs) ->
+    let name = interface-global identity
+        names = alias-string-list (field "params" row)
+        pks = map alias-param-kind (alias-string-list (field "param_kinds" row))
+    in if any (alias-family-defined name) (context-type-families kinds) then kinds else
+      case alias-zip-params names pks of
+        None -> kinds
+        Some var-kinds ->
+          case parse-scheme ("imported type alias " <> name) (string-to-bytes rhs) of
+            Parsed rhs-expr [] ->
+              let (pvars, locals, _) = bind-family-pat-vars names [] var-kinds 0
+                  (rhs-ty, _) = convert False kinds locals rhs-expr (empty-store "imported type alias")
+              in case rhs-ty of
+                UError -> kinds
+                other ->
+                  let rule = TypeFamilyRule pvars (foldr UArg UEnd (map snd locals)) other
+                      fs = TypeFamilyRuleSet name (list-length names) True False [rule]
+                      full-kind = foldr KFun (alias-kind-string (field "kind" row)) pks
+                      with-k = case context-kind name kinds of Some _ -> kinds; None -> context-add-kind name full-kind kinds
+                  in context-set-type-families (upsert-type-family fs (context-type-families with-k)) with-k
+            other -> kinds
+  other -> kinds
+import-type-aliases-json: Json -> TypeContext -> TypeContext
+import-type-aliases-json rows kinds =
+  foldr import-one-type-alias kinds (json-rows rows)
 import-interface-families: Json -> TypeContext -> TypeContext
 import-interface-families exports kinds =
   let k1 = import-type-families-json (field "type_families" exports) kinds
       k2 = import-data-families-json (field "data_families" exports) k1
       k3 = import-promoted-ctors-json (field "promoted_ctors" exports) k2
       k4 = import-data-param-kinds-json (field "data_param_kinds" exports) k3
-  in import-promoted-fns-list (read-promoted-fns-json (field "promoted_fns" exports)) k4
+      k5 = import-type-aliases-json (field "type_aliases" exports) k4
+  in import-promoted-fns-list (read-promoted-fns-json (field "promoted_fns" exports)) k5
 collect-kinds: List Decl -> TypeContext -> Store -> (TypeContext, Store)
 collect-kinds ds kinds st = collect-kinds-with ds ds kinds st
 collect-kinds-with: List Decl -> List Decl -> TypeContext -> Store -> (TypeContext, Store)
@@ -1008,6 +1056,8 @@ collect-kinds-in contracts ds kinds st = case ds of
           (qs, sq) -> case context-kind name kinds of
             Some old -> collect-kinds-in contracts rest kinds sq
             None -> collect-kinds-in contracts rest (context-add-kind name (kind-arrow qs) kinds) sq
+      else if category == "type" && is-some (row-string "rhs" metadata) then
+        collect-kinds-in contracts rest (import-one-type-alias metadata kinds) st
       else if category == "type" then
         case field "kind" metadata of
           JStr variety ->
@@ -1279,7 +1329,7 @@ kernel-canonical-arguments args = case args of TArg sp ty rest -> TArg sp (kerne
 array-quantifiers-match: List Quant -> List Quant -> Bool
 array-quantifiers-match actual expected = case (actual, expected) of
   ([], []) -> True
-  (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion) && array-quantifiers-match rest more
+  (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion || kind-equal (a.kind) KRow) && array-quantifiers-match rest more
   other -> False
 data-names: List Decl -> List String
 data-names ds = filter-map (\d -> case d of

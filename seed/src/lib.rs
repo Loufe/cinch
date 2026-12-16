@@ -77,6 +77,7 @@ pub mod provenance;
 pub mod production_provenance;
 pub mod query_cache;
 pub mod rc;
+pub mod managed;
 pub mod runtime_abi;
 pub mod sct;
 pub mod sarif;

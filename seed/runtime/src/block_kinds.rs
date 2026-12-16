@@ -140,8 +140,11 @@ pub const KIND_RWLOCK: u8 = 22;
 pub const KIND_CHANNEL: u8 = 23;
 /// Native multi-channel select builder box holding armed channel operations and uncommitted payloads.
 pub const KIND_SELECT: u8 = 24;
+/// A finalized block `{ reclaimer; payload }` carrying an external resource
+/// whose reclaimer closure runs once when the last reference drops.
+pub const KIND_FINALIZED: u8 = 25;
 /// Last live kind; keep range validation in step with new runtime kinds.
-pub const KIND_LAST: u8 = KIND_SELECT;
+pub const KIND_LAST: u8 = KIND_FINALIZED;
 /// A freed block (debug poisoning): the largest value the field holds.
 pub const KIND_FREED: u8 = 31;
 
@@ -339,7 +342,7 @@ pub const fn scan_code_at(map: u64, slot: u64) -> u64 {
 /// Whether blocks of `kind` describe their fields in their header's layout
 /// field (a tag and a counted mask) rather than record their size.
 pub const fn kind_has_shape(kind: u8) -> bool {
-    kind == KIND_CTOR || kind == KIND_CLOSURE || kind == KIND_DICT
+    kind == KIND_CTOR || kind == KIND_CLOSURE || kind == KIND_DICT || kind == KIND_FINALIZED
 }
 
 /// A closure's fixed words before its saved arguments: code, arity and

@@ -650,7 +650,7 @@ impl Checker {
                 else if parts.as_slice() == ["->"] { "(->)".to_string() }
                 else if matches!(parts.as_slice(), ["Runtime"] | ["Ref"] | ["Mut"]) { name }
                 else if parts.len() == 1 && (Scalar::parse(&name).is_some()
-                    || matches!(name.as_str(), "Int" | "Nat" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Later")) { name }
+                    || matches!(name.as_str(), "Int" | "Nat" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Managed" | "LocalManaged" | "Owned" | "Later")) { name }
                 else {
                     let Ok(info) = self.lookup_type_path(path) else {
                         // A promoted constructor is not a nominal type.
@@ -1365,7 +1365,7 @@ impl Checker {
             // Adt carries the checked defining identity here. Registration reserves this
             // kernel head; a qualified source nominal never acquires its bare identity.
             Ty::Adt(name, arguments) if matches!(name.as_str(), "AtomicCell" | "SelectCell") && arguments.is_empty() => Some(name.to_string()),
-            Ty::Adt(name, arguments) if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "Array" | "Tensor" | "Columnar" | crate::known::LIST | crate::known::OPTION) =>
+            Ty::Adt(name, arguments) if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "Array" | "Tensor" | "Columnar" | "Managed" | "LocalManaged" | "Owned" | crate::known::LIST | crate::known::OPTION) =>
                 match arguments.as_slice() {
                     [element] => {
                         if allow_nominals {

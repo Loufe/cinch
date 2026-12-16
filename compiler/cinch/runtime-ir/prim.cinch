@@ -34,16 +34,22 @@ import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typ
 
 export allocate-constructor-fields, array-call, array-worker, builtin-borrow-worker, builtin-call, builtin-worker, flatten-unpacked-terms, foreign-worker, fuse-array-case, memo-scope, mvar-call, mvar-worker, primitive, primitive-intrinsic-worker, store-value-fields
 
+array-class-actuals: Nat -> List UType -> List UType
+array-class-actuals operation actuals =
+  if operation == 106 || (operation >= 110 && operation <= 112) then (case actuals of _ : tail -> tail; [] -> [])
+  else if operation == 113 then (case actuals of _ : _ : _ : tail -> tail; _ -> [])
+  else actuals
+
 array-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
 array-call hooks definitions locals w sp name actuals givens args = case array-plan name of
   Some (operation, format, scheme) ->
-    let class-actuals = if operation == 106 then (case actuals of _ : tail -> tail; [] -> []) else actuals in
+    let class-actuals = array-class-actuals operation actuals in
     case class-vector (w.context) class-actuals of
     -- An array element is one scanned word.
     Some classes -> if wide-code classes then
       unsupported w sp (if operation == 13 then "`columnarZip` requires a wide tuple layout bridge for an I128/U128 tuple field" else wide-refusal)
       else if val-code classes then unsupported w sp val-refusal
-      else if list-non-empty givens || list-length classes /= (if format /= 0 then 0 else if operation == 13 || operation == 17 || operation == 18 then 2 else 1) then
+      else if list-non-empty givens || list-length classes /= (if format /= 0 then 0 else if operation == 13 || operation == 17 || operation == 18 || operation == 113 then 2 else 1) then
       unsupported w sp "array intrinsic needs its exact checked representation parameters" else
       let parameters = array-argument-classes operation classes
           count = list-length parameters
@@ -124,6 +130,13 @@ array-lower w operation format classes =
   else if operation == 105 then (case call w "@cinch_nat_to_len" ["%arg1"] of
     (ready, index) -> array-null-option ready sp "@cinch_array_put_slot" "" ["%arg0", index, "%arg2"])
   else if operation == 106 then call w "@cinch_run_mut" ["%arg0"]
+  else if operation == 107 || operation == 108 || operation == 109 then
+    call w "@cinch_finalized_new" ["%arg1", "%arg0", if element == 0 then "0" else "1"]
+  else if operation == 110 || operation == 111 || operation == 112 then
+    call w "@cinch_finalized_borrow" ["%arg0", if element == 0 then "0" else "1"]
+  else if operation == 113 then
+    call w "@cinch_finalized_owned_with_mut" ["%arg0", "%arg1", if element == 0 then "0" else "1"]
+  else if operation == 114 then call w "@cinch_finalized_into_raw" ["%arg0"]
   else if operation >= 30 then array-compute-lower w sp operation storage
   else if operation >= 20 then slot-lower w operation element
   else unsupported w sp "unknown checked array operation"
