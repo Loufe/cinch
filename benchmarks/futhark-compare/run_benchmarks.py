@@ -94,29 +94,24 @@ def capture_cinch_array_report():
         return "(release cinch binary not built)"
     with tempfile.TemporaryDirectory(prefix="cinch_bench_report_") as td:
         tdir = Path(td)
-        for rel in ["Data/Array.cinch", "Data/Array/Packed.cinch", "Data/Tensor.cinch",
-                    "Data/Array/Compute.cinch", "Data/Device.cinch"]:
-            src = ROOT / "packages" / "stdlib" / rel
-            dst = tdir / rel.replace("/", ".")
-            shutil.copy2(src, dst)
-        shutil.copy2(BENCH_DIR / "workloads.cinch", tdir / "Workloads.cinch")
-        main_src = """module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-  import Workloads
+        shutil.copy2(BENCH_DIR / "workloads.cinch", tdir / "workloads.cinch")
+        main_src = """import data/array
+import data/array/packed
+import data/array/compute
+import data/machine
+import workloads
 
-  main :: Int
-  main =
-    let xs = array-from-f32s [i64-to-f32 1, i64-to-f32 2, i64-to-f32 3]
-        ys = array-from-f32s [i64-to-f32 4, i64-to-f32 5, i64-to-f32 6]
-        d = dot-f32-composed xs ys FloatExactTree
-        vals = array-from-f32s [i64-to-f32 2, i64-to-f32 3]
-        cols = array-from-i32s [wrapping-i64-to-i32 0, wrapping-i64-to-i32 1]
-        rptr = array-from-u32s [wrapping-i64-to-u32 0, wrapping-i64-to-u32 2, wrapping-i64-to-u32 2]
-        yv = spmv-csr-f32 vals cols rptr xs FloatExactTree
-    in if saturating-f32-to-i64 d == 32 && array-length yv == 2 then 0 else 1
+main: Int
+main =
+  let
+    xs = array-from-f32s [i64-to-f32 1, i64-to-f32 2, i64-to-f32 3]
+    ys = array-from-f32s [i64-to-f32 4, i64-to-f32 5, i64-to-f32 6]
+    d = dot-f32-composed xs ys FloatExactTree
+    vals = array-from-f32s [i64-to-f32 2, i64-to-f32 3]
+    cols = array-from-i32s [wrapping-i64-to-i32 0, wrapping-i64-to-i32 1]
+    rptr = array-from-u32s [wrapping-i64-to-u32 0, wrapping-i64-to-u32 2, wrapping-i64-to-u32 2]
+    yv = spmv-csr-f32 vals cols rptr xs FloatExactTree
+  in if saturating-f32-to-i64 d == 32 && array-length yv == 2 then 0 else 1
 """
         (tdir / "Main.cinch").write_text(main_src)
         rep_path = tdir / "report.txt"
