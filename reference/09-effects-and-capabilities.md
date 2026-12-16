@@ -460,12 +460,12 @@ main =
   in a + b + c
 ```
 
-Aborting guards also narrow refinement facts: after `if n <= 0 then throw 99 else ()`, subsequent code knows `0 < n` (see [control-flow facts](06-refinements.md#control-flow-facts)). For `O(1)` prompt escape or byte-budget bounds in pure sub-computations, see [region-delimited arenas (`effect/arena`)](25-allocators.md#region-delimited-arenas-and-budgets-effectarena).
+Aborting guards also narrow refinement facts: after `if n <= 0 then throw 99 else ()`, subsequent code knows `0 < n` (see [control-flow facts](06-refinements.md#control-flow-facts)). For `O(1)` prompt escape or byte-budget bounds in pure sub-computations, see [region-delimited arenas (`effect/arena`)](25-allocators.md#region-delimited-arenas-and-budgets-effectarena). The planned paired `try ... catch` syntax, `Throwable` evidence, and structured trace format are described under [paired try catch, traces, and streaming serde](#paired-try-catch-traces-and-streaming-serde).
 
 ## Handler boundaries
 
 - **Polymorphic operations.** Type parameters on an operation are universally quantified inside the handler clause, preventing an operation-local type variable from escaping into the handler's result.
-- **Linear (`%1`) values across abort.** A `%1` binding cannot remain live across an aborting operation such as `throw`, because unwinding skips its consumption:
+- **Linear (`%1`) values across abort.** A `%1` binding cannot remain live across an aborting operation such as `throw`, because unwinding skips its consumption. Operations on a `#[direct]` effect cannot abort, so they can be interleaved with live linear handles. Scoped cleanup via `using`/`bracket` (coming soon) will discharge the obligation for aborting effects when the resource is guarded.
 
 <!-- cinch:reject contains="must be used exactly once" -->
 ```cinch
@@ -556,6 +556,8 @@ main = 0
 
 Local `let` bindings inside `do` must be pure, patterns on the left of `<-` and `<-?` must be irrefutable, and effects performed in the block propagate to the enclosing signature as usual.
 
+<span class="support-tag support-tag--planned">Coming soon</span> A `using pat <- action [with close_fn]` statement is a `do`/`try` statement rather than an expression; see [cleanup on exit](#cleanup-on-exit-using-dispose-and-bracket) for its scoping and unwind rules.
+
 ## Built-in sequencing forms
 
 **Direct `do`** evaluates statements sequentially with zero wrapper overhead:
@@ -630,6 +632,54 @@ wrap n = applicative/pure n
 ## Module-level provider parameters
 
 Imported library modules may accept signature or value parameters in their module headers (see [module parameters](07-modules-and-packages.md#module-parameters)), though an entry module declaring `main` cannot take module parameters. Use `<-?` or `do (Provider)` inside function bodies.
+
+# Cleanup on exit: using, Dispose, and bracket
+
+<span class="support-tag support-tag--planned">Coming soon</span> **Scoped disposable resources.** `using` binds a resource for the remainder of the enclosing `do` or `try` block and guarantees cleanup on every exit:
+
+```cinch
+using x <- acquire
+using x <- acquire with close_fn
+```
+
+The resource type supplies a `Dispose` dictionary or an explicit `close_fn`. Both forms surround the remaining statements with cleanup that runs in strict LIFO order when control leaves the block, whether by normal completion, `Throw`, `Cancel`, or an abortive handler. If a linear resource is explicitly consumed before block exit, its state moves to `Consumed` and normal-exit disposal is statically omitted; no runtime drop-flag boolean is emitted.
+
+```cinch
+signature Dispose a (e: Row)
+  dispose: Direct e => a %1 -> [..e] Unit
+```
+
+`Dispose` requires a `Direct e` cleanup row: cleanup cannot itself abort or capture a multi-shot continuation. Symmetric resource handles (`File`, `SqlStmt`, `SqlRows`, `Socket`, `Pty`) declare `Dispose`; asymmetric commit/rollback handles (`Tx`) deliberately do not, so forgetting `commit-tx!` is a compile error rather than a silent rollback. Provide `with-tx!` over `bracket`:
+
+```cinch
+bracket: Direct clean =>
+  [..e] a ->
+  (a %1 -> [..clean] Unit) ->
+  (a %1 -> [..e] Unit) ->
+  (forall s. Mut s a -> [..e, ..clean] b) ->
+  [..e, ..clean] b
+```
+
+Here the first callback releases on failure and the second on success; both run in the `Direct clean` row, and the callback receives `Mut s a` without consuming the handle. The single `using` rule also discharges `check_no_live_linear_across_abort`: a `%1` local may stay live across an aborting call when it is guarded by `using` or `bracket`. Until this slice lands, use `#[direct]` effects for operations that must overlap live linear handles.
+
+# Paired try catch, traces, and streaming serde
+
+<span class="support-tag support-tag--planned">Coming soon</span> **`try ... catch` layout and multi-error row discharge.** `try` opens an implicit `do`-statement block paired with `catch`; no explicit `try do` or `with` is needed. The layout pass tracks `try` and `catch` at the enclosing statement column, so `catch` never collides with a column-1 declaration and single-line `try (fetch! id) catch ...` forms work.
+
+```cinch
+try
+  using f <- file-open! path
+  file-read-bytes! f
+catch
+  NotFound -> None
+  e: FsError -> throw (BatchCacheCorrupt path e)
+```
+
+Catch arms group by thrown error type `E`. An exhaustive arm set for `E` discharges `Throw E` from the body's effect row; a partial arm set leaves `Throw E` in the row and re-throws unmatched values with their original trace intact. An arm may bind the captured trace (`pat with tr -> rhs`). Any `using` bindings inside `try` dispose before the matching `catch` arm runs.
+
+<span class="support-tag support-tag--planned">Coming soon</span> **Constrained `throw` and `Throwable` evidence.** `throw` is planned to require `Throwable e =>` evidence and `%many` value data, preventing `%1` handles from being smuggled inside a thrown error. Extra witnesses can be supplied at the call site (`throw @{Retryable, ToGrpcStatus} err`). The existing `effect/throw` `catch` helper remains available; its planned name when the `try ... catch` syntax lands is `try-result`, with a targeted diagnostic for bare `catch expr`.
+
+<span class="support-tag support-tag--planned">Coming soon</span> **Traces, cold-pad `meta`, and streaming `SerSink`.** Aborting call sites emit a static `.rodata` `CallSiteMeta` table indexed by `u32` `CallSiteId` so traces survive stripped builds and `wasm32`. A `meta expr` or `meta @{C1, C2} expr` statement emits zero instructions on the happy path; only the cold abort pad evaluates its payload and attaches an `ErasedAttachment` to the unwinding frame. `#[trace]` captures parameters on abort, `#[redact]` masks annotated values, and `using` appends a `CleanupReceipt`. Causal chaining records the inner `(ErasedAttachment, TraceSegment)` automatically when a catch arm throws a translated error, and an online period-1..8 cycle folder bounds recursive traces to `O(1)` memory while retaining the entry and innermost frames. `Serialize` targets a monomorphic streaming `SerSink (r: Region) err` callback record, so user formats stream error and `meta` ADTs directly without intermediate `JsonValue` trees; `deserialize-caught` uses a `TypeRegistry` populated from `meta rule` over `Deserialize` instances to reconstruct typed causes and metadata.
 
 # Entry points and boundaries
 

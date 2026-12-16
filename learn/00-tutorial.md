@@ -50,7 +50,7 @@ Start at [chapter 2](02-values-and-layout.md) for literal, layout, and operator 
 | Chapter | What it covers |
 | --- | --- |
 | [11. Handle effects and select sequencing](11-handlers-and-sequencing.md) | Declare an operation, write inline `handle ... with` blocks (`effect/throw`), and use `<-?` or local `do (Result)`. |
-| [12. Ownership, borrowing, and regions](12-ownership-and-regions.md) | Read a multiplicity annotation, borrow for inspection, and see why mutation invalidates evidence. |
+| [12. Ownership, borrowing, and regions](12-ownership-and-regions.md) | Read a multiplicity annotation, put `%1` on a resource type, borrow without consuming, follow loan liveness, and see why mutation invalidates evidence. |
 | [13. Refine values and make unsafe cases explicit](13-refinements-and-safe-operations.md) | Express `{ x: T \| P }` refinements, divide by a `NonZero` divisor, and discharge proof obligations. |
 | [14. Dependent types, finite indices, and proofs](14-dependent-types-and-proofs.md) | Check an index before constructing it, track a vector's length, and compute with proofs. |
 | [15. Productive streams and partial producers](15-streams-and-producers.md) | Build `codata` one layer at a time, see what mapping and filtering preserve, and bisimulate two streams. |

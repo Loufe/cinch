@@ -19,6 +19,7 @@ Installed types are in scope before any module source is parsed:
 | `Nat`, `Int`, `Bool`, `Unit`, `Bytes`, `Symbol` | 0 | Core value types. `Nat` and `Int` are arbitrary-precision integers with an immediate fast path; `Bytes` and `Symbol` are reference-counted handles. |
 | `Char`, `I8`, `I16`, `I32`, `I64`, `U8`, `U16`, `U32`, `U64`, `F32`, `F64`, `Usize`, `Isize` | 0 | The thirteen fixed-width machine scalars (see [Chapter 05](05-numbers-and-primitives.md)). |
 | `Array`, `Tensor`, `Columnar` | 1 | Opaque runtime containers whose layouts cannot be forged by user constructors. |
+| `Managed`, `LocalManaged`, `Owned` | 1 | <span class="support-tag support-tag--planned">Coming soon</span> External reclamation wrappers: shareable `Managed`, thread-local `LocalManaged`, and affine move-only `Owned`. `ForeignPtr t` is planned as a `Managed (Ptr t)` alias in `foreign/ptr`. [Ownership and memory](10-ownership-and-memory.md#managed-and-owned-resources) |
 | `IO`, `Fs`, `Net`, `Clock`, `Async`, `Cancel` | 1 | Region-indexed runtime effect labels (`[IO r]`, `[Cancel r]`). |
 | `Blocking`, `Telemetry` | 0 | Effect labels for blocking foreign calls (`[Blocking]`) and non-interfering observability (`[Telemetry]`). |
 | `Direct`, `Concurrent`, `ParSafe` | 1 | Compiler-checked row predicates guaranteeing tail-resumptive (`Direct`), thread-safe (`Concurrent`), and deterministic parallel (`ParSafe`) effects. |
@@ -300,9 +301,9 @@ Special forms have no standalone binding or polymorphic value type. The checker 
 | `decide p` | 1 | Evaluates proposition `p` to `Dec p` (`Yes` proof or `No` refutation). Static numeral propositions fold at compile time; runtime decisions scope evidence to the examined values. |
 | `ignore e` | 1 | Explicitly discards a must-use value (such as `Result`), returning `Unit`. |
 | `copyOut e` | 1 | Copies a value out of `Ref`/`Mut`, or duplicates a `Copy` value bound `%many`. |
-| `refSet m v` | 2 | Writes `v` into `Mut region a`, returning `Unit` and invalidating prior refinement facts on that cell. |
-| `borrow x` | 1 | Creates a shared borrow `Ref region a`; requires a region annotation from context or ascription. |
-| `mutBorrow x` | 1 | Creates a mutable borrow `Mut region a`; requires a region annotation. |
+| `refSet m v` | 2 | Writes `v` into `Mut region a`, returning `Unit` and invalidating prior refinement facts on that cell. Mutations must be sequenced in `do`; they are rejected inside `let`/`where`/`letrec` value bindings. |
+| `borrow x` | 1 | Creates a shared borrow `Ref region a`; requires a region annotation from context or ascription. Function calls requiring `Ref T` auto-borrow locals without an explicit `borrow`. |
+| `mutBorrow x` | 1 | Creates a mutable borrow `Mut region a`; requires a region annotation. Function calls requiring `Mut T` auto-borrow uniquely owned locals; `mutBorrow` is for cells mutated through `refSet`. |
 | `demand x` | 1 | Forces a memo cell `~x` and returns a borrow of the cached value under `[Eval region]`. |
 | `unrefine x` | 1 | Projects a refined value to its underlying carrier type at zero runtime cost. |
 | `<-?` | infix | Short-circuits on `Result` or `Option` inside `do`, lowering directly to a flat `case` with zero closure allocation (`do (Result)` / `do (Option)` / `do (Stm)` select local sequencing providers without leaking into signatures). |
@@ -378,13 +379,13 @@ main = 0
 
 <!-- cinch:run exit=0 -->
 ```cinch
-bump: Mut region Int -> Int
-bump m =
-  let _ = refSet m 9
-  in copyOut m
+bump: Mut Int -> Int
+bump m = do
+  refSet m 9
+  copyOut m
 
 update: Int -> Int
-update x = bump (mutBorrow x: Mut region Int)
+update x = bump (mutBorrow x)
 
 main: Int
 main = case update 3 of
@@ -392,7 +393,7 @@ main = case update 3 of
   _ -> 1
 ```
 
-`borrow` requires a known region from its context or an explicit type ascription:
+`borrow` and `mutBorrow` are explicit constructors for a region-scoped borrow (ordinary calls to `Ref T`/`Mut T` parameters auto-borrow their arguments). `borrow` requires a known region from its context or an explicit type ascription:
 
 <!-- cinch:reject contains="cannot infer the region of borrow" -->
 ```cinch
@@ -410,11 +411,11 @@ main =
 
 <!-- cinch:run exit=0 -->
 ```cinch
-read: Ref region Int -> Int
+read: Ref Int -> Int
 read r = copyOut r
 
 peek: Int -> Int
-peek x = read (borrow x: Ref region Int)
+peek x = read x
 
 main: Int
 main = case peek 41 of

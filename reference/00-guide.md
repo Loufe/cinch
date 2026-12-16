@@ -26,8 +26,8 @@ This manual specifies the Cinch language, compiler CLI, type and effect systems,
 ## Safety, effects, and memory
 - [06 · Refinements, narrowing, and obligations](06-refinements.md): enforcing bounds and invariants at compile time with refinement types
 - [08 · Dependent types, proofs, and erasure](08-dependent-types-and-proofs.md): encoding length-indexed invariants and machine-checked proofs with zero runtime cost
-- [09 · Effects, handlers, capabilities, and sequencing](09-effects-and-capabilities.md): tracking side effects, handling failures, and scoping capabilities safely
-- [10 · Ownership, regions, and reclamation](10-ownership-and-memory.md): preventing memory leaks and use-after-free with linear ownership and borrowing
+- [09 · Effects, handlers, capabilities, and sequencing](09-effects-and-capabilities.md): tracking side effects, handling failures, scoping capabilities safely, and planned `using`/`try ... catch` cleanup and traces
+- [10 · Ownership, regions, and reclamation](10-ownership-and-memory.md): preventing memory leaks and use-after-free with type-level multiplicities, region-elided borrows, path-sensitive loans, and planned external reclamation
 - [11 · Laziness, memoization, and codata](11-laziness-and-codata.md): deferring evaluation, caching work on demand, and defining productive infinite streams
 - [13 · Structured concurrency and runtime](13-concurrency-and-runtime.md): running scoped tasks with cancellation, transactions, fair handoffs, and safe blocking calls
 - [17 · Runtime upgrades and temporal contracts](17-upgrades-and-temporal-contracts.md): migrating live state safely and model-checking state machines for safety and liveness

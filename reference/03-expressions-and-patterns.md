@@ -129,14 +129,45 @@ main = if memo == 42 && countdown 3 == 0 && label 5 == 1 then 0 else 1
 
 Totality and guardedness requirements on recursive and corecursive bindings are covered in [dependent types and proofs](08-dependent-types-and-proofs.md) and [laziness and codata](11-laziness-and-codata.md).
 
+All strict value bindings in `let`, `letrec`, `where`, and `let` statements inside `do` must be **pure**: their performed effect row is `[]`, and in-place mutations such as `refSet` cannot appear in them. Defining local functions remains pure at binding time, so a helper whose body uses `do` is valid; its effects belong to callers that invoke it. Sequence effects and mutations with `do` statements instead:
+
+<!-- cinch:reject contains="a `let` or `where` binding must be pure" -->
+```cinch
+effect Counter
+  tick: Unit -> [Counter] Int
+
+bad: Unit -> [Counter] Int
+bad _ =
+  let x = tick () in
+  x + 1
+
+main: Int
+main = 0
+```
+
+<!-- cinch:reject contains="cannot mutate a `Mut` borrow" -->
+```cinch
+bad: forall (r: Region). Mut r Nat -> Nat
+bad m =
+  let u = refSet m 4 in
+  copyOut m
+
+main: Int
+main = 0
+```
+
+Local `~` memo bindings remain allowed because their block discharges its own `Eval` region, and a closed mutation helper such as `withLocal` can be called from a pure `let` binding when its callback performs its mutation inside `do`.
+
 ## Sequencing, early exit, and inline handlers
 
 Effectful expressions and fallible steps compose inside `do` blocks without callback nesting:
 
 - **Direct `do` and early return (`<-?`):** Plain `do` sequences direct bindings (`x <- action`). Inside a block, `x <-? expr` short-circuits on failure (`Err` or `None`) by lowering to a flat `case`, allocating zero closures and adding no sequencing constraints to the enclosing signature.
+- **Tuple destructuring on `<-` and `<-?`:** Binding an irrefutable tuple pattern (`(a, b) <- e`) destructures the tuple directly without a temporary variable. The pattern must be irrefutable; refutable patterns still belong in `case`.
 - **Scoped `do (Provider)`:** `do (Result)`, `do (Option)`, or `do (Stm)` selects a sequencing provider locally for that block without affecting the function's type signature.
 - **Inline `handle`:** `handle body with Eff { op x -> ... }` intercepts effect operations inline over an expression or `do` block without writing a separate wrapper handler.
 - **Auto-thunking (`[E] T`):** Passing an expression or `do` block where a suspended computation `[E] T` is expected suspends it automatically; referencing a `[E] T` value in a value position runs it immediately.
+- <span class="support-tag support-tag--planned">Coming soon</span> **Cleanup bindings and paired catches:** `using pat <- acquire [with close]` and `try ... catch` add scoped cleanup and error handling statements; their syntax and row rules are specified in [effects and capabilities](09-effects-and-capabilities.md#cleanup-on-exit-using-dispose-and-bracket) and [paired try ... catch](09-effects-and-capabilities.md#paired-try-catch-traces-and-streaming-serde).
 
 # Lambdas
 
@@ -378,6 +409,8 @@ main =
 | `record pattern is missing field y` | A record pattern omits a declared field without `..`. |
 | `typed holes are not supported...` | `_` used in expression position. |
 | `pattern type annotations are not supported...` | Type annotation `(v: T)` written inside a pattern. |
+| `a let statement in do must be pure` | An effectful expression appears in a `do` block's `let` binding. |
+| `cannot mutate a Mut borrow` | `refSet` or a mutating helper appears in a pure `let`/`where` binding; move it into `do`. |
 | `integer literal cannot have type Bool` | Non-boolean condition in `if` or guard. |
 | ``expected `;` or `}` in the alternative block, found Arrow`` | Multiple guards written on one `case` alternative. |
 | `no instance for Eq (Int, Int)` | Equality applied to a tuple without an `Eq` instance. |

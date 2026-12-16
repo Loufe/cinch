@@ -479,6 +479,21 @@ explicit x = level x
 
 `=>` constraints for ordinary signatures discharge via implicit instance resolution; calling `explicit (Box 5)` resolves `Label Box` automatically. Call-site `@{...}` syntax supplies named type, index, row, region, or capability arguments.
 
+## Prioritized resolve instance ladders
+
+<span class="support-tag support-tag--planned">Coming soon</span> **Prioritized `resolve instance` ladders and `extending` DAGs.** Ordinary `instance` resolution chooses the unique implicit instance; two overlapping instances remain ambiguous. For ordered fallback policies (for example selecting `Protobuf`, then `MsgPack`, then `Json` for a payload codec), the planned `resolve instance` declaration introduces a closed, coherent ladder with named clauses:
+
+```cinch
+resolve instance PayloadCodec DefaultPolicy a
+  | unit:      a ~ Unit  => ...
+  | bytes:     a ~ Bytes => ...
+  | protobuf:  Protobuf a => ...
+  | msgpack:   MsgPack a  => ...
+  | json:      Json a     => ...
+```
+
+Clauses fire in order only when earlier clauses are universally unsatisfiable for every ground substitution (prefix apartness), suspending on polymorphic variables instead of falling back early. A direct concrete `instance C T` at the home module keeps priority over the ladder; ladders must be stratified across signature SCCs so negative fallback edges stay acyclic; winning clauses are recorded in `meta/resolved-instances` for audit. `named resolve instance name: C a` opts into named ladders that can wire `named instance`s, and `extending (OtherLadder args)` splices clauses with relative `(before ...)` / `(after ...)` partial-order edges for coherent multi-policy binaries. See [support and roadmap](16-support-and-roadmap.md) for current status.
+
 <a id="stage-and-data-imports"></a>
 # Meta modules, snapshots, and open data
 

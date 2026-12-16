@@ -375,9 +375,9 @@ Mutable cells (`Mut r Nat`) integrate directly with the proof engine:
 advance-cursor: (cursor: Mut r Nat) -> Option (Fin 16)
 advance-cursor cursor =
   let old = copyOut cursor
-  in if old < 15 then
-       let _ = refSet cursor (old + 1)
-       in Some (Fin (copyOut cursor) (by omega))
+  in if old < 15 then do
+       refSet cursor (old + 1)
+       Some (Fin (copyOut cursor) (by omega))
      else None
 
 main: Int

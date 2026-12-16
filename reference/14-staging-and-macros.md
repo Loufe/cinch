@@ -377,7 +377,7 @@ Wrapper composition preserves four runtime guarantees:
 
 | Guarantee | Behavior |
 | --- | --- |
-| **Deterministic order** | Wrappers nest by `(priority, mode, wrapper_symbol, meta_hash)`; conflicting `exclusive` wrappers fail `E-META-CONFLICT`. |
+| **Deterministic order** | Wrappers for a target form a directed outer-to-inner graph from `outer_of`/`inner_of` edges and `compiler/WrapOrder` facts; `Observe` defaults outside `Around` unless an explicit path says otherwise. Cycles fail `E-META-WRAP-CYCLE`, two `Around` wrappers without a directed path fail `E-META-WRAP-UNORDERED`, and conflicting `exclusive` wrappers fail `E-META-CONFLICT`. |
 | **Tail calls & constant metadata** | Recursive self-calls jump straight to the unwrapped body (`target$inner`) so tail calls stay constant-stack, and `static_meta` folds to compile-time constants. |
 | **Anti-reentrancy** | Instrumentation suppresses recursive re-entry inside wrapper bodies; functions marked `#[no-instrument]` cannot be wrapped. |
 | **Package vs. `world` linking** | Package wrappers rewrite Core IR directly in Step 3. `world` wrappers hook precompiled `.o` dependencies in Step 4 (emitting `W-META-WRAP-INLINED` if a dependency already inlined the target; pass `--preserve-wrap-hooks` or mark `#[wrappable]` to keep hooks open). |

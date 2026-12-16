@@ -21,6 +21,46 @@ Multiplicity sits between the parameter type and the arrow: `Int %1 -> Int` must
 
 Unannotated arrows default to `%many`. A `%1` parameter checks every reachable path, enforcing a static usage protocol rather than counting source text appearances.
 
+# Multiplicity can live on the type
+
+A resource protocol is easier to keep honest when the type itself carries the obligation. Put `%1` or `%aff` on a `data` declaration, and every value of that type inherits the contract:
+
+```cinch
+data %1 Tx
+  | MkTx: Int -> Tx
+
+data %aff Ticket
+  | MkTicket: Int -> Int -> Ticket
+
+opaque data %1 Conn
+  | MkConn: Int -> Conn
+```
+
+`%1` types must be consumed exactly once, `%aff` values may be dropped but not duplicated, and `%many` remains the default. `data %0` is rejected because data declarations are not erased binders. The obligation propagates structurally: `Option Tx`, a tuple containing `Tx`, and a record with a `Tx` field are all linear, and matching the outer value transfers the obligation to the payload. A `%1` parameter whose type is linear must say so explicitly (`commit: Tx %1 -> Int`); unannotated `Tx -> Int` is rejected.
+
+<!-- cinch:run exit=0 -->
+```cinch
+import data/option
+
+data %1 Tx
+  | MkTx: Int -> Tx
+
+commit: Tx %1 -> Int
+commit (MkTx n) = n
+
+consume-opt: Option Tx %1 -> Int
+consume-opt opt = case opt of
+  Some tx -> commit tx
+  None -> 0
+
+main: Int
+main =
+  if consume-opt (Some (MkTx 41)) + consume-opt None == 41
+  then 0 else 1
+```
+
+Because `Tx` is linear, `Option Tx` is linear too: `Some tx` hands `tx` to `commit`, while `None` introduces no obligation. A `Some _` branch that drops the linear payload fails, and `%1`/`%aff` types never satisfy `Copy` or `Share`; they move to one task or channel instead of being duplicated. See [ownership and memory](../reference/10-ownership-and-memory.md#type-level-multiplicities) for the full structural containment table.
+
 # Exactly once on every path
 
 Two mutually exclusive `if` branches that each use a `%1` argument once satisfy `%1`:
@@ -108,33 +148,63 @@ cinch: 2:19: multiplicity %1: copyOut would copy x, but a value bound %1 cannot 
 
 # Borrow when you only need to read
 
-`Ref region a` is a shared read-only borrow, and `Mut region a` is an exclusive mutable borrow. Reading through a borrow does not consume the owner:
+`Ref region a` is a shared read-only borrow, and `Mut region a` is an exclusive mutable borrow. In an input parameter position you can omit the region variable and write `Ref Int` or `Mut Int`; the compiler elaborates it to `forall (s: Region). Ref s Int` / `Mut s Int`. Keeping the explicit region is required when the region appears in a return type or a borrowed view such as `Rows s`.
+
+Calling a function that expects `Ref T` or `Mut T` auto-borrows a local argument in place, without `borrow` or `mutBorrow`:
 
 <!-- cinch:run exit=0 -->
 ```cinch
-peek: Ref region Int -> Int
+peek: Ref Int -> Int
 peek value = copyOut value + 1
 
 main: Int
-main = if peek (borrow 41) == 42 then 0 else 1
+main = let number = 41 in if peek number == 42 then 0 else 1
 ```
 
-`borrow e` creates a `Ref` valid within `region`, and `copyOut value` reads an `Int` copy out of it. Because `region` is auto-generalized as a type parameter on `peek`, callers know the borrow cannot outlive the call.
+`peek number` borrows `number` for the call without consuming it. Multiple shared `Ref` arguments may alias the same value, while an exclusive `Mut` argument conflicts with another `Mut` or a `Ref` argument in the same call. A `Mut` borrow can also be passed to a helper taking `Ref` without copying. `borrow e` and `mutBorrow e` remain available when you want to introduce a borrow explicitly.
 
-Create an exclusive borrow with `mutBorrow` and update it with `refSet`:
+Create an exclusive borrow cell with `mutBorrow` and update it with `refSet` inside a `do` block:
 
 <!-- cinch:run exit=0 -->
 ```cinch
-wrote: Mut region Int -> Int
-wrote cell = let written = refSet cell 42 in copyOut cell
+wrote: Mut Int -> Int
+wrote cell = do
+  refSet cell 42
+  copyOut cell
 
 main: Int
-main =
-  let observed = wrote (mutBorrow 41)
-  in if observed == 42 then 0 else 1
+main = do
+  observed <- wrote (mutBorrow 41)
+  if observed == 42 then 0 else 1
 ```
 
 Two live `Mut` borrows of the same region, or a `Ref` and `Mut` of the same region in one signature, are rejected because a shared read and an exclusive write cannot coexist.
+
+# Loans follow each control-flow path
+
+A linear local moves through `Live`, `BorrowedShared` or `BorrowedMut`, and `Consumed` along each path. The compiler rejects using a value after it is consumed, consuming it while a live borrow still uses it, and conflicting borrows of the same place.
+
+<!-- cinch:reject contains="after it was consumed" -->
+```cinch
+data %1 Tx
+  | MkTx: Int -> Tx
+
+tx-id: Ref Tx -> Int
+tx-id r = case r of
+  MkTx n -> copyOut n
+
+commit: Tx %1 -> Int
+commit (MkTx n) = n
+
+main: Int
+main =
+  let tx = MkTx 10
+      first = commit tx
+      second = tx-id tx
+  in first + second
+```
+
+Loans are non-lexical: a cursor view such as `Rows s` keeps its borrow live only until its last use. After that last use, the owner can be mutated or consumed. Before the last use, consuming the owner or taking a conflicting `Mut` borrow fails with a live-loan diagnostic. A `%aff` value consumed on only one branch and used again after the join is rejected as potentially consumed; a diverging or throwing arm does not take part in the join. For an in-depth treatment of region confinement, same-call aliasing, and `#[repr(value)]` sub-place borrows, see [ownership and memory](../reference/10-ownership-and-memory.md#loan-liveness-and-path-sensitive-state).
 
 # A borrow must not outlive its region
 
@@ -155,9 +225,35 @@ cinch: 5:16: region escape: a borrow, memo cell or Eval effect of region r#13 le
 
 Passing `demand y` out of the `let ~y` scope would leave a dangling borrow after the cell is reclaimed, so the compiler rejects it (and similarly rejects closures capturing a borrow across its region). Laziness and memo cells are covered in [chapter 16](16-explicit-laziness.md).
 
+# Reclaim external resources
+
+<span class="support-tag support-tag--planned">Coming soon</span> **`Managed a`, `LocalManaged a`, and `Owned a`.** For resources that live outside the Cinch heap (file descriptors, mapped buffers, GPU handles), the planned external reclamation API wraps an arbitrary payload with its reclaimer:
+
+```cinch
+type ReclaimFn a = a -> Unit
+
+managed-new:       Share a => a -> ReclaimFn a -> Managed a
+local-managed-new: a -> ReclaimFn a -> LocalManaged a
+owned-new:         a %1 -> ReclaimFn a -> Owned a
+
+with-managed:       Ref (Managed a)      -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-local-managed: Ref (LocalManaged a) -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-owned:         Ref (Owned a)        -> (forall s. Ref s a -> [..e] b) -> [..e] b
+with-owned-mut:     Mut (Owned a)        -> (forall s. Mut s a -> [..e] b) -> [..e] b
+owned-into-raw:     Owned a %1 -> a
+```
+
+`Managed a` and `LocalManaged a` are reference-counted Perceus blocks whose last drop runs the pure `ReclaimFn` (`[]` effects); `LocalManaged` is not `Share`able across tasks. `Owned a` is affine and move-only, and `owned-into-raw` disarms the reclaimer before handing back the payload. `type ForeignPtr t = Managed (Ptr t)` and the `foreign/ptr` and `foreign/managed` modules are planned together with this API.
+
+# Clean up and catch typed errors
+
+<span class="support-tag support-tag--planned">Coming soon</span> **`using` and `bracket`.** A `using x <- acquire` statement will scope a disposable resource to the rest of its `do` or `try` block and run `Dispose.dispose x` (or an explicit close function) in LIFO order on normal exit and on `Throw`/`Cancel`/abortive unwinding. Consuming a linear resource early suppresses the normal-exit disposal. `bracket` packages acquire/use/release around a callback with a `Direct` cleanup row.
+
+<span class="support-tag support-tag--planned">Coming soon</span> **`try ... catch` and traces.** A paired `try ... catch` expression will group catch arms by thrown error type, discharging `Throw E` when the arms are exhaustive and re-throwing unmatched errors intact otherwise; `pat with tr -> rhs` binds the trace. Planned cold-pad `meta` attachments, `#[trace]`/`#[redact]`, cleanup receipts, causal chaining, and streaming `SerSink` codecs round out the error report format. See [effects and capabilities](../reference/09-effects-and-capabilities.md#cleanup-on-exit-using-dispose-and-bracket) and [paired try catch and structured exceptions](../reference/09-effects-and-capabilities.md#paired-try-catch-traces-and-streaming-serde).
+
 # What reclamation does at runtime
 
-Cinch reclaims memory through reference counting rather than a tracing garbage collector. Every heap object carries a count incremented on alias (`cinch_dup`) and decremented on drop (`cinch_drop`), freeing the block as soon as its count hits zero.
+Cinch reclaims memory through reference counting rather than a tracing garbage collector. Every heap object carries a count incremented on alias (`cinch_dup`) and decremented on drop (`cinch_drop`), freeing the block as soon as its count hits zero. For a deeply unique `%1`/`%aff` value the compiler skips retain/release traffic entirely, emits no `rc == 1` branches, auto-unboxes single-word handles, and can skip atomic cross-task marking.
 
 Static literals and interned `Symbol` cells carry an immortal count (`0`) and are never freed. Objects shared across concurrent tasks switch to atomic reference counting before the task starts so the last thread to drop frees the memory safely.
 
@@ -208,6 +304,11 @@ This prints `42 7` and exits `0`: `handle ask + 2 with Ask` resumes with `40` to
 | `Copy` has no user instances | `Copy is a compiler-known class with structural instances` |
 | `Mut` borrows are unique per region | `exclusive borrows are unique; ... would alias another live borrow` |
 | Borrows stay within their region | `region escape: ... leaves its scope` |
+| Region elision only on input parameters | `region-elided ... input parameter` |
+| Linear data is dropped or duplicated | `multiplicity %1: ... must be used exactly once on every path` |
+| Use after consume | `use of consumed ...` / `already consumed` |
+| Consume while borrowed | `cannot consume ... active ... borrow ... live` |
+| Conflicting calls | `conflicting arguments ... exclusively ... Mut` |
 | Heap limits exit cleanly | `cinch: exhausted: heap (<n> bytes)` (exit `73`) |
 
 # Diagnostics you will meet
@@ -221,6 +322,8 @@ This prints `42 7` and exits `0`: `handle ask + 2 with Ask` resumes with `40` to
 | `copyOut` on `%1` | `cinch: 2:19: multiplicity %1: copyOut would copy x, but a value bound %1 cannot be duplicated ... (in main.cinch)` |
 | aliased `Mut` borrow | `cinch: 2:10: region region#844: exclusive borrows are unique; b would alias another live borrow ... (in main.cinch)` |
 | escaping borrow | `cinch: 5:16: region escape: a borrow, memo cell or Eval effect of region r#13 leaves its scope in Ref r#13 Int (in main.cinch)` |
+| linear `data` dropped | `cinch: 5:3: multiplicity %1: tx must be used exactly once on every path, but is never used (in main.cinch)` |
+| use after consume | ``cinch: 4:16: use of consumed `tx`; already consumed at 3:15 (in main.cinch)`` |
 
 # Exercises
 

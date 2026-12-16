@@ -242,6 +242,15 @@ cinch: 11:25: the handled effect [Shift] is performed through a called computati
 
 Handling an effect removes only that effect's label; other effects such as `IO r` or `Throw e` remain in the row until handled or returned to the host.
 
+# Coming soon: paired catches and scoped cleanup
+
+Two resource-aware forms are specified alongside the current handler system but not implemented yet:
+
+- **Paired `try ... catch`:** `try` runs a statement block and `catch` matches thrown error types, discharging the matching `Throw E` when the arms are exhaustive and re-throwing unmatched errors intact otherwise. An arm can bind the captured trace with `pat with tr -> rhs`, and any `using` bindings inside `try` dispose before the `catch` arm runs.
+- **`using` cleanup bindings:** `using x <- acquire` (or `using x <- acquire with close_fn`) binds a resource for the rest of the enclosing `do` or `try` block and runs its `Dispose` cleanup in LIFO order on normal completion, `Throw`, `Cancel`, or an abortive handler. Consuming a linear resource early suppresses the normal-exit cleanup.
+
+Until these land, use `#[direct]` effect rows when a live linear handle must cross a call, and `effect/throw` with `handle ... with` for typed errors. See [effects and capabilities](../reference/09-effects-and-capabilities.md#cleanup-on-exit-using-dispose-and-bracket) for the planned signatures and row rules.
+
 # What the compiler enforces
 
 | Rule | Diagnostic |

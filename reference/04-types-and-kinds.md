@@ -236,6 +236,25 @@ main = case area (Rect 2 3) of
 
 Empty types omit constructors (`data Empty`), unit-like types use `data Marker = {}` or `data Marker | Marker`, and coinductive streams use `codata Stream a = { head: a, tail: Stream a }`. Attach `deriving (Eq, Show)` either on the header or after the body.
 
+## Multiplicity-annotated data
+
+A nominal type may declare its base runtime multiplicity between `data` (or `opaque`) and the type name:
+
+```cinch
+data %1 Tx
+  | MkTx: Int -> Tx
+
+data %aff Ticket
+  | MkTicket: Int -> Int -> Ticket
+
+opaque data %1 Conn
+  | MkConn: Int -> Conn
+```
+
+`%many` is the default. `%1` declares a linear resource whose values must be consumed exactly once on every path, `%aff` declares an affine resource that may be dropped but not duplicated, and `%0` is rejected for `data` because types are not runtime-erased binders. A `data` declaration returning a proposition (`data %1 Witness: Prop`) is likewise rejected; runtime multiplicities only classify value types. `opaque data %1 Name` hides its constructors while still exporting the `%1` multiplicity in the checked `.cinchif` interface, and `opaque type %1 Name: Type` / `opaque type %aff Name: Type` declare multiplicity-annotated abstract handles.
+
+Type multiplicity is structural, not just a property of the outer declaration: placing a `%1` or `%aff` value inside `Option`, a tuple, a record, or another `data` type inherits the stricter obligation. External reclamation types (`Managed a`, `LocalManaged a`, `Owned a`) and the full containment and signature rules are covered in [ownership and memory](10-ownership-and-memory.md#type-level-multiplicities).
+
 ## Indexed families
 
 A parameter of kind `Nat` defines an indexed data family. Each GADT constructor writes its exact target index after `:` and auto-generalizes any constructor-local index variables:
@@ -309,7 +328,7 @@ main: Int
 main = 0
 ```
 
-`opaque type Name: Type` declares a parameterless abstract type whose values originate across a foreign boundary (see [FFI, representation, and inline primitives](15-ffi-layout-and-attributes.md)).
+`opaque type Name: Type` declares a parameterless abstract type whose values originate across a foreign boundary (see [FFI, representation, and inline primitives](15-ffi-layout-and-attributes.md)). Opaque handles may carry a declared multiplicity (`opaque type %1 Name: Type` or `opaque type %aff Name: Type`) and are subject to the same linearity, borrowing, and `.cinchif` `mult` contract as `data` declarations; `opaque data %1 Name` also hides constructors.
 
 # Type inference and its limits
 

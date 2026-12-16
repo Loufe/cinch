@@ -129,9 +129,10 @@ meta rule trace-wrappable = do
   guard (has-attr fn.symbol "wrappable")
   insert compiler/WrapFn (
     wrap/observe fn.symbol 'Main/record-span
-      |> wrap/priority 10
   )
 ```
+
+Wrappers on the same target are ordered by a relative outer-to-inner graph, not integer priorities: `wrap/outer-of` and `wrap/inner-of` add edges to the wrapper row, and `compiler/WrapOrder` rows order third-party wrappers externally. `Observe` wrappers default outside `Around` wrappers unless a path says otherwise; cycles fail `E-META-WRAP-CYCLE`, and two `Around` wrappers with no directed path between them fail `E-META-WRAP-UNORDERED` instead of silently using name order.
 
 Sensitive or cryptographic functions opt out of all wrapping with `#[no-instrument]` or `#[constant-time]`. When swapping shared-library updates in a running process, `effect/evolution` tracks active call frames so older code stays loaded until in-flight calls finish, while running your `Upgrade` migration on live state. See [`examples/hotpatch/`](../examples/hotpatch/README.md) and [`examples/game-playground/`](../examples/game-playground/README.md) for runnable walkthroughs.
 
@@ -162,9 +163,9 @@ countdown: Mut region Nat -> Nat -> Option Cell
 countdown m n =
   if n == 0
   then Some (Cell { value = copyOut m, steps = 0 })
-  else
-    let _ = refSet m 3
-    in countdown m (n - 1)
+  else do
+    refSet m 3
+    countdown m (n - 1)
 
 main: Int
 main = 0

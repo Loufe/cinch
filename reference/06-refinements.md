@@ -464,8 +464,8 @@ A `Mut region a` cell holds mutable state read with `copyOut` and updated with `
 prog: Mut region Nat -> Option (Fin 5)
 prog m =
   case decide (copyOut m < 5) of
-    Yes bound ->
-      let u = refSet m 9 in
+    Yes bound -> do
+      refSet m 9
       Some (Fin (copyOut m) bound)
     No _ -> None
 

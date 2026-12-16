@@ -62,7 +62,14 @@ Because the parser runs before name or type resolution, it names unexpected toke
 | Missing module | `module nonexistent/module is imported, but nonexistent/module.cinch does not exist` | Import cannot be resolved in sibling files, vendored packages, or `cinch/stdlib`. |
 | Missing instance | `no instance for Pretty Color` | Required type-class constraint has no matching instance in scope. |
 | Effect row | `effect rows do not match: [] vs [IO r#844, ..r894]` | Expression performs effects not permitted by its declared effect row. |
-| Multiplicity | `multiplicity %1: x must be used exactly once on every path, but is never used` | Linear (`%1`) or affine (`%aff`) usage count violated. |
+| Multiplicity | `multiplicity %1: x must be used exactly once on every path, but is never used` | Linear (`%1`) or affine (`%aff`) usage count violated, including linear payloads of `Option`, tuples, records, and `data` declarations. |
+| Signature honesty | `... %1 ... annotated ... linear ...` | A parameter whose type is linear (`%1`) omitted its explicit `%1` arrow annotation, or a `%1` value was passed to an unrestricted polymorphic parameter. |
+| Region elision | `region-elided ... input parameter ... return` | `Ref T` or `Mut T` omitted its region outside an input parameter position (return type, `data` field, or type alias). |
+| Borrow liveness | `use of consumed ... already consumed` | A local was borrowed or moved after being consumed, or consumed while a cursor view or partial application still holds a live loan. |
+| Conflicting borrows | `conflicting arguments ... exclusively ... Mut` | Two exclusive borrows, a `Ref` and `Mut`, or a consume and borrow alias the same place in one call. |
+| Auto-borrow | `cannot auto-borrow shared ... %many ... Mut` | A `Mut` argument auto-borrow requires a uniquely owned `%1`/`%aff` or `Mut` place; an ordinary shared local cannot be borrowed mutably. |
+| Mutation purity | ``cannot mutate a `Mut` borrow`` | `refSet` or a mutating helper appears inside a pure `let`/`where`/`letrec` value binding instead of `do` sequencing. |
+| Linear overwrite | `cannot overwrite linear or affine ... refSet` | `refSet` attempted to replace an entire `%1` or `%aff` resource, which would implicitly drop it. |
 | Proof obligation | ``the obligation `n > 0` needs `Dec` evidence or a branch fact at this use`` | Refinement or index predicate not discharged by static facts or `decide`. |
 | Exhaustiveness | `non-exhaustive patterns: constructor Green is not covered` | `case` expression or function clauses omit a reachable constructor. |
 | Fixity | ``there is no fixity declared for the operator `<>`, and there is no default for an undeclared operator`` | Infix operator used without an `infix`/`infixl`/`infixr` declaration in scope. |
