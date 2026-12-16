@@ -1375,6 +1375,31 @@ suite-hash: TlsCipherSuite -> Bytes -> Bytes
 suite-hash suite msg =
   if suite-is-sha384 suite then sha384-sum msg else sha256-sum msg
 
+-- | A transcript hash that grows a message at a time. The SHA-256 suites carry
+-- the hash state from one message to the next, so a flight that needs the
+-- hash at four points hashes each byte once instead of up to four times. The
+-- SHA-384 suite keeps the transcript and hashes it whole.
+data TranscriptHash
+  | Running: Sha256State -> TranscriptHash
+  | Whole: TlsCipherSuite -> Bytes -> TranscriptHash
+
+-- | The hash of a transcript so far, ready to take more messages.
+transcript-start: TlsCipherSuite -> Bytes -> TranscriptHash
+transcript-start suite transcript =
+  if suite-is-sha384 suite then Whole suite transcript else Running (sha256-state-update sha256-state transcript)
+
+-- | The hash after one more message.
+transcript-append: TranscriptHash -> Bytes -> TranscriptHash
+transcript-append hash msg = case hash of
+  Running state -> Running (sha256-state-update state msg)
+  Whole suite transcript -> Whole suite (join2 transcript msg)
+
+-- | The digest of everything taken so far; the hash can still take more.
+transcript-digest: TranscriptHash -> Bytes
+transcript-digest hash = case hash of
+  Running state -> sha256-state-sum state
+  Whole suite transcript -> suite-hash suite transcript
+
 -- | RFC 2104 HMAC-SHA-384 with 128-byte block size.
 hmac-sha384: Bytes -> Bytes -> Bytes
 hmac-sha384 key message =
@@ -4480,7 +4505,8 @@ server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-sche
         let sh-exts = bytes-concat [encode-sh-supported-versions-ext, encode-sh-key-share-raw curve srv-share] in
         let sh-msg = build-server-hello sh-rand sess-id suite sh-exts in
         let tr-sh = join2 tr-ch sh-msg in
-        case derive-handshake-secrets suite shared (suite-hash suite tr-sh) of
+        let hash-sh = transcript-start suite tr-sh in
+        case derive-handshake-secrets suite shared (transcript-digest hash-sh) of
           Err e -> Err e
           Ok (hs-sec, c-hs, s-hs) -> case make-traffic-cipher suite s-hs of
             Err e -> Err e
@@ -4489,20 +4515,20 @@ server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-sche
               Ok rd-hs ->
                 let ee-msg = build-encrypted-extensions alpn in
                 let cert-msg = build-certificate-msg (bytes-new 0) (tls-certificate-chain tc) in
-                let tr-cert = bytes-concat [tr-sh, ee-msg, cert-msg] in
+                let hash-cert = transcript-append (transcript-append hash-sh ee-msg) cert-msg in
                 case derive-entropy seed "srv-cv-salt" 64 of
                   Err e -> Err e
-                  Ok salt -> case sign-cert-verify (tls-certificate-key tc) sig-scheme True (suite-hash suite tr-cert) salt of
+                  Ok salt -> case sign-cert-verify (tls-certificate-key tc) sig-scheme True (transcript-digest hash-cert) salt of
                     Err e -> Err e
                     Ok sig ->
                       let cv-msg = build-cert-verify-msg sig-scheme sig in
-                      let tr-cv = join2 tr-cert cv-msg in
-                      case tls-finished-verify-data suite s-hs (suite-hash suite tr-cv) of
+                      let hash-cv = transcript-append hash-cert cv-msg in
+                      case tls-finished-verify-data suite s-hs (transcript-digest hash-cv) of
                         Err e -> Err e
                         Ok srv-vd ->
                           let sf-msg = build-finished-msg srv-vd in
-                          let tr-sf = join2 tr-cv sf-msg in
-                          case derive-application-secrets suite hs-sec (suite-hash suite tr-sf) of
+                          let tr-sf = bytes-concat [tr-sh, ee-msg, cert-msg, cv-msg, sf-msg] in
+                          case derive-application-secrets suite hs-sec (transcript-digest (transcript-append hash-cv sf-msg)) of
                             Err e -> Err e
                             Ok (_, c-ap, s-ap, exp-master) ->
                               let enc-hs-payload = bytes-concat [ee-msg, cert-msg, cv-msg, sf-msg] in
