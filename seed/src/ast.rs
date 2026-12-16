@@ -748,6 +748,9 @@ impl Attribute {
 #[derive(crate::StackClone, Debug)]
 pub enum DoStmt {
     Bind { pat: Pat, term: Term, fallible: bool, span: Span },
+    /// `using pat <- term [with close]`: binds a scoped resource whose
+    /// cleanup runs on normal exit and unwinding.
+    Using { pat: Pat, term: Term, close: Option<Term>, span: Span },
     /// `let` with a whole local block.
     Let { decls: Vec<LocalDecl>, span: Span },
     Expr { term: Term, span: Span },
@@ -1269,6 +1272,11 @@ impl DoStmt {
             DoStmt::Bind { pat, term, .. } => {
                 visit_pat_types_mut(pat, visit);
                 term.visit_types_mut(visit);
+            }
+            DoStmt::Using { pat, term, close, .. } => {
+                visit_pat_types_mut(pat, visit);
+                term.visit_types_mut(visit);
+                if let Some(close) = close { close.visit_types_mut(visit); }
             }
             DoStmt::Expr { term, .. } => term.visit_types_mut(visit),
             DoStmt::Let { decls, .. } => for declaration in decls { declaration.visit_types_mut(visit); },
@@ -2412,6 +2420,11 @@ pub fn collect_term_refs(t: &Term, out: &mut Vec<RefSite>) {
                     DoStmt::Bind { pat, term, .. } => {
                         collect_pat_refs(pat, out);
                         collect_term_refs(term, out);
+                    }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        collect_pat_refs(pat, out);
+                        collect_term_refs(term, out);
+                        if let Some(close) = close { collect_term_refs(close, out); }
                     }
                     DoStmt::Expr { term, .. } => collect_term_refs(term, out),
                     DoStmt::Let { decls, .. } => {
@@ -3726,6 +3739,12 @@ fn hyg_do_stmt(s: &DoStmt, cx: &mut HygCx, sc: &mut HygScope) -> Result<DoStmt> 
             let pat = hyg_pat(pat, cx, sc)?;
             DoStmt::Bind { pat, term, fallible: *fallible, span: *span }
         }
+        DoStmt::Using { pat, term, close, span } => DoStmt::Using {
+            pat: hyg_pat(pat, cx, sc)?,
+            term: hyg_term(term, cx, sc)?,
+            close: match close { Some(close) => Some(hyg_term(close, cx, sc)?), None => None },
+            span: *span,
+        },
         DoStmt::Let { decls, span } => DoStmt::Let {
             decls: hyg_locals(decls, false, cx, sc)?,
             span: *span,
@@ -5351,6 +5370,12 @@ pub fn subst_holes(t: &Term, vals: &[Term]) -> Term {
                         fallible: *fallible,
                         span: *span,
                     }),
+                    DoStmt::Using { pat, term, close, span } => out_stmts.push(DoStmt::Using {
+                        pat: subst_holes_pat(pat, vals),
+                        term: subst_holes(term, vals),
+                        close: close.as_ref().map(|close| subst_holes(close, vals)),
+                        span: *span,
+                    }),
                     DoStmt::Let { decls, span } => out_stmts.push(DoStmt::Let {
                         decls: decls.iter().map(|d| subst_holes_local(d, vals)).collect(),
                         span: *span,
@@ -6060,6 +6085,11 @@ fn collect_template_holes_with_macros(t: &mut Term, holes: &mut Vec<HoleExpr>, m
                     DoStmt::Bind { pat, term, .. } => {
                         collect_pat_holes(pat, holes);
                         collect_template_holes_with_macros(term, holes, macros);
+                    }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        collect_pat_holes(pat, holes);
+                        collect_template_holes_with_macros(term, holes, macros);
+                        if let Some(close) = close { collect_template_holes_with_macros(close, holes, macros); }
                     }
                     DoStmt::Expr { term, .. } => {
                         collect_template_holes_with_macros(term, holes, macros)

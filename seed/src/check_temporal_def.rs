@@ -534,6 +534,12 @@ impl Checker {
                         | ast::DoStmt::Splice { body: term, .. } => {
                             flag = self.recur_walk(term, flag, calls, establishes, predicate, formula, display)?;
                         }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            flag = self.recur_walk(term, flag, calls, establishes, predicate, formula, display)?;
+                            if let Some(close) = close {
+                                flag = self.recur_walk(close, flag, calls, establishes, predicate, formula, display)?;
+                            }
+                        }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
                                 flag = self.recur_walk_local(decl, flag, calls, establishes, predicate, formula, display)?;

@@ -3195,7 +3195,8 @@ impl Checker {
             | ECore::BoxGet(body, _)
             | ECore::BoxClear(body, _)
             | ECore::RefSet(_, body, _)
-            | ECore::EffCheck(body, _) => Self::subst_pending_core(body, replacements),
+            | ECore::EffCheck(body, _)
+            | ECore::AbortCleanup { body, .. } => Self::subst_pending_core(body, replacements),
             ECore::HandleEvidence { handler, body, .. } => {
                 Self::subst_pending_core(handler, replacements);
                 Self::subst_pending_core(body, replacements);

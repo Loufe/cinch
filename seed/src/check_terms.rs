@@ -2977,7 +2977,9 @@ impl Checker {
                         } else if resolved_eff.labels.iter().any(|l| self.label_may_abort(l)) {
                             self.check_no_live_linear_across_abort(env, *span)?;
                         }
-                        core = ECore::EffCheck(Box::new(core), self.uni.zonk(&ty));
+                        let ret_ty = self.uni.zonk(&ty);
+                        let checked = ECore::EffCheck(Box::new(core), ret_ty.clone());
+                        core = self.with_abort_cleanups(checked, ret_ty);
                     }
                     // An effectful arrow completes before the next argument is evaluated.
                     // Retain that application as a strict binding: flattening it into an
@@ -22763,6 +22765,10 @@ impl Checker {
                             ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                                 walk(chk, term, found)
                             }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                walk(chk, term, found);
+                                if let Some(close) = close { walk(chk, close, found); }
+                            }
                             ast::DoStmt::Splice { body, .. } => walk(chk, body, found),
                             ast::DoStmt::Let { decls, .. } => {
                                 for decl in decls {
@@ -23529,6 +23535,7 @@ impl Checker {
                             tuple_ctor: None,
                             ret_ty: ret_ty.clone(),
                         };
+                        let perform = self.with_abort_cleanups(perform, ret_ty);
                         if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
                         if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
                         return Ok((perform, *inner));
@@ -23605,17 +23612,19 @@ impl Checker {
                         };
                         let arg_vars: Vec<ECore> = binds.iter().map(|(l, _)| ECore::Var(*l)).collect();
                         let zonked_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.uni.zonk(t)).collect();
+                        let perform_ty = self.uni.zonk(&ty);
                         let perform = ECore::Perform {
                             label: label.clone(),
                             slot,
                             args: arg_vars,
                             arg_tys: zonked_arg_tys,
                             tuple_ctor,
-                            ret_ty: self.uni.zonk(&ty),
+                            ret_ty: perform_ty.clone(),
                         };
+                        let perform = self.with_abort_cleanups(wrap_lets(binds, perform), perform_ty);
                         if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
                         if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
-                        return Ok((wrap_lets(binds, perform), ty));
+                        return Ok((perform, ty));
                     }
                     _ => {
                         return Err(Error::at(
@@ -23708,14 +23717,16 @@ impl Checker {
             } else {
                 None
             };
+            let perform_ty = self.uni.zonk(&result);
             let perform = ECore::Perform {
                 label,
                 slot,
                 args: done.iter().map(|(l, _)| ECore::Var(*l)).collect(),
                 arg_tys: done.iter().map(|(_, t)| self.uni.zonk(t)).collect(),
                 tuple_ctor,
-                ret_ty: self.uni.zonk(&result),
+                ret_ty: perform_ty.clone(),
             };
+            let perform = self.with_abort_cleanups(perform, perform_ty);
             let rv = self.fresh_local();
             self.note_local_ty(rv, &result);
             return Ok(ECore::Let(
@@ -24115,6 +24126,101 @@ impl Checker {
         ast::ConPath { segments: vec![name] }
     }
 
+    #[crate::grows_stack]
+    fn elab_do_using(
+        &mut self,
+        env: &mut Env,
+        mode: &DoMode,
+        pat: &ast::Pat,
+        term: &ast::Term,
+        close: Option<&ast::Term>,
+        rest: &[ast::DoStmt],
+        shape: &Ty,
+        kv: Option<&Cont>,
+        sspan: ast::Span,
+        outer_span: ast::Span,
+    ) -> Result<ECore> {
+        let (stmt_core, payload) = self.infer(env, term)?;
+        let l = self.fresh_local();
+        let retained_regs = self.last_loan_retained_regions();
+        if !retained_regs.is_empty() {
+            self.push_loan_node(LoanNode::BindRetained { local: l, regions: retained_regs });
+        }
+        self.note_local_ty(l, &payload);
+        let mut env2 = env.clone();
+        match pat {
+            ast::Pat::Var(name, pat_span) => {
+                self.bind_syntax_local(
+                    &mut env2,
+                    name,
+                    l,
+                    Scheme::mono(payload.clone()),
+                    None,
+                    *pat_span,
+                )?;
+            }
+            ast::Pat::Wild(_) => {
+                self.register_obligation(l, "_", None, payload.clone(), sspan);
+            }
+            other => {
+                return Err(Error::at(
+                    other.span(),
+                    "a `using` binding pattern must be a variable or `_`",
+                ))
+            }
+        }
+        self.using_resources.insert(l);
+        let (close_core, close_ty) = if let Some(close_term) = close {
+            let mut close_env = env.clone();
+            self.infer(&mut close_env, close_term)?
+        } else {
+            let pname = ast::Name::new("__using_res", sspan);
+            let dispose = ast::Term::Var(ast::VarPath {
+                quals: Vec::new(),
+                name: ast::Name::new("dispose", sspan),
+            });
+            let param = ast::Term::Var(ast::VarPath {
+                quals: Vec::new(),
+                name: pname.clone(),
+            });
+            let lambda = ast::Term::Lam(
+                vec![ast::Pat::Var(pname, sspan)],
+                Box::new(ast::Term::App(Box::new(dispose), vec![param], sspan)),
+                sspan,
+            );
+            let mut close_env = env.clone();
+            self.infer(&mut close_env, &lambda)?
+        };
+        let close_l = self.fresh_local();
+        self.note_local_ty(close_l, &close_ty);
+        self.using_guards.push(UsingGuard {
+            resource: l,
+            close: close_l,
+            lam: self.lam_depth,
+        });
+        let rest_result = self.elab_do_with_mode(&mut env2, mode, rest, shape, kv, outer_span);
+        self.using_guards.pop();
+        let rest_code = rest_result?;
+        let counts = self
+            .uses
+            .get(&l)
+            .map(|node| node.consumptions())
+            .unwrap_or(Count::ZERO);
+        let body_code = if counts.max == 0 {
+            let res_l = self.fresh_local();
+            self.note_local_ty(res_l, shape);
+            let unit_l = self.fresh_local();
+            self.note_local_ty(unit_l, &Ty::Unit);
+            let close_call = ECore::App(Box::new(ECore::Var(close_l)), vec![ECore::Var(l)]);
+            let after_close = ECore::Let(unit_l, Box::new(close_call), Box::new(ECore::Var(res_l)));
+            ECore::Let(res_l, Box::new(rest_code), Box::new(after_close))
+        } else {
+            rest_code
+        };
+        let close_bind = ECore::Let(close_l, Box::new(close_core), Box::new(body_code));
+        Ok(ECore::Let(l, Box::new(stmt_core), Box::new(close_bind)))
+    }
+
     /// `decide`'s structural measure.
     fn elab_do_with_mode(
         &mut self,
@@ -24147,6 +24253,7 @@ impl Checker {
         let last_term = match last {
             ast::DoStmt::Expr { term, .. } => term,
             ast::DoStmt::Bind { span: s, .. }
+            | ast::DoStmt::Using { span: s, .. }
             | ast::DoStmt::Let { span: s, .. }
             | ast::DoStmt::Splice { span: s, .. } => {
                 return Err(Error::at(
@@ -24164,6 +24271,20 @@ impl Checker {
         let rest = &stmts[1..];
         let (pat, fallible, stmt, sspan) = match &init[0] {
             ast::DoStmt::Bind { pat, term, fallible, span } => (Some(pat), *fallible, term, *span),
+            ast::DoStmt::Using { pat, term, close, span: uspan } => {
+                return self.elab_do_using(
+                    env,
+                    mode,
+                    pat,
+                    term,
+                    close.as_ref(),
+                    rest,
+                    shape,
+                    kv,
+                    *uspan,
+                    span,
+                );
+            }
             ast::DoStmt::Splice { span, .. } => {
                 return Err(Error::at(
                     *span,
@@ -25714,6 +25835,13 @@ impl Checker {
             }
             let ob_name = ob.name.clone();
             if self.effective_mult(l) == Some(Mult::One) && !self.is_local_consumed_so_far(l) {
+                if self
+                    .using_guards
+                    .iter()
+                    .any(|guard| guard.resource == l && guard.lam == self.lam_depth)
+                {
+                    continue;
+                }
                 return Err(Error::at(
                     span,
                     format!(
@@ -25723,6 +25851,33 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    fn active_abort_cleanups(&self) -> Vec<(LocalId, LocalId)> {
+        let mut cleanups = Vec::new();
+        for guard in self.using_guards.iter().rev() {
+            if guard.lam != self.lam_depth {
+                continue;
+            }
+            if self.is_local_consumed_so_far(guard.resource) {
+                continue;
+            }
+            cleanups.push((guard.resource, guard.close));
+        }
+        cleanups
+    }
+
+    fn with_abort_cleanups(&self, body: ECore, ret_ty: Ty) -> ECore {
+        let cleanups = self.active_abort_cleanups();
+        if cleanups.is_empty() {
+            body
+        } else {
+            ECore::AbortCleanup {
+                cleanups,
+                body: Box::new(body),
+                ret_ty,
+            }
+        }
     }
 
     fn check_multishot_safety(&mut self, env: &Env, span: ast::Span) -> Result<()> {
@@ -27885,6 +28040,7 @@ impl<'a> KnotFlow<'a> {
         Ok(match node {
             ECore::Var(local) => self.locals.get(local).copied(),
             ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => self.value(body)?,
+            ECore::AbortCleanup { body, .. } => self.value(body)?,
             ECore::Let(local, value, body) => {
                 let captured = self.value(value)?;
                 self.bind(*local, captured);
@@ -28315,6 +28471,13 @@ fn rec_walk(
             }
         }
         ECore::EffCheck(inner, _) => rec_walk(inner, guard, owner, by_local, edges),
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close) in cleanups {
+                record(resource, None);
+                record(close, None);
+            }
+            rec_walk(body, guard, owner, by_local, edges);
+        }
     }
 }
 
@@ -28323,6 +28486,13 @@ fn rec_walk(
 fn rec_collect_refs(e: &ECore, by_local: &HashMap<LocalId, usize>, out: &mut Vec<usize>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => rec_collect_refs(body, by_local, out),
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close) in cleanups {
+                if let Some(&r) = by_local.get(resource) { out.push(r); }
+                if let Some(&r) = by_local.get(close) { out.push(r); }
+            }
+            rec_collect_refs(body, by_local, out);
+        }
         ECore::Var(l) => {
             if let Some(&r) = by_local.get(l) {
                 out.push(r);
@@ -28603,6 +28773,7 @@ fn member_shapes(members: &[(GlobalId, ECore)]) -> Vec<(GlobalId, Vec<LocalId>, 
 fn top_rec_walk(e: &ECore, guard: i32, owner: usize, edges: &mut Vec<(usize, GlobalId, bool)>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => top_rec_walk(body, guard, owner, edges),
+        ECore::AbortCleanup { body, .. } => top_rec_walk(body, guard, owner, edges),
         ECore::Global(g, _) => edges.push((owner, g.clone(), guard >= 1)),
         ECore::Var(_)
         | ECore::Int(_) | ECore::Wide(_)
@@ -28711,6 +28882,7 @@ fn subst_rec_refs(e: &mut ECore, subs: &HashMap<LocalId, RecSub>) {
     }
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => subst_rec_refs(body, subs),
+        ECore::AbortCleanup { body, .. } => subst_rec_refs(body, subs),
         ECore::Var(l) => match subs.get(l) {
             Some(RecSub::Fun(id, cap)) => {
                 let (id, cap) = (id.clone(), cap.clone());
@@ -28872,6 +29044,10 @@ fn ecore_mentions_local(e: &ECore, target: LocalId) -> bool {
         ECore::HandleEvidence { handler, body, .. } => {
             ecore_mentions_local(handler, target) || ecore_mentions_local(body, target)
         }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            cleanups.iter().any(|(resource, close)| *resource == target || *close == target)
+                || ecore_mentions_local(body, target)
+        }
         ECore::Int(_)
         | ECore::Wide(_)
         | ECore::ConstBig { .. }
@@ -28961,6 +29137,10 @@ fn ecore_local_escapes(e: &ECore, k: LocalId) -> bool {
         ECore::HandleEvidence { handler, body, .. } => {
             ecore_local_escapes(handler, k) || ecore_local_escapes(body, k)
         }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            cleanups.iter().any(|(resource, close)| *resource == k || *close == k)
+                || ecore_local_escapes(body, k)
+        }
         ECore::Perform { args, .. } => args.iter().any(|a| ecore_local_escapes(a, k)),
         ECore::InstDict(_, args, _, _)
         | ECore::MkClos { env: args, .. }
@@ -29036,10 +29216,11 @@ fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
                 joins.iter().rev().find(|(target, _)| target == id).is_some_and(|(_, tail)| *tail)
                     && args.iter().all(|argument| !ecore_mentions_local(argument, k))
             }
-            ECore::LitFold { body, .. }
-            | ECore::WithRepr { body, .. }
-            | ECore::At(_, body)
-            | ECore::EffCheck(body, _) => walk(body, k, joins),
+        ECore::LitFold { body, .. }
+        | ECore::WithRepr { body, .. }
+        | ECore::At(_, body)
+        | ECore::EffCheck(body, _)
+        | ECore::AbortCleanup { body, .. } => walk(body, k, joins),
             ECore::Fault => true,
             _ => false,
         }

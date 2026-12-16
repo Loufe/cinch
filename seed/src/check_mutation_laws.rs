@@ -200,7 +200,8 @@ impl Checker {
             ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) | ECore::Lam { body, .. } | ECore::PolyIntro { body, .. }
             | ECore::DictProj(body, ..) | ECore::Proj(body, ..) | ECore::Demand(body, _)
             | ECore::LazyInit(_, body) | ECore::BoxInit(_, body, _) | ECore::BoxGet(body, _)
-            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _) => {
+            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _)
+            | ECore::AbortCleanup { body, .. } => {
                 self.mutation_law_proof_dependencies(body, pending)?;
             }
             ECore::Hole(_) | ECore::QuoteHole(_) | ECore::IdxPending(_) => {

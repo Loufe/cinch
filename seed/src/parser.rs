@@ -6590,6 +6590,19 @@ impl<'a> Parser<'a> {
             let (sspan, body) = self.parse_splice_slot("stmts")?;
             return Ok(DoStmt::Splice { body, span: sspan });
         }
+        if self.at_kw("using") {
+            self.bump();
+            let pat = self.parse_pattern()?;
+            self.expect(&Tok::LArrow, "`<-` after the `using` binding pattern")?;
+            let term = self.parse_term()?;
+            let close = if self.at(&Tok::With) {
+                self.bump();
+                Some(self.parse_term()?)
+            } else {
+                None
+            };
+            return Ok(DoStmt::Using { pat, term, close, span });
+        }
         let save = self.pos;
         if let Ok(pat) = self.parse_pattern() {
             if self.at(&Tok::LArrow) {
@@ -8486,6 +8499,11 @@ fn resolve_term(t: &mut Term, fix: &FixityTable) -> Result<()> {
                     DoStmt::Bind { pat, term, .. } => {
                         resolve_pat(pat, fix)?;
                         resolve_term(term, fix)?;
+                    }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        resolve_pat(pat, fix)?;
+                        resolve_term(term, fix)?;
+                        if let Some(close) = close { resolve_term(close, fix)?; }
                     }
                     DoStmt::Expr { term, .. } => {
                         resolve_term(term, fix)?

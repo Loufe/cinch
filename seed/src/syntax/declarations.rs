@@ -372,6 +372,11 @@ fn local(decl: &mut LocalDecl, visit: &mut impl FnMut(&mut Name, RefKind)) {
 fn statement(stmt: &mut DoStmt, visit: &mut impl FnMut(&mut Name, RefKind)) {
     match stmt {
         DoStmt::Bind { pat, term: body, .. } => { pattern(pat, visit); term(body, visit); }
+        DoStmt::Using { pat, term: body, close, .. } => {
+            pattern(pat, visit);
+            term(body, visit);
+            if let Some(close) = close { term(close, visit); }
+        }
         DoStmt::Expr { term: body, .. } | DoStmt::Splice { body, .. } => term(body, visit),
         DoStmt::Let { decls, .. } => for decl in decls { local(decl, visit); },
     }

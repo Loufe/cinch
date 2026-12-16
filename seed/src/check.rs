@@ -221,6 +221,14 @@ pub(crate) enum ECore {
     /// Potentially-yielding effectful call expression (lowered with cooperative
     /// `cinch_ev_is_yielding()` bubble check).
     EffCheck(Box<ECore>, Ty),
+    /// A potentially-yielding expression paired with the cleanup calls to
+    /// run before propagating a cooperative abort. Each pair is a resource
+    /// local and its close-function local, in LIFO order.
+    AbortCleanup {
+        cleanups: Vec<(LocalId, LocalId)>,
+        body: Box<ECore>,
+        ret_ty: Ty,
+    },
 }
 
 #[derive(crate::StackClone, Debug)]
@@ -632,7 +640,8 @@ fn push_ecore_children<'a>(node: &'a mut ECore, pending: &mut Vec<&'a mut ECore>
         | ECore::BoxGet(body, _)
         | ECore::BoxClear(body, _)
         | ECore::RefSet(_, body, _)
-        | ECore::EffCheck(body, _) => pending.push(body),
+        | ECore::EffCheck(body, _)
+        | ECore::AbortCleanup { body, .. } => pending.push(body),
         ECore::HandleEvidence { handler, body, .. } => {
             pending.push(body);
             pending.push(handler);
@@ -732,6 +741,13 @@ fn free_locals(e: &ECore, bound: &mut Vec<LocalId>, out: &mut Vec<LocalId>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             free_locals(body, bound, out)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close) in cleanups {
+                if !bound.contains(resource) && !out.contains(resource) { out.push(*resource); }
+                if !bound.contains(close) && !out.contains(close) { out.push(*close); }
+            }
+            free_locals(body, bound, out);
         }
         ECore::Var(l) => {
             if !bound.contains(l) && !out.contains(l) {
@@ -928,6 +944,9 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
         }
+        ECore::AbortCleanup { body, .. } => {
+            hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
+        }
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
         | ECore::Lit(_)
@@ -1112,6 +1131,13 @@ fn assign_locals(e: &ECore, map: &mut HashMap<LocalId, LocalId>, next: &mut usiz
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             assign_locals(body, map, next)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close) in cleanups {
+                note_local(*resource, map, next);
+                note_local(*close, map, next);
+            }
+            assign_locals(body, map, next);
         }
         ECore::Var(l) => note_local(*l, map, next),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Lit(_) | ECore::Bool(_) | ECore::Unit | ECore::Global(..)
@@ -1325,6 +1351,11 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
             result_ty: result_ty.clone(),
         },
         ECore::At(sp, body) => ECore::At(*sp, Box::new(remap_ecore(body, r))),
+        ECore::AbortCleanup { cleanups, body, ret_ty } => ECore::AbortCleanup {
+            cleanups: cleanups.iter().map(|(resource, close)| (m(resource), m(close))).collect(),
+            body: Box::new(remap_ecore(body, r)),
+            ret_ty: r.ty(ret_ty),
+        },
         ECore::Var(l) => ECore::Var(m(l)),
         ECore::Int(v) => ECore::Int(*v),
         ECore::Wide(v) => ECore::Wide(*v),
@@ -1524,6 +1555,7 @@ fn def_parts(e: &ECore, parts: &mut CopyParts) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             def_parts(body, parts)
         }
+        ECore::AbortCleanup { body, .. } => def_parts(body, parts),
         ECore::Quote { holes, body, .. } => {
             for h in holes {
                 def_parts(h, parts);
@@ -1609,6 +1641,7 @@ fn resolve_lit_words(e: &mut ECore, lits: &[ECore]) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             resolve_lit_words(body, lits)
         }
+        ECore::AbortCleanup { body, .. } => resolve_lit_words(body, lits),
         ECore::Lit(i) => *e = lits[*i].clone(),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Bool(_) | ECore::Unit | ECore::Var(_)
         | ECore::Global(..)
@@ -1687,6 +1720,7 @@ fn resolve_idx_words(e: &mut ECore, vals: &[ECore]) {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             resolve_idx_words(body, vals)
         }
+        ECore::AbortCleanup { body, .. } => resolve_idx_words(body, vals),
         ECore::IdxPending(i) => *e = vals[*i].clone(),
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
@@ -1850,7 +1884,8 @@ fn fold_blocked(e: &ECore) -> bool {
         | ECore::DeclsQuote { .. }
         | ECore::HandleEvidence { .. }
         | ECore::Perform { .. }
-        | ECore::EffCheck(..) => true,
+        | ECore::EffCheck(..)
+        | ECore::AbortCleanup { .. } => true,
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             fold_blocked(body)
         }
@@ -2258,6 +2293,7 @@ fn ecore_has_ev(e: &ECore) -> bool {
         ECore::Case { scrut, alts } => ecore_has_ev(scrut) || alts.iter().any(|a| ecore_has_ev(&a.body)),
         ECore::Quote { holes, body, .. } => holes.iter().any(ecore_has_ev) || ecore_has_ev(body),
         ECore::DeclsQuote { holes, .. } => holes.iter().any(ecore_has_ev),
+        ECore::AbortCleanup { body, .. } => ecore_has_ev(body),
         _ => false,
     }
 }
@@ -2283,6 +2319,7 @@ fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalI
                 && tys.iter().any(|t| tparams.iter().any(|p| uni.zonk(t).mentions_param(p)))
         }
         ECore::EffCheck(inner, _)
+        | ECore::AbortCleanup { body: inner, .. }
         | ECore::LitFold { body: inner, .. }
         | ECore::WithRepr { body: inner, .. }
         | ECore::At(_, inner) => {
@@ -3303,6 +3340,7 @@ fn materialize_source_calls(captures: &HashMap<GlobalId, SourceCapture>,
             }
             E::LitFold { body, .. } | E::WithRepr { body, .. } | E::At(_, body) | E::Lam { body, .. } | E::PolyIntro { body, .. }
             | E::DictProj(body, ..) | E::Proj(body, ..) | E::EffCheck(body, _)
+            | E::AbortCleanup { body, .. }
             | E::Demand(body, _) | E::LazyInit(_, body) | E::BoxInit(_, body, _)
             | E::RefSet(_, body, _) | E::BoxGet(body, _) | E::BoxClear(body, _) => visit(body, calls),
             E::Join { body, rest, .. } | E::HandleEvidence { handler: body, body: rest, .. } => {
@@ -4175,6 +4213,25 @@ fn lower_ev(
         return lower_plain(e, cx);
     }
     match e {
+        ECore::AbortCleanup { cleanups, body, ret_ty } => {
+            let mut cleanup_bubble = bubble.clone();
+            for (resource, close) in cleanups.iter().rev() {
+                let unit_l = fresh(next_id);
+                cx.inferred.borrow_mut().insert(unit_l, Class::Raw);
+                let close_call = C::App(
+                    Box::new(C::Var(*close)),
+                    vec![C::Var(*resource)],
+                );
+                cleanup_bubble = C::Let(
+                    unit_l,
+                    Class::Raw,
+                    Box::new(close_call),
+                    Box::new(cleanup_bubble),
+                );
+            }
+            let _ = ret_ty;
+            lower_ev(body, cx, next_id, &cleanup_bubble)
+        }
         ECore::EffCheck(inner, ret_ty) => {
             // In tail position of the current continuation: run `inner` directly.
             // If `inner` yields, it already set `yielding` and returned zero;
@@ -4918,6 +4975,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             low(body)
         }
+        ECore::AbortCleanup { body, .. } => low(body),
         ECore::Lit(_) => {
             unreachable!("deferred literals are resolved before lowering")
         }
@@ -6657,6 +6715,13 @@ impl UseNode {
 }
 
 /// A binder's usage obligation (ownership and usage design, section 2).
+#[derive(Clone, Debug)]
+pub(crate) struct UsingGuard {
+    pub resource: LocalId,
+    pub close: LocalId,
+    pub lam: usize,
+}
+
 pub(crate) struct Obligation {
     name: String,
     /// The declared multiplicity; `None` means the type-directed default
@@ -8341,6 +8406,11 @@ struct Checker {
     app_expected: Option<Ty>,
     /// Usage obligations of the definition's binders.
     obligations: HashMap<LocalId, Obligation>,
+    /// Active `using` guards in acquisition order.
+    using_guards: Vec<UsingGuard>,
+    /// Locals introduced by `using` binders; their cleanup consumes them on
+    /// exits where the body leaves them live.
+    using_resources: HashSet<LocalId>,
     /// Lazy-position nesting: lambda and thunk bodies.
     lam_depth: usize,
     /// Lazy-position nesting: memo cell bodies.
@@ -9558,6 +9628,8 @@ impl Checker {
             active_exact_labels: Vec::new(),
             app_expected: None,
             obligations: HashMap::new(),
+            using_guards: Vec::new(),
+            using_resources: HashSet::new(),
             lam_depth: 0,
             memo_depth: 0,
             active_regions: Vec::new(),
@@ -10560,6 +10632,8 @@ impl Checker {
         self.active_exact_labels.clear();
         self.app_expected = None;
         self.obligations.clear();
+        self.using_guards.clear();
+        self.using_resources.clear();
         self.ev_writes.clear();
         self.ev_derivs.clear();
         self.ev_footprints.clear();
@@ -14145,6 +14219,33 @@ impl Checker {
                     _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
+            if self.using_resources.contains(l) {
+                if c.max > 1 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} must be used at most once, but is {}",
+                            ob.name,
+                            c.describe()
+                        ),
+                    ));
+                }
+                if c.min == 0 && c.max > 0 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} is consumed on some continuing paths but not others; consume it on every continuing path or none",
+                            ob.name
+                        ),
+                    ));
+                }
+                if c.min == 1 && c.max == 1 {
+                    if let Some(node) = self.uses.get(l) {
+                        self.check_record_linear_fields(node, &t, &ob.name, ob.span)?;
+                    }
+                }
+                continue;
+            }
             match mult {
                 Mult::Many | Mult::Flex => {}
                 Mult::Zero => {
@@ -15810,6 +15911,9 @@ impl Checker {
                 }
             }
             ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+                self.fold_pass(body, unit, fold);
+            }
+            ECore::AbortCleanup { body, .. } => {
                 self.fold_pass(body, unit, fold);
             }
             ECore::Int(_) | ECore::Wide(_)

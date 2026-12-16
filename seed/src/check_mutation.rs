@@ -756,6 +756,10 @@ fn mutation_project(term: &mut ast::Term, original: &ast::Term, replacement: &as
         ast::Term::Do { stmts, .. } => for statement in stmts {
             match statement {
                 ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => visit(term),
+                ast::DoStmt::Using { term, close, .. } => {
+                    visit(term);
+                    if let Some(close) = close { visit(close); }
+                }
                 ast::DoStmt::Splice { body, .. } => visit(body),
                 ast::DoStmt::Let { decls, .. } => for local in decls {
                     match local { ast::LocalDecl::Eq { body, .. } | ast::LocalDecl::Bind { body, .. } | ast::LocalDecl::Lazy { body, .. } => visit(body), _ => {} }

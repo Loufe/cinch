@@ -287,6 +287,15 @@ impl Encoder<'_> {
                             let term = self.carried_term(term, &inner)?;
                             node("Bind", [term, self.pattern(pat, &mut inner)?, (*fallible).into()])
                         }
+                        ast::DoStmt::Using { pat, term, close, span } => {
+                            self.at(*span);
+                            let term = self.carried_term(term, &inner)?;
+                            let close = match close {
+                                Some(close) => self.carried_term(close, &inner)?,
+                                None => J::Null,
+                            };
+                            node("Using", [term, self.pattern(pat, &mut inner)?, close])
+                        }
                         ast::DoStmt::Expr { term, span } => {
                             self.at(*span);
                             node("Expr", [self.carried_term(term, &inner)?])
@@ -555,6 +564,11 @@ pub(super) fn term_syntax(value: &J) -> R<()> {
             for stmt in array(stmts)? {
                 match parts(stmt)? {
                     ("Bind", [rhs, pat, flag]) => { term_syntax(rhs)?; pattern_syntax(pat)?; super::boolean(flag)?; }
+                    ("Using", [rhs, pat, close]) => {
+                        term_syntax(rhs)?;
+                        pattern_syntax(pat)?;
+                        if !matches!(close, J::Null) { term_syntax(close)?; }
+                    }
                     ("Expr", [term]) => term_syntax(term)?,
                     ("Let", [decls]) => { for decl in array(decls)? { local_syntax(decl)?; } }
                     _ => return Err(err("malformed carried do statement")),
@@ -779,6 +793,12 @@ impl Decoder<'_> {
                     Ok(match parts(row)? {
                         ("Bind", [term, pat, flag]) => ast::DoStmt::Bind {
                             term: self.term(term)?, pat: self.pattern(pat)?, fallible: super::boolean(flag)?, span,
+                        },
+                        ("Using", [term, pat, close]) => ast::DoStmt::Using {
+                            term: self.term(term)?,
+                            pat: self.pattern(pat)?,
+                            close: match close { J::Null => None, close => Some(self.term(close)?) },
+                            span,
                         },
                         ("Expr", [term]) => ast::DoStmt::Expr { term: self.term(term)?, span },
                         ("Let", [items]) => ast::DoStmt::Let { decls: array(items)?.iter()

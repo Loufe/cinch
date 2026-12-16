@@ -837,6 +837,10 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
                     ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                         for_each_subterm(term, f)
                     }
+                    ast::DoStmt::Using { term, close, .. } => {
+                        for_each_subterm(term, f);
+                        if let Some(close) = close { for_each_subterm(close, f); }
+                    }
                     ast::DoStmt::Splice { body, .. } => for_each_subterm(body, f),
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
@@ -17552,6 +17556,23 @@ impl Checker {
                                     measures, rhs, &do_env, shadow_seq, dec_span,
                                 )?;
                             }
+                            ast::DoStmt::Using { pat, term: rhs, close, .. } => {
+                                walk_decreases(
+                                    checker, module, self_name, group, param_names,
+                                    measures, rhs, &do_env, shadow_seq, dec_span,
+                                )?;
+                                if let Some(close) = close {
+                                    walk_decreases(
+                                        checker, module, self_name, group, param_names,
+                                        measures, close, &do_env, shadow_seq, dec_span,
+                                    )?;
+                                }
+                                let mut bound = Vec::new();
+                                collect_pat_bound_vars(pat, &mut bound);
+                                for b in &bound {
+                                    do_env.shadow_var(b, shadow_seq);
+                                }
+                            }
                             ast::DoStmt::Bind { pat, fallible, term: rhs, .. } => {
                                 walk_decreases(
                                     checker, module, self_name, group, param_names,
@@ -18713,6 +18734,13 @@ impl Checker {
                             pat_names(pat, &mut bound2);
                             self.walk_guard(term, pos, group, mode, &mut bound2)?;
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            if let Some(close) = close {
+                                self.walk_guard(close, pos, group, mode, bound)?;
+                            }
+                            self.walk_guard(term, pos, group, mode, bound)?;
+                            pat_names(pat, bound);
+                        }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
                                 match decl {
@@ -19153,6 +19181,13 @@ impl Checker {
                             let mut bound2 = bound.clone();
                             pat_names(pat, &mut bound2);
                             self.walk_bisim_guard(term, false, None, group, &mut bound2)?;
+                        }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            self.walk_bisim_guard(term, false, None, group, bound)?;
+                            if let Some(close) = close {
+                                self.walk_bisim_guard(close, false, None, group, bound)?;
+                            }
+                            pat_names(pat, bound);
                         }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
@@ -31635,6 +31670,11 @@ impl<'a> FactWalk<'a> {
                             self.walk_term(term);
                             self.bind_pat(pat, None);
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            self.walk_term(term);
+                            if let Some(close) = close { self.walk_term(close); }
+                            self.bind_pat(pat, None);
+                        }
                         ast::DoStmt::Let { decls, .. } => self.walk_decls(decls, false),
                         ast::DoStmt::Expr { term, .. } => self.walk_term(term),
                         ast::DoStmt::Splice { body, .. } => self.walk_term(body),
@@ -32504,6 +32544,12 @@ impl<'a> AllocWalk<'a> {
                             self.push_pat(pat);
                             e
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            let e = self.walk_term(term);
+                            if let Some(close) = close { let _ = self.walk_term(close); }
+                            self.push_pat(pat);
+                            e
+                        }
                         ast::DoStmt::Let { decls, .. } => {
                             AllocExpr::Seq(self.walk_decls(decls, false))
                         }
@@ -32769,6 +32815,18 @@ fn term_uses_var(t: &ast::Term, name: &str) -> bool {
                             return false;
                         }
                     }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        if term_uses_var(term, name)
+                            || close.as_ref().is_some_and(|close| term_uses_var(close, name))
+                        {
+                            return true;
+                        }
+                        let mut bound = Vec::new();
+                        collect_pat_names(pat, &mut bound);
+                        if bound.iter().any(|b| b == name) {
+                            return false;
+                        }
+                    }
                     ast::DoStmt::Let { decls, .. } => {
                         for d in decls {
                             match d {
@@ -33001,6 +33059,13 @@ fn collect_var_uses(t: &ast::Term, out: &mut HashSet<String>) {
                 match s {
                     ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                         collect_var_uses(term, out);
+                    }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        collect_var_uses(term, out);
+                        if let Some(close) = close { collect_var_uses(close, out); }
+                        let mut bound = Vec::new();
+                        collect_pat_names(pat, &mut bound);
+                        out.retain(|n| !bound.contains(n));
                     }
                     ast::DoStmt::Splice { body, .. } => collect_var_uses(body, out),
                     ast::DoStmt::Let { decls, .. } => {
@@ -33505,6 +33570,11 @@ impl<'a> FipWalk<'a> {
                     match st {
                         ast::DoStmt::Bind { pat, term, .. } => {
                             seq.push(self.walk_term(term));
+                            self.push_pat(pat);
+                        }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            seq.push(self.walk_term(term));
+                            if let Some(close) = close { seq.push(self.walk_term(close)); }
                             self.push_pat(pat);
                         }
                         ast::DoStmt::Let { decls, .. } => {
@@ -35806,6 +35876,10 @@ impl Checker {
                         ast::DoStmt::Bind { term, .. }
                         | ast::DoStmt::Expr { term, .. }
                         | ast::DoStmt::Splice { body: term, .. } => self.for_each_span(term, f),
+                        ast::DoStmt::Using { term, close, .. } => {
+                            self.for_each_span(term, f);
+                            if let Some(close) = close { self.for_each_span(close, f); }
+                        }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
                                 if let ast::LocalDecl::Eq { body, .. }
@@ -44106,6 +44180,7 @@ impl Checker {
                 let term = match stmt {
                     ast::DoStmt::Expr { term, .. } => Some(term),
                     ast::DoStmt::Bind { term, .. } => Some(term),
+                    ast::DoStmt::Using { term, .. } => Some(term),
                     ast::DoStmt::Let { .. } => None,
                     ast::DoStmt::Splice { body, .. } => Some(body),
                 };
@@ -44147,6 +44222,10 @@ impl Checker {
                             ast::DoStmt::Bind { term, .. }
                             | ast::DoStmt::Expr { term, .. } => {
                                 ast::collect_term_refs(term, &mut out)
+                            }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                ast::collect_term_refs(term, &mut out);
+                                if let Some(close) = close { ast::collect_term_refs(close, &mut out); }
                             }
                             ast::DoStmt::Splice { body, .. } => {
                                 ast::collect_term_refs(body, &mut out)
@@ -45534,6 +45613,10 @@ impl Checker {
                         ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                             self.expand_macros_in_term(cx, module, term)?;
                         }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            self.expand_macros_in_term(cx, module, term)?;
+                            if let Some(close) = close { self.expand_macros_in_term(cx, module, close)?; }
+                        }
                         ast::DoStmt::Splice { body, .. } => {
                             self.expand_macros_in_term(cx, module, body)?;
                         }
@@ -46174,6 +46257,10 @@ fn term_has_macro_call(t: &ast::Term) -> bool {
                         ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                             walk(term, found)
                         }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            walk(term, found);
+                            if let Some(close) = close { walk(close, found); }
+                        }
                         ast::DoStmt::Splice { body, .. } => walk(body, found),
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
@@ -46294,7 +46381,7 @@ fn collect_unit_binders(key: &UnitKey, checker: &Checker, out: &mut HashSet<Stri
         UnitKey::Gen(index) => {
             for stmt in &checker.generate_blocks[*index].stmts {
                 match stmt {
-                    ast::DoStmt::Bind { pat, .. } => push_pat(pat, out),
+                    ast::DoStmt::Bind { pat, .. } | ast::DoStmt::Using { pat, .. } => push_pat(pat, out),
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
                             match decl {
@@ -46499,6 +46586,11 @@ fn stamp_term_spans(t: &mut ast::Term, site: &crate::lexer::ExpSite) {
                     ast::DoStmt::Bind { term, span, .. } | ast::DoStmt::Expr { term, span } => {
                         stamp(span);
                         stamp_term_spans(term, site);
+                    }
+                    ast::DoStmt::Using { term, close, span, .. } => {
+                        stamp(span);
+                        stamp_term_spans(term, site);
+                        if let Some(close) = close { stamp_term_spans(close, site); }
                     }
                     ast::DoStmt::Splice { body, span } => {
                         stamp(span);
@@ -53519,6 +53611,11 @@ impl Checker {
                             *max_l = (*max_l).max(span.line());
                             Self::extend_term_max_line(term, max_l);
                         }
+                        ast::DoStmt::Using { term, close, span, .. } => {
+                            *max_l = (*max_l).max(span.line());
+                            Self::extend_term_max_line(term, max_l);
+                            if let Some(close) = close { Self::extend_term_max_line(close, max_l); }
+                        }
                         ast::DoStmt::Let { decls, span } => {
                             *max_l = (*max_l).max(span.line());
                             for l in decls {
@@ -59221,6 +59318,14 @@ impl Checker {
                             ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                                 cur_path.push(si);
                                 scan_term_guards(term, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
+                                cur_path.pop();
+                            }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                cur_path.push(si);
+                                scan_term_guards(term, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
+                                if let Some(close) = close {
+                                    scan_term_guards(close, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
+                                }
                                 cur_path.pop();
                             }
                             ast::DoStmt::Let { decls, .. } => {

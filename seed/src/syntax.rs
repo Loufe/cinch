@@ -501,6 +501,11 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
                         walk_pat(pat, visit)?;
                         walk_term(term, visit)?;
                     }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        walk_pat(pat, visit)?;
+                        walk_term(term, visit)?;
+                        if let Some(close) = close { walk_term(close, visit)?; }
+                    }
                     ast::DoStmt::Expr { term, .. } => walk_term(term, visit)?,
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
