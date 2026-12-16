@@ -15404,6 +15404,16 @@ impl Checker {
                 _ => {}
             }
         }
+        /// The `a` of a truncating difference `wrapping-sub-* a k` /
+        /// `saturating-sub-* a k`, by spelling: the result is a candidate
+        /// the measure proof reads by resolution and accepts or refuses.
+        fn truncated_minuend(t: &ast::Term) -> Option<&ast::Term> {
+            let ast::Term::App(f, args, _) = t else { return None };
+            let [whole, _] = args.as_slice() else { return None };
+            let name = var_name(f)?;
+            (name.starts_with("wrapping-sub-") || name.starts_with("saturating-sub") || name.starts_with("sub-sat-"))
+                .then_some(whole)
+        }
         fn is_int_lit(t: &ast::Term) -> bool {
             matches!(t, ast::Term::Int(..))
                 || matches!(t, ast::Term::Neg(inner, _) if matches!(inner.as_ref(), ast::Term::Int(..)))
@@ -15456,6 +15466,15 @@ impl Checker {
                         out.push(sub(&add_one(bound, span), moving, span));
                     }
                     let bound_exp = expand_let_term(bound, let_map, 4);
+                    // `i <= wrapping-sub-i64 n 16` keeps a whole step of
+                    // room below `n`, so the gap that shrinks is the one to
+                    // `n` itself: the truncated bound is not arithmetic in
+                    // a measure, its minuend is.
+                    if let (Some(whole), true) =
+                        (truncated_minuend(&bound_exp), var_name(moving).is_some_and(|n| params.contains(n)))
+                    {
+                        out.push(sub(whole, moving, span));
+                    }
                     // A guard on a compound expression (`i + 16 <= len`,
                     // `i + acc < total`, `nat-from-i64 pos < end`) bounds
                     // the parameters inside it: the gap to the whole
@@ -15538,6 +15557,33 @@ impl Checker {
                 }
                 ast::Term::Case(scrut, alts, _) => {
                     visit(scrut, params, let_map, out);
+                    // `case checked-add-i64 e 1 of Some next -> f next`
+                    // climbs towards the top of the carrier, and the
+                    // checked subtraction falls towards its bottom: the
+                    // room left is the measure.
+                    if let ast::Term::App(head, args, span) = scrut.as_ref() {
+                        if let (Some(f), [stepped, _]) = (var_name(head), args.as_slice()) {
+                            let up = f.strip_prefix("checked-add-").map(|suffix| (true, suffix));
+                            let down = f.strip_prefix("checked-sub-").map(|suffix| (false, suffix));
+                            if let Some((up, Some((min, max, _)))) =
+                                up.or(down).map(|(up, suffix)| (up, wrap_width(suffix)))
+                            {
+                                let mut fp = Vec::new();
+                                collect_term_params(&expand_let_term(stepped, let_map, 4), params, &mut fp);
+                                for p in fp {
+                                    let pv = ast::Term::Var(ast::VarPath {
+                                        quals: Vec::new(),
+                                        name: ast::Name::new(&p, *span),
+                                    });
+                                    let lit = |v: i128| {
+                                        let digits = ast::Term::Int(v.unsigned_abs().to_string().into(), *span);
+                                        if v < 0 { ast::Term::Neg(Box::new(digits), *span) } else { digits }
+                                    };
+                                    out.push(if up { sub(&lit(max), &pv, *span) } else { sub(&pv, &lit(min), *span) });
+                                }
+                            }
+                        }
+                    }
                     for alt in alts {
                         if let ast::Alt::Arm(arm) = alt {
                             let mut arm_map = let_map.clone();
@@ -16258,8 +16304,8 @@ impl Checker {
         }
 
         #[crate::grows_stack]
-        fn term_to_pterm(t: &ast::Term, rd: Rd<'_>) -> Option<PTerm> {
-            let relation = |name: &str, l: ITerm, r: ITerm| -> Option<PTerm> {
+        fn relation_prop(name: &str, l: ITerm, r: ITerm) -> Option<PTerm> {
+            {
                 let cmp = match name {
                     "==" => IdxCmp::Eq,
                     "/=" => IdxCmp::Ne,
@@ -16287,7 +16333,60 @@ impl Checker {
                     IdxCmp::Ne => PTerm::Not(Box::new(PTerm::Eq(Box::new(l), Box::new(r)))),
                     cmp => PTerm::Cmp(cmp, Box::new(l), Box::new(r)),
                 })
+            }
+        }
+
+        /// A single comparison whose operands may be truncating or wrapping
+        /// forms (`i <= wrapping-sub-i64 n 16`), read as exact arithmetic.
+        /// The reading is a fact only where every exactness condition in
+        /// `sides` already holds; the caller proves them from the facts in
+        /// force before it states the comparison (`polarity_facts`).
+        fn exact_comparison(t: &ast::Term, sides: &mut Vec<PTerm>, rd: Rd<'_>) -> Option<PTerm> {
+            let (name, lhs, rhs) = match t {
+                ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
+                    (rd.resolve(&ops[0].text, ops[0].span)?, &terms[0], &terms[1])
+                }
+                ast::Term::App(f, args, _) if args.len() == 2 => {
+                    let ast::Term::Var(p) = f.as_ref() else { return None };
+                    (rd.vocab(p)?, &args[0], &args[1])
+                }
+                _ => return None,
             };
+            relation_prop(name, arg_to_iterm(lhs, sides, rd)?, arg_to_iterm(rhs, sides, rd)?)
+        }
+
+        /// `case checked-add-i64 a b of Some r -> ...`: in the `Some` arm
+        /// the base library's checked step did not overflow, so `r` is the
+        /// exact sum (or difference) of its operands. The operands are read
+        /// in the scope outside the arm; an `r` that reuses one of their
+        /// names would state the fact about the wrong variable, so that
+        /// arm learns nothing.
+        fn checked_step_fact(scrut: &ast::Term, pat: &ast::Pat, rd: Rd<'_>) -> Option<PTerm> {
+            let (head, args) = flatten_term_app(scrut)?;
+            let [lhs, rhs] = args.as_slice() else { return None };
+            let name = rd.vocab(head)?;
+            let (op, suffix) = match (name.strip_prefix("checked-add-"), name.strip_prefix("checked-sub-")) {
+                (Some(suffix), _) => (crate::types::IdxOp::Add, suffix),
+                (_, Some(suffix)) => (crate::types::IdxOp::Sub, suffix),
+                _ => return None,
+            };
+            wrap_width(suffix)?;
+            let ast::Pat::Con(con, subs, _) = pat else { return None };
+            let [ast::Pat::Var(result, _)] = subs.as_slice() else { return None };
+            if con.parts().last().copied() != Some("Some") {
+                return None;
+            }
+            let exact =
+                ITerm::Bin(op, Box::new(term_to_iterm(lhs, rd)?), Box::new(term_to_iterm(rhs, rd)?));
+            if iterm_mentions(&exact, &result.text) {
+                return None;
+            }
+            Some(PTerm::Eq(Box::new(ITerm::Var(result.text.clone().into())), Box::new(exact)))
+        }
+
+        #[crate::grows_stack]
+        fn term_to_pterm(t: &ast::Term, rd: Rd<'_>) -> Option<PTerm> {
+            let relation = relation_prop;
             match t {
                 ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
                     let op = ops[0].text.as_str();
@@ -16500,8 +16599,8 @@ impl Checker {
         /// to `holds`, and the ranges of the `bytes-len-i64` counts it reads.
         fn cond_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, sorts: &crate::types::Sorts, out: &mut Vec<PTerm>) {
             let start = out.len();
-            polarity_facts(t, holds, rd, out);
             i64_length_ranges(t, rd, out);
+            polarity_facts(t, holds, rd, sorts, out);
             let added = out[start..].to_vec();
             for p in &added {
                 push_div_bounds_in_pterm(p, out, sorts);
@@ -16516,20 +16615,34 @@ impl Checker {
         /// are readable and dropped otherwise: dropping one side would turn
         /// "`A` or something" into "`A`". `not` flips the polarity.
         #[crate::grows_stack]
-        fn polarity_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, out: &mut Vec<PTerm>) {
+        fn polarity_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, sorts: &crate::types::Sorts, out: &mut Vec<PTerm>) {
             match bool_shape(t, rd) {
                 Some(BoolShape::And(a, b)) if holds => {
-                    polarity_facts(a, true, rd, out);
-                    polarity_facts(b, true, rd, out);
+                    polarity_facts(a, true, rd, sorts, out);
+                    polarity_facts(b, true, rd, sorts, out);
                 }
                 Some(BoolShape::Or(a, b)) if !holds => {
-                    polarity_facts(a, false, rd, out);
-                    polarity_facts(b, false, rd, out);
+                    polarity_facts(a, false, rd, sorts, out);
+                    polarity_facts(b, false, rd, sorts, out);
                 }
-                Some(BoolShape::Not(x)) => polarity_facts(x, !holds, rd, out),
+                Some(BoolShape::Not(x)) => polarity_facts(x, !holds, rd, sorts, out),
                 _ => {
                     if let Some(p) = cond_prop(t, rd) {
                         push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
+                        return;
+                    }
+                    // A comparison against a truncating or wrapping form
+                    // (`16 <= n && i <= wrapping-sub-i64 n 16`) is the
+                    // comparison against the exact value wherever the form
+                    // cannot leave its range, and the facts already in
+                    // force (the earlier conjuncts, the enclosing guards)
+                    // are what say so. Unproved, the comparison states
+                    // nothing, as before.
+                    let mut sides = Vec::new();
+                    if let Some(p) = exact_comparison(t, &mut sides, rd) {
+                        if sides.iter().all(|s| crate::omega::omega_entails(out, s, sorts).is_some()) {
+                            push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
+                        }
                     }
                 }
             }
@@ -17799,6 +17912,13 @@ impl Checker {
                             record_pat_constraints(&arm.pat, scrut_name, &mut alt_env, shadow_seq, true);
                             if let Some(sty) = &scrut_ty {
                                 record_pat_types(checker, module, &arm.pat, sty, &[], &mut alt_env);
+                            }
+                            if let Some(exact) = checked_step_fact(
+                                scrut,
+                                &arm.pat,
+                                Rd { checker, module, locals: &env.bound_names, measure: false },
+                            ) {
+                                alt_env.hyps.push(exact);
                             }
                             if let (Some(sn), None) = (scrut_name, &arm.guard) {
                                 if let ast::Pat::Int(k, _) = &arm.pat {

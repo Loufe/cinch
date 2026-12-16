@@ -121,7 +121,11 @@ The checker proves most loops terminating without an annotation. It accepts:
 - **A bound stated by a guard.** `if i < bytes-len b then go b (i + 1) else ...` states the measure `bytes-len b - i`; so do `i + 16 <= len`, a `case` on a comparison, and a guard inside a `do` block or under `with (add = WrappingAddI64) in`. The checker derives the measure and proves it decreases, with the overflow conditions a wrapping step needs.
 - **Mutual recursion over a shared measure.** When two or more functions hand an advancing cursor to each other, one measure read from any member's guards must not rise on any call, and the calls that strictly lower it must cut every cycle.
 
-A derived measure is checked by the same proof as a written `#[decreases(expr)]`. Write the attribute when the bound lives somewhere the guards do not show, such as the result of a helper.
+- **A halving interval.** A quotient by a constant may sit anywhere in the step, so `let mid = lo + (hi - lo) / 2` proves both halves of a binary search smaller.
+- **A checked step.** In the `Some next` arm of `case checked-add-i64 e 1 of`, `next` is the exact sum, and the room left below the top of the carrier is the measure. `checked-sub-*` falls towards the bottom the same way.
+- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed.
+
+A derived measure is checked by the same proof as a written `#[decreases(expr)]`. When a loop's progress is a fact about a helper's result, state that fact as a refinement on the helper's result type; write `#[decreases(expr)]` when the measure itself is something the guards do not show.
 
 `#[diverges]` is non-viral on callers, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence.
 

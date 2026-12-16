@@ -385,3 +385,211 @@ fn a_module_s_own_fold_is_not_trusted() {
         REFUSED,
     );
 }
+
+#[test]
+fn a_bound_with_a_step_of_room_bounds_a_wrapping_counter() {
+    // `16 <= n` makes `wrapping-sub-i64 n 16` the exact difference, so the
+    // guard keeps `i + 16` inside `n` and the gap to `n` shrinks.
+    accepts(
+        "wrap-room",
+        "import data/machine (WrappingAddI64, WrappingSubI64)\n\
+         \n\
+         blocks: I64 -> I64 -> Bool\n\
+         blocks n i =\n\
+         \x20 if 16 <= n && i <= wrapping-sub-i64 n 16 then blocks n (wrapping-add-i64 i 16)\n\
+         \x20 else False\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_wrapping_counter_with_no_room_below_the_top_is_refused() {
+    // `i <= n` leaves no room: at `n` near the top of `I64` the step wraps
+    // and the guard holds again.
+    rejects(
+        "wrap-no-room",
+        "import data/machine (WrappingAddI64)\n\
+         \n\
+         blocks: I64 -> I64 -> Bool\n\
+         blocks n i = if i <= n then blocks n (wrapping-add-i64 i 16) else False\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_binary_search_halves_its_interval() {
+    // The midpoint is a quotient inside a sum; both halves are smaller.
+    accepts(
+        "bsearch",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         bsearch: Bytes -> Nat -> Nat -> Nat -> Nat\n\
+         bsearch b key lo hi =\n\
+         \x20 if lo >= hi then lo\n\
+         \x20 else\n\
+         \x20   let mid = lo + (hi - lo) / 2 in\n\
+         \x20   if at b mid < key then bsearch b key (mid + 1) hi\n\
+         \x20   else bsearch b key lo mid\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_binary_search_that_keeps_its_midpoint_is_refused() {
+    // `bsearch b key mid hi` with `mid == lo` (an interval of one) is the
+    // same call again.
+    rejects(
+        "bsearch-stuck",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         bsearch: Bytes -> Nat -> Nat -> Nat -> Nat\n\
+         bsearch b key lo hi =\n\
+         \x20 if lo >= hi then lo\n\
+         \x20 else\n\
+         \x20   let mid = lo + (hi - lo) / 2 in\n\
+         \x20   if at b mid < key then bsearch b key mid hi\n\
+         \x20   else bsearch b key lo mid\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_refined_result_summarises_the_callee() {
+    // `step`'s checked result type says the cursor moved; the loop needs
+    // nothing else about it.
+    accepts(
+        "refined-step",
+        "step: (i: Nat) -> { r: Nat | i < r }\n\
+         step i = i + 1\n\
+         \n\
+         walk: Nat -> Nat -> Nat\n\
+         walk n i = if i >= n then i else walk n (step i)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_refined_result_that_may_stand_still_is_refused() {
+    rejects(
+        "refined-still",
+        "step: (i: Nat) -> { r: Nat | i <= r }\n\
+         step i = i\n\
+         \n\
+         walk: Nat -> Nat -> Nat\n\
+         walk n i = if i >= n then i else walk n (step i)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_refined_width_inside_an_option_advances_the_cursor() {
+    // The decoder shape: the callee returns how far to move, and its type
+    // says that is at least one.
+    accepts(
+        "refined-width",
+        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w })\n\
+         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat\n\
+         walk b i acc =\n\
+         \x20 if i >= bytes-len b then acc\n\
+         \x20 else case step b i of\n\
+         \x20   None -> acc\n\
+         \x20   Some (c, width) -> walk b (i + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_width_that_may_be_zero_does_not_advance_the_cursor() {
+    rejects(
+        "refined-width-zero",
+        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 0 <= w })\n\
+         step b i = if i < bytes-len b then Some (bytes-get b i, 0) else None\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat\n\
+         walk b i acc =\n\
+         \x20 if i >= bytes-len b then acc\n\
+         \x20 else case step b i of\n\
+         \x20   None -> acc\n\
+         \x20   Some (c, width) -> walk b (i + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_checked_step_climbs_to_the_top_of_its_carrier() {
+    // `Some next` is the exact sum, and the sum stops at the top of `I64`.
+    accepts(
+        "checked-climb",
+        "climb: Int -> I64 -> I64\n\
+         climb c e =\n\
+         \x20 if eq-i64 (int-cmp c 0) 0 then\n\
+         \x20   case checked-add-i64 e 1 of\n\
+         \x20     Some next -> climb c next\n\
+         \x20     None -> e\n\
+         \x20 else e\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_checked_step_of_nothing_does_not_climb() {
+    rejects(
+        "checked-still",
+        "climb: Int -> I64 -> I64\n\
+         climb c e =\n\
+         \x20 if eq-i64 (int-cmp c 0) 0 then\n\
+         \x20   case checked-add-i64 e 0 of\n\
+         \x20     Some next -> climb c next\n\
+         \x20     None -> e\n\
+         \x20 else e\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_module_s_own_checked_add_is_not_the_exact_sum() {
+    // Only the base library's `checked-add-i64` is known to answer the sum.
+    rejects(
+        "checked-own",
+        "checked-add-i64: I64 -> I64 -> Option I64\n\
+         checked-add-i64 x y = Some x\n\
+         \n\
+         climb: I64 -> I64\n\
+         climb e = case checked-add-i64 e 1 of\n\
+         \x20 Some next -> climb next\n\
+         \x20 None -> e\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}

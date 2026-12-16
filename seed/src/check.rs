@@ -22723,7 +22723,18 @@ impl Checker {
                 .flat_map(|family| CARRIERS.iter().map(move |(carrier, home)| (format!("{family}{carrier}"), *home)))
                 .collect()
         });
-        NAMES.iter().find(|(n, _)| n == name).map(|(n, home)| (n.as_str(), *home))
+        if let Some(found) = NAMES.iter().find(|(n, _)| n == name) {
+            return Some((found.0.as_str(), found.1));
+        }
+        // The checked steps (`checked-add-i64 e 1`): `Some r` is the exact
+        // sum. Every carrier's pair is defined in `data/machine`.
+        static CHECKED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            ["checked-add-", "checked-sub-"]
+                .iter()
+                .flat_map(|family| CARRIERS.iter().map(move |(carrier, _)| format!("{family}{carrier}")))
+                .collect()
+        });
+        CHECKED.iter().find(|n| *n == name).map(|n| (n.as_str(), "data/machine"))
     }
 
     /// Whether an intrinsic's promise (`prim_result_promise`) entails the

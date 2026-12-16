@@ -4,7 +4,7 @@
 import algebra/semigroup
 import data/bool
 import data/char (char-code, is-ascii-digit, is-ascii-alpha)
-import data/list (map, reverse)
+import data/list (concat-map, map, reverse)
 import data/nat (nat-from-int, nat-to-int)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
@@ -105,8 +105,45 @@ prove-omega-f fuel hyps goal =
     Some (a, b, rest) -> prove-omega-f (fuel - 1) (a : rest) goal && prove-omega-f (fuel - 1) (b : rest) goal
     None -> False
 
+-- | An unsigned quotient `floor (lhs / d)` for a constant `d >= 2`, as an
+-- uninterpreted term. Its meaning is supplied where it is used: `prove-omega`
+-- states the two bounds that define a floor for every quotient its problem
+-- mentions, so a quotient may sit anywhere inside an expression
+-- (`lo + (hi - lo) / 2`) and still be reasoned about.
+quotient: Arithmetic -> Int -> Arithmetic
+quotient lhs d = ACall quotient-key (AArgument lhs (AArgument (AInteger d) AArgumentsEnd))
+
+quotient-key: String
+quotient-key = "#quotient"
+
+-- | `d * q <= lhs <= d * q + (d - 1)`: true of the floor of every integer.
+quotient-facts: (Arithmetic, Int) -> List Proposition
+quotient-facts (lhs, d) =
+  let scaled = ATimes (AInteger d) (quotient lhs d) in
+  [PCompare AtMost scaled lhs, PCompare AtMost lhs (APlus scaled (AInteger (d - 1)))]
+
+quotients-in-arith: Arithmetic -> List (Arithmetic, Int)
+quotients-in-arith a = case a of
+  APlus x y -> quotients-in-arith x <> quotients-in-arith y
+  AMinus x y -> quotients-in-arith x <> quotients-in-arith y
+  ATimes x y -> quotients-in-arith x <> quotients-in-arith y
+  AArgument x rest -> quotients-in-arith x <> quotients-in-arith rest
+  ACall name args -> (case args of
+    AArgument lhs (AArgument (AInteger d) AArgumentsEnd) | name == quotient-key -> (lhs, d) : quotients-in-arith lhs
+    other -> quotients-in-arith args)
+  other -> []
+
+quotients-in-prop: Proposition -> List (Arithmetic, Int)
+quotients-in-prop p = case p of
+  PCompare _ x y -> quotients-in-arith x <> quotients-in-arith y
+  PBoth x y -> quotients-in-prop x <> quotients-in-prop y
+  PEither x y -> quotients-in-prop x <> quotients-in-prop y
+  PNegate x -> quotients-in-prop x
+  other -> []
+
 prove-omega: List Proposition -> Proposition -> Bool
-prove-omega hyps goal = prove-omega-f 3 hyps goal
+prove-omega hyps goal =
+  prove-omega-f 3 (concat-map quotient-facts (concat-map quotients-in-prop (goal : hyps)) <> hyps) goal
 
 prove-unsat: List Proposition -> Bool
 prove-unsat hyps = prove-omega hyps PFalsehood
@@ -391,6 +428,9 @@ head-name env term = case unwrap-wrappers term of
         let mshort = short-global-name name in
         if mshort == "+" || mshort == "-" || mshort == "*" then
           if is-builtin-arith-dict dict then Some name else None
+        -- `Div_Nat` is `(/) x y = nat-div x y`; no other quotient is a floor.
+        else if mshort == "/" then
+          if is-base-module-symbol dict && short-global-name dict == "Div_Nat" then Some "nat-div" else None
         else if is-builtin-cmp-dict dict then Some name else None
       (CEGiven _ _ capability) : _ ->
         (case lookup-given capability (env.te-givens) of
@@ -617,7 +657,9 @@ subst-arith-var id rep a = case a of
   APlus x y -> APlus (subst-arith-var id rep x) (subst-arith-var id rep y)
   AMinus x y -> AMinus (subst-arith-var id rep x) (subst-arith-var id rep y)
   ATimes x y -> ATimes (subst-arith-var id rep x) (subst-arith-var id rep y)
-  other -> a
+  ACall name args -> ACall name (subst-arith-var id rep args)
+  AArgument x rest -> AArgument (subst-arith-var id rep x) (subst-arith-var id rep rest)
+  AArgumentsEnd -> a
 
 subst-arith-prop: Nat -> Arithmetic -> Proposition -> Proposition
 subst-arith-prop id rep p = case p of
@@ -653,7 +695,11 @@ term-arith fuel env term =
         Some fn-name ->
           let short = short-global-name fn-name in
           if (short == "bytes-len" || short == "bytesLen" || short == "bytes-len-i64" || short == "bytesLenI64" || short == "string-length" || short == "stringLen" || short == "array-length" || short == "arrayLen" || short == "vector-len" || short == "vectorLen" || short == "list-length") && not (head-is-base-len hd) then None
-          else app-arith f env1 (core-type term) fn-name sp
+          else (case app-arith f env1 (core-type term) fn-name sp of
+            Some value -> Some value
+            None -> (case div-step-parts f env other of
+              Some (lhs, d) -> Some (quotient lhs d)
+              None -> None))
         None -> None
 
 carrier-name: UType -> String
@@ -718,7 +764,31 @@ arg-arith-with-facts idx env term =
                  PCompare AtMost lhs (APlus (ATimes (AInteger d) x) (AInteger (d - 1)))] in
           (TermEnv (extra <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens), Some x)
         else (env, None)
-      None -> (env, None)
+      None -> refined-result-arg idx env term
+
+-- | An argument the arithmetic cannot read is still a value of its type, and
+-- a refined result type (`step: (i: Nat) -> { r: Nat | i < r }`) says where
+-- that value lies: the callee's own checked contract is the summary of the
+-- call. The argument becomes a fresh variable carrying those facts. A result
+-- that states nothing stays unread, and so does one an untrusted foreign call
+-- produced, whose refinement nothing checked.
+refined-result-arg: Nat -> TermEnv -> CoreTerm -> (TermEnv, Option Arithmetic)
+refined-result-arg idx env term =
+  let x = AVariable ("#call-arg:" <> nat-to-string idx) in
+  let ty = core-type term in
+  case (if term-calls-untrusted-foreign 32 term then [] else result-contract 8 x term) of
+    [] -> (env, None)
+    stated ->
+      (TermEnv (stated <> type-bounds-for-var x ty <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens), Some x)
+
+-- | What a term's type states of its value. An argument position at the
+-- base type forgets the callee's refinement; the value under the forgetting
+-- is the same value, so its contract still holds.
+result-contract: Nat -> Arithmetic -> CoreTerm -> List Proposition
+result-contract fuel x term =
+  refinement-prop x (core-type term) <> (case term of
+    CForget _ _ inner | fuel > 0 -> result-contract (fuel - 1) x inner
+    other -> [])
 
 prim-cond: Nat -> TermEnv -> String -> List CoreTerm -> Option Proposition
 prim-cond f env op arg-ts = case arg-ts of
@@ -1010,7 +1080,56 @@ case-arm-facts env scrut pat =
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
         other -> [] in
-  TermEnv (extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+  TermEnv (checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
+
+-- | The base library's checked step on a carrier of known range
+-- (`checked-add-i64`, `checked-sub-u32`): which way it moves, the carrier's
+-- range, and its operands.
+data CheckedStep = {
+  climbs: Bool,
+  bottom: Int,
+  top: Int,
+  stepped: Arithmetic,
+  amount: Arithmetic,
+}
+
+checked-step: TermEnv -> CoreTerm -> Option CheckedStep
+checked-step env scrut =
+  let (env1, hd, sp) = unwrap-app-env 12 env (resolve-let-guard 8 env scrut) in
+  case (head-name env1 hd, sp) of
+    (Some fn-name, [a, b]) | head-is-base-len hd ->
+      let short = short-global-name fn-name in
+      let direction = if string-starts-with "checked-add-" short then Some True
+                      else if string-starts-with "checked-sub-" short then Some False
+                      else None in
+      let range = case unsigned-max-for-short short of
+            Some most -> Some (0, most)
+            None -> signed-bounds-for-short short in
+      (case (direction, range, term-arith 12 env1 a, term-arith 12 env1 b) of
+        (Some up, Some (lo, hi), Some x, Some y) -> Some (CheckedStep up lo hi x y)
+        other -> None)
+    other -> None
+
+-- | `case checked-add-i64 a b of Some r -> ...`: the step did not overflow,
+-- so `r` is the exact sum.
+checked-step-fact: TermEnv -> CoreTerm -> CorePattern -> List Proposition
+checked-step-fact env scrut pat = case pat of
+  CPConstructor _ _ cname _ _ (CPField _ (CPVar _ _ id _) _) | short-global-name cname == "Some" ->
+    (case checked-step env scrut of
+      Some step ->
+        let exact = if step.climbs then APlus (step.stepped) (step.amount) else AMinus (step.stepped) (step.amount) in
+        [PCompare Equal (arith-var id) exact]
+      None -> [])
+  other -> []
+
+-- | A checked addition climbs towards the top of its carrier and a checked
+-- subtraction falls towards the bottom: the room left is a measure.
+checked-step-measures: TermEnv -> CoreTerm -> List Arithmetic
+checked-step-measures env scrut = case checked-step env scrut of
+  Some step ->
+    if step.climbs then [AMinus (AInteger (step.top)) (step.stepped)]
+    else [AMinus (step.stepped) (AInteger (step.bottom))]
+  None -> []
 
 -- ---------------------------------------------------------------------------
 -- #[decreases(...)] measure expression parser & evaluator
@@ -1239,7 +1358,7 @@ guard-measures-in-term fuel env term =
       m0 <> guard-measures-in-term f env-t yes <> guard-measures-in-term f env-f no
     CCase _ _ scrut alts ->
       -- `case i < n of True -> ...` states a bound exactly as `if` does.
-      synth-from-cond 12 env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
+      synth-from-cond 12 env scrut <> checked-step-measures env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
     CGuard _ _ cond body ->
       let m0 = synth-from-cond 12 env cond in
       let ht = cond-branch-facts 12 env cond True in
