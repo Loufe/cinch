@@ -1,5 +1,5 @@
 -- Text.Digest: content identity and message authentication over the
--- runtime's digest primitives.
+-- standard library's pure digest implementations.
 --
 -- Module scheme (design/base-library.md): `Text.*` is conversion to and
 -- from String/Bytes; this module is the Digest half of the Ruby surface
@@ -7,16 +7,13 @@
 -- `Digest` first, then `HMAC`), the P34 platform layer's
 -- content-integrity family.
 --
--- THE BOUNDARY: this module BINDS the runtime's content-integrity
--- primitives, it does not implement them. The algorithms are the
--- runtime's responsibility, and their vectors are pinned in
--- `seed/runtime/src/text.rs`'s tests and in
--- `seed/tests/runtime_prims.rs`; nothing here re-derives a digest in
--- language. The four intrinsics below are the plain `foreign import
--- ccall "cinch.runtime.<unit>"` machinery around the `cinch.runtime.text*`
--- externs, exactly as `Effect.Fs` declares its own. `sha256-bytes` is
--- reached through the same selector as the rest (it is declared in
--- `Data.Bytes`, the type's home, for the P31 content-addressing use).
+-- THE BOUNDARY: the algorithms live in Cinch. Each one is the one-shot
+-- function of its own module (`sha256-sum`, `sha512-sum`, `sha1-sum`,
+-- `md5-sum`), which runs on the processor's digest instructions where
+-- it has them (`text/sha256` dispatches to SHA-NI and the ARMv8 crypto
+-- extension) and on portable Cinch arithmetic otherwise. Nothing here
+-- reaches into the runtime, so a caller of this module gets the same
+-- answer on every target that runs the library.
 --
 -- THE CARRIER SPLIT (decision D88): the input is a `Bytes` (or a
 -- `String`, encoded to UTF-8 and then digested); the digest is a fresh
@@ -38,21 +35,30 @@
 -- practical collisions), so no HMAC is offered over them and a caller
 -- reaching for one of them in a security position is at the wrong door.
 --
--- LAW SHAPE (the selectors and the renderer; the algorithms themselves
--- are the runtime's, per the boundary above):
+-- HMAC HERE, NOT THROUGH `Crypto.Hmac`: `crypto/hmac` imports this
+-- module (for the SHA-512 half of its selector), so importing it back
+-- would close a cycle. The one-shot HMAC-SHA-256 is therefore spelled
+-- out below over `sha256-sum`, which is the whole of RFC 2104: a
+-- 64-byte zero-padded key block (a longer key hashed down to 32 bytes
+-- first), XORed with 0x36 for the inner pad and 0x5c for the outer, and
+-- two SHA-256 calls around the message. The streaming `HmacState` and
+-- the constant-time `hmac-verify` stay in `crypto/hmac`, where a caller
+-- who needs them already has a key to prepare once.
+--
+-- LAW SHAPE (the selectors and the renderer):
 --   digest-string d s == digest-bytes d (string-to-bytes s)
 --   string-byte-length (digest-hex d b) == 2 * digest-length d
 --   digest-hex d b == bytes-hex (digest-bytes d b)
 --   digest-bytes d1 b /= digest-bytes d2 b for d1 /= d2 on the same b
+--   hmac-sha256 k m == sha256-sum (opad ++ sha256-sum (ipad ++ m))
 -- and every hex character is in `0`..`9`/`a`..`f` (lower case:
 -- `digest-hex` is the canonical rendering, and two spellings of one
 -- digest never arise here).
 --
 -- Named refusals (boundaries this module deliberately does not cross):
---   implementing an algorithm: the module names the runtime's output,
---     and a caller who needs a digest of a stream rather than a buffer
---     sizes the buffer first (there is no streaming digest in the
---     bootstrap slice);
+--   streaming digests: this module digests a whole buffer; a caller
+--     who has a stream sizes the buffer first or uses the state type
+--     of the algorithm's own module (`Sha256State` and friends);
 --   secret hygiene beyond the buffer: the key crosses as an ordinary
 --     `Bytes` value and nothing here zeroes it after use;
 --   authentication over SHA-1 or MD5: refused by omission (no
@@ -63,10 +69,15 @@
 
 import data/bool
 import data/bytes
+import data/bytes/build (bytes-concat)
 import data/machine
 import data/nat
 import data/option
 import data/string
+import text/md5 (md5-sum)
+import text/sha1 (sha1-sum)
+import text/sha256 (sha256-sum)
+import text/sha512 (sha512-sum)
 
 
 export Digest, DigestSha256, DigestSha512, DigestSha1, DigestMd5
@@ -84,23 +95,14 @@ data Digest
   | DigestSha1: Digest
   | DigestMd5: Digest
 
--- The runtime's digest words (seed/runtime/src/text.rs). SHA-256
--- is declared in `Data.Bytes` (its P31 content-addressing home) and
--- reached through the same selector below. Each returns a fresh buffer
--- of the algorithm's width.
-foreign import ccall "cinch.runtime.textSha512" sha512-bytes: Bytes -> Bytes
-foreign import ccall "cinch.runtime.textSha1" sha1-bytes: Bytes -> Bytes
-foreign import ccall "cinch.runtime.textMd5" md5-bytes: Bytes -> Bytes
-foreign import ccall "cinch.runtime.textHmacSha256" hmac-sha256-bytes: Bytes -> Bytes -> Bytes
-
 -- The digest of `b` under the named algorithm: content identity, the
 -- algorithm's own output width (see `digest-length`).
 digest-bytes: Digest -> Bytes -> Bytes
 digest-bytes d b = case d of
-  DigestSha256 -> sha256-bytes b
-  DigestSha512 -> sha512-bytes b
-  DigestSha1 -> sha1-bytes b
-  DigestMd5 -> md5-bytes b
+  DigestSha256 -> sha256-sum b
+  DigestSha512 -> sha512-sum b
+  DigestSha1 -> sha1-sum b
+  DigestMd5 -> md5-sum b
 
 -- The digest of `s`' UTF-8 encoding (the encode-then-digest law).
 digest-string: Digest -> String -> Bytes
@@ -133,7 +135,38 @@ digest-length d = case d of
 -- distinct from the plain digests above. The key's bytes are the
 -- secret; the result is a 32-byte buffer.
 hmac-sha256: Bytes -> Bytes -> Bytes
-hmac-sha256 key message = hmac-sha256-bytes key message
+hmac-sha256 key message =
+  let
+    -- A key longer than the 64-byte block is hashed to 32 bytes first;
+    -- anything shorter is used as-is and zero-padded by `hmac-pad`.
+    block-key = if bytes-len key > hmac-block-size then sha256-sum key else key
+    inner = hmac-pad block-key 0x36
+    outer = hmac-pad block-key 0x5c
+    inner-digest = sha256-sum (bytes-concat [inner, message])
+  in sha256-sum (bytes-concat [outer, inner-digest])
+
+-- The SHA-256 compression block size in bytes (FIPS 180-4).
+hmac-block-size: Nat
+hmac-block-size = 64
+
+-- One 64-byte HMAC pad: the key's bytes, zero-extended to the block
+-- size, each XORed with `pad-byte` (0x36 inner, 0x5c outer).
+hmac-pad: Bytes -> U8 -> Bytes
+hmac-pad key pad-byte =
+  let
+    block = bytes-new hmac-block-size
+    width = bytes-len-i64 block
+    _ = hmac-pad-fill block key pad-byte width 0
+  in block
+
+hmac-pad-fill: Bytes -> Bytes -> U8 -> I64 -> I64 -> Unit
+hmac-pad-fill block key pad-byte width i =
+  if 0 <= i && i < width && i < bytes-len-i64 block then
+    let
+      b = if i < bytes-len-i64 key then bytes-get-u8-at key i else (0: U8)
+      _ = bytes-set-u8-at block i (bit-xor-u8 b pad-byte)
+    in hmac-pad-fill block key pad-byte width (wrapping-add-i64 i 1)
+  else ()
 
 -- The HMAC-SHA-256 tag as lower-case hex (the same rendering as
 -- `digest-hex`, 64 characters).
