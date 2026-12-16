@@ -46,7 +46,23 @@ ratio n d = case non-zero-nat d of
 
 Standalone nightly binaries for Linux (x86-64, ARM64) and Apple Silicon macOS are available on the [downloads page](https://cinch.systems/downloads/).
 
-To build the Rust compiler from source, you need Rust with Cargo and `clang` 19 or newer. The `devenv` shell supplies these plus LLVM, Tree-sitter, and Node 24:
+### Full bootstrapped build
+
+The full build produces the self-hosted compiler. You need Rust with Cargo and `clang` 19 or newer; the `devenv` shell supplies these plus LLVM, Tree-sitter, and Node 24. Enter the shell and run the four-stage bootstrap ladder:
+
+```sh
+devenv shell
+
+# Rust seed (Stage 0) -> Stage 1 -> Stage 2 -> Stage 3, with fixed-point checks.
+# The verified self-hosted compiler is written to build/bootstrap/stage3/cinch.
+tooling/bootstrap.sh check
+```
+
+To build through Stage 3 without the fixed-point check, run `tooling/bootstrap.sh build --stage 3`; `tooling/bootstrap.sh build --stage 0|1|2` builds a shorter prefix. See [tooling/README.md](tooling/README.md) for PGO, shared cache, and per-stage options.
+
+### Rust seed build
+
+For a quick compiler build without the bootstrap ladder, useful when working on `seed/` or running examples:
 
 ```sh
 devenv shell
@@ -58,7 +74,7 @@ cinch check examples/compiler/fib.cinch
 cinch run examples/compiler/fib.cinch
 ```
 
-If you already have the toolchain installed, skip `devenv shell`. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
+If the toolchain is already installed, skip `devenv shell` in either path. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
 Common commands:
 
