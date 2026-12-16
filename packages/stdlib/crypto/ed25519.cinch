@@ -289,17 +289,29 @@ store-fe table off a = do
   if off + 32 <= bytes-len table && 32 <= bytes-len encoded then bytes-copy-range table encoded off 0 32 else ()
 
 -- | Add the table entry for each four-bit digit of the scalar (its halves lo
--- and hi), from window w up, to the point (x : y : z : t). The addition is the
--- complete one above with the second point affine. Offsets and digits are
--- machine integers and the table's size is a precondition, so the scan touches
--- no reference count: the table is usually shared between threads, where that
--- would be an atomic operation. The loop tests the window index and the
--- table's length itself, once a window. The precondition already rules both
--- out, but the generated code checks every load against the length, and with
--- the test in view LLVM folds all ninety-six of a window's checks into it.
+-- and hi), from window w up, to the point (x : y : z : t).
 #[diverges]
 base-windows: (98304 <= bytes-len-i64 table) => (table: Bytes) -> U128 -> U128 -> I64 -> Fe -> Fe -> Fe -> Fe -> Point
 base-windows table lo hi w x y z t =
+  if w < 0 || w >= 64 then Point x y z t
+  else case add-window table lo hi w x y z t of
+    Point x2 y2 z2 t2 -> base-windows table lo hi (wrapping-add-i64 w 1) x2 y2 z2 t2
+
+-- | The point (x : y : z : t) plus the table entry for window w's digit, by
+-- the complete addition above with the second point affine. Offsets and
+-- digits are machine integers and the table's size is a precondition, so the
+-- scan touches no reference count: the table is usually shared between
+-- threads, where that would be an atomic operation.
+--
+-- The window index and the table's length are tested here even though the
+-- precondition rules both out. The generated code compares every load with
+-- the buffer's length, and with this test in view of straight-line code LLVM
+-- proves all ninety-six of a window's compares and removes them. That is why
+-- a window is a function of its own and not the body of the loop: inside the
+-- loop the index is an induction variable and the proof does not go through.
+#[inline(never)]
+add-window: (98304 <= bytes-len-i64 table) => (table: Bytes) -> U128 -> U128 -> I64 -> Fe -> Fe -> Fe -> Fe -> Point
+add-window table lo hi w x y z t =
   if w < 0 || w >= 64 || bytes-len-i64 table < 98304 then Point x y z t
   else
     let
@@ -316,7 +328,7 @@ base-windows table lo hi w x y z t =
       f = d - c
       g = d + c
       h = b + a
-    in base-windows table lo hi (wrapping-add-i64 w 1) (e * f) (g * h) (f * g) (e * h)
+    in Point (e * f) (g * h) (f * g) (e * h)
 
 -- | The four bits of the scalar for window w.
 #[inline(always)]
