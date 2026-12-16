@@ -71,15 +71,22 @@ Fixed for every server.
   `sec-ch-ua*` client hints.
 - **Scenarios**:
 
-  | Name | Path | Connections | Mode |
-  | --- | --- | --- | --- |
-  | `keepalive-1k` | `/api.json` | 512 | keep-alive |
-  | `keepalive-10k` | `/index.html` | 512 | keep-alive |
-  | `keepalive-100k` | `/app.js` | 512 | keep-alive |
-  | `handshake-1k` | `/api.json` | 64 | `Connection: close` per request |
+  | Name | Path | Connections | Mode | Generator |
+  | --- | --- | --- | --- | --- |
+  | `keepalive-1k` | `/api.json` | 512 | keep-alive | wrk, as fast as it will go |
+  | `keepalive-10k` | `/index.html` | 512 | keep-alive | wrk, as fast as it will go |
+  | `keepalive-100k` | `/app.js` | 512 | keep-alive | wrk, as fast as it will go |
+  | `handshake-1k` | `/api.json` | 64 | `Connection: close` per request | wrk, as fast as it will go |
+  | `rate-1k` | `/api.json` | 512 | keep-alive | wrk2 at a fixed total rate |
 
   `handshake-1k` closes the connection after every response, so each request
   costs a fresh TCP connection and a full TLS 1.3 handshake.
+
+  The first four are closed loop: the generator has as many requests in flight
+  as its connection count allows and the server answers as fast as it can, so
+  each server is measured at its own maximum throughput. `rate-1k` is open
+  loop: it is opt in, runs only when named, and is described under
+  "Comparing latency at a fixed offered load".
 
 ## Versions
 
@@ -92,6 +99,7 @@ system-wide.
 | H2O | 2.3.0-DEV (rolling 2026-11-14), linked against OpenSSL 3.5.9 |
 | Pingora | 0.9.1, `openssl` feature, linked against OpenSSL 3.6.3 |
 | wrk | 4.2.0 |
+| wrk2 | 4.0.0 (`wrk2-4.0.0-e0109df`, reports itself as `wrk 4.0.0`) |
 | OpenSSL CLI | 3.5.9 |
 | OS / kernel | NixOS 27.05, Linux 6.18.49 |
 | CPU | AMD Ryzen 7 PRO 8845HS, 8 cores / 16 threads, 123 GB RAM |
@@ -158,9 +166,10 @@ ssh nixos.local 'bash -s' -- --servers nginx,h2o --out /tmp/edge.json < benchmar
 Options: `--servers`, `--scenarios`, `--rounds` (default 3), `--duration`
 (default 10), `--warmup` (default 2), `--server-cpus` (default `0,1,8,9`),
 `--client-cpus` (default `2-7,10-15`), `--workers` (default 4), `--wrk-threads`
-(default 12), `--out`, `--root` (default `~/cinch-http/edge`), `--refs`
-(directory holding the templates; found automatically when they sit next to the
-script).
+(default 12), `--rate` (default 100000, for `rate-1k` only), `--wrk2-threads`
+(default 96, for `rate-1k` only), `--out`, `--root` (default
+`~/cinch-http/edge`), `--refs` (directory holding the templates; found
+automatically when they sit next to the script).
 
 The layout that motivated the change is still reachable, which is useful for
 reproducing the generator-bound numbers:
@@ -316,6 +325,108 @@ Not tuned: no jemalloc (Cloudflare's example uses it, but the system allocator i
 what a plain `cargo build` gives you and the difference for a static-file
 responder is not worth hiding); no `downstream_tls_offload_threadpools`; no
 HTTP/2.
+
+## Comparing latency at a fixed offered load
+
+The four default scenarios are closed loop: 512 keep-alive connections, each
+with one request in flight, so each server is measured at whatever throughput it
+can reach. That makes requests/sec a fair comparison and makes latency an unfair
+one. A server's latency percentiles in those scenarios are taken at its own
+maximum rate, so the fastest server is measured at the point where its queue is
+longest, and the slowest server is measured while it is still comfortable.
+Latency measured that way is a property of the operating point, not of the
+server, and it cannot be compared across rows.
+
+On this host the fastest server in the matrix is also close to what the
+generator can produce: the Cinch server row showed `client_cpu_cores` of 5.0 of
+6.0 available, so its own latency numbers are partly the generator's queue.
+
+`rate-1k` fixes the offered load instead. It drives `GET /api.json` over 512
+keep-alive connections with `wrk2`, which is told a total request rate
+(`--rate`, default 100000) and schedules requests on a fixed cadence rather than
+sending the next one when the previous response arrives. Because every server is
+offered exactly the same number of requests per second, the latency percentiles
+are comparable: any difference is how each server queues under an identical
+arrival process.
+
+Two properties of wrk2 matter here:
+
+- **Coordinated omission correction.** In a closed loop generator, when the
+  server stalls, the generator also stalls, so the samples that would have
+  measured the stall are never taken and the tail looks far better than it was.
+  wrk2 records the intended send time and counts the delay of a late request, so
+  its `--latency` histogram is corrected for that. The percentiles are therefore
+  honest about how the server behaves under overload, which is the case a
+  constant rate exists to expose.
+- **Sustained or not.** wrk2 cannot always deliver the rate it is asked for. Each
+  run records `achieved_fraction` (achieved divided by target) and `sustained`
+  (achieved at or above 98 percent of target), and the summary reports
+  `rate_sustained` as the conjunction over rounds. A row with
+  `rate_sustained: false` measured the server at the generator's ceiling, not at
+  the requested rate, and its latencies are closed-loop numbers wearing an
+  open-loop label. Read that flag before the percentiles.
+
+Per run the JSON records `latency_ms` with `p50`, `p90`, `p99`, `p99_9` and
+`max`, the achieved `requests_per_sec`, `server_cpu_cores`, `client_cpu_cores`,
+the socket errors and `non_2xx`. The summary carries the median of each latency
+and CPU figure across rounds plus `rate_sustained`.
+
+Choosing the rate and the thread count: wrk2 needs far more threads than wrk 4.2
+to hold a given rate on this host, so `--wrk2-threads` is separate from
+`--wrk-threads`. At 512 connections against nginx, asking for 100000:
+
+  | wrk2 threads | achieved req/s |
+  | --- | --- |
+  | 12 | 89,700 |
+  | 48 | 98,700 |
+  | 64 | 97,975 |
+  | 96 | 99,577 |
+  | 128 | 99,525 |
+
+96 threads is the smallest count that reaches 98 percent of 100000, so that is
+the default. Note that `--rate 100000` is at the very edge of what this box can
+deliver at all: the generator is limited by its own scheduling, not by the
+server, and even at 96 threads it lands around 99.5k rather than 100k. If a run
+reports `rate_sustained: false` for every server, the target is above what the
+generator can produce and should be lowered with `--rate`; 80000 is comfortably
+deliverable. The generator's own share is visible in `client_cpu_cores`: when it
+approaches the number of hardware threads in `--client-cpus`, the target is at
+the edge of what is deliverable.
+
+### Measured at 100000 requests/sec
+
+`results/edge-rate-2026-12-16.json` is the output of:
+
+```sh
+bash run-edge.sh --servers nginx,h2o,pingora,cinch \
+  --scenarios rate-1k --rounds 3 --duration 10 \
+  --out ~/cinch-http/edge/results/edge-rate.json
+```
+
+Three rounds of ten seconds each, on an otherwise idle host, with the default
+layout and 96 wrk2 threads. Per-server medians across the three rounds:
+
+| Server | achieved req/s | p50 ms | p99 ms | p99.9 ms | max ms | server cores | sustained |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| nginx | 99,257 | 0.842 | 3.72 | 11.85 | 34.62 | 2.184 | yes |
+| h2o | 99,189 | 0.753 | 1.52 | 8.34 | 31.76 | 1.700 | yes |
+| pingora | 99,432 | 0.790 | 2.78 | 14.23 | 37.22 | 2.319 | yes |
+| cinch | 99,391 | 0.727 | 93.89 | 264.45 | 334.34 | 0.895 | yes |
+
+Every run achieved at least 98 percent of the target, so the flag is true for
+all four and the latencies are comparable. All 12 runs verified status 200 with
+the body length matching the file, no socket errors and no non-2xx responses.
+The generator used 1.7 to 2.3 of its 12 hardware threads, so it was not the limit
+for any row.
+
+Two things are worth reading out of that table. At an identical offered load the
+three reference servers have p50 within 0.1 ms of each other and p99 between
+1.52 and 3.72 ms, while the Cinch server holds the same rate on 0.895 cores
+against nginx's 2.184, which is the efficiency difference the closed-loop
+scenarios could not show. The Cinch server's tail is the outlier: p99 of 93.89 ms
+against 1.52 ms for H2O at the same rate, with a max of 334 ms. That is a
+different shape of behaviour under load, not a small difference in a good number,
+and it is exactly what a fixed-rate comparison exists to expose.
 
 ## Deviations from the contract, and why
 

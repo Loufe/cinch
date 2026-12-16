@@ -23,6 +23,8 @@
 #   --client-cpus LIST CPUs wrk is pinned to (default: 2-7,10-15)
 #   --workers N        worker processes or threads per server (default: 4)
 #   --wrk-threads N    wrk threads (default: 12)
+#   --rate N           target total requests/sec for rate-1k (default: 100000)
+#   --wrk2-threads N   wrk2 threads for rate-1k (default: 96)
 #   --out FILE         output JSON (default: ~/cinch-http/edge/results/edge.json)
 #   --root DIR         benchmark root holding www/, tls/, run/, results/
 #                      (default: ~/cinch-http/edge)
@@ -53,6 +55,8 @@ SERVER_CPUS="0,1,8,9"
 CLIENT_CPUS="2-7,10-15"
 WORKERS=4
 WRK_THREADS=12
+RATE=100000
+WRK2_THREADS=96
 ROOT="${HOME}/cinch-http/edge"
 OUT=""
 REFS=""
@@ -73,6 +77,8 @@ while [ $# -gt 0 ]; do
         --client-cpus) CLIENT_CPUS="${2:-}"; shift 2 ;;
         --workers) WORKERS="${2:-}"; shift 2 ;;
         --wrk-threads) WRK_THREADS="${2:-}"; shift 2 ;;
+        --rate) RATE="${2:-}"; shift 2 ;;
+        --wrk2-threads) WRK2_THREADS="${2:-}"; shift 2 ;;
         --out) OUT="${2:-}"; shift 2 ;;
         --root) ROOT="${2:-}"; shift 2 ;;
         --refs) REFS="${2:-}"; shift 2 ;;
@@ -81,14 +87,18 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for value_name in ROUNDS DURATION WARMUP WORKERS WRK_THREADS; do
+for value_name in ROUNDS DURATION WARMUP WORKERS WRK_THREADS RATE WRK2_THREADS; do
     value="${!value_name}"
     case "${value}" in
         ''|*[!0-9]*) echo "--${value_name,,} must be a positive integer, got '${value}'" >&2; exit 2 ;;
     esac
 done
-if [ "${WORKERS}" -lt 1 ] || [ "${WRK_THREADS}" -lt 1 ]; then
-    echo "--workers and --wrk-threads must be at least 1" >&2
+if [ "${WORKERS}" -lt 1 ] || [ "${WRK_THREADS}" -lt 1 ] || [ "${WRK2_THREADS}" -lt 1 ]; then
+    echo "--workers, --wrk-threads and --wrk2-threads must be at least 1" >&2
+    exit 2
+fi
+if [ "${RATE}" -lt 1 ]; then
+    echo "--rate must be at least 1" >&2
     exit 2
 fi
 
@@ -131,6 +141,10 @@ mkdir -p "${RUN}" "${RESULTS}" "${WWW}" "${TLS}"
 # Toolchain: everything from nixpkgs, resolved once
 # ---------------------------------------------------------------------------
 
+# wrk2 is resolved in its own nix shell, because its package installs a binary
+# named wrk2 that would otherwise be shadowed by wrk 4.2 on PATH. It reports
+# itself as "wrk 4.0.0" (it is a fork), so the recorded version string is
+# wrk2's own.
 resolve_tools() {
     local listing
     listing="$(nix shell nixpkgs#nginx nixpkgs#h2o nixpkgs#wrk nixpkgs#curl \
@@ -138,6 +152,13 @@ resolve_tools() {
         for t in nginx h2o wrk curl jq openssl gawk; do
             printf "%s=%s\n" "$t" "$(command -v "$t")"
         done')" || return 1
+
+    local wrk2_source
+    wrk2_source="$(nix shell nixpkgs#wrk2 -c bash -c 'command -v wrk2')" || return 1
+    if [ -z "${wrk2_source}" ]; then
+        return 1
+    fi
+    TOOL_PATH[wrk2]="${wrk2_source}"
 
     local line name path
     while IFS='=' read -r name path; do
@@ -159,7 +180,7 @@ if ! resolve_tools; then
     exit 1
 fi
 
-for required in nginx h2o wrk curl jq openssl; do
+for required in nginx h2o wrk wrk2 curl jq openssl; do
     if [ -z "${TOOL_PATH[${required}]:-}" ]; then
         echo "missing tool from nixpkgs: ${required}" >&2
         exit 1
@@ -195,7 +216,11 @@ ensure_assets
 # ---------------------------------------------------------------------------
 
 ALL_SERVERS="nginx h2o pingora cinch"
+# The closed-loop scenarios are the default. rate-1k is a constant-rate scenario
+# that only runs when named, because it needs a target rate and a wrk2 thread
+# count chosen for the host.
 ALL_SCENARIOS="keepalive-1k keepalive-10k keepalive-100k handshake-1k"
+OPT_IN_SCENARIOS="rate-1k"
 
 server_port() {
     case "$1" in
@@ -411,8 +436,14 @@ stop_server() {
 # process was still alive, because /proc/<pid>/stat disappears with the process
 # and a post-exit read would report zero.
 wait_and_sample_cpu() {
-    local pid="$1" last=0 current
+    local pid="$1" current
     [ -n "${pid}" ] || { echo 0; return 0; }
+    # Sample once before the loop as well: a generator that exits between launch
+    # and the first poll would otherwise leave the reading at zero, and the
+    # caller's delta would come out negative.
+    local last
+    last="$(group_cpu_ticks "${pid}")"
+    [ -n "${last}" ] || last=0
     while kill -0 "${pid}" 2>/dev/null; do
         current="$(group_cpu_ticks "${pid}")"
         [ -n "${current}" ] && last="${current}"
@@ -431,6 +462,7 @@ scenario_path() {
         keepalive-10k) echo "/index.html" ;;
         keepalive-100k) echo "/app.js" ;;
         handshake-1k) echo "/api.json" ;;
+        rate-1k) echo "/api.json" ;;
     esac
 }
 
@@ -454,19 +486,29 @@ scenario_document() {
         keepalive-10k) echo "index.html" ;;
         keepalive-100k) echo "app.js" ;;
         handshake-1k) echo "api.json" ;;
+        rate-1k) echo "api.json" ;;
     esac
+}
+
+# True when the scenario is driven at a fixed rate by wrk2 instead of as fast as
+# the server will go by wrk.
+scenario_is_rate() {
+    [ "$1" = "rate-1k" ]
 }
 
 # ---------------------------------------------------------------------------
 # Unit conversion for wrk's human-readable output
 # ---------------------------------------------------------------------------
 
+# wrk prints units ("1.93ms"); wrk2's max arrives as a bare number of
+# milliseconds with no unit at all, so a plain numeric value is passed through.
 to_ms() {
     case "$1" in
         *us) awk -v v="${1%us}" 'BEGIN { printf "%.4f", v / 1000 }' ;;
         *ms) awk -v v="${1%ms}" 'BEGIN { printf "%.4f", v }' ;;
         *s) awk -v v="${1%s}" 'BEGIN { printf "%.4f", v * 1000 }' ;;
-        *) echo "0" ;;
+        ''|*[!0-9.]*) echo "0" ;;
+        *) awk -v v="$1" 'BEGIN { printf "%.4f", v }' ;;
     esac
 }
 
@@ -507,6 +549,7 @@ tool_facts() {
         --arg h2o "$(server_version h2o)" \
         --arg pingora "$(server_version pingora)" \
         --arg wrk "$(wrk --version 2>&1 | head -1)" \
+        --arg wrk2 "$("${TOOL_PATH[wrk2]}" --version 2>&1 | head -1)" \
         --arg openssl "$(openssl version)" \
         --arg nginx_openssl "$(server_tls_library nginx)" \
         --arg h2o_openssl "$(server_tls_library h2o)" \
@@ -514,7 +557,7 @@ tool_facts() {
         --arg nginx_store "$(dirname "$(dirname "${TOOL_PATH[nginx]}")")" \
         --arg h2o_store "$(dirname "$(dirname "${TOOL_PATH[h2o]}")")" \
         --arg wrk_store "$(dirname "$(dirname "${TOOL_PATH[wrk]}")")" \
-        '{nginx: $nginx, h2o: $h2o, pingora: $pingora, wrk: $wrk,
+        '{nginx: $nginx, h2o: $h2o, pingora: $pingora, wrk: $wrk, wrk2: $wrk2,
           openssl_cli: $openssl,
           tls_libraries: {nginx: $nginx_openssl, h2o: $h2o_openssl, pingora: $pingora_openssl},
           nix_store_paths: {nginx: $nginx_store, h2o: $h2o_store, wrk: $wrk_store}}'
@@ -543,6 +586,8 @@ workload_facts() {
         --arg client_cpus "${CLIENT_CPUS}" \
         --argjson workers "${WORKERS}" \
         --argjson wrk_threads "${WRK_THREADS}" \
+        --argjson rate "${RATE}" \
+        --argjson wrk2_threads "${WRK2_THREADS}" \
         '{
           protocol: "HTTP/1.1 over TLS 1.3, keep-alive, no pipelining",
           tls: {version: "TLS 1.3", ciphersuite: "TLS_AES_128_GCM_SHA256", group: "X25519"},
@@ -554,6 +599,7 @@ workload_facts() {
           server_cpus: $server_cpus,
           client_cpus: $client_cpus,
           wrk: {threads: $wrk_threads, latency: true},
+          constant_rate: {target_requests_per_sec: $rate, wrk2_threads: $wrk2_threads},
           assets: $assets,
           scenarios: [
             {name: "keepalive-1k", path: "/api.json", connections: 512, mode: "keepalive"},
@@ -587,26 +633,48 @@ group_cpu_ticks() {
 }
 
 # Ticks converted to "cores busy over the window".
+# A delta can only be negative if a reading was missed, which is not a
+# measurement of anything; report zero rather than a negative core count.
 ticks_to_cores() {
     local ticks="$1" window="$2"
     awk -v t="${ticks}" -v hz="${CLK_TCK}" -v w="${window}" \
-        'BEGIN { if (w <= 0) { print "0.0000" } else { printf "%.4f", t / hz / w } }'
+        'BEGIN { if (w <= 0 || t < 0) { print "0.0000" } else { printf "%.4f", t / hz / w } }'
 }
 
-# Launch wrk in its own process group and echo nothing. Sets WRK_PID and
-# WRK_OUT_FILE so the caller can sample CPU while it runs and then wait.
+# Launch the load generator in its own process group. Sets WRK_PID. The closed
+# loop scenarios use wrk 4.2; rate-1k uses wrk2, which is told a total rate and
+# corrects its histogram for coordinated omission.
 launch_wrk() {
     local port="$1" scenario="$2" duration="$3" out_file="$4"
     local url="https://127.0.0.1:${port}$(scenario_path "${scenario}")"
     local pidfile="${RUN}/wrk.pid"
     rm -f "${pidfile}"
+
+    local generator threads
+    if scenario_is_rate "${scenario}"; then
+        generator="${TOOL_PATH[wrk2]}"
+        threads="${WRK2_THREADS}"
+    else
+        generator="$(command -v wrk)"
+        threads="${WRK_THREADS}"
+    fi
+
     # Same reason as the servers: setsid forks, so the pid that matters is the
-    # session leader's, which is also wrk's process group.
-    setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
-        taskset -c "${CLIENT_CPUS}" wrk -t"${WRK_THREADS}" \
-        -c"$(scenario_connections "${scenario}")" \
-        -d"${duration}" --latency -s "${REFS}/browser.lua" \
-        "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
+    # session leader's, which is also the generator's process group.
+    if scenario_is_rate "${scenario}"; then
+        setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+            taskset -c "${CLIENT_CPUS}" "${generator}" -t"${threads}" \
+            -c"$(scenario_connections "${scenario}")" \
+            -d"${duration}" -R"${RATE}" --latency -s "${REFS}/browser.lua" \
+            "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
+    else
+        setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
+            taskset -c "${CLIENT_CPUS}" "${generator}" -t"${threads}" \
+            -c"$(scenario_connections "${scenario}")" \
+            -d"${duration}" --latency -s "${REFS}/browser.lua" \
+            "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
+    fi
+
     local waited=0
     while [ "${waited}" -lt 50 ] && [ ! -s "${pidfile}" ]; do
         sleep 0.05
@@ -633,12 +701,40 @@ parse_wrk() {
     ' "${report}"
 }
 
-# Run wrk to completion and echo "key=value" lines parsed from its report.
+# wrk2 prints an HdrHistogram distribution. Its percentile lines are
+# "  99.000%    1.93ms" with no column padding, and the max arrives on the
+# "#[Max = ...]" summary line. Percentiles are corrected for coordinated
+# omission, which is the whole reason this scenario exists.
+parse_wrk2() {
+    local report="$1"
+    awk '
+        /^Requests\/sec:/       { print "rps=" $2 }
+        /^Transfer\/sec:/       { print "transfer=" $2 }
+        /^ +[0-9]+ requests in/ { print "requests=" $1 }
+        /^ *50\.000%/           { print "p50=" $2 }
+        /^ *90\.000%/           { print "p90=" $2 }
+        /^ *99\.000%/           { print "p99=" $2 }
+        /^ *99\.900%/           { print "p999=" $2 }
+        # wrk2 pads this line as "#[Max     =       36.160, Total count ...]", so
+        # the value is field 3 after the "=" token, not a fixed column.
+        /^#\[Max *=/            { gsub(/,/, ""); print "max=" $3 }
+        /^ +Socket errors:/     { gsub(/,/, ""); print "err_connect=" $4; print "err_read=" $6; print "err_write=" $8; print "err_timeout=" $10 }
+        /^ +Non-2xx or 3xx responses:/ { print "non2xx=" $NF }
+        /^ +Request bytes:/     { print "request_bytes=" $2 }
+    ' "${report}"
+}
+
+# Run the generator to completion and echo "key=value" lines parsed from its
+# report. The parser depends on which generator the scenario uses.
 run_wrk() {
     local port="$1" scenario="$2" duration="$3"
     launch_wrk "${port}" "${scenario}" "${duration}" "${RUN}/wrk-last.txt"
     wait_and_sample_cpu "${WRK_PID}" > /dev/null
-    parse_wrk "${RUN}/wrk-last.txt"
+    if scenario_is_rate "${scenario}"; then
+        parse_wrk2 "${RUN}/wrk-last.txt"
+    else
+        parse_wrk "${RUN}/wrk-last.txt"
+    fi
 }
 
 record_run() {
@@ -646,7 +742,7 @@ record_run() {
         verify_status="$6" verify_bytes="$7" expected_bytes="$8" headers_file="$9" \
         tls_line="${10}" server_cores="${11}" client_cores="${12}"
 
-    local rps=0 transfer=0 requests=0 p50=0 p90=0 p99=0
+    local rps=0 transfer=0 requests=0 p50=0 p90=0 p99=0 p999=0 max=0
     local err_connect=0 err_read=0 err_write=0 err_timeout=0 non2xx=0
     local key value
     while IFS='=' read -r key value; do
@@ -657,6 +753,8 @@ record_run() {
             p50) p50="$(to_ms "${value}")" ;;
             p90) p90="$(to_ms "${value}")" ;;
             p99) p99="$(to_ms "${value}")" ;;
+            p999) p999="$(to_ms "${value}")" ;;
+            max) max="$(to_ms "${value}")" ;;
             err_connect) err_connect="${value}" ;;
             err_read) err_read="${value}" ;;
             err_write) err_write="${value}" ;;
@@ -677,6 +775,10 @@ record_run() {
         --argjson p50 "${p50:-0}" \
         --argjson p90 "${p90:-0}" \
         --argjson p99 "${p99:-0}" \
+        --argjson p999 "${p999:-0}" \
+        --argjson max "${max:-0}" \
+        --argjson target_rate "${RATE}" \
+        --argjson is_rate "$(scenario_is_rate "${scenario}" && echo true || echo false)" \
         --argjson err_connect "${err_connect:-0}" \
         --argjson err_read "${err_read:-0}" \
         --argjson err_write "${err_write:-0}" \
@@ -695,7 +797,7 @@ record_run() {
           requests_per_sec: $rps,
           transfer_per_sec_bytes: $transfer,
           requests_total: $requests,
-          latency_ms: {p50: $p50, p90: $p90, p99: $p99},
+          latency_ms: {p50: $p50, p90: $p90, p99: $p99, p99_9: $p999, max: $max},
           server_cpu_cores: $server_cores,
           client_cpu_cores: $client_cores,
           requests_per_server_core_second:
@@ -703,6 +805,12 @@ record_run() {
           socket_errors: {connect: $err_connect, read: $err_read, write: $err_write, timeout: $err_timeout},
           socket_errors_total: ($err_connect + $err_read + $err_write + $err_timeout),
           non_2xx: $non2xx,
+          constant_rate: (
+            if $is_rate then
+              {target_requests_per_sec: $target_rate,
+               achieved_fraction: (if $target_rate > 0 then ($rps / $target_rate) else 0 end),
+               sustained: ($rps >= ($target_rate * 0.98))}
+            else null end),
           verify: {
             status: $verify_status,
             body_bytes: $verify_bytes,
@@ -718,9 +826,12 @@ record_run() {
 # Main loop
 # ---------------------------------------------------------------------------
 
+# The defaults are space separated and the command line form is comma separated,
+# so normalise commas to spaces before splitting. Splitting on "," alone would
+# treat the whole default list as one unknown name.
 selected_servers() {
     local list="${SERVERS_ARG:-${ALL_SERVERS}}" item name
-    local IFS=','
+    list="${list//,/ }"
     for item in ${list}; do
         name="$(echo "${item}" | tr -d '[:space:]')"
         [ -n "${name}" ] || continue
@@ -733,11 +844,11 @@ selected_servers() {
 
 selected_scenarios() {
     local list="${SCENARIOS_ARG:-${ALL_SCENARIOS}}" item name
-    local IFS=','
+    list="${list//,/ }"
     for item in ${list}; do
         name="$(echo "${item}" | tr -d '[:space:]')"
         [ -n "${name}" ] || continue
-        case " ${ALL_SCENARIOS} " in
+        case " ${ALL_SCENARIOS} ${OPT_IN_SCENARIOS} " in
             *" ${name} "*) echo "${name}" ;;
             *) echo "unknown scenario: ${name}" >&2; exit 2 ;;
         esac
@@ -791,7 +902,8 @@ echo "templates:      ${REFS}" >&2
 echo "servers:        ${SERVERS[*]}" >&2
 echo "scenarios:      ${SCENARIOS[*]}" >&2
 echo "rounds:         ${ROUNDS} (duration ${DURATION}s, warm-up ${WARMUP}s)" >&2
-echo "layout:         server cpus ${SERVER_CPUS} x ${WORKERS} workers, client cpus ${CLIENT_CPUS} x ${WRK_THREADS} wrk threads" >&2
+echo "layout:         server cpus ${SERVER_CPUS} x ${WORKERS} workers, client cpus ${CLIENT_CPUS} x ${WRK_THREADS} wrk threads / ${WRK2_THREADS} wrk2 threads" >&2
+echo "rate-1k:        target ${RATE} req/s total when selected" >&2
 echo "request bytes:  ${REQUEST_BYTES}" >&2
 
 for round in $(seq 1 "${ROUNDS}"); do
@@ -846,7 +958,11 @@ for round in $(seq 1 "${ROUNDS}"); do
             window="$(awk -v a="${timed_start}" -v b="${timed_end}" 'BEGIN { printf "%.4f", b - a }')"
             server_cores="$(ticks_to_cores "$((server_ticks_after - server_ticks_before))" "${window}")"
             client_cores="$(ticks_to_cores "$((wrk_ticks_after - wrk_ticks_before))" "${window}")"
-            wrk_fields="$(parse_wrk "${RUN}/wrk-last.txt")"
+            if scenario_is_rate "${scenario}"; then
+                wrk_fields="$(parse_wrk2 "${RUN}/wrk-last.txt")"
+            else
+                wrk_fields="$(parse_wrk "${RUN}/wrk-last.txt")"
+            fi
 
             # Verification: one plain curl gives the status, the body length and
             # the header block; a second one records the negotiated TLS
@@ -896,7 +1012,13 @@ SUMMARY="$(jq -c '
               min: (map(.requests_per_sec) | min),
               max: (map(.requests_per_sec) | max),
               rounds: (map(.requests_per_sec)),
+              median_p50_ms: (map(.latency_ms.p50) | sort | .[length / 2 | floor]),
+              median_p90_ms: (map(.latency_ms.p90) | sort | .[length / 2 | floor]),
               median_p99_ms: (map(.latency_ms.p99) | sort | .[length / 2 | floor]),
+              median_p99_9_ms: (map(.latency_ms.p99_9) | sort | .[length / 2 | floor]),
+              median_max_ms: (map(.latency_ms.max) | sort | .[length / 2 | floor]),
+              target_requests_per_sec: (map(.constant_rate.target_requests_per_sec) | first),
+              rate_sustained: (map(.constant_rate.sustained) | all),
               median_server_cpu_cores:
                 (map(.server_cpu_cores) | sort | .[length / 2 | floor]),
               median_client_cpu_cores:

@@ -31,12 +31,6 @@ local function build_headers()
     }
 end
 
--- The request the script builds, so the summary can report its exact size.
-local function request_bytes()
-    local req = wrk.format(nil, nil, build_headers(), nil)
-    return string.len(req)
-end
-
 function init(args)
     -- args[0] is the URL wrk was given; args[1] is the mode.
     if args[1] then
@@ -49,14 +43,19 @@ function init(args)
     end
 
     wrk.headers = headers
-    wrk.request = function()
-        return wrk.format(nil, nil, headers, nil)
-    end
-
     wrk.body = nil
     wrk.method = "GET"
 
-    request_size = request_bytes()
+    -- Build the request once and hand the same string back every time. Calling
+    -- wrk.format per request re-serialises the whole header table inside the
+    -- Lua interpreter, which costs more than the request itself and makes the
+    -- generator, not the server, the limit at high rates.
+    local req = wrk.format(nil, nil, headers, nil)
+    wrk.request = function()
+        return req
+    end
+
+    request_size = string.len(req)
 end
 
 function summary()
