@@ -9,7 +9,7 @@ mod common;
 
 use std::path::PathBuf;
 
-const TOML_SRC: &str = include_str!("../prelude/text/toml.cinch");
+const TOML_SRC: &str = include_str!("../../packages/stdlib/text/toml.cinch");
 
 /// The Draft 0.3 `main.cinch` header: imports, structural `Json` and
 /// `TomlValue` equality (NaN equals NaN for round-trip checks), builders,

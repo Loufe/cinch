@@ -16,7 +16,7 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-PRELUDE = ROOT / "seed/prelude"
+PRELUDE = ROOT / "packages/stdlib"
 WORKLOADS = (
     "hex-encode", "hex-decode", "base32-encode", "base32-decode",
     "base64-encode", "base64-decode", "adler32", "crc32", "crc32c",

@@ -7,9 +7,9 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const TEXT_FLATE: &str = include_str!("../prelude/text/flate.cinch");
-const EFFECT_FLATE: &str = include_str!("../prelude/effect/flate.cinch");
-const EFFECT_STREAM: &str = include_str!("../prelude/effect/stream.cinch");
+const TEXT_FLATE: &str = include_str!("../../packages/stdlib/text/flate.cinch");
+const EFFECT_FLATE: &str = include_str!("../../packages/stdlib/effect/flate.cinch");
+const EFFECT_STREAM: &str = include_str!("../../packages/stdlib/effect/stream.cinch");
 
 fn flate_project(tag: &str, main_src: &str) -> PathBuf {
     common::project(
@@ -18,10 +18,10 @@ fn flate_project(tag: &str, main_src: &str) -> PathBuf {
             ("text/flate.cinch", TEXT_FLATE),
             ("effect/stream.cinch", EFFECT_STREAM),
             ("effect/flate.cinch", EFFECT_FLATE),
-            ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-            ("text/sha256.cinch", include_str!("../prelude/text/sha256.cinch")),
-            ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-            ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
+            ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+            ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+            ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+            ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
             ("Main.cinch", main_src),
         ],
     )

@@ -3,7 +3,7 @@
 //! The rung is `compiler/Cinch.Manifest.cinch` driven by
 //! `compiler/programs/Run.Manifest.cinch`, a real program built and run
 //! through `cinch::driver`. The program reads a directory of interface
-//! artifacts plus `seed/prelude/package.toml`, prints one line per
+//! artifacts plus `packages/stdlib/package.toml`, prints one line per
 //! manifest, and exits 0 when every check holds; the test asserts the observed
 //! lines against values read from those files and the package facts
 //! hand-listed below.
@@ -40,7 +40,7 @@ use std::process::Command;
 
 const MANIFEST_SRC: &str = include_str!("../../compiler/cinch/manifest.cinch");
 const RUN_SRC: &str = include_str!("../../compiler/programs/Run.Manifest.cinch");
-const PACKAGE_SRC: &str = include_str!("../../seed/prelude/package.toml");
+const PACKAGE_SRC: &str = include_str!("../../packages/stdlib/package.toml");
 
 const ARTIFACT_DIR_PLACEHOLDER: &str = "__MANIFEST_ARTIFACT_DIR__";
 const PACKAGE_PATH_PLACEHOLDER: &str = "__MANIFEST_PACKAGE_PATH__";
@@ -160,7 +160,7 @@ fn expect_full_columns(line: &str, what: &str) {
 /// The package facts, answered from the real `package.toml` in one
 /// run's output, plus the program's own sample package.
 fn expect_package_facts(stdout: &str) {
-    let pkg = cinch::driver::Package::parse(PACKAGE_SRC).expect("parse seed/prelude/package.toml");
+    let pkg = cinch::driver::Package::parse(PACKAGE_SRC).expect("parse packages/stdlib/package.toml");
     let expected_modules = pkg.modules.len().to_string();
     let expected_facade_index = pkg.facade_index().to_string();
     let expected_facade = pkg.modules[pkg.facade_index()].name.as_str();

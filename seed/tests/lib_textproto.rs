@@ -8,10 +8,10 @@ use serde_json::Value;
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("textproto", &[
-        ("text/text-proto.cinch", include_str!("../prelude/text/text-proto.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("text/text-proto.cinch", include_str!("../../packages/stdlib/text/text-proto.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &format!("{HELPERS}\n  -- | Every check.\n  main: Int\n  main = first [{}] 0\n", checks.join(",\n    "))),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
@@ -55,7 +55,7 @@ fn textproto_matches_reference_framing() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn textproto_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.TextProto", include_str!("../prelude/text/text-proto.cinch"));
+    common::assert_documented("Text.TextProto", include_str!("../../packages/stdlib/text/text-proto.cinch"));
 }
 
 /// Checked consumer helpers.

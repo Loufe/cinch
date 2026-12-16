@@ -66,12 +66,12 @@ if doc_path.exists():
  for name in ['Dynamic','Binary32','Legacy']:
   folder='json-method-protocol-docs-v1' if name=='Dynamic' else 'json-dynamic-docs'
   artifact=ROOT/'build'/folder/(name+'.json');data=json.loads(artifact.read_text())
-  assert data['sourceSha256']==digest(ROOT/f'seed/prelude/Text/Json/{name}.cinch') and not data['orphans'] and not data['diagnostics']
+  assert data['sourceSha256']==digest(ROOT/f'packages/stdlib/Text/Json/{name}.cinch') and not data['orphans'] and not data['diagnostics']
   rows=list(walk(data['declarations']));assert all(row.get('doc') and not row['doc']['legacy'] for row in rows)
   unchanged_docs[name]={'source_sha256':data['sourceSha256'],'canonical_declarations':len(rows),'docs_sha256':digest(artifact)}
  canonical_total=sum(row['canonical_declarations'] for row in docs['modules'].values())+sum(row['canonical_declarations'] for row in unchanged_docs.values())
  assert canonical_total==822
-working={name:digest(ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch'))==expected for name,expected in common.items()}
+working={name:digest(ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch'))==expected for name,expected in common.items()}
 report={'status':'passed-rust-quoted-stage-only','description':'Rust855/c4 only: all1152 quoted-field outcomes plus original retained descriptor refusal and4 owner/error-family groups; no Native/family/package promotion','compiler_sha256':RUST,'runtime_sha256':RUNTIME,'sources':common,'working_sources_match':working,'source_and_runtime_receipts':receipts,'qualified_quoted_reference_rows':1152,'retained_original_descriptor_rows':1,'additional_ownership_error_family_groups':4,'bounded_memory_processes':processes,'independent_oracle_rows_retained':1494,'sdk_error_render_panic_outcomes_retained':12,'canonical_docs':docs,'unchanged_canonical_docs':unchanged_docs,'canonical_json_declarations':canonical_total,'canonical_docs_status':'passed' if docs else 'pending-resource-guard','remaining_existing_oracle_rows':{'method_errors':288,'updates':54},'native_executed':False,'production_promoted':False,'full92_complete':False,'performance_claim':None,'remaining':['Method JSON/text error identity and context; all12 SDK panic observations remain explicit','All54 read/type/record/state outcomes and missing error metadata capabilities','Value-sensitive nullable/interface/key semantics','Reporting-disabled malformed-syntax partial updates','Bounded Effect.Json and actual public pipeline evidence','Native qualification and final92 reconciliation']}
 output=ROOT/'compiler/evidence/stdlib/stdlib-json-quoted-rust-stage-checkpoint.json';output.write_text(json.dumps(report,indent=2)+'\n')
 print(f'PASS:1152quoted+retained1+owner4,10 memory processes; docs={report["canonical_docs_status"]}; Rust-only, no promotion.')

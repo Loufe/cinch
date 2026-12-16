@@ -15,10 +15,10 @@ use cinch::driver::{Mode, Package};
 use std::process::Command;
 use std::time::Instant;
 
-const PRIM_ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const NET_HTTP_ROUTER: &str = include_str!("../prelude/net/http/router.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const NET_HTTP_ROUTER: &str = include_str!("../../packages/stdlib/net/http/router.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn project_with_router(tag: &str, main_src: &str) -> std::path::PathBuf {
     common::project(
@@ -62,12 +62,12 @@ fn run_leak_checked(tag: &str, src: &str, expected: i32) -> (String, std::time::
 
 #[test]
 fn net_http_router_registered_in_stdlib_package_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     let entry = pkg
         .modules
         .iter()
         .find(|m| m.name == "Net.Http.Router")
-        .expect("Net.Http.Router listed in seed/prelude/package.toml modules");
+        .expect("Net.Http.Router listed in packages/stdlib/package.toml modules");
     assert_eq!(entry.path, "Net/Http/Router.cinch");
 }
 

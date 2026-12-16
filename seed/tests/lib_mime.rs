@@ -425,8 +425,8 @@ main =
 #[test]
 fn mime_declarations_have_canonical_documentation() {
     for (module, source) in [
-        ("Text.Mime", include_str!("../prelude/text/mime.cinch")),
-        ("Effect.Mime", include_str!("../prelude/effect/mime.cinch")),
+        ("Text.Mime", include_str!("../../packages/stdlib/text/mime.cinch")),
+        ("Effect.Mime", include_str!("../../packages/stdlib/effect/mime.cinch")),
     ] {
         let parsed =
             cinch::cinchdoc::parse_source(source, Some(module), module, None, false).unwrap();

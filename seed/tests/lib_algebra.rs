@@ -14,12 +14,12 @@ mod common;
 use cinch::driver::Mode;
 use std::path::PathBuf;
 
-const SEMIGROUP: &str = include_str!("../prelude/algebra/semigroup.cinch");
-const MONOID: &str = include_str!("../prelude/algebra/monoid.cinch");
+const SEMIGROUP: &str = include_str!("../../packages/stdlib/algebra/semigroup.cinch");
+const MONOID: &str = include_str!("../../packages/stdlib/algebra/monoid.cinch");
 /// `Text.Regex` is not part of the embedded prelude, so its consumer
 /// test writes it beside the entry as a file project (the shape
 /// `lib_benchmark.rs` uses for `Text.Scan`).
-const REGEX: &str = include_str!("../prelude/text/regex.cinch");
+const REGEX: &str = include_str!("../../packages/stdlib/text/regex.cinch");
 
 /// Helpers shared by the law programs: structural equality on the
 /// sample carriers (List and Option of Nat, Ordering), the newtype
@@ -903,7 +903,7 @@ main =
 
 #[test]
 fn modules_load_as_a_multi_file_project() {
-    // The real `seed/prelude/Algebra/*.cinch` files, consumed the
+    // The real `packages/stdlib/Algebra/*.cinch` files, consumed the
     // way a project consumes them: `import algebra/semigroup` /
     // `import algebra/monoid` resolved from beside the entry file
     // (decision D42).

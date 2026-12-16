@@ -11,11 +11,11 @@ use serde_json::Value;
 /// Shared source modules needed alongside the embedded prelude.
 fn maphash_sources() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("data/float.cinch", include_str!("../prelude/data/float.cinch")),
-        ("data/map-hash.cinch", include_str!("../prelude/data/map-hash.cinch")),
-        ("effect/map-hash.cinch", include_str!("../prelude/effect/map-hash.cinch")),
-        ("effect/random.cinch", include_str!("../prelude/effect/random.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
+        ("data/map-hash.cinch", include_str!("../../packages/stdlib/data/map-hash.cinch")),
+        ("effect/map-hash.cinch", include_str!("../../packages/stdlib/effect/map-hash.cinch")),
+        ("effect/random.cinch", include_str!("../../packages/stdlib/effect/random.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
     ]
 }
 
@@ -473,8 +473,8 @@ main = let s1 = maphash-make-seed () in
 /// Every declaration in `Data.MapHash` and `Effect.MapHash` has canonical documentation and ZERO inline LLVM.
 #[test]
 fn maphash_declarations_have_canonical_documentation() {
-    let data_src = include_str!("../prelude/data/map-hash.cinch");
-    let effect_src = include_str!("../prelude/effect/map-hash.cinch");
+    let data_src = include_str!("../../packages/stdlib/data/map-hash.cinch");
+    let effect_src = include_str!("../../packages/stdlib/effect/map-hash.cinch");
     common::assert_documented("Data.MapHash", data_src);
     common::assert_documented("Effect.MapHash", effect_src);
     assert!(!data_src.contains("llvm {"), "Data.MapHash must contain ZERO inline LLVM");

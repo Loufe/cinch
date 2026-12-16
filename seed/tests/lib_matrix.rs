@@ -3,7 +3,7 @@
 //! note pins (design/stdlib-parity-ruby.md).
 //!
 //! Every test compiles the real module source
-//! (seed/prelude/data/matrix.cinch) beside a `Main` through the
+//! (packages/stdlib/data/matrix.cinch) beside a `Main` through the
 //! CLI pipeline (`driver`, Mode::Run): the module plus the embedded
 //! prelude family (`Data.List`, `Data.Machine`, ...) and the program's
 //! `Main`. The programs exercise only consumer-visible semantics:
@@ -30,7 +30,7 @@ use cinch::driver::Mode;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const MATRIX: &str = include_str!("../prelude/data/matrix.cinch");
+const MATRIX: &str = include_str!("../../packages/stdlib/data/matrix.cinch");
 
 /// Helpers shared by the programs: the `F64` readback (`ff`, from a
 /// decimal string, since float literals have no AST node), the matrix

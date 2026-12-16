@@ -1,4 +1,4 @@
-//! The base library artifact: the `cinch/base` package (`seed/prelude`)
+//! The base library artifact: the `cinch/base` package (`packages/stdlib`)
 //! built once into the ordinary package-object form, the same form
 //! `cinch pkg install` produces for any dependency (`pkg::materialize`):
 //!

@@ -59,7 +59,7 @@ if [[ ! -x "$SEED_BIN" ]]; then
   cargo build --release --manifest-path "$ROOT/seed/Cargo.toml" --bin cinch
 fi
 
-# 2. Emit target base library (`base.o` + `base.cpk`) using host `seed` + current `seed/prelude`.
+# 2. Emit target base library (`base.o` + `base.cpk`) using host `seed` + current `packages/stdlib`.
 BASE_DIR="$OUT/base"
 BASE_OBJ="$BASE_DIR/base.o"
 BASE_CPK="$BASE_DIR/base.cpk"
@@ -79,7 +79,7 @@ EOF
 
 if [[ ! -f "$BASE_OBJ" || ! -f "$BASE_CPK" ]]; then
   echo "cross-build: emitting base library for $TARGET..."
-  CINCH_BASE="$ROOT/seed/prelude" "$SEED_BIN" emit-object "$BASE_SRC" \
+  CINCH_BASE="$ROOT/packages/stdlib" "$SEED_BIN" emit-object "$BASE_SRC" \
     --target "$TARGET" \
     --interface-package-only \
     --interface-package-private CinchBaseObject \

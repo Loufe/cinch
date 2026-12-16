@@ -10,9 +10,9 @@ use cinch::prim_verify::constant_time::{
 use cinch::source_carriers::CheckedSourceProgram;
 use std::collections::HashMap;
 
-const CHACHA: &str = include_str!("../prelude/crypto/chacha20-poly1305.cinch");
-const ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const TLS: &str = include_str!("../prelude/net/tls/fast.cinch");
+const CHACHA: &str = include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch");
+const ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const TLS: &str = include_str!("../../packages/stdlib/net/tls/fast.cinch");
 const HEADER: &str = "import data/machine\nimport data/wide\n";
 
 // Keep the declaration bytes unchanged, including attributes, all primitive

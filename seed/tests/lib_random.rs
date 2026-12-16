@@ -28,7 +28,7 @@ mod common;
 use cinch::driver::Mode;
 use std::path::PathBuf;
 
-const RANDOM: &str = include_str!("../prelude/effect/random.cinch");
+const RANDOM: &str = include_str!("../../packages/stdlib/effect/random.cinch");
 
 /// The module under test, plus a `Main.cinch` that drives it.
 fn run_main(name: &str, main_src: &str) -> i32 {

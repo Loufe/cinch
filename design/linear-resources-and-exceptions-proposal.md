@@ -1,6 +1,6 @@
 # Linear Resources, Borrow Elision, Perceus Bypass, and Structured Exceptions
 
-**Status:** Draft 0.3 Design & Implementation Specification (spans `seed/`, `seed/runtime/`, `seed/prelude/`, and self-hosted `compiler/`).
+**Status:** Draft 0.3 Design & Implementation Specification (spans `seed/`, `seed/runtime/`, `packages/stdlib/`, and self-hosted `compiler/`).
 
 **Related documents:**
 - [`ownership-and-reclamation.md`](ownership-and-reclamation.md) — Multiplicities, regions, Perceus RC, ABI 10 block headers
@@ -13,7 +13,7 @@
 
 ## 1. Executive Summary & Guiding Principles
 
-Writing resource-safe, effectful Cinch code previously forced an uncomfortable choice between **static linearity with painful `do`-block plumbing** (as in `seed/prelude/effect/pty.cinch`, which threads `pty1`, `pty2`, `pty3` and returns `(Pty, Result PtyError a)` on every step) and **ergonomic `do` blocks backed only by runtime handle checks** (as in `seed/prelude/effect/file.cinch`).
+Writing resource-safe, effectful Cinch code previously forced an uncomfortable choice between **static linearity with painful `do`-block plumbing** (as in `packages/stdlib/effect/pty.cinch`, which threads `pty1`, `pty2`, `pty3` and returns `(Pty, Result PtyError a)` on every step) and **ergonomic `do` blocks backed only by runtime handle checks** (as in `packages/stdlib/effect/file.cinch`).
 
 This specification unifies **seven interlocking mechanisms** into a cohesive resource, error, typeclass-dispatch, and memory-reclamation model with zero hidden footguns and measurable codegen wins:
 
@@ -33,7 +33,7 @@ This specification unifies **seven interlocking mechanisms** into a cohesive res
 6. **Coherent prioritized instance resolution (`resolve instance`) & relative `WrapFn` DAGs:**
    - Leverages Cinch's strict no-orphan law, stratification, and prefix-apartness checking to let signatures define an ordered preference ladder (`| bytes: a ~ Bytes => ... | protobuf: Protobuf a => ... | json: Json a => ...`) and replaces numeric `WrapFn` priorities with relative `outer_of`/`inner_of` DAGs.
 7. **Strict `let` / `where` purity & explicit mutation sequencing in `do`:**
-   - Every `let`, `letrec`, and `where` value binding must be pure (`[]`, allowing only local lazy `~` memo `Eval r` discharged by its own block)—closing the loophole where `LocalForm::Plain` allowed effects outside `do`, tagging all in-place mutators (`refSet`, `slots-write`/`take`/`clear`, `buf-push-*`/`set-*`, `raw-store-*`) with `[Mut r]` / `[IO r]`, and migrating all `let _ = mutate!` sites across `compiler/`, `seed/prelude/`, and `packages/` to explicit `do` sequencing (`<-` and `do` statements).
+   - Every `let`, `letrec`, and `where` value binding must be pure (`[]`, allowing only local lazy `~` memo `Eval r` discharged by its own block)—closing the loophole where `LocalForm::Plain` allowed effects outside `do`, tagging all in-place mutators (`refSet`, `slots-write`/`take`/`clear`, `buf-push-*`/`set-*`, `raw-store-*`) with `[Mut r]` / `[IO r]`, and migrating all `let _ = mutate!` sites across `compiler/`, `packages/stdlib/`, and `packages/` to explicit `do` sequencing (`<-` and `do` statements).
 
 ---
 
@@ -316,7 +316,7 @@ Global coherence and substitution stability are guaranteed by five rules:
 
 ### 9.2 Eliminating Numeric `priority: Int` in `compiler/WrapFn` (Relative Wrapper DAGs)
 
-`compiler/WrapFn` (`seed/src/wrap_fn.rs`, `seed/prelude/meta/compiler.cinch`, `compiler/cinch/meta/tables.cinch`) replaces `priority: Int` / `wrap/priority` (and silent alphabetical tie-breaking on non-commuting `Around` middleware!) with relative DAG edges:
+`compiler/WrapFn` (`seed/src/wrap_fn.rs`, `packages/stdlib/meta/compiler.cinch`, `compiler/cinch/meta/tables.cinch`) replaces `priority: Int` / `wrap/priority` (and silent alphabetical tie-breaking on non-commuting `Around` middleware!) with relative DAG edges:
 
 - `CompilerWrapFn` replaces `priority: Int` with `outer_of: List Symbol` and `inner_of: List Symbol` (`wrap/outer-of`, `wrap/inner-of`), complemented by `meta table compiler/WrapOrder = { outer: Symbol, inner: Symbol, target: Option Symbol, span: Span }` (`wrap/order`) for ordering third-party wrappers externally.
 - `Observe` defaults outside `Around` unless an explicit path puts `Around` outside `Observe`.
@@ -326,7 +326,7 @@ Global coherence and substitution stability are guaranteed by five rules:
 
 To guarantee that **effects and mutations are never evaluated outside `do` / `try` sequencing (`<-` and `do` statements)**:
 1. **Universal `let` / `letrec` / `where` value-binding purity:** Every strict value binding in `let ... in`, `letrec`, `where`, and pattern-guard locals must unify its performed effect row with `[]` (permitting only a block's own discharged `~` memo `Eval r` label). Defining local functions (`let f x = do ...`) or suspended `[E] a` thunks remains pure at binding time.
-2. **No untracked in-place mutation intrinsics:** `refSet m val` (where `m: Mut r a`) performs `[Mut r]`, and low-level buffer/slot mutators across `seed/prelude/data/mutable/*`, `seed/prelude/store/lsm/*`, `compiler/selfhost/*`, and `packages/*` declare their `[Mut r]` / `[IO r]` effect rows honestly and sequence mutations via `do` blocks rather than `let _ = ...`.
+2. **No untracked in-place mutation intrinsics:** `refSet m val` (where `m: Mut r a`) performs `[Mut r]`, and low-level buffer/slot mutators across `packages/stdlib/data/mutable/*`, `packages/stdlib/store/lsm/*`, `compiler/selfhost/*`, and `packages/*` declare their `[Mut r]` / `[IO r]` effect rows honestly and sequence mutations via `do` blocks rather than `let _ = ...`.
 
 ---
 
@@ -336,8 +336,8 @@ Every slice must land with full self-hosted parity (`seed/` + `compiler/`), pass
 
 | Slice | Scope (`seed/` + `compiler/` + tests) | Key Verification Gate |
 | --- | --- | --- |
-| **Slice 0a: `compiler/WrapFn` Relative DAG Ordering** | Replace `priority: Int` / `wrap/priority` with `outer_of`/`inner_of` + `compiler/WrapOrder` across `seed/src/wrap_fn.rs`, `seed/prelude/meta/compiler.cinch`, `compiler/cinch/meta/*`, and `design/relational-aop-and-instrumentation-proposal.md`; reject cycles (`E-META-WRAP-CYCLE`) and unordered `Around` pairs (`E-META-WRAP-UNORDERED`) | `m1_3d_wrap_fn` + `meta_compiler_builders` updated + unordered-`Around` / cycle / `WrapOrder` tests + Stage 3 fixpoint |
-| **Slice 0b: Pure `let`/`where` & Honest Mutation Sequencing** | Enforce `performed == []` on all `let`/`letrec`/`where` value bindings in `seed/` and `compiler/`; make `refSet` perform `[Mut r]`; audit & migrate `let _ = mutate!` sites across `compiler/`, `seed/prelude/`, and `packages/` into `do` (`<-` / statements) | Compile-fail tests rejecting `[IO r]`/`[Mut r]`/`refSet` in `let` & `where`, full stdlib/compiler/packages test suite + Stage 3 fixpoint |
+| **Slice 0a: `compiler/WrapFn` Relative DAG Ordering** | Replace `priority: Int` / `wrap/priority` with `outer_of`/`inner_of` + `compiler/WrapOrder` across `seed/src/wrap_fn.rs`, `packages/stdlib/meta/compiler.cinch`, `compiler/cinch/meta/*`, and `design/relational-aop-and-instrumentation-proposal.md`; reject cycles (`E-META-WRAP-CYCLE`) and unordered `Around` pairs (`E-META-WRAP-UNORDERED`) | `m1_3d_wrap_fn` + `meta_compiler_builders` updated + unordered-`Around` / cycle / `WrapOrder` tests + Stage 3 fixpoint |
+| **Slice 0b: Pure `let`/`where` & Honest Mutation Sequencing** | Enforce `performed == []` on all `let`/`letrec`/`where` value bindings in `seed/` and `compiler/`; make `refSet` perform `[Mut r]`; audit & migrate `let _ = mutate!` sites across `compiler/`, `packages/stdlib/`, and `packages/` into `do` (`<-` / statements) | Compile-fail tests rejecting `[IO r]`/`[Mut r]`/`refSet` in `let` & `where`, full stdlib/compiler/packages test suite + Stage 3 fixpoint |
 | **Slice 1: Type Multiplicities & Perceus Uniqueness Bypass** | `data %1` / `data %aff` syntax, structural `type_mult` (retiring hardcoded `mentions_task`), `.cinchif` `mult` transport, `ShellUnique`/`DeepUnique` classification, Perceus `Dup`/branchless-`Reuse`/`cinch_mark_mt` elision | `CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1`, `cinch emit-ir` verifying 0 `cinch_dup` / 0 `rc == 1` branches / 0 `cinch_mark_mt` on `DeepUnique`, Stage 3 fixpoint |
 | **Slice 2: Region Elision & Non-Consuming Linear Borrows** | `Ref T` / `Mut T` parameter region elision, call-site auto-borrowing without cell boxing, `Live -> Consumed` + loan-overlap checker (`check_loans.rs` / `infer/loans.cinch`), cross-`.o` borrowed parameter ABI | Compile-fail corpus (use-after-consume, consume-while-borrowed, `f f` aliasing, cross-task `Mut`), cross-module `0` `Dup`/`Drop` IR check, Stage 3 fixpoint |
 | **Slice 3: `Managed a` & `Owned a` External Reclamation** | `KIND_FINALIZED` in `seed/runtime/src/block.rs` & `rc.rs`, `Managed a`, `LocalManaged a` (`!Share`), `Owned a` (`data %aff`), `with-managed`/`with-owned*`, `ForeignPtr` alias | Multi-threaded stress tests under `CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1`, compile-fail on `LocalManaged` task capture & premature-drop attempts, Stage 3 fixpoint |

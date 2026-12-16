@@ -10,7 +10,7 @@ trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
 REPO="$TMPDIR_ROOT/repo"
 mkdir -p "$REPO/website/src" "$REPO/website/design" "$REPO/compiler/evidence/other" "$REPO/learn" \
-  "$REPO/reference" "$REPO/library" "$REPO/seed/prelude/Data" \
+  "$REPO/reference" "$REPO/library" "$REPO/packages/stdlib/Data" \
   "$REPO/tooling/editors/vscode/syntaxes"
 
 git -C "$REPO" init -q -b main
@@ -27,8 +27,8 @@ touch "$REPO/website/src/index.astro" \
   "$REPO/learn/01-first-program.md" \
   "$REPO/reference/00-guide.md" \
   "$REPO/library/Data.List.md" \
-  "$REPO/seed/prelude/Data/List.cinch" \
-  "$REPO/seed/prelude/.cinchpkg" \
+  "$REPO/packages/stdlib/Data/List.cinch" \
+  "$REPO/packages/stdlib/.cinchpkg" \
   "$REPO/tooling/editors/vscode/syntaxes/cinch.tmLanguage.json"
 
 git -C "$REPO" add .
@@ -79,7 +79,7 @@ run_case "production initial deploy builds" 1 "$REPO/website" "" "production"
 PREV="$(git -C "$REPO" rev-parse HEAD)"
 commit_edit "website/design/notes.md" "design note"
 commit_edit "website/README.md" "readme edit"
-commit_edit "seed/prelude/.cinchpkg" "manifest edit"
+commit_edit "packages/stdlib/.cinchpkg" "manifest edit"
 run_case "non-build website docs and cinchpkg skip" 0 "$REPO/website" "$PREV" "production"
 
 # 6. Astro source change -> build (1)
@@ -99,7 +99,7 @@ for external in \
   "library/Data.List.md" \
   "compiler/evidence/other/bootstrap-telemetry-baseline.json" \
   "compiler/evidence/other/bootstrap-telemetry-history.jsonl" \
-  "seed/prelude/Data/List.cinch" \
+  "packages/stdlib/Data/List.cinch" \
   "tooling/editors/vscode/syntaxes/cinch.tmLanguage.json"; do
   PREV="$(git -C "$REPO" rev-parse HEAD)"
   commit_edit "$external" "edit $external"

@@ -13,7 +13,7 @@ use cinch::core::TargetProfile;
 use cinch::driver::{Mode, Package};
 use std::process::Command;
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn build_and_run_leak_checked(tag: &str, main_src: &str, expected: i32) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -56,7 +56,7 @@ fn build_and_run_leak_checked(tag: &str, main_src: &str, expected: i32) {
 
 #[test]
 fn engine_simd_modules_registered_in_stdlib_package_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Engine.Simd.Scan", "Engine/Simd/Scan.cinch"),
         ("Engine.Simd.Crc32c", "Engine/Simd/Crc32c.cinch"),
@@ -66,7 +66,7 @@ fn engine_simd_modules_registered_in_stdlib_package_manifest() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 }

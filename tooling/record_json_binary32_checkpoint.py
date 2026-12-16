@@ -33,7 +33,7 @@ def main() -> None:
             assert receipt["provider_object_sha256"] == "46a7e57f467dd36135238903910feee82998526cbb3edaa94580a2a40ba47e64"
             assert "-O2" in receipt["raw_link_command"]
         for module, identity in receipt["sources"].items():
-            source = ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")
+            source = ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")
             assert digest(source) == identity, (path, module)
         for suite in receipt["suites"]:
             fixture = ROOT / f"seed/tests/fixtures/json-codec-{suite['suite']}.cinch"
@@ -63,7 +63,7 @@ def main() -> None:
     for module in ["Binary32", "Value", "Codec"]:
         path = ROOT / f"build/json-binary32-docs/{module}.json"
         parsed = json.loads(path.read_text())
-        assert parsed["sourceSha256"] == digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch")
+        assert parsed["sourceSha256"] == digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch")
         assert not parsed["diagnostics"] and not parsed["orphans"]
         declarations = list(parsed["declarations"])
         count = 0
@@ -78,7 +78,7 @@ def main() -> None:
                         "extract_sha256": digest(path)}
     foreign_path = ROOT / "compiler/evidence/stdlib/stdlib-json-binary32-foreign-results.json"
     foreign = json.loads(foreign_path.read_text())
-    assert foreign["production_source_sha256"] == digest(ROOT / "seed/prelude/text/json/binary32.cinch")
+    assert foreign["production_source_sha256"] == digest(ROOT / "packages/stdlib/text/json/binary32.cinch")
     assert len(foreign["targets"]) == 2 and not foreign["foreign_execution_claimed"]
     assert {target["triple"] for target in foreign["targets"]} == {"wasm32-unknown-unknown", "aarch64-unknown-linux-gnu"}
     reference_path = ROOT / "seed/tests/fixtures/json-codec-float32-vectors.json"
@@ -87,7 +87,7 @@ def main() -> None:
     assert observations == {"float32_encoding": 425, "float32_conversion": 85, "typed": 90}
     report = {
         "status": "Exact binary32 increment; full 92-record JSON package remains partial",
-        "sources": {module: digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch") for module in docs},
+        "sources": {module: digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch") for module in docs},
         "documentation": docs, "independent_observations_per_frontend": observations,
         "ownership_control_groups_per_frontend": 5, "retained_pipeline_iterations_per_control_run": 512,
         "same_selected_source_memory_processes": len(matrix) * 2, "matrices": matrix,

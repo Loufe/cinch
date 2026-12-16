@@ -560,7 +560,7 @@ pub fn test_target_inputs(
         (checked_toml(&base_dir.join("package.toml"))?, base_dir)
     } else {
         let snapshot = bootstrap_objects::source_snapshot(ctx, identity.get("producer").ok_or("missing producer lock")?)?;
-        let prelude_dir = bootstrap::seed_source_root(&snapshot).join("prelude");
+        let prelude_dir = bootstrap::base_library_root(&snapshot);
         (checked_toml(&prelude_dir.join("package.toml"))?, prelude_dir)
     };
     let clang_name = env::var("CINCH_CLANG").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "clang".into());

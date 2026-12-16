@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// `static_meta` column is a `data/reflect` `MetaDyn` value, so they need
 /// the base's reflection module.
 fn base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib")
 }
 
 fn cinch_cmd(cwd: &Path) -> std::process::Command {

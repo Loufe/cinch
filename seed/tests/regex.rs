@@ -14,7 +14,7 @@
 //!
 //! Every program is a real `Main` compiled and run through the same
 //! driver the CLI uses. The modules beside it are the checked in
-//! `seed/prelude/text/regex.cinch` and `Text/Scan.cinch` sources
+//! `packages/stdlib/text/regex.cinch` and `Text/Scan.cinch` sources
 //! (the driver does not embed them: the P30 note's pattern).
 
 mod common;
@@ -22,8 +22,8 @@ use cinch::driver::Mode;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const REGEX_SRC: &str = include_str!("../prelude/text/regex.cinch");
-const SCAN_SRC: &str = include_str!("../prelude/text/scan.cinch");
+const REGEX_SRC: &str = include_str!("../../packages/stdlib/text/regex.cinch");
+const SCAN_SRC: &str = include_str!("../../packages/stdlib/text/scan.cinch");
 
 // ----------------------------------------------------------------
 // Shared harness

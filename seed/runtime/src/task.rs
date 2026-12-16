@@ -89,7 +89,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::park::Parker;
 
 /// The prelude `Result` constructor tag of `Ok` (declaration order in
-/// `seed/prelude/Prelude.cinch`).
+/// `packages/stdlib/Prelude.cinch`).
 pub const TASK_OK_TAG: i64 = 1;
 
 /// The prelude `Result` constructor tag of `Err`.

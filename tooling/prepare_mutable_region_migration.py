@@ -39,7 +39,7 @@ def main() -> None:
     OUTPUT.mkdir(parents=True, exist_ok=True)
     records, patches = [], []
     for module in modules:
-        path = DEFINITIONS / 'seed/prelude' / (module.replace('.', '/') + '.cinch')
+        path = DEFINITIONS / 'packages/stdlib' / (module.replace('.', '/') + '.cinch')
         original = path.read_text()
         interface = INTERFACES / (module + '.cinchif')
         assert digest(interface) == inputs[module]['sha256']

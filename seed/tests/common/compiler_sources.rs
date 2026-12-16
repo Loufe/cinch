@@ -96,7 +96,7 @@ fn py_json_dumps_sorted(value: &Value) -> String {
 }
 
 fn resolve_stdlib_closure(root: &Path, mut files: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let manifest_text = std::fs::read_to_string(root.join("seed/prelude/package.toml"))
+    let manifest_text = std::fs::read_to_string(root.join("packages/stdlib/package.toml"))
         .expect("read package.toml");
     let manifest: Value = cinch::manifest::parse_manifest_json(&manifest_text)
         .expect("parse package.toml");
@@ -119,7 +119,7 @@ fn resolve_stdlib_closure(root: &Path, mut files: BTreeMap<String, String>) -> B
 
     let import_re =
         Regex::new(r"^\s*import\s+([A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)\b").unwrap();
-    let prelude = root.join("seed/prelude");
+    let prelude = root.join("packages/stdlib");
     let mut seen: HashSet<String> = files
         .keys()
         .filter_map(|name| name.strip_suffix(".cinch").map(str::to_owned))
@@ -173,14 +173,14 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
     files.insert("Cinch.RuntimeAbi.cinch".into(), runtime_abi_source(root, runtime_abi));
     files.insert("Cinch.Host.cinch".into(), host_source());
     for module in TOOLKIT {
-        let path = root.join(format!("seed/prelude/Text/{module}.cinch"));
+        let path = root.join(format!("packages/stdlib/Text/{module}.cinch"));
         files.insert(
             format!("Text.{module}.cinch"),
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
         );
     }
     for module in COMPILER_PRELUDE {
-        let path = root.join(format!("seed/prelude/{}.cinch", module.replace('.', "/")));
+        let path = root.join(format!("packages/stdlib/{}.cinch", module.replace('.', "/")));
         files.insert(
             format!("{module}.cinch"),
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),

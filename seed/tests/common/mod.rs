@@ -4,7 +4,7 @@
 //! exercised in.
 //!
 //! The parsing toolkit (`text/lex`, `text/scan`, `text/parse`, `text/json`,
-//! `text/builder`) is part of the base library (`seed/prelude/package.toml`),
+//! `text/builder`) is part of the base library (`packages/stdlib/package.toml`),
 //! so a project never ships copies of it: a copy beside the entry would be a
 //! project module named like a base module, and its own imports (`text/lex`
 //! imports `text/lex/token`) would have to be found in the project too. The
@@ -181,7 +181,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
 
     // Compiler fixtures select the source modules they exercise. Supply the
     // transitive imports of those modules (both compiler modules and any
-    // non-base stdlib modules from `seed/prelude/`) from this checkout,
+    // non-base stdlib modules from `packages/stdlib/`) from this checkout,
     // preserving every explicitly supplied source (including custom fixture versions).
     let base_modules: HashSet<String> = cinch::driver::base_package()
         .modules
@@ -214,7 +214,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         }
     }
     let bootstrap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler");
-    let prelude_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     while let Some(module) = pending.pop() {
         if base_modules.contains(&module) || !provided.insert(module.clone()) {
             continue;

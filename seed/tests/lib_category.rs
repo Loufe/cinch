@@ -1,8 +1,8 @@
 //! Category-family library tests: the real `Functor`/`Applicative`/
-//! `Monad`/`Alternative` classes (seed/prelude/Category/*.cinch)
+//! `Monad`/`Alternative` classes (packages/stdlib/Category/*.cinch)
 //! with the shipped instance families (List, Option, Result e,
 //! `((->) r)`), the `Identity` and `Const` universal visitors
-//! (seed/prelude/data/identity.cinch, Data/Const.cinch), and the law
+//! (packages/stdlib/data/identity.cinch, Data/Const.cinch), and the law
 //! groups the classes must satisfy, checked over sample values.
 //!
 //! Each test compiles a client of the standard library through the

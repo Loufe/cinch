@@ -14,7 +14,7 @@ use cinch::driver::Package;
 use std::path::PathBuf;
 use std::process::Command;
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn write_project(name: &str, files: &[(&str, &str)]) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -49,7 +49,7 @@ fn run_ok(name: &str, files: &[(&str, &str)]) {
 
 #[test]
 fn stdlib_manifest_registers_generic_and_aeson_modules() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for name in [
         "data/generic",
         "data/scientific",
@@ -60,7 +60,7 @@ fn stdlib_manifest_registers_generic_and_aeson_modules() {
         pkg.modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
     }
 }
 

@@ -9,12 +9,12 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("lzw", &[
-        ("text/lzw.cinch", include_str!("../prelude/text/lzw.cinch")),
-        ("text/sha256.cinch", include_str!("../prelude/text/sha256.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("text/lzw.cinch", include_str!("../../packages/stdlib/text/lzw.cinch")),
+        ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -51,7 +51,7 @@ fn lzw_rejects_invalid_parameters_and_malformed_streams() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn lzw_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Lzw", include_str!("../prelude/text/lzw.cinch"));
+    common::assert_documented("Text.Lzw", include_str!("../../packages/stdlib/text/lzw.cinch"));
 }
 
 /// Checked consumer helpers.

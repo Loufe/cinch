@@ -135,7 +135,7 @@ Type search normalizes `forall` binders and module qualifiers, matches renamed t
 
 | Flag | Effect |
 | --- | --- |
-| `--dir PATH` | Directory of `.cinch` sources to scan (default `seed/prelude`) |
+| `--dir PATH` | Directory of `.cinch` sources to scan (default `packages/stdlib`) |
 | `--index PATH` | Query a prebuilt `cinch doc index` or website `stdlib-search-index.json` file |
 | `--limit N`, `-n N` | Maximum results to display (default `25`) |
 | `--json` | Emit ranked matches as canonical JSON |

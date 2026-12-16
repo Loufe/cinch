@@ -217,7 +217,7 @@ fn compare_defaults_source(data: &serde_json::Value) -> String {
 #[test]
 fn comparison_declarations_have_canonical_documentation() {
     let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../prelude/data/compare.cinch"),
+        include_str!("../../packages/stdlib/data/compare.cinch"),
         Some("Data.Compare"),
         "Data.Compare",
         None,
@@ -275,7 +275,7 @@ fn selected_cli_executes_comparison_fixtures_with_normal_and_poison_profiles() {
     let frontend = corpus_frontend::Frontend::selected(&runtime);
 
     let data: Value = serde_json::from_str(include_str!("fixtures/compare-vectors.json")).unwrap();
-    let compare_src = include_str!("../prelude/data/compare.cinch");
+    let compare_src = include_str!("../../packages/stdlib/data/compare.cinch");
     std::fs::write(work.path().join("data/compare.cinch"), compare_src).unwrap();
     let i8_rows: Vec<Value> = data["integers"]
         .as_array()

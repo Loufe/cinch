@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const ARRAY_SOURCE: &str = include_str!("../prelude/data/array.cinch");
+const ARRAY_SOURCE: &str = include_str!("../../packages/stdlib/data/array.cinch");
 
 /// Participant configuration is a pure source hint with the ordinary Unit result.
 const WORKERS_PROGRAM: &str = r#"-- | Configure participant budgets without changing program results.

@@ -19,8 +19,8 @@ struct Algorithm {
 const SHA1: Algorithm = Algorithm {
     stem: "sha1",
     module: "Sha1",
-    text: include_str!("../prelude/text/sha1.cinch"),
-    effect: include_str!("../prelude/effect/sha1.cinch"),
+    text: include_str!("../../packages/stdlib/text/sha1.cinch"),
+    effect: include_str!("../../packages/stdlib/effect/sha1.cinch"),
     size: 20,
     checkpoint: 96,
 };
@@ -28,8 +28,8 @@ const SHA1: Algorithm = Algorithm {
 const MD5: Algorithm = Algorithm {
     stem: "md5",
     module: "Md5",
-    text: include_str!("../prelude/text/md5.cinch"),
-    effect: include_str!("../prelude/effect/md5.cinch"),
+    text: include_str!("../../packages/stdlib/text/md5.cinch"),
+    effect: include_str!("../../packages/stdlib/effect/md5.cinch"),
     size: 16,
     checkpoint: 92,
 };
@@ -40,10 +40,10 @@ fn run(algorithm: &Algorithm, body: &str) {
     for (name, source) in [
         (format!("text/{}", algorithm.stem), algorithm.text),
         (format!("effect/{}", algorithm.stem), algorithm.effect),
-        ("text/binary".into(), include_str!("../prelude/text/binary.cinch")),
-        ("text/hex".into(), include_str!("../prelude/text/hex.cinch")),
-        ("effect/stream".into(), include_str!("../prelude/effect/stream.cinch")),
-        ("data/bytes/word".into(), include_str!("../prelude/data/bytes/word.cinch")),
+        ("text/binary".into(), include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/hex".into(), include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("effect/stream".into(), include_str!("../../packages/stdlib/effect/stream.cinch")),
+        ("data/bytes/word".into(), include_str!("../../packages/stdlib/data/bytes/word.cinch")),
     ] {
         let path = directory.path().join(format!("{name}.cinch"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -157,7 +157,7 @@ fn sha1_and_md5_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             std::fs::create_dir_all(&project).unwrap();
             for (name, text) in [
                 (format!("text/{}", algorithm.stem), algorithm.text),
-                ("text/binary".into(), include_str!("../prelude/text/binary.cinch")),
+                ("text/binary".into(), include_str!("../../packages/stdlib/text/binary.cinch")),
             ] {
                 let path = project.join(format!("{name}.cinch"));
                 std::fs::create_dir_all(path.parent().unwrap()).unwrap();

@@ -9,21 +9,21 @@ fn run(body: &str) {
     for (name, source) in [
         (
             "Text.Adler32",
-            include_str!("../prelude/text/adler32.cinch"),
+            include_str!("../../packages/stdlib/text/adler32.cinch"),
         ),
         (
             "Effect.Adler32",
-            include_str!("../prelude/effect/adler32.cinch"),
+            include_str!("../../packages/stdlib/effect/adler32.cinch"),
         ),
-        ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/effect/stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -169,11 +169,11 @@ fn adler32_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Adler32",
-            include_str!("../prelude/text/adler32.cinch"),
+            include_str!("../../packages/stdlib/text/adler32.cinch"),
         ),
         (
             "Effect.Adler32",
-            include_str!("../prelude/effect/adler32.cinch"),
+            include_str!("../../packages/stdlib/effect/adler32.cinch"),
         ),
     ] {
         let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();

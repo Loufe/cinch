@@ -177,7 +177,7 @@ pub const TARGET_SLICE_BYTES: usize = 2048;
 /// Coarse slice size (~32 KiB) for CPU ingest (skips scanning 95% of files completely!).
 pub const CPU_SLICE_BYTES: usize = 32768;
 
-/// Parse `seed/prelude/package.toml` module list in exact manifest order (zero serial `stat` syscalls!).
+/// Parse `packages/stdlib/package.toml` module list in exact manifest order (zero serial `stat` syscalls!).
 pub fn discover_stdlib_modules(prelude_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let manifest_path = prelude_dir.join("package.toml");
     let text = fs::read_to_string(&manifest_path)

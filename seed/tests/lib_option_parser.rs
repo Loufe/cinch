@@ -31,9 +31,9 @@ use cinch::driver::Mode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const OPTION_PARSER: &str = include_str!("../prelude/text/option-parser.cinch");
-const ARGS: &str = include_str!("../prelude/text/args.cinch");
-const SCAN_SRC: &str = include_str!("../prelude/text/scan.cinch");
+const OPTION_PARSER: &str = include_str!("../../packages/stdlib/text/option-parser.cinch");
+const ARGS: &str = include_str!("../../packages/stdlib/text/args.cinch");
+const SCAN_SRC: &str = include_str!("../../packages/stdlib/text/scan.cinch");
 
 /// The shared option specification: a string option with a short name, an
 /// integer and a float converter, two presence flags (so the present-flag

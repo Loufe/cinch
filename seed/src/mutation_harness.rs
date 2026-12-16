@@ -437,7 +437,7 @@ mod tests {
 
     fn prelude_with_effect_test() -> (crate::driver::PreludeSources, Vec<Module>) {
         let prelude = crate::driver::parse_prelude(&[]).unwrap();
-        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../prelude/effect/test.cinch")).unwrap()).unwrap();
+        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../../packages/stdlib/effect/test.cinch")).unwrap()).unwrap();
         let extra = crate::parser::parse_modules_with_root(&toks, "effect/test", &prelude.base, &prelude.exported_fixities).unwrap();
         let mut prelude_mods = prelude.modules.clone();
         prelude_mods.extend(extra.modules);

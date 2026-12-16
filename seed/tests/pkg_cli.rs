@@ -18,7 +18,7 @@ fn package_dir() -> PathBuf {
 }
 
 fn base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib")
 }
 
 fn fresh_dir(tag: &str) -> PathBuf {

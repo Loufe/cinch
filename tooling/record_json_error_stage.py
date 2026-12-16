@@ -48,7 +48,7 @@ for suite in ['pointer','owner','bool','string','integer']:
  if suite=='owner':assert load(receipts[suite]['runtime_receipt'])['ownership_control_groups']==4
  if suite=='pointer':assert load(receipts[suite]['runtime_receipt'])['retained_original_descriptor_rows']==1
 current=receipts['methods']['sources'];assert all(row['sources']==current for row in receipts.values())
-for module,expected in current.items():assert digest(ROOT/'seed/prelude'/(module.replace('.','/')+'.cinch'))==expected
+for module,expected in current.items():assert digest(ROOT/'packages/stdlib'/(module.replace('.','/')+'.cinch'))==expected
 for module in ['Value','Codec']:
  assert current['Text.Json.'+module]==load('compiler/evidence/stdlib/stdlib-json-error-docs-rust-v2.json')['modules'][module]['source_sha256']
 # Earlier observations remain attached to their actual frozen source epoch, never relabeled as current.
@@ -68,7 +68,7 @@ canonical=0;doc_rows={}
 for module in ['Value','Codec','Dynamic','Binary32','Legacy']:
  folder='json-error-docs-rust-v2' if module in ['Value','Codec'] else 'json-method-protocol-docs-v1' if module=='Dynamic' else 'json-dynamic-docs'
  p=ROOT/'build'/folder/(module+'.json');d=json.loads(p.read_text())
- assert d['sourceSha256']==digest(ROOT/f'seed/prelude/Text/Json/{module}.cinch') and not d['diagnostics'] and not d['orphans']
+ assert d['sourceSha256']==digest(ROOT/f'packages/stdlib/Text/Json/{module}.cinch') and not d['diagnostics'] and not d['orphans']
  rows=list(walk(d['declarations']));assert all(x.get('doc') and not x['doc']['legacy'] and not re.search(r'\b(?:Go|Golang|Rust|Python)\b|C\+\+',x['doc']['markdown']) for x in rows)
  canonical+=len(rows);doc_rows[module]={'canonical_declarations':len(rows),'source_sha256':d['sourceSha256'],'docs_sha256':digest(p)}
 assert canonical==854

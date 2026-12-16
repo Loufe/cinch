@@ -35,7 +35,7 @@ oracle=ROOT/'seed/tests/fixtures/json-codec-syntax-partial-vectors.json';assert 
 observations=json.loads(oracle.read_text());assert len(observations)==902
 manifest_path='compiler/evidence/stdlib/stdlib-json-syntax-partial-consumer-manifest-v2.json';manifest=read(manifest_path);assert manifest['rows']==902 and manifest['oracle_sha256']==sha(oracle)
 sources=read('compiler/evidence/stdlib/stdlib-json-syntax-observations-slice-rust-v4-results.json')['sources']
-for name,h in sources.items():assert sha(ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch'))==h
+for name,h in sources.items():assert sha(ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch'))==h
 units={};indices=[]
 for entry in manifest['consumers']:
  model=entry['model'];fixture=entry['path'];assert sha(ROOT/fixture)==entry['sha256']

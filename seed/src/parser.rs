@@ -9600,7 +9600,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "M2: seed/prelude is Draft 0.2 until M2"]
+    #[ignore = "M2: packages/stdlib is Draft 0.2 until M2"]
     fn parses_the_prelude() {
         let family = crate::driver::parse_prelude(&[]).expect("parse family");
         let m = family.modules.iter().find(|m| m.name.text == "prelude").unwrap();

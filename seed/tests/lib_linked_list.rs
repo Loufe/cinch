@@ -29,7 +29,7 @@ fn growth_checks(bits: u32, suffix: &str) -> String {
 }
 
 fn growth_source() -> String {
-    let module = include_str!("../prelude/data/mutable/linked-list.cinch");
+    let module = include_str!("../../packages/stdlib/data/mutable/linked-list.cinch");
     let max_sig = module
         .find("  maximum-slots: U64")
         .expect("maximum-slots signature");
@@ -122,11 +122,11 @@ fn run(index: usize, mode: &str) {
     for (name, contents) in [
         (
             "Data.Mutable.LinkedList",
-            include_str!("../prelude/data/mutable/linked-list.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/linked-list.cinch"),
         ),
         (
             "Data.Mutable.Vec",
-            include_str!("../prelude/data/mutable/vec.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/vec.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();

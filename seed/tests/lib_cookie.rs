@@ -95,20 +95,20 @@ fn cookies_and_jar_match_reference() {
     let rows = rows();
     assert!(rows.len() < 200, "the exit status names the failing row, so rows must stay under 200");
     let dir = common::project("cookie", &[
-        ("data/cookie-jar.cinch", include_str!("../prelude/data/cookie-jar.cinch")),
-        ("text/cookie.cinch", include_str!("../prelude/text/cookie.cinch")),
-        ("text/punycode.cinch", include_str!("../prelude/text/punycode.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("text/url.cinch", include_str!("../prelude/text/url.cinch")),
-        ("text/url/codec.cinch", include_str!("../prelude/text/url/codec.cinch")),
-        ("text/url/error.cinch", include_str!("../prelude/text/url/error.cinch")),
-        ("text/url/ip.cinch", include_str!("../prelude/text/url/ip.cinch")),
-        ("text/url/model.cinch", include_str!("../prelude/text/url/model.cinch")),
-        ("text/url/parser.cinch", include_str!("../prelude/text/url/parser.cinch")),
-        ("text/url/query.cinch", include_str!("../prelude/text/url/query.cinch")),
-        ("text/url/resolve.cinch", include_str!("../prelude/text/url/resolve.cinch")),
-        ("text/url/scan.cinch", include_str!("../prelude/text/url/scan.cinch")),
-        ("text/url/userinfo.cinch", include_str!("../prelude/text/url/userinfo.cinch")),
+        ("data/cookie-jar.cinch", include_str!("../../packages/stdlib/data/cookie-jar.cinch")),
+        ("text/cookie.cinch", include_str!("../../packages/stdlib/text/cookie.cinch")),
+        ("text/punycode.cinch", include_str!("../../packages/stdlib/text/punycode.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("text/url.cinch", include_str!("../../packages/stdlib/text/url.cinch")),
+        ("text/url/codec.cinch", include_str!("../../packages/stdlib/text/url/codec.cinch")),
+        ("text/url/error.cinch", include_str!("../../packages/stdlib/text/url/error.cinch")),
+        ("text/url/ip.cinch", include_str!("../../packages/stdlib/text/url/ip.cinch")),
+        ("text/url/model.cinch", include_str!("../../packages/stdlib/text/url/model.cinch")),
+        ("text/url/parser.cinch", include_str!("../../packages/stdlib/text/url/parser.cinch")),
+        ("text/url/query.cinch", include_str!("../../packages/stdlib/text/url/query.cinch")),
+        ("text/url/resolve.cinch", include_str!("../../packages/stdlib/text/url/resolve.cinch")),
+        ("text/url/scan.cinch", include_str!("../../packages/stdlib/text/url/scan.cinch")),
+        ("text/url/userinfo.cinch", include_str!("../../packages/stdlib/text/url/userinfo.cinch")),
         ("Main.cinch", &format!("{HELPERS}\n  -- | Every row.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row; 200 means all passed");
@@ -150,7 +150,7 @@ first values i = case values of Nil -> 200; Cons x rest -> if x then first rest 
 main: Int
 main = first [{}] 0
 "#, rows.join(",\n    "));
-    let dir = common::project("punycode", &[("text/punycode.cinch", include_str!("../prelude/text/punycode.cinch")), ("Main.cinch", &main)]);
+    let dir = common::project("punycode", &[("text/punycode.cinch", include_str!("../../packages/stdlib/text/punycode.cinch")), ("Main.cinch", &main)]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row; 200 means all passed");
     common::cleanup(&dir);
 }
@@ -158,9 +158,9 @@ main = first [{}] 0
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn cookie_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Cookie", include_str!("../prelude/text/cookie.cinch"));
-    common::assert_documented("Data.CookieJar", include_str!("../prelude/data/cookie-jar.cinch"));
-    common::assert_documented("Text.Punycode", include_str!("../prelude/text/punycode.cinch"));
+    common::assert_documented("Text.Cookie", include_str!("../../packages/stdlib/text/cookie.cinch"));
+    common::assert_documented("Data.CookieJar", include_str!("../../packages/stdlib/data/cookie-jar.cinch"));
+    common::assert_documented("Text.Punycode", include_str!("../../packages/stdlib/text/punycode.cinch"));
 }
 
 /// Checked consumer helpers.

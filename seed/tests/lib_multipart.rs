@@ -623,11 +623,11 @@ fn multipart_declarations_have_canonical_documentation() {
     for (module, source) in [
         (
             "Text.Multipart",
-            include_str!("../prelude/text/multipart.cinch"),
+            include_str!("../../packages/stdlib/text/multipart.cinch"),
         ),
         (
             "Effect.Multipart",
-            include_str!("../prelude/effect/multipart.cinch"),
+            include_str!("../../packages/stdlib/effect/multipart.cinch"),
         ),
     ] {
         let parsed =
@@ -791,13 +791,13 @@ fn multipart_call_path(ir: &str, wanted: &str) -> Option<Vec<String>> {
 #[test]
 fn multipart_public_paths_compile_for_wasm_arm_and_big_endian() {
     let source = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/data/unicode/tables.cinch"),
-        include_str!("../prelude/data/unicode/kernel.cinch"),
-        include_str!("../prelude/data/bytes/utf8.cinch"),
-        include_str!("../prelude/text/base64/encoding.cinch"),
-        include_str!("../prelude/text/mime.cinch"),
-        include_str!("../prelude/text/multipart.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
+        include_str!("../../packages/stdlib/text/mime.cinch"),
+        include_str!("../../packages/stdlib/text/multipart.cinch"),
         include_str!("fixtures/multipart-portable.cinch"),
     ]
     .join("\n");

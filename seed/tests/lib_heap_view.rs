@@ -95,25 +95,25 @@ fn run(index: usize, mode: &str) {
     for (name, contents) in [
         (
             "Data.Mutable.Heap",
-            include_str!("../prelude/data/mutable/heap.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/heap.cinch"),
         ),
         (
             "Data.Mutable.HeapView",
-            include_str!("../prelude/data/mutable/heap-view.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/heap-view.cinch"),
         ),
         (
             "Data.Mutable.Vec",
-            include_str!("../prelude/data/mutable/vec.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/vec.cinch"),
         ),
         (
             "Data.Mutable.Var",
-            include_str!("../prelude/data/mutable/var.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/var.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
     }

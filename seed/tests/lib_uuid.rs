@@ -97,14 +97,14 @@ fn run(source: &str) {
             "Effect.Uuid",
             include_str!("../../experiments/uuid-candidate-v1/sources/Effect.Uuid.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Effect.Random",
-            include_str!("../prelude/effect/random.cinch"),
+            include_str!("../../packages/stdlib/effect/random.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();
@@ -327,10 +327,10 @@ fn uuid_full_adapters_compile_for_portable_targets() {
         let data_source = uuid_data_source(&directory);
         for (module, source) in [
             ("Data.Uuid", data_source.as_str()),
-            ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+            ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/data/bytes/word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
         ] {
             std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();

@@ -9,12 +9,12 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("draw", &[
-        ("image/draw.cinch", include_str!("../prelude/image/draw.cinch")),
-        ("image/raster.cinch", include_str!("../prelude/image/raster.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
+        ("image/draw.cinch", include_str!("../../packages/stdlib/image/draw.cinch")),
+        ("image/raster.cinch", include_str!("../../packages/stdlib/image/raster.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
         ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -67,10 +67,10 @@ fn draw_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Image.Draw", include_str!("../prelude/image/draw.cinch")),
-            ("Image.Raster", include_str!("../prelude/image/raster.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
+            ("Image.Draw", include_str!("../../packages/stdlib/image/draw.cinch")),
+            ("Image.Raster", include_str!("../../packages/stdlib/image/raster.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -102,7 +102,7 @@ fn draw_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn draw_declarations_have_canonical_documentation() {
-    common::assert_documented("Image.Draw", include_str!("../prelude/image/draw.cinch"));
+    common::assert_documented("Image.Draw", include_str!("../../packages/stdlib/image/draw.cinch"));
 }
 
 /// Checked consumer helpers.

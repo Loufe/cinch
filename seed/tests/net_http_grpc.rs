@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -77,12 +77,12 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 
 #[test]
 fn net_http_grpc_manifest_registration_pod_abi_and_no_alloc_check() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     let entry = pkg
         .modules
         .iter()
         .find(|m| m.name == "Net.Http.Grpc")
-        .expect("Net.Http.Grpc missing from seed/prelude/package.toml modules");
+        .expect("Net.Http.Grpc missing from packages/stdlib/package.toml modules");
     assert_eq!(entry.path, "Net/Http/Grpc.cinch");
 
     // Compile-time #[no-alloc] audit across all hot-path Net.Http.Grpc entry points

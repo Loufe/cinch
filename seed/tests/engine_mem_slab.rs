@@ -1,7 +1,7 @@
 //! Integration tests for Wave 1 `Engine.Mem.Slab`, `Engine.Mem.Arena`, and
 //! compile-time formal TLA+-style model M1 `SlabMachine` (`Engine.Mem.Slab.Spec`):
 //!
-//!   1. Stdlib package manifest registration (`seed/prelude/package.toml`).
+//!   1. Stdlib package manifest registration (`packages/stdlib/package.toml`).
 //!   2. Exhaustive compile-time model check of `Engine.Mem.Slab.Spec` under
 //!      `CINCH_MODEL_FAIL_ON_CAPPED=1` / `--model-fail-on-capped`, verifying
 //!      `SlabMachine` & `AbstractSlabMap` pass with `capped: false`, `0 violations`,
@@ -29,16 +29,16 @@ use cinch::driver::{DriverOptions, Mode, Package};
 use cinch::lsp::{parse_json, Json};
 use std::process::Command;
 
-const PRIM_ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const MUT_ARRAY: &str = include_str!("../prelude/data/mutable/array.cinch");
-const MUT_VAR: &str = include_str!("../prelude/data/mutable/var.cinch");
-const DATA_FINITE: &str = include_str!("../prelude/data/finite.cinch");
-const EFFECT_PROPERTY: &str = include_str!("../prelude/effect/test/property.cinch");
-const ENGINE_MEM_SLAB: &str = include_str!("../prelude/engine/mem/slab.cinch");
-const ENGINE_MEM_ARENA: &str = include_str!("../prelude/engine/mem/arena.cinch");
-const ENGINE_MEM_SLAB_SPEC: &str = include_str!("../prelude/engine/mem/slab/spec.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const MUT_ARRAY: &str = include_str!("../../packages/stdlib/data/mutable/array.cinch");
+const MUT_VAR: &str = include_str!("../../packages/stdlib/data/mutable/var.cinch");
+const DATA_FINITE: &str = include_str!("../../packages/stdlib/data/finite.cinch");
+const EFFECT_PROPERTY: &str = include_str!("../../packages/stdlib/effect/test/property.cinch");
+const ENGINE_MEM_SLAB: &str = include_str!("../../packages/stdlib/engine/mem/slab.cinch");
+const ENGINE_MEM_ARENA: &str = include_str!("../../packages/stdlib/engine/mem/arena.cinch");
+const ENGINE_MEM_SLAB_SPEC: &str = include_str!("../../packages/stdlib/engine/mem/slab/spec.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn project_with_mem_slab(tag: &str, main_src: &str) -> std::path::PathBuf {
     common::project(
@@ -93,7 +93,7 @@ fn run_leak_checked(tag: &str, dir: &std::path::Path, expected: i32) {
 
 #[test]
 fn engine_mem_modules_registered_in_stdlib_package_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Engine.Mem.Slab", "Engine/Mem/Slab.cinch"),
         ("Engine.Mem.Arena", "Engine/Mem/Arena.cinch"),
@@ -103,7 +103,7 @@ fn engine_mem_modules_registered_in_stdlib_package_manifest() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 }

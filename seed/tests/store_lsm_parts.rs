@@ -1,7 +1,7 @@
 //! Integration tests for Wave 5 `Store.Lsm` building blocks
 //! (`Store.Lsm.Bloom` and `Store.Lsm.BufferPool`):
 //!
-//!   1. Stdlib package manifest registration (`seed/prelude/package.toml`),
+//!   1. Stdlib package manifest registration (`packages/stdlib/package.toml`),
 //!      canonical documentation, POD ABI layout, and `#[no-alloc]` audit.
 //!   2. **512-bit Cache-Line-Aligned Blocked Bloom Filter (`Store.Lsm.Bloom`)**:
 //!      10,000 keys inserted -> 0 false negatives, empirical false-positive
@@ -37,9 +37,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const STORE_LSM_BLOOM: &str = include_str!("../prelude/store/lsm/bloom.cinch");
-const STORE_LSM_BUFFER_POOL: &str = include_str!("../prelude/store/lsm/buffer-pool.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STORE_LSM_BLOOM: &str = include_str!("../../packages/stdlib/store/lsm/bloom.cinch");
+const STORE_LSM_BUFFER_POOL: &str = include_str!("../../packages/stdlib/store/lsm/buffer-pool.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -101,7 +101,7 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 
 #[test]
 fn store_lsm_parts_manifest_pod_abi_and_no_alloc_check() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Store.Lsm.Bloom", "Store/Lsm/Bloom.cinch"),
         ("Store.Lsm.BufferPool", "Store/Lsm/BufferPool.cinch"),
@@ -110,7 +110,7 @@ fn store_lsm_parts_manifest_pod_abi_and_no_alloc_check() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 

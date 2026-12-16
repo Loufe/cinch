@@ -13,7 +13,7 @@ import { ROOT, SITE, filesUnder, readText, readJson, digest, escapeHtml as esc_h
 import * as ctf from './cinch-type-format.mjs';
 import { DESCRIPTIONS } from './library-descriptions.mjs';
 
-const PRELUDE = path.join(ROOT, 'seed/prelude');
+const PRELUDE = path.join(ROOT, 'packages/stdlib');
 const OUTPUT = path.join(ROOT, 'library');
 const MANIFEST = path.join(SITE, 'src/data/library-sources.json');
 const SEARCH_INDEX = path.join(SITE, 'public/stdlib-search-index.json');
@@ -394,7 +394,7 @@ function generate(ifaces, compiler) {
       rmSync(path.join(downloads, file));
     }
   }
-  index.push('# Regeneration and verification', '', 'Every module page is generated from checked `.cinchif` interfaces and source comments, with clickable type links, cross-module instance indices, and line-numbered source views. Regenerate after changing `seed/prelude/` with `node website/scripts/generate-library-reference.mjs --compiler /path/to/cinch` and check for drift with `--check`.', '');
+  index.push('# Regeneration and verification', '', 'Every module page is generated from checked `.cinchif` interfaces and source comments, with clickable type links, cross-module instance indices, and line-numbered source views. Regenerate after changing `packages/stdlib/` with `node website/scripts/generate-library-reference.mjs --compiler /path/to/cinch` and check for drift with `--check`.', '');
   writeFileSync(path.join(OUTPUT, '00-index.md'), index.join('\n'));
   console.log(`Generated ${entries.length} module pages, ${totalValues} value exports, ${totalMethods} public methods, ${searchEntries.length} Hoogle index entries`);
 }

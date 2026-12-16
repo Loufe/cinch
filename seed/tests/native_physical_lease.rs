@@ -272,7 +272,7 @@ fn frozen_server_package() -> (tempfile::TempDir, PathBuf) {
     let extracted = Command::new("tar").arg("-xf").arg(&archive)
         .arg("-C").arg(directory.path()).status().unwrap();
     assert!(extracted.success());
-    let package = directory.path().join("seed/prelude");
+    let package = directory.path().join("packages/stdlib");
     assert!(package.join(".cinchpkg").is_file());
     (directory, package)
 }

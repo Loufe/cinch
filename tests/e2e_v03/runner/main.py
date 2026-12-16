@@ -157,7 +157,7 @@ def resolve_base(explicit_base: Optional[str], suite_dir: Path) -> str:
         candidates.append(("CINCH_STDLIB", Path(os.environ["CINCH_STDLIB"])))
     else:
         for root in find_repo_roots(suite_dir):
-            candidates.append((f"{root.name}/seed/prelude", root / "seed" / "prelude"))
+            candidates.append((f"{root.name}/packages/stdlib", root / "packages" / "stdlib"))
 
     for source_name, cand in candidates:
         manifest = cand / "cinch-base.cinchpkg"

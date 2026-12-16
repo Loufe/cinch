@@ -35,7 +35,7 @@ use std::sync::LazyLock;
 /// builders and views (`module-path`, `type-expr-text`, `sym-name`) and the
 /// `data/reflect` types their sink rows carry.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     unsafe {
         std::env::set_var("CINCH_BASE", &p);
         std::env::set_var("CINCH_STDLIB", &p);

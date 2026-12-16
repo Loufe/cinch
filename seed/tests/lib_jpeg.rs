@@ -12,12 +12,12 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("jpeg", &[
-        ("image/jpeg.cinch", include_str!("../prelude/image/jpeg.cinch")),
-        ("image/raster.cinch", include_str!("../prelude/image/raster.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
+        ("image/jpeg.cinch", include_str!("../../packages/stdlib/image/jpeg.cinch")),
+        ("image/raster.cinch", include_str!("../../packages/stdlib/image/raster.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
         ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -86,10 +86,10 @@ fn jpeg_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Image.Jpeg", include_str!("../prelude/image/jpeg.cinch")),
-            ("Image.Raster", include_str!("../prelude/image/raster.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Image.Jpeg", include_str!("../../packages/stdlib/image/jpeg.cinch")),
+            ("Image.Raster", include_str!("../../packages/stdlib/image/raster.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -121,7 +121,7 @@ fn jpeg_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn jpeg_declarations_have_canonical_documentation() {
-    common::assert_documented("Image.Jpeg", include_str!("../prelude/image/jpeg.cinch"));
+    common::assert_documented("Image.Jpeg", include_str!("../../packages/stdlib/image/jpeg.cinch"));
 }
 
 /// Checked consumer helpers.

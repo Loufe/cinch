@@ -3,7 +3,7 @@
 `seed/` is the Rust implementation of the Cinch compiler. It serves two roles:
 
 1. **Stage 0 bootstrap seed** for the self-hosted Cinch compiler in [`compiler/`](../compiler/README.md).
-2. **Host runtime, standard library, and interactive CLI**, owning `cinchruntime` (`seed/runtime/`), the standard library sources (`seed/prelude/`, 444 registered modules including the `cinch-base` prelude family loaded from disk via `CINCH_BASE` / sysroot / repo tree), and the `cinch` CLI (`check`, `build`, `run`, `core`, `verify-prims`, `verify-codegen`, `model`, `repl`, `lsp`, `doc`, `pkg`, `jit`, `cxx`).
+2. **Host runtime, standard library, and interactive CLI**, owning `cinchruntime` (`seed/runtime/`), the standard library sources (`packages/stdlib/`, 444 registered modules including the `cinch-base` prelude family loaded from disk via `CINCH_BASE` / sysroot / repo tree), and the `cinch` CLI (`check`, `build`, `run`, `core`, `verify-prims`, `verify-codegen`, `model`, `repl`, `lsp`, `doc`, `pkg`, `jit`, `cxx`).
 
 Both `seed/` and `compiler/` speak **interface schema 10** and **runtime ABI 10**.
 
@@ -54,10 +54,10 @@ cinch pkg publish --registry http://127.0.0.1:8787 --project . --token "$CINCH_R
 ### Documentation
 
 ```sh
-cinch doc extract seed/prelude/Data/Option.cinch --legacy -o /tmp/option.cinchdoc
-cinch doc render seed/prelude/Data/Option.cinch --legacy
-cinch doc html seed/prelude --out-dir build/docs
-cinch doc test seed/prelude
+cinch doc extract packages/stdlib/Data/Option.cinch --legacy -o /tmp/option.cinchdoc
+cinch doc render packages/stdlib/Data/Option.cinch --legacy
+cinch doc html packages/stdlib --out-dir build/docs
+cinch doc test packages/stdlib
 cinch doc markdown README.md
 ```
 

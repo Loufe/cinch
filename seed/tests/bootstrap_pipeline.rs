@@ -479,7 +479,7 @@ fn checked_interfaces(dir: &Path, exe: &Path) {
 
 fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, library: &Path) {
     use cinch::interface::Iface;
-    let original = include_str!("../prelude/data/core.cinch");
+    let original = include_str!("../../packages/stdlib/data/core.cinch");
     let main = "import data/core\nmain: Int\nmain = case Some (42: Int) of Some value -> value; None -> 1\n";
     let edited = original.replace("  data List a", "  -- Checked from source during replacement.\n  data List a");
     let invoke = |mode: &str, input: &str, name: &str| {

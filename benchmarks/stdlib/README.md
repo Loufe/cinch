@@ -1,6 +1,6 @@
 # Standard library benchmarks (`benchmarks/stdlib/`)
 
-Benchmark harnesses, paired comparisons, and recorded measurement snapshots for Cinch's standard library (`seed/prelude/`) across codecs, checksums/hashes, byte scanning, CSV/URL/HTML/MIME/multipart processing, and streaming pipelines.
+Benchmark harnesses, paired comparisons, and recorded measurement snapshots for Cinch's standard library (`packages/stdlib/`) across codecs, checksums/hashes, byte scanning, CSV/URL/HTML/MIME/multipart processing, and streaming pipelines.
 
 ## Running the benchmark driver
 

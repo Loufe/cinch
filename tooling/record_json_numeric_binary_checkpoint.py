@@ -16,7 +16,7 @@ def digest(path: Path) -> str:
 
 def main() -> None:
     """Reject stale sources, consumers and memory results before recording the reviewed increment."""
-    source = ROOT / "seed/prelude/text/json/codec.cinch"
+    source = ROOT / "packages/stdlib/text/json/codec.cinch"
     source_hash = digest(source)
     receipts = ["numeric-binary-final-rust", "numeric-binary-final-rust-tail", "numeric-binary-final-native", "numeric-binary-final-native-tail", "binary-rust", "binary-control-rust", "binary-native", "numeric-binary-final-control-rust-o2", "numeric-binary-final-control-rust-o0", "numeric-binary-final-control-native"]
     matrix = []
@@ -26,7 +26,7 @@ def main() -> None:
         item = json.loads(path.read_text())
         assert item["sources"]["Text.Json.Codec"] == source_hash, path
         for module, identity in item["sources"].items():
-            assert digest(ROOT / ("seed/prelude/" + module.replace(".", "/") + ".cinch")) == identity, module
+            assert digest(ROOT / ("packages/stdlib/" + module.replace(".", "/") + ".cinch")) == identity, module
         assert item["compiler_host_stack_kib"] == 65536
         expected_runtime = "c4b1097b4b8e26541400228bdbbdcba1376101014823aeb2f5af619fbede57ac" if item["frontend"] == "rust" else "12945b719660f1fe3a9b450c7da03161da0b93498d7a504bcb2b9e069de5bf90"
         assert item["observed_runtime_archive_sha256"] == expected_runtime
@@ -71,7 +71,7 @@ def main() -> None:
     assert hashlib.sha256(word_consumer.encode()).hexdigest() == words["consumer_sha256"]
     report = {
         "status":"partial numeric/binary checkpoint; full JSON remains open",
-        "source_sha256":source_hash,"core_dependency_sha256":digest(ROOT / "seed/prelude/text/json/value.cinch"),
+        "source_sha256":source_hash,"core_dependency_sha256":digest(ROOT / "packages/stdlib/text/json/value.cinch"),
         "canonical_declarations":count,"documentation_diagnostics":0,"documentation_orphans":0,
         "independent_observations_per_frontend":{"typed":56,"float":163,"field":104,"integer":390,"binary":86},
         "additional_control_groups":{"codec":14,"binary":10},"full_codec_same_source_memory_runs":len(matrix)*2,

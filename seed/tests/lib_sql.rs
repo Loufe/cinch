@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 /// with reference counting + leak detection (plain and `rc_debug` builds).
 fn run_clean(tag: &str, main_src: &str, rc_debug: bool) {
     let dir = common::project(tag, &[
-        ("data/sql.cinch", include_str!("../prelude/data/sql.cinch")),
-        ("effect/sql.cinch", include_str!("../prelude/effect/sql.cinch")),
+        ("data/sql.cinch", include_str!("../../packages/stdlib/data/sql.cinch")),
+        ("effect/sql.cinch", include_str!("../../packages/stdlib/effect/sql.cinch")),
         ("Main.cinch", main_src),
     ]);
     let exe = dir.join(if rc_debug { "sql_prog_dbg" } else { "sql_prog" });
@@ -98,8 +98,8 @@ fn parse_leaked(out: &Output) -> u64 {
 /// Every declaration in `Data.Sql` and `Effect.Sql` has canonical module-owned documentation.
 #[test]
 fn sql_declarations_have_canonical_documentation() {
-    common::assert_documented("Data.Sql", include_str!("../prelude/data/sql.cinch"));
-    common::assert_documented("Effect.Sql", include_str!("../prelude/effect/sql.cinch"));
+    common::assert_documented("Data.Sql", include_str!("../../packages/stdlib/data/sql.cinch"));
+    common::assert_documented("Effect.Sql", include_str!("../../packages/stdlib/effect/sql.cinch"));
 }
 
 /// Pure `Data.Sql` tests: values, named args, isolation levels, tx options,

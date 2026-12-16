@@ -138,9 +138,9 @@ pub(super) fn drive(compiler: &Path, mode: Mode, stage: StageMode, dir: &Path,
         process.args(["--dependency-checking", "source"]);
     }
     process.env("CINCH_BASE", env::var_os("CINCH_BASE")
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude").into_os_string()));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib").into_os_string()));
     process.env("CINCH_STDLIB", env::var_os("CINCH_STDLIB")
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude").into_os_string()));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib").into_os_string()));
     if !native_default { process.args(["--target", triple]); }
     if opts.rebuild_store { process.arg("--rebuild"); }
     let executable = match out {

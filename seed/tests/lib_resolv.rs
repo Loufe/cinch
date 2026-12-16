@@ -57,10 +57,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// binds the `cinch.runtime.net*` units; `Data.IpAddr` is the address
 /// home; `Text.Scan` is the text home `Effect.Resolv` rides; and
 /// `Effect.Resolv` is the DNS vocabulary itself.
-const NET: &str = include_str!("../prelude/effect/net.cinch");
-const IPADDR: &str = include_str!("../prelude/data/ip-addr.cinch");
-const SCAN: &str = include_str!("../prelude/text/scan.cinch");
-const RESOLV: &str = include_str!("../prelude/effect/resolv.cinch");
+const NET: &str = include_str!("../../packages/stdlib/effect/net.cinch");
+const IPADDR: &str = include_str!("../../packages/stdlib/data/ip-addr.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/scan.cinch");
+const RESOLV: &str = include_str!("../../packages/stdlib/effect/resolv.cinch");
 
 /// The port every resolution check asks for (a fixed, unbound port: no
 /// socket is opened, the port only rides each resolved line).

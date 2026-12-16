@@ -773,7 +773,7 @@ correspondence: one lexeme in expression/pattern, staging `Name`, and
   characters, so `print!` is `print$21` and `empty?` is `empty$3f`, and
   the Core text format already admits `$` in a name segment.
   `seed/src/lexer.rs` (`is_ident_char`, `is_dash_glue_char`,
-  `is_macro_bang`, `scan_ident`), `seed/prelude/Text/Lex.cinch`
+  `is_macro_bang`, `scan_ident`), `packages/stdlib/Text/Lex.cinch`
   (`is-ident-char`, `is-dash-glue-char`, `is-macro-bang`,
   `scan-ident-acc`), `tooling/tree-sitter-cinch/src/scanner.c`,
   `seed/tests/syntax_sigil_identifiers.rs`,

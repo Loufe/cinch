@@ -32,7 +32,7 @@ Stages 1–3 reach a verified byte-for-byte fixed point on schema 10 / ABI 10, b
 
 ### Compiler performance and ecosystem
 - Finish native multi-core parallel and incremental checking in the self-hosted compiler (`Bootstrap.Parallel`, `Bootstrap.Incremental`).
-- Split non-core `seed/prelude/` modules into versioned official packages and add automated interface-compatibility checking to `cinch pkg`.
+- Split non-core `packages/stdlib/` modules into versioned official packages and add automated interface-compatibility checking to `cinch pkg`.
 
 ---
 

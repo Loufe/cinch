@@ -45,7 +45,7 @@ fn project(tag: &str, main_src: &str) -> PathBuf {
 
     let root = repo_root();
     let compiler_dir = root.join("compiler");
-    let prelude_text = root.join("seed/prelude/Text");
+    let prelude_text = root.join("packages/stdlib/Text");
 
     for m in ["Lex", "Scan", "Parse", "Json", "Builder", "StringBuilder"] {
         let src = prelude_text.join(format!("{m}.cinch"));

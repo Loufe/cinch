@@ -1,7 +1,7 @@
 //! Integration tests for Wave 6 `Stream.Log` (`Stream.Log.Partition` and
 //! `Stream.Log.Broker`):
 //!
-//!   1. Stdlib manifest registration (`seed/prelude/package.toml`), canonical
+//!   1. Stdlib manifest registration (`packages/stdlib/package.toml`), canonical
 //!      CinchDoc coverage, exact POD ABI layouts (`SparseIndexEntry = 16B`,
 //!      `LogRecordHeader = 24B`, `BrokerWireHeader = 24B`, ...), and transitive
 //!      `#[no-alloc]` verification across hot paths.
@@ -33,9 +33,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const STREAM_LOG_PARTITION: &str = include_str!("../prelude/stream/log/partition.cinch");
-const STREAM_LOG_BROKER: &str = include_str!("../prelude/stream/log/broker.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STREAM_LOG_PARTITION: &str = include_str!("../../packages/stdlib/stream/log/partition.cinch");
+const STREAM_LOG_BROKER: &str = include_str!("../../packages/stdlib/stream/log/broker.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -128,7 +128,7 @@ fn build_and_run_leak_checked(
 
 #[test]
 fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
         ("Stream.Log.Partition", "Stream/Log/Partition.cinch"),
         ("Stream.Log.Broker", "Stream/Log/Broker.cinch"),
@@ -137,7 +137,7 @@ fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, rel_path);
     }
 

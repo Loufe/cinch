@@ -16,7 +16,7 @@ fn run(source: &str, artifact: bool) -> (Option<i32>, String) {
     let dir = tempfile::tempdir().expect("project dir");
     std::fs::write(dir.path().join("Main.cinch"), source).unwrap();
     let mut cmd = Command::new(common::compiler_executable());
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     cmd.current_dir(dir.path())
         .args(["run", "Main.cinch"])
         .env("CINCH_BASE", &base)

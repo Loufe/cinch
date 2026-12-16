@@ -1,5 +1,5 @@
 //! Prelude split tests: the `Prelude` facade over the scheme homes
-//! (the prelude split, `seed/prelude/**`).
+//! (the prelude split, `packages/stdlib/**`).
 //!
 //! The facade's contract is the compatibility rule (D161-D174's
 //! integration report): its surface is exactly the pre-split implicit

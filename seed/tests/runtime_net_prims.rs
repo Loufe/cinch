@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The module under test: the `Effect.Net` home (the socket and
 /// name-resolution capability) with its intrinsic declarations.
-const NET: &str = include_str!("../prelude/effect/net.cinch");
+const NET: &str = include_str!("../../packages/stdlib/effect/net.cinch");
 
 fn write_project(name: &str, main_src: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);

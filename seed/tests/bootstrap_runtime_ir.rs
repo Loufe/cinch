@@ -54,7 +54,7 @@ signature Shared a
     // contracts against an empty Prelude, keeping executable base methods
     // outside this fixture's scope. The full bootstrap uses the real base.
     let prelude_source = "\n";
-    let core_source = include_str!("../prelude/data/core.cinch");
+    let core_source = include_str!("../../packages/stdlib/data/core.cinch");
     let class_source = std::fs::read_to_string(producer.join("RuntimeClasses.cinch")).unwrap();
     let main_source = std::fs::read_to_string(producer.join("Main.cinch")).unwrap();
     let fixities = Default::default();

@@ -40,7 +40,7 @@ Before making visual changes, read [`AGENTS.md`](AGENTS.md), [`design/design-han
 - aliases `ebnf` code fences to plain text while leaving fenced code untouched;
 - includes Astro config, syntax themes, and the Cinch TextMate grammar in the render cache digest.
 
-Regenerate standard library reference pages after changing `seed/prelude/` exports:
+Regenerate standard library reference pages after changing `packages/stdlib/` exports:
 
 ```sh
 node scripts/generate-library-reference.mjs --compiler /absolute/path/to/cinch

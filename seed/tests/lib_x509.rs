@@ -8,36 +8,36 @@ use std::collections::HashMap;
 
 /// All non-embedded, non-toolkit prelude modules transitively required by Crypto.Pkix and Crypto.X509.
 const DEPS: &[(&str, &str)] = &[
-    ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-    ("data/bytes/utf8.cinch", include_str!("../prelude/data/bytes/utf8.cinch")),
-    ("data/unicode/tables.cinch", include_str!("../prelude/data/unicode/tables.cinch")),
-    ("data/unicode/kernel.cinch", include_str!("../prelude/data/unicode/kernel.cinch")),
-    ("data/ip-addr.cinch", include_str!("../prelude/data/ip-addr.cinch")),
-    ("data/net-ip.cinch", include_str!("../prelude/data/net-ip.cinch")),
-    ("effect/stream.cinch", include_str!("../prelude/effect/stream.cinch")),
-    ("text/asn1.cinch", include_str!("../prelude/text/asn1.cinch")),
-    ("text/base64/encoding.cinch", include_str!("../prelude/text/base64/encoding.cinch")),
-    ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-    ("text/digest.cinch", include_str!("../prelude/text/digest.cinch")),
-    ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-    ("text/md5.cinch", include_str!("../prelude/text/md5.cinch")),
-    ("text/pem.cinch", include_str!("../prelude/text/pem.cinch")),
-    ("text/sha1.cinch", include_str!("../prelude/text/sha1.cinch")),
-    ("text/sha256.cinch", include_str!("../prelude/text/sha256.cinch")),
-    ("text/sha3.cinch", include_str!("../prelude/text/sha3.cinch")),
-    ("text/sha512.cinch", include_str!("../prelude/text/sha512.cinch")),
-    ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-    ("crypto/hmac.cinch", include_str!("../prelude/crypto/hmac.cinch")),
-    ("crypto/p256.cinch", include_str!("../prelude/crypto/p256.cinch")),
-    ("crypto/p384.cinch", include_str!("../prelude/crypto/p384.cinch")),
-    ("crypto/ecdsa.cinch", include_str!("../prelude/crypto/ecdsa.cinch")),
-    ("crypto/field25519.cinch", include_str!("../prelude/crypto/field25519.cinch")),
-    ("crypto/ed25519.cinch", include_str!("../prelude/crypto/ed25519.cinch")),
-    ("crypto/x25519.cinch", include_str!("../prelude/crypto/x25519.cinch")),
-    ("crypto/ml-dsa.cinch", include_str!("../prelude/crypto/ml-dsa.cinch")),
-    ("crypto/rsa.cinch", include_str!("../prelude/crypto/rsa.cinch")),
-    ("crypto/pkix.cinch", include_str!("../prelude/crypto/pkix.cinch")),
-    ("crypto/x509.cinch", include_str!("../prelude/crypto/x509.cinch")),
+    ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+    ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+    ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+    ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+    ("data/ip-addr.cinch", include_str!("../../packages/stdlib/data/ip-addr.cinch")),
+    ("data/net-ip.cinch", include_str!("../../packages/stdlib/data/net-ip.cinch")),
+    ("effect/stream.cinch", include_str!("../../packages/stdlib/effect/stream.cinch")),
+    ("text/asn1.cinch", include_str!("../../packages/stdlib/text/asn1.cinch")),
+    ("text/base64/encoding.cinch", include_str!("../../packages/stdlib/text/base64/encoding.cinch")),
+    ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+    ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+    ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+    ("text/md5.cinch", include_str!("../../packages/stdlib/text/md5.cinch")),
+    ("text/pem.cinch", include_str!("../../packages/stdlib/text/pem.cinch")),
+    ("text/sha1.cinch", include_str!("../../packages/stdlib/text/sha1.cinch")),
+    ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+    ("text/sha3.cinch", include_str!("../../packages/stdlib/text/sha3.cinch")),
+    ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
+    ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+    ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+    ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+    ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+    ("crypto/ecdsa.cinch", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+    ("crypto/field25519.cinch", include_str!("../../packages/stdlib/crypto/field25519.cinch")),
+    ("crypto/ed25519.cinch", include_str!("../../packages/stdlib/crypto/ed25519.cinch")),
+    ("crypto/x25519.cinch", include_str!("../../packages/stdlib/crypto/x25519.cinch")),
+    ("crypto/ml-dsa.cinch", include_str!("../../packages/stdlib/crypto/ml-dsa.cinch")),
+    ("crypto/rsa.cinch", include_str!("../../packages/stdlib/crypto/rsa.cinch")),
+    ("crypto/pkix.cinch", include_str!("../../packages/stdlib/crypto/pkix.cinch")),
+    ("crypto/x509.cinch", include_str!("../../packages/stdlib/crypto/x509.cinch")),
 ];
 
 /// Compile and run one batch of test rows; exit code 200 means all rows passed,
@@ -142,13 +142,13 @@ fn cert_der_map(f: &Value) -> HashMap<String, String> {
 /// Every public and private declaration in Crypto.Pkix has canonical documentation.
 #[test]
 fn pkix_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.Pkix", include_str!("../prelude/crypto/pkix.cinch"));
+    common::assert_documented("Crypto.Pkix", include_str!("../../packages/stdlib/crypto/pkix.cinch"));
 }
 
 /// Every public and private declaration in Crypto.X509 has canonical documentation.
 #[test]
 fn x509_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.X509", include_str!("../prelude/crypto/x509.cinch"));
+    common::assert_documented("Crypto.X509", include_str!("../../packages/stdlib/crypto/x509.cinch"));
 }
 
 /// All 5 PKIX Name vectors, OID parsing/formatting, UTCTime/GeneralizedTime codecs,

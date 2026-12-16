@@ -15,15 +15,15 @@ use cinch::driver::{target_profile, DriverOptions, Mode, Package};
 use std::path::Path;
 use std::process::Command;
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
-const ENGINE_REACTOR_SPEC: &str = include_str!("../prelude/engine/reactor/spec.cinch");
-const ENGINE_REACTOR_LINUX: &str = include_str!("../prelude/engine/reactor/linux.cinch");
-const ENGINE_MEM_DMA: &str = include_str!("../prelude/engine/mem/dma-pool.cinch");
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const PRIM_ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const PRIM_SYS_IO_LINUX: &str = include_str!("../prelude/prim/sys/io/linux.cinch");
-const DATA_FINITE: &str = include_str!("../prelude/data/finite.cinch");
-const EFFECT_TEST_PROPERTY: &str = include_str!("../prelude/effect/test/property.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
+const ENGINE_REACTOR_SPEC: &str = include_str!("../../packages/stdlib/engine/reactor/spec.cinch");
+const ENGINE_REACTOR_LINUX: &str = include_str!("../../packages/stdlib/engine/reactor/linux.cinch");
+const ENGINE_MEM_DMA: &str = include_str!("../../packages/stdlib/engine/mem/dma-pool.cinch");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const PRIM_SYS_IO_LINUX: &str = include_str!("../../packages/stdlib/prim/sys/io/linux.cinch");
+const DATA_FINITE: &str = include_str!("../../packages/stdlib/data/finite.cinch");
+const EFFECT_TEST_PROPERTY: &str = include_str!("../../packages/stdlib/effect/test/property.cinch");
 
 fn profile_for(triple: &str) -> TargetProfile {
     target_profile(&DriverOptions {
@@ -65,7 +65,7 @@ fn run_leak_checked(tag: &str, files: &[(&str, &str)], expected_code: i32) {
 
 #[test]
 fn engine_reactor_linux_and_spec_registered_in_stdlib_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
         ("Engine.Reactor.Linux", "Engine/Reactor/Linux.cinch"),
         ("Engine.Reactor.Spec", "Engine/Reactor/Spec.cinch"),
@@ -74,11 +74,11 @@ fn engine_reactor_linux_and_spec_registered_in_stdlib_manifest() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, rel_path);
     }
 
-    // Verify direct stdlib resolution through seed/prelude/package.toml (without copying modules).
+    // Verify direct stdlib resolution through packages/stdlib/package.toml (without copying modules).
     let dir = common::project(
         "reactor-linux-stdlib-resolve",
         &[(
@@ -167,7 +167,7 @@ main = if rbuf-invariants rbuf-init then 0 else 1
 
     // 2. Direct CLI `cinch model inspect` with `CINCH_MODEL_FAIL_ON_CAPPED=1` on prelude Spec.
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let spec_path = manifest_dir.join("prelude/engine/reactor/spec.cinch");
+    let spec_path = manifest_dir.join("../packages/stdlib/engine/reactor/spec.cinch");
     let spec_str = spec_path.to_string_lossy().into_owned();
     let cinch_bin = env!("CARGO_BIN_EXE_cinch");
 

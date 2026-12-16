@@ -96,7 +96,7 @@ def capture_cinch_array_report():
         tdir = Path(td)
         for rel in ["Data/Array.cinch", "Data/Array/Packed.cinch", "Data/Tensor.cinch",
                     "Data/Array/Compute.cinch", "Data/Device.cinch"]:
-            src = ROOT / "seed" / "prelude" / rel
+            src = ROOT / "packages" / "stdlib" / rel
             dst = tdir / rel.replace("/", ".")
             shutil.copy2(src, dst)
         shutil.copy2(BENCH_DIR / "workloads.cinch", tdir / "Workloads.cinch")

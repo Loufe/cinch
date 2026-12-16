@@ -1,5 +1,5 @@
 //! Integration tests for `Engine.Mem.DmaPool`:
-//! - Package manifest registration (`seed/prelude/package.toml`).
+//! - Package manifest registration (`packages/stdlib/package.toml`).
 //! - ABI layouts for `DmaPool` (16B POD) and `DmaSlice` (24B POD).
 //! - 4096-byte page alignment (`addr % 4096 == 0`), distinct non-overlapping
 //!   ranges across 4 KiB / 16 KiB / 64 KiB buffer sizes, pool exhaustion and
@@ -24,9 +24,9 @@ use cinch::core::TargetProfile;
 use cinch::driver::{Mode, Package};
 use std::process::Command;
 
-const DMA_POOL: &str = include_str!("../prelude/engine/mem/dma-pool.cinch");
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const DMA_POOL: &str = include_str!("../../packages/stdlib/engine/mem/dma-pool.cinch");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn project_with_dma_pool(tag: &str, main_src: &str) -> std::path::PathBuf {
     common::project(
@@ -65,12 +65,12 @@ fn run_leak_checked(tag: &str, src: &str, expected: i32) {
 
 #[test]
 fn engine_mem_dma_registered_in_stdlib_package_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     let entry = pkg
         .modules
         .iter()
         .find(|m| m.name == "Engine.Mem.DmaPool")
-        .expect("Engine.Mem.DmaPool listed in seed/prelude/package.toml modules");
+        .expect("Engine.Mem.DmaPool listed in packages/stdlib/package.toml modules");
     assert_eq!(entry.path, "Engine/Mem/DmaPool.cinch");
 
     // Also verify direct stdlib resolution via `drive_with_profile` without copying the module.

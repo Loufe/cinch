@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn cinch(cwd: &Path) -> std::process::Command {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"));
     cmd.current_dir(cwd).env("CINCH_BASE", &base).env("CINCH_STDLIB", &base);
     cmd

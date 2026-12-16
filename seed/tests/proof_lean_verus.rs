@@ -382,7 +382,7 @@ fn semicolon_free_layout_by_calc_have_assert() {
 
 #[test]
 fn stdlib_and_crypto_verified_laws() {
-    // When running against live `seed/prelude/` (before `main` bumps
+    // When running against live `packages/stdlib/` (before `main` bumps
     // `library-provider.lock.json`), verify callers can directly invoke the
     // newly exported stdlib proofs and `saturating-sub` return refinement.
     if common::external_frontend::configured().ok().flatten().is_none() {
@@ -418,11 +418,11 @@ fn stdlib_and_crypto_verified_laws() {
     // shipped code on both Rust seed and Stage 3 (renaming the module so Stage 3
     // checks the live working-tree definitions rather than the pinned `base.cpk`).
     let ct_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("prelude/crypto/constant-time.cinch");
+        .join("../packages/stdlib/crypto/constant-time.cinch");
     let ct_src = std::fs::read_to_string(&ct_path)
         .expect("read Crypto/ConstantTime.cinch")
         .replacen("", "", 1);
-    if let Err(e) = check_sources(&ct_src, "seed/prelude/crypto/constant-time.cinch") {
+    if let Err(e) = check_sources(&ct_src, "packages/stdlib/crypto/constant-time.cinch") {
         panic!("Crypto.ConstantTime failed verification:\n{e}");
     }
 

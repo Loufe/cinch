@@ -1,4 +1,4 @@
-//! Resolve transitive non-base stdlib module dependencies from seed/prelude
+//! Resolve transitive non-base stdlib module dependencies from packages/stdlib
 //! (1:1 port of tooling/stdlib_closure.py).
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -7,7 +7,7 @@ use std::path::Path;
 use crate::toml;
 
 pub fn base_package_modules(root: &Path) -> Result<BTreeSet<String>, String> {
-    let manifest_path = root.join("seed/prelude/package.toml");
+    let manifest_path = root.join("packages/stdlib/package.toml");
     let text = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
     let doc = toml::parse(&text).map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
@@ -75,7 +75,7 @@ pub fn resolve_stdlib_closure(
     files: &BTreeMap<String, Vec<u8>>,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let base = base_package_modules(root)?;
-    let prelude = root.join("seed/prelude");
+    let prelude = root.join("packages/stdlib");
     let mut result = files.clone();
     let mut queue: VecDeque<Vec<u8>> = result.values().cloned().collect();
     let mut seen: BTreeSet<String> = result

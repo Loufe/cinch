@@ -707,9 +707,9 @@ fn admit_artifact(
     if !producer_ok {
         return refuse("producer identity is incomplete or inconsistent");
     }
-    let seed_prelude = crate::bootstrap::seed_source_root(&ctx.root).join("prelude");
+    let base_library = crate::bootstrap::base_library_root(&ctx.root);
     if selected.is_none() {
-        let live_pkg_hash = sha256::file_hash(&seed_prelude.join("package.toml"))
+        let live_pkg_hash = sha256::file_hash(&base_library.join("package.toml"))
             .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
         if artifacts["base/package.toml"].as_str() != Some(&live_pkg_hash) {
             return refuse("base package differs from current sources");
@@ -773,7 +773,7 @@ fn admit_artifact(
             return refuse(&format!("unretained base source: {name}"));
         }
         if selected.is_none() {
-            let live_mod_hash = sha256::file_hash(&seed_prelude.join(m_path))
+            let live_mod_hash = sha256::file_hash(&base_library.join(m_path))
                 .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
             if artifacts[&relative].as_str() != Some(&live_mod_hash) {
                 return refuse(&format!("base module differs from current sources: {name}"));
@@ -917,7 +917,7 @@ pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     } else {
         source_snapshot(ctx, &lock)?
     };
-    let prelude_pkg = crate::bootstrap::seed_source_root(&snapshot).join("prelude/package.toml");
+    let prelude_pkg = crate::bootstrap::base_library_root(&snapshot).join("package.toml");
     let entry_bytes = provider_entry_for_roots(&ctx.root, &prelude_pkg, &roots)?;
     let inputs = json::obj([
         ("protocol", Json::Int(3)),
@@ -1043,7 +1043,7 @@ fn build_provider(
     let mut emit_env = BTreeMap::new();
     emit_env.insert(
         "CINCH_BASE".to_string(),
-        seed_root.join("prelude").to_string_lossy().into_owned(),
+        crate::bootstrap::base_library_root(snapshot).to_string_lossy().into_owned(),
     );
     let code = ctx.run_cmd(&emit_cmd, &library, &log, true, Some(&emit_env))?;
     if code != 0 {
@@ -1053,7 +1053,7 @@ fn build_provider(
         ));
     }
 
-    let package = crate::bootstrap::read_toml(&seed_root.join("prelude/package.toml"));
+    let package = crate::bootstrap::read_toml(&crate::bootstrap::base_library_root(snapshot).join("package.toml"));
     let metadata = packed_provider_metadata(&directory.join("library.cpk"), &package)
         .map_err(|e| format!("invalid packed library producer output: {e}"))?;
     let expected_abi = lock.get_i64("runtime_abi");

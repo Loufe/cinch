@@ -41,7 +41,7 @@ Version strings order candidates and express author intent, but **compatibility 
 
 ## 3. Standard library package
 
-The standard library ships as a regular `package.toml` package (`cinch/stdlib` in `seed/prelude/package.toml`, with `prelude.cinch` marked `facade = true`). There is no separate embedded manifest or `embedded` flag; the compiler loads the prelude facade and its transitive `import` closure on demand from `seed/prelude/package.toml` and derives module check order automatically from `import` declarations.
+The standard library ships as a regular `package.toml` package (`cinch/stdlib` in `packages/stdlib/package.toml`, with `prelude.cinch` marked `facade = true`). There is no separate embedded manifest or `embedded` flag; the compiler loads the prelude facade and its transitive `import` closure on demand from `packages/stdlib/package.toml` and derives module check order automatically from `import` declarations.
 
 The target modular split separates:
 1. **Minimal core prelude:** the small set of compiler-known primitive types, classes, and kernel effects required to bootstrap any program (`Data.Core`, `Data.Nat`, `Data.Int`, `Data.Bool`, `Data.String`, `Data.Bytes`, `Effect.Io`, etc.).
@@ -60,4 +60,4 @@ The prototype registry (`registry/server.mjs`, Node 24 with built-in SQLite and 
 ### Remaining package-ecosystem work
 - Production registry infrastructure (OIDC/SSO, object storage, per-namespace signed private indexes, VSA issuance, anti-rollback snapshots).
 - Automated `compat(old, new)` verification during publish and upgrade.
-- Migrating non-core `seed/prelude/` modules into separately versioned official packages.
+- Migrating non-core `packages/stdlib/` modules into separately versioned official packages.

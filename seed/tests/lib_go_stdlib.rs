@@ -90,19 +90,19 @@ const VARINT_CHECKS: &str = r#"  uvarint-is: Bytes -> Nat -> U64 -> Nat -> Bool
 fn run_with_profile(name: &str, checks: Vec<String>, profile: Option<cinch::core::TargetProfile>) {
     let dir = tempfile::tempdir().unwrap();
     for (module, source) in [
-        ("Binary", include_str!("../prelude/text/binary.cinch")),
-        ("Hex", include_str!("../prelude/text/hex.cinch")),
-        ("Base32", include_str!("../prelude/text/base32.cinch")),
-        ("Checksum", include_str!("../prelude/text/checksum.cinch")),
-        ("Adler32", include_str!("../prelude/text/adler32.cinch")),
-        ("Crc64", include_str!("../prelude/text/crc64.cinch")),
-        ("Fnv", include_str!("../prelude/text/fnv.cinch")),
+        ("Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Base32", include_str!("../../packages/stdlib/text/base32.cinch")),
+        ("Checksum", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("Adler32", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("Crc64", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
     ] {
         std::fs::write(dir.path().join(format!("Text.{module}.cinch")), source).unwrap();
     }
     std::fs::write(
         dir.path().join("data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
     let (module, helpers, expected) = match name {
@@ -227,18 +227,18 @@ fn new_library_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
-        ("Text.Base32", include_str!("../prelude/text/base32.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Text.Base32", include_str!("../../packages/stdlib/text/base32.cinch")),
         (
             "Text.Checksum",
-            include_str!("../prelude/text/checksum.cinch"),
+            include_str!("../../packages/stdlib/text/checksum.cinch"),
         ),
-        ("Text.Crc32", include_str!("../prelude/text/crc32.cinch")),
-        ("Effect.Crc32", include_str!("../prelude/effect/crc32.cinch")),
-        ("Text.Fnv", include_str!("../prelude/text/fnv.cinch")),
+        ("Text.Crc32", include_str!("../../packages/stdlib/text/crc32.cinch")),
+        ("Effect.Crc32", include_str!("../../packages/stdlib/effect/crc32.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
     ] {
         let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
         assert!(parsed.doc.is_some(), "{name}: missing module documentation");
@@ -277,14 +277,14 @@ fn new_library_declarations_have_canonical_documentation() {
 #[test]
 fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
     let source = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/text/binary.cinch"),
-        include_str!("../prelude/text/adler32.cinch"),
-        include_str!("../prelude/text/crc64.cinch"),
-        include_str!("../prelude/text/checksum.cinch"),
-        include_str!("../prelude/text/hex.cinch"),
-        include_str!("../prelude/text/base32.cinch"),
-        include_str!("../prelude/text/fnv.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/text/binary.cinch"),
+        include_str!("../../packages/stdlib/text/adler32.cinch"),
+        include_str!("../../packages/stdlib/text/crc64.cinch"),
+        include_str!("../../packages/stdlib/text/checksum.cinch"),
+        include_str!("../../packages/stdlib/text/hex.cinch"),
+        include_str!("../../packages/stdlib/text/base32.cinch"),
+        include_str!("../../packages/stdlib/text/fnv.cinch"),
         r#"-- | Root public checksum, hex, base32 and FNV workers in portable foreign objects.
 import data/bool
 import data/bytes

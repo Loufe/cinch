@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const QUIC: &str = include_str!("../../prelude/net/quic/varint.cinch");
-const WS: &str = include_str!("../../prelude/net/http/web-socket/frame.cinch");
-const MASK: &str = include_str!("../../prelude/engine/simd/mask.cinch");
+const QUIC: &str = include_str!("../../../packages/stdlib/net/quic/varint.cinch");
+const WS: &str = include_str!("../../../packages/stdlib/net/http/web-socket/frame.cinch");
+const MASK: &str = include_str!("../../../packages/stdlib/engine/simd/mask.cinch");
 
 fn source_module(source: &str) -> &str {
     source.lines().find_map(|line| {
@@ -15,7 +15,7 @@ fn source_module(source: &str) -> &str {
 }
 
 fn source_path(source: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prelude")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib")
         .join(format!("{}.cinch", source_module(source).replace('.', "/")))
 }
 

@@ -1,5 +1,5 @@
 //! The base package manifest: the module list lives in
-//! `seed/prelude/package.toml`, not in the driver's code
+//! `packages/stdlib/package.toml`, not in the driver's code
 //! (design/base-library.md, "Packages and the manifest"), and check order
 //! is derived from module imports. These tests pin the manifest against
 //! the loaded source table, so drift is caught rather than trusted, and
@@ -494,7 +494,7 @@ fn stdlib_manifest_covers_every_module_under_prelude() {
     let declared: BTreeSet<String> = pkg.modules.iter().map(|m| m.path.clone()).collect();
     assert_eq!(
         declared, on_disk,
-        "every .cinch file in seed/prelude must be declared in seed/prelude/package.toml"
+        "every .cinch file in packages/stdlib must be declared in packages/stdlib/package.toml"
     );
     let names: BTreeSet<&str> = pkg.modules.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(names.len(), pkg.modules.len(), "module names must be unique");

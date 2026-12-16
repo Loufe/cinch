@@ -371,7 +371,7 @@ fn verify_codegen_proves_real_networking_prelude_modules() {
                         command.arg("--interfaces").arg(&frontend.interfaces);
                         command.arg("verify-codegen");
                         command.arg(PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("prelude").join(module.replace('.', "/")).with_extension("cinch"));
+                            .join("../packages/stdlib").join(module.replace('.', "/")).with_extension("cinch"));
                         command
                     }
                     None => {
@@ -948,11 +948,11 @@ fn implementation_declaration(source: &str, name: &str) -> String {
 
 #[test]
 fn live_crypto_and_wire_proof_declarations_reject_implementation_mutations() {
-    let tls = include_str!("../prelude/net/tls/fast.cinch");
-    let poly = include_str!("../prelude/crypto/chacha20-poly1305.cinch");
-    let quic = include_str!("../prelude/net/quic/varint.cinch");
-    let ws = include_str!("../prelude/net/http/web-socket/frame.cinch");
-    let hkdf = include_str!("../prelude/crypto/tls.cinch");
+    let tls = include_str!("../../packages/stdlib/net/tls/fast.cinch");
+    let poly = include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch");
+    let quic = include_str!("../../packages/stdlib/net/quic/varint.cinch");
+    let ws = include_str!("../../packages/stdlib/net/http/web-socket/frame.cinch");
+    let hkdf = include_str!("../../packages/stdlib/crypto/tls.cinch");
     let cases: &[(&str, &str, &[&str], &str, &str)] = &[
         ("nonce", tls, &["tls-fast-nonce-xor-seq", "tls-fast-nonce-injective"],
             "bit-xor-u64 iv-hi (swap-bytes-u64 seq)", "bit-xor-u64 iv-hi 0"),
