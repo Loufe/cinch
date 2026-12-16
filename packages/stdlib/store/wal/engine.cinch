@@ -259,21 +259,21 @@ bytes-to-dma dst-addr max-len src = do
 data WalDiskOps (r: Region) = {
   -- | Positioned 4 KiB-aligned write from DMA address `addr` (`len` bytes) at `offset`.
   -- Returns bytes written (`>= 0`) or negated error code (`< 0`).
-  wal-disk-pwrite-dma: Fd -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] I32,
+  wal-disk-pwrite-dma: Fd -> I64 -> U32 -> U64 -> [IO, MVar, Mut r] I32,
   -- | Positioned 4 KiB-aligned read into DMA address `addr` (`len` bytes) at `offset`.
   -- Returns bytes read (`>= 0`) or negated error code (`< 0`).
-  wal-disk-pread-dma: Fd -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] I32,
+  wal-disk-pread-dma: Fd -> I64 -> U32 -> U64 -> [IO, MVar, Mut r] I32,
   -- | Flush volatile writes to durable media (`fsync` / `fdatasync`).
-  wal-disk-fsync: Fd -> [IO, IO r, MVar, Mut r] IoError,
+  wal-disk-fsync: Fd -> [IO, MVar, Mut r] IoError,
   -- | Open/allocate a fresh WAL segment descriptor for `next-segment-id`.
   -- Returns a non-negative raw descriptor (`>= 0`) or a negated error code (`< 0`).
-  wal-disk-rotate: U64 -> [IO, IO r, MVar, Mut r] I32,
+  wal-disk-rotate: U64 -> [IO, MVar, Mut r] I32,
 
 }
 -- | Construct a `WalDiskOps` backed by live macOS `F_NOCACHE` direct disk
 -- syscalls (`Engine.Reactor.Darwin`: `darwin-pwrite-dma`, `darwin-pread-dma`,
 -- `darwin-fsync-fd`) with caller-supplied segment opener `open-seg`.
-wal-darwin-disk-ops: forall (r: Region). (U64 -> [IO, IO r, MVar, Mut r] I32) -> WalDiskOps r
+wal-darwin-disk-ops: forall (r: Region). (U64 -> [IO, MVar, Mut r] I32) -> WalDiskOps r
 wal-darwin-disk-ops open-seg = WalDiskOps {
   wal-disk-pwrite-dma = (\fd addr len off -> darwin-pwrite-dma fd addr len off),
   wal-disk-pread-dma = (\fd addr len off -> darwin-pread-dma fd addr len off),
@@ -311,7 +311,7 @@ wal-sim-disk-ops w sec-size sec-count = WalDiskOps {
 
 -- | Submit one synchronous direct disk SQE through `ReactorOps r`, flush,
 -- wait for completion, and return the resulting `Completion.cqe-res`.
-reactor-exec-disk-sqe: forall (r: Region). ReactorOps r -> IoSqe -> [IO r, Mut r] I32
+reactor-exec-disk-sqe: forall (r: Region). ReactorOps r -> IoSqe -> [IO, Mut r] I32
 reactor-exec-disk-sqe rx sqe = do
   err <- rx.reactor-submit sqe
   if not (io-error-is-ok err) then
@@ -326,7 +326,7 @@ reactor-exec-disk-sqe rx sqe = do
 -- and `OpFsync` through an `Engine.Types.ReactorOps r` capability dictionary
 -- (works uniformly across `sim-reactor-ops`, `darwin-reactor-ops`, and
 -- Linux `io_uring`).
-wal-reactor-disk-ops: forall (r: Region). ReactorOps r -> (U64 -> [IO, IO r, MVar, Mut r] I32) -> WalDiskOps r
+wal-reactor-disk-ops: forall (r: Region). ReactorOps r -> (U64 -> [IO, MVar, Mut r] I32) -> WalDiskOps r
 wal-reactor-disk-ops rx open-seg = WalDiskOps {
   wal-disk-pwrite-dma = (\fd addr len off ->
     let tok = io-token-pack op-code-write-direct 1 1 in
@@ -539,7 +539,7 @@ wal-epoch eng = raw-load-u32 (wrapping-add-i64 eng.wal-hdr-addr wh-off-epoch)
 -- =========================================================================
 
 -- | Write and `fsync` a 4096-byte Segment Header at byte offset `0` of `fd`.
-write-and-sync-segment-header: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] IoError
+write-and-sync-segment-header: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U32 -> U32 -> [IO, MVar, Mut r] IoError
 write-and-sync-segment-header ops eng fd seg-id first-lsn init-crc epoch = do
   wal-write-segment-header-raw eng.wal-read-ptr seg-id first-lsn init-crc epoch
   nw <- ops.wal-disk-pwrite-dma fd eng.wal-read-ptr wal-sector-size 0
@@ -549,7 +549,7 @@ write-and-sync-segment-header ops eng fd seg-id first-lsn init-crc epoch = do
 -- | Format and `fsync` the 4096-byte Segment Header on the engine's initial
 -- segment (`offset 0`), preparing it for 4 KiB-aligned group-commit appends
 -- starting at byte offset `4096`.
-wal-init-segment: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, IO r, MVar, Mut r] IoError
+wal-init-segment: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, MVar, Mut r] IoError
 wal-init-segment ops eng = do
   let hdr = eng.wal-hdr-addr
   fd <- wal-active-fd eng
@@ -632,7 +632,7 @@ wal-append eng payload = do
 -- | Rotate to a fresh segment when the next 4 KiB-aligned group-commit batch
 -- would exceed `segment-size`. Writes and `fsync`s the new segment's 4096-byte
 -- header chaining from `(durable-lsn + 1, durable-chain-crc)`.
-rotate-segment-if-needed: forall (r: Region). WalDiskOps r -> WalEngine -> U32 -> [IO, IO r, MVar, Mut r] IoError
+rotate-segment-if-needed: forall (r: Region). WalDiskOps r -> WalEngine -> U32 -> [IO, MVar, Mut r] IoError
 rotate-segment-if-needed ops eng aligned-len = do
   let hdr = eng.wal-hdr-addr
   cur-off <- raw-load-u64 (wrapping-add-i64 hdr wh-off-write-off)
@@ -665,7 +665,7 @@ rotate-segment-if-needed ops eng aligned-len = do
 --
 -- Advances `durable-lsn`, `durable-chain-crc`, and `write-offset` ONLY AFTER
 -- both the aligned write AND `fsync` succeed. Returns `Ok durable-lsn`.
-wal-group-commit: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, IO r, MVar, Mut r] Result IoError U64
+wal-group-commit: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, MVar, Mut r] Result IoError U64
 wal-group-commit ops eng = do
   let hdr = eng.wal-hdr-addr
   used <- raw-load-u32 (wrapping-add-i64 hdr wh-off-batch-used)
@@ -708,7 +708,7 @@ wal-group-commit ops eng = do
 -- simulating an abrupt crash between `pwrite` and `fsync` so `wal-recover`
 -- can be verified against both clean cache drops and half-written torn tail
 -- sectors. Returns the aligned byte count written (`0` if batch empty or error).
-wal-flush-unfsynced: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, IO r, MVar, Mut r] U32
+wal-flush-unfsynced: forall (r: Region). WalDiskOps r -> WalEngine -> [IO, MVar, Mut r] U32
 wal-flush-unfsynced ops eng = do
   let hdr = eng.wal-hdr-addr
   used <- raw-load-u32 (wrapping-add-i64 hdr wh-off-batch-used)
@@ -733,7 +733,7 @@ wal-flush-unfsynced ops eng = do
 -- | Replay all validated records in `[0 .. valid-bytes)` of a block buffer
 -- through the caller callback `on-rec hdr payload-addr`.
 #[diverges]
-replay-validated-block: forall (r: Region). I64 -> U32 -> U32 -> (WalRecordHeader -> I64 -> [IO, IO r, MVar, Mut r] Unit) -> [IO, IO r, MVar, Mut r] Unit
+replay-validated-block: forall (r: Region). I64 -> U32 -> U32 -> (WalRecordHeader -> I64 -> [IO, MVar, Mut r] Unit) -> [IO, MVar, Mut r] Unit
 replay-validated-block block-addr off valid-bytes on-rec =
   if ge-u32 off valid-bytes then ()
   else do
@@ -746,7 +746,7 @@ replay-validated-block block-addr off valid-bytes on-rec =
 
 -- | Block-by-block recovery loop starting at 4 KiB-aligned `pos`.
 #[diverges]
-recover-blocks-loop: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U64 -> U32 -> U64 -> U64 -> (WalRecordHeader -> I64 -> [IO, IO r, MVar, Mut r] Unit) -> [IO, IO r, MVar, Mut r] WalRecoveryReport
+recover-blocks-loop: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U64 -> U32 -> U64 -> U64 -> (WalRecordHeader -> I64 -> [IO, MVar, Mut r] Unit) -> [IO, MVar, Mut r] WalRecoveryReport
 recover-blocks-loop ops eng fd pos seg-sz expected-lsn prev-crc rec-count valid-bytes on-rec =
   if gt-u64 (saturating-add-u64 pos wal-sector-size-u64) seg-sz then
     WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc wal-status-eof
@@ -812,7 +812,7 @@ recover-blocks-loop ops eng fd pos seg-sz expected-lsn prev-crc rec-count valid-
 -- inside fully validated blocks, cleanly stopping at the first torn or
 -- corrupted tail block, and restoring `eng`'s `durable-lsn`, `chain-crc`,
 -- `write-offset`, and active `fd` so new appends can resume immediately.
-wal-recover-with: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> (WalRecordHeader -> I64 -> [IO, IO r, MVar, Mut r] Unit) -> [IO, IO r, MVar, Mut r] Result IoError WalRecoveryReport
+wal-recover-with: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> (WalRecordHeader -> I64 -> [IO, MVar, Mut r] Unit) -> [IO, MVar, Mut r] Result IoError WalRecoveryReport
 wal-recover-with ops eng fd on-rec = do
   let rbuf = eng.wal-read-ptr
   nr <- ops.wal-disk-pread-dma fd rbuf wal-sector-size 0
@@ -840,6 +840,6 @@ wal-recover-with ops eng fd on-rec = do
 
 -- | Recover a WAL segment from `fd` without per-record callback, restoring
 -- `eng`'s exact durable prefix (`durable-lsn`, `chain-crc`, `write-offset`).
-wal-recover: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> [IO, IO r, MVar, Mut r] Result IoError WalRecoveryReport
+wal-recover: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> [IO, MVar, Mut r] Result IoError WalRecoveryReport
 wal-recover ops eng fd =
   wal-recover-with ops eng fd (\_hdr _addr -> ())

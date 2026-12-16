@@ -20,37 +20,37 @@ export quoted-printable-reader-source, quoted-printable-reader-as-stream
 export QuotedPrintableReadStatus, QuotedPrintableReady, QuotedPrintableEof, QuotedPrintableReadFailure
 
 -- | An explicitly advanced encoder and its borrowed output sink.
-data QuotedPrintableWriter r
+data QuotedPrintableWriter
   -- | Private active continuation. Pending input never aliases caller buffers.
-  | ActiveWriter: QuotedPrintableEncoder -> ByteWriter r -> QuotedPrintableWriter r
+  | ActiveWriter: QuotedPrintableEncoder -> ByteWriter -> QuotedPrintableWriter
   -- | Private sticky failure retaining its last policy and advanced sink.
-  | FailedWriter: QuotedPrintableMode -> StreamError -> ByteWriter r -> QuotedPrintableWriter r
+  | FailedWriter: QuotedPrintableMode -> StreamError -> ByteWriter -> QuotedPrintableWriter
 
 -- | Begin writing with an explicit text or binary newline policy.
-quoted-printable-writer: forall r. QuotedPrintableMode -> ByteWriter r -> QuotedPrintableWriter r
+quoted-printable-writer: QuotedPrintableMode -> ByteWriter -> QuotedPrintableWriter
 quoted-printable-writer mode sink = ActiveWriter (quoted-printable-encoder mode) sink
 
 -- | Change the mode for subsequent input without flushing the retained line.
-quoted-printable-writer-mode: forall r. QuotedPrintableMode -> QuotedPrintableWriter r -> QuotedPrintableWriter r
+quoted-printable-writer-mode: QuotedPrintableMode -> QuotedPrintableWriter -> QuotedPrintableWriter
 quoted-printable-writer-mode mode writer = case writer of
   ActiveWriter state sink -> ActiveWriter (quoted-printable-encoder-mode mode state) sink
   FailedWriter old error sink -> FailedWriter mode error sink
 
 -- | Observe the advanced borrowed sink, including after a failed write.
-quoted-printable-writer-sink: forall r. QuotedPrintableWriter r -> ByteWriter r
+quoted-printable-writer-sink: QuotedPrintableWriter -> ByteWriter
 quoted-printable-writer-sink writer = case writer of
   ActiveWriter state sink -> sink
   FailedWriter mode error sink -> sink
 
 -- | Observe the current policy, including after failure or a later policy update.
-quoted-printable-writer-policy: forall r. QuotedPrintableWriter r -> QuotedPrintableMode
+quoted-printable-writer-policy: QuotedPrintableWriter -> QuotedPrintableMode
 quoted-printable-writer-policy writer = case writer of
   ActiveWriter state sink -> quoted-printable-encoder-policy state
   FailedWriter mode error sink -> mode
 
 -- | Write complete line events in order. A failure retains the input checkpoint
 -- associated with that flush, separately from the sink's accepted output prefix.
-write-events: forall r. List (Nat, Bytes) -> ByteWriter r -> [IO r] (Result (Nat, StreamError) Unit, ByteWriter r)
+write-events: List (Nat, Bytes) -> ByteWriter -> [IO] (Result (Nat, StreamError) Unit, ByteWriter)
 write-events events sink = case events of
   Nil -> (Ok (), sink)
   Cons event rest -> case event of
@@ -63,7 +63,7 @@ write-events events sink = case events of
 -- prefix. Printable batches count only after their entire batch succeeds.
 -- Short underlying writes are retried; failures are sticky and never replayed.
 -- An empty input succeeds with zero and leaves even a failed handle untouched.
-quoted-printable-write: forall r. QuotedPrintableWriter r -> Bytes -> [IO r] (Result (Nat, StreamError) Nat, QuotedPrintableWriter r)
+quoted-printable-write: QuotedPrintableWriter -> Bytes -> [IO] (Result (Nat, StreamError) Nat, QuotedPrintableWriter)
 quoted-printable-write writer input =
   if bytes-len input == 0 then (Ok 0, writer)
   else case writer of
@@ -77,7 +77,7 @@ quoted-printable-write writer input =
 -- | Quote the final trailing whitespace, flush retained bytes and return the
 -- advanced sink on either outcome. The borrowed sink is never closed. Use the
 -- returned sink for later unencoded data; the encoder handle is now complete.
-quoted-printable-finish: forall r. QuotedPrintableWriter r -> [IO r] (Result StreamError Unit, ByteWriter r)
+quoted-printable-finish: QuotedPrintableWriter -> [IO] (Result StreamError Unit, ByteWriter)
 quoted-printable-finish writer = case writer of
   FailedWriter mode error sink -> (Err error, sink)
   ActiveWriter state sink -> case write-events (quoted-printable-encoder-finish-events state) sink of
@@ -96,16 +96,16 @@ data QuotedPrintableReadStatus
 
 -- | Explicit decoder continuation owning its line state and decoded surplus.
 -- Always continue with the returned handle; descriptor sources share their OS cursor.
-data QuotedPrintableReader r
+data QuotedPrintableReader
   -- | Private advanced source, codec, fresh surplus, cursor and delayed terminal status.
-  | ReaderState: ByteReader r -> QuotedPrintableDecoder -> Bytes -> Nat -> QuotedPrintableReadStatus -> QuotedPrintableReader r
+  | ReaderState: ByteReader -> QuotedPrintableDecoder -> Bytes -> Nat -> QuotedPrintableReadStatus -> QuotedPrintableReader
 
 -- | Begin decoding an independently owned continuation over a borrowed source.
-quoted-printable-reader: forall r. ByteReader r -> QuotedPrintableReader r
+quoted-printable-reader: ByteReader -> QuotedPrintableReader
 quoted-printable-reader source = ReaderState source quoted-printable-decoder (bytes-new 0) 0 QuotedPrintableReady
 
 -- | Observe the source after its exact buffered read-ahead, even after failure.
-quoted-printable-reader-source: forall r. QuotedPrintableReader r -> ByteReader r
+quoted-printable-reader-source: QuotedPrintableReader -> ByteReader
 quoted-printable-reader-source reader = case reader of
   ReaderState source codec pending cursor terminal -> source
 
@@ -162,7 +162,7 @@ output-pieces reversed =
 
 -- | Read up to the request while preserving a simultaneous partial prefix and
 -- terminal status. EOF and failures remain sticky; zero reads are always inert.
-quoted-printable-read: forall r. QuotedPrintableReader r -> Nat -> [IO r] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader r)
+quoted-printable-read: QuotedPrintableReader -> Nat -> [IO] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader)
 quoted-printable-read reader count =
   if count == 0 then ((bytes-new 0, QuotedPrintableReady), reader)
   else read-more reader count Nil
@@ -174,7 +174,7 @@ take-count remaining available = if remaining < available then remaining else av
 -- | Drain surplus, then fetch at most the physical-line capacity. Exact fills
 -- return Ready; a delayed EOF/error is surfaced only when more bytes are requested.
 #[diverges]
-read-more: forall r. QuotedPrintableReader r -> Nat -> List Bytes -> [IO r] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader r)
+read-more: QuotedPrintableReader -> Nat -> List Bytes -> [IO] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader)
 read-more reader remaining pieces =
   if remaining == 0 then ((output-pieces pieces, QuotedPrintableReady), reader)
   else case reader of
@@ -191,7 +191,7 @@ read-more reader remaining pieces =
 
 -- | Fetch only unused decoder capacity, preserving source read-ahead boundaries.
 -- On source failure, finalize the partial physical line as interrupted rather than EOF.
-fetch-more: forall r. ByteReader r -> QuotedPrintableDecoder -> Nat -> List Bytes -> [IO r] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader r)
+fetch-more: ByteReader -> QuotedPrintableDecoder -> Nat -> List Bytes -> [IO] ((Bytes, QuotedPrintableReadStatus), QuotedPrintableReader)
 fetch-more source codec remaining pieces =
   let capacity = quoted-printable-decoder-capacity codec in
   if capacity == 0 then
@@ -218,7 +218,7 @@ fetch-more source codec remaining pieces =
 -- partial prefix is returned first; its error is retained for the next read.
 -- Neither returned chunks nor later calls can mutate codec continuation state.
 #[diverges]
-quoted-printable-reader-as-stream: forall r. QuotedPrintableReader r -> ByteReader r
+quoted-printable-reader-as-stream: QuotedPrintableReader -> ByteReader
 quoted-printable-reader-as-stream reader = stream-reader (\count -> case quoted-printable-read reader (u64-to-nat-exact count) of
   (pair, next) -> case pair of
     (out, status) -> case status of

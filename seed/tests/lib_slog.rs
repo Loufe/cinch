@@ -41,7 +41,7 @@ import effect/stream
 import text/log/slog
 
 -- | Extract written UTF-8 text from a buffered `ByteWriter`.
-written-text: forall r. ByteWriter r -> String
+written-text: ByteWriter -> String
 written-text w = case writer-bytes w of
   Some bs -> (case string-from-bytes bs of Some s -> s; None -> "")
   None -> ""

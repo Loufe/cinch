@@ -554,11 +554,11 @@ stream-case encoding raw = case base32-write (base32-writer encoding writer-buff
   other -> False
 
 -- | Accept one short output prefix, then preserve an inspectable memory sink for retries.
-short-first: forall r. ByteWriter r
+short-first: ByteWriter
 short-first = stream-writer (\bytes -> stream-write writer-buffer (part bytes 0 (if bytes-len bytes < 3 then bytes-len bytes else 3)))
 
 -- | Return a sentinel failure with a memory sink advanced by an independently visible marker.
-failing-writer: forall r. ByteWriter r
+failing-writer: ByteWriter
 failing-writer = stream-writer (\bytes -> case stream-write writer-buffer (string-to-bytes "!") of
   (result, next) -> (Err (StreamEncodingError "sink" 9 "sentinel"), next))
 
@@ -580,13 +580,13 @@ writer-cases =
       other -> False)
 
 -- | Emit one successful chunk, counting source reads before a terminal independently tagged failure.
-counted-source: forall r. Bytes -> Bytes -> ByteReader r
+counted-source: Bytes -> Bytes -> ByteReader
 counted-source counter chunk = stream-reader (\n ->
   let counted = if 0 < bytes-len counter then let old = bytes-get counter 0 in bytes-set counter 0 (if old < 255 then old + 1 else old) else () in
   (Ok chunk, counted-failure counter))
 
 -- | Fail with a preserved advanced source after incrementing the observable source-read count.
-counted-failure: forall r. Bytes -> ByteReader r
+counted-failure: Bytes -> ByteReader
 counted-failure counter = stream-reader (\n ->
   let counted = if 0 < bytes-len counter then let old = bytes-get counter 0 in bytes-set counter 0 (if old < 255 then old + 1 else old) else () in
   (Err (StreamEncodingError "source" 17 "sentinel"), reader-from-bytes (bytes-new 0)))
@@ -631,7 +631,7 @@ stream-cases = let raw = string-to-bytes "foobarbazquux" in
     && writer-cases () && delayed-error () && truncated-stream () && stream-output-isolation ()
 
 -- | Compare every one-byte result directly, avoiding a quadratic concatenation in the test itself.
-check-small: forall r. ByteReader r -> Bytes -> Nat -> [IO r] Bool
+check-small: forall r. ByteReader -> Bytes -> Nat -> [IO r] Bool
 check-small source expected i = case stream-read source 1 of
   (Err error, next) -> False
   (Ok out, next) -> if bytes-len out == 0 then i == bytes-len expected

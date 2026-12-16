@@ -47,40 +47,40 @@ gob-stream-error-message err = case err of
   GobStreamFormatFailure cause -> gob-error-message cause
 
 -- | Immutable streaming gob encoder pairing a ByteWriter with persistent type-ID state.
-data GobEncoder r
+data GobEncoder
   -- | Private representation storing the advanced writer and encoder type-ID table.
-  | GobEncoderHandle: ByteWriter r -> GobEncoderState -> GobEncoder r
+  | GobEncoderHandle: ByteWriter -> GobEncoderState -> GobEncoder
 
 -- | Immutable streaming gob decoder pairing a ByteReader with persistent wire-type state.
-data GobDecoder r
+data GobDecoder
   -- | Private representation storing the advanced reader and received wire-type table.
-  | GobDecoderHandle: ByteReader r -> GobDecoderState -> GobDecoder r
+  | GobDecoderHandle: ByteReader -> GobDecoderState -> GobDecoder
 
 -- | Create a new streaming gob encoder over the given ByteWriter.
-gob-stream-encoder: forall (r: Region). ByteWriter r -> GobEncoder r
+gob-stream-encoder: ByteWriter -> GobEncoder
 gob-stream-encoder sink = GobEncoderHandle sink gob-encoder-new
 
 -- | Extract the underlying advanced ByteWriter from a streaming gob encoder.
-gob-stream-encoder-sink: forall (r: Region). GobEncoder r -> ByteWriter r
+gob-stream-encoder-sink: GobEncoder -> ByteWriter
 gob-stream-encoder-sink enc = case enc of
   GobEncoderHandle sink _ -> sink
 
 -- | Extract the persistent GobEncoderState from a streaming gob encoder.
-gob-stream-encoder-state: forall (r: Region). GobEncoder r -> GobEncoderState
+gob-stream-encoder-state: GobEncoder -> GobEncoderState
 gob-stream-encoder-state enc = case enc of
   GobEncoderHandle _ state -> state
 
 -- | Create a new streaming gob decoder over the given ByteReader.
-gob-stream-decoder: forall (r: Region). ByteReader r -> GobDecoder r
+gob-stream-decoder: ByteReader -> GobDecoder
 gob-stream-decoder source = GobDecoderHandle source gob-decoder-new
 
 -- | Extract the underlying advanced ByteReader from a streaming gob decoder.
-gob-stream-decoder-source: forall (r: Region). GobDecoder r -> ByteReader r
+gob-stream-decoder-source: GobDecoder -> ByteReader
 gob-stream-decoder-source dec = case dec of
   GobDecoderHandle source _ -> source
 
 -- | Extract the persistent GobDecoderState from a streaming gob decoder.
-gob-stream-decoder-state: forall (r: Region). GobDecoder r -> GobDecoderState
+gob-stream-decoder-state: GobDecoder -> GobDecoderState
 gob-stream-decoder-state dec = case dec of
   GobDecoderHandle _ state -> state
 
@@ -118,7 +118,7 @@ u64-to-nat-exact w = case checked-u64-to-i64 w of
 
 -- | Write the entire byte buffer to sink, handling partial writes and preserving progress.
 #[diverges]
-write-all-bytes: forall r. ByteWriter r -> Bytes -> Nat -> [IO r] (Result GobStreamError Nat, ByteWriter r)
+write-all-bytes: ByteWriter -> Bytes -> Nat -> [IO] (Result GobStreamError Nat, ByteWriter)
 write-all-bytes sink payload offset =
   if offset >= bytes-len payload then (Ok offset, sink)
   else
@@ -135,7 +135,7 @@ write-all-bytes sink payload offset =
 
 -- | Encode one typed value onto the stream, reusing previously transmitted type IDs.
 -- Type-mismatch errors fail before touching the sink or advancing encoder state.
-gob-stream-encode: forall r. GobEncoder r -> GobType -> GobValue -> [IO r] (Result GobStreamError Nat, GobEncoder r)
+gob-stream-encode: GobEncoder -> GobType -> GobValue -> [IO] (Result GobStreamError Nat, GobEncoder)
 gob-stream-encode enc ty val = case enc of
   GobEncoderHandle sink state -> case gob-encoder-encode state ty val of
     Err ge -> (Err (GobStreamFormatFailure ge), enc)
@@ -145,7 +145,7 @@ gob-stream-encode enc ty val = case enc of
         (Ok written, advanced) -> (Ok written, GobEncoderHandle advanced next-state)
 
 -- | Encode a list of (GobType, GobValue) pairs in order, accumulating total bytes written.
-encode-all-loop: forall r. GobEncoder r -> List (GobType, GobValue) -> Nat -> [IO r] (Result GobStreamError Nat, GobEncoder r)
+encode-all-loop: GobEncoder -> List (GobType, GobValue) -> Nat -> [IO] (Result GobStreamError Nat, GobEncoder)
 encode-all-loop enc items total = case items of
   Nil -> (Ok total, enc)
   Cons pair rest -> case pair of
@@ -154,12 +154,12 @@ encode-all-loop enc items total = case items of
       (Ok written, next-enc) -> encode-all-loop next-enc rest (total + written)
 
 -- | Encode every (GobType, GobValue) pair onto the stream, reusing transmitted type IDs.
-gob-stream-encode-all: forall r. GobEncoder r -> List (GobType, GobValue) -> [IO r] (Result GobStreamError Nat, GobEncoder r)
+gob-stream-encode-all: GobEncoder -> List (GobType, GobValue) -> [IO] (Result GobStreamError Nat, GobEncoder)
 gob-stream-encode-all enc items = encode-all-loop enc items 0
 
 -- | Read exactly required bytes into frame starting at offset got.
 #[diverges]
-read-exact-frame: forall r. ByteReader r -> Bytes -> Nat -> Nat -> [IO r] (Result GobStreamError Bytes, ByteReader r)
+read-exact-frame: ByteReader -> Bytes -> Nat -> Nat -> [IO] (Result GobStreamError Bytes, ByteReader)
 read-exact-frame source frame required got =
   if got >= required then (Ok frame, source)
   else
@@ -185,7 +185,7 @@ assemble-be-u64 buf idx count acc =
   else acc
 
 -- | Read one gob unsigned message length prefix without overreading past the header.
-read-message-length: forall r. ByteReader r -> Bool -> [IO r] (Result GobStreamError Nat, ByteReader r)
+read-message-length: ByteReader -> Bool -> [IO] (Result GobStreamError Nat, ByteReader)
 read-message-length source saw-type =
   case stream-read source 1 of
     (Err se, advanced) -> (Err (GobStreamInputFailure 0 se), advanced)
@@ -219,7 +219,7 @@ read-message-length source saw-type =
 
 -- | Consume zero or more type-definition frames followed by one value frame from the stream.
 #[diverges]
-decode-next-value: forall r. ByteReader r -> GobDecoderState -> Bool -> [IO r] (Result GobStreamError (GobType, GobValue), GobDecoder r)
+decode-next-value: ByteReader -> GobDecoderState -> Bool -> [IO] (Result GobStreamError (GobType, GobValue), GobDecoder)
 decode-next-value source state saw-type =
   case read-message-length source saw-type of
     (Err err, advanced) -> (Err err, GobDecoderHandle advanced state)
@@ -235,13 +235,13 @@ decode-next-value source state saw-type =
 
 -- | Decode the next value from the gob stream, updating persistent wire-type state.
 -- Returns GobStreamEndOfInput at clean EOF before the next message.
-gob-stream-decode: forall r. GobDecoder r -> [IO r] (Result GobStreamError (GobType, GobValue), GobDecoder r)
+gob-stream-decode: GobDecoder -> [IO] (Result GobStreamError (GobType, GobValue), GobDecoder)
 gob-stream-decode dec = case dec of
   GobDecoderHandle source state -> decode-next-value source state False
 
 -- | Decode values repeatedly until GobStreamEndOfInput, collecting results in stream order.
 #[diverges]
-decode-all-loop: forall r. GobDecoder r -> List (GobType, GobValue) -> [IO r] (Result GobStreamError (List (GobType, GobValue)), GobDecoder r)
+decode-all-loop: GobDecoder -> List (GobType, GobValue) -> [IO] (Result GobStreamError (List (GobType, GobValue)), GobDecoder)
 decode-all-loop dec acc = case gob-stream-decode dec of
   (Err err, next-dec) -> case err of
     GobStreamEndOfInput -> (Ok (reverse acc), next-dec)
@@ -249,5 +249,5 @@ decode-all-loop dec acc = case gob-stream-decode dec of
   (Ok tv, next-dec) -> decode-all-loop next-dec (Cons tv acc)
 
 -- | Decode all remaining values from the gob stream until clean EOF.
-gob-stream-decode-all: forall r. GobDecoder r -> [IO r] (Result GobStreamError (List (GobType, GobValue)), GobDecoder r)
+gob-stream-decode-all: GobDecoder -> [IO] (Result GobStreamError (List (GobType, GobValue)), GobDecoder)
 gob-stream-decode-all dec = decode-all-loop dec Nil

@@ -470,7 +470,7 @@ linux-reactor-from-raw-rings fd sq-ptr sq-h-off sq-t-off sq-cnt sq-arr-off sqes 
   LinuxReactor fd sq-ptr sq-h-off sq-t-off sq-m sq-cnt sq-arr-off sqes cq-ptr cq-h-off cq-t-off cq-m cq-cnt cqes-o 0 0 0 st-ptr
 
 -- Internal helper: attempt `io_uring_setup` with progressive flag fallback on `-EINVAL`.
-try-io-uring-setup: forall r. U32 -> I64 -> [IO r, MVar] I64
+try-io-uring-setup: U32 -> I64 -> [IO, MVar] I64
 try-io-uring-setup entries params-addr = do
   _ <- zero-u64-words params-addr 15
   let preferred = wrapping-i64-to-u32 (bit-or-i64 (bit-or-i64 ioring-setup-single-issuer ioring-setup-defer-taskrun) ioring-setup-coop-taskrun)
@@ -495,7 +495,7 @@ try-io-uring-setup entries params-addr = do
 -- IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_COOP_TASKRUN` with clean `-EINVAL`
 -- fallback, maps SQ/CQ/SQE rings via `sys-mmap`, and initializes the SQ
 -- indirection array.
-linux-reactor-new: forall r. U32 -> [IO r, IO, MVar] Result IoError LinuxReactor
+linux-reactor-new: U32 -> [IO, MVar] Result IoError LinuxReactor
 linux-reactor-new entries =
   case eq-u32 entries 0 of
     True -> Err IoOther
@@ -569,7 +569,7 @@ linux-reactor-new entries =
                           Ok (LinuxReactor ring-fd sq-ptr sq-head-off sq-tail-off sq-mask sq-entries sq-arr-off sqes-ptr cq-ptr cq-head-off cq-tail-off cq-mask cq-entries cqes-off sq-ring-sz cq-ring-sz sqes-sz state-ptr)
 
 -- | Unmap SQ/CQ/SQE rings, close `ring-fd`, and free the internal state slab.
-linux-reactor-destroy: forall r. LinuxReactor -> [IO r, IO, MVar] Unit
+linux-reactor-destroy: LinuxReactor -> [IO, MVar] Unit
 linux-reactor-destroy rx =
   case eq-i64 rx.state-ptr 0 of
     True -> ()
@@ -593,7 +593,7 @@ linux-reactor-destroy rx =
 
 -- | Register a fixed file descriptor table (`fds-ptr` pointing to `nr-fds`
 -- `I32` descriptors) with the `io_uring` instance (`IORING_REGISTER_FILES`).
-linux-reactor-register-files: forall r. LinuxReactor -> I64 -> U32 -> [IO r] IoError
+linux-reactor-register-files: LinuxReactor -> I64 -> U32 -> [IO] IoError
 linux-reactor-register-files rx fds-ptr nr-fds =
   case lt-i32 rx.ring-fd 0 || eq-i64 fds-ptr 0 || eq-u32 nr-fds 0 of
     True -> IoOther
@@ -607,7 +607,7 @@ linux-reactor-register-files rx fds-ptr nr-fds =
 -- and register it under buffer group ID `bgid` via `IORING_REGISTER_PBUF_RING`.
 -- Returns `Ok ring-addr` on success (caller unregisters via
 -- `linux-reactor-unregister-pbuf-ring`).
-linux-reactor-register-pbuf-ring: forall r. LinuxReactor -> DmaPool -> U16 -> U32 -> [IO r, IO, MVar] Result IoError I64
+linux-reactor-register-pbuf-ring: LinuxReactor -> DmaPool -> U16 -> U32 -> [IO, MVar] Result IoError I64
 linux-reactor-register-pbuf-ring rx pool bgid ring-entries =
   if lt-i32 rx.ring-fd 0 || eq-i64 rx.state-ptr 0 || eq-u32 ring-entries 0 || gt-u32 ring-entries 32768 then Err IoOther
   else if ne-u32 (bit-and-u32 ring-entries (wrapping-sub-u32 ring-entries 1)) 0 then Err IoOther
@@ -643,7 +643,7 @@ linux-reactor-register-pbuf-ring rx pool bgid ring-entries =
 
 -- | Unregister buffer group `bgid` (`IORING_UNREGISTER_PBUF_RING`) and free
 -- its DMA ring slab.
-linux-reactor-unregister-pbuf-ring: forall r. LinuxReactor -> I64 -> U16 -> U32 -> [IO r, IO, MVar] IoError
+linux-reactor-unregister-pbuf-ring: LinuxReactor -> I64 -> U16 -> U32 -> [IO, MVar] IoError
 linux-reactor-unregister-pbuf-ring rx ring-addr bgid ring-entries =
   case lt-i32 rx.ring-fd 0 || eq-i64 rx.state-ptr 0 of
     True -> IoOther
@@ -872,7 +872,7 @@ linux-reactor-reap-cqes rx out-cqes-addr max-cqes =
 -- `min-complete` completions in ONE `sys-io-uring-enter` call, then reaps up
 -- to `max-cqes` 16-byte `Completion` entries into `out-cqes-addr`.
 -- Returns the number of reaped completions (`>= 0`), or negative `-errno`.
-linux-reactor-tick: forall r. LinuxReactor -> U32 -> I64 -> U32 -> [IO r, MVar] I32
+linux-reactor-tick: LinuxReactor -> U32 -> I64 -> U32 -> [IO, MVar] I32
 linux-reactor-tick rx min-complete out-cqes-addr max-cqes =
   case lt-i32 rx.ring-fd 0 || eq-i64 rx.state-ptr 0 of
     True -> -9
@@ -897,7 +897,7 @@ linux-reactor-tick rx min-complete out-cqes-addr max-cqes =
 
 -- | Create a non-blocking, close-on-exec IPv4 TCP listener bound to
 -- `0.0.0.0:port` with `SO_REUSEADDR`, `SO_REUSEPORT`, and `TCP_NODELAY`.
-linux-tcp-listen-reuseport: forall r. U16 -> I32 -> [IO r, IO, MVar] Result IoError Fd
+linux-tcp-listen-reuseport: U16 -> I32 -> [IO, MVar] Result IoError Fd
 linux-tcp-listen-reuseport port backlog = do
   scratch-u64 <- engine-dma-alloc 4096 4096
   case eq-u64 scratch-u64 0 of
@@ -929,7 +929,7 @@ linux-tcp-listen-reuseport port backlog = do
 
 -- | Create a non-blocking, close-on-exec IPv4 UDP socket bound to
 -- `0.0.0.0:port` with `SO_REUSEADDR`, `SO_REUSEPORT`, and `UDP_GRO` enabled.
-linux-udp-bind-reuseport-gro: forall r. U16 -> [IO r, IO, MVar] Result IoError Fd
+linux-udp-bind-reuseport-gro: U16 -> [IO, MVar] Result IoError Fd
 linux-udp-bind-reuseport-gro port = do
   scratch-u64 <- engine-dma-alloc 4096 4096
   case eq-u64 scratch-u64 0 of
@@ -994,7 +994,7 @@ linux-build-quic-cid-bpf out-addr num-cores =
 
 -- | Attach the compact QUIC DCID `core_id % num-cores` BPF reuseport steering
 -- program to a `SO_REUSEPORT` UDP socket via `SO_ATTACH_REUSEPORT_CBPF`.
-linux-attach-quic-cid-ebpf: forall r. Fd -> U32 -> [IO r, IO, MVar] IoError
+linux-attach-quic-cid-ebpf: Fd -> U32 -> [IO, MVar] IoError
 linux-attach-quic-cid-ebpf sock-fd num-cores =
   case not (fd-is-valid sock-fd) || eq-u32 num-cores 0 of
     True -> IoOther
@@ -1015,7 +1015,7 @@ linux-attach-quic-cid-ebpf sock-fd num-cores =
 
 -- | Attach a pre-loaded eBPF program descriptor (`bpf-prog-fd`) to a
 -- `SO_REUSEPORT` socket via `SO_ATTACH_REUSEPORT_EBPF` (`optname = 52`).
-linux-attach-reuseport-ebpf-fd: forall r. Fd -> Fd -> [IO r, IO, MVar] IoError
+linux-attach-reuseport-ebpf-fd: Fd -> Fd -> [IO, MVar] IoError
 linux-attach-reuseport-ebpf-fd sock-fd bpf-prog-fd =
   case not (fd-is-valid sock-fd) || not (fd-is-valid bpf-prog-fd) of
     True -> IoBadFd

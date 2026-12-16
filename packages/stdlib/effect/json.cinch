@@ -1,5 +1,5 @@
 -- | Incremental streaming JSON decoder and encoder over `Effect.Stream`
--- (`ByteReader r` and `ByteWriter r`), providing incremental
+-- (`ByteReader` and `ByteWriter`), providing incremental
 -- `NewDecoder` / `NewEncoder` semantics for concatenated JSON values and NDJSON.
 
 import data/bool
@@ -32,23 +32,23 @@ json-stream-error-message err = case err of
   JsonStreamIo _ -> "json stream: I/O error"
   JsonStreamSyntax je -> json-error-message je
 
--- | Incremental JSON decoder state over a `ByteReader r`.
-data JsonStreamDecoder r
+-- | Incremental JSON decoder state over a `ByteReader`.
+data JsonStreamDecoder
   -- | Source reader, unread buffer, cursor inside buffer, total consumed bytes, chunk size, and EOF flag.
-  | JsonStreamDecoder: ByteReader r -> Bytes -> Nat -> Nat -> Nat -> Bool -> JsonStreamDecoder r
+  | JsonStreamDecoder: ByteReader -> Bytes -> Nat -> Nat -> Nat -> Bool -> JsonStreamDecoder
 
 -- | Create a streaming JSON decoder with default 4096-byte read chunks.
-json-stream-decoder: forall r. ByteReader r -> JsonStreamDecoder r
+json-stream-decoder: ByteReader -> JsonStreamDecoder
 json-stream-decoder reader = JsonStreamDecoder reader (bytes-new 0) 0 0 4096 False
 
 -- | Create a streaming JSON decoder with an explicit positive chunk size.
-json-stream-decoder-chunk-size: forall r. ByteReader r -> Nat -> JsonStreamDecoder r
+json-stream-decoder-chunk-size: ByteReader -> Nat -> JsonStreamDecoder
 json-stream-decoder-chunk-size reader chunk =
   let sz = if chunk == 0 then (4096: Nat) else chunk in
   JsonStreamDecoder reader (bytes-new 0) 0 0 sz False
 
 -- | Total byte offset consumed from the underlying stream so far.
-json-stream-offset: forall r. JsonStreamDecoder r -> Nat
+json-stream-offset: JsonStreamDecoder -> Nat
 json-stream-offset dec = case dec of JsonStreamDecoder _ _ _ off _ _ -> off
 
 -- | Slice a byte buffer `[start, stop)`.
@@ -93,7 +93,7 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
       None -> max-bound-u64
 
 -- | Refill the unread buffer by reading one chunk from the underlying `ByteReader`.
-refill-decoder: forall r. JsonStreamDecoder r -> [IO r] (Result JsonStreamError Bool, JsonStreamDecoder r)
+refill-decoder: JsonStreamDecoder -> [IO] (Result JsonStreamError Bool, JsonStreamDecoder)
 refill-decoder dec = case dec of
   JsonStreamDecoder reader buf pos off chunk eof ->
     if eof then (Ok False, dec)
@@ -110,7 +110,7 @@ sat-sub a b = if a >= b then a - b else 0
 
 -- | Check whether another non-whitespace byte remains in the stream (top-level stream lookahead).
 #[diverges]
-json-stream-more: forall r. JsonStreamDecoder r -> [IO r] (Result JsonStreamError Bool, JsonStreamDecoder r)
+json-stream-more: JsonStreamDecoder -> [IO] (Result JsonStreamError Bool, JsonStreamDecoder)
 json-stream-more dec = case dec of
   JsonStreamDecoder reader buf pos off chunk eof ->
     let p = skip-ws buf pos in
@@ -189,7 +189,7 @@ scan-primitive buf i eof =
 
 -- | Read the raw bytes of the next top-level JSON value from the stream (`None` at clean EOF).
 #[diverges]
-json-stream-next-bytes: forall r. JsonStreamDecoder r -> [IO r] (Result JsonStreamError (Option Bytes), JsonStreamDecoder r)
+json-stream-next-bytes: JsonStreamDecoder -> [IO] (Result JsonStreamError (Option Bytes), JsonStreamDecoder)
 json-stream-next-bytes dec = case dec of
   JsonStreamDecoder reader buf pos off chunk eof ->
     let p = skip-ws buf pos in
@@ -221,7 +221,7 @@ json-stream-next-bytes dec = case dec of
           Ok _ -> (Ok (Some raw), dec1)
 
 -- | Decode the next top-level JSON value as a validated `JsonDocument` (`None` at clean EOF).
-json-stream-next: forall r. JsonStreamDecoder r -> [IO r] (Result JsonStreamError (Option JsonDocument), JsonStreamDecoder r)
+json-stream-next: JsonStreamDecoder -> [IO] (Result JsonStreamError (Option JsonDocument), JsonStreamDecoder)
 json-stream-next dec = case json-stream-next-bytes dec of
   (Err e, next-d) -> (Err e, next-d)
   (Ok None, next-d) -> (Ok None, next-d)
@@ -229,33 +229,33 @@ json-stream-next dec = case json-stream-next-bytes dec of
     Err je -> (Err (JsonStreamSyntax je), next-d)
     Ok doc -> (Ok (Some doc), next-d)
 
--- | Streaming JSON encoder writing newline-delimited JSON values to a `ByteWriter r`.
-data JsonStreamEncoder r
+-- | Streaming JSON encoder writing newline-delimited JSON values to a `ByteWriter`.
+data JsonStreamEncoder
   -- | Underlying writer, optional `(prefix, indent)` formatting, and HTML-escape flag.
-  | JsonStreamEncoder: ByteWriter r -> Option (String, String) -> Bool -> JsonStreamEncoder r
+  | JsonStreamEncoder: ByteWriter -> Option (String, String) -> Bool -> JsonStreamEncoder
 
 -- | Create a streaming JSON encoder (compact output, HTML-escaping enabled by default).
-json-stream-encoder: forall r. ByteWriter r -> JsonStreamEncoder r
+json-stream-encoder: ByteWriter -> JsonStreamEncoder
 json-stream-encoder writer = JsonStreamEncoder writer None True
 
 -- | Configure indentation prefix and indent string on a `JsonStreamEncoder`.
-json-stream-encoder-indent: forall r. JsonStreamEncoder r -> String -> String -> JsonStreamEncoder r
+json-stream-encoder-indent: JsonStreamEncoder -> String -> String -> JsonStreamEncoder
 json-stream-encoder-indent enc prefix indent = case enc of
   JsonStreamEncoder w _ esc ->
     let opt = if prefix == "" && indent == "" then None else Some (prefix, indent) in
     JsonStreamEncoder w opt esc
 
 -- | Enable or disable HTML escaping (`<`, `>`, `&`) on a `JsonStreamEncoder`.
-json-stream-encoder-escape-html: forall r. JsonStreamEncoder r -> Bool -> JsonStreamEncoder r
+json-stream-encoder-escape-html: JsonStreamEncoder -> Bool -> JsonStreamEncoder
 json-stream-encoder-escape-html enc flag = case enc of
   JsonStreamEncoder w ind _ -> JsonStreamEncoder w ind flag
 
--- | Recover the underlying `ByteWriter r` from a `JsonStreamEncoder`.
-json-stream-encoder-writer: forall r. JsonStreamEncoder r -> ByteWriter r
+-- | Recover the underlying `ByteWriter` from a `JsonStreamEncoder`.
+json-stream-encoder-writer: JsonStreamEncoder -> ByteWriter
 json-stream-encoder-writer enc = case enc of JsonStreamEncoder w _ _ -> w
 
 -- | Validate, format (compact or indented, with optional HTML escaping), and write one JSON value plus `\n`.
-json-stream-encode-bytes: forall r. JsonStreamEncoder r -> Bytes -> [IO r] (Result JsonStreamError Unit, JsonStreamEncoder r)
+json-stream-encode-bytes: JsonStreamEncoder -> Bytes -> [IO] (Result JsonStreamError Unit, JsonStreamEncoder)
 json-stream-encode-bytes enc raw = case enc of
   JsonStreamEncoder w ind esc ->
     let formatted-res = (case ind of Some (p, i) -> json-indent raw p i; None -> json-compact raw) in
@@ -268,6 +268,6 @@ json-stream-encode-bytes enc raw = case enc of
           (Err se, next-w) -> (Err (JsonStreamIo se), JsonStreamEncoder next-w ind esc)
           (Ok _, next-w) -> (Ok (), JsonStreamEncoder next-w ind esc)
 
--- | Encode a `JsonDocument` to the underlying `ByteWriter r` followed by `\n`.
-json-stream-encode-document: forall r. JsonStreamEncoder r -> JsonDocument -> [IO r] (Result JsonStreamError Unit, JsonStreamEncoder r)
+-- | Encode a `JsonDocument` to the underlying `ByteWriter` followed by `\n`.
+json-stream-encode-document: JsonStreamEncoder -> JsonDocument -> [IO] (Result JsonStreamError Unit, JsonStreamEncoder)
 json-stream-encode-document enc doc = json-stream-encode-bytes enc (json-document-input doc)

@@ -388,12 +388,12 @@ fn ascii85_stream_adapters_preserve_chunk_and_failure_contracts() {
     );
     source.push_str(r#"
   -- | Force single-byte input chunks without changing the source's zero-read contract.
-  one-at-a-time: forall r. ByteReader r -> ByteReader r
+  one-at-a-time: ByteReader -> ByteReader
   one-at-a-time source = stream-reader (\n -> case stream-read source 1 of
     (result, next) -> (result, one-at-a-time next))
 
   -- | Accept just one output byte once, then expose the advanced normal sink.
-  short-once: forall r. ByteWriter r -> ByteWriter r
+  short-once: ByteWriter -> ByteWriter
   short-once sink = stream-writer (\input ->
     if bytes-len input > 0 then stream-write sink (part input 0 1) else (Ok 0, sink))
 

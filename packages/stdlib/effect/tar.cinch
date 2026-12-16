@@ -1,5 +1,5 @@
 -- | Incremental streaming tar reader and writer over `Effect.Stream`
--- (`ByteReader r` and `ByteWriter r`), providing streaming reader
+-- (`ByteReader` and `ByteWriter`), providing streaming reader
 -- and `NewWriter` so archives larger than memory stream entry by entry.
 
 import data/bool
@@ -40,13 +40,13 @@ tar-stream-error-message err = case err of
   TarStreamIncompleteEntry rem -> string-concat "tar stream: incomplete entry, missing bytes: " (nat-to-string rem)
   TarStreamClosed -> "tar stream: writer already closed"
 
--- | Streaming tar reader over a `ByteReader r`.
-data TarStreamReader r
+-- | Streaming tar reader over a `ByteReader`.
+data TarStreamReader
   -- | Source reader, current absolute stream offset, unread entry bytes remaining, trailing padding bytes remaining, active PAX global records, and EOF flag.
-  | TarStreamReader: ByteReader r -> Nat -> Nat -> Nat -> List (Bytes, Bytes) -> Bool -> TarStreamReader r
+  | TarStreamReader: ByteReader -> Nat -> Nat -> Nat -> List (Bytes, Bytes) -> Bool -> TarStreamReader
 
 -- | Create a streaming tar reader positioned at the beginning of `reader`.
-tar-stream-reader: forall r. ByteReader r -> TarStreamReader r
+tar-stream-reader: ByteReader -> TarStreamReader
 tar-stream-reader reader = TarStreamReader reader 0 0 0 Nil False
 
 -- | Compute the padding needed after `n` bytes to reach a 512-byte boundary.
@@ -65,7 +65,7 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
 
 -- | Discard exactly `count` bytes from `reader` in bounded chunks.
 #[diverges]
-discard-exact: forall r. ByteReader r -> Nat -> Nat -> [IO r] (Result TarStreamError Unit, ByteReader r, Nat)
+discard-exact: ByteReader -> Nat -> Nat -> [IO] (Result TarStreamError Unit, ByteReader, Nat)
 discard-exact reader offset count =
   if count == 0 then (Ok (), reader, offset)
   else
@@ -76,7 +76,7 @@ discard-exact reader offset count =
       (Ok _, next-r) -> discard-exact next-r (offset + step) (if step <= count then count - step else 0)
 
 -- | Read exactly `count` bytes from `reader`, mapping EOF truncation to `TarTruncated`.
-read-exact-tar: forall r. ByteReader r -> Nat -> Nat -> [IO r] (Result TarStreamError Bytes, ByteReader r, Nat)
+read-exact-tar: ByteReader -> Nat -> Nat -> [IO] (Result TarStreamError Bytes, ByteReader, Nat)
 read-exact-tar reader offset count =
   if count == 0 then (Ok (bytes-new 0), reader, offset)
   else case stream-read-exact reader (nat-to-u64-clamped count) of
@@ -111,7 +111,7 @@ append-pairs a b = case a of
 
 -- | Advance to the next entry header, skipping any unread body and block padding of the previous entry.
 -- Returns `Ok (None, reader)` cleanly at the end-of-archive zero blocks or EOF.
-tar-stream-next: forall r. TarStreamReader r -> [IO r] (Result TarStreamError (Option TarHeader), TarStreamReader r)
+tar-stream-next: TarStreamReader -> [IO] (Result TarStreamError (Option TarHeader), TarStreamReader)
 tar-stream-next tr = case tr of
   TarStreamReader reader offset rem pad global eof ->
     if eof then (Ok None, tr)
@@ -121,7 +121,7 @@ tar-stream-next tr = case tr of
 
 -- | Read 512-byte header blocks, consuming PAX (`x`/`g`) and GNU (`L`/`K`) metadata blocks until a real entry header is found.
 #[diverges]
-next-header-loop: forall r. ByteReader r -> Nat -> List (Bytes, Bytes) -> List (Bytes, Bytes) -> List Bytes -> List Bytes -> [IO r] (Result TarStreamError (Option TarHeader), TarStreamReader r)
+next-header-loop: ByteReader -> Nat -> List (Bytes, Bytes) -> List (Bytes, Bytes) -> List Bytes -> List Bytes -> [IO] (Result TarStreamError (Option TarHeader), TarStreamReader)
 next-header-loop reader offset global pax-local long-names long-links =
   case stream-read-exact reader 512 of
     (Err (StreamUnexpectedEnd _ got), r1) ->
@@ -177,7 +177,7 @@ next-header-loop reader offset global pax-local long-names long-links =
 
 -- | Read up to `max-bytes` from the current entry's body without crossing into padding or the next entry.
 -- Returns an empty `Bytes` buffer when the current entry is exhausted.
-tar-stream-read: forall r. TarStreamReader r -> Nat -> [IO r] (Result TarStreamError Bytes, TarStreamReader r)
+tar-stream-read: TarStreamReader -> Nat -> [IO] (Result TarStreamError Bytes, TarStreamReader)
 tar-stream-read tr max-bytes = case tr of
   TarStreamReader reader offset rem pad global eof ->
     if rem == 0 || max-bytes == 0 then (Ok (bytes-new 0), tr)
@@ -192,12 +192,12 @@ tar-stream-read tr max-bytes = case tr of
           else (Ok chunk, TarStreamReader r1 (offset + got) (rem - got) pad global eof)
 
 -- | Read all remaining bytes of the current entry into one `Bytes` buffer.
-tar-stream-read-all: forall r. TarStreamReader r -> [IO r] (Result TarStreamError Bytes, TarStreamReader r)
+tar-stream-read-all: TarStreamReader -> [IO] (Result TarStreamError Bytes, TarStreamReader)
 tar-stream-read-all tr = read-all-entry-loop tr Nil
 
 -- | Accumulate chunks of the current entry until it reaches EOF.
 #[diverges]
-read-all-entry-loop: forall r. TarStreamReader r -> List Bytes -> [IO r] (Result TarStreamError Bytes, TarStreamReader r)
+read-all-entry-loop: TarStreamReader -> List Bytes -> [IO] (Result TarStreamError Bytes, TarStreamReader)
 read-all-entry-loop tr acc = case tar-stream-read tr 4096 of
   (Err e, tr1) -> (Err e, tr1)
   (Ok chunk, tr1) ->
@@ -229,21 +229,21 @@ copy-list out xs pos = case xs of
 -- Streaming Tar Writer.
 -- ---------------------------------------------------------------------
 
--- | Streaming tar writer over a `ByteWriter r`.
-data TarStreamWriter r
+-- | Streaming tar writer over a `ByteWriter`.
+data TarStreamWriter
   -- | Destination writer, remaining bytes expected for current entry, padding bytes due after current entry, and closed flag.
-  | TarStreamWriter: ByteWriter r -> Nat -> Nat -> Bool -> TarStreamWriter r
+  | TarStreamWriter: ByteWriter -> Nat -> Nat -> Bool -> TarStreamWriter
 
 -- | Create a streaming tar writer targeting `writer`.
-tar-stream-writer: forall r. ByteWriter r -> TarStreamWriter r
+tar-stream-writer: ByteWriter -> TarStreamWriter
 tar-stream-writer writer = TarStreamWriter writer 0 0 False
 
--- | Recover the underlying `ByteWriter r` from a `TarStreamWriter`.
-tar-stream-writer-sink: forall r. TarStreamWriter r -> ByteWriter r
+-- | Recover the underlying `ByteWriter` from a `TarStreamWriter`.
+tar-stream-writer-sink: TarStreamWriter -> ByteWriter
 tar-stream-writer-sink tw = case tw of TarStreamWriter w _ _ _ -> w
 
 -- | Write the header blocks for a new entry of `entry-size` bytes (the previous entry must be fully written).
-tar-stream-write-header: forall r. TarStreamWriter r -> TarHeader -> Nat -> [IO r] (Result TarStreamError Unit, TarStreamWriter r)
+tar-stream-write-header: TarStreamWriter -> TarHeader -> Nat -> [IO] (Result TarStreamError Unit, TarStreamWriter)
 tar-stream-write-header tw hdr entry-size = case tw of
   TarStreamWriter w rem pad closed ->
     if closed then (Err TarStreamClosed, tw)
@@ -257,7 +257,7 @@ tar-stream-write-header tw hdr entry-size = case tw of
           (Ok _, w1) -> (Ok (), TarStreamWriter w1 actual-size (pad-for actual-size) False)
 
 -- | Write a chunk of the current entry's body; automatically emits 512-byte padding once the declared size is reached.
-tar-stream-write: forall r. TarStreamWriter r -> Bytes -> [IO r] (Result TarStreamError Nat, TarStreamWriter r)
+tar-stream-write: TarStreamWriter -> Bytes -> [IO] (Result TarStreamError Nat, TarStreamWriter)
 tar-stream-write tw chunk = case tw of
   TarStreamWriter w rem pad closed ->
     if closed then (Err TarStreamClosed, tw)
@@ -276,7 +276,7 @@ tar-stream-write tw chunk = case tw of
           else (Ok n, TarStreamWriter w1 rem1 pad False)
 
 -- | Convenience helper to write a complete `(TarHeader, Bytes)` entry in one step.
-tar-stream-write-entry: forall r. TarStreamWriter r -> TarHeader -> Bytes -> [IO r] (Result TarStreamError Unit, TarStreamWriter r)
+tar-stream-write-entry: TarStreamWriter -> TarHeader -> Bytes -> [IO] (Result TarStreamError Unit, TarStreamWriter)
 tar-stream-write-entry tw hdr payload =
   case tar-stream-write-header tw hdr (bytes-len payload) of
     (Err e, tw1) -> (Err e, tw1)
@@ -287,7 +287,7 @@ tar-stream-write-entry tw hdr payload =
         (Ok _, tw2) -> (Ok (), tw2)
 
 -- | Finish the tar archive by writing the two 512-byte zero trailer blocks.
-tar-stream-close: forall r. TarStreamWriter r -> [IO r] (Result TarStreamError Unit, TarStreamWriter r)
+tar-stream-close: TarStreamWriter -> [IO] (Result TarStreamError Unit, TarStreamWriter)
 tar-stream-close tw = case tw of
   TarStreamWriter w rem pad closed ->
     if closed then (Ok (), tw)

@@ -24,35 +24,35 @@ data ScanWindow
   | Window: Bytes -> Nat -> Nat -> ScanWindow
 
 -- | An advanced tokenizer retains its authoritative source, split capability and last token independently.
-data Scanner r
+data Scanner
   -- | Source, split, maximum, private window, terminal status, token, empty count, started and final flags.
-  | Scanning: BufferSource r -> ScanSplit -> Int -> ScanWindow -> Option ScanError -> Option Bytes -> Nat -> Bool -> Bool -> Scanner r
+  | Scanning: BufferSource -> ScanSplit -> Int -> ScanWindow -> Option ScanError -> Option Bytes -> Nat -> Bool -> Bool -> Scanner
 
 -- | The default maximum allocated token buffer is 65,536 bytes, including any required delimiter.
 scanner-max-token-size: Nat
 scanner-max-token-size = 65536
 
 -- | Construct an unstarted line scanner with lazy initial buffer allocation and the default token maximum.
-scanner: forall r. BufferSource r -> Scanner r
+scanner: BufferSource -> Scanner
 scanner source = Scanning source (scan-split scan-lines) 65536 (Window (bytes-new 0) 0 0) None None 0 False False
 
 -- | Adapt an existing stream reader under its established positive-empty-success end-of-input contract.
-scanner-from-stream: forall r. ByteReader r -> Scanner r
+scanner-from-stream: ByteReader -> Scanner
 scanner-from-stream source = scanner (buffer-source-from-stream source)
 
 -- | Configure an initial private buffer length and a signed growth maximum before scanning begins.
 -- The supplied byte contents are ignored and never retained. Existing initial capacity may exceed the growth maximum.
-scanner-buffer: forall r. Scanner r -> Bytes -> Int -> Result ScanError (Scanner r)
+scanner-buffer: Scanner -> Bytes -> Int -> Result ScanError Scanner
 scanner-buffer current initial maximum = scanner-buffer-size current (bytes-len initial) maximum
 
 -- | Select explicit initial buffer capacity without allocating or exposing caller-owned backing storage.
-scanner-buffer-size: forall r. Scanner r -> Nat -> Int -> Result ScanError (Scanner r)
+scanner-buffer-size: Scanner -> Nat -> Int -> Result ScanError Scanner
 scanner-buffer-size current capacity maximum = case current of
   Scanning source split old window error token empties started done -> if started then Err (ScanStarted "buffer")
     else Ok (Scanning source split maximum (Window (bytes-new capacity) 0 0) error token empties False done)
 
 -- | Select a pure custom split capability before the first scan; later changes return a checked refusal.
-scanner-split: forall r. Scanner r -> ScanSplit -> Result ScanError (Scanner r)
+scanner-split: Scanner -> ScanSplit -> Result ScanError Scanner
 scanner-split current next = case current of
   Scanning source split maximum window error token empties started done -> if started then Err (ScanStarted "split")
     else Ok (Scanning source next maximum window error token empties False done)
@@ -64,23 +64,23 @@ part input at count = if at + count <= bytes-len input then
   else bytes-new 0
 
 -- | Observe a fresh optional last token, preserving absence separately from an explicitly empty token.
-scanner-token: forall r. Scanner r -> Option Bytes
+scanner-token: Scanner -> Option Bytes
 scanner-token current = case current of
   Scanning source split maximum window error token empties started done -> case token of
     None -> None
     Some payload -> Some (part payload 0 (bytes-len payload))
 
 -- | Observe fresh last-token bytes; an absent token is represented by fresh empty bytes.
-scanner-bytes: forall r. Scanner r -> Bytes
+scanner-bytes: Scanner -> Bytes
 scanner-bytes current = case scanner-token current of None -> bytes-new 0; Some payload -> payload
 
 -- | Check the complete last-token bytes for UTF-8 validity without discarding malformed bytes from scanner-bytes.
 -- An absent or empty token yields Some empty text; malformed bytes yield None.
-scanner-text: forall r. Scanner r -> Option String
+scanner-text: Scanner -> Option String
 scanner-text current = string-from-bytes (scanner-bytes current)
 
 -- | Observe the first retained non-end error; ordinary source end-of-input is successful termination.
-scanner-error: forall r. Scanner r -> Option ScanError
+scanner-error: Scanner -> Option ScanError
 scanner-error current = case current of
   Scanning source split maximum window error token empties started done -> case error of
     Some (ScanSourceError BufferEnd) -> None
@@ -94,12 +94,12 @@ first-error old next = case old of
   other -> other
 
 -- | Record a checked failure without discarding the previous token or authoritative source continuation.
-failed: forall r. Scanner r -> ScanError -> Scanner r
+failed: Scanner -> ScanError -> Scanner
 failed current failure = case current of
   Scanning source split maximum window error token empties started done -> Scanning source split maximum window (first-error error failure) token empties started done
 
 -- | Compact a sufficiently consumed prefix into fresh storage while preserving exact buffer capacity and read widths.
-compact: forall r. Scanner r -> Scanner r
+compact: Scanner -> Scanner
 compact current = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> if start <= end && end <= bytes-len owner then
@@ -113,7 +113,7 @@ compact current = case current of
       else failed current (ScanCustomError "invalid private scanner window")
 
 -- | Grow a full buffer geometrically within both the signed source-count domain and the configured maximum.
-grow: forall r. Scanner r -> Scanner r
+grow: Scanner -> Scanner
 grow current = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> let capacity = bytes-len owner in
@@ -153,7 +153,7 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
       _ -> max-bound-u64
 
 -- | Read into fresh private storage and retry exactly 101 empty nonterminal source events before refusing nonprogress.
-read-more: forall r. Scanner r -> Nat -> [IO r] Scanner r
+read-more: Scanner -> Nat -> [IO] Scanner
 read-more current attempts = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end ->
@@ -183,7 +183,7 @@ read-more current attempts = case current of
 
 -- | Request more input only after split processing found no token and no terminal error.
 #[diverges]
-refill: forall r. Scanner r -> [IO r] (Bool, Scanner r)
+refill: Scanner -> [IO] (Bool, Scanner)
 refill current = let ready = grow (compact current) in
   case ready of
     Scanning source split maximum window error token empties started done -> case error of
@@ -193,14 +193,14 @@ refill current = let ready = grow (compact current) in
         scan-loop next
 
 -- | Finish an unsuccessful split at a terminal boundary without marking a final-token sentinel state.
-stop-empty: forall r. Scanner r -> Scanner r
+stop-empty: Scanner -> Scanner
 stop-empty current = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> Scanning source split maximum (Window owner 0 0) error None empties started done
 
 -- | Apply one legal advance, preserving absent versus empty tokens and terminal nonprogress accounting.
 #[diverges]
-advance-token: forall r. Scanner r -> Int -> Option Bytes -> [IO r] (Bool, Scanner r)
+advance-token: Scanner -> Int -> Option Bytes -> [IO] (Bool, Scanner)
 advance-token current advance next-token = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> if advance < 0 then (False, failed current (ScanNegativeAdvance advance))
@@ -222,7 +222,7 @@ advance-token current advance next-token = case current of
 
 -- | Invoke a snapshot-isolated split callback, with final-token precedence over signed advance validation.
 #[diverges]
-evaluate: forall r. Scanner r -> [IO r] (Bool, Scanner r)
+evaluate: Scanner -> [IO] (Bool, Scanner)
 evaluate current = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> let terminal = case error of None -> False; Some failure -> True in
@@ -236,7 +236,7 @@ evaluate current = case current of
 
 -- | Continue splitting buffered bytes, offering terminal empty input only when a source has actually terminated.
 #[diverges]
-scan-loop: forall r. Scanner r -> [IO r] (Bool, Scanner r)
+scan-loop: Scanner -> [IO] (Bool, Scanner)
 scan-loop current = case current of
   Scanning source split maximum window error token empties started done -> case window of
     Window owner start end -> if end > start then evaluate current
@@ -245,7 +245,7 @@ scan-loop current = case current of
 -- | Advance to the next token, returning an explicit authoritative scanner and a Boolean indicating token presence.
 -- Final empty tokens are delivered once. Invalid advances, counts, excessive
 -- terminal empty tokens and later configuration changes are checked named failures.
-scanner-next: forall r. Scanner r -> [IO r] (Bool, Scanner r)
+scanner-next: Scanner -> [IO] (Bool, Scanner)
 scanner-next current = case current of
   Scanning source split maximum window error token empties started done -> if done then (False, current)
     else scan-loop (Scanning source split maximum window error token empties True done)

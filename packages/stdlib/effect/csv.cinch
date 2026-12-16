@@ -59,66 +59,66 @@ data Buffers
   | Buffered: Bytes -> List Bytes -> Nat -> List Bytes -> Nat -> Frame -> Nat -> Nat -> Bool -> Buffers
 
 -- | Immutable CSV source continuation retaining at most one record and bounded source lookahead.
-data CsvStreamReader r
+data CsvStreamReader
   -- | Private dialect, advanced source and independently owned unfinished byte fragments.
-  | Input: CsvOptions -> ByteReader r -> Buffers -> Bool -> CsvStreamReader r
+  | Input: CsvOptions -> ByteReader -> Buffers -> Bool -> CsvStreamReader
   -- | Private sticky source failure preserving the complete advanced continuation.
-  | InputFailed: StreamError -> CsvStreamReader r -> CsvStreamReader r
+  | InputFailed: StreamError -> CsvStreamReader -> CsvStreamReader
 
 -- | A lossless byte-stream reader kept distinct from a validating UTF-8 text-stream reader.
-data CsvByteStreamReader r
+data CsvByteStreamReader
   -- | Private common parser state with byte-preserving field output.
-  | RawStream: CsvStreamReader r -> CsvByteStreamReader r
+  | RawStream: CsvStreamReader -> CsvByteStreamReader
 
 -- | Begin incrementally reading UTF-8 CSV using bounded 4096-byte source reads.
 -- Memory scales with the largest record, not the total source. Fields remain immutable text.
-csv-stream-reader: forall r. CsvOptions -> ByteReader r -> CsvStreamReader r
+csv-stream-reader: CsvOptions -> ByteReader -> CsvStreamReader
 csv-stream-reader options source = Input options source (Buffered (bytes-new 0) Nil 0 Nil 0 FieldStart 0 1 False) True
 
 -- | Begin lossless arbitrary-byte CSV reading with bounded 4096-byte source lookahead.
 -- Delimiters/comments remain Unicode scalars; invalid UTF-8 field bytes are preserved rather than rejected.
-csv-byte-stream-reader: forall r. CsvOptions -> ByteReader r -> CsvByteStreamReader r
+csv-byte-stream-reader: CsvOptions -> ByteReader -> CsvByteStreamReader
 csv-byte-stream-reader options source = RawStream (Input options source (Buffered (bytes-new 0) Nil 0 Nil 0 FieldStart 0 1 False) False)
 
 -- | Observe the advanced underlying source, including after a sticky read failure.
-csv-stream-reader-source: forall r. CsvStreamReader r -> ByteReader r
+csv-stream-reader-source: CsvStreamReader -> ByteReader
 csv-stream-reader-source reader = case reader of
   Input options source buffers text-mode -> source
   InputFailed error previous -> csv-stream-reader-source previous
 
 -- | Observe a sticky source or UTF-8 error; ordinary CSV parse errors accompany their partial record.
-csv-stream-reader-error: forall r. CsvStreamReader r -> Option StreamError
+csv-stream-reader-error: CsvStreamReader -> Option StreamError
 csv-stream-reader-error reader = case reader of
   Input options source buffers text-mode -> None
   InputFailed error previous -> Some error
 
 -- | Original byte position after the last consumed CSV record or skipped blank/comment prefix.
 -- Lookahead and an unfinished record do not advance this logical input offset.
-csv-stream-input-offset: forall r. CsvStreamReader r -> Nat
+csv-stream-input-offset: CsvStreamReader -> Nat
 csv-stream-input-offset reader = case reader of
   Input options source buffers text-mode -> case buffers of Buffered pending rows row-size lines line-size frame origin line ended -> origin
   InputFailed error previous -> csv-stream-input-offset previous
 
 -- | Observe the advanced underlying byte source, including after a sticky source failure.
-csv-byte-stream-reader-source: forall r. CsvByteStreamReader r -> ByteReader r
+csv-byte-stream-reader-source: CsvByteStreamReader -> ByteReader
 csv-byte-stream-reader-source reader = case reader of RawStream state -> csv-stream-reader-source state
 
 -- | Observe a sticky underlying failure without discarding byte-record progress.
-csv-byte-stream-reader-error: forall r. CsvByteStreamReader r -> Option StreamError
+csv-byte-stream-reader-error: CsvByteStreamReader -> Option StreamError
 csv-byte-stream-reader-error reader = case reader of RawStream state -> csv-stream-reader-error state
 
 -- | Logical original byte position after the last complete byte record or skipped comment/blank prefix.
-csv-byte-stream-input-offset: forall r. CsvByteStreamReader r -> Nat
+csv-byte-stream-input-offset: CsvByteStreamReader -> Nat
 csv-byte-stream-input-offset reader = case reader of RawStream state -> csv-stream-input-offset state
 
 -- | Select validated policies for the next record, preserving owned lookahead and any sticky source failure.
-csv-stream-reader-configure: forall r. CsvStreamReader r -> CsvOptions -> CsvStreamReader r
+csv-stream-reader-configure: CsvStreamReader -> CsvOptions -> CsvStreamReader
 csv-stream-reader-configure reader selected = case reader of
   Input options source buffers text-mode -> Input selected source buffers text-mode
   InputFailed error previous -> InputFailed error (csv-stream-reader-configure previous selected)
 
 -- | Reconfigure the next lossless byte record while preserving its advanced source and unread lookahead.
-csv-byte-stream-reader-configure: forall r. CsvByteStreamReader r -> CsvOptions -> CsvByteStreamReader r
+csv-byte-stream-reader-configure: CsvByteStreamReader -> CsvOptions -> CsvByteStreamReader
 csv-byte-stream-reader-configure reader selected = case reader of RawStream state -> RawStream (csv-stream-reader-configure state selected)
 
 -- | Snapshot an exact interval, protecting retained chunks from later caller mutation.
@@ -311,14 +311,14 @@ invalid-utf8-at input at =
 
 -- | Advance one record, preserving partial fields and parse errors in CsvReadRecord.
 -- Source failures are sticky and retain their advanced source and unfinished bytes.
-read-core: forall r. CsvStreamReader r -> [IO r] (Result StreamError CsvByteRead, CsvStreamReader r)
+read-core: CsvStreamReader -> [IO] (Result StreamError CsvByteRead, CsvStreamReader)
 read-core reader = case reader of
   InputFailed error previous -> (Err error, reader)
   Input options source buffers text-mode -> consume-input text-mode options source buffers
 
 -- | Accumulate owned line fragments, fetching no more than 4096 source bytes at a time.
 #[diverges]
-consume-input: forall r. Bool -> CsvOptions -> ByteReader r -> Buffers -> [IO r] (Result StreamError CsvByteRead, CsvStreamReader r)
+consume-input: Bool -> CsvOptions -> ByteReader -> Buffers -> [IO] (Result StreamError CsvByteRead, CsvStreamReader)
 consume-input text-mode options source buffers = case buffers of
   Buffered pending rows row-size lines line-size frame origin line ended ->
     let found = newline-at pending 0 in
@@ -353,7 +353,7 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
       None -> max-bound-u64
 
 -- | Validate and frame each physical line once before appending it to an unfinished record.
-consume-line: forall r. Bool -> CsvOptions -> ByteReader r -> Buffers -> Bytes -> Bool -> [IO r] (Result StreamError CsvByteRead, CsvStreamReader r)
+consume-line: Bool -> CsvOptions -> ByteReader -> Buffers -> Bytes -> Bool -> [IO] (Result StreamError CsvByteRead, CsvStreamReader)
 consume-line text-mode options source buffers physical final = case buffers of
   Buffered pending rows row-size lines line-size frame origin line ended ->
     if text-mode && not (utf8-valid-from physical 0) then
@@ -372,7 +372,7 @@ consume-line text-mode options source buffers physical final = case buffers of
         FrameMore next -> consume-input text-mode options source (Buffered pending next-rows total Nil 0 next origin line ended)
 
 -- | Materialize and parse a framed record once, preserving its original byte and physical-line origin.
-parse-input: forall r. Bool -> CsvOptions -> ByteReader r -> Buffers -> [IO r] (Result StreamError CsvByteRead, CsvStreamReader r)
+parse-input: Bool -> CsvOptions -> ByteReader -> Buffers -> [IO] (Result StreamError CsvByteRead, CsvStreamReader)
 parse-input text-mode options source buffers = case buffers of
   Buffered pending rows row-size lines line-size frame origin line ended ->
     let assembled = assemble rows row-size in
@@ -381,7 +381,7 @@ parse-input text-mode options source buffers = case buffers of
         (Ok result, Input (csv-byte-reader-options next) source (Buffered pending Nil 0 Nil 0 FieldStart (csv-byte-reader-input-offset next) (csv-byte-reader-next-line next) ended) text-mode)
 
 -- | Read one validated UTF-8 record with parse progress and an advanced source continuation.
-csv-stream-read: forall r. CsvStreamReader r -> [IO r] (Result StreamError CsvRead, CsvStreamReader r)
+csv-stream-read: CsvStreamReader -> [IO] (Result StreamError CsvRead, CsvStreamReader)
 csv-stream-read reader = case read-core reader of
   (Err error, next) -> (Err error, next)
   (Ok CsvByteEnd, next) -> (Ok CsvEnd, next)
@@ -391,18 +391,18 @@ csv-stream-read reader = case read-core reader of
     (row, Some encoding-error) -> (Ok (CsvReadRecord row (Some encoding-error)), next)
 
 -- | Read one lossless arbitrary-byte record while preserving quote/count errors and completed fields.
-csv-byte-stream-read: forall r. CsvByteStreamReader r -> [IO r] (Result StreamError CsvByteRead, CsvByteStreamReader r)
+csv-byte-stream-read: CsvByteStreamReader -> [IO] (Result StreamError CsvByteRead, CsvByteStreamReader)
 csv-byte-stream-read reader = case reader of
   RawStream state -> case read-core state of
     (result, next) -> (result, RawStream next)
 
 -- | Materialize remaining lossless byte records, returning the first parse/source failure and advanced reader.
-csv-byte-stream-read-all: forall r. CsvByteStreamReader r -> [IO r] (Result CsvStreamFailure (List CsvByteRecord), CsvByteStreamReader r)
+csv-byte-stream-read-all: CsvByteStreamReader -> [IO] (Result CsvStreamFailure (List CsvByteRecord), CsvByteStreamReader)
 csv-byte-stream-read-all reader = collect-byte-records reader Nil
 
 -- | Tail-recursively collect raw records without attempting to interpret field bytes as UTF-8.
 #[diverges]
-collect-byte-records: forall r. CsvByteStreamReader r -> List CsvByteRecord -> [IO r] (Result CsvStreamFailure (List CsvByteRecord), CsvByteStreamReader r)
+collect-byte-records: CsvByteStreamReader -> List CsvByteRecord -> [IO] (Result CsvStreamFailure (List CsvByteRecord), CsvByteStreamReader)
 collect-byte-records reader rows = case csv-byte-stream-read reader of
   (Err error, next) -> (Err (CsvSourceFailure error), next)
   (Ok CsvByteEnd, next) -> (Ok (reverse rows), next)
@@ -412,12 +412,12 @@ collect-byte-records reader rows = case csv-byte-stream-read reader of
 
 -- | Materialize remaining records, returning the first parse/source failure and the advanced reader.
 -- Use csv-stream-read to bound application memory to one record or retain partial records.
-csv-stream-read-all: forall r. CsvStreamReader r -> [IO r] (Result CsvStreamFailure (List CsvRecord), CsvStreamReader r)
+csv-stream-read-all: CsvStreamReader -> [IO] (Result CsvStreamFailure (List CsvRecord), CsvStreamReader)
 csv-stream-read-all reader = collect-records reader Nil
 
 -- | Tail-recursively collect records while preserving the source continuation on either failure kind.
 #[diverges]
-collect-records: forall r. CsvStreamReader r -> List CsvRecord -> [IO r] (Result CsvStreamFailure (List CsvRecord), CsvStreamReader r)
+collect-records: CsvStreamReader -> List CsvRecord -> [IO] (Result CsvStreamFailure (List CsvRecord), CsvStreamReader)
 collect-records reader rows = case csv-stream-read reader of
   (Err error, next) -> (Err (CsvSourceFailure error), next)
   (Ok CsvEnd, next) -> (Ok (reverse rows), next)
@@ -426,36 +426,36 @@ collect-records reader rows = case csv-stream-read reader of
   (Ok (CsvReadRecord row None), next) -> collect-records next (Cons row rows)
 
 -- | Immutable synchronous record writer with sticky output failure and an inspectable sink.
-data CsvStreamWriter r
+data CsvStreamWriter
   -- | Private validated options, newline policy and advanced sink.
-  | Output: CsvOptions -> Bool -> ByteWriter r -> CsvStreamWriter r
+  | Output: CsvOptions -> Bool -> ByteWriter -> CsvStreamWriter
   -- | Private terminal error and the sink after accepting any encoded output prefix.
-  | OutputFailed: StreamError -> ByteWriter r -> CsvStreamWriter r
+  | OutputFailed: StreamError -> ByteWriter -> CsvStreamWriter
 
 -- | Begin writing minimally quoted records without buffering or taking ownership of the sink.
-csv-stream-writer: forall r. CsvOptions -> Bool -> ByteWriter r -> CsvStreamWriter r
+csv-stream-writer: CsvOptions -> Bool -> ByteWriter -> CsvStreamWriter
 csv-stream-writer options crlf sink = Output options crlf sink
 
 -- | Select delimiter and newline policies for subsequent records without discarding a sticky output failure.
-csv-stream-writer-configure: forall r. CsvStreamWriter r -> CsvOptions -> Bool -> CsvStreamWriter r
+csv-stream-writer-configure: CsvStreamWriter -> CsvOptions -> Bool -> CsvStreamWriter
 csv-stream-writer-configure writer selected crlf = case writer of
   Output options previous-crlf sink -> Output selected crlf sink
   OutputFailed error sink -> writer
 
 -- | Observe the advanced sink, including its accepted prefix after a failed write.
-csv-stream-writer-sink: forall r. CsvStreamWriter r -> ByteWriter r
+csv-stream-writer-sink: CsvStreamWriter -> ByteWriter
 csv-stream-writer-sink writer = case writer of
   Output options crlf sink -> sink
   OutputFailed error sink -> sink
 
 -- | Observe a sticky write failure without performing more output.
-csv-stream-writer-error: forall r. CsvStreamWriter r -> Option StreamError
+csv-stream-writer-error: CsvStreamWriter -> Option StreamError
 csv-stream-writer-error writer = case writer of
   Output options crlf sink -> None
   OutputFailed error sink -> Some error
 
 -- | Render and write one complete record, retrying valid short writes and preserving failures.
-csv-stream-write: forall r. CsvStreamWriter r -> List String -> [IO r] (Result StreamError Unit, CsvStreamWriter r)
+csv-stream-write: CsvStreamWriter -> List String -> [IO] (Result StreamError Unit, CsvStreamWriter)
 csv-stream-write writer fields = csv-byte-stream-write writer (writer-field-bytes fields Nil)
 
 -- | Convert immutable text fields to private byte intervals for common raw-byte rendering.
@@ -465,7 +465,7 @@ writer-field-bytes fields converted = case fields of
   Cons first rest -> writer-field-bytes rest (Cons (string-to-bytes first) converted)
 
 -- | Render and synchronously write arbitrary byte fields, preserving invalid UTF-8 and embedded NUL bytes.
-csv-byte-stream-write: forall r. CsvStreamWriter r -> List Bytes -> [IO r] (Result StreamError Unit, CsvStreamWriter r)
+csv-byte-stream-write: CsvStreamWriter -> List Bytes -> [IO] (Result StreamError Unit, CsvStreamWriter)
 csv-byte-stream-write writer fields = case writer of
   OutputFailed error sink -> (Err error, writer)
   Output options crlf sink -> case stream-write-all sink (csv-render-byte-record options crlf fields) of
@@ -474,13 +474,13 @@ csv-byte-stream-write writer fields = case writer of
 
 -- | Observe synchronous completion or a sticky failure; preceding writes already reached the sink.
 -- This does not flush or close the borrowed sink, whose protocol has no flush operation.
-csv-stream-flush: forall r. CsvStreamWriter r -> [IO r] (Result StreamError Unit, CsvStreamWriter r)
+csv-stream-flush: CsvStreamWriter -> [IO] (Result StreamError Unit, CsvStreamWriter)
 csv-stream-flush writer = case writer of
   OutputFailed error sink -> (Err error, writer)
   Output options crlf sink -> (Ok (), writer)
 
 -- | Write records in order, stopping at the first output failure with its advanced sink.
-csv-stream-write-all: forall r. CsvStreamWriter r -> List (List String) -> [IO r] (Result StreamError Unit, CsvStreamWriter r)
+csv-stream-write-all: CsvStreamWriter -> List (List String) -> [IO] (Result StreamError Unit, CsvStreamWriter)
 csv-stream-write-all writer rows = case rows of
   Nil -> csv-stream-flush writer
   Cons first rest -> case csv-stream-write writer first of
@@ -488,7 +488,7 @@ csv-stream-write-all writer rows = case rows of
     (Ok unit, next) -> csv-stream-write-all next rest
 
 -- | Write arbitrary-byte records in order, preserving the first sticky output failure and advanced sink.
-csv-byte-stream-write-all: forall r. CsvStreamWriter r -> List (List Bytes) -> [IO r] (Result StreamError Unit, CsvStreamWriter r)
+csv-byte-stream-write-all: CsvStreamWriter -> List (List Bytes) -> [IO] (Result StreamError Unit, CsvStreamWriter)
 csv-byte-stream-write-all writer rows = case rows of
   Nil -> csv-stream-flush writer
   Cons first rest -> case csv-byte-stream-write writer first of

@@ -220,7 +220,7 @@ failure-is error kind offset = case error of
   _ -> False
 
 -- | Read completed chunks before EOF or failure and retain the terminal reader for a retry.
-observe: forall r. ByteReader r -> U64 -> Bytes -> [IO r] (Bytes, Option StreamError, ByteReader r)
+observe: forall r. ByteReader -> U64 -> Bytes -> [IO r] (Bytes, Option StreamError, ByteReader)
 observe source size acc = case stream-read source size of
   (Err error, next) -> (acc, Some error, next)
   (Ok chunk, next) -> if bytes-len chunk == 0 then (acc, None, next) else observe next size (join acc chunk)
@@ -242,15 +242,15 @@ decode-splits input expected kind offset split = if split <= bytes-len input the
   else True
 
 -- | Accept an odd encoded prefix once, then become an ordinary inspectable memory sink.
-short-first: forall r. Nat -> ByteWriter r
+short-first: Nat -> ByteWriter
 short-first maximum = stream-writer (\input -> stream-write writer-buffer (part input 0 (if maximum < bytes-len input then maximum else bytes-len input)))
 
 -- | Return a sentinel failure while exposing the already advanced underlying memory sink.
-failed-after: forall r. ByteWriter r -> ByteWriter r
+failed-after: ByteWriter -> ByteWriter
 failed-after sink = stream-writer (\input -> (Err (StreamEncodingError "sink" 0 "sentinel"), sink))
 
 -- | Accept three output bytes before the next write fails.
-short-then-fail: forall r. ByteWriter r
+short-then-fail: ByteWriter
 short-then-fail = stream-writer (\input -> case stream-write writer-buffer (part input 0 (if 3 < bytes-len input then 3 else bytes-len input)) of
   (result, next) -> (result, failed-after next))
 
@@ -289,7 +289,7 @@ finish-state = case hex-dump-write (hex-dumper writer-buffer) (bytes-from-u8s [6
   _ -> False
 
 -- | Record an underlying read and then fail, with an EOF continuation that must never be replayed.
-counted-failure: forall r. Bytes -> ByteReader r
+counted-failure: Bytes -> ByteReader
 counted-failure counter = stream-reader (\n ->
   let counted = if 0 < bytes-len counter then let old = bytes-get counter 0 in bytes-set counter 0 (if old < 255 then old + 1 else old) else () in
   (Err (StreamEncodingError "source" 0 "sentinel"), reader-from-bytes (bytes-new 0)))
@@ -305,7 +305,7 @@ zero-and-source-failure = let counter = bytes-new 1 in
     _ -> False
 
 -- | Reuse one mutable source byte for two successive digits.
-reused-source: forall r. Bytes -> Nat -> ByteReader r
+reused-source: Bytes -> Nat -> ByteReader
 reused-source buffer phase = stream-reader (\n -> if phase < 2 then
   let stored = if 0 < bytes-len buffer then bytes-set buffer 0 (if phase == 0 then 52 else 49) else () in
   (Ok buffer, reused-source buffer (phase + 1))
@@ -341,7 +341,7 @@ fill: Bytes -> Nat -> Unit
 fill input i = if i < bytes-len input then let stored = bytes-set input i (nat-rem i 256) in fill input (i + 1) else ()
 
 -- | Check one-byte results directly, avoiding a quadratic test-side concatenation.
-check-small: forall r. ByteReader r -> Bytes -> Nat -> [IO r] Bool
+check-small: forall r. ByteReader -> Bytes -> Nat -> [IO r] Bool
 check-small source expected i = case stream-read source 1 of
   (Err error, next) -> False
   (Ok out, next) -> if bytes-len out == 0 then i == bytes-len expected

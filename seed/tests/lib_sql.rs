@@ -307,7 +307,7 @@ res-ok-none r = case r of
 
 -- | Check CRUD, named/positional params, all scalar types, NULLs, QueryRow, cursors.
 #[diverges]
-test-crud: forall r. SqlDb r -> [IO r, STM] List Bool
+test-crud: forall r. SqlDb -> [IO r, STM] List Bool
 test-crud db =
   let r-ping = sql-db-ping db in
   let r-create = sql-db-exec db "CREATE TABLE items (id, active, price, name, note, raw, created)" [] in
@@ -377,7 +377,7 @@ test-crud db =
 
 -- | Check pool-level prepared statements (exec, query, query-row, close, use-after-close, invalid prepare).
 #[diverges]
-test-prepared: forall r. SqlDb r -> [IO r, STM] List Bool
+test-prepared: forall r. SqlDb -> [IO r, STM] List Bool
 test-prepared db =
   let bad-prep = (case sql-db-prepare db "BOGUS SYNTAX" of Err (SqlErrDriver _) -> True; _ -> False) in
   let after-bad = stats-in-use (sql-db-stats db) == 0 in
@@ -422,7 +422,7 @@ test-prepared db =
 
 -- | Check transactions: commit, rollback, double-finish errors, read-only, tx prepared statements.
 #[diverges]
-test-tx: forall r. SqlDb r -> [IO r, STM] List Bool
+test-tx: forall r. SqlDb -> [IO r, STM] List Bool
 test-tx db =
   let r-tbl = sql-db-exec db "CREATE TABLE accounts (id, balance)" [] in
   let r-seed = sql-db-exec db "INSERT INTO accounts VALUES (?, ?)" [sql-arg (SqlInt 1), sql-arg (SqlInt 100)] in
@@ -542,7 +542,7 @@ res-ok-unit r = case r of
   Err _ -> False
 
 -- | Wrap a driver so the first `fail-count` exec/query/ping/begin calls fail with `SqlErrBadConn`.
-bad-conn-driver: forall (r: Region). SqlDriver r -> TVar Nat -> SqlDriver r
+bad-conn-driver: SqlDriver -> TVar Nat -> SqlDriver
 bad-conn-driver inner remaining =
   sql-driver (\dsn ->
     case driver-open inner dsn of
@@ -561,7 +561,7 @@ bad-conn-driver inner remaining =
           (\() -> driver-conn-close conn)))
 
 -- | Wrap a driver so direct exec/query return `SqlErrSkip`, forcing prepare+stmt fallback.
-skip-fastpath-driver: forall (r: Region). SqlDriver r -> TVar Nat -> SqlDriver r
+skip-fastpath-driver: SqlDriver -> TVar Nat -> SqlDriver
 skip-fastpath-driver inner prepare-hits =
   sql-driver (\dsn ->
     case driver-open inner dsn of
@@ -726,7 +726,7 @@ worker-insert gate store worker-id count =
 
 -- | Tail-recursive insert loop.
 #[diverges]
-insert-loop: forall r. SqlDb r -> I64 -> I64 -> Nat -> [IO r, STM] Result LoadError Nat
+insert-loop: forall r. SqlDb -> I64 -> I64 -> Nat -> [IO r, STM] Result LoadError Nat
 insert-loop db worker-id rem done =
   if rem <= 0 then Ok done
   else

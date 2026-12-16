@@ -84,10 +84,10 @@ group-txn-metadata membership = TxnGroupMetadata {
   member-id = membership.member-id, group-instance-id = None
 }
 
-find-group-coordinator: forall (r: Region). BrokerPool r -> String -> I8 -> [IO r, Mut r, Cancel r] Result KafkaError BrokerAddress
+find-group-coordinator: forall (r: Region). BrokerPool r -> String -> I8 -> [IO, Mut r, Cancel r] Result KafkaError BrokerAddress
 find-group-coordinator pool key key-type = pool-find-coordinator pool key key-type
 
-group-rpc: forall (r: Region) a. BrokerPool r -> String -> MessageMeta -> I16 -> Bytes -> (Bytes -> Result WireError a) -> (a -> I16) -> [IO r, Mut r, Cancel r] Result KafkaError a
+group-rpc: forall (r: Region) a. BrokerPool r -> String -> MessageMeta -> I16 -> Bytes -> (Bytes -> Result WireError a) -> (a -> I16) -> [IO, Mut r, Cancel r] Result KafkaError a
 group-rpc pool gid msg-meta ver body decode error-code =
   pool-rpc-coordinator pool gid 0 msg-meta ver body (\raw ->
     case decode raw of
@@ -124,14 +124,14 @@ encode-member-asgns assignments = case assignments of
         }) more)
 
 -- | Execute a classic consumer group JoinGroup + SyncGroup rebalance cycle.
-group-join-and-sync: forall (r: Region). BrokerPool r -> GroupConfig -> AssignorStrategy -> List (String, I32) -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-join-and-sync: forall (r: Region). BrokerPool r -> GroupConfig -> AssignorStrategy -> List (String, I32) -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-join-and-sync conn gcfg strat topic-counts =
   group-sync-with-owned conn gcfg (assignor-name strat) (assign-partitions strat topic-counts) "" Nil
 
 -- | After stopping revoked partitions, rejoin using the same member ID and
 -- advertise ONLY ownership still held locally. Other members cannot acquire
 -- those partitions until a subsequent subscription advertises their release.
-group-rejoin-and-sync: forall (r: Region). BrokerPool r -> GroupConfig -> AssignorStrategy -> List (String, I32) -> GroupMembership -> List TopicPartition -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-rejoin-and-sync: forall (r: Region). BrokerPool r -> GroupConfig -> AssignorStrategy -> List (String, I32) -> GroupMembership -> List TopicPartition -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-rejoin-and-sync conn gcfg strat topic-counts previous still-owned =
   case group-sync-with-owned conn gcfg (assignor-name strat) (assign-partitions strat topic-counts) previous.member-id still-owned of
     Err e -> Err e
@@ -141,18 +141,18 @@ group-rejoin-and-sync conn gcfg strat topic-counts previous still-owned =
 
 -- | The actual elected leader runs this pure assigner over broker-decoded
 -- subscriptions. Streams uses it to keep co-partitioned tasks together.
-group-join-with-assigner: forall (r: Region). BrokerPool r -> GroupConfig -> (List MemberSubscription -> List MemberAssignment) -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-join-with-assigner: forall (r: Region). BrokerPool r -> GroupConfig -> (List MemberSubscription -> List MemberAssignment) -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-join-with-assigner pool config assign =
   group-sync-with-owned pool config config.assignor-name assign "" Nil
 
-group-rejoin-with-assigner: forall (r: Region). BrokerPool r -> GroupConfig -> (List MemberSubscription -> List MemberAssignment) -> GroupMembership -> List TopicPartition -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-rejoin-with-assigner: forall (r: Region). BrokerPool r -> GroupConfig -> (List MemberSubscription -> List MemberAssignment) -> GroupMembership -> List TopicPartition -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-rejoin-with-assigner pool config assign previous still-owned =
   case group-sync-with-owned pool config config.assignor-name assign previous.member-id still-owned of
     Err error -> Err error
     Ok next -> if rebal-kernel-epoch-advances previous.generation-id next.generation-id then Ok next
       else Err (kafka-error-from-code 22 "JoinGroup generation regressed")
 
-group-sync-with-owned: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> String -> List TopicPartition -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-sync-with-owned: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> String -> List TopicPartition -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-sync-with-owned conn gcfg protocol assign member-id still-owned =
   group-join-sync conn gcfg protocol assign member-id still-owned 1
 
@@ -160,7 +160,7 @@ group-sync-with-owned conn gcfg protocol assign member-id still-owned =
 -- with the ID the coordinator assigned; a member that already has an ID is
 -- never asked again, so one rejoin is all `rejoins` ever spends.
 #[decreases(rejoins)]
-group-join-sync: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> String -> List TopicPartition -> Nat -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+group-join-sync: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> String -> List TopicPartition -> Nat -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 group-join-sync conn gcfg protocol assign member-id still-owned rejoins =
   case encode-subscription gcfg.topics still-owned of
     Err we -> Err (mk-kafka-error NetworkError (wire-error-message we))
@@ -196,7 +196,7 @@ group-join-sync conn gcfg protocol assign member-id still-owned rejoins =
                 else Err (kafka-error-from-code 79 "JoinGroup did not accept assigned member ID")
               else sync-joined-group conn gcfg protocol assign joined
 
-sync-joined-group: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> JgResp/JoinGroupResponse -> [IO r, Mut r, Cancel r] Result KafkaError GroupMembership
+sync-joined-group: forall (r: Region). BrokerPool r -> GroupConfig -> String -> (List MemberSubscription -> List MemberAssignment) -> JgResp/JoinGroupResponse -> [IO, Mut r, Cancel r] Result KafkaError GroupMembership
 sync-joined-group pool gcfg protocol assign joined =
   let mid = kafka-string-or "" joined.member-id in
   let leader = kafka-string-or "" joined.leader in
@@ -235,7 +235,7 @@ sync-joined-group pool gcfg protocol assign joined =
                     protocol-name = selected, assigned-partitions = assigned
                   })
 
-group-heartbeat: forall (r: Region). BrokerPool r -> GroupMembership -> [IO r, Mut r, Cancel r] Result KafkaError Unit
+group-heartbeat: forall (r: Region). BrokerPool r -> GroupMembership -> [IO, Mut r, Cancel r] Result KafkaError Unit
 group-heartbeat conn mem = do
   bav <- conn-api-versions (pool-bootstrap conn)
   let ver = (case negotiate-for-meta bav HbReq/heartbeat-request-meta 4 of
@@ -254,12 +254,12 @@ group-heartbeat conn mem = do
         Err e -> Err e
         Ok _ -> Ok ()
 
-group-leave: forall (r: Region). BrokerPool r -> GroupMembership -> [IO r, Mut r, Cancel r] Result KafkaError Unit
+group-leave: forall (r: Region). BrokerPool r -> GroupMembership -> [IO, Mut r, Cancel r] Result KafkaError Unit
 group-leave conn mem = group-leave-member conn mem.group-id mem.member-id
 
 -- | A real membership identity retained after an interrupted route refresh
 -- can be released without inventing an assignment or generation.
-group-leave-member: forall (r: Region). BrokerPool r -> String -> String -> [IO r, Mut r, Cancel r] Result KafkaError Unit
+group-leave-member: forall (r: Region). BrokerPool r -> String -> String -> [IO, Mut r, Cancel r] Result KafkaError Unit
 group-leave-member conn gid mid = do
   bav <- conn-api-versions (pool-bootstrap conn)
   let ver = (case negotiate-for-meta bav LgReq/leave-group-request-meta 4 of
@@ -298,7 +298,7 @@ map-kstrs xs = case xs of
   Cons s rest -> Cons (mk-kafka-string s) (map-kstrs rest)
 
 -- | KIP-848 next-gen ConsumerGroupHeartbeat RPC.
-consumer-group-v2-heartbeat: forall (r: Region). BrokerPool r -> String -> String -> I32 -> List String -> [IO r, Mut r, Cancel r] Result KafkaError ConsumerGroupV2State
+consumer-group-v2-heartbeat: forall (r: Region). BrokerPool r -> String -> String -> I32 -> List String -> [IO, Mut r, Cancel r] Result KafkaError ConsumerGroupV2State
 consumer-group-v2-heartbeat conn gid mid epoch topics =
   let req = CghReq/ConsumerGroupHeartbeatRequest {
     group-id = mk-kafka-string gid,
@@ -326,7 +326,7 @@ consumer-group-v2-heartbeat conn gid mid epoch topics =
           })
 
 -- | KIP-932 ShareGroupHeartbeat RPC.
-share-group-heartbeat: forall (r: Region). BrokerPool r -> String -> String -> I32 -> List String -> [IO r, Mut r, Cancel r] Result KafkaError ShareGroupState
+share-group-heartbeat: forall (r: Region). BrokerPool r -> String -> String -> I32 -> List String -> [IO, Mut r, Cancel r] Result KafkaError ShareGroupState
 share-group-heartbeat conn gid mid epoch topics = do
   bav <- conn-api-versions (pool-bootstrap conn)
   let ver = (case negotiate-for-meta bav SghReq/share-group-heartbeat-request-meta 0 of
@@ -398,7 +398,7 @@ service-event (MkGroupService state _ _ _ _ _) = do
 -- | The first cleanup participant fixes one absolute budget. EOS abort,
 -- worker close, async drain, and LeaveGroup all use this same value, even
 -- when cleanup begins on an already-cancelled task.
-service-close-deadline: forall (r: Region). GroupService -> I32 -> [IO r, MVar] I64
+service-close-deadline: GroupService -> I32 -> [IO, MVar] I64
 service-close-deadline (MkGroupService _ _ _ deadline _ _) close-ms = do
   existing <- mvar-take deadline
   case gt-i64 existing 0 of
@@ -475,7 +475,7 @@ service-confirm-left service revision membership left = case membership of
 
 -- Complete this service before returning, while leaving its foreground pool
 -- borrowed. The same receipt is available to the enclosing bracket.
-service-leave-now: forall (r: Region). BrokerPool r -> GroupService -> I32 -> [IO r, Mut r, Cancel r, MVar] Result KafkaError Unit
+service-leave-now: forall (r: Region). BrokerPool r -> GroupService -> I32 -> [IO, Mut r, Cancel r, MVar] Result KafkaError Unit
 service-leave-now foreground service close-ms = case service of
   MkGroupService state _ _ _ _ _ ->
     if not (pool-is-prepared foreground) then Err (mk-kafka-error NetworkError "Leave requires a prepared foreground pool")
@@ -581,7 +581,7 @@ service-return-stopped-commits service commits = case commits of
       } else current)
       mvar-put state updated
 
-service-submit-commits: forall (r: Region). BrokerPool r -> GroupService -> Bool -> List ManagedCommit -> [IO r, Mut r, Cancel r, MVar] Result KafkaError Unit
+service-submit-commits: forall (r: Region). BrokerPool r -> GroupService -> Bool -> List ManagedCommit -> [IO, Mut r, Cancel r, MVar] Result KafkaError Unit
 service-submit-commits pool service allow-stopped commits = case commits of
   Nil -> Ok ()
   Cons commit rest -> case service of
@@ -629,7 +629,7 @@ service-record-outcome (MkGroupService state events _ _ _ _) revision sent error
   mvar-put state next
 
 #[diverges]
-service-worker: forall (r: Region). BrokerPool r -> GroupService -> Nat -> [IO r, Mut r, Cancel r, MVar] Unit
+service-worker: forall (r: Region). BrokerPool r -> GroupService -> Nat -> [IO, Mut r, Cancel r, MVar] Unit
 service-worker pool service interval = case service of
   MkGroupService state _ _ close-deadline _ _ -> do
     before <- mvar-read state
@@ -654,7 +654,7 @@ service-worker pool service interval = case service of
             _ <- ioSleep interval
             service-worker pool service interval
 
-service-io-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> MVar (Result KafkaError Unit) -> [IO r, Mut r, Cancel r, MVar] Result Unit Unit
+service-io-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> MVar (Result KafkaError Unit) -> [IO, Mut r, Cancel r, MVar] Result Unit Unit
 service-io-worker prepared service interval close-ms ready closed =
   case pool-open-prepared prepared of
     Err error -> do
@@ -670,7 +670,7 @@ service-io-worker prepared service interval close-ms ready closed =
       _ <- mvar-put closed outcome
       Ok ()
 
-service-owned-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> [Async r, IO r, Mut r, Cancel r, MVar] Result Unit Unit
+service-owned-worker: forall (r: Region). PreparedBrokerPool %aff -> GroupService -> Nat -> I32 -> MVar (Result KafkaError Unit) -> [Async r, IO, Mut r, Cancel r, MVar] Result Unit Unit
 service-owned-worker prepared service interval close-ms ready = do
   closed <- (mvar-new-empty: MVar (Result KafkaError Unit))
   _ <- withScope $ \scope -> do
@@ -696,11 +696,11 @@ unreleased-membership error membership left = case error.kind of
 -- Manual bracket bodies run once. A resolution event is returned only after
 -- the old worker has stopped and all cleanup has used one bounded budget;
 -- reusable default runners reprepare outside this scope.
-with-group-service: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> I32 -> (GroupService -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a
+with-group-service: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> I32 -> (GroupService -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
 with-group-service foreground prepared interval-ms action =
   with-group-service-timeout foreground prepared interval-ms 30000 action
 
-with-group-service-timeout: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> I32 -> I32 -> (GroupService -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a
+with-group-service-timeout: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> I32 -> I32 -> (GroupService -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
 with-group-service-timeout foreground prepared interval-ms close-ms action =
   let interval = i32-to-i64 interval-ms in
   if interval <= 0 || le-i32 close-ms 0 then
@@ -710,7 +710,7 @@ with-group-service-timeout foreground prepared interval-ms close-ms action =
     Err error -> Err error
     Ok admitted -> with-validated-group-service foreground admitted (nat-from-i64 interval) close-ms action
 
-with-validated-group-service: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> Nat -> I32 -> (GroupService -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO r, Mut r, Cancel r, MVar] Result KafkaError a
+with-validated-group-service: forall (r: Region) a. BrokerPool r -> PreparedBrokerPool %aff -> Nat -> I32 -> (GroupService -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
 with-validated-group-service foreground prepared interval close-ms action =
   withScope $ \scope -> do
     closed <- mvar-new-empty
@@ -830,14 +830,14 @@ offset-results: List (TopicPartition, I64) -> List OcResp/OffsetCommitResponseTo
 offset-results requested topics =
   admit-offset-results requested (sort-by offset-order (offset-response-items topics))
 
-group-commit-offsets: forall (r: Region). BrokerPool r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO r, Mut r, Cancel r] Result KafkaError Unit
+group-commit-offsets: forall (r: Region). BrokerPool r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO, Mut r, Cancel r] Result KafkaError Unit
 group-commit-offsets pool membership offsets =
   let ordered = sort-by offset-order offsets in
   if not (unique-offsets ordered) then
     Err (mk-kafka-error (ConfigurationError ["duplicate OffsetCommit partition"]) "duplicate OffsetCommit partition")
   else send-group-offsets pool membership ordered
 
-send-group-offsets: forall (r: Region). BrokerPool r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO r, Mut r, Cancel r] Result KafkaError Unit
+send-group-offsets: forall (r: Region). BrokerPool r -> TxnGroupMetadata -> List (TopicPartition, I64) -> [IO, Mut r, Cancel r] Result KafkaError Unit
 send-group-offsets pool membership offsets = do
   bav <- conn-api-versions (pool-bootstrap pool)
   let version = (case negotiate-for-meta bav OcReq/offset-commit-request-meta 8 of

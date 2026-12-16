@@ -75,11 +75,11 @@ export sim-reactor-ops, sim-clock-ops, sim-entropy-ops
 
 -- | libc `memmove` used solely to copy bytes between `Bytes` buffers and
 -- caller-supplied `IoSqe.sqe-buf-addr` pointers inside `ReactorOps`.
-foreign import ccall "memmove" c-memmove: forall r. I64 -> I64 -> I64 -> [IO r] I64
+foreign import ccall "memmove" c-memmove: I64 -> I64 -> I64 -> [IO] I64
 
 -- | Copy `len` bytes from a raw caller pointer into a fresh `Bytes` buffer.
 -- When `addr == 0`, returns a zeroed buffer of length `len`.
-read-raw-buf: forall r. U64 -> U32 -> [IO r] Bytes
+read-raw-buf: U64 -> U32 -> [IO] Bytes
 read-raw-buf addr len =
   let n = u32-to-nat len in
   let out = bytes-new n in
@@ -91,7 +91,7 @@ read-raw-buf addr len =
 
 -- | Copy up to `max-len` bytes from `src` into a raw caller pointer `addr`.
 -- Returns the number of bytes copied.
-write-raw-buf: forall r. U64 -> U32 -> Bytes -> [IO r] U32
+write-raw-buf: U64 -> U32 -> Bytes -> [IO] U32
 write-raw-buf addr max-len src =
   let src-len = nat-to-u32 (bytes-len src) in
   let copy-len = if lt-u32 src-len max-len then src-len else max-len in
@@ -1337,7 +1337,7 @@ park-recv w fd sqe =
       ht-put w.sim-pending-recvs key q
 
 -- | Complete any parked `OpRecv` SQEs waiting on TCP endpoint `fd`.
-wake-tcp-recvs: forall r. SimWorld r -> Fd -> [IO r, Mut r] Unit
+wake-tcp-recvs: forall r. SimWorld r -> Fd -> [IO, Mut r] Unit
 wake-tcp-recvs w fd =
   case ht-get w.sim-pending-recvs (fd-to-nat fd) of
     None -> ()
@@ -1345,7 +1345,7 @@ wake-tcp-recvs w fd =
 
 -- | Loop draining parked TCP `OpRecv` SQEs while data, EOF, or RST is ready.
 #[diverges]
-wake-tcp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO r, Mut r] Unit
+wake-tcp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
 wake-tcp-recvs-loop w fd q =
   case dq-front q of
     None -> ()
@@ -1375,7 +1375,7 @@ wake-tcp-recvs-loop w fd q =
                 wake-tcp-recvs-loop w fd q
 
 -- | Complete any parked `OpRecvMsg` SQEs waiting on UDP endpoint `fd`.
-wake-udp-recvs: forall r. SimWorld r -> Fd -> [IO r, Mut r] Unit
+wake-udp-recvs: forall r. SimWorld r -> Fd -> [IO, Mut r] Unit
 wake-udp-recvs w fd =
   case ht-get w.sim-pending-recvs (fd-to-nat fd) of
     None -> ()
@@ -1383,7 +1383,7 @@ wake-udp-recvs w fd =
 
 -- | Loop draining parked UDP `OpRecvMsg` SQEs while datagrams are queued.
 #[diverges]
-wake-udp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO r, Mut r] Unit
+wake-udp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
 wake-udp-recvs-loop w fd q =
   case dq-front q of
     None -> ()
@@ -1410,7 +1410,7 @@ wake-udp-recvs-loop w fd q =
                 wake-udp-recvs-loop w fd q
 
 -- | Execute one popped discrete event at its delivery timestamp.
-dispatch-event: forall r. SimWorld r -> SimEvent -> [IO r, Mut r] Unit
+dispatch-event: forall r. SimWorld r -> SimEvent -> [IO, Mut r] Unit
 dispatch-event w ev = do
   cur <- var-read w.sim-now-ns
   if gt-u64 ev.ev-deliver-ns cur then var-write w.sim-now-ns ev.ev-deliver-ns else ()
@@ -1502,7 +1502,7 @@ dispatch-event w ev = do
 -- | Pop and execute the single next scheduled discrete event, jumping the
 -- virtual clock to its delivery timestamp. Returns `False` when no events
 -- remain in the min-heap.
-sim-world-step: forall r. SimWorld r -> [IO r, Mut r] Bool
+sim-world-step: forall r. SimWorld r -> [IO, Mut r] Bool
 sim-world-step w =
   case ev-heap-pop w.sim-heap of
     None -> False
@@ -1512,7 +1512,7 @@ sim-world-step w =
 
 -- | Helper dispatching all events with `ev-deliver-ns <= goal-ns`.
 #[diverges]
-advance-loop: forall r. SimWorld r -> U64 -> U64 -> [IO r, Mut r] U64
+advance-loop: forall r. SimWorld r -> U64 -> U64 -> [IO, Mut r] U64
 advance-loop w goal-ns count =
   case ev-heap-peek w.sim-heap of
     None -> count
@@ -1528,7 +1528,7 @@ advance-loop w goal-ns count =
 -- | Dispatch every event scheduled at or before `goal` and advance the
 -- virtual clock to `goal` (never moving backwards). Returns the number of
 -- events dispatched.
-sim-world-advance-to: forall r. SimWorld r -> TimeNs -> [IO r, Mut r] U64
+sim-world-advance-to: forall r. SimWorld r -> TimeNs -> [IO, Mut r] U64
 sim-world-advance-to w goal = do
   let goal-ns = time-ns-value goal
   ran <- advance-loop w goal-ns 0
@@ -1538,21 +1538,21 @@ sim-world-advance-to w goal = do
 
 -- | Advance virtual time by `delta-ns` nanoseconds, executing all events due
 -- within the interval. Returns the number of events dispatched.
-sim-world-run-for: forall r. SimWorld r -> U64 -> [IO r, Mut r] U64
+sim-world-run-for: forall r. SimWorld r -> U64 -> [IO, Mut r] U64
 sim-world-run-for w delta-ns = do
   goal-ns <- saturating-add-u64 (var-read w.sim-now-ns) delta-ns
   sim-world-advance-to w (time-ns-of goal-ns)
 
 -- | Helper draining the min-heap until empty.
 #[diverges]
-run-idle-loop: forall r. SimWorld r -> U64 -> [IO r, Mut r] U64
+run-idle-loop: forall r. SimWorld r -> U64 -> [IO, Mut r] U64
 run-idle-loop w count =
   if sim-world-step w then run-idle-loop w (wrapping-add-u64 count 1)
   else count
 
 -- | Execute all queued discrete events until the simulator becomes idle.
 -- Returns the total number of events dispatched.
-sim-world-run-until-idle: forall r. SimWorld r -> [IO r, Mut r] U64
+sim-world-run-until-idle: forall r. SimWorld r -> [IO, Mut r] U64
 sim-world-run-until-idle w = run-idle-loop w 0
 
 -- =========================================================================
@@ -1560,7 +1560,7 @@ sim-world-run-until-idle w = run-idle-loop w 0
 -- =========================================================================
 
 -- | Dispatch one flushed `IoSqe` against `SimWorld`.
-exec-sqe: forall r. SimWorld r -> IoSqe -> [IO r, Mut r] Unit
+exec-sqe: forall r. SimWorld r -> IoSqe -> [IO, Mut r] Unit
 exec-sqe w sqe = do
   let
     op = io-sqe-op-kind sqe
@@ -1660,7 +1660,7 @@ exec-sqe w sqe = do
 
 -- | Drain all queued SQEs and return the flushed count.
 #[diverges]
-flush-sqes-loop: forall r. SimWorld r -> I32 -> [IO r, Mut r] I32
+flush-sqes-loop: forall r. SimWorld r -> I32 -> [IO, Mut r] I32
 flush-sqes-loop w count =
   case dq-pop-front w.sim-sqes of
     None -> count
@@ -1673,7 +1673,7 @@ flush-sqes-loop w count =
 -- | Step the event heap until at least one CQE is available or the next
 -- event exceeds `deadline-ns`.
 #[diverges]
-wait-until-cqe: forall r. SimWorld r -> U64 -> [IO r, Mut r] Unit
+wait-until-cqe: forall r. SimWorld r -> U64 -> [IO, Mut r] Unit
 wait-until-cqe w deadline-ns =
   if not (deque-is-empty w.sim-cqes) then ()
   else
@@ -1689,7 +1689,7 @@ wait-until-cqe w deadline-ns =
         else ()
 
 -- | Helper for `ReactorOps.reactor-pop-cqe`.
-sim-pop-cqe-impl: forall r. SimWorld r -> [IO r, Mut r] Completion
+sim-pop-cqe-impl: forall r. SimWorld r -> [IO, Mut r] Completion
 sim-pop-cqe-impl w =
   case dq-pop-front w.sim-cqes of
     Some boxed ->
@@ -1698,7 +1698,7 @@ sim-pop-cqe-impl w =
     None -> completion-empty ()
 
 -- | Helper for `EntropyOps.entropy-next-u64`.
-sim-entropy-u64-impl: forall r. SimWorld r -> [IO r, Mut r] U64
+sim-entropy-u64-impl: forall r. SimWorld r -> [IO, Mut r] U64
 sim-entropy-u64-impl w = do
   r <- var-read w.sim-entropy-rng
   case sim-rng-u64 r of
@@ -1708,7 +1708,7 @@ sim-entropy-u64-impl w = do
       v
 
 -- | Helper for `EntropyOps.entropy-next-u32`.
-sim-entropy-u32-impl: forall r. SimWorld r -> [IO r, Mut r] U32
+sim-entropy-u32-impl: forall r. SimWorld r -> [IO, Mut r] U32
 sim-entropy-u32-impl w = do
   r <- var-read w.sim-entropy-rng
   case sim-rng-u32 r of

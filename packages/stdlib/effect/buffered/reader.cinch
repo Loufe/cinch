@@ -41,9 +41,9 @@ data ReadHistory
   | History: Option U8 -> Option U64 -> ReadHistory
 
 -- | An advanced buffered input; always continue with the handle returned by an operation.
-data BufferedReader r
+data BufferedReader
   -- | Private buffer window, underlying source, pending error and unread history.
-  | BufferedInput: ReadWindow -> BufferSource r -> Option BufferError -> ReadHistory -> BufferedReader r
+  | BufferedInput: ReadWindow -> BufferSource -> Option BufferError -> ReadHistory -> BufferedReader
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
@@ -95,44 +95,44 @@ last-byte source count =
   else None
 
 -- | Create an initialized empty buffer with no pending error or unread permission.
-make-reader: forall r. U64 -> BufferSource r -> BufferedReader r
+make-reader: U64 -> BufferSource -> BufferedReader
 make-reader capacity source = BufferedInput (Window (alloc-bytes-u64 capacity) 0 0) source None (History None None)
 
 -- | Buffer a raw source using the default 4096-byte capacity.
-buffered-reader: forall r. BufferSource r -> BufferedReader r
+buffered-reader: BufferSource -> BufferedReader
 buffered-reader source = make-reader 4096 source
 
 -- | Buffer a raw source with a capacity of at least 16 bytes; negative requests use that minimum.
-buffered-reader-sized: forall r. I64 -> BufferSource r -> BufferedReader r
+buffered-reader-sized: I64 -> BufferSource -> BufferedReader
 buffered-reader-sized requested source = if le-i64 16 requested then make-reader (wrapping-i64-to-u64 requested) source
   else make-reader 16 source
 
 -- | Buffer an existing stream source under its established empty-success-means-end contract.
-buffered-reader-from-stream: forall r. ByteReader r -> BufferedReader r
+buffered-reader-from-stream: ByteReader -> BufferedReader
 buffered-reader-from-stream source = buffered-reader (buffer-source-from-stream source)
 
 -- | Select explicit capacity while adapting an existing stream source without changing its error contract.
-buffered-reader-from-stream-sized: forall r. I64 -> ByteReader r -> BufferedReader r
+buffered-reader-from-stream-sized: I64 -> ByteReader -> BufferedReader
 buffered-reader-from-stream-sized requested source = buffered-reader-sized requested (buffer-source-from-stream source)
 
 -- | Observe the fixed buffer capacity without performing I/O.
-buffered-reader-size: forall r. BufferedReader r -> U64
+buffered-reader-size: BufferedReader -> U64
 buffered-reader-size reader = case reader of BufferedInput window source error history -> case window of Window owner start end -> bytes-len-u64 owner
 
 -- | Observe the currently buffered unread byte count without invoking the underlying source.
-buffered-reader-buffered: forall r. BufferedReader r -> U64
+buffered-reader-buffered: BufferedReader -> U64
 buffered-reader-buffered reader = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end -> if le-u64 start end && le-u64 end (bytes-len-u64 owner) then wrapping-sub-u64 end start else 0
 
 -- | Discard buffered data, pending errors and unread permissions, retaining capacity with a new source.
-buffered-reader-reset: forall r. BufferedReader r -> BufferSource r -> BufferedReader r
+buffered-reader-reset: BufferedReader -> BufferSource -> BufferedReader
 buffered-reader-reset reader source = case reader of
   BufferedInput window old error history -> case window of
     Window owner start end -> BufferedInput (Window owner 0 0) source None (History None None)
 
 -- | Resetting a wrapper to itself is an explicit no-op, preserving its unread data and history.
-buffered-reader-reset-self: forall r. BufferedReader r -> BufferedReader r
+buffered-reader-reset-self: BufferedReader -> BufferedReader
 buffered-reader-reset-self reader = reader
 
 -- | Preserve the last byte while invalidating only the permission to unread a complete rune.
@@ -140,15 +140,15 @@ byte-history: ReadHistory -> ReadHistory
 byte-history history = case history of History byte rune -> History byte None
 
 -- | Replace unread permissions without touching buffered bytes or pending transport state.
-with-history: forall r. BufferedReader r -> ReadHistory -> BufferedReader r
+with-history: BufferedReader -> ReadHistory -> BufferedReader
 with-history reader history = case reader of BufferedInput window source error old -> BufferedInput window source error history
 
 -- | Remove and return the pending error without losing its advanced source or buffered bytes.
-take-error: forall r. BufferedReader r -> (Option BufferError, BufferedReader r)
+take-error: BufferedReader -> (Option BufferError, BufferedReader)
 take-error reader = case reader of BufferedInput window source error history -> (error, BufferedInput window source None history)
 
 -- | Retry transient empty source events at most 100 times, preserving every authoritative continuation.
-fill-raw: forall r. Bytes -> U64 -> BufferSource r -> ReadHistory -> U64 -> [IO r] BufferedReader r
+fill-raw: Bytes -> U64 -> BufferSource -> ReadHistory -> U64 -> [IO] BufferedReader
 fill-raw owner retained source history attempts =
   let cap = bytes-len-u64 owner in
   if lt-u64 retained cap then
@@ -171,7 +171,7 @@ fill-raw owner retained source history attempts =
   else BufferedInput (Window owner 0 retained) source (Some (BufferFull cap retained)) history
 
 -- | Compact unread bytes into new private storage before one bounded refill sequence.
-fill: forall r. BufferedReader r -> [IO r] BufferedReader r
+fill: BufferedReader -> [IO] BufferedReader
 fill reader = case reader of
   BufferedInput window source error history -> case error of
     Some failure -> reader
@@ -192,7 +192,7 @@ fill reader = case reader of
         else reader
 
 -- | Return a complete fresh buffered prefix and advance by its exact length, preserving a pending error.
-consume: forall r. BufferedReader r -> U64 -> (ReadEvent, BufferedReader r)
+consume: BufferedReader -> U64 -> (ReadEvent, BufferedReader)
 consume reader wanted = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end -> if le-u64 start end && le-u64 end (bytes-len-u64 owner) then
@@ -207,7 +207,7 @@ consume reader wanted = case reader of
       else (ReadEvent 0 (bytes-new 0) (Some (BufferCustomError "invalid private read window")), reader)
 
 -- | Perform one direct large read or one small-buffer read; transient emptiness is observable here.
-read-empty: forall r. BufferedReader r -> U64 -> [IO r] (ReadEvent, BufferedReader r)
+read-empty: BufferedReader -> U64 -> [IO] (ReadEvent, BufferedReader)
 read-empty reader wanted = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end -> let capacity = bytes-len-u64 owner in let direct = le-u64 capacity wanted in
@@ -239,7 +239,7 @@ read-empty reader wanted = case reader of
 -- | Read up to a count with at most one underlying read, returning fresh bytes and any direct error.
 -- A zero request performs no source I/O. Buffered bytes precede a pending error; a
 -- large empty-buffer read can return a nonempty prefix together with that source's error.
-buffered-read: forall r. BufferedReader r -> U64 -> [IO r] (ReadEvent, BufferedReader r)
+buffered-read: BufferedReader -> U64 -> [IO] (ReadEvent, BufferedReader)
 buffered-read reader wanted = let available = buffered-reader-buffered reader in
   if gt-u64 available 0 then consume reader wanted
   else case reader of
@@ -249,7 +249,7 @@ buffered-read reader wanted = let available = buffered-reader-buffered reader in
 
 -- | Fill until a peek's requested count, capacity or pending error has been reached.
 #[diverges]
-peek-fill: forall r. BufferedReader r -> U64 -> [IO r] BufferedReader r
+peek-fill: BufferedReader -> U64 -> [IO] BufferedReader
 peek-fill reader wanted = if lt-u64 (buffered-reader-buffered reader) wanted && lt-u64 (buffered-reader-buffered reader) (buffered-reader-size reader) then
   case reader of
     BufferedInput window source error history -> case error of
@@ -260,7 +260,7 @@ peek-fill reader wanted = if lt-u64 (buffered-reader-buffered reader) wanted && 
   else reader
 
 -- | Observe fresh prefix bytes without consuming them; nonnegative peeks invalidate both unread permissions.
-buffered-peek: forall r. BufferedReader r -> I64 -> [IO r] (ReadEvent, BufferedReader r)
+buffered-peek: BufferedReader -> I64 -> [IO] (ReadEvent, BufferedReader)
 buffered-peek reader requested =
   if le-i64 0 requested then do
     let wanted = wrapping-i64-to-u64 requested
@@ -284,7 +284,7 @@ buffered-peek reader requested =
 
 -- | Consume a discard request from buffered prefixes and bounded refills until progress or a failure ends it.
 #[diverges]
-discard-from: forall r. BufferedReader r -> U64 -> U64 -> [IO r] (CountEvent, BufferedReader r)
+discard-from: BufferedReader -> U64 -> U64 -> [IO] (CountEvent, BufferedReader)
 discard-from reader remaining done = let available = buffered-reader-buffered reader in
   if eq-u64 available 0 then do
     next <- fill reader
@@ -307,7 +307,7 @@ discard-from reader remaining done = let available = buffered-reader-buffered re
           None -> (CountEvent done (Some (BufferCustomError "invalid private discard count")), reader)
 
 -- | Discard a signed count; negative and zero requests preserve prior unread history and perform no I/O.
-buffered-discard: forall r. BufferedReader r -> I64 -> [IO r] (CountEvent, BufferedReader r)
+buffered-discard: BufferedReader -> I64 -> [IO] (CountEvent, BufferedReader)
 buffered-discard reader requested = if le-i64 0 requested then
   if eq-i64 requested 0 then (CountEvent 0 None, reader)
   else discard-from (with-history reader (History None None)) (wrapping-i64-to-u64 requested) 0
@@ -315,7 +315,7 @@ buffered-discard reader requested = if le-i64 0 requested then
 
 -- | Refill an empty byte reader until a byte or terminal event becomes available.
 #[diverges]
-read-byte-from: forall r. BufferedReader r -> [IO r] (Result BufferError U8, BufferedReader r)
+read-byte-from: BufferedReader -> [IO] (Result BufferError U8, BufferedReader)
 read-byte-from reader = if gt-u64 (buffered-reader-buffered reader) 0 then
   case reader of
     BufferedInput window source error history -> case window of
@@ -336,11 +336,11 @@ read-byte-from reader = if gt-u64 (buffered-reader-buffered reader) 0 then
         read-byte-from next
 
 -- | Read one byte, invalidating rune unread permission while retaining the last byte across an unsuccessful read.
-buffered-read-byte: forall r. BufferedReader r -> [IO r] (Result BufferError U8, BufferedReader r)
+buffered-read-byte: BufferedReader -> [IO] (Result BufferError U8, BufferedReader)
 buffered-read-byte reader = case reader of BufferedInput window source error history -> read-byte-from (with-history reader (byte-history history))
 
 -- | Restore the saved byte into new private storage, including after a direct read bypassed the buffer.
-unread-byte-value: forall r. BufferedReader r -> U8 -> (Result BufferError Unit, BufferedReader r)
+unread-byte-value: BufferedReader -> U8 -> (Result BufferError Unit, BufferedReader)
 unread-byte-value reader value = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end ->
@@ -357,7 +357,7 @@ unread-byte-value reader value = case reader of
           None -> (Err BufferInvalidUnreadByte, reader)
 
 -- | Unread at most the most recently read byte; a successful unread clears both unread permissions.
-buffered-unread-byte: forall r. BufferedReader r -> (Result BufferError Unit, BufferedReader r)
+buffered-unread-byte: BufferedReader -> (Result BufferError Unit, BufferedReader)
 buffered-unread-byte reader = case reader of
   BufferedInput window source error history -> case history of
     History byte rune -> case byte of
@@ -370,19 +370,19 @@ data LineEvent
   | LineEvent: Bytes -> Bool -> Option BufferError -> LineEvent
 
 -- | Reuse an existing buffered handle when its capacity suffices; otherwise buffer its advanced read operation.
-buffered-reader-rebuffer: forall r. I64 -> BufferedReader r -> BufferedReader r
+buffered-reader-rebuffer: I64 -> BufferedReader -> BufferedReader
 buffered-reader-rebuffer requested reader =
   if le-i64 requested 0 || le-u64 (wrapping-i64-to-u64 requested) (buffered-reader-size reader) then reader
   else buffered-reader-sized requested (buffered-reader-as-source reader)
 
 -- | Adapt successive buffered reads into raw source events without exposing the private window.
 #[diverges]
-reader-source: forall r. BufferedReader r -> BufferSource r
+reader-source: BufferedReader -> BufferSource
 reader-source reader = buffer-source (\wanted -> case buffered-read reader wanted of
   (event, next) -> (event, reader-source next))
 
 -- | Read into a checked destination interval; an invalid interval performs no source I/O or destination mutation.
-buffered-read-into: forall r. BufferedReader r -> Bytes -> U64 -> U64 -> [IO r] (CountEvent, BufferedReader r)
+buffered-read-into: BufferedReader -> Bytes -> U64 -> U64 -> [IO] (CountEvent, BufferedReader)
 buffered-read-into reader output at wanted =
   case checked-add-u64 at wanted of
     None -> (CountEvent 0 (Some (BufferCustomError "invalid destination interval")), reader)
@@ -403,7 +403,7 @@ buffered-read-into reader output at wanted =
 
 -- | Refill until the unread prefix determines a scalar or a terminal event fixes its malformed status.
 #[diverges]
-rune-fill: forall r. BufferedReader r -> [IO r] BufferedReader r
+rune-fill: BufferedReader -> [IO] BufferedReader
 rune-fill reader = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end ->
@@ -428,7 +428,7 @@ rune-fill reader = case reader of
       else reader
 
 -- | Read one Unicode scalar and its encoded width; malformed or truncated input consumes one replacement byte.
-buffered-read-rune: forall r. BufferedReader r -> [IO r] (Result BufferError (Char, U64), BufferedReader r)
+buffered-read-rune: BufferedReader -> [IO] (Result BufferError (Char, U64), BufferedReader)
 buffered-read-rune reader = do
   filled <- rune-fill reader
   case filled of
@@ -461,7 +461,7 @@ buffered-read-rune reader = do
           (None, next) -> (Err BufferNoProgress, next)
 
 -- | Unread exactly the preceding successful scalar read; successful rewind clears both unread permissions.
-buffered-unread-rune: forall r. BufferedReader r -> (Result BufferError Unit, BufferedReader r)
+buffered-unread-rune: BufferedReader -> (Result BufferError Unit, BufferedReader)
 buffered-unread-rune reader = case reader of
   BufferedInput window source error history -> case history of
     History byte rune -> case rune of
@@ -476,13 +476,13 @@ delimiter-at: Bytes -> U64 -> U64 -> U8 -> Option U64
 delimiter-at owner at end delimiter = Scan/find-byte owner at end delimiter
 
 -- | Consume a fixed-window delimiter result, preserving history for an empty failure result.
-slice-result: forall r. BufferedReader r -> U64 -> Option BufferError -> (ReadEvent, BufferedReader r)
+slice-result: BufferedReader -> U64 -> Option BufferError -> (ReadEvent, BufferedReader)
 slice-result reader count status = case consume reader count of
   (event, next) -> case event of ReadEvent actual payload ignored -> (ReadEvent actual payload status, next)
 
 -- | Search only the new suffix after a refill, consuming one complete window at a capacity boundary.
 #[diverges]
-slice-from: forall r. BufferedReader r -> U8 -> U64 -> [IO r] (ReadEvent, BufferedReader r)
+slice-from: BufferedReader -> U8 -> U64 -> [IO] (ReadEvent, BufferedReader)
 slice-from reader delimiter searched = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end ->
@@ -503,12 +503,12 @@ slice-from reader delimiter searched = case reader of
 
 -- | Read through a delimiter or one fixed buffer window, returning independently owned bytes including the delimiter.
 -- A terminal source error accompanies an unterminated fragment; a full window reports BufferFull.
-buffered-read-slice: forall r. BufferedReader r -> U8 -> [IO r] (ReadEvent, BufferedReader r)
+buffered-read-slice: BufferedReader -> U8 -> [IO] (ReadEvent, BufferedReader)
 buffered-read-slice reader delimiter = slice-from reader delimiter 0
 
 -- | Collect full delimiter fragments in reverse order without repeatedly copying the accumulated prefix.
 #[diverges]
-collect-bytes: forall r. BufferedReader r -> U8 -> List Bytes -> [IO r] (ReadEvent, BufferedReader r)
+collect-bytes: BufferedReader -> U8 -> List Bytes -> [IO] (ReadEvent, BufferedReader)
 collect-bytes reader delimiter pieces = case buffered-read-slice reader delimiter of
   (event, next) -> case event of
     ReadEvent actual payload status -> case status of
@@ -516,11 +516,11 @@ collect-bytes reader delimiter pieces = case buffered-read-slice reader delimite
       other -> let output = bytes-concat (reverse (Cons payload pieces)) in (ReadEvent (bytes-len-i64 output) output other, next)
 
 -- | Read through the next delimiter across arbitrarily many fixed windows, preserving a final partial result and error.
-buffered-read-bytes: forall r. BufferedReader r -> U8 -> [IO r] (ReadEvent, BufferedReader r)
+buffered-read-bytes: BufferedReader -> U8 -> [IO] (ReadEvent, BufferedReader)
 buffered-read-bytes reader delimiter = collect-bytes reader delimiter Nil
 
 -- | Rewind one byte for a split CR/LF ending while preserving the actual most recent read-byte history.
-rewind-line-cr: forall r. BufferedReader r -> BufferedReader r
+rewind-line-cr: BufferedReader -> BufferedReader
 rewind-line-cr reader = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end -> if gt-u64 start 0 then BufferedInput (Window owner (wrapping-sub-u64 start 1) end) source error history else reader
@@ -540,7 +540,7 @@ trim-line payload = let size = bytes-len-i64 payload in
 
 -- | Read a fresh line fragment excluding LF or CR/LF; a capacity fragment reports prefix=True and no error.
 -- Nonempty final unterminated lines suppress the terminal error. Byte-unread restores the actual final input byte.
-buffered-read-line: forall r. BufferedReader r -> [IO r] (LineEvent, BufferedReader r)
+buffered-read-line: BufferedReader -> [IO] (LineEvent, BufferedReader)
 buffered-read-line reader = case buffered-read-slice reader 10 of
   (event, next) -> case event of
     ReadEvent actual payload status -> case status of
@@ -558,31 +558,31 @@ data TextEvent
   | TextEvent: Bytes -> Option String -> Option BufferError -> TextEvent
 
 -- | Read through a delimiter and check its complete raw result for valid UTF-8 without dropping malformed bytes.
-buffered-read-string: forall r. BufferedReader r -> U8 -> [IO r] (TextEvent, BufferedReader r)
+buffered-read-string: BufferedReader -> U8 -> [IO] (TextEvent, BufferedReader)
 buffered-read-string reader delimiter = case buffered-read-bytes reader delimiter of
   (event, next) -> case event of
     ReadEvent count payload status -> (TextEvent payload (string-from-bytes payload) status, next)
 
 -- | Wrap a transfer's supplied write function as an advancing sink without introducing external cursor state.
 #[diverges]
-callback-sink: forall r. (Bytes -> [IO r] WriteEvent) -> BufferSink r
+callback-sink: (Bytes -> [IO] WriteEvent) -> BufferSink
 callback-sink write = buffer-sink (\payload -> do
   event <- write payload
   (event, callback-sink write))
 
 -- | Adapt a buffered handle as a raw source with an explicit direct-transfer capability.
 #[diverges]
-buffered-reader-as-source: forall r. BufferedReader r -> BufferSource r
+buffered-reader-as-source: BufferedReader -> BufferSource
 buffered-reader-as-source reader = buffer-source-with-transfer (reader-source reader) (\write -> reader-transfer reader write)
 
 -- | Forward a buffered transfer while returning its authoritative advanced reader as the next source.
 #[diverges]
-reader-transfer: forall r. BufferedReader r -> (Bytes -> [IO r] WriteEvent) -> [IO r] (TransferEvent, BufferSource r)
+reader-transfer: BufferedReader -> (Bytes -> [IO] WriteEvent) -> [IO] (TransferEvent, BufferSource)
 reader-transfer reader write = case buffered-write-to reader (callback-sink write) of
   (event, next, sink) -> (event, buffered-reader-as-source next)
 
 -- | Offer a fresh buffered prefix once, retain confirmed sink progress and reject invalid or unexplained short counts.
-write-window: forall r. BufferedReader r -> BufferSink r -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)
+write-window: BufferedReader -> BufferSink -> [IO] (TransferEvent, BufferedReader, BufferSink)
 write-window reader sink = case reader of
   BufferedInput window source error history -> case window of
     Window owner start end -> if le-u64 start end && le-u64 end (bytes-len-u64 owner) then
@@ -603,7 +603,7 @@ write-window reader sink = case reader of
 
 -- | Refill and drain ordinary buffered prefixes until a transport error or end-of-input is reached.
 #[diverges]
-write-to-loop: forall r. BufferedReader r -> BufferSink r -> I64 -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)
+write-to-loop: BufferedReader -> BufferSink -> I64 -> [IO] (TransferEvent, BufferedReader, BufferSink)
 write-to-loop reader sink total = do
   filled <- fill reader
   if gt-u64 (buffered-reader-buffered filled) 0 then
@@ -618,7 +618,7 @@ write-to-loop reader sink total = do
       (status, next) -> (TransferEvent total status, next, sink)
 
 -- | Prefer the underlying source's transfer, then the destination's transfer, before ordinary buffered reads.
-write-to-dispatch: forall r. BufferedReader r -> BufferSink r -> I64 -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)
+write-to-dispatch: BufferedReader -> BufferSink -> I64 -> [IO] (TransferEvent, BufferedReader, BufferSink)
 write-to-dispatch reader sink total = case reader of
   BufferedInput window source error history ->
     if buffer-source-has-transfer source then
@@ -636,7 +636,7 @@ write-to-dispatch reader sink total = case reader of
 -- | Drain buffered bytes, then dispatch optional direct transfer capabilities in source-first order.
 -- Every returned handle is authoritative. Ordinary end-of-input is suppressed;
 -- malformed sink counts and unexplained short writes return named checked failures.
-buffered-write-to: forall r. BufferedReader r -> BufferSink r -> [IO r] (TransferEvent, BufferedReader r, BufferSink r)
+buffered-write-to: BufferedReader -> BufferSink -> [IO] (TransferEvent, BufferedReader, BufferSink)
 buffered-write-to reader sink = let cleared = with-history reader (History None None) in
   if gt-u64 (buffered-reader-buffered cleared) 0 then
     case write-window cleared sink of

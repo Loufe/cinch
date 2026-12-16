@@ -458,7 +458,7 @@ stream-cases short = let initial = start short in case sha256-write initial (str
     && (case sha256-copy 3 (reader-from-string "abcdefg") initial of (Ok count, (source, state)) -> count == 7 && same (sha256-state-sum state) (sum short (string-to-bytes "abcdefg")); other -> False)
     && (case sha256-copy 3 (reader-from-string "") next of (Ok count, (source, state)) -> count == 0 && same (sha256-state-sum state) (sha256-state-sum next); other -> False)
 -- | Emit a successful prefix and an error carrying an independently readable source continuation.
-failing: forall r. ByteReader r
+failing: ByteReader
 failing = stream-reader (\n -> (Ok (string-to-bytes "ab"), stream-reader (\m -> (Err (StreamShortWrite 7 3), reader-from-string "z"))))
 -- | Failed copies preserve the successful prefix digest and the advanced source supplied with the error.
 failed-copy: forall r. [IO r] Bool

@@ -61,7 +61,7 @@ persistence =
     other -> False
 
 -- | A reused mutable one-byte source buffer stresses retained-fragment snapshots at every read.
-reused-source: forall r. (io: Io r) => Bytes -> Nat -> Bytes -> ByteReader r
+reused-source: forall r. (io: Io r) => Bytes -> Nat -> Bytes -> ByteReader
 reused-source input at scratch = stream-reader (\requested ->
   if at < bytes-len input && bytes-len scratch == 1 then
     let written = bytes-set scratch 0 (bytes-get input at) in
@@ -69,7 +69,7 @@ reused-source input at scratch = stream-reader (\requested ->
   else (Ok (bytes-new 0), reader-from-string ""))
 
 -- | Stream framing survives UTF-8 splits, escaped quotes, CRLF and multiline content.
-split-input: forall r. (io: Io r) => [IO r] Bool
+split-input: forall r. (io: Io r) => [IO] Bool
 split-input unit =
   let raw = string-to-bytes "\"😀😀😀\r\n😀😀\",x\r\na,b\n" in
   let source = reused-source raw 0 (bytes-new 1) in
@@ -82,18 +82,18 @@ split-input unit =
     other -> False
 
 -- | Parse errors retain completed fields and allow the next physical record to be read.
-parse-progress: forall r. (io: Io r) => [IO r] Bool
+parse-progress: forall r. (io: Io r) => [IO] Bool
 parse-progress unit = case csv-stream-read (csv-stream-reader (options ',' None False False) (reader-from-string "a,\"b\"tail\nnext,row\n")) of
   (Ok (CsvReadRecord row (Some (CsvQuote start line column))), next) -> same (csv-record-fields row) ["a"] && start == 1 && line == 1 && column == 5
     && (case csv-stream-read next of (Ok (CsvReadRecord row None), end) -> same (csv-record-fields row) ["next", "row"]; other -> False)
   other -> False
 
 -- | A deliberate underlying read error carries an independently readable advanced source.
-failing-source: forall r. (io: Io r) => ByteReader r
+failing-source: forall r. (io: Io r) => ByteReader
 failing-source = stream-reader (\requested -> (Err (StreamShortWrite 7 3), reader-from-string "z"))
 
 -- | Underlying failures are sticky while the advanced source remains inspectable.
-source-failure: forall r. (io: Io r) => [IO r] Bool
+source-failure: forall r. (io: Io r) => [IO] Bool
 source-failure unit = case csv-stream-read (csv-stream-reader csv-default-options (reader-concat [reader-from-string "a,b\nc", failing-source])) of
   (Ok (CsvReadRecord row None), next) -> case csv-stream-read next of
     (Err (StreamShortWrite required received), failed) -> required == 7 && received == 3
@@ -104,13 +104,13 @@ source-failure unit = case csv-stream-read (csv-stream-reader csv-default-option
   other -> False
 
 -- | A callback reporting more than requested must fail before any CSV state is produced.
-oversized-source: forall r. (io: Io r) => ByteReader r
+oversized-source: forall r. (io: Io r) => ByteReader
 oversized-source = stream-reader (\requested -> case checked-u64-to-i64 requested of
   Some r -> if 0 <= r then (Ok (bytes-new (nat-from-i64 r + 1)), reader-from-string "z") else (Ok (bytes-new 1), reader-from-string "z")
   None -> (Ok (bytes-new 1), reader-from-string "z"))
 
 -- | Invalid source counts and malformed UTF-8 become sticky named source failures.
-invalid-sources: forall r. (io: Io r) => [IO r] Bool
+invalid-sources: forall r. (io: Io r) => [IO] Bool
 invalid-sources unit =
   (case csv-stream-read (csv-stream-reader csv-default-options oversized-source) of
     (Err (StreamInvalidCount requested actual), next) -> requested == 4096 && actual == 4097
@@ -121,14 +121,14 @@ invalid-sources unit =
       other -> False)
 
 -- | A one-byte accepting sink retries output while retaining its copied prefix in caller-owned storage.
-short-sink: forall r. (io: Io r) => Bytes -> Nat -> ByteWriter r
+short-sink: forall r. (io: Io r) => Bytes -> Nat -> ByteWriter
 short-sink out at = stream-writer (\input ->
   if bytes-len input > 0 && at < bytes-len out then
     let written = bytes-set out at (bytes-get input 0) in (Ok 1, short-sink out (at + 1))
   else (Ok 0, short-sink out at))
 
 -- | Synchronous writing retries short accepts, retains immutable input and exposes completion.
-short-writes: forall r. (io: Io r) => [IO r] Bool
+short-writes: forall r. (io: Io r) => [IO] Bool
 short-writes unit =
   let expected = string-to-bytes "\"a,b\",\" x\"\r\n" in let out = bytes-new (bytes-len expected) in
   case csv-stream-write (csv-stream-writer csv-default-options True (short-sink out 0)) ["a,b", " x"] of
@@ -139,11 +139,11 @@ short-writes unit =
     other -> False
 
 -- | A zero-progress sink returns its advanced handle without accepting any bytes.
-zero-sink: forall r. (io: Io r) => ByteWriter r
+zero-sink: forall r. (io: Io r) => ByteWriter
 zero-sink = stream-writer (\input -> (Ok 0, writer-buffer))
 
 -- | Writer failures are sticky across write, write-all and completion observations.
-writer-failure: forall r. (io: Io r) => [IO r] Bool
+writer-failure: forall r. (io: Io r) => [IO] Bool
 writer-failure unit = case csv-stream-write (csv-stream-writer csv-default-options False zero-sink) ["a"] of
   (Err (StreamShortWrite required received), failed) -> required == 2 && received == 0
     && (case csv-stream-writer-error failed of Some (StreamShortWrite a b) -> a == 2 && b == 0; other -> False)
@@ -153,7 +153,7 @@ writer-failure unit = case csv-stream-write (csv-stream-writer csv-default-optio
   other -> False
 
 -- | Atomic read-all distinguishes parse failures while preserving the reader for a later record.
-all-failures: forall r. (io: Io r) => [IO r] Bool
+all-failures: forall r. (io: Io r) => [IO] Bool
 all-failures unit = case csv-stream-read-all (csv-stream-reader csv-default-options (reader-from-string "a,b\nx\nlast,row\n")) of
   (Err (CsvParseFailure (CsvFieldCount start line column expected actual)), next) -> start == 2 && line == 2 && column == 1 && expected == 2 && actual == 1
     && (case csv-stream-read next of (Ok (CsvReadRecord row None), final) -> same (csv-record-fields row) ["last", "row"]; other -> False)
@@ -215,7 +215,7 @@ byte-persistence =
     other -> False
 
 -- | Lossless one-byte streams preserve malformed UTF-8 and share exact raw whole-document rendering.
-byte-streams: forall r. (io: Io r) => [IO r] Bool
+byte-streams: forall r. (io: Io r) => [IO] Bool
 byte-streams unit =
   let input = bytes-from-list [97,44,255,44,98,10] in
   case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reused-source input 0 (bytes-new 1))) of
@@ -226,7 +226,7 @@ byte-streams unit =
     other -> False
 
 -- | Reader and writer policies can change between records without discarding lookahead or prior values.
-reconfiguration: forall r. (io: Io r) => [IO r] Bool
+reconfiguration: forall r. (io: Io r) => [IO] Bool
 reconfiguration unit =
   let selected = options ';' None False False in
   (case csv-reader-read (csv-record-reader csv-default-options "a,b\nx;y\n") of
@@ -255,7 +255,7 @@ first-failure: List Bool -> Nat -> Nat
 first-failure checks index = case checks of Nil -> 0; Cons first rest -> if first then first-failure rest (index + 1) else index
 
 -- | Observe every control under one explicit runtime capability and print a precise failing index.
-main: [IO r] Int
+main: [IO] Int
 main unit = with (io = newIO ()) in
   let failed = first-failure [configurations, prefixes, persistence, split-input (), parse-progress (), source-failure (), invalid-sources (), short-writes (), writer-failure (), all-failures (), byte-persistence, byte-streams (), boundary-cases [0,1,7,8,15,16,17,31,32,33,63,64,65,119,120,121,127,128,129,255,256,257], reconfiguration ()] 1 in
   let printed = ioWrite (string-to-bytes (string-concat (nat-to-string failed) "\n")) in if failed == 0 then 0 else 1

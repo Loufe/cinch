@@ -1097,29 +1097,29 @@ add-metric-u64 slab off delta =
 -- closure allocations.
 data TickHandler (r: Region) = {
   -- | Phase 1 callback: handle one inbound `CoreMesh` SPSC `MsgEnvelope`.
-  tick-on-msg: MsgEnvelope -> [IO r, Mut r, MVar] Unit,
+  tick-on-msg: MsgEnvelope -> [IO, Mut r, MVar] Unit,
   -- | Phase 2 callback: handle one reaped reactor `Completion`.
-  tick-on-cqe: Completion -> [IO r, Mut r, MVar] Unit,
+  tick-on-cqe: Completion -> [IO, Mut r, MVar] Unit,
   -- | Phase 3 callback: handle one expired `TimerWheel` `IoToken`.
-  tick-on-timer: IoToken -> [IO r, Mut r, MVar] Unit,
+  tick-on-timer: IoToken -> [IO, Mut r, MVar] Unit,
   -- | Phase 4 pre-flush hook invoked before flushing outbound SPSC batches and SQEs.
-  tick-on-flush: [IO r, Mut r, MVar] Unit,
+  tick-on-flush: [IO, Mut r, MVar] Unit,
 
 }
 -- | No-op message callback for `tick-handler-noop`.
-noop-msg-r: forall (r: Region). MsgEnvelope -> [IO r, Mut r, MVar] Unit
+noop-msg-r: forall (r: Region). MsgEnvelope -> [IO, Mut r, MVar] Unit
 noop-msg-r _ = ()
 
 -- | No-op completion callback for `tick-handler-noop`.
-noop-cqe-r: forall (r: Region). Completion -> [IO r, Mut r, MVar] Unit
+noop-cqe-r: forall (r: Region). Completion -> [IO, Mut r, MVar] Unit
 noop-cqe-r _ = ()
 
 -- | No-op timer callback for `tick-handler-noop`.
-noop-timer-r: forall (r: Region). IoToken -> [IO r, Mut r, MVar] Unit
+noop-timer-r: forall (r: Region). IoToken -> [IO, Mut r, MVar] Unit
 noop-timer-r _ = ()
 
 -- | No-op flush callback for `tick-handler-noop`.
-noop-flush-r: forall (r: Region). [IO r, Mut r, MVar] Unit
+noop-flush-r: forall (r: Region). [IO, Mut r, MVar] Unit
 noop-flush-r = ()
 
 -- | Construct a no-op `TickHandler r` suitable as a template or idle benchmark.
@@ -1195,7 +1195,7 @@ runtime-compute-wait-ns ws requested-wait drained-msgs queued-cqes next-timer-ms
             time-ns-of (if lt-u64 delta-ns req-ns then delta-ns else req-ns)
 
 -- | Drain up to `budget` inbound SPSC messages from one peer `src-id`.
-drain-peer-loop: forall (r: Region). WorkerState -> TickHandler r -> CoreId -> U32 -> U32 -> [IO r, Mut r, MVar] U32
+drain-peer-loop: forall (r: Region). WorkerState -> TickHandler r -> CoreId -> U32 -> U32 -> [IO, Mut r, MVar] U32
 drain-peer-loop ws hdl src-id done budget =
   case ge-u32 done budget of
     True -> done
@@ -1210,7 +1210,7 @@ drain-peer-loop ws hdl src-id done budget =
 
 -- | Round-robin sweep across all peer cores in `CoreMeshSlice`.
 #[diverges]
-drain-all-peers-loop: forall (r: Region). WorkerState -> TickHandler r -> U32 -> U32 -> U32 -> U32 -> [IO r, Mut r, MVar] U32
+drain-all-peers-loop: forall (r: Region). WorkerState -> TickHandler r -> U32 -> U32 -> U32 -> U32 -> [IO, Mut r, MVar] U32
 drain-all-peers-loop ws hdl start-idx offset drained budget =
   let cores = ws.ws-mesh-slice.slice-mesh-cores in
   case ge-u32 offset cores || ge-u32 drained budget of
@@ -1229,7 +1229,7 @@ drain-all-peers-loop ws hdl start-idx offset drained budget =
 
 -- | Phase 1: drain up to `ws-msg-batch` inbound `CoreMesh` SPSC messages
 -- using fair round-robin peer scanning and dispatch to `hdl.tick-on-msg`.
-runtime-phase-drain-mesh: forall (r: Region). WorkerState -> TickHandler r -> [IO r, Mut r, MVar] U32
+runtime-phase-drain-mesh: forall (r: Region). WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
 runtime-phase-drain-mesh ws hdl =
   case rt-not (core-mesh-slice-has-peers ws.ws-mesh-slice) of
     True -> 0
@@ -1245,7 +1245,7 @@ runtime-phase-drain-mesh ws hdl =
       drained
 
 -- | Pop up to `budget` completions from `ReactorOps r` and dispatch each to `tick-on-cqe`.
-reap-cqes-loop: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> U32 -> U32 -> [IO r, Mut r, MVar] U32
+reap-cqes-loop: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> U32 -> U32 -> [IO, Mut r, MVar] U32
 reap-cqes-loop ws hdl reaped budget =
   case ge-u32 reaped budget of
     True -> reaped
@@ -1260,7 +1260,7 @@ reap-cqes-loop ws hdl reaped budget =
 
 -- | Phase 2: wait on `ReactorOps r` (timeout clamped to the next timer wheel
 -- deadline) and reap up to `ws-cqe-batch` completions to `hdl.tick-on-cqe`.
-runtime-phase-reap-cqes: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> TimeNs -> U32 -> [IO r, Mut r, MVar] U32
+runtime-phase-reap-cqes: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> TimeNs -> U32 -> [IO, Mut r, MVar] U32
 runtime-phase-reap-cqes ws hdl requested-wait drained-msgs = do
   queued <- engine-reactor-cqe-count
   next-dl <- timer-wheel-next-deadline-raw ws.ws-timers
@@ -1271,7 +1271,7 @@ runtime-phase-reap-cqes ws hdl requested-wait drained-msgs = do
   reaped
 
 -- | Dispatch all staged expired `IoToken`s from `ws-slab` to `hdl.tick-on-timer`.
-dispatch-expired-loop: forall (r: Region). WorkerState -> TickHandler r -> U32 -> U32 -> [IO r, Mut r, MVar] Unit
+dispatch-expired-loop: forall (r: Region). WorkerState -> TickHandler r -> U32 -> U32 -> [IO, Mut r, MVar] Unit
 dispatch-expired-loop ws hdl i count =
   case ge-u32 i count of
     True -> ()
@@ -1283,7 +1283,7 @@ dispatch-expired-loop ws hdl i count =
 
 -- | Phase 3: read `ClockOps r`, refresh `CoarseClockCache` on 1-second
 -- boundary, advance `TimerWheel`, and dispatch expired timers to `hdl.tick-on-timer`.
-runtime-phase-timers-clock: forall (r: Region). (clk: ClockOps r) => WorkerState -> TickHandler r -> [IO r, Mut r, MVar] U32
+runtime-phase-timers-clock: forall (r: Region). (clk: ClockOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
 runtime-phase-timers-clock ws hdl = do
   mono <- engine-clock-mono-ns
   wall <- engine-clock-wall-ns
@@ -1336,7 +1336,7 @@ flush-outbound-mesh ws = do
 
 -- | Phase 4: invoke `hdl.tick-on-flush`, flush coalesced outbound SPSC
 -- peer batches, and flush pending reactor submissions via `ReactorOps r`.
-runtime-phase-flush: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> [IO r, Mut r, MVar] U32
+runtime-phase-flush: forall (r: Region). (rx: ReactorOps r) => WorkerState -> TickHandler r -> [IO, Mut r, MVar] U32
 runtime-phase-flush ws hdl = do
   _ <- hdl.tick-on-flush
   sent <- flush-outbound-mesh ws
@@ -1367,7 +1367,7 @@ runtime-phase-reset-arena ws = do
 --   4. Flush coalesced outbound SPSC peer batches and reactor submissions
 --   5. Reset `BumpArena` (`bump-arena-reset`)
 -- Returns total work units handled in this tick (`drained + reaped + fired + sent`).
-runtime-worker-tick: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> TimeNs -> [IO r, Mut r, MVar] U32
+runtime-worker-tick: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> TimeNs -> [IO, Mut r, MVar] U32
 runtime-worker-tick ws hdl wait-timeout = do
   p1 <- runtime-phase-drain-mesh ws hdl
   p2 <- runtime-phase-reap-cqes ws hdl wait-timeout p1
@@ -1404,7 +1404,7 @@ should-continue-tick ws done-ticks max-ticks =
 
 -- | Tail-recursive driver loop for `runtime-run-using-ops` and `runtime-run-ops`.
 #[diverges]
-run-ops-loop: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> U64 -> [IO r, Mut r, MVar] WorkerMetrics
+run-ops-loop: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> U64 -> [IO, Mut r, MVar] WorkerMetrics
 run-ops-loop ws hdl done-ticks max-ticks =
   case rt-not (should-continue-tick ws done-ticks max-ticks) of
     True -> worker-metrics-read ws
@@ -1416,7 +1416,7 @@ run-ops-loop ws hdl done-ticks max-ticks =
 -- | Run the canonical deterministic tick loop using lexically bound
 -- `ReactorOps r` and `ClockOps r` capabilities until `max-ticks` (`0` = run
 -- until shutdown + graceful drain) completes.
-runtime-run-using-ops: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> [IO r, Mut r, MVar] WorkerMetrics
+runtime-run-using-ops: forall (r: Region). (rx: ReactorOps r, clk: ClockOps r) => WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
 runtime-run-using-ops ws hdl max-ticks =
   run-ops-loop ws hdl 0 max-ticks
 
@@ -1424,7 +1424,7 @@ runtime-run-using-ops ws hdl max-ticks =
 -- `Engine.Types.ReactorOps r` and `Engine.Types.ClockOps r` so the exact same
 -- worker loop executes identically inside `Engine.Sim` (zero-drift DST) and
 -- over live OS reactors (`darwin-reactor-ops` / `darwin-clock-ops`).
-runtime-run-ops: forall (r: Region). ReactorOps r -> ClockOps r -> WorkerState -> TickHandler r -> U64 -> [IO r, Mut r, MVar] WorkerMetrics
+runtime-run-ops: forall (r: Region). ReactorOps r -> ClockOps r -> WorkerState -> TickHandler r -> U64 -> [IO, Mut r, MVar] WorkerMetrics
 runtime-run-ops rx-ops clk-ops ws hdl max-ticks =
   with (rx = rx-ops) in
   with (clk = clk-ops) in

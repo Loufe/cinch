@@ -109,14 +109,14 @@ benchmark-elapsed-ns: BenchmarkReport -> U64
 benchmark-elapsed-ns r = case r of
   BenchmarkReport _ n -> n
 
-benchmark-measure: forall r a. String -> ( [IO r] a) -> [IO r] (BenchmarkReport, a)
+benchmark-measure: forall a. String -> ( [IO] a) -> [IO] (BenchmarkReport, a)
 benchmark-measure label work = do
   t0 <- clock-monotonic-ns
   x <- work
   t1 <- clock-monotonic-ns
   (BenchmarkReport label (saturating-sub-u64 t1 t0), x)
 
-benchmark-realtime: forall r a. ( [IO r] a) -> [IO r] Duration
+benchmark-realtime: forall a. ( [IO] a) -> [IO] Duration
 benchmark-realtime work = do
   t0 <- clock-monotonic-ns
   _ <- work
@@ -926,7 +926,7 @@ group-with-config: BenchConfig -> BenchmarkGroup -> BenchmarkGroup
 group-with-config cfg g = case g of MkBenchmarkGroup nm tp _ -> MkBenchmarkGroup nm tp cfg
 
 -- Run `work` exactly `iters` times, passing each result through `black-box`.
-run-iters-io: forall r a. U64 -> [IO r] a %many -> [IO r] Unit
+run-iters-io: forall a. U64 -> [IO] a %many -> [IO] Unit
 run-iters-io n work =
   if eq-u64 n 0 then ()
   else do
@@ -943,7 +943,7 @@ run-iters-pure n work =
 
 -- Adaptive warm-up loop: doubles batch size until elapsed >= warmup-ns.
 #[diverges]
-warmup-loop: forall r. (U64 -> [IO r] U64) -> U64 -> U64 -> U64 -> U64 -> [IO r] (U64, U64)
+warmup-loop: (U64 -> [IO] U64) -> U64 -> U64 -> U64 -> U64 -> [IO] (U64, U64)
 warmup-loop measure-batch target-ns batch total-iters total-ns = do
   elapsed <- measure-batch batch
   let next-iters = saturating-add-u64 total-iters batch
@@ -985,7 +985,7 @@ build-linear-iters i n step acc =
   if gt-u64 i n then reverse acc
   else build-linear-iters (wrapping-add-u64 i 1) n step (Cons (saturating-mul-u64 i step) acc)
 
-collect-samples-loop: forall r. (U64 -> [IO r] U64) -> List U64 -> List BenchSample -> [IO r] List BenchSample
+collect-samples-loop: (U64 -> [IO] U64) -> List U64 -> List BenchSample -> [IO] List BenchSample
 collect-samples-loop measure-batch plan acc = case plan of
   Nil -> reverse acc
   Cons iters rest -> do
@@ -993,7 +993,7 @@ collect-samples-loop measure-batch plan acc = case plan of
     collect-samples-loop measure-batch rest (Cons (MkBenchSample iters elapsed) acc)
 
 -- Core Criterion measurement driver for a `Bencher`.
-run-bencher-with: forall r. Bencher -> (U64 -> [IO r] U64) -> [IO r] BenchOutcome
+run-bencher-with: Bencher -> (U64 -> [IO] U64) -> [IO] BenchOutcome
 run-bencher-with b measure-batch = case b of
   MkBencher nm gp pm tp cfg -> do
     let warm-target-ns = saturating-mul-u64 (bench-config-warmup-ms cfg) 1000000
@@ -1007,8 +1007,8 @@ run-bencher-with b measure-batch = case b of
         let stats = analyze-samples cfg samples
         MkBenchOutcome nm gp pm tp samples stats
 
--- Time an `IO r` routine using Criterion adaptive sampling.
-bench-iter: forall r a. Bencher -> [IO r] a %many -> [IO r] BenchOutcome
+-- Time an `IO` routine using Criterion adaptive sampling.
+bench-iter: forall a. Bencher -> [IO] a %many -> [IO] BenchOutcome
 bench-iter b work =
   run-bencher-with b (\iters -> do
     t0 <- clock-monotonic-ns
@@ -1017,7 +1017,7 @@ bench-iter b work =
     saturating-sub-u64 t1 t0)
 
 -- Time a pure routine using Criterion adaptive sampling.
-bench-iter-pure: forall r a. Bencher -> (Unit -> a) -> [IO r] BenchOutcome
+bench-iter-pure: forall a. Bencher -> (Unit -> a) -> [IO] BenchOutcome
 bench-iter-pure b work =
   run-bencher-with b (\iters -> do
     t0 <- clock-monotonic-ns
@@ -1026,18 +1026,18 @@ bench-iter-pure b work =
     saturating-sub-u64 t1 t0)
 
 -- Time a routine with custom user-controlled timing (`iters -> elapsed_ns`).
-bench-iter-custom: forall r. Bencher -> (U64 -> [IO r] U64) -> [IO r] BenchOutcome
+bench-iter-custom: Bencher -> (U64 -> [IO] U64) -> [IO] BenchOutcome
 bench-iter-custom b custom-fn = run-bencher-with b custom-fn
 
 -- Batched measurement helpers (setup runs OUTSIDE the timed span).
-prepare-inputs-io: forall r i. U64 -> [IO r] i %many -> List i -> [IO r] List i
+prepare-inputs-io: forall i. U64 -> [IO] i %many -> List i -> [IO] List i
 prepare-inputs-io n setup acc =
   if eq-u64 n 0 then reverse acc
   else do
     inp <- setup
     prepare-inputs-io (saturating-sub-u64 n 1) setup (Cons inp acc)
 
-run-batch-io: forall r i o. List i -> (i -> [IO r] o) -> [IO r] Unit
+run-batch-io: forall i o. List i -> (i -> [IO] o) -> [IO] Unit
 run-batch-io inputs routine = case inputs of
   Nil -> ()
   Cons x rest -> do
@@ -1045,7 +1045,7 @@ run-batch-io inputs routine = case inputs of
     let v = black-box out
     case v of _ -> run-batch-io rest routine
 
-measure-per-iter-io: forall r i o. U64 -> [IO r] i %many -> (i -> [IO r] o) -> U64 -> [IO r] U64
+measure-per-iter-io: forall i o. U64 -> [IO] i %many -> (i -> [IO] o) -> U64 -> [IO] U64
 measure-per-iter-io rem setup routine acc-ns =
   if eq-u64 rem 0 then acc-ns
   else do
@@ -1069,7 +1069,7 @@ chunk-size-for bs iters = case bs of
   NumIterations ni -> if lt-u64 ni 1 then 1 else ni
 
 #[diverges]
-measure-chunked-io: forall r i o. U64 -> U64 -> [IO r] i %many -> (i -> [IO r] o) -> U64 -> [IO r] U64
+measure-chunked-io: forall i o. U64 -> U64 -> [IO] i %many -> (i -> [IO] o) -> U64 -> [IO] U64
 measure-chunked-io rem chunk-sz setup routine acc-ns =
   if eq-u64 rem 0 then acc-ns
   else do
@@ -1080,8 +1080,8 @@ measure-chunked-io rem chunk-sz setup routine acc-ns =
     t1 <- clock-monotonic-ns
     measure-chunked-io (saturating-sub-u64 rem take-n) chunk-sz setup routine (saturating-add-u64 acc-ns (saturating-sub-u64 t1 t0))
 
--- Time an `IO r` routine where `setup` creates fresh input outside the timer.
-bench-iter-batched: forall r i o. Bencher -> BatchSize -> [IO r] i %many -> (i -> [IO r] o) -> [IO r] BenchOutcome
+-- Time an `IO` routine where `setup` creates fresh input outside the timer.
+bench-iter-batched: forall i o. Bencher -> BatchSize -> [IO] i %many -> (i -> [IO] o) -> [IO] BenchOutcome
 bench-iter-batched b batch-size setup routine =
   run-bencher-with b (\iters ->
     case batch-size of
@@ -1089,31 +1089,31 @@ bench-iter-batched b batch-size setup routine =
       other -> measure-chunked-io iters (chunk-size-for batch-size iters) setup routine 0)
 
 -- Pure convenience wrapper for `bench-iter-batched`.
-bench-iter-batched-pure: forall r i o. Bencher -> BatchSize -> (Unit -> i) -> (i -> o) -> [IO r] BenchOutcome
+bench-iter-batched-pure: forall i o. Bencher -> BatchSize -> (Unit -> i) -> (i -> o) -> [IO] BenchOutcome
 bench-iter-batched-pure b batch-size setup routine =
   bench-iter-batched b batch-size (setup ()) (\inp -> routine inp)
 
 -- Criterion single-benchmark helpers.
-bench-function: forall r. Criterion -> String -> (Bencher -> [IO r] BenchOutcome) -> [IO r] BenchOutcome
+bench-function: Criterion -> String -> (Bencher -> [IO] BenchOutcome) -> [IO] BenchOutcome
 bench-function c name body =
   body (MkBencher name None None ThroughputNone (criterion-config c))
 
-bench-with-input: forall r i. Criterion -> String -> String -> i -> (Bencher -> i -> [IO r] BenchOutcome) -> [IO r] BenchOutcome
+bench-with-input: forall i. Criterion -> String -> String -> i -> (Bencher -> i -> [IO] BenchOutcome) -> [IO] BenchOutcome
 bench-with-input c name param input body =
   body (MkBencher name None (Some param) ThroughputNone (criterion-config c)) input
 
 -- BenchmarkGroup helpers.
-group-bench: forall r. BenchmarkGroup -> String -> (Bencher -> [IO r] BenchOutcome) -> [IO r] BenchOutcome
+group-bench: BenchmarkGroup -> String -> (Bencher -> [IO] BenchOutcome) -> [IO] BenchOutcome
 group-bench g name body = case g of
   MkBenchmarkGroup gname tp cfg ->
     body (MkBencher name (Some gname) None tp cfg)
 
-group-bench-with-input: forall r i. BenchmarkGroup -> String -> String -> i -> (Bencher -> i -> [IO r] BenchOutcome) -> [IO r] BenchOutcome
+group-bench-with-input: forall i. BenchmarkGroup -> String -> String -> i -> (Bencher -> i -> [IO] BenchOutcome) -> [IO] BenchOutcome
 group-bench-with-input g name param input body = case g of
   MkBenchmarkGroup gname tp cfg ->
     body (MkBencher name (Some gname) (Some param) tp cfg) input
 
-group-bench-inputs-loop: forall r i. BenchmarkGroup -> String -> List (String, i) -> (Bencher -> i -> [IO r] BenchOutcome) -> List BenchOutcome -> [IO r] List BenchOutcome
+group-bench-inputs-loop: forall i. BenchmarkGroup -> String -> List (String, i) -> (Bencher -> i -> [IO] BenchOutcome) -> List BenchOutcome -> [IO] List BenchOutcome
 group-bench-inputs-loop g name inputs body acc = case inputs of
   Nil -> reverse acc
   Cons pair rest -> case pair of
@@ -1121,7 +1121,7 @@ group-bench-inputs-loop g name inputs body acc = case inputs of
       res <- group-bench-with-input g name param val body
       group-bench-inputs-loop g name rest body (Cons res acc)
 
-group-bench-inputs: forall r i. BenchmarkGroup -> String -> List (String, i) -> (Bencher -> i -> [IO r] BenchOutcome) -> [IO r] List BenchOutcome
+group-bench-inputs: forall i. BenchmarkGroup -> String -> List (String, i) -> (Bencher -> i -> [IO] BenchOutcome) -> [IO] List BenchOutcome
 group-bench-inputs g name inputs body = group-bench-inputs-loop g name inputs body Nil
 
 -- ==================================================================
@@ -1309,10 +1309,10 @@ encode-bench-outcome o =
   let body = reverse (encode-sample-lines (outcome-samples o) Nil) in
   string-concat-all (Cons header (body <> Cons "CINCH_BENCH_END\n" Nil))
 
-write-bench-outcome: forall r. BenchOutcome -> [IO r] Unit
+write-bench-outcome: BenchOutcome -> [IO] Unit
 write-bench-outcome o = case ioWrite (string-to-bytes (encode-bench-outcome o)) of _ -> ()
 
-write-bench-outcomes: forall r. List BenchOutcome -> [IO r] Unit
+write-bench-outcomes: List BenchOutcome -> [IO] Unit
 write-bench-outcomes os = case os of
   Nil -> ()
   Cons o rest -> do
@@ -1342,12 +1342,12 @@ bench-harness-make-criterion: U64 -> U64 -> U64 -> U64 -> U64 -> Criterion
 bench-harness-make-criterion warmup-ms meas-ms sample-sz nres quick-flag =
   MkCriterion (config-from-harness-args warmup-ms meas-ms sample-sz nres quick-flag)
 
-bench-harness-emit-one: forall r. BenchOutcome -> [IO r] I64
+bench-harness-emit-one: BenchOutcome -> [IO] I64
 bench-harness-emit-one outcome = do
   write-bench-outcome outcome
   0
 
-bench-harness-emit-list: forall r. List BenchOutcome -> [IO r] I64
+bench-harness-emit-list: List BenchOutcome -> [IO] I64
 bench-harness-emit-list outcomes = do
   write-bench-outcomes outcomes
   0

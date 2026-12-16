@@ -128,7 +128,7 @@ fn writers_are_persistent_and_short_writes_advance_the_suffix() {
   equals: Bytes -> String -> Bool
   equals b text = eq-i64 (bytes-compare b (string-to-bytes text)) 0
 
-  take-two: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter r)
+  take-two: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter)
   take-two b = (Ok 2, writer-buffer)
 
   main: [IO r] Int
@@ -165,13 +165,13 @@ fn invalid_callback_protocols_are_rejected_without_infinite_retries() {
     run(
         "protocol-errors",
         r#"
-  bad-read: forall r. U64 -> [IO r] (Result StreamError Bytes, ByteReader r)
+  bad-read: forall r. U64 -> [IO r] (Result StreamError Bytes, ByteReader)
   bad-read count = case checked-u64-to-i64 count of
     Some c -> if 0 <= c then (Ok (bytes-new (nat-from-i64 c + 1)), reader-from-string "") else (Ok (bytes-new 1), reader-from-string "")
     None -> (Ok (bytes-new 1), reader-from-string "")
-  bad-write: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter r)
+  bad-write: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter)
   bad-write b = (Ok (wrapping-add-u64 (wrapping-i64-to-u64 (bytes-len-i64 b)) 1), writer-discard)
-  stopped: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter r)
+  stopped: forall r. Bytes -> [IO r] (Result StreamError U64, ByteWriter)
   stopped b = (Ok 0, writer-discard)
 
   main: [IO r] Int
@@ -202,7 +202,7 @@ fn tee_and_broadcast_return_observable_updated_children() {
     run(
         "tee-broadcast",
         r#"
-  saved-is: forall r. ByteWriter r -> String -> Bool
+  saved-is: ByteWriter -> String -> Bool
   saved-is sink expected = case writer-bytes sink of
     None -> False
     Some b -> eq-i64 (bytes-compare b (string-to-bytes expected)) 0

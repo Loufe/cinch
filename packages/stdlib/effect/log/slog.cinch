@@ -1,5 +1,5 @@
 -- | Effectful structured logging (`log/slog`) and classic `log.Logger` writers
--- over `Effect.Stream.ByteWriter r`, with clock-sourced timestamps, `TextHandler`,
+-- over `Effect.Stream.ByteWriter`, with clock-sourced timestamps, `TextHandler`,
 -- `JSONHandler`, multi-handler fanout, nested groups, and an algebraic bridge from
 -- `Effect.Log`.
 
@@ -33,64 +33,64 @@ data SlogFormatKind
   | SlogJsonFmt: SlogFormatKind
 
 -- | An effectful log handler that returns its advanced state after each record.
-data SlogHandler r
-  -- | Built-in text or JSON handler writing to a `ByteWriter r` with pre-bound attrs and open groups.
-  | StreamHandler: SlogFormatKind -> SlogOptions -> ByteWriter r -> List SlogAttr -> List String -> SlogHandler r
+data SlogHandler
+  -- | Built-in text or JSON handler writing to a `ByteWriter` with pre-bound attrs and open groups.
+  | StreamHandler: SlogFormatKind -> SlogOptions -> ByteWriter -> List SlogAttr -> List String -> SlogHandler
   -- | Custom handler supplied as explicit enabled/handle/with-attrs/with-group callbacks.
-  | CustomHandler: (SlogLevel -> Bool) -> (SlogRecord -> [IO r] (Result StreamError Unit, SlogHandler r)) -> (List SlogAttr -> SlogHandler r) -> (String -> SlogHandler r) -> SlogHandler r
+  | CustomHandler: (SlogLevel -> Bool) -> (SlogRecord -> [IO] (Result StreamError Unit, SlogHandler)) -> (List SlogAttr -> SlogHandler) -> (String -> SlogHandler) -> SlogHandler
   -- | Fan-out handler forwarding each record to multiple child handlers in order.
-  | MultiHandler: SlogHandlerChain r -> SlogHandler r
+  | MultiHandler: SlogHandlerChain -> SlogHandler
 
 -- | Direct recursive spine for multi-handler children (matches `WriterChain` positivity discipline).
-data SlogHandlerChain r
+data SlogHandlerChain
   -- | Empty handler chain.
-  | SlogHandlerEnd: SlogHandlerChain r
+  | SlogHandlerEnd: SlogHandlerChain
   -- | One handler followed by remaining handlers.
-  | SlogHandlerCons: SlogHandler r -> SlogHandlerChain r -> SlogHandlerChain r
+  | SlogHandlerCons: SlogHandler -> SlogHandlerChain -> SlogHandlerChain
 
--- | Convert a list of handlers to a direct `SlogHandlerChain r`.
-handler-chain-from-list: forall r. List (SlogHandler r) -> SlogHandlerChain r
+-- | Convert a list of handlers to a direct `SlogHandlerChain`.
+handler-chain-from-list: List SlogHandler -> SlogHandlerChain
 handler-chain-from-list hs = case hs of
   Nil -> SlogHandlerEnd
   Cons h rest -> SlogHandlerCons h (handler-chain-from-list rest)
 
--- | Convert a `SlogHandlerChain r` back into a list of handlers.
-handler-chain-to-list: forall r. SlogHandlerChain r -> List (SlogHandler r)
+-- | Convert a `SlogHandlerChain` back into a list of handlers.
+handler-chain-to-list: SlogHandlerChain -> List SlogHandler
 handler-chain-to-list hs = case hs of
   SlogHandlerEnd -> Nil
   SlogHandlerCons h rest -> Cons h (handler-chain-to-list rest)
 
 -- | Create a `slog.TextHandler` writing logfmt lines to `writer`.
-slog-text-handler: forall r. ByteWriter r -> SlogOptions -> SlogHandler r
+slog-text-handler: ByteWriter -> SlogOptions -> SlogHandler
 slog-text-handler writer opts = StreamHandler SlogTextFmt opts writer Nil Nil
 
 -- | Create a `slog.JSONHandler` writing JSON Lines to `writer`.
-slog-json-handler: forall r. ByteWriter r -> SlogOptions -> SlogHandler r
+slog-json-handler: ByteWriter -> SlogOptions -> SlogHandler
 slog-json-handler writer opts = StreamHandler SlogJsonFmt opts writer Nil Nil
 
 -- | Create a custom `SlogHandler`.
-slog-custom-handler: forall r. (SlogLevel -> Bool) -> (SlogRecord -> [IO r] (Result StreamError Unit, SlogHandler r)) -> (List SlogAttr -> SlogHandler r) -> (String -> SlogHandler r) -> SlogHandler r
+slog-custom-handler: (SlogLevel -> Bool) -> (SlogRecord -> [IO] (Result StreamError Unit, SlogHandler)) -> (List SlogAttr -> SlogHandler) -> (String -> SlogHandler) -> SlogHandler
 slog-custom-handler en h wa wg = CustomHandler en h wa wg
 
 -- | Fan out log records to a list of handlers.
-slog-multi-handler: forall r. List (SlogHandler r) -> SlogHandler r
+slog-multi-handler: List SlogHandler -> SlogHandler
 slog-multi-handler hs = MultiHandler (handler-chain-from-list hs)
 
 -- | Query whether `sh` accepts records at `level`.
-slog-handler-enabled: forall r. SlogHandler r -> SlogLevel -> Bool
+slog-handler-enabled: SlogHandler -> SlogLevel -> Bool
 slog-handler-enabled sh level = case sh of
   StreamHandler _ opts _ _ _ -> slog-level-ge level (slog-options-level opts)
   CustomHandler en _ _ _ -> en level
   MultiHandler hs -> any-enabled hs level
 
 -- | Whether any child handler in a chain is enabled for `level`.
-any-enabled: forall r. SlogHandlerChain r -> SlogLevel -> Bool
+any-enabled: SlogHandlerChain -> SlogLevel -> Bool
 any-enabled hs level = case hs of
   SlogHandlerEnd -> False
   SlogHandlerCons h rest -> slog-handler-enabled h level || any-enabled rest level
 
 -- | Return a new handler with `attrs` bound inside the currently open group stack.
-slog-handler-with-attrs: forall r. SlogHandler r -> List SlogAttr -> SlogHandler r
+slog-handler-with-attrs: SlogHandler -> List SlogAttr -> SlogHandler
 slog-handler-with-attrs sh attrs = case sh of
   StreamHandler kind opts w bound groups ->
     let wrapped = wrap-in-groups groups attrs in
@@ -99,13 +99,13 @@ slog-handler-with-attrs sh attrs = case sh of
   MultiHandler hs -> MultiHandler (map-handlers-attrs hs attrs)
 
 -- | Apply `with-attrs` across child handlers.
-map-handlers-attrs: forall r. SlogHandlerChain r -> List SlogAttr -> SlogHandlerChain r
+map-handlers-attrs: SlogHandlerChain -> List SlogAttr -> SlogHandlerChain
 map-handlers-attrs hs attrs = case hs of
   SlogHandlerEnd -> SlogHandlerEnd
   SlogHandlerCons h rest -> SlogHandlerCons (slog-handler-with-attrs h attrs) (map-handlers-attrs rest attrs)
 
 -- | Return a new handler that opens nested group `name` for subsequent attributes (empty `name` is a no-op).
-slog-handler-with-group: forall r. SlogHandler r -> String -> SlogHandler r
+slog-handler-with-group: SlogHandler -> String -> SlogHandler
 slog-handler-with-group sh name =
   if name == "" then sh
   else case sh of
@@ -114,13 +114,13 @@ slog-handler-with-group sh name =
     MultiHandler hs -> MultiHandler (map-handlers-group hs name)
 
 -- | Apply `with-group` across child handlers.
-map-handlers-group: forall r. SlogHandlerChain r -> String -> SlogHandlerChain r
+map-handlers-group: SlogHandlerChain -> String -> SlogHandlerChain
 map-handlers-group hs name = case hs of
   SlogHandlerEnd -> SlogHandlerEnd
   SlogHandlerCons h rest -> SlogHandlerCons (slog-handler-with-group h name) (map-handlers-group rest name)
 
--- | Recover the underlying `ByteWriter r` from a built-in stream handler.
-slog-handler-writer: forall r. SlogHandler r -> Option (ByteWriter r)
+-- | Recover the underlying `ByteWriter` from a built-in stream handler.
+slog-handler-writer: SlogHandler -> Option ByteWriter
 slog-handler-writer sh = case sh of
   StreamHandler _ _ w _ _ -> Some w
   other -> None
@@ -145,7 +145,7 @@ concat-attrs a b = case a of
 
 -- | Emit one `SlogRecord` through `sh`, returning its result and advanced handler.
 #[diverges]
-slog-handler-handle: forall r. SlogHandler r -> SlogRecord -> [IO r] (Result StreamError Unit, SlogHandler r)
+slog-handler-handle: SlogHandler -> SlogRecord -> [IO] (Result StreamError Unit, SlogHandler)
 slog-handler-handle sh rec =
   if not (slog-handler-enabled sh (slog-record-level rec)) then (Ok (), sh)
   else case sh of
@@ -161,7 +161,7 @@ slog-handler-handle sh rec =
 
 -- | Forward a record to every child handler in a `MultiHandler`, returning the first error if any.
 #[diverges]
-handle-multi: forall r. List (SlogHandler r) -> SlogRecord -> List (SlogHandler r) -> [IO r] (Result StreamError Unit, SlogHandler r)
+handle-multi: List SlogHandler -> SlogRecord -> List SlogHandler -> [IO] (Result StreamError Unit, SlogHandler)
 handle-multi hs rec acc = case hs of
   Nil -> (Ok (), MultiHandler (handler-chain-from-list (reverse acc)))
   Cons h rest -> case slog-handler-handle h rec of
@@ -169,44 +169,44 @@ handle-multi hs rec acc = case hs of
     (Ok _, next-h) -> handle-multi rest rec (Cons next-h acc)
 
 -- | Concatenate two handler lists.
-append-handlers: forall r. List (SlogHandler r) -> List (SlogHandler r) -> List (SlogHandler r)
+append-handlers: List SlogHandler -> List SlogHandler -> List SlogHandler
 append-handlers a b = case a of
   Nil -> b
   Cons x rest -> Cons x (append-handlers rest b)
 
--- | Structured logger wrapping a `SlogHandler r`.
-data SlogLogger r
+-- | Structured logger wrapping a `SlogHandler`.
+data SlogLogger
   -- | Wrap the underlying handler.
-  | SlogLogger: SlogHandler r -> SlogLogger r
+  | SlogLogger: SlogHandler -> SlogLogger
 
 -- | Construct a `SlogLogger` from a handler.
-slog-new: forall r. SlogHandler r -> SlogLogger r
+slog-new: SlogHandler -> SlogLogger
 slog-new h = SlogLogger h
 
 -- | Return the underlying handler of a `SlogLogger`.
-slog-logger-handler: forall r. SlogLogger r -> SlogHandler r
+slog-logger-handler: SlogLogger -> SlogHandler
 slog-logger-handler logger = case logger of SlogLogger h -> h
 
 -- | Derive a child logger with pre-bound attributes.
-slog-with: forall r. SlogLogger r -> List SlogAttr -> SlogLogger r
+slog-with: SlogLogger -> List SlogAttr -> SlogLogger
 slog-with logger attrs = case logger of SlogLogger h -> SlogLogger (slog-handler-with-attrs h attrs)
 
 -- | Derive a child logger under a named attribute group.
-slog-with-group: forall r. SlogLogger r -> String -> SlogLogger r
+slog-with-group: SlogLogger -> String -> SlogLogger
 slog-with-group logger name = case logger of SlogLogger h -> SlogLogger (slog-handler-with-group h name)
 
 -- | Check whether `logger` emits records at `level`.
-slog-enabled: forall r. SlogLogger r -> SlogLevel -> Bool
+slog-enabled: SlogLogger -> SlogLevel -> Bool
 slog-enabled logger level = case logger of SlogLogger h -> slog-handler-enabled h level
 
 -- | Emit an explicit `SlogRecord`.
-slog-log-record: forall r. SlogLogger r -> SlogRecord -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-log-record: SlogLogger -> SlogRecord -> [IO] (Result StreamError Unit, SlogLogger)
 slog-log-record logger rec = case logger of
   SlogLogger h -> case slog-handler-handle h rec of
     (res, next-h) -> (res, SlogLogger next-h)
 
 -- | Emit a record with an explicit Unix nanosecond timestamp (`0` omits `time`).
-slog-log-at: forall r. SlogLogger r -> I64 -> SlogLevel -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-log-at: SlogLogger -> I64 -> SlogLevel -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-log-at logger time-ns level msg attrs = slog-log-record logger (slog-record time-ns level msg attrs)
 
 -- | Clamp an unsigned `U64` wall-clock timestamp into signed `I64`.
@@ -216,7 +216,7 @@ clock-u64-to-i64 n = case checked-u64-to-i64 n of
   None -> max-bound-i64
 
 -- | Emit a record stamped from the runtime wall clock (`Effect.Clock.clock-wall-ns`).
-slog-log: forall r. SlogLogger r -> SlogLevel -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-log: SlogLogger -> SlogLevel -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-log logger level msg attrs =
   if not (slog-enabled logger level) then (Ok (), logger)
   else do
@@ -225,19 +225,19 @@ slog-log logger level msg attrs =
     slog-log-at logger now-ns level msg attrs
 
 -- | Log at `DEBUG` level.
-slog-debug: forall r. SlogLogger r -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-debug: SlogLogger -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-debug logger msg attrs = slog-log logger slog-level-debug msg attrs
 
 -- | Log at `INFO` level.
-slog-info: forall r. SlogLogger r -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-info: SlogLogger -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-info logger msg attrs = slog-log logger slog-level-info msg attrs
 
 -- | Log at `WARN` level.
-slog-warn: forall r. SlogLogger r -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-warn: SlogLogger -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-warn logger msg attrs = slog-log logger slog-level-warn msg attrs
 
 -- | Log at `ERROR` level.
-slog-error: forall r. SlogLogger r -> String -> List SlogAttr -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-error: SlogLogger -> String -> List SlogAttr -> [IO] (Result StreamError Unit, SlogLogger)
 slog-error logger msg attrs = slog-log logger slog-level-error msg attrs
 
 -- ---------------------------------------------------------------------
@@ -277,44 +277,44 @@ slog-attr-from-json k v = case v of
   other -> slog-string k "<array>"
 
 -- | Emit one `Effect.Log` signal `(level, message, payload)` through a `SlogLogger`.
-slog-emit-log-effect: forall r. SlogLogger r -> LogLevel -> String -> Json -> [IO r] (Result StreamError Unit, SlogLogger r)
+slog-emit-log-effect: SlogLogger -> LogLevel -> String -> Json -> [IO] (Result StreamError Unit, SlogLogger)
 slog-emit-log-effect logger lvl msg payload = slog-log logger (slog-level-from-log lvl) msg (slog-attrs-from-json payload)
 
 -- ---------------------------------------------------------------------
 -- Classic line logger over `Effect.Stream.ByteWriter`.
 -- ---------------------------------------------------------------------
 
--- | Classic line logger with prefix, flags, and an explicit `ByteWriter r`.
-data StdLogger r
+-- | Classic line logger with prefix, flags, and an explicit `ByteWriter`.
+data StdLogger
   -- | Writer, prefix string, and formatting flags bitmask.
-  | StdLogger: ByteWriter r -> String -> U32 -> StdLogger r
+  | StdLogger: ByteWriter -> String -> U32 -> StdLogger
 
 -- | Construct a classic `StdLogger`.
-std-logger: forall r. ByteWriter r -> String -> U32 -> StdLogger r
+std-logger: ByteWriter -> String -> U32 -> StdLogger
 std-logger w prefix flags = StdLogger w prefix flags
 
 -- | Return the logger's prefix string.
-std-logger-prefix: forall r. StdLogger r -> String
+std-logger-prefix: StdLogger -> String
 std-logger-prefix l = case l of StdLogger _ p _ -> p
 
 -- | Return the logger's flag bitmask.
-std-logger-flags: forall r. StdLogger r -> U32
+std-logger-flags: StdLogger -> U32
 std-logger-flags l = case l of StdLogger _ _ f -> f
 
--- | Return the logger's underlying `ByteWriter r`.
-std-logger-writer: forall r. StdLogger r -> ByteWriter r
+-- | Return the logger's underlying `ByteWriter`.
+std-logger-writer: StdLogger -> ByteWriter
 std-logger-writer l = case l of StdLogger w _ _ -> w
 
 -- | Update the logger's prefix.
-std-logger-set-prefix: forall r. StdLogger r -> String -> StdLogger r
+std-logger-set-prefix: StdLogger -> String -> StdLogger
 std-logger-set-prefix l prefix = case l of StdLogger w _ f -> StdLogger w prefix f
 
 -- | Update the logger's flag bitmask.
-std-logger-set-flags: forall r. StdLogger r -> U32 -> StdLogger r
+std-logger-set-flags: StdLogger -> U32 -> StdLogger
 std-logger-set-flags l flags = case l of StdLogger w p _ -> StdLogger w p flags
 
 -- | Format and write a line using an explicit UTC nanosecond timestamp.
-std-logger-print-at: forall r. StdLogger r -> I64 -> String -> [IO r] (Result StreamError Unit, StdLogger r)
+std-logger-print-at: StdLogger -> I64 -> String -> [IO] (Result StreamError Unit, StdLogger)
 std-logger-print-at logger unix-ns msg = case logger of
   StdLogger w prefix flags ->
     let line = log-format-line prefix flags unix-ns msg in
@@ -323,12 +323,12 @@ std-logger-print-at logger unix-ns msg = case logger of
       (Err e, next-w) -> (Err e, StdLogger next-w prefix flags)
 
 -- | Format and write a message stamped from the wall clock.
-std-logger-print: forall r. StdLogger r -> String -> [IO r] (Result StreamError Unit, StdLogger r)
+std-logger-print: StdLogger -> String -> [IO] (Result StreamError Unit, StdLogger)
 std-logger-print logger msg = do
   ns <- clock-wall-ns
   let now-ns = clock-u64-to-i64 ns
   std-logger-print-at logger now-ns msg
 
 -- | Format and write a newline-terminated message stamped from the wall clock.
-std-logger-println: forall r. StdLogger r -> String -> [IO r] (Result StreamError Unit, StdLogger r)
+std-logger-println: StdLogger -> String -> [IO] (Result StreamError Unit, StdLogger)
 std-logger-println logger msg = std-logger-print logger msg

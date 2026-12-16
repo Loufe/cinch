@@ -118,41 +118,41 @@ cfg-max-requests cfg = case cfg of HttpServerConfig _ _ _ mr -> mr
 -- ---------------------------------------------------------------------
 
 -- | An HTTP request handler under IO capability r (effectful callback or pure function).
-data HttpHandler r
-  -- | Function from an incoming wire request to a wire response performing IO r.
-  | HttpHandler: (HttpWireRequest -> [IO r] HttpWireResponse) -> HttpHandler r
+data HttpHandler
+  -- | Function from an incoming wire request to a wire response performing IO.
+  | HttpHandler: (HttpWireRequest -> [IO] HttpWireResponse) -> HttpHandler
   -- | Pure request-to-response function requiring no IO effects.
-  | HttpPureHandler: (HttpWireRequest -> HttpWireResponse) -> HttpHandler r
+  | HttpPureHandler: (HttpWireRequest -> HttpWireResponse) -> HttpHandler
 
 -- | Wrap an effectful request handler function.
-http-handler-func: forall r. (HttpWireRequest -> [IO r] HttpWireResponse) -> HttpHandler r
+http-handler-func: (HttpWireRequest -> [IO] HttpWireResponse) -> HttpHandler
 http-handler-func f = HttpHandler f
 
 -- | Lift a pure request-to-response function into an HttpHandler.
-http-handler-pure: forall r. (HttpWireRequest -> HttpWireResponse) -> HttpHandler r
+http-handler-pure: (HttpWireRequest -> HttpWireResponse) -> HttpHandler
 http-handler-pure f = HttpPureHandler f
 
 -- | Invoke an HttpHandler on a request.
-http-run-handler: forall r. HttpHandler r -> HttpWireRequest -> [IO r] HttpWireResponse
+http-run-handler: HttpHandler -> HttpWireRequest -> [IO] HttpWireResponse
 http-run-handler h req = case h of
   HttpHandler f -> f req
   HttpPureHandler f -> f req
 
 -- | Standard 404 Not Found handler.
-http-not-found-handler: forall r. HttpHandler r
+http-not-found-handler: HttpHandler
 http-not-found-handler = HttpPureHandler (\_ -> http-response-error status-not-found "404 page not found")
 
 -- | Standard HTTP redirect handler with the given status code and Location target.
-http-redirect-handler: forall r. Nat -> String -> HttpHandler r
+http-redirect-handler: Nat -> String -> HttpHandler
 http-redirect-handler code loc = HttpPureHandler (\_ -> http-response-redirect code loc)
 
 -- | Adapt a ServeMux of HttpHandlers into a single HttpHandler, setting matched path values,
 -- issuing canonical/trailing-slash redirects, and returning 405 with an Allow header when needed.
-http-mux-handler: forall r. ServeMux (HttpHandler r) -> HttpHandler r
+http-mux-handler: ServeMux HttpHandler -> HttpHandler
 http-mux-handler mux = HttpHandler (\req -> dispatch-mux mux req)
 
 -- | Dispatch a single request against a ServeMux.
-dispatch-mux: forall r. ServeMux (HttpHandler r) -> HttpWireRequest -> [IO r] HttpWireResponse
+dispatch-mux: ServeMux HttpHandler -> HttpWireRequest -> [IO] HttpWireResponse
 dispatch-mux mux req = case mux-handler mux req of
   MuxMatched h _ params -> http-run-handler h (req-with-path-values req params)
   MuxRedirect loc code -> http-response-redirect code loc
@@ -208,16 +208,16 @@ proto-error-response err = case err of
 
 -- | Serve HTTP/1.1 requests over an open TCP socket using the default configuration.
 -- Returns the number of requests served before clean EOF or connection close.
-http-serve-socket: forall r. Socket -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-socket: Socket -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-socket sock hdl = http-serve-socket-with http-server-config-default sock hdl
 
 -- | Serve HTTP/1.1 requests over an open TCP socket with an explicit server configuration.
-http-serve-socket-with: forall r. HttpServerConfig -> Socket -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-socket-with: HttpServerConfig -> Socket -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-socket-with cfg sock hdl = serve-socket-loop cfg sock hdl (bytes-new 0) 0
 
 -- | Tail-recursive HTTP/1.1 connection loop reading incrementally into a pending byte buffer.
 #[diverges]
-serve-socket-loop: forall r. HttpServerConfig -> Socket -> HttpHandler r -> Bytes -> Nat -> [IO r] Result HttpServerError Nat
+serve-socket-loop: HttpServerConfig -> Socket -> HttpHandler -> Bytes -> Nat -> [IO] Result HttpServerError Nat
 serve-socket-loop cfg sock hdl pending served =
   let max-req = cfg-max-requests cfg in
   if max-req > 0 && served >= max-req then Ok served
@@ -248,7 +248,7 @@ serve-socket-loop cfg sock hdl pending served =
 -- | Incrementally read bytes from a socket until one complete HTTP/1.1 request is parsed,
 -- returning None on clean EOF between requests.
 #[diverges]
-read-next-request: forall r. HttpServerConfig -> Socket -> Bytes -> [IO r] Result HttpServerError (Option HttpWireRequest, Bytes)
+read-next-request: HttpServerConfig -> Socket -> Bytes -> [IO] Result HttpServerError (Option HttpWireRequest, Bytes)
 read-next-request cfg sock buf =
   if bytes-len buf > 0 then
     case http-parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
@@ -259,7 +259,7 @@ read-next-request cfg sock buf =
 
 -- | Read one chunk from the socket and append to the pending request buffer.
 #[diverges]
-pull-more-bytes: forall r. HttpServerConfig -> Socket -> Bytes -> [IO r] Result HttpServerError (Option HttpWireRequest, Bytes)
+pull-more-bytes: HttpServerConfig -> Socket -> Bytes -> [IO] Result HttpServerError (Option HttpWireRequest, Bytes)
 pull-more-bytes cfg sock buf = case net-read sock 4096 of
   Err ne -> Err (ServerNetError ne)
   Ok chunk ->
@@ -274,7 +274,7 @@ pull-more-bytes cfg sock buf = case net-read sock 4096 of
       else read-next-request cfg sock combined
 
 -- | Serve exactly one HTTP/1.1 request on a socket with Connection: close, close the socket, and return the response.
-http-serve-socket-once: forall r. Socket -> HttpHandler r -> [IO r] Result HttpServerError HttpWireResponse
+http-serve-socket-once: Socket -> HttpHandler -> [IO] Result HttpServerError HttpWireResponse
 http-serve-socket-once sock hdl =
   let cfg = http-server-config-with-keep-alive False (http-server-config-with-max-requests 1 http-server-config-default) in
   case read-next-request cfg sock (bytes-new 0) of
@@ -298,12 +298,12 @@ http-serve-socket-once sock hdl =
 
 -- | Repeatedly accept sockets from a listener callback until Ok None signals graceful shutdown,
 -- serving each connection with the given configuration and closing it afterwards.
-http-serve-accept: forall r. HttpServerConfig -> ( [IO r] Result NetError (Option Socket)) %many -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-accept: HttpServerConfig -> ( [IO] Result NetError (Option Socket)) %many -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-accept cfg accept-fn hdl = accept-loop cfg accept-fn hdl 0
 
 -- | Tail-recursive accept loop counting total served requests.
 #[diverges]
-accept-loop: forall r. HttpServerConfig -> ( [IO r] Result NetError (Option Socket)) %many -> HttpHandler r -> Nat -> [IO r] Result HttpServerError Nat
+accept-loop: HttpServerConfig -> ( [IO] Result NetError (Option Socket)) %many -> HttpHandler -> Nat -> [IO] Result HttpServerError Nat
 accept-loop cfg accept-fn hdl total = case accept-fn of
   Err ne -> Err (ServerNetError ne)
   Ok None -> Ok total
@@ -316,12 +316,12 @@ accept-loop cfg accept-fn hdl total = case accept-fn of
 
 -- | Serve one or more HTTP/1.1 requests directly from an in-memory wire byte buffer,
 -- returning the concatenated wire response bytes and total requests served.
-http-serve-bytes: forall r. HttpServerConfig -> Bytes -> HttpHandler r -> [IO r] Result HttpServerError (Bytes, Nat)
+http-serve-bytes: HttpServerConfig -> Bytes -> HttpHandler -> [IO] Result HttpServerError (Bytes, Nat)
 http-serve-bytes cfg input hdl = serve-bytes-loop cfg input hdl Nil 0
 
 -- | Tail-recursive in-memory wire buffer serving loop.
 #[diverges]
-serve-bytes-loop: forall r. HttpServerConfig -> Bytes -> HttpHandler r -> List Bytes -> Nat -> [IO r] Result HttpServerError (Bytes, Nat)
+serve-bytes-loop: HttpServerConfig -> Bytes -> HttpHandler -> List Bytes -> Nat -> [IO] Result HttpServerError (Bytes, Nat)
 serve-bytes-loop cfg buf hdl out-acc served =
   let max-req = cfg-max-requests cfg in
   if bytes-len buf == 0 || (max-req > 0 && served >= max-req) then
@@ -348,17 +348,17 @@ serve-bytes-loop cfg buf hdl out-acc served =
 -- ---------------------------------------------------------------------
 
 -- | Accept and serve incoming TCP connections on `listener` indefinitely using the default configuration.
-http-serve-listener: forall r. Listener -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-listener: Listener -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-listener listener hdl = http-serve-listener-n http-server-config-default listener 0 hdl
 
 -- | Accept and serve up to `max-conns` TCP connections on `listener` (`0` = unlimited),
 -- closing each accepted client socket after serving it and returning total served requests.
-http-serve-listener-n: forall r. HttpServerConfig -> Listener -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-listener-n: HttpServerConfig -> Listener -> Nat -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-listener-n cfg listener max-conns hdl = serve-listener-loop cfg listener max-conns hdl 0 0
 
 -- | Tail-recursive listener accept loop bounded by `max-conns` (`0` = unlimited).
 #[diverges]
-serve-listener-loop: forall r. HttpServerConfig -> Listener -> Nat -> HttpHandler r -> Nat -> Nat -> [IO r] Result HttpServerError Nat
+serve-listener-loop: HttpServerConfig -> Listener -> Nat -> HttpHandler -> Nat -> Nat -> [IO] Result HttpServerError Nat
 serve-listener-loop cfg listener max-conns hdl conns total =
   if max-conns > 0 && conns >= max-conns then Ok total
   else case net-accept listener of
@@ -372,7 +372,7 @@ serve-listener-loop cfg listener max-conns hdl conns total =
       serve-listener-loop cfg listener max-conns hdl (conns + 1) next-total
 
 -- | Bind a TCP listener on `host:port` and serve incoming HTTP/1.1 connections indefinitely.
-http-listen-and-serve: forall r. String -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-listen-and-serve: String -> Nat -> HttpHandler -> [IO] Result HttpServerError Nat
 http-listen-and-serve host port hdl = http-listen-and-serve-with http-server-config-default host port 0 hdl
 
 -- | Clamp a `Nat` port to `U64` (saturating at `max-bound-u64`).
@@ -383,7 +383,7 @@ nat-to-u64-clamped n = case checked-nat-to-i64 n of
 
 -- | Bind a TCP listener on `host:port`, serve up to `max-conns` connections (`0` = unlimited)
 -- with explicit configuration, and close the listener before returning.
-http-listen-and-serve-with: forall r. HttpServerConfig -> String -> Nat -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-listen-and-serve-with: HttpServerConfig -> String -> Nat -> Nat -> HttpHandler -> [IO] Result HttpServerError Nat
 http-listen-and-serve-with cfg host port max-conns hdl = case net-listen host (nat-to-u64-clamped port) of
   Err ne -> Err (ServerNetError ne)
   Ok listener -> do
@@ -397,12 +397,12 @@ http-listen-and-serve-with cfg host port max-conns hdl = case net-listen host (n
 
 -- | Upgrade an accepted TCP socket with a TLS 1.3 server handshake and serve HTTP/1.1 keep-alive requests
 -- using the default server configuration, sending `close_notify` when finished.
-http-serve-tls: forall r. TlsConfig -> Socket -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-tls: TlsConfig -> Socket -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-tls tls-cfg sock hdl = http-serve-tls-with http-server-config-default tls-cfg sock hdl
 
 -- | Upgrade an accepted TCP socket with a TLS 1.3 server handshake and serve HTTP/1.1 keep-alive requests
 -- with an explicit server configuration, sending `close_notify` and closing the socket on completion.
-http-serve-tls-with: forall r. HttpServerConfig -> TlsConfig -> Socket -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-tls-with: HttpServerConfig -> TlsConfig -> Socket -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-tls-with cfg tls-cfg sock hdl = case tls-server sock tls-cfg of
   Err te -> Err (ServerTlsError te)
   Ok conn -> case serve-tls-loop cfg conn hdl (bytes-new 0) 0 of
@@ -412,7 +412,7 @@ http-serve-tls-with cfg tls-cfg sock hdl = case tls-server sock tls-cfg of
 
 -- | Tail-recursive HTTP/1.1 over TLS 1.3 connection loop reading decrypted bytes into a pending buffer.
 #[diverges]
-serve-tls-loop: forall r. HttpServerConfig -> TlsConn r -> HttpHandler r -> Bytes -> Nat -> [IO r] (Result HttpServerError Nat, TlsConn r)
+serve-tls-loop: forall r. HttpServerConfig -> TlsConn r -> HttpHandler -> Bytes -> Nat -> [IO] (Result HttpServerError Nat, TlsConn r)
 serve-tls-loop cfg conn hdl pending served =
   let max-req = cfg-max-requests cfg in
   if max-req > 0 && served >= max-req then (Ok served, conn)
@@ -445,7 +445,7 @@ serve-tls-loop cfg conn hdl pending served =
 -- | Incrementally decrypt bytes from a TLS connection until one complete HTTP/1.1 request is parsed,
 -- returning None on clean EOF between requests.
 #[diverges]
-read-next-tls-request: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO r] (Result HttpServerError (Option HttpWireRequest, Bytes), TlsConn r)
+read-next-tls-request: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO] (Result HttpServerError (Option HttpWireRequest, Bytes), TlsConn r)
 read-next-tls-request cfg conn buf =
   if bytes-len buf > 0 then
     case http-parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
@@ -456,7 +456,7 @@ read-next-tls-request cfg conn buf =
 
 -- | Read one decrypted chunk from a TLS connection and append it to the pending request buffer.
 #[diverges]
-pull-more-tls-bytes: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO r] (Result HttpServerError (Option HttpWireRequest, Bytes), TlsConn r)
+pull-more-tls-bytes: forall r. HttpServerConfig -> TlsConn r -> Bytes -> [IO] (Result HttpServerError (Option HttpWireRequest, Bytes), TlsConn r)
 pull-more-tls-bytes cfg conn buf = case tls-read conn 4096 of
   Err te -> (Err (ServerTlsError te), conn)
   Ok (chunk, conn2) ->
@@ -472,13 +472,13 @@ pull-more-tls-bytes cfg conn buf = case tls-read conn 4096 of
 
 -- | Accept up to `max-conns` TCP connections on `listener` (`0` = unlimited), upgrade each via TLS 1.3,
 -- and serve HTTP/1.1 requests on every established connection.
-http-serve-tls-listener-n: forall r. HttpServerConfig -> TlsConfig -> Listener -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-serve-tls-listener-n: HttpServerConfig -> TlsConfig -> Listener -> Nat -> HttpHandler -> [IO] Result HttpServerError Nat
 http-serve-tls-listener-n cfg tls-cfg listener max-conns hdl =
   serve-tls-listener-loop cfg tls-cfg listener max-conns hdl 0 0
 
 -- | Tail-recursive TLS listener accept loop bounded by `max-conns` (`0` = unlimited).
 #[diverges]
-serve-tls-listener-loop: forall r. HttpServerConfig -> TlsConfig -> Listener -> Nat -> HttpHandler r -> Nat -> Nat -> [IO r] Result HttpServerError Nat
+serve-tls-listener-loop: HttpServerConfig -> TlsConfig -> Listener -> Nat -> HttpHandler -> Nat -> Nat -> [IO] Result HttpServerError Nat
 serve-tls-listener-loop cfg tls-cfg listener max-conns hdl conns total =
   if max-conns > 0 && conns >= max-conns then Ok total
   else case net-accept listener of
@@ -496,13 +496,13 @@ serve-tls-listener-loop cfg tls-cfg listener max-conns hdl conns total =
           serve-tls-listener-loop cfg tls-cfg listener max-conns hdl (conns + 1) next-total
 
 -- | Bind a TCP listener on `host:port` and serve HTTPS (HTTP/1.1 over TLS 1.3) indefinitely.
-http-listen-and-serve-tls: forall r. String -> Nat -> TlsConfig -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-listen-and-serve-tls: String -> Nat -> TlsConfig -> HttpHandler -> [IO] Result HttpServerError Nat
 http-listen-and-serve-tls host port tls-cfg hdl =
   http-listen-and-serve-tls-with http-server-config-default tls-cfg host port 0 hdl
 
 -- | Bind a TCP listener on `host:port`, serve up to `max-conns` HTTPS connections (`0` = unlimited)
 -- over TLS 1.3 with explicit server configuration, and close the listener before returning.
-http-listen-and-serve-tls-with: forall r. HttpServerConfig -> TlsConfig -> String -> Nat -> Nat -> HttpHandler r -> [IO r] Result HttpServerError Nat
+http-listen-and-serve-tls-with: HttpServerConfig -> TlsConfig -> String -> Nat -> Nat -> HttpHandler -> [IO] Result HttpServerError Nat
 http-listen-and-serve-tls-with cfg tls-cfg host port max-conns hdl = case net-listen host (nat-to-u64-clamped port) of
   Err ne -> Err (ServerNetError ne)
   Ok listener -> do
@@ -571,19 +571,19 @@ http-client-jar client = case client of
   HttpClient jar _ _ _ _ -> jar
 
 -- | Perform an HTTP/HTTPS GET request to a URL, applying cookies and following redirects.
-http-client-get: forall r. HttpClient -> String -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-get: HttpClient -> String -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-get client url-str =
   http-client-do client (http-new-request method-get url-str (bytes-new 0))
 
 -- | Perform an HTTP/HTTPS POST request with a Content-Type and body bytes, applying cookies and following redirects.
-http-client-post: forall r. HttpClient -> String -> String -> Bytes -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-post: HttpClient -> String -> String -> Bytes -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-post client url-str ctype body =
   let req = req-with-header (http-new-request method-post url-str body) "Content-Type" ctype in
   http-client-do client req
 
 -- | Execute an HttpWireRequest with CookieJar persistence and redirect following, returning
 -- the final response paired with the updated client. Uses TLS 1.3 for `https://` URLs when configured.
-http-client-do: forall r. HttpClient -> HttpWireRequest -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-do: HttpClient -> HttpWireRequest -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-do client req =
   let url-text = request-full-url req in
   case url-parse-text url-text of
@@ -598,16 +598,16 @@ ensure-client-tls client = case client of
 
 -- | Execute an HttpWireRequest over HTTP or HTTPS (TLS 1.3), applying cookies and following redirects.
 -- Uses the client's attached `TlsConfig` if set, or `tls-config-default` otherwise.
-http-client-do-tls: forall r. HttpClient -> HttpWireRequest -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-do-tls: HttpClient -> HttpWireRequest -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-do-tls client req = http-client-do (ensure-client-tls client) req
 
 -- | Perform an HTTP or HTTPS GET request with cookies and redirect following.
-http-client-get-tls: forall r. HttpClient -> String -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-get-tls: HttpClient -> String -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-get-tls client url-str =
   http-client-do-tls client (http-new-request method-get url-str (bytes-new 0))
 
 -- | Perform an HTTP or HTTPS POST request with Content-Type, body bytes, cookies, and redirect following.
-http-client-post-tls: forall r. HttpClient -> String -> String -> Bytes -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+http-client-post-tls: HttpClient -> String -> String -> Bytes -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 http-client-post-tls client url-str ctype body =
   let req = req-with-header (http-new-request method-post url-str body) "Content-Type" ctype in
   http-client-do-tls client req
@@ -631,7 +631,7 @@ has-scheme-prefix s =
   || (bytes-len b >= 8 && bytes-content-eq (slice-bytes b 0 8) (string-to-bytes "https://"))
 
 -- | Resolve the current timestamp in Unix seconds from either the pinned clock or Effect.Clock.
-client-now: forall r. HttpClient -> [IO r] Int
+client-now: HttpClient -> [IO] Int
 client-now client = case client of
   HttpClient _ _ _ (Some ts) _ -> ts
   HttpClient _ _ _ None _ -> case checked-nat-from-i64 (wrapping-u64-to-i64 (div-u64 (clock-wall-ns) 1000000000)) of Some n -> nat-to-int n; None -> 0
@@ -692,7 +692,7 @@ is-redirect-status code =
   || code == status-permanent-redirect
 
 -- | Send a single HTTP or HTTPS request hop using either plaintext TCP or TLS 1.3.
-send-client-hop: forall r. Bool -> Option TlsConfig -> Nat -> HttpRequest -> [IO r] Result HttpError HttpResponse
+send-client-hop: Bool -> Option TlsConfig -> Nat -> HttpRequest -> [IO] Result HttpError HttpResponse
 send-client-hop is-https tls-opt max-b eff-req =
   if is-https then
     case tls-opt of
@@ -702,7 +702,7 @@ send-client-hop is-https tls-opt max-b eff-req =
 
 -- | Execute one hop of a request/redirect chain.
 #[diverges]
-client-step: forall r. HttpClient -> HttpWireRequest -> Url -> Nat -> [IO r] Result HttpClientError (HttpWireResponse, HttpClient)
+client-step: HttpClient -> HttpWireRequest -> Url -> Nat -> [IO] Result HttpClientError (HttpWireResponse, HttpClient)
 client-step client req cur-url hops =
   let scheme = text-of (url-scheme cur-url) in
   let is-https = scheme == "https" in

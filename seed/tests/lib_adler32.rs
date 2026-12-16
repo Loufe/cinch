@@ -292,7 +292,7 @@ stream-cases = case adler32-write adler32-state (string-to-bytes "hello") of
     && eq-u32 (adler32-state-word adler32-state) 1
     && (case stream-copy 3 (reader-from-string "abcdefg") (adler32-hashing-writer next) of (Ok count, (source, sink)) -> count == 7; other -> False)
 -- | Emit one successful prefix followed by an error with a separately readable advanced source.
-failing: forall r. ByteReader r
+failing: ByteReader
 failing = stream-reader (\n -> (Ok (string-to-bytes "ab"), stream-reader (\m -> (Err (StreamShortWrite 7 3), reader-from-string "z"))))
 -- | Failure preserves the checksum of earlier successful bytes and the source supplied with that error.
 failed-copy: forall r. [IO r] Bool

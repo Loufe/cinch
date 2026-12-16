@@ -420,7 +420,7 @@ stream-cases = let start = initial in case crc64-write start (string-to-bytes "h
     && (case crc64-copy 3 (reader-from-string "abcdefg") start of (Ok count, (source, state)) -> count == 7 && eq-u64 (crc64-state-word state) (crc64-sum crc64-ecma (string-to-bytes "abcdefg")); other -> False)
     && (case crc64-copy 3 (reader-from-string "") next of (Ok count, (source, state)) -> count == 0 && eq-u64 (crc64-state-word state) (crc64-state-word next); other -> False)
 -- | Emit one successful prefix and an error carrying an independently readable source continuation.
-failing: forall r. ByteReader r
+failing: ByteReader
 failing = stream-reader (\n -> (Ok (string-to-bytes "ab"), stream-reader (\m -> (Err (StreamShortWrite 7 3), reader-from-string "z"))))
 -- | Failed copying retains the checksum of earlier successful bytes and the source returned with the error.
 failed-copy: forall r. [IO r] Bool

@@ -1240,7 +1240,7 @@ bump-remote-ops b =
 -- | Execute `PRODUCE` locally on a partition owned by `broker`.
 -- When `auto-commit` is `True`, invokes `partition-group-commit` so the record
 -- is immediately durable and visible (`hwm` advanced); when `False`, stages only.
-broker-exec-local-produce: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> Bool -> [IO, IO r, MVar, Mut r] BrokerOpResult
+broker-exec-local-produce: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> Bool -> [IO, MVar, Mut r] BrokerOpResult
 broker-exec-local-produce ops b part-id ts key-addr key-len val-addr val-len auto-commit =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 0
@@ -1277,7 +1277,7 @@ broker-exec-local-produce ops b part-id ts key-addr key-len val-addr val-len aut
 
 -- | Execute `FETCH` locally on a partition owned by `broker`, writing committed
 -- records (`offset < hwm`) directly into DMA buffer `dst-addr[0..dst-cap)`.
-broker-exec-local-fetch: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] BrokerOpResult
+broker-exec-local-fetch: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, MVar, Mut r] BrokerOpResult
 broker-exec-local-fetch ops b part-id start-offset dst-addr dst-cap max-recs =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id 0 0 start-offset 0
@@ -1314,7 +1314,7 @@ broker-mesh-pack-req origin-raw owner-raw seq slot-id op part-id group-id w2 w3 
 
 -- | Execute one inbound cross-core `broker-msg-req` `MsgEnvelope` exclusively
 -- on `broker`'s owned partitions and return the `broker-msg-reply` `MsgEnvelope`.
-broker-mesh-exec-envelope: forall (r: Region). WalDiskOps r -> StreamBroker -> MsgEnvelope -> [IO, IO r, MVar, Mut r] MsgEnvelope
+broker-mesh-exec-envelope: forall (r: Region). WalDiskOps r -> StreamBroker -> MsgEnvelope -> [IO, MVar, Mut r] MsgEnvelope
 broker-mesh-exec-envelope ops b req =
   let origin-raw = req.msg-src in
   let self-raw = b.sb-core-raw in
@@ -1364,7 +1364,7 @@ push-reply-spin mesh src dst reply budget =
 
 -- | Drain up to `max-per-peer` inbound request envelopes from peer `peer-idx`.
 #[diverges]
-poll-peer-inbox: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] U32
+poll-peer-inbox: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U32 -> [IO, MVar, Mut r] U32
 poll-peer-inbox ops b peer-idx handled limit =
   if ge-u32 handled limit then handled
   else do
@@ -1382,7 +1382,7 @@ poll-peer-inbox ops b peer-idx handled limit =
 -- | Loop across all peer cores (optionally skipping `skip-peer`, pass `0xFFFFFFFF`
 -- to poll every peer) draining inbound `CoreMesh` SPSC requests.
 #[diverges]
-poll-all-peers-except: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] U32
+poll-all-peers-except: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U32 -> U32 -> [IO, MVar, Mut r] U32
 poll-all-peers-except ops b peer-idx skip-peer max-per-peer total =
   if ge-u32 peer-idx b.sb-num-cores then total
   else if eq-u32 peer-idx (u16-to-u32 b.sb-core-raw) || eq-u32 peer-idx skip-peer then
@@ -1394,7 +1394,7 @@ poll-all-peers-except ops b peer-idx skip-peer max-per-peer total =
 -- | Drain inbound cross-core `PRODUCE`/`FETCH`/`COMMIT_OFFSET` requests from
 -- all peer cores in `CoreMesh`, execute each on `broker`'s owned partitions,
 -- and push replies back. Returns total requests processed.
-broker-mesh-poll-inbox: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> [IO, IO r, MVar, Mut r] U32
+broker-mesh-poll-inbox: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> [IO, MVar, Mut r] U32
 broker-mesh-poll-inbox ops b max-per-peer =
   poll-all-peers-except ops b 0 4294967295 max-per-peer 0
 
@@ -1416,7 +1416,7 @@ store-reply-words b rep = do
 -- spin loop has zero stack-allocated `sret` structs and is strictly tail-called.
 -- Returns: `1` = matching reply stored in reply scratch, `2` = serviced peer request, `0` = empty.
 #[inline(never)]
-await-remote-step: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> [IO, IO r, MVar, Mut r] U32
+await-remote-step: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> [IO, MVar, Mut r] U32
 await-remote-step ops b owner-raw expect-seq = do
   pop <- core-mesh-recv-unboxed b.sb-mesh (core-id owner-raw) (core-id b.sb-core-raw)
   if pop-envelope-is-some pop then
@@ -1437,7 +1437,7 @@ await-remote-step ops b owner-raw expect-seq = do
 -- | Tail-recursive deadlock-free waiter for matching `broker-msg-reply` from
 -- `owner-raw`. Returns `1` if reply stored in `sb-off-reply-w0..`, `0` on timeout.
 #[diverges]
-await-remote-reply: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+await-remote-reply: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> U32 -> [IO, MVar, Mut r] U32
 await-remote-reply ops b owner-raw expect-seq budget = do
   step <- await-remote-step ops b owner-raw expect-seq
   if eq-u32 step 1 then 1
@@ -1447,7 +1447,7 @@ await-remote-reply ops b owner-raw expect-seq budget = do
 
 -- | Route `PRODUCE` to `part-id` (executing locally if owned by this core, or
 -- forwarding over `CoreMesh` SPSC to `owner_core = part_id % num_cores`).
-broker-produce-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> Bool -> [IO, IO r, MVar, Mut r] BrokerOpResult
+broker-produce-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> Bool -> [IO, MVar, Mut r] BrokerOpResult
 broker-produce-sync ops b part-id ts key-addr key-len val-addr val-len auto-commit =
   if ge-u32 part-id b.sb-num-partitions then
     BrokerOpResult broker-status-err-bad-part 0 0 part-id 0 0 0 0
@@ -1493,7 +1493,7 @@ broker-produce-sync ops b part-id ts key-addr key-len val-addr val-len auto-comm
 
 -- | Route `FETCH` to `part-id` (local fast path or `CoreMesh` SPSC forwarding),
 -- copying durable records (`offset < hwm`) into `dst-addr[0..dst-cap)`.
-broker-fetch-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] BrokerOpResult
+broker-fetch-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, MVar, Mut r] BrokerOpResult
 broker-fetch-sync ops b part-id start-offset dst-addr dst-cap max-recs =
   if ge-u32 part-id b.sb-num-partitions then
     BrokerOpResult broker-status-err-bad-part 0 0 part-id 0 0 start-offset 0
@@ -1536,7 +1536,7 @@ broker-fetch-sync ops b part-id start-offset dst-addr dst-cap max-recs =
                   BrokerOpResult st 1 0 part-id recs copy-len next-off hwm
 
 -- | Route `COMMIT_OFFSET` to `part-id`'s owning core (local or `CoreMesh` SPSC).
-broker-commit-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] BrokerOpResult
+broker-commit-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U64 -> [IO, MVar, Mut r] BrokerOpResult
 broker-commit-sync ops b part-id group-id offset =
   if ge-u32 part-id b.sb-num-partitions || ge-u32 group-id b.sb-max-groups then
     BrokerOpResult broker-status-err-bad-part 0 0 part-id 0 0 offset 0
@@ -1571,7 +1571,7 @@ broker-commit-sync ops b part-id group-id offset =
 -- | Decode one binary wire request from `rx-addr[0..rx-len)`, dispatch locally
 -- or cross-core over `CoreMesh` SPSC, and write the reply wire frame directly
 -- into `tx-addr[0..tx-cap)`. Returns reply frame byte length written (`0` on error).
-broker-handle-wire-frame: forall (r: Region). WalDiskOps r -> StreamBroker -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+broker-handle-wire-frame: forall (r: Region). WalDiskOps r -> StreamBroker -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] U32
 broker-handle-wire-frame ops b rx-addr rx-len tx-addr tx-cap = do
   vst <- broker-wire-validate-frame rx-addr rx-len
   if ne-u16 vst broker-status-ok then

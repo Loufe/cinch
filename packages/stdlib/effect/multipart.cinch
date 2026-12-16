@@ -81,29 +81,29 @@ data MultipartReadStatus e
   | MultipartReadFailure: e -> MultipartReadStatus e
 
 -- | A borrowed source callback returning its explicit advanced continuation.
-data MultipartSource r e
+data MultipartSource e
   -- | Private raw capability; the engine validates every returned byte count.
-  | Source: (Nat -> [IO r] ((Bytes, MultipartReadStatus e), MultipartSource r e)) -> MultipartSource r e
+  | Source: (Nat -> [IO] ((Bytes, MultipartReadStatus e), MultipartSource e)) -> MultipartSource e
 
 -- | Construct a source preserving effectful zero reads and simultaneous statuses.
-multipart-source: forall (r: Region) e. (Nat -> [IO r] ((Bytes, MultipartReadStatus e), MultipartSource r e)) -> MultipartSource r e
+multipart-source: forall e. (Nat -> [IO] ((Bytes, MultipartReadStatus e), MultipartSource e)) -> MultipartSource e
 multipart-source step = Source step
 
 -- | Invoke one borrowed source callback; zero requests are not silently removed.
-multipart-source-read: forall (r: Region) e. MultipartSource r e -> Nat -> [IO r] ((Bytes, MultipartReadStatus e), MultipartSource r e)
+multipart-source-read: forall e. MultipartSource e -> Nat -> [IO] ((Bytes, MultipartReadStatus e), MultipartSource e)
 multipart-source-read source count = case source of Source step -> step count
 
 -- | A borrowed sink with independent confirmed progress and optional failure.
-data MultipartSink r e
+data MultipartSink e
   -- | Private direct callback and explicit advanced continuation.
-  | Sink: (Bytes -> [IO r] ((Nat, Option e), MultipartSink r e)) -> MultipartSink r e
+  | Sink: (Bytes -> [IO] ((Nat, Option e), MultipartSink e)) -> MultipartSink e
 
 -- | Construct a sink whose callbacks may return positive progress and failure together.
-multipart-sink: forall (r: Region) e. (Bytes -> [IO r] ((Nat, Option e), MultipartSink r e)) -> MultipartSink r e
+multipart-sink: forall e. (Bytes -> [IO] ((Nat, Option e), MultipartSink e)) -> MultipartSink e
 multipart-sink step = Sink step
 
 -- | Invoke exactly one sink callback, including for empty offers.
-multipart-sink-write: forall (r: Region) e. MultipartSink r e -> Bytes -> [IO r] ((Nat, Option e), MultipartSink r e)
+multipart-sink-write: forall e. MultipartSink e -> Bytes -> [IO] ((Nat, Option e), MultipartSink e)
 multipart-sink-write sink input = case sink of Sink step -> step input
 
 -- | Convert a Nat to U64, clamping above max-bound-u64.
@@ -128,7 +128,7 @@ u64-to-nat-exact w = case checked-u64-to-i64 w of
 -- | Adapt an ordinary stream explicitly; positive empty success means EOF.
 -- The underlying stream retains its documented inert zero-read policy.
 #[diverges]
-multipart-source-from-stream: forall (r: Region) e. (StreamError -> e) -> ByteReader r -> MultipartSource r e
+multipart-source-from-stream: forall e. (StreamError -> e) -> ByteReader -> MultipartSource e
 multipart-source-from-stream mapError reader = multipart-source (\wanted -> case stream-read reader (nat-to-u64-clamped wanted) of
   (Err error, next) -> ((bytes-new 0, MultipartReadFailure (mapError error)), multipart-source-from-stream mapError next)
   (Ok output, next) -> ((output, if wanted > 0 && bytes-len output == 0 then MultipartEnd else MultipartMore), multipart-source-from-stream mapError next))
@@ -137,7 +137,7 @@ multipart-source-from-stream mapError reader = multipart-source (\wanted -> case
 -- Error recovery supplies both the confirmed prefix and the original typed
 -- failure; the engine validates that prefix against its actual offered bytes.
 #[diverges]
-multipart-sink-from-stream: forall (r: Region) e. (StreamError -> (Nat, e)) -> ByteWriter r -> MultipartSink r e
+multipart-sink-from-stream: forall e. (StreamError -> (Nat, e)) -> ByteWriter -> MultipartSink e
 multipart-sink-from-stream recover sink = multipart-sink (\input -> case stream-write sink input of
   (Ok count, next) -> ((u64-to-nat-exact count, None), multipart-sink-from-stream recover next)
   (Err error, next) -> case recover error of (count, failure) -> ((count, Some failure), multipart-sink-from-stream recover next))
@@ -168,7 +168,7 @@ data OutputState e
 -- | The writer owns its current body cell and borrowed sink continuation.
 data WriterState r e
   -- | Private boundary bytes, sink and optional current part state.
-  | WriterState: Bytes -> MultipartSink r e -> Option (Var r (OutputState e)) -> WriterState r e
+  | WriterState: Bytes -> MultipartSink e -> Option (Var r (OutputState e)) -> WriterState r e
 
 -- | A shared writer session; operations state mutation and I/O explicitly.
 data MultipartWriter r e
@@ -181,7 +181,7 @@ data MultipartOutputPart r e
   | OutputPart: Var r (WriterState r e) -> Var r (OutputState e) -> MultipartOutputPart r e
 
 -- | Create a writer with an explicit validated boundary and a borrowed sink.
-multipart-writer-boundary: forall (r: Region) e. Bytes -> MultipartSink r e -> [Mut r] Result (MultipartError e) (MultipartWriter r e)
+multipart-writer-boundary: forall (r: Region) e. Bytes -> MultipartSink e -> [Mut r] Result (MultipartError e) (MultipartWriter r e)
 multipart-writer-boundary boundary sink = case multipart-check-boundary boundary of
   Err error -> Err (MultipartProtocolFailure error)
   Ok unit -> do
@@ -208,7 +208,7 @@ random-boundary input = let output = bytes-new (bytes-len input * 2) in let fill
 
 -- | Draw an exact entropy prefix, ignoring a terminal status only after an exact fill.
 #[diverges]
-random-read: forall (r: Region) e. MultipartSource r e -> Nat -> List Bytes -> [IO r] (Result (MultipartError e) Bytes, MultipartSource r e)
+random-read: forall e. MultipartSource e -> Nat -> List Bytes -> [IO] (Result (MultipartError e) Bytes, MultipartSource e)
 random-read source remaining pieces =
   if remaining == 0 then (Ok (pieces-output pieces), source)
   else case multipart-source-read source remaining of
@@ -224,7 +224,7 @@ random-read source remaining pieces =
 
 -- | Begin with thirty explicit entropy bytes and return the advanced borrowed source.
 -- Entropy failure is typed; a successful draw yields sixty lowercase boundary bytes.
-multipart-writer-random: forall (r: Region) e. MultipartSource r e -> MultipartSink r e -> [IO r, Mut r] (Result (MultipartError e) (MultipartWriter r e), MultipartSource r e)
+multipart-writer-random: forall (r: Region) e. MultipartSource e -> MultipartSink e -> [IO, Mut r] (Result (MultipartError e) (MultipartWriter r e), MultipartSource e)
 multipart-writer-random entropy sink = case random-read entropy 30 Nil of
   (Err error, next) -> (Err error, next)
   (Ok bytes, next) -> (multipart-writer-boundary (random-boundary bytes) sink, next)
@@ -237,7 +237,7 @@ multipart-writer-get-boundary writer = case writer of
     case state of WriterState boundary sink current -> snap-bytes boundary
 
 -- | Observe the actual advanced borrowed sink without closing it.
-multipart-writer-sink: forall (r: Region) e. MultipartWriter r e -> [Mut r] MultipartSink r e
+multipart-writer-sink: forall (r: Region) e. MultipartWriter r e -> [Mut r] MultipartSink e
 multipart-writer-sink writer = case writer of
   Writer cell -> do
     state <- var-read cell
@@ -273,7 +273,7 @@ close-output cell = do
       error
 
 -- | Send exactly one offer and immediately store the sink's advanced state.
-send: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> [IO r, Mut r] (Nat, Option (MultipartError e))
+send: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> [IO, Mut r] (Nat, Option (MultipartError e))
 send cell input = do
   state <- var-read cell
   case state of
@@ -284,7 +284,7 @@ send cell input = do
           else (count, case error of None -> None; Some failure -> Some (MultipartCallerFailure failure))
 
 -- | Offer a header block once and synthesize a short-write refusal only here.
-create-output: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
+create-output: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> [IO, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 create-output cell wire = case send cell wire of
   (count, Some error) -> Err error
   (count, None) -> if count /= bytes-len wire then Err (MultipartShortWrite (bytes-len wire) count)
@@ -297,7 +297,7 @@ create-output cell wire = case send cell wire of
           Ok (OutputPart cell body)
 
 -- | Finish an old body before header output; failed replacement keeps it assigned.
-multipart-create-part: forall (r: Region) e. MultipartWriter r e -> MultipartHeaders -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
+multipart-create-part: forall (r: Region) e. MultipartWriter r e -> MultipartHeaders -> [IO, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 multipart-create-part writer headers = case writer of
   Writer cell -> do
     state <- var-read cell
@@ -311,18 +311,18 @@ multipart-create-part writer headers = case writer of
             None -> create-output cell wire
 
 -- | Create a named field with the exact byte disposition escaping policy.
-multipart-create-field: forall (r: Region) e. MultipartWriter r e -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
+multipart-create-field: forall (r: Region) e. MultipartWriter r e -> Bytes -> [IO, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 multipart-create-field writer name = multipart-create-part writer
   (multipart-headers (Cons (string-to-bytes "Content-Disposition", Cons (multipart-field-disposition name) Nil) Nil))
 
 -- | Create a named file field with an octet-stream content type.
-multipart-create-file: forall (r: Region) e. MultipartWriter r e -> Bytes -> Bytes -> [IO r, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
+multipart-create-file: forall (r: Region) e. MultipartWriter r e -> Bytes -> Bytes -> [IO, Mut r] Result (MultipartError e) (MultipartOutputPart r e)
 multipart-create-file writer name filename = multipart-create-part writer
   (multipart-headers (Cons (string-to-bytes "Content-Disposition", Cons (multipart-file-disposition name filename) Nil)
     (Cons (string-to-bytes "Content-Type", Cons (string-to-bytes "application/octet-stream") Nil) Nil)))
 
 -- | Write once through an active body, retaining the latest nonempty error.
-multipart-output-write: forall (r: Region) e. MultipartOutputPart r e -> Bytes -> [IO r, Mut r] (Nat, Option (MultipartError e))
+multipart-output-write: forall (r: Region) e. MultipartOutputPart r e -> Bytes -> [IO, Mut r] (Nat, Option (MultipartError e))
 multipart-output-write output input = case output of
   OutputPart writer body -> do
     state <- var-read body
@@ -335,7 +335,7 @@ multipart-output-write output input = case output of
           (count, error)
 
 -- | Create a field and make one body write; short success is not a new error.
-multipart-write-field: forall (r: Region) e. MultipartWriter r e -> Bytes -> Bytes -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-write-field: forall (r: Region) e. MultipartWriter r e -> Bytes -> Bytes -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-write-field writer name value = case multipart-create-field writer name of
   Err error -> Err error
   Ok output -> case multipart-output-write output value of
@@ -343,7 +343,7 @@ multipart-write-field writer name value = case multipart-create-field writer nam
     (count, Some error) -> Err error
 
 -- | Clear the current part before one footer write; repeated calls repeat footers.
-finish-writer: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> MultipartSink r e -> [IO r, Mut r] Result (MultipartError e) Unit
+finish-writer: forall (r: Region) e. Var r (WriterState r e) -> Bytes -> MultipartSink e -> [IO, Mut r] Result (MultipartError e) Unit
 finish-writer cell boundary sink = do
   _ <- var-write cell (WriterState boundary sink None)
   case send cell (join (join (string-to-bytes "\r\n--") boundary) (string-to-bytes "--\r\n")) of
@@ -351,7 +351,7 @@ finish-writer cell boundary sink = do
     (count, Some error) -> Err error
 
 -- | Finish the current body and emit one footer without closing the sink/session.
-multipart-writer-finish: forall (r: Region) e. MultipartWriter r e -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-writer-finish: forall (r: Region) e. MultipartWriter r e -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-writer-finish writer = case writer of
   Writer cell -> do
     state <- var-read cell
@@ -363,9 +363,9 @@ multipart-writer-finish writer = case writer of
           None -> finish-writer cell boundary sink
 
 -- | Private buffered input owns its copied bytes and one sticky terminal status.
-data InputState r e
+data InputState e
   -- | An advanced source, at most 4096 buffered bytes and source terminal state.
-  | InputState: MultipartSource r e -> Bytes -> MultipartReadStatus (MultipartError e) -> InputState r e
+  | InputState: MultipartSource e -> Bytes -> MultipartReadStatus (MultipartError e) -> InputState e
 
 -- | Lift arbitrary source failures without losing their original payload.
 source-status: forall e. MultipartReadStatus e -> MultipartReadStatus (MultipartError e)
@@ -387,7 +387,7 @@ status-error status = case status of
 
 -- | Fill free lookahead space, detecting the bounded empty-read refusal exactly.
 #[diverges]
-fill-input: forall (r: Region) e. Var r (InputState r e) -> Nat -> [IO r, Mut r] Unit
+fill-input: forall (r: Region) e. Var r (InputState e) -> Nat -> [IO, Mut r] Unit
 fill-input cell empty = do
   state <- var-read cell
   case state of
@@ -408,7 +408,7 @@ fill-input cell empty = do
 
 -- | Observe buffered bytes, fetching only until the requested lookahead is available.
 #[diverges]
-peek-input: forall (r: Region) e. Var r (InputState r e) -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+peek-input: forall (r: Region) e. Var r (InputState e) -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 peek-input cell wanted = do
   state <- var-read cell
   case state of
@@ -421,13 +421,13 @@ peek-input cell wanted = do
       else (buffer, terminal)
 
 -- | Observe current lookahead without causing an extra source read.
-buffered-input: forall (r: Region) e. Var r (InputState r e) -> [Mut r] Bytes
+buffered-input: forall (r: Region) e. Var r (InputState e) -> [Mut r] Bytes
 buffered-input cell = do
   state <- var-read cell
   case state of InputState source buffer terminal -> buffer
 
 -- | Consume an exact available prefix into a fresh result and retain the suffix.
-take-input: forall (r: Region) e. Var r (InputState r e) -> Nat -> [Mut r] Bytes
+take-input: forall (r: Region) e. Var r (InputState e) -> Nat -> [Mut r] Bytes
 take-input cell count = do
   state <- var-read cell
   case state of
@@ -441,7 +441,7 @@ take-input cell count = do
 
 -- | Read one bounded physical line, preserving a simultaneous terminal prefix.
 #[diverges]
-input-line: forall (r: Region) e. Var r (InputState r e) -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+input-line: forall (r: Region) e. Var r (InputState e) -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 input-line cell = do
   state <- var-read cell
   case state of
@@ -481,7 +481,7 @@ strip-newline line =
   else bytes-new 0
 
 -- | Retain a trailing CR across a full header fragment so its following LF stays paired.
-header-fragment: forall (r: Region) e. Var r (InputState r e) -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+header-fragment: forall (r: Region) e. Var r (InputState e) -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 header-fragment cell = case input-line cell of
   (line, status) ->
     if buffer-full status && bytes-len line > 0 then
@@ -497,7 +497,7 @@ header-fragment cell = case input-line cell of
 
 -- | Accumulate bounded header fragments with one final payload allocation.
 #[diverges]
-header-pieces: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> List Bytes -> [IO r, Mut r] Result (MultipartError e) Bytes
+header-pieces: forall (r: Region) e. Var r (InputState e) -> Nat -> Nat -> List Bytes -> [IO, Mut r] Result (MultipartError e) Bytes
 header-pieces cell limit size pieces = case header-fragment cell of
   (line, status) ->
     if buffer-full status then
@@ -510,7 +510,7 @@ header-pieces cell limit size pieces = case header-fragment cell of
       else Ok (pieces-output (Cons stripped pieces))
 
 -- | Assemble a physical header under its exact remaining memory bound in linear copy work.
-header-line: forall (r: Region) e. Var r (InputState r e) -> Nat -> [IO r, Mut r] Result (MultipartError e) Bytes
+header-line: forall (r: Region) e. Var r (InputState e) -> Nat -> [IO, Mut r] Result (MultipartError e) Bytes
 header-line cell limit = header-pieces cell limit 0 Nil
 
 -- | Consume only horizontal header continuation whitespace across lookahead boundaries.
@@ -521,7 +521,7 @@ header-space-size input at = if at < bytes-len input then
   else at
 
 -- | Discard one available whitespace run without allocating an unused prefix copy.
-drop-header-space: forall (r: Region) e. Var r (InputState r e) -> Nat -> [Mut r] Unit
+drop-header-space: forall (r: Region) e. Var r (InputState e) -> Nat -> [Mut r] Unit
 drop-header-space cell count = do
   state <- var-read cell
   case state of
@@ -531,7 +531,7 @@ drop-header-space cell count = do
 
 -- | Consume complete horizontal whitespace runs across lookahead boundaries.
 #[diverges]
-skip-header-space: forall (r: Region) e. Var r (InputState r e) -> Bool -> [IO r, Mut r] Bool
+skip-header-space: forall (r: Region) e. Var r (InputState e) -> Bool -> [IO, Mut r] Bool
 skip-header-space cell skipped = case peek-input cell 1 of
   (buffer, status) ->
     if bytes-len buffer > 0 then
@@ -544,7 +544,7 @@ skip-header-space cell skipped = case peek-input cell 1 of
 
 -- | Retain folded fragments while applying the exact shrinking continuation budget.
 #[diverges]
-unfold-pieces: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> List Bytes -> [IO r, Mut r] Result (MultipartError e) Bytes
+unfold-pieces: forall (r: Region) e. Var r (InputState e) -> Nat -> Nat -> List Bytes -> [IO, Mut r] Result (MultipartError e) Bytes
 unfold-pieces cell limit size pieces = do
   continued <- skip-header-space cell False
   if continued then
@@ -558,11 +558,11 @@ unfold-pieces cell limit size pieces = do
     else Ok (pieces-output pieces)
 
 -- | Unfold a complete logical header with linear payload copies and owned output.
-unfold-header: forall (r: Region) e. Var r (InputState r e) -> Nat -> Bytes -> [IO r, Mut r] Result (MultipartError e) Bytes
+unfold-header: forall (r: Region) e. Var r (InputState e) -> Nat -> Bytes -> [IO, Mut r] Result (MultipartError e) Bytes
 unfold-header cell limit logical = unfold-pieces cell limit (bytes-len logical) (Cons logical Nil)
 
 -- | Parse one first physical header line before consuming any continuation.
-logical-header: forall (r: Region) e. Var r (InputState r e) -> Nat -> [IO r, Mut r] Result (MultipartError e) Bytes
+logical-header: forall (r: Region) e. Var r (InputState e) -> Nat -> [IO, Mut r] Result (MultipartError e) Bytes
 logical-header cell limit = case header-line cell limit of
   Err error -> Err error
   Ok physical ->
@@ -574,7 +574,7 @@ logical-header cell limit = case header-line cell limit of
       else Err (MultipartProtocolFailure MultipartMessageTooLarge)
 
 -- | Account one logical header after validating its bytes and before publication.
-read-headers: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> MultipartHeaders -> [IO r, Mut r] Result (MultipartError e) MultipartHeaders
+read-headers: forall (r: Region) e. Var r (InputState e) -> Nat -> Nat -> MultipartHeaders -> [IO, Mut r] Result (MultipartError e) MultipartHeaders
 read-headers cell memory count headers = case logical-header cell memory of
   Err error -> Err error
   Ok line ->
@@ -590,7 +590,7 @@ read-headers cell memory count headers = case logical-header cell memory of
             else Err (MultipartProtocolFailure MultipartMessageTooLarge)
 
 -- | Refuse an initial continuation before parsing the ordinary logical header list.
-start-headers: forall (r: Region) e. Var r (InputState r e) -> Nat -> Nat -> [IO r, Mut r] Result (MultipartError e) MultipartHeaders
+start-headers: forall (r: Region) e. Var r (InputState e) -> Nat -> Nat -> [IO, Mut r] Result (MultipartError e) MultipartHeaders
 start-headers cell memory count = case peek-input cell 1 of
   (buffer, status) ->
     if bytes-len buffer > 0 && (if bytes-len buffer > 0 then bytes-get buffer 0 == 32 || bytes-get buffer 0 == 9 else False) then
@@ -630,7 +630,7 @@ data PartState e
 -- | The reader session owns its source cell and current part-state cell.
 data ReaderState r e
   -- | Boundary, LF policy, observed part count, buffered source, current part and policy.
-  | ReaderState: Bytes -> Bool -> Nat -> Var r (InputState r e) -> Option (Var r (PartState e)) -> MultipartPolicy -> ReaderState r e
+  | ReaderState: Bytes -> Bool -> Nat -> Var r (InputState e) -> Option (Var r (PartState e)) -> MultipartPolicy -> ReaderState r e
 
 -- | A borrowed input session with explicitly shared mutation and I/O effects.
 data MultipartReader r e
@@ -643,18 +643,18 @@ data MultipartPart r e
   | InputPart: Var r (ReaderState r e) -> Var r (PartState e) -> MultipartPart r e
 
 -- | Snapshot arbitrary reader boundary bytes without applying writer restrictions.
-multipart-reader-with-policy: forall (r: Region) e. MultipartSource r e -> Bytes -> MultipartPolicy -> [Mut r] MultipartReader r e
+multipart-reader-with-policy: forall (r: Region) e. MultipartSource e -> Bytes -> MultipartPolicy -> [Mut r] MultipartReader r e
 multipart-reader-with-policy source boundary policy = do
   input <- var-new (InputState source (bytes-new 0) MultipartMore)
   cell <- var-new (ReaderState (snap-bytes boundary) False 0 input None policy)
   Reader cell
 
 -- | Begin a borrowed reader with explicit default limits and POSIX filename policy.
-multipart-reader: forall (r: Region) e. MultipartSource r e -> Bytes -> [Mut r] MultipartReader r e
+multipart-reader: forall (r: Region) e. MultipartSource e -> Bytes -> [Mut r] MultipartReader r e
 multipart-reader source boundary = multipart-reader-with-policy source boundary multipart-default-policy
 
 -- | Observe the current advanced borrowed source, including after protocol failures.
-multipart-reader-source: forall (r: Region) e. MultipartReader r e -> [Mut r] MultipartSource r e
+multipart-reader-source: forall (r: Region) e. MultipartReader r e -> [Mut r] MultipartSource e
 multipart-reader-source reader = case reader of
   Reader cell -> do
     state <- var-read cell
@@ -736,14 +736,14 @@ raw-status status = case status of MultipartEnd -> MultipartReadFailure (Multipa
 
 -- | Install a confirmed raw span and read it without an additional source callback.
 #[diverges]
-raw-span: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> Nat -> MultipartReadStatus (MultipartError e) -> MultipartReadStatus (MultipartError e) -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+raw-span: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> Nat -> MultipartReadStatus (MultipartError e) -> MultipartReadStatus (MultipartError e) -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 raw-span reader cell total count terminal readError wanted = do
   _ <- put-raw cell (RawState total count terminal readError)
   read-raw reader cell wanted
 
 -- | Pull raw body bytes with exact zero-read, boundary and prefix/status semantics.
 #[diverges]
-read-raw: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+read-raw: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 read-raw reader cell wanted = do
   session <- var-read reader
   state <- var-read cell
@@ -771,7 +771,7 @@ read-raw reader cell wanted = do
 
 -- | Fetch one additional lookahead byte only while no earlier terminal status exists.
 #[diverges]
-raw-lookahead: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Var r (InputState r e) -> Bytes -> Nat -> MultipartReadStatus (MultipartError e) -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+raw-lookahead: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Var r (InputState e) -> Bytes -> Nat -> MultipartReadStatus (MultipartError e) -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 raw-lookahead reader cell input buffer total readError wanted =
   if has-more readError then case peek-input input (bytes-len buffer + 1) of
     (peeked, status) -> do
@@ -805,7 +805,7 @@ clean-end: forall e. MultipartReadStatus e -> Bool
 clean-end status = case status of MultipartEnd -> True; _ -> False
 
 -- | Pump one raw-body chunk into the decoded continuation and preserve terminal data.
-pump-qp: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> QuotedPrintableDecoder -> [IO r, Mut r] Unit
+pump-qp: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> QuotedPrintableDecoder -> [IO, Mut r] Unit
 pump-qp reader cell codec =
   let capacity = quoted-printable-decoder-capacity codec in
   case quoted-printable-decoder-error codec of
@@ -827,7 +827,7 @@ pump-qp reader cell codec =
 
 -- | Drain pending decoded bytes before exposing an exact-fill delayed terminal status.
 #[diverges]
-read-qp: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> List Bytes -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+read-qp: forall (r: Region) e. Var r (ReaderState r e) -> Var r (PartState e) -> Nat -> List Bytes -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 read-qp reader cell remaining pieces =
   if remaining == 0 then (pieces-output pieces, MultipartMore)
   else do
@@ -850,7 +850,7 @@ read-qp reader cell remaining pieces =
 
 -- | Read a possibly positive prefix with simultaneous terminal status.
 -- Raw zero reads can prefetch framing; decoded zero reads are inert.
-multipart-part-read: forall (r: Region) e. MultipartPart r e -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+multipart-part-read: forall (r: Region) e. MultipartPart r e -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 multipart-part-read borrowed wanted = case borrowed of
   InputPart reader cell -> do
     state <- var-read cell
@@ -861,7 +861,7 @@ multipart-part-read borrowed wanted = case borrowed of
 
 -- | Drain a part through its selected raw/decoded reader, ignoring the drain error.
 #[diverges]
-multipart-part-close: forall (r: Region) e. MultipartPart r e -> [IO r, Mut r] Unit
+multipart-part-close: forall (r: Region) e. MultipartPart r e -> [IO, Mut r] Unit
 multipart-part-close borrowed = case multipart-part-read borrowed 8192 of
   (output, status) -> if has-more status then multipart-part-close borrowed else ()
 
@@ -881,7 +881,7 @@ begin-part reader headers raw = do
 
 -- | Parse framing lines after the prior body has already been drained.
 #[diverges]
-next-lines: forall (r: Region) e. Var r (ReaderState r e) -> Bool -> Option Nat -> Nat -> Bool -> [IO r, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
+next-lines: forall (r: Region) e. Var r (ReaderState r e) -> Bool -> Option Nat -> Nat -> Bool -> [IO, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
 next-lines reader raw memory headers expect = do
   state <- var-read reader
   case state of
@@ -910,7 +910,7 @@ next-lines reader raw memory headers expect = do
             else Err (MultipartProtocolFailure (MultipartUnexpectedLine line))
 
 -- | Drain the current body before framing, retaining a negative-budget sentinel.
-next-budget: forall (r: Region) e. MultipartReader r e -> Bool -> Option Nat -> Nat -> [IO r, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
+next-budget: forall (r: Region) e. MultipartReader r e -> Bool -> Option Nat -> Nat -> [IO, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
 next-budget reader raw memory headers = case reader of
   Reader cell -> do
     state <- var-read cell
@@ -921,11 +921,11 @@ next-budget reader raw memory headers = case reader of
           else next-lines cell raw memory headers False
 
 -- | Use ordinary nonnegative header memory limits for the public part iterators.
-next-with: forall (r: Region) e. MultipartReader r e -> Bool -> Nat -> Nat -> [IO r, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
+next-with: forall (r: Region) e. MultipartReader r e -> Bool -> Nat -> Nat -> [IO, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
 next-with reader raw memory headers = next-budget reader raw (Some memory) headers
 
 -- | Advance to another part, transparently decoding selected quoted-printable bodies.
-multipart-next-part: forall (r: Region) e. MultipartReader r e -> [IO r, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
+multipart-next-part: forall (r: Region) e. MultipartReader r e -> [IO, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
 multipart-next-part reader = case reader of
   Reader cell -> do
     state <- var-read cell
@@ -933,7 +933,7 @@ multipart-next-part reader = case reader of
       ReaderState boundary lf parts input current policy -> case policy of Policy memory headers maximum combine basename -> next-with reader False memory headers
 
 -- | Advance without hiding transfer headers or decoding raw body bytes.
-multipart-next-raw-part: forall (r: Region) e. MultipartReader r e -> [IO r, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
+multipart-next-raw-part: forall (r: Region) e. MultipartReader r e -> [IO, Mut r] Result (MultipartError e) (Option (MultipartPart r e))
 multipart-next-raw-part reader = case reader of
   Reader cell -> do
     state <- var-read cell
@@ -941,37 +941,37 @@ multipart-next-raw-part reader = case reader of
       ReaderState boundary lf parts input current policy -> case policy of Policy memory headers maximum combine basename -> next-with reader True memory headers
 
 -- | A complete caller storage dictionary with explicitly advanced backend state.
-data StorageOps r e key fileHandle state
+data StorageOps e key fileHandle state
   -- | Create, write, read, positioned read, seek, close, reopen and unlink capabilities.
   | StorageOps:
-    (state -> [IO r] (Result e (key, fileHandle), state)) ->
-    (state -> fileHandle -> Bytes -> [IO r] ((Nat, Option e), state)) ->
-    (state -> fileHandle -> Nat -> [IO r] ((Bytes, MultipartReadStatus e), state)) ->
-    (state -> fileHandle -> Nat -> I64 -> [IO r] ((Bytes, MultipartReadStatus e), state)) ->
-    (state -> fileHandle -> I64 -> I64 -> [IO r] (Result e I64, state)) ->
-    (state -> fileHandle -> [IO r] (Result e Unit, state)) ->
-    (state -> key -> [IO r] (Result e fileHandle, state)) ->
-    (state -> key -> [IO r] (Result e Bool, state)) ->
-    StorageOps r e key fileHandle state
+    (state -> [IO] (Result e (key, fileHandle), state)) ->
+    (state -> fileHandle -> Bytes -> [IO] ((Nat, Option e), state)) ->
+    (state -> fileHandle -> Nat -> [IO] ((Bytes, MultipartReadStatus e), state)) ->
+    (state -> fileHandle -> Nat -> I64 -> [IO] ((Bytes, MultipartReadStatus e), state)) ->
+    (state -> fileHandle -> I64 -> I64 -> [IO] (Result e I64, state)) ->
+    (state -> fileHandle -> [IO] (Result e Unit, state)) ->
+    (state -> key -> [IO] (Result e fileHandle, state)) ->
+    (state -> key -> [IO] (Result e Bool, state)) ->
+    StorageOps e key fileHandle state
 
 -- | Shared explicit scratch storage, borrowing no hidden global filesystem state.
 data MultipartStorage r e key fileHandle state
   -- | Backend state is owned by one shared cell; callbacks return its replacement.
-  | Storage: Var r state -> StorageOps r e key fileHandle state -> MultipartStorage r e key fileHandle state
+  | Storage: Var r state -> StorageOps e key fileHandle state -> MultipartStorage r e key fileHandle state
 
 -- | Supply real temporary creation and all file capabilities with arbitrary typed state.
 -- Unlink returns False for an already missing key. Positioned reads must leave
 -- sequential cursor state unchanged. Every callback returns its advanced state.
 multipart-storage: forall (r: Region) e key fileHandle state.
   state ->
-  (state -> [IO r] (Result e (key, fileHandle), state)) ->
-  (state -> fileHandle -> Bytes -> [IO r] ((Nat, Option e), state)) ->
-  (state -> fileHandle -> Nat -> [IO r] ((Bytes, MultipartReadStatus e), state)) ->
-  (state -> fileHandle -> Nat -> I64 -> [IO r] ((Bytes, MultipartReadStatus e), state)) ->
-  (state -> fileHandle -> I64 -> I64 -> [IO r] (Result e I64, state)) ->
-  (state -> fileHandle -> [IO r] (Result e Unit, state)) ->
-  (state -> key -> [IO r] (Result e fileHandle, state)) ->
-  (state -> key -> [IO r] (Result e Bool, state)) ->
+  (state -> [IO] (Result e (key, fileHandle), state)) ->
+  (state -> fileHandle -> Bytes -> [IO] ((Nat, Option e), state)) ->
+  (state -> fileHandle -> Nat -> [IO] ((Bytes, MultipartReadStatus e), state)) ->
+  (state -> fileHandle -> Nat -> I64 -> [IO] ((Bytes, MultipartReadStatus e), state)) ->
+  (state -> fileHandle -> I64 -> I64 -> [IO] (Result e I64, state)) ->
+  (state -> fileHandle -> [IO] (Result e Unit, state)) ->
+  (state -> key -> [IO] (Result e fileHandle, state)) ->
+  (state -> key -> [IO] (Result e Bool, state)) ->
   [Mut r] MultipartStorage r e key fileHandle state
 multipart-storage initial create write read readAt seek close open remove = do
   cell <- var-new initial
@@ -982,7 +982,7 @@ multipart-storage-state: forall (r: Region) e key fileHandle state. MultipartSto
 multipart-storage-state storage = case storage of Storage cell operations -> var-read cell
 
 -- | Create an exclusive temporary key/handle while retaining backend failure progress.
-storage-create: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> [IO r, Mut r] Result e (key, fileHandle)
+storage-create: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> [IO, Mut r] Result e (key, fileHandle)
 storage-create storage = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -993,7 +993,7 @@ storage-create storage = case storage of
           result
 
 -- | Make one scratch write and immediately retain its advanced backend state.
-storage-write: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Bytes -> [IO r, Mut r] (Nat, Option e)
+storage-write: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Bytes -> [IO, Mut r] (Nat, Option e)
 storage-write storage file input = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1004,7 +1004,7 @@ storage-write storage file input = case storage of
           result
 
 -- | Preserve arbitrary caller read statuses and backend cursor advancement.
-storage-read: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus e)
+storage-read: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus e)
 storage-read storage file count = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1015,7 +1015,7 @@ storage-read storage file count = case storage of
           result
 
 -- | Invoke real positioned reading without an implicit shared-cursor seek.
-storage-read-at: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Nat -> I64 -> [IO r, Mut r] (Bytes, MultipartReadStatus e)
+storage-read-at: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Nat -> I64 -> [IO, Mut r] (Bytes, MultipartReadStatus e)
 storage-read-at storage file count offset = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1026,7 +1026,7 @@ storage-read-at storage file count offset = case storage of
           result
 
 -- | Pass signed offset and raw native-profile whence to the backend.
-storage-seek: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> I64 -> I64 -> [IO r, Mut r] Result e I64
+storage-seek: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> I64 -> I64 -> [IO, Mut r] Result e I64
 storage-seek storage file offset whence = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1037,7 +1037,7 @@ storage-seek storage file offset whence = case storage of
           result
 
 -- | Close a real backend handle, preserving repeated-close behavior.
-storage-close: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> [IO r, Mut r] Result e Unit
+storage-close: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> [IO, Mut r] Result e Unit
 storage-close storage file = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1048,7 +1048,7 @@ storage-close storage file = case storage of
           result
 
 -- | Reopen a backing key as a new independent backend handle.
-storage-open: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO r, Mut r] Result e fileHandle
+storage-open: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO, Mut r] Result e fileHandle
 storage-open storage key = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1059,7 +1059,7 @@ storage-open storage key = case storage of
           result
 
 -- | Unlink a backing key without closing already-open file handles.
-storage-remove: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO r, Mut r] Result e Bool
+storage-remove: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO, Mut r] Result e Bool
 storage-remove storage key = case storage of
   Storage cell operations -> do
     state <- var-read cell
@@ -1149,7 +1149,7 @@ section-limit: I64 -> I64 -> I64
 section-limit offset size = if le-i64 size (wrapping-sub-i64 9223372036854775807 offset) then wrapping-add-i64 offset size else 9223372036854775807
 
 -- | Open a fresh independent cursor, applying edited size only to shared disk sections.
-multipart-file-open: forall (r: Region) e key fileHandle state. MultipartFileHeader r e key fileHandle state -> [IO r, Mut r] Result (MultipartError e) (MultipartFile r e key fileHandle state)
+multipart-file-open: forall (r: Region) e key fileHandle state. MultipartFileHeader r e key fileHandle state -> [IO, Mut r] Result (MultipartError e) (MultipartFile r e key fileHandle state)
 multipart-file-open header = case header of
   FileHeader cell -> do
     value <- var-read cell
@@ -1199,7 +1199,7 @@ memory-read content cursor wanted = do
     else (bytes-new 0, MultipartReadFailure MultipartSeekOffset)
 
 -- | Read at most the requested prefix while retaining backing-specific cursor behavior.
-multipart-file-read: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+multipart-file-read: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 multipart-file-read file wanted = case file of
   MemoryFile content cursor -> memory-read content cursor wanted
   DiskFile storage backend -> checked-read wanted (storage-read storage backend wanted)
@@ -1224,7 +1224,7 @@ clipped-read clipped result = case result of
   (output, status) -> (output, if clipped && has-more status then MultipartEnd else status)
 
 -- | Read at a signed relative position without changing the sequential cursor.
-multipart-file-read-at: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat -> I64 -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+multipart-file-read-at: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> Nat -> I64 -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 multipart-file-read-at file wanted offset = case file of
   MemoryFile content cursor -> memory-read-at content wanted offset
   DiskFile storage backend -> checked-read wanted (storage-read-at storage backend wanted offset)
@@ -1253,7 +1253,7 @@ seek-section cursor base limit offset whence = do
         Ok (wrapping-sub-i64 targetOffset base)
 
 -- | Seek through the complete file capability, keeping native backend errors typed.
-multipart-file-seek: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> I64 -> I64 -> [IO r, Mut r] Result (MultipartError e) I64
+multipart-file-seek: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> I64 -> I64 -> [IO, Mut r] Result (MultipartError e) I64
 multipart-file-seek file offset whence = case file of
   MemoryFile content cursor -> seek-section cursor 0 (nat-to-i64 (bytes-len content)) offset whence
   SectionFile storage backend base limit cursor -> seek-section cursor base limit offset whence
@@ -1262,7 +1262,7 @@ multipart-file-seek file offset whence = case file of
     Ok result -> Ok result
 
 -- | Close backend handles while memory handles deliberately remain usable.
-multipart-file-close: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-file-close: forall (r: Region) e key fileHandle state. MultipartFile r e key fileHandle state -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-file-close file = case file of
   MemoryFile content cursor -> Ok ()
   DiskFile storage backend -> case storage-close storage backend of Err error -> Err (MultipartCallerFailure error); Ok unit -> Ok ()
@@ -1398,26 +1398,26 @@ multipart-form-drop-files form name = case form of
 -- | A failed cleanup retains both its typed error and exact retry capability.
 data MultipartCleanup r e
   -- | Private action closure owns every key/handle needed for a later retry.
-  | Cleanup: MultipartError e -> ( [IO r, Mut r] Result (MultipartError e) Unit) -> MultipartCleanup r e
+  | Cleanup: MultipartError e -> ( [IO, Mut r] Result (MultipartError e) Unit) -> MultipartCleanup r e
 
 -- | Observe the original cleanup error without discarding pending ownership.
 multipart-cleanup-error: forall (r: Region) e. MultipartCleanup r e -> MultipartError e
 multipart-cleanup-error work = case work of Cleanup error action -> error
 
 -- | Retry exactly the retained close/unlink action; failed aliases remain retryable.
-multipart-cleanup-retry: forall (r: Region) e. MultipartCleanup r e -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-cleanup-retry: forall (r: Region) e. MultipartCleanup r e -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-cleanup-retry work = case work of Cleanup error action -> action
 
 -- | Close one exact backend handle for explicit cleanup or retry.
-cleanup-close: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> [IO r, Mut r] Result (MultipartError e) Unit
+cleanup-close: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> [IO, Mut r] Result (MultipartError e) Unit
 cleanup-close storage file = case storage-close storage file of Err error -> Err (MultipartCallerFailure error); Ok done -> Ok ()
 
 -- | Remove one exact key; an already missing object is successful cleanup.
-cleanup-remove: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO r, Mut r] Result (MultipartError e) Unit
+cleanup-remove: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> key -> [IO, Mut r] Result (MultipartError e) Unit
 cleanup-remove storage key = case storage-remove storage key of Err error -> Err (MultipartCallerFailure error); Ok removed -> Ok ()
 
 -- | Attempt every current header's unlink, retaining all failed actions in order.
-cleanup-headers: forall (r: Region) e key fileHandle state. List (MultipartFileHeader r e key fileHandle state) -> [IO r, Mut r] List (MultipartCleanup r e)
+cleanup-headers: forall (r: Region) e key fileHandle state. List (MultipartFileHeader r e key fileHandle state) -> [IO, Mut r] List (MultipartCleanup r e)
 cleanup-headers headers = case headers of
   Nil -> Nil
   Cons header rest -> case header of
@@ -1437,7 +1437,7 @@ cleanup-append: forall (r: Region) e. List (MultipartCleanup r e) -> List (Multi
 cleanup-append first second = case first of Nil -> second; Cons item rest -> Cons item (cleanup-append rest second)
 
 -- | Visit current field-map insertion order, including duplicate shared backing keys.
-cleanup-fields: forall (r: Region) e key fileHandle state. List (Bytes, List (MultipartFileHeader r e key fileHandle state)) -> [IO r, Mut r] List (MultipartCleanup r e)
+cleanup-fields: forall (r: Region) e key fileHandle state. List (Bytes, List (MultipartFileHeader r e key fileHandle state)) -> [IO, Mut r] List (MultipartCleanup r e)
 cleanup-fields fields = case fields of
   Nil -> Nil
   Cons field rest -> case field of
@@ -1449,7 +1449,7 @@ cleanup-fields fields = case fields of
 -- | Attempt temporary-file removal for all headers currently reachable in Form.File.
 -- Missing objects are ignored; later cleanup still runs after a failure. The
 -- first encountered nonmissing failure is returned in explicit insertion order.
-multipart-form-remove-all: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-form-remove-all: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-form-remove-all form = case form of
   Form cell -> do
     value <- var-read cell
@@ -1461,7 +1461,7 @@ multipart-form-remove-all form = case form of
 -- | Explicitly unlink a retained header's backing, including detached form entries.
 -- A combined scratch key may back several headers; unlink affects every reopen
 -- of that key and deliberately leaves already-open handles to their owners.
-multipart-file-remove: forall (r: Region) e key fileHandle state. MultipartFileHeader r e key fileHandle state -> [IO r, Mut r] Result (MultipartError e) Unit
+multipart-file-remove: forall (r: Region) e key fileHandle state. MultipartFileHeader r e key fileHandle state -> [IO, Mut r] Result (MultipartError e) Unit
 multipart-file-remove header = case header of
   FileHeader cell -> do
     value <- var-read cell
@@ -1509,7 +1509,7 @@ header-values-count pairs count = case pairs of
 
 -- | Read a bounded body prefix; an exact requested count suppresses terminal status here.
 #[diverges]
-limited-body: forall (r: Region) e. MultipartPart r e -> Nat -> List Bytes -> [IO r, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
+limited-body: forall (r: Region) e. MultipartPart r e -> Nat -> List Bytes -> [IO, Mut r] (Bytes, MultipartReadStatus (MultipartError e))
 limited-body borrowed remaining pieces =
   if remaining == 0 then (pieces-output pieces, MultipartMore)
   else case multipart-part-read borrowed remaining of
@@ -1520,7 +1520,7 @@ limited-body borrowed remaining pieces =
       else (pieces-output (Cons output pieces), status)
 
 -- | Attempt one real scratch write, retaining error identity and short-prefix progress.
-write-scratch: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Bytes -> [IO r, Mut r] (Nat, Option (MultipartError e))
+write-scratch: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> fileHandle -> Bytes -> [IO, Mut r] (Nat, Option (MultipartError e))
 write-scratch storage file input = case storage-write storage file input of
   (count, error) ->
     if count > bytes-len input then (count, Some (MultipartInvalidCount (bytes-len input) count))
@@ -1530,7 +1530,7 @@ write-scratch storage file input = case storage-write storage file input of
 
 -- | Copy remaining body bytes with one write per read and no hidden short-write retries.
 #[diverges]
-copy-scratch: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartStorage r e key fileHandle state -> fileHandle -> I64 -> [IO r, Mut r] (I64, Option (MultipartError e))
+copy-scratch: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartStorage r e key fileHandle state -> fileHandle -> I64 -> [IO, Mut r] (I64, Option (MultipartError e))
 copy-scratch borrowed storage file total = case multipart-part-read borrowed 32768 of
   (input, status) ->
     if bytes-len input > 0 then case write-scratch storage file input of
@@ -1543,7 +1543,7 @@ copy-scratch borrowed storage file total = case multipart-part-read borrowed 327
     else if clean-end status then (total, None) else (total, Some (status-error status))
 
 -- | Allocate a real scratch object once per combined backing or distinct file.
-ensure-scratch: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> [IO r, Mut r] Result (MultipartError e) (key, fileHandle)
+ensure-scratch: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> [IO, Mut r] Result (MultipartError e) (key, fileHandle)
 ensure-scratch storage work = do
   state <- var-read work
   case state of
@@ -1556,7 +1556,7 @@ ensure-scratch storage work = do
           Ok pair
 
 -- | Publish one disk header only after its entire content and required distinct close succeed.
-finish-disk-header: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> key -> fileHandle -> I64 -> [IO r, Mut r] Result (MultipartError e) Unit
+finish-disk-header: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> key -> fileHandle -> I64 -> [IO, Mut r] Result (MultipartError e) Unit
 finish-disk-header form storage work name filename header key file size = do
   state <- var-read work
   case state of
@@ -1571,7 +1571,7 @@ finish-disk-header form storage work name filename header key file size = do
           Ok ()
 
 -- | Spill the retained threshold prefix before copying any additional body bytes.
-spill-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> Bytes -> [IO r, Mut r] Result (MultipartError e) Unit
+spill-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> Bytes -> [IO, Mut r] Result (MultipartError e) Unit
 spill-file borrowed form storage work name filename header prefix = case ensure-scratch storage work of
   Err error -> Err error
   Ok pair -> case pair of
@@ -1587,7 +1587,7 @@ spill-file borrowed form storage work name filename header prefix = case ensure-
               (remaining, None) -> finish-disk-header form storage work name filename header key file (wrapping-add-i64 (nat-to-i64 (bytes-len prefix)) remaining)
 
 -- | Store a file in memory or spill it after the precise file-budget-plus-one probe.
-collect-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> [IO r, Mut r] Result (MultipartError e) Unit
+collect-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> MultipartHeaders -> [IO, Mut r] Result (MultipartError e) Unit
 collect-file borrowed form storage work name filename header = do
   state <- var-read work
   case state of
@@ -1603,7 +1603,7 @@ collect-file borrowed form storage work name filename header = do
           Ok ()
 
 -- | Collect an in-memory value under its exact total-budget-plus-one refusal threshold.
-collect-value: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
+collect-value: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Nat -> [IO, Mut r] Result (MultipartError e) Unit
 collect-value borrowed form work name memory = case limited-body borrowed (memory + 1) Nil of
   (value, status) ->
     if not (has-more status || clean-end status) then Err (status-error status)
@@ -1617,7 +1617,7 @@ collect-value borrowed form work name memory = case limited-body borrowed (memor
           Ok ()
 
 -- | Charge file metadata and aggregate visible file headers before fetching its content.
-prepare-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
+prepare-file: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Bytes -> Bytes -> Nat -> [IO, Mut r] Result (MultipartError e) Unit
 prepare-file borrowed form storage work name filename memory = do
   header <- multipart-part-headers borrowed
   let charge = multipart-header-size header + 300
@@ -1633,7 +1633,7 @@ prepare-file borrowed form storage work name filename memory = do
           else Err (MultipartProtocolFailure MultipartMessageTooLarge)
 
 -- | Charge each named part independently, preserving repeated-name overhead semantics.
-collect-form-part: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Nat -> [IO r, Mut r] Result (MultipartError e) Unit
+collect-form-part: forall (r: Region) e key fileHandle state. MultipartPart r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Nat -> [IO, Mut r] Result (MultipartError e) Unit
 collect-form-part borrowed form storage work memory = do
   name <- multipart-part-form-name borrowed
   if bytes-len name == 0 then Ok ()
@@ -1646,7 +1646,7 @@ collect-form-part borrowed form storage work memory = do
 
 -- | Accumulate parts with shrinking per-header budgets and exact part-count precedence.
 #[diverges]
-form-loop: forall (r: Region) e key fileHandle state. MultipartReader r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> [IO r, Mut r] Result (MultipartError e) Unit
+form-loop: forall (r: Region) e key fileHandle state. MultipartReader r e -> MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> [IO, Mut r] Result (MultipartError e) Unit
 form-loop reader form storage work = do
   state <- var-read work
   case state of
@@ -1691,7 +1691,7 @@ share-fields fields = case fields of
       share-fields rest
 
 -- | Retain one exact active-file unlink failure after all published-header attempts.
-cleanup-active: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> Option (key, fileHandle) -> [IO r, Mut r] List (MultipartCleanup r e)
+cleanup-active: forall (r: Region) e key fileHandle state. MultipartStorage r e key fileHandle state -> Option (key, fileHandle) -> [IO, Mut r] List (MultipartCleanup r e)
 cleanup-active storage active = case active of
   None -> Nil
   Some pair -> case pair of
@@ -1708,7 +1708,7 @@ pending-close storage active closed = case closed of
     Some pair -> case pair of (key, file) -> Cons (Cleanup error (cleanup-close storage file)) Nil
 
 -- | Close the final active writer, preserve returned-form/error independence and clean failures.
-finalize-form: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Result (MultipartError e) Unit -> [IO r, Mut r] MultipartFormReadOutcome r e key fileHandle state
+finalize-form: forall (r: Region) e key fileHandle state. MultipartForm r e key fileHandle state -> MultipartStorage r e key fileHandle state -> Var r (FormWork key fileHandle) -> Result (MultipartError e) Unit -> [IO, Mut r] MultipartFormReadOutcome r e key fileHandle state
 finalize-form form storage work result = do
   state <- var-read work
   case state of
@@ -1734,7 +1734,7 @@ finalize-form form storage work result = do
 -- The returned form and error are independently observable: final scratch close
 -- can fail after a form has been produced. Earlier failures return no form.
 -- Cleanup always preserves the primary failure and retains retry capabilities.
-multipart-read-form: forall (r: Region) e key fileHandle state. MultipartReader r e -> I64 -> MultipartStorage r e key fileHandle state -> [IO r, Mut r] MultipartFormReadOutcome r e key fileHandle state
+multipart-read-form: forall (r: Region) e key fileHandle state. MultipartReader r e -> I64 -> MultipartStorage r e key fileHandle state -> [IO, Mut r] MultipartFormReadOutcome r e key fileHandle state
 multipart-read-form reader maximum storage = do
   form <- multipart-form-empty
   case reader of

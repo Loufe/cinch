@@ -266,9 +266,9 @@ data LsmStorageOps (r: Region) = {
   -- | Underlying 4 KiB-aligned direct-disk I/O (`pwrite`, `pread`, `fsync`, `rotate`).
   lsm-disk-ops: WalDiskOps r,
   -- | Open (or create) the SSTable file descriptor for monotonic `file-id`.
-  lsm-open-sst: U32 -> [IO, IO r, MVar, Mut r] Fd,
+  lsm-open-sst: U32 -> [IO, MVar, Mut r] Fd,
   -- | Close/release an SSTable file descriptor on compaction retirement or shutdown.
-  lsm-close-sst: U32 -> Fd -> [IO, IO r, MVar, Mut r] Unit,
+  lsm-close-sst: U32 -> Fd -> [IO, MVar, Mut r] Unit,
 
 }
 -- | Count decimal digits of a `U32`.
@@ -493,13 +493,13 @@ lsm-engine-new-raw wal-fd-raw manifest-fd-raw cfg = do
               Some (LsmEngine st wal pool)
 
 -- | Format and `fsync` the initial WAL segment header for a brand-new database.
-lsm-engine-init: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] IoError
+lsm-engine-init: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] IoError
 lsm-engine-init ops eng =
   wal-init-segment ops.lsm-disk-ops eng.lsm-wal
 
 -- | Close every open SSTable descriptor tracked in `vm` via `ops.lsm-close-sst`.
 #[diverges]
-close-all-manifest-fds: forall (r: Region). LsmStorageOps r -> VersionManifest -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Unit
+close-all-manifest-fds: forall (r: Region). LsmStorageOps r -> VersionManifest -> U32 -> U32 -> [IO, MVar, Mut r] Unit
 close-all-manifest-fds ops vm i n =
   if ge-u32 i n then ()
   else do
@@ -510,7 +510,7 @@ close-all-manifest-fds ops vm i n =
 -- | Close all open SSTable descriptors via `ops` and release every DMA slab
 -- owned by `eng` (MemTables, SSTables, `VersionManifest`, `WalEngine`,
 -- `S3FifoPool`, and engine state slab). Idempotent.
-lsm-engine-destroy-with: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] Unit
+lsm-engine-destroy-with: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] Unit
 lsm-engine-destroy-with ops eng =
   let st = eng.lsm-state-addr in
   if eq-i64 st 0 then ()
@@ -670,7 +670,7 @@ engine-runner eng =
 -- | Run automatic leveled compaction passes until all levels are below their
 -- configured triggers (L0 -> L1 and L1 -> L2).
 #[diverges]
-lsm-compact-auto: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] CompactionResult
+lsm-compact-auto: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] CompactionResult
 lsm-compact-auto ops eng = do
   let st = eng.lsm-state-addr
   mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
@@ -692,7 +692,7 @@ lsm-compact-auto ops eng = do
 -- | Run one forced leveled compaction pass (compacting L0 -> L1 if L0 is
 -- non-empty, otherwise L1 -> L2 if L1 is non-empty) and atomically `fsync`
 -- the updated `VersionManifest`.
-lsm-compact: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] CompactionResult
+lsm-compact: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] CompactionResult
 lsm-compact ops eng = do
   let st = eng.lsm-state-addr
   mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
@@ -708,7 +708,7 @@ lsm-compact ops eng = do
 -- MemTable into a durable L0 `SstFile` (Data + `BlockedBloom` + Index + Footer
 -- + `fsync`), atomically switch + `fsync` the `VersionManifest`, reset the
 -- flushed immutable MemTable, and run automatic compaction if triggers fire.
-lsm-flush: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] U32
+lsm-flush: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] U32
 lsm-flush ops eng = do
   let st = eng.lsm-state-addr
   active-mt <- lsm-active-memtable eng
@@ -751,7 +751,7 @@ lsm-flush ops eng = do
                       lsm-ok
 
 -- | Internal WAL-first mutation worker for `lsm-put-raw` and `lsm-delete-raw`.
-lsm-write-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> U8 -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+lsm-write-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> U8 -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] U32
 lsm-write-raw ops eng op key-addr key-len val-addr val-len =
   if gt-u32 key-len sst-max-key-len || gt-u32 val-len 2048 then lsm-err-invalid
   else do
@@ -787,12 +787,12 @@ lsm-write-raw ops eng op key-addr key-len val-addr val-len =
 
 -- | Durable `PUT`: appends + `fsync`s WAL first, then inserts `(key, val)`
 -- into the active DMA `LsmMemTable` (auto-flushing when threshold is reached).
-lsm-put-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+lsm-put-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] U32
 lsm-put-raw ops eng key-addr key-len val-addr val-len =
   lsm-write-raw ops eng lsm-wal-op-put key-addr key-len val-addr val-len
 
 -- | Durable `PUT` convenience wrapper over `Bytes` keys and values.
-lsm-put: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> Bytes -> [IO, IO r, MVar, Mut r] U32
+lsm-put: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> Bytes -> [IO, MVar, Mut r] U32
 lsm-put ops eng key val = do
   let
     klen = nat-to-u32-clamped (bytes-len key)
@@ -805,12 +805,12 @@ lsm-put ops eng key val = do
 
 -- | Durable `DELETE`: appends + `fsync`s tombstone record into WAL first,
 -- then writes a deletion tombstone into the active DMA `LsmMemTable`.
-lsm-delete-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+lsm-delete-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, MVar, Mut r] U32
 lsm-delete-raw ops eng key-addr key-len =
   lsm-write-raw ops eng lsm-wal-op-delete key-addr key-len 0 0
 
 -- | Durable `DELETE` convenience wrapper over `Bytes` keys.
-lsm-delete: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, IO r, MVar, Mut r] U32
+lsm-delete: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, MVar, Mut r] U32
 lsm-delete ops eng key = do
   let klen = nat-to-u32-clamped (bytes-len key)
   rc <- lsm-delete-raw ops eng (bytes-data key) klen
@@ -820,7 +820,7 @@ lsm-delete ops eng key = do
 -- | Stage an UNCOMMITTED `PUT` record into the WAL and flush it into volatile
 -- disk cache WITHOUT calling `fsync` and WITHOUT mutating the committed MemTable.
 -- Used by deterministic crash chaos suites to inject torn WAL tails.
-lsm-stage-unfsynced-put-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+lsm-stage-unfsynced-put-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] U32
 lsm-stage-unfsynced-put-raw ops eng key-addr key-len val-addr val-len = do
   let st = eng.lsm-state-addr
   seq <- raw-load-u64 (wrapping-add-i64 st 40)
@@ -835,7 +835,7 @@ lsm-stage-unfsynced-put-raw ops eng key-addr key-len val-addr val-len = do
 
 -- | Stage an UNCOMMITTED `DELETE` record into the WAL and flush it unfsynced
 -- into volatile disk cache for torn-tail chaos testing.
-lsm-stage-unfsynced-delete-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+lsm-stage-unfsynced-delete-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, MVar, Mut r] U32
 lsm-stage-unfsynced-delete-raw ops eng key-addr key-len = do
   let st = eng.lsm-state-addr
   seq <- raw-load-u64 (wrapping-add-i64 st 40)
@@ -943,7 +943,7 @@ lsm-get-cached-raw eng key-addr key-len out-val-addr out-val-cap = do
 -- using `S3FifoPool` hits with zero heap allocations and transparently reading
 -- 4 KiB blocks via `ops` on buffer-pool misses.
 #[diverges]
-lookup-level-disk-loop: forall (r: Region). LsmStorageOps r -> LsmEngine -> VersionManifest -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] LsmGetResult
+lookup-level-disk-loop: forall (r: Region). LsmStorageOps r -> LsmEngine -> VersionManifest -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] LsmGetResult
 lookup-level-disk-loop ops eng vm target-lvl rem key-addr key-len out-val-addr out-val-cap =
   if eq-u32 rem 0 then LsmGetResult lsm-status-not-found 0 0 target-lvl 0
   else do
@@ -978,7 +978,7 @@ lookup-level-disk-loop ops eng vm target-lvl rem key-addr key-len out-val-addr o
 -- `BlockedBloom`, serving hot blocks from `S3FifoPool` with 0 allocations,
 -- and reading cold 4 KiB blocks through `ops` with full Castagnoli CRC32C
 -- verification.
-lsm-get-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] LsmGetResult
+lsm-get-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, MVar, Mut r] LsmGetResult
 lsm-get-raw ops eng key-addr key-len out-val-addr out-val-cap = do
   r0 <- lookup-memtable-into (lsm-active-memtable eng) key-addr key-len out-val-addr out-val-cap
   if ne-u32 r0.lg-status lsm-status-cache-miss then r0
@@ -998,7 +998,7 @@ lsm-get-raw ops eng key-addr key-len out-val-addr out-val-cap = do
 
 -- | Convenience `Bytes`-based point lookup returning `Ok (Some val)`,
 -- `Ok None` (absent or tombstoned), or `Err lsm-status-corrupt`.
-lsm-get: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, IO r, MVar, Mut r] Result U32 (Option Bytes)
+lsm-get: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, MVar, Mut r] Result U32 (Option Bytes)
 lsm-get ops eng key = do
   let
     klen = nat-to-u32-clamped (bytes-len key)
@@ -1028,7 +1028,7 @@ lsm-get ops eng key = do
 -- | Open `SstTableIter`s for every SSTable overlapping `[start-key, end-key]`,
 -- seeking each to `start-key`.
 #[diverges]
-open-scan-sst-iters: forall (r: Region). WalDiskOps r -> VersionManifest -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] U32
+open-scan-sst-iters: forall (r: Region). WalDiskOps r -> VersionManifest -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar, Mut r] U32
 open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr i n count =
   if ge-u32 i n || ge-u32 count 64 then count
   else do
@@ -1095,7 +1095,7 @@ any-scan-corrupt iters-arr i n =
 -- | Multi-source K-way merge loop for `lsm-range-scan-raw` across Active
 -- MemTable + Immutable MemTable + `n-sst` overlapping SSTables.
 #[diverges]
-range-scan-loop: forall (r: Region). WalDiskOps r -> I64 -> U32 -> I64 -> U32 -> LsmMemIter -> LsmMemIter -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool) -> [IO, IO r, MVar, Mut r] U32
+range-scan-loop: forall (r: Region). WalDiskOps r -> I64 -> U32 -> I64 -> U32 -> LsmMemIter -> LsmMemIter -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, MVar, Mut r] Bool) -> [IO, MVar, Mut r] U32
 range-scan-loop ops sc n-sst end-addr end-len act-it imm-it on-kv =
   let iters-arr = wrapping-add-i64 sc 64 in
   if any-scan-corrupt iters-arr 0 n-sst then do
@@ -1160,7 +1160,7 @@ range-scan-loop ops sc n-sst end-addr end-len act-it imm-it on-kv =
 -- (tombstones). Invokes `on-kv key-addr key-len val-addr val-len seq-no` for
 -- each live entry until exhausted or `on-kv` returns `False`.
 -- Returns the number of live entries emitted (`0xFFFFFFFF` on corrupt SSTable).
-lsm-range-scan-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool) -> [IO, IO r, MVar, Mut r] U32
+lsm-range-scan-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, MVar, Mut r] Bool) -> [IO, MVar, Mut r] U32
 lsm-range-scan-raw ops eng start-addr start-len end-addr end-len on-kv = do
   sc-u64 <- engine-dma-alloc 4096 4096
   if eq-u64 sc-u64 0 then 0xFFFFFFFF
@@ -1195,7 +1195,7 @@ lsm-range-scan-raw ops eng start-addr start-len end-addr end-len on-kv = do
 --      and re-applying all newer entries into the Active MemTable.
 --   4. Restores `next-seq = max(flushed-seq, max-replayed-seq) + 1` so new
 --      writes resume seamlessly right after the recovered tail.
-lsm-recover: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] LsmRecoveryReport
+lsm-recover: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, MVar, Mut r] LsmRecoveryReport
 lsm-recover ops eng = do
   let st = eng.lsm-state-addr
   mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
