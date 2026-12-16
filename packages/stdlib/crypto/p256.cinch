@@ -13,6 +13,7 @@
 
 import algebra/arithmetic
 import algebra/bits
+import crypto/modinv
 import data/bytes
 import data/bytes/word
 import data/machine
@@ -620,37 +621,13 @@ sc-to-mont a = a * (sc-r2 ())
 sc-to-bytes: Sc -> Bytes
 sc-to-bytes a = case a * (sc-raw-one ()) of Sc lo-l lo-h hi-l hi-h -> pair-bytes (join64 lo-l lo-h) (join64 hi-l hi-h)
 
--- | a^e for a public exponent.
-sc-pow: Sc -> Sc -> Sc
-sc-pow a e = case e of Sc lo-l lo-h hi-l hi-h -> sc-pow-from a (join64 lo-l lo-h) (join64 hi-l hi-h) 255 (sc-one ())
-
--- | a^(n - 2), the inverse of a nonzero scalar. The high half of n - 2 is
--- thirty-two ones, thirty-two zeros and sixty-four ones, which three powers of
--- a^(2^32 - 1) cover; the low half has no such shape and is taken bit by bit.
+-- | The inverse of a nonzero scalar; the inverse of zero is zero. A scalar is
+-- held as a R, so the inverse of its words is 1 / (a R), and the product with
+-- R^3 (which divides by R once) is R / a.
 sc-invert: Sc -> Sc
-sc-invert a =
-  let
-    x2 = sc-sq-times a 1 * a
-    x3 = sc-sq-times x2 1 * a
-    x6 = sc-sq-times x3 3 * x3
-    x12 = sc-sq-times x6 6 * x6
-    x15 = sc-sq-times x12 3 * x3
-    x30 = sc-sq-times x15 15 * x15
-    x32 = sc-sq-times x30 2 * x2
-    high = sc-sq-times (sc-sq-times x32 64 * x32) 32 * x32
-  in case n-minus-two () of
-    Sc lo-l lo-h _ _ -> sc-pow-from a (join64 lo-l lo-h) 0 127 high
-
--- | a squared n times.
-sc-sq-times: Sc -> Nat -> Sc
-sc-sq-times a n = if n == 0 then a else sc-sq-times (a * a) (n - 1)
-
--- | Exponentiation from bit i down.
-sc-pow-from: Sc -> U128 -> U128 -> Nat -> Sc -> Sc
-sc-pow-from a lo hi i acc =
-  let squared = acc * acc
-      next = if bit-at lo hi i then squared * a else squared
-  in if i == 0 then next else sc-pow-from a lo hi (i - 1) next
+sc-invert a = case a of
+  Sc a0 a1 a2 a3 -> case invert (modulus (Words n0 n1 n2 n3)) (Words a0 a1 a2 a3) of
+    Words b0 b1 b2 b3 -> Sc b0 b1 b2 b3 * sc-r3 ()
 
 -- ---------------------------------------------------------------------
 -- Points.
@@ -736,29 +713,13 @@ affine: Point -> Option (Fe, Fe)
 affine p = case p of
   Point x y z -> if fe-is-zero z then None else let zi = fe-invert z in Some (x * zi, y * zi)
 
--- | a squared n times.
-fe-sq-times: Fe -> Nat -> Fe
-fe-sq-times a n = if n == 0 then a else fe-sq-times (fe-sq a) (n - 1)
-
--- | a^(p - 2), the inverse of a nonzero element, by an addition chain of 255
--- squarings and 12 multiplications. In binary, p - 2 is thirty-two ones,
--- thirty-one zeros and a one, ninety-six zeros, ninety-four ones, a zero, a one.
+-- | The inverse of a nonzero element; the inverse of zero is zero. An element
+-- is held as a R, so the inverse of its words is 1 / (a R), and the product
+-- with R^3 (which divides by R once) is R / a.
 fe-invert: Fe -> Fe
-fe-invert a =
-  let
-    x2 = fe-sq a * a
-    x3 = fe-sq x2 * a
-    x6 = fe-sq-times x3 3 * x3
-    x12 = fe-sq-times x6 6 * x6
-    x15 = fe-sq-times x12 3 * x3
-    x30 = fe-sq-times x15 15 * x15
-    x32 = fe-sq-times x30 2 * x2
-    e64 = fe-sq-times x32 32 * a
-    e192 = fe-sq-times (fe-sq-times e64 96) 32 * x32
-    e224 = fe-sq-times e192 32 * x32
-    e254 = fe-sq-times e224 30 * x30
-  in
-  fe-sq-times e254 2 * a
+fe-invert a = case a of
+  Fe a0 a1 a2 a3 -> case invert (modulus (Words p0 p1 p2 p3)) (Words a0 a1 a2 a3) of
+    Words b0 b1 b2 b3 -> Fe b0 b1 b2 b3 * fe-r3 ()
 
 -- | k * G for a 32-byte big-endian scalar.
 base-mult: Bytes -> Point
@@ -1119,9 +1080,9 @@ fe-gx _ = fe-of 156488484796738983612365458361664738364 326510988754344423230787
 fe-gy: Unit -> Fe
 fe-gy _ = fe-of 185150671466618522122679450165491095050 177379226911948879060087264552518021925
 
--- | The exponent p - 2 (inversion by Fermat's little theorem).
-p-minus-two: Unit -> Fe
-p-minus-two _ = fe-of 79228162514264337593543950333 340282366841710300967557013911933812736
+-- | R^3 mod p, which moves the inverse of a Montgomery form back into Montgomery form.
+fe-r3: Unit -> Fe
+fe-r3 _ = fe-of 340282365494831538059042578145415790602 1901475900360790846344534163452
 
 -- | The exponent (p + 1) / 4 (square roots, as p is 3 mod 4).
 p-sqrt-exponent: Unit -> Fe
@@ -1139,6 +1100,6 @@ sc-r2 _ = sc-of 93842847678276753758943854189749071522 1367504468728995726950572
 sc-raw-one: Unit -> Sc
 sc-raw-one _ = sc-of 1 0
 
--- | The exponent n - 2.
-n-minus-two: Unit -> Sc
-n-minus-two _ = sc-of 251094175845612772866266697226726352207 340282366841710300967557013911933812735
+-- | R^3 mod n, which moves the inverse of a Montgomery form back into Montgomery form.
+sc-r3: Unit -> Sc
+sc-r3 _ = sc-of 22758662216762842912995766675609855524 106641114935658399948446828610158192959

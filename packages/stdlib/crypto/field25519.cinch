@@ -5,11 +5,12 @@
 -- additions and subtractions carry immediately, keeping every limb below 2^52
 -- so the next product cannot overflow. Every operation is free of
 -- data-dependent branches and memory access: conditional swaps and selections
--- use masks, inversion is a fixed addition chain, and comparisons reduce to
--- the canonical encoding first.
+-- use masks, inversion is a fixed number of division steps (Crypto.Modinv),
+-- and comparisons reduce to the canonical encoding first.
 
 import algebra/arithmetic
 import algebra/bits
+import crypto/modinv
 import data/bytes
 import data/machine
 import data/wide
@@ -239,8 +240,8 @@ wide-mul a b =
 square-times: Fe -> Nat -> Fe
 square-times a n = if n == 0 then a else square-times (fe-square a) (n - 1)
 
--- | a^(2^250 - 1) and a^11, the shared prefix of the inversion and square-root chains.
-chain250: Fe -> (Fe, Fe)
+-- | a^(2^250 - 1), the long prefix of the square-root chain.
+chain250: Fe -> Fe
 chain250 z =
   let
     z2 = fe-square z
@@ -255,15 +256,24 @@ chain250 z =
     z200 = square-times z100 100 * z100
     z250 = square-times z200 50 * z50
   in
-  (z250, z11)
+  z250
 
--- | Multiplicative inverse a^(p - 2) by the fixed addition chain; the inverse of zero is zero.
+-- | Multiplicative inverse; the inverse of zero is zero. The canonical value
+-- is repacked from 51-bit limbs into 64-bit words and inverted by division
+-- steps, which take the same operations for every input.
 fe-invert: Fe -> Fe
-fe-invert z = case chain250 z of (z250, z11) -> square-times z250 5 * z11
+fe-invert z = case canonical z of
+  Fe a0 a1 a2 a3 a4 ->
+    case invert (modulus (Words 18446744073709551597 18446744073709551615 18446744073709551615 9223372036854775807))
+        (Words (a0 | (a1 << (51: U32))) ((a1 >> (13: U32)) | (a2 << (38: U32)))
+          ((a2 >> (26: U32)) | (a3 << (25: U32))) ((a3 >> (39: U32)) | (a4 << (12: U32)))) of
+      Words b0 b1 b2 b3 ->
+        Fe (low51 b0) (low51 ((b0 >> (51: U32)) | (b1 << (13: U32)))) (low51 ((b1 >> (38: U32)) | (b2 << (26: U32))))
+          (low51 ((b2 >> (25: U32)) | (b3 << (39: U32)))) (b3 >> (12: U32))
 
 -- | a^((p - 5) / 8), used to compute square roots.
 fe-pow22523: Fe -> Fe
-fe-pow22523 z = case chain250 z of (z250, z11) -> square-times z250 2 * z
+fe-pow22523 z = square-times (chain250 z) 2 * z
 
 -- | All-ones when the bit is set, zero otherwise.
 mask: U64 -> U64
