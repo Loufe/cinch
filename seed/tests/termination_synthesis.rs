@@ -1,0 +1,229 @@
+//! Measures the checker finds for itself: a guarded loop states its own
+//! bound, so no `#[decreases]` and no `#[diverges]` is needed. Each accepted
+//! shape is paired with the same shape broken, which must still be refused.
+//!
+//! The programs run against the real base library through the selected
+//! frontend, so the same file pins the Rust seed and a staged compiler.
+
+mod common;
+
+use common::source_frontend::check_sources;
+
+fn accepts(name: &str, src: &str) {
+    if let Err(error) = check_sources(src, name) {
+        panic!("{name}: expected the module to check: {error}");
+    }
+}
+
+fn rejects(name: &str, src: &str, needle: &str) {
+    match check_sources(src, name) {
+        Ok(()) => panic!("{name}: expected an error containing {needle:?}"),
+        Err(error) => assert!(
+            error.contains(needle),
+            "{name}: error {error:?} does not contain {needle:?}"
+        ),
+    }
+}
+
+#[test]
+fn a_loop_under_a_with_binding_is_total() {
+    // The loop sits under `with (add = ...) in`; the guard walk descends through it.
+    accepts(
+        "with-loop",
+        "zero-poly: I64 -> I64 -> I64\n\
+         zero-poly off acc = with (add = WrappingAddI64) in\n\
+         \x20 if off < 512 then zero-poly (off + 16) (acc + 1)\n\
+         \x20 else acc\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_stuck_loop_under_a_with_binding_is_refused() {
+    // The same shape with a cursor that never moves.
+    rejects(
+        "with-stuck",
+        "stuck: I64 -> I64 -> I64\n\
+         stuck off acc = with (add = WrappingAddI64) in\n\
+         \x20 if off < 512 then stuck off (acc + 1)\n\
+         \x20 else acc\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "not proved terminating",
+    );
+}
+
+#[test]
+fn a_loop_in_a_do_block_is_total() {
+    // The guard and the recursive call are the last statement of a `do` block.
+    accepts(
+        "do-loop",
+        "import effect/concurrent/atomic\n\
+         walk: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
+         walk cell n i = do\n\
+         \x20 v <- atomic-load cell Acquire\n\
+         \x20 if ge-u32 i n then v else walk cell n (wrapping-add-u32 i 1)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_stuck_loop_in_a_do_block_is_refused() {
+    // A `do` loop whose counter stands still.
+    rejects(
+        "do-stuck",
+        "import effect/concurrent/atomic\n\
+         spin: Atomic U64 -> U32 -> U32 -> [MVar] U64\n\
+         spin cell n i = do\n\
+         \x20 v <- atomic-load cell Acquire\n\
+         \x20 if ge-u32 i n then v else spin cell n i\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "not proved terminating",
+    );
+}
+
+#[test]
+fn a_block_step_guard_is_total() {
+    // `i + 16 <= len` bounds an expression, not a bare variable: the measure is `len - i`.
+    accepts(
+        "block-guard",
+        "blocks: Bytes -> Nat -> Nat -> Nat\n\
+         blocks b i acc = if i + 16 <= bytes-len b then blocks b (i + 16) (acc + 1) else acc\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_block_step_guard_with_a_stuck_cursor_is_refused() {
+    // The compound guard alone proves nothing when the cursor does not advance.
+    rejects(
+        "block-stuck",
+        "blocks: Bytes -> Nat -> Nat -> Nat\n\
+         blocks b i acc = if i + 16 <= bytes-len b then blocks b i (acc + 1) else acc\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "not proved terminating",
+    );
+}
+
+#[test]
+fn a_sum_guard_is_total() {
+    // `i + acc >= total` with only `acc` moving: `total - (i + acc)` decreases.
+    accepts(
+        "sum-guard",
+        "same: Nat -> Nat -> Nat -> Nat\n\
+         same i total acc =\n\
+         \x20 if i + acc >= total then acc\n\
+         \x20 else same i total (acc + 1)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_mutual_cursor_pair_is_total() {
+    // Two scanners hand an advancing cursor to each other; one shared measure `len - i` proves the cycle.
+    accepts(
+        "mutual-pair",
+        "skip-a: Bytes -> Nat -> Nat\n\
+         skip-a b i = if i >= bytes-len b then i else if bytes-get b i == 97 then skip-b b (i + 1) else i\n\
+         \n\
+         skip-b: Bytes -> Nat -> Nat\n\
+         skip-b b i = if i >= bytes-len b then i else if bytes-get b i == 98 then skip-a b (i + 1) else i\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_mutual_dispatcher_needs_a_ranking() {
+    // `value` calls `items` at the same cursor and `items` calls back one further on: the cycle needs a lexicographic rank after the shared measure.
+    accepts(
+        "mutual-rank",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         value: Bytes -> Nat -> Nat\n\
+         value b i = if i >= bytes-len b then i else if at b i == 91 then items b i else i + 1\n\
+         \n\
+         items: Bytes -> Nat -> Nat\n\
+         items b i = if i >= bytes-len b then i else if at b i == 93 then i + 1 else value b (i + 1)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_three_way_cursor_cycle_is_total() {
+    // A three-member cycle, each step advancing the cursor.
+    accepts(
+        "mutual-three",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         sa: Bytes -> Nat -> Nat\n\
+         sa b i = if i >= bytes-len b then i else if at b i == 1 then sb b (i + 1) else i\n\
+         \n\
+         sb: Bytes -> Nat -> Nat\n\
+         sb b i = if i >= bytes-len b then i else if at b i == 2 then sc b (i + 1) else i\n\
+         \n\
+         sc: Bytes -> Nat -> Nat\n\
+         sc b i = if i >= bytes-len b then i else if at b i == 3 then sa b (i + 1) else i\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_mutual_pair_that_never_advances_is_refused() {
+    // No measure exists: both calls keep the cursor.
+    rejects(
+        "mutual-stuck",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         ping: Bytes -> Nat -> Nat\n\
+         ping b i = if i >= bytes-len b then i else if at b i == 97 then pong b i else i\n\
+         \n\
+         pong: Bytes -> Nat -> Nat\n\
+         pong b i = if i >= bytes-len b then i else if at b i == 98 then ping b i else i\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "not proved terminating",
+    );
+}
+
+#[test]
+fn a_mutual_pair_that_moves_both_ways_is_refused() {
+    // One member advances and the other retreats.
+    rejects(
+        "mutual-seesaw",
+        "at: Bytes -> Nat -> Nat\n\
+         at b i = if i < bytes-len b then bytes-get b i else 0\n\
+         \n\
+         fwd: Bytes -> Nat -> Nat\n\
+         fwd b i = if i >= bytes-len b then i else back b (i + 1)\n\
+         \n\
+         back: Bytes -> Nat -> Nat\n\
+         back b i = if i >= bytes-len b then i else if i == 0 then i else fwd b (i - 1)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "not proved terminating",
+    );
+}

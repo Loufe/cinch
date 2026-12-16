@@ -13702,9 +13702,23 @@ impl Checker {
                     member_names.join(", ")
                 )));
             }
+            // A cycle an earlier pass gave a measure to is proved: its measures
+            // were verified in the module that owns it.
+            if members.iter().all(|&m| {
+                self.synth_decreases.contains_key(fn_id(&names[m].0, &names[m].1).0.as_str())
+            }) {
+                continue;
+            }
             if let Err(detail) = self.verify_scc_sct(&members, &names, &|key| {
                 self.runtime_call_sites.get(key).map(|(arity, sites)| (*arity, sites.as_slice()))
             }) {
+                // No size-change descent. A cycle of index loops (`skip-a b (i
+                // + 1)` calling `skip-b b (i + 1)` and back) descends by a
+                // measure its guards already state; try those before
+                // refusing.
+                if self.synthesize_cycle_measures(&members, &names, &edges) {
+                    continue;
+                }
                 let first = members[0];
                 return Err(Error::plain(match detail {
                     Some(detail) => format!(
@@ -13720,6 +13734,308 @@ impl Checker {
         }
         self.runtime_refs_dirty = false;
         Ok(())
+    }
+
+    /// A definition's termination measure: the one it declares, or the one
+    /// `synthesize_cycle_measures` proved for its cycle.
+    fn decreases_for(&self, id: &str) -> Option<&(Vec<ast::Term>, ast::Span)> {
+        self.decreases_attrs.get(id).or_else(|| self.synth_decreases.get(id))
+    }
+
+    /// The equations and parameter domains of a top-level definition of the
+    /// module being checked.
+    fn cycle_member_source(&self, module: &str, name: &str) -> Option<(Vec<Arc<ast::Equation>>, Vec<Ty>)> {
+        let eq_arcs: Vec<Arc<ast::Equation>> = self
+            .top_eqs_by_module
+            .get(module)
+            .and_then(|me| {
+                me.groups
+                    .iter()
+                    .find(|g| g.first().map(|&p| self.top_eqs[p].1.as_str()) == Some(name))
+                    .map(|g| g.iter().map(|&p| Arc::clone(&self.top_eqs[p].2)).collect())
+            })?;
+        let mut doms = Vec::new();
+        let scheme = self.top_schemes.get(&(module.to_string(), name.to_string()))?;
+        let mut cur = &scheme.ty;
+        loop {
+            match cur {
+                Ty::Fun(d, _, _, c) => {
+                    doms.push(d.as_ref().clone());
+                    cur = c.as_ref();
+                }
+                Ty::Pi { dom, cod, .. } => {
+                    doms.push(dom.as_ref().clone());
+                    cur = cod.as_ref();
+                }
+                _ => break,
+            }
+        }
+        Some((eq_arcs, doms))
+    }
+
+    /// Find one measure shape that every member of a mutual recursion cycle
+    /// descends by, and record it.
+    ///
+    /// The candidates are the gaps the members' own guards state
+    /// (`guard_measure_candidates`), each read positionally: `bytes-len b -
+    /// i` in a member whose parameters are `b i` is "the length of parameter
+    /// 0 minus parameter 1", and is tried at every member under that
+    /// member's own parameter names. A cycle often has a member that calls a
+    /// peer without advancing (a dispatcher handing the same index to a
+    /// worker), so each shape is also tried with a second, constant component
+    /// ranking the members: a call that leaves the gap unchanged must then go
+    /// to a lower-ranked member.
+    ///
+    /// Nothing here is trusted. A candidate is only a suggestion, and every
+    /// member's every call is proved against it by
+    /// `verify_decreases_attribute`, the proof a written `#[decreases(...)]`
+    /// gets. The search is bounded: small cycles of one module, a few shapes,
+    /// a few rankings.
+    fn synthesize_cycle_measures(
+        &mut self,
+        members: &[usize],
+        names: &[(String, String)],
+        edges: &[Vec<usize>],
+    ) -> bool {
+        const MAX_MEMBERS: usize = 6;
+        const MAX_SHAPES: usize = 8;
+        const MAX_ATTEMPTS: usize = 48;
+        const SLOT: char = '\u{1}';
+        if members.len() < 2 || members.len() > MAX_MEMBERS {
+            return false;
+        }
+        if members.iter().any(|&m| names[m].0 != self.current_module) {
+            return false;
+        }
+        struct Member {
+            id: String,
+            module: String,
+            name: String,
+            eqs: Vec<Arc<ast::Equation>>,
+            doms: Vec<Ty>,
+            /// The name every equation gives the parameter at each position,
+            /// when they agree and bind it as a plain variable.
+            positions: Vec<Option<String>>,
+        }
+        fn rename(t: &ast::Term, map: &HashMap<String, String>) -> Option<ast::Term> {
+            Some(match t {
+                ast::Term::Var(p) if p.quals.is_empty() => match map.get(p.name.text.as_str()) {
+                    Some(to) => ast::Term::Var(ast::VarPath {
+                        quals: Vec::new(),
+                        name: ast::Name::new(to, p.name.span),
+                    }),
+                    None => t.clone(),
+                },
+                ast::Term::Var(_) | ast::Term::Int(..) => t.clone(),
+                ast::Term::Infix(terms, ops, span) => ast::Term::Infix(
+                    terms.iter().map(|x| rename(x, map)).collect::<Option<Vec<_>>>()?,
+                    ops.clone(),
+                    *span,
+                ),
+                ast::Term::App(f, args, span) => ast::Term::App(
+                    f.clone(),
+                    args.iter().map(|x| rename(x, map)).collect::<Option<Vec<_>>>()?,
+                    *span,
+                ),
+                ast::Term::Neg(inner, span) => ast::Term::Neg(Box::new(rename(inner, map)?), *span),
+                _ => return None,
+            })
+        }
+        /// A span-free spelling, to tell two shapes apart.
+        fn key(t: &ast::Term, out: &mut String) {
+            match t {
+                ast::Term::Var(p) => {
+                    for q in &p.quals {
+                        out.push_str(&q.text);
+                        out.push('.');
+                    }
+                    out.push_str(&p.name.text);
+                }
+                ast::Term::Int(d, _) => out.push_str(d),
+                ast::Term::Infix(terms, ops, _) => {
+                    out.push('(');
+                    for (i, x) in terms.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                            out.push_str(&ops[i - 1].text);
+                            out.push(' ');
+                        }
+                        key(x, out);
+                    }
+                    out.push(')');
+                }
+                ast::Term::App(f, args, _) => {
+                    out.push('(');
+                    key(f, out);
+                    for a in args {
+                        out.push(' ');
+                        key(a, out);
+                    }
+                    out.push(')');
+                }
+                ast::Term::Neg(inner, _) => {
+                    out.push('-');
+                    key(inner, out);
+                }
+                _ => out.push('?'),
+            }
+        }
+        fn slots_of(t: &ast::Term, out: &mut Vec<usize>) {
+            match t {
+                ast::Term::Var(p) => {
+                    if let Some(n) = p.name.text.strip_prefix(SLOT).and_then(|d| d.parse::<usize>().ok()) {
+                        out.push(n);
+                    }
+                }
+                ast::Term::Infix(terms, _, _) => terms.iter().for_each(|x| slots_of(x, out)),
+                ast::Term::App(_, args, _) => args.iter().for_each(|x| slots_of(x, out)),
+                ast::Term::Neg(inner, _) => slots_of(inner, out),
+                _ => {}
+            }
+        }
+        let mut group: Vec<Member> = Vec::with_capacity(members.len());
+        for &m in members {
+            let (module, name) = &names[m];
+            let id = fn_id(module, name).0.to_string();
+            if self.decreases_attrs.contains_key(id.as_str()) {
+                return false;
+            }
+            let Some((eqs, doms)) = self.cycle_member_source(module, name) else { return false };
+            let Some(first) = eqs.first() else { return false };
+            let positions: Vec<Option<String>> = (0..first.pats.len())
+                .map(|pos| {
+                    let mut agreed: Option<&str> = None;
+                    for eq in &eqs {
+                        match eq.pats.get(pos) {
+                            Some(ast::Pat::Var(n, _)) if agreed.is_none_or(|a| a == n.text) => {
+                                agreed = Some(n.text.as_str());
+                            }
+                            _ => return None,
+                        }
+                    }
+                    agreed.map(str::to_owned)
+                })
+                .collect();
+            group.push(Member { id, module: module.clone(), name: name.clone(), eqs, doms, positions });
+        }
+        // The shapes, each member's candidates abstracted over its parameter
+        // positions, in member order and without repeats.
+        let mut shapes: Vec<ast::Term> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for member in &group {
+            let to_slot: HashMap<String, String> = member
+                .positions
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, n)| n.as_ref().map(|n| (n.clone(), format!("{SLOT}{pos}"))))
+                .collect();
+            let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
+            for candidate in Self::guard_measure_candidates(&eq_refs) {
+                let Some(shape) = rename(&candidate, &to_slot) else { continue };
+                let mut used = Vec::new();
+                slots_of(&shape, &mut used);
+                if used.is_empty() {
+                    continue;
+                }
+                let mut k = String::new();
+                key(&shape, &mut k);
+                if seen.insert(k) {
+                    shapes.push(shape);
+                }
+            }
+        }
+        shapes.truncate(MAX_SHAPES);
+        if shapes.is_empty() {
+            return false;
+        }
+        // Rankings: none, then the finishing order of a depth-first walk of
+        // the cycle from each member (a callee finishes before its caller, so
+        // a non-advancing call goes down in rank).
+        let local: HashMap<usize, usize> = members.iter().enumerate().map(|(i, &m)| (m, i)).collect();
+        let mut rankings: Vec<Option<Vec<usize>>> = vec![None];
+        for root in 0..group.len() {
+            let mut rank = vec![usize::MAX; group.len()];
+            let mut next = 0usize;
+            let mut visited = vec![false; group.len()];
+            let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+            visited[root] = true;
+            while let Some(&mut (node, ref mut at)) = stack.last_mut() {
+                let row = &edges[members[node]];
+                let mut pushed = false;
+                while *at < row.len() {
+                    let target = row[*at];
+                    *at += 1;
+                    if let Some(&j) = local.get(&target) {
+                        if !visited[j] {
+                            visited[j] = true;
+                            stack.push((j, 0));
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+                if !pushed {
+                    rank[node] = next;
+                    next += 1;
+                    stack.pop();
+                }
+            }
+            if rank.iter().all(|&r| r != usize::MAX) && !rankings.iter().any(|r| r.as_deref() == Some(&rank[..])) {
+                rankings.push(Some(rank));
+            }
+        }
+        let mut attempts = 0usize;
+        for shape in &shapes {
+            // The shape at each member, under that member's parameter names.
+            let mut instances: Vec<ast::Term> = Vec::with_capacity(group.len());
+            for member in &group {
+                let mut used = Vec::new();
+                slots_of(shape, &mut used);
+                if used.iter().any(|&pos| member.positions.get(pos).is_none_or(|n| n.is_none())) {
+                    break;
+                }
+                let from_slot: HashMap<String, String> = member
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, n)| n.as_ref().map(|n| (format!("{SLOT}{pos}"), n.clone())))
+                    .collect();
+                match rename(shape, &from_slot) {
+                    Some(instance) => instances.push(instance),
+                    None => break,
+                }
+            }
+            if instances.len() != group.len() {
+                continue;
+            }
+            for ranking in &rankings {
+                if attempts >= MAX_ATTEMPTS {
+                    return false;
+                }
+                attempts += 1;
+                for (i, member) in group.iter().enumerate() {
+                    let span = member.eqs[0].span;
+                    let mut measures = vec![instances[i].clone()];
+                    if let Some(rank) = ranking {
+                        measures.push(ast::Term::Int(rank[i].to_string(), span));
+                    }
+                    self.synth_decreases.insert(member.id.clone(), (measures, span));
+                }
+                let proved = group.iter().all(|member| {
+                    let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
+                    let (measures, span) = self.synth_decreases[member.id.as_str()].clone();
+                    self.verify_decreases_attribute(&member.module, &member.name, &eq_refs, &member.doms, &measures, span)
+                        .is_ok()
+                });
+                if proved {
+                    return true;
+                }
+                for member in &group {
+                    self.synth_decreases.remove(member.id.as_str());
+                }
+            }
+        }
+        false
     }
 
     fn verify_scc_sct<'a>(
@@ -13870,6 +14186,10 @@ impl Checker {
                 scc_of[m] = sid;
             }
         }
+        let debug = std::env::var_os("CINCH_DEBUG_REDUNDANT_DIVERGES").is_some();
+        if debug {
+            eprintln!("cinch.redundant-diverges candidates={}", candidates.len());
+        }
         let mut warned_keys: HashSet<String> = HashSet::new();
         for (sid, members) in sccs.iter().enumerate() {
             let scc_cands: Vec<&RedundantDivergesCandidate> = members
@@ -13887,9 +14207,20 @@ impl Checker {
                     .any(|&v| scc_of[v] != sid && reaches_any_div[v])
             });
             if calls_external_div {
+                if debug {
+                    for c in &scc_cands {
+                        eprintln!("cinch.redundant-diverges keep {}: calls a diverging definition outside its cycle", c.key);
+                    }
+                }
                 continue;
             }
             if !scc_cands.iter().all(|c| c.self_ok) {
+                if debug {
+                    for c in &scc_cands {
+                        eprintln!("cinch.redundant-diverges keep {}: {}", c.key,
+                            if c.self_ok { "a cycle partner is not proved terminating" } else { "not proved terminating" });
+                    }
+                }
                 continue;
             }
             let needs_scc_sct = members.len() > 1
@@ -13897,6 +14228,11 @@ impl Checker {
             if needs_scc_sct {
                 let all_have_calls = scc_cands.iter().all(|c| c.calls.is_some());
                 if !all_have_calls {
+                    if debug {
+                        for c in &scc_cands {
+                            eprintln!("cinch.redundant-diverges keep {}: cycle has a member without recorded call sites", c.key);
+                        }
+                    }
                     continue;
                 }
                 if self
@@ -13911,10 +14247,18 @@ impl Checker {
                     })
                     .is_err()
                 {
+                    if debug {
+                        for c in &scc_cands {
+                            eprintln!("cinch.redundant-diverges keep {}: cycle has no size-change descent", c.key);
+                        }
+                    }
                     continue;
                 }
             }
             for cand in scc_cands {
+                if debug {
+                    eprintln!("cinch.redundant-diverges redundant {}", cand.key);
+                }
                 warned_keys.insert(cand.key.clone());
             }
         }
@@ -14136,6 +14480,19 @@ impl Checker {
                     facts.push("diverges=uncancellable".to_string());
                     facts.sort();
                 }
+            }
+        }
+        if std::env::var_os("CINCH_DEBUG_VIRAL_DIVERGES").is_some() {
+            // Definitions that reach uncancellable divergence without
+            // declaring it: what a viral `#[diverges]` would ask to be marked.
+            let mut undeclared: Vec<&String> = self
+                .reaches_uncancellable_diverges
+                .iter()
+                .filter(|id| !self.diverges_defs.contains(id.as_str()))
+                .collect();
+            undeclared.sort();
+            for id in undeclared {
+                eprintln!("cinch.viral-diverges undeclared {id}");
             }
         }
         // Keep the manifest and interface in agreement after the fixed
@@ -15078,6 +15435,29 @@ impl Checker {
                         out.push(sub(&add_one(bound, span), moving, span));
                     }
                     let bound_exp = expand_let_term(bound, let_map, 4);
+                    // A guard on a compound expression (`i + 16 <= len`,
+                    // `i + acc < total`, `nat-from-i64 pos < end`) bounds
+                    // the parameters inside it: the gap to the whole
+                    // expression and the gap to each parameter it mentions
+                    // are both worth trying. Like every candidate here they
+                    // are suggestions the measure proof accepts or refuses.
+                    if var_name(moving).is_none() {
+                        let moving_exp = expand_let_term(moving, let_map, 4);
+                        let mut fp = Vec::new();
+                        collect_term_params(&moving_exp, params, &mut fp);
+                        if !fp.is_empty() {
+                            out.push(sub(&bound_exp, &moving_exp, span));
+                            out.push(sub(&add_one(&bound_exp, span), &moving_exp, span));
+                            for p in fp {
+                                let pv = ast::Term::Var(ast::VarPath {
+                                    quals: Vec::new(),
+                                    name: ast::Name::new(&p, span),
+                                });
+                                out.push(sub(&bound_exp, &pv, span));
+                                out.push(sub(&add_one(&bound_exp, span), &pv, span));
+                            }
+                        }
+                    }
                     if var_name(moving).is_some_and(|n| params.contains(n)) {
                         out.push(sub(&bound_exp, moving, span));
                         out.push(sub(&add_one(&bound_exp, span), moving, span));
@@ -15195,6 +15575,64 @@ impl Checker {
                 }
                 ast::Term::Ann(inner, _, _) | ast::Term::Neg(inner, _) => {
                     visit(inner, params, let_map, out);
+                }
+                // A loop body under a lexical supply (`with (add =
+                // WrappingAddI64) in ...`) or a representation selection is
+                // still the loop body.
+                ast::Term::With { value, body, .. } => {
+                    visit(value, params, let_map, out);
+                    visit(body, params, let_map, out);
+                }
+                ast::Term::WithRepr { body, .. } => {
+                    visit(body, params, let_map, out);
+                }
+                // A `do` block sequences the same guards: its statements are
+                // read in order, a `let` or a variable bind extending the
+                // substitution the way a `let ... in` does.
+                ast::Term::Do { stmts, .. } => {
+                    let mut inner_map = let_map.clone();
+                    for st in stmts {
+                        match st {
+                            ast::DoStmt::Expr { term, .. } => visit(term, params, &inner_map, out),
+                            ast::DoStmt::Bind { pat, term, .. } => {
+                                visit(term, params, &inner_map, out);
+                                let mut bound = Vec::new();
+                                collect_pat_vars_shallow(pat, &mut bound);
+                                for b in bound {
+                                    inner_map.remove(&b);
+                                }
+                            }
+                            ast::DoStmt::Let { decls, .. } => {
+                                for d in decls {
+                                    match d {
+                                        ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
+                                            visit(rhs, params, &inner_map, out);
+                                            if pats.is_empty() {
+                                                inner_map.insert(name.text.clone(), rhs.clone());
+                                            } else {
+                                                inner_map.remove(&name.text);
+                                            }
+                                        }
+                                        ast::LocalDecl::Bind { pat, body: rhs, .. }
+                                        | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
+                                            visit(rhs, params, &inner_map, out);
+                                            if let ast::Pat::Var(vn, _) = pat {
+                                                inner_map.insert(vn.text.clone(), rhs.clone());
+                                            } else {
+                                                let mut bound = Vec::new();
+                                                collect_pat_vars_shallow(pat, &mut bound);
+                                                for b in bound {
+                                                    inner_map.remove(&b);
+                                                }
+                                            }
+                                        }
+                                        ast::LocalDecl::Sig { .. } => {}
+                                    }
+                                }
+                            }
+                            ast::DoStmt::Splice { .. } => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -16966,7 +17404,7 @@ impl Checker {
                         )
                     } else {
                         let callee_id = fn_id(module, callee_name);
-                        let Some((c_measures, _)) = checker.decreases_attrs.get(callee_id.0.as_str())
+                        let Some((c_measures, _)) = checker.decreases_for(callee_id.0.as_str())
                         else {
                             return Err(Error::at(
                                 term.span(),

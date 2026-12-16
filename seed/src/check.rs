@@ -8888,6 +8888,11 @@ struct Checker {
     reaches_uncancellable_diverges: HashSet<String>,
     /// M1.2c: `#[decreases(expr, ...)]` attributes attached per `Module.name`.
     decreases_attrs: HashMap<String, (Vec<ast::Term>, ast::Span)>,
+    /// Measures the checker found for a mutual recursion cycle whose members
+    /// carry no `#[decreases(...)]` of their own and have no size-change
+    /// descent. Each was proved by `verify_decreases_attribute` exactly as a
+    /// written measure is; a peer call reads its callee's measure from here.
+    synth_decreases: HashMap<String, (Vec<ast::Term>, ast::Span)>,
     /// M1.2c: modules carrying `#![profile "jpl"]`.
     #[allow(dead_code)]
     profile_jpl_modules: HashSet<String>,
@@ -9732,6 +9737,7 @@ impl Checker {
             diverges_has_cancel: HashSet::new(),
             reaches_uncancellable_diverges: HashSet::new(),
             decreases_attrs: HashMap::new(),
+            synth_decreases: HashMap::new(),
             profile_jpl_modules: HashSet::new(),
             branch_has_cancel_checkpoint: false,
             in_blocking_discharge: false,
