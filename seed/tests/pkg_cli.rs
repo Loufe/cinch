@@ -248,7 +248,7 @@ fn a_consumer_without_the_meta_plugin_grant_is_refused() {
 
 #[test]
 fn a_handler_its_module_does_not_export_is_refused() {
-    let math = MATH.replace("export Operands, add", "export Operands");
+    let math = MATH.replace("export Operands (..), add", "export Operands (..)");
     let err = consumer_error("private", &format!("{CONSUMER_MANIFEST}{GRANT}"), &math, DB);
     assert!(
         err.contains("'commands/math/add") && err.contains("not exported from `commands/math`"),
