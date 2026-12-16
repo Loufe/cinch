@@ -24248,10 +24248,17 @@ impl Checker {
                 quals: Vec::new(),
                 name: ast::Name::new("dispose", sspan),
             });
-            let param = ast::Term::Var(ast::VarPath {
-                quals: Vec::new(),
-                name: pname.clone(),
-            });
+            let param = ast::Term::Ann(
+                Box::new(ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: pname.clone(),
+                })),
+                Box::new(ast::Type::Elaborated(
+                    Box::new(Scheme::mono(payload.clone())),
+                    sspan,
+                )),
+                sspan,
+            );
             let lambda = ast::Term::Lam(
                 vec![ast::Pat::Var(pname, sspan)],
                 Box::new(ast::Term::App(Box::new(dispose), vec![param], sspan)),

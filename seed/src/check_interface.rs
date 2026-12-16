@@ -609,10 +609,67 @@ impl Checker {
         if class.param_kinds.iter()
             .any(|k| !matches!(k, ParamKind::Type | ParamKind::Con(_) | ParamKind::Row)) { return None }
         references.insert((class.module.clone(), class.name.clone()));
-        let args = arguments.iter().map(|ty| self.resolved_source_type(ty, scheme, vars, references, false))
-            .collect::<Option<Vec<_>>>()?;
+        let args = arguments.iter().enumerate().map(|(index, ty)| {
+            if matches!(class.param_kinds.get(index), Some(ParamKind::Row)) {
+                self.resolved_source_row_argument(ty, scheme, vars, references)
+            } else {
+                self.resolved_source_type(ty, scheme, vars, references, false)
+            }
+        }).collect::<Option<Vec<_>>>()?;
         let args = args.iter().map(|t| format!(" {t}")).collect::<String>();
         Some(format!("{}.{}{args}", class.module, class.name))
+    }
+
+    fn resolved_source_row_argument(
+        &self,
+        source: &ast::Type,
+        scheme: &Scheme,
+        vars: &[String],
+        references: &mut std::collections::BTreeSet<(String, String)>,
+    ) -> Option<String> {
+        match source {
+            ast::Type::Var(name, _) if vars.contains(&name.text) && scheme.row_params.contains(&name.text) => {
+                Some(name.text.clone())
+            }
+            ast::Type::List(items, _) => {
+                let labels = items.iter()
+                    .map(|item| self.resolved_source_effect_label(item, scheme, vars, references))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("[{}]", labels.join(", ")))
+            }
+            other => self.resolved_source_type(other, scheme, vars, references, false),
+        }
+    }
+
+    fn resolved_source_effect_label(
+        &self,
+        source: &ast::Type,
+        scheme: &Scheme,
+        vars: &[String],
+        references: &mut std::collections::BTreeSet<(String, String)>,
+    ) -> Option<String> {
+        let mut head = source;
+        let mut args = Vec::new();
+        while let ast::Type::App(f, arg, _) = head {
+            args.push(arg.as_ref());
+            head = f.as_ref();
+        }
+        args.reverse();
+        let ast::Type::Con(path, _) = head else {
+            return self.resolved_source_type(source, scheme, vars, references, false);
+        };
+        let head_text = self.effect_head(path, false).ok()?;
+        let eff = self.effects.get(&head_text)?;
+        references.insert((eff.module.clone(), eff.name.clone()));
+        let name = format!("{}.{}", eff.module, eff.name);
+        if args.is_empty() {
+            Some(name)
+        } else {
+            let rendered = args.iter()
+                .map(|arg| self.resolved_source_type(arg, scheme, vars, references, false))
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("{} {}", name, rendered.join(" ")))
+        }
     }
 
     fn resolved_binders(&self, binders: &[ast::TypeBinder], scheme: &Scheme, vars: &mut Vec<String>) -> Option<Vec<String>> {

@@ -60,10 +60,10 @@ import data/path (path-from-string)
 run: Bool -> Int
 run fail = handle
     (handle
-      (with-file! (file-open! (path-from-string "/tmp/mock"))
-        (\h -> do
-          file-write-bytes! h (bytes-new (0: Nat))
-          if fail then throw NotFound else pure (7: Int)))
+      (do
+        using h <- file-open! (path-from-string "/tmp/mock")
+        file-write-bytes! h (bytes-new (0: Nat))
+        if fail then throw NotFound else pure (7: Int))
       with (handler FileEffect
         return x -> x
         file-open! _ resume k -> k (MkFileHandle (1: I64))
@@ -91,10 +91,10 @@ import data/bytes
 run: Bool -> Int
 run fail = handle
     (handle
-      (with-fs-file! (fs-open-file! (path-from-string "/tmp/mock"))
-        (\h -> do
-          fs-write-file! h (bytes-new (0: Nat))
-          if fail then throw NotFound else pure (7: Int)))
+      (do
+        using h <- fs-open-file! (path-from-string "/tmp/mock")
+        fs-write-file! h (bytes-new (0: Nat))
+        if fail then throw NotFound else pure (7: Int))
       with (handler FsEffect
         return x -> x
         fs-open-file! _ resume k -> k (MkFsFile (1: I64))

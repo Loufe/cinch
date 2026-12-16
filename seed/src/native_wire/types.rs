@@ -60,7 +60,10 @@ impl Encoder<'_> {
             Type::Con(path, _) => {
                 let (kind, tag) = match self.global(RefKind::Type, path) {
                     Ok(_) => (RefKind::Type, "T"),
-                    Err(_) => (RefKind::Value, "V"),
+                    Err(_) => match self.global(RefKind::Value, path) {
+                        Ok(_) => (RefKind::Value, "V"),
+                        Err(_) => (RefKind::Effect, "E"),
+                    },
                 };
                 node("TCon", [tag.into(), self.reference(kind, path)?])
             }
@@ -200,7 +203,7 @@ pub(super) fn type_syntax(value: &J) -> R<()> {
     match parts(value)? {
         ("TVar", [name]) => { local(text(name)?)?; }
         ("TCon", [kind, reference]) => {
-            if !matches!(text(kind)?, "T" | "V") { return Err(err("invalid reference kind")); }
+            if !matches!(text(kind)?, "T" | "V" | "E") { return Err(err("invalid reference kind")); }
             reference_syntax(reference)?;
         }
         ("TUnit", []) => {}
@@ -330,7 +333,12 @@ impl<'a> Decoder<'a> {
         Ok(match parts(value)? {
             ("TVar", [name]) => Type::Var(self.name(name)?, span),
             ("TCon", [kind, reference]) => {
-                let kind = if text(kind)? == "T" { RefKind::Type } else { RefKind::Value };
+                let kind = match text(kind)? {
+                    "T" => RefKind::Type,
+                    "V" => RefKind::Value,
+                    "E" => RefKind::Effect,
+                    _ => return Err(err("invalid reference kind")),
+                };
                 Type::Con(self.reference(kind, reference)?, span)
             }
             ("TUnit", []) => Type::Unit(span),
