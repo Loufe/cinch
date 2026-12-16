@@ -14704,7 +14704,7 @@ impl CoreEmitter<'_, '_> {
                     emit_val_memcpy(self.b, dst, &src, size, 1);
                     return Ok(());
                 }
-                err(format!("internal error: Val local {} has no val slot", x.0))
+                err(format!("internal error: Val local {} has no val slot in {}", x.0, self.unit))
             }
             Core::Proj(d, idx) => {
                 let dv = self.emit_expr(d)?;

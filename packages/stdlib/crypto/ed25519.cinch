@@ -60,7 +60,7 @@ ed25519-private-key seed =
       digest = sha512-sum seed
       secret = clamp (slice digest 0 32)
     in
-    Ok (PrivateKey (slice seed 0 32) secret (slice digest 32 64) (encode (scalar-mult secret base-point)))
+    Ok (PrivateKey (slice seed 0 32) secret (slice digest 32 64) (encode (scalar-mult secret (base-point ()))))
   else Err (InvalidEd25519SeedSize (bytes-len seed))
 
 -- | The seed, in fresh storage.
@@ -78,7 +78,7 @@ ed25519-sign key message = case key of
   PrivateKey seed secret prefix public ->
     let
       r = reduce-wide (sha512-sum (bytes-concat [prefix, message]))
-      encoded-r = encode (scalar-mult (scalar-bytes r) base-point)
+      encoded-r = encode (scalar-mult (scalar-bytes r) (base-point ()))
       k = reduce-wide (sha512-sum (bytes-concat [encoded-r, public, message]))
       s = sc-add (sc-mul k (reduce-wide (widen secret))) r
     in
@@ -97,7 +97,7 @@ ed25519-verify public message sig =
       else
         let
           k = reduce-wide (sha512-sum (bytes-concat [slice sig 0 32, public, message]))
-          check = point-add (scalar-mult s-bytes base-point) (scalar-mult (scalar-bytes k) (point-neg point))
+          check = point-add (scalar-mult s-bytes (base-point ())) (scalar-mult (scalar-bytes k) (point-neg point))
         in
         bytes-compare (encode check) (slice sig 0 32) == (0: I64)
 
@@ -134,26 +134,26 @@ data Point
   | Point: Fe -> Fe -> Fe -> Fe -> Point
 
 -- | The curve constant d = -121665/121666.
-curve-d: Fe
-curve-d = Fe 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575
+curve-d: Unit -> Fe
+curve-d _ = Fe 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575
 
 -- | 2d, used by the addition formula.
-curve-d2: Fe
-curve-d2 = Fe 1859910466990425 932731440258426 1072319116312658 1815898335770999 633789495995903
+curve-d2: Unit -> Fe
+curve-d2 _ = Fe 1859910466990425 932731440258426 1072319116312658 1815898335770999 633789495995903
 
 -- | A square root of -1 modulo p.
-sqrt-minus-one: Fe
-sqrt-minus-one = Fe 1718705420411056 234908883556509 2233514472574048 2117202627021982 765476049583133
+sqrt-minus-one: Unit -> Fe
+sqrt-minus-one _ = Fe 1718705420411056 234908883556509 2233514472574048 2117202627021982 765476049583133
 
 -- | The base point B with y = 4/5 and even x.
-base-point: Point
-base-point = Point (Fe 1738742601995546 1146398526822698 2070867633025821 562264141797630 587772402128613)
-  (Fe 1801439850948184 1351079888211148 450359962737049 900719925474099 1801439850948198) fe-one
+base-point: Unit -> Point
+base-point _ = Point (Fe 1738742601995546 1146398526822698 2070867633025821 562264141797630 587772402128613)
+  (Fe 1801439850948184 1351079888211148 450359962737049 900719925474099 1801439850948198) (fe-one ())
   (Fe 1841354044333475 16398895984059 755974180946558 900171276175154 1821297809914039)
 
 -- | The neutral element (0, 1).
 identity: Point
-identity = Point fe-zero fe-one fe-one fe-zero
+identity = Point (fe-zero ()) (fe-one ()) (fe-one ()) (fe-zero ())
 
 -- | Complete addition for a = -1 twisted Edwards curves in extended coordinates.
 point-add: Point -> Point -> Point
@@ -163,7 +163,7 @@ point-add p q = case p of
       let
         a = fe-mul (fe-sub y1 x1) (fe-sub y2 x2)
         b = fe-mul (fe-add y1 x1) (fe-add y2 x2)
-        c = fe-mul (fe-mul t1 curve-d2) t2
+        c = fe-mul (fe-mul t1 (curve-d2 ())) t2
         d = fe-mul (fe-add z1 z1) z2
         e = fe-sub b a
         f = fe-sub d c
@@ -224,26 +224,27 @@ encode p = case p of
 
 -- | Decode a point: recover x from y with x^2 = (y^2 - 1) / (d y^2 + 1), choosing the encoded sign.
 -- Non-canonical y encodings of valid points are accepted; non-points are rejected.
-decode: (seq: OptionSequencing) => Bytes -> Option Point
-decode input = do
+decode: Bytes -> Option Point
+decode input =
   let
     y = fe-from-bytes input 0
-    u = fe-sub (fe-square y) fe-one
-    v = fe-add (fe-mul curve-d (fe-square y)) fe-one
+    u = fe-sub (fe-square y) (fe-one ())
+    v = fe-add (fe-mul (curve-d ()) (fe-square y)) (fe-one ())
     v3 = fe-mul (fe-square v) v
     x = fe-mul (fe-mul u v3) (fe-pow22523 (fe-mul u (fe-mul (fe-square v3) v)))
-  found <- square-root (fe-mul v (fe-square x)) u x
-  let
-    want = u8-to-u64 (byte-at input 31) >> (7: U32)
-    signed = fe-select (fe-is-negative found ^ want) found (fe-neg found)
-  Some (Point signed y fe-one (fe-mul signed y))
-
--- | Given the candidate x and v x^2, the square root of u / v: x itself, x times the square root of -1, or none.
-square-root: Fe -> Fe -> Fe -> Option Fe
-square-root check u x =
-  if fe-equal check u == (1: U64) then Some x
-  else if fe-equal check (fe-neg u) == (1: U64) then Some (fe-mul x sqrt-minus-one)
-  else None
+    -- The square root of u / v is x itself, x times the square root of -1, or absent.
+    check = fe-mul v (fe-square x)
+    direct = fe-equal check u == (1: U64)
+    twisted = fe-equal check (fe-neg u) == (1: U64)
+  in
+  if not (direct || twisted) then None
+  else
+    let
+      found = if direct then x else fe-mul x (sqrt-minus-one ())
+      want = u8-to-u64 (byte-at input 31) >> (7: U32)
+      signed = fe-select (fe-is-negative found ^ want) found (fe-neg found)
+    in
+    Some (Point signed y (fe-one ()) (fe-mul signed y))
 
 -- | A scalar modulo L as four little-endian 64-bit limbs.
 data Scalar

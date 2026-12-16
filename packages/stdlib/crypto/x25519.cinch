@@ -48,7 +48,7 @@ data X25519PrivateKey
 x25519-private-key: Bytes -> Result X25519Error X25519PrivateKey
 x25519-private-key secret =
   if bytes-len secret == 32 then
-    let copy = clone secret in Ok (PrivateKey copy (ladder (clamp copy) (base-point)))
+    let copy = clone secret in Ok (PrivateKey copy (ladder (clamp copy) ((base-point ()))))
   else Err (InvalidX25519KeySize (bytes-len secret))
 
 -- | The private key's secret bytes, in fresh storage.
@@ -74,11 +74,11 @@ x25519 scalar point =
 
 -- | X25519(scalar, 9): the public key for a private scalar.
 x25519-base: Bytes -> Result X25519Error Bytes
-x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder (clamp scalar) base-point) else Err (InvalidX25519KeySize (bytes-len scalar))
+x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder (clamp scalar) (base-point ())) else Err (InvalidX25519KeySize (bytes-len scalar))
 
 -- | The base point's u-coordinate, 9.
-base-point: Fe
-base-point = fe-from-u64 9
+base-point: Unit -> Fe
+base-point _ = fe-from-u64 9
 
 -- | Copy bytes into fresh storage.
 clone: Bytes -> Bytes
@@ -115,16 +115,22 @@ or-words: Bytes -> Nat -> U64 -> U64
 or-words input i acc = if i + 8 <= bytes-len input then or-words input (i + 8) (acc | bytes-read-le64 input (nat-to-i64 i)) else acc
 
 -- | The ladder state: x1, x2, z2, x3, z3 and the pending swap bit.
-data Ladder
-  -- | Private fields in the order listed above.
-  | Ladder: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> Ladder
+-- A value record, like the field elements in it: a ladder step allocates nothing.
+#[repr(C, value)]
+data Ladder = {
+  ladder-x1: Fe,
+  ladder-x2: Fe,
+  ladder-z2: Fe,
+  ladder-x3: Fe,
+  ladder-z3: Fe,
+  ladder-swap: U64,
+
+}
 
 -- | Multiply the point with u-coordinate u by the clamped scalar and encode the affine result.
 ladder: Bytes -> Fe -> Bytes
-ladder scalar u = case steps scalar 254 (Ladder u fe-one fe-zero u fe-one 0) of
-  Ladder x1 x2 z2 x3 z3 swap -> case fe-swap swap x2 x3 of
-    (a2, a3) -> case fe-swap swap z2 z3 of
-      (b2, b3) -> fe-to-bytes (fe-mul a2 (fe-invert b2))
+ladder scalar u = case steps scalar 254 (Ladder u (fe-one ()) (fe-zero ()) u (fe-one ()) 0) of
+  Ladder x1 x2 z2 x3 z3 swap -> fe-to-bytes (fe-mul (fe-select swap x2 x3) (fe-invert (fe-select swap z2 z3)))
 
 -- | One ladder step per scalar bit from 254 down to 0, with deferred conditional swaps.
 steps: Bytes -> Nat -> Ladder -> Ladder
@@ -138,9 +144,8 @@ steps scalar t state = case state of
 
 -- | Apply the pending conditional swap, then one ladder step.
 swapped-step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> U64 -> Ladder
-swapped-step x1 x2 z2 x3 z3 pending k = case fe-swap pending x2 x3 of
-  (sx2, sx3) -> case fe-swap pending z2 z3 of
-    (sz2, sz3) -> step x1 sx2 sz2 sx3 sz3 k
+swapped-step x1 x2 z2 x3 z3 pending k =
+  step x1 (fe-select pending x2 x3) (fe-select pending z2 z3) (fe-select pending x3 x2) (fe-select pending z3 z2) k
 
 -- | The differential addition and doubling of RFC 7748, section 5.
 step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> Ladder
