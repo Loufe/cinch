@@ -29,7 +29,10 @@ impl Label {
             l.ty_arg.as_deref().map(Type::boxed).transpose()?))
     }
     fn decode(self) -> EffLabel {
-        EffLabel { head: self.0.into(), arg: self.1.map(Into::into), ty_arg: self.2.map(Type::unbox) }
+        // An interface written before `IO` lost its region still says `IO r`.
+        let mut label = EffLabel::written(self.0, self.1.map(Into::into));
+        label.ty_arg = self.2.map(Type::unbox);
+        label
     }
 }
 

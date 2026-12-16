@@ -1301,7 +1301,7 @@ impl Checker {
                     ),
                     Mult::Many,
                     EffRow {
-                        labels: vec![arg("IO", "r")],
+                        labels: vec![EffLabel::plain("IO")],
                         tail: RowTail::Rigid("e".to_string().into()),
                     },
                     a.clone(),
@@ -1402,13 +1402,13 @@ impl Checker {
                 val_params: Vec::new(),
                 prop_params: Vec::new(),
                 row_params: Vec::new(),
-                region_params: vec!["r".to_string().into()],
+                region_params: Vec::new(),
                 quantifiers: Vec::new(),
                 ctx: Vec::new(),
                 ty: Ty::fun_mult(
                     bytes.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r")]),
+                    closed(vec![EffLabel::plain("IO")]),
                     unit.clone(),
                 ),
             },
@@ -1426,13 +1426,13 @@ impl Checker {
                 val_params: Vec::new(),
                 prop_params: Vec::new(),
                 row_params: Vec::new(),
-                region_params: vec!["r".to_string().into()],
+                region_params: Vec::new(),
                 quantifiers: Vec::new(),
                 ctx: Vec::new(),
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r")]),
+                    closed(vec![EffLabel::plain("IO")]),
                     Ty::Adt(crate::known::OPTION.into(), vec![bytes.clone()]),
                 ),
             },
@@ -1456,7 +1456,7 @@ impl Checker {
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r"), arg("Cancel", "r")]),
+                    closed(vec![EffLabel::plain("IO"), arg("Cancel", "r")]),
                     unit.clone(),
                 ),
             },
@@ -1506,7 +1506,7 @@ impl Checker {
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r"), arg("Cancel", "r")]),
+                    closed(vec![EffLabel::plain("IO"), arg("Cancel", "r")]),
                     bool_ty.clone(),
                 ),
             },
@@ -1682,7 +1682,7 @@ impl Checker {
                     ClassApp { class: "Concurrent".into(), args: vec![Ty::Row(open("e"))] },
                 )],
                 ty: Ty::fun_mult(
-                    Ty::Thunk { eff: closed(vec![arg("IO", "r")]), inner: Box::new(unit) },
+                    Ty::Thunk { eff: closed(vec![EffLabel::plain("IO")]), inner: Box::new(unit) },
                     Mult::Many,
                     EffRow::pure(),
                     Ty::fun_mult(
@@ -19704,9 +19704,7 @@ impl Checker {
         };
         let widen_host_row = |row: &EffRow, root_r: &str| -> EffRow {
             let has_root_io = matches!(row.tail, RowTail::Closed)
-                && row.labels.iter().any(|l| {
-                    l.head.as_str() == "IO" && l.arg.as_deref() == Some(root_r)
-                });
+                && row.labels.iter().any(|l| l.head.as_str() == "IO" && l.arg.is_none());
             if !has_root_io {
                 return row.clone();
             }
@@ -62699,22 +62697,22 @@ main = run-it
 
         // Verify Draft 0.3 Ty::Display and render_effect_row formatting (`..e` and `-> [E]`).
         let row_open = EffRow {
-            labels: vec![EffLabel::with_arg("IO", "r")],
+            labels: vec![EffLabel::with_arg("Fs", "r")],
             tail: RowTail::Rigid("e".into()),
         };
         let fn_ty = Ty::fun_mult(Ty::Int, Mult::Many, row_open.clone(), Ty::Int);
         let rendered_fn = fn_ty.to_string();
-        assert!(rendered_fn.contains("-> [IO r, ..e]"), "{rendered_fn}");
+        assert!(rendered_fn.contains("-> [Fs r, ..e]"), "{rendered_fn}");
         assert!(!rendered_fn.contains("->{"), "{rendered_fn}");
 
         let thunk_ty = Ty::Thunk { eff: row_open.clone(), inner: Box::new(Ty::Int) };
         let rendered_thunk = thunk_ty.to_string();
-        assert!(rendered_thunk.contains("[IO r, ..e] Int"), "{rendered_thunk}");
+        assert!(rendered_thunk.contains("[Fs r, ..e] Int"), "{rendered_thunk}");
         assert!(!rendered_thunk.contains("Thunk"), "{rendered_thunk}");
 
         let ast_row = ast::EffectRow {
             labels: vec![(
-                ast::ConPath { segments: vec![ast::Name::new("IO", ast::Span::new(1, 1))] },
+                ast::ConPath { segments: vec![ast::Name::new("Fs", ast::Span::new(1, 1))] },
                 vec![ast::Name::new("r", ast::Span::new(1, 1))],
             )],
             label_tys: vec![None],
@@ -62722,7 +62720,7 @@ main = run-it
             span: ast::Span::new(1, 1),
         };
         let rendered_analysis = crate::analysis::render_effect_row(&ast_row);
-        assert_eq!(rendered_analysis, "IO r, ..e");
+        assert_eq!(rendered_analysis, "Fs r, ..e");
     }
 
     #[test]
