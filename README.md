@@ -1,6 +1,19 @@
-# Cinch
+<div align="center">
+  <img src="website/public/brand/cinch-wordmark-instrument-v2.webp" alt="Cinch" width="540">
+</div>
 
-Cinch is a strict functional systems language with dependent and refinement types, row-typed effects, linear ownership, and precise reference counting. It compiles through LLVM and WebAssembly to native binaries without a garbage collector.
+<p align="center">
+  <strong>Strict functional systems language with dependent and refinement types, row-typed effects, linear ownership, and precise reference counting.</strong><br>
+  Compiles through LLVM and WebAssembly to native binaries without a garbage collector.
+</p>
+
+<p align="center">
+  <a href="https://cinch.systems">Website</a> &middot;
+  <a href="https://cinch.systems/documentation/">Documentation</a> &middot;
+  <a href="learn/00-tutorial.md">Tutorial</a> &middot;
+  <a href="reference/00-guide.md">User guide</a> &middot;
+  <a href="https://cinch.systems/downloads/">Downloads</a>
+</p>
 
 This repository contains the language, the Rust bootstrap compiler (`seed/`), the self-hosted Cinch compiler (`compiler/`), the runtime and standard library, first-party packages, tooling, and the source for [cinch.systems](https://cinch.systems).
 
@@ -26,7 +39,8 @@ ratio n d = case non-zero-nat d of
 - **Native code and wider targets.** LLVM generates native binaries for Linux and macOS and compiles to WebAssembly; `foreign import` and `cinch cxx` connect C and C++; structured concurrency, STM, automatic differentiation, and data-parallel GPU backends are built in.
 - **A compiler that builds itself.** `compiler/` is written in Cinch and bootstraps through four stages to a verified Stage 2/Stage 3 fixed point, starting from the Rust compiler in `seed/`.
 
-Cinch is under active development. The [support matrix](reference/16-support-and-roadmap.md) records the current implementation boundary.
+> [!NOTE]
+> Cinch is under active development. The [support matrix](reference/16-support-and-roadmap.md) records the current implementation boundary.
 
 ## Get started
 
@@ -86,6 +100,16 @@ See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI, t
 | `registry/`, `benchmarks/`, `tests/` | Package registry prototype, benchmarks, and cross-cutting tests |
 
 ## Building and testing
+
+The self-hosted compiler is built by a four-stage ladder: the Rust seed compiles the Stage 1 Cinch compiler, then Stage 1 compiles Stage 2 and Stage 2 compiles Stage 3. Stage 2 and Stage 3 must produce byte-identical output.
+
+```mermaid
+flowchart LR
+    seed["Rust seed (seed/)"] --> stage1["Stage 1"]
+    sources["Cinch compiler sources (compiler/)"] --> stage1
+    stage1 --> stage2["Stage 2"]
+    stage2 -->|"byte-identical check"| stage3["Stage 3 (fixed point)"]
+```
 
 ```sh
 # Rust compiler and runtime tests
