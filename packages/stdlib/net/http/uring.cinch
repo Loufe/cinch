@@ -18,20 +18,33 @@
 --   * one `io_uring_enter` per loop turn, which submits everything queued and
 --     waits for the next completions.
 --
--- A route's response is rendered once per second (when the `Date:` header
+-- A route's response head is rendered once per second (when the `Date:` header
 -- changes) into an image, and a keep-alive request to that route is answered by
 -- copying the image. Requests that close the connection, miss the router or
--- fail to parse take the serializers directly.
+-- fail to parse take the serializers directly. A body too large for the image
+-- is streamed from the memory it was loaded into.
 --
--- Nothing on the request path allocates. All state lives in one slab mapped
--- when the worker is made.
+-- With a `UringTls` the worker terminates TLS 1.3 itself. The handshake is
+-- `Net.Tls.Fast`'s server state machine fed from the receive buffers; once it
+-- completes, records are opened in place in the buffer the kernel filled and
+-- each batch of responses is sealed in place in the transmit buffer as one
+-- record of at most 16,384 bytes.
+--
+-- Nothing on the request path allocates. Connection state lives in one slab
+-- mapped when the worker is made; only a handshake in progress is a heap value.
 
+import crypto/tls
+import data/array
 import data/bool
+import data/bytes
 import data/core
+import data/list
 import data/machine
 import data/option
 import data/result
 import data/string
+import effect/concurrent/mvar
+import effect/random
 import engine/mem/dma-pool
 import engine/reactor/linux
 import engine/timer
@@ -40,10 +53,12 @@ import net/http/router
 import net/http/types
 import net/http/v1/conn
 import net/http/v1/parser
+import net/tls/fast
 import prim/atomic
 import prim/sys/io/linux
 
-export UringWorker (..), uring-worker-new, uring-worker-route, uring-worker-run
+export UringWorker (..), uring-worker-new, uring-worker-route, uring-worker-asset, uring-worker-run
+export UringTls, uring-tls-new, uring-worker-run-tls
 export uring-worker-requests, uring-worker-connections
 export uring-max-connections, uring-max-routes
 
@@ -54,7 +69,7 @@ export uring-max-connections, uring-max-routes
 -- | Connections one worker tracks. Descriptors at or above this are refused.
 #[no-alloc]
 uring-max-connections: U32
-uring-max-connections = 16384
+uring-max-connections = 8192
 
 -- | Route handler identifiers run from 1 to `uring-max-routes - 1`.
 #[no-alloc]
@@ -63,7 +78,21 @@ uring-max-routes = 64
 
 #[no-alloc]
 tx-cap: U32
-tx-cap = 32768
+tx-cap = 65536
+
+-- Ciphertext kept across receives: one whole record plus one receive buffer.
+#[no-alloc]
+cipher-cap: U32
+cipher-cap = 49152
+
+#[no-alloc]
+record-max: U32
+record-max = 16384
+
+-- `rec-start` when no record is open.
+#[no-alloc]
+no-record: U32
+no-record = 4294967295
 
 #[no-alloc]
 carry-cap: U32
@@ -93,17 +122,21 @@ cqe-batch = 1024
 
 -- Slab layout.
 --   0        header: +0 last unix second, +8 requests, +16 connections, +24 string pool used
---   4096     route table, 64 x 32 B:
---              +0 status U32, +4 type-off, +8 type-len, +12 body-off, +16 body-len, +20 image-len
+--   4096     route table, 64 x 64 B:
+--              +0 status U32, +4 type-off, +8 type-len, +12 extra-off, +16 extra-len, +20 image-len,
+--              +24 body-len, +28 image holds the body, +32 body address
 --   8192     string pool (content types and bodies), 56 KiB
 --   65536    response images, 64 x 2048 B
 --   196608   completion batch, 1024 x 16 B
 --   212992   header-pair scratch
 --   217088   request view (+0) and route parameter scratch (+256)
---   221184   connection table, 16384 x 128 B:
+--   221184   connection table, 8192 x 256 B:
 --              +0 `H1Conn` (64 B), +64 state, +68 tx-end, +72 tx-sent, +76 send in flight,
---              +80 carry-len, +84 stalled, +88 generation
---   2318336  per-connection buffers, 16384 x (32768 transmit + 16384 carry)
+--              +80 carry-len, +84 stalled, +88 generation, +92 TLS state, +96 open record start,
+--              +100 cipher carry-len, +104 body address, +112 body bytes left, +116 handshake begun,
+--              +120 `TlsFastConn` (tx base, rx base, suite word, slab size)
+--   2318336  per-connection buffers, 8192 x 131072:
+--              +0 transmit (65536), +65536 request carry (16384), +81920 ciphertext carry (49152)
 #[no-alloc]
 off-routes: I64
 off-routes = 4096
@@ -142,7 +175,7 @@ off-bufs = 2318336
 
 #[no-alloc]
 slab-bytes: U64
-slab-bytes = 807624704
+slab-bytes = 1076060160
 
 #[no-alloc]
 st-free: U32
@@ -155,6 +188,18 @@ st-open = 1
 #[no-alloc]
 st-closing: U32
 st-closing = 2
+
+#[no-alloc]
+tls-none: U32
+tls-none = 0
+
+#[no-alloc]
+tls-handshaking: U32
+tls-handshaking = 1
+
+#[no-alloc]
+tls-established: U32
+tls-established = 2
 
 #[no-alloc]
 op-accept: U64
@@ -202,22 +247,27 @@ at base off = wrapping-add-i64 base off
 #[inline(always)]
 #[no-alloc]
 conn-slot: I64 -> U32 -> I64
-conn-slot slab fd = at slab (wrapping-add-i64 off-conns (wrapping-shl-i64 (u32-to-i64 fd) 7))
+conn-slot slab fd = at slab (wrapping-add-i64 off-conns (wrapping-shl-i64 (u32-to-i64 fd) 8))
 
 #[inline(always)]
 #[no-alloc]
 conn-tx: I64 -> U32 -> I64
-conn-tx slab fd = at slab (wrapping-add-i64 off-bufs (wrapping-mul-i64 (u32-to-i64 fd) 49152))
+conn-tx slab fd = at slab (wrapping-add-i64 off-bufs (wrapping-shl-i64 (u32-to-i64 fd) 17))
 
 #[inline(always)]
 #[no-alloc]
 conn-carry: I64 -> U32 -> I64
-conn-carry slab fd = at (conn-tx slab fd) 32768
+conn-carry slab fd = at (conn-tx slab fd) 65536
+
+#[inline(always)]
+#[no-alloc]
+conn-cipher: I64 -> U32 -> I64
+conn-cipher slab fd = at (conn-tx slab fd) 81920
 
 #[inline(always)]
 #[no-alloc]
 route-slot: I64 -> U32 -> I64
-route-slot slab id = at slab (wrapping-add-i64 off-routes (wrapping-shl-i64 (u32-to-i64 id) 5))
+route-slot slab id = at slab (wrapping-add-i64 off-routes (wrapping-shl-i64 (u32-to-i64 id) 6))
 
 #[inline(always)]
 #[no-alloc]
@@ -292,47 +342,60 @@ write-content-type base pos cap type-addr type-len =
     p1 <- h1-write-bytes-dma base (wrapping-add-u32 pos 14) cap type-addr type-len
     h1-write-crlf-dma base p1 cap
 
--- Serialize a whole response: status line, `Server`, `Date`, `Content-Type`,
--- `Content-Length`, `Connection: close` when the connection is closing, the
--- blank line and the body. Returns the new position, or `cap + 1` when it
--- does not fit.
+-- Serialize a response head: status line, `Server`, `Date`, `Content-Type`,
+-- `Content-Length`, the route's extra header lines, `Connection: close` when
+-- the connection is closing, and the blank line. Returns the new position, or
+-- `cap + 1` when it does not fit.
 #[no-alloc]
-write-response: UringWorker -> I64 -> U32 -> U32 -> U16 -> I64 -> U32 -> I64 -> U32 -> Bool -> [MVar] U32
-write-response w base pos cap status type-addr type-len body-addr body-len keep-alive = do
+write-head: UringWorker -> I64 -> U32 -> U32 -> U16 -> I64 -> U32 -> I64 -> U32 -> U32 -> Bool -> [MVar] U32
+write-head w base pos cap status type-addr type-len extra-addr extra-len body-len keep-alive = do
   p1 <- h1-write-status-line-dma base pos cap (status-of status)
   p2 <- if gt-u32 p1 cap then p1 else write-server-header base p1 cap
   p3 <- if gt-u32 p2 cap then p2 else h1-write-date-header-dma base p2 cap w.uw-clock
   p4 <- if gt-u32 p3 cap then p3 else write-content-type base p3 cap type-addr type-len
   p5 <- if gt-u32 p4 cap then p4 else h1-write-content-length-dma base p4 cap (u32-to-u64 body-len)
-  p6 <- if gt-u32 p5 cap || keep-alive then p5 else h1-write-connection-header-dma base p5 cap False
-  p7 <- if gt-u32 p6 cap then p6 else h1-write-crlf-dma base p6 cap
-  if gt-u32 p7 cap || eq-u32 body-len 0 then p7
-    else h1-write-bytes-dma base p7 cap body-addr body-len
+  p6 <- if gt-u32 p5 cap || eq-u32 extra-len 0 then p5 else h1-write-bytes-dma base p5 cap extra-addr extra-len
+  p7 <- if gt-u32 p6 cap || keep-alive then p6 else h1-write-connection-header-dma base p6 cap False
+  if gt-u32 p7 cap then p7 else h1-write-crlf-dma base p7 cap
 
--- Serialize route `id`'s response at `[base + pos, base + cap)`.
+-- Serialize route `id`'s response head at `[base + pos, base + cap)`.
 #[no-alloc]
-write-route: UringWorker -> U32 -> I64 -> U32 -> U32 -> Bool -> [MVar] U32
-write-route w id base pos cap keep-alive = do
-  let rs = route-slot w.uw-slab id
+write-route-head: UringWorker -> U32 -> I64 -> U32 -> U32 -> Bool -> [MVar] U32
+write-route-head w id base pos cap keep-alive = do
+  let
+    rs = route-slot w.uw-slab id
+    strings = at w.uw-slab off-strings
   status <- raw-load-u32 rs
   type-off <- raw-load-u32 (at rs 4)
   type-len <- raw-load-u32 (at rs 8)
-  body-off <- raw-load-u32 (at rs 12)
-  body-len <- raw-load-u32 (at rs 16)
-  let strings = at w.uw-slab off-strings
-  write-response w base pos cap (wrapping-u32-to-u16 status)
-    (at strings (u32-to-i64 type-off)) type-len (at strings (u32-to-i64 body-off)) body-len keep-alive
+  extra-off <- raw-load-u32 (at rs 12)
+  extra-len <- raw-load-u32 (at rs 16)
+  body-len <- raw-load-u32 (at rs 24)
+  write-head w base pos cap (wrapping-u32-to-u16 status)
+    (at strings (u32-to-i64 type-off)) type-len (at strings (u32-to-i64 extra-off)) extra-len body-len keep-alive
 
--- Render route `id`'s keep-alive response image for the current second.
+-- Render route `id`'s keep-alive image for the current second: the head, and
+-- the body too when both fit.
 #[no-alloc]
 render-image: UringWorker -> U32 -> [MVar] Unit
 render-image w id = do
-  let rs = route-slot w.uw-slab id
+  let
+    rs = route-slot w.uw-slab id
+    image = route-image w.uw-slab id
   status <- raw-load-u32 rs
   if eq-u32 status 0 then ()
     else do
-      n <- write-route w id (route-image w.uw-slab id) 0 image-cap True
-      raw-store-u32 (at rs 20) (if gt-u32 n image-cap then 0 else n)
+      n <- write-route-head w id image 0 image-cap True
+      body-len <- raw-load-u32 (at rs 24)
+      body-addr <- raw-load-i64 (at rs 32)
+      if gt-u32 n image-cap then raw-store-u32 (at rs 20) 0
+        else if gt-u32 body-len (wrapping-sub-u32 image-cap n) then do
+          raw-store-u32 (at rs 20) n
+          raw-store-u32 (at rs 28) 0
+        else do
+          total <- h1-write-bytes-dma image n image-cap body-addr body-len
+          raw-store-u32 (at rs 20) total
+          raw-store-u32 (at rs 28) 1
 
 #[no-alloc]
 #[diverges]
@@ -343,49 +406,177 @@ render-images w id =
     render-image w id
     render-images w (wrapping-add-u32 id 1)
 
+bind-route: UringWorker -> U32 -> U16 -> String -> String -> I64 -> U32 -> [MVar] Bool
+bind-route w id status content-type extra body-addr body-len = do
+  ct <- intern w.uw-slab content-type
+  ex <- intern w.uw-slab extra
+  case (ct, ex) of
+    (Some (type-off, type-len), Some (extra-off, extra-len)) -> do
+      let rs = route-slot w.uw-slab id
+      raw-store-u32 rs (u16-to-u32 status)
+      raw-store-u32 (at rs 4) type-off
+      raw-store-u32 (at rs 8) type-len
+      raw-store-u32 (at rs 12) extra-off
+      raw-store-u32 (at rs 16) extra-len
+      raw-store-u32 (at rs 24) body-len
+      raw-store-i64 (at rs 32) body-addr
+      render-image w id
+      True
+    _ -> False
+
 -- | Bind route handler `id` (`1 .. uring-max-routes - 1`, the identifier the
--- router returns) to a fixed response. False when `id` is out of range, when the
--- content type and body together exceed 3,584 bytes, or when the worker's
--- string pool is full.
+-- router returns) to a fixed response held in the worker's string pool. False
+-- when `id` is out of range or the pool is full.
 uring-worker-route: UringWorker -> U32 -> U16 -> String -> String -> [MVar] Bool
 uring-worker-route w id status content-type body =
   if eq-u32 id 0 || ge-u32 id uring-max-routes then False
-  else if string-byte-length content-type + string-byte-length body > 3584 then False
   else do
-    ct <- intern w.uw-slab content-type
     bd <- intern w.uw-slab body
-    case (ct, bd) of
-      (Some (type-off, type-len), Some (body-off, body-len)) -> do
-        let rs = route-slot w.uw-slab id
-        raw-store-u32 rs (u16-to-u32 status)
-        raw-store-u32 (at rs 4) type-off
-        raw-store-u32 (at rs 8) type-len
-        raw-store-u32 (at rs 12) body-off
-        raw-store-u32 (at rs 16) body-len
-        render-image w id
-        True
-      _ -> False
+    case bd of
+      None -> False
+      Some (body-off, body-len) ->
+        bind-route w id status content-type "" (at w.uw-slab (wrapping-add-i64 off-strings (u32-to-i64 body-off))) body-len
 
--- Append the response to one routed request. Returns the new transmit end.
-#[no-alloc]
-respond: UringWorker -> RouteMatch -> I64 -> U32 -> Bool -> [MVar] U32
-respond w rm tx end keep-alive =
-  if eq-u8 rm.match-kind route-matched && gt-u32 rm.match-handler-id 0 && lt-u32 rm.match-handler-id uring-max-routes then do
-    let rs = route-slot w.uw-slab rm.match-handler-id
-    image-len <- raw-load-u32 (at rs 20)
-    if keep-alive && gt-u32 image-len 0 then
-        h1-write-bytes-dma tx end tx-cap (route-image w.uw-slab rm.match-handler-id) image-len
+-- | Bind route handler `id` to a `200` response whose body is `body`, copied
+-- once into memory the worker owns. `extra` is zero or more complete header
+-- lines, each ending in CRLF (an `ETag`, a `Last-Modified`), sent with every
+-- response. False when `id` is out of range, the body is 4 GiB or more, or
+-- memory is short.
+uring-worker-asset: UringWorker -> U32 -> String -> String -> Bytes -> [IO, MVar] Bool
+uring-worker-asset w id content-type extra body =
+  if eq-u32 id 0 || ge-u32 id uring-max-routes || bytes-len body >= 4294967296 then False
+  else do
+    let len = wrapping-i64-to-u32 (bytes-len-i64 body)
+    mem <- engine-dma-alloc (if eq-u32 len 0 then 4096 else u32-to-u64 len) 4096
+    if eq-u64 mem 0 then False
       else do
-        status <- raw-load-u32 rs
-        if eq-u32 status 0 then write-response w tx end tx-cap 404 0 0 0 0 keep-alive
-          else write-route w rm.match-handler-id tx end tx-cap keep-alive
-  else if eq-u8 rm.match-kind route-method-not-allowed then
-    write-response w tx end tx-cap 405 0 0 0 0 keep-alive
-  else
-    write-response w tx end tx-cap 404 0 0 0 0 keep-alive
+        put-bytes body 0 (wrapping-u64-to-i64 mem)
+        bind-route w id 200 content-type extra (wrapping-u64-to-i64 mem) len
 
 -- =========================================================================
--- 3. Connections
+-- 3. Transmit buffer
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+load-tls-conn: I64 -> [MVar] TlsFastConn
+load-tls-conn slot = do
+  tx <- raw-load-u64 (at slot 120)
+  rx <- raw-load-u64 (at slot 128)
+  word <- raw-load-u32 (at slot 136)
+  size <- raw-load-u32 (at slot 140)
+  TlsFastConn tx rx (wrapping-u32-to-u8 word) (wrapping-u32-to-u8 (wrapping-shr-u32 word 8)) (wrapping-u32-to-u8 (wrapping-shr-u32 word 16)) 0 size
+
+#[no-alloc]
+store-tls-conn: I64 -> TlsFastConn -> [MVar] Unit
+store-tls-conn slot c = do
+  raw-store-u64 (at slot 120) c.conn-tx-base
+  raw-store-u64 (at slot 128) c.conn-rx-base
+  raw-store-u32 (at slot 136) (bit-or-u32 (u8-to-u32 c.conn-suite) (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 c.conn-hw-aes) 8) (wrapping-shl-u32 (u8-to-u32 c.conn-hw-clmul) 16)))
+  raw-store-u32 (at slot 140) c.conn-slab-size
+
+-- Seal the open record, if any.
+#[no-alloc]
+close-record: UringWorker -> U32 -> I64 -> [MVar] Unit
+close-record w fd slot = do
+  rec <- raw-load-u32 (at slot 96)
+  if eq-u32 rec no-record then ()
+    else do
+      end <- raw-load-u32 (at slot 68)
+      let plain = wrapping-sub-u32 (wrapping-sub-u32 end rec) 5
+      raw-store-u32 (at slot 96) no-record
+      if eq-u32 plain 0 then raw-store-u32 (at slot 68) rec
+        else do
+          conn <- load-tls-conn slot
+          total <- tls-fast-conn-seal-in-place conn (at (conn-tx w.uw-slab fd) (u32-to-i64 rec)) plain 23
+          raw-store-u32 (at slot 68) (wrapping-add-u32 rec total)
+
+-- Make room for `need` more response bytes. On a TLS connection that means an
+-- open record with that much room left. False when the buffer is too full.
+#[no-alloc]
+tx-prepare: UringWorker -> U32 -> I64 -> U32 -> [MVar] Bool
+tx-prepare w fd slot need = do
+  tls <- raw-load-u32 (at slot 92)
+  if ne-u32 tls tls-established then do
+      end <- raw-load-u32 (at slot 68)
+      ge-u32 (wrapping-sub-u32 tx-cap end) need
+    else do
+      rec <- raw-load-u32 (at slot 96)
+      end0 <- raw-load-u32 (at slot 68)
+      if ne-u32 rec no-record && gt-u32 (wrapping-add-u32 (wrapping-sub-u32 (wrapping-sub-u32 end0 rec) 5) need) record-max then close-record w fd slot else ()
+      rec1 <- raw-load-u32 (at slot 96)
+      end <- raw-load-u32 (at slot 68)
+      if ne-u32 rec1 no-record then ge-u32 (wrapping-sub-u32 tx-cap end) (wrapping-add-u32 need 32)
+        else if lt-u32 (wrapping-sub-u32 tx-cap end) (wrapping-add-u32 need 64) then False
+        else do
+          raw-store-u32 (at slot 96) end
+          raw-store-u32 (at slot 68) (wrapping-add-u32 end 5)
+          True
+
+-- Move as much of the pending body into the transmit buffer as fits.
+#[no-alloc]
+#[diverges]
+pump: UringWorker -> U32 -> I64 -> [MVar] Unit
+pump w fd slot = do
+  left <- raw-load-u32 (at slot 112)
+  if eq-u32 left 0 then ()
+    else do
+      ready <- tx-prepare w fd slot 1
+      if not ready then ()
+        else do
+          tls <- raw-load-u32 (at slot 92)
+          rec <- raw-load-u32 (at slot 96)
+          end <- raw-load-u32 (at slot 68)
+          src <- raw-load-i64 (at slot 104)
+          let
+            sealed = eq-u32 tls tls-established
+            room-tx = wrapping-sub-u32 (wrapping-sub-u32 tx-cap end) (if sealed then 32 else 0)
+            room-rec = if sealed then wrapping-sub-u32 record-max (wrapping-sub-u32 (wrapping-sub-u32 end rec) 5) else room-tx
+            room = if lt-u32 room-rec room-tx then room-rec else room-tx
+            n = if lt-u32 left room then left else room
+          h1-write-bytes-dma (conn-tx w.uw-slab fd) end tx-cap src n
+          raw-store-u32 (at slot 68) (wrapping-add-u32 end n)
+          raw-store-i64 (at slot 104) (wrapping-add-i64 src (u32-to-i64 n))
+          raw-store-u32 (at slot 112) (wrapping-sub-u32 left n)
+          if sealed && eq-u32 n room-rec then close-record w fd slot else ()
+          if eq-u32 n 0 then () else pump w fd slot
+
+-- Append the response to one routed request and start its body.
+#[no-alloc]
+respond: UringWorker -> RouteMatch -> U32 -> I64 -> Bool -> [MVar] Unit
+respond w rm fd slot keep-alive = do
+  let
+    tx = conn-tx w.uw-slab fd
+    id = rm.match-handler-id
+    routed = eq-u8 rm.match-kind route-matched && gt-u32 id 0 && lt-u32 id uring-max-routes
+    rs = route-slot w.uw-slab (if routed then id else 0)
+  end <- raw-load-u32 (at slot 68)
+  status <- raw-load-u32 rs
+  if routed && ne-u32 status 0 then do
+      image-len <- raw-load-u32 (at rs 20)
+      whole <- raw-load-u32 (at rs 28)
+      body-len <- raw-load-u32 (at rs 24)
+      body-addr <- raw-load-i64 (at rs 32)
+      if keep-alive && gt-u32 image-len 0 then do
+          next <- h1-write-bytes-dma tx end tx-cap (route-image w.uw-slab id) image-len
+          raw-store-u32 (at slot 68) next
+          if ne-u32 whole 0 then ()
+            else do
+              raw-store-i64 (at slot 104) body-addr
+              raw-store-u32 (at slot 112) body-len
+        else do
+          next <- write-route-head w id tx end tx-cap keep-alive
+          raw-store-u32 (at slot 68) next
+          raw-store-i64 (at slot 104) body-addr
+          raw-store-u32 (at slot 112) body-len
+    else do
+      let code = if eq-u8 rm.match-kind route-method-not-allowed then (405: U16) else 404
+      next <- write-head w tx end tx-cap code 0 0 0 0 0 keep-alive
+      raw-store-u32 (at slot 68) next
+  pump w fd slot
+
+-- =========================================================================
+-- 4. Connections
 -- =========================================================================
 
 #[inline(always)]
@@ -403,6 +594,7 @@ arm-recv w fd gen =
 #[no-alloc]
 flush: UringWorker -> U32 -> I64 -> [MVar] Unit
 flush w fd slot = do
+  close-record w fd slot
   in-flight <- raw-load-u32 (at slot 76)
   end <- raw-load-u32 (at slot 68)
   sent <- raw-load-u32 (at slot 72)
@@ -415,11 +607,17 @@ flush w fd slot = do
 
 -- Close now. A receive still armed on the descriptor is cancelled first, so
 -- the socket is not kept open by it.
-#[no-alloc]
-close-conn: UringWorker -> U32 -> I64 -> Bool -> [MVar] Unit
+close-conn: UringWorker -> U32 -> I64 -> Bool -> [IO, MVar] Unit
 close-conn w fd slot recv-armed = do
   gen <- raw-load-u32 (at slot 88)
+  tls <- raw-load-u32 (at slot 92)
+  if eq-u32 tls tls-established then do
+      conn <- load-tls-conn slot
+      tls-fast-conn-destroy conn
+      ()
+    else ()
   raw-store-u32 (at slot 64) st-free
+  raw-store-u32 (at slot 92) tls-none
   raw-store-u32 (at slot 88) (wrapping-add-u32 gen 1)
   if recv-armed then do { linux-sqe-prep-cancel w.uw-reactor (token op-recv gen fd) 0 (token op-close 0 fd); () } else ()
   linux-sqe-prep-close w.uw-reactor (fd-of (wrapping-u32-to-i32 fd)) (token op-close 0 fd)
@@ -427,15 +625,17 @@ close-conn w fd slot recv-armed = do
 
 -- Parse and answer the requests in `[base + off, base + end)`. Returns the
 -- offset of the first byte not consumed. Stops early, marking the connection
--- stalled, when the transmit buffer cannot take another response.
+-- stalled, while a body is still being streamed or the transmit buffer cannot
+-- take another response head.
 #[no-alloc]
 #[diverges]
 serve: UringWorker -> U32 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
 serve w fd slot base off end =
   if ge-u32 off end then end
   else do
-    tx-end <- raw-load-u32 (at slot 68)
-    if lt-u32 (saturating-sub-u32 tx-cap tx-end) tx-reserve then do
+    body-left <- raw-load-u32 (at slot 112)
+    ready <- if ne-u32 body-left 0 then False else tx-prepare w fd slot tx-reserve
+    if not ready then do
         raw-store-u32 (at slot 84) 1
         off
       else do
@@ -445,19 +645,19 @@ serve w fd slot base off end =
             rv <- h1-load-request-view-dma req
             rm <- router-match-dma w.uw-router (route-method-of rv.rv-method) (at base (u32-to-i64 rv.rv-path-off)) rv.rv-path-len (at req 256)
             let keep-alive = ne-u8 (bit-and-u8 ev.ev-flags h1-ev-flag-keep-alive) 0
-            next <- respond w rm (conn-tx w.uw-slab fd) tx-end keep-alive
-            raw-store-u32 (at slot 68) (if gt-u32 next tx-cap then tx-end else next)
+            respond w rm fd slot keep-alive
             h1-conn-store-dma slot (h1-conn-on-response-sent (h1-conn-load-dma slot))
             served <- raw-load-u64 (at w.uw-slab 8)
             raw-store-u64 (at w.uw-slab 8) (wrapping-add-u64 served 1)
-            if keep-alive && le-u32 next tx-cap then serve w fd slot base (wrapping-add-u32 off ev.ev-consumed) end
+            if keep-alive then serve w fd slot base (wrapping-add-u32 off ev.ev-consumed) end
               else do
                 raw-store-u32 (at slot 64) st-closing
                 end
           else if eq-u8 ev.ev-kind h1-ev-need-more then off
           else if eq-u8 ev.ev-kind h1-ev-error then do
-            next <- write-response w (conn-tx w.uw-slab fd) tx-end tx-cap 400 0 0 0 0 False
-            raw-store-u32 (at slot 68) (if gt-u32 next tx-cap then tx-end else next)
+            tx-end <- raw-load-u32 (at slot 68)
+            next <- write-head w (conn-tx w.uw-slab fd) tx-end tx-cap 400 0 0 0 0 0 False
+            raw-store-u32 (at slot 68) next
             raw-store-u32 (at slot 64) st-closing
             end
           else if eq-u8 ev.ev-kind h1-ev-closed || eq-u8 ev.ev-kind h1-ev-upgraded then do
@@ -466,37 +666,157 @@ serve w fd slot base off end =
           else if eq-u32 ev.ev-consumed 0 then off
           else serve w fd slot base (wrapping-add-u32 off ev.ev-consumed) end
 
--- Keep `[base + off, base + end)` as the connection's carry.
+-- Keep `[base + off, base + end)` in the buffer at `keep`, recording its
+-- length in the slot word at `len-off`.
 #[no-alloc]
-keep-carry: UringWorker -> U32 -> I64 -> I64 -> U32 -> U32 -> [MVar] Unit
-keep-carry w fd slot base off end = do
+keep-tail: I64 -> I64 -> U32 -> I64 -> I64 -> U32 -> U32 -> [MVar] Unit
+keep-tail slot len-off cap keep base off end = do
   let left = wrapping-sub-u32 end off
   if gt-u32 left 0 then do
-      h1-write-bytes-dma (conn-carry w.uw-slab fd) 0 carry-cap (at base (u32-to-i64 off)) left
+      h1-write-bytes-dma keep 0 cap (at base (u32-to-i64 off)) left
       ()
     else ()
-  raw-store-u32 (at slot 80) left
+  raw-store-u32 (at slot len-off) left
 
--- New bytes for a connection: `[buf, buf + len)`.
+-- New request bytes for a connection: `[buf, buf + len)`.
 #[no-alloc]
 on-data: UringWorker -> U32 -> I64 -> I64 -> U32 -> [MVar] Unit
 on-data w fd slot buf len = do
   carried <- raw-load-u32 (at slot 80)
+  let carry = conn-carry w.uw-slab fd
   if eq-u32 carried 0 then do
       off <- serve w fd slot buf 0 len
-      keep-carry w fd slot buf off len
+      keep-tail slot 80 carry-cap carry buf off len
     else if gt-u32 len (wrapping-sub-u32 carry-cap carried) then
       -- A request head larger than the carry buffer.
       raw-store-u32 (at slot 64) st-closing
     else do
-      let carry = conn-carry w.uw-slab fd
       total <- h1-write-bytes-dma carry carried carry-cap buf len
       off <- serve w fd slot carry 0 total
-      keep-carry w fd slot carry off total
+      keep-tail slot 80 carry-cap carry carry off total
 
+-- Open and serve the complete records in `[base + off, base + end)`. Returns
+-- the offset of the first byte of an incomplete record.
 #[no-alloc]
-on-accept: UringWorker -> Completion -> [MVar] Unit
-on-accept w c = do
+#[diverges]
+open-records: UringWorker -> U32 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
+open-records w fd slot base off end =
+  if lt-u32 (wrapping-sub-u32 end off) 5 then off
+  else do
+    b3 <- raw-load-u8 (at base (u32-to-i64 (wrapping-add-u32 off 3)))
+    b4 <- raw-load-u8 (at base (u32-to-i64 (wrapping-add-u32 off 4)))
+    let total = wrapping-add-u32 (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 b3) 8) (u8-to-u32 b4)) 5
+    state <- raw-load-u32 (at slot 64)
+    if ne-u32 state st-open then end
+      else if gt-u32 total 16645 then do
+        raw-store-u32 (at slot 64) st-closing
+        end
+      else if gt-u32 total (wrapping-sub-u32 end off) then off
+      else do
+        conn <- load-tls-conn slot
+        rec <- tls-fast-conn-open-in-place conn (at base (u32-to-i64 off)) total
+        if not (tls-fast-record-ok rec) || eq-u8 (tls-fast-record-type rec) 21 then do
+            -- A record that does not authenticate, or the peer's alert.
+            raw-store-u32 (at slot 64) st-closing
+            end
+          else do
+            if eq-u8 (tls-fast-record-type rec) 23 then on-data w fd slot (tls-fast-record-addr rec) (tls-fast-record-len rec) else ()
+            open-records w fd slot base (wrapping-add-u32 off total) end
+
+-- New ciphertext for an established connection: `[buf, buf + len)`.
+#[no-alloc]
+on-cipher: UringWorker -> U32 -> I64 -> I64 -> U32 -> [MVar] Unit
+on-cipher w fd slot buf len = do
+  carried <- raw-load-u32 (at slot 100)
+  let keep = conn-cipher w.uw-slab fd
+  if eq-u32 carried 0 then do
+      off <- open-records w fd slot buf 0 len
+      keep-tail slot 100 cipher-cap keep buf off len
+    else if gt-u32 len (wrapping-sub-u32 cipher-cap carried) then raw-store-u32 (at slot 64) st-closing
+    else do
+      total <- h1-write-bytes-dma keep carried cipher-cap buf len
+      off <- open-records w fd slot keep 0 total
+      keep-tail slot 100 cipher-cap keep keep off total
+
+-- =========================================================================
+-- 5. TLS handshake
+-- =========================================================================
+
+-- | What a TLS-terminating worker needs beyond the worker itself: the server
+-- configuration and one handshake cell per connection slot.
+data UringTls
+  | MkUringTls: TlsConfig -> Array (MVar (Option TlsFastHandshake)) -> UringTls
+
+cells: Nat -> List (MVar (Option TlsFastHandshake)) -> [MVar] List (MVar (Option TlsFastHandshake))
+cells n acc =
+  if n == 0 then acc
+  else do
+    cell <- mvar-new None
+    cells (n - 1) (Cons cell acc)
+
+-- | TLS state for one worker serving `config`, which must carry a certificate.
+uring-tls-new: TlsConfig -> [MVar] UringTls
+uring-tls-new config = do
+  table <- cells (u32-to-nat uring-max-connections) Nil
+  MkUringTls config (array-from-list table)
+
+take-bytes: I64 -> Bytes -> Nat -> [MVar] Bytes
+take-bytes src dst i =
+  if i >= bytes-len dst then dst
+  else do
+    bytes-set-u8 dst i (raw-load-u8 (at src (nat-to-i64 i)))
+    take-bytes src dst (i + 1)
+
+-- Handshake bytes for a connection: step the server state machine, queue what
+-- it wants sent, and switch the connection to records when it finishes.
+on-handshake: UringWorker -> UringTls -> U32 -> I64 -> I64 -> U32 -> [IO, MVar] Unit
+on-handshake w tls fd slot buf len = case tls of
+  MkUringTls config table -> case array-get table (u32-to-nat fd) of
+    None -> raw-store-u32 (at slot 64) st-closing
+    Some cell -> do
+      -- The cell may still hold the handshake of an earlier connection that
+      -- closed on this descriptor before finishing; the slot's flag says
+      -- whether this connection has started one.
+      held <- mvar-swap cell None
+      begun <- raw-load-u32 (at slot 116)
+      raw-store-u32 (at slot 116) 1
+      incoming <- take-bytes buf (bytes-new (u32-to-nat len)) 0
+      started <- case (eq-u32 begun 0, held) of
+        (False, Some hs) -> Ok hs
+        (False, None) -> Err TlsBadRecordMac
+        (True, _) -> tls-fast-server-new config (random-bytes 64)
+      case started of
+        Err _ -> raw-store-u32 (at slot 64) st-closing
+        Ok hs -> case tls-fast-server-feed hs incoming of
+          Err _ -> raw-store-u32 (at slot 64) st-closing
+          Ok (next, wire, app, eof) -> do
+            end <- raw-load-u32 (at slot 68)
+            let
+              tx = conn-tx w.uw-slab fd
+              wire-len = wrapping-i64-to-u32 (bytes-len-i64 wire)
+              app-len = wrapping-i64-to-u32 (bytes-len-i64 app)
+            if gt-u32 wire-len (wrapping-sub-u32 tx-cap end) || gt-u32 app-len carry-cap || eof then raw-store-u32 (at slot 64) st-closing
+              else do
+                put-bytes wire 0 (at tx (u32-to-i64 end))
+                raw-store-u32 (at slot 68) (wrapping-add-u32 end wire-len)
+                if tls-fast-server-handshake-complete next then do
+                    conn <- tls-fast-server-handoff next
+                    if tls-fast-conn-is-valid conn then do
+                        store-tls-conn slot conn
+                        raw-store-u32 (at slot 92) tls-established
+                        if gt-u32 app-len 0 then do
+                            let carry = conn-carry w.uw-slab fd
+                            put-bytes app 0 carry
+                            off <- serve w fd slot carry 0 app-len
+                            keep-tail slot 80 carry-cap carry carry off app-len
+                          else ()
+                      else raw-store-u32 (at slot 64) st-closing
+                  else do
+                    mvar-swap cell (Some next)
+                    ()
+
+on-accept: UringWorker -> Bool -> Completion -> [MVar] Unit
+on-accept w secure c = do
   if ge-i32 c.cqe-res 0 then do
       let fd = wrapping-i32-to-u32 c.cqe-res
       if ge-u32 fd uring-max-connections then do
@@ -510,6 +830,10 @@ on-accept w c = do
           raw-store-u64 (at slot 68) 0
           raw-store-u64 (at slot 76) 0
           raw-store-u32 (at slot 84) 0
+          raw-store-u32 (at slot 92) (if secure then tls-handshaking else tls-none)
+          raw-store-u32 (at slot 96) no-record
+          raw-store-u32 (at slot 100) 0
+          raw-store-u64 (at slot 112) 0
           opened <- raw-load-u64 (at w.uw-slab 16)
           raw-store-u64 (at w.uw-slab 16) (wrapping-add-u64 opened 1)
           arm-recv w fd gen
@@ -517,33 +841,44 @@ on-accept w c = do
     else ()
   if eq-u32 (bit-and-u32 c.cqe-flags ioring-cqe-f-more) 0 then do { arm-accept w; () } else ()
 
-#[no-alloc]
-on-recv: UringWorker -> U32 -> U32 -> Completion -> [MVar] Unit
-on-recv w fd gen c = do
+-- Close a connection that has nothing left to say, or get its bytes moving.
+settle: UringWorker -> U32 -> I64 -> Bool -> [IO, MVar] Unit
+settle w fd slot recv-armed = do
+  flush w fd slot
+  state <- raw-load-u32 (at slot 64)
+  in-flight <- raw-load-u32 (at slot 76)
+  end <- raw-load-u32 (at slot 68)
+  left <- raw-load-u32 (at slot 112)
+  if eq-u32 state st-closing && eq-u32 in-flight 0 && eq-u32 end 0 && eq-u32 left 0 then close-conn w fd slot recv-armed else ()
+
+on-recv: UringWorker -> Option UringTls -> U32 -> U32 -> Completion -> [IO, MVar] Unit
+on-recv w secure fd gen c = do
   let
     slot = conn-slot w.uw-slab fd
     has-buf = ne-u32 (bit-and-u32 c.cqe-flags ioring-cqe-f-buffer) 0
     more = ne-u32 (bit-and-u32 c.cqe-flags ioring-cqe-f-more) 0
     bid = u16-to-u32 (ioring-cqe-buffer-id c.cqe-flags)
     buf = at (dma-pool-base-addr w.uw-pool) (wrapping-shl-i64 (u32-to-i64 bid) 14)
+    len = wrapping-i32-to-u32 c.cqe-res
   state <- raw-load-u32 (at slot 64)
   cur <- raw-load-u32 (at slot 88)
+  tls <- raw-load-u32 (at slot 92)
   let live = eq-u32 (bit-and-u32 cur 16777215) gen && ne-u32 state st-free
-  if live && gt-i32 c.cqe-res 0 && eq-u32 state st-open then on-data w fd slot buf (wrapping-i32-to-u32 c.cqe-res) else ()
-  if has-buf then linux-pbuf-ring-recycle w.uw-ring recv-buf-count (wrapping-i64-to-u64 buf) recv-buf-size (wrapping-u32-to-u16 bid) else ()
-  if live then do
-      after <- raw-load-u32 (at slot 64)
-      in-flight <- raw-load-u32 (at slot 76)
-      end <- raw-load-u32 (at slot 68)
-      if le-i32 c.cqe-res 0 && ne-i32 c.cqe-res neg-enobufs then close-conn w fd slot False
-        else if eq-u32 after st-closing && eq-u32 in-flight 0 && eq-u32 end 0 then close-conn w fd slot more
-        else do
-          if more then () else do { arm-recv w fd gen; () }
-          flush w fd slot
+  if live && gt-i32 c.cqe-res 0 && eq-u32 state st-open then
+      (if eq-u32 tls tls-none then on-data w fd slot buf len
+       else if eq-u32 tls tls-established then on-cipher w fd slot buf len
+       else case secure of
+         None -> raw-store-u32 (at slot 64) st-closing
+         Some t -> on-handshake w t fd slot buf len)
     else ()
+  if has-buf then linux-pbuf-ring-recycle w.uw-ring recv-buf-count (wrapping-i64-to-u64 buf) recv-buf-size (wrapping-u32-to-u16 bid) else ()
+  if not live then ()
+    else if le-i32 c.cqe-res 0 && ne-i32 c.cqe-res neg-enobufs then close-conn w fd slot False
+    else do
+      if more then () else do { arm-recv w fd gen; () }
+      settle w fd slot True
 
-#[no-alloc]
-on-send: UringWorker -> U32 -> U32 -> Completion -> [MVar] Unit
+on-send: UringWorker -> U32 -> U32 -> Completion -> [IO, MVar] Unit
 on-send w fd gen c = do
   let slot = conn-slot w.uw-slab fd
   state <- raw-load-u32 (at slot 64)
@@ -555,27 +890,26 @@ on-send w fd gen c = do
         else do
           end <- raw-load-u32 (at slot 68)
           before <- raw-load-u32 (at slot 72)
+          rec <- raw-load-u32 (at slot 96)
           let sent = wrapping-add-u32 before (wrapping-i32-to-u32 c.cqe-res)
-          if lt-u32 sent end then do
-              raw-store-u32 (at slot 72) sent
-              flush w fd slot
+          if lt-u32 sent end || ne-u32 rec no-record then raw-store-u32 (at slot 72) sent
             else do
               raw-store-u64 (at slot 68) 0
+              pump w fd slot
+              left <- raw-load-u32 (at slot 112)
               stalled <- raw-load-u32 (at slot 84)
-              if eq-u32 state st-closing then close-conn w fd slot True
-                else if ne-u32 stalled 0 then do
+              if eq-u32 left 0 && ne-u32 stalled 0 && eq-u32 state st-open then do
                   raw-store-u32 (at slot 84) 0
                   carried <- raw-load-u32 (at slot 80)
                   let carry = conn-carry w.uw-slab fd
                   off <- serve w fd slot carry 0 carried
-                  keep-carry w fd slot carry off carried
-                  flush w fd slot
+                  keep-tail slot 80 carry-cap carry carry off carried
                 else ()
+          settle w fd slot True
 
-#[no-alloc]
 #[diverges]
-drain: UringWorker -> I64 -> U32 -> U32 -> [MVar] Unit
-drain w cqes i n =
+drain: UringWorker -> Option UringTls -> I64 -> U32 -> U32 -> [IO, MVar] Unit
+drain w secure cqes i n =
   if ge-u32 i n then ()
   else do
     c <- linux-read-cqe-slot (at cqes (wrapping-shl-i64 (u32-to-i64 i) 4))
@@ -583,14 +917,14 @@ drain w cqes i n =
       op = wrapping-shr-u64 c.cqe-token 56
       gen = wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 c.cqe-token 32) 16777215)
       fd = wrapping-u64-to-u32 (bit-and-u64 c.cqe-token 4294967295)
-    if eq-u64 op op-recv then on-recv w fd gen c
+    if eq-u64 op op-recv then on-recv w secure fd gen c
       else if eq-u64 op op-send then on-send w fd gen c
-      else if eq-u64 op op-accept then on-accept w c
+      else if eq-u64 op op-accept then on-accept w (is-some secure) c
       else ()
-    drain w cqes (wrapping-add-u32 i 1) n
+    drain w secure cqes (wrapping-add-u32 i 1) n
 
 -- =========================================================================
--- 4. Worker
+-- 6. Worker
 -- =========================================================================
 
 -- Re-render the response images when the wall-clock second changes.
@@ -628,17 +962,26 @@ uring-worker-new port router = do
                 arm-accept w
                 Ok w
 
--- | Serve until the ring fails. Returns the negative `errno` that stopped it.
 #[diverges]
-uring-worker-run: UringWorker -> [IO, MVar] I32
-uring-worker-run w = do
+run: UringWorker -> Option UringTls -> [IO, MVar] I32
+run w secure = do
   let cqes = at w.uw-slab off-cqes
   n <- linux-reactor-tick w.uw-reactor 1 cqes cqe-batch
   if lt-i32 n 0 then n
     else do
       refresh-date w
-      drain w cqes 0 (wrapping-i32-to-u32 n)
-      uring-worker-run w
+      drain w secure cqes 0 (wrapping-i32-to-u32 n)
+      run w secure
+
+-- | Serve plain HTTP until the ring fails. Returns the negative `errno` that
+-- stopped it.
+uring-worker-run: UringWorker -> [IO, MVar] I32
+uring-worker-run w = run w None
+
+-- | Serve HTTP over TLS 1.3 until the ring fails. Returns the negative `errno`
+-- that stopped it.
+uring-worker-run-tls: UringWorker -> UringTls -> [IO, MVar] I32
+uring-worker-run-tls w tls = run w (Some tls)
 
 -- | Requests this worker has answered.
 uring-worker-requests: UringWorker -> [MVar] U64
