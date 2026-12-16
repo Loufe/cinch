@@ -37,6 +37,7 @@ import crypto/tls
 import data/array
 import data/bool
 import data/bytes
+import data/bytes/word
 import data/core
 import data/list
 import data/machine
@@ -298,12 +299,16 @@ route-method-of m =
 -- 2. Responses
 -- =========================================================================
 
+-- Copy a buffer to an address, eight bytes at a time and then the tail.
 put-bytes: Bytes -> Nat -> I64 -> [MVar] Unit
 put-bytes src i dst =
-  if i >= bytes-len src then ()
-  else do
+  if i + 8 <= bytes-len src then do
+    raw-store-u64 (at dst (nat-to-i64 i)) (bytes-read-le64 src (nat-to-i64 i))
+    put-bytes src (i + 8) dst
+  else if i < bytes-len src then do
     raw-store-u8 (at dst (nat-to-i64 i)) (bytes-get-u8 src i)
     put-bytes src (i + 1) dst
+  else ()
 
 -- Copy `s` into the string pool. Returns its offset, or `None` when the pool is full.
 intern: I64 -> String -> [MVar] Option (U32, U32)
@@ -760,12 +765,16 @@ uring-tls-new config = do
   table <- cells (u32-to-nat uring-max-connections) Nil
   MkUringTls config (array-from-list table)
 
+-- Fill a buffer from an address, eight bytes at a time and then the tail.
 take-bytes: I64 -> Bytes -> Nat -> [MVar] Bytes
 take-bytes src dst i =
-  if i >= bytes-len dst then dst
-  else do
+  if i + 8 <= bytes-len dst then do
+    bytes-write-le64 dst (nat-to-i64 i) (raw-load-u64 (at src (nat-to-i64 i)))
+    take-bytes src dst (i + 8)
+  else if i < bytes-len dst then do
     bytes-set-u8 dst i (raw-load-u8 (at src (nat-to-i64 i)))
     take-bytes src dst (i + 1)
+  else dst
 
 -- Handshake bytes for a connection: step the server state machine, queue what
 -- it wants sent, and switch the connection to records when it finishes.
