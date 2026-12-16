@@ -1,7 +1,7 @@
 
 import cinch/ast
 import cinch/ast/codec (source-identity-expr)
-import cinch/type/syntax (IntrinsicOrigin, KType, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UPropAnd, UQual, URefine, URow, URowJoin, UType, UUsageArrow, add-error, integer-carrier, store-error-count, type-all-ids, value-kind)
+import cinch/type/syntax (IntrinsicOrigin, KFun, KType, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UPropAnd, UQual, URefine, URow, URowJoin, UType, UUsageArrow, add-error, integer-carrier, store-error-count, type-all-ids, value-kind)
 import cinch/type/pretty (fresh-id)
 import cinch/type/subst (borrow-type-parts, normalize, refinement-view, same-shape, store-errors, unify)
 import cinch/type (MkScheme, arrow-shape, mono, scheme-body, scheme-params, substitute-bound)
@@ -17,7 +17,7 @@ import cinch/core/total (mutable-predicate-write)
 import cinch/core/bytes (scoped-prove-refinement)
 import cinch/instance
 import cinch/global
-import cinch/nominal (global-data-string-string)
+import cinch/nominal (global-data-core-list, global-data-string-string)
 import cinch/document
 import cinch/resolve/scope (abstract-field-message)
 import text/lex/token (Span)
@@ -30,7 +30,7 @@ import cinch/closed-mutation (quotation-key, same-quotation-span)
 import cinch/elaboration (CheckedBinding, ConstructorFamilies)
 import cinch/elaboration (MkBodyContext)
 import cinch/elaboration (MkGivenBinding)
-import cinch/elaboration (MkLocalBinding)
+import cinch/elaboration (MkCheckedBinding, MkLocalBinding)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding, primitive-type)
 import cinch/elaboration (checked-role, checked-scheme)
 import data/list (all, any, concat-map, elem, filter-map, foldl, map, zip)
@@ -638,9 +638,11 @@ prime-lambda-domains env locals sp fun arg rest st = case arg of
       other -> (fun, lend-local-types env locals sp (runtime-domains other st) rest st)
   _ -> (fun, st)
 
--- The local a plain variable argument names, with a monomorphic type:
--- a let-bound local, or else a parameter or pattern variable bound in
--- the environment.
+-- The local a plain variable or simple constructor/list argument names,
+-- with a monomorphic type: a let-bound local, a parameter or pattern
+-- variable, a monomorphic constructor/record literal, or a non-empty list
+-- literal whose first element has a known monomorphic type.
+#[diverges]
 local-argument-type: List CheckedBinding -> List (String, UType) -> Expr -> Option UType
 local-argument-type env locals arg = case arg of
   EVar _ name -> case lookup name locals of
@@ -650,7 +652,27 @@ local-argument-type env locals arg = case arg of
     None -> case lookup-binding name env of
       Some (MkLocalBinding _ (MkScheme [] ty) _ _) -> Some ty
       Some (MkValueBinding _ (MkScheme [] ty) _ _ _) -> Some ty
+      Some (MkCheckedBinding _ (MkScheme [] ty) _) -> Some ty
       _ -> None
+  ECon _ name _ -> case lookup-binding name env of
+    Some (MkCheckedBinding _ (MkScheme [] ty) "constructor") -> Some (result-type ty)
+    _ -> None
+  ERecord _ name _ -> case lookup-binding name env of
+    Some (MkCheckedBinding _ (MkScheme [] ty) "constructor") -> Some (result-type ty)
+    _ -> None
+  EApp _ _ _ -> case application-spine arg [] of
+    (ECon _ name _, _) -> case lookup-binding name env of
+      Some (MkCheckedBinding _ (MkScheme [] ty) "constructor") -> Some (result-type ty)
+      _ -> None
+    (EVar _ name, _) -> case lookup-binding name env of
+      Some (MkCheckedBinding _ (MkScheme [] ty) "constructor") -> Some (result-type ty)
+      _ -> None
+    _ -> None
+  EList _ items -> case items of
+    EArg _ first _ -> case local-argument-type env locals first of
+      Some elem-ty -> Some (UApp (UCon global-data-core-list (KFun KType KType)) elem-ty)
+      None -> None
+    _ -> None
   _ -> None
 
 local-argument: List CheckedBinding -> List (String, UType) -> Expr -> Bool

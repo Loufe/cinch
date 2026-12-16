@@ -2051,6 +2051,10 @@ impl Iface {
     }
 
     pub(crate) fn from_document(v: &JsonValue) -> Result<Iface, ParseError> {
+        Self::from_document_with_legacy(v, false)
+    }
+
+    pub(crate) fn from_document_with_legacy(v: &JsonValue, allow_legacy: bool) -> Result<Iface, ParseError> {
         let obj = v
             .as_object()
             .map_err(|_| ParseError("top level must be an object".into()))?;
@@ -2058,7 +2062,8 @@ impl Iface {
             obj.get(k).ok_or_else(|| ParseError(format!("missing key {k}")))
         };
         let schema = get("schema")?.as_num()?;
-        if schema != SCHEMA_VERSION as u64 {
+        let legacy_schema10 = allow_legacy && schema == 10;
+        if schema != SCHEMA_VERSION as u64 && !legacy_schema10 {
             return Err(ParseError(format!(
                 "interface schema {schema} is not supported (expected {SCHEMA_VERSION})"
             )));
@@ -2555,52 +2560,92 @@ impl Iface {
             }
         }
         let mut meta_schemas = Vec::new();
-        for item in get("meta_schemas")?.as_array()? {
-            meta_schemas.push(parse_meta_schema(item.as_object()?)?);
+        if let Some(arr) = obj.get("meta_schemas") {
+            for item in arr.as_array()? {
+                meta_schemas.push(parse_meta_schema(item.as_object()?)?);
+            }
+        } else if !legacy_schema10 {
+            return Err(ParseError("missing key meta_schemas".into()));
         }
         let mut meta_facts = Vec::new();
-        for item in get("meta_facts")?.as_array()? {
-            meta_facts.push(parse_meta_fact(item.as_object()?)?);
+        if let Some(arr) = obj.get("meta_facts") {
+            for item in arr.as_array()? {
+                meta_facts.push(parse_meta_fact(item.as_object()?)?);
+            }
+        } else if !legacy_schema10 {
+            return Err(ParseError("missing key meta_facts".into()));
         }
         let mut meta_rules = Vec::new();
-        for item in get("meta_rules")?.as_array()? {
-            meta_rules.push(parse_meta_rule(item.as_object()?)?);
+        if let Some(arr) = obj.get("meta_rules") {
+            for item in arr.as_array()? {
+                meta_rules.push(parse_meta_rule(item.as_object()?)?);
+            }
+        } else if !legacy_schema10 {
+            return Err(ParseError("missing key meta_rules".into()));
         }
         let mut open_variants = Vec::new();
-        for item in get("open_variants")?.as_array()? {
-            open_variants.push(parse_open_variant(item.as_object()?)?);
+        if let Some(arr) = obj.get("open_variants") {
+            for item in arr.as_array()? {
+                open_variants.push(parse_open_variant(item.as_object()?)?);
+            }
+        } else if !legacy_schema10 {
+            return Err(ParseError("missing key open_variants".into()));
         }
-        let call_summary = parse_call_summary(get("call_summary")?.as_object()?)?;
+        let call_summary = if let Some(cs) = obj.get("call_summary") {
+            parse_call_summary(cs.as_object()?)?
+        } else if legacy_schema10 {
+            Default::default()
+        } else {
+            return Err(ParseError("missing key call_summary".into()));
+        };
         let mut extra = BTreeMap::new();
         for key in ["type_families", "data_families", "promoted_ctors", "data_param_kinds", "promoted_fns", "native_module", "parent_module", "type_aliases", "family_layout", "typed_templates", "prim_evidence", "meta_snapshots", "byte_free_units"] {
             if let Some(v) = exports_obj.get(key) {
                 extra.insert(key.to_string(), v.clone());
             }
         }
-        if let Some(table) = extra.get("native_module") {
-            validate_native_module(table, get("module")?.as_str()?, get("source_hash")?.as_str()?, &values)?;
-        }
-        let quoted_totals = exports_obj.get("quoted_totals").map(|value| {
-            let table = extra.get("native_module").ok_or_else(|| ParseError("quoted totals without declarations".into()))?;
-            let roots = crate::native_wire::quoted_values(table).map_err(ParseError)?;
-            let graph = crate::total::CheckedGraph::from_json_value(value).map_err(|e| ParseError(e.0))?;
-            let present = roots.iter().map(String::as_str).filter(|id| graph.get(id).is_some());
-            if graph.definitions().next().is_none()
-                || graph.closure(present).map_err(|e| ParseError(e.0))? != graph {
-                return Err(ParseError("numeric graph contains unrelated quotation dependencies".into()));
+        if !legacy_schema10 {
+            if let Some(table) = extra.get("native_module") {
+                validate_native_module(table, get("module")?.as_str()?, get("source_hash")?.as_str()?, &values)?;
             }
-            Ok(graph)
-        }).transpose()?;
-        let provenance = obj.get("provenance").cloned();
-        match (&provenance, extra.get("native_module")) {
-            (Some(document), Some(table)) => {
-                crate::native_wire::validate_provenance(document, table).map_err(ParseError)?;
-            }
-            (Some(_), None) => return Err(ParseError("provenance without a native module table".into())),
-            (None, _) => {}
         }
+        let quoted_totals = if legacy_schema10 {
+            None
+        } else {
+            exports_obj.get("quoted_totals").map(|value| {
+                let table = extra.get("native_module").ok_or_else(|| ParseError("quoted totals without declarations".into()))?;
+                let roots = crate::native_wire::quoted_values(table).map_err(ParseError)?;
+                let graph = crate::total::CheckedGraph::from_json_value(value).map_err(|e| ParseError(e.0))?;
+                let present = roots.iter().map(String::as_str).filter(|id| graph.get(id).is_some());
+                if graph.definitions().next().is_none()
+                    || graph.closure(present).map_err(|e| ParseError(e.0))? != graph {
+                    return Err(ParseError("numeric graph contains unrelated quotation dependencies".into()));
+                }
+                Ok(graph)
+            }).transpose()?
+        };
+        let provenance = if legacy_schema10 {
+            None
+        } else {
+            let provenance = obj.get("provenance").cloned();
+            match (&provenance, extra.get("native_module")) {
+                (Some(document), Some(table)) => {
+                    crate::native_wire::validate_provenance(document, table).map_err(ParseError)?;
+                }
+                (Some(_), None) => return Err(ParseError("provenance without a native module table".into())),
+                (None, _) => {}
+            }
+            provenance
+        };
+        let sealed = if let Some(sv) = obj.get("sealed") {
+            sealed::parse(sv)?
+        } else if legacy_schema10 {
+            Default::default()
+        } else {
+            return Err(ParseError("missing key sealed".into()));
+        };
         Ok(Iface {
-            schema: schema as u32,
+            schema: if legacy_schema10 { SCHEMA_VERSION } else { schema as u32 },
             language: get("language")?.as_str()?.to_string(),
             runtime_abi: get("runtime_abi")?.as_num()? as u32,
             compiler: get("compiler")?.as_str()?.to_string(),
@@ -2621,7 +2666,7 @@ impl Iface {
             contracts,
             laws,
             prim_proofs,
-            sealed: sealed::parse(get("sealed")?)?,
+            sealed,
             meta_schemas,
             meta_facts,
             meta_rules,

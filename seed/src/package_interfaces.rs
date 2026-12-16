@@ -94,6 +94,7 @@ impl<'a> Strings<'a> {
 }
 
 struct Package<'a> {
+    is_pk4: bool,
     contract_strings: Strings<'a>,
     all_strings: Strings<'a>,
     modules: &'a [u8],
@@ -139,7 +140,9 @@ impl<'a> Package<'a> {
     #[crate::grows_stack]
     fn open(file: &'a [u8]) -> Decode<Self> {
         let [length, format] = words(file, 8)?;
-        if file.get(..8) != Some(b"CINCHPK1") || length as usize != file.len() || format != 1 {
+        let is_pk1 = file.get(..8) == Some(b"CINCHPK1") && format == 1;
+        let is_pk4 = file.get(..8) == Some(b"CINCHPK4") && format == 4;
+        if (!is_pk1 && !is_pk4) || length as usize != file.len() {
             return Err(invalid("invalid interface package header"));
         }
         let mut sections = [&file[..0]; 9];
@@ -169,6 +172,7 @@ impl<'a> Package<'a> {
             all_strings
         };
         Ok(Self {
+            is_pk4,
             contract_strings,
             all_strings,
             modules,
@@ -217,8 +221,8 @@ impl<'a> Package<'a> {
             let hash = text(self.contract_strings.data, hash_at, hash_len)?;
             let input = span(self.documents, doc_at, doc_len)?;
             let value = Document::decode(self.contract_strings, input, Some(&definitions))?;
-            let iface = Iface::from_document(&value)?;
-            if iface.module != name || iface.iface_hash() != hash {
+            let iface = Iface::from_document_with_legacy(&value, self.is_pk4)?;
+            if iface.module != name || (!self.is_pk4 && iface.iface_hash() != hash) {
                 return Err(invalid("package interface identity mismatch"));
             }
             visit(hash.into(), iface)?;

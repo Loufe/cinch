@@ -319,3 +319,39 @@ export Pet (Pet)
     let error = check_sources(ctors, "Main.cinch").expect_err("a sub-list is `(..)`");
     assert!(error.contains("`(..)`"), "{error}");
 }
+
+#[test]
+fn imported_constructor_cannot_export_with_dots() {
+    let reexport = "\
+import Shapes (Circle)
+export Circle (..)
+
+main: Int
+main = 0
+";
+    let dir = common::project(
+        "export_imported_ctor_dots",
+        &[("Shapes.cinch", SHAPES), ("Main.cinch", reexport)],
+    );
+    let error = common::check(&dir, "Main.cinch")
+        .expect_err("an imported constructor must be refused with `(..)`");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(error.contains("names a value, not a type"), "{error}");
+}
+
+#[test]
+fn lambda_field_projection_in_non_variable_list_literal() {
+    let main = "\
+import data/list (map)
+
+data Q = { name: String }
+
+names: List String
+names = map (\\q -> q.name) [Q { name = \"alpha\" }, Q { name = \"beta\" }]
+
+main: Int
+main = 0
+";
+    check_sources(main, "Main.cinch")
+        .expect("map (\\q -> q.name) [Q ...] must infer q's record type from the list literal");
+}
