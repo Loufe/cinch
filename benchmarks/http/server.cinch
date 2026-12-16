@@ -1,0 +1,84 @@
+-- HTTP server for the Linux end-to-end benchmark: one `Net.Http.Uring` worker
+-- per core, each a forked process pinned to its core with its own
+-- `SO_REUSEPORT` listener.
+--
+--   server <port> <workers>
+import data/bool
+import data/core
+import data/list
+import data/machine
+import data/result
+import data/string
+import effect/process
+import engine/types
+import net/http/router
+import net/http/uring
+import prim/atomic
+import prim/sys/io/linux
+import text/strconv
+
+foreign import ccall "fork" c-fork: [IO] I32
+
+say: String -> [IO] Unit
+say s = ioWrite (string-to-bytes (string-concat-all [s, "\n"]))
+
+arg-or: List String -> Nat -> I64 -> I64
+arg-or args i fallback = case nth i args of
+  None -> fallback
+  Some s -> case parse-int s 10 64 of
+    Ok n -> n
+    Err _ -> fallback
+
+routes: Unit -> Result String RouterBuilder
+routes _ = case router-add (router-builder-new ()) route-method-get "/plaintext" 1 of
+  Err e -> Err e
+  Ok b1 -> case router-add b1 route-method-get "/json" 2 of
+    Err e -> Err e
+    Ok b2 -> router-add b2 route-method-get "/users/:id" 3
+
+-- Pin the calling thread to `core`.
+pin: U32 -> [IO, MVar] Unit
+pin core = do
+  mask <- engine-dma-alloc 4096 4096
+  let p = wrapping-u64-to-i64 mask
+  raw-store-u64 (wrapping-add-i64 p (wrapping-shl-i64 (u32-to-i64 (wrapping-shr-u32 core 6)) 3)) (wrapping-shl-u64 1 (bit-and-u32 core 63))
+  sys-sched-setaffinity 0 128 p
+  engine-dma-free mask 4096
+  ()
+
+worker: U16 -> U32 -> [IO, MVar] Int
+worker port core = do
+  pin core
+  case routes () of
+    Err e -> do { say e; 2 }
+    Ok builder -> case router-freeze builder of
+      Err e -> do { say e; 3 }
+      Ok router -> case uring-worker-new port router of
+        Err _ -> do { say "worker: could not set up the ring or the listener"; 4 }
+        Ok w -> do
+          uring-worker-route w 1 200 "text/plain" "Hello, World!"
+          uring-worker-route w 2 200 "application/json" "{\"message\":\"Hello, World!\"}"
+          uring-worker-route w 3 200 "text/plain" "user"
+          rc <- uring-worker-run w
+          say (string-concat-all ["worker ", string-from-u64 (u32-to-u64 core), " stopped: ", string-from-i64 (i32-to-i64 rc)])
+          5
+
+-- Fork workers `core .. count - 1`; the parent becomes worker `core - 1`... the
+-- last process standing in the loop serves core 0.
+#[diverges]
+spawn: U16 -> U32 -> U32 -> [IO, MVar] Int
+spawn port core count =
+  if ge-u32 core count then worker port 0
+  else do
+    pid <- c-fork
+    if eq-i32 pid 0 then worker port core
+      else spawn port (wrapping-add-u32 core 1) count
+
+main: [IO, MVar] Int
+main = case process-args of
+  Err _ -> 1
+  Ok args -> do
+    let
+      port = wrapping-i64-to-u16 (arg-or args 0 8080)
+      count = wrapping-i64-to-u32 (arg-or args 1 1)
+    spawn port 1 count

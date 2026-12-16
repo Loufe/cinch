@@ -39,6 +39,7 @@ export linux-reactor-pending-sqes, linux-reactor-ring-fd, linux-reactor-sq-entri
 
 -- Registration helpers
 export linux-reactor-register-files, linux-reactor-register-pbuf-ring, linux-reactor-unregister-pbuf-ring
+export linux-pbuf-ring-recycle
 
 -- ABI flags & constants
 export iosqe-fixed-file, iosqe-io-drain, iosqe-io-link, iosqe-async, iosqe-buffer-select, iosqe-cqe-skip-success
@@ -522,12 +523,15 @@ linux-reactor-new entries =
               features <- raw-load-u32 (wrapping-add-i64 params-addr 20)
               sq-head-off <- raw-load-u32 (wrapping-add-i64 params-addr 40)
               sq-tail-off <- raw-load-u32 (wrapping-add-i64 params-addr 44)
-              sq-mask <- raw-load-u32 (wrapping-add-i64 params-addr 48)
               sq-arr-off <- raw-load-u32 (wrapping-add-i64 params-addr 64)
               cq-head-off <- raw-load-u32 (wrapping-add-i64 params-addr 80)
               cq-tail-off <- raw-load-u32 (wrapping-add-i64 params-addr 84)
-              cq-mask <- raw-load-u32 (wrapping-add-i64 params-addr 88)
               cqes-off <- raw-load-u32 (wrapping-add-i64 params-addr 100)
+              -- `sq_off.ring_mask` and `cq_off.ring_mask` are offsets of the mask
+              -- words inside the mapped rings, not the masks. Ring sizes are
+              -- powers of two, so each mask is its entry count less one.
+              let sq-mask = wrapping-sub-u32 sq-entries 1
+              let cq-mask = wrapping-sub-u32 cq-entries 1
               let sq-sz0 = wrapping-add-u64 (u32-to-u64 sq-arr-off) (wrapping-mul-u64 (u32-to-u64 sq-entries) 4)
               let cq-sz0 = wrapping-add-u64 (u32-to-u64 cqes-off) (wrapping-mul-u64 (u32-to-u64 cq-entries) 16)
               let single-mmap = ne-u32 (bit-and-u32 features ioring-feat-single-mmap) 0
@@ -600,6 +604,33 @@ linux-reactor-register-files rx fds-ptr nr-fds =
     False -> do
       rc <- sys-io-uring-register (i32-to-i64 rx.ring-fd) ioring-register-files fds-ptr (u32-to-i64 nr-fds)
       linux-errno-to-io-error rc
+
+-- | Hand buffer `bid` (`[buf-addr, buf-addr + buf-len)`) back to the provided
+-- buffer ring at `ring-addr` (`ring-entries` slots, a power of two) and
+-- publish the new tail.
+--
+-- The ring's tail shares its 16-bit slot with the reserved field of entry 0,
+-- so the tail is published as one 32-bit store that rewrites entry 0's buffer
+-- identifier with the value it already has. The kernel never sees a torn tail.
+#[no-alloc]
+linux-pbuf-ring-recycle: I64 -> U32 -> U64 -> U32 -> U16 -> [MVar] Unit
+linux-pbuf-ring-recycle ring-addr ring-entries buf-addr buf-len bid = do
+  let tail-addr = wrapping-add-i64 ring-addr 12
+  w0 <- raw-load-u32 tail-addr
+  let
+    tail = wrapping-shr-u32 w0 16
+    idx = bit-and-u32 tail (wrapping-sub-u32 ring-entries 1)
+    entry = wrapping-add-i64 ring-addr (wrapping-shl-i64 (u32-to-i64 idx) 4)
+    next = wrapping-shl-u32 (bit-and-u32 (wrapping-add-u32 tail 1) 65535) 16
+  raw-store-u64 entry buf-addr
+  raw-store-u32 (wrapping-add-i64 entry 8) buf-len
+  if eq-u32 idx 0 then do
+      atomic-fence-release
+      raw-store-u32 tail-addr (bit-or-u32 (u16-to-u32 bid) next)
+    else do
+      raw-store-u32 (wrapping-add-i64 entry 12) (u16-to-u32 bid)
+      atomic-fence-release
+      raw-store-u32 tail-addr (bit-or-u32 (bit-and-u32 w0 65535) next)
 
 -- | Allocate a page-aligned `io_uring_buf_ring` of `ring-entries` 16-byte
 -- entries (power of two, `<= 32768`), populate it directly from `pool` via
