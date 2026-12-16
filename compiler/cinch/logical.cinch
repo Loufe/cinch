@@ -2,7 +2,7 @@
 -- Abel & Altenkirch JFP 2002) for erased specification and proof definitions.
 import cinch/ast
 import text/lex/token (Span)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CForget, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CTuple, CUse, CorePattern, CoreTerm, core-type, term-children)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CEInstance, CErasedApply, CForget, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPDone, CPField, CPInt, CPTuple, CPVar, CPolyElim, CPrimitive, CProved, CQualElim, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CTuple, CUse, CorePattern, CoreTerm, core-type, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/sct (SGEdge, SizeGraph, SctResult, SctOk, sct-verify, sct-verify-witness, sct-describe-failure)
 import cinch/export-type (export-global)
@@ -520,18 +520,48 @@ spec-head-callee callees head = case head of
   CQualifiedUse _ _ symbol _ _ _ -> callees symbol
   other -> None
 
+-- Base units that apply their callback to elements of their container
+-- argument and to nothing else: the callback's parameter type is a bare type
+-- variable of the unit's scheme, so the container is its only source. Only
+-- the base library's own units are trusted; a module's own `map` or `foldr`
+-- may hand its callback anything.
+
+-- | Layout `f xs`.
+spec-ho-map-units: List String
+spec-ho-map-units = ["data/list.map", "data/array.array-map", "data/list.any", "data/list.all", "data/list.find", "data/list.find-index", "data/list.find-map", "data/list.filter", "data/list.filter-map", "data/list.concat-map", "data/list.count", "data/list.partition", "data/list.span", "data/list.break", "data/array.array-any", "data/array.array-all", "data/array.array-find", "category/foldable.any-list", "category/foldable.all-list", "category/foldable.find-list"]
+
+-- | Layout `f z xs`, the element first in `foldr` and second in `foldl`.
+spec-ho-foldr-units: List String
+spec-ho-foldr-units = ["data/list.foldr", "data/array.array-foldr"]
+
+spec-ho-foldl-units: List String
+spec-ho-foldl-units = ["data/list.foldl", "data/array.array-foldl"]
+
+-- | The `Foldable`-generic twins walk `to-list xs`: they descend exactly
+-- when handed a base instance whose own fold is structural.
+spec-ho-foldable-units: List String
+spec-ho-foldable-units = ["category/foldable.any", "category/foldable.all", "category/foldable.find"]
+
+spec-structural-foldables: List String
+spec-structural-foldables = ["data/list.Foldable_List", "data/array.Foldable_Array", "data/option.Foldable_Option"]
+
+spec-names-unit: String -> List String -> Bool
+spec-names-unit sym units = case units of
+  [] -> False
+  unit : rest -> sym == unit || sym == interface-global unit || spec-names-unit sym rest
+
+spec-foldable-twin: CoreTerm -> Bool
+spec-foldable-twin head = case head of
+  CQualifiedUse _ _ sym _ _ ((CEInstance _ _ dict _ _) : _) ->
+    spec-names-unit sym spec-ho-foldable-units && spec-names-unit dict spec-structural-foldables
+  other -> False
+
 spec-ho-kind: CoreTerm -> Option String
 spec-ho-kind head = case spec-head-sym head of
   Some sym ->
-    if sym == "map" || sym == "data/list.map" || sym == "data/list.map" || sym == interface-global "data/list.map"
-      || sym == "array-map" || sym == "data/array.array-map" || string-ends-with ".array-map" sym
-      || string-ends-with ".map" sym || spec-op-tail sym "fmap" then Some "map"
-    else if sym == "foldr" || sym == "data/list.foldr" || sym == "data/list.foldr" || sym == interface-global "data/list.foldr"
-      || sym == "array-foldr" || sym == "data/array.array-foldr" || string-ends-with ".array-foldr" sym
-      || string-ends-with ".foldr" sym then Some "foldr"
-    else if sym == "foldl" || sym == "data/list.foldl" || sym == "data/list.foldl" || sym == interface-global "data/list.foldl"
-      || sym == "array-foldl" || sym == "data/array.array-foldl" || string-ends-with ".array-foldl" sym
-      || string-ends-with ".foldl" sym then Some "foldl"
+    if spec-names-unit sym spec-ho-map-units || spec-foldable-twin head then Some "map"
+    else if spec-names-unit sym spec-ho-foldr-units then Some "foldr"
+    else if spec-names-unit sym spec-ho-foldl-units then Some "foldl"
     else if sym == "bind" || string-ends-with "Sequencing$2ebind" sym || string-ends-with ".bind" sym then Some "bind"
     else None
   None -> None

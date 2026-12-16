@@ -23250,13 +23250,36 @@ impl Checker {
         /// `data/list.map` all descend; `Functor_Option.map` rebuilds one
         /// level (`f x` on the single element, never recursing), and a
         /// module's own instance is never trusted.
-        fn structural_combinator(checker: &Checker, head: &ECore) -> Option<&'static str> {
+        fn structural_combinator(checker: &Checker, head: &ECore, arguments: &[&ECore]) -> Option<&'static str> {
+            // Every unit named here applies its callback to elements of its
+            // container argument and to nothing else. The callback's
+            // parameter type is a bare type variable of the unit's scheme,
+            // so the container is the only place a value of it can come
+            // from. `"map"` is the argument layout `f xs`.
             let meaning = |unit: &str| -> Option<&'static str> {
                 match unit {
                     "data/list.map"
                     | "data/array.array-map"
                     | "data/list.Functor_List.map"
-                    | "data/array.Functor_Array.map" => Some("map"),
+                    | "data/array.Functor_Array.map"
+                    | "data/list.any"
+                    | "data/list.all"
+                    | "data/list.find"
+                    | "data/list.find-index"
+                    | "data/list.find-map"
+                    | "data/list.filter"
+                    | "data/list.filter-map"
+                    | "data/list.concat-map"
+                    | "data/list.count"
+                    | "data/list.partition"
+                    | "data/list.span"
+                    | "data/list.break"
+                    | "data/array.array-any"
+                    | "data/array.array-all"
+                    | "data/array.array-find"
+                    | "category/foldable.any-list"
+                    | "category/foldable.all-list"
+                    | "category/foldable.find-list" => Some("map"),
                     "data/list.foldr"
                     | "data/array.array-foldr"
                     | "data/list.Foldable_List.foldr"
@@ -23269,8 +23292,21 @@ impl Checker {
                     _ => None,
                 }
             };
+            // The `Foldable`-generic twins walk `to-list xs`, so they descend
+            // exactly when the dictionary they are handed is a base instance
+            // whose own fold is structural.
+            let generic_over_foldable = |unit: &str| {
+                matches!(unit, "category/foldable.any" | "category/foldable.all" | "category/foldable.find")
+            };
             match head {
-                ECore::Global(gid, _) => meaning(gid.0.as_str()),
+                ECore::Global(gid, _) => meaning(gid.0.as_str()).or_else(|| {
+                    if !generic_over_foldable(gid.0.as_str()) {
+                        return None;
+                    }
+                    let dict = arguments.first()?;
+                    let fold = selected_concrete_method_unit(checker, dict, 0)?;
+                    matches!(meaning(fold.0.as_str()), Some("foldr")).then_some("map")
+                }),
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
                     meaning(unit.0.as_str())
@@ -23388,7 +23424,7 @@ impl Checker {
                     // Higher-order structural descent through `map`/`foldr`/`foldl`:
                     // elements visited from a collection `xs` are strictly smaller
                     // than `xs`'s enclosing container.
-                    if let Some(kind) = structural_combinator(checker, head) {
+                    if let Some(kind) = structural_combinator(checker, head, &arguments) {
                         let val_args: Vec<&ECore> = arguments
                             .iter()
                             .copied()

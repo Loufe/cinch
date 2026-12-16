@@ -269,3 +269,119 @@ fn a_bound_recomputed_each_iteration_is_no_bound() {
         REFUSED,
     );
 }
+
+// ------------------------------------------ descent through combinators
+
+#[test]
+fn recursion_through_any_descends() {
+    // `any` hands its callback elements of `kids` and nothing else, so the
+    // recursive call is on a strict subterm of `t`.
+    accepts(
+        "any-lambda",
+        "import data/list (any)\n\
+         data Tree\n\
+         \x20 | Leaf: Nat -> Tree\n\
+         \x20 | Node: List Tree -> Tree\n\
+         \n\
+         has: Nat -> Tree -> Bool\n\
+         has n t = case t of\n\
+         \x20 Leaf m -> m == n\n\
+         \x20 Node kids -> any (\\k -> has n k) kids\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn recursion_through_a_partially_applied_callback_descends() {
+    // The callback is the recursive function itself, applied to all but the
+    // element.
+    accepts(
+        "any-eta",
+        "import data/list (any)\n\
+         data Tree\n\
+         \x20 | Leaf: Nat -> Tree\n\
+         \x20 | Node: List Tree -> Tree\n\
+         \n\
+         has: Nat -> Tree -> Bool\n\
+         has n t = case t of\n\
+         \x20 Leaf m -> m == n\n\
+         \x20 Node kids -> any (has n) kids\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn recursion_through_filter_and_concat_map_descends() {
+    // Two more combinators of the same shape.
+    accepts(
+        "filter-concat",
+        "import data/list (concat-map, filter)\n\
+         data Tree\n\
+         \x20 | Leaf: Nat -> Tree\n\
+         \x20 | Node: List Tree -> Tree\n\
+         \n\
+         leaves: Tree -> List Nat\n\
+         leaves t = case t of\n\
+         \x20 Leaf m -> [m]\n\
+         \x20 Node kids -> concat-map (\\k -> leaves k) kids\n\
+         \n\
+         bare: Tree -> Bool\n\
+         bare t = case t of\n\
+         \x20 Leaf m -> False\n\
+         \x20 Node kids -> case filter (\\k -> bare k) kids of\n\
+         \x20   Nil -> True\n\
+         \x20   Cons _ _ -> False\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_callback_that_ignores_its_element_does_not_descend() {
+    // The recursive call is on `t` again, not on the element.
+    rejects(
+        "any-stuck",
+        "import data/list (any)\n\
+         data Tree\n\
+         \x20 | Leaf: Nat -> Tree\n\
+         \x20 | Node: List Tree -> Tree\n\
+         \n\
+         bad: Tree -> Bool\n\
+         bad t = case t of\n\
+         \x20 Leaf m -> True\n\
+         \x20 Node kids -> any (\\k -> bad t) kids\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_module_s_own_fold_is_not_trusted() {
+    // Only the base library's combinators are known to pass elements. This
+    // `foldr` hands its callback the whole node again.
+    rejects(
+        "own-foldr",
+        "data Tree\n\
+         \x20 | Leaf: Nat -> Tree\n\
+         \x20 | Node: List Tree -> Tree\n\
+         \n\
+         foldr: (Tree -> Nat -> Nat) -> Nat -> List Tree -> Nat\n\
+         foldr f z xs = f (Node xs) z\n\
+         \n\
+         spin: Tree -> Nat\n\
+         spin t = case t of\n\
+         \x20 Leaf n -> n\n\
+         \x20 Node kids -> foldr (\\k acc -> spin k) 0 kids\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
