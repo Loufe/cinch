@@ -23544,6 +23544,9 @@ impl Checker {
                 }
                 let resolved = self.uni.resolve_row(&eff);
                 let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                for (_, aty) in &done {
+                    self.check_throw_argument_value(v, aty, span)?;
+                }
                 let full = EffRow { labels: resolved.labels, tail: RowTail::Closed };
                 if op_is_multishot {
                     self.check_multishot_safety(env, span)?;
@@ -23560,6 +23563,18 @@ impl Checker {
             span,
             format!("effect operation {} is not applied to enough arguments", v.name),
         ))
+    }
+
+    fn check_throw_argument_value(&self, v: &ValueInfo, ty: &Ty, span: ast::Span) -> Result<()> {
+        let is_throw = matches!(&v.kind, ValueKind::EffectOp { head, .. }
+            if v.name == "throw" && (head == "Throw" || head.ends_with(".Throw")));
+        if is_throw && self.type_mult(ty) != Mult::Many {
+            return Err(Error::at(
+                span,
+                "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error",
+            ));
+        }
+        Ok(())
     }
 
     /// An effect operation call outside any handler's dispatch reach: the
@@ -23677,6 +23692,9 @@ impl Checker {
                 }
                 let resolved = self.uni.resolve_row(&eff);
                 let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                for aty in &arg_tys {
+                    self.check_throw_argument_value(v, aty, span)?;
+                }
                 let row = EffRow { labels: resolved.labels, tail: RowTail::Closed };
                 if op_is_multishot {
                     self.check_multishot_safety(env, span)?;

@@ -172,3 +172,20 @@ main = run
 "#;
     assert_eq!(run_program("try-catch-trace-binder", source), 7);
 }
+
+#[test]
+fn throw_rejects_linear_error_values() {
+    let source = r#"
+data %1 LinearError
+  | MkLinearError
+
+main: Int
+main = handle (throw MkLinearError) with (handler Throw LinearError
+    return x -> 0
+    throw e -> case e of MkLinearError -> 0)
+"#;
+    let dir = common::project("try-catch-linear-throw", &[("Main.cinch", source)]);
+    let error = common::build(&dir, "Main.cinch", "prog")
+        .expect_err("throwing a linear resource must be rejected");
+    assert!(!error.is_empty(), "expected a diagnostic for throwing a linear value");
+}
