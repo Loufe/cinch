@@ -20,7 +20,7 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
 | `evidence/` | Recorded verification receipts grouped by subject (`current/`, `stdlib/`, `native/`, `runtime/`, `other/`) |
 | `notes/` | Detailed working notes and implementation reviews |
-| `patches/`, `proposals/`, `repros/` | Review patches, proposals, and minimized reproducers |
+| `proposals/`, `repros/` | Proposals and minimized reproducers |
 | `seed/`, `status-ui/` | Stage 0 seed patch (`seed/stage0.patch`) and bootstrap status dashboard |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
 
