@@ -3,7 +3,7 @@ import cinch/ast
 import cinch/type/syntax (IntrinsicOrigin, KProp, KType, Kind, Quant, Store, UApp, UBound, UCompare, UCon, UEnd, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UQual, URefine, URow, UType, add-error, store-error-count, value-carrier)
 import cinch/type/pretty (enter-level, restore-level)
 import cinch/type/subst (kind-equal, normalize, refinement-view, store-errors, type-kind, unify)
-import cinch/type (Scheme, add-diagnostics, map-requirements, map-scheme-types, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, store-clear-errors, store-collect-goals, store-current-decl, store-proof-goals, store-raw-goals, store-with-goals, substitute-bound, with-current-decl, with-families-and-promoted)
+import cinch/type (Scheme, add-diagnostics, map-requirements, map-scheme-types, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, store-clear-errors, store-collect-goals, store-current-decl, store-pattern-warnings, store-proof-goals, store-raw-goals, store-with-goals, store-with-pattern-warnings, substitute-bound, with-current-decl, with-families-and-promoted)
 import cinch/promote
 import cinch/index
 import cinch/total
@@ -285,7 +285,7 @@ source-unit-declarations plan names = case names of
 source-group-definitions: List BodyOutcome -> List CoreDefinition
 source-group-definitions outcomes = case outcomes of
   [] -> []
-  BodyOk (Some definition) goals origins : rest -> definition : source-group-definitions rest
+  BodyOk (Some definition) goals origins _ : rest -> definition : source-group-definitions rest
   other : rest -> source-group-definitions rest
 source-group-failed: List BodyOutcome -> Bool
 source-group-failed outcomes = case outcomes of [] -> False; BodyErr errors goals : rest -> True; other : rest -> source-group-failed rest
@@ -551,24 +551,24 @@ data BodyWork
   | CheckFunctionWork: Span -> String -> BodyWork
   | CheckMissingWork: Span -> String -> BodyWork
 data BodyOutcome
-  | BodyOk: Option CoreDefinition -> List ProofGoalSnapshot -> List IntrinsicOrigin -> BodyOutcome
+  | BodyOk: Option CoreDefinition -> List ProofGoalSnapshot -> List IntrinsicOrigin -> List (String, Span, String) -> BodyOutcome
   | BodyErr: List Diagnostic -> List ProofGoalSnapshot -> BodyOutcome
 
 check-body-work-item: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> BodyWork -> BodyOutcome
 check-body-work-item classes kinds families env clauses st item =
-  let base-st = if store-collect-goals st then store-clear-errors (store-with-goals [] st) else st in
+  let base-st = store-with-pattern-warnings [] (if store-collect-goals st then store-clear-errors (store-with-goals [] st) else st) in
   case item of
     CheckMissingWork s name ->
       BodyErr (store-errors (add-error s (string-concat "missing defining equation for " (diagnostic-member-name name)) base-st)) []
     CheckFunctionWork s name -> case check-definition classes kinds families env s name (indexed-clauses name clauses) base-st of
       (definition, ss) -> case definition of
         None -> case store-errors ss of
-          [] -> BodyOk None (store-proof-goals ss) []
+          [] -> BodyOk None (store-proof-goals ss) [] (store-pattern-warnings ss)
           errors -> BodyErr errors (store-proof-goals ss)
         Some core -> case resolve-inventory-definition classes (env-inventory env) core ss of
           (resolved, checked) -> let completed = default-task-failure-clauses (resolved.clauses) checked in
             case store-errors completed of
-              [] -> BodyOk (Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed resolved)) (store-proof-goals completed) (body-intrinsic-origins name completed)
+              [] -> BodyOk (Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed resolved)) (store-proof-goals completed) (body-intrinsic-origins name completed) (store-pattern-warnings completed)
               errors -> BodyErr errors (store-proof-goals completed)
 body-intrinsic-origins: String -> Store -> List IntrinsicOrigin
 body-intrinsic-origins owner st = own-intrinsic-origins owner (normalized-intrinsic-origins st)
@@ -581,7 +581,7 @@ check-body-work-batch classes kinds families env clauses st items backwards = ca
     BodyErr errors goals ->
       if store-collect-goals st then check-body-work-batch classes kinds families env clauses st rest ((BodyErr errors goals) : backwards)
       else reverse ((BodyErr errors goals) : backwards)
-    BodyOk definition goals origins -> check-body-work-batch classes kinds families env clauses st rest ((BodyOk definition goals origins) : backwards)
+    BodyOk definition goals origins pws -> check-body-work-batch classes kinds families env clauses st rest ((BodyOk definition goals origins pws) : backwards)
 
 checked-operations: Nat -> List (String, TypeExpr) -> List CheckedBinding -> Store -> (List CoreOperation, Store)
 checked-operations next ops env st = case ops of

@@ -61,13 +61,16 @@ col-has-tuple arity rows = any (\row -> case row of
   p : _ -> (case strip-pattern p of PTuple _ args -> list-length (pats-of args) == arity; other -> False)
   [] -> False) rows
 
-col-seen-ctors: List (List Pat) -> List String -> List String
-col-seen-ctors rows acc = case rows of
+col-seen-ctors: List String -> List (List Pat) -> List String -> List String
+col-seen-ctors active-names rows acc = case rows of
   [] -> acc
-  (p : _) : rest -> case constructor-pattern "" p of
-    PCon _ name _ -> col-seen-ctors rest (if elem name acc then acc else name : acc)
-    other -> col-seen-ctors rest acc
-  [] : rest -> col-seen-ctors rest acc
+  (p : _) : rest -> case strip-pattern p of
+    PCon _ name _ -> col-seen-ctors active-names rest (if elem name acc then acc else name : acc)
+    PFamilyCon _ fallback candidate _ ->
+      let name = if elem candidate active-names then candidate else fallback in
+      col-seen-ctors active-names rest (if elem name acc then acc else name : acc)
+    other -> col-seen-ctors active-names rest acc
+  [] : rest -> col-seen-ctors active-names rest acc
 
 active-family-ctors: List CheckedBinding -> UType -> List String -> Store -> Option (List (String, Nat, UType, Store))
 active-family-ctors env ty ctors st = case ctors of
@@ -124,8 +127,9 @@ pattern-useful-wild families env ty0 ty-tail rows q-tail st =
       Some name -> case family-ctors name families of
         Some ctors -> case active-family-ctors env ty0 ctors st of
           Some active | not (is-nil active) ->
-            let seen = col-seen-ctors rows [] in
-            if all (\(cn, _, _, _) -> elem cn seen) active then
+            let active-names = map (\(cn, _, _, _) -> cn) active
+                seen = col-seen-ctors active-names rows [] in
+            if all (\cn -> elem cn seen) active-names then
               any-ctor-useful families env rows q-tail ty-tail active
             else
               pattern-useful families env ty-tail (defaults rows) q-tail st
