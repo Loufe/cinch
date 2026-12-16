@@ -9,6 +9,10 @@ mod common;
 
 use common::source_frontend::check_sources;
 
+/// Both compilers name the property the same way; the rest of the sentence
+/// differs between the Rust seed and the self-hosted checker.
+const REFUSED: &str = "terminat";
+
 fn accepts(name: &str, src: &str) {
     if let Err(error) = check_sources(src, name) {
         panic!("{name}: expected the module to check: {error}");
@@ -30,7 +34,9 @@ fn a_loop_under_a_with_binding_is_total() {
     // The loop sits under `with (add = ...) in`; the guard walk descends through it.
     accepts(
         "with-loop",
-        "zero-poly: I64 -> I64 -> I64\n\
+        "import data/machine (WrappingAddI64)\n\
+         \n\
+         zero-poly: I64 -> I64 -> I64\n\
          zero-poly off acc = with (add = WrappingAddI64) in\n\
          \x20 if off < 512 then zero-poly (off + 16) (acc + 1)\n\
          \x20 else acc\n\
@@ -45,14 +51,16 @@ fn a_stuck_loop_under_a_with_binding_is_refused() {
     // The same shape with a cursor that never moves.
     rejects(
         "with-stuck",
-        "stuck: I64 -> I64 -> I64\n\
+        "import data/machine (WrappingAddI64)\n\
+         \n\
+         stuck: I64 -> I64 -> I64\n\
          stuck off acc = with (add = WrappingAddI64) in\n\
          \x20 if off < 512 then stuck off (acc + 1)\n\
          \x20 else acc\n\
          \n\
          main: Int\n\
          main = 0\n",
-        "not proved terminating",
+        REFUSED,
     );
 }
 
@@ -85,7 +93,7 @@ fn a_stuck_loop_in_a_do_block_is_refused() {
          \n\
          main: Int\n\
          main = 0\n",
-        "not proved terminating",
+        REFUSED,
     );
 }
 
@@ -112,7 +120,7 @@ fn a_block_step_guard_with_a_stuck_cursor_is_refused() {
          \n\
          main: Int\n\
          main = 0\n",
-        "not proved terminating",
+        REFUSED,
     );
 }
 
@@ -204,7 +212,7 @@ fn a_mutual_pair_that_never_advances_is_refused() {
          \n\
          main: Int\n\
          main = 0\n",
-        "not proved terminating",
+        REFUSED,
     );
 }
 
@@ -224,6 +232,40 @@ fn a_mutual_pair_that_moves_both_ways_is_refused() {
          \n\
          main: Int\n\
          main = 0\n",
-        "not proved terminating",
+        REFUSED,
+    );
+}
+
+#[test]
+fn clauses_may_not_each_pick_their_own_measure() {
+    // The first clause lowers `j` and the second lowers `i`, each raising
+    // the other: `seesaw 0 5` calls `seesaw 1 4`, which calls `seesaw 0 5`.
+    // One measure must serve every clause.
+    rejects(
+        "seesaw",
+        "seesaw: Nat -> Nat -> Nat\n\
+         seesaw 0 j = if j > 0 then seesaw 1 (j - 1) else 0\n\
+         seesaw i j = if i > 0 then seesaw (i - 1) (j + 1) else 0\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_bound_recomputed_each_iteration_is_no_bound() {
+    // `n` is a different value on every call, so `n - i` measures nothing:
+    // `i < i * i + 1` always holds.
+    rejects(
+        "moving-bound",
+        "chase: Nat -> Nat\n\
+         chase i =\n\
+         \x20 let n = i * i + 1 in\n\
+         \x20 if i < n then chase (i + 1) else i\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
     );
 }

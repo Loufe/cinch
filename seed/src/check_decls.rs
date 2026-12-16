@@ -14484,15 +14484,36 @@ impl Checker {
         }
         if std::env::var_os("CINCH_DEBUG_VIRAL_DIVERGES").is_some() {
             // Definitions that reach uncancellable divergence without
-            // declaring it: what a viral `#[diverges]` would ask to be marked.
-            let mut undeclared: Vec<&String> = self
-                .reaches_uncancellable_diverges
+            // declaring it (what a viral `#[diverges]` would ask to be
+            // marked), each with the diverging definitions it calls directly.
+            let diverging = |callee: &(String, String)| {
+                let cid = fn_id(&callee.0, &callee.1);
+                self.reaches_uncancellable_diverges.contains(cid.0.as_str())
+                    && !self.diverges_has_cancel.contains(cid.0.as_str())
+            };
+            let mut via: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
+            let refs = self.runtime_refs.iter().map(|(k, v)| (k, v.iter().collect::<Vec<_>>()));
+            let sites = self
+                .runtime_call_sites
                 .iter()
-                .filter(|id| !self.diverges_defs.contains(id.as_str()))
-                .collect();
-            undeclared.sort();
-            for id in undeclared {
-                eprintln!("cinch.viral-diverges undeclared {id}");
+                .map(|(k, (_, sites))| (k, sites.iter().map(|s| &s.callee).collect::<Vec<_>>()));
+            for ((caller_mod, caller_name), callees) in refs.chain(sites) {
+                let caller = fn_id(caller_mod, caller_name);
+                if self.diverges_defs.contains(caller.0.as_str())
+                    || !self.reaches_uncancellable_diverges.contains(caller.0.as_str())
+                {
+                    continue;
+                }
+                let row = via.entry(caller.0.to_string()).or_default();
+                for callee in callees.into_iter().filter(|c| diverging(c)) {
+                    let cid = fn_id(&callee.0, &callee.1);
+                    let mark = if self.diverges_defs.contains(cid.0.as_str()) { "!" } else { "" };
+                    row.insert(format!("{mark}{}", cid.0));
+                }
+            }
+            for (id, callees) in &via {
+                let list: Vec<&str> = callees.iter().map(String::as_str).collect();
+                eprintln!("cinch.viral-diverges undeclared {id} via {}", list.join(","));
             }
         }
         // Keep the manifest and interface in agreement after the fixed

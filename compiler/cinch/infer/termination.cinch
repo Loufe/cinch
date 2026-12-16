@@ -5,10 +5,11 @@
 import algebra/semigroup
 import data/bool
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (list-length, map, reverse)
+import data/list (any, concat-map, filter-map, list-length, map, reverse, take)
 import data/nat (nat-to-int)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
+import effect/sequencing (OptionSequencing)
 import data/char (char-code)
 import data/string (pack, string-length, string-concat-all, unpack)
 import text/lex/token (Span)
@@ -19,11 +20,11 @@ import cinch/index (graph-finish-order, graph-neighbors, reverse-graph-edges)
 import cinch/proof (AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
 import cinch/type/syntax (Store, UError, UType, add-error)
 import cinch/type (Scheme, mono, scheme-body)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CoreData, CorePattern, CoreTerm, core-type, term-children)
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CErasedApply, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CWith, CoreGiven, CoreData, CorePattern, CoreTerm, core-type, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, scheme-concludes-prop, total-core-has)
 import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
-import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
+import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
 export check-termination-and-redundant-diverges, def-owner-mod, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
@@ -307,7 +308,7 @@ collect-calls-in-term fuel targets env term =
   case term of
     CLet _ _ id lnm sc rhs body ->
       if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-        let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) in
+        let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
         collect-calls-in-term f targets next body
       else
         let (c1, l1) = collect-calls-in-term f targets env rhs in
@@ -318,8 +319,8 @@ collect-calls-in-term fuel targets env term =
       let (cc, lc) = collect-calls-in-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
       let hf = cond-branch-facts 12 env cond False in
-      let (cy, ly) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg)) yes in
-      let (cn, ln) = collect-calls-in-term f targets (TermEnv (hf <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg)) no in
+      let (cy, ly) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) yes in
+      let (cn, ln) = collect-calls-in-term f targets (TermEnv (hf <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) no in
       (cc <> cy <> cn, lc <> ly <> ln)
     CCase _ _ scrut alts ->
       let (cs, ls) = collect-calls-in-term f targets env scrut in
@@ -328,8 +329,12 @@ collect-calls-in-term fuel targets env term =
     CGuard _ _ cond body ->
       let (cc, lc) = collect-calls-in-term f targets env cond in
       let ht = cond-branch-facts 12 env cond True in
-      let (cb, lb) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg)) body in
+      let (cb, lb) = collect-calls-in-term f targets (TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)) body in
       (cc <> cb, lc <> lb)
+    CWith _ _ given value body ->
+      let (cv, lv) = collect-calls-in-term f targets env value in
+      let (cb, lb) = collect-calls-in-term f targets (bind-given (given.symbol) value env) body in
+      (cv <> cb, lv <> lb)
     CRecursiveFunctions sp _ members body ->
       let ldefs = extract-local-rec-defs sp members in
       let grp = LocalRecGroup ldefs env in
@@ -356,7 +361,7 @@ unwrap-app-calls-acc fuel targets env term args =
       (case args of
         _ : _ ->
           if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-            let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) in
+            let next = TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens) in
             unwrap-app-calls-acc f1 targets next body args
           else
             let (c1, l1) = collect-calls-in-term f1 targets env rhs in
@@ -536,22 +541,102 @@ param-cand-list infos = case infos of
 bytes-len-cands: Nat -> List Arithmetic
 bytes-len-cands id = [AVariable ("#bytes-length:" <> show-nat id), AVariable ("#string-length:" <> show-nat id), AVariable ("#array-length:" <> show-nat id), AVariable ("#vector-length:" <> show-nat id)]
 
--- Substitute param ariths using call-site substitution
-subst-arith-with-ids: List (Nat, Arithmetic) -> Arithmetic -> Arithmetic
-subst-arith-with-ids id-map a = case a of
-  AInteger n -> AInteger n
-  AVariable s -> lookup-var-id-str s id-map a
-  APlus x y -> APlus (subst-arith-with-ids id-map x) (subst-arith-with-ids id-map y)
-  AMinus x y -> AMinus (subst-arith-with-ids id-map x) (subst-arith-with-ids id-map y)
-  ATimes x y -> ATimes (subst-arith-with-ids id-map x) (subst-arith-with-ids id-map y)
-  other -> a
+-- ---------------------------------------------------------------------------
+-- One synthesized measure for a recursive group
+--
+-- A definition with one clause, one with several, and a mutual cycle are the
+-- same problem: find one measure, a function of the argument positions, that
+-- no call in the group raises. The calls that strictly lower it must cut
+-- every cycle, so the calls that only hold it level may form no cycle of
+-- their own. The measure is read off any member's guards, stated over
+-- parameter positions, and restated at every clause and every call.
 
-lookup-var-id-str: String -> List (Nat, Arithmetic) -> Arithmetic -> Arithmetic
-lookup-var-id-str s pairs fallback = case pairs of
-  [] -> fallback
-  (id, rep) : rest ->
-    if s == ("#v:" <> show-nat id) then rep
-    else lookup-var-id-str s rest fallback
+-- | What one recursive call does to the group's measure.
+data Descent
+  | Strict: Descent
+  | Level: Descent
+  | Unproved: Descent
+
+-- | One clause of one member: its parameters, the recursive calls it makes
+-- into the group, and the bounds its guards state.
+data Frame = {
+  owner: String,
+  params: List CorePattern,
+  calls: List CallSite,
+  guards: List Arithmetic,
+}
+
+measure-var-kinds: List String
+measure-var-kinds = ["#v:", "#bytes-length:", "#string-length:", "#array-length:", "#vector-length:"]
+
+-- | The kind prefix of `s` when it is the measure variable numbered `key`.
+kind-of-variable: String -> String -> List String -> Option String
+kind-of-variable s key kinds = case kinds of
+  [] -> None
+  k : rest -> if s == (k <> key) then Some k else kind-of-variable s key rest
+
+-- | Rewrite every variable of a measure, or refuse the measure: a variable
+-- with no image is a value the group does not account for.
+map-measure-vars: (String -> Option Arithmetic) -> Arithmetic -> Option Arithmetic
+map-measure-vars f a = case a of
+  AInteger _ -> Some a
+  AVariable s -> f s
+  APlus x y -> both-sides APlus (map-measure-vars f x) (map-measure-vars f y)
+  AMinus x y -> both-sides AMinus (map-measure-vars f x) (map-measure-vars f y)
+  ATimes x y -> both-sides ATimes (map-measure-vars f x) (map-measure-vars f y)
+  other -> None
+
+both-sides: (Arithmetic -> Arithmetic -> Arithmetic) -> Option Arithmetic -> Option Arithmetic -> Option Arithmetic
+both-sides node l r = case (l, r) of
+  (Some x, Some y) -> Some (node x y)
+  other -> None
+
+-- | Renumber measure variables: binder ids to positions, or back.
+rename-variable: List (Nat, Nat) -> String -> Option Arithmetic
+rename-variable pairs s = case pairs of
+  [] -> None
+  (from, to) : rest -> case kind-of-variable s (show-nat from) measure-var-kinds of
+    Some kind -> Some (AVariable (kind <> show-nat to))
+    None -> rename-variable rest s
+
+-- | State a callee's measure over the caller's variables. An argument the
+-- arithmetic cannot read has no entry in `args`, so a measure that reads it
+-- is refused: an unknown value is never "unchanged". A length follows its
+-- carrier only when the argument is itself a variable.
+restate-variable: List (Nat, Arithmetic) -> String -> Option Arithmetic
+restate-variable args s = case args of
+  [] -> None
+  (id, rep) : rest -> case kind-of-variable s (show-nat id) measure-var-kinds of
+    None -> restate-variable rest s
+    Some kind ->
+      if kind == "#v:" then Some rep
+      else case rep of
+        AVariable r ->
+          if string-starts-with "#v:" r then Some (AVariable (kind <> string-drop-nat 3 r)) else None
+        other -> None
+
+-- | `(binder id, position)` for each parameter bound to a plain variable.
+param-slots-at: Nat -> List CorePattern -> List (Nat, Nat)
+param-slots-at pos pats = case pats of
+  [] -> []
+  p : rest ->
+    let more = param-slots-at (pos + 1) rest in
+    case p of
+      CPVar _ _ id _ -> (id, pos) : more
+      other -> more
+
+flip-pairs: List (Nat, Nat) -> List (Nat, Nat)
+flip-pairs pairs = case pairs of
+  [] -> []
+  (a, b) : rest -> (b, a) : flip-pairs rest
+
+-- | A measure over a clause's binders, stated over parameter positions.
+shape-of-measure: List CorePattern -> Arithmetic -> Option Arithmetic
+shape-of-measure pats = map-measure-vars (rename-variable (param-slots-at 0 pats))
+
+-- | A positional measure stated over a clause's binders.
+measure-at: List CorePattern -> Arithmetic -> Option Arithmetic
+measure-at pats = map-measure-vars (rename-variable (flip-pairs (param-slots-at 0 pats)))
 
 zip-id-ariths-at: Nat -> TermEnv -> List CorePattern -> List CoreTerm -> (TermEnv, Option (List (Nat, Arithmetic)))
 zip-id-ariths-at idx env pats args = case (pats, args) of
@@ -569,38 +654,110 @@ zip-id-ariths-at idx env pats args = case (pats, args) of
       other -> None)
   other -> (env, None)
 
-try-any-arith-measure: TermEnv -> List CorePattern -> List CallSite -> List Arithmetic -> Bool
-try-any-arith-measure _ _ _ [] = False
-try-any-arith-measure _ pats calls (m : rest) =
-  if all-calls-arith-descend pats m calls then True
-  else try-any-arith-measure empty-term-env pats calls rest
+def-frames: List String -> TermEnv -> CoreDefinition -> List Frame
+def-frames names base-env def = clause-frames names def (scheme-param-facts (def.scheme) base-env) (def.clauses)
 
-all-calls-arith-descend: List CorePattern -> Arithmetic -> List CallSite -> Bool
-all-calls-arith-descend pats m calls = case calls of
+clause-frames: List String -> CoreDefinition -> TermEnv -> List CoreClause -> List Frame
+clause-frames names def env clauses = case clauses of
+  [] -> []
+  CoreClause _ pats body : rest ->
+    let entry-env = pattern-entry-facts pats env in
+    let (calls, _) = collect-calls-in-term 512 names entry-env body in
+    let guards = case calls of
+          [] -> []
+          _ -> guard-measures-in-term 64 entry-env body in
+    Frame (def.name) pats calls guards : clause-frames names def env rest
+
+frame-shapes: Frame -> List Arithmetic
+frame-shapes fr = case fr.calls of
+  [] -> []
+  _ -> filter-map (shape-of-measure (fr.params)) (fr.guards <> param-measure-candidates (fr.params))
+
+-- | The callee's measure at one call, over the caller's variables, with the
+-- facts the call's arguments add.
+callee-measure: (seq: OptionSequencing) => List CoreDefinition -> Arithmetic -> CallSite -> Option (TermEnv, Arithmetic)
+callee-measure group shape cs = do
+  callee <- find-def-by-name (cs.cs-callee) group
+  cpats <- first-clause-params (callee.clauses)
+  at-callee <- measure-at cpats shape
+  case zip-id-ariths-at 0 (cs.cs-env) cpats (cs.cs-args) of
+    (env, Some args) -> do
+      restated <- map-measure-vars (restate-variable args) at-callee
+      Some (env, restated)
+    other -> None
+
+first-clause-params: List CoreClause -> Option (List CorePattern)
+first-clause-params clauses = case clauses of
+  [] -> None
+  CoreClause _ pats _ : _ -> Some pats
+
+call-descent: List CoreDefinition -> Arithmetic -> Arithmetic -> CallSite -> Descent
+call-descent group shape m cs = case callee-measure group shape cs of
+  None -> Unproved
+  Some (env, rm) ->
+    let hyps = env.te-hyps in
+    if prove-omega hyps (PCompare AtLeast m (AInteger 0)) && prove-omega hyps (PCompare Less rm m) then Strict
+    else if prove-omega hyps (PCompare AtMost rm m) then Level
+    else Unproved
+
+-- | The `(caller, callee)` pairs of a frame's level calls, or `None` when a
+-- call is not proved to keep the measure from rising.
+level-calls: List CoreDefinition -> Arithmetic -> Arithmetic -> String -> List CallSite -> Option (List (String, String))
+level-calls group shape m caller calls = case calls of
+  [] -> Some []
+  cs : rest -> case call-descent group shape m cs of
+    Unproved -> None
+    Strict -> level-calls group shape m caller rest
+    Level -> case level-calls group shape m caller rest of
+      Some more -> Some ((caller, cs.cs-callee) : more)
+      None -> None
+
+frames-level-calls: List CoreDefinition -> Arithmetic -> List Frame -> Option (List (String, String))
+frames-level-calls group shape frames = case frames of
+  [] -> Some []
+  fr : rest -> case fr.calls of
+    [] -> frames-level-calls group shape rest
+    _ -> case measure-at (fr.params) shape of
+      None -> None
+      Some m -> case (level-calls group shape m (fr.owner) (fr.calls), frames-level-calls group shape rest) of
+        (Some here, Some more) -> Some (here <> more)
+        other -> None
+
+has-source: String -> List (String, String) -> Bool
+has-source name edges = case edges of
+  [] -> False
+  (from, _) : rest -> from == name || has-source name rest
+
+live-edges: List (String, String) -> List (String, String) -> List (String, String)
+live-edges all-edges edges = case edges of
+  [] -> []
+  (from, to) : rest ->
+    if has-source to all-edges then (from, to) : live-edges all-edges rest
+    else live-edges all-edges rest
+
+-- | No cycle among the level calls. An edge into a member that makes no
+-- level call lies on no cycle; peel those until none is left or none peels.
+level-calls-acyclic: Nat -> List (String, String) -> Bool
+level-calls-acyclic fuel edges = case edges of
   [] -> True
-  cs : rest ->
-    case zip-id-ariths-at 0 (cs.cs-env) pats (cs.cs-args) of
-      (_, None) -> False
-      (call-env, Some id-map) ->
-        let rm = subst-arith-with-ids id-map m in
-        measure-lex-proves (call-env.te-hyps) [m] [rm]
-          && all-calls-arith-descend pats m rest
+  _ ->
+    if fuel == 0 then False
+    else
+      let live = live-edges edges edges in
+      if list-length live == list-length edges then False
+      else level-calls-acyclic (fuel - 1) live
 
-synth-clause-ok: CoreDefinition -> TermEnv -> CoreClause -> Bool
-synth-clause-ok def base-env clause = case clause of
-  CoreClause _ pats body ->
-    let entry-env = pattern-entry-facts pats (scheme-param-facts (def.scheme) base-env) in
-    let (calls, _) = collect-calls-in-term 512 [def.name] entry-env body in
-    case calls of
-      [] -> True
-      _ ->
-        let cands = guard-measures-in-term 64 entry-env body <> param-measure-candidates pats in
-        try-any-arith-measure entry-env pats calls cands
+shape-proves-group: List CoreDefinition -> List Frame -> Arithmetic -> Bool
+shape-proves-group group frames shape = case frames-level-calls group shape frames of
+  None -> False
+  Some edges -> level-calls-acyclic (list-length edges + 1) edges
 
-all-synth-clauses-ok: CoreDefinition -> TermEnv -> List CoreClause -> Bool
-all-synth-clauses-ok def base-env clauses = case clauses of
-  [] -> True
-  c : rest -> synth-clause-ok def base-env c && all-synth-clauses-ok def base-env rest
+-- | Some guard-derived measure proves every member of the group terminating.
+synth-group-ok: TermEnv -> List CoreDefinition -> Bool
+synth-group-ok base-env group =
+  let names = map (\d -> (d: CoreDefinition).name) group in
+  let frames = concat-map (def-frames names base-env) group in
+  any (shape-proves-group group frames) (take 64 (concat-map frame-shapes frames))
 
 -- ---------------------------------------------------------------------------
 -- Local CRecursiveFunctions verification + top-level SCC verification
@@ -625,11 +782,11 @@ verify-local-rec-group st grp =
     [single] ->
       (case check-runtime-sct-reason st single of
         None -> True
-        Some _ -> all-synth-clauses-ok single env (single.clauses))
+        Some _ -> synth-group-ok env [single])
     many ->
       case check-runtime-sct-scc-reason st many of
         None -> True
-        Some _ -> False
+        Some _ -> synth-group-ok env many
 
 verify-all-local-groups: Store -> List LocalRecGroup -> Bool
 verify-all-local-groups st grps = case grps of
@@ -654,7 +811,7 @@ verify-scc-terminates st ds base-env fwd scc-defs = case scc-defs of
         case check-runtime-sct-reason st single of
           None -> None
           Some _ ->
-            if all-synth-clauses-ok single base-env (single.clauses) then None
+            if synth-group-ok base-env [single] then None
             else Some ("cannot prove termination of `" <> short-global-name (single.name) <> "` (add `#[decreases(...)]` or `#[diverges]`)")
   many ->
     -- Check if any/all carry #[decreases(...)] with identical measure string, else SCT
@@ -665,8 +822,8 @@ verify-scc-terminates st ds base-env fwd scc-defs = case scc-defs of
         case check-runtime-sct-scc-reason st many of
           None -> None
           Some reason ->
-            let names = map (\d -> short-global-name ((d: CoreDefinition).name)) many in
-            Some ("mutually recursive definitions must terminate" <> (if reason == "" then "" else ": " <> reason))
+            if synth-group-ok base-env many then None
+            else Some ("mutually recursive definitions must terminate" <> (if reason == "" then "" else ": " <> reason))
 
 all-defs-have-decreases: List Decl -> List CoreDefinition -> Bool
 all-defs-have-decreases ds defs = case defs of

@@ -18,11 +18,11 @@ import cinch/type/syntax (KType, Store, UApp, UBound, UCompare, UCon, UFun, UFun
 import cinch/type/subst (refinement-view)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
 import cinch/export-type (diagnostic-member-name, export-global)
-import cinch/core/syntax (CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CDecision, CDischarge, CEInstance, CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine, CRefineProof, CRequire, CUnit, CUse, CoreConstructor, CoreData, CorePattern, CoreTerm, core-data-constructors, core-data-name, core-type, term-children)
+import cinch/core/syntax (CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CDecision, CDischarge, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine, CRefineProof, CRequire, CUnit, CUse, CWith, CoreGiven, CoreConstructor, CoreData, CorePattern, CoreTerm, core-data-constructors, core-data-name, core-type, term-children)
 import cinch/core/grind/graph (grind-la-proves-fast, grind-la-proves-omega)
 
 export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MNeg, MAdd, MSub, MMul
-export TermEnv (..), empty-term-env, with-hyp, prove-omega, prove-unsat
+export TermEnv (..), empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat
 export arith-var, short-global-name, decode-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts
@@ -47,13 +47,15 @@ data TermEnv = {
   te-var-tys: List (Nat, UType),
   te-let-map: List (Nat, CoreTerm),
   te-nonneg: List Nat,
+  -- Instance bindings in scope: `with (add = I) in` as `(capability, I)`.
+  te-givens: List (String, String),
 }
 
 empty-term-env: TermEnv
-empty-term-env = TermEnv [] [] [] []
+empty-term-env = TermEnv [] [] [] [] []
 
 with-hyp: Proposition -> TermEnv -> TermEnv
-with-hyp p env = TermEnv (p : env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg)
+with-hyp p env = TermEnv (p : env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
 
 arith-var: Nat -> Arithmetic
 arith-var id = AVariable ("#v:" <> nat-to-string id)
@@ -192,7 +194,7 @@ unwrap-app-env-acc fuel env term args =
         _ : _ ->
           let next =
                 if string-starts-with "#dependent-function" lnm || string-starts-with "#argument-function" lnm then
-                  TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg)
+                  TermEnv (env.te-hyps) (env.te-var-tys) ((id, rhs) : env.te-let-map) (env.te-nonneg) (env.te-givens)
                 else bind-let-facts f1 id sc rhs env in
           unwrap-app-env-acc f1 next body args
         [] -> (env, term, args))
@@ -379,8 +381,8 @@ is-builtin-cmp-dict dict =
     (let ds = short-global-name dict in
      string-starts-with "Ord_" ds || string-starts-with "Eq_" ds)
 
-head-name: CoreTerm -> Option String
-head-name term = case unwrap-wrappers term of
+head-name: TermEnv -> CoreTerm -> Option String
+head-name env term = case unwrap-wrappers term of
   CUse _ _ name role _ -> if role == "constructor" then None else Some name
   CQualifiedUse _ _ name role _ _ -> if role == "constructor" then None else Some name
   CMethod _ _ name _ _ _ evidence ->
@@ -390,8 +392,48 @@ head-name term = case unwrap-wrappers term of
         if mshort == "+" || mshort == "-" || mshort == "*" then
           if is-builtin-arith-dict dict then Some name else None
         else if is-builtin-cmp-dict dict then Some name else None
+      (CEGiven _ _ capability) : _ ->
+        (case lookup-given capability (env.te-givens) of
+          Some dict -> named-instance-op (short-global-name name) dict
+          None -> None)
       other -> None)
   other -> None
+
+lookup-given: String -> List (String, String) -> Option String
+lookup-given capability givens = case givens of
+  [] -> None
+  (name, dict) : rest -> if name == capability then Some dict else lookup-given capability rest
+
+-- | Bring `with (class = Instance) in` into scope. Only a binding to a named
+-- instance is recorded; any other evidence leaves its methods unread.
+bind-given: String -> CoreTerm -> TermEnv -> TermEnv
+bind-given capability value env = case unwrap-wrappers value of
+  CUse _ _ dict role _ ->
+    if role == "instance" then TermEnv (env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) ((capability, dict) : env.te-givens)
+    else env
+  other -> env
+
+-- | The machine operation a base named instance's method stands for:
+-- `+` at `WrappingAddI64` is `wrapping-add-i64`, read with that operation's
+-- no-overflow side conditions.
+named-instance-op: String -> String -> Option String
+named-instance-op method dict =
+  if not (is-base-module-symbol dict) then None
+  else
+    let inst = short-global-name dict in
+    if method == "+" then machine-op-for "WrappingAdd" "wrapping-add-" inst machine-carriers
+    else if method == "-" then machine-op-for "WrappingSub" "wrapping-sub-" inst machine-carriers
+    else None
+
+machine-carriers: List (String, String)
+machine-carriers = [("I64", "i64"), ("I32", "i32"), ("I16", "i16"), ("I8", "i8"), ("Isize", "isize"), ("U64", "u64"), ("U32", "u32"), ("U16", "u16"), ("U8", "u8"), ("Usize", "usize")]
+
+machine-op-for: String -> String -> String -> List (String, String) -> Option String
+machine-op-for family op inst carriers = case carriers of
+  [] -> None
+  (carrier, suffix) : rest ->
+    if inst == (family <> carrier) then Some (op <> suffix)
+    else machine-op-for family op inst rest
 
 head-is-base-len: CoreTerm -> Bool
 head-is-base-len term = case unwrap-wrappers term of
@@ -607,7 +649,7 @@ term-arith fuel env term =
     CPrimitive _ _ op args -> prim-arith f env op (args-list args)
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
-      case head-name hd of
+      case head-name env1 hd of
         Some fn-name ->
           let short = short-global-name fn-name in
           if (short == "bytes-len" || short == "bytesLen" || short == "bytes-len-i64" || short == "bytesLenI64" || short == "string-length" || short == "stringLen" || short == "array-length" || short == "arrayLen" || short == "vector-len" || short == "vectorLen" || short == "list-length") && not (head-is-base-len hd) then None
@@ -646,7 +688,7 @@ div-step-parts fuel env term =
         None -> None)
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
-      case (head-name hd, sp) of
+      case (head-name env1 hd, sp) of
         (Some fn-name, [a, b]) ->
           let short = short-global-name fn-name in
           if is-unsigned-shr short then
@@ -674,7 +716,7 @@ arg-arith-with-facts idx env term =
                 [PCompare AtLeast x (AInteger 0),
                  PCompare AtMost (ATimes (AInteger d) x) lhs,
                  PCompare AtMost lhs (APlus (ATimes (AInteger d) x) (AInteger (d - 1)))] in
-          (TermEnv (extra <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg), Some x)
+          (TermEnv (extra <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens), Some x)
         else (env, None)
       None -> (env, None)
 
@@ -738,7 +780,7 @@ term-cond fuel env term =
             None -> None))
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
-      case head-name hd of
+      case head-name env1 hd of
         Some fn-name -> app-cond f env1 fn-name sp
         None -> None
 
@@ -777,11 +819,11 @@ cond-branch-facts fuel env cond truth =
         (Some True, Some False, _) -> cond-branch-facts f env c truth
         (Some True, _, False) ->
           let hc = cond-branch-facts f env c False in
-          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
           hc <> cond-branch-facts f env1 n False
         (_, Some False, True) ->
           let hc = cond-branch-facts f env c True in
-          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+          let env1 = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
           hc <> cond-branch-facts f env1 y True
         other ->
           case term-cond f env cond of
@@ -795,7 +837,7 @@ cond-branch-facts fuel env cond truth =
         None -> [])
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
-      case (head-name hd, sp) of
+      case (head-name env1 hd, sp) of
         (Some fn-name, [inner]) | short-global-name fn-name == "not" ->
           cond-branch-facts f env1 inner (not truth)
         other2 ->
@@ -824,7 +866,7 @@ bind-let-facts fuel id sc rhs env =
   let ty-facts = type-bounds-for-var x ty <> type-bounds-for-var x (scheme-body sc) in
   let trusted-ref = not (term-calls-untrusted-foreign 32 rhs) in
   let ref-facts = if trusted-ref then refinement-prop x ty <> refinement-prop x (scheme-body sc) else [] in
-  let base-env = TermEnv (ty-facts <> ref-facts <> env.te-hyps) ((id, ty) : env.te-var-tys) ((id, rhs) : env.te-let-map) env.te-nonneg in
+  let base-env = TermEnv (ty-facts <> ref-facts <> env.te-hyps) ((id, ty) : env.te-var-tys) ((id, rhs) : env.te-let-map) env.te-nonneg (env.te-givens) in
   let extra = case unwrap-wrappers rhs of
         CIf _ _ c a b ->
           (case term-cond fuel env c of
@@ -838,7 +880,7 @@ bind-let-facts fuel id sc rhs env =
           (case term-arith fuel env rhs of
             Some rv -> [PCompare Equal x rv]
             None -> let-div-facts fuel env id rhs) in
-  TermEnv (extra <> base-env.te-hyps) (base-env.te-var-tys) (base-env.te-let-map) (base-env.te-nonneg)
+  TermEnv (extra <> base-env.te-hyps) (base-env.te-var-tys) (base-env.te-let-map) (base-env.te-nonneg) (base-env.te-givens)
 
 index-to-arith: Nat -> Option Arithmetic -> IndexTerm -> Option Arithmetic
 index-to-arith var-id var-opt idx = case idx of
@@ -943,7 +985,7 @@ pattern-entry-facts pats env = case pats of
   [] -> env
   p : rest ->
     let (hs, vts) = pattern-facts-one p in
-    let next = TermEnv (hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+    let next = TermEnv (hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
     pattern-entry-facts rest next
 
 scheme-reqs-props: List Requirement -> List Proposition
@@ -954,7 +996,7 @@ scheme-reqs-props reqs = case reqs of
 scheme-param-facts: Scheme -> TermEnv -> TermEnv
 scheme-param-facts sc env =
   let hs = scheme-reqs-props (scheme-requirements sc) in
-  TermEnv (hs <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg)
+  TermEnv (hs <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
 
 case-arm-facts: TermEnv -> CoreTerm -> CorePattern -> TermEnv
 case-arm-facts env scrut pat =
@@ -968,7 +1010,7 @@ case-arm-facts env scrut pat =
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
         other -> [] in
-  TermEnv (extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg)
+  TermEnv (extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens)
 
 -- ---------------------------------------------------------------------------
 -- #[decreases(...)] measure expression parser & evaluator
@@ -1147,12 +1189,12 @@ synth-from-cond fuel env cond =
     CIf _ _ c y n ->
       let hc = cond-branch-facts 12 env c True in
       let hnc = cond-branch-facts 12 env c False in
-      let env-t = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
-      let env-f = TermEnv (hnc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+      let env-t = TermEnv (hc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+      let env-f = TermEnv (hnc <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
       synth-from-cond f env c <> synth-from-cond f env-t y <> synth-from-cond f env-f n
     other ->
       let (env1, hd, sp) = unwrap-app-env f env resolved in
-      case (head-name hd, sp) of
+      case (head-name env1 hd, sp) of
         (Some fn-name, [inner]) | short-global-name fn-name == "not" -> synth-from-cond f env1 inner
         (Some fn-name, [a, b]) -> synth-from-cmp fn-name env1 a b
         other2 -> case resolved of
@@ -1192,16 +1234,18 @@ guard-measures-in-term fuel env term =
       let m0 = synth-from-cond 12 env cond in
       let hyps-t = cond-branch-facts 12 env cond True in
       let hyps-f = cond-branch-facts 12 env cond False in
-      let env-t = TermEnv (hyps-t <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
-      let env-f = TermEnv (hyps-f <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+      let env-t = TermEnv (hyps-t <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
+      let env-f = TermEnv (hyps-f <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
       m0 <> guard-measures-in-term f env-t yes <> guard-measures-in-term f env-f no
     CCase _ _ scrut alts ->
       guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
     CGuard _ _ cond body ->
       let m0 = synth-from-cond 12 env cond in
       let ht = cond-branch-facts 12 env cond True in
-      let env-t = TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) in
+      let env-t = TermEnv (ht <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) in
       m0 <> guard-measures-in-term f env cond <> guard-measures-in-term f env-t body
+    CWith _ _ given value body ->
+      guard-measures-in-term f env value <> guard-measures-in-term f (bind-given (given.symbol) value env) body
     other -> guard-measures-list f env (term-children other)
 
 guard-measures-alts: Nat -> TermEnv -> CoreTerm -> CoreTerm -> List Arithmetic
