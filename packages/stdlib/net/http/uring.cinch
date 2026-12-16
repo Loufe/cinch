@@ -138,6 +138,9 @@ cqe-batch = 1024
 --              +120 `TlsFastConn` (tx base, rx base, suite word, slab size)
 --   2318336  per-connection buffers, 8192 x 131072:
 --              +0 transmit (65536), +65536 request carry (16384), +81920 ciphertext carry (49152)
+--   1076060160  per-connection record keys, 8192 x 8192: +0 transmit key, +4096 receive key.
+--              A connection's keys live here, where a key of its own would map and unmap a
+--              page: four system calls and two page faults for every connection accepted.
 #[no-alloc]
 off-routes: I64
 off-routes = 4096
@@ -175,8 +178,12 @@ off-bufs: I64
 off-bufs = 2318336
 
 #[no-alloc]
+off-keys: I64
+off-keys = 1076060160
+
+#[no-alloc]
 slab-bytes: U64
-slab-bytes = 1076060160
+slab-bytes = 1143169024
 
 #[no-alloc]
 st-free: U32
@@ -254,6 +261,11 @@ conn-slot slab fd = at slab (wrapping-add-i64 off-conns (wrapping-shl-i64 (u32-t
 #[no-alloc]
 conn-tx: I64 -> U32 -> I64
 conn-tx slab fd = at slab (wrapping-add-i64 off-bufs (wrapping-shl-i64 (u32-to-i64 fd) 17))
+
+#[inline(always)]
+#[no-alloc]
+conn-keys: I64 -> U32 -> I64
+conn-keys slab fd = at slab (wrapping-add-i64 off-keys (wrapping-shl-i64 (u32-to-i64 fd) 13))
 
 #[inline(always)]
 #[no-alloc]
@@ -809,7 +821,8 @@ on-handshake w tls fd slot buf len = case tls of
                 put-bytes wire 0 (at tx (u32-to-i64 end))
                 raw-store-u32 (at slot 68) (wrapping-add-u32 end wire-len)
                 if tls-fast-server-handshake-complete next then do
-                    conn <- tls-fast-server-handoff next
+                    let keys = conn-keys w.uw-slab fd
+                    conn <- tls-fast-server-handoff-at next (wrapping-i64-to-u64 keys) (wrapping-i64-to-u64 (at keys 4096))
                     if tls-fast-conn-is-valid conn then do
                         store-tls-conn slot conn
                         raw-store-u32 (at slot 92) tls-established

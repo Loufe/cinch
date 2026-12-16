@@ -37,7 +37,7 @@ import prim/wide
 
 -- Key & connection types
 export TlsAeadKey (..), tls-aead-key-empty, tls-aead-key-is-valid, tls-aead-key-suite
-export tls-aead-key-new, tls-aead-key-destroy, tls-aead-key-seq, tls-aead-key-set-seq
+export tls-aead-key-new, tls-aead-key-new-at, tls-aead-key-bytes, tls-aead-key-destroy, tls-aead-key-seq, tls-aead-key-set-seq
 export tls-aead-key-phase, tls-aead-key-epoch
 export tls-aead-key-iv-addr, tls-aead-key-scratch-addr
 export tls-suite-code-aes128-gcm, tls-suite-code-aes256-gcm, tls-suite-code-chacha20
@@ -56,14 +56,15 @@ export tls-fast-record-seal-in-place, tls-fast-record-open-in-place
 export tls-fast-tls12-header-len, tls-fast-record-seal-in-place-tls12, tls-fast-record-open-in-place-tls12
 
 -- Zero-copy connection & Crypto.Tls client/server handshake handoff
-export TlsFastConn (..), tls-fast-conn-empty, tls-fast-conn-from-keys, tls-fast-conn-from-tkm, tls-fast-conn-destroy, tls-fast-conn-is-valid
+export TlsFastConn (..), tls-fast-conn-empty, tls-fast-conn-from-keys, tls-fast-conn-from-keys-at
+export tls-fast-conn-from-tkm, tls-fast-conn-from-tkm-at, tls-fast-conn-destroy, tls-fast-conn-is-valid
 export tls-fast-conn-tx-key, tls-fast-conn-rx-key, tls-fast-conn-tls-version
 export tls-fast-conn-seal-in-place, tls-fast-conn-open-in-place
 export tls-fast-conn-seal-in-place-tls12, tls-fast-conn-open-in-place-tls12
 export tls-fast-conn-update-tx-key, tls-fast-conn-update-rx-key
 export TlsFastHandshake, tls-fast-server-new, tls-fast-server-feed
 export tls-fast-server-handshake-complete, tls-fast-server-state
-export tls-fast-server-handoff, tls-fast-server-handoff-keys, tls-fast-server-handoff-exported
+export tls-fast-server-handoff, tls-fast-server-handoff-at, tls-fast-server-handoff-keys, tls-fast-server-handoff-exported
 export TlsFastClientHandshake, tls-fast-client-start, tls-fast-client-feed
 export tls-fast-client-handshake-complete, tls-fast-client-state, tls-fast-client-handoff
 
@@ -5717,25 +5718,52 @@ tls-aead-key-new suite key iv =
     dma <- engine-dma-alloc slab-bytes 4096
     if eq-u64 dma 0 then
         tls-aead-key-empty ()
-      else do
-        let
-          base = wrapping-u64-to-i64 dma
-          hw-aes = detect-hw-aes ()
-          hw-clmul = detect-hw-clmul ()
-          hw-eor3 = wrapping-u32-to-u8 (gcm-has-eor3-probe 0)
-        init-aead-dma-slab code hw-aes base key iv
-        raw-store-u8 (wrapping-add-i64 base off-kernel-phase) tls-rec-phase-established
-        raw-store-u32 (wrapping-add-i64 base off-kernel-epoch) 0
-        TlsAeadKey dma code hw-aes hw-clmul hw-eor3 4096
+      else
+        key-in-slab code dma 4096 key iv
   else tls-aead-key-empty ()
 
--- | Zero sensitive key material in the DMA slab and unmap it.
+-- | A key pre-expanded into storage the caller owns: `tls-aead-key-bytes`
+-- bytes at `base`, aligned to a page, which the key overwrites. A server that
+-- holds many connections keeps this storage beside the rest of a
+-- connection's state, where `tls-aead-key-new` would map and unmap a page for
+-- every key. `tls-aead-key-destroy` clears the key and leaves the storage
+-- to the caller. Returns an invalid handle if the key or IV length is wrong or
+-- `base` is zero.
+tls-aead-key-new-at: TlsCipherSuite -> Bytes -> Bytes -> U64 -> [MVar] TlsAeadKey
+tls-aead-key-new-at suite key iv base =
+  let code = suite-to-code suite in
+  if key-lengths-valid code key iv && ne-u64 base 0 then do
+    raw-zero-bytes (wrapping-u64-to-i64 base) 0 4096
+    key-in-slab code base 0 key iv
+  else tls-aead-key-empty ()
+
+-- | Bytes of storage a key occupies.
+#[no-alloc]
+tls-aead-key-bytes: U64
+tls-aead-key-bytes = slab-bytes
+
+-- | Expand a key into a zeroed slab. `owned` is the size to unmap when the
+-- key is destroyed, zero for storage the caller owns.
+key-in-slab: U8 -> U64 -> U32 -> Bytes -> Bytes -> [MVar] TlsAeadKey
+key-in-slab code dma owned key iv = do
+  let
+    base = wrapping-u64-to-i64 dma
+    hw-aes = detect-hw-aes ()
+    hw-clmul = detect-hw-clmul ()
+    hw-eor3 = wrapping-u32-to-u8 (gcm-has-eor3-probe 0)
+  init-aead-dma-slab code hw-aes base key iv
+  raw-store-u8 (wrapping-add-i64 base off-kernel-phase) tls-rec-phase-established
+  raw-store-u32 (wrapping-add-i64 base off-kernel-epoch) 0
+  TlsAeadKey dma code hw-aes hw-clmul hw-eor3 owned
+
+-- | Zero sensitive key material in the slab, and unmap the slab if the key owns it.
 tls-aead-key-destroy: TlsAeadKey -> [IO, MVar] IoError
 tls-aead-key-destroy k =
   if eq-u64 k.aead-dma-base 0 then IoOk
   else do
     raw-zero-bytes (wrapping-u64-to-i64 k.aead-dma-base) 0 1024
-    engine-dma-free k.aead-dma-base (u32-to-u64 k.aead-slab-size)
+    if eq-u32 k.aead-slab-size 0 then IoOk
+      else engine-dma-free k.aead-dma-base (u32-to-u64 k.aead-slab-size)
 
 -- | Construct a bidirectional zero-copy `TlsFastConn` from TX and RX key/IV pairs.
 -- Returns an invalid handle (`tls-fast-conn-is-valid c == False`) on invalid inputs.
@@ -5750,6 +5778,16 @@ tls-fast-conn-from-keys suite tx-key tx-iv rx-key rx-iv = do
           tls-fast-conn-empty ()
         else
           TlsFastConn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad tk.aead-slab-size
+
+-- | `tls-fast-conn-from-keys` with both keys in storage the caller owns: two
+-- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
+tls-fast-conn-from-keys-at: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> Bytes -> U64 -> U64 -> [MVar] TlsFastConn
+tls-fast-conn-from-keys-at suite tx-key tx-iv rx-key rx-iv tx-base rx-base = do
+  tk <- tls-aead-key-new-at suite tx-key tx-iv tx-base
+  rk <- tls-aead-key-new-at suite rx-key rx-iv rx-base
+  if tls-aead-key-is-valid tk && tls-aead-key-is-valid rk then
+      TlsFastConn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad 0
+    else tls-fast-conn-empty ()
 
 -- | Transition through the verified `Crypto.Tls.Kernel` close state, then zero and free both DMA slabs.
 tls-fast-conn-destroy: TlsFastConn -> [IO, MVar] IoError
@@ -5891,15 +5929,37 @@ tls-fast-conn-from-tkm tkm =
             (tls-tkm-tx-iv tkm)
             (tls-tkm-rx-key tkm)
             (tls-tkm-rx-iv tkm)
-      if tls-fast-conn-is-valid conn then do
-          let ver-flag = (case tls-tkm-version tkm of Tls12 -> (1: U8); Tls13 -> (0: U8))
-          raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-tx-base) off-tls-version) ver-flag
-          raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-rx-base) off-tls-version) ver-flag
-          tls-aead-key-set-seq (tls-fast-conn-tx-key conn) tx-seq
-          tls-aead-key-set-seq (tls-fast-conn-rx-key conn) rx-seq
-          conn
-        else tls-fast-conn-empty ()
+      conn-at-sequence conn (tls-tkm-version tkm) tx-seq rx-seq
     _ -> tls-fast-conn-empty ()
+
+-- | `tls-fast-conn-from-tkm` with both keys in storage the caller owns: two
+-- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
+tls-fast-conn-from-tkm-at: TlsTrafficKeyMaterial -> U64 -> U64 -> [MVar] TlsFastConn
+tls-fast-conn-from-tkm-at tkm tx-base rx-base =
+  case (nat-seq-to-u64 (tls-tkm-tx-seq tkm), nat-seq-to-u64 (tls-tkm-rx-seq tkm)) of
+    (Some tx-seq, Some rx-seq) -> do
+      conn <- tls-fast-conn-from-keys-at
+            (tls-tkm-suite tkm)
+            (tls-tkm-tx-key tkm)
+            (tls-tkm-tx-iv tkm)
+            (tls-tkm-rx-key tkm)
+            (tls-tkm-rx-iv tkm)
+            tx-base
+            rx-base
+      conn-at-sequence conn (tls-tkm-version tkm) tx-seq rx-seq
+    _ -> tls-fast-conn-empty ()
+
+-- | Record the protocol version and the sequence numbers the handshake reached.
+conn-at-sequence: TlsFastConn -> TlsVersion -> U64 -> U64 -> [MVar] TlsFastConn
+conn-at-sequence conn version tx-seq rx-seq =
+  if tls-fast-conn-is-valid conn then do
+      let ver-flag = (case version of Tls12 -> (1: U8); Tls13 -> (0: U8))
+      raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-tx-base) off-tls-version) ver-flag
+      raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-rx-base) off-tls-version) ver-flag
+      tls-aead-key-set-seq (tls-fast-conn-tx-key conn) tx-seq
+      tls-aead-key-set-seq (tls-fast-conn-rx-key conn) rx-seq
+      conn
+    else tls-fast-conn-empty ()
 
 -- =========================================================================
 -- 10. `Crypto.Tls` Server & Client Handshake Wrappers & Traffic-Key Handoff
@@ -5942,6 +6002,14 @@ tls-fast-server-handoff hs = case hs of
   MkTlsFastHandshake srv -> case tls-server-traffic-keys srv of
     Err _ -> tls-fast-conn-empty ()
     Ok tkm -> tls-fast-conn-from-tkm tkm
+
+-- | `tls-fast-server-handoff` with both keys in storage the caller owns: two
+-- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
+tls-fast-server-handoff-at: TlsFastHandshake -> U64 -> U64 -> [MVar] TlsFastConn
+tls-fast-server-handoff-at hs tx-base rx-base = case hs of
+  MkTlsFastHandshake srv -> case tls-server-traffic-keys srv of
+    Err _ -> tls-fast-conn-empty ()
+    Ok tkm -> tls-fast-conn-from-tkm-at tkm tx-base rx-base
 
 -- | Hand off negotiated cipher suite and traffic secrets/keys into a zero-copy
 -- `TlsFastConn` once `tls-fast-server-handshake-complete` is `True`.
