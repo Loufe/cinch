@@ -103,6 +103,9 @@ flags:
               `__apply` call instead of a direct call to the method unit
   --no-saturate-partial  keep a partial application applied once as a
               closure plus an `__apply` instead of one saturated call
+  --no-late-known-ctor  keep a constructor that is built from computed
+              arguments and taken apart at once (a tuple of calls matched
+              where it is made) instead of binding its fields directly
   --no-inline  turn off the simplifier's inliner, which copies a small
               callee's body to its site (on by default); driving still
               unfolds calls, and `#[inline(never)]` stops both
@@ -700,6 +703,7 @@ fn main() {
             }
             "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
             "--no-saturate-partial" => opts.no_saturate_partial = true,
+            "--no-late-known-ctor" => opts.no_late_known_ctor = true,
             "--no-inline" => opts.no_inline = true,
             "--no-contify" => opts.no_contify = true,
             "--no-specialise-arguments" => opts.no_specialise_arguments = true,

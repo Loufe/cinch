@@ -6,7 +6,7 @@
 //! is exact rather than whatever the frontend happens to produce.
 
 use cinch::core::{
-    CAlt, CBranch, CPat, Class, Core, FnDef, FnHints, FnMeta, GlobalId, InstanceDef, LocalId, Program,
+    CAlt, CBranch, CPat, Class, Core, FnDef, FnHints, FnMeta, GlobalId, InstanceDef, JoinId, LocalId, Program,
     SimplifyReport, TargetProfile, UnitRepr,
 };
 use cinch::simplify::{simplify, InlineModel, SimplifyOptions};
@@ -1301,6 +1301,77 @@ fn computed_constructor_fold_refuses_a_shared_block() {
     let mut report = SimplifyReport::default();
     simplify(&mut p, &computed_options(), &mut report);
     assert_eq!(report.known_ctor_once, 0);
+}
+
+/// The match compiler declares a decision's shared alternatives as joins
+/// ahead of it: `let t = Pair (g x) 1 in join j = 0 in case t of Pair a b -> a`.
+/// The fold reaches the decision past the join, and the arguments are rebound
+/// around both, where the construction evaluated them.
+#[test]
+fn computed_constructor_fold_reaches_a_decision_past_its_joins() {
+    let mut p = program(vec![
+        ctor_unit("Pair", 0, 2),
+        unit("Main.g", vec![Class::Raw], Core::Var(LocalId(0))),
+        unit("Main.f", vec![Class::Obj], pair_matched_past_a_join()),
+    ]);
+    let mut report = SimplifyReport::default();
+    simplify(&mut p, &computed_options(), &mut report);
+    assert_eq!(report.known_ctor_once, 1, "{:?}", p.fns[2].body);
+    let Core::Let(_, _, value, rest) = &p.fns[2].body else {
+        panic!("expected a let, got {:?}", p.fns[2].body);
+    };
+    assert!(matches!(&**value, Core::App(head, _) if matches!(&**head, Core::Global(g, _) if g.0 == "Main.g")));
+    let rest = format!("{:?}", rest);
+    assert!(rest.contains("Join"), "the join stays: {rest}");
+    assert!(!rest.contains("Case"), "the decision is gone: {rest}");
+}
+
+/// `let t = Pair (g x) 1 in join j = 0 in case t of Pair a b -> a`.
+fn pair_matched_past_a_join() -> Core {
+    let call = Core::App(
+        Box::new(Core::Global(gid("Main.g"), vec![])),
+        vec![Core::Var(LocalId(0))],
+    );
+    Core::Let(
+        LocalId(1),
+        Class::Obj,
+        Box::new(Core::App(Box::new(Core::Ctor(gid("Pair"), vec![])), vec![call, Core::Int(1)])),
+        Box::new(Core::Join {
+            id: JoinId(0),
+            params: vec![].into(),
+            body: Box::new(Core::Int(0)),
+            rest: Box::new(Core::Case {
+                scrut: Box::new(Core::Var(LocalId(1))),
+                alts: vec![CAlt::new(con(0, &[2, 3]), Core::Var(LocalId(2)))],
+            }),
+        }),
+    )
+}
+
+/// The fold is not one of the passes' rules by default, because the bodies it
+/// shrinks would become inlining candidates there. The late sweep applies it
+/// after the last pass, so the default build still loses the block and the
+/// decision; `late_known_constructor: false` is the other arm.
+#[test]
+fn the_late_sweep_folds_a_computed_constructor_after_the_passes() {
+    let fold = |late: bool| {
+        let mut p = program(vec![
+            ctor_unit("Pair", 0, 2),
+            unit("Main.g", vec![Class::Raw], Core::Var(LocalId(0))),
+            unit("Main.f", vec![Class::Obj], pair_matched_past_a_join()),
+        ]);
+        let mut report = SimplifyReport::default();
+        let options = SimplifyOptions {
+            late_known_constructor: late,
+            inline: false,
+            occurrence: false,
+            ..SimplifyOptions::default()
+        };
+        simplify(&mut p, &options, &mut report);
+        (report.known_ctor_once, format!("{:?}", p.fns[2].body).contains("Case"))
+    };
+    assert_eq!(fold(true), (1, false));
+    assert_eq!(fold(false), (0, true));
 }
 
 /// The value-only fold's own shape is not this rule's population, and the

@@ -7072,6 +7072,10 @@ pub struct DriverOptions {
     /// constructor application. Off by default (the rule's documentation
     /// carries the measurement that keeps it off).
     pub known_ctor_computed: bool,
+    /// `--no-late-known-ctor`: skip the sweep that runs the same fold after
+    /// the last inlining decision (on by default; the measurement's other
+    /// arm).
+    pub no_late_known_ctor: bool,
     /// `--no-projection`: keep a record field projection of a constructor
     /// application instead of replacing it by the field.
     pub no_projection: bool,
@@ -7219,6 +7223,7 @@ impl DriverOptions {
             max_iterations: self.max_simplifier_iterations.unwrap_or(4),
             direct_dict_calls: !self.no_direct_dict_calls,
             known_constructor_computed: self.known_ctor_computed,
+            late_known_constructor: !self.no_late_known_ctor,
             projection: !self.no_projection,
             saturate_partial: !self.no_saturate_partial,
             inline: !self.no_inline,
@@ -7633,6 +7638,7 @@ fn core_emit(args: &[String]) -> i32 {
             }
             "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
             "--known-ctor-computed" => opts.known_ctor_computed = true,
+            "--no-late-known-ctor" => opts.no_late_known_ctor = true,
             "--no-projection" => opts.no_projection = true,
             "--no-saturate-partial" => opts.no_saturate_partial = true,
             "--no-inline" => opts.no_inline = true,

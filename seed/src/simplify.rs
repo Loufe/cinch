@@ -179,6 +179,13 @@ pub struct SimplifyOptions {
     /// rebinding its arguments where the construction stood
     /// (`known-constructor`'s computed-argument half).
     pub known_constructor_computed: bool,
+    /// Run the computed-argument fold once the passes above have settled,
+    /// in a sweep of its own that the inliner never follows
+    /// (`--no-late-known-ctor` turns it off). The fold is kept out of the
+    /// main passes because the bodies it shrinks become inlining candidates
+    /// there; after the last inlining decision it can only delete
+    /// constructions and the decisions that read them.
+    pub late_known_constructor: bool,
     /// Replace a record field projection of a constructor application by the
     /// field itself (`projection`).
     pub projection: bool,
@@ -286,6 +293,7 @@ impl Default for SimplifyOptions {
             // fighting" case, and until the inliner's credit accounts for it the
             // rule stays off. Turn it on with `--known-ctor-computed`.
             known_constructor_computed: false,
+            late_known_constructor: true,
             projection: true,
             saturate_partial: true,
             // Off by default: measured on the compiler's own bundle it grows
@@ -5376,7 +5384,12 @@ fn known_constructor_computed(
             _ => return false,
         },
         Core::Let(x, _, value, body) => {
-            let Core::Case { scrut, alts } = &**body else { return false };
+            // The match compiler declares the join points of a decision's
+            // shared alternatives ahead of it (`let t = (a, b) in join j ...
+            // in case t of ...`), so the decision is the `let`'s body past any
+            // joins. A join's own body cannot read the block: the single-use
+            // test below counts the whole `let` body.
+            let Some(Core::Case { scrut, alts }) = decision_past_joins(body) else { return false };
             let Core::Var(v) = &**scrut else { return false };
             if v != x {
                 return false;
@@ -5436,12 +5449,90 @@ fn known_constructor_computed(
         subst(&mut body, *binder, &Core::Var(local));
         binders_out.push((local, concrete(class), arg));
     }
-    let mut out = body;
+    // The `let` form keeps whatever stood between the construction and the
+    // decision (the joins declared ahead of it): the chosen alternative takes
+    // the decision's place, and the arguments are rebound around all of it,
+    // which is where the construction evaluated them.
+    let mut out = match e {
+        Core::Let(_, _, _, rest) => {
+            let mut rest = std::mem::replace(&mut **rest, Core::Unit);
+            let decision = decision_past_joins_mut(&mut rest).expect("the decision was found above");
+            *decision = body;
+            rest
+        }
+        _ => body,
+    };
     for (local, class, value) in binders_out.into_iter().rev() {
         out = Core::Let(local, class, Box::new(value), Box::new(out));
     }
     *e = out;
     true
+}
+
+/// The late sweep ([`SimplifyOptions::late_known_constructor`]): the
+/// computed-argument fold and no other rule, over every unit. It is a walk of
+/// its own because [`pass`] applies every rule, and a rule firing after the
+/// pass cap would make the cap mean something else.
+fn late_known_constructor(program: &mut Program, tables: &Tables, fresh: &mut Fresh, ticks: &mut Ticks) {
+    for f in program.fns.iter_mut() {
+        if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+            continue;
+        }
+        let classes = unit_classes(f);
+        CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+        if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
+        let mut body = std::mem::replace(&mut f.body, Core::Unit);
+        late_fold(&mut body, tables, &classes, fresh, ticks);
+        f.body = body;
+    }
+}
+
+/// Fold bottom up, and walk a folded node again: the arguments it rebound
+/// can be constructions a decision in the chosen alternative now reads
+/// directly (a tuple of tuples).
+#[crate::grows_stack]
+fn late_fold(e: &mut Core, tables: &Tables, classes: &HashMap<LocalId, Class>, fresh: &mut Fresh, t: &mut Ticks) {
+    if let Core::App(head, _) = e {
+        late_fold(head, tables, classes, fresh, t);
+    }
+    for slot in child_slots(e) {
+        late_fold(slot, tables, classes, fresh, t);
+    }
+    let mut fired = false;
+    for _ in 0..8 {
+        if !known_constructor_computed(e, tables, classes, fresh) {
+            break;
+        }
+        t.fire(Rule::KnownConstructorComputed);
+        fired = true;
+    }
+    if fired {
+        for slot in child_slots(e) {
+            late_fold(slot, tables, classes, fresh, t);
+        }
+    }
+}
+
+/// The decision an expression opens with, past the joins declared ahead of it.
+fn decision_past_joins(mut e: &Core) -> Option<&Core> {
+    loop {
+        match e {
+            Core::Join { rest, .. } => e = rest,
+            Core::Case { .. } => return Some(e),
+            _ => return None,
+        }
+    }
+}
+
+/// [`decision_past_joins`], for the rewrite that replaces the decision.
+fn decision_past_joins_mut(mut e: &mut Core) -> Option<&mut Core> {
+    loop {
+        match e {
+            Core::Join { rest, .. } => e = rest,
+            Core::Case { .. } => return Some(e),
+            _ => return None,
+        }
+    }
 }
 
 /// Whether a constructor's name marks it identity bearing: a mutable cell or
@@ -7300,6 +7391,82 @@ const UNIT_ALLOWANCE_DIVISOR: usize = 4;
 /// can take the handful of copies that make it straight-line code.
 const UNIT_ALLOWANCE_FLOOR: usize = 192;
 
+/// One sweep of the local rewrites ([`pass`]) over every unit of the program.
+fn sweep_units(program: &mut Program, tables: &Tables, opts: &SimplifyOptions, fresh: &mut Fresh, ticks: &mut Ticks) {
+    #[cfg(not(target_os = "wasi"))]
+    if fresh.projection.is_none() {
+        use rayon::prelude::*;
+        let base_local = fresh.local;
+        let base_join = fresh.join;
+        let results: Vec<(Ticks, usize, usize)> = program
+            .fns
+            .par_iter_mut()
+            .map(|f| {
+                if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                    return (Ticks::default(), 0, 0);
+                }
+                let mut scope = Scope::default();
+                let classes = unit_classes(f);
+                let mut body = std::mem::replace(&mut f.body, Core::Unit);
+                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+                let mut occ: HashMap<LocalId, Occ> = HashMap::new();
+                if opts.occurrence {
+                    occurrences(&body, false, &mut occ);
+                }
+                let mut unit_fresh = Fresh {
+                    local: crate::core::max_local(&body).max(f.arity()).max(base_local),
+                    join: base_join,
+                    projection: None,
+                    unit: None,
+                };
+                let mut unit_ticks = Ticks::default();
+                pass(&mut body, &mut scope, tables, &classes, &occ, opts, &mut unit_fresh, &mut unit_ticks);
+                f.body = body;
+                (unit_ticks, unit_fresh.local, unit_fresh.join)
+            })
+            .collect();
+        for (ut, ul, uj) in results {
+            ticks.merge_from(&ut);
+            fresh.local = fresh.local.max(ul);
+            fresh.join = fresh.join.max(uj);
+        }
+    } else {
+        for f in program.fns.iter_mut() {
+            if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                continue;
+            }
+            let mut scope = Scope::default();
+            let classes = unit_classes(f);
+            let mut body = std::mem::replace(&mut f.body, Core::Unit);
+            CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+            if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
+            let mut occ: HashMap<LocalId, Occ> = HashMap::new();
+            if opts.occurrence {
+                occurrences(&body, false, &mut occ);
+            }
+            pass(&mut body, &mut scope, tables, &classes, &occ, opts, fresh, ticks);
+            f.body = body;
+        }
+    }
+    #[cfg(target_os = "wasi")]
+    for f in program.fns.iter_mut() {
+        if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+            continue;
+        }
+        let mut scope = Scope::default();
+        let classes = unit_classes(f);
+        let mut body = std::mem::replace(&mut f.body, Core::Unit);
+        CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+        if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
+        let mut occ: HashMap<LocalId, Occ> = HashMap::new();
+        if opts.occurrence {
+            occurrences(&body, false, &mut occ);
+        }
+        pass(&mut body, &mut scope, tables, &classes, &occ, opts, fresh, ticks);
+        f.body = body;
+    }
+}
+
 pub fn simplify_with_foreign(
     program: &mut Program,
     foreign: &[FnDef],
@@ -7416,78 +7583,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
             }
         }
         log_simp(iter, "inline_done", program.fns.len());
-        #[cfg(not(target_os = "wasi"))]
-        if fresh.projection.is_none() {
-            use rayon::prelude::*;
-            let base_local = fresh.local;
-            let base_join = fresh.join;
-            let results: Vec<(Ticks, usize, usize)> = program
-                .fns
-                .par_iter_mut()
-                .map(|f| {
-                    if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
-                        return (Ticks::default(), 0, 0);
-                    }
-                    let mut scope = Scope::default();
-                    let classes = unit_classes(f);
-                    let mut body = std::mem::replace(&mut f.body, Core::Unit);
-                    CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
-                    let mut occ: HashMap<LocalId, Occ> = HashMap::new();
-                    if opts.occurrence {
-                        occurrences(&body, false, &mut occ);
-                    }
-                    let mut unit_fresh = Fresh {
-                        local: crate::core::max_local(&body).max(f.arity()).max(base_local),
-                        join: base_join,
-                        projection: None,
-                        unit: None,
-                    };
-                    let mut unit_ticks = Ticks::default();
-                    pass(&mut body, &mut scope, &tables, &classes, &occ, opts, &mut unit_fresh, &mut unit_ticks);
-                    f.body = body;
-                    (unit_ticks, unit_fresh.local, unit_fresh.join)
-                })
-                .collect();
-            for (ut, ul, uj) in results {
-                ticks.merge_from(&ut);
-                fresh.local = fresh.local.max(ul);
-                fresh.join = fresh.join.max(uj);
-            }
-        } else {
-            for f in program.fns.iter_mut() {
-                if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
-                    continue;
-                }
-                let mut scope = Scope::default();
-                let classes = unit_classes(f);
-                let mut body = std::mem::replace(&mut f.body, Core::Unit);
-                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
-                if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
-                let mut occ: HashMap<LocalId, Occ> = HashMap::new();
-                if opts.occurrence {
-                    occurrences(&body, false, &mut occ);
-                }
-                pass(&mut body, &mut scope, &tables, &classes, &occ, opts, &mut fresh, &mut ticks);
-                f.body = body;
-            }
-        }
-        #[cfg(target_os = "wasi")]
-        for f in program.fns.iter_mut() {
-            if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
-                continue;
-            }
-            let mut scope = Scope::default();
-            let classes = unit_classes(f);
-            let mut body = std::mem::replace(&mut f.body, Core::Unit);
-            CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
-            if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
-            let mut occ: HashMap<LocalId, Occ> = HashMap::new();
-            if opts.occurrence {
-                occurrences(&body, false, &mut occ);
-            }
-            pass(&mut body, &mut scope, &tables, &classes, &occ, opts, &mut fresh, &mut ticks);
-            f.body = body;
-        }
+        sweep_units(program, &tables, opts, &mut fresh, &mut ticks);
         log_simp(iter, "pass", program.fns.len());
         if opts.specialise_arguments && (iter <= 1 || prev_devirt > 0) {
             let (devirt, lss_stats) = crate::lambda_set::devirtualize(program, &mut fresh.local);
@@ -7514,6 +7610,10 @@ pub(crate) fn simplify_with_foreign_and_projection(
         if !ticks.changed {
             break;
         }
+    }
+    // The computed-argument fold, after the last inlining decision.
+    if opts.late_known_constructor && !opts.known_constructor_computed {
+        late_known_constructor(program, &tables, &mut fresh, &mut ticks);
     }
     if let Some(projection) = fresh.projection.as_deref_mut() { projection.retain_program(program); }
     report.ticks = ticks.ticks;
