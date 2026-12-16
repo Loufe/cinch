@@ -18,10 +18,10 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | `cinch/` | The compiler implementation modules (one module per file matching its kebab-case slash path) |
 | `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) and counterexample fixtures |
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
-| `evidence/` | Recorded verification receipts grouped by subject (`current/`, `stdlib/`, `native/`, `runtime/`, `other/`) |
+| `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
 | `proposals/`, `repros/` | Proposals and minimized reproducers |
-| `seed/`, `status-ui/` | Stage 0 seed patch (`seed/stage0.patch`) and bootstrap status dashboard |
+| `seed/` | Stage 0 seed patch (`seed/stage0.patch`) |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
 
 ### Module architecture
@@ -203,4 +203,3 @@ Modules in `compiler/` follow the bootstrap subset rules:
 - **Latest checkpoint and Stage 3 grid results:** [`CHECKPOINT.md`](CHECKPOINT.md)
 - **Specification conformance matrix:** [`CONFORMANCE.md`](CONFORMANCE.md)
 - **Self-hosting architecture and acceptance criteria:** [`design/self-hosting.md`](../design/self-hosting.md)
-- **Machine-readable verification receipts:** `compiler/evidence/current/`
