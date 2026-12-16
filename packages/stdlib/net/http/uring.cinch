@@ -135,7 +135,8 @@ cqe-batch = 1024
 --              +0 `H1Conn` (64 B), +64 state, +68 tx-end, +72 tx-sent, +76 send in flight,
 --              +80 carry-len, +84 stalled, +88 generation, +92 TLS state, +96 open record start,
 --              +100 cipher carry-len, +104 body address, +112 body bytes left, +116 handshake begun,
---              +120 `TlsFastConn` (tx base, rx base, suite word, slab size)
+--              +120 `TlsFastConn` (tx base, rx base, suite word, slab size),
+--              +144 close_notify sent
 --   2318336  per-connection buffers, 8192 x 131072:
 --              +0 transmit (65536), +65536 request carry (16384), +81920 ciphertext carry (49152)
 --   1076060160  per-connection record keys, 8192 x 8192: +0 transmit key, +4096 receive key.
@@ -618,9 +619,37 @@ flush w fd slot = do
   if ne-u32 in-flight 0 || ge-u32 sent end then ()
     else do
       gen <- raw-load-u32 (at slot 88)
+      state <- raw-load-u32 (at slot 64)
+      left <- raw-load-u32 (at slot 112)
+      -- A connection this side is closing ends with close_notify, as TLS
+      -- requires of whichever side closes: without it the peer cannot tell the
+      -- end of the response from a truncated one. It also settles who closes.
+      -- A client that drops the connection once it has the response, as load
+      -- generators and many proxies do, then drops it with the alert unread,
+      -- which resets the connection instead of leaving that client the side
+      -- that closed first, with a TIME_WAIT socket to show for it.
+      if eq-u32 state st-closing && eq-u32 left 0 then close-notify w fd slot else ()
+      final <- raw-load-u32 (at slot 68)
       let addr = wrapping-i64-to-u64 (at (conn-tx w.uw-slab fd) (u32-to-i64 sent))
-      queued <- linux-sqe-prep-send w.uw-reactor (fd-of (wrapping-u32-to-i32 fd)) addr (wrapping-sub-u32 end sent) msg-nosignal (token op-send gen fd)
+      queued <- linux-sqe-prep-send w.uw-reactor (fd-of (wrapping-u32-to-i32 fd)) addr (wrapping-sub-u32 final sent) msg-nosignal (token op-send gen fd)
       raw-store-u32 (at slot 76) (if queued then 1 else 0)
+
+-- Append the close_notify alert to a TLS connection's transmit buffer, once.
+#[no-alloc]
+close-notify: UringWorker -> U32 -> I64 -> [MVar] Unit
+close-notify w fd slot = do
+  tls <- raw-load-u32 (at slot 92)
+  said <- raw-load-u32 (at slot 144)
+  end <- raw-load-u32 (at slot 68)
+  if ne-u32 tls tls-established || ne-u32 said 0 || lt-u32 (wrapping-sub-u32 tx-cap end) 32 then ()
+    else do
+      let rec = at (conn-tx w.uw-slab fd) (u32-to-i64 end)
+      raw-store-u8 (at rec 5) 1
+      raw-store-u8 (at rec 6) 0
+      conn <- load-tls-conn slot
+      total <- tls-fast-conn-seal-in-place conn rec 2 21
+      raw-store-u32 (at slot 68) (wrapping-add-u32 end total)
+      raw-store-u32 (at slot 144) 1
 
 -- Close now. A receive still armed on the descriptor is cancelled first, so
 -- the socket is not kept open by it.
@@ -856,6 +885,7 @@ on-accept w secure c = do
           raw-store-u32 (at slot 96) no-record
           raw-store-u32 (at slot 100) 0
           raw-store-u64 (at slot 112) 0
+          raw-store-u32 (at slot 144) 0
           opened <- raw-load-u64 (at w.uw-slab 16)
           raw-store-u64 (at w.uw-slab 16) (wrapping-add-u64 opened 1)
           arm-recv w fd gen
