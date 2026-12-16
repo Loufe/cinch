@@ -10,8 +10,13 @@
 //!                    differently named constructors;
 //!   the interface    each exported type records the form the source
 //!                    wrote, `full` for `(..)` and `abstract` for a plain
-//!                    item, and a plain item still grants full access in
-//!                    this phase;
+//!                    item;
+//!   the abstract     a plain `export T` names the type only: its
+//!                    importer names it in signatures and passes values
+//!                    around, and construction, update, constructor
+//!                    patterns and field reads are each refused with the
+//!                    remedy, while the defining module keeps its own
+//!                    access;
 //!   the refusal      `(..)` on a name that is not a type, and a sub-list
 //!                    that names constructors, both fail with the remedy.
 //!
@@ -26,6 +31,17 @@ use common::source_frontend::check_sources;
 /// constructs both, updates the record, matches both, and reads fields.
 const SHAPES: &str = "\
 export Pet (..), Shape (..)
+
+data Pet = { name: String, legs: Int }
+
+data Shape
+  | Circle: Int -> Shape
+  | Rect: Int -> Int -> Shape
+";
+
+/// The same two declarations, exported plain: the abstract form.
+const ABSTRACT_SHAPES: &str = "\
+export Pet, Shape
 
 data Pet = { name: String, legs: Int }
 
@@ -67,8 +83,150 @@ main =
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A plain `export T` records the abstract form in the interface while
-/// still granting full access, and `export T (..)` records `full`.
+/// A plain `export T` names the type only. Construction, update, a
+/// constructor pattern and a field read are each refused from an
+/// importer, and each refusal names the `(..)` remedy.
+#[test]
+fn a_plain_export_refuses_construction_update_matching_and_field_reads() {
+    let cases: [(&str, &str, &str, &str); 4] = [
+        (
+            "construct",
+            "\
+import Shapes (Pet)
+
+main: Int
+main =
+  let pet = Pet { name = \"rex\", legs = 4 } in
+  0
+",
+            "constructor Pet is not exported by Shapes",
+            "write `export Pet (..)` in Shapes",
+        ),
+        (
+            "update",
+            "\
+import Shapes (Pet)
+
+rename: Pet -> Pet
+rename pet = Pet { ..pet, name = \"max\" }
+
+main: Int
+main = 0
+",
+            "constructor Pet is not exported by Shapes",
+            "write `export Pet (..)` in Shapes",
+        ),
+        (
+            "match",
+            "\
+import Shapes (Pet)
+
+name-of: Pet -> String
+name-of pet = case pet of
+  Pet { name = n } -> n
+
+main: Int
+main = 0
+",
+            "constructor Pet is not exported by Shapes",
+            "write `export Pet (..)` in Shapes",
+        ),
+        (
+            "read",
+            "\
+import Shapes (Pet)
+
+name-of: Pet -> String
+name-of pet = pet.name
+
+main: Int
+main = 0
+",
+            "field name of Pet is not readable here",
+            "write `export Pet (..)` in Shapes",
+        ),
+    ];
+    for (tag, main, first, second) in cases {
+        let dir = common::project(
+            &format!("export_abstract_{tag}"),
+            &[("Shapes.cinch", ABSTRACT_SHAPES), ("Main.cinch", main)],
+        );
+        let error = common::check(&dir, "Main.cinch")
+            .expect_err(&format!("a plain export refuses {tag} from an importer"));
+        assert!(error.contains(first), "the refusal names the name and module: {error}");
+        assert!(error.contains(second), "the refusal names the remedy: {error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The defining module keeps its own access under the abstract form: it
+/// constructs, updates, matches and reads its own record, and its
+/// importer reaches the value through the function it exports.
+#[test]
+fn the_defining_module_uses_its_own_abstract_type_freely() {
+    let shapes = "\
+export Pet, rename, legs-of, make, same
+
+data Pet = { name: String, legs: Int }
+
+rename: Pet -> Pet
+rename pet = Pet { ..pet, name = \"max\" }
+
+legs-of: Pet -> Int
+legs-of pet = pet.legs
+
+make: String -> Pet
+make name = Pet { name = name, legs = 4 }
+
+same: Pet -> Bool
+same pet = case pet of
+  Pet { name = n, legs = l } -> n == pet.name && l == pet.legs
+";
+    let main = "\
+import Shapes (Pet, rename, legs-of, make, same)
+
+main: Int
+main =
+  let pet = make \"rex\" in
+  let older = rename pet in
+  if legs-of older /= 4 then 1
+  else if not (same older) then 2
+  else 0
+";
+    let dir = common::project(
+        "export_abstract_home",
+        &[("Shapes.cinch", shapes), ("Main.cinch", main)],
+    );
+    let code = common::run_executable(&dir, "Main.cinch").unwrap_or_else(|error| {
+        panic!("the defining module keeps its own construction, update, matching and field access: {error}")
+    });
+    assert_eq!(code, 0, "the program's checks report {code}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plain export does not name a positional type's differently named
+/// constructors: they stay out of the surface, which is what `(..)` adds.
+#[test]
+fn a_plain_export_does_not_name_a_positional_constructor() {
+    let main = "\
+import Shapes (Shape, Circle)
+
+main: Int
+main = 0
+";
+    let dir = common::project(
+        "export_abstract_ctor",
+        &[("Shapes.cinch", ABSTRACT_SHAPES), ("Main.cinch", main)],
+    );
+    let error = common::check(&dir, "Main.cinch")
+        .expect_err("a plain export does not name a positional constructor");
+    assert!(error.contains("has no member `Circle` to import"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each exported type records the form the source wrote, and the type
+/// name is exported in both forms: an importer of the abstract one still
+/// names it in a signature.
 #[test]
 fn the_interface_records_which_export_form_the_source_wrote() {
     let full = common::project("export_form_full", &[("Shapes.cinch", SHAPES)]);
@@ -88,49 +246,46 @@ fn the_interface_records_which_export_form_the_source_wrote() {
     assert_eq!(exposure("Shape"), "full", "`Shape (..)` is a full export");
     let _ = std::fs::remove_dir_all(&full);
 
-    let plain_shapes = SHAPES.replace("Pet (..), Shape (..)", "Pet, Shape");
-    let plain = common::project("export_form_plain", &[("Shapes.cinch", &plain_shapes)]);
+    let plain = common::project("export_form_plain", &[("Shapes.cinch", ABSTRACT_SHAPES)]);
     common::check(&plain, "Shapes.cinch").expect("a plain export checks");
     let shapes = common::project_interface(&plain, "Shapes.cinch", "Shapes");
     for row in &shapes.exports.types {
         if row.name == "Pet" || row.name == "Shape" {
             assert_eq!(
                 row.exposure, "abstract",
-                "`export {}` records the abstract form it will become",
+                "`export {}` records the abstract form",
                 row.name
             );
         }
     }
-    // A plain export keeps today's meaning: a record's constructor is the
-    // type's own name, so naming the type names its construction and its
-    // fields still read. A positional type's differently named
-    // constructors are not named by it, which is what `(..)` adds.
+    // The abstract row keeps the layout facts a consumer needs, and the
+    // field labels stay recorded so the module's own access still
+    // resolves. Only the surface access is narrowed.
+    let pet = shapes
+        .exports
+        .types
+        .iter()
+        .find(|row| row.name == "Pet")
+        .expect("the record row");
+    assert_eq!(pet.fields, vec!["name".to_string(), "legs".to_string()]);
+    let _ = std::fs::remove_dir_all(&plain);
+
+    // The type name itself is exported in both forms.
     let main = "\
-import Shapes (Pet, Shape)
+import Shapes (Pet)
 
-main: Int
-main =
-  let pet = Pet { name = \"rex\", legs = 4 } in
-  let older = Pet { ..pet, legs = 5 } in
-  if pet.name /= \"rex\" || pet.legs /= 4 || older.legs /= 5 then 1 else 0
-";
-    let dir = common::project("export_form_plain_use", &[("Shapes.cinch", &plain_shapes), ("Main.cinch", main)]);
-    let code = common::run_executable(&dir, "Main.cinch")
-        .unwrap_or_else(|error| panic!("a plain record export still grants construction, update, and fields: {error}"));
-    assert_eq!(code, 0, "the program's checks report {code}");
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let ctor = "\
-import Shapes (Shape, Circle)
+rename: Pet -> Pet
+rename pet = pet
 
 main: Int
 main = 0
 ";
-    let dir = common::project("export_form_plain_ctor", &[("Shapes.cinch", &plain_shapes), ("Main.cinch", ctor)]);
-    let error = common::check(&dir, "Main.cinch").expect_err("a plain export does not name a positional constructor");
-    assert!(error.contains("has no member `Circle` to import"), "{error}");
+    let dir = common::project(
+        "export_abstract_name",
+        &[("Shapes.cinch", ABSTRACT_SHAPES), ("Main.cinch", main)],
+    );
+    common::check(&dir, "Main.cinch").expect("an abstract export still names the type");
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&plain);
 }
 
 /// `(..)` names a type and nothing else: a value, an unknown name, and a

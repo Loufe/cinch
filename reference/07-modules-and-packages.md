@@ -270,12 +270,17 @@ A module with no `export` declaration exports every declaration it defines. Addi
 | --- | --- |
 | `export name` | Exports a local declaration or an unqualified imported name. |
 | `export T (..)` | Exports the type `T` together with its constructors. For a record, that also carries construction, update, record patterns and field access. |
+| `export T` | Exports the type `T` alone, abstractly. For a record, construction, update, record patterns and field access stay with the defining module. |
 | `export a/name` | Re-exports one member of an imported or nested module `a`. |
 | `export module a` | Re-exports the entire exported surface of `a`. |
 
-`export T (..)` is the full form for a type; the plain `export T` names only the type. Naming a constructor on its own (`export MkFoo`) still exports that one constructor.
+A type has two export forms. `export T (..)` is the full form: the type and every constructor it declares. The plain `export T` is the abstract form: the type alone, with its representation left at home. A name that is not a type has no form to choose; `export name` on a value exports that value, and naming a constructor on its own (`export MkFoo`) exports that one constructor.
 
-`export Point (..)` in a module that declares `data Point = { x: Int, y: Int }` lets its importer construct `Point { x = 1, y = 2 }`, update it with `Point { ..p, x = 3 }`, match it with a record pattern, and read `p.x`. The plain `export Point` is the abstract form: the importer names the type in signatures and passes values around, and reaches them through the functions the module exports. Today the plain form still grants the full access; it becomes abstract in a later change, so write `(..)` wherever an importer needs it.
+`export Point (..)` in a module that declares `data Point = { x: Int, y: Int }` lets its importer construct `Point { x = 1, y = 2 }`, update it with `Point { ..p, x = 3 }`, match it with a record pattern, and read `p.x`. The plain `export Point` names the type only: an importer writes `Point` in signatures, passes `Point` values around, and reaches them through the functions the module exports. Construction, update, record patterns and field reads are each refused outside the defining module, and each refusal names the `(..)` remedy. Inside the defining module nothing changes.
+
+The form belongs to the module that declares the type. A facade that re-exports the type keeps the declaring module's form: a plain re-export stays abstract, and `export T (..)` re-exports the type full only when the declaring module exported it full. `export module a` keeps each name's exposure from `a`, and a module with no `export` declaration exports everything whole.
+
+The abstract form still records the type's layout facts and field labels in its interface, so a consumer links against the same representation. Only the surface access is narrowed.
 
 Both re-export forms combine cleanly in a single facade:
 

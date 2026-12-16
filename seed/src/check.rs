@@ -15619,6 +15619,167 @@ impl Checker {
         self.declared_surface_def(module, name)
     }
 
+    /// Whether `module` exports the type it declares as `name` in the
+    /// abstract form: a plain `export T`, which names the type and leaves
+    /// its construction, update, constructor patterns and fields to the
+    /// defining module. `export T (..)` is the full form, and a module
+    /// with no `export` declaration exports everything whole.
+    ///
+    /// The answer is read from the declaring module's own export list, so
+    /// a facade that re-exports the type cannot widen it: a plain
+    /// re-export inherits the declaring module's form, and a `(..)`
+    /// re-export of a type the declaring module exported abstractly stays
+    /// abstract. A module this build imports already compiled has no
+    /// export list here; its interface records the form.
+    fn type_export_abstract(&self, module: &str, name: &str) -> bool {
+        // Only a name that is a type has an export form. `export Nil`
+        // names `List`'s constructor, which is a name of its own and is
+        // exported exactly as written.
+        if !self.module_has_type(module, name) {
+            return false;
+        }
+        self.export_form_abstract(module, name)
+    }
+
+    /// The form `module` wrote for the name `name`, without asking whether
+    /// the name is a type: an effect, a refinement or an alias has an
+    /// export form too, and its interface row reports it.
+    fn export_form_abstract(&self, module: &str, name: &str) -> bool {
+        self.type_export_abstract_at(module, name, 0)
+    }
+
+    /// Whether `module` declares (or, for a compiled dependency, publishes)
+    /// a type under `name`.
+    fn module_has_type(&self, module: &str, name: &str) -> bool {
+        if self
+            .declared_type_names
+            .get(module)
+            .is_some_and(|names| names.contains(name))
+        {
+            return true;
+        }
+        if self
+            .types
+            .get(name)
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.module == module))
+        {
+            return true;
+        }
+        let Some(scx) = self.fold_scx.as_ref() else { return false };
+        let identity = format!("{module}.{name}");
+        scx.world_interfaces()
+            .find(|iface| iface.module == module)
+            .is_some_and(|iface| iface.exports.types.iter().any(|t| t.identity == identity))
+    }
+
+    #[crate::grows_stack]
+    fn type_export_abstract_at(&self, module: &str, name: &str, depth: usize) -> bool {
+        // A re-export chain deeper than this is not a program worth
+        // reporting a form for; it reads as full, the permissive side.
+        if depth > 8 {
+            return false;
+        }
+        let Some(items) = self.module_exports.get(module) else {
+            return self.imported_type_export_abstract(module, name);
+        };
+        if items.is_empty() {
+            return false;
+        }
+        // Where the name comes from, when this module re-exports it: the
+        // declaring module owns the form, so a facade cannot widen what
+        // that module kept abstract, and `export module a` keeps each
+        // name's exposure from `a`.
+        let origin = self
+            .module_surface
+            .get(module)
+            .and_then(|surface| surface.get(name))
+            .filter(|target| target.module != module)
+            .map(|target| (target.module.clone(), target.name.clone()));
+        let mut plain = false;
+        for item in items {
+            let names_it = |parts: &[&str]| parts.last().is_some_and(|last| *last == name);
+            match item {
+                ast::ExportItem::Full(p) => {
+                    if names_it(&p.parts()) {
+                        // Full wins over a repeat, but only the declaring
+                        // module can widen: a `(..)` re-export of a type
+                        // that module exported abstractly stays abstract.
+                        return match &origin {
+                            Some((module, name)) => self.type_export_abstract_at(module, name, depth + 1),
+                            None => false,
+                        };
+                    }
+                }
+                ast::ExportItem::Name(n) => plain |= n.text == name,
+                ast::ExportItem::Member(p) => plain |= names_it(&p.parts()),
+                ast::ExportItem::Module(_) => {}
+            }
+        }
+        if plain {
+            return true;
+        }
+        match origin {
+            Some((module, name)) => self.type_export_abstract_at(&module, &name, depth + 1),
+            None => false,
+        }
+    }
+
+    /// The export form an imported module's interface recorded for the
+    /// type it declares as `name` (export forms): `abstract` for a plain
+    /// export, `full` for `T (..)`. An interface written before the form
+    /// was recorded exported its types whole, and a module with no row
+    /// for the name is not narrowed by this path.
+    fn imported_type_export_abstract(&self, module: &str, name: &str) -> bool {
+        if !self.imported_modules.contains(module) {
+            return false;
+        }
+        let Some(scx) = self.fold_scx.as_ref() else { return false };
+        let identity = format!("{module}.{name}");
+        let Some(iface) = scx.world_interfaces().find(|iface| iface.module == module) else {
+            return false;
+        };
+        iface
+            .exports
+            .types
+            .iter()
+            .find(|t| t.identity == identity)
+            .is_some_and(|t| t.exposure == "abstract")
+    }
+
+    /// Refuse a constructor an importer may not name: a module-private one
+    /// never crosses an import in term or pattern position (D143/D298/D308),
+    /// and a type exported abstractly (a plain `export T`) keeps its
+    /// same-named constructor at home. Both refusals name the remedy.
+    fn ctor_export_gate(&self, module: &str, name: &str, span: ast::Span) -> Result<()> {
+        if module == "<builtin>" {
+            return Ok(());
+        }
+        if module != self.current_module && self.surface_def(module, name).is_none() {
+            return Err(Error::at(
+                span,
+                format!("constructor {name} is not exported by {module}"),
+            ));
+        }
+        if !self.same_family_as_current(module) && self.type_export_abstract(module, name) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "constructor {name} is not exported by {module}: {module}.{name} is exported abstractly; \
+                     write `export {name} (..)` in {module} to export its constructors"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `module` and the module being checked share a nested family
+    /// (a parent and its child, or two children of one parent). Such a
+    /// module sees its family's names directly, so an abstract export of a
+    /// type inside the family keeps the family's own access.
+    fn same_family_as_current(&self, module: &str) -> bool {
+        module == self.current_module || self.same_nested_family(module, &self.current_module)
+    }
+
     /// A module's own declaration identity, independent of its previous
     /// public surface. Surface rebuilding must be able to add new outputs.
     /// Actual effect bindings are members too; symbolic kernel labels without
@@ -17686,6 +17847,9 @@ impl Checker {
             .get(&(module.clone(), name.clone()))
             .cloned()
             .ok_or_else(|| Error::at(span, format!("unknown constructor {name}")))?;
+        if matches!(v.kind, ValueKind::Ctor { .. }) {
+            self.ctor_export_gate(&module, &name, span)?;
+        }
         v.name = name;
         Ok(v)
     }

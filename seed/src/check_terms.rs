@@ -1848,6 +1848,29 @@ impl Checker {
         Ok(())
     }
 
+    /// Refuse a field read of a record another module exports abstractly
+    /// (a plain `export T`): the type is named and passed around, and its
+    /// fields stay with the functions the defining module exports.
+    fn refuse_abstract_field(&self, info: &TypeKind, field: &str, span: ast::Span) -> Result<()> {
+        if self.same_family_as_current(&info.module)
+            || !self.type_export_abstract(&info.module, &info.name)
+        {
+            return Ok(());
+        }
+        Err(Error::at(
+            span,
+            crate::diagnostic!(
+                "field {field} of {} is not readable here: {} exports {} abstractly; \
+                 write `export {} (..)` in {} to export its fields",
+                crate::spelling::Nominal(&info.identity),
+                info.module,
+                info.name,
+                info.name,
+                info.module
+            ),
+        ))
+    }
+
     /// The projection of field `field` from `core`, a value of the record
     /// type `ty` (or a borrow of a `#[repr(value)]` record).
     #[crate::grows_stack]
@@ -1866,8 +1889,9 @@ impl Checker {
             Ty::Ref(_, inner) | Ty::Mut(_, inner) => Some(self.uni.zonk(inner)),
             _ => None,
         };
-        if let Some(Ty::Adt(ref rec_name, _)) = borrow_inner {
+        if let Some(Ty::Adt(rec_name, _)) = &borrow_inner {
             if let Ok(info) = self.lookup_known_type(rec_name) {
+                self.refuse_abstract_field(&info, field, span)?;
                 if let Some(&lid) = self.value_records.get(&(info.module.clone(), info.name.clone())) {
                     let fields = info.fields.as_ref().ok_or_else(|| {
                         Error::at(
@@ -1927,6 +1951,7 @@ impl Checker {
         let info = self.lookup_known_type(&rec_name).map_err(|e| {
             Error::at(span, e.message)
         })?;
+        self.refuse_abstract_field(&info, field, span)?;
         let fields = info.fields.as_ref().ok_or_else(|| {
             Error::at(
                 span,
@@ -8507,21 +8532,12 @@ impl Checker {
                 if qualified_ok && info.ctors.iter().any(|(n, _)| n == last) {
                     if let Some(v) = self.qualified.get(&(info.module.clone(), last.to_string())) {
                         if matches!(v.kind, ValueKind::Ctor { .. }) {
-                            // Surface gate (D143/D298/D308): a
-                            // module-private constructor never crosses
-                            // an import, in term or pattern position.
-                            if v.module != "<builtin>"
-                                && v.module != self.current_module
-                                && self.surface_def(&v.module, last).is_none()
-                            {
-                                return Err(Error::at(
-                                    span,
-                                    format!(
-                                        "constructor {} is not exported by {}",
-                                        last, v.module
-                                    ),
-                                ));
-                            }
+                            // Surface gate (D143/D298/D308) and the
+                            // export form: a module-private constructor
+                            // never crosses an import, in term or pattern
+                            // position, and a type exported abstractly
+                            // keeps its same-named constructor at home.
+                            self.ctor_export_gate(&v.module, last, span)?;
                             let mut v = v.clone();
                             v.name = last.to_string();
                             self.check_symbol_not_hidden(&v.module, &v.name, "constructor", span)?;
@@ -20621,18 +20637,9 @@ impl Checker {
                         // here (D143's named-set rule, D298): a
                         // module-private constructor like `StrBuf` is
                         // visible to its own module's patterns but
-                        // never through an import.
-                        if v.module != self.current_module
-                            && self.surface_def(&v.module, last).is_none()
-                        {
-                            return Err(Error::at(
-                                span,
-                                format!(
-                                    "constructor {} is not exported by {}",
-                                    last, v.module
-                                ),
-                            ));
-                        }
+                        // never through an import, and an abstractly
+                        // exported type keeps its constructor at home.
+                        self.ctor_export_gate(&v.module, last, span)?;
                         let mut v = v;
                         v.name = last.to_string();
                         self.check_symbol_not_hidden(&v.module, &v.name, "constructor", span)?;

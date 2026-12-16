@@ -39816,36 +39816,19 @@ impl Checker {
         // not narrow, `abstract` for a plain `T`. A name absent from an
         // explicit list is not exported at all, so only the listed forms
         // matter, and `full` wins when a name appears twice so a repeat
-        // can never narrow it. Phase one only records the spelling: the
-        // abstract reading is enforced later, so both forms still grant
-        // today's access.
-        let exposure_of = |local: &str| -> String {
-            let Some(items) = self.module_exports.get(module) else {
-                return "full".to_string();
-            };
-            if items.is_empty() {
-                return "full".to_string();
+        // can never narrow it. The form is what `Checker::type_export_abstract`
+        // reads to refuse an importer's construction, update, constructor
+        // patterns and field reads, and what a consumer reads from this
+        // row for the same decision.
+        // The declaring module owns the form, so a facade's row reports
+        // what that module chose: `Checker::type_export_abstract` walks
+        // the re-export chain to the same answer the surface gate reads.
+        let exposure_of = |target: &SurfaceName| -> String {
+            if self.export_form_abstract(&target.module, &target.name) {
+                "abstract".to_string()
+            } else {
+                "full".to_string()
             }
-            let named_by = |item: &ast::ExportItem| -> Option<bool> {
-                let path = match item {
-                    ast::ExportItem::Name(n) => return (n.text == local).then_some(false),
-                    ast::ExportItem::Member(p) | ast::ExportItem::Full(p) => p,
-                    ast::ExportItem::Module(_) => return None,
-                };
-                path.parts()
-                    .last()
-                    .is_some_and(|last| *last == local)
-                    .then(|| matches!(item, ast::ExportItem::Full(_)))
-            };
-            let mut plain = false;
-            for item in items {
-                match named_by(item) {
-                    Some(true) => return "full".to_string(),
-                    Some(false) => plain = true,
-                    None => {}
-                }
-            }
-            if plain { "abstract".to_string() } else { "full".to_string() }
         };
         let mut aliases = InterfaceAliases::new();
         for (name, target) in &surface {
@@ -40090,7 +40073,7 @@ impl Checker {
                     ctors,
                     ownership: self.interface_usage_nominal(&t, &parameters),
                     fields: t.fields.clone().unwrap_or_default(),
-                    exposure: exposure_of(&local),
+                    exposure: exposure_of(d),
                     refinement: self.resolved_list_refinement(&t).or_else(|| t.refine.as_ref().map(|r| RefinementExport {
                         binder: r.binder.clone(),
                         carrier: r.base.to_string(),
@@ -40156,7 +40139,7 @@ impl Checker {
                     ctors: Vec::new(),
                     ownership: None,
                     fields: eff.ops.iter().map(|(op, _)| op.clone()).collect(),
-                    exposure: exposure_of(&local),
+                    exposure: exposure_of(d),
                     refinement: None,
                     capability: false,
                     share: false,
@@ -40171,7 +40154,7 @@ impl Checker {
                         name: local.clone(), identity: contract.identity, params: ta.params.clone(),
                         parameters: contract.parameters, kind: contract.kind, refinement: contract.refinement,
                         ctors: Vec::new(), fields: Vec::new(), ownership: None,
-                        exposure: exposure_of(&local),
+                        exposure: exposure_of(d),
                         capability: false, share: false, open_scope: None,
                     });
                 }
