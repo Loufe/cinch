@@ -2519,7 +2519,7 @@ impl Checker {
                 let mut call_arg_events: Vec<Vec<LoanNode>> = Vec::with_capacity(args.len());
                 let mut call_direct_accesses: Vec<CallArgAccess> = Vec::new();
                 let mut call_keep_alive_locals: Vec<LocalId> = Vec::new();
-                let mut call_borrowed_regions: Vec<String> = Vec::new();
+                let mut call_borrowed_regions: Vec<(String, bool)> = Vec::new();
                 let cancel_checkpoint_arity = match &core {
                     ECore::Prim(PrimOp::Conc(
                         op @ (ConcOp::PollCancel
@@ -2610,6 +2610,24 @@ impl Checker {
                 for (position, a) in args.iter().enumerate() {
                     let arg_loan_start = self.current_loans_len();
                     ty = self.uni.zonk_arrow_head(ty);
+                    let fresh_region_scope = {
+                        let mut probe = ty.clone();
+                        loop {
+                            let z = self.uni.zonk(&probe);
+                            match &z {
+                                Ty::Forall(scheme) => {
+                                    if !scheme.region_params.is_empty() {
+                                        break true;
+                                    }
+                                    probe = scheme.ty.clone();
+                                }
+                                Ty::Qual(_, inner) => {
+                                    probe = (**inner).clone();
+                                }
+                                _ => break false,
+                            }
+                        }
+                    };
                     if matches!(ty, Ty::Forall(_) | Ty::Qual(_, _)) {
                         let (c, t) = self.poly_elim_all(env, core, ty, a.span());
                         core = c;
@@ -2673,7 +2691,10 @@ impl Checker {
                                             let mut rem_regs = HashSet::new();
                                             self.resolved_regions_in_ty(&rem, &mut rem_regs);
                                             rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
-                                                || self.ty_may_retain_borrow_closure(&rem)
+                                                || self.ty_may_retain_borrow_closure_with(
+                                                    &rem,
+                                                    !fresh_region_scope,
+                                                )
                                         }
                                         _ => false,
                                     }
@@ -2685,7 +2706,7 @@ impl Checker {
                                         call_keep_alive_locals.push(kl);
                                     }
                                     if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
-                                        call_borrowed_regions.push(r.to_string());
+                                        call_borrowed_regions.push((r.to_string(), fresh_region_scope));
                                     }
                                     call_direct_accesses.push(access);
                                     (auto_c, self.idx_of_term(a, env).ok())
@@ -2762,7 +2783,10 @@ impl Checker {
                                             let mut rem_regs = HashSet::new();
                                             self.resolved_regions_in_ty(&rem, &mut rem_regs);
                                             rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
-                                                || self.ty_may_retain_borrow_closure(&rem)
+                                                || self.ty_may_retain_borrow_closure_with(
+                                                    &rem,
+                                                    !fresh_region_scope,
+                                                )
                                         }
                                         _ => false,
                                     }
@@ -2774,7 +2798,7 @@ impl Checker {
                                         call_keep_alive_locals.push(kl);
                                     }
                                     if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
-                                        call_borrowed_regions.push(r.to_string());
+                                        call_borrowed_regions.push((r.to_string(), fresh_region_scope));
                                     }
                                     call_direct_accesses.push(access);
                                     (auto_c, self.idx_of_term(a, env).ok())
@@ -3173,8 +3197,11 @@ impl Checker {
                     let final_ty = self.uni.zonk(&ty);
                     let mut retained_set = HashSet::new();
                     self.resolved_regions_in_ty(&final_ty, &mut retained_set);
-                    if self.ty_may_retain_borrow_closure(&final_ty) {
-                        for r in &call_borrowed_regions {
+                    let final_may_retain = self.ty_may_retain_borrow_closure(&final_ty);
+                    let final_may_retain_fresh = final_may_retain
+                        && self.ty_may_retain_borrow_closure_with(&final_ty, false);
+                    for (r, fresh) in &call_borrowed_regions {
+                        if final_may_retain && (!fresh || final_may_retain_fresh) {
                             retained_set.insert(self.uni.resolve_region(r).to_string());
                         }
                     }
@@ -6820,8 +6847,9 @@ impl Checker {
                     .labels
                     .into_iter()
                     .filter(|l| {
-                        !(l.head.as_str() == "State"
-                            && l.arg.as_ref().is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res))
+                        !l.arg
+                            .as_ref()
+                            .is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res)
                     })
                     .collect();
                 if outer_labels.iter().any(|l| self.label_is_multishot(l)) {
@@ -6882,8 +6910,9 @@ impl Checker {
                     .labels
                     .into_iter()
                     .filter(|l| {
-                        !(l.head.as_str() == "State"
-                            && l.arg.as_ref().is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res))
+                        !l.arg
+                            .as_ref()
+                            .is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res)
                     })
                     .collect();
                 if outer_labels.iter().any(|l| self.label_is_multishot(l)) {
@@ -23404,6 +23433,45 @@ impl Checker {
         }
     }
 
+    /// Split an effect operation's declared final row into its own effect
+    /// label and the residual closed effects the operation may perform.
+    fn operation_row_parts(
+        &self,
+        v: &ValueInfo,
+        resolved: &EffRow,
+        span: ast::Span,
+    ) -> Result<(EffLabel, EffRow)> {
+        let head = match &v.kind {
+            ValueKind::EffectOp { head, .. } => head.as_str(),
+            _ => unreachable!("operation_row_parts is called for effect operations"),
+        };
+        if resolved.tail != RowTail::Closed {
+            return Err(Error::at(
+                span,
+                format!("effect operation {} must perform a closed effect row", v.name),
+            ));
+        }
+        let mut own = None;
+        let mut residual = Vec::new();
+        for label in &resolved.labels {
+            if label.head.as_str() == head && own.is_none() {
+                own = Some(label.clone());
+            } else {
+                residual.push(label.clone());
+            }
+        }
+        let Some(label) = own else {
+            return Err(Error::at(
+                span,
+                format!(
+                    "effect operation {} must perform its effect's label",
+                    v.name
+                ),
+            ));
+        };
+        Ok((label, EffRow { labels: residual, tail: RowTail::Closed }))
+    }
+
     #[crate::grows_stack]
     fn cps_op_dispatch(
         &mut self,
@@ -23418,19 +23486,24 @@ impl Checker {
         // the arguments' domains, the result type, and the performed label.
         let mut ty = op_ty;
         let n = done.len();
+        let op_is_multishot = match &v.kind {
+            ValueKind::EffectOp { multishot, .. } => *multishot,
+            _ => unreachable!("cps_op_dispatch is called for effect operations"),
+        };
         if n == 0 {
             let ty_z = self.uni.zonk(&ty);
             if let Ty::Thunk { eff, inner } = ty_z {
                 let resolved = self.uni.resolve_row(&eff);
-                let label = match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => label.clone(),
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!("effect operation {} must perform exactly its effect's label", v.name),
-                        ))
-                    }
-                };
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let full = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || full.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
+                }
+                self.perform(&full)?;
                 return self.dispatch_op(env, v, label, &done, *inner, kv, span);
             }
         }
@@ -23470,15 +23543,16 @@ impl Checker {
                     ));
                 }
                 let resolved = self.uni.resolve_row(&eff);
-                let label = match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => label.clone(),
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!("effect operation {} must perform exactly its effect's label", v.name),
-                        ))
-                    }
-                };
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let full = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || full.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
+                }
+                self.perform(&full)?;
                 return self.dispatch_op(env, v, label, &done, ty, kv, span);
             }
         }
@@ -23530,47 +23604,34 @@ impl Checker {
             let ty_z = self.uni.zonk(&ty);
             if let Ty::Thunk { eff, inner } = ty_z {
                 let resolved = self.uni.resolve_row(&eff);
-                match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => {
-                        if op_is_multishot {
-                            self.check_multishot_safety(env, span)?;
-                        } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(label) {
-                            self.check_no_live_linear_across_abort(env, span)?;
-                        }
-                        if label.head.as_str() == "Cancel" {
-                            self.branch_has_cancel_checkpoint = true;
-                            self.cur_def_saw_cancel_checkpoint = true;
-                        }
-                        let row = EffRow {
-                            labels: vec![label.clone()],
-                            tail: RowTail::Closed,
-                        };
-                        self.check_performed_blocking(&row, span)?;
-                        self.perform(&row)?;
-                        let ret_ty = self.uni.zonk(&inner);
-                        let perform = ECore::Perform {
-                            label: label.clone(),
-                            slot,
-                            args: Vec::new(),
-                            arg_tys: Vec::new(),
-                            tuple_ctor: None,
-                            ret_ty: ret_ty.clone(),
-                        };
-                        let perform = self.with_abort_cleanups(perform, ret_ty);
-                        if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
-                        if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
-                        return Ok((perform, *inner));
-                    }
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!(
-                                "effect operation {} must perform exactly its effect's label",
-                                v.name
-                            ),
-                        ))
-                    }
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let row = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || row.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
                 }
+                if label.head.as_str() == "Cancel" {
+                    self.branch_has_cancel_checkpoint = true;
+                    self.cur_def_saw_cancel_checkpoint = true;
+                }
+                self.check_performed_blocking(&row, span)?;
+                self.perform(&row)?;
+                let ret_ty = self.uni.zonk(&inner);
+                let perform = ECore::Perform {
+                    label: label.clone(),
+                    slot,
+                    args: Vec::new(),
+                    arg_tys: Vec::new(),
+                    tuple_ctor: None,
+                    ret_ty: ret_ty.clone(),
+                };
+                let perform = self.with_abort_cleanups(perform, ret_ty);
+                if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
+                if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
+                return Ok((perform, *inner));
             }
         }
         let mut binds: Vec<(LocalId, ECore)> = Vec::new();
@@ -23615,48 +23676,36 @@ impl Checker {
                     ));
                 }
                 let resolved = self.uni.resolve_row(&eff);
-                match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => {
-                        if op_is_multishot {
-                            self.check_multishot_safety(env, span)?;
-                        } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(label) {
-                            self.check_no_live_linear_across_abort(env, span)?;
-                        }
-                        self.perform(&EffRow {
-                            labels: vec![label.clone()],
-                            tail: RowTail::Closed,
-                        })?;
-                        let tuple_ctor = if binds.len() > 1 {
-                            Some(self.tuple_ctor(binds.len(), span)?)
-                        } else {
-                            None
-                        };
-                        let arg_vars: Vec<ECore> = binds.iter().map(|(l, _)| ECore::Var(*l)).collect();
-                        let zonked_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.uni.zonk(t)).collect();
-                        let perform_ty = self.uni.zonk(&ty);
-                        let perform = ECore::Perform {
-                            label: label.clone(),
-                            slot,
-                            args: arg_vars,
-                            arg_tys: zonked_arg_tys,
-                            tuple_ctor,
-                            ret_ty: perform_ty.clone(),
-                        };
-                        let perform = self.with_abort_cleanups(wrap_lets(binds, perform), perform_ty);
-                        if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
-                        if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
-                        return Ok((perform, ty));
-                    }
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!(
-                                "effect operation {} must perform exactly its effect's label",
-                                v.name
-                            ),
-                        ))
-                    }
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let row = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || row.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
                 }
+                self.perform(&row)?;
+                let tuple_ctor = if binds.len() > 1 {
+                    Some(self.tuple_ctor(binds.len(), span)?)
+                } else {
+                    None
+                };
+                let arg_vars: Vec<ECore> = binds.iter().map(|(l, _)| ECore::Var(*l)).collect();
+                let zonked_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.uni.zonk(t)).collect();
+                let perform_ty = self.uni.zonk(&ty);
+                let perform = ECore::Perform {
+                    label: label.clone(),
+                    slot,
+                    args: arg_vars,
+                    arg_tys: zonked_arg_tys,
+                    tuple_ctor,
+                    ret_ty: perform_ty.clone(),
+                };
+                let perform = self.with_abort_cleanups(wrap_lets(binds, perform), perform_ty);
+                if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
+                if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
+                return Ok((perform, ty));
             }
         }
         Err(Error::at(
@@ -23732,7 +23781,6 @@ impl Checker {
             } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(&label) {
                 self.check_no_live_linear_across_abort(env, span)?;
             }
-            self.perform(&EffRow { labels: vec![label.clone()], tail: RowTail::Closed })?;
             let tuple_ctor = if done.len() > 1 {
                 Some(self.tuple_ctor(done.len(), span)?)
             } else {

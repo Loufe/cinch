@@ -10141,12 +10141,11 @@ impl Checker {
                         // the operation's last argument arrow.
                         let mut rest_ty = &ty;
                         let mut found_label = false;
-                        let want = EffRow::closed(vec![label.clone()]);
                         loop {
                             match rest_ty {
                                 Ty::Fun(a, _, e, b) => {
                                     let _ = a;
-                                    if e == &want {
+                                    if e.contains(&label) && e.tail == RowTail::Closed {
                                         found_label = true;
                                         break;
                                     }
@@ -10154,7 +10153,7 @@ impl Checker {
                                         return Err(Error::at(
                                             mname.span,
                                             format!(
-                                                "effect operation {} must perform exactly its effect's label [{label}]",
+                                                "effect operation {} must perform its effect's label [{label}] (plus any residual closed effects)",
                                                 mname.text
                                             ),
                                         ));
@@ -10162,13 +10161,13 @@ impl Checker {
                                     rest_ty = b;
                                 }
                                 Ty::Thunk { eff, .. } => {
-                                    if eff == &want {
+                                    if eff.contains(&label) && eff.tail == RowTail::Closed {
                                         found_label = true;
                                     } else {
                                         return Err(Error::at(
                                             mname.span,
                                             format!(
-                                                "effect operation {} must perform exactly its effect's label [{label}]",
+                                                "effect operation {} must perform its effect's label [{label}] (plus any residual closed effects)",
                                                 mname.text
                                             ),
                                         ));

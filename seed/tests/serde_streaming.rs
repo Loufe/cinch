@@ -1,0 +1,84 @@
+//! Slice 6: format-agnostic streaming `SerSink` / `DeSource` records.
+
+mod common;
+
+use std::process::Command;
+
+fn run_program(tag: &str, source: &str) -> i32 {
+    let dir = common::project(tag, &[("Main.cinch", source)]);
+    let exe = common::build(&dir, "Main.cinch", "prog").expect("build streaming serde program");
+    let out = Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .expect("run streaming serde program");
+    out.status.code().expect("exit code")
+}
+
+#[test]
+fn serialize_i64_streams_through_callback_record() {
+    let source = r#"
+import data/serde
+import effect/throw (Throw, throw)
+
+make-sink: forall (r: Region). Mut r I64 -> SerSink r Int
+make-sink _m = SerSink {
+  ser-unit = \_ -> pure (),
+  ser-bool = \b -> pure (),
+  ser-i64 = \x -> throw 99,
+  ser-string = \s -> pure (),
+  ser-list-begin = \n -> pure (),
+  ser-list-end = \_ -> pure (),
+  ser-record-begin = \n -> pure (),
+  ser-field = \_ -> pure (),
+  ser-record-end = \_ -> pure (),
+}
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    serialize-into (make-sink m) (7: I64)
+    pure 0) with (handler Throw Int
+    return x -> x
+    throw e -> e))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-serialize-list", source), 99);
+}
+
+#[test]
+fn deserialize_i64_streams_through_callback_record() {
+    let source = r#"
+import data/serde
+import effect/throw (Throw, throw)
+
+make-source: forall (r: Region). Mut r I64 -> DeSource r Int
+make-source _m = DeSource {
+  de-unit = \_ -> pure (),
+  de-bool = \_ -> pure True,
+  de-i64 = \_ -> pure (7: I64),
+  de-string = \_ -> pure "",
+  de-list-begin = \_ -> pure (0: I64),
+  de-record-begin = \_ -> pure (0: I64),
+  de-field = \_ -> pure False,
+  de-record-end = \_ -> pure (),
+}
+
+decode-i64: forall (r: Region). DeSource r Int -> [Mut r, Throw Int] I64
+decode-i64 src = deserialize-from src
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    x <- decode-i64 (make-source m)
+    pure (if x == (7: I64) then 1 else 0)) with (handler Throw Int
+    return x -> x
+    throw e -> 0))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-deserialize-i64", source), 1);
+}

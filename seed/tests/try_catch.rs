@@ -34,7 +34,8 @@ fn run_program(tag: &str, source: &str) -> i32 {
 #[test]
 fn try_catch_dispatches_multiple_error_types_and_annotated_binders() {
     let source = r#"
-import effect/throw (Throw, throw)
+import effect/throw (Throw, throw, try-result)
+import data/result (Result, Ok, Err)
 
 data ErrA
   | A
@@ -66,6 +67,7 @@ main = run True + run False + run-annotated
 fn try_catch_partial_arms_keep_unmatched_throw() {
     let source = r#"
 import effect/throw (Throw, throw, try-result)
+import data/result (Result, Ok, Err)
 
 data ErrA
   | A
@@ -100,7 +102,8 @@ main =
 #[test]
 fn try_catch_runs_using_cleanup_before_catch_and_handles_inline_layout() {
     let source = r#"
-import effect/throw (Throw, throw)
+import effect/throw (Throw, throw, try-result)
+import data/result (Result, Ok, Err)
 import data/mutable
 import data/mutable/var
 
@@ -129,7 +132,8 @@ main = labeled True + inline-catch False
 #[test]
 fn try_catch_rejects_untagged_binder_arm() {
     let source = r#"
-import effect/throw (Throw, throw)
+import effect/throw (Throw, throw, try-result)
+import data/result (Result, Ok, Err)
 
 data ErrA
   | A

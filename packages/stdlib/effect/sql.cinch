@@ -24,8 +24,10 @@ import data/result
 import data/sql
 import data/string
 import effect/stm
+import effect/throw (Throw, throw)
 import relation/eq
 
+export Sql, Tx (..), begin-tx!, exec-tx!, query-tx!, commit-tx!, rollback-tx!, with-tx!
 export SqlDriverRows, MkSqlDriverRows, sql-driver-rows
 export driver-rows-columns, driver-rows-column-types, driver-rows-next, driver-rows-close
 export SqlDriverStmt, MkSqlDriverStmt, sql-driver-stmt
@@ -1901,3 +1903,37 @@ sql-memory-driver store = sql-driver (\dsn -> open-mem-conn store dsn)
 -- | Create an in-memory transactional driver backed by a fresh private store.
 sql-memory-driver-new: [STM] SqlDriver
 sql-memory-driver-new = sql-memory-driver sql-memory-store-new
+
+-- =========================================================================
+-- Mockable fine-grained SQL effect surface (`#[direct] effect Sql`)
+-- =========================================================================
+
+-- | A linear transaction handle owned by the `Sql` effect. `commit-tx!`
+-- consumes it on success; `rollback-tx!` consumes it on failure.
+data %1 Tx
+  | MkTx: I64 -> Tx
+
+-- | Tail-resumptive, mockable SQL operations. A pure in-memory handler can
+-- intercept these directly without `IO r`.
+#[direct]
+effect Sql
+  begin-tx!: [Sql, Throw SqlError] Tx
+  exec-tx!: Mut Tx -> String -> [Sql, Throw SqlError] Unit
+  query-tx!: Mut Tx -> String -> [Sql, Throw SqlError] (List SqlRow)
+  commit-tx!: Tx %1 -> [Sql, Throw SqlError] Unit
+  rollback-tx!: Tx %1 -> [Sql] Unit
+
+-- | Run a transaction body with automatic rollback on domain `Throw` and
+-- commit on normal return. The `using` guard runs `rollback-tx!` exactly
+-- when the body aborts while the handle is still live; normal exit consumes
+-- the handle with `commit-tx!`, so the cleanup is statically elided.
+with-tx!:
+  forall a.
+  [Sql, Throw SqlError] Tx ->
+  (forall (s: Region). Mut s Tx -> [Sql, Throw SqlError] a) ->
+  [Sql, Throw SqlError] a
+with-tx! acquire body = do
+  using tx <- acquire with (\t -> rollback-tx! t)
+  result <- body tx
+  commit-tx! tx
+  pure result

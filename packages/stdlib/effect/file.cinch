@@ -14,6 +14,7 @@ import data/string
 import effect/fs
 import effect/stream
 import effect/stream/section
+import effect/throw (Throw)
 import prim/sys
 
 export File (..), file-handle
@@ -21,9 +22,10 @@ export open-flag-read, open-flag-write, open-flag-create, open-flag-truncate, op
 export file-open, file-create, file-open-flags, file-read, file-write, file-seek, file-read-at
 export file-flush, file-truncate, file-close
 export file-reader, file-writer, file-reader-at
-export FileStatKind, StatFile, StatDir, StatSymlink, StatOther
+export FileStatKind (..)
 export FileStat (..), file-stat-kind, file-stat-size, file-stat-mode, file-stat-mtime-ns, file-stat-is-dir, file-stat-is-symlink
 export fs-stat, fs-lstat, fs-symlink, fs-readlink, fs-chmod, fs-getwd, fs-chdir, fs-canonicalize
+export FileEffect, FileHandle (..), file-open!, file-read-bytes!, file-write-bytes!, file-sync-close!, with-file!
 
 -- | An open OS file handle owned by the runtime file handle table.
 data File
@@ -322,3 +324,28 @@ fs-canonicalize p = case raw-fs-canonicalize (string-to-bytes (path-to-string p)
   Ok bs -> case string-from-bytes bs of
     Some s -> Ok (path-from-string s)
     None -> Err InvalidName
+
+-- =========================================================================
+-- Mockable fine-grained file effect surface (`#[direct] effect File`)
+-- =========================================================================
+
+data %1 FileHandle
+  | MkFileHandle: I64 -> FileHandle
+
+#[direct]
+effect FileEffect
+  file-open!: Path -> [FileEffect, Throw FsError] FileHandle
+  file-read-bytes!: Mut FileHandle -> [FileEffect, Throw FsError] Bytes
+  file-write-bytes!: Mut FileHandle -> Bytes -> [FileEffect, Throw FsError] Unit
+  file-sync-close!: FileHandle %1 -> [FileEffect] Unit
+
+with-file!:
+  forall a.
+  [FileEffect, Throw FsError] FileHandle ->
+  (forall (s: Region). Mut s FileHandle -> [FileEffect, Throw FsError] a) ->
+  [FileEffect, Throw FsError] a
+with-file! acquire body = do
+  using f <- acquire with (\h -> file-sync-close! h)
+  result <- body f
+  file-sync-close! f
+  pure result

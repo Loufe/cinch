@@ -189,11 +189,13 @@ operation-effects label ty = case arrow-shape ty of
   UFunEff a row b -> operation-row label row b
   UProofFun predicate row result -> operation-row label row result
   UPi id name a row b -> operation-row label row b
-  other -> False
+  other -> case deferral-parts other of
+    Some (row, result) -> operation-row label row result
+    None -> False
 operation-row: UType -> UType -> UType -> Bool
 operation-row label row result = if operation-function result then
   contract-equal row (URow UEnd) && operation-effects label result
-  else contract-equal row (URow (UArg label UEnd))
+  else handler-performs label row
 effect-operations-closed: String -> Kind -> List Quant -> Nat -> List String -> List CoreOperation -> Bool
 effect-operations-closed name kind qs next names ops = case ops of
   [] -> True
@@ -576,7 +578,9 @@ handler-clause-type operation output row = case operation of
   UFunEff a effects b -> if operation-function b then UFun a (handler-clause-type b output row) else UFun a (UFunEff (UFun b output) row output)
   UPi id name a effects b -> if operation-function b then UPi id name a (URow UEnd) (handler-clause-type b output row) else UPi id name a (URow UEnd) (UFunEff (UFun b output) row output)
   UProofFun predicate effects b -> if operation-function b then UProofFun predicate (URow UEnd) (handler-clause-type b output row) else UProofFun predicate (URow UEnd) (UFunEff (UFun b output) row output)
-  other -> UError
+  other -> case deferral-parts other of
+    Some (effects, b) -> UFunEff (UFun b output) row output
+    None -> UError
 effect-label-head: UType -> Option String
 effect-label-head ty = case ty of
   UVia inner _ -> effect-label-head inner
@@ -838,7 +842,9 @@ handler-resumption-count-for exact multishot operation closure = case closure of
     UFunEff a row b -> if operation-function b then handler-resumption-count-for exact multishot b body else resume-body-safe-for exact multishot body
     UPi id name a row b -> if operation-function b then handler-resumption-count-for exact multishot b body else resume-body-safe-for exact multishot body
     UProofFun predicate row b -> if operation-function b then handler-resumption-count-for exact multishot b body else resume-body-safe-for exact multishot body
-    other -> False
+    other -> case deferral-parts other of
+      Some (row, b) -> resume-body-safe-for exact multishot closure
+      None -> False
   other -> False
 resume-body-safe-for: Bool -> Bool -> CoreTerm -> Bool
 resume-body-safe-for exact multishot term = case term of
@@ -1109,10 +1115,26 @@ memo-residual region row = case row of
   other -> (case handler-residual (memo-label region) row of Some residual -> residual; None -> UError)
 state-label: UType -> UType
 state-label region = UApp (UCon "State" (KFun KRegion KEffect)) region
+label-region-argument: UType -> Option UType
+label-region-argument label = case label of
+  UApp f x -> (case label-region-argument f of
+    Some prior -> Some prior
+    None -> if kind-equal (type-kind f) (KFun KRegion KEffect) && kind-equal (type-kind x) KRegion then Some x else None)
+  other -> None
+label-has-region: UType -> UType -> Bool
+label-has-region label region = case label-region-argument label of
+  Some actual -> contract-equal actual region
+  None -> False
+filter-region-labels: UType -> UType -> UType
+filter-region-labels region labels = case labels of
+  UEnd -> UEnd
+  UArg first rest -> if label-has-region first region then filter-region-labels region rest else UArg first (filter-region-labels region rest)
+  other -> labels
 state-residual: UType -> UType -> UType
 state-residual region row = case row of
   UMeta id KRow -> row
   URowJoin first second -> union-effects (state-residual region first) (state-residual region second)
+  URow labels -> URow (filter-region-labels region labels)
   other -> (case handler-residual (state-label region) row of Some residual -> residual; None -> UError)
 scope-callback-parts: UType -> Option (UType, UType, UType, UType)
 scope-callback-parts ty = case ty of

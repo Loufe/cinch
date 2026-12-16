@@ -102,6 +102,7 @@ enum Pattern { Wild, Var(usize, Class), Con(usize, Vec<usize>, Vec<Class>) }
 enum Expr {
     Int(i64), Big(bool, String), Bool(bool), Unit, Bytes(Vec<u8>), String(String, Vec<u8>), Sym(String),
     Var(usize), Global(String, Vec<Type>), Ctor(String, Vec<Type>),
+    Prim(String),
     App(Box<Expr>, Vec<Expr>), Let(usize, Box<Expr>, Box<Expr>),
     If(Box<Expr>, Branch, Branch), Case(Box<Expr>, Vec<(Pattern, Branch)>),
     Proj(Box<Expr>, usize, Class, bool, Vec<Class>, Type, Vec<Type>),
@@ -171,6 +172,7 @@ impl Slots {
             E::Var(id) => Expr::Var(self.slot(*id)),
             E::Global(g, ts) => Expr::Global(global(g), Type::many(ts)?),
             E::Ctor(g, ts) => Expr::Ctor(global(g), Type::many(ts)?),
+            E::Prim(p) => Expr::Prim(p.symbol()),
             E::App(f, args) => Expr::App(self.child(f)?, self.args(args)?),
             E::Let(id, v, b) => Expr::Let(self.slot(*id), self.child(v)?, self.child(b)?),
             E::If(c, y, n) => Expr::If(self.child(c)?, self.branch(y)?, self.branch(n)?),
@@ -227,6 +229,8 @@ impl Locals {
             Expr::Var(n) => E::Var(self.local(n)?),
             Expr::Global(g, ts) => E::Global(g.into(), Type::types(ts)),
             Expr::Ctor(g, ts) => E::Ctor(g.into(), Type::types(ts)),
+            Expr::Prim(p) => E::Prim(PrimOp::from_symbol(&p)
+                .ok_or_else(|| format!("unknown specialization primitive {p}"))?),
             Expr::App(f, args) => E::App(self.child(f)?, self.args(args)?),
             Expr::Let(n, v, b) => E::Let(self.local(n)?, self.child(v)?, self.child(b)?),
             Expr::If(c, y, n) => E::If(self.child(c)?, self.branch(y)?, self.branch(n)?),
@@ -360,6 +364,10 @@ impl Checker {
             if let J::Str(reason) = row { return Err(refuse(reason.clone())); }
             let template: Template = serde_json::from_value(iface_json_to_serde_json(row)).map_err(|e| refuse(e.to_string()))?;
             let def = Arc::new(template.decode(self).map_err(refuse)?);
+            self.register_template_tuple_ctors(&def.body).map_err(refuse)?;
+            for h in &def.hoisted {
+                self.register_template_tuple_ctors(&h.body).map_err(refuse)?;
+            }
             if def.tparams.is_empty() || def.hoisted.iter().any(|h| self.unit_owner(&h.id.0) != Some(module)) {
                 return Err(invalid());
             }
@@ -371,6 +379,29 @@ impl Checker {
                 self.family_method_defs.insert(gid, Arc::clone(&def));
             }
             if self.ev_poly_defs.insert(gid, def).is_some() { return Err(invalid()); }
+        }
+        Ok(())
+    }
+}
+
+impl Checker {
+    /// A checked template's handler tuple names a compiler-generated
+    /// `Tuple.N` unit. That unit is not in a caller's source, so register it
+    /// when the template is installed exactly as a source lowering would.
+    fn register_template_tuple_ctors(&mut self, body: &ECore) -> WireResult<()> {
+        let mut arities = BTreeSet::new();
+        ecore_walk(body, &mut |seen| {
+            if let ESeen::Node(ECore::Ctor(gid, _)) = seen {
+                if let Some(rest) = gid.0.as_str().strip_prefix("Tuple.") {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        arities.insert(n);
+                    }
+                }
+            }
+        });
+        for n in arities {
+            self.tuple_ctor(n, crate::ast::Span::new(1, 1))
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     }

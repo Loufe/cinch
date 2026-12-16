@@ -15069,24 +15069,48 @@ impl Checker {
     /// just type arguments: a monomorphic wrapper can hold a function too.
     #[crate::grows_stack]
     fn value_may_hide_scope(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> bool {
+        self.value_may_hide_scope_with(ty, seen, fuel, true)
+    }
+
+    /// Variant of `value_may_hide_scope` for a type in the scope of a freshly
+    /// instantiated higher-rank region parameter. A rigid outer type parameter
+    /// cannot be instantiated with a type mentioning that fresh region, so it
+    /// does not by itself force a borrow to be retained.
+    #[crate::grows_stack]
+    fn value_may_hide_scope_with(
+        &self,
+        ty: &Ty,
+        seen: &mut Vec<Ty>,
+        fuel: usize,
+        rigid_param_hides: bool,
+    ) -> bool {
         if fuel == 0 { return true; }
         let ty = self.uni.zonk(ty);
         if seen.contains(&ty) { return false; }
         match &ty {
+            Ty::Param(_) => rigid_param_hides,
             Ty::Fun(..) | Ty::Pi { .. } | Ty::Handler { .. }
             | Ty::Thunk { .. } | Ty::Later { .. } | Ty::Lazy { .. }
-            | Ty::Meta(_) | Ty::Param(_) | Ty::App(..) | Ty::Former(_) => true,
+            | Ty::Meta(_) | Ty::App(..) | Ty::Former(_) => true,
             // A polymorphic or qualified value is a closure/dictionary block.
             Ty::Forall(_) | Ty::Qual(_, _) => true,
-            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => self.value_may_hide_scope(inner, seen, fuel - 1),
-            Ty::Tuple(items) => items.iter().any(|item| self.value_may_hide_scope(item, seen, fuel - 1)),
-            Ty::Sigma { dom, cod, .. } => self.value_may_hide_scope(dom, seen, fuel - 1)
-                || self.value_may_hide_scope(cod, seen, fuel - 1),
+            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => {
+                self.value_may_hide_scope_with(inner, seen, fuel - 1, rigid_param_hides)
+            }
+            Ty::Tuple(items) => items.iter().any(|item| {
+                self.value_may_hide_scope_with(item, seen, fuel - 1, rigid_param_hides)
+            }),
+            Ty::Sigma { dom, cod, .. } => {
+                self.value_may_hide_scope_with(dom, seen, fuel - 1, rigid_param_hides)
+                    || self.value_may_hide_scope_with(cod, seen, fuel - 1, rigid_param_hides)
+            }
             Ty::Adt(name, args) => {
                 if is_capability_class(name) || name == "Scope" || name == "Copy" || name == "AtomicCell" || name == "SelectCell" || name == "Kernel" || name == "Boxed" { return false; }
                 if name == "Task" { return true; }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell") {
-                    return args.iter().any(|arg| self.value_may_hide_scope(arg, seen, fuel - 1));
+                    return args.iter().any(|arg| {
+                        self.value_may_hide_scope_with(arg, seen, fuel - 1, rigid_param_hides)
+                    });
                 }
                 seen.push(ty.clone());
                 // The nominal already carries its defining identity. Surface lookup
@@ -15098,7 +15122,15 @@ impl Checker {
                 for (name, _) in &info.ctors {
                     let ctor = match self.ctor_of_type(&info, name) { Ok(ctor) => ctor, Err(_) => return true };
                     let parts = match self.ctor_parts(&ctor, args) { Ok(parts) => parts, Err(_) => return true };
-                    if parts.fields.iter().any(|(_, field, erased)| !erased && self.value_may_hide_scope(field, seen, fuel - 1)) {
+                    if parts.fields.iter().any(|(_, field, erased)| {
+                        !erased
+                            && self.value_may_hide_scope_with(
+                                field,
+                                seen,
+                                fuel - 1,
+                                rigid_param_hides,
+                            )
+                    }) {
                         return true;
                     }
                 }

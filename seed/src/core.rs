@@ -2300,6 +2300,67 @@ impl PrimOp {
 
     /// The intrinsic symbol names recognised on `foreign import ccall`.
     pub fn from_symbol(sym: &str) -> Option<PrimOp> {
+        if let Some(name) = sym.strip_prefix("cinch.val.") {
+            if name == "stackBorrowMut" {
+                return Some(Self::Value(ValOp::StackBorrowMut));
+            }
+            if name == "rawCellBorrowMut" {
+                return Some(Self::Value(ValOp::RawCellBorrowMut));
+            }
+            if name == "touch" {
+                return Some(Self::Value(ValOp::Touch));
+            }
+            if let Some(rest) = name.strip_prefix("repeat.") {
+                if let Ok(layout) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::FixedArrayRepeat { layout }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("borrowPtr.") {
+                if let Some((layout, is_mut)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(is_mut)) =
+                        (layout.parse::<u32>(), is_mut.parse::<u8>())
+                    {
+                        return Some(Self::Value(ValOp::ValBorrowPtr {
+                            layout,
+                            is_mut: is_mut != 0,
+                        }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pload.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceLoad { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pstore.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceStore { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("gep.") {
+                if let Ok(offset) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceGep { offset }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("idx.") {
+                if let Ok(stride) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceIndex { stride }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("static.") {
+                if let Ok(id) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::StaticAddr { id }));
+                }
+            }
+        }
         if sym == "cinch.val.refAsPtr" {
             return Some(Self::Value(ValOp::RefAsPtr));
         }
