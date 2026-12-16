@@ -5617,6 +5617,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
                 Core::Global(g, _) => {
                     if g.0 != unit
                         && !blocked.contains(g.0.as_str())
+                        && !reg.val_sigs.contains_key(g.0.as_str())
                         && reg.arity.get(g.0.as_str()) == Some(&args.len())
                         && reg.fn_units.contains(g.0.as_str())
                         && result(reg, &g.0) == result(reg, unit)
@@ -5655,6 +5656,15 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for f in &p.fns {
         if !reg.fn_units.contains(f.id.0.as_str()) || blocked.contains(f.id.0.as_str()) {
+            continue;
+        }
+        // A unit that passes or returns a value record keeps its own
+        // signature (the record travels by reference under the C
+        // convention), so it has no `tailcc` body and is neither a member
+        // nor a callee a member can reach by a guaranteed tail call. Counting
+        // it as one emitted the unit twice: once with its value signature
+        // and once as a wrapper around a `#cc` body that does not exist.
+        if reg.val_sigs.contains_key(f.id.0.as_str()) {
             continue;
         }
         let (mut known, mut unknown) = (Vec::new(), false);
