@@ -83,7 +83,7 @@ expand-key key hardware =
       total-words = 4 * (rounds + 1)
       words = bytes-new (total-words * 4)
     copy-key-words words key 0 nk
-    expand-words-buf words nk total-words nk
+    expand-words-buf hardware words nk total-words nk
     let
       enc = read-enc-schedule words rounds
       dec = read-dec-schedule hardware words rounds
@@ -123,27 +123,33 @@ copy-key-words dst key i nk =
   else ()
 
 -- | Fill schedule words nk .. total - 1 in place with the standard AES recurrence.
-expand-words-buf: Bytes -> InRange 4 8 Nat -> Nat -> Nat -> Unit
-expand-words-buf words nk total i =
+expand-words-buf: Bool -> Bytes -> InRange 4 8 Nat -> Nat -> Nat -> Unit
+expand-words-buf hardware words nk total i =
   if i >= total || i < nk then ()
   else do
     let
       previous = sched-word words (i - 1)
       back = sched-word words (i - nk)
-    put-sched-word words i (back ^ schedule-word nk i previous)
-    expand-words-buf words nk total (i + 1)
+    put-sched-word words i (back ^ schedule-word hardware nk i previous)
+    expand-words-buf hardware words nk total (i + 1)
 
 -- | The transformed previous word: rotated, substituted and offset by the round constant at each
 -- key-length boundary, substituted alone halfway through 256-bit key blocks, and unchanged otherwise.
-schedule-word: InRange 4 8 Nat -> Nat -> U32 -> U32
-schedule-word nk i previous =
-  if nat-rem i nk == 0 then sub-word (rotate-right previous 8) ^ round-constant (nat-div i nk)
-  else if nk > 6 && nat-rem i nk == 4 then sub-word previous
+schedule-word: Bool -> InRange 4 8 Nat -> Nat -> U32 -> U32
+schedule-word hardware nk i previous =
+  if nat-rem i nk == 0 then sub-word hardware (rotate-right previous 8) ^ round-constant (nat-div i nk)
+  else if nk > 6 && nat-rem i nk == 4 then sub-word hardware previous
   else previous
 
--- | Apply the S-box to each byte of a word.
-sub-word: U32 -> U32
-sub-word word = wrapping-u128-to-u32 (aes-sub-bytes (u32-to-u128 word))
+-- | Apply the S-box to each byte of a word. With hardware AES the word fills
+-- all four columns of a block: the final round's ShiftRows then moves every
+-- byte onto an equal one, so what the round leaves in a column is the
+-- substituted word (the round key is zero).
+sub-word: Bool -> U32 -> U32
+sub-word hardware word =
+  let w = u32-to-u128 word in
+  if hardware then wrapping-u128-to-u32 (aes-enc-last (w | (w << (32: U32)) | (w << (64: U32)) | (w << (96: U32))) 0)
+  else wrapping-u128-to-u32 (aes-sub-bytes w)
 
 -- | Round constant x^(i-1) in GF(2^8), in the word's first byte.
 round-constant: Nat -> U32
