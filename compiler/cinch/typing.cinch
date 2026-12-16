@@ -19,7 +19,7 @@ import cinch/kinds
 import cinch/proof (Proposition)
 import cinch/nominal (interface-global)
 import text/lex/token (Span)
-import text/scan (string-starts-with)
+import text/scan (string-drop, string-starts-with)
 import data/hash-map (hash-map-lookup)
 import algebra/semigroup
 import data/list (all, any, concat-map, filter, filter-map, find, find-map, foldr, map)
@@ -225,6 +225,12 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
     else if name == "ref-set" then ref-set-checked ty args
     else if has name ["memo-alloc", "memo-init", "memo-demand"] then checked-memo-primitive context scope ty name args
     else if string-starts-with "val-" name then checked-value-primitive context scope gamma facts ty name args
+    else if name == "using-consumed" then (case args of
+      CArgument _ body (CArgumentsEnd _) -> equal-type-in context ty (core-type body)
+      other -> False)
+    else if name == "using-cleanup" then (case args of
+      CArgument _ body (CArgument _ res (CArgument _ close (CArgumentsEnd _))) -> equal-type-in context ty (core-type body)
+      other -> False)
     else if string-starts-with "#with-repr:" name then (case args of CArgument _ inner (CArgumentsEnd _) -> equal-type-in context ty (core-type inner); other -> False)
     else primitive-types ty name args)
     && (if name == "val-local-scope" then True else argument-terms context scope gamma facts args)
@@ -566,6 +572,16 @@ task-bound-error-with context allow-many sp id ty body =
   else None
 task-bound-error: TypingContext -> Span -> Nat -> UType -> CoreTerm -> Option (Span, String)
 task-bound-error context = task-bound-error-with context False
+binding-bound-error: TypingContext -> Span -> Nat -> String -> UType -> CoreTerm -> Option (Span, String)
+binding-bound-error context sp id name ty body =
+  if string-starts-with "#using:" name then
+    let binder = string-drop 7 name
+        count = local-use-count context id body
+    in if use-count-fits UsageOne count then None else
+      (case count of
+        Some (_, high) | high > 1 -> Some (sp, string-concat-all ["using resource ", binder, " must be used at most once, but is used ", usage-detail count])
+        other -> Some (sp, string-concat-all ["using resource ", binder, " is consumed on some continuing paths but not others; consume it on every continuing path or none"]))
+  else task-bound-error context sp id ty body
 task-pattern-use-error-with: TypingContext -> Bool -> CorePattern -> CoreTerm -> Option (Span, String)
 task-pattern-use-error-with context allow-many p body = case p of
   CPVar sp ty id name -> task-bound-error-with context allow-many sp id ty body
@@ -849,7 +865,7 @@ task-trace context env scopes consuming term =
       in TaskTrace failure (task-free-regions env free <> task-active-regions scopes (concat-map task-regions (task-free-evidence [] body))) (task-free-sharing context free && task-types-property context True [] 64 (task-free-evidence [] body))
     CLet sp ty id name sc rhs body -> let value = task-trace context env scopes True rhs in
       let result = task-trace context ((TaskLocal id (scheme-body sc) (value.trace-regions) (value.trace-shared) (transferred-alias context env rhs)) : env) scopes consuming body
-          failure = first-task-error (task-bound-error context sp id (scheme-body sc) body) (first-task-error (value.trace-error) (result.trace-error))
+          failure = first-task-error (binding-bound-error context sp id name (scheme-body sc) body) (first-task-error (value.trace-error) (result.trace-error))
       in TaskTrace failure (result.trace-regions) (result.trace-shared)
     CRecursiveFunctions sp ty members body ->
       let functions = recursive-functions members

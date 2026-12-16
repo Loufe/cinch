@@ -1133,6 +1133,8 @@ parse-do-statement-list-f fuel toks src fix =
           POk values remaining -> POk [EDoLet (sp-of token) (simple-do-group values) (local-spine (sp-of token) values)] remaining
           PBad -> PBad)
         PBad -> PBad)
+      else if prim-word (lt-token token) == "using" then
+        parse-do-using (fuel - 1) (sp-of token) rest src fix
       else (case parse-pat toks src of
         POk pattern remaining -> (case remaining of
           arrow : rest2 ->
@@ -1160,6 +1162,36 @@ parse-do-statement-list-f fuel toks src fix =
           POk e tail -> POk [e] tail
           PBad -> PBad)
     [] -> PBad
+
+#[decreases(fuel)]
+parse-do-using: Nat -> Span -> List LToken -> Bytes -> List (String, Fix) -> Ps (List Expr)
+parse-do-using fuel token-sp toks src fix =
+  if fuel == 0 then PBad
+  else case parse-pat toks src of
+    POk pattern remaining -> case remaining of
+      arrow : rest2 ->
+        if is-punct-t (lt-token arrow) "<-" then
+          (case parse-expr-f (fuel - 1) rest2 src fix of
+            POk value tail ->
+              (case tail of
+                w : after-with | is-word-t (lt-token w) "with" ->
+                  (case parse-expr-f (fuel - 1) after-with src fix of
+                    POk close after-close -> POk [using-statement token-sp pattern value (Some close)] after-close
+                    PBad -> PBad)
+                other -> POk [using-statement token-sp pattern value None] tail)
+            PBad -> PBad)
+        else PBad
+      [] -> PBad
+    PBad -> PBad
+using-statement: Span -> Pat -> Expr -> Option Expr -> Expr
+using-statement sp pattern value close = case pattern of
+  PVar at name -> using-ebind sp name value close
+  PWild at -> using-ebind sp "_" value close
+  other -> EUnmodeled (pat-span pattern) "a using binding pattern must be a variable or _"
+using-ebind: Span -> String -> Expr -> Option Expr -> Expr
+using-ebind sp binder value close = case close of
+  None -> EBind sp (string-concat "#using-default:" binder) value
+  Some c -> EBind sp (string-concat "#using:" binder) (ETuple sp (EArg sp value (EArg sp c (EArgsEnd sp))))
 
 #[decreases(fuel)]
 parse-do-statement-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Expr

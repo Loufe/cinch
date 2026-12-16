@@ -14,6 +14,7 @@ import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import text/show (int-to-string, nat-to-string)
 import text/scan (string-drop, string-contains, string-starts-with, string-strip)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CEArgumentsEnd, CEGiven, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CoreTerm, core-effects, core-type, handler-body-direct, handler-clause-type, handler-is-evidence, handler-operation-scheme, handler-parts, handler-residual, handler-type, mutable-borrow)
+import cinch/core/syntax (runtime-term-children)
 import cinch/core/ops (abstract-term, alternative-covers-using, borrowed-carrier, copy-out-type, map-term-types, normalize-pattern-types, normalize-term-types, recursive-value-writes, scope-region-closed, scope-type, task-result-type, task-type, thunk-function-parts)
 import cinch/core/total (erasable-value-argument, replace-utype)
 import cinch/core/grind/poly (reflexive-equality)
@@ -1840,6 +1841,8 @@ check-do-statements direct owner classes kinds families env locals sp statements
     other -> check classes kinds families env locals other expected st)
   EArg at (EBind location name rhs) rest | string-starts-with "#try:" name ->
     check-try-bind (DecisionHooks infer check) classes kinds families env locals sp location name rhs rest expected st
+  EArg at (EBind location name rhs) rest | string-starts-with "#using:" name ->
+    check-using-bind classes kinds families env locals sp location (string-drop 7 name) rhs rest expected st
   EArg at (EBind location name rhs) rest | not direct ->
     check-provider-bind owner classes kinds families env locals location name rhs rest expected st
   EArg at (EBind location name rhs) rest -> (case infer classes kinds families env locals rhs st of
@@ -1852,6 +1855,49 @@ check-do-statements direct owner classes kinds families env locals sp statements
     (value, checked) -> bind-do-value classes kinds families env locals sp at "_" value rest expected checked)
   EArgsEnd at -> term-error at "a do block must contain a final expression" st
   other -> term-error sp "malformed do statement spine" st
+#[diverges]
+using-body-consumes: Nat -> CoreTerm -> Bool
+using-body-consumes needle term = case term of
+  CLocal _ _ id _ _ -> id == needle
+  CArgument _ first rest -> using-body-consumes needle first || using-body-consumes needle rest
+  CArgumentsEnd _ -> False
+  CPrimitive _ _ op args ->
+    if elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc", "mut-reborrow-ref", "val-place-subborrow"] then False
+    else using-children-consume needle (runtime-term-children term)
+  other -> using-children-consume needle (runtime-term-children term)
+#[diverges]
+using-children-consume: Nat -> List CoreTerm -> Bool
+using-children-consume needle terms = case terms of
+  [] -> False
+  first : rest -> using-body-consumes needle first || using-children-consume needle rest
+check-using-bind: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
+check-using-bind classes kinds families env locals sp location binder rhs rest expected st =
+  case rhs of
+    ETuple _ (EArg _ acquire (EArg _ close (EArgsEnd _))) ->
+      (case infer classes kinds families env locals acquire st of
+        (resource, checked) ->
+          (case fresh-id checked of
+            (res-id, after-res) ->
+              let res-ty = normalize after-res (core-type resource)
+                  res-scheme = mono res-ty
+                  env-res = if binder == "_" then env else proof-let-env env (MkLocalBinding binder res-scheme res-id (after-res.level)) res-id res-scheme resource after-res
+              in case infer classes kinds families env locals close after-res of
+                (close-term, after-close) ->
+                  case fresh-id after-close of
+                    (close-id, after-close-id) ->
+                      let close-ty = normalize after-close-id (core-type close-term)
+                          close-scheme = mono close-ty
+                      in case check-do classes kinds families env-res locals sp rest expected (check-borrow-binding location env (normalize after-close-id res-ty) after-close-id) of
+                        (body, done) ->
+                          let consumes = using-body-consumes res-id body
+                              res-local = CLocal location res-ty res-id binder []
+                              close-local = CLocal location close-ty close-id "#using-close" []
+                              primitive = if consumes then
+                                  CPrimitive location expected "using-consumed" (CArgument location body (CArgumentsEnd location))
+                                else
+                                  CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
+                          in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme close-term primitive), done)))
+    other -> term-error location "using binding needs an acquisition and cleanup pair" st
 check-provider-bind: String -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
 check-provider-bind owner classes kinds families env locals sp name value rest expected st =
   let binder = if name == "_" then PWild sp else PVar sp name
