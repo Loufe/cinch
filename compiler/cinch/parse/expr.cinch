@@ -25,7 +25,7 @@ import cinch/parse/pattern (expect-punct-t, expect-word-t, finish-app, fold-by-t
 import cinch/parse/pattern (group-opens, handler-returns, infix-expression, is-any-tree-close, is-builtin-tactic-name)
 import cinch/parse/pattern (is-param-builtin-tactic-name, join-strings-with, let-patterns, local-spine, lower-by-steps)
 import cinch/parse/pattern (mark-step-alt, name-atom, parse-macro-call, parse-pat, parse-pats, parse-tactic-arg-groups)
-import cinch/parse/pattern (parse-tactic-head-path, parse-tactic-lemma-list, parse-tick-symbol-tail, parse-token-tree, parse-value-name, prim-spec-tokens)
+import cinch/parse/pattern (parse-pat-no-tail, parse-tactic-head-path, parse-tactic-lemma-list, parse-tick-symbol-tail, parse-token-tree, parse-value-name, prim-spec-tokens)
 import cinch/parse/pattern (record-expr-spine, record-field-label, simple-do-group, split-before-by, split-calc-rel, stage-word-t)
 import cinch/parse/pattern (starts-atom, starts-by-tactic, starts-layout-tactic-tok, strict-locals, tactic-groups-to-str)
 import cinch/parse/island (try-parse-syntax-island)
@@ -977,6 +977,7 @@ parse-atom-base fuel toks src fix =
         "do" -> parse-do (fuel - 1) (sp-of t) rest src fix
         "handle" -> parse-handle (fuel - 1) (sp-of t) rest src fix
         "with" -> parse-with (fuel - 1) (sp-of t) rest src fix
+        "try" -> parse-try-catch (fuel - 1) (sp-of t) rest src fix
         _ -> case rest of
           sl : _ | is-qual-slash-t (lt-token sl) -> name-atom (sp-of t) rest ([w])
           _ -> PBad
@@ -1198,6 +1199,90 @@ parse-do-statement-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Ex
 parse-do-statement-f fuel toks src fix = case parse-do-statement-list-f fuel toks src fix of
   POk (first : _) rest -> POk first rest
   _ -> PBad
+#[decreases(fuel)]
+parse-try-catch: Nat -> Span -> List LToken -> Bytes -> List (String, Fix) -> Ps Expr
+parse-try-catch fuel sp toks src fix =
+  if fuel == 0 then PBad
+  else case toks of
+    open : rest ->
+      if is-punct-t (lt-token open) "{" then
+        case parse-do-statements (fuel - 1) (sp-of open) rest src fix [] of
+          POk body after-body -> case after-body of
+            catch-tok : after-catch ->
+              if is-word-t (lt-token catch-tok) "catch" then
+                case after-catch of
+                  open-catch : rest2 ->
+                    if is-punct-t (lt-token open-catch) "{" then
+                      case parse-catch-alts (fuel - 1) rest2 src fix [] of
+                        POk arms rest3 ->
+                          let arms-expr = alt-spine sp arms in
+                          POk (EApp sp (EApp sp (EVar sp "#try-catch") body) arms-expr) rest3
+                        PBad -> PBad
+                    else PBad
+                  [] -> PBad
+              else PBad
+            [] -> PBad
+          PBad -> PBad
+      else PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+parse-catch-alts: Nat -> List LToken -> Bytes -> List (String, Fix) -> List (Pat, Expr) -> Ps (List (Pat, Expr))
+parse-catch-alts fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TPunct p ->
+        if p == ";" then parse-catch-alts (fuel - 1) rest src fix acc
+        else if p == "}" then POk (reverse acc) rest
+        else catch-alt-step (fuel - 1) toks src fix acc
+      TEOF -> POk (reverse acc) toks
+      _ -> catch-alt-step (fuel - 1) toks src fix acc
+    [] -> POk (reverse acc) []
+
+#[decreases(fuel)]
+catch-alt-step: Nat -> List LToken -> Bytes -> List (String, Fix) -> List (Pat, Expr) -> Ps (List (Pat, Expr))
+catch-alt-step fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case parse-catch-arm (fuel - 1) toks src fix of
+    POk a rest -> parse-catch-alts (fuel - 1) rest src fix (a : acc)
+    PBad -> PBad
+
+#[decreases(fuel)]
+parse-catch-arm: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (Pat, Expr)
+parse-catch-arm fuel toks src fix =
+  if fuel == 0 then PBad
+  else case parse-pat-no-tail toks src of
+    POk p rest ->
+      let annotated = case rest of
+            colon : after-colon | is-colon-t (lt-token colon) ->
+              case parse-type-atom after-colon src of
+                POk ty after-ty ->
+                  let q = PAnn (pat-span p) p ty in
+                  POk q after-ty
+                PBad -> POk p rest
+            other -> POk p rest
+      in case annotated of
+        POk pat after-pat -> case after-pat of
+          t : rest2 ->
+            if is-punct-t (lt-token t) "->" then
+              case parse-expr-f (fuel - 1) rest2 src fix of
+                POk body rest3 -> POk (pat, body) rest3
+                PBad -> PBad
+            else if is-punct-t (lt-token t) "|" then
+              case parse-expr-f (fuel - 1) rest2 src fix of
+                POk guard rest3 -> case rest3 of
+                  arrow : rest4 | is-punct-t (lt-token arrow) "->" ->
+                    case parse-expr-f (fuel - 1) rest4 src fix of
+                      POk body rest5 -> POk (pat, EGuarded (sp-of t) guard body) rest5
+                      PBad -> PBad
+                  other -> PBad
+                PBad -> PBad
+            else PBad
+          [] -> PBad
+        PBad -> PBad
+    PBad -> PBad
+
 -- `handle e with h` (a handler value) or the inline form
 -- `handle e with Eff <clauses>`, whose effect name is followed by an
 -- explicit `{ ... }` clause block or an indented clause block.

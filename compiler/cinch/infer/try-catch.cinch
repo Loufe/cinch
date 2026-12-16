@@ -1,0 +1,205 @@
+-- Self-hosted `try ... catch` support: error-type grouping, nested
+-- `try-result` applications, row discharge checks, and result dispatch.
+import cinch/ast
+import cinch/type/syntax (KRow, KType, Kind, Store, UApp, UArg, UCon, UEnd, UFun, UFunEff, UPi, URow, URowJoin, UType, add-error)
+import cinch/type (arrow-shape, open-scheme, thunk-parts, thunk-type)
+import cinch/type/subst (include-effects, normalize, same-shape, unify)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CLambda, CPrimitive, CPWild, CoreTerm, core-effects, core-type)
+import cinch/core/ops (normalize-term-types)
+import cinch/elaboration (CheckedBinding, ConstructorFamilies, checked-name, checked-scheme, lookup-binding, primitive-type)
+import cinch/export-type (diagnostic-member-name)
+import cinch/infer/context (TypeContext, literal-type)
+import cinch/infer/type-conv (result-type)
+import cinch/infer/promoted (convert)
+import cinch/infer/imports (term-error, value-locals)
+import algebra/semigroup
+import cinch/infer/singleton (MatrixComplete, matrix-coverage)
+import cinch/infer/record (apply-runtime-argument, lookup-value)
+import cinch/nominal (global-data-core-err, global-data-core-ok)
+import text/lex/token (Span)
+import text/show (nat-to-string)
+
+export TryCatchGroup, MkTryCatchGroup, active-try-groups, apply-try-result, build-try-dispatch, build-try-nest, catch-arm-list, group-catch-arms, row-has-throw, throw-binding-symbol, try-default-arm
+
+data TryCatchGroup
+  | MkTryCatchGroup: UType -> List (Pat, Expr) -> TryCatchGroup
+
+catch-arm-list: Expr -> List (Pat, Expr)
+catch-arm-list alts = case alts of
+  EAltsEnd _ -> []
+  EAlt _ pat body rest -> (pat, body) : (catch-arm-list rest)
+  other -> []
+
+strip-catch-ann: Pat -> Pat
+strip-catch-ann pat = case pat of
+  PAnn _ inner _ -> strip-catch-ann inner
+  other -> other
+
+catch-unguarded-patterns: List (Pat, Expr) -> List (List Pat)
+catch-unguarded-patterns arms = case arms of
+  [] -> []
+  (pat, body) : rest -> case body of
+    EGuarded _ _ _ -> catch-unguarded-patterns rest
+    other -> [strip-catch-ann pat] : (catch-unguarded-patterns rest)
+
+find-member-binding: String -> List CheckedBinding -> Option CheckedBinding
+find-member-binding wanted env = case env of
+  [] -> None
+  b : rest -> if diagnostic-member-name (checked-name b) == wanted then Some b else find-member-binding wanted rest
+
+throw-binding-symbol: List CheckedBinding -> String
+throw-binding-symbol env = case find-member-binding "throw" env of
+  Some b -> checked-name b
+  None -> "effect/throw.throw"
+
+catch-arm-error-type: TypeContext -> List CheckedBinding -> List (String, UType) -> Pat -> Store -> (Option UType, Store)
+catch-arm-error-type kinds env locals pat st = case pat of
+  PAnn _ inner annotation -> case convert False kinds (value-locals env locals) annotation st of
+    (ty, s1) -> (Some ty, s1)
+  PCon _ name _ -> case lookup-binding name env of
+    Some b -> case open-scheme False (checked-scheme b) st of
+      (ty, pairs, s1) -> (Some (result-type (normalize s1 ty)), s1)
+    None -> (None, st)
+  PLitInt _ _ -> (Some (primitive-type "Int"), st)
+  PLitStr _ _ -> (Some (literal-type kinds "String"), st)
+  PLitChar _ _ -> (Some (primitive-type "Char"), st)
+  PLitSym _ _ -> (Some (primitive-type "Symbol"), st)
+  other -> (None, st)
+
+add-try-arm: List TryCatchGroup -> UType -> (Pat, Expr) -> Store -> List TryCatchGroup
+add-try-arm groups ty arm st = case groups of
+  [] -> [MkTryCatchGroup ty [arm]]
+  g : rest -> case g of
+    MkTryCatchGroup gty arms ->
+      if same-shape (normalize st gty) (normalize st ty) then (MkTryCatchGroup gty (arms <> [arm])) : rest
+      else g : (add-try-arm rest ty arm st)
+
+group-catch-arms: TypeContext -> List CheckedBinding -> List (String, UType) -> List TryCatchGroup -> List (Pat, Expr) -> Store -> (List TryCatchGroup, Store)
+group-catch-arms kinds env locals groups arms st = case arms of
+  [] -> (groups, st)
+  (pat, body) : rest -> case catch-arm-error-type kinds env locals pat st of
+    (Some ty, s1) -> group-catch-arms kinds env locals (add-try-arm groups ty (pat, body) s1) rest s1
+    (None, s1) -> group-catch-arms kinds env locals groups rest (add-error (pat-span pat) "catch arm binder needs an error type annotation (`e: ErrorType -> ...`)" s1)
+
+#[diverges]
+find-throw-type-arg: Store -> UType -> Option UType
+find-throw-type-arg st ty = case normalize st ty of
+  UApp (UCon name _) arg -> if diagnostic-member-name name == "Throw" then Some (normalize st arg) else find-throw-type-arg st arg
+  UApp f x -> case find-throw-type-arg st f of
+    Some found -> Some found
+    None -> find-throw-type-arg st x
+  UFun a b -> case find-throw-type-arg st a of
+    Some found -> Some found
+    None -> find-throw-type-arg st b
+  UFunEff domain row result -> case find-throw-type-arg st row of
+    Some found -> Some found
+    None -> case find-throw-type-arg st domain of
+      Some found -> Some found
+      None -> find-throw-type-arg st result
+  UPi id name domain row result -> case find-throw-type-arg st row of
+    Some found -> Some found
+    None -> case find-throw-type-arg st domain of
+      Some found -> Some found
+      None -> find-throw-type-arg st result
+  URow labels -> find-throw-type-arg st labels
+  UArg label rest -> case find-throw-type-arg st label of
+    Some found -> Some found
+    None -> find-throw-type-arg st rest
+  URowJoin a b -> case find-throw-type-arg st a of
+    Some found -> Some found
+    None -> find-throw-type-arg st b
+  other -> None
+
+specialize-try-result: Span -> List CheckedBinding -> UType -> Store -> (CoreTerm, Store)
+specialize-try-result sp env err-ty st = case find-member-binding "try-result" env of
+  None -> term-error sp "try-result is not in scope" st
+  Some b -> case lookup-value sp (checked-name b) env st of
+    (term, s1) -> case find-throw-type-arg s1 (core-type term) of
+      Some err-meta ->
+        let s2 = unify sp err-meta err-ty s1
+        in (normalize-term-types s2 term, s2)
+      None -> term-error sp "try-result has no Throw error type parameter" s1
+
+#[diverges]
+try-domain-parts: Store -> UType -> Option (UType, UType)
+try-domain-parts st ty = case arrow-shape (normalize st ty) of
+  UFun domain result -> thunk-parts (normalize st domain)
+  UFunEff domain row result -> thunk-parts (normalize st domain)
+  UPi id name domain row result -> thunk-parts (normalize st domain)
+  UUsageArrow usage arrow -> try-domain-parts st arrow
+  other -> None
+
+apply-try-result: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> Span -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+apply-try-result classes kinds families env sp err-ty body st = case specialize-try-result sp env err-ty st of
+  (fn-term, s1) -> case try-domain-parts s1 (core-type fn-term) of
+    None -> term-error sp "try-result expects a thunk argument" s1
+    Some (domain-row, domain-res) ->
+      let with-effects = include-effects sp (normalize s1 (core-effects body)) domain-row s1
+          with-result = unify sp (normalize with-effects domain-res) (normalize with-effects (core-type body)) with-effects
+          thunk-ty = normalize with-result (thunk-type domain-row domain-res)
+      in case thunk-parts thunk-ty of
+        None -> term-error sp "try-result thunk type is malformed" with-result
+        Some (row, res) ->
+          let unit = primitive-type "Unit"
+              lam = CLambda sp (UFunEff unit row res) (CPWild sp unit) (normalize-term-types with-result body)
+              thunk = CPrimitive sp thunk-ty "thunk-delay" (CArgument sp lam (CArgumentsEnd sp))
+          in apply-runtime-argument kinds.handling classes sp env fn-term thunk with-result
+
+#[diverges]
+row-labels-have-throw: Store -> UType -> UType -> Bool
+row-labels-have-throw st labels err-ty = case labels of
+  UEnd -> False
+  UArg label rest ->
+    let matched = case normalize st label of
+          UApp (UCon name _) arg -> diagnostic-member-name name == "Throw" && same-shape (normalize st arg) (normalize st err-ty)
+          other -> False
+    in matched || row-labels-have-throw st rest err-ty
+  other -> False
+
+#[diverges]
+row-has-throw: Store -> UType -> UType -> Bool
+row-has-throw st row err-ty = case normalize st row of
+  URow labels -> row-labels-have-throw st labels err-ty
+  URowJoin a b -> row-has-throw st a err-ty || row-has-throw st b err-ty
+  UMeta id KRow -> True
+  other -> False
+
+active-try-groups: Store -> UType -> List TryCatchGroup -> List TryCatchGroup
+active-try-groups st row groups = case groups of
+  [] -> []
+  g : rest -> case g of
+    MkTryCatchGroup err-ty arms ->
+      if row-has-throw st row err-ty then g : (active-try-groups st row rest) else active-try-groups st row rest
+
+build-try-nest: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> Span -> List TryCatchGroup -> CoreTerm -> Store -> (CoreTerm, Store)
+build-try-nest classes kinds families env sp groups body st = case groups of
+  [] -> (body, st)
+  g : rest -> case g of
+    MkTryCatchGroup err-ty arms ->
+      case build-try-nest classes kinds families env sp rest body st of
+        (inner, s1) -> apply-try-result classes kinds families env sp err-ty inner s1
+
+try-default-arm: Span -> String -> String -> Expr
+try-default-arm sp throw-sym err-name =
+  EAlt sp (PWild sp) (EApp sp (EVar sp throw-sym) (EVar sp err-name)) (EAltsEnd sp)
+
+arms-to-alt-spine: Span -> List (Pat, Expr) -> Bool -> String -> String -> Expr
+arms-to-alt-spine sp arms need-default throw-sym err-name = case arms of
+  [] -> if need-default then try-default-arm sp throw-sym err-name else EAltsEnd sp
+  (pat, body) : rest -> EAlt sp pat body (arms-to-alt-spine sp rest need-default throw-sym err-name)
+
+build-try-dispatch: Span -> ConstructorFamilies -> List CheckedBinding -> List TryCatchGroup -> Nat -> String -> String -> Store -> Expr
+build-try-dispatch sp families env groups level local-name throw-sym st = case groups of
+  [] -> EVar sp local-name
+  g : rest -> case g of
+    MkTryCatchGroup err-ty arms ->
+      let ok-name = string-concat "#try-ok-" (nat-to-string level)
+          err-name = string-concat "#try-err-" (nat-to-string level)
+          ok-pat = PCon sp global-data-core-ok (PArg sp (PVar sp ok-name) (PArgsEnd sp))
+          err-pat = PCon sp global-data-core-err (PArg sp (PVar sp err-name) (PArgsEnd sp))
+          ok-body = build-try-dispatch sp families env rest (level + 1) ok-name throw-sym st
+          exhaustive = case matrix-coverage families env [err-ty] (catch-unguarded-patterns arms) st of
+                MatrixComplete -> True
+                other -> False
+          err-body = ECase sp (EVar sp err-name) (arms-to-alt-spine sp arms (not exhaustive) throw-sym err-name)
+      in ECase sp (EVar sp local-name) (EAlt sp ok-pat ok-body (EAlt sp err-pat err-body (EAltsEnd sp)))
