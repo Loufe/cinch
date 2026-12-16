@@ -263,17 +263,17 @@ bk-align-up v align =
 #[no-alloc]
 bk-copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 bk-copy-dma dst src rem =
-  if ge-u32 rem 16 then
-    let v = raw-load-u128 src in
-    let _ = raw-store-u128 dst v in
+  if ge-u32 rem 16 then do
+    v <- raw-load-u128 src
+    raw-store-u128 dst v
     bk-copy-dma (wrapping-add-i64 dst 16) (wrapping-add-i64 src 16) (wrapping-sub-u32 rem 16)
-  else if ge-u32 rem 8 then
-    let v = raw-load-u64 src in
-    let _ = raw-store-u64 dst v in
+  else if ge-u32 rem 8 then do
+    v <- raw-load-u64 src
+    raw-store-u64 dst v
     bk-copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 rem 8)
-  else if gt-u32 rem 0 then
-    let v = raw-load-u8 src in
-    let _ = raw-store-u8 dst v in
+  else if gt-u32 rem 0 then do
+    v <- raw-load-u8 src
+    raw-store-u8 dst v
     bk-copy-dma (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
   else ()
 
@@ -422,9 +422,9 @@ broker-wy-mix a b =
 broker-wyhash-tail: I64 -> U32 -> U64 -> [MVar] U64
 broker-wyhash-tail ptr rem acc =
   if eq-u32 rem 0 then acc
-  else
-    let b = u8-to-u64 (raw-load-u8 ptr) in
-    let next = broker-wy-mix (bit-xor-u64 acc (wrapping-mul-u64 b 0xA0761D6478BD642F)) 0xE7037ED1A0B428DB in
+  else do
+    b <- u8-to-u64 (raw-load-u8 ptr)
+    let next = broker-wy-mix (bit-xor-u64 acc (wrapping-mul-u64 b 0xA0761D6478BD642F)) 0xE7037ED1A0B428DB
     broker-wyhash-tail (wrapping-add-i64 ptr 1) (wrapping-sub-u32 rem 1) next
 
 -- | 8-byte-strided wyhash body loop over raw DMA bytes (`#[no-alloc]`).
@@ -432,18 +432,18 @@ broker-wyhash-tail ptr rem acc =
 #[diverges]
 broker-wyhash-loop8: I64 -> U32 -> U64 -> [MVar] U64
 broker-wyhash-loop8 ptr rem acc =
-  if ge-u32 rem 8 then
-    let w = raw-load-u64 ptr in
-    let next = broker-wy-mix (bit-xor-u64 acc w) 0xE7037ED1A0B428DB in
+  if ge-u32 rem 8 then do
+    w <- raw-load-u64 ptr
+    let next = broker-wy-mix (bit-xor-u64 acc w) 0xE7037ED1A0B428DB
     broker-wyhash-loop8 (wrapping-add-i64 ptr 8) (wrapping-sub-u32 rem 8) next
   else broker-wyhash-tail ptr rem acc
 
 -- | Fast 64-bit wyhash over `key-len` raw DMA bytes at `key-addr` (`#[no-alloc]`).
 #[no-alloc]
 broker-wyhash-dma: I64 -> U32 -> [MVar] U64
-broker-wyhash-dma key-addr key-len =
-  let seed = bit-xor-u64 0x9E3779B97F4A7C15 (u32-to-u64 key-len) in
-  let h1 = broker-wyhash-loop8 key-addr key-len seed in
+broker-wyhash-dma key-addr key-len = do
+  let seed = bit-xor-u64 0x9E3779B97F4A7C15 (u32-to-u64 key-len)
+  h1 <- broker-wyhash-loop8 key-addr key-len seed
   broker-wy-mix h1 (bit-xor-u64 (u32-to-u64 key-len) 0x8EBC6AF09C88C6E3)
 
 -- | Non-inlined `#[no-alloc]` 64-bit unsigned remainder guarding `d /= 0`
@@ -472,13 +472,13 @@ bk-div-u64 a d =
 broker-partition-for-key: I64 -> U32 -> U32 -> [MVar] U32
 broker-partition-for-key key-addr key-len num-partitions =
   if le-u32 num-partitions 1 then 0
-  else
-    let h = broker-wyhash-dma key-addr key-len in
-    let n64 = u32-to-u64 num-partitions in
+  else do
+    h <- broker-wyhash-dma key-addr key-len
+    let n64 = u32-to-u64 num-partitions
     if eq-u32 (bit-and-u32 num-partitions (wrapping-sub-u32 num-partitions 1)) 0 then
-      wrapping-u64-to-u32 (bit-and-u64 h (wrapping-sub-u64 n64 1))
-    else
-      wrapping-u64-to-u32 (bk-rem-u64 h n64)
+        wrapping-u64-to-u32 (bit-and-u64 h (wrapping-sub-u64 n64 1))
+      else
+        wrapping-u64-to-u32 (bk-rem-u64 h n64)
 
 -- | Deterministic core ownership: `owner_core = partition_id % num_cores` (`#[no-alloc]`).
 #[inline(always)]
@@ -534,10 +534,11 @@ data BrokerXCorePool = {
 init-bxp-links: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
 init-bxp-links next-base core-idx s spc =
   if ge-u32 s spc then ()
-  else
-    let gidx = wrapping-add-u32 (wrapping-mul-u32 core-idx spc) s in
-    let nxt = if lt-u32 (wrapping-add-u32 s 1) spc then wrapping-add-u32 s 1 else broker-xcore-slot-none in
-    let _w = raw-store-u32 (wrapping-add-i64 next-base (wrapping-shl-i64 (u32-to-i64 gidx) 2)) nxt in
+  else do
+    let
+      gidx = wrapping-add-u32 (wrapping-mul-u32 core-idx spc) s
+      nxt = if lt-u32 (wrapping-add-u32 s 1) spc then wrapping-add-u32 s 1 else broker-xcore-slot-none
+    raw-store-u32 (wrapping-add-i64 next-base (wrapping-shl-i64 (u32-to-i64 gidx) 2)) nxt
     init-bxp-links next-base core-idx (wrapping-add-u32 s 1) spc
 
 -- | Initialize per-core headers and freelists for all `cores`.
@@ -545,11 +546,11 @@ init-bxp-links next-base core-idx s spc =
 init-bxp-all: I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] Unit
 init-bxp-all base next-base c cores spc =
   if ge-u32 c cores then ()
-  else
-    let hdr = wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 c) 7) in
-    let _0 = raw-store-u32 hdr 0 in
-    let _1 = raw-store-u64 (wrapping-add-i64 hdr 8) 1 in
-    let _2 = init-bxp-links next-base c 0 spc in
+  else do
+    let hdr = wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 c) 7)
+    raw-store-u32 hdr 0
+    raw-store-u64 (wrapping-add-i64 hdr 8) 1
+    init-bxp-links next-base c 0 spc
     init-bxp-all base next-base (wrapping-add-u32 c 1) cores spc
 
 -- | Allocate a `BrokerXCorePool` with `slots-per-core` 4096-byte slots for
@@ -557,29 +558,31 @@ init-bxp-all base next-base c cores spc =
 broker-xcore-pool-new: U32 -> U32 -> [IO, MVar] Option BrokerXCorePool
 broker-xcore-pool-new num-cores slots-per-core =
   if eq-u32 num-cores 0 || eq-u32 slots-per-core 0 then None
-  else
-    let hdrs-bytes = wrapping-shl-u64 (u32-to-u64 num-cores) 7 in
-    let next-off = bk-align-up hdrs-bytes 64 in
-    let total-slots = wrapping-mul-u64 (u32-to-u64 num-cores) (u32-to-u64 slots-per-core) in
-    let next-bytes = wrapping-shl-u64 total-slots 2 in
-    let slots-off = bk-align-up (wrapping-add-u64 next-off next-bytes) 4096 in
-    let slots-bytes = wrapping-shl-u64 total-slots 12 in
-    let total-bytes = bk-align-up (wrapping-add-u64 slots-off slots-bytes) 4096 in
-    let raw = engine-dma-alloc total-bytes 4096 in
+  else do
+    let
+      hdrs-bytes = wrapping-shl-u64 (u32-to-u64 num-cores) 7
+      next-off = bk-align-up hdrs-bytes 64
+      total-slots = wrapping-mul-u64 (u32-to-u64 num-cores) (u32-to-u64 slots-per-core)
+      next-bytes = wrapping-shl-u64 total-slots 2
+      slots-off = bk-align-up (wrapping-add-u64 next-off next-bytes) 4096
+      slots-bytes = wrapping-shl-u64 total-slots 12
+      total-bytes = bk-align-up (wrapping-add-u64 slots-off slots-bytes) 4096
+    raw <- engine-dma-alloc total-bytes 4096
     if eq-u64 raw 0 then None
-    else
-      let base = wrapping-u64-to-i64 raw in
-      let next-base = wrapping-add-i64 base (wrapping-u64-to-i64 next-off) in
-      let _init = init-bxp-all base next-base 0 num-cores slots-per-core in
-      let _f = atomic-fence-release in
-      Some (BrokerXCorePool base total-bytes next-off slots-off num-cores slots-per-core)
+      else do
+        let
+          base = wrapping-u64-to-i64 raw
+          next-base = wrapping-add-i64 base (wrapping-u64-to-i64 next-off)
+        init-bxp-all base next-base 0 num-cores slots-per-core
+        atomic-fence-release
+        Some (BrokerXCorePool base total-bytes next-off slots-off num-cores slots-per-core)
 
 -- | Unmap the DMA slab owned by `pool`.
 broker-xcore-pool-destroy: BrokerXCorePool -> [IO, MVar] Unit
 broker-xcore-pool-destroy pool =
   if eq-i64 pool.bxp-base 0 then ()
-  else
-    let _ = engine-dma-free (wrapping-i64-to-u64 pool.bxp-base) pool.bxp-total-bytes in
+  else do
+    engine-dma-free (wrapping-i64-to-u64 pool.bxp-base) pool.bxp-total-bytes
     ()
 
 -- | Acquire one pre-allocated 4 KiB slot owned by `origin-core`, or
@@ -589,16 +592,17 @@ broker-xcore-slot-alloc: BrokerXCorePool -> U16 -> [MVar] U32
 broker-xcore-slot-alloc pool origin-core =
   let c = u16-to-u32 origin-core in
   if ge-u32 c pool.bxp-cores then broker-xcore-slot-none
-  else
-    let hdr = wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 c) 7) in
-    let head = raw-load-u32 hdr in
+  else do
+    let hdr = wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 c) 7)
+    head <- raw-load-u32 hdr
     if ge-u32 head pool.bxp-slots-per-core then broker-xcore-slot-none
-    else
-      let gidx = wrapping-add-u32 (wrapping-mul-u32 c pool.bxp-slots-per-core) head in
-      let next-ptr = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-u64-to-i64 pool.bxp-next-off)) (wrapping-shl-i64 (u32-to-i64 gidx) 2) in
-      let nxt = raw-load-u32 next-ptr in
-      let _u = raw-store-u32 hdr nxt in
-      head
+      else do
+        let
+          gidx = wrapping-add-u32 (wrapping-mul-u32 c pool.bxp-slots-per-core) head
+          next-ptr = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-u64-to-i64 pool.bxp-next-off)) (wrapping-shl-i64 (u32-to-i64 gidx) 2)
+        nxt <- raw-load-u32 next-ptr
+        raw-store-u32 hdr nxt
+        head
 
 -- | Release `slot-id` back to `origin-core`'s private freelist (`#[no-alloc]`).
 #[no-alloc]
@@ -606,12 +610,13 @@ broker-xcore-slot-free: BrokerXCorePool -> U16 -> U32 -> [MVar] Unit
 broker-xcore-slot-free pool origin-core slot-id =
   let c = u16-to-u32 origin-core in
   if bk-or (ge-u32 c pool.bxp-cores) (ge-u32 slot-id pool.bxp-slots-per-core) then ()
-  else
-    let hdr = wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 c) 7) in
-    let old = raw-load-u32 hdr in
-    let gidx = wrapping-add-u32 (wrapping-mul-u32 c pool.bxp-slots-per-core) slot-id in
-    let next-ptr = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-u64-to-i64 pool.bxp-next-off)) (wrapping-shl-i64 (u32-to-i64 gidx) 2) in
-    let _w = raw-store-u32 next-ptr old in
+  else do
+    let hdr = wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 c) 7)
+    old <- raw-load-u32 hdr
+    let
+      gidx = wrapping-add-u32 (wrapping-mul-u32 c pool.bxp-slots-per-core) slot-id
+      next-ptr = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-u64-to-i64 pool.bxp-next-off)) (wrapping-shl-i64 (u32-to-i64 gidx) 2)
+    raw-store-u32 next-ptr old
     raw-store-u32 hdr slot-id
 
 -- | Compute raw DMA address of 4096-byte slot `(origin-core, slot-id)` (`#[no-alloc]`).
@@ -640,10 +645,10 @@ broker-xcore-slot-val-addr pool origin-core slot-id =
 #[inline(always)]
 #[no-alloc]
 next-bxp-seq: BrokerXCorePool -> U16 -> [MVar] U64
-next-bxp-seq pool origin-core =
-  let sa = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 (u16-to-u32 origin-core)) 7)) 8 in
-  let cur = raw-load-u64 sa in
-  let _u = raw-store-u64 sa (wrapping-add-u64 cur 1) in
+next-bxp-seq pool origin-core = do
+  let sa = wrapping-add-i64 (wrapping-add-i64 pool.bxp-base (wrapping-shl-i64 (u32-to-i64 (u16-to-u32 origin-core)) 7)) 8
+  cur <- raw-load-u64 sa
+  raw-store-u64 sa (wrapping-add-u64 cur 1)
   cur
 
 -- =========================================================================
@@ -752,22 +757,23 @@ bk-id-opt o = o
 broker-new-raw: U16 -> U32 -> U32 -> U32 -> CoreMesh -> BrokerXCorePool -> [IO, MVar] Option StreamBroker
 broker-new-raw cid-raw num-cores num-partitions max-groups mesh xpool =
   if eq-u32 num-cores 0 || eq-u32 num-partitions 0 || eq-u32 max-groups 0 then None
-  else
-    let hwm-off = 128 in
-    let hwm-bytes = wrapping-shl-u64 (u32-to-u64 num-partitions) 3 in
-    let grp-off = bk-align-up (wrapping-add-u64 hwm-off hwm-bytes) 64 in
-    let grp-slots = wrapping-mul-u64 (u32-to-u64 max-groups) (u32-to-u64 num-partitions) in
-    let grp-bytes = wrapping-shl-u64 grp-slots 4 in
-    let total-bytes = bk-align-up (wrapping-add-u64 grp-off grp-bytes) 4096 in
-    let raw = engine-dma-alloc total-bytes 4096 in
+  else do
+    let
+      hwm-off = 128
+      hwm-bytes = wrapping-shl-u64 (u32-to-u64 num-partitions) 3
+      grp-off = bk-align-up (wrapping-add-u64 hwm-off hwm-bytes) 64
+      grp-slots = wrapping-mul-u64 (u32-to-u64 max-groups) (u32-to-u64 num-partitions)
+      grp-bytes = wrapping-shl-u64 grp-slots 4
+      total-bytes = bk-align-up (wrapping-add-u64 grp-off grp-bytes) 4096
+    raw <- engine-dma-alloc total-bytes 4096
     if eq-u64 raw 0 then None
-    else
-      let base = wrapping-u64-to-i64 raw in
-      let _0 = raw-store-u32 (wrapping-add-i64 base sb-off-destroyed) 0 in
-      let _1 = raw-store-u32 (wrapping-add-i64 base sb-off-rr) 0 in
-      let _2 = raw-store-u64 (wrapping-add-i64 base sb-off-ops-local) 0 in
-      let _3 = raw-store-u64 (wrapping-add-i64 base sb-off-ops-remote) 0 in
-      Some (StreamBroker base total-bytes hwm-off grp-off cid-raw 0 num-cores num-partitions max-groups mesh xpool None None None None None None None None)
+      else do
+        let base = wrapping-u64-to-i64 raw
+        raw-store-u32 (wrapping-add-i64 base sb-off-destroyed) 0
+        raw-store-u32 (wrapping-add-i64 base sb-off-rr) 0
+        raw-store-u64 (wrapping-add-i64 base sb-off-ops-local) 0
+        raw-store-u64 (wrapping-add-i64 base sb-off-ops-remote) 0
+        Some (StreamBroker base total-bytes hwm-off grp-off cid-raw 0 num-cores num-partitions max-groups mesh xpool None None None None None None None None)
 
 -- | Allocate a new per-core `StreamBroker` node owning partitions where
 -- `partition_id % num_cores == cid`.
@@ -781,13 +787,13 @@ broker-destroy: StreamBroker -> [IO, MVar] Unit
 broker-destroy broker =
   let hdr = broker.sb-hdr-addr in
   if eq-i64 hdr 0 then ()
-  else
-    let dead = raw-load-u32 (wrapping-add-i64 hdr sb-off-destroyed) in
+  else do
+    dead <- raw-load-u32 (wrapping-add-i64 hdr sb-off-destroyed)
     if ne-u32 dead 0 then ()
-    else
-      let _0 = raw-store-u32 (wrapping-add-i64 hdr sb-off-destroyed) 1 in
-      let _1 = engine-dma-free (wrapping-i64-to-u64 hdr) broker.sb-slab-bytes in
-      ()
+      else do
+        raw-store-u32 (wrapping-add-i64 hdr sb-off-destroyed) 1
+        engine-dma-free (wrapping-i64-to-u64 hdr) broker.sb-slab-bytes
+        ()
 
 -- | Compute the core-local partition slot index `partition_id / num_cores` (`#[no-alloc]`).
 #[inline(always)]
@@ -804,27 +810,27 @@ broker-register-partition b part =
   let pid = partition-id part in
   let owner = broker-owner-core pid b.sb-num-cores in
   if ge-u32 pid b.sb-num-partitions || ne-u16 owner b.sb-core-raw then b
-  else
-    let hwm-slot = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-hwm-off)) (wrapping-shl-i64 (u32-to-i64 pid) 3) in
-    let _hw = raw-store-u64 hwm-slot (partition-hwm part) in
-    let idx = local-part-slot pid b.sb-num-cores in
+  else do
+    let hwm-slot = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-hwm-off)) (wrapping-shl-i64 (u32-to-i64 pid) 3)
+    raw-store-u64 hwm-slot (partition-hwm part)
+    let idx = local-part-slot pid b.sb-num-cores
     if eq-u32 idx 0 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool (Some part) b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
-    else if eq-u32 idx 1 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 (Some part) b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
-    else if eq-u32 idx 2 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 (Some part) b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
-    else if eq-u32 idx 3 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 (Some part) b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
-    else if eq-u32 idx 4 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 (Some part) b.sb-p5 b.sb-p6 b.sb-p7
-    else if eq-u32 idx 5 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 (Some part) b.sb-p6 b.sb-p7
-    else if eq-u32 idx 6 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 (Some part) b.sb-p7
-    else if eq-u32 idx 7 then
-      StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 (Some part)
-    else b
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool (Some part) b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
+      else if eq-u32 idx 1 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 (Some part) b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
+      else if eq-u32 idx 2 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 (Some part) b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
+      else if eq-u32 idx 3 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 (Some part) b.sb-p4 b.sb-p5 b.sb-p6 b.sb-p7
+      else if eq-u32 idx 4 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 (Some part) b.sb-p5 b.sb-p6 b.sb-p7
+      else if eq-u32 idx 5 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 (Some part) b.sb-p6 b.sb-p7
+      else if eq-u32 idx 6 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 (Some part) b.sb-p7
+      else if eq-u32 idx 7 then
+        StreamBroker b.sb-hdr-addr b.sb-slab-bytes b.sb-hwm-off b.sb-grp-off b.sb-core-raw b.sb-pad b.sb-num-cores b.sb-num-partitions b.sb-max-groups b.sb-mesh b.sb-xpool b.sb-p0 b.sb-p1 b.sb-p2 b.sb-p3 b.sb-p4 b.sb-p5 b.sb-p6 (Some part)
+      else b
 
 -- | Look up a locally owned `LogPartition` in O(1). Returns `None` if `part-id`
 -- is owned by a remote core or not registered.
@@ -877,12 +883,13 @@ broker-ops-remote b = raw-load-u64 (wrapping-add-i64 b.sb-hdr-addr sb-off-ops-re
 -- | Select the next round-robin partition for keyless records (`#[no-alloc]`).
 #[no-alloc]
 broker-partition-round-robin: StreamBroker -> [MVar] U32
-broker-partition-round-robin b =
-  let rr-addr = wrapping-add-i64 b.sb-hdr-addr sb-off-rr in
-  let cur = raw-load-u32 rr-addr in
-  let next0 = wrapping-add-u32 cur 1 in
-  let next = if ge-u32 next0 b.sb-num-partitions then 0 else next0 in
-  let _u = raw-store-u32 rr-addr next in
+broker-partition-round-robin b = do
+  let rr-addr = wrapping-add-i64 b.sb-hdr-addr sb-off-rr
+  cur <- raw-load-u32 rr-addr
+  let
+    next0 = wrapping-add-u32 cur 1
+    next = if ge-u32 next0 b.sb-num-partitions then 0 else next0
+  raw-store-u32 rr-addr next
   if lt-u32 cur b.sb-num-partitions then cur else 0
 
 -- | Route a producer record to its target partition: `wyhash(key) % num_partitions`
@@ -902,11 +909,12 @@ broker-commit-offset: StreamBroker -> U32 -> U32 -> U64 -> [MVar] U16
 broker-commit-offset b group-id part-id offset =
   if bk-or (ge-u32 group-id b.sb-max-groups) (ge-u32 part-id b.sb-num-partitions) then
     broker-status-err-bad-part
-  else
-    let slot-idx = wrapping-add-u32 (wrapping-mul-u32 group-id b.sb-num-partitions) part-id in
-    let entry = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-grp-off)) (wrapping-shl-i64 (u32-to-i64 slot-idx) 4) in
-    let _0 = raw-store-u64 entry offset in
-    let _1 = raw-store-u32 (wrapping-add-i64 entry 8) 1 in
+  else do
+    let
+      slot-idx = wrapping-add-u32 (wrapping-mul-u32 group-id b.sb-num-partitions) part-id
+      entry = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-grp-off)) (wrapping-shl-i64 (u32-to-i64 slot-idx) 4)
+    raw-store-u64 entry offset
+    raw-store-u32 (wrapping-add-i64 entry 8) 1
     broker-status-ok
 
 -- | Look up a consumer group's committed offset for `(group-id, partition-id)`
@@ -916,15 +924,16 @@ broker-consumer-offset: StreamBroker -> U32 -> U32 -> [MVar] BrokerOffsetResult
 broker-consumer-offset b group-id part-id =
   if bk-or (ge-u32 group-id b.sb-max-groups) (ge-u32 part-id b.sb-num-partitions) then
     BrokerOffsetResult 0 0 broker-status-err-bad-part 0 0
-  else
-    let slot-idx = wrapping-add-u32 (wrapping-mul-u32 group-id b.sb-num-partitions) part-id in
-    let entry = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-grp-off)) (wrapping-shl-i64 (u32-to-i64 slot-idx) 4) in
-    let flag = raw-load-u32 (wrapping-add-i64 entry 8) in
+  else do
+    let
+      slot-idx = wrapping-add-u32 (wrapping-mul-u32 group-id b.sb-num-partitions) part-id
+      entry = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-grp-off)) (wrapping-shl-i64 (u32-to-i64 slot-idx) 4)
+    flag <- raw-load-u32 (wrapping-add-i64 entry 8)
     if eq-u32 flag 0 then
-      BrokerOffsetResult 0 0 broker-status-ok 0 0
-    else
-      let off = raw-load-u64 entry in
-      BrokerOffsetResult 1 0 broker-status-ok 0 off
+        BrokerOffsetResult 0 0 broker-status-ok 0 0
+      else do
+        off <- raw-load-u64 entry
+        BrokerOffsetResult 1 0 broker-status-ok 0 off
 
 -- =========================================================================
 -- 6. Compact Binary Wire Protocol Codec (`#[no-alloc]`)
@@ -944,39 +953,40 @@ pack-wire-meta op flags status =
 #[inline(always)]
 #[no-alloc]
 broker-wire-frame-crc: I64 -> U32 -> [MVar] U32
-broker-wire-frame-crc frame-addr body-len =
-  let c0 = crc32c-update-dma crc32c-init frame-addr 20 in
-  let c1 = if gt-u32 body-len 0 then crc32c-update-dma c0 (wrapping-add-i64 frame-addr 24) body-len else c0 in
+broker-wire-frame-crc frame-addr body-len = do
+  c0 <- crc32c-update-dma crc32c-init frame-addr 20
+  c1 <- if gt-u32 body-len 0 then crc32c-update-dma c0 (wrapping-add-i64 frame-addr 24) body-len else c0
   crc32c-finish c1
 
 -- | Write the 24-byte `BrokerWireHeader` including computed CRC32C into `dst-addr` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
 write-wire-header: I64 -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> [MVar] U32
-write-wire-header dst-addr op flags status corr-id part-id body-len =
-  let _0 = raw-store-u32 dst-addr broker-wire-magic in
-  let _1 = raw-store-u32 (wrapping-add-i64 dst-addr 4) (pack-wire-meta op flags status) in
-  let _2 = raw-store-u32 (wrapping-add-i64 dst-addr 8) corr-id in
-  let _3 = raw-store-u32 (wrapping-add-i64 dst-addr 12) part-id in
-  let _4 = raw-store-u32 (wrapping-add-i64 dst-addr 16) body-len in
-  let crc = broker-wire-frame-crc dst-addr body-len in
-  let _5 = raw-store-u32 (wrapping-add-i64 dst-addr 20) crc in
+write-wire-header dst-addr op flags status corr-id part-id body-len = do
+  raw-store-u32 dst-addr broker-wire-magic
+  raw-store-u32 (wrapping-add-i64 dst-addr 4) (pack-wire-meta op flags status)
+  raw-store-u32 (wrapping-add-i64 dst-addr 8) corr-id
+  raw-store-u32 (wrapping-add-i64 dst-addr 12) part-id
+  raw-store-u32 (wrapping-add-i64 dst-addr 16) body-len
+  crc <- broker-wire-frame-crc dst-addr body-len
+  raw-store-u32 (wrapping-add-i64 dst-addr 20) crc
   wrapping-add-u32 broker-wire-header-size body-len
 
 -- | Decode a 24-byte `BrokerWireHeader` from raw DMA address `src-addr` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
 broker-wire-decode-header: I64 -> [MVar] BrokerWireHeader
-broker-wire-decode-header src-addr =
-  let magic = raw-load-u32 src-addr in
-  let msg-meta = raw-load-u32 (wrapping-add-i64 src-addr 4) in
-  let op = wrapping-u32-to-u8 msg-meta in
-  let flags = wrapping-u32-to-u8 (wrapping-shr-u32 msg-meta 8) in
-  let status = wrapping-u32-to-u16 (wrapping-shr-u32 msg-meta 16) in
-  let corr = raw-load-u32 (wrapping-add-i64 src-addr 8) in
-  let pid = raw-load-u32 (wrapping-add-i64 src-addr 12) in
-  let blen = raw-load-u32 (wrapping-add-i64 src-addr 16) in
-  let crc = raw-load-u32 (wrapping-add-i64 src-addr 20) in
+broker-wire-decode-header src-addr = do
+  magic <- raw-load-u32 src-addr
+  msg-meta <- raw-load-u32 (wrapping-add-i64 src-addr 4)
+  let
+    op = wrapping-u32-to-u8 msg-meta
+    flags = wrapping-u32-to-u8 (wrapping-shr-u32 msg-meta 8)
+    status = wrapping-u32-to-u16 (wrapping-shr-u32 msg-meta 16)
+  corr <- raw-load-u32 (wrapping-add-i64 src-addr 8)
+  pid <- raw-load-u32 (wrapping-add-i64 src-addr 12)
+  blen <- raw-load-u32 (wrapping-add-i64 src-addr 16)
+  crc <- raw-load-u32 (wrapping-add-i64 src-addr 20)
   BrokerWireHeader magic op flags status corr pid blen crc
 
 -- | Validate a complete wire frame at `frame-addr` (`avail-len` bytes): checks
@@ -986,15 +996,15 @@ broker-wire-decode-header src-addr =
 broker-wire-validate-frame: I64 -> U32 -> [MVar] U16
 broker-wire-validate-frame frame-addr avail-len =
   if lt-u32 avail-len broker-wire-header-size then broker-status-err-truncated
-  else
-    let h = broker-wire-decode-header frame-addr in
+  else do
+    h <- broker-wire-decode-header frame-addr
     if ne-u32 h.bwh-magic broker-wire-magic then broker-status-err-bad-magic
-    else if gt-u32 h.bwh-body-len (wrapping-sub-u32 avail-len broker-wire-header-size) then
-      broker-status-err-truncated
-    else
-      let expect = broker-wire-frame-crc frame-addr h.bwh-body-len in
-      if ne-u32 h.bwh-crc32c expect then broker-status-err-bad-crc
-      else broker-status-ok
+      else if gt-u32 h.bwh-body-len (wrapping-sub-u32 avail-len broker-wire-header-size) then
+        broker-status-err-truncated
+      else do
+        expect <- broker-wire-frame-crc frame-addr h.bwh-body-len
+        if ne-u32 h.bwh-crc32c expect then broker-status-err-bad-crc
+          else broker-status-ok
 
 -- | Encode a `PRODUCE` request wire frame into DMA buffer `dst-addr[0..dst-cap)` (`#[no-alloc]`).
 -- Returns total wire bytes written, or `0` on insufficient capacity.
@@ -1004,105 +1014,105 @@ broker-wire-encode-produce dst-addr dst-cap corr-id part-id flags ts key-addr ke
   let body-len = wrapping-add-u32 16 (wrapping-add-u32 key-len val-len) in
   let total = wrapping-add-u32 broker-wire-header-size body-len in
   if bk-or (gt-u32 total dst-cap) (lt-u32 total 40) then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body ts.time-ns-raw in
-    let _1 = raw-store-u32 (wrapping-add-i64 body 8) key-len in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 12) val-len in
-    let kdst = wrapping-add-i64 body 16 in
-    let _ck = if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else () in
-    let vdst = wrapping-add-i64 kdst (u32-to-i64 key-len) in
-    let _cv = if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else () in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body ts.time-ns-raw
+    raw-store-u32 (wrapping-add-i64 body 8) key-len
+    raw-store-u32 (wrapping-add-i64 body 12) val-len
+    let kdst = wrapping-add-i64 body 16
+    if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else ()
+    let vdst = wrapping-add-i64 kdst (u32-to-i64 key-len)
+    if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else ()
     write-wire-header dst-addr broker-op-produce flags broker-status-ok corr-id part-id body-len
 
 -- | Decode and validate a `PRODUCE` wire frame at `frame-addr` (`#[no-alloc]`).
 #[no-alloc]
 broker-wire-decode-produce: I64 -> U32 -> [MVar] BrokerProduceReq
-broker-wire-decode-produce frame-addr avail-len =
-  let st = broker-wire-validate-frame frame-addr avail-len in
+broker-wire-decode-produce frame-addr avail-len = do
+  st <- broker-wire-validate-frame frame-addr avail-len
   if ne-u16 st broker-status-ok then
-    BrokerProduceReq st 0 0 0 0 0 0 0 0 0 0
-  else
-    let h = broker-wire-decode-header frame-addr in
-    if ne-u8 h.bwh-op broker-op-produce then
-      BrokerProduceReq broker-status-err-bad-op 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
-    else if lt-u32 h.bwh-body-len 16 then
-      BrokerProduceReq broker-status-err-truncated 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
-    else
-      let body = wrapping-add-i64 frame-addr 24 in
-      let ts = raw-load-u64 body in
-      let klen = raw-load-u32 (wrapping-add-i64 body 8) in
-      let vlen = raw-load-u32 (wrapping-add-i64 body 12) in
-      let rem = wrapping-sub-u32 h.bwh-body-len 16 in
-      if bk-or (gt-u32 klen rem) (gt-u32 vlen (wrapping-sub-u32 rem klen)) then
-        BrokerProduceReq broker-status-err-truncated 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
-      else
-        let kaddr = wrapping-add-i64 body 16 in
-        let vaddr = wrapping-add-i64 kaddr (u32-to-i64 klen) in
-        BrokerProduceReq broker-status-ok h.bwh-flags 0 h.bwh-corr-id h.bwh-partition klen vlen 0 ts kaddr vaddr
+      BrokerProduceReq st 0 0 0 0 0 0 0 0 0 0
+    else do
+      h <- broker-wire-decode-header frame-addr
+      if ne-u8 h.bwh-op broker-op-produce then
+          BrokerProduceReq broker-status-err-bad-op 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
+        else if lt-u32 h.bwh-body-len 16 then
+          BrokerProduceReq broker-status-err-truncated 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
+        else do
+          let body = wrapping-add-i64 frame-addr 24
+          ts <- raw-load-u64 body
+          klen <- raw-load-u32 (wrapping-add-i64 body 8)
+          vlen <- raw-load-u32 (wrapping-add-i64 body 12)
+          let rem = wrapping-sub-u32 h.bwh-body-len 16
+          if bk-or (gt-u32 klen rem) (gt-u32 vlen (wrapping-sub-u32 rem klen)) then
+              BrokerProduceReq broker-status-err-truncated 0 0 h.bwh-corr-id h.bwh-partition 0 0 0 0 0 0
+            else
+              let kaddr = wrapping-add-i64 body 16 in
+              let vaddr = wrapping-add-i64 kaddr (u32-to-i64 klen) in
+              BrokerProduceReq broker-status-ok h.bwh-flags 0 h.bwh-corr-id h.bwh-partition klen vlen 0 ts kaddr vaddr
 
 -- | Encode a `FETCH` request wire frame into DMA buffer `dst-addr[0..dst-cap)` (`#[no-alloc]`).
 #[no-alloc]
 broker-wire-encode-fetch: I64 -> U32 -> U32 -> U32 -> U64 -> U32 -> U32 -> [MVar] U32
 broker-wire-encode-fetch dst-addr dst-cap corr-id part-id start-offset max-bytes max-recs =
   if lt-u32 dst-cap 40 then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body start-offset in
-    let _1 = raw-store-u32 (wrapping-add-i64 body 8) max-bytes in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 12) max-recs in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body start-offset
+    raw-store-u32 (wrapping-add-i64 body 8) max-bytes
+    raw-store-u32 (wrapping-add-i64 body 12) max-recs
     write-wire-header dst-addr broker-op-fetch 0 broker-status-ok corr-id part-id 16
 
 -- | Decode and validate a `FETCH` wire frame at `frame-addr` (`#[no-alloc]`).
 #[no-alloc]
 broker-wire-decode-fetch: I64 -> U32 -> [MVar] BrokerFetchReq
-broker-wire-decode-fetch frame-addr avail-len =
-  let st = broker-wire-validate-frame frame-addr avail-len in
+broker-wire-decode-fetch frame-addr avail-len = do
+  st <- broker-wire-validate-frame frame-addr avail-len
   if ne-u16 st broker-status-ok then
-    BrokerFetchReq st 0 0 0 0 0 0 0
-  else
-    let h = broker-wire-decode-header frame-addr in
-    if ne-u8 h.bwh-op broker-op-fetch then
-      BrokerFetchReq broker-status-err-bad-op 0 h.bwh-corr-id h.bwh-partition 0 0 0 0
-    else if lt-u32 h.bwh-body-len 16 then
-      BrokerFetchReq broker-status-err-truncated 0 h.bwh-corr-id h.bwh-partition 0 0 0 0
-    else
-      let body = wrapping-add-i64 frame-addr 24 in
-      let start-off = raw-load-u64 body in
-      let max-b = raw-load-u32 (wrapping-add-i64 body 8) in
-      let max-r = raw-load-u32 (wrapping-add-i64 body 12) in
-      BrokerFetchReq broker-status-ok 0 h.bwh-corr-id h.bwh-partition max-b max-r 0 start-off
+      BrokerFetchReq st 0 0 0 0 0 0 0
+    else do
+      h <- broker-wire-decode-header frame-addr
+      if ne-u8 h.bwh-op broker-op-fetch then
+          BrokerFetchReq broker-status-err-bad-op 0 h.bwh-corr-id h.bwh-partition 0 0 0 0
+        else if lt-u32 h.bwh-body-len 16 then
+          BrokerFetchReq broker-status-err-truncated 0 h.bwh-corr-id h.bwh-partition 0 0 0 0
+        else do
+          let body = wrapping-add-i64 frame-addr 24
+          start-off <- raw-load-u64 body
+          max-b <- raw-load-u32 (wrapping-add-i64 body 8)
+          max-r <- raw-load-u32 (wrapping-add-i64 body 12)
+          BrokerFetchReq broker-status-ok 0 h.bwh-corr-id h.bwh-partition max-b max-r 0 start-off
 
 -- | Encode a `COMMIT_OFFSET` request wire frame into `dst-addr[0..dst-cap)` (`#[no-alloc]`).
 #[no-alloc]
 broker-wire-encode-commit: I64 -> U32 -> U32 -> U32 -> U32 -> U64 -> [MVar] U32
 broker-wire-encode-commit dst-addr dst-cap corr-id part-id group-id offset =
   if lt-u32 dst-cap 40 then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body offset in
-    let _1 = raw-store-u32 (wrapping-add-i64 body 8) group-id in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 12) 0 in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body offset
+    raw-store-u32 (wrapping-add-i64 body 8) group-id
+    raw-store-u32 (wrapping-add-i64 body 12) 0
     write-wire-header dst-addr broker-op-commit-offset 0 broker-status-ok corr-id part-id 16
 
 -- | Decode and validate a `COMMIT_OFFSET` wire frame at `frame-addr` (`#[no-alloc]`).
 #[no-alloc]
 broker-wire-decode-commit: I64 -> U32 -> [MVar] BrokerCommitReq
-broker-wire-decode-commit frame-addr avail-len =
-  let st = broker-wire-validate-frame frame-addr avail-len in
+broker-wire-decode-commit frame-addr avail-len = do
+  st <- broker-wire-validate-frame frame-addr avail-len
   if ne-u16 st broker-status-ok then
-    BrokerCommitReq st 0 0 0 0 0
-  else
-    let h = broker-wire-decode-header frame-addr in
-    if ne-u8 h.bwh-op broker-op-commit-offset then
-      BrokerCommitReq broker-status-err-bad-op 0 h.bwh-corr-id h.bwh-partition 0 0
-    else if lt-u32 h.bwh-body-len 16 then
-      BrokerCommitReq broker-status-err-truncated 0 h.bwh-corr-id h.bwh-partition 0 0
-    else
-      let body = wrapping-add-i64 frame-addr 24 in
-      let off = raw-load-u64 body in
-      let gid = raw-load-u32 (wrapping-add-i64 body 8) in
-      BrokerCommitReq broker-status-ok 0 h.bwh-corr-id h.bwh-partition gid off
+      BrokerCommitReq st 0 0 0 0 0
+    else do
+      h <- broker-wire-decode-header frame-addr
+      if ne-u8 h.bwh-op broker-op-commit-offset then
+          BrokerCommitReq broker-status-err-bad-op 0 h.bwh-corr-id h.bwh-partition 0 0
+        else if lt-u32 h.bwh-body-len 16 then
+          BrokerCommitReq broker-status-err-truncated 0 h.bwh-corr-id h.bwh-partition 0 0
+        else do
+          let body = wrapping-add-i64 frame-addr 24
+          off <- raw-load-u64 body
+          gid <- raw-load-u32 (wrapping-add-i64 body 8)
+          BrokerCommitReq broker-status-ok 0 h.bwh-corr-id h.bwh-partition gid off
 
 -- | Encode a `METADATA` request wire frame into `dst-addr[0..dst-cap)` (`#[no-alloc]`).
 #[no-alloc]
@@ -1116,12 +1126,12 @@ broker-wire-encode-metadata-req dst-addr dst-cap corr-id =
 broker-wire-encode-produce-reply: I64 -> U32 -> U32 -> U16 -> U32 -> U32 -> U64 -> U64 -> [MVar] U32
 broker-wire-encode-produce-reply dst-addr dst-cap corr-id status part-id owner-core assigned-off hwm =
   if lt-u32 dst-cap 48 then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body assigned-off in
-    let _1 = raw-store-u64 (wrapping-add-i64 body 8) hwm in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 16) part-id in
-    let _3 = raw-store-u32 (wrapping-add-i64 body 20) owner-core in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body assigned-off
+    raw-store-u64 (wrapping-add-i64 body 8) hwm
+    raw-store-u32 (wrapping-add-i64 body 16) part-id
+    raw-store-u32 (wrapping-add-i64 body 20) owner-core
     write-wire-header dst-addr broker-op-produce broker-flag-reply status corr-id part-id 24
 
 -- | Encode a `FETCH` reply wire frame (`48 + batch-bytes` total, `#[no-alloc]`).
@@ -1133,14 +1143,14 @@ broker-wire-encode-fetch-reply dst-addr dst-cap corr-id status part-id next-off 
   let body-len = wrapping-add-u32 24 batch-bytes in
   let total = wrapping-add-u32 broker-wire-header-size body-len in
   if bk-or (gt-u32 total dst-cap) (lt-u32 total 48) then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body next-off in
-    let _1 = raw-store-u64 (wrapping-add-i64 body 8) hwm in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 16) rec-count in
-    let _3 = raw-store-u32 (wrapping-add-i64 body 20) batch-bytes in
-    let bdst = wrapping-add-i64 body 24 in
-    let _cp = if bk-and (gt-u32 batch-bytes 0) (bk-and (ne-i64 batch-src 0) (ne-i64 batch-src bdst)) then bk-copy-dma bdst batch-src batch-bytes else () in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body next-off
+    raw-store-u64 (wrapping-add-i64 body 8) hwm
+    raw-store-u32 (wrapping-add-i64 body 16) rec-count
+    raw-store-u32 (wrapping-add-i64 body 20) batch-bytes
+    let bdst = wrapping-add-i64 body 24
+    if bk-and (gt-u32 batch-bytes 0) (bk-and (ne-i64 batch-src 0) (ne-i64 batch-src bdst)) then bk-copy-dma bdst batch-src batch-bytes else ()
     write-wire-header dst-addr broker-op-fetch broker-flag-reply status corr-id part-id body-len
 
 -- | Encode a `COMMIT_OFFSET` reply wire frame (40 bytes total, `#[no-alloc]`).
@@ -1148,11 +1158,11 @@ broker-wire-encode-fetch-reply dst-addr dst-cap corr-id status part-id next-off 
 broker-wire-encode-commit-reply: I64 -> U32 -> U32 -> U16 -> U32 -> U32 -> U64 -> [MVar] U32
 broker-wire-encode-commit-reply dst-addr dst-cap corr-id status part-id group-id offset =
   if lt-u32 dst-cap 40 then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u64 body offset in
-    let _1 = raw-store-u32 (wrapping-add-i64 body 8) group-id in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 12) part-id in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u64 body offset
+    raw-store-u32 (wrapping-add-i64 body 8) group-id
+    raw-store-u32 (wrapping-add-i64 body 12) part-id
     write-wire-header dst-addr broker-op-commit-offset broker-flag-reply status corr-id part-id 16
 
 -- | Helper loop encoding per-partition `(partition-id, owner-core, hwm)` descriptors.
@@ -1161,14 +1171,15 @@ broker-wire-encode-commit-reply dst-addr dst-cap corr-id status part-id group-id
 encode-metadata-parts: StreamBroker -> I64 -> U32 -> U32 -> [MVar] Unit
 encode-metadata-parts b dst p num-parts =
   if ge-u32 p num-parts then ()
-  else
-    let slot = wrapping-add-i64 dst (wrapping-shl-i64 (u32-to-i64 p) 4) in
-    let owner = u16-to-u32 (broker-owner-core p b.sb-num-cores) in
-    let hwm-addr = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-hwm-off)) (wrapping-shl-i64 (u32-to-i64 p) 3) in
-    let hwm = raw-load-u64 hwm-addr in
-    let _0 = raw-store-u32 slot p in
-    let _1 = raw-store-u32 (wrapping-add-i64 slot 4) owner in
-    let _2 = raw-store-u64 (wrapping-add-i64 slot 8) hwm in
+  else do
+    let
+      slot = wrapping-add-i64 dst (wrapping-shl-i64 (u32-to-i64 p) 4)
+      owner = u16-to-u32 (broker-owner-core p b.sb-num-cores)
+      hwm-addr = wrapping-add-i64 (wrapping-add-i64 b.sb-hdr-addr (wrapping-u64-to-i64 b.sb-hwm-off)) (wrapping-shl-i64 (u32-to-i64 p) 3)
+    hwm <- raw-load-u64 hwm-addr
+    raw-store-u32 slot p
+    raw-store-u32 (wrapping-add-i64 slot 4) owner
+    raw-store-u64 (wrapping-add-i64 slot 8) hwm
     encode-metadata-parts b dst (wrapping-add-u32 p 1) num-parts
 
 -- | Encode a `METADATA` reply wire frame describing partition ownership and
@@ -1180,13 +1191,13 @@ broker-wire-encode-metadata-reply b dst-addr dst-cap corr-id =
   let body-len = wrapping-add-u32 16 (wrapping-shl-u32 nparts 4) in
   let total = wrapping-add-u32 broker-wire-header-size body-len in
   if gt-u32 total dst-cap then 0
-  else
-    let body = wrapping-add-i64 dst-addr 24 in
-    let _0 = raw-store-u32 body nparts in
-    let _1 = raw-store-u32 (wrapping-add-i64 body 4) b.sb-num-cores in
-    let _2 = raw-store-u32 (wrapping-add-i64 body 8) (u16-to-u32 b.sb-core-raw) in
-    let _3 = raw-store-u32 (wrapping-add-i64 body 12) 0 in
-    let _p = encode-metadata-parts b (wrapping-add-i64 body 16) 0 nparts in
+  else do
+    let body = wrapping-add-i64 dst-addr 24
+    raw-store-u32 body nparts
+    raw-store-u32 (wrapping-add-i64 body 4) b.sb-num-cores
+    raw-store-u32 (wrapping-add-i64 body 8) (u16-to-u32 b.sb-core-raw)
+    raw-store-u32 (wrapping-add-i64 body 12) 0
+    encode-metadata-parts b (wrapping-add-i64 body 16) 0 nparts
     write-wire-header dst-addr broker-op-metadata broker-flag-reply broker-status-ok corr-id 0 body-len
 
 -- | Encode a compact error reply wire frame (24 bytes total, `#[no-alloc]`).
@@ -1233,36 +1244,36 @@ broker-exec-local-produce: forall (r: Region). WalDiskOps r -> StreamBroker -> U
 broker-exec-local-produce ops b part-id ts key-addr key-len val-addr val-len auto-commit =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 0
-    Some part ->
-      let off = partition-produce-stage part ts key-addr key-len val-addr val-len in
+    Some part -> do
+      off <- partition-produce-stage part ts key-addr key-len val-addr val-len
       if eq-u64 off partition-offset-invalid then
-        -- Batch buffer full: flush existing staged batch and retry once.
-        case partition-group-commit ops part of
-          Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-          Ok _ ->
-            let off2 = partition-produce-stage part ts key-addr key-len val-addr val-len in
-            if eq-u64 off2 partition-offset-invalid then
-              BrokerOpResult broker-status-err-full 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-            else if auto-commit then
-              case partition-group-commit ops part of
-                Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-                Ok hwm2 ->
-                  let _h = update-cached-hwm b part-id hwm2 in
-                  let _c = bump-local-ops b in
-                  BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 hwm2
-            else
-              let _c = bump-local-ops b in
-              BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 (partition-hwm part)
-      else if auto-commit then
-        case partition-group-commit ops part of
-          Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-          Ok hwm ->
-            let _h = update-cached-hwm b part-id hwm in
-            let _c = bump-local-ops b in
-            BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off hwm
-      else
-        let _c = bump-local-ops b in
-        BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off (partition-hwm part)
+          -- Batch buffer full: flush existing staged batch and retry once.
+          case partition-group-commit ops part of
+            Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+            Ok _ -> do
+              off2 <- partition-produce-stage part ts key-addr key-len val-addr val-len
+              if eq-u64 off2 partition-offset-invalid then
+                  BrokerOpResult broker-status-err-full 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+                else if auto-commit then
+                  case partition-group-commit ops part of
+                    Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+                    Ok hwm2 -> do
+                      update-cached-hwm b part-id hwm2
+                      bump-local-ops b
+                      BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 hwm2
+                else do
+                  bump-local-ops b
+                  BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 (partition-hwm part)
+        else if auto-commit then
+          case partition-group-commit ops part of
+            Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+            Ok hwm -> do
+              update-cached-hwm b part-id hwm
+              bump-local-ops b
+              BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off hwm
+        else do
+          bump-local-ops b
+          BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off (partition-hwm part)
 
 -- | Execute `FETCH` locally on a partition owned by `broker`, writing committed
 -- records (`offset < hwm`) directly into DMA buffer `dst-addr[0..dst-cap)`.
@@ -1270,23 +1281,23 @@ broker-exec-local-fetch: forall (r: Region). WalDiskOps r -> StreamBroker -> U32
 broker-exec-local-fetch ops b part-id start-offset dst-addr dst-cap max-recs =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id 0 0 start-offset 0
-    Some part ->
-      let res = partition-fetch-dma ops part start-offset dst-addr dst-cap max-recs in
-      let _h = update-cached-hwm b part-id res.pfr-hwm in
-      let _c = bump-local-ops b in
+    Some part -> do
+      res <- partition-fetch-dma ops part start-offset dst-addr dst-cap max-recs
+      update-cached-hwm b part-id res.pfr-hwm
+      bump-local-ops b
       if eq-u32 res.pfr-status part-status-io-err then
-        BrokerOpResult broker-status-err-io 0 0 part-id 0 0 start-offset res.pfr-hwm
-      else
-        BrokerOpResult broker-status-ok 0 0 part-id res.pfr-records res.pfr-bytes res.pfr-next-offset res.pfr-hwm
+          BrokerOpResult broker-status-err-io 0 0 part-id 0 0 start-offset res.pfr-hwm
+        else
+          BrokerOpResult broker-status-ok 0 0 part-id res.pfr-records res.pfr-bytes res.pfr-next-offset res.pfr-hwm
 
 -- | Execute `COMMIT_OFFSET` locally on the owning core of `part-id`.
 broker-exec-local-commit: StreamBroker -> U32 -> U32 -> U64 -> [MVar] BrokerOpResult
 broker-exec-local-commit b part-id group-id offset =
   if ne-u16 (broker-owner-core part-id b.sb-num-cores) b.sb-core-raw then
     BrokerOpResult broker-status-err-not-owner 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 offset 0
-  else
-    let st = broker-commit-offset b group-id part-id offset in
-    let _c = bump-local-ops b in
+  else do
+    st <- broker-commit-offset b group-id part-id offset
+    bump-local-ops b
     BrokerOpResult st 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 offset 0
 
 -- | Pack a 64-byte `MsgEnvelope` for cross-core `PRODUCE`/`FETCH`/`COMMIT_OFFSET`
@@ -1314,25 +1325,27 @@ broker-mesh-exec-envelope ops b req =
   let group-id = wrapping-u64-to-u32 (wrapping-shr-u64 msg-meta 40) in
   let kaddr = broker-xcore-slot-key-addr b.sb-xpool origin-raw slot-id in
   let vaddr = broker-xcore-slot-val-addr b.sb-xpool origin-raw slot-id in
-  if eq-u8 op broker-op-produce then
-    let ts = time-ns-of req.msg-w2 in
-    let klen = wrapping-u64-to-u32 req.msg-w3 in
-    let vlen = wrapping-u64-to-u32 req.msg-w4 in
-    let auto-commit = ne-u64 (bit-and-u64 req.msg-w5 1) 0 in
-    let res = broker-exec-local-produce ops b part-id ts kaddr klen vaddr vlen auto-commit in
+  if eq-u8 op broker-op-produce then do
+    let
+      ts = time-ns-of req.msg-w2
+      klen = wrapping-u64-to-u32 req.msg-w3
+      vlen = wrapping-u64-to-u32 req.msg-w4
+      auto-commit = ne-u64 (bit-and-u64 req.msg-w5 1) 0
+    res <- broker-exec-local-produce ops b part-id ts kaddr klen vaddr vlen auto-commit
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) (u32-to-u64 res.bop-bytes) res.bop-offset res.bop-hwm
-  else if eq-u8 op broker-op-fetch then
-    let start-off = req.msg-w2 in
-    let max-recs = wrapping-u64-to-u32 req.msg-w3 in
-    let req-bytes = wrapping-u64-to-u32 req.msg-w4 in
-    let cap = if lt-u32 req-bytes broker-xcore-max-val then req-bytes else broker-xcore-max-val in
-    let res = broker-exec-local-fetch ops b part-id start-off vaddr cap max-recs in
+  else if eq-u8 op broker-op-fetch then do
+    let
+      start-off = req.msg-w2
+      max-recs = wrapping-u64-to-u32 req.msg-w3
+      req-bytes = wrapping-u64-to-u32 req.msg-w4
+      cap = if lt-u32 req-bytes broker-xcore-max-val then req-bytes else broker-xcore-max-val
+    res <- broker-exec-local-fetch ops b part-id start-off vaddr cap max-recs
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) (u32-to-u64 res.bop-bytes) res.bop-offset res.bop-hwm
-  else if eq-u8 op broker-op-commit-offset then
-    let off = req.msg-w2 in
-    let res = broker-exec-local-commit b part-id group-id off in
+  else if eq-u8 op broker-op-commit-offset then do
+    let off = req.msg-w2
+    res <- broker-exec-local-commit b part-id group-id off
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) 0 res.bop-offset 0
   else
@@ -1345,8 +1358,8 @@ push-reply-spin: CoreMesh -> CoreId -> CoreId -> MsgEnvelope -> U32 -> [MVar] Bo
 push-reply-spin mesh src dst reply budget =
   if core-mesh-send mesh src dst reply then bk-true
   else if eq-u32 budget 0 then bk-false
-  else
-    let _p = cpu-pause in
+  else do
+    cpu-pause
     push-reply-spin mesh src dst reply (wrapping-sub-u32 budget 1)
 
 -- | Drain up to `max-per-peer` inbound request envelopes from peer `peer-idx`.
@@ -1354,17 +1367,17 @@ push-reply-spin mesh src dst reply budget =
 poll-peer-inbox: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] U32
 poll-peer-inbox ops b peer-idx handled limit =
   if ge-u32 handled limit then handled
-  else
-    let pop = core-mesh-recv-unboxed b.sb-mesh (core-id (wrapping-u32-to-u16 peer-idx)) (core-id b.sb-core-raw) in
+  else do
+    pop <- core-mesh-recv-unboxed b.sb-mesh (core-id (wrapping-u32-to-u16 peer-idx)) (core-id b.sb-core-raw)
     if not (pop-envelope-is-some pop) then handled
-    else
-      let msg = pop-envelope-msg pop in
-      if eq-u32 msg.msg-kind broker-msg-req then
-        let rep = broker-mesh-exec-envelope ops b msg in
-        let _s = push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000 in
-        poll-peer-inbox ops b peer-idx (wrapping-add-u32 handled 1) limit
       else
-        poll-peer-inbox ops b peer-idx handled limit
+        let msg = pop-envelope-msg pop in
+        if eq-u32 msg.msg-kind broker-msg-req then do
+          rep <- broker-mesh-exec-envelope ops b msg
+          push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000
+          poll-peer-inbox ops b peer-idx (wrapping-add-u32 handled 1) limit
+        else
+          poll-peer-inbox ops b peer-idx handled limit
 
 -- | Loop across all peer cores (optionally skipping `skip-peer`, pass `0xFFFFFFFF`
 -- to poll every peer) draining inbound `CoreMesh` SPSC requests.
@@ -1374,8 +1387,8 @@ poll-all-peers-except ops b peer-idx skip-peer max-per-peer total =
   if ge-u32 peer-idx b.sb-num-cores then total
   else if eq-u32 peer-idx (u16-to-u32 b.sb-core-raw) || eq-u32 peer-idx skip-peer then
     poll-all-peers-except ops b (wrapping-add-u32 peer-idx 1) skip-peer max-per-peer total
-  else
-    let n = poll-peer-inbox ops b peer-idx 0 max-per-peer in
+  else do
+    n <- poll-peer-inbox ops b peer-idx 0 max-per-peer
     poll-all-peers-except ops b (wrapping-add-u32 peer-idx 1) skip-peer max-per-peer (wrapping-add-u32 total n)
 
 -- | Drain inbound cross-core `PRODUCE`/`FETCH`/`COMMIT_OFFSET` requests from
@@ -1390,13 +1403,13 @@ broker-mesh-poll-inbox ops b max-per-peer =
 #[inline(always)]
 #[no-alloc]
 store-reply-words: StreamBroker -> MsgEnvelope -> [MVar] Unit
-store-reply-words b rep =
-  let base = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-  let _0 = raw-store-u64 base rep.msg-w0 in
-  let _1 = raw-store-u64 (wrapping-add-i64 base 8) rep.msg-w1 in
-  let _2 = raw-store-u64 (wrapping-add-i64 base 16) rep.msg-w2 in
-  let _3 = raw-store-u64 (wrapping-add-i64 base 24) rep.msg-w3 in
-  let _4 = raw-store-u64 (wrapping-add-i64 base 32) rep.msg-w4 in
+store-reply-words b rep = do
+  let base = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+  raw-store-u64 base rep.msg-w0
+  raw-store-u64 (wrapping-add-i64 base 8) rep.msg-w1
+  raw-store-u64 (wrapping-add-i64 base 16) rep.msg-w2
+  raw-store-u64 (wrapping-add-i64 base 24) rep.msg-w3
+  raw-store-u64 (wrapping-add-i64 base 32) rep.msg-w4
   raw-store-u64 (wrapping-add-i64 base 40) rep.msg-w5
 
 -- | Single non-recursive poll step for `await-remote-reply` so the outer
@@ -1404,33 +1417,33 @@ store-reply-words b rep =
 -- Returns: `1` = matching reply stored in reply scratch, `2` = serviced peer request, `0` = empty.
 #[inline(never)]
 await-remote-step: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> [IO, IO r, MVar, Mut r] U32
-await-remote-step ops b owner-raw expect-seq =
-  let pop = core-mesh-recv-unboxed b.sb-mesh (core-id owner-raw) (core-id b.sb-core-raw) in
+await-remote-step ops b owner-raw expect-seq = do
+  pop <- core-mesh-recv-unboxed b.sb-mesh (core-id owner-raw) (core-id b.sb-core-raw)
   if pop-envelope-is-some pop then
-    let msg = pop-envelope-msg pop in
-    if eq-u32 msg.msg-kind broker-msg-req then
-      let rep = broker-mesh-exec-envelope ops b msg in
-      let _s = push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000 in
-      2
-    else if eq-u32 msg.msg-kind broker-msg-reply && eq-u64 msg.msg-seq expect-seq then
-      let _st = store-reply-words b msg in
-      1
-    else 0
-  else
-    let _in = poll-all-peers-except ops b 0 (u16-to-u32 owner-raw) 4 0 in
-    let _p = cpu-pause in
-    0
+      let msg = pop-envelope-msg pop in
+      if eq-u32 msg.msg-kind broker-msg-req then do
+        rep <- broker-mesh-exec-envelope ops b msg
+        push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000
+        2
+      else if eq-u32 msg.msg-kind broker-msg-reply && eq-u64 msg.msg-seq expect-seq then do
+        store-reply-words b msg
+        1
+      else 0
+    else do
+      poll-all-peers-except ops b 0 (u16-to-u32 owner-raw) 4 0
+      cpu-pause
+      0
 
 -- | Tail-recursive deadlock-free waiter for matching `broker-msg-reply` from
 -- `owner-raw`. Returns `1` if reply stored in `sb-off-reply-w0..`, `0` on timeout.
 #[diverges]
 await-remote-reply: forall (r: Region). WalDiskOps r -> StreamBroker -> U16 -> U64 -> U32 -> [IO, IO r, MVar, Mut r] U32
-await-remote-reply ops b owner-raw expect-seq budget =
-  let step = await-remote-step ops b owner-raw expect-seq in
+await-remote-reply ops b owner-raw expect-seq budget = do
+  step <- await-remote-step ops b owner-raw expect-seq
   if eq-u32 step 1 then 1
-  else if eq-u32 step 2 then await-remote-reply ops b owner-raw expect-seq budget
-  else if eq-u32 budget 0 then 0
-  else await-remote-reply ops b owner-raw expect-seq (wrapping-sub-u32 budget 1)
+    else if eq-u32 step 2 then await-remote-reply ops b owner-raw expect-seq budget
+    else if eq-u32 budget 0 then 0
+    else await-remote-reply ops b owner-raw expect-seq (wrapping-sub-u32 budget 1)
 
 -- | Route `PRODUCE` to `part-id` (executing locally if owned by this core, or
 -- forwarding over `CoreMesh` SPSC to `owner_core = part_id % num_cores`).
@@ -1444,37 +1457,39 @@ broker-produce-sync ops b part-id ts key-addr key-len val-addr val-len auto-comm
       broker-exec-local-produce ops b part-id ts key-addr key-len val-addr val-len auto-commit
     else if gt-u32 key-len broker-xcore-max-key || gt-u32 val-len broker-xcore-max-val then
       BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-      else
-        let kdst = broker-xcore-slot-key-addr b.sb-xpool origin slot-id in
-        let vdst = broker-xcore-slot-val-addr b.sb-xpool origin slot-id in
-        let _ck = if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else () in
-        let _cv = if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else () in
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let flg = if auto-commit then (1: U64) else 0 in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-produce part-id 0 ts.time-ns-raw (u32-to-u64 key-len) (u32-to-u64 val-len) flg in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-        else
-          let got = await-remote-reply ops b owner seq 5000000 in
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-          if eq-u32 got 0 then
-            BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 0 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let cnt = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let nbytes = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24)) in
-            let off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let hwm = raw-load-u64 (wrapping-add-i64 rbase 40) in
-            let _h = if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else () in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id cnt nbytes off hwm
+        else do
+          let
+            kdst = broker-xcore-slot-key-addr b.sb-xpool origin slot-id
+            vdst = broker-xcore-slot-val-addr b.sb-xpool origin slot-id
+          if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else ()
+          if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else ()
+          seq <- next-bxp-seq b.sb-xpool origin
+          let
+            flg = if auto-commit then (1: U64) else 0
+            env = broker-mesh-pack-req origin owner seq slot-id broker-op-produce part-id 0 ts.time-ns-raw (u32-to-u64 key-len) (u32-to-u64 val-len) flg
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
+            else do
+              got <- await-remote-reply ops b owner seq 5000000
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              if eq-u32 got 0 then
+                  BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 0 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  cnt <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  nbytes <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24))
+                  off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  hwm <- raw-load-u64 (wrapping-add-i64 rbase 40)
+                  if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else ()
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id cnt nbytes off hwm
 
 -- | Route `FETCH` to `part-id` (local fast path or `CoreMesh` SPSC forwarding),
 -- copying durable records (`offset < hwm`) into `dst-addr[0..dst-cap)`.
@@ -1486,37 +1501,39 @@ broker-fetch-sync ops b part-id start-offset dst-addr dst-cap max-recs =
     let owner = broker-owner-core part-id b.sb-num-cores in
     if eq-u16 owner b.sb-core-raw then
       broker-exec-local-fetch ops b part-id start-offset dst-addr dst-cap max-recs
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
-      else
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let cap = if lt-u32 dst-cap broker-xcore-max-val then dst-cap else broker-xcore-max-val in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-fetch part-id 0 start-offset (u32-to-u64 max-recs) (u32-to-u64 cap) 0 in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
-        else
-          let got = await-remote-reply ops b owner seq 5000000 in
-          if eq-u32 got 0 then
-            let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-            BrokerOpResult broker-status-err-io 1 0 part-id 0 0 start-offset 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let recs = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let nbytes = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24)) in
-            let next-off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let hwm = raw-load-u64 (wrapping-add-i64 rbase 40) in
-            let vsrc = broker-xcore-slot-val-addr b.sb-xpool origin slot-id in
-            let copy-len = if le-u32 nbytes dst-cap then nbytes else dst-cap in
-            let _cp = if eq-u16 st broker-status-ok && gt-u32 copy-len 0 then bk-copy-dma dst-addr vsrc copy-len else () in
-            let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-            let _h = if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else () in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id recs copy-len next-off hwm
+        else do
+          seq <- next-bxp-seq b.sb-xpool origin
+          let
+            cap = if lt-u32 dst-cap broker-xcore-max-val then dst-cap else broker-xcore-max-val
+            env = broker-mesh-pack-req origin owner seq slot-id broker-op-fetch part-id 0 start-offset (u32-to-u64 max-recs) (u32-to-u64 cap) 0
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
+            else do
+              got <- await-remote-reply ops b owner seq 5000000
+              if eq-u32 got 0 then do
+                  broker-xcore-slot-free b.sb-xpool origin slot-id
+                  BrokerOpResult broker-status-err-io 1 0 part-id 0 0 start-offset 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  recs <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  nbytes <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24))
+                  next-off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  hwm <- raw-load-u64 (wrapping-add-i64 rbase 40)
+                  let
+                    vsrc = broker-xcore-slot-val-addr b.sb-xpool origin slot-id
+                    copy-len = if le-u32 nbytes dst-cap then nbytes else dst-cap
+                  if eq-u16 st broker-status-ok && gt-u32 copy-len 0 then bk-copy-dma dst-addr vsrc copy-len else ()
+                  broker-xcore-slot-free b.sb-xpool origin slot-id
+                  if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else ()
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id recs copy-len next-off hwm
 
 -- | Route `COMMIT_OFFSET` to `part-id`'s owning core (local or `CoreMesh` SPSC).
 broker-commit-sync: forall (r: Region). WalDiskOps r -> StreamBroker -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] BrokerOpResult
@@ -1527,74 +1544,75 @@ broker-commit-sync ops b part-id group-id offset =
     let owner = broker-owner-core part-id b.sb-num-cores in
     if eq-u16 owner b.sb-core-raw then
       broker-exec-local-commit b part-id group-id offset
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
-      else
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-commit-offset part-id group-id offset 0 0 0 in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
-        else
-          let got = await-remote-reply ops b owner seq 5000000 in
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-          if eq-u32 got 0 then
-            BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 offset 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let cnt = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id cnt 0 off 0
+        else do
+          seq <- next-bxp-seq b.sb-xpool origin
+          let env = broker-mesh-pack-req origin owner seq slot-id broker-op-commit-offset part-id group-id offset 0 0 0
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
+            else do
+              got <- await-remote-reply ops b owner seq 5000000
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              if eq-u32 got 0 then
+                  BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 offset 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  cnt <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id cnt 0 off 0
 
 -- | Decode one binary wire request from `rx-addr[0..rx-len)`, dispatch locally
 -- or cross-core over `CoreMesh` SPSC, and write the reply wire frame directly
 -- into `tx-addr[0..tx-cap)`. Returns reply frame byte length written (`0` on error).
 broker-handle-wire-frame: forall (r: Region). WalDiskOps r -> StreamBroker -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
-broker-handle-wire-frame ops b rx-addr rx-len tx-addr tx-cap =
-  let vst = broker-wire-validate-frame rx-addr rx-len in
+broker-handle-wire-frame ops b rx-addr rx-len tx-addr tx-cap = do
+  vst <- broker-wire-validate-frame rx-addr rx-len
   if ne-u16 vst broker-status-ok then
-    broker-wire-encode-error-reply tx-addr tx-cap 0 vst 0 0
-  else
-    let h = broker-wire-decode-header rx-addr in
-    if eq-u8 h.bwh-op broker-op-produce then
-      let req = broker-wire-decode-produce rx-addr rx-len in
-      if ne-u16 req.bpr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-produce req.bpr-status h.bwh-corr-id h.bwh-partition
-      else
-        let pid = (
-          if eq-u32 req.bpr-partition 4294967295 then
-            broker-route-partition b req.bpr-key-addr req.bpr-key-len
-          else req.bpr-partition) in
-        let auto-c = ne-u8 (bit-and-u8 req.bpr-flags broker-flag-auto-commit) 0 in
-        let res = broker-produce-sync ops b pid (time-ns-of req.bpr-timestamp-ns) req.bpr-key-addr req.bpr-key-len req.bpr-val-addr req.bpr-val-len auto-c in
-        broker-wire-encode-produce-reply tx-addr tx-cap req.bpr-corr-id res.bop-status pid res.bop-count res.bop-offset res.bop-hwm
-    else if eq-u8 h.bwh-op broker-op-fetch then
-      let req = broker-wire-decode-fetch rx-addr rx-len in
-      if ne-u16 req.bfr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-fetch req.bfr-status h.bwh-corr-id h.bwh-partition
-      else if lt-u32 tx-cap 48 then 0
-      else
-        let batch-dst = wrapping-add-i64 tx-addr 48 in
-        let avail-cap = wrapping-sub-u32 tx-cap 48 in
-        let want-cap = if lt-u32 req.bfr-max-bytes avail-cap then req.bfr-max-bytes else avail-cap in
-        let res = broker-fetch-sync ops b req.bfr-partition req.bfr-start-offset batch-dst want-cap req.bfr-max-records in
-        broker-wire-encode-fetch-reply tx-addr tx-cap req.bfr-corr-id res.bop-status req.bfr-partition res.bop-offset res.bop-hwm res.bop-count batch-dst res.bop-bytes
-    else if eq-u8 h.bwh-op broker-op-commit-offset then
-      let req = broker-wire-decode-commit rx-addr rx-len in
-      if ne-u16 req.bcr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-commit-offset req.bcr-status h.bwh-corr-id h.bwh-partition
-      else
-        let res = broker-commit-sync ops b req.bcr-partition req.bcr-group-id req.bcr-offset in
-        broker-wire-encode-commit-reply tx-addr tx-cap req.bcr-corr-id res.bop-status req.bcr-partition req.bcr-group-id res.bop-offset
-    else if eq-u8 h.bwh-op broker-op-metadata then
-      broker-wire-encode-metadata-reply b tx-addr tx-cap h.bwh-corr-id
-    else
-      broker-wire-encode-error-reply tx-addr tx-cap h.bwh-op broker-status-err-bad-op h.bwh-corr-id h.bwh-partition
+      broker-wire-encode-error-reply tx-addr tx-cap 0 vst 0 0
+    else do
+      h <- broker-wire-decode-header rx-addr
+      if eq-u8 h.bwh-op broker-op-produce then do
+          req <- broker-wire-decode-produce rx-addr rx-len
+          if ne-u16 req.bpr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-produce req.bpr-status h.bwh-corr-id h.bwh-partition
+            else do
+              pid <- (
+                if eq-u32 req.bpr-partition 4294967295 then
+                  broker-route-partition b req.bpr-key-addr req.bpr-key-len
+                else req.bpr-partition)
+              let auto-c = ne-u8 (bit-and-u8 req.bpr-flags broker-flag-auto-commit) 0
+              res <- broker-produce-sync ops b pid (time-ns-of req.bpr-timestamp-ns) req.bpr-key-addr req.bpr-key-len req.bpr-val-addr req.bpr-val-len auto-c
+              broker-wire-encode-produce-reply tx-addr tx-cap req.bpr-corr-id res.bop-status pid res.bop-count res.bop-offset res.bop-hwm
+        else if eq-u8 h.bwh-op broker-op-fetch then do
+          req <- broker-wire-decode-fetch rx-addr rx-len
+          if ne-u16 req.bfr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-fetch req.bfr-status h.bwh-corr-id h.bwh-partition
+            else if lt-u32 tx-cap 48 then 0
+            else do
+              let
+                batch-dst = wrapping-add-i64 tx-addr 48
+                avail-cap = wrapping-sub-u32 tx-cap 48
+                want-cap = if lt-u32 req.bfr-max-bytes avail-cap then req.bfr-max-bytes else avail-cap
+              res <- broker-fetch-sync ops b req.bfr-partition req.bfr-start-offset batch-dst want-cap req.bfr-max-records
+              broker-wire-encode-fetch-reply tx-addr tx-cap req.bfr-corr-id res.bop-status req.bfr-partition res.bop-offset res.bop-hwm res.bop-count batch-dst res.bop-bytes
+        else if eq-u8 h.bwh-op broker-op-commit-offset then do
+          req <- broker-wire-decode-commit rx-addr rx-len
+          if ne-u16 req.bcr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-commit-offset req.bcr-status h.bwh-corr-id h.bwh-partition
+            else do
+              res <- broker-commit-sync ops b req.bcr-partition req.bcr-group-id req.bcr-offset
+              broker-wire-encode-commit-reply tx-addr tx-cap req.bcr-corr-id res.bop-status req.bcr-partition req.bcr-group-id res.bop-offset
+        else if eq-u8 h.bwh-op broker-op-metadata then
+          broker-wire-encode-metadata-reply b tx-addr tx-cap h.bwh-corr-id
+        else
+          broker-wire-encode-error-reply tx-addr tx-cap h.bwh-op broker-status-err-bad-op h.bwh-corr-id h.bwh-partition
 
 -- =========================================================================
 -- 8. Region-Free `{IO, MVar}` Live Darwin Multi-Core Worker Fast Path
@@ -1605,49 +1623,49 @@ exec-local-produce-darwin: StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 ->
 exec-local-produce-darwin b part-id ts key-addr key-len val-addr val-len auto-commit =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 0
-    Some part ->
-      let off = partition-produce-stage part ts key-addr key-len val-addr val-len in
+    Some part -> do
+      off <- partition-produce-stage part ts key-addr key-len val-addr val-len
       if eq-u64 off partition-offset-invalid then
-        case partition-group-commit-darwin part of
-          Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-          Ok _ ->
-            let off2 = partition-produce-stage part ts key-addr key-len val-addr val-len in
-            if eq-u64 off2 partition-offset-invalid then
-              BrokerOpResult broker-status-err-full 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-            else if auto-commit then
-              case partition-group-commit-darwin part of
-                Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-                Ok hwm2 ->
-                  let _h = update-cached-hwm b part-id hwm2 in
-                  let _c = bump-local-ops b in
-                  BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 hwm2
-            else
-              let _c = bump-local-ops b in
-              BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 (partition-hwm part)
-      else if auto-commit then
-        case partition-group-commit-darwin part of
-          Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
-          Ok hwm ->
-            let _h = update-cached-hwm b part-id hwm in
-            let _c = bump-local-ops b in
-            BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off hwm
-      else
-        let _c = bump-local-ops b in
-        BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off (partition-hwm part)
+          case partition-group-commit-darwin part of
+            Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+            Ok _ -> do
+              off2 <- partition-produce-stage part ts key-addr key-len val-addr val-len
+              if eq-u64 off2 partition-offset-invalid then
+                  BrokerOpResult broker-status-err-full 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+                else if auto-commit then
+                  case partition-group-commit-darwin part of
+                    Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+                    Ok hwm2 -> do
+                      update-cached-hwm b part-id hwm2
+                      bump-local-ops b
+                      BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 hwm2
+                else do
+                  bump-local-ops b
+                  BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off2 (partition-hwm part)
+        else if auto-commit then
+          case partition-group-commit-darwin part of
+            Err _ -> BrokerOpResult broker-status-err-io 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 0 (partition-hwm part)
+            Ok hwm -> do
+              update-cached-hwm b part-id hwm
+              bump-local-ops b
+              BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off hwm
+        else do
+          bump-local-ops b
+          BrokerOpResult broker-status-ok 0 0 part-id (u16-to-u32 b.sb-core-raw) 0 off (partition-hwm part)
 
 -- | Execute `FETCH` locally on a Darwin `F_NOCACHE` partition (`{IO, MVar}`).
 exec-local-fetch-darwin: StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, MVar] BrokerOpResult
 exec-local-fetch-darwin b part-id start-offset dst-addr dst-cap max-recs =
   case broker-get-local-partition b part-id of
     None -> BrokerOpResult broker-status-err-not-owner 0 0 part-id 0 0 start-offset 0
-    Some part ->
-      let res = partition-fetch-dma-darwin part start-offset dst-addr dst-cap max-recs in
-      let _h = update-cached-hwm b part-id res.pfr-hwm in
-      let _c = bump-local-ops b in
+    Some part -> do
+      res <- partition-fetch-dma-darwin part start-offset dst-addr dst-cap max-recs
+      update-cached-hwm b part-id res.pfr-hwm
+      bump-local-ops b
       if eq-u32 res.pfr-status part-status-io-err then
-        BrokerOpResult broker-status-err-io 0 0 part-id 0 0 start-offset res.pfr-hwm
-      else
-        BrokerOpResult broker-status-ok 0 0 part-id res.pfr-records res.pfr-bytes res.pfr-next-offset res.pfr-hwm
+          BrokerOpResult broker-status-err-io 0 0 part-id 0 0 start-offset res.pfr-hwm
+        else
+          BrokerOpResult broker-status-ok 0 0 part-id res.pfr-records res.pfr-bytes res.pfr-next-offset res.pfr-hwm
 
 -- | Execute one inbound cross-core `MsgEnvelope` using Darwin direct disk I/O (`{IO, MVar}`).
 mesh-exec-envelope-darwin: StreamBroker -> MsgEnvelope -> [IO, MVar] MsgEnvelope
@@ -1661,25 +1679,27 @@ mesh-exec-envelope-darwin b req =
   let group-id = wrapping-u64-to-u32 (wrapping-shr-u64 msg-meta 40) in
   let kaddr = broker-xcore-slot-key-addr b.sb-xpool origin-raw slot-id in
   let vaddr = broker-xcore-slot-val-addr b.sb-xpool origin-raw slot-id in
-  if eq-u8 op broker-op-produce then
-    let ts = time-ns-of req.msg-w2 in
-    let klen = wrapping-u64-to-u32 req.msg-w3 in
-    let vlen = wrapping-u64-to-u32 req.msg-w4 in
-    let auto-commit = ne-u64 (bit-and-u64 req.msg-w5 1) 0 in
-    let res = exec-local-produce-darwin b part-id ts kaddr klen vaddr vlen auto-commit in
+  if eq-u8 op broker-op-produce then do
+    let
+      ts = time-ns-of req.msg-w2
+      klen = wrapping-u64-to-u32 req.msg-w3
+      vlen = wrapping-u64-to-u32 req.msg-w4
+      auto-commit = ne-u64 (bit-and-u64 req.msg-w5 1) 0
+    res <- exec-local-produce-darwin b part-id ts kaddr klen vaddr vlen auto-commit
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) (u32-to-u64 res.bop-bytes) res.bop-offset res.bop-hwm
-  else if eq-u8 op broker-op-fetch then
-    let start-off = req.msg-w2 in
-    let max-recs = wrapping-u64-to-u32 req.msg-w3 in
-    let req-bytes = wrapping-u64-to-u32 req.msg-w4 in
-    let cap = if lt-u32 req-bytes broker-xcore-max-val then req-bytes else broker-xcore-max-val in
-    let res = exec-local-fetch-darwin b part-id start-off vaddr cap max-recs in
+  else if eq-u8 op broker-op-fetch then do
+    let
+      start-off = req.msg-w2
+      max-recs = wrapping-u64-to-u32 req.msg-w3
+      req-bytes = wrapping-u64-to-u32 req.msg-w4
+      cap = if lt-u32 req-bytes broker-xcore-max-val then req-bytes else broker-xcore-max-val
+    res <- exec-local-fetch-darwin b part-id start-off vaddr cap max-recs
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) (u32-to-u64 res.bop-bytes) res.bop-offset res.bop-hwm
-  else if eq-u8 op broker-op-commit-offset then
-    let off = req.msg-w2 in
-    let res = broker-exec-local-commit b part-id group-id off in
+  else if eq-u8 op broker-op-commit-offset then do
+    let off = req.msg-w2
+    res <- broker-exec-local-commit b part-id group-id off
     msg-envelope-make broker-msg-reply (core-id self-raw) (core-id origin-raw) req.msg-seq req.msg-w0
       (u16-to-u64 res.bop-status) (u32-to-u64 res.bop-count) 0 res.bop-offset 0
   else
@@ -1691,17 +1711,17 @@ mesh-exec-envelope-darwin b req =
 poll-peer-inbox-darwin: StreamBroker -> U32 -> U32 -> U32 -> [IO, MVar] U32
 poll-peer-inbox-darwin b peer-idx handled limit =
   if ge-u32 handled limit then handled
-  else
-    let pop = core-mesh-recv-unboxed b.sb-mesh (core-id (wrapping-u32-to-u16 peer-idx)) (core-id b.sb-core-raw) in
+  else do
+    pop <- core-mesh-recv-unboxed b.sb-mesh (core-id (wrapping-u32-to-u16 peer-idx)) (core-id b.sb-core-raw)
     if not (pop-envelope-is-some pop) then handled
-    else
-      let msg = pop-envelope-msg pop in
-      if eq-u32 msg.msg-kind broker-msg-req then
-        let rep = mesh-exec-envelope-darwin b msg in
-        let _s = push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000 in
-        poll-peer-inbox-darwin b peer-idx (wrapping-add-u32 handled 1) limit
       else
-        poll-peer-inbox-darwin b peer-idx handled limit
+        let msg = pop-envelope-msg pop in
+        if eq-u32 msg.msg-kind broker-msg-req then do
+          rep <- mesh-exec-envelope-darwin b msg
+          push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000
+          poll-peer-inbox-darwin b peer-idx (wrapping-add-u32 handled 1) limit
+        else
+          poll-peer-inbox-darwin b peer-idx handled limit
 
 -- | Drain inbound envelopes across all peer cores except `skip-peer` (`{IO, MVar}`).
 #[diverges]
@@ -1710,8 +1730,8 @@ poll-all-peers-except-darwin b peer-idx skip-peer max-per-peer total =
   if ge-u32 peer-idx b.sb-num-cores then total
   else if eq-u32 peer-idx (u16-to-u32 b.sb-core-raw) || eq-u32 peer-idx skip-peer then
     poll-all-peers-except-darwin b (wrapping-add-u32 peer-idx 1) skip-peer max-per-peer total
-  else
-    let n = poll-peer-inbox-darwin b peer-idx 0 max-per-peer in
+  else do
+    n <- poll-peer-inbox-darwin b peer-idx 0 max-per-peer
     poll-all-peers-except-darwin b (wrapping-add-u32 peer-idx 1) skip-peer max-per-peer (wrapping-add-u32 total n)
 
 -- | Drain inbound cross-core `CoreMesh` SPSC requests on a pinned Darwin OS worker (`{IO, MVar}`).
@@ -1722,32 +1742,32 @@ broker-mesh-poll-inbox-darwin b max-per-peer =
 -- | Single non-recursive poll step for `await-remote-reply-darwin` (zero stack growth).
 #[inline(never)]
 await-remote-step-darwin: StreamBroker -> U16 -> U64 -> [IO, MVar] U32
-await-remote-step-darwin b owner-raw expect-seq =
-  let pop = core-mesh-recv-unboxed b.sb-mesh (core-id owner-raw) (core-id b.sb-core-raw) in
+await-remote-step-darwin b owner-raw expect-seq = do
+  pop <- core-mesh-recv-unboxed b.sb-mesh (core-id owner-raw) (core-id b.sb-core-raw)
   if pop-envelope-is-some pop then
-    let msg = pop-envelope-msg pop in
-    if eq-u32 msg.msg-kind broker-msg-req then
-      let rep = mesh-exec-envelope-darwin b msg in
-      let _s = push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000 in
-      2
-    else if eq-u32 msg.msg-kind broker-msg-reply && eq-u64 msg.msg-seq expect-seq then
-      let _st = store-reply-words b msg in
-      1
-    else 0
-  else
-    let _in = poll-all-peers-except-darwin b 0 (u16-to-u32 owner-raw) 4 0 in
-    let _p = cpu-pause in
-    0
+      let msg = pop-envelope-msg pop in
+      if eq-u32 msg.msg-kind broker-msg-req then do
+        rep <- mesh-exec-envelope-darwin b msg
+        push-reply-spin b.sb-mesh (core-id b.sb-core-raw) (core-id msg.msg-src) rep 100000
+        2
+      else if eq-u32 msg.msg-kind broker-msg-reply && eq-u64 msg.msg-seq expect-seq then do
+        store-reply-words b msg
+        1
+      else 0
+    else do
+      poll-all-peers-except-darwin b 0 (u16-to-u32 owner-raw) 4 0
+      cpu-pause
+      0
 
 -- | Tail-recursive deadlock-free reply waiter pumping inbound cross-core requests (`{IO, MVar}`).
 #[diverges]
 await-remote-reply-darwin: StreamBroker -> U16 -> U64 -> U32 -> [IO, MVar] U32
-await-remote-reply-darwin b owner-raw expect-seq budget =
-  let step = await-remote-step-darwin b owner-raw expect-seq in
+await-remote-reply-darwin b owner-raw expect-seq budget = do
+  step <- await-remote-step-darwin b owner-raw expect-seq
   if eq-u32 step 1 then 1
-  else if eq-u32 step 2 then await-remote-reply-darwin b owner-raw expect-seq budget
-  else if eq-u32 budget 0 then 0
-  else await-remote-reply-darwin b owner-raw expect-seq (wrapping-sub-u32 budget 1)
+    else if eq-u32 step 2 then await-remote-reply-darwin b owner-raw expect-seq budget
+    else if eq-u32 budget 0 then 0
+    else await-remote-reply-darwin b owner-raw expect-seq (wrapping-sub-u32 budget 1)
 
 -- | Route `PRODUCE` on a pinned Darwin OS worker (local or `CoreMesh` SPSC, `{IO, MVar}`).
 broker-produce-sync-darwin: StreamBroker -> U32 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> Bool -> [IO, MVar] BrokerOpResult
@@ -1760,37 +1780,39 @@ broker-produce-sync-darwin b part-id ts key-addr key-len val-addr val-len auto-c
       exec-local-produce-darwin b part-id ts key-addr key-len val-addr val-len auto-commit
     else if gt-u32 key-len broker-xcore-max-key || gt-u32 val-len broker-xcore-max-val then
       BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-      else
-        let kdst = broker-xcore-slot-key-addr b.sb-xpool origin slot-id in
-        let vdst = broker-xcore-slot-val-addr b.sb-xpool origin slot-id in
-        let _ck = if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else () in
-        let _cv = if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else () in
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let flg = if auto-commit then (1: U64) else 0 in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-produce part-id 0 ts.time-ns-raw (u32-to-u64 key-len) (u32-to-u64 val-len) flg in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
-        else
-          let got = await-remote-reply-darwin b owner seq 5000000 in
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-          if eq-u32 got 0 then
-            BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 0 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let cnt = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let nbytes = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24)) in
-            let off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let hwm = raw-load-u64 (wrapping-add-i64 rbase 40) in
-            let _h = if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else () in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id cnt nbytes off hwm
+        else do
+          let
+            kdst = broker-xcore-slot-key-addr b.sb-xpool origin slot-id
+            vdst = broker-xcore-slot-val-addr b.sb-xpool origin slot-id
+          if gt-u32 key-len 0 then bk-copy-dma kdst key-addr key-len else ()
+          if gt-u32 val-len 0 then bk-copy-dma vdst val-addr val-len else ()
+          seq <- next-bxp-seq b.sb-xpool origin
+          let
+            flg = if auto-commit then (1: U64) else 0
+            env = broker-mesh-pack-req origin owner seq slot-id broker-op-produce part-id 0 ts.time-ns-raw (u32-to-u64 key-len) (u32-to-u64 val-len) flg
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 0 0
+            else do
+              got <- await-remote-reply-darwin b owner seq 5000000
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              if eq-u32 got 0 then
+                  BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 0 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  cnt <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  nbytes <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24))
+                  off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  hwm <- raw-load-u64 (wrapping-add-i64 rbase 40)
+                  if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else ()
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id cnt nbytes off hwm
 
 -- | Route `FETCH` on a pinned Darwin OS worker (local or `CoreMesh` SPSC, `{IO, MVar}`).
 broker-fetch-sync-darwin: StreamBroker -> U32 -> U64 -> I64 -> U32 -> U32 -> [IO, MVar] BrokerOpResult
@@ -1801,37 +1823,39 @@ broker-fetch-sync-darwin b part-id start-offset dst-addr dst-cap max-recs =
     let owner = broker-owner-core part-id b.sb-num-cores in
     if eq-u16 owner b.sb-core-raw then
       exec-local-fetch-darwin b part-id start-offset dst-addr dst-cap max-recs
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
-      else
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let cap = if lt-u32 dst-cap broker-xcore-max-val then dst-cap else broker-xcore-max-val in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-fetch part-id 0 start-offset (u32-to-u64 max-recs) (u32-to-u64 cap) 0 in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
-        else
-          let got = await-remote-reply-darwin b owner seq 5000000 in
-          if eq-u32 got 0 then
-            let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-            BrokerOpResult broker-status-err-io 1 0 part-id 0 0 start-offset 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let recs = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let nbytes = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24)) in
-            let next-off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let hwm = raw-load-u64 (wrapping-add-i64 rbase 40) in
-            let vsrc = broker-xcore-slot-val-addr b.sb-xpool origin slot-id in
-            let copy-len = if le-u32 nbytes dst-cap then nbytes else dst-cap in
-            let _cp = if eq-u16 st broker-status-ok && gt-u32 copy-len 0 then bk-copy-dma dst-addr vsrc copy-len else () in
-            let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-            let _h = if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else () in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id recs copy-len next-off hwm
+        else do
+          seq <- next-bxp-seq b.sb-xpool origin
+          let
+            cap = if lt-u32 dst-cap broker-xcore-max-val then dst-cap else broker-xcore-max-val
+            env = broker-mesh-pack-req origin owner seq slot-id broker-op-fetch part-id 0 start-offset (u32-to-u64 max-recs) (u32-to-u64 cap) 0
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id 0 0 start-offset 0
+            else do
+              got <- await-remote-reply-darwin b owner seq 5000000
+              if eq-u32 got 0 then do
+                  broker-xcore-slot-free b.sb-xpool origin slot-id
+                  BrokerOpResult broker-status-err-io 1 0 part-id 0 0 start-offset 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  recs <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  nbytes <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 24))
+                  next-off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  hwm <- raw-load-u64 (wrapping-add-i64 rbase 40)
+                  let
+                    vsrc = broker-xcore-slot-val-addr b.sb-xpool origin slot-id
+                    copy-len = if le-u32 nbytes dst-cap then nbytes else dst-cap
+                  if eq-u16 st broker-status-ok && gt-u32 copy-len 0 then bk-copy-dma dst-addr vsrc copy-len else ()
+                  broker-xcore-slot-free b.sb-xpool origin slot-id
+                  if eq-u16 st broker-status-ok then update-cached-hwm b part-id hwm else ()
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id recs copy-len next-off hwm
 
 -- | Route `COMMIT_OFFSET` on a pinned Darwin OS worker (local or `CoreMesh` SPSC, `{IO, MVar}`).
 broker-commit-sync-darwin: StreamBroker -> U32 -> U32 -> U64 -> [IO, MVar] BrokerOpResult
@@ -1842,69 +1866,70 @@ broker-commit-sync-darwin b part-id group-id offset =
     let owner = broker-owner-core part-id b.sb-num-cores in
     if eq-u16 owner b.sb-core-raw then
       broker-exec-local-commit b part-id group-id offset
-    else
-      let origin = b.sb-core-raw in
-      let slot-id = broker-xcore-slot-alloc b.sb-xpool origin in
+    else do
+      let origin = b.sb-core-raw
+      slot-id <- broker-xcore-slot-alloc b.sb-xpool origin
       if eq-u32 slot-id broker-xcore-slot-none then
-        BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
-      else
-        let seq = next-bxp-seq b.sb-xpool origin in
-        let env = broker-mesh-pack-req origin owner seq slot-id broker-op-commit-offset part-id group-id offset 0 0 0 in
-        if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
           BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
-        else
-          let got = await-remote-reply-darwin b owner seq 5000000 in
-          let _fr = broker-xcore-slot-free b.sb-xpool origin slot-id in
-          if eq-u32 got 0 then
-            BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 offset 0
-          else
-            let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0 in
-            let st = wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8)) in
-            let cnt = wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16)) in
-            let off = raw-load-u64 (wrapping-add-i64 rbase 32) in
-            let _c = bump-remote-ops b in
-            BrokerOpResult st 1 0 part-id cnt 0 off 0
+        else do
+          seq <- next-bxp-seq b.sb-xpool origin
+          let env = broker-mesh-pack-req origin owner seq slot-id broker-op-commit-offset part-id group-id offset 0 0 0
+          if not (push-reply-spin b.sb-mesh (core-id origin) (core-id owner) env 200000) then do
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              BrokerOpResult broker-status-err-full 1 0 part-id (u16-to-u32 owner) 0 offset 0
+            else do
+              got <- await-remote-reply-darwin b owner seq 5000000
+              broker-xcore-slot-free b.sb-xpool origin slot-id
+              if eq-u32 got 0 then
+                  BrokerOpResult broker-status-err-io 1 0 part-id (u16-to-u32 owner) 0 offset 0
+                else do
+                  let rbase = wrapping-add-i64 b.sb-hdr-addr sb-off-reply-w0
+                  st <- wrapping-u64-to-u16 (raw-load-u64 (wrapping-add-i64 rbase 8))
+                  cnt <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 rbase 16))
+                  off <- raw-load-u64 (wrapping-add-i64 rbase 32)
+                  bump-remote-ops b
+                  BrokerOpResult st 1 0 part-id cnt 0 off 0
 
 -- | Decode and dispatch one binary wire request on a pinned Darwin OS worker (`{IO, MVar}`).
 broker-handle-wire-frame-darwin: StreamBroker -> I64 -> U32 -> I64 -> U32 -> [IO, MVar] U32
-broker-handle-wire-frame-darwin b rx-addr rx-len tx-addr tx-cap =
-  let vst = broker-wire-validate-frame rx-addr rx-len in
+broker-handle-wire-frame-darwin b rx-addr rx-len tx-addr tx-cap = do
+  vst <- broker-wire-validate-frame rx-addr rx-len
   if ne-u16 vst broker-status-ok then
-    broker-wire-encode-error-reply tx-addr tx-cap 0 vst 0 0
-  else
-    let h = broker-wire-decode-header rx-addr in
-    if eq-u8 h.bwh-op broker-op-produce then
-      let req = broker-wire-decode-produce rx-addr rx-len in
-      if ne-u16 req.bpr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-produce req.bpr-status h.bwh-corr-id h.bwh-partition
-      else
-        let pid = (
-          if eq-u32 req.bpr-partition 4294967295 then
-            broker-route-partition b req.bpr-key-addr req.bpr-key-len
-          else req.bpr-partition) in
-        let auto-c = ne-u8 (bit-and-u8 req.bpr-flags broker-flag-auto-commit) 0 in
-        let res = broker-produce-sync-darwin b pid (time-ns-of req.bpr-timestamp-ns) req.bpr-key-addr req.bpr-key-len req.bpr-val-addr req.bpr-val-len auto-c in
-        broker-wire-encode-produce-reply tx-addr tx-cap req.bpr-corr-id res.bop-status pid res.bop-count res.bop-offset res.bop-hwm
-    else if eq-u8 h.bwh-op broker-op-fetch then
-      let req = broker-wire-decode-fetch rx-addr rx-len in
-      if ne-u16 req.bfr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-fetch req.bfr-status h.bwh-corr-id h.bwh-partition
-      else if lt-u32 tx-cap 48 then 0
-      else
-        let batch-dst = wrapping-add-i64 tx-addr 48 in
-        let avail-cap = wrapping-sub-u32 tx-cap 48 in
-        let want-cap = if lt-u32 req.bfr-max-bytes avail-cap then req.bfr-max-bytes else avail-cap in
-        let res = broker-fetch-sync-darwin b req.bfr-partition req.bfr-start-offset batch-dst want-cap req.bfr-max-records in
-        broker-wire-encode-fetch-reply tx-addr tx-cap req.bfr-corr-id res.bop-status req.bfr-partition res.bop-offset res.bop-hwm res.bop-count batch-dst res.bop-bytes
-    else if eq-u8 h.bwh-op broker-op-commit-offset then
-      let req = broker-wire-decode-commit rx-addr rx-len in
-      if ne-u16 req.bcr-status broker-status-ok then
-        broker-wire-encode-error-reply tx-addr tx-cap broker-op-commit-offset req.bcr-status h.bwh-corr-id h.bwh-partition
-      else
-        let res = broker-commit-sync-darwin b req.bcr-partition req.bcr-group-id req.bcr-offset in
-        broker-wire-encode-commit-reply tx-addr tx-cap req.bcr-corr-id res.bop-status req.bcr-partition req.bcr-group-id res.bop-offset
-    else if eq-u8 h.bwh-op broker-op-metadata then
-      broker-wire-encode-metadata-reply b tx-addr tx-cap h.bwh-corr-id
-    else
-      broker-wire-encode-error-reply tx-addr tx-cap h.bwh-op broker-status-err-bad-op h.bwh-corr-id h.bwh-partition
+      broker-wire-encode-error-reply tx-addr tx-cap 0 vst 0 0
+    else do
+      h <- broker-wire-decode-header rx-addr
+      if eq-u8 h.bwh-op broker-op-produce then do
+          req <- broker-wire-decode-produce rx-addr rx-len
+          if ne-u16 req.bpr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-produce req.bpr-status h.bwh-corr-id h.bwh-partition
+            else do
+              pid <- (
+                if eq-u32 req.bpr-partition 4294967295 then
+                  broker-route-partition b req.bpr-key-addr req.bpr-key-len
+                else req.bpr-partition)
+              let auto-c = ne-u8 (bit-and-u8 req.bpr-flags broker-flag-auto-commit) 0
+              res <- broker-produce-sync-darwin b pid (time-ns-of req.bpr-timestamp-ns) req.bpr-key-addr req.bpr-key-len req.bpr-val-addr req.bpr-val-len auto-c
+              broker-wire-encode-produce-reply tx-addr tx-cap req.bpr-corr-id res.bop-status pid res.bop-count res.bop-offset res.bop-hwm
+        else if eq-u8 h.bwh-op broker-op-fetch then do
+          req <- broker-wire-decode-fetch rx-addr rx-len
+          if ne-u16 req.bfr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-fetch req.bfr-status h.bwh-corr-id h.bwh-partition
+            else if lt-u32 tx-cap 48 then 0
+            else do
+              let
+                batch-dst = wrapping-add-i64 tx-addr 48
+                avail-cap = wrapping-sub-u32 tx-cap 48
+                want-cap = if lt-u32 req.bfr-max-bytes avail-cap then req.bfr-max-bytes else avail-cap
+              res <- broker-fetch-sync-darwin b req.bfr-partition req.bfr-start-offset batch-dst want-cap req.bfr-max-records
+              broker-wire-encode-fetch-reply tx-addr tx-cap req.bfr-corr-id res.bop-status req.bfr-partition res.bop-offset res.bop-hwm res.bop-count batch-dst res.bop-bytes
+        else if eq-u8 h.bwh-op broker-op-commit-offset then do
+          req <- broker-wire-decode-commit rx-addr rx-len
+          if ne-u16 req.bcr-status broker-status-ok then
+              broker-wire-encode-error-reply tx-addr tx-cap broker-op-commit-offset req.bcr-status h.bwh-corr-id h.bwh-partition
+            else do
+              res <- broker-commit-sync-darwin b req.bcr-partition req.bcr-group-id req.bcr-offset
+              broker-wire-encode-commit-reply tx-addr tx-cap req.bcr-corr-id res.bop-status req.bcr-partition req.bcr-group-id res.bop-offset
+        else if eq-u8 h.bwh-op broker-op-metadata then
+          broker-wire-encode-metadata-reply b tx-addr tx-cap h.bwh-corr-id
+        else
+          broker-wire-encode-error-reply tx-addr tx-cap h.bwh-op broker-status-err-bad-op h.bwh-corr-id h.bwh-partition

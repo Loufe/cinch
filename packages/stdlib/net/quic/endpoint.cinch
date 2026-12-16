@@ -224,11 +224,11 @@ e-off-rscratch = 512
 e-off-conns = 1536
 
 #[inline(always)] #[no-alloc] ep-store-rkey: U64 -> TlsAeadKey -> [MVar] Unit
-ep-store-rkey base k =
-  let _0 = raw-store-u64 (addr-at base e-off-rkey) k.aead-dma-base in
-  let _1 = raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 8)) k.aead-suite in
-  let _2 = raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 9)) k.aead-hw-aes in
-  let _3 = raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 10)) k.aead-hw-clmul in
+ep-store-rkey base k = do
+  raw-store-u64 (addr-at base e-off-rkey) k.aead-dma-base
+  raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 8)) k.aead-suite
+  raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 9)) k.aead-hw-aes
+  raw-store-u8 (addr-at base (wrapping-add-u64 e-off-rkey 10)) k.aead-hw-clmul
   raw-store-u32 (addr-at base (wrapping-add-u64 e-off-rkey 12)) k.aead-slab-size
 
 #[inline(always)] #[no-alloc] ep-load-rkey: U64 -> [MVar] TlsAeadKey
@@ -242,11 +242,11 @@ ep-load-rkey base =
     (raw-load-u32 (addr-at base (wrapping-add-u64 e-off-rkey 12)))
 
 #[inline(always)] #[no-alloc] ep-store-ar: U64 -> AntiReplayFilter -> [MVar] Unit
-ep-store-ar base ar =
-  let _0 = raw-store-u64 (addr-at base e-off-ar) ar.ar-dma-base in
-  let _1 = raw-store-u64 (addr-at base (wrapping-add-u64 e-off-ar 8)) ar.ar-total-bytes in
-  let _2 = raw-store-u64 (addr-at base (wrapping-add-u64 e-off-ar 16)) ar.ar-window-ns in
-  let _3 = raw-store-u32 (addr-at base (wrapping-add-u64 e-off-ar 24)) ar.ar-words-per-gen in
+ep-store-ar base ar = do
+  raw-store-u64 (addr-at base e-off-ar) ar.ar-dma-base
+  raw-store-u64 (addr-at base (wrapping-add-u64 e-off-ar 8)) ar.ar-total-bytes
+  raw-store-u64 (addr-at base (wrapping-add-u64 e-off-ar 16)) ar.ar-window-ns
+  raw-store-u32 (addr-at base (wrapping-add-u64 e-off-ar 24)) ar.ar-words-per-gen
   raw-store-u32 (addr-at base (wrapping-add-u64 e-off-ar 28)) ar.ar-word-mask
 
 #[inline(always)] #[no-alloc] ep-load-ar: U64 -> [MVar] AntiReplayFilter
@@ -274,57 +274,58 @@ next-pow2 goal acc =
 quic-endpoint-new: CoreId -> U32 -> U32 -> U64 -> U64 -> [IO, MVar] QuicEndpoint
 quic-endpoint-new core max-conns req-mtu cid-mask-key retry-secret =
   if eq-u32 max-conns 0 || gt-u32 max-conns 4096 then quic-endpoint-empty ()
-  else
-    let mtu = if lt-u32 req-mtu 1200 then (1200: U32) else req-mtu in
-    let ht-cap = next-pow2 (wrapping-shl-u32 max-conns 1) 16 in
-    let conns-bytes = wrapping-shl-u64 (u32-to-u64 max-conns) 3 in
-    let ht-off = wrapping-add-u64 e-off-conns conns-bytes in
-    let ht-bytes = wrapping-mul-u64 (u32-to-u64 ht-cap) 40 in
-    let raw-bytes = wrapping-add-u64 ht-off ht-bytes in
-    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095) in
-    let base = engine-dma-alloc aligned 4096 in
+  else do
+    let
+      mtu = if lt-u32 req-mtu 1200 then (1200: U32) else req-mtu
+      ht-cap = next-pow2 (wrapping-shl-u32 max-conns 1) 16
+      conns-bytes = wrapping-shl-u64 (u32-to-u64 max-conns) 3
+      ht-off = wrapping-add-u64 e-off-conns conns-bytes
+      ht-bytes = wrapping-mul-u64 (u32-to-u64 ht-cap) 40
+      raw-bytes = wrapping-add-u64 ht-off ht-bytes
+      aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
     if eq-u64 base 0 then quic-endpoint-empty ()
-    else
-      let rkey = quic-retry-key-v1-new in
-      let _0 = raw-store-u64 (addr-at base e-off-slab) aligned in
-      let _1 = raw-store-u32 (addr-at base e-off-max-conns) max-conns in
-      let _2 = raw-store-u32 (addr-at base e-off-ht-cap) ht-cap in
-      let _3 = raw-store-u32 (addr-at base e-off-ht-mask) (wrapping-sub-u32 ht-cap 1) in
-      let _4 = raw-store-u32 (addr-at base e-off-active) 0 in
-      let _5a = raw-store-u8 (addr-at base e-off-core) (wrapping-u16-to-u8 core.core-id-raw) in
-      let _5b = raw-store-u8 (addr-at base (wrapping-add-u64 e-off-core 1)) (wrapping-u16-to-u8 (wrapping-shr-u16 core.core-id-raw 8)) in
-      let _6 = raw-store-u8 (addr-at base e-off-scid-len) 8 in
-      let _7 = raw-store-u8 (addr-at base e-off-req-retry) 0 in
-      let _8 = raw-store-u32 (addr-at base e-off-rr) 0 in
-      let _9 = raw-store-u64 (addr-at base e-off-cid-mask) cid-mask-key in
-      let _a = raw-store-u64 (addr-at base e-off-retry-sec) (if eq-u64 retry-secret 0 then 0x6a09e667f3bcc908 else retry-secret) in
-      let _b = raw-store-u64 (addr-at base e-off-nonce) (bit-xor-u64 0xbb67ae8584caa73b (u16-to-u64 core.core-id-raw)) in
-      let _c = raw-store-u64 (addr-at base e-off-retries-sent) 0 in
-      let _d = raw-store-u32 (addr-at base e-off-mtu) mtu in
-      let _e = raw-store-u64 (addr-at base e-off-conns-off) e-off-conns in
-      let _f = raw-store-u64 (addr-at base e-off-ht-off) ht-off in
-      let _g = ep-store-rkey base rkey in
-      QuicEndpoint base
+      else do
+        rkey <- quic-retry-key-v1-new
+        raw-store-u64 (addr-at base e-off-slab) aligned
+        raw-store-u32 (addr-at base e-off-max-conns) max-conns
+        raw-store-u32 (addr-at base e-off-ht-cap) ht-cap
+        raw-store-u32 (addr-at base e-off-ht-mask) (wrapping-sub-u32 ht-cap 1)
+        raw-store-u32 (addr-at base e-off-active) 0
+        raw-store-u8 (addr-at base e-off-core) (wrapping-u16-to-u8 core.core-id-raw)
+        raw-store-u8 (addr-at base (wrapping-add-u64 e-off-core 1)) (wrapping-u16-to-u8 (wrapping-shr-u16 core.core-id-raw 8))
+        raw-store-u8 (addr-at base e-off-scid-len) 8
+        raw-store-u8 (addr-at base e-off-req-retry) 0
+        raw-store-u32 (addr-at base e-off-rr) 0
+        raw-store-u64 (addr-at base e-off-cid-mask) cid-mask-key
+        raw-store-u64 (addr-at base e-off-retry-sec) (if eq-u64 retry-secret 0 then 0x6a09e667f3bcc908 else retry-secret)
+        raw-store-u64 (addr-at base e-off-nonce) (bit-xor-u64 0xbb67ae8584caa73b (u16-to-u64 core.core-id-raw))
+        raw-store-u64 (addr-at base e-off-retries-sent) 0
+        raw-store-u32 (addr-at base e-off-mtu) mtu
+        raw-store-u64 (addr-at base e-off-conns-off) e-off-conns
+        raw-store-u64 (addr-at base e-off-ht-off) ht-off
+        ep-store-rkey base rkey
+        QuicEndpoint base
 
 #[diverges]
 destroy-conns-loop: U64 -> U32 -> U32 -> [IO, MVar] Unit
 destroy-conns-loop base i max-conns =
   if ge-u32 i max-conns then ()
-  else
-    let cbase = raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3))) in
-    let _ = if ne-u64 cbase 0 then quic-conn-destroy (QuicConn cbase) else () in
+  else do
+    cbase <- raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3)))
+    if ne-u64 cbase 0 then quic-conn-destroy (QuicConn cbase) else ()
     destroy-conns-loop base (wrapping-add-u32 i 1) max-conns
 
 quic-endpoint-destroy: QuicEndpoint -> [IO, MVar] Unit
 quic-endpoint-destroy ep =
   let base = ep.qep-base in
   if eq-u64 base 0 then ()
-  else
-    let max-c = raw-load-u32 (addr-at base e-off-max-conns) in
-    let _0 = destroy-conns-loop base 0 max-c in
-    let _1 = tls-aead-key-destroy (ep-load-rkey base) in
-    let sz = raw-load-u64 (addr-at base e-off-slab) in
-    let _2 = engine-dma-free base sz in
+  else do
+    max-c <- raw-load-u32 (addr-at base e-off-max-conns)
+    destroy-conns-loop base 0 max-c
+    tls-aead-key-destroy (ep-load-rkey base)
+    sz <- raw-load-u64 (addr-at base e-off-slab)
+    engine-dma-free base sz
     ()
 
 #[no-alloc]
@@ -343,16 +344,16 @@ quic-endpoint-set-anti-replay ep ar =
 -- DCID bytes `0..1` via `quic-cid-encode-core` (`#[no-alloc]`).
 #[no-alloc]
 quic-endpoint-alloc-scid: QuicEndpoint -> [MVar] ConnId
-quic-endpoint-alloc-scid ep =
-  let base = ep.qep-base in
-  let c-lo = u8-to-u16 (raw-load-u8 (addr-at base e-off-core)) in
-  let c-hi = wrapping-shl-u16 (u8-to-u16 (raw-load-u8 (addr-at base (wrapping-add-u64 e-off-core 1)))) 8 in
-  let core = CoreId (bit-or-u16 c-lo c-hi) in
-  let n0 = raw-load-u64 (addr-at base e-off-nonce) in
-  let n1 = wrapping-add-u64 n0 1 in
-  let _ = raw-store-u64 (addr-at base e-off-nonce) n1 in
-  let mkey = raw-load-u64 (addr-at base e-off-cid-mask) in
-  let slen = raw-load-u8 (addr-at base e-off-scid-len) in
+quic-endpoint-alloc-scid ep = do
+  let base = ep.qep-base
+  c-lo <- u8-to-u16 (raw-load-u8 (addr-at base e-off-core))
+  c-hi <- wrapping-shl-u16 (u8-to-u16 (raw-load-u8 (addr-at base (wrapping-add-u64 e-off-core 1)))) 8
+  let core = CoreId (bit-or-u16 c-lo c-hi)
+  n0 <- raw-load-u64 (addr-at base e-off-nonce)
+  let n1 = wrapping-add-u64 n0 1
+  raw-store-u64 (addr-at base e-off-nonce) n1
+  mkey <- raw-load-u64 (addr-at base e-off-cid-mask)
+  slen <- raw-load-u8 (addr-at base e-off-scid-len)
   quic-cid-encode-core core n1 mkey slen
 
 -- =========================================================================
@@ -360,8 +361,8 @@ quic-endpoint-alloc-scid ep =
 -- =========================================================================
 
 #[inline(always)] #[no-alloc] ht-entry-off: U64 -> U32 -> [MVar] U64
-ht-entry-off base idx =
-  let htoff = raw-load-u64 (addr-at base e-off-ht-off) in
+ht-entry-off base idx = do
+  htoff <- raw-load-u64 (addr-at base e-off-ht-off)
   wrapping-add-u64 htoff (wrapping-mul-u64 (u32-to-u64 idx) 40)
 
 #[inline(always)] #[no-alloc] ht-load-cid: U64 -> U64 -> [MVar] ConnId
@@ -374,12 +375,12 @@ ht-load-cid base eoff =
     0 0 0
 
 #[inline(always)] #[no-alloc] ht-store-entry: U64 -> U64 -> ConnId -> U32 -> [MVar] Unit
-ht-store-entry base eoff cid slot =
-  let _0 = raw-store-u64 (addr-at base eoff) cid.cid-w0 in
-  let _1 = raw-store-u64 (addr-at base (wrapping-add-u64 eoff 8)) cid.cid-w1 in
-  let _2 = raw-store-u64 (addr-at base (wrapping-add-u64 eoff 16)) cid.cid-w2 in
-  let _3 = raw-store-u8 (addr-at base (wrapping-add-u64 eoff 24)) cid.cid-len in
-  let _4 = raw-store-u32 (addr-at base (wrapping-add-u64 eoff 32)) slot in
+ht-store-entry base eoff cid slot = do
+  raw-store-u64 (addr-at base eoff) cid.cid-w0
+  raw-store-u64 (addr-at base (wrapping-add-u64 eoff 8)) cid.cid-w1
+  raw-store-u64 (addr-at base (wrapping-add-u64 eoff 16)) cid.cid-w2
+  raw-store-u8 (addr-at base (wrapping-add-u64 eoff 24)) cid.cid-len
+  raw-store-u32 (addr-at base (wrapping-add-u64 eoff 32)) slot
   raw-store-u8 (addr-at base (wrapping-add-u64 eoff 36)) 1
 
 #[no-alloc]
@@ -387,26 +388,26 @@ ht-store-entry base eoff cid slot =
 ht-lookup-loop: U64 -> ConnId -> U32 -> U32 -> U32 -> [MVar] U32
 ht-lookup-loop base cid idx mask probes =
   if gt-u32 probes mask then ep-slot-none
-  else
-    let eoff = ht-entry-off base idx in
-    let st = raw-load-u8 (addr-at base (wrapping-add-u64 eoff 36)) in
+  else do
+    eoff <- ht-entry-off base idx
+    st <- raw-load-u8 (addr-at base (wrapping-add-u64 eoff 36))
     if eq-u8 st 0 then ep-slot-none
-    else if both (eq-u8 st 1) (conn-id-eq (ht-load-cid base eoff) cid) then
-      raw-load-u32 (addr-at base (wrapping-add-u64 eoff 32))
-    else ht-lookup-loop base cid (bit-and-u32 (wrapping-add-u32 idx 1) mask) mask (wrapping-add-u32 probes 1)
+      else if both (eq-u8 st 1) (conn-id-eq (ht-load-cid base eoff) cid) then
+        raw-load-u32 (addr-at base (wrapping-add-u64 eoff 32))
+      else ht-lookup-loop base cid (bit-and-u32 (wrapping-add-u32 idx 1) mask) mask (wrapping-add-u32 probes 1)
 
 #[no-alloc]
 #[diverges]
 ht-insert-loop: U64 -> ConnId -> U32 -> U32 -> U32 -> U32 -> [MVar] Bool
 ht-insert-loop base cid slot idx mask probes =
   if gt-u32 probes mask then b-false
-  else
-    let eoff = ht-entry-off base idx in
-    let st = raw-load-u8 (addr-at base (wrapping-add-u64 eoff 36)) in
-    if either (ne-u8 st 1) (conn-id-eq (ht-load-cid base eoff) cid) then
-      let _ = ht-store-entry base eoff cid slot in
-      b-true
-    else ht-insert-loop base cid slot (bit-and-u32 (wrapping-add-u32 idx 1) mask) mask (wrapping-add-u32 probes 1)
+  else do
+    eoff <- ht-entry-off base idx
+    st <- raw-load-u8 (addr-at base (wrapping-add-u64 eoff 36))
+    if either (ne-u8 st 1) (conn-id-eq (ht-load-cid base eoff) cid) then do
+        ht-store-entry base eoff cid slot
+        b-true
+      else ht-insert-loop base cid slot (bit-and-u32 (wrapping-add-u32 idx 1) mask) mask (wrapping-add-u32 probes 1)
 
 -- | Look up a connection slot by DCID in O(1) (`#[no-alloc]`).
 #[no-alloc]
@@ -414,9 +415,9 @@ quic-endpoint-lookup-dcid: QuicEndpoint -> ConnId -> [MVar] U32
 quic-endpoint-lookup-dcid ep cid =
   let base = ep.qep-base in
   if eq-u64 base 0 then ep-slot-none
-  else
-    let mask = raw-load-u32 (addr-at base e-off-ht-mask) in
-    let idx = bit-and-u32 (wrapping-u64-to-u32 (hash-cid cid)) mask in
+  else do
+    mask <- raw-load-u32 (addr-at base e-off-ht-mask)
+    let idx = bit-and-u32 (wrapping-u64-to-u32 (hash-cid cid)) mask
     ht-lookup-loop base cid idx mask 0
 
 #[no-alloc]
@@ -433,40 +434,40 @@ quic-endpoint-register-conn: QuicEndpoint -> QuicConn -> ConnId -> [MVar] U32
 quic-endpoint-register-conn ep conn extra-dcid =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (eq-u64 conn.qc-base 0) then ep-slot-none
-  else
-    let max-c = raw-load-u32 (addr-at base e-off-max-conns) in
-    let slot = find-free-conn-slot base 0 max-c in
+  else do
+    max-c <- raw-load-u32 (addr-at base e-off-max-conns)
+    slot <- find-free-conn-slot base 0 max-c
     if eq-u32 slot ep-slot-none then ep-slot-none
-    else
-      let _0 = raw-store-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 slot) 3))) conn.qc-base in
-      let act = raw-load-u32 (addr-at base e-off-active) in
-      let _1 = raw-store-u32 (addr-at base e-off-active) (wrapping-add-u32 act 1) in
-      let mask = raw-load-u32 (addr-at base e-off-ht-mask) in
-      let scid = quic-conn-local-scid conn in
-      let _2 = ht-insert-loop base scid slot (bit-and-u32 (wrapping-u64-to-u32 (hash-cid scid)) mask) mask 0 in
-      let _3 = (if ne-u8 extra-dcid.cid-len 0 then
-        let _ = ht-insert-loop base extra-dcid slot (bit-and-u32 (wrapping-u64-to-u32 (hash-cid extra-dcid)) mask) mask 0 in
-        ()
-      else ()) in
-      slot
+      else do
+        raw-store-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 slot) 3))) conn.qc-base
+        act <- raw-load-u32 (addr-at base e-off-active)
+        raw-store-u32 (addr-at base e-off-active) (wrapping-add-u32 act 1)
+        mask <- raw-load-u32 (addr-at base e-off-ht-mask)
+        scid <- quic-conn-local-scid conn
+        ht-insert-loop base scid slot (bit-and-u32 (wrapping-u64-to-u32 (hash-cid scid)) mask) mask 0
+        (if ne-u8 extra-dcid.cid-len 0 then do
+            ht-insert-loop base extra-dcid slot (bit-and-u32 (wrapping-u64-to-u32 (hash-cid extra-dcid)) mask) mask 0
+            ()
+          else ())
+        slot
 
 -- | Open a new outbound client `QuicConn` on this endpoint to `peer-addr`.
 quic-endpoint-connect: QuicEndpoint -> U64 -> U64 -> U64 -> [IO, MVar] U32
 quic-endpoint-connect ep peer-addr now-ns seed =
   let base = ep.qep-base in
   if eq-u64 base 0 then ep-slot-none
-  else
-    let scid = quic-endpoint-alloc-scid ep in
-    let dcid = quic-cid-encode-core (core-id 0) (mix64 (bit-xor-u64 seed 0x517cc1b727220a95)) 0 8 in
-    let mtu = raw-load-u32 (addr-at base e-off-mtu) in
-    let conn = quic-conn-new-client scid dcid peer-addr mtu now-ns seed in
+  else do
+    scid <- quic-endpoint-alloc-scid ep
+    let dcid = quic-cid-encode-core (core-id 0) (mix64 (bit-xor-u64 seed 0x517cc1b727220a95)) 0 8
+    mtu <- raw-load-u32 (addr-at base e-off-mtu)
+    conn <- quic-conn-new-client scid dcid peer-addr mtu now-ns seed
     if eq-u64 conn.qc-base 0 then ep-slot-none
-    else
-      let slot = quic-endpoint-register-conn ep conn (conn-id-empty ()) in
-      if eq-u32 slot ep-slot-none then
-        let _ = quic-conn-destroy conn in
-        ep-slot-none
-      else slot
+      else do
+        slot <- quic-endpoint-register-conn ep conn (conn-id-empty ())
+        if eq-u32 slot ep-slot-none then do
+            quic-conn-destroy conn
+            ep-slot-none
+          else slot
 
 #[inline(always)] #[no-alloc] quic-endpoint-conn-at: QuicEndpoint -> U32 -> [MVar] QuicConn
 quic-endpoint-conn-at ep slot =
@@ -502,18 +503,19 @@ quic-endpoint-verify-retry-token-raw: QuicEndpoint -> U64 -> I64 -> U32 -> [MVar
 quic-endpoint-verify-retry-token-raw ep peer-addr tok-addr tok-len =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (ne-u32 tok-len 32) then b-false
-  else
-    let secret = raw-load-u64 (addr-at base e-off-retry-sec) in
-    let t-peer = raw-load-u64 tok-addr in
+  else do
+    secret <- raw-load-u64 (addr-at base e-off-retry-sec)
+    t-peer <- raw-load-u64 tok-addr
     if ne-u64 t-peer peer-addr then b-false
-    else
-      let w0 = raw-load-u64 (wrapping-add-i64 tok-addr 8) in
-      let w1 = raw-load-u64 (wrapping-add-i64 tok-addr 16) in
-      let len = raw-load-u8 (wrapping-add-i64 tok-addr 23) in
-      let tag = raw-load-u64 (wrapping-add-i64 tok-addr 24) in
-      let odcid = conn-id-make w0 (bit-and-u64 w1 0x00ffffffffffffff) 0 len in
-      let expected = compute-retry-mac secret peer-addr odcid in
-      eq-u64 tag expected
+      else do
+        w0 <- raw-load-u64 (wrapping-add-i64 tok-addr 8)
+        w1 <- raw-load-u64 (wrapping-add-i64 tok-addr 16)
+        len <- raw-load-u8 (wrapping-add-i64 tok-addr 23)
+        tag <- raw-load-u64 (wrapping-add-i64 tok-addr 24)
+        let
+          odcid = conn-id-make w0 (bit-and-u64 w1 0x00ffffffffffffff) 0 len
+          expected = compute-retry-mac secret peer-addr odcid
+        eq-u64 tag expected
 
 -- | Build a complete RFC 9000/9001 Stateless Retry packet (including 16-byte
 -- Retry Integrity Tag) directly into `out-addr[0..out-cap)` with zero allocs.
@@ -523,26 +525,27 @@ quic-endpoint-build-retry-raw: QuicEndpoint -> ConnId -> ConnId -> U64 -> I64 ->
 quic-endpoint-build-retry-raw ep client-scid odcid peer-addr out-addr out-cap =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (lt-u32 out-cap 96) then 0
-  else
-    let retry-scid = quic-endpoint-alloc-scid ep in
-    let secret = raw-load-u64 (addr-at base e-off-retry-sec) in
-    let tok-addr = addr-at base e-off-rscratch in
-    let pseudo-scratch = addr-at base (wrapping-add-u64 e-off-rscratch 64) in
-    let mac = compute-retry-mac secret peer-addr odcid in
-    let _0 = raw-store-u64 tok-addr peer-addr in
-    let _1 = raw-store-u64 (wrapping-add-i64 tok-addr 8) odcid.cid-w0 in
-    let _2 = raw-store-u64 (wrapping-add-i64 tok-addr 16) (bit-or-u64 (bit-and-u64 odcid.cid-w1 0x00ffffffffffffff) (wrapping-shl-u64 (u8-to-u64 odcid.cid-len) 56)) in
-    let _3 = raw-store-u64 (wrapping-add-i64 tok-addr 24) mac in
-    let no-tag-len = quic-encode-retry-header out-addr (wrapping-sub-u32 out-cap 16) (quic-version-v1 ()) 0x0f client-scid retry-scid tok-addr 32 in
+  else do
+    retry-scid <- quic-endpoint-alloc-scid ep
+    secret <- raw-load-u64 (addr-at base e-off-retry-sec)
+    let
+      tok-addr = addr-at base e-off-rscratch
+      pseudo-scratch = addr-at base (wrapping-add-u64 e-off-rscratch 64)
+      mac = compute-retry-mac secret peer-addr odcid
+    raw-store-u64 tok-addr peer-addr
+    raw-store-u64 (wrapping-add-i64 tok-addr 8) odcid.cid-w0
+    raw-store-u64 (wrapping-add-i64 tok-addr 16) (bit-or-u64 (bit-and-u64 odcid.cid-w1 0x00ffffffffffffff) (wrapping-shl-u64 (u8-to-u64 odcid.cid-len) 56))
+    raw-store-u64 (wrapping-add-i64 tok-addr 24) mac
+    no-tag-len <- quic-encode-retry-header out-addr (wrapping-sub-u32 out-cap 16) (quic-version-v1 ()) 0x0f client-scid retry-scid tok-addr 32
     if eq-u32 no-tag-len 0 then 0
-    else
-      let rkey = ep-load-rkey base in
-      let tag-addr = wrapping-add-i64 out-addr (u32-to-i64 no-tag-len) in
-      if quic-retry-tag-compute-raw rkey odcid out-addr no-tag-len pseudo-scratch tag-addr then
-        let rs = raw-load-u64 (addr-at base e-off-retries-sent) in
-        let _rs = raw-store-u64 (addr-at base e-off-retries-sent) (wrapping-add-u64 rs 1) in
-        wrapping-add-u32 no-tag-len 16
-      else 0
+      else do
+        rkey <- ep-load-rkey base
+        let tag-addr = wrapping-add-i64 out-addr (u32-to-i64 no-tag-len)
+        if quic-retry-tag-compute-raw rkey odcid out-addr no-tag-len pseudo-scratch tag-addr then do
+            rs <- raw-load-u64 (addr-at base e-off-retries-sent)
+            raw-store-u64 (addr-at base e-off-retries-sent) (wrapping-add-u64 rs 1)
+            wrapping-add-u32 no-tag-len 16
+          else 0
 
 -- =========================================================================
 -- 5. Fast DCID Peek & Ingress Dispatch
@@ -553,18 +556,18 @@ quic-endpoint-build-retry-raw ep client-scid odcid peer-addr out-addr out-cap =
 peek-pkt-dcid: I64 -> U32 -> U8 -> [MVar] ConnId
 peek-pkt-dcid pkt-addr pkt-len short-len =
   if eq-u32 pkt-len 0 then conn-id-empty ()
-  else
-    let b0 = raw-load-u8 pkt-addr in
+  else do
+    b0 <- raw-load-u8 pkt-addr
     if ne-u8 (bit-and-u8 b0 0x80) 0 then
-      if lt-u32 pkt-len 7 then conn-id-empty ()
+        if lt-u32 pkt-len 7 then conn-id-empty ()
+        else do
+          dlen <- raw-load-u8 (wrapping-add-i64 pkt-addr 5)
+          if either (gt-u8 dlen quic-cid-max-len) (lt-u32 pkt-len (wrapping-add-u32 6 (u8-to-u32 dlen))) then conn-id-empty ()
+            else conn-id-read-raw (wrapping-add-i64 pkt-addr 6) dlen
       else
-        let dlen = raw-load-u8 (wrapping-add-i64 pkt-addr 5) in
-        if either (gt-u8 dlen quic-cid-max-len) (lt-u32 pkt-len (wrapping-add-u32 6 (u8-to-u32 dlen))) then conn-id-empty ()
-        else conn-id-read-raw (wrapping-add-i64 pkt-addr 6) dlen
-    else
-      let slen32 = u8-to-u32 short-len in
-      if lt-u32 pkt-len (wrapping-add-u32 1 slen32) then conn-id-empty ()
-      else conn-id-read-raw (wrapping-add-i64 pkt-addr 1) short-len
+        let slen32 = u8-to-u32 short-len in
+        if lt-u32 pkt-len (wrapping-add-u32 1 slen32) then conn-id-empty ()
+        else conn-id-read-raw (wrapping-add-i64 pkt-addr 1) short-len
 
 -- | Zero-allocation steady-state ingress demux for existing connections AND
 -- Stateless Retry generation (`#[no-alloc]`). Returns `QuicEpRxOutcome`.
@@ -573,42 +576,44 @@ quic-endpoint-on-datagram-existing: QuicEndpoint -> I64 -> U32 -> U64 -> U64 -> 
 quic-endpoint-on-datagram-existing ep pkt-addr pkt-len src-addr now-ns retry-out retry-cap =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (eq-u32 pkt-len 0) then quic-ep-rx-empty ()
-  else
-    let slen = raw-load-u8 (addr-at base e-off-scid-len) in
-    let dcid = peek-pkt-dcid pkt-addr pkt-len slen in
-    let slot = quic-endpoint-lookup-dcid ep dcid in
-    if ne-u32 slot ep-slot-none then
-      let conn = quic-endpoint-conn-at ep slot in
-      let _r = quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns in
-      QuicEpRxOutcome slot 0 ep-rx-ok 0 0 0
-    else
-      -- Unknown DCID: if Initial and require-retry is enabled and token missing/invalid, emit Retry!
-      let b0 = raw-load-u8 pkt-addr in
-      if both (ne-u8 (bit-and-u8 b0 0x80) 0) (ge-u32 pkt-len 20) then
-        let ver-raw = swap-bytes-u32 (raw-load-u32 (wrapping-add-i64 pkt-addr 1)) in
-        let pt = packet-type-from-long-bits (QuicVersion ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4) in
-        if eq-u8 pt.packet-type-raw pkt-type-code-initial then
-          let dlen32 = u8-to-u32 dcid.cid-len in
-          let scid-len-off = wrapping-add-u32 6 dlen32 in
-          if ge-u32 scid-len-off pkt-len then quic-ep-rx-empty ()
-          else
-            let cslen = raw-load-u8 (wrapping-add-i64 pkt-addr (u32-to-i64 scid-len-off)) in
-            let scid-off = wrapping-add-u32 scid-len-off 1 in
-            let tok-var-off = wrapping-add-u32 scid-off (u8-to-u32 cslen) in
-            let tdec = quic-varint-decode-raw pkt-addr tok-var-off pkt-len in
-            if eq-u8 tdec.ok 0 then quic-ep-rx-empty ()
-            else
-              let tok-off = wrapping-add-u32 tok-var-off tdec.consumed in
-              let tok-len = wrapping-u64-to-u32 tdec.val in
-              let tok-ok = quic-endpoint-verify-retry-token-raw ep src-addr (wrapping-add-i64 pkt-addr (u32-to-i64 tok-off)) tok-len in
-              if both (ne-u8 (raw-load-u8 (addr-at base e-off-req-retry)) 0) (if tok-ok then b-false else b-true) then
-                let client-scid = conn-id-read-raw (wrapping-add-i64 pkt-addr (u32-to-i64 scid-off)) cslen in
-                let rlen = quic-endpoint-build-retry-raw ep client-scid dcid src-addr retry-out retry-cap in
-                if gt-u32 rlen 0 then QuicEpRxOutcome ep-slot-none rlen ep-rx-retry-sent 0 0 0
-                else quic-ep-rx-empty ()
+  else do
+    slen <- raw-load-u8 (addr-at base e-off-scid-len)
+    dcid <- peek-pkt-dcid pkt-addr pkt-len slen
+    slot <- quic-endpoint-lookup-dcid ep dcid
+    if ne-u32 slot ep-slot-none then do
+        conn <- quic-endpoint-conn-at ep slot
+        quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns
+        QuicEpRxOutcome slot 0 ep-rx-ok 0 0 0
+      else do
+        -- Unknown DCID: if Initial and require-retry is enabled and token missing/invalid, emit Retry!
+        b0 <- raw-load-u8 pkt-addr
+        if both (ne-u8 (bit-and-u8 b0 0x80) 0) (ge-u32 pkt-len 20) then do
+            ver-raw <- swap-bytes-u32 (raw-load-u32 (wrapping-add-i64 pkt-addr 1))
+            let pt = packet-type-from-long-bits (QuicVersion ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4)
+            if eq-u8 pt.packet-type-raw pkt-type-code-initial then
+                let dlen32 = u8-to-u32 dcid.cid-len in
+                let scid-len-off = wrapping-add-u32 6 dlen32 in
+                if ge-u32 scid-len-off pkt-len then quic-ep-rx-empty ()
+                else do
+                  cslen <- raw-load-u8 (wrapping-add-i64 pkt-addr (u32-to-i64 scid-len-off))
+                  let
+                    scid-off = wrapping-add-u32 scid-len-off 1
+                    tok-var-off = wrapping-add-u32 scid-off (u8-to-u32 cslen)
+                  tdec <- quic-varint-decode-raw pkt-addr tok-var-off pkt-len
+                  if eq-u8 tdec.ok 0 then quic-ep-rx-empty ()
+                    else do
+                      let
+                        tok-off = wrapping-add-u32 tok-var-off tdec.consumed
+                        tok-len = wrapping-u64-to-u32 tdec.val
+                      tok-ok <- quic-endpoint-verify-retry-token-raw ep src-addr (wrapping-add-i64 pkt-addr (u32-to-i64 tok-off)) tok-len
+                      if both (ne-u8 (raw-load-u8 (addr-at base e-off-req-retry)) 0) (if tok-ok then b-false else b-true) then do
+                          client-scid <- conn-id-read-raw (wrapping-add-i64 pkt-addr (u32-to-i64 scid-off)) cslen
+                          rlen <- quic-endpoint-build-retry-raw ep client-scid dcid src-addr retry-out retry-cap
+                          if gt-u32 rlen 0 then QuicEpRxOutcome ep-slot-none rlen ep-rx-retry-sent 0 0 0
+                            else quic-ep-rx-empty ()
+                        else quic-ep-rx-empty ()
               else quic-ep-rx-empty ()
-        else quic-ep-rx-empty ()
-      else quic-ep-rx-empty ()
+          else quic-ep-rx-empty ()
 
 -- | Full ingress datagram handler (handles existing connections, Stateless
 -- Retry generation, AND accepting new server `QuicConn`s on valid Initial).
@@ -616,44 +621,44 @@ quic-endpoint-on-datagram: QuicEndpoint -> I64 -> U32 -> U64 -> U64 -> I64 -> U3
 quic-endpoint-on-datagram ep pkt-addr pkt-len src-addr now-ns retry-out retry-cap =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (eq-u32 pkt-len 0) then quic-ep-rx-empty ()
-  else
-    let res = quic-endpoint-on-datagram-existing ep pkt-addr pkt-len src-addr now-ns retry-out retry-cap in
+  else do
+    res <- quic-endpoint-on-datagram-existing ep pkt-addr pkt-len src-addr now-ns retry-out retry-cap
     if ne-u8 res.eprx-status ep-rx-dropped then res
-    else
-      -- Try to accept a new server connection on an Initial packet
-      let b0 = raw-load-u8 pkt-addr in
-      if both (ne-u8 (bit-and-u8 b0 0x80) 0) (ge-u32 pkt-len 20) then
-        let ver-raw = swap-bytes-u32 (raw-load-u32 (wrapping-add-i64 pkt-addr 1)) in
-        let pt = packet-type-from-long-bits (QuicVersion ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4) in
-        if ne-u8 pt.packet-type-raw pkt-type-code-initial then quic-ep-rx-empty ()
-        else
-          let odcid = peek-pkt-dcid pkt-addr pkt-len 8 in
-          let scid-len-off = wrapping-add-u32 6 (u8-to-u32 odcid.cid-len) in
-          if ge-u32 scid-len-off pkt-len then quic-ep-rx-empty ()
-          else
-            let cslen = raw-load-u8 (wrapping-add-i64 pkt-addr (u32-to-i64 scid-len-off)) in
-            let scid-off = wrapping-add-u32 scid-len-off 1 in
-            let client-scid = conn-id-read-raw (wrapping-add-i64 pkt-addr (u32-to-i64 scid-off)) cslen in
-            let tok-var-off = wrapping-add-u32 scid-off (u8-to-u32 cslen) in
-            let tdec = quic-varint-decode-raw pkt-addr tok-var-off pkt-len in
-            let tok-valid = (if eq-u8 tdec.ok 0 then b-false
-              else quic-endpoint-verify-retry-token-raw ep src-addr (wrapping-add-i64 pkt-addr (u32-to-i64 (wrapping-add-u32 tok-var-off tdec.consumed))) (wrapping-u64-to-u32 tdec.val)) in
-            let srv-scid = quic-endpoint-alloc-scid ep in
-            let mtu = raw-load-u32 (addr-at base e-off-mtu) in
-            let seed = mix64 (bit-xor-u64 now-ns (hash-cid odcid)) in
-            let conn = quic-conn-new-server srv-scid client-scid odcid src-addr mtu now-ns seed in
-            if eq-u64 conn.qc-base 0 then QuicEpRxOutcome ep-slot-none 0 ep-rx-full 0 0 0
-            else
-              let _ar = quic-conn-set-anti-replay conn (ep-load-ar base) in
-              let _av = if tok-valid then quic-conn-set-addr-validated conn 1 else () in
-              let slot = quic-endpoint-register-conn ep conn odcid in
-              if eq-u32 slot ep-slot-none then
-                let _ = quic-conn-destroy conn in
-                QuicEpRxOutcome ep-slot-none 0 ep-rx-full 0 0 0
-              else
-                let _rx = quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns in
-                QuicEpRxOutcome slot 0 ep-rx-new-conn 0 0 0
-      else quic-ep-rx-empty ()
+      else do
+        -- Try to accept a new server connection on an Initial packet
+        b0 <- raw-load-u8 pkt-addr
+        if both (ne-u8 (bit-and-u8 b0 0x80) 0) (ge-u32 pkt-len 20) then do
+            ver-raw <- swap-bytes-u32 (raw-load-u32 (wrapping-add-i64 pkt-addr 1))
+            let pt = packet-type-from-long-bits (QuicVersion ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4)
+            if ne-u8 pt.packet-type-raw pkt-type-code-initial then quic-ep-rx-empty ()
+              else do
+                odcid <- peek-pkt-dcid pkt-addr pkt-len 8
+                let scid-len-off = wrapping-add-u32 6 (u8-to-u32 odcid.cid-len)
+                if ge-u32 scid-len-off pkt-len then quic-ep-rx-empty ()
+                  else do
+                    cslen <- raw-load-u8 (wrapping-add-i64 pkt-addr (u32-to-i64 scid-len-off))
+                    let scid-off = wrapping-add-u32 scid-len-off 1
+                    client-scid <- conn-id-read-raw (wrapping-add-i64 pkt-addr (u32-to-i64 scid-off)) cslen
+                    let tok-var-off = wrapping-add-u32 scid-off (u8-to-u32 cslen)
+                    tdec <- quic-varint-decode-raw pkt-addr tok-var-off pkt-len
+                    tok-valid <- (if eq-u8 tdec.ok 0 then b-false
+                      else quic-endpoint-verify-retry-token-raw ep src-addr (wrapping-add-i64 pkt-addr (u32-to-i64 (wrapping-add-u32 tok-var-off tdec.consumed))) (wrapping-u64-to-u32 tdec.val))
+                    srv-scid <- quic-endpoint-alloc-scid ep
+                    mtu <- raw-load-u32 (addr-at base e-off-mtu)
+                    let seed = mix64 (bit-xor-u64 now-ns (hash-cid odcid))
+                    conn <- quic-conn-new-server srv-scid client-scid odcid src-addr mtu now-ns seed
+                    if eq-u64 conn.qc-base 0 then QuicEpRxOutcome ep-slot-none 0 ep-rx-full 0 0 0
+                      else do
+                        quic-conn-set-anti-replay conn (ep-load-ar base)
+                        if tok-valid then quic-conn-set-addr-validated conn 1 else ()
+                        slot <- quic-endpoint-register-conn ep conn odcid
+                        if eq-u32 slot ep-slot-none then do
+                            quic-conn-destroy conn
+                            QuicEpRxOutcome ep-slot-none 0 ep-rx-full 0 0 0
+                          else do
+                            quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns
+                            QuicEpRxOutcome slot 0 ep-rx-new-conn 0 0 0
+          else quic-ep-rx-empty ()
 
 -- =========================================================================
 -- 6. UDP_GSO Burst Packetizer & Endpoint Polling (#[no-alloc])
@@ -677,38 +682,40 @@ pack-gso-more: QuicConn -> I64 -> U32 -> U32 -> U32 -> U64 -> U64 -> U32 -> U32 
 pack-gso-more conn out-addr out-cap seg-size max-pkts peer-addr now-ns total-len count =
   if ge-u32 count max-pkts then GsoPackRes total-len count
   else if lt-u32 (wrapping-sub-u32 out-cap total-len) seg-size then GsoPackRes total-len count
-  else
-    let p = quic-conn-poll-tx-capped conn (wrapping-add-i64 out-addr (u32-to-i64 total-len)) (wrapping-sub-u32 out-cap total-len) seg-size now-ns in
+  else do
+    p <- quic-conn-poll-tx-capped conn (wrapping-add-i64 out-addr (u32-to-i64 total-len)) (wrapping-sub-u32 out-cap total-len) seg-size now-ns
     if eq-u8 p.tx-ok 0 then GsoPackRes total-len count
-    else if ne-u64 p.tx-peer-addr peer-addr then GsoPackRes total-len count
-    else
-      let nt = wrapping-add-u32 total-len p.tx-len in
-      let nc = wrapping-add-u32 count 1 in
-      if lt-u32 p.tx-len seg-size then GsoPackRes nt nc
-      else pack-gso-more conn out-addr out-cap seg-size max-pkts peer-addr now-ns nt nc
+      else if ne-u64 p.tx-peer-addr peer-addr then GsoPackRes total-len count
+      else
+        let nt = wrapping-add-u32 total-len p.tx-len in
+        let nc = wrapping-add-u32 count 1 in
+        if lt-u32 p.tx-len seg-size then GsoPackRes nt nc
+        else pack-gso-more conn out-addr out-cap seg-size max-pkts peer-addr now-ns nt nc
 
 #[no-alloc]
 #[diverges]
 poll-gso-rr-loop: U64 -> U32 -> U32 -> U32 -> I64 -> U32 -> U32 -> U64 -> [MVar] QuicGsoBurst
 poll-gso-rr-loop base start tried max-c out-addr out-cap max-pkts now-ns =
   if ge-u32 tried max-c then quic-gso-burst-empty ()
-  else
-    let raw-s = wrapping-add-u32 start tried in
-    let slot = if ge-u32 raw-s max-c then wrapping-sub-u32 raw-s max-c else raw-s in
-    let cbase = raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 slot) 3))) in
+  else do
+    let
+      raw-s = wrapping-add-u32 start tried
+      slot = if ge-u32 raw-s max-c then wrapping-sub-u32 raw-s max-c else raw-s
+    cbase <- raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 slot) 3)))
     if eq-u64 cbase 0 then
-      poll-gso-rr-loop base start (wrapping-add-u32 tried 1) max-c out-addr out-cap max-pkts now-ns
-    else
-      let conn = QuicConn cbase in
-      let p0 = quic-conn-poll-tx conn out-addr out-cap now-ns in
-      if ne-u8 p0.tx-ok 0 then
-        let nxt0 = wrapping-add-u32 slot 1 in
-        let nxt = if ge-u32 nxt0 max-c then 0 else nxt0 in
-        let _rr = raw-store-u32 (addr-at base e-off-rr) nxt in
-        let seg-sz = p0.tx-len in
-        let r = pack-gso-more conn out-addr out-cap seg-sz max-pkts p0.tx-peer-addr now-ns seg-sz 1 in
-        QuicGsoBurst p0.tx-peer-addr p0.tx-release-ns r.gp-len seg-sz r.gp-cnt slot
-      else poll-gso-rr-loop base start (wrapping-add-u32 tried 1) max-c out-addr out-cap max-pkts now-ns
+        poll-gso-rr-loop base start (wrapping-add-u32 tried 1) max-c out-addr out-cap max-pkts now-ns
+      else do
+        let conn = QuicConn cbase
+        p0 <- quic-conn-poll-tx conn out-addr out-cap now-ns
+        if ne-u8 p0.tx-ok 0 then do
+            let
+              nxt0 = wrapping-add-u32 slot 1
+              nxt = if ge-u32 nxt0 max-c then 0 else nxt0
+            raw-store-u32 (addr-at base e-off-rr) nxt
+            let seg-sz = p0.tx-len
+            r <- pack-gso-more conn out-addr out-cap seg-sz max-pkts p0.tx-peer-addr now-ns seg-sz 1
+            QuicGsoBurst p0.tx-peer-addr p0.tx-release-ns r.gp-len seg-sz r.gp-cnt slot
+          else poll-gso-rr-loop base start (wrapping-add-u32 tried 1) max-c out-addr out-cap max-pkts now-ns
 
 -- | `UDP_GSO` burst packetizer (`#[no-alloc]`): packs up to `max-pkts`
 -- same-peer, same-segment-size protected QUIC packets contiguously into
@@ -718,10 +725,10 @@ quic-endpoint-poll-gso-burst: QuicEndpoint -> I64 -> U32 -> U32 -> U64 -> [MVar]
 quic-endpoint-poll-gso-burst ep out-addr out-cap max-pkts now-ns =
   let base = ep.qep-base in
   if either (eq-u64 base 0) (eq-u32 max-pkts 0) then quic-gso-burst-empty ()
-  else
-    let max-c = raw-load-u32 (addr-at base e-off-max-conns) in
-    let cursor0 = raw-load-u32 (addr-at base e-off-rr) in
-    let cursor = if ge-u32 cursor0 max-c then 0 else cursor0 in
+  else do
+    max-c <- raw-load-u32 (addr-at base e-off-max-conns)
+    cursor0 <- raw-load-u32 (addr-at base e-off-rr)
+    let cursor = if ge-u32 cursor0 max-c then 0 else cursor0
     poll-gso-rr-loop base cursor 0 max-c out-addr out-cap max-pkts now-ns
 
 -- | Poll a single protected QUIC packet from the next ready connection (`#[no-alloc]`).
@@ -736,12 +743,12 @@ quic-endpoint-poll-tx ep out-addr out-cap now-ns =
 timeout-conns-loop: U64 -> U32 -> U32 -> U64 -> U32 -> [MVar] U32
 timeout-conns-loop base i max-c now-ns fired =
   if ge-u32 i max-c then fired
-  else
-    let cbase = raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3))) in
-    let next-f = (if ne-u64 cbase 0 then
-      let r = quic-conn-on-timeout (QuicConn cbase) now-ns in
-      if ne-u8 r quic-timeout-none then wrapping-add-u32 fired 1 else fired
-    else fired) in
+  else do
+    cbase <- raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3)))
+    next-f <- (if ne-u64 cbase 0 then do
+        r <- quic-conn-on-timeout (QuicConn cbase) now-ns
+        if ne-u8 r quic-timeout-none then wrapping-add-u32 fired 1 else fired
+      else fired)
     timeout-conns-loop base (wrapping-add-u32 i 1) max-c now-ns next-f
 
 -- | Drive RFC 9002 loss/PTO/idle timeouts across all active connections (`#[no-alloc]`).
@@ -756,15 +763,15 @@ quic-endpoint-on-timeout ep now-ns =
 step-crypto-loop: U64 -> U32 -> U32 -> U64 -> [IO, MVar] Unit
 step-crypto-loop base i max-c now-ns =
   if ge-u32 i max-c then ()
-  else
-    let cbase = raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3))) in
-    let _ = (if ne-u64 cbase 0 then
-      let conn = QuicConn cbase in
-      if quic-conn-needs-crypto-step conn then
-        let _ = quic-conn-step-crypto conn now-ns in
-        ()
-      else ()
-    else ()) in
+  else do
+    cbase <- raw-load-u64 (addr-at base (wrapping-add-u64 e-off-conns (wrapping-shl-u64 (u32-to-u64 i) 3)))
+    (if ne-u64 cbase 0 then
+        let conn = QuicConn cbase in
+        if quic-conn-needs-crypto-step conn then do
+          quic-conn-step-crypto conn now-ns
+          ()
+        else ()
+      else ())
     step-crypto-loop base (wrapping-add-u32 i 1) max-c now-ns
 
 -- | Run cold-path handshake key-schedule steps for any connection that
@@ -782,16 +789,16 @@ quic-endpoint-step-crypto-all ep now-ns =
 copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
 copy-bytes-to-dma src i dst n =
   if i >= n then ()
-  else if i < bytes-len src then
-    let _ = raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i) in
+  else if i < bytes-len src then do
+    raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 src i)
     copy-bytes-to-dma src (i + 1) dst n
   else ()
 
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then
-    let _ = bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))) in
+  else if i < bytes-len dst then do
+    bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -801,45 +808,48 @@ drain-sim-rx w fd ep rx-buf rx-cap retry-buf retry-cap budget done =
   if ge-u32 done budget then done
   else case sim-udp-recv w fd of
     Err _ -> done
-    Ok dg ->
-      let n = bytes-len dg.dgram-payload in
-      let n32 = wrapping-i64-to-u32 (nat-to-i64 n) in
-      let _ = (if le-u32 n32 rx-cap then
-        let _c = copy-bytes-to-dma dg.dgram-payload 0 rx-buf n in
-        let src-u64 = u32-to-u64 (sim-udp-addr-pack dg.dgram-src) in
-        let now = sim-world-now-ns w in
-        let out = quic-endpoint-on-datagram ep rx-buf n32 src-u64 now retry-buf retry-cap in
-        if eq-u8 out.eprx-status ep-rx-retry-sent then
-          let rlen = u32-to-nat out.eprx-retry-len in
-          let rb = bytes-new rlen in
-          let _cr = copy-dma-to-bytes retry-buf rb 0 rlen in
-          let _s = sim-udp-send w fd dg.dgram-src rb in
-          ()
-        else if ne-u32 out.eprx-slot ep-slot-none then
-          let c = quic-endpoint-conn-at ep out.eprx-slot in
-          if quic-conn-needs-crypto-step c then
-            let _sc = quic-conn-step-crypto c now in
-            ()
-          else ()
-        else ()
-      else ()) in
+    Ok dg -> do
+      let
+        n = bytes-len dg.dgram-payload
+        n32 = wrapping-i64-to-u32 (nat-to-i64 n)
+      (if le-u32 n32 rx-cap then do
+          copy-bytes-to-dma dg.dgram-payload 0 rx-buf n
+          let src-u64 = u32-to-u64 (sim-udp-addr-pack dg.dgram-src)
+          now <- sim-world-now-ns w
+          out <- quic-endpoint-on-datagram ep rx-buf n32 src-u64 now retry-buf retry-cap
+          if eq-u8 out.eprx-status ep-rx-retry-sent then do
+              let
+                rlen = u32-to-nat out.eprx-retry-len
+                rb = bytes-new rlen
+              copy-dma-to-bytes retry-buf rb 0 rlen
+              sim-udp-send w fd dg.dgram-src rb
+              ()
+            else if ne-u32 out.eprx-slot ep-slot-none then do
+              c <- quic-endpoint-conn-at ep out.eprx-slot
+              if quic-conn-needs-crypto-step c then do
+                  quic-conn-step-crypto c now
+                  ()
+                else ()
+            else ()
+        else ())
       drain-sim-rx w fd ep rx-buf rx-cap retry-buf retry-cap budget (wrapping-add-u32 done 1)
 
 #[diverges]
 drain-sim-tx: forall r. SimWorld r -> Fd -> QuicEndpoint -> I64 -> U32 -> U32 -> U32 -> [IO, Mut r, MVar] U32
 drain-sim-tx w fd ep tx-buf tx-cap budget sent =
   if ge-u32 sent budget then sent
-  else
-    let now = sim-world-now-ns w in
-    let b = quic-endpoint-poll-tx ep tx-buf tx-cap now in
+  else do
+    now <- sim-world-now-ns w
+    b <- quic-endpoint-poll-tx ep tx-buf tx-cap now
     if eq-u32 b.gso-pkt-count 0 then sent
-    else
-      let n = u32-to-nat b.gso-total-len in
-      let pkt = bytes-new n in
-      let _c = copy-dma-to-bytes tx-buf pkt 0 n in
-      let dst = sim-udp-addr-unpack (wrapping-u64-to-u32 b.gso-peer-addr) in
-      let _s = sim-udp-send w fd dst pkt in
-      drain-sim-tx w fd ep tx-buf tx-cap budget (wrapping-add-u32 sent 1)
+      else do
+        let
+          n = u32-to-nat b.gso-total-len
+          pkt = bytes-new n
+        copy-dma-to-bytes tx-buf pkt 0 n
+        let dst = sim-udp-addr-unpack (wrapping-u64-to-u32 b.gso-peer-addr)
+        sim-udp-send w fd dst pkt
+        drain-sim-tx w fd ep tx-buf tx-cap budget (wrapping-add-u32 sent 1)
 
 -- | Drive one complete tick of `ep` over simulated UDP socket `fd` in `w`:
 -- drains incoming UDP datagrams, runs pending handshake crypto steps,
@@ -847,13 +857,14 @@ drain-sim-tx w fd ep tx-buf tx-cap budget sent =
 -- `scratch-addr` must provide at least `8192` bytes of DMA scratch space.
 -- Returns total packets received + transmitted.
 quic-endpoint-step: forall r. SimWorld r -> Fd -> QuicEndpoint -> I64 -> U32 -> [IO, Mut r, MVar] U32
-quic-endpoint-step w fd ep scratch-addr max-pkts =
-  let rx-buf = scratch-addr in
-  let tx-buf = wrapping-add-i64 scratch-addr 2048 in
-  let retry-buf = wrapping-add-i64 scratch-addr 4096 in
-  let rx-n = drain-sim-rx w fd ep rx-buf 2048 retry-buf 1024 max-pkts 0 in
-  let now = sim-world-now-ns w in
-  let _c = quic-endpoint-step-crypto-all ep now in
-  let _t = quic-endpoint-on-timeout ep now in
-  let tx-n = drain-sim-tx w fd ep tx-buf 2048 max-pkts 0 in
+quic-endpoint-step w fd ep scratch-addr max-pkts = do
+  let
+    rx-buf = scratch-addr
+    tx-buf = wrapping-add-i64 scratch-addr 2048
+    retry-buf = wrapping-add-i64 scratch-addr 4096
+  rx-n <- drain-sim-rx w fd ep rx-buf 2048 retry-buf 1024 max-pkts 0
+  now <- sim-world-now-ns w
+  quic-endpoint-step-crypto-all ep now
+  quic-endpoint-on-timeout ep now
+  tx-n <- drain-sim-tx w fd ep tx-buf 2048 max-pkts 0
   wrapping-add-u32 rx-n tx-n

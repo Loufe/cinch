@@ -312,15 +312,15 @@ wal-sim-disk-ops w sec-size sec-count = WalDiskOps {
 -- | Submit one synchronous direct disk SQE through `ReactorOps r`, flush,
 -- wait for completion, and return the resulting `Completion.cqe-res`.
 reactor-exec-disk-sqe: forall (r: Region). ReactorOps r -> IoSqe -> [IO r, Mut r] I32
-reactor-exec-disk-sqe rx sqe =
-  let err = rx.reactor-submit sqe in
+reactor-exec-disk-sqe rx sqe = do
+  err <- rx.reactor-submit sqe
   if not (io-error-is-ok err) then
-    wrapping-neg-i32 (u8-to-i32 (io-error-to-u8 err))
-  else
-    let _fl = rx.reactor-flush in
-    let _wt = rx.reactor-wait (time-ns-of 5000000000) in
-    let cqe = rx.reactor-pop-cqe in
-    cqe.cqe-res
+      wrapping-neg-i32 (u8-to-i32 (io-error-to-u8 err))
+    else do
+      rx.reactor-flush
+      rx.reactor-wait (time-ns-of 5000000000)
+      cqe <- rx.reactor-pop-cqe
+      cqe.cqe-res
 
 -- | Construct a `WalDiskOps` dispatching `OpWriteDirect`, `OpReadDirect`,
 -- and `OpFsync` through an `Engine.Types.ReactorOps r` capability dictionary
@@ -542,7 +542,7 @@ wal-epoch eng = raw-load-u32 (wrapping-add-i64 eng.wal-hdr-addr wh-off-epoch)
 write-and-sync-segment-header: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] IoError
 write-and-sync-segment-header ops eng fd seg-id first-lsn init-crc epoch = do
   wal-write-segment-header-raw eng.wal-read-ptr seg-id first-lsn init-crc epoch
-  let nw = ops.wal-disk-pwrite-dma fd eng.wal-read-ptr wal-sector-size 0
+  nw <- ops.wal-disk-pwrite-dma fd eng.wal-read-ptr wal-sector-size 0
   if ne-i32 nw 4096 then IoOther
     else ops.wal-disk-fsync fd
 
@@ -641,7 +641,7 @@ rotate-segment-if-needed ops eng aligned-len = do
   if le-u64 need-end seg-sz then IoOk
     else do
       next-seg-id <- wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 hdr wh-off-seg-id)) 1
-      let raw-fd = ops.wal-disk-rotate next-seg-id
+      raw-fd <- ops.wal-disk-rotate next-seg-id
       if lt-i32 raw-fd 0 then IoOther
         else do
           let new-fd = fd-of raw-fd
@@ -681,25 +681,25 @@ wal-group-commit ops eng = do
             else do
               fd <- wal-active-fd eng
               write-off <- raw-load-u64 (wrapping-add-i64 hdr wh-off-write-off)
-              let nw = ops.wal-disk-pwrite-dma fd eng.wal-batch-ptr aligned-len write-off
+              nw <- ops.wal-disk-pwrite-dma fd eng.wal-batch-ptr aligned-len write-off
               if ne-i32 nw (wrapping-u32-to-i32 aligned-len) then
                   id-res (Err IoOther)
-                else
-                  let sync-err = ops.wal-disk-fsync fd in
+                else do
+                  sync-err <- ops.wal-disk-fsync fd
                   if not (io-error-is-ok sync-err) then
-                    id-res (Err sync-err)
-                  else do
-                    new-durable-lsn <- raw-load-u64 (wrapping-add-i64 hdr wh-off-staged-lsn)
-                    new-durable-crc <- raw-load-u32 (wrapping-add-i64 hdr wh-off-stage-crc)
-                    let next-off = wrapping-add-u64 write-off (u32-to-u64 aligned-len)
-                    commits <- raw-load-u64 (wrapping-add-i64 hdr wh-off-commits)
-                    raw-store-u64 (wrapping-add-i64 hdr wh-off-write-off) next-off
-                    raw-store-u64 (wrapping-add-i64 hdr wh-off-durable-lsn) new-durable-lsn
-                    raw-store-u32 (wrapping-add-i64 hdr wh-off-durable-crc) new-durable-crc
-                    raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-used) 0
-                    raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-count) 0
-                    raw-store-u64 (wrapping-add-i64 hdr wh-off-commits) (wrapping-add-u64 commits 1)
-                    id-res (Ok new-durable-lsn)
+                      id-res (Err sync-err)
+                    else do
+                      new-durable-lsn <- raw-load-u64 (wrapping-add-i64 hdr wh-off-staged-lsn)
+                      new-durable-crc <- raw-load-u32 (wrapping-add-i64 hdr wh-off-stage-crc)
+                      let next-off = wrapping-add-u64 write-off (u32-to-u64 aligned-len)
+                      commits <- raw-load-u64 (wrapping-add-i64 hdr wh-off-commits)
+                      raw-store-u64 (wrapping-add-i64 hdr wh-off-write-off) next-off
+                      raw-store-u64 (wrapping-add-i64 hdr wh-off-durable-lsn) new-durable-lsn
+                      raw-store-u32 (wrapping-add-i64 hdr wh-off-durable-crc) new-durable-crc
+                      raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-used) 0
+                      raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-count) 0
+                      raw-store-u64 (wrapping-add-i64 hdr wh-off-commits) (wrapping-add-u64 commits 1)
+                      id-res (Ok new-durable-lsn)
 
 -- | Issue the 4 KiB-aligned `pwrite` for the staged batch into the disk's
 -- volatile cache WITHOUT calling `fsync` and WITHOUT advancing `durable-lsn`.
@@ -722,8 +722,8 @@ wal-flush-unfsynced ops eng = do
           write-off <- raw-load-u64 (wrapping-add-i64 hdr wh-off-write-off)
           seg-sz <- raw-load-u64 (wrapping-add-i64 hdr wh-off-seg-size)
           if gt-u64 (saturating-add-u64 write-off (u32-to-u64 aligned-len)) seg-sz then 0
-            else
-              let nw = ops.wal-disk-pwrite-dma fd eng.wal-batch-ptr aligned-len write-off in
+            else do
+              nw <- ops.wal-disk-pwrite-dma fd eng.wal-batch-ptr aligned-len write-off
               if eq-i32 nw (wrapping-u32-to-i32 aligned-len) then aligned-len else 0
 
 -- =========================================================================
@@ -739,10 +739,9 @@ replay-validated-block block-addr off valid-bytes on-rec =
   else do
     let cur = wrapping-add-i64 block-addr (u32-to-i64 off)
     hdr <- wal-read-record-header-raw cur
-    let
-      payload-addr = wrapping-add-i64 cur 32
-      _cb = on-rec hdr payload-addr
-      total = wal-record-total-len hdr.wal-payload-len
+    let payload-addr = wrapping-add-i64 cur 32
+    on-rec hdr payload-addr
+    let total = wal-record-total-len hdr.wal-payload-len
     replay-validated-block block-addr (wrapping-add-u32 off total) valid-bytes on-rec
 
 -- | Block-by-block recovery loop starting at 4 KiB-aligned `pos`.
@@ -754,7 +753,7 @@ recover-blocks-loop ops eng fd pos seg-sz expected-lsn prev-crc rec-count valid-
   else do
     let rbuf = eng.wal-read-ptr
     rcap <- raw-load-u32 (wrapping-add-i64 eng.wal-hdr-addr wh-off-read-cap)
-    let nr = ops.wal-disk-pread-dma fd rbuf wal-sector-size pos
+    nr <- ops.wal-disk-pread-dma fd rbuf wal-sector-size pos
     if lt-i32 nr 4096 then
         WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc wal-status-eof
       else do
@@ -771,25 +770,25 @@ recover-blocks-loop ops eng fd pos seg-sz expected-lsn prev-crc rec-count valid-
                 let span-len = wal-align4k-u32 (wal-record-total-len first-plen) in
                 if gt-u32 span-len rcap || gt-u64 (saturating-add-u64 pos (u32-to-u64 span-len)) seg-sz then
                   WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc wal-status-truncated
-                else
-                  let extra = wrapping-sub-u32 span-len wal-sector-size in
-                  let nr2 = ops.wal-disk-pread-dma fd (wrapping-add-i64 rbuf 4096) extra (wrapping-add-u64 pos wal-sector-size-u64) in
+                else do
+                  let extra = wrapping-sub-u32 span-len wal-sector-size
+                  nr2 <- ops.wal-disk-pread-dma fd (wrapping-add-i64 rbuf 4096) extra (wrapping-add-u64 pos wal-sector-size-u64)
                   if ne-i32 nr2 (wrapping-u32-to-i32 extra) then
-                    WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc wal-status-truncated
-                  else do
-                    scan <- wal-scan-block-raw rbuf span-len expected-lsn prev-crc
-                    if ne-u32 scan.scan-status wal-status-ok then
-                        WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc scan.scan-status
-                      else do
-                        replay-validated-block rbuf 0 scan.scan-valid-bytes on-rec
-                        recover-blocks-loop ops eng fd
-                          (wrapping-add-u64 pos (u32-to-u64 span-len))
-                          seg-sz
-                          (wrapping-add-u64 scan.scan-last-lsn 1)
-                          scan.scan-last-crc
-                          (wrapping-add-u64 rec-count (u32-to-u64 scan.scan-records))
-                          (wrapping-add-u64 valid-bytes (u32-to-u64 scan.scan-valid-bytes))
-                          on-rec
+                      WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc wal-status-truncated
+                    else do
+                      scan <- wal-scan-block-raw rbuf span-len expected-lsn prev-crc
+                      if ne-u32 scan.scan-status wal-status-ok then
+                          WalRecoveryReport (wrapping-sub-u64 expected-lsn 1) rec-count valid-bytes pos prev-crc scan.scan-status
+                        else do
+                          replay-validated-block rbuf 0 scan.scan-valid-bytes on-rec
+                          recover-blocks-loop ops eng fd
+                            (wrapping-add-u64 pos (u32-to-u64 span-len))
+                            seg-sz
+                            (wrapping-add-u64 scan.scan-last-lsn 1)
+                            scan.scan-last-crc
+                            (wrapping-add-u64 rec-count (u32-to-u64 scan.scan-records))
+                            (wrapping-add-u64 valid-bytes (u32-to-u64 scan.scan-valid-bytes))
+                            on-rec
               else do
                 -- Standard single 4 KiB block: Pass 1 validates every record + zero tail,
                 -- Pass 2 replays validated records only if the entire block is intact.
@@ -814,30 +813,30 @@ recover-blocks-loop ops eng fd pos seg-sz expected-lsn prev-crc rec-count valid-
 -- corrupted tail block, and restoring `eng`'s `durable-lsn`, `chain-crc`,
 -- `write-offset`, and active `fd` so new appends can resume immediately.
 wal-recover-with: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> (WalRecordHeader -> I64 -> [IO, IO r, MVar, Mut r] Unit) -> [IO, IO r, MVar, Mut r] Result IoError WalRecoveryReport
-wal-recover-with ops eng fd on-rec =
-  let rbuf = eng.wal-read-ptr in
-  let nr = ops.wal-disk-pread-dma fd rbuf wal-sector-size 0 in
+wal-recover-with ops eng fd on-rec = do
+  let rbuf = eng.wal-read-ptr
+  nr <- ops.wal-disk-pread-dma fd rbuf wal-sector-size 0
   if lt-i32 nr 4096 then id-res (Err IoEof)
-  else do
-    hdr-st <- wal-validate-segment-header-raw rbuf
-    if ne-u32 hdr-st wal-status-ok then id-res (Err IoOther)
-      else do
-        sh <- wal-read-segment-header-raw rbuf
-        let hdr = eng.wal-hdr-addr
-        seg-sz <- raw-load-u64 (wrapping-add-i64 hdr wh-off-seg-size)
-        report <- recover-blocks-loop ops eng fd wal-sector-size-u64 seg-sz sh.seg-first-lsn sh.seg-init-crc 0 0 on-rec
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-fd) (wrapping-i32-to-u32 fd.fd-raw)
-        raw-store-u64 (wrapping-add-i64 hdr wh-off-seg-id) sh.seg-id
-        raw-store-u64 (wrapping-add-i64 hdr wh-off-first-lsn) sh.seg-first-lsn
-        raw-store-u64 (wrapping-add-i64 hdr wh-off-write-off) report.rec-next-write-offset
-        raw-store-u64 (wrapping-add-i64 hdr wh-off-durable-lsn) report.rec-durable-lsn
-        raw-store-u64 (wrapping-add-i64 hdr wh-off-staged-lsn) report.rec-durable-lsn
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-durable-crc) report.rec-chain-crc
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-stage-crc) report.rec-chain-crc
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-used) 0
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-count) 0
-        raw-store-u32 (wrapping-add-i64 hdr wh-off-epoch) sh.seg-epoch
-        id-res (Ok report)
+    else do
+      hdr-st <- wal-validate-segment-header-raw rbuf
+      if ne-u32 hdr-st wal-status-ok then id-res (Err IoOther)
+        else do
+          sh <- wal-read-segment-header-raw rbuf
+          let hdr = eng.wal-hdr-addr
+          seg-sz <- raw-load-u64 (wrapping-add-i64 hdr wh-off-seg-size)
+          report <- recover-blocks-loop ops eng fd wal-sector-size-u64 seg-sz sh.seg-first-lsn sh.seg-init-crc 0 0 on-rec
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-fd) (wrapping-i32-to-u32 fd.fd-raw)
+          raw-store-u64 (wrapping-add-i64 hdr wh-off-seg-id) sh.seg-id
+          raw-store-u64 (wrapping-add-i64 hdr wh-off-first-lsn) sh.seg-first-lsn
+          raw-store-u64 (wrapping-add-i64 hdr wh-off-write-off) report.rec-next-write-offset
+          raw-store-u64 (wrapping-add-i64 hdr wh-off-durable-lsn) report.rec-durable-lsn
+          raw-store-u64 (wrapping-add-i64 hdr wh-off-staged-lsn) report.rec-durable-lsn
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-durable-crc) report.rec-chain-crc
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-stage-crc) report.rec-chain-crc
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-used) 0
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-batch-count) 0
+          raw-store-u32 (wrapping-add-i64 hdr wh-off-epoch) sh.seg-epoch
+          id-res (Ok report)
 
 -- | Recover a WAL segment from `fd` without per-record callback, restoring
 -- `eng`'s exact durable prefix (`durable-lsn`, `chain-crc`, `write-offset`).
