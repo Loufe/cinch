@@ -60,7 +60,7 @@ export TlsCertificate, tls-certificate, tls-certificate-chain, tls-certificate-k
 export TlsFeaturePolicy (..), tls-feature-policy-default, tls-feature-policy-strict, tls-feature-policy-pqc
 export TlsFeature, FeatureKeyUpdate, FeatureSessionTickets, FeatureRsa, FeatureTls12, FeatureAes128, FeatureChacha20, FeatureEcc256
 export TlsConfig, tls-config-default, tls-config-client-default, tls-config-server-default, tls-config-strict, tls-config-pqc
-export tls-config-with-server-name, tls-config-with-roots, tls-config-with-insecure-skip-verify, tls-config-with-certificate, tls-config-with-versions, tls-config-with-cipher-suites, tls-config-with-curves, tls-config-with-signature-schemes, tls-config-with-alpn, tls-config-with-now, tls-config-with-feature-policy
+export tls-config-with-server-name, tls-config-with-roots, tls-config-with-insecure-skip-verify, tls-config-with-certificate, tls-config-with-session-tickets, tls-config-with-versions, tls-config-with-cipher-suites, tls-config-with-curves, tls-config-with-signature-schemes, tls-config-with-alpn, tls-config-with-now, tls-config-with-feature-policy
 export tls-config-disable-version, tls-config-disable-cipher-suite, tls-config-disable-curve, tls-config-disable-signature-scheme, tls-config-disable-rsa, tls-config-disable-aes128, tls-config-disable-chacha20, tls-config-disable-ecc256, tls-config-disable-feature, tls-config-validate
 export tls-config-server-name, tls-config-roots, tls-config-insecure-skip-verify, tls-config-certificate, tls-config-versions, tls-config-cipher-suites, tls-config-curves, tls-config-signature-schemes, tls-config-alpn, tls-config-now, tls-config-feature-policy
 export TlsConnectionState, tls-state-version, tls-state-cipher-suite, tls-state-server-name, tls-state-negotiated-protocol, tls-state-peer-certificates, tls-state-handshake-complete, tls-state-peer-closed
@@ -719,10 +719,16 @@ default-safe-cipher-suites =
   , TlsEcdheRsaWithChacha20Poly1305Sha256
   ]
 
+-- | What a configuration that answers handshakes keeps beside its certificate:
+-- the table of Curve25519 base-point multiples, and the key that seals session
+-- tickets (empty when the server issues none).
+data TlsServerKeys
+  | MkTlsServerKeys: Curve25519Base -> Bytes -> TlsServerKeys
+
 -- | Configuration for TLS 1.3 and safe-subset TLS 1.2 client and server handshakes.
 data TlsConfig
   -- | Server name (SNI/hostname), root CA pool, insecure-skip-verify flag, optional identity certificate, enabled versions, cipher suites, curves, signature schemes, ALPN protocols, current Unix timestamp, feature policy, and a table of multiples of the Curve25519 base point for X25519 key generation (empty until a certificate is attached).
-  | MkTlsConfig: String -> CertPool -> Bool -> Option TlsCertificate -> List TlsVersion -> List TlsCipherSuite -> List TlsCurve -> List TlsSignatureScheme -> List String -> I64 -> TlsFeaturePolicy -> Curve25519Base -> TlsConfig
+  | MkTlsConfig: String -> CertPool -> Bool -> Option TlsCertificate -> List TlsVersion -> List TlsCipherSuite -> List TlsCurve -> List TlsSignatureScheme -> List String -> I64 -> TlsFeaturePolicy -> TlsServerKeys -> TlsConfig
 
 -- | Default TLS configuration: TLS 1.3 only, prefers post-quantum hybrid `X25519MLKEM768` and `SecP384r1MLKEM1024` first with P-384/X25519/P-256 fallback, ML-DSA + P-384 + classical signatures.
 tls-config-default: TlsConfig
@@ -739,7 +745,7 @@ tls-config-default =
     Nil
     0
     tls-feature-policy-default
-    (curve25519-base-empty ())
+    (MkTlsServerKeys (curve25519-base-empty ()) empty-bytes)
 
 -- | Default TLS client configuration: prefers TLS 1.3 with safe-subset TLS 1.2 fallback (`[Tls13, Tls12]`).
 tls-config-client-default: TlsConfig
@@ -765,7 +771,7 @@ tls-config-strict =
     Nil
     0
     tls-feature-policy-strict
-    (curve25519-base-empty ())
+    (MkTlsServerKeys (curve25519-base-empty ()) empty-bytes)
 
 -- | CNSA 2.0 / pure post-quantum TLS configuration: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, ML-KEM-1024 / hybrid ML-KEM key exchange, and ML-DSA-only certificate chains and signatures.
 tls-config-pqc: TlsConfig
@@ -782,7 +788,7 @@ tls-config-pqc =
     Nil
     0
     tls-feature-policy-pqc
-    (curve25519-base-empty ())
+    (MkTlsServerKeys (curve25519-base-empty ()) empty-bytes)
 
 -- | Set the expected server hostname (used for SNI when non-IP and X.509 hostname verification).
 tls-config-with-server-name: String -> TlsConfig -> TlsConfig
@@ -807,8 +813,24 @@ tls-config-with-insecure-skip-verify skip cfg = case cfg of
 -- table that makes each X25519 key share cheap (a few milliseconds to build, once).
 tls-config-with-certificate: TlsCertificate -> TlsConfig -> TlsConfig
 tls-config-with-certificate cert cfg = case cfg of
-  MkTlsConfig name roots skip _ vers suites curves sigs alpn now fp _ ->
-    MkTlsConfig name roots skip (Some cert) vers suites curves sigs alpn now fp (curve25519-base-table ())
+  MkTlsConfig name roots skip _ vers suites curves sigs alpn now fp (MkTlsServerKeys _ tickets) ->
+    MkTlsConfig name roots skip (Some cert) vers suites curves sigs alpn now fp (MkTlsServerKeys (curve25519-base-table ()) tickets)
+
+-- | Let a server resume sessions (RFC 8446 section 2.2). After each handshake
+-- it gives the client a ticket: the session's resumption secret, sealed under
+-- `key` with ChaCha20-Poly1305. A client that returns the ticket and proves it
+-- knows the secret skips the certificate and its signature, though not the
+-- key exchange, so a resumed session keeps forward secrecy against a later
+-- loss of `key`.
+--
+-- Use a dedicated random 32-byte key shared by workers for this certificate.
+-- Rotate it when changing policy. Also enable `fp-allow-session-tickets` and
+-- provide current Unix seconds with `tls-config-with-now` at each handshake.
+-- Tickets expire after two hours. An empty key disables them.
+tls-config-with-session-tickets: Bytes -> TlsConfig -> TlsConfig
+tls-config-with-session-tickets key cfg = case cfg of
+  MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp (MkTlsServerKeys base _) ->
+    MkTlsConfig name roots skip cert vers suites curves sigs alpn now fp (MkTlsServerKeys base key)
 
 -- | Override the ordered list of allowed TLS protocol versions.
 tls-config-with-versions: List TlsVersion -> TlsConfig -> TlsConfig
@@ -898,7 +920,11 @@ tls-config-feature-policy cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ fp _
 
 -- | The table of multiples of the Curve25519 base point (empty without a certificate).
 tls-config-curve25519-base: TlsConfig -> Curve25519Base
-tls-config-curve25519-base cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ _ base -> base
+tls-config-curve25519-base cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ _ (MkTlsServerKeys base _) -> base
+
+-- | The key that seals session tickets, empty when the server issues none.
+tls-config-session-ticket-key: TlsConfig -> Bytes
+tls-config-session-ticket-key cfg = case cfg of MkTlsConfig _ _ _ _ _ _ _ _ _ _ _ (MkTlsServerKeys _ key) -> key
 
 -- | Filter a list by a predicate, preserving order.
 filter-list: forall a. (a -> Bool) -> List a -> List a -> List a
@@ -1078,7 +1104,10 @@ tls-config-validate cfg =
         Cons _ _ -> case sigs of
           Nil -> Err (TlsInvalidConfig "signature schemes list cannot be empty")
           Cons _ _ ->
-            if not (all-versions-have-suites vers suites) then
+            let key-size = bytes-len (tls-config-session-ticket-key cfg) in
+            if key-size /= 0 && key-size /= 32 then
+              Err (TlsInvalidConfig "session ticket key must be 32 bytes")
+            else if not (all-versions-have-suites vers suites) then
               Err (TlsInvalidConfig "enabled TLS version has no matching cipher suites")
             else if version-in-list Tls13 vers && not (has-tls13-sig-scheme sigs) then
               Err (TlsInvalidConfig "TLS 1.3 enabled with no TLS 1.3-compatible signature schemes")
@@ -1429,7 +1458,7 @@ xor-pad128-from key cu out i =
 suite-hmac: TlsCipherSuite -> Bytes -> Bytes -> Bytes
 suite-hmac suite key msg =
   if suite-is-sha384 suite then hmac-sha384 key msg
-  else hmac-tag (hmac-key HmacSha256 key) msg
+  else hmac-sha256-once key msg
 
 -- | Return the `KdfPrf` matching a TLS 1.3 cipher suite.
 suite-kdf-prf: TlsCipherSuite -> KdfPrf
@@ -1465,28 +1494,45 @@ proof tls-hkdf-label-header-injective:
   Eq l1 l2 && Eq n1 n2 && Eq c1 c2
 tls-hkdf-label-header-injective l1 n1 c1 l2 n2 c2 h = by bv_decide
 
--- | Encode the complete RFC 8446 HkdfLabel bytes, including both contents.
--- The caller supplies the full "tls13 " label and checks both U8 lengths.
+-- | Encode the complete RFC 8446 HkdfLabel, including the "tls13 " prefix.
 #[inline(always)]
-tls-hkdf-label-encode: (bytes-len full-label <= 255, bytes-len context <= 255) =>
-  (out-len: U16) -> (full-label: Bytes) -> (context: Bytes) -> Bytes
-tls-hkdf-label-encode out-len full-label context =
-  let hdr = tls-hkdf-label-header-u32 out-len (nat-u8 (bytes-len full-label)) (nat-u8 (bytes-len context)) in
-  let b0 = wrapping-u32-to-u8 (wrapping-shr-u32 hdr 24) in
-  let b1 = wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16) in
-  let b2 = wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8) in
-  let b3 = wrapping-u32-to-u8 hdr in
-  bytes-concat [bytes-from-u8s [b0, b1, b2], full-label, bytes-from-u8s [b3], context]
+tls-hkdf-label-encode: (bytes-len label <= 249, bytes-len context <= 255) =>
+  (out-len: U16) -> (label: Bytes) -> (context: Bytes) -> Nat -> Bytes
+tls-hkdf-label-encode out-len label context extra = do
+  let
+    n = 6 + bytes-len label
+    m = bytes-len context
+    hdr = tls-hkdf-label-header-u32 out-len (nat-u8 n) (nat-u8 m)
+    size = 4 + n + m
+    out = bytes-new (4 + n + m + extra)
+  bytes-set-u8 out 0 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 24))
+  bytes-set-u8 out 1 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16))
+  bytes-set-u8 out 2 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8))
+  bytes-store-le32 out 3 0x31736c74
+  bytes-set out 7 51
+  bytes-set out 8 32
+  bytes-copy-range out label 9 0 (bytes-len label)
+  bytes-set-u8 out (3 + n) (wrapping-u32-to-u8 hdr)
+  bytes-copy-range out context (4 + n) 0 m
+  -- For a single block RFC 5869 needs only HMAC(secret, info || 0x01).
+  if size < bytes-len out then bytes-set out size 1 else ()
+  out
 
 -- | RFC 8446 section 7.1 `HKDF-Expand-Label(secret, label, context, length)`.
 tls-hkdf-expand-label: TlsCipherSuite -> Bytes -> String -> Bytes -> Nat -> Result TlsError Bytes
 tls-hkdf-expand-label suite secret label context out-len =
-  let full-label = string-to-bytes (string-concat "tls13 " label) in
-  if bytes-len full-label > 255 || bytes-len context > 255 || out-len > 65535 then
+  let label-bytes = string-to-bytes label in
+  if bytes-len label-bytes > 249 || bytes-len context > 255 || out-len > 65535 then
     Err (TlsProtocolError AlertInternalError "HKDF label or context exceeds RFC 8446 bounds")
   else
-    let info = tls-hkdf-label-encode (wrapping-i64-to-u16 (nat-to-i64 out-len)) full-label context in
-    case hkdf-expand (suite-kdf-prf suite) secret info out-len of
+    let
+      width = suite-hash-len suite
+      one-block = out-len <= width && bytes-len secret >= width
+      info = tls-hkdf-label-encode (wrapping-i64-to-u16 (nat-to-i64 out-len)) label-bytes context (if one-block then 1 else 0)
+    in if one-block then
+      let digest = suite-hmac suite secret info in
+      Ok (if out-len == width then digest else slice digest 0 out-len)
+    else case hkdf-expand (suite-kdf-prf suite) secret info out-len of
       Ok out -> Ok out
       Err _ -> Err (TlsProtocolError AlertInternalError "HKDF-Expand failed")
 
@@ -1530,10 +1576,18 @@ tls-export-keying-material suite exporter-secret label context out-len =
 -- | Derive the handshake secret and both handshake traffic secrets from an ECDHE shared secret and `H(CH..SH)`.
 derive-handshake-secrets: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes)
 derive-handshake-secrets suite shared-secret ch-sh-hash =
-  let zeros = bytes-new (suite-hash-len suite) in
-  let empty-hash = suite-hash suite (bytes-new 0) in
-  let early = tls-hkdf-extract suite zeros zeros in
-  case tls-derive-secret suite early "derived" empty-hash of
+  derive-handshake-secrets-from suite (bytes-new (suite-hash-len suite)) shared-secret ch-sh-hash
+
+-- | The same derivation with a pre-shared key as the input of the early
+-- secret (RFC 8446 section 7.1). A handshake without one uses a hash length
+-- of zeros.
+derive-handshake-secrets-from: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes)
+derive-handshake-secrets-from suite psk shared-secret ch-sh-hash =
+  let
+    zeros = bytes-new (suite-hash-len suite)
+    empty-hash = suite-hash suite empty-bytes
+    early = tls-hkdf-extract suite zeros psk
+  in case tls-derive-secret suite early "derived" empty-hash of
     Err e -> Err e
     Ok derived-early ->
       let hs = tls-hkdf-extract suite derived-early shared-secret in
@@ -1546,9 +1600,10 @@ derive-handshake-secrets suite shared-secret ch-sh-hash =
 -- | Derive the master secret, client/server application traffic secrets, and exporter master secret.
 derive-application-secrets: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes, Bytes, Bytes)
 derive-application-secrets suite hs-secret ch-sf-hash =
-  let zeros = bytes-new (suite-hash-len suite) in
-  let empty-hash = suite-hash suite (bytes-new 0) in
-  case tls-derive-secret suite hs-secret "derived" empty-hash of
+  let
+    zeros = bytes-new (suite-hash-len suite)
+    empty-hash = suite-hash suite empty-bytes
+  in case tls-derive-secret suite hs-secret "derived" empty-hash of
     Err e -> Err e
     Ok derived-hs ->
       let master = tls-hkdf-extract suite derived-hs zeros in
@@ -1946,11 +2001,16 @@ seal-chunked-loop tc inner-type payload pos acc =
 derive-entropy: Bytes -> String -> Nat -> Result TlsError Bytes
 derive-entropy seed label len =
   if bytes-len seed < 32 then Err (TlsInvalidEntropy (bytes-len seed))
-  else
-    let prk = tls-hkdf-extract TlsAes128GcmSha256 (string-to-bytes "cinch-tls13-entropy") seed in
-    case hkdf-expand kdf-hmac-sha256 prk (string-to-bytes label) len of
-      Ok out -> Ok out
-      Err _ -> Err (TlsProtocolError AlertInternalError "entropy expansion failed")
+  else expand-entropy (entropy-key seed) label len
+
+entropy-key: Bytes -> Bytes
+entropy-key seed = tls-hkdf-extract TlsAes128GcmSha256 (string-to-bytes "cinch-tls13-entropy") seed
+
+expand-entropy: Bytes -> String -> Nat -> Result TlsError Bytes
+expand-entropy prk label len =
+  case hkdf-expand kdf-hmac-sha256 prk (string-to-bytes label) len of
+    Ok out -> Ok out
+    Err _ -> Err (TlsProtocolError AlertInternalError "entropy expansion failed")
 
 -- | Ephemeral client key pair for classical ECDHE, pure ML-KEM, or RFC 10024 PQ/T hybrid groups.
 data TlsKeyPair
@@ -2085,13 +2145,21 @@ keypair-ecdh kp peer-bytes = case kp of
           Err me -> Err (TlsKeyExchangeFailed (mlkem-error-message me))
           Ok ss-kem -> Ok (join2 ss-p ss-kem)
 
--- | Server-side TLS 1.3 key exchange: given `(base_table, curve, client_share, entropy_seed)`, return `(server_share, shared_secret)`.
+-- | HKDF output is prefix stable. Expand only the bytes the selected group consumes.
+server-key-share-entropy: TlsCurve -> Nat
+server-key-share-entropy curve = case curve of
+  CurveP384 -> 48
+  CurveX25519MlKem768 -> 64
+  CurveSecP384r1MlKem1024 -> 80
+  _ -> 32
+
+-- | Server-side TLS 1.3 key exchange using the handshake's extracted entropy key.
 server-key-exchange: Curve25519Base -> TlsCurve -> Bytes -> Bytes -> Result TlsError (Bytes, Bytes)
-server-key-exchange base curve client-share seed =
-  case derive-entropy seed (string-concat "srv-kex-" (nat-to-string (tls-curve-id curve))) 128 of
+server-key-exchange base curve client-share prk =
+  case expand-entropy prk (string-concat "srv-kex-" (nat-to-string (tls-curve-id curve))) (server-key-share-entropy curve) of
     Err e -> Err e
     Ok raw -> case curve of
-      CurveX25519 -> case x25519-private-key-with base (slice raw 0 32) of
+      CurveX25519 -> case x25519-private-key-with base raw of
         Err _ -> Err (TlsKeyExchangeFailed "X25519 key generation failed")
         Ok priv -> case x25519-shared priv client-share of
           Err xe -> Err (TlsKeyExchangeFailed (x25519-error-message xe))
@@ -3835,7 +3903,7 @@ data ServerPhase
   -- | TLS 1.3: waiting for second `ClientHello` after sending `HelloRetryRequest`.
   | ServerWaitClientHello2: ServerPhase
   -- | TLS 1.3: waiting for encrypted client `Finished`.
-  | ServerWaitClientFinished: ServerPhase
+  | ServerWaitClientFinished: TranscriptHash -> ServerPhase
   -- | TLS 1.2: waiting for client ECDHE `ClientKeyExchange`.
   | Server12WaitClientKeyExchange: ServerPhase
   -- | TLS 1.2: waiting for client `ChangeCipherSpec`.
@@ -4115,7 +4183,7 @@ server-phase-code: ServerPhase -> U8
 server-phase-code p = case p of
   ServerWaitClientHello -> tls-srv-wait-ch-one
   ServerWaitClientHello2 -> tls-srv-wait-ch-two
-  ServerWaitClientFinished -> tls-srv-wait-fin
+  ServerWaitClientFinished _ -> tls-srv-wait-fin
   ServerEstablished -> tls-srv-established
   ServerClosed -> tls-srv-closed
   _ -> tls-srv-alert
@@ -4160,16 +4228,16 @@ server-handle-hs-msg srv mtype raw-msg body = case srv of
             if mtype /= 1 then Err (TlsProtocolError AlertUnexpectedMessage "expected second ClientHello after HelloRetryRequest")
             else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after ClientHello2")
             else server-on-client-hello srv raw-msg body True
-          ServerWaitClientFinished ->
+          ServerWaitClientFinished hash-sf ->
             if mtype /= 20 then Err (TlsProtocolError AlertUnexpectedMessage "expected client Finished")
             else if bytes-len hs /= 0 then Err (TlsProtocolError AlertUnexpectedMessage "trailing handshake data after client Finished")
-            else server-on-client-finished srv raw-msg body
+            else server-on-client-finished srv hash-sf raw-msg body
           _ -> Err (TlsProtocolError AlertUnexpectedMessage "unexpected server handshake phase")
 
 -- | Parsed fields of a TLS 1.3 or TLS 1.2 `ClientHello` needed for server parameter selection.
 data ParsedClientHello
   -- | Client random, session ID, offered cipher suite IDs, offered TLS 1.3 flag, offered TLS 1.2 flag, SNI, ALPN protocols, supported group IDs, signature schemes, key shares, EMS flag, renegotiation_info flag, ec_point_formats flag.
-  | MkParsedCh: Bytes -> Bytes -> List Nat -> Bool -> Bool -> String -> List String -> List Nat -> List TlsSignatureScheme -> List RawKeyShare -> Bool -> Bool -> Bool -> ParsedClientHello
+  | MkParsedCh: Bytes -> Bytes -> List Nat -> Bool -> Bool -> String -> List String -> List Nat -> List TlsSignatureScheme -> List RawKeyShare -> Bool -> Bool -> Bool -> List RawExt -> ParsedClientHello
 
 -- | Parse a TLS 1.3 / TLS 1.2 `ClientHello` body.
 parse-client-hello: Bytes -> Result TlsError ParsedClientHello
@@ -4272,7 +4340,7 @@ extract-ch-extensions ch-rand sess-id cs-ids exts =
                                 Err e -> Err e
                                 Ok has-reneg ->
                                   let has-ecpf = (case find-ext 11 exts of Some _ -> True; None -> False) in
-                                  Ok (MkParsedCh ch-rand sess-id cs-ids offers13 offers12 sni alpn group-ids sigs kshares has-ems has-reneg has-ecpf)
+                                  Ok (MkParsedCh ch-rand sess-id cs-ids offers13 offers12 sni alpn group-ids sigs kshares has-ems has-reneg has-ecpf exts)
 
 -- | Select the highest-priority version in `srv-vers` offered by the client.
 select-server-version: List TlsVersion -> Bool -> Bool -> Option TlsVersion
@@ -4339,7 +4407,7 @@ server-on-client-hello srv raw-ch body is-second = case srv of
         None -> Err (TlsInvalidConfig "missing server certificate")
         Some tc -> case parse-client-hello body of
           Err e -> Err e
-          Ok (MkParsedCh ch-rand sess-id cs-ids offers13 offers12 sni client-alpn group-ids sig-schemes kshares has-ems has-reneg has-ecpf) ->
+          Ok (MkParsedCh ch-rand sess-id cs-ids offers13 offers12 sni client-alpn group-ids sig-schemes kshares has-ems has-reneg has-ecpf exts) ->
             let ver-choice = if is-second then (if offers13 then Some Tls13 else None) else select-server-version (tls-config-versions cfg) offers13 offers12 in
             case ver-choice of
               None -> Err TlsUnsupportedVersion
@@ -4364,7 +4432,19 @@ server-on-client-hello srv raw-ch body is-second = case srv of
                               None -> select-key-share (tls-config-curves cfg) kshares) in
                             case share-choice of
                               Some (curve, peer-pub) ->
-                                server-complete-flight cfg seed rx hs (join2 tr raw-ch) eof tc suite curve peer-pub sig-scheme sess-id sni negotiated-alpn is-second
+                                case ticket-offer exts None of
+                                  Err e -> Err e
+                                  Ok (dhe, offer) ->
+                                    let
+                                      tickets = dhe && fp.fp-allow-session-tickets && gt-i64 (tls-config-now cfg) 0 && bytes-len (tls-config-session-ticket-key cfg) == 32
+                                      active = if tickets || bytes-len (tls-config-session-ticket-key cfg) == 0 then cfg else tls-config-with-session-tickets empty-bytes cfg
+                                    in
+                                    -- After a retry, decline PSK rather than check a binder
+                                    -- against a transcript missing the first ClientHello.
+                                    case (if tickets && not is-second then resumed-psk cfg suite raw-ch offer sni negotiated-alpn else Ok None) of
+                                      Err e -> Err e
+                                      Ok psk ->
+                                        server-complete-flight active seed rx hs (join2 tr raw-ch) eof tc suite curve peer-pub sig-scheme sess-id sni negotiated-alpn is-second psk
                               None ->
                                 if is-second then Err TlsNoCommonCurve
                                 else case select-supported-curve (tls-config-curves cfg) group-ids of
@@ -4494,71 +4574,246 @@ server-on-tls12-finished srv raw-msg body = case srv of
               let srv2 = MkTlsServer cfg ServerEstablished crypto2 rd wr1 rx hs (join2 tr-cf sf-msg) sni alpn eof in
               Ok (srv2, wire)
 
--- | Build and encrypt the server's TLS 1.3 handshake flight (`SH`, `EE`, `Cert`, `CV`, `Finished`).
-server-complete-flight: TlsConfig -> Bytes -> Bytes -> Bytes -> Bytes -> Bool -> TlsCertificate -> TlsCipherSuite -> TlsCurve -> Bytes -> TlsSignatureScheme -> Bytes -> String -> String -> Bool -> Result TlsError (TlsServer, Bytes)
-server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-scheme sess-id sni alpn after-hrr =
-  case derive-entropy seed "srv-sh-random" 32 of
+-- ---------------------------------------------------------------------
+-- Session resumption on the server (RFC 8446 sections 2.2, 4.2.11, 4.6.1).
+-- ---------------------------------------------------------------------
+
+-- | First identity, its binder and the number of trailing bytes to omit
+-- from the transcript. The enclosing length fields stay unchanged.
+data PskOffer
+  | MkPskOffer: Bytes -> Bytes -> Nat -> PskOffer
+
+-- The extension parser already rejected duplicates and checked framing.
+-- Only psk_dhe_ke (1) permits a ticket with forward secrecy.
+ticket-offer: List RawExt -> Option Bool -> Result TlsError (Bool, Option PskOffer)
+ticket-offer exts modes = case exts of
+  Nil -> case modes of
+    None -> Ok (False, None)
+    Some dhe -> Ok (dhe, None)
+  Cons (MkRawExt kind buf) rest ->
+    let n = bytes-len buf in
+    if kind == 45 then
+      if n < 2 || at buf 0 + 1 /= n then Err (TlsProtocolError AlertDecodeError "invalid PSK modes")
+      else ticket-offer rest (Some (has-byte-in-slice buf 1 n 1))
+    else if kind /= 41 then ticket-offer rest modes
+    else case rest of
+      Cons _ _ -> Err (TlsProtocolError AlertIllegalParameter "pre_shared_key must be last")
+      Nil -> case modes of
+        None -> Err (TlsProtocolError AlertMissingExtension "missing PSK modes")
+        Some dhe -> case parse-offered-psks buf n of
+          None -> Err (TlsProtocolError AlertDecodeError "malformed PSK identities or binders")
+          Some offer -> Ok (dhe, Some offer)
+
+-- Check every identity/binder pair, even though we select only identity zero.
+#[diverges]
+valid-offers: Bytes -> Nat -> Nat -> Nat -> Nat -> Bool
+valid-offers buf i split j end =
+  if i == split then j == end
+  else if i + 7 > split || j + 33 > end then False
+  else
+    let
+      size = read-u16-be buf i
+      width = at buf j
+    in size > 0 && width >= 32 && valid-offers buf (i + 6 + size) split (j + 1 + width) end
+
+parse-offered-psks: Bytes -> Nat -> Option PskOffer
+parse-offered-psks buf n =
+  if n < 44 then None
+  else
+    let split = 2 + read-u16-be buf 0 in
+    if split < 9 || split + 35 > n || split + 2 + read-u16-be buf split /= n then None
+    else if not (valid-offers buf 2 split (split + 2) n) then None
+    else
+      let
+        ticket = slice buf 4 (4 + read-u16-be buf 2)
+        start = split + 3
+        binder = slice buf start (start + at buf (split + 2))
+      in Some (MkPskOffer ticket binder (sub-sat n split))
+
+-- Authenticate the endpoint and negotiated protocol, not just the key.
+ticket-context: TlsConfig -> TlsCipherSuite -> String -> String -> Bytes
+ticket-context cfg suite sni alpn =
+  let
+    leaf = case tls-config-certificate cfg of
+      None -> empty-bytes
+      Some cert -> case tls-certificate-chain cert of
+        Nil -> empty-bytes
+        Cons first _ -> sha256-sum (cert-raw first)
+  in bytes-concat [leaf, u16-be (tls-cipher-suite-id suite), vec-u16 (string-to-bytes sni), vec-u8 (string-to-bytes alpn)]
+
+seal-ticket: TlsConfig -> Bytes -> Bytes -> Bytes -> Result TlsError Bytes
+seal-ticket cfg nonce aad psk = case checked-nat-from-i64 (tls-config-now cfg) of
+  None -> Err (TlsInvalidConfig "invalid ticket timestamp")
+  Some now ->
+    let plain = join2 (u64-be now) psk in
+    case chacha20poly1305-seal (tls-config-session-ticket-key cfg) nonce plain aad of
+      Ok sealed -> Ok (join2 nonce sealed)
+      Err _ -> Err (TlsProtocolError AlertInternalError "session ticket seal failed")
+
+open-ticket: TlsConfig -> Bytes -> Bytes -> Nat -> Option Bytes
+open-ticket cfg ticket aad width =
+  let n = bytes-len ticket in
+  if n /= 36 + width then None
+  else case chacha20poly1305-open (tls-config-session-ticket-key cfg) (slice ticket 0 12) (slice ticket 12 n) aad of
+    Err _ -> None
+    Ok plain ->
+      let
+        issued = read-u64-be plain 0
+        now = wrapping-i64-to-u64 (tls-config-now cfg)
+      in if lt-u64 now issued || ge-u64 (wrapping-sub-u64 now issued) 7200 then None
+         else Some (slice plain 8 (8 + width))
+
+-- | The binder a client must present for a pre-shared key: the Finished
+-- computation keyed from the key's own binder secret, over the hash of the
+-- ClientHello up to its binders (section 4.2.11.2).
+psk-binder: TlsCipherSuite -> Bytes -> Bytes -> Result TlsError Bytes
+psk-binder suite psk truncated-hash =
+  let early = tls-hkdf-extract suite (bytes-new (suite-hash-len suite)) psk in
+  case tls-derive-secret suite early "res binder" (suite-hash suite empty-bytes) of
     Err e -> Err e
-    Ok sh-rand -> case server-key-exchange (tls-config-curve25519-base cfg) curve peer-pub seed of
+    Ok binder-key -> tls-finished-verify-data suite binder-key truncated-hash
+
+-- | The pre-shared key a ClientHello resumes with, if any. A ticket this
+-- server did not seal, or one for another cipher suite, is no offer at all and
+-- the handshake proceeds in full. A ticket that opens but whose binder is
+-- wrong aborts the handshake: the client holds the ticket without the secret.
+resumed-psk: TlsConfig -> TlsCipherSuite -> Bytes -> Option PskOffer -> String -> String -> Result TlsError (Option Bytes)
+resumed-psk cfg suite raw-ch offer sni alpn = case offer of
+  None -> Ok None
+  Some (MkPskOffer ticket binder trim) ->
+    case open-ticket cfg ticket (ticket-context cfg suite sni alpn) (suite-hash-len suite) of
+      None -> Ok None
+      Some psk ->
+        let cut = sub-sat (bytes-len raw-ch) trim in
+        case psk-binder suite psk (suite-hash suite (slice raw-ch 0 cut)) of
+          Err e -> Err e
+          Ok expected ->
+            if constant-bytes-equal expected binder then Ok (Some psk)
+            else Err (TlsProtocolError AlertDecryptError "pre-shared key binder does not verify")
+
+-- | The NewSessionTicket message for a finished handshake, or nothing when
+-- the server issues no tickets. The pre-shared key comes from the resumption
+-- master secret, which covers the transcript through the client's Finished.
+new-session-ticket: TlsConfig -> Bytes -> TlsCipherSuite -> Bytes -> TranscriptHash -> Bytes -> String -> String -> Result TlsError Bytes
+new-session-ticket cfg seed suite master hash-sf raw-msg sni alpn =
+  if bytes-len master == 0 then Ok empty-bytes
+  else case tls-derive-secret suite master "res master" (transcript-digest (transcript-append hash-sf raw-msg)) of
+    Err e -> Err e
+    Ok resumption -> case tls-hkdf-expand-label suite resumption "resumption" (bytes-from-u8s [0]) (suite-hash-len suite) of
+      Err e -> Err e
+      Ok psk -> case derive-entropy seed "srv-ticket" 16 of
+        Err e -> Err e
+        Ok random -> case seal-ticket cfg (slice random 0 12) (ticket-context cfg suite sni alpn) psk of
+          Err e -> Err e
+          Ok ticket ->
+            -- A lifetime of two hours, the age obfuscator, a one-byte nonce,
+            -- the ticket and no extensions (so no early data).
+            Ok (make-handshake-msg 4 (bytes-concat [bytes-from-u8s [0, 0, 28, 32], slice random 12 16, bytes-from-u8s [1, 0], vec-u16 ticket, u16-be 0]))
+
+-- | Build and encrypt the server's TLS 1.3 handshake flight (`SH`, `EE`, `Cert`, `CV`, `Finished`).
+-- A handshake resumed from a pre-shared key says so in its ServerHello and
+-- sends neither the certificate nor its signature.
+server-complete-flight: TlsConfig -> Bytes -> Bytes -> Bytes -> Bytes -> Bool -> TlsCertificate -> TlsCipherSuite -> TlsCurve -> Bytes -> TlsSignatureScheme -> Bytes -> String -> String -> Bool -> Option Bytes -> Result TlsError (TlsServer, Bytes)
+server-complete-flight cfg seed rx hs tr-ch eof tc suite curve peer-pub sig-scheme sess-id sni alpn after-hrr psk =
+  -- tls-server-new checked the seed length. Extract once, retaining distinct
+  -- expansion labels for the ServerHello, ephemeral share and signature.
+  let prk = entropy-key seed in
+  case expand-entropy prk "srv-sh-random" 32 of
+    Err e -> Err e
+    Ok sh-rand -> case server-key-exchange (tls-config-curve25519-base cfg) curve peer-pub prk of
       Err e -> Err e
       Ok (srv-share, shared) ->
-        let sh-exts = bytes-concat [encode-sh-supported-versions-ext, encode-sh-key-share-raw curve srv-share] in
-        let sh-msg = build-server-hello sh-rand sess-id suite sh-exts in
-        let tr-sh = join2 tr-ch sh-msg in
-        let hash-sh = transcript-start suite tr-sh in
-        case derive-handshake-secrets suite shared (transcript-digest hash-sh) of
+        let
+          resumed = is-some psk
+          early-key = (case psk of Some key -> key; None -> bytes-new (suite-hash-len suite))
+          psk-ext = if resumed then make-ext 41 (u16-be 0) else empty-bytes
+          sh-exts = bytes-concat [encode-sh-supported-versions-ext, encode-sh-key-share-raw curve srv-share, psk-ext]
+          sh-msg = build-server-hello sh-rand sess-id suite sh-exts
+          tr-sh = join2 tr-ch sh-msg
+          hash-sh = transcript-start suite tr-sh
+        in
+        case derive-handshake-secrets-from suite early-key shared (transcript-digest hash-sh) of
           Err e -> Err e
           Ok (hs-sec, c-hs, s-hs) -> case make-traffic-cipher suite s-hs of
             Err e -> Err e
             Ok wr-hs -> case make-traffic-cipher suite c-hs of
               Err e -> Err e
               Ok rd-hs ->
-                let ee-msg = build-encrypted-extensions alpn in
-                let cert-msg = build-certificate-msg (bytes-new 0) (tls-certificate-chain tc) in
-                let hash-cert = transcript-append (transcript-append hash-sh ee-msg) cert-msg in
-                case derive-entropy seed "srv-cv-salt" 64 of
+                let
+                  ee-msg = build-encrypted-extensions alpn
+                  hash-ee = transcript-append hash-sh ee-msg
+                in case (if resumed then Ok (empty-bytes, hash-ee) else server-authentication prk tc sig-scheme hash-ee) of
                   Err e -> Err e
-                  Ok salt -> case sign-cert-verify (tls-certificate-key tc) sig-scheme True (transcript-digest hash-cert) salt of
-                    Err e -> Err e
-                    Ok sig ->
-                      let cv-msg = build-cert-verify-msg sig-scheme sig in
-                      let hash-cv = transcript-append hash-cert cv-msg in
-                      case tls-finished-verify-data suite s-hs (transcript-digest hash-cv) of
-                        Err e -> Err e
-                        Ok srv-vd ->
-                          let sf-msg = build-finished-msg srv-vd in
-                          let tr-sf = bytes-concat [tr-sh, ee-msg, cert-msg, cv-msg, sf-msg] in
-                          case derive-application-secrets suite hs-sec (transcript-digest (transcript-append hash-cv sf-msg)) of
-                            Err e -> Err e
-                            Ok (_, c-ap, s-ap, exp-master) ->
-                              let enc-hs-payload = bytes-concat [ee-msg, cert-msg, cv-msg, sf-msg] in
-                              case seal-chunked wr-hs 22 enc-hs-payload of
+                  Ok (auth-msgs, hash-auth) ->
+                    case tls-finished-verify-data suite s-hs (transcript-digest hash-auth) of
+                      Err e -> Err e
+                      Ok srv-vd ->
+                        let
+                          sf-msg = build-finished-msg srv-vd
+                          hash-sf = transcript-append hash-auth sf-msg
+                        in case derive-application-secrets suite hs-sec (transcript-digest hash-sf) of
+                          Err e -> Err e
+                          Ok (master, c-ap, s-ap, exp-master) ->
+                            let enc-hs-payload = bytes-concat [ee-msg, auth-msgs, sf-msg] in
+                            case seal-chunked wr-hs 22 enc-hs-payload of
+                              Err e -> Err e
+                              Ok (_, enc-flight) -> case make-traffic-cipher suite s-ap of
                                 Err e -> Err e
-                                Ok (_, enc-flight) -> case make-traffic-cipher suite s-ap of
-                                  Err e -> Err e
-                                  Ok wr-ap ->
-                                    let ccs = if bytes-len sess-id > 0 && not after-hrr then dummy-ccs-record else empty-bytes in
-                                    let wire = bytes-concat [make-plain-record 22 3 sh-msg, ccs, enc-flight] in
-                                    let empty = bytes-new 0 in
-                                    let crypto2 = MkServerCrypto seed None Tls13 suite c-hs c-ap exp-master sess-id empty empty False None empty TrafficPlain TrafficPlain in
-                                    let srv2 = MkTlsServer cfg ServerWaitClientFinished crypto2 rd-hs wr-ap rx hs tr-sf sni alpn eof in
-                                    Ok (srv2, wire)
+                                Ok wr-ap ->
+                                  let
+                                    ccs = if bytes-len sess-id > 0 && not after-hrr then dummy-ccs-record else empty-bytes
+                                    wire = bytes-concat [make-plain-record 22 3 sh-msg, ccs, enc-flight]
+                                    -- Only ticket derivation needs entropy and the master secret after this flight.
+                                    tickets = bytes-len (tls-config-session-ticket-key cfg) == 32
+                                    retained = if tickets then master else empty-bytes
+                                    ticket-seed = if tickets then seed else empty-bytes
+                                    crypto2 = MkServerCrypto ticket-seed None Tls13 suite c-hs c-ap exp-master sess-id empty-bytes empty-bytes False None retained TrafficPlain TrafficPlain
+                                    srv2 = MkTlsServer cfg (ServerWaitClientFinished hash-sf) crypto2 rd-hs wr-ap rx hs empty-bytes sni alpn eof
+                                  in Ok (srv2, wire)
+
+-- | The server's Certificate and CertificateVerify messages, joined, and the
+-- transcript hash after them.
+server-authentication: Bytes -> TlsCertificate -> TlsSignatureScheme -> TranscriptHash -> Result TlsError (Bytes, TranscriptHash)
+server-authentication prk tc sig-scheme hash-ee =
+  let
+    cert-msg = build-certificate-msg empty-bytes (tls-certificate-chain tc)
+    hash-cert = transcript-append hash-ee cert-msg
+    salt-size = case sig-scheme of
+      SigRsaPssRsaeSha512 -> 64
+      SigRsaPssRsaeSha384 -> 48
+      SigEcdsaSecp384r1Sha384 -> 48
+      _ -> 32
+  in case expand-entropy prk "srv-cv-salt" salt-size of
+    Err e -> Err e
+    Ok salt -> case sign-cert-verify (tls-certificate-key tc) sig-scheme True (transcript-digest hash-cert) salt of
+      Err e -> Err e
+      Ok sig ->
+        let cv-msg = build-cert-verify-msg sig-scheme sig in
+        Ok (join2 cert-msg cv-msg, transcript-append hash-cert cv-msg)
 
 -- | Verify client `Finished` on the server (TLS 1.3) and install client application read keys.
-server-on-client-finished: TlsServer -> Bytes -> Bytes -> Result TlsError (TlsServer, Bytes)
-server-on-client-finished srv raw-msg body = case srv of
+server-on-client-finished: TlsServer -> TranscriptHash -> Bytes -> Bytes -> Result TlsError (TlsServer, Bytes)
+server-on-client-finished srv hash-sf raw-msg body = case srv of
   MkTlsServer cfg _ crypto _ wr-ap rx hs tr sni alpn eof -> case crypto of
-    MkServerCrypto seed hrr ver suite c-hs c-ap exp-master sess-id ch-r sh-r ems kp m12 prd pwr ->
-      case tls-finished-verify-data suite c-hs (suite-hash suite tr) of
+    MkServerCrypto seed hrr ver suite c-hs c-ap exp-master sess-id ch-r sh-r ems kp master prd pwr ->
+      case tls-finished-verify-data suite c-hs (transcript-digest hash-sf) of
         Err e -> Err e
         Ok expected-vd ->
           if not (constant-bytes-equal expected-vd body) then Err TlsVerifyDataMismatch
           else case make-traffic-cipher suite c-ap of
             Err e -> Err e
-            Ok rd-ap ->
-              let crypto2 = MkServerCrypto seed hrr ver suite c-hs c-ap exp-master sess-id ch-r sh-r ems kp m12 prd pwr in
-              let srv2 = MkTlsServer cfg ServerEstablished crypto2 rd-ap wr-ap rx hs (join2 tr raw-msg) sni alpn eof in
-              Ok (srv2, bytes-new 0)
+            Ok rd-ap -> case new-session-ticket cfg seed suite master hash-sf raw-msg sni alpn of
+              Err e -> Err e
+              Ok ticket-msg ->
+                -- The ticket is the first record under the application keys.
+                case (if bytes-len ticket-msg == 0 then Ok (wr-ap, empty-bytes) else seal-with-cipher wr-ap 22 ticket-msg) of
+                  Err e -> Err e
+                  Ok (wr-next, wire) ->
+                    -- The master secret has served its purpose and is dropped.
+                    let
+                      crypto2 = MkServerCrypto empty-bytes hrr ver suite empty-bytes empty-bytes exp-master sess-id ch-r sh-r ems kp empty-bytes prd pwr
+                      srv2 = MkTlsServer cfg ServerEstablished crypto2 rd-ap wr-next rx hs empty-bytes sni alpn eof
+                    in Ok (srv2, wire)
 
 -- | Handle post-handshake `KeyUpdate` on the server (RFC 8446 section 4.6.3).
 server-on-key-update: TlsServer -> Bytes -> Result TlsError (TlsServer, Bytes)

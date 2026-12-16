@@ -93,12 +93,13 @@ ed25519-verify public message sig =
   else if bytes-get sig 63 >= 32 then False
   else case decode public of
     None -> False
-    Some point ->
+    Some (x, y) ->
       let s-bytes = slice sig 32 64 in
       if not (below-order s-bytes) then False
       else
         let
           k = reduce-wide (sha512-sum (bytes-concat [slice sig 0 32, public, message]))
+          point = Point x y (fe-one ()) (x * y)
           check = point-add (scalar-mult s-bytes (base-point ())) (scalar-mult (scalar-bytes k) (point-neg point))
         in
         bytes-compare (encode check) (slice sig 0 32) == (0: I64)
@@ -131,9 +132,13 @@ bit: Bytes -> Nat -> U64
 bit input t = (u8-to-u64 (byte-at input (nat-div t 8)) >> wrapping-i64-to-u32 (nat-to-i64 (nat-rem t 8))) & 1
 
 -- | A point in extended coordinates (X : Y : Z : T) with x = X/Z, y = Y/Z and x y = T/Z.
-data Point
-  -- | Coordinates in the order X, Y, Z, T.
-  | Point: Fe -> Fe -> Fe -> Fe -> Point
+#[repr(C, value)]
+data Point = {
+  point-x: Fe,
+  point-y: Fe,
+  point-z: Fe,
+  point-t: Fe,
+}
 
 -- | The curve constant d = -121665/121666.
 curve-d: Unit -> Fe
@@ -154,8 +159,8 @@ base-point _ = Point (Fe 1738742601995546 1146398526822698 2070867633025821 5622
   (Fe 1841354044333475 16398895984059 755974180946558 900171276175154 1821297809914039)
 
 -- | The neutral element (0, 1).
-identity: Point
-identity = Point (fe-zero ()) (fe-one ()) (fe-one ()) (fe-zero ())
+identity: Unit -> Point
+identity _ = Point (fe-zero ()) (fe-one ()) (fe-one ()) (fe-zero ())
 
 -- | Complete addition for a = -1 twisted Edwards curves in extended coordinates.
 point-add: Point -> Point -> Point
@@ -201,7 +206,7 @@ point-select choice p q = case p of
 
 -- | Multiply a point by a 256-bit little-endian scalar: always double, always add, select by mask.
 scalar-mult: Bytes -> Point -> Point
-scalar-mult scalar p = ladder scalar p identity 255
+scalar-mult scalar p = ladder scalar p (identity ()) 255
 
 -- | Process bits from the top down.
 ladder: Bytes -> Point -> Point -> Nat -> Point
@@ -217,19 +222,18 @@ ladder scalar p acc t =
 -- ---------------------------------------------------------------------
 
 -- | Multiples of the base point B, for multiplying B by many scalars. Holding
--- one turns a multiplication into 64 additions with no doublings. It is a value
+-- one turns a multiplication into 52 additions with no doublings. It is a value
 -- to build once and keep (a top-level constant would be rebuilt at every use).
 data Curve25519Base
   -- | The table bytes, or an empty buffer for no table.
   | BaseTable: Bytes -> Curve25519Base
 
--- | Build the table: 64 windows of 16 slots, slot i of window w holding
--- i * 16^w B as the 32-byte encodings of y + x, y - x and 2 d x y of its affine
--- coordinates. Slot 0 is the identity, so the lookup needs no special case.
--- About 1,000 point additions and as many inversions.
+-- | Build the table: 52 windows of 16 slots, slot i of window w holding
+-- (2i + 1) * 32^w B as the 32-byte encodings of y + x, y - x and 2 d x y
+-- of its affine coordinates.
 curve25519-base-table: Unit -> Curve25519Base
 curve25519-base-table _ = do
-  let table = bytes-new 98304
+  let table = bytes-new 79872
   fill-table table 0 (base-point ())
   BaseTable table
 
@@ -245,28 +249,27 @@ curve25519-base-montgomery base scalar = case base of
   BaseTable table ->
     let
       product =
-        if 98304 <= bytes-len-i64 table && 32 <= bytes-len-i64 scalar then
-          base-windows table (bytes-load-u128-at scalar 0) (bytes-load-u128-at scalar 16) 0
-            (fe-zero ()) (fe-one ()) (fe-one ()) (fe-zero ())
+        if 79872 <= bytes-len-i64 table && 32 <= bytes-len-i64 scalar then
+          base-product (bytes-load-u128-at scalar 0) (bytes-load-u128-at scalar 16) table
         else scalar-mult scalar (base-point ())
     in case product of
       Point _ y z _ -> fe-to-bytes ((z + y) * fe-invert (z - y))
 
 fill-table: Bytes -> Nat -> Point -> Unit
 fill-table table w p =
-  if w >= 64 then ()
+  if w >= 52 then ()
   else do
-    store-entry table (w * 1536) (fe-one ()) (fe-one ()) (fe-zero ())
-    fill-window table (w * 1536) p 1 p
-    fill-table table (w + 1) (point-double (point-double (point-double (point-double p))))
+    let twice = point-double p
+    fill-window table (w * 1536) twice 0 p
+    fill-table table (w + 1) (point-double (point-double (point-double (point-double twice))))
 
--- | Store iP .. 15P in slots i .. 15 of the window that starts at a byte offset.
+-- | Store the odd multiples P, 3P, ..., 31P by stepping by 2P.
 fill-window: Bytes -> Nat -> Point -> Nat -> Point -> Unit
-fill-window table base p i cur =
+fill-window table base twice i cur =
   if i >= 16 then ()
   else do
     store-affine table (base + i * 96) cur
-    fill-window table base p (i + 1) (point-add cur p)
+    fill-window table base twice (i + 1) (point-add cur twice)
 
 store-affine: Bytes -> Nat -> Point -> Unit
 store-affine table off pt = case pt of
@@ -288,14 +291,32 @@ store-fe table off a = do
   let encoded = fe-to-bytes a
   if off + 32 <= bytes-len table && 32 <= bytes-len encoded then bytes-copy-range table encoded off 0 32 else ()
 
--- | Add the table entry for each four-bit digit of the scalar (its halves lo
--- and hi), from window w up, to the point (x : y : z : t).
-#[diverges]
-base-windows: (98304 <= bytes-len-i64 table) => (table: Bytes) -> U128 -> U128 -> I64 -> Fe -> Fe -> Fe -> Fe -> Point
-base-windows table lo hi w x y z t =
-  if w < 0 || w >= 64 then Point x y z t
-  else case add-window table lo hi w x y z t of
-    Point x2 y2 z2 t2 -> base-windows table lo hi (wrapping-add-i64 w 1) x2 y2 z2 t2
+-- | Add the group order if the scalar is even. For the resulting odd s,
+-- take the radix-32 digits of (s - 1) / 2. Turning d into 2d - 31 in
+-- each window but the last, and into 2d + 1 there, restores s because
+-- 32^51 - 31 * (1 + ... + 32^50) = 1. No digit needs the identity.
+base-product: (79872 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> Point
+base-product lo hi table = case order of
+  Sc l0 l1 l2 l3 ->
+    let
+      even = wrapping-sub-u64 (low lo & 1) 1
+      a = add-carry (low lo) (l0 & even) 0
+      b = add-carry (high lo) (l1 & even) (high a)
+      c = add-carry (low hi) (l2 & even) (high b)
+      d = add-carry (high hi) (l3 & even) (high c)
+      bottom = (u64-to-u128 (low a) >> 1) | (u64-to-u128 (low b) << 63) | (c << 127)
+      top = (u64-to-u128 (low c) >> 1) | (d << 63)
+    in base-windows bottom top table 0 (identity ())
+
+-- | Low five bits per window, with the last digit biased by 16.
+base-windows: (79872 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
+base-windows lo hi table w acc =
+  if w >= 52 then acc
+  else
+    let
+      digit = wrapping-u64-to-i64 (low lo & 31)
+      next = add-window table (if w == 51 then wrapping-add-i64 digit 16 else digit) w acc
+    in base-windows ((lo >> 5) | (hi << 123)) (hi >> 5) table (wrapping-add-i64 w 1) next
 
 -- | The point (x : y : z : t) plus the table entry for window w's digit, by
 -- the complete addition above with the second point affine. Offsets and
@@ -310,79 +331,69 @@ base-windows table lo hi w x y z t =
 -- a window is a function of its own and not the body of the loop: inside the
 -- loop the index is an induction variable and the proof does not go through.
 #[inline(never)]
-add-window: (98304 <= bytes-len-i64 table) => (table: Bytes) -> U128 -> U128 -> I64 -> Fe -> Fe -> Fe -> Fe -> Point
-add-window table lo hi w x y z t =
-  if w < 0 || w >= 64 || bytes-len-i64 table < 98304 then Point x y z t
-  else
-    let
-      digit = window-digit lo hi w
-      base = wrapping-mul-i64 w 1536
-      ypx = scan-fe table base digit
-      ymx = scan-fe table (wrapping-add-i64 base 32) digit
-      t2d = scan-fe table (wrapping-add-i64 base 64) digit
-      a = (y - x) * ymx
-      b = (y + x) * ypx
-      c = t * t2d
-      d = z + z
-      e = b - a
-      f = d - c
-      g = d + c
-      h = b + a
-    in Point (e * f) (g * h) (f * g) (e * h)
-
--- | The four bits of the scalar for window w.
-#[inline(always)]
-window-digit: U128 -> U128 -> I64 -> I64
-window-digit lo hi w =
-  let
-    half = if w < 32 then lo else hi
-    shift = wrapping-i64-to-u32 (wrapping-mul-i64 (bit-and-i64 w 31) 4)
-  in wrapping-u64-to-i64 (wrapping-u128-to-u64 (half >> shift) & 15)
+add-window: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point -> Point
+add-window table digit w acc =
+  if w < 0 || w >= 52 || bytes-len-i64 table < 79872 then acc
+  else case acc of
+    Point x y z t ->
+      let
+        -- Negating a point swaps y+x with y-x and negates 2dxy.
+        negative = wrapping-shr-i64 (wrapping-sub-i64 digit 16) 63
+        sign = wrapping-i64-to-u64 negative
+        slot = bit-and-i64 (bit-xor-i64 digit negative) 15
+        base = wrapping-mul-i64 w 1536
+        ypx = scan-fe table base slot
+        ymx = scan-fe table (wrapping-add-i64 base 32) slot
+        t2d = scan-fe table (wrapping-add-i64 base 64) slot
+        a = loose-mul (fe-difference y x) (fe-loose (fe-select sign ymx ypx))
+        b = loose-mul (fe-sum y x) (fe-loose (fe-select sign ypx ymx))
+        c = t * fe-select sign t2d (negate t2d)
+        d = z + z
+        e = fe-difference b a
+        f = fe-difference d c
+        g = fe-sum d c
+        h = fe-sum b a
+      in Point (loose-mul e f) (loose-mul g h) (loose-mul f g) (loose-mul e h)
 
 -- | One field element of slot `digit` of the window, from the byte offset of
 -- that element in slot 0. Every slot is read and masked, so neither the
 -- branches taken nor the memory touched depend on the digit.
 #[inline(always)]
-scan-fe: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Fe
+scan-fe: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Fe
 scan-fe table off digit = fe-from-halves (scan-word table off digit) (scan-word table (wrapping-add-i64 off 16) digit)
 
 -- | Sixteen bytes of slot `digit`: the same bytes of all sixteen slots, each masked.
 #[inline(always)]
-scan-word: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-word: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
 scan-word table off digit =
-  pick table off digit 0
-    | pick table off digit 1
-    | pick table off digit 2
-    | pick table off digit 3
-    | pick table off digit 4
-    | pick table off digit 5
-    | pick table off digit 6
-    | pick table off digit 7
-    | pick table off digit 8
-    | pick table off digit 9
-    | pick table off digit 10
-    | pick table off digit 11
-    | pick table off digit 12
-    | pick table off digit 13
-    | pick table off digit 14
-    | pick table off digit 15
+  simd-u16x8-add
+    (simd-u16x8-add (scan-four table off digit 0) (scan-four table off digit 4))
+    (simd-u16x8-add (scan-four table off digit 8) (scan-four table off digit 12))
+
+-- | Only one slot can contribute, so lane-wise sums equal bitwise OR.
+#[inline(always)]
+scan-four: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+scan-four table off digit i =
+  simd-u16x8-add
+    (simd-u16x8-add (pick table off digit i) (pick table off digit (wrapping-add-i64 i 1)))
+    (simd-u16x8-add (pick table off digit (wrapping-add-i64 i 2)) (pick table off digit (wrapping-add-i64 i 3)))
 
 -- | Sixteen bytes at an offset within slot i, or zero when i is not the digit.
 #[inline(always)]
-pick: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
-pick table off digit i = table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 96)) & equal-mask i digit
+pick: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+pick table off digit i =
+  simd-u16x8-mul (table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 96))) (equal-lanes i digit)
 
 -- | Sixteen bytes of the table (zero outside it, which the scan never reaches).
 #[inline(always)]
-table-word: (98304 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
-table-word table off = if 0 <= off && off <= 98288 then bytes-load-u128-at table off else 0
+table-word: (79872 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
+table-word table off = if 0 <= off && off <= 79856 then bytes-load-u128-at table off else 0
 
--- | All ones when two indices are equal, else zero.
+-- | One in each 16-bit lane when the indices match, otherwise zero.
 #[inline(always)]
-equal-mask: I64 -> I64 -> U128
-equal-mask a b =
-  with (sub = WrappingSubU128) in
-  (0: U128) - (if a == b then 1 else 0)
+equal-lanes: I64 -> I64 -> U128
+equal-lanes a b =
+  simd-u16x8-sub 0 (simd-u8x16-cmpeq (simd-u8x16-splat (wrapping-i64-to-u8 a)) (simd-u8x16-splat (wrapping-i64-to-u8 b)))
 
 -- | Encode a point as y with the sign of x in the top bit.
 encode: Point -> Bytes
@@ -398,7 +409,7 @@ encode p = case p of
 
 -- | Decode a point: recover x from y with x^2 = (y^2 - 1) / (d y^2 + 1), choosing the encoded sign.
 -- Non-canonical y encodings of valid points are accepted; non-points are rejected.
-decode: Bytes -> Option Point
+decode: Bytes -> Option (Fe, Fe)
 decode input =
   let
     y = fe-from-bytes input 0
@@ -418,7 +429,7 @@ decode input =
       want = u8-to-u64 (byte-at input 31) >> (7: U32)
       signed = fe-select (fe-is-negative found ^ want) found (negate found)
     in
-    Some (Point signed y (fe-one ()) (signed * y))
+    Some (signed, y)
 
 -- | A scalar modulo L as four little-endian 64-bit limbs.
 data Scalar

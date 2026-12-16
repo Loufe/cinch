@@ -4,9 +4,9 @@
 -- over Data.Wide and Data.Machine, so no arithmetic branches on secret data and
 -- field and scalar operations return unboxed pairs without heap allocation. Points
 -- use projective coordinates and the complete addition and doubling formulas for
--- a = -3 (Renes, Costello and Batina), which have no exceptional cases; scalar
--- multiplication is a fixed 4-bit window whose table entry is chosen by scanning
--- every entry. Public keys are SEC 1 points (uncompressed, or compressed on
+-- a = -3 (Renes, Costello and Batina). The precomputed base multiplication
+-- uses mixed addition where the digit bounds rule out exceptional cases.
+-- Both window methods scan every entry. Public keys are SEC 1 points (uncompressed, or compressed on
 -- input), checked to lie on the curve; private keys are scalars in [1, n - 1].
 -- ECDH yields the shared point's x-coordinate. Crypto.Ecdsa signs and verifies
 -- over this module.
@@ -92,7 +92,7 @@ p256-base-mult-for k s = case k of
   P256PrivateKey _ _ table -> case s of
     P256Scalar v ->
       if 88064 <= bytes-len-i64 table then case v * (sc-raw-one ()) of
-        Sc k0 k1 k2 k3 -> P256Point (base-windows (join64 k0 k1) (join64 k2 k3) table 0 0 (identity ()))
+        Sc k0 k1 k2 k3 -> P256Point (base-product table k0 k1 k2 k3)
       else P256Point (base-mult (sc-to-bytes v))
 
 -- | The public key d * G.
@@ -376,11 +376,12 @@ fe-sub a b = case a of
   Fe alo-l alo-h ahi-l ahi-h -> case b of
     Fe blo-l blo-h bhi-l bhi-h ->
       with (sub = WrappingSubU64) in
-      let d0 = sbb64 (alo-l) (blo-l) 0
-          d1 = sbb64 (alo-h) (blo-h) (borrow64 d0)
-          d2 = sbb64 (ahi-l) (bhi-l) (borrow64 d1)
-          d3 = sbb64 (ahi-h) (bhi-h) (borrow64 d2)
-          mask = (0: U64) - low64 (borrow64 d3)
+      -- a + ~b + 1 gives the difference and the complement of the borrow.
+      let d0 = adc64 alo-l (blo-l ^ p0) 1
+          d1 = adc64 alo-h (blo-h ^ p0) (carry64 d0)
+          d2 = adc64 ahi-l (bhi-l ^ p0) (carry64 d1)
+          d3 = adc64 ahi-h (bhi-h ^ p0) (carry64 d2)
+          mask = low64 (carry64 d3) - 1
           s0 = adc64 (low64 d0) (mask & p0) 0
           s1 = adc64 (low64 d1) (mask & p1) (carry64 s0)
           s2 = adc64 (low64 d2) 0 (carry64 s1)
@@ -390,13 +391,13 @@ fe-sub a b = case a of
 -- | Subtract p once when the five-limb value is at least p, returning a reduced field element.
 finish-p: U64 -> U64 -> U64 -> U64 -> U64 -> Fe
 finish-p t0 t1 t2 t3 t4 =
-  with (sub = WrappingSubU128) in
-  let d0 = sbb64 t0 p0 0
-      d1 = sbb64 t1 p1 (borrow64 d0)
-      d2 = sbb64 t2 p2 (borrow64 d1)
-      d3 = sbb64 t3 p3 (borrow64 d2)
-      d4 = sbb64 t4 0 (borrow64 d3)
-      mask = (0: U128) - borrow64 d4
+  -- Adding 2^256 - p lets the backend use a single carry chain. For
+  -- t < 2p, its carry and t4 cannot both be set.
+  let d0 = adc64 t0 1 0
+      d1 = adc64 t1 18446744069414584320 (carry64 d0)
+      d2 = adc64 t2 18446744073709551615 (carry64 d1)
+      d3 = adc64 t3 4294967294 (carry64 d2)
+      mask = simd-u64x2-splat (wrapping-sub-u64 (t4 | low64 (carry64 d3)) 1)
       tlo = join64 t0 t1
       thi = join64 t2 t3
       dlo = join64 (low64 d0) (low64 d1)
@@ -652,6 +653,7 @@ generator: Unit -> Point
 generator _ = Point (fe-gx ()) (fe-gy ()) (fe-one ())
 
 -- | Complete addition for a = -3 (Renes, Costello and Batina, Algorithm 4).
+#[inline(never)]
 point-add: Point -> Point -> Point
 point-add p q = case p of
   Point x1 y1 z1 -> case q of
@@ -786,24 +788,22 @@ windows k table i acc =
 base-table-bytes: Nat
 base-table-bytes = 88064
 
--- | Fill windows w .. 42 of the base-point table. Slot i - 1 of window w holds
--- the affine coordinates of i * 64^w G for i from 1 to 32. The digits are
--- signed, so 32 slots cover the 64 values of a six-bit window: a digit above
--- 32 is the negation of a table entry, with one carried into the next window.
+-- | Fill windows w .. 42. Slot i of window w holds (2i + 1) * 64^w G.
 fill-base-table: Bytes -> Nat -> Point -> Unit
 fill-base-table table w p =
   if w >= 43 then ()
   else do
-    fill-window table (w * 2048) p 1 p
-    fill-base-table table (w + 1) (point-double (point-double (point-double (point-double (point-double (point-double p))))))
+    let twice = point-double p
+    fill-window table (w * 2048) twice 0 p
+    fill-base-table table (w + 1) (point-double (point-double (point-double (point-double (point-double twice)))))
 
--- | Store iP .. 32P in slots i - 1 .. 31 of the window that starts at a byte offset.
+-- | Store the odd multiples P, 3P, ..., 63P.
 fill-window: Bytes -> Nat -> Point -> Nat -> Point -> Unit
-fill-window table base p i cur =
-  if i == 0 || i > 32 then ()
+fill-window table base twice i cur =
+  if i >= 32 then ()
   else do
-    store-affine-at table (base + (i - 1) * 64) cur
-    fill-window table base p (i + 1) (point-add cur p)
+    store-affine-at table (base + i * 64) cur
+    fill-window table base twice (i + 1) (point-add cur twice)
 
 -- | Store the affine coordinates of a point other than the identity at a byte offset.
 store-affine-at: Bytes -> Nat -> Point -> Unit
@@ -820,62 +820,97 @@ store-affine-at table off pt =
             bytes-store-u128 table (off + 48) (join64 y2 y3)
   else ()
 
--- | k * G from the base-point table: one addition per six-bit digit and no
--- doublings. `lo` and `hi` are the halves of k; window w (0 is the least
--- significant) takes its six bits plus the carry of the window below, and a
--- value above 32 becomes its distance below 64, negated, with a carry out. The
--- top window holds four bits, so it never carries. Offsets are machine integers
--- because this loop and the scan under it run once per signature.
-#[diverges]
-base-windows: (88064 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> I64 -> Point -> Point
-base-windows lo hi table w carry acc =
-  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
-  if w >= 43 then acc
+-- | Make k odd by adding the group order when k is even. For the resulting
+-- 257-bit odd s, write (s - 1) / 2 in radix 64. Transform its low 42 digits
+-- d into 2d - 63, and its last digit into 2d + 1. This represents s exactly:
+-- the adjustments telescope to 64^42 - 63 * (1 + ... + 64^41) = 1.
+-- Every digit is odd and nonzero, including for k = 0 (then s = n).
+base-product: (88064 <= bytes-len-i64 table) => (table: Bytes) -> U64 -> U64 -> U64 -> U64 -> Point
+base-product table k0 k1 k2 k3 =
+  with (sub = WrappingSubU64) in
+  let
+    even = (k0 & 1) - 1
+    s0 = adc64 k0 (even & n0) 0
+    s1 = adc64 k1 (even & n1) (carry64 s0)
+    s2 = adc64 k2 (even & n2) (carry64 s1)
+    s3 = adc64 k3 (even & n3) (carry64 s2)
+    lo = (join64 (low64 s0) (low64 s1) >> 1) | (s2 << 127)
+    hi = (join64 (low64 s2) (low64 s3) >> 1) | (carry64 s3 << 127)
+    first = lookup-window table 0 (wrapping-u64-to-i64 (low64 lo & 63))
+    lower = base-windows lo hi table 1 first
+    top = lookup-window table 86016 (wrapping-add-i64 32 (wrapping-u64-to-i64 (low64 (hi >> 124))))
+  in point-add lower top
+
+-- | At window w, the sum so far has odd coefficient of absolute value
+-- in [1, 64^w - 1]. The next coefficient has magnitude at least 64^w,
+-- and their absolute values sum to at most 64^(w+1) - 1 < n for w < 42.
+-- Thus neither input is infinity and the two points cannot be equal or
+-- inverses. The last window, where this fails, uses complete addition.
+base-windows: (88064 <= bytes-len-i64 table) => U128 -> U128 -> (table: Bytes) -> I64 -> Point -> Point
+base-windows lo hi table w acc =
+  if w >= 42 then acc
   else
     let
-      raw = window-digit lo hi (w * 6) + carry
-      -- One when raw is above 32, without a branch on it.
-      over = wrapping-u64-to-i64 (wrapping-i64-to-u64 (32 - raw) >> (63: U32))
-      magnitude = raw + over * (64 - 2 * raw)
-    in base-windows lo hi table (w + 1) over (point-add acc (lookup-window table (w * 2048) magnitude over))
+      digit = wrapping-u64-to-i64 (low64 (lo >> 6) & 63)
+      next = mixed-add acc (lookup-window table (wrapping-mul-i64 w 2048) digit)
+    in base-windows ((lo >> 6) | (hi << 122)) (hi >> 6) table (wrapping-add-i64 w 1) next
 
--- | The six bits of a 256-bit value that start at a bit position.
-#[inline(always)]
-window-digit: U128 -> U128 -> I64 -> I64
-window-digit lo hi bit =
-  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
-  let
-    bits =
-      if bit + 6 <= 128 then lo >> wrapping-i64-to-u32 bit
-      else if bit >= 128 then hi >> wrapping-i64-to-u32 (bit - 128)
-      else (lo >> wrapping-i64-to-u32 bit) | (hi << wrapping-i64-to-u32 (128 - bit))
-  in wrapping-u64-to-i64 (low64 bits & 63)
+-- | Projective addition with affine second input and unequal x coordinates.
+-- u / v is the slope; a / (v² z) is the x coordinate of the sum.
+#[inline(never)]
+mixed-add: Point -> Point -> Point
+mixed-add acc entry = case acc of
+  Point x y z -> case entry of
+    Point ax ay _ ->
+      let
+        u = ay * z - y
+        v = ax * z - x
+        vv = fe-sq v
+        vvv = v * vv
+        r = vv * x
+        a = fe-sq u * z - vvv - (r + r)
+      in Point (v * a) (u * (r - a) - vvv * y) (vvv * z)
 
--- | The point `magnitude` times the window's base, negated when `negative` is
--- one, and the identity for magnitude zero. Every slot is read and masked, so
--- neither the branches taken nor the memory touched depend on the digit.
-lookup-window: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> Point
-lookup-window table base magnitude negative =
-  case scan-window table base magnitude 1 0 0 0 0 of
-    Point x y z ->
-      point-select (if magnitude == 0 then 1 else 0) (identity ()) (Point x (fe-select negative (fe-zero () - y) y) z)
-
--- | OR together the slots for multiples i .. 32, each masked by whether it is the wanted one.
-#[diverges]
-scan-window: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128 -> U128 -> U128 -> U128 -> Point
-scan-window table base digit i x-lo x-hi y-lo y-hi =
-  with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
-  if i <= 32 then
+-- | For digit d below 32, use slot 31 - d and negate y; otherwise use
+-- slot d - 32. Read every slot in either case. Keep the bounds check and
+-- the straight-line scan together so LLVM can discharge all load checks.
+#[inline(never)]
+lookup-window: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> Point
+lookup-window table base digit =
+  if base < 0 || base > 86016 || bytes-len-i64 table < 88064 then identity ()
+  else
     let
-      off = base + (i - 1) * 64
-      mask = equal-mask i digit
-    in
-    scan-window table base digit (i + 1)
-      (x-lo | (table-word table off & mask))
-      (x-hi | (table-word table (off + 16) & mask))
-      (y-lo | (table-word table (off + 32) & mask))
-      (y-hi | (table-word table (off + 48) & mask))
-  else Point (fe-of x-lo x-hi) (fe-of y-lo y-hi) (fe-one ())
+      negative = wrapping-shr-i64 (wrapping-sub-i64 digit 32) 63
+      slot = bit-and-i64 (bit-xor-i64 digit negative) 31
+      x = fe-of (scan-word table base slot) (scan-word table (wrapping-add-i64 base 16) slot)
+      y = fe-of (scan-word table (wrapping-add-i64 base 32) slot) (scan-word table (wrapping-add-i64 base 48) slot)
+    in Point x (fe-select negative (fe-zero () - y) y) (fe-one ())
+
+-- | Sixteen bytes of a selected slot, combined in two halves.
+#[inline(always)]
+scan-word: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-word table off slot =
+  simd-u16x8-add (scan-half table off slot) (scan-half table (wrapping-add-i64 off 1024) (wrapping-sub-i64 slot 16))
+
+#[inline(always)]
+scan-half: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> U128
+scan-half table off slot =
+  simd-u16x8-add
+    (simd-u16x8-add (scan-four table off slot 0) (scan-four table off slot 4))
+    (simd-u16x8-add (scan-four table off slot 8) (scan-four table off slot 12))
+
+-- | Only one slot can contribute, so lane-wise sums equal bitwise OR.
+#[inline(always)]
+scan-four: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+scan-four table off slot i =
+  simd-u16x8-add
+    (simd-u16x8-add (pick table off slot i) (pick table off slot (wrapping-add-i64 i 1)))
+    (simd-u16x8-add (pick table off slot (wrapping-add-i64 i 2)) (pick table off slot (wrapping-add-i64 i 3)))
+
+#[inline(always)]
+pick: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> I64 -> I64 -> U128
+pick table off slot i =
+  simd-u16x8-mul (table-word table (wrapping-add-i64 off (wrapping-mul-i64 i 64))) (equal-lanes i slot)
 
 -- | Sixteen bytes of the base-point table at a byte offset (zero outside it,
 -- which the scan never reaches). The table's size is a precondition of the
@@ -886,12 +921,12 @@ table-word: (88064 <= bytes-len-i64 table) => (table: Bytes) -> I64 -> U128
 table-word table off =
   if 0 <= off && off <= 88048 then bytes-load-u128-at table off else 0
 
--- | All ones when two indices are equal, else zero.
+-- | One in each 16-bit lane when the indices match, otherwise zero. Scan
+-- indices lie in [-16,31], so the broadcast byte comparison is exact.
 #[inline(always)]
-equal-mask: I64 -> I64 -> U128
-equal-mask a b =
-  with (sub = WrappingSubU128) in
-  (0: U128) - (if a == b then 1 else 0)
+equal-lanes: I64 -> I64 -> U128
+equal-lanes a b =
+  simd-u16x8-sub 0 (simd-u8x16-cmpeq (simd-u8x16-splat (wrapping-i64-to-u8 a)) (simd-u8x16-splat (wrapping-i64-to-u8 b)))
 
 -- | The table entry at an index, scanning every slot in constant time.
 lookup-point: Bytes -> Nat -> Nat -> Point -> Point

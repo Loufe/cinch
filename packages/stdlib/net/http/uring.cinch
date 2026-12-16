@@ -27,8 +27,8 @@
 -- With a `UringTls` the worker terminates TLS 1.3 itself. The handshake is
 -- `Net.Tls.Fast`'s server state machine fed from the receive buffers; once it
 -- completes, records are opened in place in the buffer the kernel filled and
--- each batch of responses is sealed in place in the transmit buffer as one
--- record of at most 16,384 bytes.
+-- a send batches records of at most 16,384 plaintext bytes each. A partial
+-- send resubmits the sealed suffix without advancing the TLS sequence again.
 --
 -- Nothing on the request path allocates. Connection state lives in one slab
 -- mapped when the worker is made; only a handshake in progress is a heap value.
@@ -77,9 +77,15 @@ uring-max-connections = 8192
 uring-max-routes: U32
 uring-max-routes = 64
 
+-- Eight full TLS records (16384 + 22 each) plus headroom for close_notify.
 #[no-alloc]
 tx-cap: U32
-tx-cap = 65536
+tx-cap = 131296
+
+-- Inner type, tag and a possible final close_notify record (2 + 22).
+#[no-alloc]
+record-tail: U32
+record-tail = 41
 
 -- Ciphertext kept across receives: one whole record plus one receive buffer.
 #[no-alloc]
@@ -137,9 +143,9 @@ cqe-batch = 1024
 --              +100 cipher carry-len, +104 body address, +112 body bytes left, +116 handshake begun,
 --              +120 `TlsFastConn` (tx base, rx base, suite word, slab size),
 --              +144 close_notify sent
---   2318336  per-connection buffers, 8192 x 131072:
---              +0 transmit (65536), +65536 request carry (16384), +81920 ciphertext carry (49152)
---   1076060160  per-connection record keys, 8192 x 8192: +0 transmit key, +4096 receive key.
+--   2318336  per-connection buffers, 8192 x 200704 (49 pages):
+--              +0 transmit (131296), +135168 request carry (16384), +151552 ciphertext carry (49152)
+--   1646485504  per-connection record keys, 8192 x 8192: +0 transmit key, +4096 receive key.
 --              A connection's keys live here, where a key of its own would map and unmap a
 --              page: four system calls and two page faults for every connection accepted.
 #[no-alloc]
@@ -180,11 +186,11 @@ off-bufs = 2318336
 
 #[no-alloc]
 off-keys: I64
-off-keys = 1076060160
+off-keys = wrapping-add-i64 off-bufs (wrapping-mul-i64 (u32-to-i64 uring-max-connections) 200704)
 
 #[no-alloc]
 slab-bytes: U64
-slab-bytes = 1143169024
+slab-bytes = wrapping-i64-to-u64 (wrapping-add-i64 off-keys (wrapping-shl-i64 (u32-to-i64 uring-max-connections) 13))
 
 #[no-alloc]
 st-free: U32
@@ -261,7 +267,7 @@ conn-slot slab fd = at slab (wrapping-add-i64 off-conns (wrapping-shl-i64 (u32-t
 #[inline(always)]
 #[no-alloc]
 conn-tx: I64 -> U32 -> I64
-conn-tx slab fd = at slab (wrapping-add-i64 off-bufs (wrapping-shl-i64 (u32-to-i64 fd) 17))
+conn-tx slab fd = at slab (wrapping-add-i64 off-bufs (wrapping-mul-i64 (u32-to-i64 fd) 200704))
 
 #[inline(always)]
 #[no-alloc]
@@ -271,12 +277,12 @@ conn-keys slab fd = at slab (wrapping-add-i64 off-keys (wrapping-shl-i64 (u32-to
 #[inline(always)]
 #[no-alloc]
 conn-carry: I64 -> U32 -> I64
-conn-carry slab fd = at (conn-tx slab fd) 65536
+conn-carry slab fd = at (conn-tx slab fd) 135168
 
 #[inline(always)]
 #[no-alloc]
 conn-cipher: I64 -> U32 -> I64
-conn-cipher slab fd = at (conn-tx slab fd) 81920
+conn-cipher slab fd = at (conn-tx slab fd) 151552
 
 #[inline(always)]
 #[no-alloc]
@@ -493,6 +499,21 @@ store-tls-conn slot c = do
   raw-store-u32 (at slot 136) (bit-or-u32 (u8-to-u32 c.conn-suite) (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 c.conn-hw-aes) 8) (wrapping-shl-u32 (u8-to-u32 c.conn-hw-clmul) 16)))
   raw-store-u32 (at slot 140) c.conn-slab-size
 
+-- A complete record can read directly from an immutable asset. For a mixed
+-- record (headers, partial body or several responses) src is the in-place
+-- plaintext. Only successful ciphertext may advance the send boundary.
+#[no-alloc]
+seal-record: UringWorker -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] Unit
+seal-record w fd slot rec src plain = do
+  conn <- load-tls-conn slot
+  total <- tls-fast-conn-seal-from conn (at (conn-tx w.uw-slab fd) (u32-to-i64 rec)) src plain 23
+  raw-store-u32 (at slot 96) no-record
+  raw-store-u32 (at slot 68) (wrapping-add-u32 rec total)
+  if eq-u32 total 0 then do
+      raw-store-u32 (at slot 112) 0
+      raw-store-u32 (at slot 64) st-closing
+    else ()
+
 -- Seal the open record, if any.
 #[no-alloc]
 close-record: UringWorker -> U32 -> I64 -> [MVar] Unit
@@ -502,12 +523,10 @@ close-record w fd slot = do
     else do
       end <- raw-load-u32 (at slot 68)
       let plain = wrapping-sub-u32 (wrapping-sub-u32 end rec) 5
-      raw-store-u32 (at slot 96) no-record
-      if eq-u32 plain 0 then raw-store-u32 (at slot 68) rec
-        else do
-          conn <- load-tls-conn slot
-          total <- tls-fast-conn-seal-in-place conn (at (conn-tx w.uw-slab fd) (u32-to-i64 rec)) plain 23
-          raw-store-u32 (at slot 68) (wrapping-add-u32 rec total)
+      if eq-u32 plain 0 then do
+          raw-store-u32 (at slot 96) no-record
+          raw-store-u32 (at slot 68) rec
+        else seal-record w fd slot rec (at (conn-tx w.uw-slab fd) (u32-to-i64 (wrapping-add-u32 rec 5))) plain
 
 -- Make room for `need` more response bytes. On a TLS connection that means an
 -- open record with that much room left. False when the buffer is too full.
@@ -524,8 +543,9 @@ tx-prepare w fd slot need = do
       if ne-u32 rec no-record && gt-u32 (wrapping-add-u32 (wrapping-sub-u32 (wrapping-sub-u32 end0 rec) 5) need) record-max then close-record w fd slot else ()
       rec1 <- raw-load-u32 (at slot 96)
       end <- raw-load-u32 (at slot 68)
-      if ne-u32 rec1 no-record then ge-u32 (wrapping-sub-u32 tx-cap end) (wrapping-add-u32 need 32)
-        else if lt-u32 (wrapping-sub-u32 tx-cap end) (wrapping-add-u32 need 64) then False
+      let required = wrapping-add-u32 need record-tail
+      if ne-u32 rec1 no-record then ge-u32 (wrapping-sub-u32 tx-cap end) required
+        else if lt-u32 (wrapping-sub-u32 tx-cap end) (wrapping-add-u32 required 5) then False
         else do
           raw-store-u32 (at slot 96) end
           raw-store-u32 (at slot 68) (wrapping-add-u32 end 5)
@@ -548,16 +568,18 @@ pump w fd slot = do
           src <- raw-load-i64 (at slot 104)
           let
             sealed = eq-u32 tls tls-established
-            room-tx = wrapping-sub-u32 (wrapping-sub-u32 tx-cap end) (if sealed then 32 else 0)
+            room-tx = wrapping-sub-u32 (wrapping-sub-u32 tx-cap end) (if sealed then record-tail else 0)
             room-rec = if sealed then wrapping-sub-u32 record-max (wrapping-sub-u32 (wrapping-sub-u32 end rec) 5) else room-tx
             room = if lt-u32 room-rec room-tx then room-rec else room-tx
             n = if lt-u32 left room then left else room
-          h1-write-bytes-dma (conn-tx w.uw-slab fd) end tx-cap src n
-          raw-store-u32 (at slot 68) (wrapping-add-u32 end n)
           raw-store-i64 (at slot 104) (wrapping-add-i64 src (u32-to-i64 n))
           raw-store-u32 (at slot 112) (wrapping-sub-u32 left n)
-          if sealed && eq-u32 n room-rec then close-record w fd slot else ()
-          if eq-u32 n 0 then () else pump w fd slot
+          if sealed && eq-u32 n record-max then seal-record w fd slot rec src n
+            else do
+              next <- h1-write-bytes-dma (conn-tx w.uw-slab fd) end tx-cap src n
+              raw-store-u32 (at slot 68) next
+              if sealed && eq-u32 n room-rec then close-record w fd slot else ()
+          if eq-u32 left n then () else pump w fd slot
 
 -- Append the response to one routed request and start its body.
 #[no-alloc]
@@ -641,7 +663,7 @@ close-notify w fd slot = do
   tls <- raw-load-u32 (at slot 92)
   said <- raw-load-u32 (at slot 144)
   end <- raw-load-u32 (at slot 68)
-  if ne-u32 tls tls-established || ne-u32 said 0 || lt-u32 (wrapping-sub-u32 tx-cap end) 32 then ()
+  if ne-u32 tls tls-established || ne-u32 said 0 || lt-u32 (wrapping-sub-u32 tx-cap end) 24 then ()
     else do
       let rec = at (conn-tx w.uw-slab fd) (u32-to-i64 end)
       raw-store-u8 (at rec 5) 1
@@ -834,7 +856,9 @@ on-handshake w tls fd slot buf len = case tls of
       started <- case (eq-u32 begun 0, held) of
         (False, Some hs) -> Ok hs
         (False, None) -> Err TlsBadRecordMac
-        (True, _) -> tls-fast-server-new config (random-bytes 64)
+        (True, _) -> do
+          now <- raw-load-u64 w.uw-slab
+          tls-fast-server-new (tls-config-with-now (wrapping-u64-to-i64 now) config) (random-bytes 64)
       case started of
         Err _ -> raw-store-u32 (at slot 64) st-closing
         Ok hs -> case tls-fast-server-feed hs incoming of
@@ -938,7 +962,7 @@ on-send w fd gen c = do
   if ne-u32 (bit-and-u32 cur 16777215) gen || eq-u32 state st-free then ()
     else do
       raw-store-u32 (at slot 76) 0
-      if lt-i32 c.cqe-res 0 then close-conn w fd slot True
+      if le-i32 c.cqe-res 0 then close-conn w fd slot True
         else do
           end <- raw-load-u32 (at slot 68)
           before <- raw-load-u32 (at slot 72)

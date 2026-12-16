@@ -21,7 +21,7 @@ use pingora::listeners::tls::TlsSettings;
 use pingora::prelude::*;
 use pingora::protocols::tls::ALPN;
 use pingora::server::configuration::ServerConf;
-use pingora::tls::ssl::SslVersion;
+use pingora::tls::ssl::{SslOptions, SslSessionCacheMode, SslVersion};
 use std::collections::HashMap;
 use std::ops::DerefMut;
 use std::time::UNIX_EPOCH;
@@ -194,6 +194,9 @@ fn main() {
 
     let documents = DocumentSet::load(&www);
     eprintln!("workers: {}", std::env::var("EDGE_WORKERS").unwrap_or_else(|_| "4".into()));
+    let no_resumption = std::env::var("EDGE_NO_RESUMPTION")
+        .map(|value| value == "1")
+        .unwrap_or(false);
     for (path, document) in &documents.documents {
         eprintln!(
             "loaded {path}: {} bytes, {}",
@@ -243,6 +246,28 @@ fn main() {
     // HTTP/1.1 only: no ALPN protocol is advertised, so a client that offers
     // h2 and http/1.1 falls back to http/1.1.
     tls_settings.set_alpn(ALPN::H1);
+
+    // Session resumption is switchable so one binary serves both handshake
+    // scenarios. EDGE_NO_RESUMPTION=1 turns off both mechanisms OpenSSL offers
+    // on a server: TLS 1.3 tickets (SSL_OP_NO_TICKET) and the session cache
+    // (SSL_SESS_CACHE_OFF). A client then gets a full handshake every time.
+    // Without the variable the acceptor keeps OpenSSL's defaults, which is what
+    // the resume-1k scenario measures.
+    if no_resumption {
+        tls_settings.deref_mut().set_options(SslOptions::NO_TICKET);
+        tls_settings
+            .deref_mut()
+            .set_session_cache_mode(SslSessionCacheMode::OFF);
+        // Belt and braces: a server that issues no ticket has nothing to resume
+        // from, and a zero ticket count states that outright.
+        tls_settings
+            .deref_mut()
+            .set_num_tickets(0)
+            .expect("setting the TLS 1.3 ticket count");
+        eprintln!("session resumption: disabled (no tickets, session cache off)");
+    } else {
+        eprintln!("session resumption: enabled (server defaults)");
+    }
 
     let mut service =
         http_proxy_service(&server.configuration, StaticFiles { documents });

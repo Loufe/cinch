@@ -16,6 +16,7 @@ import data/machine
 import data/nat
 import data/result
 import data/string
+import data/wide
 
 export X25519Error, InvalidX25519KeySize, InvalidX25519PeerSize, LowOrderPeer, x25519-error-message
 export X25519PrivateKey, x25519-private-key, x25519-private-key-with, x25519-private-bytes, x25519-public-key, x25519-shared, x25519, x25519-base, x25519-key-size
@@ -49,7 +50,7 @@ data X25519PrivateKey
 x25519-private-key: Bytes -> Result X25519Error X25519PrivateKey
 x25519-private-key secret =
   if bytes-len secret == 32 then
-    let copy = clone secret in Ok (PrivateKey copy (ladder (clamp copy) ((base-point ()))))
+    Ok (PrivateKey (clone secret) (ladder secret (base-point ())))
   else Err (InvalidX25519KeySize (bytes-len secret))
 
 -- | The same, deriving the public key through a table of multiples of the base
@@ -79,12 +80,12 @@ x25519 scalar point =
   if bytes-len scalar /= 32 then Err (InvalidX25519KeySize (bytes-len scalar))
   else if bytes-len point /= 32 then Err (InvalidX25519PeerSize (bytes-len point))
   else
-    let out = ladder (clamp scalar) (fe-from-bytes point 0) in
+    let out = ladder scalar (fe-from-bytes point 0) in
     if all-zero out then Err LowOrderPeer else Ok out
 
 -- | X25519(scalar, 9): the public key for a private scalar.
 x25519-base: Bytes -> Result X25519Error Bytes
-x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder (clamp scalar) (base-point ())) else Err (InvalidX25519KeySize (bytes-len scalar))
+x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder scalar (base-point ())) else Err (InvalidX25519KeySize (bytes-len scalar))
 
 -- | The base point's u-coordinate, 9.
 base-point: Unit -> Fe
@@ -111,10 +112,6 @@ clamp scalar = do
 byte-at: Bytes -> Nat -> U8
 byte-at input i = if i < bytes-len input then wrapping-i64-to-u8 (nat-to-i64 (bytes-get input i)) else 0
 
--- | Scalar bit t as 0 or 1.
-bit: Bytes -> Nat -> U64
-bit scalar t = (u8-to-u64 (byte-at scalar (nat-div t 8)) >> wrapping-i64-to-u32 (nat-to-i64 (nat-rem t 8))) & 1
-
 -- | Whether every byte is zero, examined in full without early exit.
 all-zero: Bytes -> Bool
 all-zero input = or-words input 0 0 == (0: U64)
@@ -124,11 +121,10 @@ all-zero input = or-words input 0 0 == (0: U64)
 or-words: Bytes -> Nat -> U64 -> U64
 or-words input i acc = if i + 8 <= bytes-len input then or-words input (i + 8) (acc | bytes-read-le64 input (nat-to-i64 i)) else acc
 
--- | The ladder state: x1, x2, z2, x3, z3 and the pending swap bit.
+-- | The ladder state: x2, z2, x3, z3 and the pending swap bit.
 -- A value record, like the field elements in it: a ladder step allocates nothing.
 #[repr(C, value)]
 data Ladder = {
-  ladder-x1: Fe,
   ladder-x2: Fe,
   ladder-z2: Fe,
   ladder-x3: Fe,
@@ -137,20 +133,29 @@ data Ladder = {
 
 }
 
--- | Multiply the point with u-coordinate u by the clamped scalar and encode the affine result.
-ladder: Bytes -> Fe -> Bytes
-ladder scalar u = case steps scalar 254 (Ladder u (fe-one ()) (fe-zero ()) u (fe-one ()) 0) of
-  Ladder x1 x2 z2 x3 z3 swap -> fe-to-bytes (fe-select swap x2 x3 * fe-invert (fe-select swap z2 z3))
+-- | Clamp while loading: clear bits 0..2, set bit 254 and skip bit 255.
+-- Multiply the point with u-coordinate u and encode the affine result.
+ladder: (32 <= bytes-len scalar) => (scalar: Bytes) -> Fe -> Bytes
+ladder scalar u =
+  let
+    lo = bytes-load-u128 scalar 0 & (max-bound-u128 ^ 7)
+    hi = bytes-load-u128 scalar 16 | ((1: U128) << 126)
+    initial = Ladder (fe-one ()) (fe-zero ()) u (fe-one ()) 0
+  in case steps lo hi u 255 initial of
+    -- The final bit of a clamped scalar is zero, so no swap remains.
+    Ladder x2 z2 _ _ _ -> fe-to-bytes (x2 * fe-invert z2)
 
--- | One ladder step per scalar bit from 254 down to 0, with deferred conditional swaps.
-steps: Bytes -> Nat -> Ladder -> Ladder
-steps scalar t state = case state of
-  Ladder x1 x2 z2 x3 z3 swap ->
-    let
-      k = bit scalar t
-      next = swapped-step x1 x2 z2 x3 z3 (swap ^ k) k
-    in
-    if t == 0 then next else steps scalar (t - 1) next
+-- | Walk the scalar from bit 254 to bit 0 with deferred conditional swaps.
+-- Shift it in registers instead of reading a byte buffer with a Nat per bit.
+steps: U128 -> U128 -> Fe -> U64 -> Ladder -> Ladder
+steps lo hi x1 left state =
+  if left == 0 then state
+  else case state of
+    Ladder x2 z2 x3 z3 swap ->
+      let
+        k = wrapping-u128-to-u64 (hi >> 126) & 1
+        next = swapped-step x1 x2 z2 x3 z3 (swap ^ k) k
+      in steps (lo << 1) ((hi << 1) | (lo >> 127)) x1 (wrapping-sub-u64 left 1) next
 
 -- | Apply the pending conditional swap, then one ladder step.
 swapped-step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> U64 -> Ladder
@@ -158,6 +163,7 @@ swapped-step x1 x2 z2 x3 z3 pending k =
   step x1 (fe-select pending x2 x3) (fe-select pending z2 z3) (fe-select pending x3 x2) (fe-select pending z3 z2) k
 
 -- | The differential addition and doubling of RFC 7748, section 5.
+#[inline(always)]
 step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> Ladder
 step x1 x2 z2 x3 z3 k =
   let
@@ -169,8 +175,10 @@ step x1 x2 z2 x3 z3 k =
     da = loose-mul (fe-difference x3 z3) a
     cb = loose-mul (fe-sum x3 z3) b
     nx3 = loose-square (fe-sum da cb)
-    nz3 = x1 * loose-square (fe-difference da cb)
-    nx2 = aa * bb
+    -- Keep both products in the step; loose-mul scales its second operand
+    -- by 19, so putting the fixed peer coordinate there permits hoisting.
+    nz3 = loose-mul (fe-loose (loose-square (fe-difference da cb))) (fe-loose x1)
+    nx2 = loose-mul (fe-loose aa) (fe-loose bb)
     nz2 = loose-mul e (fe-sum aa (loose-scale e 121665))
   in
-  Ladder x1 nx2 nz2 nx3 nz3 k
+  Ladder nx2 nz2 nx3 nz3 k

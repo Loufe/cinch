@@ -6,11 +6,14 @@
 --   server <port> <workers>                                 plain HTTP, built-in routes
 --   server <port> <workers> <docroot>                       plain HTTP, the files below
 --   server <port> <workers> <docroot> <cert.pem> <key.pem>  the same over TLS 1.3
+--   server <port> <workers> <docroot> <cert.pem> <key.pem> no-tickets
+--                                                           TLS 1.3 without session resumption
 --
 -- With a document root it serves `api.json`, `index.html` and `app.js` from
 -- memory, each with the `ETag` and `Last-Modified` nginx would send for the file.
 import crypto/tls
 import data/bool
+import data/bytes
 import data/core
 import data/list
 import data/machine
@@ -21,6 +24,7 @@ import data/string
 import effect/file (fs-stat, file-stat-size, file-stat-mtime-ns)
 import effect/fs (fs-read)
 import effect/process
+import effect/random (random-bytes)
 import engine/timer
 import engine/types
 import net/http/router
@@ -79,23 +83,42 @@ asset w root id name content-type = do
       False
 
 -- The certificate and key of a TLS server, restricted to what the benchmark
--- negotiates: TLS 1.3, AES-128-GCM first, X25519, HTTP/1.1.
-tls-config: String -> String -> [IO] Option TlsConfig
-tls-config cert-path key-path =
+-- negotiates: TLS 1.3, AES-128-GCM first, X25519, HTTP/1.1. Session tickets
+-- are sealed under `ticket-key`, which every worker shares, so a client that
+-- comes back resumes whichever worker it lands on. An empty key issues none.
+tls-config: String -> String -> Bytes -> [IO] Option TlsConfig
+tls-config cert-path key-path ticket-key =
   case (fs-read (path-from-string cert-path), fs-read (path-from-string key-path)) of
     (Ok cert, Ok key) -> case tls-load-x509-key-pair cert key of
       Err _ -> None
       Ok pair -> Some
+        $ tls-config-with-session-tickets ticket-key
+        $ tls-config-with-feature-policy ticket-policy
         $ tls-config-with-alpn ["http/1.1"]
         $ tls-config-with-curves [CurveX25519, CurveP256]
         $ tls-config-with-cipher-suites [TlsAes128GcmSha256, TlsAes256GcmSha384, TlsChacha20Poly1305Sha256]
         $ tls-config-with-certificate pair tls-config-default
     _ -> None
 
-serve: UringWorker -> List String -> [IO, MVar] I32
-serve w args = case (nth 3 args, nth 4 args) of
+ticket-policy: TlsFeaturePolicy
+ticket-policy =
+  let fp = tls-feature-policy-default in
+  TlsFeaturePolicy {
+    fp-require-ems = fp.fp-require-ems,
+    fp-require-reneg-info = fp.fp-require-reneg-info,
+    fp-enforce-downgrade-canary = fp.fp-enforce-downgrade-canary,
+    fp-allow-key-update = fp.fp-allow-key-update,
+    fp-allow-session-tickets = True,
+    fp-require-alpn = fp.fp-require-alpn,
+    fp-min-rsa-bits = fp.fp-min-rsa-bits,
+    fp-reject-ecc256 = fp.fp-reject-ecc256,
+    fp-pqc-only = fp.fp-pqc-only
+  }
+
+serve: UringWorker -> List String -> Bytes -> [IO, MVar] I32
+serve w args ticket-key = case (nth 3 args, nth 4 args) of
   (Some cert, Some key) -> do
-    config <- tls-config cert key
+    config <- tls-config cert key ticket-key
     case config of
       None -> do { say "cannot load the certificate and key"; -1 }
       Some c -> do
@@ -103,8 +126,8 @@ serve w args = case (nth 3 args, nth 4 args) of
         uring-worker-run-tls w tls
   _ -> uring-worker-run w
 
-worker: List String -> U16 -> U32 -> [IO, MVar] Int
-worker args port core =
+worker: List String -> U16 -> U32 -> Bytes -> [IO, MVar] Int
+worker args port core ticket-key =
   case routes () of
     Err e -> do { say e; 2 }
     Ok builder -> case router-freeze builder of
@@ -123,19 +146,19 @@ worker args port core =
               a && b && c
           if not loaded then 6
             else do
-              rc <- serve w args
+              rc <- serve w args ticket-key
               say (string-concat-all ["worker ", string-from-u64 (u32-to-u64 core), " stopped: ", string-from-i64 (i32-to-i64 rc)])
               5
 
 -- Fork one process per remaining worker; the process left at the end is worker 0.
 #[diverges]
-spawn: List String -> U16 -> U32 -> U32 -> [IO, MVar] Int
-spawn args port core count =
-  if ge-u32 core count then worker args port 0
+spawn: List String -> U16 -> U32 -> U32 -> Bytes -> [IO, MVar] Int
+spawn args port core count ticket-key =
+  if ge-u32 core count then worker args port 0 ticket-key
   else do
     pid <- c-fork
-    if eq-i32 pid 0 then worker args port core
-      else spawn args port (wrapping-add-u32 core 1) count
+    if eq-i32 pid 0 then worker args port core ticket-key
+      else spawn args port (wrapping-add-u32 core 1) count ticket-key
 
 main: [IO, MVar] Int
 main = case process-args of
@@ -144,4 +167,9 @@ main = case process-args of
     let
       port = wrapping-i64-to-u16 (arg-or args 0 8080)
       count = wrapping-i64-to-u32 (arg-or args 1 1)
-    spawn args port 1 count
+      -- A sixth argument of `no-tickets` serves every connection a full
+      -- handshake, which is what the full-handshake benchmark row measures.
+      tickets = case nth 5 args of { Some "no-tickets" -> False; _ -> True }
+    -- One ticket key for all workers, drawn before the first fork.
+    ticket-key <- if tickets then random-bytes 32 else bytes-new 0
+    spawn args port 1 count ticket-key

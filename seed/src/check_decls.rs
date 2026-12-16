@@ -47604,8 +47604,14 @@ impl Checker {
                 } else {
                     big_of(&args[0], "`Nat`")?
                 };
-                let b = if args.len() > 1 { big_of(&args[1], "`Nat`")? } else { Big::zero() };
+                let b = if args.len() > 1 && nat != NatOp::WordAt {
+                    big_of(&args[1], "`Nat`")?
+                } else {
+                    Big::zero()
+                };
                 Ok(match nat {
+                    NatOp::WordCount => Value::Word(a.magnitude_word(None)),
+                    NatOp::WordAt => Value::Word(a.magnitude_word(Some(word_of(&args[1], "a word index")?))),
                     NatOp::FromU128 | NatOp::ToU128 => unreachable!("refused at `eval_prim`'s entry (`touches_wide`)"),
                     NatOp::Add => big_value(a.add(&b), true),
                     NatOp::Mul => big_value(a.mul(&b), true),
@@ -47648,8 +47654,14 @@ impl Checker {
                 } else {
                     big_of(&args[0], "`Int`")?
                 };
-                let b = if args.len() > 1 { big_of(&args[1], "`Int`")? } else { Big::zero() };
+                let b = if args.len() > 1 && int != IntOp::WordAt {
+                    big_of(&args[1], "`Int`")?
+                } else {
+                    Big::zero()
+                };
                 Ok(match int {
+                    IntOp::WordCount => Value::Word(a.magnitude_word(None)),
+                    IntOp::WordAt => Value::Word(a.magnitude_word(Some(word_of(&args[1], "a word index")?))),
                     IntOp::FromI128 | IntOp::ToI128 => unreachable!("refused at `eval_prim`'s entry (`touches_wide`)"),
                     IntOp::Add => big_value(a.add(&b), false),
                     IntOp::Sub => big_value(a.sub(&b), false),
@@ -48305,51 +48317,6 @@ impl Checker {
                         })
                     }
                 })
-            }
-            PrimOp::Text(crate::core::TextOp::NatToDecimal | crate::core::TextOp::IntToDecimal) => {
-                let Value::Big { digits, .. } = &args[0] else {
-                    return Err(Error::plain(format!(
-                        "expected an integer at compile time, found {}",
-                        value_kind_name(&args[0])
-                    )));
-                };
-                // The staging value already stores canonical decimal digits.
-                Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
-                    digits.as_bytes().to_vec(),
-                ))))
-            }
-            PrimOp::Utf8(uop) => {
-                use crate::core::Utf8Op;
-                match uop {
-                    Utf8Op::Validate => {
-                        let Value::Bytes(b) = &args[0] else {
-                            return Err(Error::plain(format!(
-                                "expected a `Bytes` buffer at compile time, found {}",
-                                value_kind_name(&args[0])
-                            )));
-                        };
-                        Ok(Value::Bool(std::str::from_utf8(&b.borrow()).is_ok()))
-                    }
-                    Utf8Op::CountChars => {
-                        let Value::Bytes(b) = &args[0] else {
-                            return Err(Error::plain(format!(
-                                "expected a `Bytes` buffer at compile time, found {}",
-                                value_kind_name(&args[0])
-                            )));
-                        };
-                        let buf = b.borrow();
-                        let s = std::str::from_utf8(&buf).map_err(|_| {
-                            Error::plain(
-                                "`utf8CountChars` on invalid UTF-8 faults at compile time (the runtime fault path is exit 71)",
-                            )
-                        })?;
-                        Ok(big_value(Big::from_i64(s.chars().count() as i64), true))
-                    }
-                    _ => Err(Error::plain(format!(
-                        "primitive `{}` is not available at compile time in this slice",
-                        op.symbol()
-                    ))),
-                }
             }
             PrimOp::BitScan { .. } => Err(Error::plain(
                 "bit-scan primitives are not available at compile time in this slice",

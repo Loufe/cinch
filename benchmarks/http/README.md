@@ -76,13 +76,20 @@ Fixed for every server.
   | `keepalive-1k` | `/api.json` | 512 | keep-alive | wrk, as fast as it will go |
   | `keepalive-10k` | `/index.html` | 512 | keep-alive | wrk, as fast as it will go |
   | `keepalive-100k` | `/app.js` | 512 | keep-alive | wrk, as fast as it will go |
-  | `handshake-1k` | `/api.json` | 64 | `Connection: close` per request | wrk, as fast as it will go |
+  | `handshake-1k` | `/api.json` | 64 | close after each request, tickets off | wrk, full TLS 1.3 |
+  | `resume-1k` | `/api.json` | 64 | close after each request, tickets on | wrk, resumed TLS 1.3 with fresh X25519 |
   | `rate-1k` | `/api.json` | 512 | keep-alive | wrk2 at a fixed total rate |
 
-  `handshake-1k` closes the connection after every response, so each request
-  costs a fresh TCP connection and a full TLS 1.3 handshake.
+  Both connection tests use a fresh TCP connection per response. The runner
+  asks OpenSSL to offer only X25519 for these tests, avoiding an unused
+  hybrid key share. It checks each completed wrk handshake with
+  `reference/wrk-handshakes.c`: TLS 1.3, AES-128-GCM, X25519, and either
+  zero resumptions or at least 98% resumed after the first connections.
+  A separate OpenSSL session probe checks ticket behavior independently.
+  wrk divides connections evenly between threads and discards the remainder:
+  the default twelve threads use 60 of 64 or 504 of 512 requested connections.
 
-  The first four are closed loop: the generator has as many requests in flight
+  The first five are closed loop: the generator has as many requests in flight
   as its connection count allows and the server answers as fast as it can, so
   each server is measured at its own maximum throughput. `rate-1k` is open
   loop: it is opt in, runs only when named, and is described under
@@ -152,7 +159,7 @@ enables `features = ["openssl", ...]`. This build selects it explicitly.
 ```sh
 ssh nixos.local 'cd ~/cinch-http/edge/src && bash run-edge.sh \
   --servers nginx,h2o,pingora,cinch \
-  --scenarios keepalive-1k,keepalive-10k,keepalive-100k,handshake-1k \
+  --scenarios keepalive-1k,keepalive-10k,keepalive-100k,handshake-1k,resume-1k \
   --rounds 3 --duration 10 \
   --out ~/cinch-http/edge/results/edge.json'
 ```
@@ -278,9 +285,7 @@ means the generator ran out of CPU badly enough to drop connections.
   `ssl_ciphers` directive only covers TLS 1.2 and below, so the TLS 1.3 suite is
   set through the OpenSSL context with `ssl_conf_command`.
 
-Not tuned: no `ssl_session_tickets off` and no `ssl_session_cache` change, so
-nginx keeps its defaults (session tickets on, `shared:SSL:10m`). This matters
-for `handshake-1k` and is discussed under "Deviations". No `reuseport`; nginx's
+Only `handshake-1k` turns off both the session cache and tickets. No `reuseport`; nginx's
 own accept distribution across workers is left alone. No `gzip`, because the
 contract asks for identity bodies.
 
@@ -293,9 +298,8 @@ contract asks for identity bodies.
 [TLS_AES_128_GCM_SHA256]`, `key-exchange-tls1.3: [x25519]`.
 
 H2O's `file.dir` handler keeps its own file cache, which is what the contract
-asks for; there is no further tuning. H2O's defaults are left in place for
-session resumption (`ssl-session-resumption: mode: all`, so tickets and its
-internal session cache) and for everything else.
+asks for. H2O uses `ssl-session-resumption: mode: off` for `handshake-1k`
+and its default ticket and cache policy otherwise.
 
 One deliberate override: `file.mime.settypes` pins `.js` to
 `application/javascript`. H2O's built-in table maps `.js` to `text/javascript`
@@ -395,38 +399,25 @@ the edge of what is deliverable.
 
 ### Measured at 100000 requests/sec
 
-`results/edge-rate-2026-12-16.json` is the output of:
+`results/edge-rate-2026-12-16.json` records one 40-second run per server.
+With 96 wrk2 threads, the requested 512 connections give 480 active connections.
 
 ```sh
-bash run-edge.sh --servers nginx,h2o,pingora,cinch \
-  --scenarios rate-1k --rounds 3 --duration 10 \
-  --out ~/cinch-http/edge/results/edge-rate.json
+bash run-edge.sh --servers cinch,h2o,nginx,pingora \
+  --scenarios rate-1k --rounds 1 --duration 40 \
+  --out ~/cinch-http/edge/results/edge-rate-2026-12-16.json
 ```
 
-Three rounds of ten seconds each, on an otherwise idle host, with the default
-layout and 96 wrk2 threads. Per-server medians across the three rounds:
+| Server | achieved req/s | p50 ms | p99 ms | p99.9 ms | max ms | server cores |
+| --- | --- | --- | --- | --- | --- | --- |
+| cinch | 99,770 | 0.701 | 1.30 | 1.99 | 12.34 | 0.868 |
+| h2o | 99,606 | 0.747 | 1.43 | 2.35 | 12.67 | 1.689 |
+| nginx | 99,642 | 0.809 | 2.27 | 8.99 | 22.22 | 2.267 |
+| pingora | 99,709 | 0.789 | 2.07 | 6.02 | 16.70 | 2.365 |
 
-| Server | achieved req/s | p50 ms | p99 ms | p99.9 ms | max ms | server cores | sustained |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| nginx | 99,257 | 0.842 | 3.72 | 11.85 | 34.62 | 2.184 | yes |
-| h2o | 99,189 | 0.753 | 1.52 | 8.34 | 31.76 | 1.700 | yes |
-| pingora | 99,432 | 0.790 | 2.78 | 14.23 | 37.22 | 2.319 | yes |
-| cinch | 99,391 | 0.727 | 93.89 | 264.45 | 334.34 | 0.895 | yes |
-
-Every run achieved at least 98 percent of the target, so the flag is true for
-all four and the latencies are comparable. All 12 runs verified status 200 with
-the body length matching the file, no socket errors and no non-2xx responses.
-The generator used 1.7 to 2.3 of its 12 hardware threads, so it was not the limit
-for any row.
-
-Two things are worth reading out of that table. At an identical offered load the
-three reference servers have p50 within 0.1 ms of each other and p99 between
-1.52 and 3.72 ms, while the Cinch server holds the same rate on 0.895 cores
-against nginx's 2.184, which is the efficiency difference the closed-loop
-scenarios could not show. The Cinch server's tail is the outlier: p99 of 93.89 ms
-against 1.52 ms for H2O at the same rate, with a max of 334 ms. That is a
-different shape of behaviour under load, not a small difference in a good number,
-and it is exactly what a fixed-rate comparison exists to expose.
+All four sustained the target within 0.4%, with no socket errors or non-2xx
+responses. At that load Cinch used about half as much server CPU as H2O.
+The latency percentiles describe this run, not variation between runs.
 
 ## Deviations from the contract, and why
 
@@ -438,17 +429,14 @@ and it is exactly what a fixed-rate comparison exists to expose.
    ALPN list is hard-coded) or adding a non-standard nginx build; a plain
    `curl -k` against H2O therefore gets HTTP/2, and against nginx it gets
    HTTP/1.1. Since `wrk` never offers ALPN, the numbers are unaffected.
-2. **Session resumption is left at each server's default**, as the contract
-   allows ("no session tickets/resumption tuning beyond defaults"). The defaults
-   differ: nginx has tickets on and a shared cache, H2O has `mode: all` (tickets
-   plus its internal cache), and Pingora's `mozilla_intermediate_v5` preset also
-   enables tickets. `wrk` creates one `SSL` object per connection and never
-   resumes a session, so `handshake-1k` measures full handshakes on all three.
-   For the record: forcing `ssl_session_tickets off` on nginx moved its
-   `handshake-1k` number from about 17.0k to about 12.8k req/s on this box, which
-   is the size of the effect the defaults are worth here.
-3. **`handshake-1k` uses 64 connections**, per the contract, so it measures
-   handshake cost per connection rather than saturating the accept path.
+2. **Session resumption is explicit.** For full handshakes the runner also
+   sets `EDGE_NO_RESUMPTION=1` for Pingora and passes `no-tickets` to Cinch.
+   Otherwise Cinch shares a random ticket key between workers for the life
+   of one server. It never accepts early data. Run `python3 test-tickets.py
+   SERVER WWW CERT KEY` on the Linux host to check renewal, context binding,
+   rotation, and the disabled case against an independent TLS client.
+3. **Both connection tests request 64 connections** to measure handshake
+   cost rather than saturate the accept path.
 4. **The request is 690 bytes**, not the "around 700" the contract estimates. The
    exact size is recorded in the JSON and printed by `browser.lua`'s `summary`.
 5. **`pingora` is built from crates.io `pingora 0.9.1`** with the `openssl`
@@ -459,42 +447,25 @@ and it is exactly what a fixed-rate comparison exists to expose.
    through `setsid taskset -c <server cpus>` like the others so the CPU pinning is
    identical.
 
-## Smoke results
+## Throughput results
 
-`smoke.json` is the output of:
+`results/edge-tls13-2026-12-16.json` records three interleaved rounds of ten
+seconds per server and workload. The table shows median requests per second.
+Each response body was checked before timing. The 60 timed samples had no
+socket errors or non-2xx responses.
 
-```sh
-bash run-edge.sh --servers nginx,h2o,pingora,cinch \
-  --scenarios keepalive-1k --rounds 1 --duration 4
-```
-
-One round of four seconds under the default layout, so these are smoke numbers,
-not measurements. Someone else's load tests also run on this host from time to
-time; the recorded 1-minute load average per run is in the JSON for exactly that
-reason.
-
-| Server | req/s | p99 ms | server cores | client cores | req/s per server core |
+| Server | 1 KB | 10 KB | 100 KB | Full + 1 KB | Resumed + 1 KB |
 | --- | --- | --- | --- | --- | --- |
-| nginx | 143,828 | 8.07 | 3.183 | 1.897 | 45,193 |
-| h2o | 212,293 | 4.19 | 2.856 | 3.469 | 74,332 |
-| pingora | 133,831 | 7.79 | 3.201 | 2.335 | 41,812 |
-| cinch | 313,090 | 104.75 | 2.371 | 5.193 | 132,044 |
+| cinch | 313,689 | 212,017 | 59,937 | 15,941 | 16,717 |
+| h2o | 229,662 | 176,090 | 52,532 | 14,032 | 18,825 |
+| nginx | 140,850 | 118,770 | 26,974 | 11,104 | 11,099 |
+| pingora | 142,718 | 97,821 | 27,937 | 10,462 | 10,446 |
 
-All four runs verified: status 200, body length equal to the file, and
-`TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / id-ecPublicKey` recorded for each.
-No socket errors and no non-2xx responses anywhere.
-
-The point of the CPU columns is the last two: with four server CPUs available,
-nginx and Pingora use all four and land within 5 percent of each other, while
-H2O does the same work in 2.85 cores and the Cinch server in 2.41, which is why
-`requests_per_server_core_second` separates them where raw req/s does not. Note
-that `client_cpu_cores` for the Cinch row is 5.19 out of six available client
-cores: on this layout the Cinch server is fast enough that wrk is close to its
-own ceiling again, so that row's raw req/s is a lower bound and its p99 is
-inflated. Re-run it with a wider client set before drawing a conclusion from it.
-
-The p99 column is one round's worth of tail, so treat it as a shape rather than
-a number.
+The first three columns reuse connections. The last two close after every
+response. No full-handshake sample reused a session. Over 99.9% of handshakes
+resumed in every server's ticket runs. Cinch led the first four columns;
+H2O led the last. The two-core server allocation and the shared loopback
+host matter: the client used about ten hardware threads in the handshake tests.
 
 ## Regenerating the assets
 

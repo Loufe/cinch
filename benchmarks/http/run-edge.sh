@@ -15,8 +15,10 @@
 # Options:
 #   --servers LIST     comma separated; any of nginx,h2o,pingora,cinch (default: all)
 #   --scenarios LIST   comma separated; any of keepalive-1k,keepalive-10k,
-#                      keepalive-100k,handshake-1k (default: all)
-#   --rounds N         rounds of the whole matrix, interleaved (default: 3)
+#                      keepalive-100k,handshake-1k,resume-1k,rate-1k
+#                      (default: all except rate-1k)
+#   --rounds N         rounds of the whole matrix, interleaved (default: 4, so
+#                      with four servers every server runs in every position)
 #   --duration SECS    timed run length in seconds (default: 10)
 #   --warmup SECS      discarded warm-up run length (default: 2)
 #   --server-cpus LIST CPUs the server under test is pinned to (default: 0,1,8,9)
@@ -48,7 +50,7 @@ set -uo pipefail
 
 SERVERS_ARG=""
 SCENARIOS_ARG=""
-ROUNDS=3
+ROUNDS=4
 DURATION=10
 WARMUP=2
 SERVER_CPUS="0,1,8,9"
@@ -219,7 +221,7 @@ ALL_SERVERS="nginx h2o pingora cinch"
 # The closed-loop scenarios are the default. rate-1k is a constant-rate scenario
 # that only runs when named, because it needs a target rate and a wrk2 thread
 # count chosen for the host.
-ALL_SCENARIOS="keepalive-1k keepalive-10k keepalive-100k handshake-1k"
+ALL_SCENARIOS="keepalive-1k keepalive-10k keepalive-100k handshake-1k resume-1k"
 OPT_IN_SCENARIOS="rate-1k"
 
 server_port() {
@@ -282,13 +284,45 @@ server_tls_library() {
     esac
 }
 
+# Text substituted for @RESUMPTION@ in the config templates. Empty means "leave
+# the server's defaults alone", which is what resume-1k and every keep-alive
+# scenario want.
+resumption_config() {
+    local name="$1" scenario="$2"
+    if ! scenario_requires_full_handshake "${scenario}"; then
+        echo ""
+        return 0
+    fi
+    case "${name}" in
+        nginx) printf '%s\n' "        ssl_session_tickets off;" "        ssl_session_cache off;" ;;
+        h2o) printf '%s\n' "ssl-session-resumption:" "  mode: off" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Replace the @RESUMPTION@ marker line with the scenario's resumption directives,
+# or delete it when the server should keep its defaults. This is a second pass
+# because sed cannot put a multi-line replacement through a single expression.
+expand_resumption() {
+    local in_file="$1" block="$2" out_file="$3"
+    if [ -z "${block}" ]; then
+        grep -v '@RESUMPTION@' "${in_file}" > "${out_file}"
+        return $?
+    fi
+    awk -v block="${block}" '
+        /@RESUMPTION@/ { print block; next }
+        { print }
+    ' "${in_file}" > "${out_file}"
+}
+
 # Render the config template for a server into the run directory and print the
 # config path. Prints nothing for servers that take no config file.
 server_config() {
-    local name="$1" port
+    local name="$1" port scenario="${2:-}"
     port="$(server_port "${name}")"
-    local mime
+    local mime resumption
     mime="$(dirname "$(dirname "${TOOL_PATH[nginx]}")")/conf/mime.types"
+    resumption="$(resumption_config "${name}" "${scenario}")"
     local out
     case "${name}" in
         nginx)
@@ -299,7 +333,8 @@ server_config() {
                 -e "s|@RUN@|${RUN}|g" \
                 -e "s|@MIME@|${mime}|g" \
                 -e "s|@WORKERS@|${WORKERS}|g" \
-                "${REFS}/nginx.conf.in" > "${out}" || return 1
+                "${REFS}/nginx.conf.in" > "${out}.tmp" || return 1
+            expand_resumption "${out}.tmp" "${resumption}" "${out}" || return 1
             echo "${out}"
             ;;
         h2o)
@@ -309,7 +344,8 @@ server_config() {
                 -e "s|@TLS@|${TLS}|g" \
                 -e "s|@RUN@|${RUN}|g" \
                 -e "s|@WORKERS@|${WORKERS}|g" \
-                "${REFS}/h2o.conf.in" > "${out}" || return 1
+                "${REFS}/h2o.conf.in" > "${out}.tmp" || return 1
+            expand_resumption "${out}.tmp" "${resumption}" "${out}" || return 1
             echo "${out}"
             ;;
         *) echo "" ;;
@@ -329,7 +365,7 @@ port_free() {
 # Start a server in the background. Sets SERVER_PID on success; returns non-zero
 # when the start command itself fails or the port was already taken.
 start_server() {
-    local name="$1" port log pidfile
+    local name="$1" scenario="${2:-}" port log pidfile
     port="$(server_port "${name}")"
     log="${RUN}/${name}-${port}.log"
     pidfile="${RUN}/${name}-${port}.pid"
@@ -344,7 +380,7 @@ start_server() {
     case "${name}" in
         nginx)
             local conf
-            conf="$(server_config nginx)" || return 1
+            conf="$(server_config nginx "${scenario}")" || return 1
             # setsid forks, so $! is the short lived parent. The child writes its
             # own pid, which is the session and process group id every worker
             # inherits; that is the group the CPU sampler sums over.
@@ -355,7 +391,7 @@ start_server() {
             ;;
         h2o)
             local conf
-            conf="$(server_config h2o)" || return 1
+            conf="$(server_config h2o "${scenario}")" || return 1
             setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
                 taskset -c "${SERVER_CPUS}" h2o -m worker -c "${conf}" \
                 >> "${log}" 2>&1 &
@@ -365,7 +401,12 @@ start_server() {
             bin="$(pingora_binary)" || return 1
             # The responder takes its worker count from EDGE_WORKERS, so the
             # binary needs no rebuild when the layout changes.
+            local no_resumption=0
+            if scenario_requires_full_handshake "${scenario}"; then
+                no_resumption=1
+            fi
             EDGE_RUN_DIR="${RUN}" EDGE_WORKERS="${WORKERS}" \
+                EDGE_NO_RESUMPTION="${no_resumption}" \
                 setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
                 taskset -c "${SERVER_CPUS}" \
                 "${bin}" "${port}" "${WWW}" "${TLS}/cert.pem" "${TLS}/key.pem" \
@@ -374,11 +415,14 @@ start_server() {
         cinch)
             local bin="${HOME}/cinch-http/server"
             [ -x "${bin}" ] || return 1
-            # The Cinch server takes its worker count as the second argument.
+            local -a options=()
+            if scenario_requires_full_handshake "${scenario}"; then
+                options+=(no-tickets)
+            fi
             setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
                 taskset -c "${SERVER_CPUS}" \
-                "${HOME}/cinch-http/server" "${port}" "${WORKERS}" "${WWW}" \
-                "${TLS}/cert.pem" "${TLS}/key.pem" \
+                "${bin}" "${port}" "${WORKERS}" "${WWW}" \
+                "${TLS}/cert.pem" "${TLS}/key.pem" "${options[@]}" \
                 >> "${log}" 2>&1 &
             ;;
         *) return 1 ;;
@@ -446,7 +490,7 @@ wait_and_sample_cpu() {
     [ -n "${last}" ] || last=0
     while kill -0 "${pid}" 2>/dev/null; do
         current="$(group_cpu_ticks "${pid}")"
-        [ -n "${current}" ] && last="${current}"
+        if (( current > last )); then last="${current}"; fi
         sleep 0.25
     done
     echo "${last}"
@@ -462,6 +506,7 @@ scenario_path() {
         keepalive-10k) echo "/index.html" ;;
         keepalive-100k) echo "/app.js" ;;
         handshake-1k) echo "/api.json" ;;
+        resume-1k) echo "/api.json" ;;
         rate-1k) echo "/api.json" ;;
     esac
 }
@@ -469,6 +514,7 @@ scenario_path() {
 scenario_connections() {
     case "$1" in
         handshake-1k) echo 64 ;;
+        resume-1k) echo 64 ;;
         *) echo 512 ;;
     esac
 }
@@ -476,6 +522,7 @@ scenario_connections() {
 scenario_mode() {
     case "$1" in
         handshake-1k) echo "close" ;;
+        resume-1k) echo "close" ;;
         *) echo "keepalive" ;;
     esac
 }
@@ -486,6 +533,7 @@ scenario_document() {
         keepalive-10k) echo "index.html" ;;
         keepalive-100k) echo "app.js" ;;
         handshake-1k) echo "api.json" ;;
+        resume-1k) echo "api.json" ;;
         rate-1k) echo "api.json" ;;
     esac
 }
@@ -494,6 +542,73 @@ scenario_document() {
 # the server will go by wrk.
 scenario_is_rate() {
     [ "$1" = "rate-1k" ]
+}
+
+# True when the scenario opens a fresh connection per request, so the TLS
+# handshake is on the measured path.
+scenario_is_handshake() {
+    case "$1" in
+        handshake-1k|resume-1k) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# True when the server must be started with session resumption disabled, so that
+# every connection in the scenario costs a full handshake. resume-1k exists
+# precisely to measure the opposite, so it never disables resumption.
+scenario_requires_full_handshake() {
+    [ "$1" = "handshake-1k" ]
+}
+
+# ---------------------------------------------------------------------------
+# Resumption probe
+# ---------------------------------------------------------------------------
+
+# Ask the server directly whether a second connection resumes the session the
+# first one established. One s_client run sends a request and writes the
+# resulting session (including any TLS 1.3 ticket that arrived afterwards) to a
+# file; a second run offers that session back and reports "Reused" when the
+# server accepted it. This is the same question wrk asks implicitly, since wrk
+# keeps its SSL object per connection slot and reconnects with SSL_clear.
+#
+# Echoes "true", "false", or "unknown". "unknown" means the probe could not
+# complete a handshake, which is a harness problem; it is never a substitute for
+# "false". A server that issues no ticket writes no session file, and that is a
+# positive result rather than a failure: with nothing to resume, every
+# connection is a full handshake by construction.
+probe_resumption() {
+    local port="$1" sess="$2"
+    local request="GET /api.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+
+    rm -f "${sess}"
+    local first
+    first="$(printf '%b' "${request}" \
+        | timeout 10 openssl s_client -connect "127.0.0.1:${port}" -tls1_3 \
+            -sess_out "${sess}" -quiet 2>/dev/null)"
+
+    # A completed request proves the handshake happened and the server answered.
+    if ! printf '%s\n' "${first}" | grep -q '^HTTP/1'; then
+        echo "unknown"
+        return 0
+    fi
+
+    # No session written means the server handed out no ticket and put nothing in
+    # a cache, so a second connection has nothing to offer.
+    if [ ! -s "${sess}" ]; then
+        echo "false"
+        return 0
+    fi
+
+    local second
+    second="$(printf '%b' "${request}" \
+        | timeout 10 openssl s_client -connect "127.0.0.1:${port}" -tls1_3 \
+            -ign_eof -sess_in "${sess}" 2>&1)"
+    rm -f "${sess}"
+    case "${second}" in
+        *Reused,*HTTP/1*) echo true ;;
+        *New,*HTTP/1*) echo false ;;
+        *) echo unknown ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------
@@ -588,8 +703,9 @@ workload_facts() {
         --argjson wrk_threads "${WRK_THREADS}" \
         --argjson rate "${RATE}" \
         --argjson wrk2_threads "${WRK2_THREADS}" \
+        --argjson selected "$(printf '%s\n' "${SCENARIOS[@]}" | jq -R . | jq -s .)" \
         '{
-          protocol: "HTTP/1.1 over TLS 1.3, keep-alive, no pipelining",
+          protocol: "HTTP/1.1 over TLS 1.3, no pipelining",
           tls: {version: "TLS 1.3", ciphersuite: "TLS_AES_128_GCM_SHA256", group: "X25519"},
           rounds: $rounds,
           duration_seconds: $duration,
@@ -598,15 +714,21 @@ workload_facts() {
           workers: $workers,
           server_cpus: $server_cpus,
           client_cpus: $client_cpus,
-          wrk: {threads: $wrk_threads, latency: true},
+          wrk: {threads: $wrk_threads, latency: true, handshake_groups: "X25519"},
           constant_rate: {target_requests_per_sec: $rate, wrk2_threads: $wrk2_threads},
           assets: $assets,
           scenarios: [
             {name: "keepalive-1k", path: "/api.json", connections: 512, mode: "keepalive"},
             {name: "keepalive-10k", path: "/index.html", connections: 512, mode: "keepalive"},
             {name: "keepalive-100k", path: "/app.js", connections: 512, mode: "keepalive"},
-            {name: "handshake-1k", path: "/api.json", connections: 64, mode: "close"}
-          ]
+            {name: "handshake-1k", path: "/api.json", connections: 64, mode: "close",
+             resumption: "disabled, so every request is a full TLS 1.3 handshake"},
+            {name: "resume-1k", path: "/api.json", connections: 64, mode: "close",
+             resumption: "tickets enabled, at least 98% of timed handshakes resumed"},
+            {name: "rate-1k", path: "/api.json", connections: 512, mode: "keepalive"}
+          ] | map(select(.name as $name | $selected | index($name))
+              | (if .name == "rate-1k" then $wrk2_threads else $wrk_threads end) as $threads
+              | . + {active_connections: ((.connections / $threads | floor) * $threads)})
         }'
 }
 
@@ -620,16 +742,21 @@ CLK_TCK="$(getconf CLK_TCK 2>/dev/null || echo 100)"
 # Total utime+stime, in clock ticks, for every process in a process group.
 group_cpu_ticks() {
     local pgid="$1"
+    # A process can exit after glob expansion. A missing, unrelated stat file
+    # must not abort awk and turn an entire group sample into an empty string.
     awk -v pgid="${pgid}" '
-        {
-            # Field 2 is the command name in parentheses and may contain spaces
-            # or parentheses, so drop everything through the last ")" first.
-            sub(/^[^)]*\) */, "")
-            # Now $1 is state, $3 is pgrp, $12 is utime, $13 is stime.
-            if ($3 == pgid) total += $12 + $13
+        BEGIN {
+            for (i = 1; i < ARGC; i++) {
+                if ((getline < ARGV[i]) > 0) {
+                    sub(/^.*\) */, "")
+                    if ($3 == pgid) total += $12 + $13
+                }
+                close(ARGV[i])
+            }
+            print total + 0
+            exit
         }
-        END { print total + 0 }
-    ' /proc/[0-9]*/stat 2>/dev/null
+    ' /proc/[0-9]*/stat
 }
 
 # Ticks converted to "cores busy over the window".
@@ -651,6 +778,10 @@ launch_wrk() {
     rm -f "${pidfile}"
 
     local generator threads
+    local -a instrumentation=()
+    if scenario_is_handshake "${scenario}"; then
+        instrumentation=(env "OPENSSL_CONF=${RUN}/wrk-tls.cnf" "LD_PRELOAD=${RUN}/wrk-handshakes.so")
+    fi
     if scenario_is_rate "${scenario}"; then
         generator="${TOOL_PATH[wrk2]}"
         threads="${WRK2_THREADS}"
@@ -669,7 +800,7 @@ launch_wrk() {
             "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
     else
         setsid bash -c 'echo $$ > "$0"; exec "$@"' "${pidfile}" \
-            taskset -c "${CLIENT_CPUS}" "${generator}" -t"${threads}" \
+            taskset -c "${CLIENT_CPUS}" "${instrumentation[@]}" "${generator}" -t"${threads}" \
             -c"$(scenario_connections "${scenario}")" \
             -d"${duration}" --latency -s "${REFS}/browser.lua" \
             "${url}" "$(scenario_mode "${scenario}")" > "${out_file}" 2>&1 &
@@ -740,7 +871,8 @@ run_wrk() {
 record_run() {
     local server="$1" scenario="$2" round="$3" loadavg="$4" wrk_fields="$5" \
         verify_status="$6" verify_bytes="$7" expected_bytes="$8" headers_file="$9" \
-        tls_line="${10}" server_cores="${11}" client_cores="${12}"
+        tls_line="${10}" server_cores="${11}" client_cores="${12}" resumed="${13}" \
+        order="${14:-}"
 
     local rps=0 transfer=0 requests=0 p50=0 p90=0 p99=0 p999=0 max=0
     local err_connect=0 err_read=0 err_write=0 err_timeout=0 non2xx=0
@@ -788,11 +920,15 @@ record_run() {
         --argjson verify_bytes "${verify_bytes:-0}" \
         --argjson expected_bytes "${expected_bytes:-0}" \
         --arg tls "${tls_line}" \
+        --arg resumed "${resumed}" \
+        --argjson handshakes "${handshakes}" \
+        --arg order "${order}" \
         --argjson server_cores "${server_cores:-0}" \
         --argjson client_cores "${client_cores:-0}" \
         --rawfile headers "${headers_file}" \
         '{
           server: $server, scenario: $scenario, round: $round,
+          order: $order,
           loadavg_1m: $loadavg,
           requests_per_sec: $rps,
           transfer_per_sec_bytes: $transfer,
@@ -817,6 +953,10 @@ record_run() {
             expected_bytes: $expected_bytes,
             body_matches: ($verify_bytes == $expected_bytes and $expected_bytes > 0),
             tls: $tls,
+            wrk_handshakes: $handshakes,
+            resumed: (if $resumed == "true" then true
+                      elif $resumed == "false" then false
+                      else null end),
             response_headers: $headers
           }
         }' >> "${RUNS_JSONL}"
@@ -897,6 +1037,26 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+for scenario in "${SCENARIOS[@]}"; do
+    if scenario_is_handshake "${scenario}"; then
+        # All servers negotiate X25519. Don't spend client CPU generating
+        # a second, unused ML-KEM keypair on every connection.
+        cat > "${RUN}/wrk-tls.cnf" <<'EOF'
+openssl_conf = init
+[init]
+ssl_conf = ssl
+[ssl]
+system_default = client
+[client]
+Groups = X25519
+EOF
+        headers="$(nix build --no-link --print-out-paths nixpkgs#openssl.dev)"
+        nix shell nixpkgs#gcc -c gcc -shared -fPIC -O2 -I"${headers}/include" \
+            "${REFS}/wrk-handshakes.c" -ldl -o "${RUN}/wrk-handshakes.so" || exit 1
+        break
+    fi
+done
+
 echo "benchmark root: ${ROOT}" >&2
 echo "templates:      ${REFS}" >&2
 echo "servers:        ${SERVERS[*]}" >&2
@@ -906,16 +1066,33 @@ echo "layout:         server cpus ${SERVER_CPUS} x ${WORKERS} workers, client cp
 echo "rate-1k:        target ${RATE} req/s total when selected" >&2
 echo "request bytes:  ${REQUEST_BYTES}" >&2
 
+ROUND_ORDERS=()
+
+# Server order is rotated by round so that over n rounds every server occupies
+# every position. On a laptop-class CPU with a powersave governor, whichever
+# server runs last in a round runs on the hottest machine, which is worth
+# several percent, and a fixed order would hand that to one server every round.
 for round in $(seq 1 "${ROUNDS}"); do
+    n_servers="${#SERVERS[@]}"
+    start_index=$(( (round - 1) % n_servers ))
+    round_order=()
+    for offset in $(seq 0 $((n_servers - 1))); do
+        round_order+=("${SERVERS[$(( (start_index + offset) % n_servers ))]}")
+    done
+    order_string="${round_order[*]}"
+    echo "round ${round}/${ROUNDS} order: ${order_string}" >&2
+    ROUND_ORDERS+=("$(jq -nc --argjson round "${round}" --arg order "${order_string}" \
+        '{round: $round, order: ($order | split(" "))}')")
+
     for scenario in "${SCENARIOS[@]}"; do
-        for server in "${SERVERS[@]}"; do
+        for server in "${round_order[@]}"; do
             port="$(server_port "${server}")"
             document="$(scenario_document "${scenario}")"
             expected_bytes="$(wc -c < "${WWW}/${document}")"
             label="round ${round}/${ROUNDS} ${scenario} ${server}"
 
             # Start.
-            if ! start_server "${server}"; then
+            if ! start_server "${server}" "${scenario}"; then
                 reason="start command failed (see ${RUN}/${server}-${port}.log)"
                 echo "${label}: SKIP, ${reason}" >&2
                 jq -nc --arg server "${server}" --arg scenario "${scenario}" \
@@ -974,17 +1151,50 @@ for round in $(seq 1 "${ROUNDS}"); do
                 "https://127.0.0.1:${port}$(scenario_path "${scenario}")")"
             verify_status="${verify_out%% *}"
             verify_bytes="${verify_out##* }"
+            if [ "${verify_status}" != 200 ] || ! cmp -s "${RUN}/body-${server}-${scenario}.bin" "${WWW}/${document}"; then
+                echo "${label}: FAIL, wrong status or response bytes" >&2
+                exit 1
+            fi
             tls_line="$(curl -skv --tlsv1.3 -o /dev/null \
                 "https://127.0.0.1:${port}$(scenario_path "${scenario}")" 2>&1 \
                 | sed -n 's/^\* SSL connection using //p' | head -1)"
 
+            # Keep the independent session probe separate from the timed client's counts.
+            resumed="unknown"
+            handshakes=null
+            if scenario_is_handshake "${scenario}"; then
+                read -r full reused unexpected < <(awk '/^handshakes:/ {print $2, $4, $6}' "${RUN}/wrk-last.txt")
+                echo "${label}: wrk ${full} full, ${reused} resumed, ${unexpected} unexpected" >&2
+                if [[ ! "${full}:${reused}:${unexpected}" =~ ^[0-9]+:[0-9]+:0$ ]] ||
+                    (( full + reused == 0 )) ||
+                    { scenario_requires_full_handshake "${scenario}" && (( reused != 0 )); } ||
+                    { [[ "${scenario}" == resume-1k ]] && (( 100 * reused < 98 * (full + reused) )); }; then
+                    echo "${label}: invalid TLS handshake counts" >&2
+                    exit 1
+                fi
+                handshakes="{\"full\":${full},\"resumed\":${reused}}"
+                resumed="$(probe_resumption "${port}" "${RUN}/sess-${server}-${scenario}.pem")"
+            fi
+
             record_run "${server}" "${scenario}" "${round}" "${loadavg}" \
                 "${wrk_fields}" "${verify_status}" "${verify_bytes}" \
                 "${expected_bytes}" "${headers_file}" "${tls_line}" \
-                "${server_cores}" "${client_cores}"
+                "${server_cores}" "${client_cores}" "${resumed}" "${order_string}"
 
             rps_line="$(printf '%s\n' "${wrk_fields}" | sed -n 's/^rps=//p')"
-            echo "${label}: ${rps_line} req/s, server ${server_cores} cores, client ${client_cores} cores, load ${loadavg}" >&2
+            echo "${label}: ${rps_line} req/s, server ${server_cores} cores, client ${client_cores} cores, resumed ${resumed}, load ${loadavg}" >&2
+
+            # handshake-1k is only meaningful if no session was resumed. A server
+            # that resumes anyway is measuring something else, so stop rather
+            # than publish a mislabelled row.
+            if scenario_is_handshake "${scenario}" && { [ "${resumed}" = unknown ] ||
+                { scenario_requires_full_handshake "${scenario}" && [ "${resumed}" != false ]; } ||
+                { [[ "${scenario}" == resume-1k ]] && [ "${resumed}" != true ]; }; }; then
+                echo "${label}: FAIL, cannot verify handshake mode (resumed=${resumed})" >&2
+                stop_server "${pid}"
+                ACTIVE_SERVERS=()
+                exit 1
+            fi
 
             stop_server "${pid}"
             # Drop the pid from the active list.
@@ -998,10 +1208,9 @@ done
 # Assemble the JSON
 # ---------------------------------------------------------------------------
 
-RUNS="$(jq -s '.' "${RUNS_JSONL}")"
 SKIPPED="$(jq -s '.' "${SKIPPED_JSONL}")"
 
-SUMMARY="$(jq -c '
+SUMMARY="$(jq -sc '
     group_by(.server)
     | map({
         key: .[0].server,
@@ -1019,19 +1228,25 @@ SUMMARY="$(jq -c '
               median_max_ms: (map(.latency_ms.max) | sort | .[length / 2 | floor]),
               target_requests_per_sec: (map(.constant_rate.target_requests_per_sec) | first),
               rate_sustained: (map(.constant_rate.sustained) | all),
+              # For the handshake scenarios: did any round resume a session? A
+              # handshake-1k row with resumed true is not measuring full
+              # handshakes, and the runner exits before writing that anyway.
+              resumed: .[0].verify.resumed,
+              full_handshakes: (map(.verify.wrk_handshakes.full) | add),
+              resumed_handshakes: (map(.verify.wrk_handshakes.resumed) | add),
+              socket_errors_total: (map(.socket_errors_total) | add),
+              non_2xx_total: (map(.non_2xx) | add),
               median_server_cpu_cores:
                 (map(.server_cpu_cores) | sort | .[length / 2 | floor]),
               median_client_cpu_cores:
                 (map(.client_cpu_cores) | sort | .[length / 2 | floor]),
               median_requests_per_server_core_second:
                 (map(.requests_per_server_core_second) | sort | .[length / 2 | floor]),
-              socket_errors_total: (map(.socket_errors_total) | add),
-              non_2xx_total: (map(.non_2xx) | add),
               all_bodies_matched: (map(.verify.body_matches) | all)
             }
         }) | from_entries)
     })
-    | from_entries' <<< "${RUNS}")"
+    | from_entries' "${RUNS_JSONL}")"
 
 SERVER_FACTS="$(jq -nc \
     --arg nginx "$(server_version nginx)" \
@@ -1039,9 +1254,11 @@ SERVER_FACTS="$(jq -nc \
     --arg pingora "$(server_version pingora)" \
     --argjson skipped "${SKIPPED}" \
     --argjson selected "$(printf '%s\n' "${SERVERS[@]}" | jq -R . | jq -s .)" \
+    --argjson orders "$(printf '%s\n' "${ROUND_ORDERS[@]:-}" | jq -s 'map(select(. != null))')" \
     '{
       selected: $selected,
       versions: {nginx: $nginx, h2o: $h2o, pingora: $pingora, cinch: "see cinch entry"},
+      round_orders: $orders,
       skipped: $skipped
     }')"
 
@@ -1051,7 +1268,7 @@ jq -n \
     --argjson tools "$(tool_facts)" \
     --argjson workload "$(workload_facts)" \
     --argjson servers "${SERVER_FACTS}" \
-    --argjson runs "${RUNS}" \
+    --slurpfile runs "${RUNS_JSONL}" \
     --argjson summary "${SUMMARY}" \
     '{
       generated_at: $generated_at,

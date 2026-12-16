@@ -28,7 +28,7 @@ import cinch/target (isa-llvm-features)
 import cinch/runtime-ir/plan (Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration, decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts, insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities, raw-integer, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, load-word, machine-integer-builtin, nat-runtime-extern, request-data, runtime-number, shape-description, store-fields, term-uses, unsupported, val-code, wide-code, wrapping-worker-plan)
 import cinch/runtime-ir/ownership (any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique)
-import cinch/runtime-ir/array (array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi, atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker, bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word, mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry, pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic, prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields, scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower, starts-with-dot-range, utf8-count-chars-worker-ex, utf8-validate-worker-ex, wrapping-word-worker)
+import cinch/runtime-ir/array (array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi, atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker, bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word, mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry, pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic, prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields, scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower, starts-with-dot-range, wrapping-word-worker)
 import cinch/runtime-ir/foreign (ascii-word, comparison, emit-prim-runtime-dispatcher, float-nonneg-word, float-nonzero-word, float-positive-word, float-pred-word, foreign-parameter-types, machine-ordering, ordered-word, primitive-register, primitive-registers, resolve-runtime-value-path, scalar, stack-cell-local, val-array-element, value-align-up, wide-array-element, wide-parallel-refusal)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, borrowed-operand, closure, closure-with, demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word, inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift, shaped-allocation)
 
@@ -402,12 +402,49 @@ mvar-worker name classes w = case (mvar-plan name, classes) of
     in (case mvar-lower started operation element of
       (made, result) -> let done = mvar-drop-arguments operation parameters 0 made in line (insn2 done "  ret i64 " result) "}")
   other -> refuse w (Span 0 0 1 1) "MVar worker needs an available canonical operation and one checked payload class"
+-- A tagged integer has at most one magnitude word. An arbitrary index
+-- outside that word reads zero; the sign lives in the count only.
+integer-word-worker: Writer -> String -> Bool -> Bool -> Bool -> (Writer, String)
+integer-word-worker w external signed at drop-args =
+  let
+    tagged = line w "  %small = trunc i64 %arg0 to i1"
+    entry = line-label (line tagged "  br i1 %small, label %immediate, label %boxed") "immediate"
+    quick = if at then
+      let
+        decoded = if signed then
+          let
+            a = line entry "  %value = ashr i64 %arg0, 1"
+            b = line a "  %negative = icmp slt i64 %arg0, 0"
+            c = line b "  %negated = sub i64 0, %value"
+          in line c "  %magnitude = select i1 %negative, i64 %negated, i64 %value"
+          else line entry "  %magnitude = lshr i64 %arg0, 1"
+        low = line decoded "  %low = icmp eq i64 %arg1, 0"
+      in line low "  %quick = select i1 %low, i64 %magnitude, i64 0"
+      else
+        let nz = line entry "  %nz = icmp ne i64 %arg0, 1" in
+        if signed then
+          let
+            a = line nz "  %negative = icmp slt i64 %arg0, 0"
+            b = line a "  %sign = select i1 %negative, i64 -1, i64 1"
+          in line b "  %quick = select i1 %nz, i64 %sign, i64 0"
+        else line nz "  %quick = zext i1 %nz to i64"
+    slow = line-label (line quick "  br label %join") "boxed"
+    args = if at then ["%arg0", "%arg1"] else ["%arg0"]
+    (called, large) = call slow (cat ["@", external]) args
+    dropped = if drop-args then platform-drops called [4] 0 else called
+    joined = line-label (line dropped "  br label %join") "join"
+  in (insn3 joined "  %answer = phi i64 [ %quick, %immediate ], [ " large ", %boxed ]", "%answer")
+
 platform-worker: Writer -> String -> List Nat -> Nat -> (Writer, String)
 platform-worker w external codes result = platform-worker-ex w external codes result True
 platform-worker-ex: Writer -> String -> List Nat -> Nat -> Bool -> (Writer, String)
 platform-worker-ex w external codes result drop-args =
   if program-wasm (writer-program w) && (external == "cinch_net_tcp_connect_until" || external == "cinch_net_read_until" || external == "cinch_net_write_until") then
     unsupported w (Span 0 0 1 1) "bounded TCP requires a native target"
+  else if external == "cinch_nat_word_count" then integer-word-worker w external False False drop-args
+  else if external == "cinch_int_word_count" then integer-word-worker w external True False drop-args
+  else if external == "cinch_nat_word_at" then integer-word-worker w external False True drop-args
+  else if external == "cinch_int_word_at" then integer-word-worker w external True True drop-args
   else case platform-arguments w codes 0 of
     (converted, values) -> case call converted (cat ["@", external]) values of
       (called, raw) -> let dropped = if drop-args then platform-drops called codes 0 else called in
@@ -471,8 +508,6 @@ builtin-borrow-worker name w =
       None -> unsupported started (Span 0 0 1 1) "checked borrowed Bytes worker has no operation")
     else if name == "cinch.runtime.bytesLen" then bytes-access-worker-ex started "len" False
     else if name == "cinch.runtime.bytesGet" then bytes-access-worker-ex started "get" False
-    else if name == "cinch.runtime.utf8Validate" then utf8-validate-worker-ex started False
-    else if name == "cinch.runtime.utf8CountChars" then utf8-count-chars-worker-ex started False
     else if name == "cinch.runtime.bytesCopy" then (case platform-worker-ex started "cinch_bytes_copy" [1, 1, 2, 2, 2] 0 False of
       (copied, result) -> (platform-drops copied [0, 0, 2, 2, 2] 0, result))
     else if name == "cinch.runtime.natToI64" then call started "@cinch_nat_to_i64" ["%arg0"]
@@ -484,6 +519,16 @@ builtin-borrow-worker name w =
           Some external -> call started (cat ["@", external]) ["%arg0", "%arg1"]
           None -> unsupported started (Span 0 0 1 1) "checked borrowed worker is not a supported read-only builtin") in
   case lowered of (done, value) -> line (insn4 done "  ret " (builtin-result-llvm name) " " value) "}"
+-- On 64-bit targets a boxed Nat is necessarily above the length limit.
+allocation-length: Writer -> (Writer, String)
+allocation-length w =
+  if program-word-bits (writer-program w) == 32 then call w "@cinch_nat_to_len" ["%arg0"]
+  else
+    let
+      tagged = line w "  %small = trunc i64 %arg0 to i1"
+      decoded = line tagged "  %len = lshr i64 %arg0, 1"
+    in (line decoded "  %size = select i1 %small, i64 %len, i64 9223372036854775807", "%size")
+
 -- | Emit a checked intrinsic worker without importing executable text from interface metadata.
 builtin-worker: String -> Writer -> Writer
 builtin-worker name w =
@@ -511,14 +556,12 @@ builtin-worker name w =
     else if name == "b.ioSleep" then (case call started "@cinch_nat_to_len" ["%arg0"] of
       (converted, length) -> case call converted "@cinch_io_sleep" [length] of (done, result) -> (count-line False "%arg0" done, "0"))
     else if name == "b.pollCancel" then call started "@cinch_task_poll_cancel" []
-    else if name == "cinch.runtime.bytesNew" then (case call started "@cinch_nat_to_len" ["%arg0"] of
+    else if name == "cinch.runtime.bytesNew" then (case allocation-length started of
       (converted, length) -> case call converted "@cinch_bytes_new" [length] of (done, result) -> (count-line False "%arg0" done, result))
     else if name == "cinch.runtime.natFromI64" then call started "@cinch_nat_from_i64" ["%arg0"]
     else if name == "cinch.runtime.natToI64" then (case call started "@cinch_nat_to_i64" ["%arg0"] of (done, result) -> (count-op False (UCon "Nat" KType) "%arg0" done, result))
     else if name == "cinch.runtime.bytesLen" then bytes-access-worker started "len"
     else if name == "cinch.runtime.bytesGet" then bytes-access-worker started "get"
-    else if name == "cinch.runtime.utf8Validate" then utf8-validate-worker-ex started True
-    else if name == "cinch.runtime.utf8CountChars" then utf8-count-chars-worker-ex started True
     else if name == "cinch.runtime.textF64ToDecimal" then
       (let (one, value) = fresh started "%float" in
        let converted = insn3 one "  " value " = bitcast i64 %arg0 to double" in

@@ -355,7 +355,7 @@ pub fn source_snapshot(ctx: &BootstrapContext, lock: &Json) -> Result<PathBuf, S
     Ok(snapshot)
 }
 
-fn is_generated_tuple_symbol(symbol: &str) -> bool {
+fn is_generated_tuple_symbol(symbol: &str, unit: &Json) -> bool {
     let Some(rest) = symbol.strip_prefix("Tuple.") else {
         return false;
     };
@@ -366,10 +366,41 @@ fn is_generated_tuple_symbol(symbol: &str) -> bool {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    match suffix {
-        None => true,
-        Some(s) => !s.is_empty() && s.bytes().all(|b| matches!(b, b'R' | b'O' | b'T')),
+    let Some(mut suffix) = suffix else { return true };
+    let Some(params) = unit.get("params").and_then(Json::as_array) else { return false };
+    if params.is_empty() || digits.parse::<usize>() != Ok(params.len()) {
+        return false;
     }
+    // A value class is a whole V<size>a<align> token, not one character.
+    // Use the ABI's parameter boundaries and require an exact name match.
+    for param in params {
+        let Some(class) = param.as_str() else { return false };
+        if !matches!(class, "R" | "O" | "T" | "W") {
+            let Some((size, align)) = class.strip_prefix('V').and_then(|s| s.split_once('a')) else {
+                return false;
+            };
+            if !size.bytes().all(|b| b.is_ascii_digit()) || size.parse::<u32>().is_err()
+                || !align.bytes().all(|b| b.is_ascii_digit())
+                || !align.parse::<u16>().is_ok_and(u16::is_power_of_two)
+            {
+                return false;
+            }
+        }
+        let Some(rest) = suffix.strip_prefix(class) else { return false };
+        suffix = rest;
+    }
+    suffix.is_empty()
+}
+
+#[test]
+fn tuple_specializations_must_match_their_abi() {
+    let unit = json::parse_unique(r#"{"params":["W","V32a8"]}"#).unwrap();
+    assert!(is_generated_tuple_symbol("Tuple.2@WV32a8", &unit));
+    for name in ["Tuple.3@WV32a8", "Tuple.2@WV32a4", "Tuple.2@WV32a8O", "Tuple.2@W"] {
+        assert!(!is_generated_tuple_symbol(name, &unit));
+    }
+    let invalid = json::parse_unique(r#"{"params":["V32a0","W"]}"#).unwrap();
+    assert!(!is_generated_tuple_symbol("Tuple.2@V32a0W", &invalid));
 }
 
 /// Reserved multiversion probes synthesized by seed/src/multiversion.rs.
@@ -467,7 +498,7 @@ pub fn admitted_interface_identities(
             let generated = symbol.starts_with("<builtin>.")
                 || symbol.starts_with("cinch.prim.")
                 || symbol.starts_with("cinch.runtime.")
-                || is_generated_tuple_symbol(symbol)
+                || is_generated_tuple_symbol(symbol, unit)
                 || is_generated_cpu_probe(unit, metadata);
             if !generated
                 && !closure

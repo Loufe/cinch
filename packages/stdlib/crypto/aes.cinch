@@ -72,135 +72,119 @@ aes-key-size key = case key of Key size hardware enc dec -> size
 aes-key-hardware: AesKey -> Bool
 aes-key-hardware key = case key of Key size hardware enc dec -> hardware
 
--- | Validate the length and build both schedules in a flat 240-byte word buffer.
+-- | Load the key once. Each expansion step produces four schedule words;
+-- neither schedule needs a mutable copy of the key.
 expand-key: Bytes -> Bool -> Result AesKeyError AesKey
 expand-key key hardware =
   let size = bytes-len key in
-  if size == 16 || size == 24 || size == 32 then do
-    let
-      nk = key-words size
-      rounds = nk + 6
-      total-words = 4 * (rounds + 1)
-      words = bytes-new (total-words * 4)
-    copy-key-words words key 0 nk
-    expand-words-buf hardware words nk total-words nk
-    let
-      enc = read-enc-schedule words rounds
-      dec = read-dec-schedule hardware words rounds
-    Ok (Key size hardware enc dec)
+  if size == 16 then Ok (expand128 hardware (bytes-load-u128 key 0))
+  else if size == 24 then Ok (expand192 hardware (bytes-load-u128 key 0) (bytes-read-le64 key 16))
+  else if size == 32 then Ok (expand256 hardware (bytes-load-u128 key 0) (bytes-load-u128 key 16))
   else Err (InvalidAesKeySize size)
 
--- | Words in a key of the given byte length: 4, 6 or 8.
-key-words: Nat -> InRange 4 8 Nat
-key-words size = if size == 16 then 4 else if size == 24 then 6 else 8
-
--- | Read a 32-bit word at slot i in the flat schedule buffer.
-sched-word: Bytes -> Nat -> U32
-sched-word buf i =
-  let off = i * 4 in
-  if off + 4 <= bytes-len buf then bytes-read-le32 buf (nat-to-i64 off) else 0
-
--- | Write a 32-bit word at slot i in the flat schedule buffer.
-put-sched-word: Bytes -> Nat -> U32 -> Unit
-put-sched-word buf i v =
-  let off = i * 4 in
-  if off + 4 <= bytes-len buf then bytes-write-le32 buf (nat-to-i64 off) v else ()
-
--- | Read 128-bit round key r from the flat schedule buffer.
-sched-key: Bytes -> Nat -> U128
-sched-key buf r =
-  let off = r * 16 in
-  if off + 16 <= bytes-len buf then bytes-load-u128 buf off else 0
-
--- | Copy the initial key words into the front of the schedule buffer.
-copy-key-words: Bytes -> Bytes -> Nat -> Nat -> Unit
-copy-key-words dst key i nk =
-  if i < nk && 4 * i + 4 <= bytes-len key then do
-    let off = 4 * i
-    let p = nat-to-i64 off
-    put-sched-word dst i (bytes-read-le32 key p)
-    copy-key-words dst key (i + 1) nk
-  else ()
-
--- | Fill schedule words nk .. total - 1 in place with the standard AES recurrence.
-expand-words-buf: Bool -> Bytes -> InRange 4 8 Nat -> Nat -> Nat -> Unit
-expand-words-buf hardware words nk total i =
-  if i >= total || i < nk then ()
-  else do
-    let
-      previous = sched-word words (i - 1)
-      back = sched-word words (i - nk)
-    put-sched-word words i (back ^ schedule-word hardware nk i previous)
-    expand-words-buf hardware words nk total (i + 1)
-
--- | The transformed previous word: rotated, substituted and offset by the round constant at each
--- key-length boundary, substituted alone halfway through 256-bit key blocks, and unchanged otherwise.
-schedule-word: Bool -> InRange 4 8 Nat -> Nat -> U32 -> U32
-schedule-word hardware nk i previous =
-  if nat-rem i nk == 0 then sub-word hardware (rotate-right previous 8) ^ round-constant (nat-div i nk)
-  else if nk > 6 && nat-rem i nk == 4 then sub-word hardware previous
-  else previous
-
--- | Apply the S-box to each byte of a word. With hardware AES the word fills
--- all four columns of a block: the final round's ShiftRows then moves every
--- byte onto an equal one, so what the round leaves in a column is the
--- substituted word (the round key is zero).
-sub-word: Bool -> U32 -> U32
-sub-word hardware word =
-  let w = u32-to-u128 word in
-  if hardware then wrapping-u128-to-u32 (aes-enc-last (w | (w << (32: U32)) | (w << (64: U32)) | (w << (96: U32))) 0)
-  else wrapping-u128-to-u32 (aes-sub-bytes w)
-
--- | Round constant x^(i-1) in GF(2^8), in the word's first byte.
-round-constant: Nat -> U32
-round-constant i =
-  if i <= 1 then 1 else if i == 2 then 2 else if i == 3 then 4 else if i == 4 then 8
-  else if i == 5 then 16 else if i == 6 then 32 else if i == 7 then 64 else if i == 8 then 128
-  else if i == 9 then 27 else 54
+-- | The four new words are the prefix XORs of the old words, each XORed
+-- with the same feedback. Replicating the last word makes ShiftRows in
+-- AESENCLAST a no-op. A zero constant denotes AES-256's SubWord-only step.
+#[inline(always)]
+expand-round: Bool -> U128 -> U128 -> U32 -> U128
+expand-round hw back previous rc =
+  let
+    word = wrapping-u128-to-u32 (previous >> (96: U32))
+    columns = simd-u32x4-splat (if rc == 0 then word else rotate-right word 8)
+    pairs = back ^ (back << (32: U32))
+    prefix = pairs ^ (pairs << (64: U32)) ^ simd-u32x4-splat rc
+  in
+  if hw then aes-enc-last columns prefix else aes-sub-bytes columns ^ prefix
 
 -- | Apply InvMixColumns to an inner decryption round key when hardware rounds are selected.
 dec-inner: Bool -> U128 -> U128
 dec-inner hardware k = if hardware then aes-inverse-mix k else k
 
--- | Pack 11, 13, or 15 encryption round keys directly from the flat schedule buffer.
-read-enc-schedule: Bytes -> Nat -> AesSchedule
-read-enc-schedule w rounds =
+-- | One group of four words per round.
+expand128: Bool -> U128 -> AesKey
+expand128 hw k0 =
   let
-    k0 = sched-key w 0
-    k1 = sched-key w 1
-    k2 = sched-key w 2
-    k3 = sched-key w 3
-    k4 = sched-key w 4
-    k5 = sched-key w 5
-    k6 = sched-key w 6
-    k7 = sched-key w 7
-    k8 = sched-key w 8
-    k9 = sched-key w 9
-    k10 = sched-key w 10
-  in
-  if rounds == 10 then Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
-  else if rounds == 12 then Schedule12 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 (sched-key w 11) (sched-key w 12)
-  else Schedule14 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 (sched-key w 11) (sched-key w 12) (sched-key w 13) (sched-key w 14)
+    k1 = expand-round hw k0 k0 1
+    k2 = expand-round hw k1 k1 2
+    k3 = expand-round hw k2 k2 4
+    k4 = expand-round hw k3 k3 8
+    k5 = expand-round hw k4 k4 16
+    k6 = expand-round hw k5 k5 32
+    k7 = expand-round hw k6 k6 64
+    k8 = expand-round hw k7 k7 128
+    k9 = expand-round hw k8 k8 27
+    k10 = expand-round hw k9 k9 54
+    enc = Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+    dec = Schedule10 k10 (dec-inner hw k9) (dec-inner hw k8) (dec-inner hw k7)
+      (dec-inner hw k6) (dec-inner hw k5) (dec-inner hw k4)
+      (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 16 hw enc dec
 
--- | Pack decryption round keys in reverse application order with InvMixColumns on inner keys for hardware rounds.
-read-dec-schedule: Bool -> Bytes -> Nat -> AesSchedule
-read-dec-schedule hw w rounds =
-  if rounds == 10 then
-    Schedule10 (sched-key w 10) (dec-inner hw (sched-key w 9)) (dec-inner hw (sched-key w 8))
-      (dec-inner hw (sched-key w 7)) (dec-inner hw (sched-key w 6)) (dec-inner hw (sched-key w 5))
-      (dec-inner hw (sched-key w 4)) (dec-inner hw (sched-key w 3)) (dec-inner hw (sched-key w 2))
-      (dec-inner hw (sched-key w 1)) (sched-key w 0)
-  else if rounds == 12 then
-    Schedule12 (sched-key w 12) (dec-inner hw (sched-key w 11)) (dec-inner hw (sched-key w 10))
-      (dec-inner hw (sched-key w 9)) (dec-inner hw (sched-key w 8)) (dec-inner hw (sched-key w 7))
-      (dec-inner hw (sched-key w 6)) (dec-inner hw (sched-key w 5)) (dec-inner hw (sched-key w 4))
-      (dec-inner hw (sched-key w 3)) (dec-inner hw (sched-key w 2)) (dec-inner hw (sched-key w 1)) (sched-key w 0)
-  else
-    Schedule14 (sched-key w 14) (dec-inner hw (sched-key w 13)) (dec-inner hw (sched-key w 12))
-      (dec-inner hw (sched-key w 11)) (dec-inner hw (sched-key w 10)) (dec-inner hw (sched-key w 9))
-      (dec-inner hw (sched-key w 8)) (dec-inner hw (sched-key w 7)) (dec-inner hw (sched-key w 6))
-      (dec-inner hw (sched-key w 5)) (dec-inner hw (sched-key w 4)) (dec-inner hw (sched-key w 3))
-      (dec-inner hw (sched-key w 2)) (dec-inner hw (sched-key w 1)) (sched-key w 0)
+-- | Finish a six-word group by propagating its fourth word through
+-- the two remaining words. Keep them in the high half for expand-round.
+tail192: U128 -> U128 -> U128
+tail192 back group =
+  let fourth = group & (u64-to-u128 0xffffffff00000000 << (64: U32)) in
+  back ^ (back << (32: U32)) ^ fourth ^ (fourth >> (32: U32))
+
+-- | Two six-word groups make three round keys. The middle key spans
+-- the boundary between the groups.
+expand192: Bool -> U128 -> U64 -> AesKey
+expand192 hw k0 tail =
+  let
+    b0 = u64-to-u128 tail << (64: U32)
+    a1 = expand-round hw k0 b0 1
+    b1 = tail192 b0 a1
+    k1 = (b0 >> (64: U32)) | (a1 << (64: U32))
+    k2 = (a1 >> (64: U32)) | b1
+    k3 = expand-round hw a1 b1 2
+    b2 = tail192 b1 k3
+    a3 = expand-round hw k3 b2 4
+    b3 = tail192 b2 a3
+    k4 = (b2 >> (64: U32)) | (a3 << (64: U32))
+    k5 = (a3 >> (64: U32)) | b3
+    k6 = expand-round hw a3 b3 8
+    b4 = tail192 b3 k6
+    a5 = expand-round hw k6 b4 16
+    b5 = tail192 b4 a5
+    k7 = (b4 >> (64: U32)) | (a5 << (64: U32))
+    k8 = (a5 >> (64: U32)) | b5
+    k9 = expand-round hw a5 b5 32
+    b6 = tail192 b5 k9
+    a7 = expand-round hw k9 b6 64
+    b7 = tail192 b6 a7
+    k10 = (b6 >> (64: U32)) | (a7 << (64: U32))
+    k11 = (a7 >> (64: U32)) | b7
+    k12 = expand-round hw a7 b7 128
+    enc = Schedule12 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+    dec = Schedule12 k12 (dec-inner hw k11) (dec-inner hw k10) (dec-inner hw k9)
+      (dec-inner hw k8) (dec-inner hw k7) (dec-inner hw k6) (dec-inner hw k5)
+      (dec-inner hw k4) (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 24 hw enc dec
+
+-- | Alternate RotWord/SubWord/Rcon and SubWord-only steps.
+expand256: Bool -> U128 -> U128 -> AesKey
+expand256 hw k0 k1 =
+  let
+    k2 = expand-round hw k0 k1 1
+    k3 = expand-round hw k1 k2 0
+    k4 = expand-round hw k2 k3 2
+    k5 = expand-round hw k3 k4 0
+    k6 = expand-round hw k4 k5 4
+    k7 = expand-round hw k5 k6 0
+    k8 = expand-round hw k6 k7 8
+    k9 = expand-round hw k7 k8 0
+    k10 = expand-round hw k8 k9 16
+    k11 = expand-round hw k9 k10 0
+    k12 = expand-round hw k10 k11 32
+    k13 = expand-round hw k11 k12 0
+    k14 = expand-round hw k12 k13 64
+    enc = Schedule14 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+    dec = Schedule14 k14 (dec-inner hw k13) (dec-inner hw k12) (dec-inner hw k11)
+      (dec-inner hw k10) (dec-inner hw k9) (dec-inner hw k8) (dec-inner hw k7)
+      (dec-inner hw k6) (dec-inner hw k5) (dec-inner hw k4)
+      (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 32 hw enc dec
 
 -- | Encrypt one canonical block.
 aes-encrypt-word: AesKey -> U128 -> U128
@@ -409,7 +393,7 @@ aes-inv-affine v =
   in
   r1 ^ r3 ^ r6 ^ simd-u8x16-splat 5
 
--- | Apply the S-box to every byte; key expansion uses the low word.
+-- | Apply the S-box to every byte.
 aes-sub-bytes: U128 -> U128
 aes-sub-bytes v = aes-affine (gf256-inv v)
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Independent head-to-head benchmark harness comparing Cinch (Multicore CPU & Apple Metal GPU)
-against Futhark 0.25.37 (c, multicore, opencl) on identical inputs, matched numerical
+against Futhark (c, multicore, opencl) on identical inputs, matched numerical
 contracts, and pinned toolchains.
 
 Outputs:
@@ -174,9 +174,7 @@ def verify_case(rows, check_kind):
 
 
 def format_markdown(env, array_report, all_results):
-    lines = []
-    lines.append("# Cinch vs. Futhark 0.25.37 — Independent Benchmark Comparison")
-    lines.append("")
+    lines = ["# Cinch vs. Futhark: Independent Benchmark Comparison", ""]
     lines.append("## Hardware & Pinned Toolchain")
     lines.append("")
     lines.append(f"- **Machine**: {env['chip']} ({env['cpu_cores']} CPU cores, {env['ram_gb']} GB unified RAM)")

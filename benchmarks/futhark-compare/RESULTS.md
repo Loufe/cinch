@@ -1,4 +1,4 @@
-# Cinch vs. Futhark 0.25.37 — Independent Benchmark Comparison
+# Cinch vs. Futhark: Independent Benchmark Comparison
 
 ## Hardware & Pinned Toolchain
 

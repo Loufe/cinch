@@ -123,7 +123,8 @@ external-prim-isa-mask arch sym =
     else if sym == "prim/wide.simd-eor3-u128" then
       isa-capability-bit arch "Avx512F" + isa-capability-bit arch "Avx512Vl"
     else if sym == "prim/wide.cpu-has-vpclmul" then isa-capability-bit arch "Vpclmulqdq"
-    else if sym == "prim/wide.sha256-rnds2-u128" || sym == "prim/wide.cpu-has-shani" then
+    else if sym == "prim/wide.sha256-rnds2-u128" || sym == "prim/wide.sha256-su0-u128"
+        || sym == "prim/wide.sha256-su1-u128" || sym == "prim/wide.cpu-has-shani" then
       isa-capability-bit arch "ShaNi"
     else 0
   else 0
@@ -491,7 +492,7 @@ mvar-monomorphic operation = (operation >= 20 && operation <= 30) || operation >
 
 -- | Evaluate a checked MVar/RwLock/Atomic/Channel/Select call in ordinary argument order and refuse unsupported wide storage.
 builtin-known: String -> Bool
-builtin-known name = machine-integer-builtin name || fast-bytes-builtin name || nat-arithmetic-builtin name || name == "b.newIO" || name == "b.ioWrite" || name == "b.ioRead" || name == "b.ioSleep" || name == "b.pollCancel" || name == "cinch.runtime.bytesNew" || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet" || name == "cinch.runtime.utf8Validate" || name == "cinch.runtime.utf8CountChars" || name == "cinch.runtime.textF64FromDecimal" || name == "cinch.runtime.textF64ToDecimal" || name == "cinch.runtime.slotsFoldNat" || name == "cinch.runtime.natFromI64" || name == "cinch.runtime.natToI64" || (case platform-intrinsic name of Some plan -> True; None -> False)
+builtin-known name = machine-integer-builtin name || fast-bytes-builtin name || nat-arithmetic-builtin name || name == "b.newIO" || name == "b.ioWrite" || name == "b.ioRead" || name == "b.ioSleep" || name == "b.pollCancel" || name == "cinch.runtime.bytesNew" || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet" || name == "cinch.runtime.textF64FromDecimal" || name == "cinch.runtime.textF64ToDecimal" || name == "cinch.runtime.slotsFoldNat" || name == "cinch.runtime.natFromI64" || name == "cinch.runtime.natToI64" || (case platform-intrinsic name of Some plan -> True; None -> False)
 -- | Recognize only the closed scalar registry.
 fast-bytes-builtin: String -> Bool
 fast-bytes-builtin name = case fast-bytes-intrinsic name of Some found -> True; None -> False
@@ -522,7 +523,6 @@ builtin-borrow-mask name count =
   if bytes-borrowable-builtin name && count >= 1 then Some (True : (false-flags (count - 1)))
   else if name == "cinch.runtime.bytesCopy" && count == 5 then Some [True, True, False, False, False]
   else if (name == "cinch.runtime.bytesCompare" || name == "cinch.runtime.bytesEq") && count == 2 then Some [True, True]
-  else if (name == "cinch.runtime.utf8Validate" || name == "cinch.runtime.utf8CountChars") && count == 1 then Some [True]
   else if name == "cinch.runtime.natToI64" && count == 1 then Some [True]
   else case nat-runtime-extern name of
     Some ext | count == 2 -> Some [True, True]
@@ -687,6 +687,7 @@ inline-known-unary-op sym = case sym of
   "data/nat.nat-to-int" -> Some "NatToInt"
   "data/nat.nat-from-i64" -> Some "NatFromI64"
   "data/nat.nat-to-i64" -> Some "NatToI64"
+  "data/int.int-to-i64" -> Some "IntToI64"
   "data/string.string-byte-length" -> Some "StrByteLen"
   other -> None
 inline-known-unary: Writer -> String -> UType -> String -> Bool -> (Writer, String)
@@ -698,7 +699,8 @@ inline-known-unary w op ty operand drop-a = case op of
     ((insn5 (insn5 three "  " shifted " = shl i64 " operand ", 1") "  " result " = or i64 " shifted ", 1"), result)
   "NatToInt" -> inline-nat-to-int w operand drop-a
   "NatFromI64" -> inline-nat-from-i64 w operand
-  "NatToI64" -> inline-nat-to-i64 w operand drop-a
+  "NatToI64" -> inline-integer-to-i64 w operand drop-a False
+  "IntToI64" -> inline-integer-to-i64 w operand drop-a True
   "StrByteLen" -> inline-string-byte-length w ty operand drop-a
   other -> (w, operand)
 inline-known-binary-op: String -> Option String
@@ -822,19 +824,25 @@ inline-nat-from-i64 w operand =
       let w1 = insn2 called "  br label %" joined in
       let (done, result) = fresh (line-label w1 joined) "%v" in
       (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"], result)
--- Immediate `Nat` (`(w & 1) != 0`) decodes to `I64` via `lshr i64 w, 1`.
-inline-nat-to-i64: Writer -> String -> Bool -> (Writer, String)
-inline-nat-to-i64 w operand drop-a =
-  let (one, fast) = fresh w "immediate" in
-  let (two, slow) = fresh one "boxed" in
-  let (three, joined) = fresh two "nattoi64" in
-  let (four, tag) = fresh three "%v" in
-  let (five, is-imm) = fresh four "%v" in
-  let (six, quick) = fresh five "%v" in
-  let tested = (line-label (insn2 (insn5 (line-label (insn-parts (insn5 (insn5 six "  " tag " = and i64 " operand ", 1") "  " is-imm " = icmp ne i64 " tag ", 0") ["  br i1 ", is-imm, ", label %", fast, ", label %", slow, ", !prof !6"]) fast) "  " quick " = lshr i64 " operand ", 1") "  br label %" joined) slow) in
-  case call-cold tested "@cinch_nat_to_i64" [operand] of
+-- Decode tagged integers directly. Only the boxed path owns a reference.
+inline-integer-to-i64: Writer -> String -> Bool -> Bool -> (Writer, String)
+inline-integer-to-i64 w operand drop-a signed =
+  let
+    shift = if signed then " = ashr i64 " else " = lshr i64 "
+    entry = if signed then "@cinch_int_to_i64" else "@cinch_nat_to_i64"
+    ty = if signed then UCon "Int" KType else UCon "Nat" KType
+    (one, fast) = fresh w "immediate"
+    (two, slow) = fresh one "boxed"
+    (three, joined) = fresh two "toi64"
+    (four, is-imm) = fresh three "%v"
+    (five, quick) = fresh four "%v"
+    tagged = insn5 five "  " is-imm " = trunc i64 " operand " to i1"
+    branch = insn-parts tagged ["  br i1 ", is-imm, ", label %", fast, ", label %", slow, ", !prof !6"]
+    decoded = insn5 (line-label branch fast) "  " quick shift operand ", 1"
+    tested = line-label (insn2 decoded "  br label %" joined) slow
+  in case call-cold tested entry [operand] of
     (called, general) ->
-      let dropped = insn2 (drop-if drop-a (UCon "Nat" KType) operand called) "  br label %" joined in
+      let dropped = insn2 (drop-if drop-a ty operand called) "  br label %" joined in
       let (done, result) = fresh (line-label dropped joined) "%v" in
       (insn-parts done ["  ", result, " = phi i64 [ ", quick, ", %", fast, " ], [ ", general, ", %", slow, " ]"], result)
 -- Immediate `Nat` in `[0, 2^62 - 1]` has bit 0 = 1 and bit 63 = 0, so its

@@ -18,12 +18,6 @@
 -- outside this module it cannot be named, and in it every use of a
 -- backing is a read or the source of a copy.
 --
--- The functions here are the REFERENCE SEMANTICS for UTF-8. The
--- runtime provides SIMD-accelerated implementations of the same rules
--- (`cinch_utf8_*` in `seed/runtime/src/string.rs`), tested to agree
--- with this code; the acceleration is a representation detail behind
--- the primitive operations chapter's justified bodies (D89).
---
 -- Module scheme (design/base-library.md): the type's home carries its
 -- instance family (the parked-instance deviation of D159 is over).
 
@@ -34,8 +28,16 @@ import data/option
 import data/list
 import data/bytes
 import data/bytes-builder
-import prim/machine (wrapping-add-i64, wrapping-sub-i64, eq-i64, ge-i64, lt-i64, bit-and-u8, ne-u8, eq-u64, bit-and-u64, bit-or-u64, bit-not-u64, wrapping-shl-u64, count-ones-u64, count-ones-u32, u32-to-i64, wrapping-u32-to-u8, lt-u32, wrapping-i64-to-u8)
+import prim/machine (
+  wrapping-add-i64, wrapping-sub-i64, wrapping-mul-i64, eq-i64, ge-i64, lt-i64,
+  bit-and-u8, ne-u8, eq-u64, bit-and-u64, bit-or-u64, bit-not-u64, wrapping-shl-u64,
+  count-ones-u64, count-ones-u32, u32-to-i64, wrapping-u32-to-u8, lt-u32, wrapping-i64-to-u8,
+  wrapping-i64-to-u32, wrapping-i64-to-u64, u8-to-u64, u32-to-u64, wrapping-shr-u64,
+  raw-div-u64, wrapping-mul-u64, wrapping-sub-u64, wrapping-u64-to-u32, wrapping-u64-to-u8,
+  lt-u64, ge-u64, wrapping-add-u64, eq-u32, target-big-endian, bit-and-u32, wrapping-shr-u32,
+  bit-xor-u64, trailing-zeros-u64, mask-i64)
 import prim/wide
+import prim/simd-ext (simd-u8x16-shuffle, simd-u8x16-xor, simd-u8x16-or)
 import data/char
 import data/hash
 import algebra/semigroup
@@ -72,12 +74,6 @@ export with-string-sink, with-string-span-sink
 -- Conversions copy on the way in (`string-from-bytes`) and on the way
 -- out (`string-to-bytes`); mutation exists only on plain `Bytes`.
 --
--- The functions here are the REFERENCE SEMANTICS for UTF-8. The
--- runtime provides SIMD-accelerated implementations of the same rules
--- (`cinch_utf8_*` in `seed/runtime/src/string.rs`), tested to agree
--- with this code; the acceleration is a representation detail behind
--- the primitive operations chapter's justified bodies (D89).
-
 -- The representation constructor: module-private (the immutability
 -- contract: no API hands out a string's backing). A `StrBuf` wraps a
 -- buffer that is either fresh (`bytes-new` filled here) or a copy,
@@ -169,127 +165,254 @@ utf8-char cp w =
     None -> None
     Some c -> Some (c, w)
 
--- | Validate one plausible multibyte sequence from a four-byte little-endian
--- word, returning its width, or zero when it is not a shortest-form encoding.
--- The continuation masks check all three trailing bytes at once; the lead-byte
--- rules reject overlongs (0xC0, 0xC1, 0xE0 0x80..0x9F, 0xF0 0x80..0x8F),
--- surrogates (0xED 0xA0..0xBF) and values above U+10FFFF (0xF4 0x90..0xBF and
--- every lead above 0xF4). Machine offsets keep the walk unboxed.
-utf8-word-width: U32 -> { w: I64 | 0 <= w }
-utf8-word-width word =
-  let first = bit-and-u32 word 255 in
-  let second = bit-and-u32 (wrapping-shr-u32 word 8) 255 in
-  let cont2 = eq-u32 (bit-and-u32 word 49152) 32768 in
-  let cont3 = eq-u32 (bit-and-u32 word 12632064) 8421376 in
-  let cont4 = eq-u32 (bit-and-u32 word 3233857536) 2155905024 in
-  let two = lt-u32 first 224 in
-  let three = lt-u32 first 240 in
-  let e0valid = if eq-u32 first 224 then ge-u32 second 160 else True in
-  let edvalid = if eq-u32 first 237 then lt-u32 second 160 else True in
-  let f0valid = if eq-u32 first 240 then ge-u32 second 144 else True in
-  let f4valid = if eq-u32 first 244 then lt-u32 second 144 else True in
-  let lead = ge-u32 first 194 && le-u32 first 244 in
-  let tail-valid = if two then cont2 else if three then (cont3 && e0valid && edvalid) else (cont4 && f0valid && f4valid) in
-  if lead && tail-valid then (if two then 2 else if three then 3 else 4) else 0
+-- Keiser and Lemire, “Validating UTF-8 In Less Than One Instruction Per
+-- Byte”. A byte lookup uses PSHUFB on x86, which is not part of SSE2.
+prim lookup-available: U32 -> Bool
+  llvm {
+    ret i8 1
+  } when arch x86_64 when Available Ssse3 justify verify
+  llvm {
+    ret i8 0
+  } when arch x86_64 when not (Available Ssse3) justify verify
+  llvm {
+    ret i8 1
+  } justify verify
 
--- | Validate the last three bytes of a buffer, where no four-byte lookahead
--- exists. Every read carries its own bound, so no caller obligation leaks in.
--- A sequence that would run past the end is malformed, which is the truncated
--- tail rule. Returns the width, or zero when malformed.
-utf8-tail-width: Bytes -> I64 -> I64 -> I64
-utf8-tail-width b end at =
-  if 0 <= at && at < end && end <= bytes-len-i64 b then
-    let first = bytes-get-u8-at b at in
-    let at1 = wrapping-add-i64 at 1 in
-    let second = if 0 <= at1 && at1 < end then bytes-get-u8-at b at1 else 0 in
-    let at2 = wrapping-add-i64 at 2 in
-    let third = if 0 <= at2 && at2 < end then bytes-get-u8-at b at2 else 0 in
-    let at3 = wrapping-add-i64 at 3 in
-    let fourth = if 0 <= at3 && at3 < end then bytes-get-u8-at b at3 else 0 in
-    let two = lt-u8 first 224 in
-    let three = lt-u8 first 240 in
-    let need = if two then (2: I64) else if three then 3 else 4 in
-    let available = le-i64 (wrapping-add-i64 at need) end in
-    let cont2 = eq-u8 (bit-and-u8 second 192) 128 in
-    let cont3 = eq-u8 (bit-and-u8 third 192) 128 in
-    let cont4 = eq-u8 (bit-and-u8 fourth 192) 128 in
-    let e0valid = if eq-u8 first 224 then ge-u8 second 160 else True in
-    let edvalid = if eq-u8 first 237 then lt-u8 second 160 else True in
-    let f0valid = if eq-u8 first 240 then ge-u8 second 144 else True in
-    let f4valid = if eq-u8 first 244 then lt-u8 second 144 else True in
-    let tail-valid =
-          if two then cont2
-          else if three then (cont2 && cont3 && e0valid && edvalid)
-          else (cont2 && cont3 && cont4 && e0valid && edvalid && f0valid && f4valid) in
-    if available && tail-valid then need else 0
-  else 0
+-- Each lane sees the previous three bytes, even across a block boundary.
+-- These constant shuffles lower to EXT on NEON.
+prim prev-one: U128 -> U128 -> U128
+  llvm {
+    %a = bitcast i128 %0 to <16 x i8>
+    %b = bitcast i128 %1 to <16 x i8>
+    %v = shufflevector <16 x i8> %a, <16 x i8> %b, <16 x i32> <i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29, i32 30>
+    %r = bitcast <16 x i8> %v to i128
+    ret i128 %r
+  } justify verify
 
--- | The sign bit of each of the sixteen bytes at `at`, or zero when the block
--- does not fit. A set bit means that byte is not ASCII, and the lanes arrive
--- in memory order, so the lowest set bit is the first non-ASCII offset.
-block-mask-at: Bytes -> I64 -> U32
-block-mask-at b at =
-  if 0 <= at then
-    if nat-from-i64 at + 16 <= bytes-len b
-    then simd-u8x16-movemask (bytes-load-u128 b (nat-from-i64 at))
-    else 0
-  else 0
+prim prev-two: U128 -> U128 -> U128
+  llvm {
+    %a = bitcast i128 %0 to <16 x i8>
+    %b = bitcast i128 %1 to <16 x i8>
+    %v = shufflevector <16 x i8> %a, <16 x i8> %b, <16 x i32> <i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28, i32 29>
+    %r = bitcast <16 x i8> %v to i128
+    ret i128 %r
+  } justify verify
 
--- | Four little-endian bytes at `at`, or zero when they do not fit.
-word-at: Bytes -> I64 -> U32
-word-at b at =
-  if 0 <= at then
-    if nat-from-i64 at + 4 <= bytes-len b
-    then bytes-load-le32 b (nat-from-i64 at)
-    else 0
-  else 0
+prim prev-three: U128 -> U128 -> U128
+  llvm {
+    %a = bitcast i128 %0 to <16 x i8>
+    %b = bitcast i128 %1 to <16 x i8>
+    %v = shufflevector <16 x i8> %a, <16 x i8> %b, <16 x i32> <i32 13, i32 14, i32 15, i32 16, i32 17, i32 18, i32 19, i32 20, i32 21, i32 22, i32 23, i32 24, i32 25, i32 26, i32 27, i32 28>
+    %r = bitcast <16 x i8> %v to i128
+    ret i128 %r
+  } justify verify
 
--- | Validate one sequence at `at` and continue the walk past it. `at` is a
--- proved in-bounds byte offset; a width of zero is a malformed sequence.
-utf8-step-checked: (0 <= at, at < bytes-len-i64 b) => (b: Bytes) -> (end: I64) -> (at: I64) -> Bool
-utf8-step-checked b end at =
-  let first = bytes-get-u8-at b at in
-  if lt-u8 first 128 then utf8-valid-loop b end (wrapping-add-i64 at 1)
-  else if lt-u8 first 194 || gt-u8 first 244 then False
-  else if le-i64 (wrapping-add-i64 at 4) end then
-    let width = utf8-word-width (word-at b at) in
-    if eq-i64 width 0 then False else utf8-valid-loop b end (wrapping-add-i64 at width)
-  else
-    let width = utf8-tail-width b end at in
-    if eq-i64 width 0 then False else utf8-valid-loop b end (wrapping-add-i64 at width)
+prim high-nibbles: U128 -> U128
+  llvm {
+    %v = bitcast i128 %0 to <16 x i8>
+    %s = insertelement <16 x i8> poison, i8 4, i64 0
+    %n = shufflevector <16 x i8> %s, <16 x i8> poison, <16 x i32> zeroinitializer
+    %hi = lshr <16 x i8> %v, %n
+    %r = bitcast <16 x i8> %hi to i128
+    ret i128 %r
+  } justify verify
 
--- | Validate one sequence at `at`, repeating the offset's bound so the walk's
--- own fact does not have to reach across the call.
-utf8-valid-step: Bytes -> I64 -> I64 -> Bool
-utf8-valid-step b end at =
-  if 0 <= at && at < bytes-len-i64 b then utf8-step-checked b end at else False
+-- Mask before the bitcast so the low nibbles stay in the vector register.
+prim low-nibbles: U128 -> U128
+  llvm {
+    %v = bitcast i128 %0 to <16 x i8>
+    %s = insertelement <16 x i8> poison, i8 15, i64 0
+    %n = shufflevector <16 x i8> %s, <16 x i8> poison, <16 x i32> zeroinitializer
+    %lo = and <16 x i8> %v, %n
+    %r = bitcast <16 x i8> %lo to i128
+    ret i128 %r
+  } justify verify
 
--- | The validation walk over `b[0..end)` from I64 offset `at`. One sixteen-byte
--- load covers sixteen bytes: when every lane is ASCII the walk advances
--- sixteen at once, and otherwise the lowest non-ASCII lane gives the exact
--- offset of the next sequence, so no byte is loaded twice. The last fifteen
--- bytes take the scalar path, which bounds-checks every read.
--- The walk advances by at least one, so it is bounded by `end - at`. The
--- measure cannot be proved as written: the step needs `0 < width`, which the
--- prover does not see through the width helpers, so the bootstrap admits the
--- walk with the explicit marker.
+-- Bit 7 is required when the byte two places back is E0..FF, or the
+-- byte three places back is F0..FF. Keep the compare masks lane-wise.
+prim required-lanes: U128 -> U128 -> U128
+  llvm {
+    %a = bitcast i128 %0 to <16 x i8>
+    %b = bitcast i128 %1 to <16 x i8>
+    %s = insertelement <16 x i8> poison, i8 223, i64 0
+    %n = shufflevector <16 x i8> %s, <16 x i8> poison, <16 x i32> zeroinitializer
+    %t = insertelement <16 x i8> poison, i8 239, i64 0
+    %m = shufflevector <16 x i8> %t, <16 x i8> poison, <16 x i32> zeroinitializer
+    %third = icmp ugt <16 x i8> %a, %n
+    %fourth = icmp ugt <16 x i8> %b, %m
+    %need = or <16 x i1> %third, %fourth
+    %mask = sext <16 x i1> %need to <16 x i8>
+    %u = insertelement <16 x i8> poison, i8 128, i64 0
+    %p = shufflevector <16 x i8> %u, <16 x i8> poison, <16 x i32> zeroinitializer
+    %bits = and <16 x i8> %mask, %p
+    %r = bitcast <16 x i8> %bits to i128
+    ret i128 %r
+  } justify verify
+
+prim no-errors: U128 -> Bool
+  llvm {
+    %ok = icmp eq i128 %0, 0
+    %r = zext i1 %ok to i8
+    ret i8 %r
+  } justify verify
+
+-- Three tables, index 0 on the right. Their intersection marks short,
+-- long, overlong-3, above-maximum, surrogate, overlong-2 and overlong-4
+-- pairs in bits 0..6. Bit 7 means adjacent continuations: legal exactly
+-- where a 3- or 4-byte lead requires another continuation.
+#[inline(always)]
+lookup-errors: U128 -> U128 -> U128
+lookup-errors prev block =
+  let
+    first = prev-one prev block
+    hi = simd-u8x16-shuffle 0x49150121808080800202020202020202 (high-nibbles first)
+    lo = simd-u8x16-shuffle 0xcbcbdbcbcbcbcbcbcbcbcb8b8383a3e7 (low-nibbles first)
+    next = simd-u8x16-shuffle 0x01010101babaaee60101010101010101 (high-nibbles block)
+    pairs = bit-and-u128 (bit-and-u128 hi lo) next
+    required = required-lanes (prev-two prev block) (prev-three prev block)
+  in simd-u8x16-xor pairs required
+
+-- Only a full final vector needs an explicit truncation check. For a
+-- partial vector the first padding byte already rejects an unfinished
+-- sequence. Re-read the last full block and shuffle away the overlap.
 #[diverges]
-utf8-valid-loop: Bytes -> I64 -> I64 -> Bool
-utf8-valid-loop b end at =
-  if 0 <= at && at < end && end <= bytes-len-i64 b then
-    if le-i64 (wrapping-add-i64 at 16) end then
-      let mask = block-mask-at b at in
-      if eq-u32 mask 0 then utf8-valid-loop b end (wrapping-add-i64 at 16)
-      else utf8-valid-step b end (wrapping-add-i64 at (u32-to-i64 (trailing-zeros-u32 mask)))
-    else utf8-valid-step b end at
-  else True
+finish-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> U128 -> U128 -> Bool
+finish-blocks b lim limit at prev errors =
+  if 0 <= at && at <= limit then
+    let block = bytes-load-u128-at b at in
+    finish-blocks b lim limit (wrapping-add-i64 at 16) block (simd-u8x16-or errors (lookup-errors prev block))
+  else if at == wrapping-add-i64 limit 16 then
+    no-errors (simd-u8x16-or errors (simd-u8x16-cmpgt prev 0xbfdfefffffffffffffffffffffffffff))
+  else if 0 <= limit then
+    let
+      last = bytes-load-u128-at b limit
+      offset = wrapping-i64-to-u8 (wrapping-sub-i64 at limit)
+      indices = simd-u8x16-add 0x0f0e0d0c0b0a09080706050403020100 (simd-u8x16-splat offset)
+      tail = simd-u8x16-shuffle last indices
+    in no-errors (simd-u8x16-or errors (lookup-errors prev tail))
+  else False
 
--- | Validate UTF-8 from a byte boundary, returning whether every byte from
--- `i` participates in a shortest-form scalar encoding.
+-- A checked last offset proves all earlier loads in the same group.
+-- Both loops establish gap <= at, so the saturating case folds away.
+prim earlier: (at: { x: I64 | 0 <= x }) -> (gap: { g: I64 | 0 <= g }) -> { r: I64 | 0 <= r && r <= at }
+  llvm {
+    %d = sub i64 %0, %1
+    %neg = icmp slt i64 %d, 0
+    %r = select i1 %neg, i64 0, i64 %d
+    ret i64 %r
+  } justify verify
+
+-- Validate four vectors in parallel and reject on the first bad group.
+#[diverges]
+validate-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> U128 -> Bool
+validate-blocks b lim limit at prev =
+  let last = wrapping-add-i64 at 48 in
+  if 48 <= last && last <= limit then
+    let
+      v3 = bytes-load-u128-at b last
+      v2 = bytes-load-u128-at b (earlier last 16)
+      v1 = bytes-load-u128-at b (earlier last 32)
+      v0 = bytes-load-u128-at b (earlier last 48)
+      left = simd-u8x16-or (lookup-errors prev v0) (lookup-errors v0 v1)
+      right = simd-u8x16-or (lookup-errors v1 v2) (lookup-errors v2 v3)
+    in if no-errors (simd-u8x16-or left right) then
+      validate-blocks b lim limit (wrapping-add-i64 at 64) v3
+    else False
+  else finish-blocks b lim limit at prev 0
+
+prim max-lanes: U128 -> U128 -> U128
+  llvm {
+    %a = bitcast i128 %0 to <16 x i8>
+    %b = bitcast i128 %1 to <16 x i8>
+    %v = call <16 x i8> @llvm.umax.v16i8(<16 x i8> %a, <16 x i8> %b)
+    %r = bitcast <16 x i8> %v to i128
+    ret i128 %r
+  } justify verify
+
+#[inline(always)]
+max-four: U128 -> U128 -> U128 -> U128 -> U128
+max-four a b c d = max-lanes (max-lanes a b) (max-lanes c d)
+
+-- A long ASCII prefix needs only one sign-bit test per 256 bytes.
+-- Switch permanently to lookup4 at the first non-ASCII group: mixed
+-- text need not pay for an ASCII test at every step.
+#[diverges]
+skip-ascii: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> Bool
+skip-ascii b lim limit at =
+  let last = wrapping-add-i64 at 240 in
+  if 240 <= last && last <= limit then
+    let
+      v15 = bytes-load-u128-at b last
+      v14 = bytes-load-u128-at b (earlier last 16)
+      v13 = bytes-load-u128-at b (earlier last 32)
+      v12 = bytes-load-u128-at b (earlier last 48)
+      v11 = bytes-load-u128-at b (earlier last 64)
+      v10 = bytes-load-u128-at b (earlier last 80)
+      v9 = bytes-load-u128-at b (earlier last 96)
+      v8 = bytes-load-u128-at b (earlier last 112)
+      v7 = bytes-load-u128-at b (earlier last 128)
+      v6 = bytes-load-u128-at b (earlier last 144)
+      v5 = bytes-load-u128-at b (earlier last 160)
+      v4 = bytes-load-u128-at b (earlier last 176)
+      v3 = bytes-load-u128-at b (earlier last 192)
+      v2 = bytes-load-u128-at b (earlier last 208)
+      v1 = bytes-load-u128-at b (earlier last 224)
+      v0 = bytes-load-u128-at b (earlier last 240)
+      peak = max-four (max-four v0 v1 v2 v3) (max-four v4 v5 v6 v7) (max-four v8 v9 v10 v11) (max-four v12 v13 v14 v15)
+    in if eq-u32 (simd-u8x16-movemask peak) 0 then skip-ascii b lim limit (wrapping-add-i64 at 256)
+    else validate-blocks b lim limit at 0
+  else validate-blocks b lim limit at 0
+
+-- Pack a short suffix into one zero-padded vector without allocating,
+-- reading beyond the buffer, or counting any overlapping bytes twice.
+short-block: Bytes -> Nat -> U128
+short-block b i =
+  let n = bytes-len b in
+  if i + 8 <= n then
+    let
+      first = bytes-load-le64 b i
+      last = bytes-load-le64 b (n - 8)
+      gap = wrapping-sub-i64 (nat-to-i64 n) (nat-to-i64 i)
+      shift = wrapping-i64-to-u32 (wrapping-mul-i64 (wrapping-sub-i64 16 gap) 8)
+    in simd-u64x2-pack first (if gap == 8 then 0 else wrapping-shr-u64 last shift)
+  else if i + 4 <= n then
+    let
+      first = u32-to-u64 (bytes-load-le32 b i)
+      last = u32-to-u64 (bytes-load-le32 b (n - 4))
+      gap = wrapping-sub-i64 (nat-to-i64 n) (nat-to-i64 i)
+      shift = wrapping-i64-to-u32 (wrapping-mul-i64 (wrapping-sub-i64 8 gap) 8)
+      high = wrapping-shl-u64 (wrapping-shr-u64 last shift) 32
+    in simd-u64x2-pack (bit-or-u64 first high) 0
+  else
+    let
+      a = if i < n then u8-to-u64 (bytes-get-u8 b i) else 0
+      c = if i + 1 < n then u8-to-u64 (bytes-get-u8 b (i + 1)) else 0
+      d = if i + 2 < n then u8-to-u64 (bytes-get-u8 b (i + 2)) else 0
+    in simd-u64x2-pack (bit-or-u64 a (bit-or-u64 (wrapping-shl-u64 c 8) (wrapping-shl-u64 d 16))) 0
+
+#[diverges]
+validate-scalars: Bytes -> Nat -> Bool
+validate-scalars b i =
+  if i == bytes-len b then True
+  else case utf8-at b i of
+    None -> False
+    Some pair -> case pair of
+      (c, width) -> validate-scalars b (i + width)
+
+-- | Validate a suffix independently: a continuation at its start is
+-- malformed even if it would complete a lead before the starting offset.
+#[multiversion]
 utf8-valid-from: Bytes -> Nat -> Bool
 utf8-valid-from b i =
-  if i <= bytes-len b then utf8-valid-loop b (bytes-len-i64 b) (nat-to-i64 i)
-  else False
+  let n = bytes-len b in
+  if i > n then False
+  else if target-big-endian 0 || not (lookup-available 0) then validate-scalars b i
+  else if 16 <= n then
+    let lim = n - 16 in
+    if lim < 240 then validate-blocks b lim (nat-to-i64 lim) (nat-to-i64 i) 0
+    else skip-ascii b lim (nat-to-i64 lim) (nat-to-i64 i)
+  else if i == n then True
+  else no-errors (lookup-errors 0 (short-block b i))
 
 string-from-bytes: Bytes -> Option String
 string-from-bytes b =
@@ -342,70 +465,397 @@ string-find-byte-from s start end needle = bytes-find-byte-from (string-bytes-ra
 string-find-substring-from: String -> I64 -> Bytes -> I64
 string-find-substring-from s start needle = bytes-find-substring-from (string-bytes-raw s) start needle
 
--- | Format an unsigned 64-bit integer as decimal ASCII directly into an immutable `String`
--- with one exact-length allocation, zero extra copy, and zero UTF-8 re-validation.
-string-from-u64: U64 -> String
-string-from-u64 v = StrBuf (format-u64-dec-bytes v)
+-- Pack two groups of four digits, most significant digit in the low
+-- byte, ready for a little-endian store. For 0 <= x < 10000, x * 5243
+-- shifted right 19 is exactly x / 100; for 0 <= y < 100, y * 205
+-- shifted right 11 is y / 10. Neither product spills into the next
+-- lane. The masks discard bits shifted in from neighbouring lanes.
+#[inline(always)]
+decimal-eight: U64 -> U64 -> U64
+decimal-eight hi lo =
+  let
+    quads = bit-or-u64 hi (wrapping-shl-u64 lo 32)
+    high = bit-and-u64 (wrapping-shr-u64 (wrapping-mul-u64 quads 5243) 19) 0x7f0000007f
+    low = wrapping-sub-u64 quads (wrapping-mul-u64 high 100)
+    pairs = bit-or-u64 high (wrapping-shl-u64 low 16)
+    tens = bit-and-u64 (wrapping-shr-u64 (wrapping-mul-u64 pairs 205) 11) 0x000f000f000f000f
+    units = wrapping-sub-u64 pairs (wrapping-mul-u64 tens 10)
+  in bit-or-u64 0x3030303030303030 (bit-or-u64 tens (wrapping-shl-u64 units 8))
 
--- | Format a signed 64-bit integer as decimal ASCII directly into an immutable `String`
--- with one exact-length allocation, zero extra copy, and zero UTF-8 re-validation.
-string-from-i64: I64 -> String
-string-from-i64 x = StrBuf (format-i64-dec-bytes x)
+#[inline(always)]
+decimal-quad: U64 -> U64 -> U64
+decimal-quad a b = wrapping-sub-u64 a (wrapping-mul-u64 b 10000)
 
--- Decimal formatting of the mathematical integers. A value inside the
--- machine range is written by the 4-digit SWAR writer in one exact-length
--- allocation; a larger one splits off 18 digits per `Nat` division, which
--- is 18 times fewer bignum divisions than dividing by ten.
--- The digits are raw ASCII bytes (48..=57), so sealing the buffer needs no
--- UTF-8 scan or copy.
+-- Skip whole zero digits at the front of a nonzero leading group.
+-- Each '0' becomes a zero byte, starting at the low end of the word.
+#[inline(always)]
+leading-shift: U64 -> U32
+leading-shift head = bit-and-u32 (trailing-zeros-u64 (bit-xor-u64 head 0x3030303030303030)) 56
 
--- | Decimal digit count of a `Nat`: the `clz` path for machine-range
--- values, 10^18 chunks above it.
-nat-decimal-len: Nat -> Nat
-nat-decimal-len n =
-  if n <= 9223372036854775807 then
-    let d = u64-dec-len (wrapping-i64-to-u64 (nat-to-i64 n)) in
-    if 0 <= d then nat-from-i64 d else 1
-  else 18 + nat-decimal-len (nat-div n 1000000000000000000)
+#[inline(always)]
+with-sign: U64 -> Bool -> U64
+with-sign packed negative =
+  if negative then bit-or-u64 45 (wrapping-shl-u64 packed 8) else packed
 
--- | Write the decimal digits of `n` as exactly `count` places ending at
--- exclusive `end-pos`, zero-padded on the left. `count` is the value's
--- digit count (plus any sign slot the caller reserved), so every 18-digit
--- chunk has its places. A chunk is below 10^18, so it is always inside the
--- machine range and takes the padded writer directly.
-nat-decimal-fill: Bytes -> I64 -> I64 -> Nat -> Unit
-nat-decimal-fill buf end-pos count n =
-  if count <= 0 then ()
-  else if n <= 9223372036854775807 then
-    write-u64-dec-padded buf end-pos count (wrapping-i64-to-u64 (nat-to-i64 n))
+#[inline(always)]
+quad-width: U64 -> I64
+quad-width x =
+  if lt-u64 x 100 then (if lt-u64 x 10 then 1 else 2)
+  else if lt-u64 x 1000 then 3 else 4
+
+-- A two-to-four digit group fits in one packed quad. Its length is
+-- independent of the packing chain, so allocation need not wait for it.
+#[inline(always)]
+small-decimal: U64 -> Bool -> Bytes
+small-decimal x negative =
+  let
+    digits = decimal-eight 0 x
+    width = if lt-u64 x 100 then (2: I64) else if lt-u64 x 1000 then 3 else 4
+    n = nat-from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 7)
+    shift = wrapping-i64-to-u32 (wrapping-sub-i64 64 (wrapping-mul-i64 width 8))
+    first = with-sign (wrapping-shr-u64 digits shift) negative
+    b = bytes-new n
+    _ = if 4 <= n then
+          let _ = bytes-store-le32-at b 0 (wrapping-u64-to-u32 first) in
+          if 5 <= n then bytes-set-u8-at b 4 (wrapping-u64-to-u8 (wrapping-shr-u64 digits 56)) else ()
+        else if 2 <= n then
+          let
+            _ = bytes-set-u8-at b 0 (wrapping-u64-to-u8 first)
+            _ = bytes-set-u8-at b 1 (wrapping-u64-to-u8 (wrapping-shr-u64 first 8))
+          in if 3 <= n then bytes-set-u8-at b 2 (wrapping-u64-to-u8 (wrapping-shr-u64 first 16)) else ()
+        else ()
+  in b
+
+-- The independent constant quotients let the processor form the digit
+-- groups in parallel. After stripping leading zeroes, overlapping stores
+-- put back any digits displaced by the sign, without an extra buffer.
+#[inline(always)]
+word-decimal: U64 -> Bool -> Bytes
+word-decimal x negative =
+  if lt-u64 x 10 then
+    let digit = wrapping-u64-to-u8 (bit-or-u64 48 x) in
+    if negative then
+      let
+        b = bytes-new 2
+        _ = bytes-set-u8-at b 0 45
+        _ = bytes-set-u8-at b 1 digit
+      in b
+    else
+      let
+        b = bytes-new 1
+        _ = bytes-set-u8-at b 0 digit
+      in b
+  else if lt-u64 x 10000 then small-decimal x negative
+  else if lt-u64 x 100000000 then
+    let
+      p = raw-div-u64 x 10000
+      digits = decimal-eight p (decimal-quad x p)
+    -- A full word needs neither a width calculation nor a shift.
+    in if ge-u64 p 1000 then
+      if negative then
+        let
+          b = bytes-new 9
+          _ = bytes-set-u8-at b 0 45
+          _ = bytes-store-le64-at b 1 digits
+        in b
+      else
+        let
+          b = bytes-new 8
+          _ = bytes-store-le64-at b 0 digits
+        in b
+    else
+      let
+        width = wrapping-add-i64 4 (quad-width p)
+        n = nat-from-i64 (mask-i64 (if negative then wrapping-add-i64 width 1 else width) 15)
+        skip = wrapping-i64-to-u32 (wrapping-sub-i64 64 (wrapping-mul-i64 width 8))
+        first = with-sign (wrapping-shr-u64 digits skip) negative
+        b = bytes-new n
+        _ = if 4 <= n then
+              let _ = bytes-store-le32-at b 0 (wrapping-u64-to-u32 first) in
+              bytes-store-le32 b (n - 4) (wrapping-u64-to-u32 (wrapping-shr-u64 digits 32))
+            else ()
+      in b
   else
-    let chunk = nat-rem n 1000000000000000000 in
-    let rest = nat-div n 1000000000000000000 in
-    let _ = write-u64-dec-padded buf end-pos 18 (wrapping-i64-to-u64 (nat-to-i64 chunk)) in
-    nat-decimal-fill buf (wrapping-sub-i64 end-pos 18) (wrapping-sub-i64 count 18) rest
+    let
+      p = raw-div-u64 x 10000
+      q = raw-div-u64 x 100000000
+      r = raw-div-u64 x 1000000000000
+      s = raw-div-u64 x 10000000000000000
+      low = decimal-eight (decimal-quad p q) (decimal-quad x p)
+      mid = decimal-eight (decimal-quad r s) (decimal-quad q r)
+      head = if lt-u64 x 10000000000000000 then mid else decimal-eight 0 s
+      top = if lt-u64 x 10000000000000000 then (if lt-u64 q 10000 then q else r) else s
+      base = if lt-u64 x 10000000000000000 then (if lt-u64 q 10000 then (8: I64) else 12) else 16
+      digits = wrapping-add-i64 base (quad-width top)
+      skip = leading-shift head
+      first = with-sign (wrapping-shr-u64 head skip) negative
+      width = if negative then wrapping-add-i64 digits 1 else digits
+      n = nat-from-i64 (mask-i64 width 31)
+      b = bytes-new n
+      _ = if 8 < n then
+            let
+              _ = bytes-store-le64-at b 0 first
+              _ = if 16 < n then bytes-store-le64 b (n - 16) mid else ()
+            in bytes-store-le64 b (n - 8) low
+          else ()
+    in b
 
--- | Decimal ASCII bytes of an arbitrary-precision `Nat`.
+signed-decimal: I64 -> Bytes
+signed-decimal x =
+  let negative = lt-i64 x 0 in
+  word-decimal (wrapping-i64-to-u64 (if negative then wrapping-sub-i64 0 x else x)) negative
+
+-- | Decimal ASCII with one exact-length allocation. The sign and digits
+-- are ASCII by construction, so sealing the buffer needs no UTF-8 scan.
+string-from-u64: U64 -> String
+string-from-u64 v = StrBuf (word-decimal v False)
+
+-- | Signed decimal ASCII, including the minimum signed word.
+string-from-i64: I64 -> String
+string-from-i64 x = StrBuf (signed-decimal x)
+
+-- The high word of x*y+z. With z <= 2^64-1 the sum fits in 128 bits.
+prim high-product: U64 -> U64 -> U64 -> U64
+  llvm {
+    %a = zext i64 %0 to i128
+    %b = zext i64 %1 to i128
+    %c = zext i64 %2 to i128
+    %p = mul i128 %a, %b
+    %v = add i128 %p, %c
+    %s = lshr i128 %v, 64
+    %r = trunc i128 %s to i64
+    ret i64 %r
+  } justify verify
+
+-- Möller and Granlund's 2-by-1 division with a precomputed reciprocal.
+-- D = 10^19, V = floor((2^128 - 1) / D) - 2^64. With h < D, the
+-- quotient of (h * 2^64 + l) / D fits in one word. The low half of
+-- the product resolves a wrapped negative remainder.
+#[inline(always)]
+decimal-quotient: U64 -> U64 -> U64
+decimal-quotient h l =
+  let
+    high = high-product h 15581492618384294730 l
+    low = wrapping-add-u64 (wrapping-mul-u64 h 15581492618384294730) l
+    q = wrapping-add-u64 (wrapping-add-u64 high h) 1
+    r = wrapping-sub-u64 l (wrapping-mul-u64 q 10000000000000000000)
+    over = lt-u64 low r
+    q1 = if over then wrapping-sub-u64 q 1 else q
+    r1 = if over then wrapping-add-u64 r 10000000000000000000 else r
+  in if lt-u64 r1 10000000000000000000 then q1 else wrapping-add-u64 q1 1
+
+#[inline(always)]
+decimal-rem: U64 -> U64 -> U64
+decimal-rem l q = wrapping-sub-u64 l (wrapping-mul-u64 q 10000000000000000000)
+
+-- A full group has three digits followed by two groups of eight.
+#[inline(always)]
+write-group: (at + 19 <= bytes-len b) => (b: Bytes) -> (at: Nat) -> U64 -> Unit
+write-group b at x =
+  let
+    p = raw-div-u64 x 10000
+    q = raw-div-u64 x 100000000
+    r = raw-div-u64 x 1000000000000
+    s = raw-div-u64 x 10000000000000000
+    low = decimal-eight (decimal-quad p q) (decimal-quad x p)
+    mid = decimal-eight (decimal-quad r s) (decimal-quad q r)
+    first = wrapping-shr-u64 (decimal-eight 0 s) 40
+    _ = bytes-store-le32 b at (wrapping-u64-to-u32 first)
+    _ = bytes-store-le64 b (at + 3) mid
+  in bytes-store-le64 b (at + 11) low
+
+head-size: U64 -> Bool -> Nat
+head-size x negative =
+  let
+    digits = u64-dec-len x
+    width = if negative then wrapping-add-i64 digits 1 else digits
+  in nat-from-i64 (mask-i64 width 31)
+
+write-head: (width <= bytes-len b) => (b: Bytes) -> (width: Nat) -> U64 -> Bool -> Unit
+write-head b width x negative =
+  let
+    end = nat-to-i64 width
+    digits = if negative then wrapping-sub-i64 end 1 else end
+    _ = if negative && 0 < width then bytes-set-u8-at b 0 45 else ()
+  in write-u64-dec-padded b end digits x
+
+-- Keep up to five binary words in registers. Each division by 10^19
+-- removes one decimal group; only the head has variable width.
+emit-groups: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> Nat -> Bool -> Bytes
+emit-groups top a c d e f count negative =
+  let
+    width = head-size top negative
+    b = bytes-new (width + 19 + 19 * count)
+    _ = write-head b width top negative
+    _ = write-group b width a
+    _ = if 1 <= count then write-group b (width + 19) c else ()
+    _ = if 2 <= count then write-group b (width + 38) d else ()
+    _ = if 3 <= count then write-group b (width + 57) e else ()
+    _ = if 4 <= count then write-group b (width + 76) f else ()
+  in b
+
+#[inline(always)]
+two-words: U64 -> U64 -> Bool -> Bytes
+two-words h l negative =
+  let
+    big = ge-u64 h 10000000000000000000
+    hi = if big then wrapping-sub-u64 h 10000000000000000000 else h
+    q = decimal-quotient hi l
+    r = decimal-rem l q
+  in if big then
+    let upper = decimal-quotient 1 q in
+    emit-groups upper (decimal-rem q upper) r 0 0 0 1 negative
+  else emit-groups q r 0 0 0 0 0 negative
+
+-- Long division of (h,m,l) leaves a three-word quotient (big,p,q)
+-- and the lowest 19 digits in last. Repeat until the leading digits
+-- fit in one word.
+#[inline(always)]
+three-words: U64 -> U64 -> U64 -> Bool -> Bytes
+three-words h m l negative =
+  let
+    big = ge-u64 h 10000000000000000000
+    hi = if big then wrapping-sub-u64 h 10000000000000000000 else h
+    p = decimal-quotient hi m
+    q = decimal-quotient (decimal-rem m p) l
+    last = decimal-rem l q
+    high = if big then decimal-quotient 1 p else if lt-u64 p 10000000000000000000 then 0 else 1
+    mid = decimal-quotient (decimal-rem p high) q
+    middle = decimal-rem q mid
+  in if eq-u64 high 0 then emit-groups mid middle last 0 0 0 1 negative
+  else
+    let top = decimal-quotient high mid in
+    emit-groups top (decimal-rem mid top) middle last 0 0 2 negative
+
+-- Long division with a zero-extended high word for shorter inputs.
+-- Each row consumes the previous quotient; the right edge gives the
+-- decimal groups in reverse order. The upper quotient is at most 11.
+wide-words: U64 -> U64 -> U64 -> U64 -> U64 -> Bool -> Bytes
+wide-words a b c d e negative =
+  let
+    h = if ge-u64 a 10000000000000000000 then (1: U64) else 0
+    i = decimal-quotient (decimal-rem a h) b
+    j = decimal-quotient (decimal-rem b i) c
+    k = decimal-quotient (decimal-rem c j) d
+    l = decimal-quotient (decimal-rem d k) e
+    last = decimal-rem e l
+    m = decimal-quotient h i
+    n = decimal-quotient (decimal-rem i m) j
+    o = decimal-quotient (decimal-rem j n) k
+    p = decimal-quotient (decimal-rem k o) l
+    penult = decimal-rem l p
+    q = decimal-quotient m n
+    r = decimal-quotient (decimal-rem n q) o
+    s = decimal-quotient (decimal-rem o r) p
+    middle = decimal-rem p s
+  in if eq-u64 q 0 && eq-u64 r 0 then emit-groups s middle penult last 0 0 2 negative
+  else
+    let
+      t = decimal-quotient q r
+      u = decimal-quotient (decimal-rem r t) s
+      lower = decimal-rem s u
+    in if eq-u64 t 0 then emit-groups u lower middle penult last 0 3 negative
+    else
+      let top = decimal-quotient t u in
+      emit-groups top (decimal-rem u top) lower middle penult last 4 negative
+
+-- A signed count gives the sign and the number of magnitude words
+-- together. The word at index zero is the least significant.
+foreign import ccall "cinch.runtime.natWordCount" nat-word-count: Nat -> I64
+foreign import ccall "cinch.runtime.intWordCount" int-word-count: Int -> I64
+foreign import ccall "cinch.runtime.natWordAt" nat-word-at: Nat -> I64 -> U64
+foreign import ccall "cinch.runtime.intWordAt" int-word-at: Int -> I64 -> U64
+
+-- Multiply the base-10^19 scratch digits by 2^64 and add one word.
+-- Each step propagates a single word of carry; the final carry needs
+-- at most two new digits. `top` is the index of the highest digit.
+append-word: (at <= top, 8 * top + 24 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (at: Nat) -> U64 -> { n: Nat | n <= top + 2 }
+append-word b top at carry =
+  let
+    digit = bytes-load-le64 b (8 * at)
+    q = decimal-quotient digit carry
+    _ = bytes-store-le64 b (8 * at) (decimal-rem carry q)
+  in if at < top then append-word b top (at + 1) q
+  else if eq-u64 q 0 then top
+  else if lt-u64 q 10000000000000000000 then
+    let _ = bytes-store-le64 b (8 * top + 8) q in top + 1
+  else
+    let
+      _ = bytes-store-le64 b (8 * top + 8) (wrapping-sub-u64 q 10000000000000000000)
+      _ = bytes-store-le64 b (8 * top + 16) 1
+    in top + 2
+
+-- Consume the words most significant first. Keep both loops as direct
+-- reads so neither source needs a closure or an intermediate array.
+collect-nat: (8 * top + 16 * left + 8 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Nat -> { n: Nat | 8 * n + 8 <= bytes-len b }
+collect-nat b top left n =
+  if left == 0 then top
+  else
+    let
+      at = left - 1
+      word = nat-word-at n (nat-to-i64 at)
+      next = append-word b top 0 word
+    in collect-nat b next at n
+
+collect-int: (8 * top + 16 * left + 8 <= bytes-len b) => (b: Bytes) -> (top: Nat) -> (left: Nat) -> Int -> { n: Nat | 8 * n + 8 <= bytes-len b }
+collect-int b top left x =
+  if left == 0 then top
+  else
+    let
+      at = left - 1
+      word = int-word-at x (nat-to-i64 at)
+      next = append-word b top 0 word
+    in collect-int b next at x
+
+write-groups: (8 * left <= bytes-len src, at + 19 * left <= bytes-len dst) => (src: Bytes) -> (dst: Bytes) -> (at: Nat) -> (left: Nat) -> Unit
+write-groups src dst at left =
+  if left == 0 then ()
+  else
+    let
+      index = left - 1
+      _ = write-group dst at (bytes-load-le64 src (8 * index))
+    in write-groups src dst (at + 19) index
+
+emit-many: (8 * count + 8 <= bytes-len scratch) => (scratch: Bytes) -> (count: Nat) -> Bool -> Bytes
+emit-many scratch count negative =
+  let
+    top = bytes-load-le64 scratch (8 * count)
+    width = head-size top negative
+    b = bytes-new (width + 19 * count)
+    _ = write-head b width top negative
+    _ = write-groups scratch b width count
+  in b
+
 nat-decimal-bytes: Nat -> Bytes
 nat-decimal-bytes n =
-  if n <= 9223372036854775807 then format-u64-dec-bytes (wrapping-i64-to-u64 (nat-to-i64 n))
+  let count = nat-word-count n in
+  if count <= 1 then word-decimal (nat-word-at n 0) False
+  else if count == 2 then two-words (nat-word-at n 1) (nat-word-at n 0) False
+  else if count == 3 then three-words (nat-word-at n 2) (nat-word-at n 1) (nat-word-at n 0) False
+  else if count <= 5 then wide-words (nat-word-at n 4) (nat-word-at n 3) (nat-word-at n 2) (nat-word-at n 1) (nat-word-at n 0) False
   else
-    let buf = bytes-new (nat-decimal-len n) in
-    let width = bytes-len-i64 buf in
-    let _ = nat-decimal-fill buf width width n in
-    buf
+    let
+      words = nat-from-i64 count
+      b = bytes-new (16 * words + 8)
+      top = collect-nat b 0 words n
+    in emit-many b top False
 
--- | Decimal ASCII bytes of an arbitrary-precision `Int`, sign included.
 int-decimal-bytes: Int -> Bytes
 int-decimal-bytes x =
-  if x < 0 then
-    let magnitude = nat-from-int (0 - x) in
-    let buf = bytes-new (nat-decimal-len magnitude + 1) in
-    let width = bytes-len-i64 buf in
-    let _ = if 0 < width then bytes-set-u8-at buf 0 45 else () in
-    let _ = nat-decimal-fill buf width (wrapping-sub-i64 width 1) magnitude in
-    buf
-  else if -9223372036854775808 <= x && x <= 9223372036854775807 then format-i64-dec-bytes (int-to-i64 x)
-  else nat-decimal-bytes (nat-from-int x)
+  let
+    size = int-word-count x
+    negative = lt-i64 size 0
+    count = if negative then wrapping-sub-i64 0 size else size
+  in if count <= 1 then word-decimal (int-word-at x 0) negative
+  else if count == 2 then two-words (int-word-at x 1) (int-word-at x 0) negative
+  else if count == 3 then three-words (int-word-at x 2) (int-word-at x 1) (int-word-at x 0) negative
+  else if count <= 5 then wide-words (int-word-at x 4) (int-word-at x 3) (int-word-at x 2) (int-word-at x 1) (int-word-at x 0) negative
+  else
+    let
+      words = nat-from-i64 count
+      b = bytes-new (16 * words + 8)
+      top = collect-int b 0 words x
+    in emit-many b top negative
 
 -- Both conversions build a fresh ASCII buffer, so sealing it needs no
 -- UTF-8 scan or copy.

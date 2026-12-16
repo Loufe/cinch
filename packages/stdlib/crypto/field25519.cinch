@@ -1,7 +1,7 @@
 -- | Constant-time arithmetic in the field of integers modulo 2^255 - 19, shared by X25519 and Ed25519.
 -- An element is five 51-bit limbs (little-endian radix 2^51). Each product
 -- column accumulates its five 64x64-bit products in a 128-bit `U128` register,
--- so a multiplication is five independent wide columns and one carry chain;
+-- so a multiplication is five independent wide columns and two parallel carry rounds;
 -- additions and subtractions carry immediately, keeping every limb below 2^52
 -- so the next product cannot overflow. Every operation is free of
 -- data-dependent branches and memory access: conditional swaps and selections
@@ -16,7 +16,7 @@ import data/machine
 import data/wide
 
 export Fe (..), fe-zero, fe-one, fe-from-u64, fe-square, fe-mul-small
-export Loose, fe-sum, fe-difference, loose-mul, loose-square, loose-scale
+export Loose, fe-loose, fe-sum, fe-difference, loose-mul, loose-square, loose-scale
 export fe-invert, fe-pow22523, fe-swap, fe-select, fe-from-bytes, fe-from-halves, fe-to-bytes, fe-is-negative, fe-is-zero, fe-equal, fe-limbs
 
 -- | A field element as five limbs, each normally below 2^52.
@@ -50,7 +50,7 @@ fe-limbs a = case a of Fe a0 a1 a2 a3 a4 -> (a0, a1, a2, a3, a4)
 
 -- | One round of carries, every limb at once: each limb keeps its low 51 bits
 -- and takes the excess of the limb below (the top limb's excess wraps to the
--- bottom through 19). For limbs below 2^54 the result is below 2^51 + 2^8.
+-- bottom through 19). Even full words give limbs below 2^51 + 19 * 2^13.
 weak-carry: U64 -> U64 -> U64 -> U64 -> U64 -> Fe
 weak-carry a0 a1 a2 a3 a4 =
   with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
@@ -120,6 +120,10 @@ data Loose = {
 
 }
 
+-- | Widen the limb bound without changing the value.
+fe-loose: Fe -> Loose
+fe-loose a = case a of Fe a0 a1 a2 a3 a4 -> Loose a0 a1 a2 a3 a4
+
 -- | a + b, carries pending.
 fe-sum: Fe -> Fe -> Loose
 fe-sum a b =
@@ -139,30 +143,29 @@ fe-difference a b =
           ((a2 + 9007199254740988) - b2) ((a3 + 9007199254740988) - b3)
           ((a4 + 9007199254740988) - b4)
 
--- | The reduced product of two pending values.
-loose-mul: Loose -> Loose -> Fe
-loose-mul a b = case a of
-  Loose a0 a1 a2 a3 a4 -> case b of
-    Loose b0 b1 b2 b3 b4 -> fe-mul (Fe a0 a1 a2 a3 a4) (Fe b0 b1 b2 b3 b4)
+-- | The product accepts either tight or loose bounds on the inputs.
+fe-mul: Fe -> Fe -> Fe
+fe-mul a b = loose-mul (fe-loose a) (fe-loose b)
 
 -- | The reduced square of a pending value.
 loose-square: Loose -> Fe
 loose-square a = case a of Loose a0 a1 a2 a3 a4 -> fe-square (Fe a0 a1 a2 a3 a4)
 
--- | A pending value times a constant below 2^13, reduced.
+-- | A pending value times a constant below 2^17, reduced.
 loose-scale: Loose -> U64 -> Fe
 loose-scale a k = case a of Loose a0 a1 a2 a3 a4 -> fe-mul-small (Fe a0 a1 a2 a3 a4) k
 
--- | Product: five 128-bit columns, then one carry chain. Limbs of either
+-- | Product: five 128-bit columns, then two carry rounds. Limbs of either
 -- operand may be as large as 2^54. The terms that wrap past 2^255 carry a
 -- factor of 19, applied to the limbs of b before the wide multiplies so it
 -- costs four 64-bit products instead of four 128-bit ones.
-fe-mul: Fe -> Fe -> Fe
-fe-mul a b =
+#[inline(always)]
+loose-mul: Loose -> Loose -> Fe
+loose-mul a b =
   with (add = WrappingAddU128) in with (mul = WrappingMulU64) in
   case a of
-    Fe a0 a1 a2 a3 a4 -> case b of
-      Fe b0 b1 b2 b3 b4 ->
+    Loose a0 a1 a2 a3 a4 -> case b of
+      Loose b0 b1 b2 b3 b4 ->
         let
           c1 = b1 * 19
           c2 = b2 * 19
@@ -198,24 +201,21 @@ fe-square a =
       in
       settle t0 t1 t2 t3 t4
 
--- | Carry five 128-bit columns into reduced limbs.
+-- | Split each column independently instead of rippling a carry through
+-- five wide sums. With inputs below 2^54, each column is below 77 * 2^108
+-- and the top one below 5 * 2^108. Thus even the wrapped sum is below
+-- 2^51 + 95 * 2^57 < 2^64. One more round suffices for the field bound.
 settle: U128 -> U128 -> U128 -> U128 -> U128 -> Fe
 settle t0 t1 t2 t3 t4 =
   with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
   let
-    u1 = carry-into t0 t1
-    u2 = carry-into u1 t2
-    u3 = carry-into u2 t3
-    u4 = carry-into u3 t4
-    r0 = low-limb t0 + high-limb u4 * 19
+    r0 = low-limb t0 + high-limb t4 * 19
+    r1 = low-limb t1 + high-limb t0
+    r2 = low-limb t2 + high-limb t1
+    r3 = low-limb t3 + high-limb t2
+    r4 = low-limb t4 + high-limb t3
   in
-  Fe (low51 r0) (low-limb u1 + (r0 >> (51: U32))) (low-limb u2) (low-limb u3) (low-limb u4)
-
--- | Add the carry out of the previous column to the next column.
-carry-into: U128 -> U128 -> U128
-carry-into prev next =
-  with (add = WrappingAddU128) in
-  next + (prev >> (51: U32))
+  weak-carry r0 r1 r2 r3 r4
 
 -- | The low 51 bits of a column.
 low-limb: U128 -> U64
@@ -225,10 +225,22 @@ low-limb value = low51 (wrapping-u128-to-u64 value)
 high-limb: U128 -> U64
 high-limb value = wrapping-u128-to-u64 (value >> (51: U32))
 
--- | Multiply by a constant below 2^13 (such as 121665): one carry chain over 128-bit limbs.
+-- | Multiply by a constant below 2^17 (such as 121665). Each product
+-- has fewer than 2^20 carry units, so a single parallel round suffices.
 fe-mul-small: Fe -> U64 -> Fe
-fe-mul-small a k = case a of
-  Fe a0 a1 a2 a3 a4 -> settle (wide-mul a0 k) (wide-mul a1 k) (wide-mul a2 k) (wide-mul a3 k) (wide-mul a4 k)
+fe-mul-small a k =
+  with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 ->
+      let
+        t0 = wide-mul a0 k
+        t1 = wide-mul a1 k
+        t2 = wide-mul a2 k
+        t3 = wide-mul a3 k
+        t4 = wide-mul a4 k
+      in
+      Fe (low-limb t0 + high-limb t4 * 19) (low-limb t1 + high-limb t0)
+        (low-limb t2 + high-limb t1) (low-limb t3 + high-limb t2) (low-limb t4 + high-limb t3)
 
 -- | Full 128-bit product of two words.
 wide-mul: U64 -> U64 -> U128

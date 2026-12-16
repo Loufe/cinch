@@ -698,6 +698,10 @@ pub enum NatOp {
     FromU128,
     /// `natToU128`: value as a `U128`; the caller proves it fits.
     ToU128,
+    /// Number of 64-bit magnitude words, with the sign of the value.
+    WordCount,
+    /// Zero-extended absolute magnitude in little-endian word order.
+    WordAt,
 }
 
 impl NatOp {
@@ -713,6 +717,8 @@ impl NatOp {
             NatOp::ToI64 => "ToI64",
             NatOp::FromU128 => "FromU128",
             NatOp::ToU128 => "ToU128",
+            NatOp::WordCount => "WordCount",
+            NatOp::WordAt => "WordAt",
         }
     }
 
@@ -729,6 +735,8 @@ impl NatOp {
             NatOp::ToI64 => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatToI64.descriptor().runtime.descriptor().symbol,
             NatOp::FromU128 => "cinch_nat_from_u128",
             NatOp::ToU128 => "cinch_nat_to_u128",
+            NatOp::WordCount => "cinch_nat_word_count",
+            NatOp::WordAt => "cinch_nat_word_at",
         }
     }
 }
@@ -761,6 +769,10 @@ pub enum IntOp {
     FromI128,
     /// `intToI128`: value as an `I128`; the caller proves it fits.
     ToI128,
+    /// Number of 64-bit magnitude words, with the sign of the value.
+    WordCount,
+    /// Zero-extended absolute magnitude in little-endian word order.
+    WordAt,
 }
 
 impl IntOp {
@@ -779,6 +791,8 @@ impl IntOp {
             IntOp::ToNat => "ToNat",
             IntOp::FromI128 => "FromI128",
             IntOp::ToI128 => "ToI128",
+            IntOp::WordCount => "WordCount",
+            IntOp::WordAt => "WordAt",
         }
     }
 
@@ -798,6 +812,8 @@ impl IntOp {
             IntOp::ToNat => "cinch_int_to_nat",
             IntOp::FromI128 => "cinch_int_from_i128",
             IntOp::ToI128 => "cinch_int_to_i128",
+            IntOp::WordCount => "cinch_int_word_count",
+            IntOp::WordAt => "cinch_int_word_at",
         }
     }
 }
@@ -936,46 +952,6 @@ impl BytesOp {
     }
 }
 
-/// The UTF-8 string operations on `Bytes` buffers (`cinch.runtime.utf8*`;
-/// runtime ABI, `cinch_utf8_*` over `seed/runtime/src/string.rs`). The
-/// surface `String` library is defined over these.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Utf8Op {
-    /// `utf8Validate :: Bytes -> Bool`: whether the buffer is valid UTF-8.
-    Validate,
-    /// `utf8CountChars :: Bytes -> Nat`: the number of Unicode scalar
-    /// values in a valid buffer (a malformed buffer faults).
-    CountChars,
-    /// `utf8DecodeAt :: Bytes -> Nat -> Option (Char, Nat)`: the scalar
-    /// value at a byte index and the byte width it occupies; `None` at
-    /// end of buffer or a non-boundary index.
-    DecodeAt,
-    /// `utf8Encode :: Char -> Bytes`: the buffer holding one encoded
-    /// scalar value.
-    Encode,
-}
-
-impl Utf8Op {
-    fn name(self) -> &'static str {
-        match self {
-            Utf8Op::Validate => "Validate",
-            Utf8Op::CountChars => "CountChars",
-            Utf8Op::DecodeAt => "DecodeAt",
-            Utf8Op::Encode => "Encode",
-        }
-    }
-
-    /// The runtime extern this operation is emitted against.
-    pub fn extern_name(self) -> &'static str {
-        match self {
-            Utf8Op::Validate => "cinch_utf8_validate",
-            Utf8Op::CountChars => "cinch_utf8_count_chars",
-            Utf8Op::DecodeAt => "cinch_utf8_decode_at",
-            Utf8Op::Encode => "cinch_utf8_encode",
-        }
-    }
-}
-
 /// Interned symbol operations (`cinch.runtime.sym*`; runtime ABI,
 /// `cinch_sym_*` over `seed/runtime/src/sym.rs`). `Symbol` is a one-word
 /// handle to a process-wide interned name cell (primitive types
@@ -1026,26 +1002,9 @@ pub enum TextOp {
     /// `textSha256 :: Bytes -> Bytes`: the SHA-256 digest of a buffer
     /// as a fresh 32-byte buffer (content identity).
     Sha256,
-    /// `textSha512 :: Bytes -> Bytes`: the SHA-512 digest (FIPS 180-4)
-    /// as a fresh 64-byte buffer.
-    Sha512,
-    /// `textSha1 :: Bytes -> Bytes`: the SHA-1 digest (FIPS 180-1) as a
-    /// fresh 20-byte buffer (legacy content identity).
-    Sha1,
-    /// `textMd5 :: Bytes -> Bytes`: the MD5 digest (RFC 1321) as a
-    /// fresh 16-byte buffer (legacy content identity).
-    Md5,
-    /// `textHmacSha256 :: Bytes -> Bytes -> Bytes`: HMAC-SHA-256
-    /// (RFC 2104) of the message under the key as a fresh 32-byte
-    /// buffer.
-    HmacSha256,
     /// `textF64ToDecimal :: F64 -> Bytes`: one float's shortest
     /// round-trip decimal text (the canonical number formatting).
     F64ToDecimal,
-    /// Canonical decimal text of a `Nat`, as a fresh buffer.
-    NatToDecimal,
-    /// Canonical decimal text of an `Int`, as a fresh buffer.
-    IntToDecimal,
     /// `textF64FromDecimal :: Bytes -> F64`: the float one decimal
     /// spelling stands for (correctly rounded).
     F64FromDecimal,
@@ -1055,13 +1014,7 @@ impl TextOp {
     fn name(self) -> &'static str {
         match self {
             TextOp::Sha256 => "Sha256",
-            TextOp::Sha512 => "Sha512",
-            TextOp::Sha1 => "Sha1",
-            TextOp::Md5 => "Md5",
-            TextOp::HmacSha256 => "HmacSha256",
             TextOp::F64ToDecimal => "F64ToDecimal",
-            TextOp::NatToDecimal => "NatToDecimal",
-            TextOp::IntToDecimal => "IntToDecimal",
             TextOp::F64FromDecimal => "F64FromDecimal",
         }
     }
@@ -1070,13 +1023,7 @@ impl TextOp {
     pub fn extern_name(self) -> &'static str {
         match self {
             TextOp::Sha256 => "cinch_text_sha256",
-            TextOp::Sha512 => "cinch_text_sha512",
-            TextOp::Sha1 => "cinch_text_sha1",
-            TextOp::Md5 => "cinch_text_md5",
-            TextOp::HmacSha256 => "cinch_text_hmac_sha256",
             TextOp::F64ToDecimal => "cinch_text_f64_to_decimal",
-            TextOp::NatToDecimal => "cinch_text_nat_to_decimal",
-            TextOp::IntToDecimal => "cinch_text_int_to_decimal",
             TextOp::F64FromDecimal => "cinch_text_f64_from_decimal",
         }
     }
@@ -2087,9 +2034,6 @@ pub enum PrimOp {
     /// `Bytes` operations on boxed byte buffers
     /// (`cinch.runtime.bytes*`; runtime ABI, `cinch_bytes_*`).
     Bytes(BytesOp),
-    /// UTF-8 string operations on boxed byte buffers
-    /// (`cinch.runtime.utf8*`; runtime ABI, `cinch_utf8_*`).
-    Utf8(Utf8Op),
     /// Interned symbol operations on name-cell handles
     /// (`cinch.runtime.sym*`; runtime ABI, `cinch_sym_*`).
     Sym(SymOp),
@@ -2477,6 +2421,8 @@ impl PrimOp {
                 "natRem" => Nat(NatOp::Rem),
                 "natFromU128" => Nat(NatOp::FromU128),
                 "natToU128" => Nat(NatOp::ToU128),
+                "natWordCount" => Nat(NatOp::WordCount),
+                "natWordAt" => Nat(NatOp::WordAt),
                 "intAdd" => Int(IntOp::Add),
                 "intSub" => Int(IntOp::Sub),
                 "intMul" => Int(IntOp::Mul),
@@ -2488,6 +2434,8 @@ impl PrimOp {
                 "intToI64" => Int(IntOp::ToI64),
                 "intFromI128" => Int(IntOp::FromI128),
                 "intToI128" => Int(IntOp::ToI128),
+                "intWordCount" => Int(IntOp::WordCount),
+                "intWordAt" => Int(IntOp::WordAt),
                 "intFromNat" => Int(IntOp::FromNat),
                 "intToNat" => Int(IntOp::ToNat),
                 "bytesData" => Bytes(BytesOp::Data),
@@ -2508,22 +2456,12 @@ impl PrimOp {
                 "bytesStoreU128" => Bytes(BytesOp::StoreU128),
                 "bytesLoadU128At" => Bytes(BytesOp::LoadU128At),
                 "bytesStoreU128At" => Bytes(BytesOp::StoreU128At),
-                "utf8Validate" => Utf8(Utf8Op::Validate),
-                "utf8CountChars" => Utf8(Utf8Op::CountChars),
-                "utf8DecodeAt" => Utf8(Utf8Op::DecodeAt),
-                "utf8Encode" => Utf8(Utf8Op::Encode),
                 "symIntern" => Sym(SymOp::Intern),
                 "symName" => Sym(SymOp::Name),
                 "symEq" => Sym(SymOp::Eq),
                 "symCmp" => Sym(SymOp::Cmp),
                 "textSha256" => Text(TextOp::Sha256),
-                "textSha512" => Text(TextOp::Sha512),
-                "textSha1" => Text(TextOp::Sha1),
-                "textMd5" => Text(TextOp::Md5),
-                "textHmacSha256" => Text(TextOp::HmacSha256),
                 "textF64ToDecimal" => Text(TextOp::F64ToDecimal),
-                "textNatToDecimal" => Text(TextOp::NatToDecimal),
-                "textIntToDecimal" => Text(TextOp::IntToDecimal),
                 "textF64FromDecimal" => Text(TextOp::F64FromDecimal),
                 "randomBytes" => Platform(PlatformOp::RandomBytes),
                 "fsMkdir" => Platform(PlatformOp::FsMkdir),
@@ -2699,7 +2637,6 @@ impl PrimOp {
             Nat(op) => return format!("cinch.runtime.nat{}", op.name()),
             Int(op) => return format!("cinch.runtime.int{}", op.name()),
             Bytes(op) => return format!("cinch.runtime.bytes{}", op.name()),
-            Utf8(op) => return format!("cinch.runtime.utf8{}", op.name()),
             Sym(op) => return format!("cinch.runtime.sym{}", op.name()),
             Text(op) => return format!("cinch.runtime.text{}", op.name()),
             Platform(op) => return format!("cinch.runtime.{}", op.name()),
@@ -2828,14 +2765,10 @@ impl PrimOp {
             Alloc { op, .. } => op.sig().0.len(),
             Bound { .. } => 0,
             Nat(NatOp::FromI64 | NatOp::ToI64 | NatOp::FromU128 | NatOp::ToU128)
+            | Nat(NatOp::WordCount) | Int(IntOp::WordCount)
             | Int(IntOp::FromI64 | IntOp::ToI64 | IntOp::Neg | IntOp::FromNat | IntOp::ToNat | IntOp::FromI128 | IntOp::ToI128)
             | Bytes(BytesOp::New | BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)
-            | Utf8(Utf8Op::Validate | Utf8Op::CountChars | Utf8Op::Encode)
-            | Text(
-                TextOp::Sha256 | TextOp::Sha512 | TextOp::Sha1 | TextOp::Md5
-                    | TextOp::F64ToDecimal | TextOp::F64FromDecimal
-                    | TextOp::NatToDecimal | TextOp::IntToDecimal,
-            )
+            | Text(TextOp::Sha256 | TextOp::F64ToDecimal | TextOp::F64FromDecimal)
             | Platform(PlatformOp::RandomBytes | PlatformOp::FsTempDir)
             | Platform(
                 PlatformOp::ArenaNew
@@ -2894,7 +2827,6 @@ impl PrimOp {
             | Conc(ConcOp::Timeout)
             | Conc(ConcOp::RecvOrCancel)
             | Conc(ConcOp::RunBlockingOrAbandon) => true,
-            Utf8(Utf8Op::DecodeAt) => true,
             _ => false,
         }
     }
@@ -2940,6 +2872,8 @@ impl PrimOp {
             }
             Nat(NatOp::FromU128) => (vec![prim(Scalar::U128)], Ty::Nat),
             Nat(NatOp::ToU128) => (vec![Ty::Nat], prim(Scalar::U128)),
+            Nat(NatOp::WordCount) => (vec![Ty::Nat], i64t),
+            Nat(NatOp::WordAt) => (vec![Ty::Nat, i64t], prim(Scalar::U64)),
             Int(IntOp::Add | IntOp::Sub | IntOp::Mul | IntOp::Div | IntOp::Rem) => {
                 (vec![Ty::Int, Ty::Int], Ty::Int)
             }
@@ -2951,6 +2885,8 @@ impl PrimOp {
             Int(IntOp::ToNat) => (vec![Ty::Int], Ty::Nat),
             Int(IntOp::FromI128) => (vec![prim(Scalar::I128)], Ty::Int),
             Int(IntOp::ToI128) => (vec![Ty::Int], prim(Scalar::I128)),
+            Int(IntOp::WordCount) => (vec![Ty::Int], i64t),
+            Int(IntOp::WordAt) => (vec![Ty::Int, i64t], prim(Scalar::U64)),
             Bytes(BytesOp::GetU8) => (vec![Ty::Bytes, Ty::Nat], u8t),
             Bytes(BytesOp::SetU8) => (vec![Ty::Bytes, Ty::Nat, u8t], Ty::Unit),
             Bytes(BytesOp::LoadLe32) => (vec![Ty::Bytes, Ty::Nat], u32t),
@@ -2971,22 +2907,12 @@ impl PrimOp {
             Bytes(BytesOp::Data) => (vec![Ty::Bytes], i64t),
             Bytes(BytesOp::Compare) => (vec![Ty::Bytes, Ty::Bytes], i64t),
             Bytes(BytesOp::Eq) => (vec![Ty::Bytes, Ty::Bytes], Ty::Bool),
-            Utf8(Utf8Op::Validate) => (vec![Ty::Bytes], Ty::Bool),
-            Utf8(Utf8Op::CountChars) => (vec![Ty::Bytes], Ty::Nat),
-            Utf8(Utf8Op::DecodeAt) => {
-                (vec![Ty::Bytes, Ty::Nat], opt(Ty::Tuple(vec![prim(Scalar::Char), Ty::Nat])))
-            }
-            Utf8(Utf8Op::Encode) => (vec![prim(Scalar::Char)], Ty::Bytes),
             Sym(SymOp::Intern) => (vec![Ty::Bytes], Ty::Sym),
             Sym(SymOp::Name) => (vec![Ty::Sym], Ty::Bytes),
             Sym(SymOp::Eq) => (vec![Ty::Sym, Ty::Sym], Ty::Bool),
             Sym(SymOp::Cmp) => (vec![Ty::Sym, Ty::Sym], i64t),
             Text(TextOp::Sha256) => (vec![Ty::Bytes], Ty::Bytes),
-            Text(TextOp::Sha512 | TextOp::Sha1 | TextOp::Md5) => (vec![Ty::Bytes], Ty::Bytes),
-            Text(TextOp::HmacSha256) => (vec![Ty::Bytes, Ty::Bytes], Ty::Bytes),
             Text(TextOp::F64ToDecimal) => (vec![prim(Scalar::F64)], Ty::Bytes),
-            Text(TextOp::NatToDecimal) => (vec![Ty::Nat], Ty::Bytes),
-            Text(TextOp::IntToDecimal) => (vec![Ty::Int], Ty::Bytes),
             Text(TextOp::F64FromDecimal) => (vec![Ty::Bytes], prim(Scalar::F64)),
             Platform(PlatformOp::RandomBytes) => (vec![Ty::Nat], Ty::Bytes),
             Platform(PlatformOp::FsMkdir | PlatformOp::FsRemove) => {
@@ -3436,10 +3362,8 @@ pub enum Core {
     /// Mathematical `Nat`/`Int` constant, carried as a decimal digit
     /// string with an optional leading `-` (`nat` selects the `Nat`
     /// runtime). Code generation folds a value in the runtime's immediate
-    /// range to its constant word; a larger one goes through
-    /// `cinch_int_from_i64` when it fits an `i64` (an `Int` only), else
-    /// through `cinch_nat_from_decimal`/`cinch_int_from_decimal` over a
-    /// private constant string.
+    /// range to its constant word. Larger native literals share a
+    /// runtime-owned immutable box per site.
     ConstBig { nat: bool, digits: String },
     /// Constant `Bytes` (the compile-time fold of a collection literal
     /// and the file converters' `txt`/`bytes` payloads). Code generation
@@ -4059,6 +3983,28 @@ pub mod big {
 
         pub fn is_zero(&self) -> bool {
             self.mag.is_empty()
+        }
+
+        /// The stage evaluator stores decimal limbs. Convert to binary for
+        /// the two magnitude observations, independently of target width.
+        pub(crate) fn magnitude_word(&self, index: Option<i64>) -> i64 {
+            let mut words = Vec::<u64>::new();
+            for &digit in self.mag.iter().rev() {
+                let mut carry = u128::from(digit);
+                for word in &mut words {
+                    carry += u128::from(*word) * u128::from(BASE);
+                    *word = carry as u64;
+                    carry >>= 64;
+                }
+                if carry != 0 {
+                    words.push(carry as u64);
+                }
+            }
+            match index {
+                Some(i) => usize::try_from(i).ok().and_then(|i| words.get(i)).copied().unwrap_or(0) as i64,
+                None if self.neg => -(words.len() as i64),
+                None => words.len() as i64,
+            }
         }
 
         pub fn from_i64(v: i64) -> Big {
@@ -8754,6 +8700,7 @@ fn fold_prim(op: PrimOp, args: &[Core], ctors: &FoldCtors) -> Option<Core> {
             let bs = bigs?;
             match nop {
                 NatOp::FromU128 | NatOp::ToU128 => unreachable!("a wide conversion is not folded (`prim_touches_wide`)"),
+                NatOp::WordCount | NatOp::WordAt => None,
                 NatOp::Add => {
                     let v = bs[0].1.add(&bs[1].1);
                     Some(Core::ConstBig { nat: true, digits: v.to_dec() })
@@ -8796,6 +8743,7 @@ fn fold_prim(op: PrimOp, args: &[Core], ctors: &FoldCtors) -> Option<Core> {
             let bs = bigs?;
             match iop {
                 IntOp::FromI128 | IntOp::ToI128 => unreachable!("a wide conversion is not folded (`prim_touches_wide`)"),
+                IntOp::WordCount | IntOp::WordAt => None,
                 IntOp::Add => {
                     let v = bs[0].1.add(&bs[1].1);
                     Some(Core::ConstBig { nat: false, digits: v.to_dec() })
