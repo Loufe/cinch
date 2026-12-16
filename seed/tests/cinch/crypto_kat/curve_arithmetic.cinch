@@ -2,7 +2,9 @@
 -- Known answers for the curve arithmetic under a TLS 1.3 handshake: X25519
 -- (RFC 7748 sections 5.2 and 6.1), Ed25519 (RFC 8032 section 7.1), ECDSA P-256
 -- (RFC 6979 A.2.5), P-256 key parsing in both encodings and ECDH, and the
--- X25519 public key through the base-point table against the ladder.
+-- X25519 public key through the base-point table against the ladder, and
+-- P-256 signatures through the signed-digit base-point table against plain
+-- double-and-add.
 -- Server-side curve work of one TLS 1.3 handshake, timed per operation.
 import crypto/ecdsa
 import crypto/ed25519
@@ -32,6 +34,16 @@ table-mismatches base n acc =
     Ok want -> case x25519-private-key-with base (seed-bytes n) of
       Err _ -> 999999
       Ok key -> table-mismatches base (wrapping-sub-u64 n 1) (if hex-encode (x25519-public-key key) == hex-encode want then acc else wrapping-add-u64 acc 1)
+
+-- How many of the digests n .. 1 get a different signature from a key with a
+-- base-point table than from the same key without one. Each signature takes a
+-- fresh nonce through every window of the table, carries included.
+sign-mismatches: P256PrivateKey -> P256PrivateKey -> U64 -> U64 -> U64
+sign-mismatches plain prepared n acc =
+  if eq-u64 n 0 then acc
+  else case (ecdsa-sign plain (seed-bytes n), ecdsa-sign prepared (seed-bytes n)) of
+    (Ok a, Ok b) -> sign-mismatches plain prepared (wrapping-sub-u64 n 1) (if hex-encode a == hex-encode b then acc else wrapping-add-u64 acc 1)
+    _ -> 999999
 
 unhex: String -> Bytes
 unhex s = case hex-decode s of
@@ -110,4 +122,8 @@ main = do
     with-table = table-mismatches base 200 0
     without-table = table-mismatches (curve25519-base-empty ()) 10 0
   say (string-concat-all ["kat x25519-table ", if table-ok then "ok" else alice, " mismatches ", string-from-u64 with-table, " ", string-from-u64 without-table])
-  if good && table-ok && eq-u64 with-table 0 && eq-u64 without-table 0 then 0 else 1
+  signed <- case p256-private-key (seed-bytes 4242) of
+    Err _ -> 999999
+    Ok plain -> sign-mismatches plain (p256-private-key-precompute plain) 200 0
+  say (string-concat-all ["p256 table vs double-and-add signatures differing over 200 digests: ", string-from-u64 signed])
+  if good && table-ok && eq-u64 with-table 0 && eq-u64 without-table 0 && eq-u64 signed 0 then 0 else 1
