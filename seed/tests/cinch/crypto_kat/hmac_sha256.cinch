@@ -1,0 +1,73 @@
+-- expect: run 0
+-- HMAC-SHA-256 against RFC 4231 test cases 1, 2 and 6, and the two-part
+-- SHA-256 that HMAC is built on against the digest of the joined bytes for
+-- every message length from 0 to 300.
+import crypto/hmac
+import data/bytes
+import data/bytes/build
+import data/machine
+import data/nat
+import data/result
+import data/string
+import text/digest
+import text/hex
+import text/sha256
+
+say: String -> [IO] Unit
+say s = ioWrite (string-to-bytes (string-concat-all [s, "\n"]))
+
+unhex: String -> Bytes
+unhex s = case hex-decode s of
+  Ok b -> b
+  Err _ -> bytes-new 0
+
+filled: Nat -> Nat -> Bytes
+filled n v = do
+  let out = bytes-new n
+  fill-with out 0 v
+  out
+
+fill-with: Bytes -> Nat -> Nat -> Unit
+fill-with out i v = if i < bytes-len out && v < 256 then do
+    bytes-set out i v
+    fill-with out (i + 1) v
+  else ()
+
+-- A message of n bytes, byte i being i mod 251.
+message: Nat -> Bytes
+message n = do
+  let out = bytes-new n
+  fill out 0
+  out
+
+fill: Bytes -> Nat -> Unit
+fill out i = if i < bytes-len out then do
+    bytes-set out i (nat-rem i 251)
+    fill out (i + 1)
+  else ()
+
+-- How many lengths n .. 0 disagree between the two-part digest and the digest of the joined bytes.
+#[diverges]
+sweep: Bytes -> Nat -> Nat -> Nat
+sweep block n bad =
+  let
+    m = message n
+    same = hex-encode (sha256-sum-after-block block m) == hex-encode (sha256-sum (bytes-concat [block, m]))
+    next = if same then bad else bad + 1
+  in if n == 0 then next else sweep block (n - 1) next
+
+main: [IO] Int
+main = do
+  -- RFC 4231 test cases 1, 2 and 6 (a 131-byte key, hashed first).
+  let
+    t1 = hex-encode (hmac-sha256 (unhex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b") (string-to-bytes "Hi There"))
+    t2 = hex-encode (hmac-sha256 (string-to-bytes "Jefe") (string-to-bytes "what do ya want for nothing?"))
+    t6 = hex-encode (hmac-sha256 (filled 131 170) (string-to-bytes "Test Using Larger Than Block-Size Key - Hash Key First"))
+    ok1 = t1 == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    ok2 = t2 == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    ok6 = t6 == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    bad = sweep (message 64) 300 0
+    odd = hex-encode (sha256-sum-after-block (message 63) (message 10)) == hex-encode (sha256-sum (bytes-concat [message 63, message 10]))
+  say (string-concat-all ["hmac rfc4231 1 ", if ok1 then "ok" else t1, " 2 ", if ok2 then "ok" else t2, " 6 ", if ok6 then "ok" else t6])
+  say (string-concat-all ["sha256-sum-after-block mismatches over lengths 0..300: ", nat-to-string bad, " short block ", if odd then "ok" else "FAILED"])
+  if ok1 && ok2 && ok6 && bad == 0 && odd then 0 else 1
