@@ -122,7 +122,7 @@ run: Bool -> Int
 run fail = handle
     (handle
       (do
-        using h <- pty-open! () with (\x -> pty-close! x)
+        using h <- pty-open! ()
         _ <- pty-write! h (bytes-new (0: Nat))
         if fail then throw PtyIoError else pure (7: Int))
       with (handler PtyEffect
@@ -152,7 +152,7 @@ run: Bool -> Int
 run fail = handle
     (handle
       (do
-        using h <- net-connect! (bytes-new (0: Nat)) (1: I64) with (\x -> net-close! x)
+        using h <- net-connect! (bytes-new (0: Nat)) (1: I64)
         _ <- net-write! h (bytes-new (0: Nat))
         if fail then throw NetIoError else pure (7: Int))
       with (handler NetEffect

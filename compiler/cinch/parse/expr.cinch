@@ -1263,25 +1263,45 @@ parse-catch-arm fuel toks src fix =
                 PBad -> POk p rest
             other -> POk p rest
       in case annotated of
-        POk pat after-pat -> case after-pat of
-          t : rest2 ->
-            if is-punct-t (lt-token t) "->" then
-              case parse-expr-f (fuel - 1) rest2 src fix of
-                POk body rest3 -> POk (pat, body) rest3
-                PBad -> PBad
-            else if is-punct-t (lt-token t) "|" then
-              case parse-expr-f (fuel - 1) rest2 src fix of
-                POk guard rest3 -> case rest3 of
-                  arrow : rest4 | is-punct-t (lt-token arrow) "->" ->
-                    case parse-expr-f (fuel - 1) rest4 src fix of
-                      POk body rest5 -> POk (pat, EGuarded (sp-of t) guard body) rest5
-                      PBad -> PBad
-                  other -> PBad
-                PBad -> PBad
-            else PBad
-          [] -> PBad
+        POk pat after-pat -> parse-catch-tail (fuel - 1) (pat-span pat) pat None after-pat src fix
         PBad -> PBad
     PBad -> PBad
+
+#[decreases(fuel)]
+parse-catch-tail: Nat -> Span -> Pat -> Option Expr -> List LToken -> Bytes -> List (String, Fix) -> Ps (Pat, Expr)
+parse-catch-tail fuel sp pat guard toks src fix =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      let k = lt-token t in
+      if is-punct-t k "->" then
+        (case parse-expr-f (fuel - 1) rest src fix of
+          POk body rest2 ->
+            (case guard of
+              None -> POk (pat, body) rest2
+              Some g -> POk (pat, EGuarded sp g body) rest2)
+          PBad -> PBad)
+      else if is-punct-t k "|" && (case guard of None -> True; Some _ -> False) then
+        (case parse-expr-f (fuel - 1) rest src fix of
+          POk g rest2 -> parse-catch-tail (fuel - 1) sp pat (Some g) rest2 src fix
+          PBad -> PBad)
+      else if is-word-t k "with" then
+        (case parse-value-name rest of
+          POk name rest2 -> case rest2 of
+            arrow : rest3 ->
+              if is-punct-t (lt-token arrow) "->" then
+                (case parse-expr-f (fuel - 1) rest3 src fix of
+                  POk body rest4 ->
+                    let wrapped = EApp sp (ELam sp [PVar sp name] body) (EVar sp "empty-trace") in
+                    (case guard of
+                      None -> POk (pat, wrapped) rest4
+                      Some g -> POk (pat, EGuarded sp g wrapped) rest4)
+                  PBad -> PBad)
+              else PBad
+            [] -> PBad
+          PBad -> PBad)
+      else PBad
+    [] -> PBad
 
 -- `handle e with h` (a handler value) or the inline form
 -- `handle e with Eff <clauses>`, whose effect name is followed by an

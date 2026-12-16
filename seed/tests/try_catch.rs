@@ -150,3 +150,25 @@ main = try
         &["catch arm binder", "error type annotation"],
     );
 }
+
+#[test]
+fn try_catch_binds_empty_trace_metadata() {
+    let source = r#"
+import effect/throw (Throw, throw, try-result, Trace, MkTrace, empty-trace)
+import data/result (Result, Ok, Err)
+import data/core (List, Nil)
+
+run: Int
+run = try
+    throw (7: Int)
+  catch
+    e: Int with tr -> case tr of
+      MkTrace segments -> case segments of
+        Nil -> e
+        _ -> 0
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("try-catch-trace-binder", source), 7);
+}

@@ -25021,12 +25021,6 @@ impl Checker {
     ) -> Result<ast::Term> {
         let mut groups: Vec<(Ty, Vec<ast::CatchArm>)> = Vec::new();
         for arm in arms {
-            if arm.trace.is_some() {
-                return Err(Error::at(
-                    arm.span,
-                    "catch trace binders (`with tr`) are not supported yet",
-                ));
-            }
             let ty = self.catch_arm_error_ty(env, arm)?;
             let mut matched = false;
             for (group_ty, group_arms) in groups.iter_mut() {
@@ -25049,6 +25043,7 @@ impl Checker {
         let throw_path = self.resolved_prelude_value("effect/throw", "throw", span)?;
         let ok_path = self.resolved_prelude_con("data/core", "Ok", span)?;
         let err_path = self.resolved_prelude_con("data/core", "Err", span)?;
+        let empty_trace = self.resolved_prelude_value("effect/throw", "empty-trace", span)?;
         let mut nested: Option<ast::Term> = None;
         for (group_ty, _) in groups.iter().rev() {
             let arg = nested.take().unwrap_or_else(|| body.clone());
@@ -25067,6 +25062,7 @@ impl Checker {
             group: &(Ty, Vec<ast::CatchArm>),
             err_name: &ast::Name,
             throw_path: &ast::VarPath,
+            empty_trace: &ast::VarPath,
             exhaustive: bool,
             span: ast::Span,
         ) -> ast::Term {
@@ -25079,7 +25075,21 @@ impl Checker {
                         pat: arm.pat.clone(),
                         guard: arm.guard.clone(),
                         guard_attrs: Vec::new(),
-                        body: arm.body.clone(),
+                        body: match &arm.trace {
+                            Some(trace_name) => ast::Term::Case(
+                                Box::new(ast::Term::Var(empty_trace.clone())),
+                                vec![ast::Alt::Arm(ast::AltArm {
+                                    attrs: Vec::new(),
+                                    pat: ast::Pat::Var(trace_name.clone(), arm.span),
+                                    guard: None,
+                                    guard_attrs: Vec::new(),
+                                    body: arm.body.clone(),
+                                    span: arm.span,
+                                })],
+                                arm.span,
+                            ),
+                            None => arm.body.clone(),
+                        },
                         span: arm.span,
                     })
                 })
@@ -25118,6 +25128,7 @@ impl Checker {
             ok_path: &ast::ConPath,
             err_path: &ast::ConPath,
             throw_path: &ast::VarPath,
+            empty_trace: &ast::VarPath,
             span: ast::Span,
             level: usize,
         ) -> ast::Term {
@@ -25136,10 +25147,11 @@ impl Checker {
                 ok_path,
                 err_path,
                 throw_path,
+                empty_trace,
                 span,
                 level + 1,
             );
-            let err_body = build_error_match(group, &err_name, throw_path, ex, span);
+            let err_body = build_error_match(group, &err_name, throw_path, empty_trace, ex, span);
             ast::Term::Case(
                 Box::new(expr),
                 vec![
@@ -25174,6 +25186,7 @@ impl Checker {
             &ok_path,
             &err_path,
             &throw_path,
+            &empty_trace,
             span,
             0,
         ))

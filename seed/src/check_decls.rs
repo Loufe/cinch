@@ -12650,11 +12650,20 @@ impl Checker {
             let mut extra_prop_params: Vec<String> = Vec::new();
             let mut extra_row_params: Vec<String> = Vec::new();
             let mut extra_region_params: Vec<String> = Vec::new();
+            let mut row_map: HashMap<String, RowTail> = HashMap::new();
+            let mut row_expr_map: HashMap<String, EffRow> = HashMap::new();
             for (i, sp) in sig.params.iter().enumerate() {
                 map.insert(sp.clone(), args[i].clone());
                 if sig.param_kinds.get(i).is_some_and(|k| *k == ParamKind::Region) {
                     if let Ty::Region(r) | Ty::Param(r) = &args[i] {
                         reg_map.insert(sp.clone(), r.to_string());
+                    }
+                }
+                if sig.param_kinds.get(i).is_some_and(|k| *k == ParamKind::Row) {
+                    match &args[i] {
+                        Ty::Row(row) => { row_expr_map.insert(sp.clone(), row.clone()); }
+                        Ty::Param(r) => { row_map.insert(sp.clone(), RowTail::Rigid(*r)); }
+                        _ => {}
                     }
                 }
             }
@@ -12690,8 +12699,8 @@ impl Checker {
                     extra_region_params.push(r.clone());
                 }
             }
-            let empty_rows = HashMap::new();
-            let empty_row_exprs = HashMap::new();
+            let empty_rows = row_map.clone();
+            let empty_row_exprs = row_expr_map.clone();
             let empty_ev = HashMap::new();
             let ty = Self::subst_namespaces_rows(
                 &mscheme.ty,
