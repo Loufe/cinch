@@ -116,3 +116,74 @@ main = run
 "#;
     assert_eq!(run_program("serde-serialize-list", source), 99);
 }
+
+#[test]
+fn serialize_option_streams_record_callbacks() {
+    let source = r#"
+import data/serde
+import data/option (Option, Some, None)
+import effect/throw (Throw, throw)
+
+make-sink: forall (r: Region). Mut r I64 -> SerSink r Int
+make-sink _m = SerSink {
+  ser-unit = \_ -> pure (),
+  ser-bool = \_ -> pure (),
+  ser-i64 = \_ -> pure (),
+  ser-string = \_ -> pure (),
+  ser-list-begin = \_ -> pure (),
+  ser-list-end = \_ -> pure (),
+  ser-record-begin = \n -> if n == (1: I64) then pure () else throw 97,
+  ser-field = \name -> if name == "value" then pure () else throw 96,
+  ser-record-end = \_ -> pure (),
+}
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    serialize-into (make-sink m) (Some (3: I64))
+    pure 0) with (handler Throw Int
+    return x -> x
+    throw e -> e))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-serialize-option", source), 0);
+}
+
+#[test]
+fn serialize_result_streams_record_callbacks() {
+    let source = r#"
+import data/serde
+import data/result (Result, Ok, Err)
+import effect/throw (Throw, throw)
+
+make-sink: forall (r: Region). Mut r I64 -> SerSink r Int
+make-sink _m = SerSink {
+  ser-unit = \_ -> pure (),
+  ser-bool = \_ -> pure (),
+  ser-i64 = \_ -> pure (),
+  ser-string = \_ -> pure (),
+  ser-list-begin = \_ -> pure (),
+  ser-list-end = \_ -> pure (),
+  ser-record-begin = \n -> if n == (1: I64) then pure () else throw 95,
+  ser-field = \name -> if name == "err" then pure () else throw 94,
+  ser-record-end = \_ -> pure (),
+}
+
+result-value: Result I64 Bool
+result-value = Err (7: I64)
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    serialize-into (make-sink m) result-value
+    pure 0) with (handler Throw Int
+    return x -> x
+    throw e -> e))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-serialize-result", source), 0);
+}
