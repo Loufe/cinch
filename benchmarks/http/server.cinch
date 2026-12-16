@@ -1,6 +1,7 @@
 -- HTTP server for the Linux end-to-end benchmark: one `Net.Http.Uring` worker
--- per core, each a forked process pinned to its core with its own
--- `SO_REUSEPORT` listener.
+-- per process, each forked from the first with its own `SO_REUSEPORT` listener.
+-- Workers run wherever the launcher's CPU set allows (`taskset`); the server
+-- does not pin them itself, so it cannot leave the set it was given.
 --
 --   server <port> <workers>                                 plain HTTP, built-in routes
 --   server <port> <workers> <docroot>                       plain HTTP, the files below
@@ -50,16 +51,6 @@ routes _ = case router-add (router-builder-new ()) route-method-get "/plaintext"
       Ok b3 -> case router-add b3 route-method-get "/index.html" 4 of
         Err e -> Err e
         Ok b4 -> router-add b4 route-method-get "/app.js" 5
-
--- Pin the calling thread to `core`.
-pin: U32 -> [IO, MVar] Unit
-pin core = do
-  mask <- engine-dma-alloc 4096 4096
-  let p = wrapping-u64-to-i64 mask
-  raw-store-u64 (wrapping-add-i64 p (wrapping-shl-i64 (u32-to-i64 (wrapping-shr-u32 core 6)) 3)) (wrapping-shl-u64 1 (bit-and-u32 core 63))
-  sys-sched-setaffinity 0 128 p
-  engine-dma-free mask 4096
-  ()
 
 hex: U64 -> String
 hex n = case format-uint n 16 of
@@ -113,8 +104,7 @@ serve w args = case (nth 3 args, nth 4 args) of
   _ -> uring-worker-run w
 
 worker: List String -> U16 -> U32 -> [IO, MVar] Int
-worker args port core = do
-  pin core
+worker args port core =
   case routes () of
     Err e -> do { say e; 2 }
     Ok builder -> case router-freeze builder of
@@ -137,7 +127,7 @@ worker args port core = do
               say (string-concat-all ["worker ", string-from-u64 (u32-to-u64 core), " stopped: ", string-from-i64 (i32-to-i64 rc)])
               5
 
--- Fork one process per remaining core; the process left at the end serves core 0.
+-- Fork one process per remaining worker; the process left at the end is worker 0.
 #[diverges]
 spawn: List String -> U16 -> U32 -> U32 -> [IO, MVar] Int
 spawn args port core count =
