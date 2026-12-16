@@ -6989,6 +6989,24 @@ fn fn_declare_val(
     format!("declare {ret_ty} @{}({})", quote(name), params.join(", "))
 }
 
+/// Whether a unit's body calls the unit itself, saturated, in tail position.
+#[crate::grows_stack]
+fn has_self_tail_call(e: &Core, unit: &str, arity: usize) -> bool {
+    match e {
+        Core::App(head, args) => {
+            matches!(&**head, Core::Global(g, _) if g.0.as_str() == unit) && args.len() == arity
+        }
+        Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_self_tail_call(b, unit, arity),
+        Core::Release(rel) => has_self_tail_call(&rel.body, unit, arity),
+        Core::If(_, a, b) => has_self_tail_call(&a.body, unit, arity) || has_self_tail_call(&b.body, unit, arity),
+        Core::Case { alts, .. } => alts.iter().any(|a| has_self_tail_call(&a.body, unit, arity)),
+        Core::Join { body, rest, .. } => {
+            has_self_tail_call(body, unit, arity) || has_self_tail_call(rest, unit, arity)
+        }
+        _ => false,
+    }
+}
+
 fn emit_val_memcpy(b: &mut Builder, dst: &str, src: &str, bytes: u64, align: u64) {
     if bytes == 0 {
         return;
@@ -14028,6 +14046,8 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
         deep_unique_lam_locals: HashSet::new(),
         trmc: None,
+        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.0.as_str(), f.arity()),
+        val_tail_dst: None,
     };
     for i in 0..f.arity() {
         if let Some((sz, al)) = vsig.as_ref().and_then(|s| s.param(i)) {
@@ -14045,6 +14065,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
                 ValueAbi::SmallPair => {
                     let buf = e.b.alloca_bytes(16, al.max(8));
                     e.b.line(&format!("store {{ i64, i64 }} %p{i}, ptr {buf}, align 8"));
+                    e.val_slots.insert(LocalId(i), (buf, (sz, al)));
+                }
+                // The caller's storage is not this unit's to write. A unit
+                // that loops on itself copies the record in once, and each
+                // turn of the loop then replaces the copy.
+                ValueAbi::Indirect { .. } if e.val_self_loop => {
+                    let buf = e.b.alloca_bytes(sz.max(1), al.max(1));
+                    emit_val_memcpy(e.b, &buf, &format!("%p{i}"), sz, 1);
                     e.val_slots.insert(LocalId(i), (buf, (sz, al)));
                 }
                 ValueAbi::Indirect { .. } => {
@@ -14477,6 +14505,15 @@ struct CoreEmitter<'a, 'b> {
     /// Destination-passing Tail Recursion Modulo Cons (TRMC) state:
     /// `(root_slot :: alloca i64, hole_slot :: alloca ptr)`.
     trmc: Option<(String, String)>,
+    /// True when this unit passes or returns a value record and calls itself
+    /// in tail position: every value-record parameter then lives in a slot
+    /// of this frame, so the self tail call can overwrite the slots and jump
+    /// to the loop header as it does for a unit of words.
+    val_self_loop: bool,
+    /// Where this unit's value-record result is being built, while the
+    /// expression being emitted is the result itself: an expression emitted
+    /// into this destination is in tail position.
+    val_tail_dst: Option<String>,
 }
 
 /// A join's code generation site: the block its body starts at, the slot
@@ -14706,8 +14743,28 @@ impl CoreEmitter<'_, '_> {
     /// both monomorphic `ValOp` aggregates and specialized polymorphic `Class::Val`
     /// expressions (ADTs, closures, indirect calls, `Case`/`If`/`Join`).
     #[crate::grows_stack]
+    /// Emit this unit's value-record result into `dst`. While it is being
+    /// emitted, an expression delivered to `dst` is in tail position, which
+    /// is where a self call becomes a jump ([`CoreEmitter::val_self_loop`]).
+    fn emit_val_result(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
+        let outer = self.val_tail_dst.replace(dst.to_string());
+        let done = self.emit_val_into_sa(e, dst, sa);
+        self.val_tail_dst = outer;
+        done
+    }
+
     fn emit_val_into_sa(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
         let (size, align) = sa;
+        if self.val_self_loop && self.val_tail_dst.as_deref() == Some(dst) {
+            if let Core::App(f, args) = e {
+                if matches!(&**f, Core::Global(g, _) if g.0.as_str() == self.unit) && args.len() == self.arity {
+                    // The result of this call is the result of the unit:
+                    // nothing of this turn is read again, so the call is a
+                    // turn of the loop.
+                    return self.emit_self_tail_jump(args, 0);
+                }
+            }
+        }
         match e {
             Core::Var(x) => {
                 if let Some((src, _)) = self.val_slots.get(x).cloned() {
@@ -17281,7 +17338,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallWord => {
                         let buf = self.b.alloca_bytes(8, al.max(8));
                         self.b.line(&format!("store i64 0, ptr {buf}, align 8"));
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load i64, ptr {buf}, align 8"));
@@ -17292,7 +17349,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallPair => {
                         let buf = self.b.alloca_bytes(16, al.max(8));
                         emit_val_memset_zero(self.b, &buf, 16, 8);
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load {{ i64, i64 }}, ptr {buf}, align 8"));
@@ -17301,7 +17358,7 @@ impl CoreEmitter<'_, '_> {
                         }
                     }
                     ValueAbi::Indirect { .. } => {
-                        self.emit_val_into_sa(e, "%sret", (sz, al))?;
+                        self.emit_val_result(e, "%sret", (sz, al))?;
                         if !self.b.terminated {
                             self.settle_tokens(0);
                             self.b.line("ret void");
@@ -17620,7 +17677,9 @@ impl CoreEmitter<'_, '_> {
             Core::App(f, args) if matches!(dest, Dest::Ret) => {
                 let direct = self.known_unit(f).filter(|(_, arity)| *arity == args.len());
                 match direct {
-                    Some((unit, _)) if unit == self.unit && !self.reg.val_sigs.contains_key(&self.unit) => {
+                    Some((unit, _))
+                        if unit == self.unit && (self.val_self_loop || !self.reg.val_sigs.contains_key(&self.unit)) =>
+                    {
                         self.emit_self_tail_jump(args, dest.base())
                     }
                     // A product result's own constructor: its fields are
@@ -18079,19 +18138,37 @@ impl CoreEmitter<'_, '_> {
         // cross-assignment like `sum (acc + n) (n - 1)`
         // must not clobber a slot mid-update), then the
         // parameter slots, then the jump.
+        //
+        // A value-record argument is built in a temporary of its own for
+        // the same reason: it may read the parameters it replaces. The
+        // temporaries are entry-block slots, so a loop reuses them.
         let mut vals = Vec::with_capacity(args.len());
+        let mut records = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if self.ptr_slots.contains_key(&LocalId(i)) {
+            if let Some((slot, sa)) = self.val_slots.get(&LocalId(i)).cloned() {
+                let tmp = self.b.alloca_bytes(sa.0.max(1), sa.1.max(1));
+                self.emit_val_into_sa(a, &tmp, sa)?;
+                records.push((slot, tmp, sa.0));
+                vals.push(String::new());
+            } else if self.ptr_slots.contains_key(&LocalId(i)) {
                 vals.push(self.emit_as_ptr(a)?);
             } else {
                 vals.push(self.emit_expr(a)?);
             }
+        }
+        for (slot, tmp, size) in records {
+            emit_val_memcpy(self.b, &slot, &tmp, size, 1);
         }
         self.store_self_tail_vals(&vals, base)
     }
 
     fn store_self_tail_vals(&mut self, vals: &[String], base: usize) -> Result<()> {
         for (i, v) in vals.iter().enumerate() {
+            if self.val_slots.contains_key(&LocalId(i)) {
+                // A value-record parameter: the caller has already copied
+                // the new record over its slot.
+                continue;
+            }
             if let Some(pslot) = self.ptr_slots.get(&LocalId(i)).cloned() {
                 self.b.line(&format!("store ptr {v}, ptr {pslot}"));
             } else {
