@@ -24108,6 +24108,35 @@ impl Checker {
                 return Ok(wrap_lets(binds, rest_code));
             }
         };
+        if let Some(p) = pat {
+            fn is_irrefutable_tuple_leaf(pat: &ast::Pat) -> bool {
+                match pat {
+                    ast::Pat::Var(_, _) | ast::Pat::Wild(_) => true,
+                    ast::Pat::Tuple(elems, _) => elems.iter().all(is_irrefutable_tuple_leaf),
+                    _ => false,
+                }
+            }
+            if matches!(p, ast::Pat::Tuple(elems, _) if elems.iter().all(is_irrefutable_tuple_leaf)) {
+                let tmp = ast::Name::new(format!("__do_pat_{}", self.fresh_local().0), sspan);
+                let mut desugared = Vec::with_capacity(rest.len() + 2);
+                desugared.push(ast::DoStmt::Bind {
+                    pat: ast::Pat::Var(tmp.clone(), sspan),
+                    term: stmt.clone(),
+                    fallible,
+                    span: sspan,
+                });
+                desugared.push(ast::DoStmt::Let {
+                    decls: vec![ast::LocalDecl::Bind {
+                        pat: p.clone(),
+                        body: ast::Term::Var(ast::VarPath { quals: Vec::new(), name: tmp }),
+                        span: sspan,
+                    }],
+                    span: sspan,
+                });
+                desugared.extend_from_slice(rest);
+                return self.elab_do_with_mode(env, mode, &desugared, shape, kv, span);
+            }
+        }
         if fallible || (pat.is_some() && matches!(mode, DoMode::FlatResult | DoMode::FlatOption)) {
             let pat = pat.expect("fallible bind always has a pattern");
             return self.elab_flat_fallible_bind(env, mode, pat, stmt, rest, shape, kv, sspan, span);

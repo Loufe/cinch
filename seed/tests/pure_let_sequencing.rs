@@ -267,3 +267,26 @@ main =
         18,
     );
 }
+
+#[test]
+fn do_tuple_bind_destructures_irrefutable_tuples() {
+    expect_run(
+        "do-tuple-bind",
+        r#"
+pair-io: forall r. Int -> [IO r] (Int, Int)
+pair-io n = do
+  pure (n, n + 2)
+
+nested-io: forall r. Int -> [IO r] ((Int, Int), Int)
+nested-io n = do
+  (a, b) <- pair-io n
+  pure ((a, b), a + b)
+
+main: forall r. [IO r] Int
+main = do
+  ((x, y), _) <- nested-io 20
+  pure (x + y)
+"#,
+        42,
+    );
+}

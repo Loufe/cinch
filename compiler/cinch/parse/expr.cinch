@@ -1037,6 +1037,24 @@ parse-do-body fuel toks src fix =
     open : rest -> if is-punct-t (lt-token open) "{" then do-body-statements (fuel - 1) rest src fix [] else PBad
     [] -> PBad
 
+is-irrefutable-do-leaf: Pat -> Bool
+is-irrefutable-do-leaf pat = case pat of
+  PVar _ _ -> True
+  PWild _ -> True
+  PTuple _ ps -> is-irrefutable-do-spine ps
+  _ -> False
+
+is-irrefutable-do-spine: Pat -> Bool
+is-irrefutable-do-spine ps = case ps of
+  PArg _ first rest -> is-irrefutable-do-leaf first && is-irrefutable-do-spine rest
+  PArgsEnd _ -> True
+  _ -> False
+
+is-irrefutable-do-tuple: Pat -> Bool
+is-irrefutable-do-tuple pat = case pat of
+  PTuple _ ps -> is-irrefutable-do-spine ps
+  _ -> False
+
 #[decreases(fuel)]
 do-body-statements: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Expr -> Ps Expr
 do-body-statements fuel toks src fix acc =
@@ -1045,9 +1063,9 @@ do-body-statements fuel toks src fix acc =
     t : rest ->
       if is-punct-t (lt-token t) "}" then POk (expr-spine (sp-of t) (reverse acc)) rest
       else if is-punct-t (lt-token t) ";" then do-body-statements (fuel - 1) rest src fix acc
-      else (case parse-do-statement-f (fuel - 1) toks src fix of
-        POk statement remaining -> case remaining of
-          sep : tail -> if is-punct-t (lt-token sep) ";" || is-punct-t (lt-token sep) "}" then do-body-statements (fuel - 1) remaining src fix (statement : acc) else PBad
+      else (case parse-do-statement-list-f (fuel - 1) toks src fix of
+        POk stmts remaining -> case remaining of
+          sep : tail -> if is-punct-t (lt-token sep) ";" || is-punct-t (lt-token sep) "}" then do-body-statements (fuel - 1) remaining src fix (reverse stmts <> acc) else PBad
           [] -> PBad
         PBad -> PBad)
     [] -> PBad
@@ -1058,9 +1076,9 @@ parse-do-statements fuel sp toks src fix previous =
   else case toks of
     token : rest -> if is-punct-t (lt-token token) "}" then POk (EDo sp (expr-spine sp (reverse previous))) rest
       else if is-punct-t (lt-token token) ";" then parse-do-statements (fuel - 1) sp rest src fix previous else
-        (case parse-do-statement-f (fuel - 1) toks src fix of
-          POk statement remaining -> case remaining of
-            separator : tail -> if is-punct-t (lt-token separator) ";" || is-punct-t (lt-token separator) "}" then parse-do-statements (fuel - 1) sp remaining src fix (statement : previous) else PBad
+        (case parse-do-statement-list-f (fuel - 1) toks src fix of
+          POk stmts remaining -> case remaining of
+            separator : tail -> if is-punct-t (lt-token separator) ";" || is-punct-t (lt-token separator) "}" then parse-do-statements (fuel - 1) sp remaining src fix (reverse stmts <> previous) else PBad
             [] -> PBad
           PBad -> PBad)
     [] -> PBad
@@ -1068,14 +1086,14 @@ parse-do-statement: List LToken -> Bytes -> List (String, Fix) -> Ps Expr
 parse-do-statement toks src fix = parse-do-statement-f (expr-fuel toks) toks src fix
 
 #[decreases(fuel)]
-parse-do-statement-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Expr
-parse-do-statement-f fuel toks src fix =
+parse-do-statement-list-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (List Expr)
+parse-do-statement-list-f fuel toks src fix =
   if fuel == 0 then PBad
   else case toks of
     token : rest -> if is-word-t (lt-token token) "let" then
       (case expect-punct-t rest "{" of
         POk at bindings -> (case parse-bindings-f (fuel - 1) bindings src fix [] of
-          POk values remaining -> POk (EDoLet (sp-of token) (simple-do-group values) (local-spine (sp-of token) values)) remaining
+          POk values remaining -> POk [EDoLet (sp-of token) (simple-do-group values) (local-spine (sp-of token) values)] remaining
           PBad -> PBad)
         PBad -> PBad)
       else (case parse-pat toks src of
@@ -1087,14 +1105,30 @@ parse-do-statement-f fuel toks src fix =
                 POk value tail ->
                   let prefix = if is-opt-arrow then "#try:" else "" in
                   (case pattern of
-                    PVar sp name -> POk (EBind sp (string-concat prefix name) value) tail
-                    PWild sp -> POk (EBind sp (string-concat prefix "_") value) tail
-                    other -> POk (EUnmodeled (pat-span pattern) "refutable do binding needs a typed provider failure operation") tail)
+                    PVar sp name -> POk [EBind sp (string-concat prefix name) value] tail
+                    PWild sp -> POk [EBind sp (string-concat prefix "_") value] tail
+                    other | is-irrefutable-do-tuple pattern ->
+                      let psp = pat-span pattern in
+                      let tmp = "#do-pat" in
+                      POk [EBind psp (string-concat prefix tmp) value, EDoLet psp True (local-spine psp [LocalStrict pattern (EVar psp tmp)])] tail
+                    other -> POk [EUnmodeled (pat-span pattern) "refutable do binding needs a typed provider failure operation"] tail)
                 PBad -> PBad)
-            else parse-expr-f (fuel - 1) toks src fix
-          [] -> parse-expr-f (fuel - 1) toks src fix)
-        PBad -> parse-expr-f (fuel - 1) toks src fix)
+            else case parse-expr-f (fuel - 1) toks src fix of
+              POk e tail -> POk [e] tail
+              PBad -> PBad
+          [] -> case parse-expr-f (fuel - 1) toks src fix of
+            POk e tail -> POk [e] tail
+            PBad -> PBad)
+        PBad -> case parse-expr-f (fuel - 1) toks src fix of
+          POk e tail -> POk [e] tail
+          PBad -> PBad)
     [] -> PBad
+
+#[decreases(fuel)]
+parse-do-statement-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Expr
+parse-do-statement-f fuel toks src fix = case parse-do-statement-list-f fuel toks src fix of
+  POk (first : _) rest -> POk first rest
+  _ -> PBad
 -- `handle e with h` (a handler value) or the inline form
 -- `handle e with Eff <clauses>`, whose effect name is followed by an
 -- explicit `{ ... }` clause block or an indented clause block.
