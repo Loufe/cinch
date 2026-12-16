@@ -4,13 +4,27 @@ Cinch is a strict functional systems language with dependent and refinement type
 
 This repository contains the language, the Rust bootstrap compiler (`seed/`), the self-hosted Cinch compiler (`compiler/`), the runtime and standard library, first-party packages, tooling, and the source for [cinch.systems](https://cinch.systems).
 
-## Why Cinch
+## Highlights
 
-- **Checked rules.** Refinement and dependent types, proof tactics, and built-in TLA+-style model checking catch invalid states before code runs.
-- **Memory without a GC.** Usage and ownership checking, regions and borrowing, Perceus reference counting, stack allocation, and arenas keep memory use predictable.
-- **Explicit effects.** Row-typed effects and lexical capabilities make I/O and other side effects visible in signatures.
-- **Native reach.** LLVM and WebAssembly targets, C/C++ interop, structured concurrency, and data-parallel/GPU backends.
-- **Self-hosting.** The compiler in `compiler/` compiles itself through a four-stage bootstrap ladder to a Stage 2/Stage 3 fixed point.
+Cinch lets you put a rule in a type and have the compiler enforce it at every call site:
+
+```cinch
+import data/nat
+import data/non-zero
+import algebra/arithmetic
+
+ratio: Nat -> Nat -> Option Nat
+ratio n d = case non-zero-nat d of
+  None -> None
+  Some divisor -> Some (nat-div n divisor)
+```
+
+`nat-div` accepts only a `NonZero Nat` divisor, so `ratio` validates `d` once and passes the evidence along. Proofs and indices are erased before code generation, and the same type system covers dependent types (`Fin n`, `Vec n a`), proof tactics, and built-in `machine` model checking.
+
+- **Memory without a garbage collector.** Linear and affine multiplicities (`%1`, `%aff`), region-scoped borrows, and Perceus reference counting manage memory, with stack allocation and typed arenas for predictable allocation.
+- **Effects in every signature.** A row such as `[IO r]` states what a function may do; pure code cannot perform I/O. Handlers and lexical capabilities keep errors, state, and environment access explicit and composable.
+- **Native code and wider targets.** LLVM generates native binaries for Linux and macOS and compiles to WebAssembly; `foreign import` and `cinch cxx` connect C and C++; structured concurrency, STM, automatic differentiation, and data-parallel GPU backends are built in.
+- **A compiler that builds itself.** `compiler/` is written in Cinch and bootstraps through four stages to a verified Stage 2/Stage 3 fixed point, starting from the Rust compiler in `seed/`.
 
 Cinch is under active development. The [support matrix](reference/16-support-and-roadmap.md) records the current implementation boundary.
 
