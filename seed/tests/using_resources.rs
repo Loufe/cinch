@@ -116,7 +116,7 @@ fn using_accepts_default_dispose_instance() {
 data Res
   | MkRes: Int -> Res
 
-instance Dispose_Res: Dispose Res
+instance Dispose_Res: Dispose Res e
   dispose r = case r of MkRes _ -> ()
 
 main: Int

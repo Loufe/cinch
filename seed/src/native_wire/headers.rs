@@ -1076,6 +1076,7 @@ impl Decoder<'_> {
                     named: boolean(named)?, name, params, forall_binders, ctx, target,
                     methods: Vec::new(), method_sigs,
                     repr_builders: Vec::new(), repr_justifies: Vec::new(), repr_specializes: Vec::new(),
+                    resolve_ladder: None, resolve_rank: 0,
                     span,
                 })
             }

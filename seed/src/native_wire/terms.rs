@@ -770,7 +770,7 @@ impl Decoder<'_> {
                 let inst = ast::InstDecl {
                     named: false, name: None, params, forall_binders: Vec::new(), ctx, target,
                     methods, method_sigs: Vec::new(), repr_builders: Vec::new(),
-                    repr_justifies: Vec::new(), repr_specializes: Vec::new(), span: instance_span,
+                    repr_justifies: Vec::new(), repr_specializes: Vec::new(), resolve_ladder: None, resolve_rank: 0, span: instance_span,
                 };
                 Term::QuoteBlock { kind: ast::QuoteKind::Instance, body: ast::QuoteBody::Instance(Box::new(inst)), span }
             }

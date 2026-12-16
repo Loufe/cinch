@@ -804,6 +804,7 @@ fn header_label(home: &str, decl: &Decl) -> String {
         Decl::Module(_) => "module",
         Decl::Signature(_) => "class",
         Decl::Instance(_) => "instance",
+        Decl::Resolve(_) => "resolve instance",
         Decl::Data(_) => "data",
         Decl::Codata(_) => "codata",
         Decl::TypeAlias(_) => "type alias",

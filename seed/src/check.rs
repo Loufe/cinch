@@ -6029,6 +6029,9 @@ struct InstanceInfo {
     method_obligs: Vec<(usize, String, Vec<PTerm>)>,
     /// Checked per-method signatures retained for interface proof contracts.
     method_contracts: Vec<(usize, String, Scheme)>,
+    /// Ordered `resolve instance` ladder membership and clause rank.
+    resolve_ladder: Option<String>,
+    resolve_rank: usize,
 }
 
 struct ResolvedInstanceHeader {
@@ -8080,6 +8083,7 @@ struct Checker {
     /// heads convert once every module is collected (the pass before
     /// `finish_module_params` and again after staging).
     pending_instance_heads: Vec<(String, ast::InstDecl)>,
+    resolve_ladders: HashMap<String, ast::ResolveDecl>,
     /// The embedded prelude family's collected modules: their instance
     /// heads drop (with their bodies) when a shadowing source module
     /// replaced the class's home without declaring the class, because
@@ -9513,6 +9517,7 @@ impl Checker {
             instance_defs_pending: HashMap::new(),
             world_methods: HashMap::new(),
             pending_instance_heads: Vec::new(),
+            resolve_ladders: HashMap::new(),
             embedded_modules: std::collections::HashSet::new(),
             imported_modules: std::collections::HashSet::new(),
             shadowed_modules: std::collections::HashSet::new(),

@@ -876,6 +876,11 @@ fn section(mut term: Term) -> Term {
     Term::Lam(args, Box::new(term), span)
 }
 
+enum ResolveMember {
+    Method(Equation),
+    Sig((Name, Type)),
+}
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
@@ -1357,6 +1362,18 @@ impl<'a> Parser<'a> {
             Tok::VarId(s) if s == "named" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
                 self.bump();
                 Ok(Decl::Instance(self.parse_instance(true)?))
+            }
+            Tok::VarId(s) if s == "resolve" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
+                self.bump();
+                Ok(Decl::Resolve(self.parse_resolve_decl(false)?))
+            }
+            Tok::VarId(s) if s == "named"
+                && matches!(self.peek_tok_at(1), Some(Tok::VarId(w)) if w == "resolve")
+                && matches!(self.peek_tok_at(2), Some(Tok::Instance)) =>
+            {
+                self.bump();
+                self.bump();
+                Ok(Decl::Resolve(self.parse_resolve_decl(true)?))
             }
             Tok::Data => {
                 if matches!(self.peek_tok_at(1), Some(Tok::VarId(s)) if s == "family")
@@ -2748,6 +2765,190 @@ impl<'a> Parser<'a> {
     }
 
     #[crate::grows_stack]
+    fn parse_resolve_decl(&mut self, named: bool) -> Result<ResolveDecl> {
+        let start = self.peek().span;
+        self.expect(&Tok::Instance, "`instance` after `resolve`")?;
+        let (name, params, forall_binders) = if named || self.resolve_has_name() {
+            let n = self.parse_value_name()?;
+            let ps = self.parse_params()?;
+            self.expect_tight_colon("`:` after resolve instance name")?;
+            if ps.iter().any(|b| b.ann.is_some() || b.is_inferred()) {
+                (Some(n), Vec::new(), ps)
+            } else {
+                (Some(n), ps.into_iter().map(|b| b.name).collect::<Vec<_>>(), Vec::new())
+            }
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+        let mut target = self.parse_type_atom()?;
+        while self.starts_type_atom()
+            && !matches!(self.peek_tok(), Tok::VarId(s) if s == "extending")
+        {
+            let arg = self.parse_type_atom()?;
+            let span = target.span();
+            target = Type::App(Box::new(target), Box::new(arg), span);
+        }
+        while matches!(self.peek_tok(), Tok::VarId(s) if s == "extending") {
+            self.bump();
+            let parent = self.parse_type_app()?;
+            if !forall_binders.is_empty() { break; }
+            // Store the parent head in a forall-free slot below.
+            let span = start;
+            let clauses = self.parse_resolve_clauses()?;
+            return Ok(ResolveDecl {
+                named,
+                name,
+                params,
+                forall_binders,
+                target,
+                extending: Some(parent),
+                clauses,
+                span,
+            });
+        }
+        let clauses = self.parse_resolve_clauses()?;
+        Ok(ResolveDecl { named, name, params, forall_binders, target, extending: None, clauses, span: start })
+    }
+
+    fn resolve_has_name(&self) -> bool {
+        let mut k = 0usize;
+        let mut depth = 0usize;
+        while let Some(tok) = self.peek_tok_at(k) {
+            match tok {
+                Tok::LBrace => return false,
+                Tok::LParen | Tok::LBracket => depth += 1,
+                Tok::RParen | Tok::RBracket => if depth > 0 { depth -= 1 },
+                Tok::Colon if depth == 0 => return true,
+                Tok::VarId(s) if s == "extending" && depth == 0 => return false,
+                Tok::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
+    #[crate::grows_stack]
+    fn parse_resolve_clauses(&mut self) -> Result<Vec<ResolveClause>> {
+        let explicit = self.at(&Tok::LBrace) && !self.peek().virtual_;
+        while self.at(&Tok::Semicolon) && self.peek().virtual_ { self.bump(); }
+        let has_open = if self.at(&Tok::LBrace) { self.bump(); true } else { false };
+        let mut clauses = Vec::new();
+        loop {
+            while self.at(&Tok::Semicolon) { self.bump(); }
+            if self.at(&Tok::RBrace) || self.at(&Tok::Eof) { break; }
+            if !self.at(&Tok::Pipe) { break; }
+            let clause_col = self.peek().span.col();
+            clauses.push(self.parse_resolve_clause_layout(clause_col)?);
+            while self.at(&Tok::Semicolon) && self.peek().virtual_ { self.bump(); }
+        }
+        if has_open && self.at(&Tok::RBrace) { self.bump(); }
+        if clauses.is_empty() {
+            return Err(self.err("a resolve instance needs at least one clause"));
+        }
+        let _ = explicit;
+        Ok(clauses)
+    }
+
+    fn parse_resolve_member(&mut self) -> Result<ResolveMember> {
+        let mname = self.parse_value_name()?;
+        if self.at(&Tok::Colon) {
+            self.bump();
+            let ty = self.parse_type()?;
+            Ok(ResolveMember::Sig((mname, ty)))
+        } else {
+            self.parse_equation_rest(mname, true).map(ResolveMember::Method)
+        }
+    }
+
+    #[crate::grows_stack]
+    fn parse_resolve_clause(&mut self) -> Result<ResolveClause> {
+        let span = self.peek().span;
+        if self.at(&Tok::Pipe) { self.bump(); }
+        let (name, order, guard) = self.parse_resolve_clause_header()?;
+        self.expect(&Tok::Darrow, "`=>` after the resolve clause guard")?;
+        let members = self.parse_block_items("the resolve clause body", |p| p.parse_resolve_member())?;
+        let mut methods = Vec::new();
+        let mut method_sigs = Vec::new();
+        for member in members {
+            match member {
+                ResolveMember::Method(eq) => methods.push(eq),
+                ResolveMember::Sig(sig) => method_sigs.push(sig),
+            }
+        }
+        Ok(ResolveClause { name, order, guard, methods, method_sigs, span })
+    }
+
+    fn parse_resolve_clause_layout(&mut self, clause_col: u32) -> Result<ResolveClause> {
+        let span = self.peek().span;
+        if self.at(&Tok::Pipe) { self.bump(); }
+        let (name, order, guard) = self.parse_resolve_clause_header()?;
+        self.expect(&Tok::Darrow, "`=>` after the resolve clause guard")?;
+        let mut methods = Vec::new();
+        let mut method_sigs = Vec::new();
+        loop {
+            if self.at(&Tok::Eof) || self.at(&Tok::RBrace) { break; }
+            if self.at(&Tok::Semicolon) {
+                self.bump();
+                if self.at(&Tok::Pipe) || self.at(&Tok::RBrace) || self.at(&Tok::Eof) { break; }
+                continue;
+            }
+            if self.at(&Tok::Pipe) && self.peek().span.col() <= clause_col { break; }
+            if self.peek().span.col() < clause_col && self.peek().span.line() > span.line() { break; }
+            match self.parse_resolve_member()? {
+                ResolveMember::Method(eq) => methods.push(eq),
+                ResolveMember::Sig(sig) => method_sigs.push(sig),
+            }
+        }
+        Ok(ResolveClause { name, order, guard, methods, method_sigs, span })
+    }
+
+    fn parse_resolve_clause_header(&mut self) -> Result<(Option<Name>, Vec<ResolveOrderRel>, Type)> {
+        let save = self.pos;
+        let mut name = None;
+        let mut order = Vec::new();
+        if matches!(self.peek_tok(), Tok::VarId(_) | Tok::ConId(_)) {
+            let n = self.parse_value_name()?;
+            if self.at(&Tok::LParen) {
+                self.bump();
+                loop {
+                    let rel_name = match self.peek_tok().clone() {
+                        Tok::VarId(s) if s == "before" || s == "after" => {
+                            self.bump();
+                            let target = self.parse_value_name()?;
+                            if s == "before" { ResolveOrderRel::Before(target) } else { ResolveOrderRel::After(target) }
+                        }
+                        t => return Err(self.err(format!("expected `before` or `after` in clause order, found {}", describe(&t)))),
+                    };
+                    order.push(rel_name);
+                    if self.at(&Tok::Comma) {
+                        self.bump();
+                    } else {
+                        self.expect(&Tok::RParen, "`)` closing clause order")?;
+                        break;
+                    }
+                }
+            }
+            if self.at(&Tok::Colon) {
+                self.bump();
+                name = Some(n);
+            } else {
+                self.pos = save;
+                order.clear();
+            }
+        }
+        let guard = self.parse_type_app()?;
+        let guard = if self.at(&Tok::Tilde) {
+            let tilde = self.peek().span;
+            self.bump();
+            let right = self.parse_type_app()?;
+            let span = guard.span();
+            Type::Infix(vec![guard, right], vec![Name::new("~", tilde)], span)
+        } else { guard };
+        Ok((name, order, guard))
+    }
+
+    #[crate::grows_stack]
     fn parse_instance(&mut self, named: bool) -> Result<InstDecl> {
         let start = self.peek().span;
         self.expect(&Tok::Instance, "`instance`")?;
@@ -2965,6 +3166,8 @@ impl<'a> Parser<'a> {
             repr_builders,
             repr_justifies,
             repr_specializes,
+            resolve_ladder: None,
+            resolve_rank: 0,
             span: start,
         })
     }
@@ -7980,6 +8183,25 @@ fn resolve_module(m: &mut Module, fix: &FixityTable) -> Result<()> {
 }
 
 #[crate::grows_stack]
+fn resolve_resolve_decl(resolve: &mut ResolveDecl, fix: &FixityTable) -> Result<()> {
+    for b in &mut resolve.forall_binders {
+        if let Some(ann) = &mut b.ann { resolve_type(ann, fix)?; }
+    }
+    resolve_type(&mut resolve.target, fix)?;
+    if let Some(parent) = &mut resolve.extending { resolve_type(parent, fix)?; }
+    for clause in &mut resolve.clauses {
+        match &mut clause.guard {
+            Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" => {
+                for term in terms { resolve_type(term, fix)?; }
+            }
+            other => resolve_type(other, fix)?,
+        }
+        for (_, ty) in &mut clause.method_sigs { resolve_type(ty, fix)?; }
+        for eq in &mut clause.methods { resolve_equation(eq, fix)?; }
+    }
+    Ok(())
+}
+
 fn resolve_inst_decl(inst: &mut InstDecl, fix: &FixityTable) -> Result<()> {
     for b in &mut inst.forall_binders {
         if let Some(ann) = &mut b.ann {
@@ -8137,6 +8359,7 @@ fn resolve_module_decl(d: &mut Decl, fix: &FixityTable) -> Result<()> {
             resolve_equation(eq, fix)?;
         }
         Decl::Instance(inst) => resolve_inst_decl(inst, fix)?,
+        Decl::Resolve(resolve) => resolve_resolve_decl(resolve, fix)?,
         Decl::ValueSig { name, ty, .. } => {
             resolve_name_splice(name, fix)?;
             resolve_type(ty, fix)?;

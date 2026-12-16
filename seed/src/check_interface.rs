@@ -607,7 +607,7 @@ impl Checker {
             return None;
         }
         if class.param_kinds.iter()
-            .any(|k| !matches!(k, ParamKind::Type | ParamKind::Con(_))) { return None }
+            .any(|k| !matches!(k, ParamKind::Type | ParamKind::Con(_) | ParamKind::Row)) { return None }
         references.insert((class.module.clone(), class.name.clone()));
         let args = arguments.iter().map(|ty| self.resolved_source_type(ty, scheme, vars, references, false))
             .collect::<Option<Vec<_>>>()?;
@@ -1554,7 +1554,7 @@ impl Checker {
             // the defining public type row.
             let refined = info.refine.is_some();
             if info.param_kinds.iter().any(|k| match k {
-                ParamKind::Type | ParamKind::Con(_) | ParamKind::Region => false,
+                ParamKind::Type | ParamKind::Con(_) | ParamKind::Region | ParamKind::Row => false,
                 ParamKind::Data(Ty::Adt(identity, _)) => self.known_type(identity).is_none(),
                 ParamKind::Val(ty) if refined || info.opaque => !matches!(ty, Ty::Nat | Ty::Int | Ty::Bytes),
                 _ => true,

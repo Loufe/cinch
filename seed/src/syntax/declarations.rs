@@ -535,6 +535,13 @@ fn term(body: &mut Term, visit: &mut impl FnMut(&mut Name, RefKind)) {
 fn declaration(decl: &mut Decl, visit: &mut impl FnMut(&mut Name, RefKind)) {
     match decl {
         Decl::Attributed { inner, .. } => declaration(inner, visit),
+        Decl::Resolve(resolve) => {
+            if let Some(name) = &mut resolve.name { visit(name, RefKind::Value); }
+            for clause in &mut resolve.clauses {
+                if let Some(name) = &mut clause.name { visit(name, RefKind::Value); }
+                for eq in &mut clause.methods { equation(eq, visit); }
+            }
+        }
         Decl::Module(m) => {
             visit(&mut m.name, RefKind::Type);
             for d in &mut m.decls { declaration(d, visit); }

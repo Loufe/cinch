@@ -443,11 +443,63 @@ checked-imported-default sp classes kinds families env description member import
             in if core-definition-checked-contracts-closed bodies guards closed then
               (Some (expand-default-clauses original (scheme-body actual)), done)
               else (None, add-error sp "imported default is not closed at its defining method scheme" done)
+instance-class-owner: TypeExpr -> Option String
+instance-class-owner ty = case ty of
+  TName sp name -> Some name
+  TApp sp head args -> instance-class-owner head
+  TUsing sp bounds body -> instance-class-owner body
+  TForall sp binders body -> instance-class-owner body
+  other -> None
+instance-class-description: TypeContext -> TypeExpr -> Option CoreClass
+instance-class-description kinds head-type = case instance-class-owner head-type of
+  Some owner -> find (\description -> owner == description.name || owner == diagnostic-member-name (description.name)) (kinds.source-classes)
+  None -> None
+instance-head-type-args: String -> TypeExpr -> List TypeExpr
+instance-head-type-args owner ty = case ty of
+  TApp sp head args -> case head of
+    TName at name -> if name == owner || diagnostic-member-name name == owner then type-args-of args else []
+    other -> []
+  TForall sp binders body -> instance-head-type-args owner body
+  TUsing sp bounds body -> instance-head-type-args owner body
+  other -> []
+kind-param-domains: Kind -> List Kind
+kind-param-domains kind = case kind of
+  KFun domain result -> domain : (kind-param-domains result)
+  other -> []
+instance-class-param-kinds: TypeContext -> TypeExpr -> (String, List Kind)
+instance-class-param-kinds kinds head-type = case instance-class-description kinds head-type of
+  Some description -> (description.name, kind-param-domains description.kind)
+  None -> case instance-class-owner head-type of
+    Some owner -> (owner, case context-kind owner kinds of Some kind -> kind-param-domains kind; None -> [])
+    None -> ("", [])
+instance-direct-param-kind: String -> List Kind -> List TypeExpr -> Option Kind
+instance-direct-param-kind name kinds args = case (kinds, args) of
+  (kind : more, TName at arg : rest) -> if arg == name then Some kind else instance-direct-param-kind name more rest
+  (kind : more, other : rest) -> instance-direct-param-kind name more rest
+  other -> None
+instance-param-kind-syntax: Span -> Kind -> Option TypeExpr
+instance-param-kind-syntax sp kind = case kind of
+  KRow -> Some (TName sp "Row")
+  KRegion -> Some (TName sp "Region")
+  other -> None
+annotate-instance-parameters: TypeContext -> TypeExpr -> List TypeParam -> List TypeParam
+annotate-instance-parameters kinds head-type ps =
+  let (owner, param-kinds) = instance-class-param-kinds kinds head-type in
+  let args = instance-head-type-args owner head-type in
+  map (\parameter -> case parameter of
+    TypeParam sp name None implicit -> case instance-direct-param-kind name param-kinds args of
+      Some kind -> case instance-param-kind-syntax sp kind of
+        Some syntax -> TypeParam sp name (Some syntax) implicit
+        None -> parameter
+      None -> parameter
+    other -> other) ps
 source-instance-scheme: Span -> List (String, Kind) -> TypeContext -> List TypeParam -> TypeExpr -> Store -> (Scheme, Store)
-source-instance-scheme sp classes kinds ps head-type st = case parameters False kinds [] ps 0 [] st of
-  (qs, prepared) -> case make-explicit-scheme False classes kinds qs head-type prepared of
-    (sc, checked) -> if checked-class-type classes (scheme-body sc) && contract-scheme-closed sc then (sc, checked)
-      else (sc, add-error sp "source instance needs a closed saturated signature target" checked)
+source-instance-scheme sp classes kinds ps head-type st =
+  let annotated = annotate-instance-parameters kinds head-type ps in
+  case parameters False kinds [] annotated 0 [] st of
+    (qs, prepared) -> case make-explicit-scheme False classes kinds qs head-type prepared of
+      (sc, checked) -> if checked-class-type classes (scheme-body sc) && contract-scheme-closed sc then (sc, checked)
+        else (sc, add-error sp "source instance needs a closed saturated signature target" checked)
 unwrap-multishot-op: TypeExpr -> TypeExpr
 unwrap-multishot-op ty = case ty of
   TMultishotOp s inner -> inner

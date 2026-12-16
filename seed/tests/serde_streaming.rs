@@ -82,3 +82,37 @@ main = run
 "#;
     assert_eq!(run_program("serde-deserialize-i64", source), 1);
 }
+
+#[test]
+fn serialize_list_streams_length_and_elements() {
+    let source = r#"
+import data/serde
+import data/list (List, Nil, Cons)
+import effect/throw (Throw, throw)
+
+make-sink: forall (r: Region). Mut r I64 -> SerSink r Int
+make-sink _m = SerSink {
+  ser-unit = \_ -> pure (),
+  ser-bool = \b -> pure (),
+  ser-i64 = \x -> if x == (2: I64) then throw 99 else pure (),
+  ser-string = \s -> pure (),
+  ser-list-begin = \n -> if n == (2: I64) then pure () else throw 98,
+  ser-list-end = \_ -> pure (),
+  ser-record-begin = \n -> pure (),
+  ser-field = \_ -> pure (),
+  ser-record-end = \_ -> pure (),
+}
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    serialize-into (make-sink m) (Cons (1: I64) (Cons (2: I64) Nil))
+    pure 0) with (handler Throw Int
+    return x -> x
+    throw e -> e))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-serialize-list", source), 99);
+}

@@ -499,6 +499,14 @@ fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
     match d {
         Decl::ValueSig { ty, .. } => ast::collect_type_refs(ty, out),
         Decl::Equation { .. } => {}
+        Decl::Resolve(r) => {
+            ast::collect_type_refs(&r.target, out);
+            if let Some(parent) = &r.extending { ast::collect_type_refs(parent, out); }
+            for clause in &r.clauses {
+                ast::collect_type_refs(&clause.guard, out);
+                for (_, ty) in &clause.method_sigs { ast::collect_type_refs(ty, out); }
+            }
+        }
         Decl::Data(data) => match &data.body {
             ast::DataBody::Ctors(ctors) => {
                 for c in ctors {
@@ -644,6 +652,14 @@ fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
             for m in &i.methods {
                 for term in m.terms() { ast::collect_term_refs(term, out); }
                 local_refs(&m.locals, out);
+            }
+        }
+        Decl::Resolve(r) => {
+            for clause in &r.clauses {
+                for m in &clause.methods {
+                    for term in m.terms() { ast::collect_term_refs(term, out); }
+                    local_refs(&m.locals, out);
+                }
             }
         }
         // A default's body is the class's own code, like an instance

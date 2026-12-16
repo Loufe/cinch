@@ -1116,7 +1116,19 @@ impl Checker {
         }
         scheme.ty = crate::types::regionize(&Self::subst_ty(&scheme.ty, &kinds), &region_params);
         scheme.ctx = ctx.into_iter().map(|(name, class)| {
-            (name, crate::types::regionize_class(&Self::subst_class(&class, &kinds), &region_params))
+            let class = Self::subst_class(&class, &kinds);
+            let class = crate::types::regionize_class(&class, &region_params);
+            let class = ClassApp {
+                class: class.class,
+                args: class.args.into_iter().map(|arg| match arg {
+                    Ty::Param(p) if row_params.iter().any(|r| r.as_str() == p.as_str()) =>
+                        Ty::Row(EffRow { labels: Vec::new(), tail: RowTail::Rigid(p) }),
+                    Ty::Param(p) if region_params.iter().any(|r| r.as_str() == p.as_str()) =>
+                        Ty::Region(p),
+                    other => other,
+                }).collect(),
+            };
+            (name, class)
         }).collect();
         for (_, carrier) in &mut scheme.val_params {
             *carrier = crate::types::regionize(&Self::subst_ty(carrier, &kinds), &region_params);
@@ -5728,6 +5740,7 @@ impl Checker {
         for (decl_attrs, d) in flat {
             let is_cap = decl_attrs.iter().any(|a| a.name() == "capability");
             match d {
+                ast::Decl::Resolve(_) => {}
                 ast::Decl::Data(data) => {
                     if data.is_prop() {
                         self.prop_data_types.insert(format!("{module}.{}", data.name.text));
@@ -6862,6 +6875,230 @@ impl Checker {
     }
 }
 
+fn resolve_subst_type(ty: &ast::Type, name: &str, replacement: &ast::Type) -> ast::Type {
+    match ty {
+        ast::Type::Var(n, _) if n.text == name => replacement.clone(),
+        ast::Type::App(f, a, s) => ast::Type::App(
+            Box::new(resolve_subst_type(f, name, replacement)),
+            Box::new(resolve_subst_type(a, name, replacement)),
+            *s,
+        ),
+        ast::Type::Fun { arg, mult, res, span } => ast::Type::Fun {
+            arg: Box::new(resolve_subst_type(arg, name, replacement)),
+            mult: mult.clone(),
+            res: Box::new(resolve_subst_type(res, name, replacement)),
+            span: *span,
+        },
+        ast::Type::Comp(row, inner, s) => ast::Type::Comp(row.clone(), Box::new(resolve_subst_type(inner, name, replacement)), *s),
+        ast::Type::Tuple(items, s) => ast::Type::Tuple(items.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), *s),
+        ast::Type::List(items, s) => ast::Type::List(items.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), *s),
+        ast::Type::Infix(terms, ops, s) => ast::Type::Infix(terms.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), ops.clone(), *s),
+        ast::Type::Constraint(obligs, body, s) => ast::Type::Constraint(
+            obligs.iter().map(|o| match o {
+                ast::Oblig::Class(c) => ast::Oblig::Class(ast::Constraint {
+                    name: c.name.clone(), class: c.class.clone(),
+                    args: c.args.iter().map(|a| resolve_subst_type(a, name, replacement)).collect(), span: c.span,
+                }),
+                ast::Oblig::Pred(t) => ast::Oblig::Pred(resolve_subst_type(t, name, replacement)),
+                other => other.clone(),
+            }).collect(),
+            Box::new(resolve_subst_type(body, name, replacement)), *s,
+        ),
+        other => other.clone(),
+    }
+}
+
+fn resolve_guard_obligs(guard: &ast::Type) -> Vec<ast::Oblig> {
+    match guard {
+        ast::Type::Tuple(items, _) => items.iter().flat_map(resolve_guard_obligs).collect(),
+        _ => {
+            fn flatten(ty: &ast::Type, args: &mut Vec<ast::Type>) -> Option<ast::ConPath> {
+                match ty {
+                    ast::Type::App(f, a, _) => {
+                        let head = flatten(f, args)?;
+                        args.push((**a).clone());
+                        Some(head)
+                    }
+                    ast::Type::Con(path, _) => Some(path.clone()),
+                    _ => None,
+                }
+            }
+            if let ast::Type::Con(path, span) = guard {
+                return vec![ast::Oblig::Class(ast::Constraint { name: None, class: path.clone(), args: Vec::new(), span: *span })];
+            }
+            let mut args = Vec::new();
+            if let Some(path) = flatten(guard, &mut args) {
+                return vec![ast::Oblig::Class(ast::Constraint { name: None, class: path, args, span: guard.span() })];
+            }
+            vec![ast::Oblig::Pred(guard.clone())]
+        }
+    }
+}
+
+fn resolve_type_key(ty: &ast::Type) -> String {
+    match ty {
+        ast::Type::Con(path, _) => path.segments.iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("/"),
+        ast::Type::Var(_, _) => "_".to_string(),
+        ast::Type::App(f, a, _) => format!("{} {}", resolve_type_key(f), resolve_type_key(a)),
+        ast::Type::Tuple(items, _) => format!("({})", items.iter().map(resolve_type_key).collect::<Vec<_>>().join(",")),
+        other => format!("{:?}", other.span()),
+    }
+}
+
+fn resolve_class_head(ty: &ast::Type) -> (String, Vec<ast::Type>) {
+    fn flatten(ty: &ast::Type, args: &mut Vec<ast::Type>) -> Option<ast::ConPath> {
+        match ty {
+            ast::Type::App(f, a, _) => {
+                let head = flatten(f, args)?;
+                args.push((**a).clone());
+                Some(head)
+            }
+            ast::Type::Con(path, _) => Some(path.clone()),
+            _ => None,
+        }
+    }
+    let mut args = Vec::new();
+    let head = flatten(ty, &mut args).map(|p| p.segments.iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    (head, args)
+}
+
+fn resolve_ladder_key(ty: &ast::Type) -> String {
+    let (head, args) = resolve_class_head(ty);
+    format!("{}|{}", head, args.iter().map(resolve_type_key).collect::<Vec<_>>().join(","))
+}
+
+fn resolve_subst_type_map(ty: &ast::Type, map: &[(String, String)]) -> ast::Type {
+    match ty {
+        ast::Type::Var(n, s) => match map.iter().find(|(from, _)| *from == n.text) {
+            Some((_, to)) => ast::Type::Var(ast::Name::new(to.clone(), *s), *s),
+            None => ty.clone(),
+        },
+        ast::Type::App(f, a, s) => ast::Type::App(
+            Box::new(resolve_subst_type_map(f, map)),
+            Box::new(resolve_subst_type_map(a, map)), *s),
+        ast::Type::Tuple(items, s) => ast::Type::Tuple(items.iter().map(|t| resolve_subst_type_map(t, map)).collect(), *s),
+        ast::Type::List(items, s) => ast::Type::List(items.iter().map(|t| resolve_subst_type_map(t, map)).collect(), *s),
+        ast::Type::Infix(terms, ops, s) => ast::Type::Infix(terms.iter().map(|t| resolve_subst_type_map(t, map)).collect(), ops.clone(), *s),
+        other => other.clone(),
+    }
+}
+
+fn resolve_rebase_clause(clause: &ast::ResolveClause, parent_target: &ast::Type, child_target: &ast::Type) -> ast::ResolveClause {
+    let (_, pargs) = resolve_class_head(parent_target);
+    let (_, cargs) = resolve_class_head(child_target);
+    let mut map = Vec::new();
+    for (p, c) in pargs.iter().zip(&cargs) {
+        if let (ast::Type::Var(pn, _), ast::Type::Var(cn, _)) = (p, c) {
+            if pn.text != cn.text { map.push((pn.text.clone(), cn.text.clone())); }
+        }
+    }
+    ast::ResolveClause {
+        name: clause.name.clone(),
+        order: clause.order.clone(),
+        guard: resolve_subst_type_map(&clause.guard, &map),
+        methods: clause.methods.clone(),
+        method_sigs: clause.method_sigs.clone(),
+        span: clause.span,
+    }
+}
+
+fn resolve_decl_instances(resolve: &ast::ResolveDecl, parent: Option<&ast::ResolveDecl>) -> Result<Vec<ast::InstDecl>, Error> {
+    let ladder = match &resolve.name {
+        Some(n) => format!("{}", n.text),
+        None => format!("@resolve_{}_{}", resolve.span.line(), resolve.span.col()),
+    };
+    let mut combined: Vec<(ast::ResolveClause, ast::Type)> = Vec::new();
+    if let Some(parent_decl) = parent {
+        for clause in &parent_decl.clauses {
+            combined.push((resolve_rebase_clause(clause, &parent_decl.target, &resolve.target), resolve.target.clone()));
+        }
+    }
+    for clause in &resolve.clauses {
+        combined.push((clause.clone(), resolve.target.clone()));
+    }
+    // Stable topological order: declaration order is the default; `before`
+    // and `after` edges constrain it.
+    let n = combined.len();
+    let names: Vec<Option<String>> = combined.iter().map(|(c, _)| c.name.as_ref().map(|nn| nn.text.clone())).collect();
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, (clause, _)) in combined.iter().enumerate() {
+        for rel in &clause.order {
+            match rel {
+                ast::ResolveOrderRel::Before(t) => {
+                    if let Some(j) = names.iter().position(|nn| nn.as_deref() == Some(t.text.as_str())) {
+                        edges[i].push(j);
+                    }
+                }
+                ast::ResolveOrderRel::After(t) => {
+                    if let Some(j) = names.iter().position(|nn| nn.as_deref() == Some(t.text.as_str())) {
+                        edges[j].push(i);
+                    }
+                }
+            }
+        }
+    }
+    let mut indegre = vec![0usize; n];
+    for i in 0..n { for &j in &edges[i] { indegre[j] += 1; } }
+    let mut order = Vec::with_capacity(n);
+    let mut done = vec![false; n];
+    while order.len() < n {
+        let next = (0..n).find(|&i| !done[i] && indegre[i] == 0)
+            .ok_or_else(|| Error::at(resolve.span, "resolve instance clause order has a cycle"))?;
+        done[next] = true;
+        order.push(next);
+        for &j in &edges[next] { indegre[j] -= 1; }
+    }
+    let mut out = Vec::new();
+    for (rank, index) in order.into_iter().enumerate() {
+        let (clause, base_target) = &combined[index];
+        let mut target = base_target.clone();
+        let mut ctx = Vec::new();
+        match &clause.guard {
+            ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
+                if let ast::Type::Var(name, _) = &terms[0] {
+                    target = resolve_subst_type(&target, &name.text, &terms[1]);
+                    for o in &mut ctx {
+                        if let ast::Oblig::Class(c) = o {
+                            for a in &mut c.args { *a = resolve_subst_type(a, &name.text, &terms[1]); }
+                        }
+                    }
+                }
+            }
+            other => {
+                for o in resolve_guard_obligs(other) { ctx.push(o); }
+            }
+        }
+        let clause_name = match &clause.name {
+            Some(n) => n.text.clone(),
+            None => format!("{rank}"),
+        };
+        let synthetic_name = format!("_resolve_{}_{}", ladder, clause_name);
+        let equality_name = match &clause.guard {
+            ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
+                if let ast::Type::Var(name, _) = &terms[0] { Some(name.text.clone()) } else { None }
+            }
+            _ => None,
+        };
+        out.push(ast::InstDecl {
+            named: resolve.named,
+            name: Some(ast::Name::new(synthetic_name, clause.span)),
+            params: resolve.params.clone(),
+            forall_binders: resolve.forall_binders.iter().filter(|b| Some(&b.name.text) != equality_name.as_ref()).cloned().collect(),
+            ctx,
+            target,
+            methods: clause.methods.clone(),
+            method_sigs: clause.method_sigs.clone(),
+            repr_builders: Vec::new(),
+            repr_justifies: Vec::new(),
+            repr_specializes: Vec::new(),
+            resolve_ladder: Some(ladder.clone()),
+            resolve_rank: rank,
+            span: clause.span,
+        });
+    }
+    Ok(out)
+}
+
 fn inst_decl_name(inst: &ast::InstDecl) -> String {
     match &inst.name {
         Some(n) => n.text.clone(),
@@ -7768,6 +8005,16 @@ impl Checker {
                         &mut eqs,
                     )?;
                 }
+                ast::Decl::Resolve(resolve) => {
+                    let parent = resolve.extending.as_ref()
+                        .and_then(|ty| self.resolve_ladders.get(&resolve_ladder_key(ty)).cloned());
+                    let instances = resolve_decl_instances(resolve, parent.as_ref())?;
+                    self.resolve_ladders.insert(resolve_ladder_key(&resolve.target), resolve.clone());
+                    for inst in instances {
+                        self.pending_instance_heads.push((module.clone(), inst.clone()));
+                        self.instance_defs_pending.entry(module.clone()).or_default().push(inst);
+                    }
+                }
                 ast::Decl::Instance(inst) => {
                     if let Some(ref iname) = inst.name {
                         let mentry = self
@@ -8639,6 +8886,7 @@ impl Checker {
     ) -> Result<()> {
         let module = module_str.to_string();
         match d {
+                ast::Decl::Resolve(_) => {}
                 ast::Decl::OpaqueType(_) => {
                     // Validated and registered in Step 3a (`collect_module_pass2_heads`),
                     // with parameter kinds resolved in Step 3b (`collect_module_pass2_param_kinds`).
@@ -13290,6 +13538,8 @@ impl Checker {
                     base: false,
                     method_obligs: bi.method_obligs.clone(),
                     method_contracts: bi.method_contracts.clone(),
+                    resolve_ladder: bi.resolve_ladder.clone(),
+                    resolve_rank: bi.resolve_rank,
                 });
                 unit_insts.push(UnitInst { inst_name: bi.name.clone() });
             }
@@ -39997,6 +40247,8 @@ impl Checker {
                 base: self.param_modules.contains(&module),
                 method_obligs,
                 method_contracts,
+                resolve_ladder: inst.resolve_ladder.clone(),
+                resolve_rank: inst.resolve_rank,
             };
             self.remember_interface_instance(&inst, &info, &resolved);
             self.register_instance(info);
@@ -40057,7 +40309,7 @@ impl Checker {
         // pairs that default resolution can never compare.
         let mut candidates = HashMap::<&str, ClassPeers<'_>>::new();
         for (index, instance) in self.instance_list.iter().enumerate() {
-            if instance.implicit && !instance.base {
+            if instance.implicit && !instance.base && instance.resolve_ladder.is_none() {
                 candidates.entry(instance.target.class.as_str()).or_default().all.push(index);
             }
         }
@@ -40077,7 +40329,7 @@ impl Checker {
         }
         let mut reg_counter = 0usize;
         for (a, first) in self.instance_list.iter().enumerate() {
-            if first.base || !first.implicit {
+            if first.base || !first.implicit || first.resolve_ladder.is_some() {
                 continue;
             }
             let class = first.target.class.as_str();
@@ -40832,6 +41084,8 @@ impl Checker {
                 methods: definition.map(|definition| definition.methods.iter().map(|method| method.0.to_string()).collect())
                     .unwrap_or_default(),
                 implicit: i.implicit,
+                resolve_ladder: i.resolve_ladder.clone(),
+                resolve_rank: i.resolve_rank,
             });
             if let Some(definition) = definition {
                 let mod_prefix = format!("{module}.");
@@ -54330,7 +54584,7 @@ impl Checker {
                         | ast::Decl::TypeFamily(_)
                         | ast::Decl::TypeInstance(_)
                         | ast::Decl::Signature(_) => ("type", sink_name == "compiler/TypeDecl"),
-                        ast::Decl::Instance(_) => ("instance", sink_name == "compiler/InstanceDecl"),
+                        ast::Decl::Instance(_) | ast::Decl::Resolve(_) => ("instance", sink_name == "compiler/InstanceDecl"),
                         ast::Decl::Foreign(_) => ("foreign", false),
                         ast::Decl::Prim(_) => ("prim", false),
                         ast::Decl::Meta(_) => ("meta", false),

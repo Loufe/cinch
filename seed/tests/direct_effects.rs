@@ -110,3 +110,63 @@ main = run True * 10 + run False
 "#;
     assert_eq!(run_program("direct-fs", source), 17);
 }
+
+#[test]
+fn mock_pty_direct_effect_runs_and_rethrows() {
+    let source = r#"
+import effect/pty (PtyEffect, PtyHandle, MkPtyHandle, PtyError, PtyIoError, pty-open!, pty-read!, pty-write!, pty-close!)
+import effect/throw (Throw, throw)
+import data/bytes
+
+run: Bool -> Int
+run fail = handle
+    (handle
+      (do
+        using h <- pty-open! () with (\x -> pty-close! x)
+        _ <- pty-write! h (bytes-new (0: Nat))
+        if fail then throw PtyIoError else pure (7: Int))
+      with (handler PtyEffect
+        return x -> x
+        pty-open! _ resume k -> k (MkPtyHandle (1: I64))
+        pty-read! _ _ resume k -> let b = bytes-new (0: Nat) in k b
+        pty-write! _ _ resume k -> k (0: Nat)
+        pty-close! h resume k -> case h of MkPtyHandle _ -> k ()))
+  with (handler Throw PtyError
+    return x -> x
+    throw e -> 1)
+
+main: Int
+main = run True * 10 + run False
+"#;
+    assert_eq!(run_program("direct-pty", source), 17);
+}
+
+#[test]
+fn mock_net_direct_effect_runs_and_rethrows() {
+    let source = r#"
+import effect/net (NetEffect, SocketHandle, MkSocketHandle, NetError, NetIoError, net-connect!, net-read!, net-write!, net-close!)
+import effect/throw (Throw, throw)
+import data/bytes
+
+run: Bool -> Int
+run fail = handle
+    (handle
+      (do
+        using h <- net-connect! (bytes-new (0: Nat)) (1: I64) with (\x -> net-close! x)
+        _ <- net-write! h (bytes-new (0: Nat))
+        if fail then throw NetIoError else pure (7: Int))
+      with (handler NetEffect
+        return x -> x
+        net-connect! _ _ resume k -> k (MkSocketHandle (1: I64))
+        net-read! _ _ resume k -> let b = bytes-new (0: Nat) in k b
+        net-write! _ _ resume k -> k (0: Nat)
+        net-close! h resume k -> case h of MkSocketHandle _ -> k ()))
+  with (handler Throw NetError
+    return x -> x
+    throw e -> 1)
+
+main: Int
+main = run True * 10 + run False
+"#;
+    assert_eq!(run_program("direct-net", source), 17);
+}

@@ -424,6 +424,8 @@ fn adapters<'a>(
             ));
         }
         out.push(Decl::Instance(InstDecl {
+            resolve_ladder: None,
+            resolve_rank: 0,
             named: false,
             name: Some(Name::new(
                 format!("View${key}${prefix}{}", data.name.text),

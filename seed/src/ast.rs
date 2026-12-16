@@ -1483,6 +1483,16 @@ impl Decl {
                 for equation in &mut signature.defaults { equation.visit_types_mut(visit); }
             }
             Decl::Instance(instance) => visit_inst_types_mut(instance, visit),
+            Decl::Resolve(resolve) => {
+                visit_binder_types(&mut resolve.forall_binders, visit);
+                resolve.target.visit_mut(visit);
+                if let Some(parent) = &mut resolve.extending { parent.visit_mut(visit); }
+                for clause in &mut resolve.clauses {
+                    clause.guard.visit_mut(visit);
+                    for equation in &mut clause.methods { equation.visit_types_mut(visit); }
+                    for (_, ty) in &mut clause.method_sigs { ty.visit_mut(visit); }
+                }
+            }
             Decl::Data(data) => {
                 visit_binder_types(&mut data.params, visit);
                 if let Some(k) = &mut data.kind { k.visit_mut(visit); }
@@ -1745,6 +1755,40 @@ pub struct InstDecl {
     pub repr_builders: Vec<ReprBuilder>,
     pub repr_justifies: Vec<ReprJustify>,
     pub repr_specializes: Vec<ReprSpecialize>,
+    pub resolve_ladder: Option<String>,
+    pub resolve_rank: usize,
+    pub span: Span,
+}
+
+#[derive(crate::StackClone, Debug)]
+pub enum ResolveOrderRel {
+    Before(Name),
+    After(Name),
+}
+
+#[derive(crate::StackClone, Debug)]
+pub struct ResolveClause {
+    pub name: Option<Name>,
+    pub order: Vec<ResolveOrderRel>,
+    /// The guard before `=>`: a constraint set (`C a`, tuple), or an
+    /// equality pattern (`a ~ T`).
+    pub guard: Type,
+    pub methods: Vec<Equation>,
+    pub method_sigs: Vec<(Name, Type)>,
+    pub span: Span,
+}
+
+#[derive(crate::StackClone, Debug)]
+pub struct ResolveDecl {
+    pub named: bool,
+    pub name: Option<Name>,
+    pub params: Vec<Name>,
+    pub forall_binders: Vec<TypeBinder>,
+    /// The class head fixed by the ladder, e.g. `PayloadCodec DefaultPolicy a`.
+    pub target: Type,
+    /// Optional `extending (Class Args)` parent head.
+    pub extending: Option<Type>,
+    pub clauses: Vec<ResolveClause>,
     pub span: Span,
 }
 
@@ -2196,6 +2240,7 @@ pub enum Decl {
     Module(Box<Module>),
     Signature(SigDecl),
     Instance(InstDecl),
+    Resolve(ResolveDecl),
     Data(DataDecl),
     Codata(CodataDecl),
     TypeAlias(TypeAliasDecl),
@@ -2632,6 +2677,23 @@ fn collect_inst_refs(i: &InstDecl, out: &mut Vec<RefSite>) {
     }
 }
 
+#[crate::grows_stack]
+fn collect_resolve_refs(r: &ResolveDecl, out: &mut Vec<RefSite>) {
+    for b in &r.forall_binders {
+        if let Some(ann) = &b.ann { collect_type_refs(ann, out); }
+    }
+    collect_type_refs(&r.target, out);
+    if let Some(parent) = &r.extending { collect_type_refs(parent, out); }
+    for clause in &r.clauses {
+        collect_type_refs(&clause.guard, out);
+        for (_, t) in &clause.method_sigs { collect_type_refs(t, out); }
+        for m in &clause.methods {
+            for term in m.terms() { collect_term_refs(term, out); }
+            for l in &m.locals { collect_local_refs(l, out); }
+        }
+    }
+}
+
 /// Every top-level name a declaration references.
 #[crate::grows_stack]
 pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
@@ -2733,6 +2795,7 @@ pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
             }
         }
         Decl::Instance(i) => collect_inst_refs(i, out),
+        Decl::Resolve(r) => collect_resolve_refs(r, out),
         Decl::Data(data) => {
             for b in &data.params {
                 if let Some(default) = b.slot.as_ref().and_then(|s| s.default.as_ref()) {
@@ -4552,6 +4615,7 @@ fn hyg_decl_scoped(d: &Decl, cx: &mut HygCx, sc: &mut HygScope) -> Result<Decl> 
             Decl::Prim(p)
         }
         Decl::Instance(i) => Decl::Instance(hyg_inst_decl(i, cx, sc)?),
+        Decl::Resolve(r) => Decl::Resolve(r.clone()),
         Decl::Data(data) => {
             let mut data = data.clone();
             let type_start = sc.types.len();
@@ -5827,6 +5891,7 @@ pub fn subst_holes_decl(d: &Decl, vals: &[Term]) -> Decl {
             Decl::Prim(p)
         }
         Decl::Instance(i) => Decl::Instance(subst_holes_inst(i, vals)),
+        Decl::Resolve(r) => Decl::Resolve(r.clone()),
         Decl::Equation { modifier, eq } => {
             let mut eq = (**eq).clone();
             eq.pats = eq.pats.iter().map(|p| subst_holes_pat(p, vals)).collect();
@@ -6390,6 +6455,14 @@ fn collect_decl_holes_inner(d: &mut Decl, holes: &mut Vec<HoleExpr>, name_holes:
                             collect_type_holes(ty, holes);
                         }
                     }
+                }
+            }
+        }
+        Decl::Resolve(r) => {
+            for clause in &mut r.clauses.clone() {
+                for p in &mut clause.methods.iter_mut().flat_map(|e| e.pats.iter_mut()) { collect_pat_holes(p, holes); }
+                for eq in &mut clause.methods {
+                    for term in eq.terms_mut() { collect_template_holes_with_macros(term, holes, false); }
                 }
             }
         }

@@ -643,6 +643,11 @@ fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result
                 walk_equation(eq, visit)?;
             }
         }
+        Decl::Resolve(resolve) => {
+            for clause in &resolve.clauses {
+                for eq in &clause.methods { walk_equation(eq, visit)?; }
+            }
+        }
         Decl::Data(data) => {
             if let ast::DataBody::Record { fields, .. } = &data.body {
                 walk_field_decls(fields, visit)?;

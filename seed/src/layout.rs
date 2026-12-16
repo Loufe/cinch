@@ -650,12 +650,20 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
                 Tok::Instance
                     if !is_field_keyword && !matches!(prev_tok, Some(Tok::TypeKw)) =>
                 {
-                    let hcol = match &last_word_pos {
-                        Some((w, w_span)) if w == "named" && w_span.line() == span.line() => {
+                    let mut hcol = match &last_word_pos {
+                        Some((w, w_span)) if (w == "named" || w == "resolve") && w_span.line() == span.line() => {
                             w_span.col()
                         }
                         _ => span.col(),
                     };
+                    // `named resolve instance`: the header column is `named`.
+                    let mut back = idx;
+                    while back > 0 {
+                        let t = &tokens[back - 1];
+                        if t.span.line() != span.line() { break; }
+                        if matches!(&t.tok, Tok::VarId(w) if w == "named") { hcol = t.span.col(); }
+                        back -= 1;
+                    }
                     Some((hcol, false))
                 }
                 Tok::Effect if !is_field_keyword => {
