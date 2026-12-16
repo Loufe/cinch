@@ -115,6 +115,14 @@ loop-forever: a -> b
 loop-forever x = loop-forever x
 ```
 
+The checker proves most loops terminating without an annotation. It accepts:
+
+- **Structural descent**, including through the base library's list and array combinators (`map`, `foldr`, `foldl`, `any`, `all`, `find`, `filter`, `filter-map`, `concat-map` and their relatives), whose callback only ever receives elements of the container. A module's own combinator is not trusted this way.
+- **A bound stated by a guard.** `if i < bytes-len b then go b (i + 1) else ...` states the measure `bytes-len b - i`; so do `i + 16 <= len`, a `case` on a comparison, and a guard inside a `do` block or under `with (add = WrappingAddI64) in`. The checker derives the measure and proves it decreases, with the overflow conditions a wrapping step needs.
+- **Mutual recursion over a shared measure.** When two or more functions hand an advancing cursor to each other, one measure read from any member's guards must not rise on any call, and the calls that strictly lower it must cut every cycle.
+
+A derived measure is checked by the same proof as a written `#[decreases(expr)]`. Write the attribute when the bound lives somewhere the guards do not show, such as the result of a helper.
+
 `#[diverges]` is non-viral on callers, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence.
 
 Under `#![profile("jpl")]`, `#[diverges]` is rejected outside bounded run-loop patterns. Inside structured concurrency, diverging tasks must pass through explicit `Cancel r` checkpoints (see [Chapter 13](13-concurrency-and-runtime.md)).
