@@ -11081,8 +11081,15 @@ impl Checker {
 
     #[crate::grows_stack]
     fn check_pattern_row(&mut self, row: &Row, env: &mut Env, expected: &Ty, span: ast::Span, uncovered: &CoveragePath<'_>) -> Result<ECore> {
+        if matches!(row.body, RowBody::Skip) {
+            return Ok(ECore::Unit);
+        }
+        if let Some(top) = self.pattern_reached_stack.last_mut() {
+            top.insert(row.idx);
+        }
         let body = match &row.body {
             RowBody::Source(body) => body.as_ref(),
+            RowBody::Skip => unreachable!(),
             RowBody::Fallthrough { frame, facts, effects_dirty } => {
                 return self.compile_matrix_fallback(frame, facts, *effects_dirty, expected, span, uncovered);
             }
@@ -18325,6 +18332,8 @@ impl Checker {
         } else {
             Some(scrut_core)
         };
+        let scrut_ty_check = scrut_ty.clone();
+        self.pattern_reached_stack.push(HashSet::new());
         let core = self.compile_rows(
             rows,
             vec![ECore::Var(sloc)],
@@ -18333,12 +18342,592 @@ impl Checker {
             span,
             &CoveragePath::Root("a scrutinee value"),
         );
+        let reached = self.pattern_reached_stack.pop().unwrap_or_default();
         self.col_readings.remove(&sloc);
         let held = self.inline_cols.remove(&sloc);
         let core = core?;
+        for (i, a) in arm_alts.iter().enumerate() {
+            if !reached.contains(&i) {
+                self.check_unreached_alt_arm(env, a, sloc, &scrut_ty_check, expected, span)?;
+            }
+        }
+        self.check_case_redundancy(&arm_alts, &scrut_ty_check)?;
         match scrut_core.or(held) {
             Some(sc) => Ok(ECore::Let(sloc, Box::new(sc), Box::new(core))),
             None => Ok(core),
+        }
+    }
+
+    #[crate::grows_stack]
+    fn check_unreached_alt_arm(
+        &mut self,
+        env: &Env,
+        alt: &ast::AltArm,
+        scrut_local: LocalId,
+        scrut_ty: &Ty,
+        expected: &Ty,
+        ctx_span: ast::Span,
+    ) -> Result<()> {
+        let pat = self.expand_pat(&alt.pat)?;
+        let proof = if let Ty::Prp(goal) = self.uni.zonk(expected) {
+            let source = env.locals.iter().map(|(name, local, _)| (name.clone(), *local)).collect();
+            Some(ProofPatternScope {
+                goal: self.proof_values_in_scope(&goal, &source, &Env::default()),
+                equalities: self.proof_pattern_equalities.clone(),
+                values: self.proof_pattern_values.clone(),
+            })
+        } else {
+            None
+        };
+        let row = Row {
+            pats: vec![pat],
+            guard: alt.guard.as_ref(),
+            guard_locals: &[],
+            body: RowBody::Source(std::borrow::Cow::Borrowed(&alt.body)),
+            env: env.clone(),
+            idx: 0,
+            consumed: Vec::new(),
+            weight: None,
+            guard_weight: None,
+            proof,
+        };
+        let fallback = Row {
+            pats: vec![ast::Pat::Wild(alt.span)],
+            guard: None,
+            guard_locals: &[],
+            body: RowBody::Skip,
+            env: env.clone(),
+            idx: 1,
+            consumed: Vec::new(),
+            weight: None,
+            guard_weight: None,
+            proof: None,
+        };
+        self.isolate(|s| {
+            s.compile_rows(
+                vec![row, fallback],
+                vec![ECore::Var(scrut_local)],
+                vec![scrut_ty.clone()],
+                expected,
+                ctx_span,
+                &CoveragePath::Root("an unreachable pattern arm"),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn report_pattern_lint(
+        &mut self,
+        code: &'static str,
+        message: String,
+        span: ast::Span,
+    ) -> Result<()> {
+        let mut targets = vec![self.current_module.clone()];
+        if !self.cur_def_name.is_empty() {
+            targets.push(self.cur_def_name.clone());
+            let short = self.cur_def_name.rsplit('.').next().unwrap_or(&self.cur_def_name);
+            if short != self.cur_def_name {
+                targets.push(short.to_string());
+            }
+            if !self.current_module.is_empty() {
+                targets.push(crate::meta_tables::qualified_meta_symbol(&self.current_module, short));
+            }
+        }
+        let is_allowed = self.meta_state.allow_lints.contains(&(code.into(), None))
+            || targets.iter().any(|t| self.meta_state.allow_lints.contains(&(code.into(), Some(t.clone()))));
+        if is_allowed {
+            return Ok(());
+        }
+        let is_denied = self.meta_state.deny_lints.contains(&(code.into(), None))
+            || targets.iter().any(|t| self.meta_state.deny_lints.contains(&(code.into(), Some(t.clone()))));
+        if is_denied {
+            return Err(Error::at(
+                span,
+                format!("{message} (denied by `#[deny-warnings]`/`warn # error`: a warning in scope is a compile error)"),
+            ));
+        }
+        self.report(code, message, span, false)
+    }
+
+    fn check_case_redundancy(
+        &mut self,
+        arm_alts: &[&ast::AltArm],
+        scrut_ty: &Ty,
+    ) -> Result<()> {
+        if arm_alts.len() <= 1 {
+            return Ok(());
+        }
+        let mut prior_unguarded: Vec<Vec<ast::Pat>> = Vec::with_capacity(arm_alts.len());
+        let types = [scrut_ty.clone()];
+        for a in arm_alts {
+            let pat = self.expand_pat(&a.pat)?;
+            let q = [pat.clone()];
+            if !self.is_pattern_useful(&prior_unguarded, &q, &types) {
+                self.report_pattern_lint(
+                    "redundant-pattern",
+                    "unreachable pattern arm: earlier patterns already cover this case".into(),
+                    a.pat.span(),
+                )?;
+            } else if a.guard.as_ref().is_none_or(|g| guard_always_true(g)) {
+                prior_unguarded.push(vec![pat]);
+            }
+        }
+        Ok(())
+    }
+
+    fn strip_pattern_wrappers<'p>(mut p: &'p ast::Pat) -> &'p ast::Pat {
+        while let ast::Pat::As(_, inner, _) = p {
+            p = inner;
+        }
+        p
+    }
+
+    fn is_pattern_wildcard(p: &ast::Pat) -> bool {
+        matches!(Self::strip_pattern_wrappers(p), ast::Pat::Wild(_) | ast::Pat::Var(..))
+    }
+
+    fn infer_meta_col_shape(&self, rows: &[Vec<ast::Pat>], q: &[ast::Pat]) -> Option<Ty> {
+        let pats = rows.iter().filter_map(|r| r.first()).chain(q.first());
+        for p in pats {
+            let sp = Self::strip_pattern_wrappers(p);
+            match sp {
+                ast::Pat::Unit(_) => return Some(Ty::Unit),
+                ast::Pat::Int(..) => return Some(Ty::Int),
+                ast::Pat::Str(..) => return Some(Ty::Adt(crate::known::STRING.into(), Vec::new())),
+                ast::Pat::Sym(..) => return Some(Ty::Sym),
+                ast::Pat::Tuple(items, _) => {
+                    return Some(Ty::Tuple(vec![Ty::Meta(MetaId(usize::MAX)); items.len()]));
+                }
+                ast::Pat::Con(path, _, span) => {
+                    if let Ok(ctor) = self.resolve_con(path, *span) {
+                        match &ctor.kind {
+                            ValueKind::BoolLit(_) => return Some(Ty::Bool),
+                            ValueKind::Ctor { .. } => {
+                                let mut result = ctor.scheme.ty.clone();
+                                loop {
+                                    result = match result {
+                                        Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => *cod,
+                                        other => return Some(other),
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn unwrap_pattern_col_ty(&self, ty: &Ty, rows: &[Vec<ast::Pat>], q: &[ast::Pat]) -> Ty {
+        let mut cur = self.uni.zonk(ty);
+        loop {
+            cur = cur.strip_via().clone();
+            match cur {
+                Ty::Ref(_, inner) | Ty::Mut(_, inner) => cur = *inner,
+                _ => {
+                    if let Some(rv) = self.refine_view(&cur) {
+                        if self.is_range_refinement(&rv) {
+                            if let Some(base) = rv.base {
+                                cur = base;
+                                continue;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if matches!(cur, Ty::Meta(_)) {
+            if let Some(inferred) = self.infer_meta_col_shape(rows, q) {
+                return inferred;
+            }
+        }
+        cur
+    }
+
+    fn default_pattern_rows(rows: &[Vec<ast::Pat>]) -> Vec<Vec<ast::Pat>> {
+        rows.iter()
+            .filter_map(|r| {
+                r.first().filter(|p| Self::is_pattern_wildcard(p)).map(|_| r[1..].to_vec())
+            })
+            .collect()
+    }
+
+    fn specialize_unit_rows(rows: &[Vec<ast::Pat>]) -> Vec<Vec<ast::Pat>> {
+        rows.iter()
+            .filter_map(|r| {
+                let p0 = r.first()?;
+                if Self::is_pattern_wildcard(p0) || matches!(Self::strip_pattern_wrappers(p0), ast::Pat::Unit(_)) {
+                    Some(r[1..].to_vec())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn specialize_bool_rows(&self, target: bool, rows: &[Vec<ast::Pat>]) -> Vec<Vec<ast::Pat>> {
+        rows.iter()
+            .filter_map(|r| {
+                let p0 = r.first()?;
+                if Self::is_pattern_wildcard(p0) {
+                    return Some(r[1..].to_vec());
+                }
+                if let ast::Pat::Con(path, args, span) = Self::strip_pattern_wrappers(p0) {
+                    if args.is_empty() {
+                        if let Ok(ctor) = self.resolve_ctor_for(path, Some(&Ty::Bool), *span) {
+                            if matches!(ctor.kind, ValueKind::BoolLit(b) if b == target) {
+                                return Some(r[1..].to_vec());
+                            }
+                        }
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
+    fn specialize_tuple_rows(arity: usize, rows: &[Vec<ast::Pat>]) -> Vec<Vec<ast::Pat>> {
+        rows.iter()
+            .filter_map(|r| {
+                let p0 = r.first()?;
+                if Self::is_pattern_wildcard(p0) {
+                    let mut out = vec![ast::Pat::Wild(p0.span()); arity];
+                    out.extend_from_slice(&r[1..]);
+                    return Some(out);
+                }
+                if let ast::Pat::Tuple(items, _) = Self::strip_pattern_wrappers(p0) {
+                    if items.len() == arity {
+                        let mut out = items.clone();
+                        out.extend_from_slice(&r[1..]);
+                        return Some(out);
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
+    fn lit_eq(kind: u8, a: &str, b: &str) -> bool {
+        if kind == 0 {
+            if let (Ok(ai), Ok(bi)) = (a.parse::<i128>(), b.parse::<i128>()) {
+                return ai == bi;
+            }
+        }
+        a == b
+    }
+
+    fn specialize_lit_rows(kind: u8, val: &str, rows: &[Vec<ast::Pat>]) -> Vec<Vec<ast::Pat>> {
+        rows.iter()
+            .filter_map(|r| {
+                let p0 = r.first()?;
+                if Self::is_pattern_wildcard(p0) {
+                    return Some(r[1..].to_vec());
+                }
+                match (kind, Self::strip_pattern_wrappers(p0)) {
+                    (0, ast::Pat::Int(v, _)) if Self::lit_eq(0, v, val) => Some(r[1..].to_vec()),
+                    (1, ast::Pat::Str(v, _)) if v == val => Some(r[1..].to_vec()),
+                    (2, ast::Pat::Sym(v, _)) if v == val => Some(r[1..].to_vec()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn specialize_ctor_rows(
+        &self,
+        ctor_name: &str,
+        erased_mask: &[bool],
+        inner_ty: &Ty,
+        rows: &[Vec<ast::Pat>],
+    ) -> Vec<Vec<ast::Pat>> {
+        let runtime_arity = erased_mask.iter().filter(|&&e| !e).count();
+        rows.iter()
+            .filter_map(|r| {
+                let p0 = r.first()?;
+                if Self::is_pattern_wildcard(p0) {
+                    let mut out = vec![ast::Pat::Wild(p0.span()); runtime_arity];
+                    out.extend_from_slice(&r[1..]);
+                    return Some(out);
+                }
+                if let ast::Pat::Con(path, args, span) = Self::strip_pattern_wrappers(p0) {
+                    if let Ok(ctor) = self.resolve_ctor_for(path, Some(inner_ty), *span) {
+                        if ctor.name == ctor_name && args.len() == erased_mask.len() {
+                            let mut out: Vec<ast::Pat> = args
+                                .iter()
+                                .zip(erased_mask)
+                                .filter_map(|(arg, &erased)| if erased { None } else { Some(arg.clone()) })
+                                .collect();
+                            out.extend_from_slice(&r[1..]);
+                            return Some(out);
+                        }
+                    }
+                }
+                None
+            })
+            .collect()
+    }
+
+    /// Maranget's pattern usefulness predicate `U(P, q)`
+    /// (Luc Maranget, "Warnings for pattern matching", JFP 2007, Section 3)
+    /// extended with GADT/index constructor refutation (Cockx & Norell, ICFP 2018).
+    #[crate::grows_stack]
+    fn is_pattern_useful(
+        &mut self,
+        rows: &[Vec<ast::Pat>],
+        q: &[ast::Pat],
+        types: &[Ty],
+    ) -> bool {
+        if types.is_empty() || q.is_empty() {
+            return rows.is_empty();
+        }
+        let ty0 = self.unwrap_pattern_col_ty(&types[0], rows, q);
+        let q0 = Self::strip_pattern_wrappers(&q[0]);
+        let q_tail = &q[1..];
+        let ty_tail = &types[1..];
+
+        if Self::is_pattern_wildcard(q0) {
+            match &ty0 {
+                Ty::Unit => {
+                    let has_unit = rows.iter().any(|r| {
+                        r.first().is_some_and(|p| matches!(Self::strip_pattern_wrappers(p), ast::Pat::Unit(_)))
+                    });
+                    if has_unit {
+                        let spec = Self::specialize_unit_rows(rows);
+                        return self.is_pattern_useful(&spec, q_tail, ty_tail);
+                    }
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+                Ty::Bool => {
+                    let mut saw_true = false;
+                    let mut saw_false = false;
+                    for r in rows {
+                        if let Some(p0) = r.first() {
+                            if let ast::Pat::Con(path, args, span) = Self::strip_pattern_wrappers(p0) {
+                                if args.is_empty() {
+                                    if let Ok(ctor) = self.resolve_ctor_for(path, Some(&Ty::Bool), *span) {
+                                        match ctor.kind {
+                                            ValueKind::BoolLit(true) => saw_true = true,
+                                            ValueKind::BoolLit(false) => saw_false = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if saw_true && saw_false {
+                        let t_rows = self.specialize_bool_rows(true, rows);
+                        if self.is_pattern_useful(&t_rows, q_tail, ty_tail) {
+                            return true;
+                        }
+                        let f_rows = self.specialize_bool_rows(false, rows);
+                        return self.is_pattern_useful(&f_rows, q_tail, ty_tail);
+                    }
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+                Ty::Tuple(items) => {
+                    let arity = items.len();
+                    let has_tuple = rows.iter().any(|r| {
+                        r.first().is_some_and(|p| {
+                            matches!(Self::strip_pattern_wrappers(p), ast::Pat::Tuple(ps, _) if ps.len() == arity)
+                        })
+                    });
+                    if has_tuple {
+                        let spec = Self::specialize_tuple_rows(arity, rows);
+                        let mut next_q = vec![ast::Pat::Wild(q0.span()); arity];
+                        next_q.extend_from_slice(q_tail);
+                        let mut next_tys = items.clone();
+                        next_tys.extend_from_slice(ty_tail);
+                        return self.is_pattern_useful(&spec, &next_q, &next_tys);
+                    }
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+                Ty::Sigma { var, dom, cod } => {
+                    let has_tuple = rows.iter().any(|r| {
+                        r.first().is_some_and(|p| {
+                            matches!(Self::strip_pattern_wrappers(p), ast::Pat::Tuple(ps, _) if ps.len() == 2)
+                        })
+                    });
+                    if has_tuple {
+                        let spec = Self::specialize_tuple_rows(2, rows);
+                        let mut next_q = vec![ast::Pat::Wild(q0.span()); 2];
+                        next_q.extend_from_slice(q_tail);
+                        let cod_sub = cod.subst_idx(var, &ITerm::Var(var.clone()));
+                        let mut next_tys = vec![(**dom).clone(), cod_sub];
+                        next_tys.extend_from_slice(ty_tail);
+                        return self.is_pattern_useful(&spec, &next_q, &next_tys);
+                    }
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+                Ty::Adt(name, args) => {
+                    if let Ok(info) = self.lookup_known_type(name) {
+                        let is_world_open = self.open_type_scopes.get(&info.identity) == Some(&ast::OpenScope::World)
+                            || self.open_type_scopes.get(&info.name) == Some(&ast::OpenScope::World)
+                            || self.open_type_scopes.get(&format!("{}.{}", info.module, info.name)) == Some(&ast::OpenScope::World);
+                        if info.data_family && !info.opaque && info.refine.is_none()
+                            && !(is_world_open && !self.in_world_root_scope)
+                        {
+                            let mut seen_ctors: HashSet<String> = HashSet::new();
+                            for r in rows {
+                                if let Some(p0) = r.first() {
+                                    if let ast::Pat::Con(path, _, span) = Self::strip_pattern_wrappers(p0) {
+                                        if let Ok(ctor) = self.resolve_ctor_for(path, Some(&ty0), *span) {
+                                            seen_ctors.insert(ctor.name);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut active: Vec<(String, Vec<bool>, Vec<Ty>)> = Vec::new();
+                            let mut all_possible_ok = true;
+                            for (cname, _) in &info.ctors {
+                                let Ok(v) = self.ctor_of_type(&info, cname) else {
+                                    all_possible_ok = false;
+                                    break;
+                                };
+                                let trial = self.uni.snapshot();
+                                let matched = self.match_ctor(&v, args);
+                                self.uni.rollback_to(trial);
+                                match matched {
+                                    Ok(CtorMatch::Refuted) => continue,
+                                    Ok(CtorMatch::Possible(parts)) => {
+                                        let erased_mask: Vec<bool> = parts.fields.iter().map(|(_, _, e)| *e).collect();
+                                        let field_tys: Vec<Ty> = parts.fields.iter()
+                                            .filter_map(|(_, t, e)| if *e { None } else { Some(t.clone()) })
+                                            .collect();
+                                        active.push((v.name, erased_mask, field_tys));
+                                    }
+                                    _ => {
+                                        let Ok(parts) = self.ctor_parts(&v, args) else {
+                                            all_possible_ok = false;
+                                            break;
+                                        };
+                                        let erased_mask: Vec<bool> = parts.fields.iter().map(|(_, _, e)| *e).collect();
+                                        let field_tys: Vec<Ty> = parts.fields.iter()
+                                            .filter_map(|(_, t, e)| if *e { None } else { Some(t.clone()) })
+                                            .collect();
+                                        active.push((v.name, erased_mask, field_tys));
+                                    }
+                                }
+                            }
+                            if all_possible_ok && !active.is_empty() && active.iter().all(|(cn, _, _)| seen_ctors.contains(cn)) {
+                                for (cname, erased_mask, field_tys) in active {
+                                    let spec = self.specialize_ctor_rows(&cname, &erased_mask, &ty0, rows);
+                                    let mut next_q = vec![ast::Pat::Wild(q0.span()); field_tys.len()];
+                                    next_q.extend_from_slice(q_tail);
+                                    let mut next_tys = field_tys;
+                                    next_tys.extend_from_slice(ty_tail);
+                                    if self.is_pattern_useful(&spec, &next_q, &next_tys) {
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+                _ => {
+                    let defs = Self::default_pattern_rows(rows);
+                    return self.is_pattern_useful(&defs, q_tail, ty_tail);
+                }
+            }
+        }
+
+        match q0 {
+            ast::Pat::Unit(_) => {
+                let spec = Self::specialize_unit_rows(rows);
+                self.is_pattern_useful(&spec, q_tail, ty_tail)
+            }
+            ast::Pat::Int(v, _) => {
+                let spec = Self::specialize_lit_rows(0, v, rows);
+                self.is_pattern_useful(&spec, q_tail, ty_tail)
+            }
+            ast::Pat::Str(v, _) => {
+                let spec = Self::specialize_lit_rows(1, v, rows);
+                self.is_pattern_useful(&spec, q_tail, ty_tail)
+            }
+            ast::Pat::Sym(v, _) => {
+                let spec = Self::specialize_lit_rows(2, v, rows);
+                self.is_pattern_useful(&spec, q_tail, ty_tail)
+            }
+            ast::Pat::Tuple(items, _) => match &ty0 {
+                Ty::Tuple(fields) if items.len() == fields.len() => {
+                    let spec = Self::specialize_tuple_rows(fields.len(), rows);
+                    let mut next_q = items.clone();
+                    next_q.extend_from_slice(q_tail);
+                    let mut next_tys = fields.clone();
+                    next_tys.extend_from_slice(ty_tail);
+                    self.is_pattern_useful(&spec, &next_q, &next_tys)
+                }
+                Ty::Sigma { var, dom, cod } if items.len() == 2 => {
+                    let spec = Self::specialize_tuple_rows(2, rows);
+                    let mut next_q = items.clone();
+                    next_q.extend_from_slice(q_tail);
+                    let binder_name = match Self::strip_pattern_wrappers(&items[0]) {
+                        ast::Pat::Var(n, _) => n.text.clone(),
+                        _ => var.to_string(),
+                    };
+                    let mut next_tys = vec![
+                        (**dom).clone(),
+                        cod.subst_idx(var, &ITerm::Var(binder_name.into())),
+                    ];
+                    next_tys.extend_from_slice(ty_tail);
+                    self.is_pattern_useful(&spec, &next_q, &next_tys)
+                }
+                _ => true,
+            },
+            ast::Pat::Con(path, args, span) => {
+                let Ok(ctor) = self.resolve_ctor_for(path, Some(&ty0), *span) else {
+                    return true;
+                };
+                match &ctor.kind {
+                    ValueKind::BoolLit(b) if matches!(ty0, Ty::Bool) && args.is_empty() => {
+                        let spec = self.specialize_bool_rows(*b, rows);
+                        self.is_pattern_useful(&spec, q_tail, ty_tail)
+                    }
+                    ValueKind::Ctor { .. } => {
+                        let Ty::Adt(_, ty_args) = &ty0 else { return true };
+                        let trial = self.uni.snapshot();
+                        let matched = self.match_ctor(&ctor, ty_args);
+                        self.uni.rollback_to(trial);
+                        let parts = match matched {
+                            Ok(CtorMatch::Possible(p)) => p,
+                            Ok(CtorMatch::Unknown(_)) => {
+                                let Ok(p) = self.ctor_parts(&ctor, ty_args) else { return true };
+                                p
+                            }
+                            Ok(CtorMatch::Refuted) | Err(_) => return true,
+                        };
+                        if args.len() != parts.fields.len() {
+                            return true;
+                        }
+                        let erased_mask: Vec<bool> = parts.fields.iter().map(|(_, _, e)| *e).collect();
+                        let spec = self.specialize_ctor_rows(&ctor.name, &erased_mask, &ty0, rows);
+                        let mut next_q: Vec<ast::Pat> = args
+                            .iter()
+                            .zip(&erased_mask)
+                            .filter_map(|(arg, &erased)| if erased { None } else { Some(arg.clone()) })
+                            .collect();
+                        next_q.extend_from_slice(q_tail);
+                        let mut next_tys: Vec<Ty> = parts.fields.iter()
+                            .filter_map(|(_, t, e)| if *e { None } else { Some(t.clone()) })
+                            .collect();
+                        next_tys.extend_from_slice(ty_tail);
+                        self.is_pattern_useful(&spec, &next_q, &next_tys)
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
         }
     }
 

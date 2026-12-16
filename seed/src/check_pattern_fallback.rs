@@ -24,6 +24,9 @@ enum RowBody<'a> {
         kv: Option<Cont>,
         span: ast::Span,
     },
+    /// Synthetic fallback row used only when elaborating an unreachable arm
+    /// in isolation so non-matching branches short-circuit without checking.
+    Skip,
 }
 
 #[derive(crate::StackClone)]

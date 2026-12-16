@@ -8196,6 +8196,8 @@ struct Checker {
     /// Enclosing branch `uses` frames saved by `isolate` so abort linearity
     /// checks see already-consumed linear binders along the current path.
     uses_stack: Vec<HashMap<LocalId, UseNode>>,
+    /// Active pattern-matrix row indices reached during `compile_rows`.
+    pattern_reached_stack: Vec<HashSet<usize>>,
     /// Effect labels handled by an enclosing aborting `HandleEvidence`.
     active_abort_labels: Vec<EffLabel>,
     /// Effect labels handled by an enclosing inline handler that resumes every
@@ -9395,6 +9397,7 @@ impl Checker {
             template_wants: HashSet::new(),
             uses: HashMap::new(),
             uses_stack: Vec::new(),
+            pattern_reached_stack: Vec::new(),
             active_abort_labels: Vec::new(),
             active_exact_labels: Vec::new(),
             app_expected: None,

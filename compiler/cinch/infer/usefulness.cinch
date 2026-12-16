@@ -1,0 +1,220 @@
+-- Maranget pattern-match usefulness `U(P, q)` and redundancy analysis
+-- (Luc Maranget, "Warnings for pattern matching", JFP 2007, Section 3 & 5),
+-- extended with GADT/index constructor refutation (Cockx & Norell, ICFP 2018).
+
+import cinch/ast
+import cinch/type/syntax (KType, Store, UCon, UMeta, USigma, UTuple, UType)
+import cinch/type/subst (borrow-type-parts, normalize, refinement-view, unify)
+import cinch/type (instantiate, record-pattern-warning, scheme-arity, strip-via)
+import cinch/elaboration (CheckedBinding, ConstructorFamilies, checked-role, checked-scheme, family-ctors, lookup-binding, zero)
+import cinch/infer/context (index-number, root-name)
+import cinch/infer/type-conv (domains, result-type)
+import cinch/infer/imports (spine-list, types-coverage-apart)
+import cinch/infer/singleton (constructor-pattern, coverage-pattern-head, defaults, empty-family, specialize, strip-pattern, tuple-rows, wildcard, wilds)
+import data/list (all, any, elem)
+import algebra/semigroup
+import text/lex/token (Span)
+
+export check-match-redundancy, clauses-useful, pattern-useful
+
+-- Unwrap Ref/Mut/Via/range-refinement carriers for pattern column inspection.
+#[diverges]
+unwrap-col-type: Store -> UType -> UType
+unwrap-col-type st ty =
+  let base = strip-via (normalize st ty) in
+  case borrow-type-parts base of
+    Some (_, _, inner) -> unwrap-col-type st inner
+    None -> case refinement-view base of
+      URefine _ _ carrier _ -> unwrap-col-type st carrier
+      other -> base
+
+resolve-col-type: List CheckedBinding -> List (List Pat) -> List Pat -> UType -> Store -> (UType, Store)
+resolve-col-type env rows q ty st =
+  let unwrapped = unwrap-col-type st ty in
+  case unwrapped of
+    UMeta _ KType ->
+      let (head, shaped) = coverage-pattern-head env ty (rows <> [q]) st in
+      (unwrap-col-type shaped head, shaped)
+    other -> (unwrapped, st)
+
+lit-int-equal: String -> String -> Bool
+lit-int-equal a b = case (index-number a, index-number b) of
+  (Some ai, Some bi) -> ai == bi
+  other -> a == b
+
+-- Specialize rows on a scalar literal (`0` = Int, `1` = Str, `2` = Char, `3` = Sym).
+specialize-lit: Nat -> String -> List (List Pat) -> List (List Pat)
+specialize-lit kind val rows = case rows of
+  [] -> []
+  (p : tail) : rest ->
+    if wildcard p then tail : specialize-lit kind val rest
+    else case strip-pattern p of
+      PLitInt _ v | kind == 0 && lit-int-equal v val -> tail : specialize-lit kind val rest
+      PLitStr _ v | kind == 1 && v == val -> tail : specialize-lit kind val rest
+      PLitChar _ v | kind == 2 && v == val -> tail : specialize-lit kind val rest
+      PLitSym _ v | kind == 3 && v == val -> tail : specialize-lit kind val rest
+      other -> specialize-lit kind val rest
+  [] : rest -> specialize-lit kind val rest
+
+col-has-tuple: Nat -> List (List Pat) -> Bool
+col-has-tuple arity rows = any (\row -> case row of
+  p : _ -> (case strip-pattern p of PTuple _ args -> list-length (pats-of args) == arity; other -> False)
+  [] -> False) rows
+
+col-seen-ctors: List (List Pat) -> List String -> List String
+col-seen-ctors rows acc = case rows of
+  [] -> acc
+  (p : _) : rest -> case constructor-pattern "" p of
+    PCon _ name _ -> col-seen-ctors rest (if elem name acc then acc else name : acc)
+    other -> col-seen-ctors rest acc
+  [] : rest -> col-seen-ctors rest acc
+
+active-family-ctors: List CheckedBinding -> UType -> List String -> Store -> Option (List (String, Nat, UType, Store))
+active-family-ctors env ty ctors st = case ctors of
+  [] -> Some []
+  name : rest -> case lookup-binding name env of
+    None -> None
+    Some b ->
+      if checked-role b /= "constructor" then None
+      else case instantiate (checked-scheme b) st of
+        (ct, sc) ->
+          if types-coverage-apart sc (normalize sc (result-type ct)) (normalize sc ty) then
+            active-family-ctors env ty rest st
+          else
+            let arity = scheme-arity (checked-scheme b)
+                su = unify zero (result-type ct) ty sc
+            in case active-family-ctors env ty rest st of
+              None -> None
+              Some more -> Some ((name, arity, ct, su) : more)
+
+#[diverges]
+any-ctor-useful: ConstructorFamilies -> List CheckedBinding -> List (List Pat) -> List Pat -> List UType -> List (String, Nat, UType, Store) -> Bool
+any-ctor-useful families env rows q-tail ty-tail ctors = case ctors of
+  [] -> False
+  (name, arity, ct, su) : rest ->
+    let sub-rows = specialize name arity rows
+        next-q = wilds arity <> q-tail
+        next-tys = domains ct <> ty-tail
+    in if pattern-useful families env next-tys sub-rows next-q su then True
+       else any-ctor-useful families env rows q-tail ty-tail rest
+
+#[diverges]
+pattern-useful-wild: ConstructorFamilies -> List CheckedBinding -> UType -> List UType -> List (List Pat) -> List Pat -> Store -> Bool
+pattern-useful-wild families env ty0 ty-tail rows q-tail st =
+  if empty-family ty0 families then False
+  else case ty0 of
+    UTuple fields ->
+      let field-list = spine-list fields
+          arity = list-length field-list
+      in if col-has-tuple arity rows then
+        pattern-useful families env (field-list <> ty-tail) (tuple-rows arity rows) (wilds arity <> q-tail) st
+      else
+        pattern-useful families env ty-tail (defaults rows) q-tail st
+    USigma _ _ dom body ->
+      if col-has-tuple 2 rows then
+        pattern-useful families env (dom : body : ty-tail) (tuple-rows 2 rows) (wilds 2 <> q-tail) st
+      else
+        pattern-useful families env ty-tail (defaults rows) q-tail st
+    other -> case root-name ty0 of
+      Some name | name == "Unit" ->
+        if col-has-tuple 0 rows then
+          pattern-useful families env ty-tail (tuple-rows 0 rows) q-tail st
+        else
+          pattern-useful families env ty-tail (defaults rows) q-tail st
+      Some name -> case family-ctors name families of
+        Some ctors -> case active-family-ctors env ty0 ctors st of
+          Some active | not (is-nil active) ->
+            let seen = col-seen-ctors rows [] in
+            if all (\(cn, _, _, _) -> elem cn seen) active then
+              any-ctor-useful families env rows q-tail ty-tail active
+            else
+              pattern-useful families env ty-tail (defaults rows) q-tail st
+          other -> pattern-useful families env ty-tail (defaults rows) q-tail st
+        None -> pattern-useful families env ty-tail (defaults rows) q-tail st
+      None -> pattern-useful families env ty-tail (defaults rows) q-tail st
+  where
+    is-nil xs = case xs of [] -> True; _ : _ -> False
+
+#[diverges]
+pattern-useful-con: ConstructorFamilies -> List CheckedBinding -> UType -> List UType -> List (List Pat) -> List Pat -> Pat -> String -> Pat -> Store -> Bool
+pattern-useful-con families env ty0 ty-tail rows q-tail raw-pat name args st =
+  case lookup-binding name env of
+    None -> True
+    Some b ->
+      if checked-role b /= "constructor" then True
+      else case instantiate (checked-scheme b) st of
+        (ct, sc) ->
+          if types-coverage-apart sc (normalize sc (result-type ct)) (normalize sc ty0) then True
+          else
+            let arity = scheme-arity (checked-scheme b)
+                arg-list = pats-of args
+            in if list-length arg-list /= arity then True
+            else
+              let su = unify zero (result-type ct) ty0 sc
+                  sub-rows = specialize name arity rows
+              in pattern-useful families env (domains ct <> ty-tail) sub-rows (arg-list <> q-tail) su
+
+-- Maranget's pattern usefulness predicate `U(P, q)`: returns `True` iff
+-- vector `q` matches at least one typed value not covered by `rows`.
+#[diverges]
+pattern-useful: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List Pat -> Store -> Bool
+pattern-useful families env tys rows q st = case (tys, q) of
+  ([], _) -> (case rows of [] -> True; _ : _ -> False)
+  (_, []) -> (case rows of [] -> True; _ : _ -> False)
+  (ty : ty-tail, q0 : q-tail) ->
+    let (ty0, s0) = resolve-col-type env rows q ty st in
+    if wildcard q0 then pattern-useful-wild families env ty0 ty-tail rows q-tail s0
+    else case strip-pattern q0 of
+      PLitInt _ v -> pattern-useful families env ty-tail (specialize-lit 0 v rows) q-tail s0
+      PLitStr _ v -> pattern-useful families env ty-tail (specialize-lit 1 v rows) q-tail s0
+      PLitChar _ v -> pattern-useful families env ty-tail (specialize-lit 2 v rows) q-tail s0
+      PLitSym _ v -> pattern-useful families env ty-tail (specialize-lit 3 v rows) q-tail s0
+      PTuple _ args ->
+        let subpats = pats-of args in
+        case ty0 of
+          UTuple fields ->
+            let field-list = spine-list fields in
+            if list-length subpats == list-length field-list then
+              pattern-useful families env (field-list <> ty-tail) (tuple-rows (list-length field-list) rows) (subpats <> q-tail) s0
+            else True
+          USigma _ _ dom body ->
+            if list-length subpats == 2 then
+              pattern-useful families env (dom : body : ty-tail) (tuple-rows 2 rows) (subpats <> q-tail) s0
+            else True
+          other -> case root-name ty0 of
+            Some name | name == "Unit" && (case subpats of [] -> True; _ -> False) ->
+              pattern-useful families env ty-tail (tuple-rows 0 rows) q-tail s0
+            other -> True
+      PFamilyCon _ fallback candidate args ->
+        let target = case root-name ty0 of
+              Some owner -> (case family-ctors owner families of
+                Some cs -> if elem candidate cs then candidate else fallback
+                None -> fallback)
+              None -> fallback
+        in pattern-useful-con families env ty0 ty-tail rows q-tail q0 target args s0
+      PCon _ name args ->
+        pattern-useful-con families env ty0 ty-tail rows q-tail q0 name args s0
+      other -> True
+
+clauses-useful: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat) -> List Pat -> Store -> Bool
+clauses-useful families env tys prior-rows ps st =
+  pattern-useful families env tys (reverse prior-rows) ps st
+
+check-match-redundancy-loop: ConstructorFamilies -> List CheckedBinding -> UType -> (Expr -> Bool) -> Expr -> List (List Pat) -> Store -> Store
+check-match-redundancy-loop families env ty body-covers alts prior st = case alts of
+  EAlt _ pat body rest ->
+    let useful = pattern-useful families env [ty] (reverse prior) [pat] st in
+    if not useful then
+      let st1 = record-pattern-warning (pat-span pat) "unreachable pattern arm: earlier patterns already cover this case" st in
+      check-match-redundancy-loop families env ty body-covers rest prior st1
+    else
+      let next-prior = if body-covers body then [pat] : prior else prior in
+      check-match-redundancy-loop families env ty body-covers rest next-prior st
+  other -> st
+
+check-match-redundancy: ConstructorFamilies -> List CheckedBinding -> UType -> (Expr -> Bool) -> Expr -> Store -> Store
+check-match-redundancy families env ty body-covers alts st =
+  case alts of
+    EAlt _ _ _ (EAltsEnd _) -> st
+    EAlt _ _ _ _ -> check-match-redundancy-loop families env ty body-covers alts [] st
+    other -> st

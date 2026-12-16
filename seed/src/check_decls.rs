@@ -19613,6 +19613,12 @@ impl Checker {
         // The domains are consumed by the row compiler; the one-shot
         // recording below reads them after the body is checked.
         let param_domains = doms.clone();
+        let multi_clause_pats: Option<Vec<(Vec<ast::Pat>, bool, ast::Span)>> = (eqs.len() > 1).then(|| {
+            rows.iter()
+                .zip(eqs.iter())
+                .map(|(r, e)| (r.pats.clone(), r.guard.is_none(), e.span))
+                .collect()
+        });
         let body = if n_pats == 0 && rows.iter().all(|row| row.guard.is_none()) {
             self.check_pattern_row(&rows[0], &mut env.clone(), &body_rest, eqs[0].span, &CoveragePath::Root("an argument combination"))
         } else {
@@ -19625,6 +19631,23 @@ impl Checker {
                 &CoveragePath::Root("an argument combination"),
             )
         };
+        let body = body.and_then(|core| {
+            if let Some(clauses) = multi_clause_pats {
+                let mut prior_unguarded: Vec<Vec<ast::Pat>> = Vec::with_capacity(clauses.len());
+                for (pats, unguarded, clause_span) in clauses {
+                    if !self.is_pattern_useful(&prior_unguarded, &pats, &param_domains) {
+                        return Err(Error::at(
+                            clause_span,
+                            "unreachable clause: an earlier clause already matches these patterns",
+                        ));
+                    }
+                    if unguarded {
+                        prior_unguarded.push(pats);
+                    }
+                }
+            }
+            Ok(core)
+        });
         let my_unguarded = std::mem::replace(&mut self.cur_unguarded_cancel_calls, outer_unguarded);
         let my_reaches = std::mem::replace(&mut self.cur_reaches_uncancellable_diverges, outer_reaches);
         let my_raw_blocking = std::mem::replace(&mut self.cur_raw_blocking_sites, outer_raw_blocking);
@@ -40909,7 +40932,7 @@ pub(crate) fn check_program_with_interface_hashes(
         module_preludes,
     )?;
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || (d.informational && d.code == "meta-wrap") {
+        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -40946,7 +40969,7 @@ pub(crate) fn check_program_with_interface_hashes_owned(
     finalize_global_allocator(&mut program, &safety_records, &mut report.safety)?;
     contract_facts(&safety_records, &mut program);
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || (d.informational && d.code == "meta-wrap") {
+        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -40970,7 +40993,7 @@ pub(crate) fn check_program_with_interface_hashes_source(
             scx, wit, profile, None, None, module_preludes, true)?;
     let checked = finish_prepared_source(prepared, &interfaces.interfaces, &mut report)?;
     for diagnostic in diagnostics {
-        if diagnostic.code == "proof-todo" || diagnostic.code == "redundant-diverges" {
+        if diagnostic.code == "proof-todo" || diagnostic.code == "redundant-diverges" || diagnostic.code == "redundant-pattern" {
             eprintln!("warning: {}", diagnostic.message);
         }
     }

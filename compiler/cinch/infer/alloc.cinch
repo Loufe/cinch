@@ -70,6 +70,7 @@ import cinch/infer/type-conv (domains, primitive-kinds, record-storage-name, res
 import cinch/infer/promoted (constructor-scheme, imported-scheme, make-explicit-scheme, make-scheme, parameters, scheme-body-from)
 import cinch/infer/imports (bind-arrow-pattern, context-with-source-class, contract-text, declared-cited-law, duplicate-names, env-inventory, indexed, law-input-type, live-proof-env-after-writes, mapped-local, opened-locals, positive, proof-env-invalidatable, source-method)
 import cinch/infer/singleton (MatrixComplete, MatrixIncomplete, MixedFieldBinders, constructor-pattern, contains-meta, coverage-refusal, defaults, matrix-coverage, mixed-field-error, prepend-proof-facts, wildcard)
+import cinch/infer/usefulness (clauses-useful)
 import cinch/infer/record (conditional-erasure, par-syntax-name)
 import cinch/infer/pattern (body-covers, guarded-field-names, patterns-names, take-types, task-syntax-name)
 import cinch/infer/expr (check-required)
@@ -1171,27 +1172,18 @@ check-definition-with-annotations classes kinds families env sp name cs annotati
         let same-arity = clauses-full-arity cs count && count <= list-length types in
         let covered = case cs of
               [] -> add-error sp "a function declaration has no clauses" returned
-              other -> if same-arity then ensure-equation-coverage sp families env (take-types count types) cs (check-overlap cs [] returned)
+              other -> if same-arity then
+                let param-tys = take-types count types in
+                ensure-equation-coverage sp families env param-tys cs (check-overlap families env param-tys cs [] returned)
                 else add-error sp "function clauses disagree with their declared arity" returned in
         (Some (CoreDefinition sp name (checked-scheme b) pairs givens [] clauses), with-current-decl prev-decl (restore-level level covered))
-#[diverges]
-pat-covers: Pat -> Pat -> Bool
-pat-covers first second = if wildcard first then True else case constructor-pattern "" first of
-  PCon s name args -> (case constructor-pattern "" second of PCon t other xs -> name == other && row-covers (pats-of args) (pats-of xs); other -> False)
-  PTuple s args -> (case constructor-pattern "" second of PTuple t xs -> row-covers (pats-of args) (pats-of xs); other -> False)
-  other -> False
-#[diverges]
-row-covers: List Pat -> List Pat -> Bool
-row-covers first second = case first of
-  [] -> (case second of [] -> True; other -> False)
-  p : ps -> (case second of q : qs -> pat-covers p q && row-covers ps qs; [] -> False)
-covered-by: List (List Pat) -> List Pat -> Bool
-covered-by rows ps = any (\row -> row-covers row ps) rows
-check-overlap: List (List Pat, Expr) -> List (List Pat) -> Store -> Store
-check-overlap cs earlier st = case cs of
+check-overlap: ConstructorFamilies -> List CheckedBinding -> List UType -> List (List Pat, Expr) -> List (List Pat) -> Store -> Store
+check-overlap families env types cs earlier st = case cs of
   [] -> st
-  (ps, body) : rest -> let ss = if covered-by earlier ps then add-error (expr-span body) "unreachable clause: an earlier clause already matches these patterns" st else st in
-    check-overlap rest (if body-covers body then ps : earlier else earlier) ss
+  (ps, body) : rest ->
+    let useful = clauses-useful families env types earlier ps st in
+    let ss = if not useful then add-error (expr-span body) "unreachable clause: an earlier clause already matches these patterns" st else st in
+    check-overlap families env types rest (if useful && body-covers body then ps : earlier else earlier) ss
 clauses-full-arity: List (List Pat, Expr) -> Nat -> Bool
 clauses-full-arity cs count = case cs of [] -> True; (ps, body) : rest -> list-length ps == count && clauses-full-arity rest count
 checked-constructors: List (String, TypeExpr) -> List CheckedBinding -> Store -> (List CoreConstructor, Store)
