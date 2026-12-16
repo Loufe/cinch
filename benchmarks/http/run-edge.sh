@@ -1,0 +1,773 @@
+#!/usr/bin/env bash
+# Edge HTTPS benchmark runner.
+#
+# Runs on the benchmark host (nixos.local). It starts one reference server at a
+# time, pins it to the "server" CPUs, drives it with wrk pinned to the other
+# CPUs, and writes one JSON file with every run plus per-server per-scenario
+# medians.
+#
+# Usage, from a checkout on the box:
+#   ./run-edge.sh --servers nginx,h2o,pingora --scenarios keepalive-1k --rounds 1 --duration 3
+#
+# Usage, without copying it first:
+#   ssh nixos.local 'bash -s' -- --servers nginx,h2o < run-edge.sh
+#
+# Options:
+#   --servers LIST     comma separated; any of nginx,h2o,pingora,cinch (default: all)
+#   --scenarios LIST   comma separated; any of keepalive-1k,keepalive-10k,
+#                      keepalive-100k,handshake-1k (default: all)
+#   --rounds N         rounds of the whole matrix, interleaved (default: 3)
+#   --duration SECS    timed run length in seconds (default: 10)
+#   --warmup SECS      discarded warm-up run length (default: 2)
+#   --out FILE         output JSON (default: ~/cinch-http/edge/results/edge.json)
+#   --root DIR         benchmark root holding www/, tls/, run/, results/
+#                      (default: ~/cinch-http/edge)
+#   --refs DIR         directory holding the config templates and browser.lua
+#                      (default: <script dir>/reference, else <root>/src)
+#
+# Everything the runner needs comes from nixpkgs; nothing is assumed installed.
+# Servers are pinned with taskset -c 0-3,8-11 and wrk with taskset -c 4-7,12-15,
+# which on this box are disjoint sets of SMT siblings.
+
+set -uo pipefail
+
+# ---------------------------------------------------------------------------
+# Defaults and argument parsing
+# ---------------------------------------------------------------------------
+
+SERVERS_ARG=""
+SCENARIOS_ARG=""
+ROUNDS=3
+DURATION=10
+WARMUP=2
+ROOT="${HOME}/cinch-http/edge"
+OUT=""
+REFS=""
+
+usage() {
+    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --servers) SERVERS_ARG="${2:-}"; shift 2 ;;
+        --scenarios) SCENARIOS_ARG="${2:-}"; shift 2 ;;
+        --rounds) ROUNDS="${2:-}"; shift 2 ;;
+        --duration) DURATION="${2:-}"; shift 2 ;;
+        --warmup) WARMUP="${2:-}"; shift 2 ;;
+        --out) OUT="${2:-}"; shift 2 ;;
+        --root) ROOT="${2:-}"; shift 2 ;;
+        --refs) REFS="${2:-}"; shift 2 ;;
+        -h|--help) usage 0 ;;
+        *) echo "unknown option: $1" >&2; usage 2 ;;
+    esac
+done
+
+for value_name in ROUNDS DURATION WARMUP; do
+    value="${!value_name}"
+    case "${value}" in
+        ''|*[!0-9]*) echo "--${value_name,,} must be a positive integer, got '${value}'" >&2; exit 2 ;;
+    esac
+done
+
+ROOT="$(cd "${ROOT}" 2>/dev/null && pwd)" || {
+    echo "root directory does not exist: ${ROOT}" >&2
+    exit 2
+}
+WWW="${ROOT}/www"
+TLS="${ROOT}/tls"
+RUN="${ROOT}/run"
+RESULTS="${ROOT}/results"
+[ -n "${OUT}" ] || OUT="${RESULTS}/edge.json"
+
+# Where the templates live. When the script is piped into `bash -s` there is no
+# script file, so fall back to the copy that lives under the benchmark root.
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
+if [ -z "${REFS}" ]; then
+    for candidate in "${SCRIPT_DIR}/reference" "${ROOT}/src/reference" \
+                     "${ROOT}/src" "${ROOT}"; do
+        if [ -n "${candidate}" ] && [ -f "${candidate}/nginx.conf.in" ]; then
+            REFS="${candidate}"
+            break
+        fi
+    done
+fi
+if [ -z "${REFS}" ] || [ ! -f "${REFS}/nginx.conf.in" ]; then
+    echo "cannot find nginx.conf.in; pass --refs DIR" >&2
+    exit 2
+fi
+
+mkdir -p "${RUN}" "${RESULTS}" "${WWW}" "${TLS}"
+
+SERVER_CPUS="0-3,8-11"
+CLIENT_CPUS="4-7,12-15"
+
+# ---------------------------------------------------------------------------
+# Toolchain: everything from nixpkgs, resolved once
+# ---------------------------------------------------------------------------
+
+resolve_tools() {
+    local listing
+    listing="$(nix shell nixpkgs#nginx nixpkgs#h2o nixpkgs#wrk nixpkgs#curl \
+                    nixpkgs#jq nixpkgs#openssl nixpkgs#gawk -c bash -c '
+        for t in nginx h2o wrk curl jq openssl gawk; do
+            printf "%s=%s\n" "$t" "$(command -v "$t")"
+        done')" || return 1
+
+    local line name path
+    while IFS='=' read -r name path; do
+        [ -n "${name}" ] || continue
+        TOOL_PATH["${name}"]="${path}"
+        local dir
+        dir="$(dirname "${path}")"
+        case ":${PATH}:" in
+            *":${dir}:"*) ;;
+            *) PATH="${dir}:${PATH}" ;;
+        esac
+    done <<< "${listing}"
+    export PATH
+}
+
+declare -A TOOL_PATH=()
+if ! resolve_tools; then
+    echo "failed to resolve tools from nixpkgs" >&2
+    exit 1
+fi
+
+for required in nginx h2o wrk curl jq openssl; do
+    if [ -z "${TOOL_PATH[${required}]:-}" ]; then
+        echo "missing tool from nixpkgs: ${required}" >&2
+        exit 1
+    fi
+done
+
+# ---------------------------------------------------------------------------
+# Assets: the three documents, generated deterministically if absent
+# ---------------------------------------------------------------------------
+
+ensure_assets() {
+    local missing=0 f
+    for f in api.json index.html app.js; do
+        [ -s "${WWW}/${f}" ] || missing=1
+    done
+    [ -s "${TLS}/cert.pem" ] && [ -s "${TLS}/key.pem" ] || missing=1
+    [ "${missing}" -eq 0 ] && return 0
+
+    local generator="${REFS}/gen-assets.sh"
+    [ -f "${generator}" ] || generator="${ROOT}/gen-assets.sh"
+    if [ ! -f "${generator}" ]; then
+        echo "documents or certificate missing under ${ROOT} and no gen-assets.sh found" >&2
+        exit 1
+    fi
+    echo "generating documents and certificate under ${ROOT}" >&2
+    SEED="${SEED:-20261216}" bash "${generator}" "${ROOT}" >&2
+}
+
+ensure_assets
+
+# ---------------------------------------------------------------------------
+# Server table
+# ---------------------------------------------------------------------------
+
+ALL_SERVERS="nginx h2o pingora cinch"
+ALL_SCENARIOS="keepalive-1k keepalive-10k keepalive-100k handshake-1k"
+
+server_port() {
+    case "$1" in
+        nginx) echo 9200 ;;
+        h2o) echo 9201 ;;
+        pingora) echo 9202 ;;
+        cinch) echo 9203 ;;
+    esac
+}
+
+server_version() {
+    case "$1" in
+        nginx) nginx -v 2>&1 | sed 's/^nginx version: //' ;;
+        h2o) h2o --version 2>&1 | sed -n 's/^h2o version //p' | head -1 ;;
+        pingora)
+            if [ -x "${ROOT}/src/pingora/target/release/edge-pingora" ]; then
+                "${ROOT}/src/pingora/target/release/edge-pingora" --version 2>&1 | head -1
+            else
+                echo "edge-pingora (not built)"
+            fi
+            ;;
+        cinch)
+            if [ -x "${HOME}/cinch-http/server" ]; then
+                echo "cinch server binary present"
+            else
+                echo "cinch server binary absent"
+            fi
+            ;;
+    esac
+}
+
+server_tls_library() {
+    case "$1" in
+        nginx) nginx -V 2>&1 | sed -n 's/^built with \(OpenSSL[^ ]*\).*/\1/p' | head -1 ;;
+        h2o) h2o --version 2>&1 | sed -n 's/^OpenSSL: //p' | head -1 ;;
+        pingora)
+            if [ -x "${ROOT}/src/pingora/target/release/edge-pingora" ]; then
+                "${ROOT}/src/pingora/target/release/edge-pingora" --version 2>&1 | sed -n 's/^tls: //p' | head -1
+            else
+                echo "unknown"
+            fi
+            ;;
+        cinch) echo "unknown" ;;
+    esac
+}
+
+# Render the config template for a server into the run directory and print the
+# config path. Prints nothing for servers that take no config file.
+server_config() {
+    local name="$1" port
+    port="$(server_port "${name}")"
+    local mime
+    mime="$(dirname "$(dirname "${TOOL_PATH[nginx]}")")/conf/mime.types"
+    local out
+    case "${name}" in
+        nginx)
+            out="${RUN}/nginx-${port}.conf"
+            sed -e "s|@PORT@|${port}|g" \
+                -e "s|@WWW@|${WWW}|g" \
+                -e "s|@TLS@|${TLS}|g" \
+                -e "s|@RUN@|${RUN}|g" \
+                -e "s|@MIME@|${mime}|g" \
+                "${REFS}/nginx.conf.in" > "${out}" || return 1
+            echo "${out}"
+            ;;
+        h2o)
+            out="${RUN}/h2o-${port}.conf"
+            sed -e "s|@PORT@|${port}|g" \
+                -e "s|@WWW@|${WWW}|g" \
+                -e "s|@TLS@|${TLS}|g" \
+                -e "s|@RUN@|${RUN}|g" \
+                "${REFS}/h2o.conf.in" > "${out}" || return 1
+            echo "${out}"
+            ;;
+        *) echo "" ;;
+    esac
+}
+
+# Start a server in the background. Sets SERVER_PID on success; returns non-zero
+# when the start command itself fails.
+start_server() {
+    local name="$1" port log
+    port="$(server_port "${name}")"
+    log="${RUN}/${name}-${port}.log"
+    : > "${log}"
+
+    case "${name}" in
+        nginx)
+            local conf
+            conf="$(server_config nginx)" || return 1
+            setsid taskset -c "${SERVER_CPUS}" nginx -c "${conf}" \
+                -e "${RUN}/nginx-error.log" -g "daemon off;" \
+                >> "${log}" 2>&1 &
+            ;;
+        h2o)
+            local conf
+            conf="$(server_config h2o)" || return 1
+            setsid taskset -c "${SERVER_CPUS}" h2o -m worker -c "${conf}" \
+                >> "${log}" 2>&1 &
+            ;;
+        pingora)
+            local bin="${ROOT}/src/pingora/target/release/edge-pingora"
+            [ -x "${bin}" ] || return 1
+            EDGE_RUN_DIR="${RUN}" setsid taskset -c "${SERVER_CPUS}" \
+                "${bin}" "${port}" "${WWW}" "${TLS}/cert.pem" "${TLS}/key.pem" \
+                >> "${log}" 2>&1 &
+            ;;
+        cinch)
+            local bin="${HOME}/cinch-http/server"
+            [ -x "${bin}" ] || return 1
+            # The start command for the Cinch server is fixed by the benchmark
+            # contract; only the port is substituted.
+            EDGE_RUN_DIR="${RUN}" setsid taskset -c "${SERVER_CPUS}" bash -c \
+                "exec ~/cinch-http/server ${port} 8 ${WWW} ${TLS}/cert.pem ${TLS}/key.pem" \
+                >> "${log}" 2>&1 &
+            ;;
+        *) return 1 ;;
+    esac
+
+    SERVER_PID=$!
+    # A start command that dies immediately (missing binary, bad config) shows
+    # up as a dead pid before the probe loop even runs.
+    sleep 0.2
+    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+        wait "${SERVER_PID}" 2>/dev/null
+        return 1
+    fi
+    return 0
+}
+
+# Poll the port with a TLS request until it answers or the deadline passes.
+wait_for_tls() {
+    local port="$1" deadline="$2" code
+    local start="${SECONDS}"
+    while [ $((SECONDS - start)) -lt "${deadline}" ]; do
+        code="$(curl -sk --http1.1 --max-time 1 -o /dev/null -w '%{http_code}' \
+            "https://127.0.0.1:${port}/api.json" 2>/dev/null)"
+        if [ -n "${code}" ] && [ "${code}" != "000" ]; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    return 1
+}
+
+stop_server() {
+    local pid="$1"
+    [ -n "${pid}" ] || return 0
+    kill -TERM "${pid}" 2>/dev/null
+    # Kill the whole process group if the leader is a session leader.
+    kill -TERM -- "-${pid}" 2>/dev/null
+    local waited=0
+    while [ "${waited}" -lt 100 ]; do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    kill -KILL "${pid}" 2>/dev/null
+    kill -KILL -- "-${pid}" 2>/dev/null
+    wait "${pid}" 2>/dev/null
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Scenario table
+# ---------------------------------------------------------------------------
+
+scenario_path() {
+    case "$1" in
+        keepalive-1k) echo "/api.json" ;;
+        keepalive-10k) echo "/index.html" ;;
+        keepalive-100k) echo "/app.js" ;;
+        handshake-1k) echo "/api.json" ;;
+    esac
+}
+
+scenario_connections() {
+    case "$1" in
+        handshake-1k) echo 64 ;;
+        *) echo 512 ;;
+    esac
+}
+
+scenario_mode() {
+    case "$1" in
+        handshake-1k) echo "close" ;;
+        *) echo "keepalive" ;;
+    esac
+}
+
+scenario_document() {
+    case "$1" in
+        keepalive-1k) echo "api.json" ;;
+        keepalive-10k) echo "index.html" ;;
+        keepalive-100k) echo "app.js" ;;
+        handshake-1k) echo "api.json" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Unit conversion for wrk's human-readable output
+# ---------------------------------------------------------------------------
+
+to_ms() {
+    case "$1" in
+        *us) awk -v v="${1%us}" 'BEGIN { printf "%.4f", v / 1000 }' ;;
+        *ms) awk -v v="${1%ms}" 'BEGIN { printf "%.4f", v }' ;;
+        *s) awk -v v="${1%s}" 'BEGIN { printf "%.4f", v * 1000 }' ;;
+        *) echo "0" ;;
+    esac
+}
+
+to_bytes() {
+    case "$1" in
+        *GB) awk -v v="${1%GB}" 'BEGIN { printf "%.0f", v * 1073741824 }' ;;
+        *MB) awk -v v="${1%MB}" 'BEGIN { printf "%.0f", v * 1048576 }' ;;
+        *KB) awk -v v="${1%KB}" 'BEGIN { printf "%.0f", v * 1024 }' ;;
+        *B) printf '%s' "${1%B}" ;;
+        *) echo 0 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Run bookkeeping
+# ---------------------------------------------------------------------------
+
+RUNS_JSONL="${RUN}/runs.jsonl"
+: > "${RUNS_JSONL}"
+
+host_cpu_model() {
+    sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1
+}
+
+host_facts() {
+    jq -n \
+        --arg cpu_model "$(host_cpu_model)" \
+        --arg kernel "$(uname -r)" \
+        --arg os "$(sed -n 's/^PRETTY_NAME="\(.*\)"/\1/p' /etc/os-release)" \
+        --arg arch "$(uname -m)" \
+        --argjson cpus "$(nproc)" \
+        '{cpu_model: $cpu_model, kernel: $kernel, os: $os, arch: $arch, cpus: $cpus}'
+}
+
+tool_facts() {
+    jq -n \
+        --arg nginx "$(server_version nginx)" \
+        --arg h2o "$(server_version h2o)" \
+        --arg pingora "$(server_version pingora)" \
+        --arg wrk "$(wrk --version 2>&1 | head -1)" \
+        --arg openssl "$(openssl version)" \
+        --arg nginx_openssl "$(server_tls_library nginx)" \
+        --arg h2o_openssl "$(server_tls_library h2o)" \
+        --arg pingora_openssl "$(server_tls_library pingora)" \
+        --arg nginx_store "$(dirname "$(dirname "${TOOL_PATH[nginx]}")")" \
+        --arg h2o_store "$(dirname "$(dirname "${TOOL_PATH[h2o]}")")" \
+        --arg wrk_store "$(dirname "$(dirname "${TOOL_PATH[wrk]}")")" \
+        '{nginx: $nginx, h2o: $h2o, pingora: $pingora, wrk: $wrk,
+          openssl_cli: $openssl,
+          tls_libraries: {nginx: $nginx_openssl, h2o: $h2o_openssl, pingora: $pingora_openssl},
+          nix_store_paths: {nginx: $nginx_store, h2o: $h2o_store, wrk: $wrk_store}}'
+}
+
+asset_facts() {
+    local name path
+    local -a pairs=()
+    for name in api.json index.html app.js; do
+        path="${WWW}/${name}"
+        pairs+=("$(jq -n --arg n "${name}" --argjson b "$(wc -c < "${path}")" \
+            --arg h "$(sha256sum "${path}" | cut -d' ' -f1)" \
+            '{key: $n, value: {bytes: $b, sha256: $h}}')")
+    done
+    printf '%s\n' "${pairs[@]}" | jq -s 'from_entries'
+}
+
+workload_facts() {
+    jq -n \
+        --argjson rounds "${ROUNDS}" \
+        --argjson duration "${DURATION}" \
+        --argjson warmup "${WARMUP}" \
+        --argjson assets "$(asset_facts)" \
+        --argjson request_bytes "${REQUEST_BYTES:-0}" \
+        --arg server_cpus "${SERVER_CPUS}" \
+        --arg client_cpus "${CLIENT_CPUS}" \
+        '{
+          protocol: "HTTP/1.1 over TLS 1.3, keep-alive, no pipelining",
+          tls: {version: "TLS 1.3", ciphersuite: "TLS_AES_128_GCM_SHA256", group: "X25519"},
+          rounds: $rounds,
+          duration_seconds: $duration,
+          warmup_seconds: $warmup,
+          request_bytes: $request_bytes,
+          server_cpus: $server_cpus,
+          client_cpus: $client_cpus,
+          wrk: {threads: 8, latency: true},
+          assets: $assets,
+          scenarios: [
+            {name: "keepalive-1k", path: "/api.json", connections: 512, mode: "keepalive"},
+            {name: "keepalive-10k", path: "/index.html", connections: 512, mode: "keepalive"},
+            {name: "keepalive-100k", path: "/app.js", connections: 512, mode: "keepalive"},
+            {name: "handshake-1k", path: "/api.json", connections: 64, mode: "close"}
+          ]
+        }'
+}
+
+# Run wrk once and echo "key=value" lines.
+run_wrk() {
+    local port="$1" scenario="$2" duration="$3" output
+    local url="https://127.0.0.1:${port}$(scenario_path "${scenario}")"
+    output="$(taskset -c "${CLIENT_CPUS}" wrk -t8 -c"$(scenario_connections "${scenario}")" \
+        -d"${duration}" --latency -s "${REFS}/browser.lua" \
+        "${url}" "$(scenario_mode "${scenario}")" 2>&1)"
+    printf '%s\n' "${output}" > "${RUN}/wrk-last.txt"
+    # wrk pads its latency distribution lines with leading spaces, so match the
+    # percentile token rather than a column position.
+    printf '%s\n' "${output}" | awk '
+        /^Requests\/sec:/       { print "rps=" $2 }
+        /^Transfer\/sec:/       { print "transfer=" $2 }
+        /^ +[0-9]+ requests in/ { print "requests=" $1 }
+        /^ +50% /               { print "p50=" $2 }
+        /^ +90% /               { print "p90=" $2 }
+        /^ +99% /               { print "p99=" $2 }
+        /^ +Socket errors:/     { gsub(/,/, ""); print "err_connect=" $4; print "err_read=" $6; print "err_write=" $8; print "err_timeout=" $10 }
+        /^ +Non-2xx or 3xx responses:/ { print "non2xx=" $NF }
+        /^ +Request bytes:/ { print "request_bytes=" $2 }
+    '
+}
+
+record_run() {
+    local server="$1" scenario="$2" round="$3" loadavg="$4" wrk_fields="$5" \
+        verify_status="$6" verify_bytes="$7" expected_bytes="$8" headers_file="$9" \
+        tls_line="${10}"
+
+    local rps=0 transfer=0 requests=0 p50=0 p90=0 p99=0
+    local err_connect=0 err_read=0 err_write=0 err_timeout=0 non2xx=0
+    local key value
+    while IFS='=' read -r key value; do
+        case "${key}" in
+            rps) rps="${value}" ;;
+            transfer) transfer="$(to_bytes "${value}")" ;;
+            requests) requests="${value}" ;;
+            p50) p50="$(to_ms "${value}")" ;;
+            p90) p90="$(to_ms "${value}")" ;;
+            p99) p99="$(to_ms "${value}")" ;;
+            err_connect) err_connect="${value}" ;;
+            err_read) err_read="${value}" ;;
+            err_write) err_write="${value}" ;;
+            err_timeout) err_timeout="${value}" ;;
+            non2xx) non2xx="${value}" ;;
+            request_bytes) REQUEST_BYTES="${value}" ;;
+        esac
+    done <<< "${wrk_fields}"
+
+    jq -nc \
+        --arg server "${server}" \
+        --arg scenario "${scenario}" \
+        --argjson round "${round}" \
+        --argjson loadavg "${loadavg}" \
+        --argjson rps "${rps:-0}" \
+        --argjson transfer "${transfer:-0}" \
+        --argjson requests "${requests:-0}" \
+        --argjson p50 "${p50:-0}" \
+        --argjson p90 "${p90:-0}" \
+        --argjson p99 "${p99:-0}" \
+        --argjson err_connect "${err_connect:-0}" \
+        --argjson err_read "${err_read:-0}" \
+        --argjson err_write "${err_write:-0}" \
+        --argjson err_timeout "${err_timeout:-0}" \
+        --argjson non2xx "${non2xx:-0}" \
+        --argjson verify_status "${verify_status:-0}" \
+        --argjson verify_bytes "${verify_bytes:-0}" \
+        --argjson expected_bytes "${expected_bytes:-0}" \
+        --arg tls "${tls_line}" \
+        --rawfile headers "${headers_file}" \
+        '{
+          server: $server, scenario: $scenario, round: $round,
+          loadavg_1m: $loadavg,
+          requests_per_sec: $rps,
+          transfer_per_sec_bytes: $transfer,
+          requests_total: $requests,
+          latency_ms: {p50: $p50, p90: $p90, p99: $p99},
+          socket_errors: {connect: $err_connect, read: $err_read, write: $err_write, timeout: $err_timeout},
+          non_2xx: $non2xx,
+          verify: {
+            status: $verify_status,
+            body_bytes: $verify_bytes,
+            expected_bytes: $expected_bytes,
+            body_matches: ($verify_bytes == $expected_bytes and $expected_bytes > 0),
+            tls: $tls,
+            response_headers: $headers
+          }
+        }' >> "${RUNS_JSONL}"
+}
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
+selected_servers() {
+    local list="${SERVERS_ARG:-${ALL_SERVERS}}" item name
+    local IFS=','
+    for item in ${list}; do
+        name="$(echo "${item}" | tr -d '[:space:]')"
+        [ -n "${name}" ] || continue
+        case " ${ALL_SERVERS} " in
+            *" ${name} "*) echo "${name}" ;;
+            *) echo "unknown server: ${name}" >&2; exit 2 ;;
+        esac
+    done
+}
+
+selected_scenarios() {
+    local list="${SCENARIOS_ARG:-${ALL_SCENARIOS}}" item name
+    local IFS=','
+    for item in ${list}; do
+        name="$(echo "${item}" | tr -d '[:space:]')"
+        [ -n "${name}" ] || continue
+        case " ${ALL_SCENARIOS} " in
+            *" ${name} "*) echo "${name}" ;;
+            *) echo "unknown scenario: ${name}" >&2; exit 2 ;;
+        esac
+    done
+}
+
+mapfile -t SERVERS < <(selected_servers)
+mapfile -t SCENARIOS < <(selected_scenarios)
+[ "${#SERVERS[@]}" -gt 0 ] || { echo "no servers selected" >&2; exit 2; }
+[ "${#SCENARIOS[@]}" -gt 0 ] || { echo "no scenarios selected" >&2; exit 2; }
+
+# Request size, for the record. The first wrk run reports the exact byte count
+# the Lua script produced; this is the fallback for a matrix where every server
+# is skipped.
+request_size_estimate() {
+    {
+        printf 'GET /api.json HTTP/1.1\r\n'
+        printf 'Host: localhost\r\n'
+        printf 'User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n'
+        printf 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\r\n'
+        printf 'Accept-Language: en-US,en;q=0.9\r\n'
+        printf 'Accept-Encoding: identity\r\n'
+        printf 'Referer: https://localhost/index.html\r\n'
+        printf 'Cookie: session=8f2b1c4e7a9d0f3b5e6c1a2d4f7b8e9c; theme=dark; consent=1; visitor=2f6d1a8c4b7e9f0a3c5d7e1b9f2a4c6e\r\n'
+        printf 'Sec-Fetch-Dest: script\r\n'
+        printf 'Sec-Fetch-Mode: no-cors\r\n'
+        printf 'Sec-Fetch-Site: same-origin\r\n'
+        printf 'Upgrade-Insecure-Requests: 1\r\n'
+        printf 'sec-ch-ua: "Chromium";v="131", "Not_A Brand";v="24"\r\n'
+        printf 'sec-ch-ua-mobile: ?0\r\n'
+        printf 'sec-ch-ua-platform: "Linux"\r\n'
+        printf '\r\n'
+    } | wc -c | tr -d ' '
+}
+REQUEST_BYTES="$(request_size_estimate)"
+
+SKIPPED_JSONL="${RUN}/skipped.jsonl"
+: > "${SKIPPED_JSONL}"
+ACTIVE_SERVERS=()
+
+cleanup() {
+    local pid
+    for pid in "${ACTIVE_SERVERS[@]:-}"; do
+        [ -n "${pid}" ] && stop_server "${pid}"
+    done
+}
+trap cleanup EXIT INT TERM
+
+echo "benchmark root: ${ROOT}" >&2
+echo "templates:      ${REFS}" >&2
+echo "servers:        ${SERVERS[*]}" >&2
+echo "scenarios:      ${SCENARIOS[*]}" >&2
+echo "rounds:         ${ROUNDS} (duration ${DURATION}s, warm-up ${WARMUP}s)" >&2
+echo "request bytes:  ${REQUEST_BYTES}" >&2
+
+for round in $(seq 1 "${ROUNDS}"); do
+    for scenario in "${SCENARIOS[@]}"; do
+        for server in "${SERVERS[@]}"; do
+            port="$(server_port "${server}")"
+            document="$(scenario_document "${scenario}")"
+            expected_bytes="$(wc -c < "${WWW}/${document}")"
+            label="round ${round}/${ROUNDS} ${scenario} ${server}"
+
+            # Start.
+            if ! start_server "${server}"; then
+                reason="start command failed (see ${RUN}/${server}-${port}.log)"
+                echo "${label}: SKIP, ${reason}" >&2
+                jq -nc --arg server "${server}" --arg scenario "${scenario}" \
+                    --arg reason "${reason}" \
+                    '{server: $server, scenario: $scenario, reason: $reason}' \
+                    >> "${SKIPPED_JSONL}"
+                stop_server "${SERVER_PID:-}"
+                continue
+            fi
+            pid="${SERVER_PID}"
+            ACTIVE_SERVERS+=("${pid}")
+
+            if ! wait_for_tls "${port}" 5; then
+                reason="no TLS answer on port ${port} within 5s (see ${RUN}/${server}-${port}.log)"
+                echo "${label}: SKIP, ${reason}" >&2
+                jq -nc --arg server "${server}" --arg scenario "${scenario}" \
+                    --arg reason "${reason}" \
+                    '{server: $server, scenario: $scenario, reason: $reason}' \
+                    >> "${SKIPPED_JSONL}"
+                stop_server "${pid}"
+                continue
+            fi
+
+            # Warm-up, discarded.
+            run_wrk "${port}" "${scenario}" "${WARMUP}" > /dev/null
+
+            loadavg="$(awk '{print $1}' /proc/loadavg)"
+            wrk_fields="$(run_wrk "${port}" "${scenario}" "${DURATION}")"
+
+            # Verification: one plain curl gives the status, the body length and
+            # the header block; a second one records the negotiated TLS
+            # parameters so the JSON proves the handshake, not just the body.
+            headers_file="${RUN}/headers-${server}-${scenario}.txt"
+            verify_out="$(curl -sk --http1.1 -D "${headers_file}" \
+                -o "${RUN}/body-${server}-${scenario}.bin" \
+                -w '%{http_code} %{size_download}' \
+                "https://127.0.0.1:${port}$(scenario_path "${scenario}")")"
+            verify_status="${verify_out%% *}"
+            verify_bytes="${verify_out##* }"
+            tls_line="$(curl -skv --tlsv1.3 -o /dev/null \
+                "https://127.0.0.1:${port}$(scenario_path "${scenario}")" 2>&1 \
+                | sed -n 's/^\* SSL connection using //p' | head -1)"
+
+            record_run "${server}" "${scenario}" "${round}" "${loadavg}" \
+                "${wrk_fields}" "${verify_status}" "${verify_bytes}" \
+                "${expected_bytes}" "${headers_file}" "${tls_line}"
+
+            rps_line="$(printf '%s\n' "${wrk_fields}" | sed -n 's/^rps=//p')"
+            echo "${label}: ${rps_line} req/s, load ${loadavg}" >&2
+
+            stop_server "${pid}"
+            # Drop the pid from the active list.
+            ACTIVE_SERVERS=()
+            sleep 0.5
+        done
+    done
+done
+
+# ---------------------------------------------------------------------------
+# Assemble the JSON
+# ---------------------------------------------------------------------------
+
+RUNS="$(jq -s '.' "${RUNS_JSONL}")"
+SKIPPED="$(jq -s '.' "${SKIPPED_JSONL}")"
+
+SUMMARY="$(jq -c '
+    group_by(.server)
+    | map({
+        key: .[0].server,
+        value: (group_by(.scenario) | map({
+            key: .[0].scenario,
+            value: {
+              median: (map(.requests_per_sec) | sort | .[length / 2 | floor]),
+              min: (map(.requests_per_sec) | min),
+              max: (map(.requests_per_sec) | max),
+              rounds: (map(.requests_per_sec)),
+              median_p99_ms: (map(.latency_ms.p99) | sort | .[length / 2 | floor]),
+              all_bodies_matched: (map(.verify.body_matches) | all)
+            }
+        }) | from_entries)
+    })
+    | from_entries' <<< "${RUNS}")"
+
+SERVER_FACTS="$(jq -nc \
+    --arg nginx "$(server_version nginx)" \
+    --arg h2o "$(server_version h2o)" \
+    --arg pingora "$(server_version pingora)" \
+    --argjson skipped "${SKIPPED}" \
+    --argjson selected "$(printf '%s\n' "${SERVERS[@]}" | jq -R . | jq -s .)" \
+    '{
+      selected: $selected,
+      versions: {nginx: $nginx, h2o: $h2o, pingora: $pingora, cinch: "see cinch entry"},
+      skipped: $skipped
+    }')"
+
+jq -n \
+    --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson host "$(host_facts)" \
+    --argjson tools "$(tool_facts)" \
+    --argjson workload "$(workload_facts)" \
+    --argjson servers "${SERVER_FACTS}" \
+    --argjson runs "${RUNS}" \
+    --argjson summary "${SUMMARY}" \
+    '{
+      generated_at: $generated_at,
+      host: $host,
+      tools: $tools,
+      workload: $workload,
+      servers: $servers,
+      runs: $runs,
+      summary: $summary
+    }' > "${OUT}.tmp" && mv "${OUT}.tmp" "${OUT}"
+
+echo "wrote ${OUT}" >&2
+echo "  runs: $(jq '.runs | length' "${OUT}"), skipped: $(jq '.servers.skipped | length' "${OUT}")" >&2

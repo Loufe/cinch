@@ -1,0 +1,336 @@
+# Edge HTTPS benchmark: reference servers and runner
+
+This directory builds the reference side of an edge-realistic HTTPS benchmark:
+nginx, H2O and Pingora serving the same three documents over TLS 1.3 with the
+same tuned-but-normal configuration, driven by `wrk` with a browser-sized
+request header set. A fourth entry, `cinch`, points at a server built elsewhere;
+the runner measures it with exactly the same workload.
+
+The point of comparison is throughput and tail latency for three shapes of
+traffic an edge actually serves: small JSON, a 10 KB HTML document, a 100 KB
+script, and a handshake-per-request case.
+
+## What lives here
+
+| Path | What it is |
+| --- | --- |
+| `gen-assets.sh` | Generates the three documents deterministically and the self-signed certificate once |
+| `nginx.conf.in` | nginx config template; `run-edge.sh` substitutes the paths and port |
+| `h2o.conf.in` | H2O config template, same substitutions |
+| `pingora/` | The Pingora responder crate (`edge-pingora`) |
+| `browser.lua` | `wrk` script producing the browser-sized request |
+| `smoke.json` | The JSON the smoke run in this README produced |
+
+`../run-edge.sh` is the runner.
+
+## The workload
+
+Fixed for every server.
+
+- **Protocol**: HTTP/1.1 over TLS, keep-alive, no pipelining. HTTP/2 is not
+  negotiated (see "Deviations" for how each server is held to HTTP/1.1).
+- **TLS**: TLS 1.3 only, cipher `TLS_AES_128_GCM_SHA256`, key exchange X25519,
+  one self-signed ECDSA P-256 certificate for `CN=localhost` with SANs
+  `localhost` and `127.0.0.1`. The key is PKCS#8 PEM.
+- **Documents**, in `www/`, byte-identical on every machine that runs
+  `gen-assets.sh` with the default seed `20261216`:
+
+  | File | Bytes | SHA-256 |
+  | --- | --- | --- |
+  | `api.json` | 1096 | `4b658a7282892b852ed7863bec6ff00c285fa02c7c19e33a544e0954a03d1646` |
+  | `index.html` | 10206 | `d0cbbe83abc1771b3986710b4dff29a745c33fba1c919787f65c35189b6461d4` |
+  | `app.js` | 102283 | `e0efae4e072b9525ee5ddf9118c97b0a758d1b2b6baf0929ad15c51b14ed2551` |
+
+  Every response carries `Server`, `Date`, `Content-Type`, `Content-Length`,
+  `ETag` and `Last-Modified`. The three reference servers emit byte-identical
+  `ETag`, `Last-Modified` and `Content-Type` values for the same file: all three
+  derive the ETag as `"<hex mtime>-<hex length>"`, format the date as an
+  IMF-fixdate, and are pinned to the same MIME table.
+- **Workers**: eight. nginx `worker_processes 8`, H2O `num-threads: 8`, Pingora
+  `threads = 8`. Servers are pinned with `taskset -c 0-3,8-11`.
+- **Load generator**: `wrk -t8`, pinned with `taskset -c 4-7,12-15`. On this box
+  the two CPU sets are disjoint pairs of SMT siblings (cpu *N* and cpu *N*+8), so
+  neither side steals a hyperthread from the other.
+- **Request**: 690 bytes including the request line and the terminating blank
+  line. `browser.lua` sends `Host`, a Chrome 131 `User-Agent`, `Accept`,
+  `Accept-Language`, `Accept-Encoding: identity`, `Referer`, a 200-byte `Cookie`,
+  the four `Sec-Fetch-*` headers, `Upgrade-Insecure-Requests`, and the three
+  `sec-ch-ua*` client hints.
+- **Scenarios**:
+
+  | Name | Path | Connections | Mode |
+  | --- | --- | --- | --- |
+  | `keepalive-1k` | `/api.json` | 512 | keep-alive |
+  | `keepalive-10k` | `/index.html` | 512 | keep-alive |
+  | `keepalive-100k` | `/app.js` | 512 | keep-alive |
+  | `handshake-1k` | `/api.json` | 64 | `Connection: close` per request |
+
+  `handshake-1k` closes the connection after every response, so each request
+  costs a fresh TCP connection and a full TLS 1.3 handshake.
+
+## Versions
+
+Everything comes from nixpkgs on the benchmark host; nothing is installed
+system-wide.
+
+| Component | Version |
+| --- | --- |
+| nginx | 1.30.8, built with OpenSSL 4.1.1 |
+| H2O | 2.3.0-DEV (rolling 2026-11-14), linked against OpenSSL 3.5.9 |
+| Pingora | 0.9.1, `openssl` feature, linked against OpenSSL 3.6.3 |
+| wrk | 4.2.0 |
+| OpenSSL CLI | 3.5.9 |
+| OS / kernel | NixOS 27.05, Linux 6.18.49 |
+| CPU | AMD Ryzen 7 PRO 8845HS, 8 cores / 16 threads, 123 GB RAM |
+
+The three servers link three different OpenSSL builds because that is what each
+nixpkgs package ships. This is reported in the JSON under
+`tools.tls_libraries`.
+
+## Building and running
+
+### One-time setup on the benchmark host
+
+```sh
+ssh nixos.local 'mkdir -p ~/cinch-http/edge/{tls,www,run,results,src}'
+rsync -a benchmarks/http/reference/ nixos.local:~/cinch-http/edge/src/
+rsync -a benchmarks/http/run-edge.sh nixos.local:~/cinch-http/edge/src/
+```
+
+Generate the documents and the certificate (idempotent: it rewrites the
+documents byte-identically and leaves an existing certificate alone):
+
+```sh
+ssh nixos.local 'nix shell nixpkgs#gawk nixpkgs#openssl nixpkgs#coreutils \
+  -c bash ~/cinch-http/edge/src/gen-assets.sh'
+```
+
+The runner calls the generator itself if the documents or certificate are
+missing, so this step is optional.
+
+### Building the Pingora responder
+
+```sh
+ssh nixos.local 'cd ~/cinch-http/edge/src/pingora && \
+  nix shell nixpkgs#rustc nixpkgs#cargo nixpkgs#gcc nixpkgs#gnumake \
+             nixpkgs#perl nixpkgs#pkg-config nixpkgs#cmake \
+  -c cargo build --release'
+```
+
+The binary lands at `~/cinch-http/edge/src/pingora/target/release/edge-pingora`.
+The runner looks for it exactly there. `perl` is required because the `openssl`
+crate builds its own OpenSSL; `gcc`, `gnumake` and `pkg-config` are for the same
+reason.
+
+Pingora's default TLS backend is OpenSSL: the crate documents `openssl` as "the
+default if no TLS feature is specified", and Cloudflare's quick-start guide
+enables `features = ["openssl", ...]`. This build selects it explicitly.
+
+### Running the benchmark
+
+```sh
+ssh nixos.local 'cd ~/cinch-http/edge/src && bash run-edge.sh \
+  --servers nginx,h2o,pingora,cinch \
+  --scenarios keepalive-1k,keepalive-10k,keepalive-100k,handshake-1k \
+  --rounds 3 --duration 10 \
+  --out ~/cinch-http/edge/results/edge.json'
+```
+
+Or without copying it first:
+
+```sh
+ssh nixos.local 'bash -s' -- --servers nginx,h2o --out /tmp/edge.json < benchmarks/http/run-edge.sh
+```
+
+Options: `--servers`, `--scenarios`, `--rounds` (default 3), `--duration`
+(default 10), `--warmup` (default 2), `--out`, `--root` (default
+`~/cinch-http/edge`), `--refs` (directory holding the templates; found
+automatically when they sit next to the script).
+
+For each round, for each scenario, the runner starts each server in turn, does a
+discarded warm-up run, records the 1-minute load average, runs the timed `wrk`
+run, verifies the body with one `curl` and records the negotiated TLS
+parameters with a second, then stops the server. Runs are therefore interleaved
+across servers, which is what keeps a drift in machine state from favouring
+whichever server went first.
+
+A server whose start command fails, or that does not answer a TLS request on its
+port within 5 seconds, is skipped with a reason in `servers.skipped` rather than
+failing the run. That is how the `cinch` entry behaves when its binary is absent.
+
+### Output
+
+```jsonc
+{
+  "generated_at": "...",
+  "host":   { "cpu_model": "...", "kernel": "...", "os": "...", "arch": "x86_64", "cpus": 16 },
+  "tools":  { "nginx": "...", "h2o": "...", "pingora": "...", "wrk": "...",
+              "openssl_cli": "...",
+              "tls_libraries": { "nginx": "OpenSSL 4.1.1 ...", "h2o": "...", "pingora": "..." },
+              "nix_store_paths": { ... } },
+  "workload": { "protocol": "...", "tls": { ... }, "rounds": 3, "duration_seconds": 10,
+                "request_bytes": 690, "assets": { "api.json": { "bytes": 1096, "sha256": "..." }, ... },
+                "scenarios": [ ... ] },
+  "servers": { "selected": [...], "versions": {...}, "skipped": [ { "server": "cinch", "reason": "..." } ] },
+  "runs": [
+    { "server": "nginx", "scenario": "keepalive-1k", "round": 1,
+      "loadavg_1m": 2.29,
+      "requests_per_sec": 266069.43, "transfer_per_sec_bytes": 329535980,
+      "requests_total": 748968,
+      "latency_ms": { "p50": 1.72, "p90": 3.44, "p99": 5.70 },
+      "socket_errors": { "connect": 0, "read": 0, "write": 0, "timeout": 0 },
+      "non_2xx": 0,
+      "verify": { "status": 200, "body_bytes": 1096, "expected_bytes": 1096,
+                  "body_matches": true,
+                  "tls": "TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / id-ecPublicKey",
+                  "response_headers": "HTTP/1.1 200 OK\r\n..." } }
+  ],
+  "summary": { "nginx": { "keepalive-1k": { "median": ..., "min": ..., "max": ...,
+                                            "rounds": [...], "median_p99_ms": ...,
+                                            "all_bodies_matched": true } } }
+}
+```
+
+`transfer_per_sec_bytes` is wrk's transfer rate converted from its binary
+prefixes to a byte count. Latencies are milliseconds.
+
+## Configuration, and what is tuned
+
+### nginx
+
+`nginx.conf.in` is a conventional static-file server. What is tuned, and why:
+
+- `sendfile on` and `tcp_nopush on`: serve from the page cache with full
+  segments. `tcp_nodelay on` as well, so the last partial segment is not held.
+- `open_file_cache max=64 inactive=600s` with `open_file_cache_valid 600s` and
+  `open_file_cache_min_uses 1`: three files, so the cache never turns over; the
+  per-request path skips the `open`/`stat` pair.
+- `worker_connections 16384`, `worker_rlimit_nofile 65535`: 512 connections
+  across 8 workers is well inside the default 512 per worker, but the headroom
+  is normal for an edge and costs nothing.
+- `keepalive_timeout 65`, `keepalive_requests 1000000`: keep connections for the
+  length of a run instead of recycling them mid-run.
+- `multi_accept on`, `use epoll`: normal for a high-connection server.
+- `access_log off`: the contract asks for no access logs.
+- `etag on` (the default) and `try_files $uri =404` for the static path.
+- TLS: `ssl_protocols TLSv1.3`, `ssl_conf_command Ciphersuites
+  TLS_AES_128_GCM_SHA256`, `ssl_ecdh_curve X25519`. Note that nginx's
+  `ssl_ciphers` directive only covers TLS 1.2 and below, so the TLS 1.3 suite is
+  set through the OpenSSL context with `ssl_conf_command`.
+
+Not tuned: no `ssl_session_tickets off` and no `ssl_session_cache` change, so
+nginx keeps its defaults (session tickets on, `shared:SSL:10m`). This matters
+for `handshake-1k` and is discussed under "Deviations". No `reuseport`; nginx's
+own accept distribution across workers is left alone. No `gzip`, because the
+contract asks for identity bodies.
+
+### H2O
+
+`h2o.conf.in` sets `num-threads: 8`, an `error-log` inside the run directory, an
+`access-log` to `/dev/null`, and a single `file.dir` handler on `/`. TLS is
+`minimum-version`/`maximum-version` `TLSv1.3`, `cipher-suite-tls1.3:
+[TLS_AES_128_GCM_SHA256]`, `key-exchange-tls1.3: [x25519]`.
+
+H2O's `file.dir` handler keeps its own file cache, which is what the contract
+asks for; there is no further tuning. H2O's defaults are left in place for
+session resumption (`ssl-session-resumption: mode: all`, so tickets and its
+internal session cache) and for everything else.
+
+One deliberate override: `file.mime.settypes` pins `.js` to
+`application/javascript`. H2O's built-in table maps `.js` to `text/javascript`
+while nginx and Pingora send `application/javascript`, and pinning it makes the
+three header blocks identical rather than merely equivalent.
+
+### Pingora
+
+`pingora/src/main.rs` is a `ProxyHttp` implementation that answers in
+`request_filter` and returns `true`, so the proxy never selects an upstream
+peer. The three documents are read once at startup into `Bytes` and shared
+behind the service; the request path allocates only the response header block.
+`ServerConf::threads = 8` and the other settings are Pingora defaults
+(`work_stealing = true`, `listener_tasks_per_fd = 1`).
+
+TLS is `TlsSettings::intermediate`, Pingora's Mozilla-intermediate-v5 preset,
+narrowed to TLS 1.3 only, `TLS_AES_128_GCM_SHA256` and X25519, with ALPN set to
+HTTP/1.1 only. `Date` is inserted by Pingora's own session code from its cached
+clock; `Server`, `Content-Type`, `Content-Length`, `ETag` and `Last-Modified` are
+set by the responder. `pid_file` and `upgrade_sock` are moved into the run
+directory so parallel servers cannot collide, and `grace_period_seconds = 1`
+keeps shutdown quick between runs.
+
+Not tuned: no jemalloc (Cloudflare's example uses it, but the system allocator is
+what a plain `cargo build` gives you and the difference for a static-file
+responder is not worth hiding); no `downstream_tls_offload_threadpools`; no
+HTTP/2.
+
+## Deviations from the contract, and why
+
+1. **HTTP/2 is not negotiated.** The contract asks for HTTP/1.1, and `wrk` does
+   not send an ALPN extension at all, so the measured traffic is HTTP/1.1 on
+   every server. For the `curl` verification the runner passes `--http1.1`, and
+   Pingora's ALPN is set to HTTP/1.1 only. nginx and H2O still advertise `h2` to
+   clients that offer it, because turning that off would mean patching H2O (its
+   ALPN list is hard-coded) or adding a non-standard nginx build; a plain
+   `curl -k` against H2O therefore gets HTTP/2, and against nginx it gets
+   HTTP/1.1. Since `wrk` never offers ALPN, the numbers are unaffected.
+2. **Session resumption is left at each server's default**, as the contract
+   allows ("no session tickets/resumption tuning beyond defaults"). The defaults
+   differ: nginx has tickets on and a shared cache, H2O has `mode: all` (tickets
+   plus its internal cache), and Pingora's `mozilla_intermediate_v5` preset also
+   enables tickets. `wrk` creates one `SSL` object per connection and never
+   resumes a session, so `handshake-1k` measures full handshakes on all three.
+   For the record: forcing `ssl_session_tickets off` on nginx moved its
+   `handshake-1k` number from about 17.0k to about 12.8k req/s on this box, which
+   is the size of the effect the defaults are worth here.
+3. **`handshake-1k` uses 64 connections**, per the contract, so it measures
+   handshake cost per connection rather than saturating the accept path.
+4. **The request is 690 bytes**, not the "around 700" the contract estimates. The
+   exact size is recorded in the JSON and printed by `browser.lua`'s `summary`.
+5. **`pingora` is built from crates.io `pingora 0.9.1`** with the `openssl`
+   feature, and it builds its own OpenSSL through the `openssl` crate, so its TLS
+   library is OpenSSL 3.6.3 rather than the host's 3.5.9.
+6. **The `cinch` entry runs the exact command the contract specifies**, with the
+   port substituted. It is launched through `setsid taskset -c 0-3,8-11` like the
+   others so the CPU pinning is identical.
+
+## Smoke results
+
+`smoke.json` is the output of:
+
+```sh
+bash run-edge.sh --servers nginx,h2o,pingora \
+  --scenarios keepalive-1k,handshake-1k --rounds 1 --duration 3
+```
+
+One round of three seconds, so these are smoke numbers, not measurements. The
+host was also running someone else's load tests during the run; the recorded
+1-minute load average per run is in the JSON for exactly that reason.
+
+| Server | keepalive-1k req/s | p99 ms | handshake-1k req/s | p99 ms |
+| --- | --- | --- | --- | --- |
+| nginx | 234,491 | 8.68 | 16,702 | 4.75 |
+| h2o | 351,450 | 5.83 | 18,111 | 1.81 |
+| pingora | 253,364 | 4.95 | 17,371 | 3.05 |
+
+All six runs verified: status 200, body length equal to the file, and
+`TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / id-ecPublicKey` recorded for each.
+The p99 column is one round's worth of tail, so treat it as a shape rather than
+a number.
+
+The `cinch` entry was also exercised against the server binary that existed on
+the host at the time (340,874 req/s on `keepalive-1k`, verified 200 with the six
+headers). It is not in `smoke.json` because that binary belongs to another
+workstream and may be replaced; run `--servers cinch` to measure whatever is
+there.
+
+## Regenerating the assets
+
+```sh
+SEED=20261216 gen-assets.sh [OUTPUT_DIR]
+```
+
+The three documents come from a Lehmer LCG seeded with `SEED`, written by `awk`,
+so any machine with `gawk` produces the same bytes. The certificate is not
+reproducible (it is self-signed and has a creation time); it is generated only
+when absent. The script also converts a SEC1 EC key to PKCS#8 if the local
+OpenSSL produced one.
