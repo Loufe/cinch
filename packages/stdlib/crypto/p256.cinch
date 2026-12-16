@@ -103,15 +103,35 @@ p256-public-key-of k = case k of
 -- | Parse a SEC 1 public key: 0x04 || x || y (65 bytes) or 0x02/0x03 || x (33 bytes); the point must be on the curve.
 p256-public-key: Bytes -> Result P256Error P256PublicKey
 p256-public-key b =
-  if bytes-len b == 65 && at b 0 == 4 then
-    (case (field-element b 1, field-element b 33) of
-      (Some x, Some y) -> if on-curve x y then Ok (P256PublicKey x y) else Err P256InvalidPublicKey
-      other -> Err P256InvalidPublicKey)
-  else if bytes-len b == 33 && (at b 0 == 2 || at b 0 == 3) then
-    (case field-element b 1 of
-      None -> Err P256InvalidPublicKey
-      Some x -> case decompress x (at b 0 == 3) of Some y -> Ok (P256PublicKey x y); None -> Err P256InvalidPublicKey)
+  if bytes-len b == 65 && at b 0 == 4 then uncompressed-key b
+  else if bytes-len b == 33 && (at b 0 == 2 || at b 0 == 3) then compressed-key b
   else Err P256InvalidPublicKey
+
+-- The two parsers below test a coordinate's range and then load it, rather
+-- than passing an `Option Fe` around: the seed cannot yet bind a value record
+-- out of an `Option` that an inlined function built.
+
+-- | 0x04 || x || y.
+uncompressed-key: Bytes -> Result P256Error P256PublicKey
+uncompressed-key b =
+  if field-in-range b 1 && field-in-range b 33 then
+    let x = field-load b 1
+        y = field-load b 33
+    in if on-curve x y then Ok (P256PublicKey x y) else Err P256InvalidPublicKey
+  else Err P256InvalidPublicKey
+
+-- | 0x02 or 0x03 || x: y is the square root of x^3 - 3x + b with the encoded parity.
+compressed-key: Bytes -> Result P256Error P256PublicKey
+compressed-key b =
+  if not (field-in-range b 1) then Err P256InvalidPublicKey
+  else
+    let x = field-load b 1
+        rhs = curve-rhs x
+        y = fe-pow rhs (p-sqrt-exponent ())
+    in if not (fe-sq y == rhs) then Err P256InvalidPublicKey
+    else
+      let odd = nat-rem (at (fe-to-bytes y) 31) 2 == 1 in
+      Ok (P256PublicKey x (if odd == (at b 0 == 3) then y else (fe-zero ()) - y))
 
 -- | The uncompressed encoding (65 bytes).
 p256-public-key-bytes: P256PublicKey -> Bytes
@@ -143,16 +163,6 @@ curve-rhs: Fe -> Fe
 curve-rhs x =
   let x3 = fe-sq x * x in
   x3 - (x + (x + x)) + (fe-b ())
-
--- | The y with the given parity for x, when x is on the curve.
-decompress: Fe -> Bool -> Option Fe
-decompress x odd =
-  let rhs = curve-rhs x
-      y = fe-pow rhs (p-sqrt-exponent ())
-  in if not (fe-sq y == rhs) then None
-  else
-    let parity = nat-rem (at (fe-to-bytes y) 31) 2 == 1 in
-    Some (if parity == odd then y else (fe-zero ()) - y)
 
 -- ---------------------------------------------------------------------
 -- Scalars (public interface for signatures).
@@ -427,10 +437,13 @@ fe-from-mont a = a * (fe-raw-one ())
 fe-to-bytes: Fe -> Bytes
 fe-to-bytes a = case fe-from-mont a of Fe lo-l lo-h hi-l hi-h -> pair-bytes (join64 lo-l lo-h) (join64 hi-l hi-h)
 
--- | Parse 32 big-endian bytes at an offset as a field element below p.
-field-element: Bytes -> Nat -> Option Fe
-field-element b off = case raw-pair b off of
-  (lo, hi) -> if p-below lo hi then Some (fe-of lo hi * (fe-r2 ())) else None
+-- | Whether the 32 big-endian bytes at an offset encode a value below p.
+field-in-range: Bytes -> Nat -> Bool
+field-in-range b off = case raw-pair b off of (lo, hi) -> p-below lo hi
+
+-- | The 32 big-endian bytes at an offset as a field element (the caller has checked the range).
+field-load: Bytes -> Nat -> Fe
+field-load b off = case raw-pair b off of (lo, hi) -> fe-of lo hi * (fe-r2 ())
 
 -- | Choose a when the flag is one, else b, without branching.
 fe-select: I64 -> Fe -> Fe -> Fe
