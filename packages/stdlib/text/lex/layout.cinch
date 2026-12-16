@@ -1010,6 +1010,32 @@ prev-line-of l = case lay-prev l of
   None -> 0
   Some p -> span-line p
 
+line-first-token: List LToken -> U64 -> Option LToken
+line-first-token toks line = case toks of
+  Nil -> None
+  Cons t rest ->
+    let sp = lt-span t in
+    if eq-u64 (span-line sp) line then
+      case line-first-token rest line of
+        Some earlier -> Some earlier
+        None -> Some t
+    else None
+
+line-header-col: Lay -> Span -> U64
+line-header-col l sp = case line-first-token (lay-out l) (span-line sp) of
+  Some first -> span-col (lt-span first)
+  None -> span-col sp
+
+line-starts-pipe: Lay -> Span -> Bool
+line-starts-pipe l sp = case line-first-token (lay-out l) (span-line sp) of
+  Some first -> is-punct-sp (lt-token first) ("|")
+  None -> False
+
+next-token-line-differs: List LToken -> Span -> Bool
+next-token-line-differs toks sp = case toks of
+  first : second : rest -> not (eq-u64 (span-line (lt-span second)) (span-line sp))
+  other -> False
+
 -- The header-triggered constructs: `module`, `signature`, `instance`,
 -- `effect`, `prim`, `machine`, `handler`.
 header-open-info: List LToken -> Lay -> Token -> Span -> Bool -> Option HeaderPending
@@ -1027,7 +1053,7 @@ header-open-info toks l kind sp field-keyword =
   else if is-word-sp kind "signature" && not field-keyword then
     Some (HPend (span-col sp) (frame-count (lay-stack l)) False)
   else if is-word-sp kind "instance" && not field-keyword && not (prev-is-type prev-kind) then
-    Some (HPend (named-column l sp) (frame-count (lay-stack l)) False)
+    Some (HPend (line-header-col l sp) (frame-count (lay-stack l)) False)
   else if is-word-sp kind "effect" && not field-keyword then
     Some (HPend (span-col sp) (frame-count (lay-stack l)) False)
   else if is-word-sp kind "prim" && not field-keyword then
@@ -1036,6 +1062,8 @@ header-open-info toks l kind sp field-keyword =
     Some (HPend (span-col sp) (frame-count (lay-stack l)) False)
   else if is-var-sp kind "handler" && not (is-qual-or-dot prev-kind)
       && is-effect-path-at (drop-n toks 1) then
+    Some (HPend (enclosing-col l) (frame-count (lay-stack l)) False)
+  else if is-punct-sp kind "=>" && line-starts-pipe l sp && next-token-line-differs toks sp then
     Some (HPend (enclosing-col l) (frame-count (lay-stack l)) False)
   else None
 

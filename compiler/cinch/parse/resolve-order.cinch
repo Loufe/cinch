@@ -1,0 +1,87 @@
+import cinch/ast (Decl, TypeExpr)
+import text/lex/token (Span)
+import data/list (all, any, elem, filter, filter-map, find, foldl, map, reverse)
+import data/option (Option, None, Some)
+import algebra/semigroup
+
+export ResolveClauseDraft (..), resolve-draft-name, resolve-rank-list, resolve-sort-by-rank, resolve-has-cycle
+
+data ResolveClauseDraft = {
+  draft_span: Span,
+  draft_name: Option String,
+  draft_order: List (String, String),
+  draft_guard: TypeExpr,
+  draft_members: List Decl,
+}
+
+resolve-draft-name: ResolveClauseDraft -> String
+resolve-draft-name d = case d.draft_name of Some n -> n; None -> ""
+
+resolve-all-names: List ResolveClauseDraft -> List String
+resolve-all-names ds = case ds of [] -> []; d : rest -> resolve-draft-name d : resolve-all-names rest
+
+resolve-has-rel: ResolveClauseDraft -> String -> String -> Bool
+resolve-has-rel d kind target = any (\(rel, t) -> rel == kind && t == target) d.draft_order
+
+resolve-prereqs: List ResolveClauseDraft -> ResolveClauseDraft -> List String
+resolve-prereqs all d =
+  let after-pairs = map (\(rel, target) -> case rel of "after" -> target; other -> "") d.draft_order
+      before-of-others = filter-map (\other ->
+        let n = resolve-draft-name other in
+        if n == "" || n == resolve-draft-name d then None
+        else if resolve-has-rel other "before" (resolve-draft-name d) then Some n else None) all
+  in filter (\n -> not (n == "")) (after-pairs <> before-of-others)
+
+#[diverges]
+resolve-reaches: List ResolveClauseDraft -> String -> String -> List String -> Bool
+resolve-reaches all from target seen =
+  if from == target then True
+  else if elem from seen then False
+  else case find (\x -> resolve-draft-name x == from) all of
+    None -> False
+    Some d -> any (\p -> resolve-reaches all p target (from : seen)) (resolve-prereqs all d)
+
+#[diverges]
+resolve-has-cycle: List ResolveClauseDraft -> Bool
+resolve-has-cycle all = any (\d ->
+  let name = resolve-draft-name d in
+  not (name == "") && any (\p -> p == name || resolve-reaches all p name []) (resolve-prereqs all d)) all
+
+resolve-max-rank: List Nat -> Nat
+resolve-max-rank xs = case xs of [] -> 0; x : rest -> let m = resolve-max-rank rest in if x > m then x else m
+
+#[diverges]
+resolve-draft-rank: List ResolveClauseDraft -> List String -> ResolveClauseDraft -> Nat
+resolve-draft-rank all seen d =
+  let name = resolve-draft-name d in
+  if name == "" then 0
+  else if elem name seen then 0
+  else let prereqs = resolve-prereqs all d
+           names = resolve-all-names all
+           known = filter (\p -> elem p names) prereqs
+       in if known == [] then 0
+          else 1 + resolve-max-rank (map (\p -> case find (\x -> resolve-draft-name x == p) all of
+              Some target -> resolve-draft-rank all (name : seen) target
+              None -> 0) known)
+
+resolve-rank-list: List ResolveClauseDraft -> List (Nat, ResolveClauseDraft)
+resolve-rank-list all = map (\d -> (resolve-draft-rank all [] d, d)) all
+
+resolve-span-eq: Span -> Span -> Bool
+resolve-span-eq a b = case (a, b) of
+  (Span s1 e1 l1 c1, Span s2 e2 l2 c2) -> s1 == s2 && e1 == e2 && l1 == l2 && c1 == c2
+  other -> False
+
+#[diverges]
+resolve-sort-by-rank: List (Nat, ResolveClauseDraft) -> List ResolveClauseDraft
+resolve-sort-by-rank entries = case entries of
+  [] -> []
+  first : rest ->
+    let best = foldl (\acc entry -> case (acc, entry) of
+          ((ra, _), (rb, _)) -> if rb < ra then entry else acc) first entries in
+    let chosen = case best of (r, draft) -> draft in
+    let chosen-span = chosen.draft_span in
+    let remaining = filter (\entry -> case entry of
+          (r, draft) -> not (resolve-span-eq draft.draft_span chosen-span)) entries in
+    chosen : resolve-sort-by-rank remaining
+
