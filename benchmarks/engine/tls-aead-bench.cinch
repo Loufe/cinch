@@ -1,0 +1,84 @@
+-- TLS 1.3 record seal + open throughput for the three TLS 1.3 AEAD suites.
+--
+-- One run is 2,000 records of 16,384 plaintext bytes, each sealed in place and
+-- opened in place with its own sequence number: 65,536,000 plaintext bytes
+-- through the AEAD per run. Seven timed runs per suite follow two untimed
+-- ones. `benchmarks/engine/tls-compare` runs the same loop over aws-lc-rs and
+-- ring; `benchmarks/engine/run-tls-compare.sh` interleaves the two.
+--
+-- Output, one line per run:
+--   suite=<name> ns=<elapsed> checksum=<u64> allocs=<n> rc=<n>
+import crypto/tls
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/string
+import effect/clock
+import engine/types
+import net/tls/fast
+import prim/atomic
+
+#[no-alloc]
+cycle-records: TlsAeadKey -> I64 -> U64 -> U32 -> U64 -> [MVar] U64
+cycle-records key addr seq remaining checksum =
+  if eq-u32 remaining 0 then checksum
+  else
+    let n = tls-fast-record-seal-in-place key seq addr 16384 23 in
+    if eq-u32 n 0 then 0
+    else
+      let opened = tls-fast-record-open-in-place key seq addr n in
+      if eq-u8 opened.rec-ok 0 then 0
+      else cycle-records key addr (wrapping-add-u64 seq 1) (wrapping-sub-u32 remaining 1)
+        (wrapping-add-u64 checksum (raw-load-u64 (wrapping-add-i64 addr 5)))
+
+run: String -> TlsAeadKey -> I64 -> U32 -> [IO, MVar] Int
+run name key addr remaining =
+  if eq-u32 remaining 0 then 0
+  else
+    let _ = engine-thread-counters-reset () in
+    let t0 = clock-monotonic-ns () in
+    let checksum = cycle-records key addr 100 2000 0 in
+    let t1 = clock-monotonic-ns () in
+    let allocs = engine-thread-alloc-count () in
+    let rc = engine-thread-atomic-rc-count () in
+    let _ = ioWrite (string-to-bytes (string-concat-all ["suite=", name, " ns=", string-from-u64 (saturating-sub-u64 t1 t0), " checksum=", string-from-u64 checksum, " allocs=", string-from-u64 allocs, " rc=", string-from-u64 rc, "\n"])) in
+    if eq-u64 checksum 0 || ne-u64 allocs 0 || ne-u64 rc 0 then 1
+    else run name key addr (wrapping-sub-u32 remaining 1)
+
+fill: I64 -> U32 -> [MVar] Unit
+fill p n =
+  if eq-u32 n 0 then ()
+  else
+    let _ = raw-store-u8 p (wrapping-u32-to-u8 n) in
+    fill (wrapping-add-i64 p 1) (wrapping-sub-u32 n 1)
+
+key16: Bytes
+key16 = bytes-from-u8s [17,34,51,68,85,102,119,136,153,170,187,204,221,238,255,1]
+
+key32: Bytes
+key32 = bytes-from-u8s [17,34,51,68,85,102,119,136,153,170,187,204,221,238,255,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18]
+
+iv12: Bytes
+iv12 = bytes-from-u8s [161,162,163,164,165,166,167,168,169,170,171,172]
+
+suite: String -> TlsCipherSuite -> Bytes -> I64 -> [IO, MVar] Int
+suite name cipher key-bytes addr =
+  let key = tls-aead-key-new cipher key-bytes iv12 in
+  let _ = fill (wrapping-add-i64 addr 5) 16384 in
+  -- Two untimed runs; their nonce ranges exclude the timed 100..2099.
+  let _ = cycle-records key addr 1000000 2000 0 in
+  let _ = cycle-records key addr 2000000 2000 0 in
+  let result = run name key addr 7 in
+  let _ = tls-aead-key-destroy key in
+  result
+
+main: [IO, MVar] Int
+main =
+  let dma = engine-dma-alloc 32768 4096 in
+  let addr = wrapping-u64-to-i64 dma in
+  let a = suite "aes128gcm" TlsAes128GcmSha256 key16 addr in
+  let b = suite "aes256gcm" TlsAes256GcmSha384 key32 addr in
+  let c = suite "chacha20poly1305" TlsChacha20Poly1305Sha256 key32 addr in
+  let _ = engine-dma-free dma 32768 in
+  a + b + c
