@@ -540,6 +540,81 @@ fn a_width_that_may_be_zero_does_not_advance_the_cursor() {
 }
 
 #[test]
+fn a_width_that_stays_inside_the_buffer_bounds_the_walk() {
+    // No guard in the loop at all: the callee's type says the width is at
+    // least one and that the cursor plus the width stays inside the buffer,
+    // so the room left in the buffer is the measure. The caller's names are
+    // not the callee's.
+    accepts(
+        "cursor-bounded",
+        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat\n\
+         walk buf pos acc = case step buf pos of\n\
+         \x20 None -> acc\n\
+         \x20 Some (c, width) -> walk buf (pos + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_width_bounded_by_another_buffer_does_not_bound_the_walk() {
+    // The width fits `other`, and says nothing of where `pos` is in `buf`.
+    rejects(
+        "cursor-other-buffer",
+        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b i = if i < bytes-len b then Some (bytes-get b i, 1) else None\n\
+         \n\
+         walk: Bytes -> Bytes -> Nat -> Nat -> Nat\n\
+         walk buf other pos acc = case step other 0 of\n\
+         \x20 None -> acc\n\
+         \x20 Some (c, width) -> walk buf other (pos + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_callee_s_promise_is_about_the_arguments_it_was_given() {
+    // The callee's `i` is the caller's `j`. Read by name, the promise would
+    // bound the caller's own `i`, which nothing bounds.
+    rejects(
+        "cursor-captured",
+        "step: (b: Bytes) -> (skip: Nat) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b skip i = if i < bytes-len b then Some (bytes-get b i + skip, 1) else None\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat -> Nat\n\
+         walk b i j acc = case step b i j of\n\
+         \x20 None -> acc\n\
+         \x20 Some (c, width) -> walk b (i + width) j (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_width_stated_in_the_wrong_branch_is_not_believed() {
+    // The promise has to hold where the value is built: past the end of the
+    // buffer there is no room for a width of one.
+    rejects(
+        "cursor-wrong-branch",
+        "step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b i = if i < bytes-len b then None else Some (0, 1)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "(i + 1) <= (data/bytes.bytes-len b)",
+    );
+}
+
+#[test]
 fn a_checked_step_climbs_to_the_top_of_its_carrier() {
     // `Some next` is the exact sum, and the sum stops at the top of `I64`.
     accepts(

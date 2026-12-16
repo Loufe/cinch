@@ -4,7 +4,7 @@
 import algebra/semigroup
 import data/bool
 import data/char (char-code, is-ascii-digit, is-ascii-alpha)
-import data/list (concat-map, map, reverse)
+import data/list (concat-map, filter-map, map, reverse)
 import data/nat (nat-from-int, nat-to-int)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
@@ -14,7 +14,7 @@ import text/scan (string-drop, string-ends-with, string-index-of, string-starts-
 import text/show (nat-to-string)
 import cinch/index (IndexTerm, IBound, IInteger, IRigid, IAdd, ISubtract, IMultiply)
 import cinch/proof (AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition, Unequal)
-import cinch/type/syntax (KType, Store, UApp, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
+import cinch/type/syntax (KType, Store, UApp, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexByteLength, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
 import cinch/type/subst (refinement-view)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
 import cinch/export-type (diagnostic-member-name, export-global)
@@ -972,6 +972,18 @@ decode-ucompare-rel rel =
   else if rel == "Ne" then Some Unequal
   else decode-cmp-op rel
 
+-- | The binder a type-level observation (`bytes-len b` in a refinement)
+-- observes, when it names one. The length of anything else stays unread.
+observed-binder: Nat -> UType -> Option Nat
+observed-binder fuel ty = case ty of
+  UBound id _ _ -> Some id
+  URigid id _ _ _ -> Some id
+  UIndex _ (IBound id _) -> Some id
+  UIndex _ (IRigid id _ _) -> Some id
+  UIndexForget inner | fuel > 0 -> observed-binder (fuel - 1) inner
+  UIndexPromote inner | fuel > 0 -> observed-binder (fuel - 1) inner
+  other -> None
+
 utype-to-arith: Nat -> Option Arithmetic -> UType -> Option Arithmetic
 utype-to-arith self-id var-opt ty = case ty of
   UBound id _ _ -> (case var-opt of Some v | id == self-id -> Some v; other -> Some (arith-var id))
@@ -979,6 +991,7 @@ utype-to-arith self-id var-opt ty = case ty of
   UIndex _ idx -> index-to-arith self-id var-opt idx
   UIndexForget inner -> utype-to-arith self-id var-opt inner
   UIndexPromote inner -> utype-to-arith self-id var-opt inner
+  UIndexByteLength buffer -> (case observed-binder 8 buffer of Some id -> Some (bytes-len-var id); None -> None)
   UIndexMath op left right ->
     (case (utype-to-arith self-id var-opt left, utype-to-arith self-id var-opt right) of
       (Some x, Some y) ->
@@ -1358,7 +1371,7 @@ guard-measures-in-term fuel env term =
       m0 <> guard-measures-in-term f env-t yes <> guard-measures-in-term f env-f no
     CCase _ _ scrut alts ->
       -- `case i < n of True -> ...` states a bound exactly as `if` does.
-      synth-from-cond 12 env scrut <> checked-step-measures env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
+      synth-from-cond 12 env scrut <> checked-step-measures env scrut <> cursor-measures env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
     CGuard _ _ cond body ->
       let m0 = synth-from-cond 12 env cond in
       let ht = cond-branch-facts 12 env cond True in
@@ -1367,6 +1380,30 @@ guard-measures-in-term fuel env term =
     CWith _ _ given value body ->
       guard-measures-in-term f env value <> guard-measures-in-term f (bind-given (given.symbol) value env) body
     other -> guard-measures-list f env (term-children other)
+
+-- | `case utf8-at b i of Some (c, w) -> go b (i + w)`: a cursor handed to a
+-- helper together with its buffer. What the helper's result type says of the
+-- step is a fact in the arm; the measure it serves is the room left in the
+-- buffer.
+cursor-measures: TermEnv -> CoreTerm -> List Arithmetic
+cursor-measures env scrut =
+  let (_, _, handed) = unwrap-app-env 12 env (resolve-let-guard 8 env scrut) in
+  let locals = filter-map handed-local handed in
+  concat-map (\(buffer, ty) -> if is-bytes ty then filter-map (cursor-gap buffer) locals else []) locals
+
+handed-local: CoreTerm -> Option (Nat, UType)
+handed-local term = case unwrap-wrappers term of
+  CLocal _ ty id _ _ -> Some (id, ty)
+  other -> None
+
+is-bytes: UType -> Bool
+is-bytes ty = case unwrap-carrier ty of
+  UCon name KType -> name == "Bytes"
+  other -> False
+
+cursor-gap: Nat -> (Nat, UType) -> Option Arithmetic
+cursor-gap buffer (cursor, ty) =
+  if is-bytes ty then None else Some (AMinus (bytes-len-var buffer) (arith-var cursor))
 
 guard-measures-alts: Nat -> TermEnv -> CoreTerm -> CoreTerm -> List Arithmetic
 guard-measures-alts fuel env scrut alts =

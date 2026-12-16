@@ -4268,10 +4268,21 @@ impl Checker {
     #[crate::grows_stack]
     fn check(&mut self, env: &mut Env, term: &ast::Term, expected: &Ty) -> Result<ECore> {
         let (prev_span, scope) = self.check_enter(term);
+        let deferred_from = self.literal_pends.len();
         let res = self.check_inner(env, term, expected);
         self.uni.set_family_eq_span(prev_span);
-        self.check_exit(env, term, res?, expected, scope)
+        let core = self.check_exit(env, term, res?, expected, scope)?;
+        // A handful of numerals deferred under this term may now have a
+        // dependent refinement for a type; this scope is where its
+        // predicate can be proved. A long run of numerals is a table, not
+        // a contract, and is left to the closed decision.
+        if (1..=Self::SCOPED_LITERALS).contains(&(self.literal_pends.len() - deferred_from)) {
+            self.settle_scoped_literals(env, deferred_from);
+        }
+        Ok(core)
     }
+
+    const SCOPED_LITERALS: usize = 32;
 
     /// The part of [`Self::check`] that runs before a term is elaborated.
     fn check_enter(&mut self, term: &ast::Term) -> (Option<ast::Span>, Option<Scheme>) {
@@ -5414,13 +5425,72 @@ impl Checker {
                         )),
                         ObligStatus::Unsupported | ObligStatus::Unresolved => {
                             let ev = self.evidence_in(env);
-                            self.discharge_oblig(&ev, &inst, term.span())
+                            self.discharge_conjuncts(&ev, &inst, term.span())
                         }
                     };
                 }
             }
         }
         self.unify_arg(&inf, &exp).map_err(|m| Error::at(term.span(), m))
+    }
+
+    /// A numeral inside an application (`Some (c, 1)`) is checked before
+    /// the expected type reaches it, so it is deferred with
+    /// an open type and decided when the definition is complete, where
+    /// nothing is in scope any more. When the expected type then makes it
+    /// a dependent refinement (`{ w: Nat | i + w <= bytes-len b }`), its
+    /// predicate is a fact about this scope and can only be proved here.
+    /// A numeral this application deferred whose predicate the facts in
+    /// scope prove enters the refinement now: it is its container's
+    /// constant, so it stays deferred at the container. One that is not
+    /// proved is left as it was and gets the closed decision later.
+    fn settle_scoped_literals(&mut self, env: &Env, deferred_from: usize) {
+        for index in deferred_from..self.literal_pends.len() {
+            if self.literal_pends[index].kind != LitKind::Int {
+                continue;
+            }
+            let ty = self.uni.zonk(&self.literal_pends[index].ty);
+            let Some(RefineView { base: Some(base), pred, binder }) = self.refine_view(&ty) else { continue };
+            let base = self.uni.zonk(&base);
+            if !matches!(base, Ty::Nat | Ty::Int | Ty::Prim(_)) {
+                continue;
+            }
+            let (digits, span) = (self.literal_pends[index].value.clone(), self.literal_pends[index].span);
+            if self.literal_const(&base, &digits, span).is_err() {
+                continue;
+            }
+            let stated = pred.subst(&binder, &ITerm::Num(digits.into()));
+            if matches!(self.static_obligation(&stated), Ok(ObligStatus::Checked | ObligStatus::Disproved)) {
+                continue;
+            }
+            let evidence = self.evidence_in(env);
+            if self.discharge_conjuncts(&evidence, &stated, span).is_ok() {
+                self.literal_pends[index].ty = base;
+            }
+        }
+    }
+
+    /// Prove a refinement predicate one conjunct at a time. `1 <= w && i +
+    /// w <= bytes-len b` at the literal `1` is a closed fact and a fact
+    /// about the scope; neither decision procedure settles the pair as one
+    /// goal (the closed half has no evidence to cite, the scoped half does
+    /// not evaluate), and each settles its own half.
+    #[crate::grows_stack]
+    fn discharge_conjuncts(&mut self, evidence: &Evidence, goal: &PTerm, span: ast::Span) -> Result<()> {
+        if let PTerm::And(left, right) = goal {
+            self.discharge_conjuncts(evidence, left, span)?;
+            return self.discharge_conjuncts(evidence, right, span);
+        }
+        match self.static_obligation(goal)? {
+            ObligStatus::Checked => Ok(()),
+            ObligStatus::Disproved => Err(Error::at(
+                span,
+                format!(
+                    "obligation disproved: `{goal}` is false, so this value cannot enter the refinement (a failed check must not produce evidence)"
+                ),
+            )),
+            _ => self.discharge_oblig(evidence, goal, span),
+        }
     }
 
     /// `delay (\() -> e)` against `Later a`: the guarded observation of

@@ -1022,7 +1022,45 @@ check-termination-and-redundant-diverges tuning home ds _ specs all-defs st =
   let init-div = collect-initial-div ds defs in
   let residual-div = subtract-proved proved init-div in
   let div-closure = propagate-div-closure (list-length defs + 2) defs residual-div in
-  emit-candidate-warnings ds div-closure defs cands st1
+  emit-candidate-warnings ds div-closure defs cands (report-undeclared-diverges home ds init-div defs st1)
+
+-- ---------------------------------------------------------------------------
+-- The viral reading of `#[diverges]`
+
+undeclared-diverges: String
+undeclared-diverges = "undeclared-diverges"
+
+-- | Whether anything in scope asks for the viral reading. The lint is off
+-- unless denied, and the reachability below is only worth computing then.
+asks-for-declared-diverges: Decl -> Bool
+asks-for-declared-diverges decl = case decl of
+  DInlineHint _ _ (Ok hint) -> string-starts-with "deny:" hint && string-contains undeclared-diverges hint
+  DModuleProfile _ profile -> string-starts-with "mod-deny:" profile && string-contains undeclared-diverges profile
+  other -> False
+
+-- | Where a module or a definition says `deny(undeclared-diverges)`, a
+-- definition that reaches a `#[diverges]` one must carry the marker itself.
+-- Reachability starts from every marked definition, proved terminating or
+-- not: the marker is what a caller answers to.
+report-undeclared-diverges: String -> List Decl -> List String -> List CoreDefinition -> Store -> Store
+report-undeclared-diverges home ds marked defs st =
+  if not (any asks-for-declared-diverges ds) then st else
+  let reach = propagate-div-closure (list-length defs + 2) defs marked in
+  report-undeclared-in home ds marked reach defs st
+
+report-undeclared-in: String -> List Decl -> List String -> List String -> List CoreDefinition -> Store -> Store
+report-undeclared-in home ds marked reach defs st = case defs of
+  [] -> st
+  d : rest ->
+    let owner = def-owner-mod home (d.name) in
+    let denied = has-mod-lint owner "mod-deny:" undeclared-diverges ds || has-decl-lint (d.name) "deny:" undeclared-diverges ds in
+    let allowed = has-mod-lint owner "mod-allow:" undeclared-diverges ds || has-decl-lint (d.name) "allow:" undeclared-diverges ds in
+    let next = report-undeclared-in home ds marked reach rest st in
+    if total-core-has (d.name) marked || not (total-core-has (d.name) reach) || not denied || allowed then next
+    else
+      let short = short-global-name (d.name) in
+      let through = string-concat-all (map (\callee -> " `" <> short-global-name callee <> "`") (filter-in-set reach (collect-def-refs d))) in
+      add-error (d.s) ("`" <> short <> "` in `" <> owner <> "` may diverge through" <> through <> " but is not marked `#[diverges]` (denied by `deny(undeclared-diverges)`)") next
 
 filter-runtime-defs: List String -> List CoreDefinition -> List CoreDefinition
 filter-runtime-defs skipped defs = case defs of

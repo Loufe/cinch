@@ -123,11 +123,27 @@ The checker proves most loops terminating without an annotation. It accepts:
 
 - **A halving interval.** A quotient by a constant may sit anywhere in the step, so `let mid = lo + (hi - lo) / 2` proves both halves of a binary search smaller.
 - **A checked step.** In the `Some next` arm of `case checked-add-i64 e 1 of`, `next` is the exact sum, and the room left below the top of the carrier is the measure. `checked-sub-*` falls towards the bottom the same way.
-- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed.
+- **A callee's refined result.** The checker does not look inside a helper, but it reads the helper's result type, which the helper's own body was checked against. `step: (i: Nat) -> { r: Nat | i < r }` lets `walk n (step i)` advance, and `Option (Char, { w: Nat | 1 <= w })` lets a decoder loop move by the width it was handed. When the type also says the width fits the buffer (`{ w: Nat | 1 <= w && i + w <= bytes-len b }`), the loop needs no bound check of its own: the room left in the buffer is the measure. The promise is read at the arguments the call passed, so it bounds the caller's cursor only when that cursor is the one handed over.
 
 A derived measure is checked by the same proof as a written `#[decreases(expr)]`. When a loop's progress is a fact about a helper's result, state that fact as a refinement on the helper's result type; write `#[decreases(expr)]` when the measure itself is something the guards do not show.
 
-`#[diverges]` is non-viral on callers, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence.
+`#[diverges]` is non-viral on callers by default, stays opaque to the type and proof kernel, and records transitively in compiled `.cpk` interfaces. Its return type must be provably inhabited (`Nonempty`, a type with at least one value such as `Int`, never an empty type) so a diverging function cannot forge impossible evidence.
+
+A module or a definition can ask for the viral reading with `deny(undeclared-diverges)`. Where it is in force, a definition that reaches a `#[diverges]` one, directly or through unmarked callers, must carry the marker itself:
+
+```cinch
+#![deny(undeclared-diverges)]
+
+#[diverges]
+spin: Nat -> Nat
+spin n = spin n
+
+-- error: `twice` may diverge through `spin` but is not marked `#[diverges]`
+twice: Nat -> Nat
+twice n = spin (spin n)
+```
+
+`#[deny(undeclared-diverges)]` on one definition asks it of that definition alone, and `#[allow(undeclared-diverges)]` exempts one inside a module that denies. The check is off unless denied. The Rust seed follows calls into the base library; the self-hosted compiler follows the definitions it compiles from source, and does not yet read the recorded fact for definitions it loads from an interface.
 
 Under `#![profile("jpl")]`, `#[diverges]` is rejected outside bounded run-loop patterns. Inside structured concurrency, diverging tasks must pass through explicit `Cancel r` checkpoints (see [Chapter 13](13-concurrency-and-runtime.md)).
 

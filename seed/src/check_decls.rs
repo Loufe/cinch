@@ -14322,6 +14322,86 @@ impl Checker {
     }
 
 
+    /// Definitions that reach uncancellable divergence without declaring
+    /// it: what a viral `#[diverges]` asks to be marked. Each comes with
+    /// its `(module, name)` and the diverging definitions it calls
+    /// directly, a declared one prefixed `!`.
+    fn undeclared_divergence(
+        &self,
+    ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
+        let diverging = |callee: &(String, String)| {
+            let cid = fn_id(&callee.0, &callee.1);
+            self.reaches_uncancellable_diverges.contains(cid.0.as_str())
+                && !self.diverges_has_cancel.contains(cid.0.as_str())
+        };
+        let mut via = std::collections::BTreeMap::new();
+        let refs = self.runtime_refs.iter().map(|(k, v)| (k, v.iter().collect::<Vec<_>>()));
+        let sites = self
+            .runtime_call_sites
+            .iter()
+            .map(|(k, (_, sites))| (k, sites.iter().map(|s| &s.callee).collect::<Vec<_>>()));
+        for (key, callees) in refs.chain(sites) {
+            let caller = fn_id(&key.0, &key.1);
+            if self.diverges_defs.contains(caller.0.as_str())
+                || !self.reaches_uncancellable_diverges.contains(caller.0.as_str())
+            {
+                continue;
+            }
+            let row: &mut (_, std::collections::BTreeSet<String>) =
+                via.entry(caller.0.to_string()).or_insert_with(|| (key.clone(), Default::default()));
+            for callee in callees.into_iter().filter(|c| diverging(c)) {
+                let cid = fn_id(&callee.0, &callee.1);
+                let mark = if self.diverges_defs.contains(cid.0.as_str()) { "!" } else { "" };
+                row.1.insert(format!("{mark}{}", cid.0));
+            }
+        }
+        via
+    }
+
+    /// The viral reading of `#[diverges]`, where a module or a definition
+    /// asks for it with `deny(undeclared-diverges)`: a definition there
+    /// that reaches uncancellable divergence must carry the marker itself.
+    /// The lint is off unless denied, so the transitive fact stays a
+    /// recorded one everywhere else.
+    fn check_undeclared_diverges(&self) -> Result<()> {
+        const CODE: &str = "undeclared-diverges";
+        if !self.meta_state.deny_lints.iter().any(|(code, _)| code == CODE) {
+            return Ok(());
+        }
+        for (_, ((module, name), callees)) in &self.undeclared_divergence() {
+            let targets = [
+                None,
+                Some(module.clone()),
+                Some(crate::meta_tables::qualified_meta_symbol(module, name)),
+                Some(name.clone()),
+            ];
+            let listed = |set: &HashSet<(String, Option<String>)>| {
+                targets.iter().any(|target| set.contains(&(CODE.to_string(), target.clone())))
+            };
+            if !listed(&self.meta_state.deny_lints) || listed(&self.meta_state.allow_lints) {
+                continue;
+            }
+            let Some(span) = self
+                .top_eqs_by_module
+                .get(module)
+                .and_then(|eqs| eqs.groups.get(*eqs.by_name.get(name)?)?.first().copied())
+                .map(|position| self.top_eqs[position].2.span)
+            else {
+                continue;
+            };
+            let through: Vec<String> =
+                callees.iter().map(|callee| format!("`{}`", callee.trim_start_matches('!'))).collect();
+            return Err(Error::at(
+                span,
+                format!(
+                    "`{name}` in `{module}` may diverge through {} but is not marked `#[diverges]` (denied by `deny(undeclared-diverges)`)",
+                    through.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn lookup_cancel_ctor_repr(&self, gid_str: &str) -> crate::cancellable::CtorFlowRepr {
         use crate::cancellable::CtorFlowRepr;
         if gid_str == crate::core::MUTABLE_CELL {
@@ -14483,35 +14563,7 @@ impl Checker {
             }
         }
         if std::env::var_os("CINCH_DEBUG_VIRAL_DIVERGES").is_some() {
-            // Definitions that reach uncancellable divergence without
-            // declaring it (what a viral `#[diverges]` would ask to be
-            // marked), each with the diverging definitions it calls directly.
-            let diverging = |callee: &(String, String)| {
-                let cid = fn_id(&callee.0, &callee.1);
-                self.reaches_uncancellable_diverges.contains(cid.0.as_str())
-                    && !self.diverges_has_cancel.contains(cid.0.as_str())
-            };
-            let mut via: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = std::collections::BTreeMap::new();
-            let refs = self.runtime_refs.iter().map(|(k, v)| (k, v.iter().collect::<Vec<_>>()));
-            let sites = self
-                .runtime_call_sites
-                .iter()
-                .map(|(k, (_, sites))| (k, sites.iter().map(|s| &s.callee).collect::<Vec<_>>()));
-            for ((caller_mod, caller_name), callees) in refs.chain(sites) {
-                let caller = fn_id(caller_mod, caller_name);
-                if self.diverges_defs.contains(caller.0.as_str())
-                    || !self.reaches_uncancellable_diverges.contains(caller.0.as_str())
-                {
-                    continue;
-                }
-                let row = via.entry(caller.0.to_string()).or_default();
-                for callee in callees.into_iter().filter(|c| diverging(c)) {
-                    let cid = fn_id(&callee.0, &callee.1);
-                    let mark = if self.diverges_defs.contains(cid.0.as_str()) { "!" } else { "" };
-                    row.insert(format!("{mark}{}", cid.0));
-                }
-            }
-            for (id, callees) in &via {
+            for (id, (_, callees)) in &self.undeclared_divergence() {
                 let list: Vec<&str> = callees.iter().map(String::as_str).collect();
                 eprintln!("cinch.viral-diverges undeclared {id} via {}", list.join(","));
             }
@@ -15561,6 +15613,30 @@ impl Checker {
                     // climbs towards the top of the carrier, and the
                     // checked subtraction falls towards its bottom: the
                     // room left is the measure.
+                    // `case utf8-at b i of Some (c, w) -> go b (i + w)`: a
+                    // cursor handed to a helper together with its buffer.
+                    // What the helper's result type says of the step is a
+                    // fact in the arm; the measure it serves is the room
+                    // left in the buffer.
+                    if let ast::Term::App(_, args, span) = scrut.as_ref() {
+                        let handed: Vec<&ast::Term> =
+                            args.iter().filter(|a| var_name(a).is_some_and(|n| params.contains(n))).collect();
+                        for buffer in &handed {
+                            for cursor in &handed {
+                                if var_name(buffer) != var_name(cursor) {
+                                    let len = ast::Term::App(
+                                        Box::new(ast::Term::Var(ast::VarPath {
+                                            quals: Vec::new(),
+                                            name: ast::Name::new("bytes-len", *span),
+                                        })),
+                                        vec![(*buffer).clone()],
+                                        *span,
+                                    );
+                                    out.push(sub(&len, cursor, *span));
+                                }
+                            }
+                        }
+                    }
                     if let ast::Term::App(head, args, span) = scrut.as_ref() {
                         if let (Some(f), [stepped, _]) = (var_name(head), args.as_slice()) {
                             let up = f.strip_prefix("checked-add-").map(|suffix| (true, suffix));
@@ -17894,9 +17970,21 @@ impl Checker {
                                 .then(|| checker.call_result_type_raw(module, &p.name.text, 0))
                                 .flatten()
                         }),
+                        // The callee's promise is about the arguments it was
+                        // handed. One the arithmetic cannot read becomes a
+                        // value nothing else knows, fresh for this call.
                         other => flatten_term_app(other).and_then(|(f, args)| {
                             if f.quals.is_empty() && !env.bound_names.contains(f.name.text.as_str()) {
-                                checker.call_result_type_raw(module, &f.name.text, args.len())
+                                let actuals: Vec<ITerm> = args
+                                    .iter()
+                                    .map(|a| {
+                                        term_to_iterm(a, Rd { checker, module, locals: &env.bound_names, measure: false }).unwrap_or_else(|| {
+                                            *shadow_seq += 1;
+                                            ITerm::Var(format!("$dec_unread#{}", *shadow_seq).into())
+                                        })
+                                    })
+                                    .collect();
+                                checker.call_result_type_at(module, &f.name.text, &actuals)
                             } else {
                                 None
                             }
@@ -43437,6 +43525,7 @@ fn check_program_multi_full_prepared_core(
     c.check_logical_cycles()?;
     c.emit_unit_wrappers()?;
     c.propagate_uncancellable_diverges()?;
+    c.check_undeclared_diverges()?;
     c.check_redundant_diverges()?;
     c.validate_scheme_and_type_opacity()?;
     let log_phase_mem = |tag: &str| {

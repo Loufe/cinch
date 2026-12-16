@@ -22574,6 +22574,39 @@ impl Checker {
         Some(result.clone())
     }
 
+    /// The result type of `name` applied to `actuals`, with every dependent
+    /// formal the type names replaced by the argument it was given. The raw
+    /// result type speaks of the callee's own parameter names (`step: (b:
+    /// Bytes) -> (i: Nat) -> { w: Nat | i + w <= bytes-len b }`), and a caller
+    /// that happens to bind the same names to other values would otherwise
+    /// read the callee's promise about its arguments as one about its own.
+    pub(crate) fn call_result_type_at(&self, module: &str, name: &str, actuals: &[ITerm]) -> Option<Ty> {
+        let value = self.resolve_call_head(module, name)?;
+        let mut result = &value.scheme.ty;
+        let mut formals: Vec<(&str, &ITerm)> = Vec::new();
+        for actual in actuals {
+            match result {
+                Ty::Fun(_, _, _, cod) => result = cod,
+                Ty::Pi { var, cod, .. } => {
+                    formals.push((var.as_str(), actual));
+                    result = cod;
+                }
+                _ => return None,
+            }
+        }
+        if matches!(result, Ty::Fun(..) | Ty::Pi { .. }) {
+            return None;
+        }
+        let mut ty = result.clone();
+        for (i, (formal, _)) in formals.iter().enumerate() {
+            ty = ty.subst_idx(formal, &ITerm::Var(format!("$__result_formal_{i}").into()));
+        }
+        for (i, (_, actual)) in formals.iter().enumerate() {
+            ty = ty.subst_idx(&format!("$__result_formal_{i}"), actual);
+        }
+        Some(ty)
+    }
+
     pub(crate) fn resolve_same_module_head(&self, module: &str, quals: &[ast::Name], name: &str) -> bool {
         if !quals.is_empty() {
             return quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/") == module;
