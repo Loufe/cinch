@@ -599,9 +599,6 @@ fn test_compiler_sources_keep_main_verbatim_without_synthetic_imports() {
     assert_eq!(entry, original);
     assert!(!entry.contains(" as CompilerSource"));
 
-    assert!(COMPILER_PRELUDE.contains(&"data/array"));
-    let array_src = fs::read(ctx.root.join("seed/prelude/data/array.cinch")).unwrap();
-    assert_eq!(files["data/array.cinch"], array_src);
     let pkg = toml::parse(
         &fs::read_to_string(ctx.root.join("seed/prelude/package.toml")).unwrap(),
     )
@@ -616,7 +613,12 @@ fn test_compiler_sources_keep_main_verbatim_without_synthetic_imports() {
             m.get_str("path").map(|p| p.trim_end_matches(".cinch").to_owned())
         }))
         .collect();
+    assert!(COMPILER_PRELUDE.contains(&"data/array"));
     assert!(base_names.iter().any(|n| n == "data/array"));
+    assert!(
+        !files.contains_key("data/array.cinch"),
+        "base package modules are provided by the library artifact, not duplicated in compiler sources"
+    );
 }
 
 #[test]
@@ -1328,7 +1330,10 @@ fn test_library_provider_concurrent_build_and_corrupt_rebuild() {
             }
         } else {
             assert_eq!(args[1], "emit-object");
-            assert_eq!(fs::read(&args[2]).unwrap(), ENTRY);
+            assert_eq!(
+                fs::read(&args[2]).unwrap(),
+                bootstrap_objects::ARTIFACT_ENTRY
+            );
             let output = PathBuf::from(args.last().unwrap());
             fs::write(&output, b"native library code").unwrap();
             fs::write(output.with_extension("ll"), b"native library LLVM").unwrap();

@@ -92,10 +92,7 @@ pub fn provider_entry_for_roots(
         .and_then(Json::as_array)
         .ok_or("base package has no modules")?
     {
-        let path = module.get_str("path").ok_or("base module has no path")?;
-        let name = module
-            .get_str("name")
-            .unwrap_or_else(|| path.strip_suffix(".cinch").unwrap_or(path));
+        let name = module_name(module).ok_or("base module has no name or path")?;
         base_mods.insert(name.to_owned());
     }
     let mut compiler_sources = BTreeMap::new();
