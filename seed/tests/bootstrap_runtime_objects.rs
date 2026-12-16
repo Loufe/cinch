@@ -12,42 +12,7 @@ fn quote(s: &str) -> String {
 
 #[test]
 fn cinch_calls_actual_library_objects_with_checked_layout_authority() {
-    let provider = common::project("object_library", &[("Library.cinch", r#"import data/string (string-to-bytes)
-import data/bytes (bytes-compare)
-import data/symbol (intern, sym-name)
-export make-string, choose, identity, passthrough, Poly, keep, PolyInt, decimal-bytes, decimal-ok, raw-compare, Guarded, guarded
-export make-symbol, symbol-name, same-symbol
-make-symbol: String -> Symbol
-make-symbol name = intern name
-symbol-name: Symbol -> String
-symbol-name value = sym-name value
-same-symbol: Symbol -> Symbol -> Bool
-same-symbol left right = left == right
-make-string: Unit -> String
-make-string unit = "library-owned string"
-choose: Int -> Bool -> Int
-choose value flag = if flag then value else 0
-identity: forall a. a -> a
-identity value = value
-passthrough: forall a. a -> a
-passthrough value = value
-signature Poly a
-  keep: forall b. a -> b -> Unit -> b
-instance PolyInt: Poly Int
-  keep anchor value unit = value
-foreign import ccall "cinch.runtime.bytesCompare" raw-compare: Bytes -> Bytes -> I64
-decimal-bytes: Bool -> Bytes
-decimal-bytes negative = string-to-bytes (if negative then "-0e0" else "1.25e0")
-decimal-ok: Bool -> Bytes -> Bool
-decimal-ok negative bytes = bytes-compare bytes (decimal-bytes negative) == 0
-signature Guarded a
-  guarded: a -> a -> a
-instance GuardedNat: Guarded Nat
-  guarded: (second <= first) => (first: Nat) -> (second: Nat) -> Nat
-  guarded first second = first - second
-secret: Bool -> Bool
-secret value = value
-"#)]);
+    let provider = common::project("object_library", &[("Library.cinch", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority"))]);
     let profile = cinch::core::TargetProfile { rc_debug: true, ..cinch::core::TargetProfile::native() };
     let object = provider.join("provider.o");
     std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn({
@@ -85,19 +50,7 @@ secret value = value
     let compiler = common::build(&dir, "Main.cinch", "runtime-object-emitter").expect("build actual Cinch object consumer");
     // Keep proof-bearing machine branches allocation-equivalent to a
     // direct foreign comparison, using the actual checked object provider.
-    let machine_cost = |step: &str| format!(r#"foreign import ccall "cinch.prim.wrappingSubI64" sub64: I64 -> I64 -> I64
-foreign import ccall "cinch.prim.wrappingAddI64" add64: I64 -> I64 -> I64
-foreign import ccall "cinch.prim.eqI64" eq64: I64 -> I64 -> Bool
-type NZ = {{ n: I64 | NonZero n }}
-keep: I64 -> NZ -> I64
-keep n d = n
-step: I64 -> I64 -> I64
-step n d = {step}
-loop: I64 -> I64 -> I64
-loop i acc = if eq64 i 0 then acc else loop (sub64 i 1) (add64 acc (step i (sub64 i 500)))
-main: Int
-main = if eq64 (loop 100000 0) 0 then 1 else 0
-"#);
+    let machine_cost = |step: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_2"), &[("step", &(step).to_string())]);
     let machine_cost_inputs = [
         "if eq64 d 0 then 0 else n",
         "if d == 0 then 0 else keep n d",
@@ -105,29 +58,29 @@ main = if eq64 (loop 100000 0) 0 then 1 else 0
         "case d of\n    0 -> 0\n    _ -> keep n d",
     ].map(machine_cost);
     let cases = [
-        ("raw", "import data/bool (not)\nmain: Int\nmain = if not False then 227 else 1\n", 227),
-        ("closure", "import data/bool (not)\napply: (Bool -> Bool) -> Bool -> Bool\napply f b = f b\nmain: Int\nmain = if apply not False then 229 else 1\n", 229),
-        ("owned-result", "import Library (make-string)\nmain: Int\nmain = let text = make-string () in 231\n", 231),
-        ("partial-owned", "import Library (choose)\nmain: Int\nmain = let f = choose 18446744073709551616 in if f True == 18446744073709551616 then 233 else 1\n", 233),
-        ("combined-table", "import Library (make-string)\ndata Box\n  | Box: Int -> Box\nmain: Int\nmain = case (make-string (), Box 18446744073709551616) of\n  (text, Box number) -> if number == 18446744073709551616 then 235 else 1\n", 235),
-        ("process-arguments", "import effect/process (process-args)\nimport data/core (List, Cons, Nil, Result, Ok, Err)\nmain: [IO r] Int\nmain = case process-args () of\n  Ok args -> case args of\n    Cons argument rest -> if string-compare argument \"argument with spaces\" == 0 then 239 else 3\n    Nil -> 1\n  Err error -> 2\n", 239),
-        ("polymorphic-function", "import Library (identity, make-string)\nmain: Int\nmain = let text = identity (make-string ()) in if identity True && identity 18446744073709551616 == 18446744073709551616 then 241 else 1\n", 241),
-        ("method-families", "import Library (Poly, keep)\ndata Box\n  | Box: Int -> Box\nmain: Int\nmain = let raw = keep (0: Int) True in let tagged = keep (0: Int) 18446744073709551616 in let object = keep (0: Int) (Box 18446744073709551616) in case (raw (), tagged (), object ()) of\n  (flag, n, Box m) -> if flag && n == m then 243 else 1\n", 243),
-        ("string-literal", "import data/string (string-length)\nmain: Int\nmain = if string-length \"hi λ🙂\" == 5 then 245 else 1\n", 245),
-        ("empty-string", "import data/string (string-length)\nmain: Int\nmain = if string-length \"\" == 0 then 247 else 1\n", 247),
-        ("literal-string-equality", "import data/string\nmain: Int\nmain = if \"λ\" == \"λ\" && \"λ\" /= \"🙂\" then 199 else 1\n", 199),
-        ("char-pattern", "main: Int\nmain = case 'λ' of\n  'λ' -> 249\n  _ -> 1\n", 249),
-        ("machine-pattern", "echo: U64 -> U64\necho n = n\nmain: Int\nmain = case echo (18446744073709551615: U64) of\n  18446744073709551615 -> 251\n  _ -> 1\n", 251),
-        ("string-pattern", "import Library (make-string)\nmain: Int\nmain = case make-string () of\n  \"different\" -> 1\n  \"library-owned string\" -> 253\n  _ -> 2\n", 253),
-        ("conditional-slot", "import Library (Guarded, guarded)\nmain: Int\nmain = case guarded (7: Nat) (2: Nat) of\n  5 -> 225\n  _ -> 1\n", 225),
-        ("intrinsic-export", "import Library (raw-compare, decimal-bytes)\nmain: Int\nmain = case raw-compare (decimal-bytes False) (decimal-bytes False) of\n  0 -> 223\n  _ -> 1\n", 223),
-        ("float-decimal", "import Library (decimal-bytes, decimal-ok)\nforeign import ccall \"cinch.runtime.textF64FromDecimal\" decode: Bytes -> F64\nforeign import ccall \"cinch.runtime.textF64ToDecimal\" encode: F64 -> Bytes\nmain: Int\nmain = if decimal-ok False (encode (decode (decimal-bytes False))) then 217 else 1\n", 217),
-        ("float-negative-zero", "import Library (decimal-bytes, decimal-ok)\nforeign import ccall \"cinch.runtime.textF64FromDecimal\" decode: Bytes -> F64\nforeign import ccall \"cinch.runtime.textF64ToDecimal\" encode: F64 -> Bytes\nmain: Int\nmain = if decimal-ok True (encode (decode (decimal-bytes True))) then 219 else 1\n", 219),
-        ("float-first-class", "import Library (decimal-bytes, decimal-ok)\nforeign import ccall \"cinch.runtime.textF64FromDecimal\" decode: Bytes -> F64\nforeign import ccall \"cinch.runtime.textF64ToDecimal\" encode: F64 -> Bytes\napply: forall a b. (a -> b) -> a -> b\napply f value = f value\nmain: Int\nmain = if decimal-ok False (apply encode (apply decode (decimal-bytes False))) then 221 else 1\n", 221),
-        ("returned-function", "import Library (identity)\nimport data/bool (not)\nmain: Int\nmain = if identity not False then 237 else 1\n", 237),
-        ("symbol-word-abi", "import Library (make-symbol, symbol-name, same-symbol)\nmain: Int\nmain = if same-symbol (make-symbol \"alpha\") (make-symbol \"alpha\") && not (same-symbol (make-symbol \"beta\") (make-symbol \"alpha\")) && symbol-name (make-symbol \"beta\") == \"beta\" then 201 else 1\n", 201),
-        ("symbol-raw-specialization", "import Library (make-symbol, same-symbol, identity)\nmain: Int\nmain = if same-symbol (identity (make-symbol \"alpha\")) (make-symbol \"alpha\") then 203 else 1\n", 203),
-        ("symbol-first-class-and-field", "import Library (make-symbol, same-symbol)\ndata Box\n  | Box: Symbol -> Int -> Box\napply: (String -> Symbol) -> String -> Symbol\napply f name = f name\nmain: Int\nmain = case Box (apply make-symbol \"alpha\") 18446744073709551616 of\n  Box value n -> if same-symbol value (make-symbol \"alpha\") && n == 18446744073709551616 then 205 else 1\n", 205),
+        ("raw", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_3"), 227),
+        ("closure", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_4"), 229),
+        ("owned-result", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_5"), 231),
+        ("partial-owned", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_6"), 233),
+        ("combined-table", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_7"), 235),
+        ("process-arguments", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_8"), 239),
+        ("polymorphic-function", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_9"), 241),
+        ("method-families", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_10"), 243),
+        ("string-literal", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_11"), 245),
+        ("empty-string", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_12"), 247),
+        ("literal-string-equality", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_13"), 199),
+        ("char-pattern", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_14"), 249),
+        ("machine-pattern", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_15"), 251),
+        ("string-pattern", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_16"), 253),
+        ("conditional-slot", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_17"), 225),
+        ("intrinsic-export", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_18"), 223),
+        ("float-decimal", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_19"), 217),
+        ("float-negative-zero", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_20"), 219),
+        ("float-first-class", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_21"), 221),
+        ("returned-function", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_22"), 237),
+        ("symbol-word-abi", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_23"), 201),
+        ("symbol-raw-specialization", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_24"), 203),
+        ("symbol-first-class-and-field", common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_25"), 205),
         ("machine-evidence-plain", machine_cost_inputs[0].as_str(), 0),
         ("machine-evidence-if", machine_cost_inputs[1].as_str(), 0),
         ("machine-evidence-bool", machine_cost_inputs[2].as_str(), 0),
@@ -169,7 +122,7 @@ main = if eq64 (loop 100000 0) 0 then 1 else 0
     }
     // Input identity failures stop admission before any source program emits.
     std::fs::remove_file(dir.join("batch.count")).unwrap();
-    std::fs::write(dir.join("input.source"), "import Library (passthrough)\nmain: Int\nmain = passthrough (1: Int)\n").unwrap();
+    std::fs::write(dir.join("input.source"), common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_26")).unwrap();
     assert_eq!(Command::new(&compiler).current_dir(&dir).output().unwrap().status.code(), Some(5));
     assert!(common::read_output(&dir,"output.ll").is_empty());
     assert!(common::read_output(&dir,"output.diagnostics").contains("checked external variant is absent"));
@@ -208,10 +161,10 @@ main = if eq64 (loop 100000 0) 0 then 1 else 0
     assert!(common::read_output(&dir,"output.ll").is_empty());
     assert!(common::read_output(&dir,"output.diagnostics").contains("factory word ABI"));
     std::fs::write(dir.join("provider.abi.json"), &metadata).unwrap();
-    std::fs::write(dir.join("input.source"), "import Library (secret)\nmain: Int\nmain = if secret True then 0 else 1\n").unwrap();
+    std::fs::write(dir.join("input.source"), common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_27")).unwrap();
     assert_eq!(Command::new(&compiler).current_dir(&dir).output().unwrap().status.code(), Some(4));
     assert!(common::read_output(&dir,"output.ll").is_empty());
-    std::fs::write(dir.join("input.source"), "import data/string (StrBuf)\nmain: Int\nmain = 0\n").unwrap();
+    std::fs::write(dir.join("input.source"), common::cinch_corpus::source("bootstrap_runtime_objects", "cinch_calls_actual_library_objects_with_checked_layout_authority_28")).unwrap();
     assert_eq!(Command::new(&compiler).current_dir(&dir).output().unwrap().status.code(), Some(4));
     assert!(common::read_output(&dir,"output.ll").is_empty());
     std::fs::write(dir.join("input.source"), cases[0].1).unwrap();

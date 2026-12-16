@@ -1,5 +1,7 @@
 //! Canonical documentation and real public-CLI MIME runtime regressions.
 
+mod common;
+
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -180,13 +182,7 @@ fn mime_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<St
             let name = corpus_runner::fixture_name(i);
             answer = format!("if {name} () then {answer} else {}", i + 1);
         }
-        source.push_str(&format!(
-            "\n\
-             \x20 -- | Run exact fixture observations and the actual foreign vector/copy oracle.\n\
-             \x20 main: [IO r] Int\n\
-             \x20 main = if eq-i32 (raw-kernel-check 0) 0 then {answer} else 250\n\
-             "
-        ));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_mime", "mime_generated_cases"), &[("_n_answer", &(answer).to_string())]));
         result.insert(format!("{family}-0000"), source);
     }
 
@@ -217,13 +213,7 @@ fn mime_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<St
         let name = corpus_runner::fixture_name(i);
         cb_ans = format!("if {name} () then {cb_ans} else {}", i + 1);
     }
-    cb_source.push_str(&format!(
-        "\n\
-         \x20 -- | Exercise every callback capability with the actual selected foreign kernel objects.\n\
-         \x20 main: [IO r] Int\n\
-         \x20 main = if eq-i32 (raw-kernel-check 0) 0 then {cb_ans} else 250\n\
-         "
-    ));
+    cb_source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_mime", "mime_generated_cases_2"), &[("_n_cb_ans", &(cb_ans).to_string())]));
     result.insert("decoded-callbacks".into(), cb_source);
 
     // registry
@@ -274,11 +264,7 @@ fn mime_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<St
         }
     }
     reg_source.push_str(
-        "\n\
-         \x20 -- | Run the complete historical association trace from an explicit empty context.\n\
-         \x20 main: Int\n\
-         \x20 main = if fixture-aa mime-registry-empty then 0 else 1\n\
-         ",
+        common::cinch_corpus::source("lib_mime", "mime_generated_cases_3"),
     );
     result.insert("registry".into(), reg_source);
 
@@ -316,27 +302,7 @@ fn build_mime_fixture_objects(
     std::fs::write(&mime_path, mime_src).unwrap();
     std::fs::write(
         probe.join("Main.cinch"),
-        r#"-- | Root pure-Cinch Text.Mime SIMD kernels for foreign-object oracle verification.
-import data/bytes
-import data/machine
-import data/wide
-import text/mime
--- | Non-inlinable wrapper around Text.Mime.classify-sixteen-mask.
-#[noinline]
-probe-classify: U128 -> U8 -> I64 -> U32
-probe-classify v m k = if lt-i64 k 0 then probe-classify v m (wrapping-add-i64 k 1) else classify-sixteen-mask v m
--- | Non-inlinable wrapper around Text.Mime.lower-sixteen.
-#[noinline]
-probe-lower: U128 -> I64 -> U128
-probe-lower v k = if lt-i64 k 0 then probe-lower v (wrapping-add-i64 k 1) else lower-sixteen v
--- | Keep both pure-Cinch SIMD kernels reachable in emitted LLVM IR.
-main: Int
-main =
-  let b = bytes-new 16 in
-  let v = bytes-load-u128-at b 0 in
-  let m = bytes-get-u8-at b 0 in
-  int-from-i64 (wrapping-add-i64 (u32-to-i64 (probe-classify v m 0)) (wrapping-u64-to-i64 (wrapping-u128-to-u64 (probe-lower v 0))))
-"#,
+        common::cinch_corpus::source("lib_mime", "build_mime_fixture_objects"),
     )
     .unwrap();
     let raw_ir = probe.join("probe.ll");

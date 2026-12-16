@@ -45,14 +45,14 @@ fn run(checks: &[String], opt_level: Option<u8>) {
     let mut source = HELPERS.to_owned();
     let mut batches = Vec::new();
     for (i, batch) in checks.chunks(8).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent owned-byte construction batch {i}.\n  checks{i}: Unit -> Bool\n  checks{i} unit = all [\n{}\n    ]\n", batch.iter().map(|c| format!("    ({c})")).collect::<Vec<_>>().join(",\n")));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_build", "run"), &[("_n_i", &(i).to_string()), ("_p0", &(batch.iter().map(|c| format!("    ({c})")).collect::<Vec<_>>().join(",\n")).to_string())]));
         batches.push(format!("checks{i} ()"));
     }
     let mut dispatch = "False".to_owned();
     for (i, name) in batches.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{i}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select one bounded poison-quarantine batch.\n  selected: String -> Bool\n  selected batch = {dispatch}\n  -- | Observe one public construction batch.\n  main: [IO r] Int\n  main = case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_build", "run_2"), &[("_n_dispatch", &(dispatch).to_string())]));
     let input = directory.path().join("Main.cinch");
     std::fs::write(&input, source).unwrap();
     let exe = directory.path().join("consumer");
@@ -212,70 +212,26 @@ fn assert_bytes_repeat_exhausts_heap(label: &str, main: &str) {
 fn oversized_bytes_repeat_exhausts_heap_cleanly() {
     assert_bytes_repeat_exhausts_heap(
         "repeat-2p63-a",
-        r#"import data/bytes
-import data/bytes/build
-import data/machine
-import data/string
-
-main: Unit -> Int
-main unit =
-  let out = bytes-repeat 9223372036854775808 (string-to-bytes "a") in
-  if eq-i64 (bytes-len-i64 out) 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_build", "oversized_bytes_repeat_exhausts_heap_cleanly"),
     );
 
     assert_bytes_repeat_exhausts_heap(
         "repeat-u64max-ab",
-        r#"import data/bytes
-import data/bytes/build
-import data/machine
-import data/string
-
-main: Unit -> Int
-main unit =
-  let out = bytes-repeat 18446744073709551615 (string-to-bytes "ab") in
-  if eq-i64 (bytes-len-i64 out) 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_build", "oversized_bytes_repeat_exhausts_heap_cleanly_2"),
     );
 
     assert_bytes_repeat_exhausts_heap(
         "repeat-2p62-ab",
-        r#"import data/bytes
-import data/bytes/build
-import data/machine
-import data/string
-
-main: Unit -> Int
-main unit =
-  let out = bytes-repeat 4611686018427387904 (string-to-bytes "ab") in
-  if eq-i64 (bytes-len-i64 out) 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_build", "oversized_bytes_repeat_exhausts_heap_cleanly_3"),
     );
 
     assert_bytes_repeat_exhausts_heap(
         "repeat-i64max-a",
-        r#"import data/bytes
-import data/bytes/build
-import data/machine
-import data/string
-
-main: Unit -> Int
-main unit =
-  let out = bytes-repeat 9223372036854775807 (string-to-bytes "a") in
-  if eq-i64 (bytes-len-i64 out) 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_build", "oversized_bytes_repeat_exhausts_heap_cleanly_4"),
     );
 
     let (_dir, exe) = build_oversized_probe(
-        r#"import data/bytes
-import data/bytes/build
-import data/machine
-
-main: Unit -> Int
-main unit =
-  let out = bytes-repeat 18446744073709551615 (bytes-new 0) in
-  if eq-i64 (bytes-len-i64 out) 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_build", "oversized_bytes_repeat_exhausts_heap_cleanly_5"),
     );
     let output = std::process::Command::new(&exe)
         .env("CINCH_HEAP_LIMIT", "64M")

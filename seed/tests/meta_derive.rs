@@ -5,6 +5,8 @@
 //! `derive-to-json` builds instances from all of them that the program
 //! then runs.
 
+mod common;
+
 use cinch::driver::check_sources_full_report;
 use cinch::meta_tables::MetaValue as V;
 use std::path::{Path, PathBuf};
@@ -134,26 +136,7 @@ fn queries_read_the_reflection_tables_for_the_given_type() {
 #[test]
 fn reflection_includes_base_exports_and_instances_but_not_private_helpers() {
     let _ = BASE.as_path();
-    let (_, _, report) = check_sources_full_report(r#"
-import meta/compiler (package, world, local)
-import meta/derive (has-instance, ctors-of)
-
-meta table BaseSeen = { ctors: Nat, local-ctors: Nat, written: Nat, has: Bool, public-count: Nat, private-count: Nat }
-
-meta rule inspect-base = do
-  t <- package/meta/types { symbol = 'data/core/List }
-  insert BaseSeen {
-    ctors = count (ctors-of world t.symbol),
-    local-ctors = count (ctors-of local t.symbol),
-    written = count (world/meta/source-instances { symbol = 'data/list/Eq_List }),
-    has = has-instance package 'relation/eq/Eq t.symbol,
-    public-count = count (world/meta/functions { symbol = 'data/list/reverse }),
-    private-count = count (world/meta/functions { symbol = 'data/list/reverse-into }),
-  }
-
-main: Int
-main = 0
-"#, "main.cinch").unwrap();
+    let (_, _, report) = check_sources_full_report(common::cinch_corpus::source("meta_derive", "reflection_includes_base_exports_and_instances_but_not_private_helpers"), "main.cinch").unwrap();
     assert_eq!(table_rows(&report, "/BaseSeen"),
         vec![vec![V::Nat(2), V::Nat(0), V::Nat(1), V::Bool(true), V::Nat(1), V::Nat(0)]]);
 }
@@ -161,15 +144,7 @@ main = 0
 #[test]
 fn a_lint_on_a_base_row_reports_its_module_without_granting_write_access() {
     let dir = scratch_dir("base-lint");
-    let src = r#"import meta/compiler (diag, world)
-
-meta lint see-base = do
-  t <- world/meta/types { symbol = 'data/core/List }
-  insert compiler/Diagnostic (diag/warning "W-SEE" t.span t.name)
-
-main: Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("meta_derive", "a_lint_on_a_base_row_reports_its_module_without_granting_write_access");
     let file = dir.join("Main.cinch");
     std::fs::write(&file, src).unwrap();
     let run = || cinch_cmd(&dir).args(["check", "Main.cinch"]).output().unwrap();
@@ -228,37 +203,7 @@ scoped meta rule report-has = do
   insert Has { ty = t.symbol, has = has-instance package 'Plug/Size t.symbol }
 ";
 
-const APP_SRC: &str = "\
-import Plug
-use meta Plug
-
-data Point deriving (Size) = { x: Int, y: Int }
-
-data Shape deriving (Size)
-  | Circle Int
-  | Square Int Int
-
-data Box a deriving (Size)
-  | Box a
-
-data Tag a deriving (Size)
-  | Tag Int
-
-data Manual deriving (Size)
-  | Manual
-
-data Plain
-  | Plain
-
-instance Size Manual
-  size _ = 100
-
-tag: Tag Bool
-tag = Tag 4
-
-main: Int
-main = size (Point 1 2) + size (Circle 1) + size (Box 3) + size tag + size Manual
-";
+fn app_src_src() -> &'static str { common::cinch_corpus::source("meta_derive", "app_src") }
 
 /// A deriver in the specification's shape: it skips a type with a written
 /// instance (`source-instance`), reads the fields and constructors, takes
@@ -270,7 +215,7 @@ main = size (Point 1 2) + size (Circle 1) + size (Box 3) + size tag + size Manua
 fn a_deriver_builds_running_instances_from_every_query() {
     let dir = scratch_dir("derive");
     std::fs::write(dir.join("Plug.cinch"), PLUG_SRC).unwrap();
-    std::fs::write(dir.join("Main.cinch"), APP_SRC).unwrap();
+    std::fs::write(dir.join("Main.cinch"), app_src_src()).unwrap();
     let exe = dir.join("app");
     let build = cinch_cmd(&dir).args(["build", "Main.cinch", "-o", exe.to_str().unwrap()]).output().unwrap();
     assert!(build.status.success(), "build: {}", String::from_utf8_lossy(&build.stderr));
@@ -310,28 +255,7 @@ fn a_deriver_builds_running_instances_from_every_query() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const CTX_PLUG_SRC: &str = "\
-import meta/compiler (decl, package)
-import meta/derive (DerivedConstraint, derived-constraints)
-export Size, size
-
-signature Size a
-  size: a -> Int
-
-instance Size Int
-  size _ = 1
-
-meta size-inst: Symbol -> List DerivedConstraint -> InstanceDeclAst
-meta size-inst t ctx = quote-instance
-  instance $(#constraints ctx) => Size ($(t) a)
-    size _ = 7
-
-scoped meta rule derive-size = do
-  req <- compiler/DeriveRequest
-  guard (req.signature == 'Plug/Size)
-  ctx <- derived-constraints req.signature req.target
-  insert compiler/InstanceDecl (decl/in req.target_module req.span (size-inst req.target ctx))
-";
+fn ctx_plug_src_src() -> &'static str { common::cinch_corpus::source("meta_derive", "ctx_plug_src") }
 
 /// The context a `$(#constraints ...)` splice writes is the instance's
 /// context: `Box a` needs `Size a`, so `Box Int` has an instance and
@@ -339,9 +263,9 @@ scoped meta rule derive-size = do
 #[test]
 fn a_constraints_splice_is_the_instance_context() {
     let dir = scratch_dir("ctx");
-    std::fs::write(dir.join("Plug.cinch"), CTX_PLUG_SRC).unwrap();
+    std::fs::write(dir.join("Plug.cinch"), ctx_plug_src_src()).unwrap();
     let app = |arg: &str| {
-        format!("import Plug\nuse meta Plug\n\ndata Box a deriving (Size)\n  | Box a\n\nmain: Int\nmain = size (Box {arg})\n")
+        common::cinch_corpus::fill(&common::cinch_corpus::source("meta_derive", "a_constraints_splice_is_the_instance_context"), &[("_n_arg", &(arg).to_string())])
     };
     let exe = dir.join("app");
     std::fs::write(dir.join("Main.cinch"), app("3")).unwrap();
@@ -362,14 +286,14 @@ fn a_constraints_splice_is_the_instance_context() {
 #[test]
 fn a_constraints_splice_refuses_a_list_of_symbols() {
     let dir = scratch_dir("ctx_bad");
-    let plug = CTX_PLUG_SRC
+    let plug = ctx_plug_src_src()
         .replace("List DerivedConstraint -> InstanceDeclAst", "List Symbol -> InstanceDeclAst")
         .replace("(size-inst req.target ctx)", "(size-inst req.target ['Plug/Size])")
         .replace("  ctx <- derived-constraints req.signature req.target\n", "");
     std::fs::write(dir.join("Plug.cinch"), plug).unwrap();
     std::fs::write(
         dir.join("Main.cinch"),
-        "import Plug\nuse meta Plug\n\ndata Box a deriving (Size)\n  | Box a\n\nmain: Int\nmain = size (Box 3)\n",
+        common::cinch_corpus::source("meta_derive", "a_constraints_splice_refuses_a_list_of_symbols"),
     )
     .unwrap();
     let check = cinch_cmd(&dir).args(["check", "Main.cinch"]).output().unwrap();
@@ -385,29 +309,10 @@ fn a_constraints_splice_refuses_a_list_of_symbols() {
 #[test]
 fn a_generated_type_derives_like_a_source_type() {
     let dir = scratch_dir("generated");
-    std::fs::write(dir.join("Plug.cinch"), CTX_PLUG_SRC).unwrap();
+    std::fs::write(dir.join("Plug.cinch"), ctx_plug_src_src()).unwrap();
     std::fs::write(
         dir.join("Main.cinch"),
-        "\
-import Plug
-import meta/compiler (decl)
-import relation/eq ((==))
-use meta Plug
-
-meta rule gen = do
-  insert compiler/TypeDecl (decl/here (quote-type
-    data Color2
-      | A
-      | B
-      deriving (Eq)))
-  insert compiler/TypeDecl (decl/here (quote-type
-    data Box2 a
-      | Box2 a
-      deriving (Size)))
-
-main: Int
-main = if A == B then 1 else size (Box2 3)
-",
+        common::cinch_corpus::source("meta_derive", "a_generated_type_derives_like_a_source_type"),
     )
     .unwrap();
     let exe = dir.join("app");
@@ -435,35 +340,12 @@ fn generated_declarations_use_the_rule_modules_aliased_imports() {
     let dir = scratch_dir("alias");
     std::fs::write(
         dir.join("Plug.cinch"),
-        "\
-import meta/compiler (decl, package)
-import data/generic as G
-import text/show as S
-export marker
-
-marker: Int
-marker = 0
-
-meta rule emit = do
-  m <- package/meta/modules { path = module-path \"Main\" }
-  insert compiler/ValueDecl (decl/in m.path m.span (quote-value
-    tagged: G/Proxy Int
-    tagged = G/Proxy))
-  insert compiler/ValueDecl (decl/in m.path m.span (quote-value
-    shown: String
-    shown = S/show 42))
-",
+        common::cinch_corpus::source("meta_derive", "generated_declarations_use_the_rule_modules_aliased_imports"),
     )
     .unwrap();
     std::fs::write(
         dir.join("Main.cinch"),
-        "\
-import Plug
-
-main: Int
-main = case tagged of
-  _ -> if shown == \"42\" then 7 + marker else 1
-",
+        common::cinch_corpus::source("meta_derive", "generated_declarations_use_the_rule_modules_aliased_imports_2"),
     )
     .unwrap();
     let run = cinch_cmd(&dir).args(["run", "Main.cinch"]).output().unwrap();
@@ -514,30 +396,7 @@ scoped meta rule derive-flat = do
   insert compiler/InstanceDecl (decl/in req.target_module req.span (flat-inst ty.applied_type (flattened + options-code req.options)))
 
 ").unwrap();
-    std::fs::write(dir.join("Main.cinch"), "\
-import Plug
-use meta Plug
-
-data Inner = { a: Int }
-
-#[json(field_label = \"snake_case\")]
-data Outer deriving (Flat) = {
-  #[json(flatten)]
-  inner: Inner,
-  #[json(flatten)]
-  more: Inner,
-  plain: Int,
-}
-
-data Bare deriving (Flat) = { x: Int }
-
-main: Int
-main =
-  let outer = Outer { inner = Inner { a = 1 }, more = Inner { a = 2 }, plain = 3 } in
-  if flat-code outer /= 1102 then 1
-  else if flat-code (Bare { x = 0 }) /= 0 then 2
-  else 0
-").unwrap();
+    std::fs::write(dir.join("Main.cinch"), common::cinch_corpus::source("meta_derive", "json_attributes_reach_a_relational_deriver")).unwrap();
     let run = cinch_cmd(&dir).args(["run", "Main.cinch"]).output().unwrap();
     assert_eq!(run.status.code(), Some(0), "run: {}", String::from_utf8_lossy(&run.stderr));
     let _ = std::fs::remove_dir_all(&dir);
@@ -551,37 +410,7 @@ main =
 #[test]
 fn records_share_field_names_with_attr() {
     let dir = scratch_dir("shared_fields");
-    let main = "\
-import data/string (string-join)
-
-data Person = {
-  name: String,
-  #[json(flatten)]
-  span: Int,
-}
-
-data Pet = { name: String }
-
-meta table Seen = { who: String, flagged: Bool }
-
-meta rule flags = do
-  f <- meta/fields { owner = 'Main/Person }
-  insert Seen { who = f.name, flagged = has-attr-in f.attrs \"json-flatten\" }
-
-names: List Person -> String
-names ps = string-join (map (\\p -> p.name) ps) \",\"
-
-spans: List Person -> List Int
-spans ps = map (\\p -> p.span) ps
-
-main: Int
-main =
-  let ps = [Person { name = \"a\", span = 1 }, Person { name = \"b\", span = 2 }] in
-  if names ps /= \"a,b\" then 1
-  else if spans ps /= [1, 2] then 2
-  else if (Pet { name = \"rex\" }).name /= \"rex\" then 3
-  else 0
-";
+    let main = common::cinch_corpus::source("meta_derive", "records_share_field_names_with_attr");
     std::fs::write(dir.join("Main.cinch"), main).unwrap();
     let run = cinch_cmd(&dir).args(["run", "Main.cinch"]).output().unwrap();
     assert_eq!(run.status.code(), Some(0), "run: {}", String::from_utf8_lossy(&run.stderr));
@@ -604,33 +433,7 @@ main =
 #[test]
 fn constructors_without_fields_cross_a_rule_draw() {
     let dir = scratch_dir("enum_draw");
-    let main = "\
-import data/string (string-concat)
-
-data Color
-  | Red: Color
-  | Green: Color
-
-data Swatch = { color: Color, size: Nat }
-
-meta table Seen = { what: String }
-
-name: Color -> String
-name c = case c of
-  Red -> \"red\"
-  Green -> \"green\"
-
-meta rule colors = do
-  c <- [Red, Green]
-  insert Seen { what = name c }
-
-meta rule swatches = do
-  s <- [Swatch { color = Green, size = 1 }]
-  insert Seen { what = string-concat \"swatch-\" (name s.color) }
-
-main: Int
-main = 0
-";
+    let main = common::cinch_corpus::source("meta_derive", "constructors_without_fields_cross_a_rule_draw");
     std::fs::write(dir.join("Main.cinch"), main).unwrap();
     let out = cinch_cmd(&dir).args(["meta", "inspect", "Seen", "Main.cinch"]).output().unwrap();
     let seen = String::from_utf8_lossy(&out.stdout);
@@ -659,59 +462,22 @@ fn reflection_reads_see_the_rows_of_their_scope() {
         "schema = 2\nname = \"acme/base0\"\nversion = \"0.1.0\"\n\n[[modules]]\npath = \"Base0.cinch\"\nname = \"Base0\"\nexposed = true\n",
     )
     .unwrap();
-    std::fs::write(dir.join("base0/Base0.cinch"), "export BaseType, base-val\n\ndata BaseType\n  | BaseType\n\nbase-val: Int\nbase-val = 1\n").unwrap();
+    std::fs::write(dir.join("base0/Base0.cinch"), common::cinch_corpus::source("meta_derive", "reflection_reads_see_the_rows_of_their_scope")).unwrap();
     std::fs::write(
         dir.join("lib/package.toml"),
         "schema = 2\nname = \"acme/lib\"\nversion = \"0.1.0\"\n\n[[modules]]\npath = \"Lib.cinch\"\nname = \"Lib\"\nexposed = true\n\n[dependencies]\n\"acme/base0\" = { path = \"../base0\" }\n",
     )
     .unwrap();
-    std::fs::write(dir.join("lib/Lib.cinch"), "import Base0\nexport LibType, lib-val\n\ndata LibType\n  | LibType\n\nlib-val: Int\nlib-val = base-val\n").unwrap();
+    std::fs::write(dir.join("lib/Lib.cinch"), common::cinch_corpus::source("meta_derive", "reflection_reads_see_the_rows_of_their_scope_2")).unwrap();
     std::fs::write(
         dir.join("app/package.toml"),
         "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[[modules]]\npath = \"Main.cinch\"\nname = \"Main\"\nexposed = true\n\n[[modules]]\npath = \"Other.cinch\"\nname = \"Other\"\nexposed = true\n\n[dependencies]\n\"acme/lib\" = { path = \"../lib\" }\n",
     )
     .unwrap();
-    std::fs::write(dir.join("app/Other.cinch"), "export OtherType\n\ndata OtherType\n  | OtherType\n").unwrap();
+    std::fs::write(dir.join("app/Other.cinch"), common::cinch_corpus::source("meta_derive", "reflection_reads_see_the_rows_of_their_scope_3")).unwrap();
     std::fs::write(
         dir.join("app/Main.cinch"),
-        "\
-import Lib
-import Other
-import meta/compiler (local, package, world)
-import meta/derive (ctors-of)
-
-meta table Seen = { scope: String, ty: Symbol }
-meta table Ctors = { scope: String, ty: Symbol, n: Nat }
-
-data MainType
-  | MainType
-
-meta rule see-local = do
-  t <- local/meta/types
-  guard (t.name == \"MainType\" || t.name == \"OtherType\" || t.name == \"LibType\" || t.name == \"BaseType\")
-  insert Seen { scope = \"local\", ty = t.symbol }
-
-meta rule see-package = do
-  t <- package/meta/types
-  guard (t.name == \"MainType\" || t.name == \"OtherType\" || t.name == \"LibType\" || t.name == \"BaseType\")
-  insert Seen { scope = \"package\", ty = t.symbol }
-
-meta rule see-world = do
-  t <- world/meta/types
-  guard (t.name == \"MainType\" || t.name == \"OtherType\" || t.name == \"LibType\" || t.name == \"BaseType\")
-  insert Seen { scope = \"world\", ty = t.symbol }
-
-meta rule ctors-local = do
-  c <- ctors-of local 'Other/OtherType
-  insert Ctors { scope = \"local\", ty = c.owner, n = c.index }
-
-meta rule ctors-package = do
-  c <- ctors-of package 'Other/OtherType
-  insert Ctors { scope = \"package\", ty = c.owner, n = c.index }
-
-main: Int
-main = lib-val
-",
+        common::cinch_corpus::source("meta_derive", "reflection_reads_see_the_rows_of_their_scope_4"),
     )
     .unwrap();
     let inspect = |table: &str| {
@@ -743,122 +509,9 @@ main = lib-val
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const VISIBILITY_LIB: &str = r#"import meta/compiler (local, package, world)
+fn visibility_lib_src() -> &'static str { common::cinch_corpus::source("meta_derive", "visibility_lib") }
 
-export Describe, describe, Pub, Abs, Rec (..), lib-pub
-
-signature Describe a
-  describe: a -> Int
-
-data Pub
-  | Pub
-
-data Abs
-  | MkAbs Int
-
-data Rec = { ra: Int, rb: Int }
-
-data Hidden = { sa: Int }
-
-lib-pub: Int
-lib-pub = 1
-
-lib-priv: Int
-lib-priv = 2
-
-instance Describe Hidden
-  describe _ = 3
-
-named instance Twin: Describe Pub
-  describe _ = 1
-
-meta table LibSees = { what: String, sym: Symbol, exported: Bool }
-
-meta rule lib-types = do
-  t <- package/meta/types
-  guard (t.name == "Hidden" || t.name == "Pub")
-  insert LibSees { what = "type", sym = t.symbol, exported = t.is_exported }
-
-meta rule lib-fields = do
-  f <- package/meta/fields
-  guard (f.owner == 'Lib/Hidden)
-  insert LibSees { what = f.name, sym = f.owner, exported = False }
-
-meta rule lib-fns = do
-  f <- package/meta/functions
-  guard (f.name == "lib-priv")
-  insert LibSees { what = "fn", sym = f.symbol, exported = f.is_exported }
-"#;
-
-const VISIBILITY_MAIN: &str = r#"import Lib
-import crypto/des
-import meta/compiler (local, package, world)
-import meta/derive (has-instance)
-
-meta table Types = { scope: String, sym: Symbol, exported: Bool }
-meta table Fns = { scope: String, sym: Symbol }
-meta table Members = { scope: String, owner: Symbol, name: String }
-meta table Insts = { scope: String, sym: Symbol, head: Symbol }
-meta table Has = { ty: Symbol, has: Bool }
-
-data MainType
-  | MainType
-
-named instance Twin: Describe MainType
-  describe _ = 4
-
-meta rule types-package = do
-  t <- package/meta/types
-  guard (t.name == "Pub" || t.name == "Abs" || t.name == "Rec" || t.name == "Hidden" || t.name == "DesCipher" || t.name == "DesSchedule")
-  insert Types { scope = "package", sym = t.symbol, exported = t.is_exported }
-
-meta rule types-world = do
-  t <- world/meta/types
-  guard (t.name == "Pub" || t.name == "Abs" || t.name == "Rec" || t.name == "Hidden" || t.name == "DesCipher" || t.name == "DesSchedule")
-  insert Types { scope = "world", sym = t.symbol, exported = t.is_exported }
-
-meta rule fns-package = do
-  f <- package/meta/functions
-  guard (f.name == "lib-pub" || f.name == "lib-priv")
-  insert Fns { scope = "package", sym = f.symbol }
-
-meta rule fns-world = do
-  f <- world/meta/functions
-  guard (f.name == "lib-pub" || f.name == "lib-priv")
-  insert Fns { scope = "world", sym = f.symbol }
-
-meta rule fields-package = do
-  f <- package/meta/fields
-  guard (f.owner == 'Lib/Rec || f.owner == 'Lib/Hidden)
-  insert Members { scope = "package", owner = f.owner, name = f.name }
-
-meta rule fields-world = do
-  f <- world/meta/fields
-  guard (f.owner == 'Lib/Rec || f.owner == 'Lib/Hidden)
-  insert Members { scope = "world", owner = f.owner, name = f.name }
-
-meta rule ctors-package = do
-  c <- package/meta/ctors
-  guard (c.owner == 'Lib/Pub || c.owner == 'Lib/Abs)
-  insert Members { scope = "package", owner = c.owner, name = c.name }
-
-meta rule insts-package = do
-  i <- package/meta/instances
-  guard (i.signature == 'Lib/Describe)
-  insert Insts { scope = "package", sym = i.symbol, head = i.head_ctor }
-
-meta rule insts-world = do
-  i <- world/meta/source-instances
-  guard (i.signature == 'Lib/Describe)
-  insert Insts { scope = "world", sym = i.symbol, head = i.head_ctor }
-
-meta rule has = do
-  t <- local/meta/types
-  insert Has { ty = 'Lib/Hidden, has = has-instance package 'Lib/Describe 'Lib/Hidden }
-
-main: Int
-main = lib-pub
-"#;
+fn visibility_main_src() -> &'static str { common::cinch_corpus::source("meta_derive", "visibility_main") }
 
 /// Of another package, a `package` or `world` reflection read sees only
 /// what its modules export (specification section 3.3), while the
@@ -880,13 +533,13 @@ fn reflection_reads_see_only_another_packages_exports() {
         "schema = 2\nname = \"acme/lib\"\nversion = \"0.1.0\"\n\n[[modules]]\npath = \"Lib.cinch\"\nname = \"Lib\"\nexposed = true\n",
     )
     .unwrap();
-    std::fs::write(dir.join("lib/Lib.cinch"), VISIBILITY_LIB).unwrap();
+    std::fs::write(dir.join("lib/Lib.cinch"), visibility_lib_src()).unwrap();
     std::fs::write(
         dir.join("app/package.toml"),
         "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\n\n[[modules]]\npath = \"Main.cinch\"\nname = \"Main\"\nexposed = true\n\n[dependencies]\n\"acme/lib\" = { path = \"../lib\" }\n",
     )
     .unwrap();
-    std::fs::write(dir.join("app/Main.cinch"), VISIBILITY_MAIN).unwrap();
+    std::fs::write(dir.join("app/Main.cinch"), visibility_main_src()).unwrap();
     let inspect = |table: &str| {
         let out = cinch_cmd(&dir).args(["meta", "inspect", table, "app/Main.cinch"]).output().unwrap();
         assert!(out.status.success(), "inspect {table}: {}", String::from_utf8_lossy(&out.stderr));
@@ -946,17 +599,7 @@ fn a_private_type_derives_through_the_base_derivers() {
     let dir = scratch_dir("private");
     std::fs::write(
         dir.join("Main.cinch"),
-        "\
-import relation/eq ((==))
-import text/show (show)
-
-export main
-
-data Hidden = { a: Int } deriving (Eq, Show)
-
-main: Int
-main = if Hidden { a = 1 } == Hidden { a = 1 } && show (Hidden { a = 2 }) == \"Hidden { a = 2 }\" then 7 else 1
-",
+        common::cinch_corpus::source("meta_derive", "a_private_type_derives_through_the_base_derivers"),
     )
     .unwrap();
     let exe = dir.join("app");

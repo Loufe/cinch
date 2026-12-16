@@ -296,19 +296,7 @@ fn baseline_aarch64_find_alias_regression_and_real_vector_isa_objects() {
     }
 }
 
-const EMISSION_CONSUMER: &str = r#"import prim/wide
-import prim/machine
-#[multiversion]
-#[no-alloc]
-exercise: I64 -> U64 -> U32 -> [MVar] U64
-exercise p n k = do
-  _ <- wide-xor-mask-dma p n k
-  n
-main: [MVar] Int
-main = do
-  r <- exercise 0 0 0
-  if eq-u64 r 0 then 0 else 1
-"#;
+fn emission_consumer_src() -> &'static str { common::cinch_corpus::source("vector_memory", "emission_consumer") }
 fn selected_emit(source: &str, profile: &TargetProfile) -> String {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
@@ -347,7 +335,7 @@ fn actual_mvar_program_emits_automatic_modes_and_declarations_in_both_frontends(
         arch: "aarch64".into(), os: "linux".into(), libc: "glibc".into(), ..TargetProfile::native() };
     let seed_profile = profile.clone();
     let seed = std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(move || {
-        let mut checked = cinch::driver::check_sources_profile(EMISSION_CONSUMER, "vector-memory-consumer.cinch", &seed_profile).map_err(|e| e.to_string())?;
+        let mut checked = cinch::driver::check_sources_profile(emission_consumer_src(), "vector-memory-consumer.cinch", &seed_profile).map_err(|e| e.to_string())?;
         let ir = cinch::codegen::emit_for(&seed_profile, &checked).map_err(|e| e.to_string())?;
         let layout = ir.lines().find_map(|line| line.strip_prefix("target datalayout = \"").and_then(|s| s.strip_suffix('"')))
             .ok_or("actual emitter omitted its data layout")?;
@@ -403,7 +391,7 @@ fn actual_mvar_program_emits_automatic_modes_and_declarations_in_both_frontends(
     let output = compile_ir(directory.path(), "seed-actual-program", &seed, &profile.triple);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     if common::external_frontend::configured().unwrap().is_some() {
-        let selected = selected_emit(EMISSION_CONSUMER, &profile);
+        let selected = selected_emit(emission_consumer_src(), &profile);
         check_automatic_modes(&selected);
         let output = compile_ir(directory.path(), "selected-actual-program", &selected, &profile.triple);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -412,7 +400,7 @@ fn actual_mvar_program_emits_automatic_modes_and_declarations_in_both_frontends(
 
 #[test]
 fn actual_mvar_native_kernel_zero_boundaries_unaligned_canary_involution_and_return_phase() {
-    let mut source = NATIVE_CONSUMER.to_string();
+    let mut source = native_consumer_src().to_string();
     let lengths = [0u32, 1, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 257, 513];
     let mut calls = "True".to_string();
     for (n, length) in lengths.into_iter().enumerate().rev() {
@@ -420,7 +408,7 @@ fn actual_mvar_native_kernel_zero_boundaries_unaligned_canary_involution_and_ret
         let next = 0x12ab_34cdu32.rotate_right((phase.wrapping_add(length) & 3) * 8);
         calls = format!("if one-case p {length} {phase} {next} then ({calls}) else False");
     }
-    source.push_str(&format!("\n  run: forall r. [IO r, IO, MVar] Int\n  run = do\n    allocation <- test-dma-alloc 4096 4096\n    let p = wrapping-u64-to-i64 allocation\n    ok <- {calls}\n    _ <- test-dma-free allocation 4096\n    if ok then 0 else 1\n  main: [IO r, IO, MVar] Int\n  main _ = run\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("vector_memory", "actual_mvar_native_kernel_zero_boundaries_unaligned_canary_involution_and_return_phase"), &[("_n_calls", &(calls).to_string())]));
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
     let executable = directory.path().join("native-mask");
@@ -435,51 +423,7 @@ fn actual_mvar_native_kernel_zero_boundaries_unaligned_canary_involution_and_ret
     }
 }
 
-const NATIVE_CONSUMER: &str = r#"import prim/wide
-import prim/machine
-import engine/simd/mask
-foreign import ccall "cinch_engine_dma_alloc" test-dma-alloc: U64 -> U64 -> [IO] U64
-foreign import ccall "cinch_engine_dma_free" test-dma-free: U64 -> U64 -> [IO] Unit
-prim read-byte: I64 -> [MVar] U8
-  unsafe llvm {
-    %pointer = inttoptr i64 %0 to ptr
-    %value = load i8, ptr %pointer, align 1
-    ret i8 %value
-  }
-prim write-byte: I64 -> U8 -> [MVar] Unit
-  unsafe llvm {
-    %pointer = inttoptr i64 %0 to ptr
-    store i8 %1, ptr %pointer, align 1
-    ret void
-  }
-original: U64 -> U8
-original i = wrapping-u64-to-u8 (wrapping-add-u64 (wrapping-mul-u64 i 13) 7)
-fill: I64 -> U64 -> [MVar] Unit
-fill p i =
-  if ge-u64 i 1024 then ()
-  else do
-    _ <- write-byte (wrapping-add-i64 p (wrapping-u64-to-i64 i)) (original i)
-    fill p (wrapping-add-u64 i 1)
-check: I64 -> U64 -> U64 -> U32 -> U32 -> [MVar] Bool
-check p i len phase masked =
-  if ge-u64 i 1024 then True
-  else do
-    let old = original i
-    let shift = wrapping-shl-u32 (bit-and-u32 (wrapping-add-u32 phase (wrapping-u64-to-u32 (wrapping-sub-u64 i 5))) 3) 3
-    let mask = wrapping-u32-to-u8 (wrapping-shr-u32 0x12AB34CD shift)
-    let expected = if eq-u32 masked 0 then old else if lt-u64 i 5 then old else if ge-u64 i (wrapping-add-u64 len 5) then old else bit-xor-u8 old mask
-    actual <- read-byte (wrapping-add-i64 p (wrapping-u64-to-i64 i))
-    if eq-u8 actual expected then check p (wrapping-add-u64 i 1) len phase masked else False
-one-case: I64 -> U32 -> U32 -> U32 -> [MVar] Bool
-one-case p len phase expected-phase = do
-  _ <- fill p 0
-  let buffer = wrapping-add-i64 p 5
-  first <- ws-mask-dma-in-place-at-phase buffer len 0x12AB34CD phase
-  first-ok <- check p 0 (u32-to-u64 len) phase 1
-  second <- ws-mask-dma-in-place-at-phase buffer len 0x12AB34CD phase
-  restored <- check p 0 (u32-to-u64 len) phase 0
-  if first-ok then if restored then if eq-u32 first expected-phase then eq-u32 second expected-phase else False else False else False
-"#;
+fn native_consumer_src() -> &'static str { common::cinch_corpus::source("vector_memory", "native_consumer") }
 
 #[test]
 fn allocation_instance_and_content_snapshot_cache_keys_are_distinct() {
@@ -503,7 +447,7 @@ fn ordinary_unsafe_cycles_and_wrong_actual_abi_still_fail_even_with_verification
             ("wide-xor-mask-dma-hw", "I64", "generic cycles remain forbidden"),
             ("wrong-typed-spin", "U64", "actual checked primitive ABI"),
         ] {
-            let source = format!("prim {name}: {first_type} -> U64 -> U32 -> [MVar] U64\n  unsafe llvm {{\n    br label %spin\n  spin:\n    br label %spin\n  }}\nmain: Int\nmain = 0\n");
+            let source = common::cinch_corpus::fill(&common::cinch_corpus::source("vector_memory", "ordinary_unsafe_cycles_and_wrong_actual_abi_still_fail_even_with_verification_off"), &[("_n_name", &(name).to_string()), ("_n_first_type", &(first_type).to_string())]);
             let error = cinch::driver::check_sources_profile(&source, "uncertified-cycle.cinch", &profile)
                 .expect_err("neither unsafe, a kernel spelling nor verification-off authorizes a cycle");
             let message = error.to_string();

@@ -11846,32 +11846,18 @@ allow = ["diagnostics", "wrap-observe-pure"]
         // Omitted root `module` header derives `data/list` from file path.
         std::fs::write(
             root.join("data/list.cinch"),
-            "export Box, mk-box\ndata Box a\n  | MkBox a\nmk-box x = MkBox x\n",
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports"),
         )
         .unwrap();
         // Nested submodules `data/bytes/word` and `data/bytes/word/le` inside `data/bytes.cinch`.
         std::fs::write(
             root.join("data/bytes.cinch"),
-            "\
-export base-byte
-base-byte = 1
-module word
-  export word-val, module le
-  word-val = 2
-  module le
-    export le-val
-    le-val = 3
-",
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports_2"),
         )
         .unwrap();
         std::fs::write(
             root.join("app/main.cinch"),
-            "\
-import data/list
-import data/bytes/word
-import data/bytes/word/le
-main = le-val
-",
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports_3"),
         )
         .unwrap();
 
@@ -11915,13 +11901,13 @@ modules = [
         .unwrap();
         std::fs::write(
             bad_root.join("parent.cinch"),
-            "export p\np = 1\nmodule child\n  export c\n  c = 2\n",
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds"),
         )
         .unwrap();
-        std::fs::write(bad_root.join("parent/child.cinch"), "export c\nc = 3\n").unwrap();
+        std::fs::write(bad_root.join("parent/child.cinch"), crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_2")).unwrap();
         std::fs::write(
             bad_root.join("entry.cinch"),
-            "import parent\nimport parent/child\nmain = c\n",
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_3"),
         )
         .unwrap();
         let err = match load_project_for(
@@ -11961,13 +11947,13 @@ modules = [
         .unwrap();
         std::fs::write(
             ok_root.join("parent.cinch"),
-            "export p\np = 1\nmodule child\n  export c\n  c = 2\n",
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_4"),
         )
         .unwrap();
-        std::fs::write(ok_root.join("parent/other.cinch"), "export o\no = 4\n").unwrap();
+        std::fs::write(ok_root.join("parent/other.cinch"), crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_5")).unwrap();
         std::fs::write(
             ok_root.join("entry.cinch"),
-            "import parent\nimport parent/child\nimport parent/other\nmain = c + o\n",
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_6"),
         )
         .unwrap();
         let loaded = load_project_for(
@@ -12003,14 +11989,8 @@ facade = true
         .unwrap();
         assert_eq!(pkg.module_names(), vec!["data/core", "prelude-alt"]);
         assert_eq!(pkg.facade_index(), 1);
-        let core_src = "export core-id\ncore-id: Int -> Int\ncore-id x = x\n";
-        let facade_src = "\
-import data/core
-export (+), module data/core
-infixl 6 +
-(+): Int -> Int -> Int
-(+) x _ = x
-";
+        let core_src = crate::cinch_corpus::source("src_driver", "m1_2a_parse_prelude_handles_omitted_order_and_headerless_custom_facade");
+        let facade_src = crate::cinch_corpus::source("src_driver", "m1_2a_parse_prelude_handles_omitted_order_and_headerless_custom_facade_2");
         let parsed = parse_prelude_package(
             &pkg,
             |path| match path {
@@ -12048,23 +12028,12 @@ modules = [
         // Nested-only `parent.cinch` plus `export x, module word` inside a module.
         std::fs::write(
             root.join("parent.cinch"),
-            "\
-module child
-  export cval, x, module word
-  module word
-    export wval
-    wval: Int
-    wval = 7
-  x: Int
-  x = 1
-  cval: Int
-  cval = 42
-",
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly"),
         )
         .unwrap();
         std::fs::write(
             root.join("main.cinch"),
-            "import parent/child\nmain = cval\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_2"),
         )
         .unwrap();
         let loaded = load_project_for(
@@ -12083,7 +12052,7 @@ module child
 
         // Verify `scan_source_tokens` does not treat `export x, module word` as a nested module.
         let tokens = source_tokens(
-            "export x, module word\nx = 1\nmodule word\n  w = 2\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_3"),
             "parent.cinch",
         )
         .unwrap();
@@ -12095,8 +12064,8 @@ module child
         // Missing nested submodule inside existing `parent.cinch` must fail cleanly.
         let dir_miss = tempfile::tempdir().unwrap();
         let root_miss = dir_miss.path();
-        std::fs::write(root_miss.join("parent.cinch"), "export x\nx = 1\n").unwrap();
-        std::fs::write(root_miss.join("main.cinch"), "import parent/missing\nmain = 1\n").unwrap();
+        std::fs::write(root_miss.join("parent.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_4")).unwrap();
+        std::fs::write(root_miss.join("main.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_5")).unwrap();
         let miss_err = match load_project_for(
             &root_miss.join("main.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12133,17 +12102,17 @@ modules = [
         .unwrap();
         std::fs::write(
             root_a.join("parent.cinch"),
-            "export p\np = 1\nmodule child\n  export c\n  c = 2\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors"),
         )
         .unwrap();
         std::fs::write(
             root_a.join("parent/child.cinch"),
-            "export c\nc = 3\nmodule deep\n  export d\n  d = 4\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_2"),
         )
         .unwrap();
         std::fs::write(
             root_a.join("entry.cinch"),
-            "import parent/child/deep\nmain = d\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_3"),
         )
         .unwrap();
         let err_a = match load_project_for(
@@ -12179,11 +12148,11 @@ modules = [
         .unwrap();
         std::fs::write(
             root_b.join("a.cinch"),
-            "export top\ntop = 1\nmodule b/c\n  export x\n  x = 2\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_4"),
         )
         .unwrap();
-        std::fs::write(root_b.join("a/b/c.cinch"), "export x\nx = 3\n").unwrap();
-        std::fs::write(root_b.join("entry.cinch"), "import a/b/c\nmain = x\n").unwrap();
+        std::fs::write(root_b.join("a/b/c.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_5")).unwrap();
+        std::fs::write(root_b.join("entry.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_6")).unwrap();
         let err_b = match load_project_for(
             &root_b.join("entry.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12214,8 +12183,8 @@ meta_plugins = [{ module = "meta/plugin", allow = [] }]
         // Intra-package cycle (same package owner) succeeds as a 2-module SCC.
         let dir_scc = tempfile::tempdir().unwrap();
         let root_scc = dir_scc.path();
-        std::fs::write(root_scc.join("a.cinch"), "import b\nfa = 1\n").unwrap();
-        std::fs::write(root_scc.join("b.cinch"), "import a\nfb = 2\n").unwrap();
+        std::fs::write(root_scc.join("a.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only")).unwrap();
+        std::fs::write(root_scc.join("b.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_2")).unwrap();
         let scc_proj = load_project_for(
             &root_scc.join("a.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12244,8 +12213,8 @@ meta_plugins = [{ module = "meta/plugin", allow = [] }]
             "schema = 2\nname = \"acme/pkg-b\"\nversion = \"0.1.0\"\nmodules = [{ path = \"b.cinch\", name = \"b\" }]\n",
         )
         .unwrap();
-        std::fs::write(root_cyc.join("a.cinch"), "import b\nfa = 1\n").unwrap();
-        std::fs::write(root_cyc.join("vendor/pkg-b/b.cinch"), "import a\nfb = 2\n").unwrap();
+        std::fs::write(root_cyc.join("a.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_3")).unwrap();
+        std::fs::write(root_cyc.join("vendor/pkg-b/b.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_4")).unwrap();
         let cyc_err = match load_project_for(
             &root_cyc.join("a.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12263,7 +12232,7 @@ meta_plugins = [{ module = "meta/plugin", allow = [] }]
         let root_wrap = dir_wrap.path();
         std::fs::write(
             root_wrap.join("entry.cinch"),
-            "module m1\n  import m2\n  x = 1\nmodule m2\n  import m1\n  y = 2\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_5"),
         )
         .unwrap();
         let wrap_proj = load_project_for(
@@ -12285,7 +12254,7 @@ meta_plugins = [{ module = "meta/plugin", allow = [] }]
         let root_ok = dir_ok.path();
         std::fs::write(
             root_ok.join("parent.cinch"),
-            "import word\ntop = word/sv\nmodule word\n  import parent\n  export sv\n  sv = 1\n",
+            crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_6"),
         )
         .unwrap();
         let ok = load_project_for(
@@ -12332,7 +12301,7 @@ exposed = true
         .unwrap();
         std::fs::write(
             root.join("packages/lib/util.cinch"),
-            "export answer\nanswer = 42\n",
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand"),
         )
         .unwrap();
         std::fs::write(
@@ -12354,7 +12323,7 @@ path = "main.cinch"
         .unwrap();
         std::fs::write(
             root.join("packages/app/main.cinch"),
-            "import util\nmain = answer\n",
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand_2"),
         )
         .unwrap();
         // Excluded member with colliding module name must not be loaded.
@@ -12365,7 +12334,7 @@ path = "main.cinch"
         .unwrap();
         std::fs::write(
             root.join("packages/ignored/util.cinch"),
-            "export answer\nanswer = 99\n",
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand_3"),
         )
         .unwrap();
 
@@ -12419,13 +12388,13 @@ modules = [{ path = "main.cinch" }]
             "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
         )
         .unwrap();
-        std::fs::write(root.join("libs/util/util.cinch"), "export answer\nanswer = 42\n").unwrap();
+        std::fs::write(root.join("libs/util/util.cinch"), crate::cinch_corpus::source("src_driver", "path_dependencies_are_followed_from_the_declaring_manifest")).unwrap();
         std::fs::write(
             root.join("app/package.toml"),
             "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
         )
         .unwrap();
-        std::fs::write(root.join("app/main.cinch"), "import util\nmain = answer\n").unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "path_dependencies_are_followed_from_the_declaring_manifest_2")).unwrap();
         let loaded = load_project_for(
             &root.join("app/main.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12476,7 +12445,7 @@ modules = [{ path = "main.cinch" }]
             "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
         )
         .unwrap();
-        std::fs::write(root.join("app/main.cinch"), "import util\nmain = answer\n").unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "an_installed_vendor_copy_supersedes_the_path_dependency_that_named_it")).unwrap();
         // What the installer wrote, at the path the project declares (which
         // does not exist here: the origin was removed after installing).
         std::fs::create_dir_all(root.join("app/vendor/acme/util/0.1.0")).unwrap();
@@ -12485,7 +12454,7 @@ modules = [{ path = "main.cinch" }]
             "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
         )
         .unwrap();
-        std::fs::write(root.join("app/vendor/acme/util/0.1.0/util.cinch"), "export answer\nanswer = 42\n").unwrap();
+        std::fs::write(root.join("app/vendor/acme/util/0.1.0/util.cinch"), crate::cinch_corpus::source("src_driver", "an_installed_vendor_copy_supersedes_the_path_dependency_that_named_it_2")).unwrap();
         let loaded = load_project_for(
             &root.join("app/main.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12517,13 +12486,13 @@ modules = [{ path = "main.cinch" }]
             "schema = 2\nname = \"acme/other\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
         )
         .unwrap();
-        std::fs::write(root.join("libs/util/util.cinch"), "export answer\nanswer = 42\n").unwrap();
+        std::fs::write(root.join("libs/util/util.cinch"), crate::cinch_corpus::source("src_driver", "a_path_dependency_whose_manifest_declares_another_name_is_refused")).unwrap();
         std::fs::write(
             root.join("app/package.toml"),
             "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
         )
         .unwrap();
-        std::fs::write(root.join("app/main.cinch"), "import util\nmain = answer\n").unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "a_path_dependency_whose_manifest_declares_another_name_is_refused_2")).unwrap();
         let err = match load_project_for(
             &root.join("app/main.cinch"),
             &crate::core::BuildProfiles::native(),
@@ -12552,7 +12521,7 @@ modules = [{ path = "main.cinch" }]
             "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/a\" = { path = \"../libs/a\" }\n\"acme/b\" = { path = \"../libs/b\" }\n",
         )
         .unwrap();
-        std::fs::write(root.join("app/main.cinch"), "import a\nmain = one\n").unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused")).unwrap();
         // `a` and `b` both depend on `acme/util`, at two different packages.
         for (name, other) in [("a", "util-one"), ("b", "util-two")] {
             std::fs::create_dir_all(root.join(format!("libs/{name}"))).unwrap();
@@ -12561,7 +12530,7 @@ modules = [{ path = "main.cinch" }]
                 format!("schema = 2\nname = \"acme/{name}\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{{ path = \"{name}.cinch\", exposed = true }}]\n\n[dependencies]\n\"acme/util\" = {{ path = \"../{other}\" }}\n"),
             )
             .unwrap();
-            std::fs::write(root.join(format!("libs/{name}/{name}.cinch")), format!("export one\none: Int\none = 1\n")).unwrap();
+            std::fs::write(root.join(format!("libs/{name}/{name}.cinch")), crate::cinch_corpus::fill(&crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused_2"), &[])).unwrap();
         }
         for other in ["util-one", "util-two"] {
             std::fs::create_dir_all(root.join(format!("libs/{other}"))).unwrap();
@@ -12570,7 +12539,7 @@ modules = [{ path = "main.cinch" }]
                 "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
             )
             .unwrap();
-            std::fs::write(root.join(format!("libs/{other}/util.cinch")), "export answer\nanswer = 42\n").unwrap();
+            std::fs::write(root.join(format!("libs/{other}/util.cinch")), crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused_3")).unwrap();
         }
         let err = match load_project_for(
             &root.join("app/main.cinch"),
@@ -12599,19 +12568,8 @@ mod draft_03_m1_2c_exec_tests {
     ) -> String {
         let tmp = scratch_dir("d03-m12c-exec").unwrap();
         let profile = crate::core::TargetProfile::native();
-        let core_src = "\
-export Option, None, Some, Result, Ok, Err
-data Option a
-  | None
-  | Some a
-data Result e a
-  | Err e
-  | Ok a
-";
-        let prelude_src = "\
-import data/core (Option, None, Some, Result, Ok, Err)
-export Option, None, Some, Result, Ok, Err
-";
+        let core_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir_2");
         let common_c = r#"
 #include <stdint.h>
 int64_t cinch_test_add(int64_t a, int64_t b) { return a + b; }
@@ -12732,86 +12690,19 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
 
     #[test]
     fn m1_2c_exec_timeout_race_and_app_auto_thunk() {
-        let src = "\
-compute-val: Int -> [Cancel r] Int
-compute-val x = if poll-cancel () then 0 else x
-
-slow-val: Unit -> [IO r, Cancel r] Int
-slow-val _ = do
-  _ <- sleep-or-cancel 400
-  99
-
-fast-val: Int -> [IO r, Cancel r] Int
-fast-val v = do
-  _ <- sleep-or-cancel 2
-  v
-
-main: [IO r] Int
-main = do
-  ta <- timeout 200 (compute-val 15)
-  let a = case ta of
-            None -> 0
-            Some 15 -> 15
-            Some _ -> 0
-  tb <- timeout 10 (slow-val ())
-  let b = case tb of
-            None -> 5
-            Some _ -> 0
-  c <- race (fast-val 10) (slow-val ())
-  d <- race (slow-val ()) (fast-val 12)
-  case (a, b, c, d) of
-    (15, 5, 10, 12) -> 42
-    _ -> 1
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_timeout_race_and_app_auto_thunk");
         compile_and_run_d03(src, None, &["1", "4"]);
     }
 
     #[test]
     fn m1_2c_exec_with_background_cancels_loop() {
-        let src = "\
-#[diverges]
-spin-cancel: Runtime r => Nat -> [Cancel r] Int
-spin-cancel n = if poll-cancel () then 0 else spin-cancel n
-
-main: [IO r] Int
-main = with-background (do { _ <- spin-cancel 0 ; () }) 42
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_with_background_cancels_loop");
         compile_and_run_d03(src, None, &["1", "4"]);
     }
 
     #[test]
     fn m1_2c_exec_recv_or_cancel_ready_and_cancelled() {
-        let src = "\
-foreign import ccall \"cinch.runtime.channelNew\" rt-ch-new: forall a. I64 -> [Channel] ChannelCell a
-foreign import ccall \"cinch.runtime.selectNew\" rt-sel-new: Unit -> [Channel] SelectCell
-foreign import ccall \"cinch.runtime.selectAddSend\" rt-sel-add-send: forall a. SelectCell -> ChannelCell a -> a %1 -> [Channel] I64
-foreign import ccall \"cinch.runtime.selectTryWait\" rt-sel-try-wait: SelectCell -> [Channel] I64
-foreign import ccall \"cinch.runtime.selectTakeSend\" rt-sel-take-send: forall a. SelectCell -> I64 -> ChannelCell a -> [Channel] Option a
-
-push-msg: ChannelCell Int -> Int -> [Channel] Unit
-push-msg ch v = do
-  sel <- rt-sel-new ()
-  idx <- rt-sel-add-send @Int sel ch v
-  _ <- rt-sel-try-wait sel
-  _ <- rt-sel-take-send @Int sel idx ch
-  ()
-
-main: [IO r, Channel] Int
-main = do
-  ch <- rt-ch-new 4
-  _ <- push-msg ch 35
-  r1 <- recv-or-cancel ch
-  let got = case r1 of
-              None -> 0
-              Some v -> v
-  r2 <- timeout 15 (recv-or-cancel ch)
-  let cancelled = case r2 of
-                    None -> 7
-                    Some _ -> 0
-  case (got, cancelled) of
-    (35, 7) -> 42
-    _ -> 1
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_recv_or_cancel_ready_and_cancelled");
         compile_and_run_d03(src, None, &["1", "4"]);
     }
 
@@ -12861,48 +12752,14 @@ int64_t test_hook_calls(void) {
     return c;
 }
 "#;
-        let src = "\
-foreign import ccall \"test_reset_cancel\" c-reset: Unit -> [IO r] Unit
-foreign import ccall \"test_trigger_cancel\" c-trigger: Unit -> [IO r] Unit
-foreign import ccall \"test_wait_until_cancelled\" c-wait: Unit -> [Blocking] I64
-foreign import ccall \"test_fast_ok\" c-fast: I64 -> [Blocking] I64
-foreign import ccall \"test_hook_calls\" c-calls: Unit -> [IO r] I64
-
-main: [IO r] Int
-main = do
-  _ <- c-reset ()
-  rc <- timeout 15 (run-blocking-with-cancel (c-trigger ()) (c-wait ()))
-  let cancelled = case rc of
-                    None -> 20
-                    Some _ -> 0
-  calls-after-cancel <- c-calls ()
-  fast <- run-blocking-with-cancel (c-trigger ()) (c-fast 20)
-  calls-after-fast <- c-calls ()
-  case (cancelled, calls-after-cancel, fast, calls-after-fast) of
-    (20, 1, 20, 1) -> 42
-    _ -> 1
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_with_cancel_and_fast_drop");
         compile_and_run_d03(src, Some(c_src), &["1", "4"]);
     }
 
     #[test]
     fn m1_2c_exec_run_blocking_without_foreign_and_abandon() {
         // 1. Standalone `run-blocking-with-cancel` + `run-blocking-or-abandon` with NO `foreign` imports in Main.
-        let no_foreign_src = "\
-raw-block: Int -> [Blocking] Int
-raw-block x = x
-
-main: [IO r] Int
-main = do
-  a <- run-blocking-with-cancel () (raw-block 23)
-  rb <- run-blocking-or-abandon (raw-block 19)
-  let b = case rb of
-            None -> 0
-            Some v -> v
-  case (a, b) of
-    (23, 19) -> 42
-    _ -> 1
-";
+        let no_foreign_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_without_foreign_and_abandon");
         compile_and_run_d03(no_foreign_src, None, &["1", "4"]);
 
         // 2. Real timed-out `run-blocking-or-abandon` abandons slow blocking call immediately without leak.
@@ -12919,40 +12776,13 @@ int64_t test_fast_block(int64_t v) {
     return v;
 }
 "#;
-        let abandon_src = "\
-foreign import ccall \"test_slow_block\" c-slow: I64 -> [Blocking] I64
-foreign import ccall \"test_fast_block\" c-fast: I64 -> [Blocking] I64
-
-main: [IO r] Int
-main = do
-  ra <- timeout 15 (run-blocking-or-abandon (c-slow 150))
-  let a = case ra of
-            None -> 12
-            Some (Some _) -> 0
-            Some None -> 1
-  rb <- run-blocking-or-abandon (c-fast 30)
-  let b = case rb of
-            None -> 0
-            Some 30 -> 30
-            Some _ -> 0
-  case (a, b) of
-    (12, 30) -> 42
-    _ -> 1
-";
+        let abandon_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_without_foreign_and_abandon_2");
         compile_and_run_d03(abandon_src, Some(c_src), &["1", "4"]);
     }
 
     #[test]
     fn m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run() {
-        let var_src = "\
-take-one: [] Int -> Int
-take-one a = force a
-
-main: Int
-main =
-  let t2 = (42: [] Int)
-  in take-one t2
-";
+        let var_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run");
         let ir1 = compile_and_run_d03_with_ir(var_src, None, &["1", "4"]);
         let delay_calls1 = ir1.matches("call i64 @\"cinch.prim.delay\"(").count();
         assert_eq!(
@@ -12960,16 +12790,7 @@ main =
             "expected only 1 cinch.prim.delay call in IR for `(42: [] Int)`, got {delay_calls1}"
         );
 
-        let app_src = "\
-wrap-thunk: Int -> [] ([] Int)
-wrap-thunk x = x
-
-take-one: [] Int -> Int
-take-one a = force a
-
-main: Int
-main = take-one (wrap-thunk 42)
-";
+        let app_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run_2");
         let ir2 = compile_and_run_d03_with_ir(app_src, None, &["1", "4"]);
         let delay_calls2 = ir2.matches("call i64 @\"cinch.prim.delay\"(").count();
         assert_eq!(
@@ -12980,25 +12801,7 @@ main = take-one (wrap-thunk 42)
 
     #[test]
     fn m1_2c_exec_race_alloc_spin_vs_sleep_single_thread() {
-        let src = "\
-data Box a
-  | MkBox a
-
-#[diverges]
-alloc-spin: Runtime r => Int -> [Cancel r] Int
-alloc-spin x =
-  if poll-cancel () then 0
-  else case MkBox x of
-    MkBox y -> alloc-spin y
-
-fast-pair: Int -> [IO r, Cancel r] Int
-fast-pair v = do
-  _ <- sleep-or-cancel 2
-  v
-
-main: [IO r] Int
-main = race (alloc-spin 1) (fast-pair 42)
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_race_alloc_spin_vs_sleep_single_thread");
         compile_and_run_d03(src, None, &["1", "4"]);
     }
 }
@@ -13010,47 +12813,8 @@ mod draft_03_m1_2d_exec_tests {
     fn compile_and_run_d03_m12d(src: &str) -> (String, String) {
         let tmp = scratch_dir("d03-m12d-exec").unwrap();
         let profile = crate::core::TargetProfile::native();
-        let core_src = "\
-export Option, None, Some, Result, Ok, Err, List, Nil, Cons
-data Option a
-  | None
-  | Some a
-data Result e a
-  | Err e
-  | Ok a
-data List a
-  | Nil
-  | Cons a (List a)
-";
-        let prelude_src = "\
-import data/core (Option, None, Some, Result, Ok, Err, List, Nil, Cons)
-export (+), (-), (*), (==), (>), map, Option, None, Some, Result, Ok, Err, List, Nil, Cons
-infixl 6 +, -
-infixl 7 *
-infix 4 ==, >
-foreign import ccall \"cinch.runtime.intAdd\" int-add: Int -> Int -> Int
-foreign import ccall \"cinch.runtime.intSub\" int-sub: Int -> Int -> Int
-foreign import ccall \"cinch.runtime.intMul\" int-mul: Int -> Int -> Int
-foreign import ccall \"cinch.runtime.intCmp\" int-cmp: Int -> Int -> I64
-(+): Int -> Int -> Int
-(+) a b = int-add a b
-(-): Int -> Int -> Int
-(-) a b = int-sub a b
-(*): Int -> Int -> Int
-(*) a b = int-mul a b
-(==): Int -> Int -> Bool
-(==) a b = case int-cmp a b of
-  0 -> True
-  _ -> False
-(>): Int -> Int -> Bool
-(>) a b = case int-cmp a b of
-  1 -> True
-  _ -> False
-map: (a -> b) -> List a -> List b
-map f xs = case xs of
-  Nil -> Nil
-  Cons h t -> Cons (f h) (map f t)
-";
+        let core_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_m12d");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_m12d_2");
         let common_c = r#"
 #include <stdint.h>
 int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
@@ -13162,84 +12926,7 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
 
     #[test]
     fn m1_2d_exec_flat_try_plain_do_local_do_and_handle() {
-        let src = "\
-effect Ask
-  ask: Unit -> [Ask] Int
-
-signature BoxSeq f
-  pure: forall a. a -> f a
-  bind: forall a b. f a -> (a -> f b) -> f b
-
-data Wrap a
-  | MkWrap a
-
-instance BoxSeq Wrap
-  pure x = MkWrap x
-  bind w k = case w of
-    MkWrap x -> k x
-
-step-ask: Int -> [Ask] Int
-step-ask n = do
-  a <- ask ()
-  let b = a + n
-  pure (b + 1)
-
-calc-res: Int -> Result Int Int
-calc-res n = do
-  x <-? Ok n
-  y <-? (if x > 0 then Ok (x + 2) else Err 99)
-  Ok (y + 3)
-
-calc-res-short: Int -> Int
-calc-res-short n =
-  let r = do
-        x <-? (if n == 0 then Err 5 else Ok n)
-        Ok (x + 100)
-  in case r of
-    Err e -> e
-    Ok v -> v
-
-calc-opt: Option Int -> Int
-calc-opt o =
-  let res = do
-        x <-? o
-        y <-? Some (x + 1)
-        Some (y * 2)
-  in case res of
-    None -> 0
-    Some v -> v
-
-local-opt: Option Int -> Int
-local-opt o =
-  let res = do (OptionSequencing)
-        x <- o
-        y <- Some (x + 1)
-        pure (y + 1)
-  in case res of
-    None -> 0
-    Some v -> v
-
-custom-wrap: Wrap Int -> Int
-custom-wrap w =
-  let res = do (BoxSeq)
-        x <- w
-        pure (x + 1)
-  in case res of
-    MkWrap v -> v
-
-main: Int
-main =
-  let a = handle (step-ask 2) with Ask
-        ask _ resume k -> k 10
-      b = case calc-res 4 of
-        Err _ -> 0
-        Ok v -> v
-      c = calc-res-short 0
-      d = calc-opt (Some 3)
-      e = local-opt (Some 1)
-      f = custom-wrap (MkWrap 2)
-  in a + b + c + d + e + f
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_flat_try_plain_do_local_do_and_handle");
         // a = 10 + 2 + 1 = 13
         // b = 4 + 2 + 3 = 9
         // c = 5
@@ -13253,47 +12940,7 @@ main =
 
     #[test]
     fn m1_2d_exec_records_punning_deep_update_and_perceus_reuse() {
-        let src = "\
-data Addr = Addr { city: Int, zip: Int }
-data User = MkUser { name: Int, addr: Addr }
-data Order = Order { id: Int, user: User }
-data Team = Team { tid: Int, members: List User }
-data Box a = MkBox { tag: Int, val: a }
-
-#[noinline]
-bump-box: Box Int %1 -> Box Int
-bump-box b = MkBox { ..b, val = 10 }
-
-update-order: Order -> Order
-update-order o = Order { ..o, user.addr.city = 12, user.addr.zip = 5 }
-
-zero-members: Team -> Team
-zero-members t = Team { ..t, members.[].name = 1 }
-
-sum-members: List User -> Int
-sum-members xs = case xs of
-  Nil -> 0
-  Cons u rest -> u.name + sum-members rest
-
-check-pos: { n: Int | n > 0 } -> Int
-check-pos n = n
-
-main: Int
-main =
-  let o = Order { id = 1, user = MkUser { name = 3, addr = Addr { city = 1, zip = 2 } } }
-      o2 = update-order o
-      Order { user = MkUser { addr = Addr { city, zip }, .. }, .. } = o2
-      b = bump-box (MkBox { tag = 2, val = 99 })
-      MkBox { val = bv, .. } = b
-      t = Team { tid = 7, members = Cons (MkUser { name = 9, addr = Addr { city = 1, zip = 1 } }) (Cons (MkUser { name = 8, addr = Addr { city = 2, zip = 2 } }) Nil) }
-      t2 = zero-members t
-      ms = sum-members t2.members
-      bstr = MkBox { ..MkBox { tag = 1, val = 5 }, val = True }
-      extra = case bstr.val of
-        True -> 11
-        False -> 0
-  in check-pos 12 + zip + bv + ms + extra
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_records_punning_deep_update_and_perceus_reuse");
         // city=12 + zip=5 + bv=10 + ms=(1+1=2) + extra=11 = 40; let zip = 7 -> 42!
         let src_42 = src.replace("user.addr.zip = 5", "user.addr.zip = 7");
         let (core_dump, _ir) = compile_and_run_d03_m12d(&src_42);
@@ -13305,63 +12952,7 @@ main =
 
     #[test]
     fn m1_2d_exec_optic_lattice_runtime_and_first_class() {
-        let src = "\
-data Addr = Addr { city: Int, zip: Int }
-data User = User { name: Int, addr: Addr }
-data Box a = MkBox { tag: Int, val: a }
-data CustomBag a
-  | Bag a a
-
-instance Each (CustomBag a) (CustomBag b) Int a b
-  each-fold f acc b = case b of
-    Bag x y -> f 0 x (f 1 y acc)
-  each-over f b = case b of
-    Bag x y -> Bag (f 0 x) (f 1 y)
-
-instance Ix (CustomBag a) Int a
-  ix-preview i b = case b of
-    Bag x y -> if i == 0 then Some x else Some y
-  ix-over i f b = case b of
-    Bag x y -> if i == 0 then Bag (f x) y else Bag x (f y)
-
-sum-list: List Int -> Int
-sum-list xs = case xs of
-  Nil -> 0
-  Cons h t -> h + sum-list t
-
-sum-ix: List (Int, Int) -> Int
-sum-ix xs = case xs of
-  Nil -> 0
-  Cons (i, v) t -> i + v + sum-ix t
-
-fold-sum: Int -> Int -> Int -> Int
-fold-sum i v acc = acc + i + v
-
-main: Int
-main =
-  let u = User { name = 2, addr = Addr { city = 10, zip = 3 } }
-      l = .addr >>> .city
-      a = get l u
-      b = get (.addr >>> .zip) (set (.addr >>> .zip) 4 u)
-      c = case preview .Some (review .Some 5) of
-        None -> 0
-        Some v -> v
-      d = case over .Some (\\_ -> True) (Some 1) of
-        None -> 0
-        Some ok -> if ok then 3 else 0
-      us = Cons u (Cons (User { name = 4, addr = Addr { city = 20, zip = 1 } }) Nil)
-      e = sum-list (map .name us)
-      f = sum-list (to-list (.[] >>> filtered (\\x -> x.name > 3) >>> .addr >>> .city) us)
-      g = case preview (.[1]) (set (.[1]) 1 (Cons 0 (Cons 9 Nil))) of
-        None -> 0
-        Some v -> v
-      bag = over (.[] ) (\\v -> v + 1) (Bag 1 2)
-      h = sum-ix (ito-list (.[] ) bag)
-      k = ifold (.[] ) fold-sum 0 (Bag 1 0)
-      mapped-list = over mapped (\\x -> x + 1) (Cons 0 Nil)
-      m = sum-list mapped-list
-  in a + b + c + d + e + f + g + h + k + m
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_optic_lattice_runtime_and_first_class");
         // a=10, b=4, c=5, d=3, e=2+4=6, f=20 -> too big! Adjust:
         // Wait: 10+4+5+3+6+20 = 48. Let's replace city=20 with city=5 -> 10+4+5+3+6+5 + g(1) + h((0+2)+(1+3)=6) + k((0+1)+(1+0)=2) + m(1) = 43.
         // Replace d: `if ok then 2 else 0` -> 42!
@@ -13373,94 +12964,14 @@ main =
 
     #[test]
     fn m1_2d_exec_type_aliases_hkt_and_codata_getter() {
-        let src = "\
-type CityId = Int
-type OptInt = Option CityId
-type WrapF (f: Type -> Type) a = f a
-codata Counter = { val: Int, step: Int -> Later Counter }
-
-corec mk-counter: Int -> Counter
-mk-counter n = Counter { val = n, step = \\d -> delay (\\() -> mk-counter (n + d)) }
-
-read-opt: WrapF Option CityId -> Int
-read-opt o = case o of
-  None -> 0
-  Some v -> v
-
-main: Int
-main =
-  let c0 = mk-counter 10
-      c1 = force (c0.step 12)
-      v = get .val c1
-      o = (Some 20: OptInt)
-  in v + read-opt o
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_type_aliases_hkt_and_codata_getter");
         // v = 22, o = 20 -> 42!
         let (_core, _ir) = compile_and_run_d03_m12d(src);
     }
 
     #[test]
     fn m1_2d_exec_r2_optics_deep_ix_aliases_reindexed_and_nullary_ctors() {
-        let src = "\
-data Addr = Addr { city: Int, zip: Int }
-data User = User { name: Int, addr: Addr }
-data Order = Order { id: Int, user: User }
-data Team = Team { tid: Int, members: List User }
-
-foreign import ccall \"cinch.runtime.intFromNat\" nat-to-int: Nat -> Int
-
-instance Ix (List a) Nat a
-  ix-preview idx xs = case xs of
-    Nil -> None
-    Cons h _ -> Some h
-  ix-over idx f xs = case xs of
-    Nil -> Nil
-    Cons h t -> Cons (f h) t
-
-city-lens: Lens Order Int
-city-lens = .user >>> .addr >>> .city
-
-apply-lens: Lens User Int -> User -> Int
-apply-lens l u = get l u
-
-apply-optic: forall k s a. Is k K_Getter => Optic' k s a -> s -> a
-apply-optic o s = get o s
-
-sum-list: List Int -> Int
-sum-list xs = case xs of
-  Nil -> 0
-  Cons h t -> h + sum-list t
-
-sum-ix: List (Int, Int) -> Int
-sum-ix xs = case xs of
-  Nil -> 0
-  Cons (i, v) t -> i + v + sum-ix t
-
-plain-do-pure2: Int -> Int
-plain-do-pure2 x = do
-  let y = x + 1
-  pure (\\z -> z + y) 20
-
-main: Int
-main =
-  let u1 = User { name = 1, addr = Addr { city = 3, zip = 0 } }
-      u2 = User { name = 2, addr = Addr { city = 4, zip = 0 } }
-      us = Cons u1 (Cons u2 Nil)
-      t = Team { tid = 1, members = us }
-      t2 = Team { ..t, members.[0].name = 5 }
-      a = sum-list (map .name t2.members)
-      l = .addr >>> .city
-      b = apply-lens l u1 + apply-lens (.addr >>> .city) u2
-      c = get city-lens (Order { id = 0, user = u1 })
-      d = sum-list (map (.addr >>> .city) us)
-      e = sum-list (to-list (.[] >>> .addr >>> .city >>> (\\x -> x + 1)) us)
-      f = apply-optic .name u1
-      g = sum-ix (ito-list (reindexed nat-to-int .members.[].name) t)
-      _ = review .None ()
-      _ = over .None (\\_ -> ()) (None: Option Int)
-      h = plain-do-pure2 1
-  in a + b + c + d + e + f + g + h
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r2_optics_deep_ix_aliases_reindexed_and_nullary_ctors");
         // a = 5 + 2 = 7
         // b = 3 + 4 = 7
         // c = 3
@@ -13475,56 +12986,7 @@ main =
 
     #[test]
     fn m1_2d_exec_r2_resume_underscore_and_emit_k_across_abort() {
-        let src = "\
-effect Throw a
-  throw: forall b. a -> [Throw a] b
-
-effect Emit
-  emit: Int -> [Emit] Unit
-
-effect Abort
-  abort: forall a. Int -> [Abort] a
-
-data Pair = MkPair { a: Int, b: Int }
-
-h-ind: Int -> Result Int Int
-h-ind x = handle (if x == 0 then throw 5 else Ok 0) with Throw Int
-  return v -> Ok v
-  throw err resume _ -> Err err
-
-h-braced: Int -> Result Int Int
-h-braced x = handle (if x == 0 then throw 6 else 1) with Throw Int { return v -> Ok v ; throw err resume _ -> Err err }
-
-work: Pair -> [Emit, Abort] Int
-work p = do
-  _ <- emit p.a
-  abort p.b
-
-with-emit: Pair -> [Abort] Int
-with-emit p = handle (work p) with Emit
-  return v -> v
-  emit n resume k -> n + k ()
-
-with-emit-noret: Pair -> [Abort] Int
-with-emit-noret p = handle (work p) with Emit
-  emit n resume k -> n + k ()
-
-main: Int
-main =
-  let r1 = case h-ind 0 of
-        Err e -> e
-        Ok _ -> 0
-      r2 = case h-braced 0 of
-        Err e -> e
-        Ok _ -> 0
-      r3 = handle (with-emit (MkPair { a = 10, b = 15 })) with Abort
-        return v -> v
-        abort e resume _ -> e
-      r4 = handle (with-emit-noret (MkPair { a = 20, b = 16 })) with Abort
-        return v -> v
-        abort e resume _ -> e
-  in r1 + r2 + r3 + r4
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r2_resume_underscore_and_emit_k_across_abort");
         // Wait: h-ind had `if x == 0 then throw 5 else Ok 0` -> branch types mismatch (`throw 5` vs `Ok 0` in `return v -> Ok v`!). Fix `else 0`.
         // Sum: r1=5 + r2=6 + r3=15 + r4=16 = 42!
         let src_42 = src.replace("else Ok 0", "else 0");
@@ -13533,69 +12995,7 @@ main =
 
     #[test]
     fn m1_2d_exec_r3_compose_effects_and_meta_target_chains() {
-        let src = "\
-effect Ask
-  ask: Unit -> [Ask] Int
-
-data Addr = Addr { city: Int }
-data User = User { name: Int, addr: Addr }
-data Member = Member { score: Int }
-data Group = Group { members: List Member }
-data Box a = Box { score: a }
-
-foreign import ccall \"cinch.runtime.intFromNat\" nat-to-int: Nat -> Int
-
-instance Ix (List a) Nat a
-  ix-preview _ xs = case xs of
-    Nil -> None
-    Cons h _ -> Some h
-  ix-over _ f xs = case xs of
-    Nil -> Nil
-    Cons h t -> Cons (f h) t
-
-eff-direct: Int -> [Ask] Int
-eff-direct n =
-  let f = (\\x -> x + ask ()) >>> (\\y -> y + 1)
-  in f n
-
-eff-comp: Int -> [Ask] Int
-eff-comp n =
-  let comp = (>>>)
-      f = comp (\\x -> x + ask ()) (\\y -> y + 1)
-  in f n
-
-sum-list: List Int -> Int
-sum-list xs = case xs of
-  Nil -> 0
-  Cons h t -> h + sum-list t
-
-main: Int
-main =
-  let r1 = handle (eff-direct 1) with Ask
-        ask _ resume k -> k 3
-      r2 = handle (eff-comp 1) with Ask
-        ask _ resume k -> k 4
-      u = User { name = 1, addr = Addr { city = 1 } }
-      comp = (>>>)
-      r3 = get (comp .name (\\x -> x + 2)) u
-      g = Group { members = Cons (Member { score = 4 }) Nil }
-      g2 = iover (reindexed nat-to-int .members.[].score) (\\i s -> i + s + 2) g
-      r4 = case preview .members.[0].score g2 of
-        None -> 0
-        Some x -> x
-      bs = Cons (Box { score = 1 }) Nil
-      bs2 = set (mapped >>> .score) 7 bs
-      r5 = sum-list (to-list .[].score bs2)
-      l = .addr >>> .city
-      u2 = set l 5 u
-      r6 = get .addr.city u2
-      u3 = set (no-ix .name) 6 u
-      r7 = get .name u3
-      r8 = get .name (set (no-ix .name) 4 u)
-      u4 = over (no-ix .name) (\\x -> x + 1) u
-      r9 = get .name (set .name 2 u4)
-  in r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r3_compose_effects_and_meta_target_chains");
         // r1 = 1 + 3 + 1 = 5
         // r2 = 1 + 4 + 1 = 6
         // r3 = 1 + 2 = 3
@@ -13615,66 +13015,7 @@ main =
         // 1. Combined native execution via `compile_and_run_d03_m12d` covering all 5 previously
         //    hanging `PendingOptic` `.[k]` forms + `p13_meta_dyn_ix` + `p14_tail_args` +
         //    `comp user-name` + `to-list (.members.[] >>> .addr.city >>> fn)`.
-        let src = "\
-data Addr = Addr { city: Int }
-data User = User { name: Int, addr: Addr }
-data Member = Member { score: Int, addr: Addr }
-data Group = Group { members: List Member }
-data Box a = Box { score: a }
-data FnBox = FnBox { f: Int -> Int }
-
-foreign import ccall \"cinch.runtime.intFromNat\" nat-to-int: Nat -> Int
-
-instance Ix (List a) Nat a
-  ix-preview _ xs = case xs of
-    Nil -> None
-    Cons h _ -> Some h
-  ix-over _ f xs = case xs of
-    Nil -> Nil
-    Cons h t -> Cons (f h) t
-
-user-name: Lens User Int
-user-name = .name
-
-zero-nat: Unit -> Nat
-zero-nat _ = 0
-
-sum-list: List Int -> Int
-sum-list xs = case xs of
-  Nil -> 0
-  Cons h t -> h + sum-list t
-
-or-zero: Option Int -> Int
-or-zero o = case o of
-  None -> 0
-  Some x -> x
-
-main: Int
-main =
-  let u = User { name = 1, addr = Addr { city = 1 } }
-      m0 = Member { score = 2, addr = Addr { city = 1 } }
-      g = Group { members = Cons m0 Nil }
-      bs = Cons (Box { score = 1 }) Nil
-      fb = FnBox { f = \\x -> x }
-      comp = (>>>)
-      r1 = get (comp user-name (\\x -> x + 2)) u
-      r2 = sum-list (to-list (.members.[] >>> .addr.city >>> (\\x -> x + 2)) g)
-      l = .members.[0].score
-      g1 = set l 5 g
-      r3 = or-zero (preview .members.[0].score g1)
-      g2 = iover (reindexed nat-to-int .members.[].score) (\\i s -> i + s + 2) g
-      r4 = or-zero (preview .members.[0].score g2)
-      bs2 = set (mapped >>> .score) 6 bs
-      r5 = or-zero (preview .[0].score bs2)
-      g3 = set (no-ix .members.[0].score) 7 g
-      r6 = or-zero (preview .members.[zero-nat ()].score g3)
-      k = zero-nat ()
-      g4 = set .members.[k].score 8 g2
-      r7 = or-zero (preview .members.[0].score g4)
-      fb2 = set (no-ix .f) (\\x -> x + 1) fb
-      r8 = get .f fb2 5
-  in r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build");
         // r1 = 1 + 2 = 3
         // r2 = 1 + 2 = 3
         // r3 = 5
@@ -13688,103 +13029,35 @@ main =
 
         // 2. Individual standalone builds + native executions (plus `count_program` / `rc::insert`
         //    audit) for each previously hanging `PendingOptic` `.[k]` / `Ty::Meta` / trailing-arg case.
-        let preamble = "\
-data Member = Member { score: Int }
-data Group = Group { members: List Member }
-data Box a = Box { score: a }
-data FnBox = FnBox { f: Int -> Int }
-
-foreign import ccall \"cinch.runtime.intFromNat\" nat-to-int: Nat -> Int
-
-instance Ix (List a) Nat a
-  ix-preview _ xs = case xs of
-    Nil -> None
-    Cons h _ -> Some h
-  ix-over _ f xs = case xs of
-    Nil -> Nil
-    Cons h t -> Cons (f h) t
-
-zero-nat: Unit -> Nat
-zero-nat _ = 0
-
-or-zero: Option Int -> Int
-or-zero o = case o of
-  None -> 0
-  Some x -> x
-";
+        let preamble = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_2");
         let standalone_cases = [
             (
                 "first_class_ix_set",
-                "\
-main: Int
-main =
-  let g = Group { members = Cons (Member { score = 1 }) Nil }
-      l = .members.[0].score
-      g2 = set l 42 g
-  in or-zero (preview .members.[0].score g2)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_3"),
             ),
             (
                 "p3_reindexed_iover",
-                "\
-main: Int
-main =
-  let g = Group { members = Cons (Member { score = 40 }) Nil }
-      g2 = iover (reindexed nat-to-int .members.[].score) (\\i s -> i + s + 2) g
-  in or-zero (preview .members.[0].score g2)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_4"),
             ),
             (
                 "meta_ix_preview_after_mapped",
-                "\
-main: Int
-main =
-  let bs = Cons (Box { score = 1 }) Nil
-      bs2 = set (mapped >>> .score) 42 bs
-  in or-zero (preview .[0].score bs2)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_5"),
             ),
             (
                 "meta_ix_nested_set_after_noix",
-                "\
-main: Int
-main =
-  let g = Group { members = Cons (Member { score = 1 }) Nil }
-      g2 = set (no-ix .members.[0].score) 42 g
-  in or-zero (preview .members.[0].score g2)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_6"),
             ),
             (
                 "meta_nonvar_ix_expr",
-                "\
-main: Int
-main =
-  let g = Group { members = Cons (Member { score = 1 }) Nil }
-      g2 = set (no-ix .members.[0].score) 42 g
-  in or-zero (preview .members.[zero-nat ()].score g2)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_7"),
             ),
             (
                 "p13_meta_dyn_ix",
-                "\
-main: Int
-main =
-  let g = Group { members = Cons (Member { score = 40 }) Nil }
-      g2 = iover (reindexed nat-to-int .members.[].score) (\\i s -> i + s + 2) g
-      k = zero-nat ()
-      g3 = set .members.[k].score 42 g2
-  in or-zero (preview .members.[0].score g3)
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_8"),
             ),
             (
                 "p14_tail_args",
-                "\
-main: Int
-main =
-  let fb = FnBox { f = \\x -> x }
-      fb2 = set (no-ix .f) (\\x -> x + 1) fb
-  in get .f fb2 41
-",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_9"),
             ),
         ];
         for (label, body) in standalone_cases {
@@ -13799,23 +13072,8 @@ main =
         }
         // Also exercise `count_program` (`rc::insert`) directly on `p3_reindexed_iover`
         // + `let l = .members.[0].score in set l 42 g` (mirroring `Mode::Build` / `--dump-core owned`).
-        let core_src = "\
-export Option, None, Some, List, Nil, Cons
-data Option a
-  | None
-  | Some a
-data List a
-  | Nil
-  | Cons a (List a)
-";
-        let prelude_src = "\
-import data/core (Option, None, Some, List, Nil, Cons)
-export (+), Option, None, Some, List, Nil, Cons
-infixl 6 +
-foreign import ccall \"cinch.runtime.intAdd\" int-add: Int -> Int -> Int
-(+): Int -> Int -> Int
-(+) a b = int-add a b
-";
+        let core_src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_10");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_11");
         let main_src = format!("{preamble}\n{}", standalone_cases[1].1);
         let base_fix = crate::parser::FixityTable::new();
         let core_parsed = crate::parser::parse_modules_with_root(
@@ -13868,39 +13126,15 @@ foreign import ccall \"cinch.runtime.intAdd\" int-add: Int -> Int -> Int
         let cases = [
             (
                 "direct_pure_fn_compose",
-                "\
-main: Int
-main = ((\\x -> x + 1) >>> (\\y -> y + 2)) 39
-",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview"),
             ),
             (
                 "let_bound_compose_pure",
-                "\
-main: Int
-main =
-  let comp = (>>>)
-      f = comp (\\x -> x + 1) (\\y -> y + 2)
-  in f 39
-",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview_2"),
             ),
             (
                 "pure_ix_preview",
-                "\
-instance Ix (List a) Nat a
-  ix-preview _ xs = case xs of
-    Nil -> None
-    Cons h _ -> Some h
-  ix-over _ f xs = case xs of
-    Nil -> Nil
-    Cons h t -> Cons (f h) t
-
-main: Int
-main =
-  let f = ix-preview (0: Nat)
-  in case f (Cons 42 Nil) of
-    None -> 0
-    Some x -> x
-",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview_3"),
             ),
         ];
         for (_label, src) in cases {
@@ -13910,12 +13144,7 @@ main =
 
     #[test]
     fn m1_3a_scan_file_detects_use_meta_imports() {
-        let src = "\
-use meta security/taint as taint
-import data/list
-main: Int
-main = 0
-";
+        let src = crate::cinch_corpus::source("src_driver", "m1_3a_scan_file_detects_use_meta_imports");
         let scanned = scan_file(src, "app.cinch").expect("scan_file should succeed");
         assert_eq!(scanned.modules.len(), 1);
         let (mod_name, imps) = &scanned.modules[0];

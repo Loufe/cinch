@@ -17,10 +17,10 @@ fn source_interfaces_preserve_private_nominals_and_defining_fixities() {
     ]);
     let exe = common::build(&dir, "Main.cinch", "export-interfaces").expect("compile actual Cinch interface writer");
     let core_source = include_str!("../prelude/data/core.cinch");
-    let shadow_source = "data List a\n  | Wrap: a -> List a\n";
+    let shadow_source = common::cinch_corpus::source("bootstrap_export_interfaces", "source_interfaces_preserve_private_nominals_and_defining_fixities");
     // Exercise Ordering's data declaration in isolation. Its source instances
     // require the Algebra module closure, covered by the replacement suite.
-    let ordering_source = "data Ordering\n  | LT: Ordering\n  | EQ: Ordering\n  | GT: Ordering\n";
+    let ordering_source = common::cinch_corpus::source("bootstrap_export_interfaces", "source_interfaces_preserve_private_nominals_and_defining_fixities_2");
     std::fs::write(dir.join("base-export-fixture"), format!("{core_source}\n{ordering_source}\n{shadow_source}")).unwrap();
     let run = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
     let error = std::fs::read_to_string(dir.join("export-error.txt")).unwrap_or_default();
@@ -75,9 +75,9 @@ fn source_interfaces_preserve_private_nominals_and_defining_fixities() {
     let (_, native_interfaces) = cinch::driver::check_sources_ifaces(&source, "cinch-interface-producer-source.cinch")
         .expect("independent Native acceptance of the complete actual producer fixture");
     for (index, interface) in interfaces.iter().enumerate() {
-        let begin = source.find(&format!("module {}\n", interface.module)).unwrap();
+        let begin = source.find(&common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_export_interfaces", "source_interfaces_preserve_private_nominals_and_defining_fixities_3"), &[("_p0", &(interface.module).to_string())])).unwrap();
         let end = interfaces.get(index + 1)
-            .map(|next| source.find(&format!("module {}\n", next.module)).unwrap())
+            .map(|next| source.find(&common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_export_interfaces", "source_interfaces_preserve_private_nominals_and_defining_fixities_4"), &[("_p0", &(next.module).to_string())])).unwrap())
             .unwrap_or(source.len());
         assert_eq!(interface.source_hash, cinch::interface::content_hash(&source[begin..end]), "complete source identity for {}", interface.module);
     }
@@ -154,7 +154,7 @@ fn source_interfaces_preserve_private_nominals_and_defining_fixities() {
     assert_ne!(dictionary, "eq", "dictionary name captured the quantified type parameter");
     assert_eq!(requirement, "A.Evidence eq");
     let resolved = factory.resolved.as_ref().unwrap();
-    assert!(resolved.scheme.contains("eq: Type"), "{}", resolved.scheme);
+    assert!(resolved.scheme.contains(common::cinch_corpus::source("bootstrap_export_interfaces", "source_interfaces_preserve_private_nominals_and_defining_fixities_5")), "{}", resolved.scheme);
     assert!(resolved.scheme.contains(&format!("({dictionary}: {requirement})")), "{}", resolved.scheme);
     assert_eq!(factory.target, "A.ContextOnly (A.Values eq)");
     assert!(factory.method_bodies.is_empty(), "a contextual factory cannot grant closed executable method authority");
@@ -372,33 +372,8 @@ fn source_interfaces_preserve_private_nominals_and_defining_fixities() {
 /// test compared the two producers across families.
 #[test]
 fn every_interface_family_agrees_with_the_seed_for_a_cross_module_use() {
-    let dep = r#"export Box (..), Wrapped (..), Pos, Handle, Mapper
-data Box a
-  | Box: a -> Box a
-data Wrapped = {
-  n: Nat,
-  b: Box Nat,
-}
-type Pos = { n: Nat | n > 0 }
-opaque type Handle: Type
-signature Mapper (f: Type -> Type)
-  map-item: forall a b. (a -> b) -> f a -> f b
-"#;
-    let use_site = r#"import Dep
-export take-box, wrap-one, unbox, one, use-handle, poke
-effect Notice
-  poke: Nat -> [Notice] Nat
-take-box: Box Nat -> Nat
-take-box b = case b of Box n -> n
-wrap-one: Wrapped
-wrap-one = Wrapped { n = 1, b = Box 2 }
-unbox: Wrapped -> Nat
-unbox w = case w of Wrapped { n = n, b = b } -> n
-one: Pos
-one = 1
-use-handle: Handle -> Handle
-use-handle h = h
-"#;
+    let dep = common::cinch_corpus::source("bootstrap_export_interfaces", "every_interface_family_agrees_with_the_seed_for_a_cross_module_use");
+    let use_site = common::cinch_corpus::source("bootstrap_export_interfaces", "every_interface_family_agrees_with_the_seed_for_a_cross_module_use_2");
     // The seed's contracts for the same two sources.
     let seed_dir = common::project("family_oracle_seed", &[
         ("Dep.cinch", dep),
@@ -503,8 +478,8 @@ use-handle h = h
 /// that patch does not reach.
 #[test]
 fn named_refinement_display_still_diverges_between_the_producers() {
-    let dep = "export Pos\ntype Pos = { n: Nat | n > 0 }\n";
-    let use_site = "import Dep\nexport one\none: Pos\none = 1\n";
+    let dep = common::cinch_corpus::source("bootstrap_export_interfaces", "named_refinement_display_still_diverges_between_the_producers");
+    let use_site = common::cinch_corpus::source("bootstrap_export_interfaces", "named_refinement_display_still_diverges_between_the_producers_2");
     let seed_dir = common::project("refinement_divergence_seed", &[
         ("Dep.cinch", dep),
         ("Use.cinch", use_site),

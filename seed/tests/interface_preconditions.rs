@@ -5,26 +5,10 @@ use cinch::interface::Iface;
 #[test]
 fn numeric_conditions_keep_checked_argument_positions_and_reexports() {
     let dir = common::project("interface_preconditions", &[
-        ("A.cinch", r#"data Token
-  | Token: Token
-pred: (n > 0) => (n: Nat) -> Nat
-pred actual = actual - 1
-difference: (left >= right) => (left: Nat) -> (right: Nat) -> Nat
-difference a b = a - b
-keep: (n > 0) => (n: Nat) -> Token -> Token
-keep n value = value
-signature Gate a
-  gate: a -> a
-keep-with: forall a. (witness: Gate a, n > 0) => (n: Nat) -> a -> a
-keep-with n value = value
-scalar: (n > 0) => (n: I64) -> I64
-scalar n = n
-reflected: (n <= bytes-len bytes) => (bytes: Bytes) -> (n: Nat) -> Nat
-reflected bytes n = n
-"#),
-        ("Facade.cinch", "import A (pred as previous, difference, keep)\nexport previous, difference, keep\n"),
-        ("Untrusted.cinch", "bytes-len: Nat -> Nat\nbytes-len n = n\nreflected: (bytes-len n > 0) => (n: Nat) -> Nat\nreflected n = n\n"),
-        ("Main.cinch", "import Facade\nimport Untrusted\nmain: Int\nmain = 0\n"),
+        ("A.cinch", common::cinch_corpus::source("interface_preconditions", "numeric_conditions_keep_checked_argument_positions_and_reexports")),
+        ("Facade.cinch", common::cinch_corpus::source("interface_preconditions", "numeric_conditions_keep_checked_argument_positions_and_reexports_5")),
+        ("Untrusted.cinch", common::cinch_corpus::source("interface_preconditions", "numeric_conditions_keep_checked_argument_positions_and_reexports_2")),
+        ("Main.cinch", common::cinch_corpus::source("interface_preconditions", "numeric_conditions_keep_checked_argument_positions_and_reexports_3")),
     ]);
     common::check(&dir, "Main.cinch").expect("emit checked numeric contracts");
     let read = |name: &str| common::project_interface(&dir, "Main.cinch", name);
@@ -44,7 +28,7 @@ reflected bytes n = n
     let scalar = a.exports.values.iter().find(|v| v.name == "scalar").unwrap().resolved.as_ref().expect("direct machine comparison retains checked carrier");
     assert!(scalar.scheme.contains("n > 0") && scalar.scheme.contains("n: I64"), "{}", scalar.scheme);
     let reflected = a.exports.values.iter().find(|v| v.name == "reflected").unwrap().resolved.as_ref().expect("actual byte-length primitive closes its checked bound");
-    assert!(reflected.scheme.contains("n <= (b.bytesLen bytes)") && reflected.scheme.contains("bytes: Bytes") && reflected.scheme.contains("n: Nat"), "{}", reflected.scheme);
+    assert!(reflected.scheme.contains("n <= (b.bytesLen bytes)") && reflected.scheme.contains(common::cinch_corpus::source("interface_preconditions", "numeric_conditions_keep_checked_argument_positions_and_reexports_4")) && reflected.scheme.contains("n: Nat"), "{}", reflected.scheme);
     let untrusted = read("Untrusted");
     let ordinary = untrusted.exports.values.iter().find(|v| v.name == "reflected").unwrap().resolved.as_ref().expect("ordinary measures retain their own checked defining body");
     assert!(ordinary.scheme.contains("(Untrusted.bytes-len n) > 0"), "{}", ordinary.scheme);

@@ -4,6 +4,8 @@
 //! Every case runs the built CLI against `tests/fixtures/meta-cli/routes.cinch`
 //! and asserts on concrete output, including the error paths.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -16,19 +18,10 @@ static BASE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     std::fs::create_dir_all(&dir).expect("create base dir");
     std::fs::write(
         dir.join("package.toml"),
-        r#"schema = 2
-name = "cinch/stdlib"
-version = "0.1.0"
-
-[[modules]]
-name = "prelude"
-path = "prelude.cinch"
-facade = true
-exposed = true
-"#,
+        common::cinch_corpus::source("meta_cli", "case"),
     )
     .unwrap();
-    std::fs::write(dir.join("prelude.cinch"), "export id-base\nid-base: a -> a\nid-base x = x\n")
+    std::fs::write(dir.join("prelude.cinch"), prelude_src())
         .unwrap();
     unsafe {
         std::env::set_var("CINCH_BASE", &dir);
@@ -59,14 +52,7 @@ fn project_with(module_file: &str) -> PathBuf {
     std::fs::copy(src.join(module_file), dir.join(module_file)).expect("copy fixture");
     std::fs::write(
         dir.join("package.toml"),
-        format!(
-            r#"schema = 2
-name = "acme/meta-cli-fixture"
-version = "0.1.0"
-prelude = "none"
-modules = [ {{ path = "{module_file}", name = "Main", exposed = true }} ]
-"#
-        ),
+        common::cinch_corpus::fill(&common::cinch_corpus::source("meta_cli", "project_with"), &[("module_file", &(module_file).to_string())]),
     )
     .unwrap();
     dir
@@ -111,7 +97,7 @@ fn meta_schema_lists_user_table_fields_and_key() {
     assert!(route[2].contains("path [key]: String"), "{:?}", route[2]);
     assert!(route[3].contains("handler: Symbol"), "{:?}", route[3]);
     // A lattice reports its join, and a constrained table reports the check.
-    assert!(text.contains("join: Max Nat"), "lattice join missing:\n{text}");
+    assert!(text.contains(common::cinch_corpus::source("meta_cli", "meta_schema_lists_user_table_fields_and_key")), "lattice join missing:\n{text}");
     assert!(
         text.contains("check (handler != \"\"): handler must not be empty"),
         "check constraint missing:\n{text}"
@@ -374,11 +360,7 @@ fn git_project(base_source: &str, head_source: &str) -> PathBuf {
     git(&["init", "-q", "."]);
     std::fs::write(
         dir.join("package.toml"),
-        r#"schema = 2
-name = "acme/meta-diff-fixture"
-version = "0.1.0"
-modules = [ { path = "routes.cinch", name = "Main", exposed = true } ]
-"#,
+        common::cinch_corpus::source("meta_cli", "git_project"),
     )
     .unwrap();
     let commit = |source: &str, message: &str| {
@@ -399,26 +381,21 @@ modules = [ { path = "routes.cinch", name = "Main", exposed = true } ]
     dir
 }
 
-const DIFF_BASE: &str = "\
-#[key(name)]
-meta table Route = { name: String, handler: Symbol }
-fact Route { name = \"/a\", handler = 'alpha }
-main: Int
-main = 0
-";
+fn prelude_src() -> &'static str {
+    common::cinch_corpus::source("meta_cli", "prelude")
+}
 
-const DIFF_HEAD: &str = "\
-#[key(name)]
-meta table Route = { name: String, handler: Symbol }
-fact Route { name = \"/a\", handler = 'alpha }
-fact Route { name = \"/b\", handler = 'beta }
-main: Int
-main = 0
-";
+fn diff_base_src() -> &'static str {
+    common::cinch_corpus::source("meta_cli", "diff_base")
+}
+
+fn diff_head_src() -> &'static str {
+    common::cinch_corpus::source("meta_cli", "diff_head")
+}
 
 #[test]
 fn meta_diff_between_two_git_revisions_reports_added_rows() {
-    let dir = git_project(DIFF_BASE, DIFF_HEAD);
+    let dir = git_project(diff_base_src(), diff_head_src());
     let text = ok(&dir, &["diff", "HEAD~1..HEAD", "routes.cinch"]);
     // The new route appears, and nothing else: the base row is unchanged,
     // and the line shifts the second fact caused are not semantic changes.
@@ -428,7 +405,7 @@ fn meta_diff_between_two_git_revisions_reports_added_rows() {
 
 #[test]
 fn meta_diff_between_identical_revisions_reports_no_differences() {
-    let dir = git_project(DIFF_BASE, DIFF_HEAD);
+    let dir = git_project(diff_base_src(), diff_head_src());
     let text = ok(&dir, &["diff", "HEAD..HEAD", "routes.cinch"]);
     assert_eq!(text.trim(), "no table differences", "{text}");
     // The three-word spelling names the same range.
@@ -439,7 +416,7 @@ fn meta_diff_between_identical_revisions_reports_no_differences() {
 
 #[test]
 fn meta_diff_rejects_a_malformed_range() {
-    let dir = git_project(DIFF_BASE, DIFF_HEAD);
+    let dir = git_project(diff_base_src(), diff_head_src());
     let (code, _, stderr) = meta(&dir, &["diff", "HEAD", "routes.cinch"]);
     assert_eq!(code, 1);
     assert!(stderr.contains("is not a revision range"), "{stderr}");

@@ -1,5 +1,7 @@
 //! Canonical documentation and real public-CLI quoted-printable runtime regressions.
 
+mod common;
+
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -115,13 +117,7 @@ fn qp_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<Stri
                 let name = corpus_runner::fixture_name(i);
                 res = format!("if {name} () then {res} else {}", i + 1);
             }
-            source.push_str(&format!(
-                "\n\
-                 \x20 -- | Run this bounded fixture group and the linked independent kernel oracle.\n\
-                 \x20 main: [IO r] Int\n\
-                 \x20 main = if eq-i32 (raw-kernel-check 0) 0 then {res} else 250\n\
-                 "
-            ));
+            source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_quoted_printable", "qp_generated_cases"), &[("_n_res", &(res).to_string())]));
             cases.insert(key, source);
         }
     }
@@ -158,21 +154,7 @@ fn build_qp_fixture_objects(
     std::fs::write(&qp_path, qp_src).unwrap();
     std::fs::write(
         probe.join("Main.cinch"),
-        r#"-- | Root pure-Cinch Text.QuotedPrintable SIMD kernel for foreign-object oracle verification.
-import data/bytes
-import data/machine
-import data/wide
-import text/quoted-printable
--- | Non-inlinable wrapper around Text.QuotedPrintable.classify-sixteen-mask.
-#[noinline]
-probe-classify: U128 -> U8 -> I64 -> U32
-probe-classify v m k = if lt-i64 k 0 then probe-classify v m (wrapping-add-i64 k 1) else classify-sixteen-mask v m
--- | Keep pure-Cinch classify-sixteen-mask reachable in emitted LLVM IR with dynamic inputs.
-main: Int
-main =
-  let b = bytes-new 16 in
-  int-from-i64 (u32-to-i64 (probe-classify (bytes-load-u128-at b 0) (bytes-get-u8-at b 0) 0))
-"#,
+        common::cinch_corpus::source("lib_quoted_printable", "build_qp_fixture_objects"),
     )
     .unwrap();
     let raw_ir = probe.join("probe.ll");

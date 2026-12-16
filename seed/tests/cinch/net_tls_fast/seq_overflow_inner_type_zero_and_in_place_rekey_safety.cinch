@@ -1,0 +1,75 @@
+
+import crypto/tls
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/result
+import engine/types
+import net/tls/fast
+import prim/atomic
+
+main: [IO, MVar] Int
+main =
+  let key1 = bytes-from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16] in
+  let iv1 = bytes-from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0] in
+  let key2 = bytes-from-u8s [16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1] in
+  let iv2 = bytes-from-u8s [0xc0,0xb0,0xa0,0x90,0x80,0x70,0x60,0x50,0x40,0x30,0x20,0x10] in
+  -- 1. Crypto.Tls refuses seq == 2^64 - 1 (TlsSeqOverflow) and inner-type == 0
+  let pt = bytes-from-u8s [0x41, 0x42, 0x43, 0x44] in
+  case tls-record-seal TlsAes128GcmSha256 key1 iv1 tls-max-record-seq 23 pt of
+    Ok _ -> 1
+    Err TlsSeqOverflow ->
+      case tls-record-seal TlsAes128GcmSha256 key1 iv1 0 0 pt of
+        Ok _ -> 2
+        Err _ -> do
+          -- 2. Net.Tls.Fast refuses inner-type == 0 and seq == 2^64 - 1
+          dma <- engine-dma-alloc 4096 4096
+          case eq-u64 dma 0 of
+            True -> 3
+            False -> do
+              let rec = wrapping-u64-to-i64 dma
+              conn <- tls-fast-conn-from-keys TlsAes128GcmSha256 key1 iv1 key1 iv1
+              case not (tls-fast-conn-is-valid conn) of
+                True -> do
+                  _ <- engine-dma-free dma 4096
+                  4
+                False -> do
+                  _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x44434241
+                  bad-type <- tls-fast-conn-seal-in-place conn rec 4 0
+                  case ne-u32 bad-type 0 of
+                    True -> do
+                      _ <- tls-fast-conn-destroy conn
+                      _ <- engine-dma-free dma 4096
+                      5
+                    False -> do
+                      let tx = tls-fast-conn-tx-key conn
+                      let rx = tls-fast-conn-rx-key conn
+                      _ <- tls-aead-key-set-seq tx tls-fast-max-seq
+                      _ <- tls-aead-key-set-seq rx tls-fast-max-seq
+                      bad-seq-seal <- tls-fast-conn-seal-in-place conn rec 4 23
+                      bad-seq-open <- tls-fast-conn-open-in-place conn rec 26
+                      case ne-u32 bad-seq-seal 0 || tls-fast-record-ok bad-seq-open of
+                        True -> do
+                          _ <- tls-fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          6
+                        False -> do
+                          -- 3. In-place KeyUpdate rotates keys and resets seq to 0 cleanly
+                          u1 <- tls-fast-conn-update-tx-key conn key2 iv2
+                          u2 <- tls-fast-conn-update-rx-key conn key2 iv2
+                          s-tx <- tls-aead-key-seq tx
+                          s-rx <- tls-aead-key-seq rx
+                          _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x55667788
+                          wlen <- tls-fast-conn-seal-in-place conn rec 4 23
+                          opened <- tls-fast-conn-open-in-place conn rec wlen
+                          got <- raw-load-u32 (tls-fast-record-addr opened)
+                          _ <- tls-fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          if not u1 || not u2 then 7
+                            else if ne-u64 s-tx 0 || ne-u64 s-rx 0 then 8
+                            else if ne-u32 wlen 26 then 9
+                            else if not (tls-fast-record-ok opened) then 10
+                            else if ne-u32 got 0x55667788 then 11
+                            else 0
+    Err _ -> 12

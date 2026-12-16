@@ -134,20 +134,7 @@ fn golden_files_regenerate_byte_for_byte() {
 
 #[test]
 fn checked_and_owned_are_target_independent() {
-    let src = r#"
-import data/list
-
-pick: forall a. (oe: Ord a) => a -> a -> a
-pick x y = if x < y then y else x
-
-drain: List Int -> Int
-drain xs = case xs of
-              Nil -> 0
-              Cons h t -> h + drain t
-
-main: Int
-main = drain (Cons (pick 1 2) Nil)
-"#;
+    let src = common::cinch_corpus::source("core_output", "checked_and_owned_are_target_independent");
     let triples = [
         "aarch64-apple-darwin",
         "x86_64-apple-darwin",
@@ -512,7 +499,7 @@ fn verify_rejects_an_unresolved_global() {
 
 #[test]
 fn verify_rejects_a_bad_header_and_a_bad_span() {
-    let errors = coretext::verify("core 2\nmodule Main\n").expect_err("wrong version");
+    let errors = coretext::verify(common::cinch_corpus::source("core_output", "verify_rejects_a_bad_header_and_a_bad_span")).expect_err("wrong version");
     assert_eq!(errors[0].path, "header");
     let text = BASE.replace(
         "  @stage(checked)",
@@ -576,9 +563,7 @@ fn dump_core_lowered_matches_the_manifest_digest() {
     let dir = std::env::temp_dir().join(format!("cinch_core_dump_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let src = r#"main: Int
-main = 41 + 1
-"#;
+    let src = common::cinch_corpus::source("core_output", "dump_core_lowered_matches_the_manifest_digest");
     let entry = dir.join("Main.cinch");
     std::fs::write(&entry, src).expect("write source");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -681,7 +666,10 @@ fn core_emit_writes_the_golden_file() {
 fn checked_sources_helper_is_reachable() {
     // `check_sources_ifaces` is the single-module entry the corpus harness
     // does not use; keep it exercised so the two entry points cannot drift.
-    let (_, ifaces) = check_sources_ifaces("main: Int\nmain = 0\n", "one.cinch")
-        .expect("check");
+    let (_, ifaces) = check_sources_ifaces(
+        common::cinch_corpus::source("core_output", "checked_sources_helper_is_reachable"),
+        "one.cinch",
+    )
+    .expect("check");
     assert!(ifaces.iter().any(|iface| iface.module == "Main"));
 }

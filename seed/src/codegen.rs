@@ -19331,8 +19331,8 @@ mod tests {
         std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
             use crate::interface::parse_json;
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
-            let source = "module Library\n  data Payload\n    | Payload: Int -> Payload\n  data Packet\n    | Packet: Bool -> Payload -> Int -> Packet\n  capture: Packet -> Unit -> Packet\n  capture x u = x\n  raw: I64 -> I64\n  raw x = x\n  tagged: Int -> Int\n  tagged x = x\n  signature Identity a\n    pick: a -> a\n  named instance IdentityPacket: Identity Packet\n    pick x = x\n";
-            let source = format!("{source}  make-vec: Int -> Vec 1 Int\n  make-vec x = Cons x Nil\n  data Indexed (n: Nat) a\n    | Indexed: a -> Indexed n a\n  make-indexed: Int -> Indexed 1 Int\n  make-indexed x = Indexed x\n");
+            let source = crate::cinch_corpus::source("src_codegen", "object_links_with_one_consumer_layout_table");
+            let source = crate::cinch_corpus::fill(&crate::cinch_corpus::source("src_codegen", "object_links_with_one_consumer_layout_table_2"), &[("_n_source", &(source).to_string())]);
             let checked = crate::driver::check_sources(&source, "<object-library>").unwrap();
             let (mut p, _) = crate::specialize::optimize(&checked, &profile).unwrap();
             // This fixture has no library dependencies: retain the actual
@@ -19461,7 +19461,7 @@ int main(void) {{
             let dir = std::env::temp_dir().join(format!("cinch_object_driver_{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
-            std::fs::write(&input, "module Library\n  export library-string\n  library-string: Unit -> String\n  library-string u = \"boundaries\"\n").unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_driver_records_checked_interface_closure")).unwrap();
             let out = dir.join("base.o");
             crate::driver::driver(crate::driver::Mode::EmitObject, &input, Some(&out)).unwrap();
             let (contracts, manifest) = crate::package_interfaces::read_verified_contracts(&out.with_extension("cpk")).unwrap();
@@ -19528,7 +19528,7 @@ int main(void) {
             let dir = std::env::temp_dir().join(format!("cinch_object_roots_{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
-            std::fs::write(&input, "module Library\n  export choose, Poly, keep, PolyInt, PolyBool\n  choose: forall a. a -> Unit -> a\n  choose x u = x\n  signature Poly a\n    keep: forall b. a -> b -> Unit -> b\n  named instance PolyInt: Poly Int\n    keep anchor value unit = value\n  named instance PolyBool: Poly Bool\n    keep anchor value unit = value\n").unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_explicit_roots_and_method_families_link")).unwrap();
             let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
             let opts = crate::driver::DriverOptions { object_roots: roots.clone(), ..Default::default() };
@@ -19623,7 +19623,7 @@ int main(void) {{
             let dir = std::env::temp_dir().join(format!("cinch_method_root_family_{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
-            std::fs::write(&input, "module Library\n  export Poly, keep, PolyInt\n  signature Poly a\n    keep: forall b. a -> b -> Unit -> b\n  named instance PolyInt: Poly Int\n    keep anchor value unit = value\n").unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "method_root_publishes_its_family_without_a_rooted_dictionary")).unwrap();
             let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile::native();
             let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
@@ -23414,20 +23414,7 @@ mod counted_primitive_occurrence_tests {
             let directory = tempfile::tempdir().unwrap();
             let input = directory.path().join("Main.cinch");
             let output = directory.path().join("Main.ll");
-            std::fs::write(&input, r#"module Main
-import data/core (Result, Err, Ok)
-
-work: forall r. Unit -> [Async r, IO r, Cancel r] Result Int (Nat, Bool)
-work u = withScope $ \scope -> do
-  first <- spawn scope (\() -> Ok 7)
-  second <- spawn scope (\() -> Ok True)
-  joinAllOrCancel scope first second
-
-main: [Async r, IO r, Cancel r] Int
-main = case work () of
-  Ok pair -> 0
-  Err problem -> 1
-"#).unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "actual_checked_source_counted_builtin_emission_and_provenance_controls")).unwrap();
             let mut profile = crate::core::TargetProfile::native();
             profile.reclaim = true;
             profile.runtime_dispatch = false;
@@ -23449,28 +23436,7 @@ main = case work () of
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("Main.cinch");
         let ll = dir.path().join("Main.ll");
-        std::fs::write(&src, r#"module Main
-  export main, bump-left
-
-  data Tree a
-    | Leaf: Tree a
-    | Node: Tree a -> Int -> Tree a -> Tree a
-
-  bump-left: Int -> Tree Int -> Tree Int
-  bump-left d t = case t of
-    Leaf -> Leaf
-    Node l k r -> Node (bump-left d l) (k + d) r
-
-  build-tree: Int -> Tree Int
-  build-tree n =
-    if n <= 0 then Leaf
-    else Node (build-tree (n - 1)) n (build-tree (n - 1))
-
-  main: Unit -> Int
-  main () = case bump-left 1 (build-tree 3) of
-    Leaf -> 0
-    Node _ k _ -> k
-"#).unwrap();
+        std::fs::write(&src, crate::cinch_corpus::source("src_codegen", "same_constructor_reuse_elides_header_and_already_set_stores")).unwrap();
         let mut profile = crate::core::TargetProfile::native();
         profile.reclaim = true;
         let status = crate::driver::driver_with_profile_opts(
@@ -23521,11 +23487,7 @@ main = case work () of
         let ll = dir.join("Main.ll");
         std::fs::write(
             &src,
-            "module Main\n\
-             \x20\x20add1: Int -> Int\n\
-             \x20\x20add1 x = x + 1\n\
-             \x20\x20main: Int\n\
-             \x20\x20main = add1 41\n",
+            crate::cinch_corpus::source("src_codegen", "streaming_spilled_units_do_not_falsely_get_noreturn"),
         )
         .unwrap();
         let status = driver_opts(Mode::EmitIr, &src, Some(&ll), &DriverOptions::default()).unwrap();
