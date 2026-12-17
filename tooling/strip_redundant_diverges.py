@@ -6,15 +6,14 @@ The seed warns when a `#[diverges]` definition is proved terminating
 deletes the markers, then checks again: a caller is only redundant once the
 definitions it calls are, so the removal runs to a fixed point.
 
-The judge is the compiler binary given with `--cinch`. Every compiler that
-checks the base library from source has to accept the result, and the
-bootstrap's stage 0 is the pinned seed, not the tree's. So in a feature lane
-the judge is the pinned seed (`build/bootstrap/stage0/cinch`, the default),
-and the markers only a newer checker can retire wait for the stage 0 pin to
-move; run this again with the new seed at that epoch.
+The judge is the compiler binary given with `--cinch`, by default the
+tree's seed. The bootstrap's stage 0 is the pinned seed, and it checks the
+base modules the compiler imports, so run `tooling/bootstrap.sh check`
+afterwards: a marker it asks back names itself in the first error. A base
+module that does not check on its own is left out with its importers.
 
-    tooling/strip_redundant_diverges.py                 # pinned seed judges
-    tooling/strip_redundant_diverges.py --cinch seed/target/release/cinch
+    tooling/strip_redundant_diverges.py                 # the tree's seed judges
+    tooling/strip_redundant_diverges.py --cinch build/bootstrap/stage0/cinch
     tooling/strip_redundant_diverges.py --dry-run       # list, change nothing
 """
 
@@ -40,6 +39,26 @@ def modules_with_markers(base: Path) -> list[str]:
         if any(line.strip() == MARKER for line in path.read_text().splitlines()):
             found.append(path.relative_to(base).with_suffix("").as_posix())
     return found
+
+
+IMPORT = re.compile(r"^import\s+([A-Za-z0-9_\-/]+)", re.MULTILINE)
+
+
+def importers_of(base: Path, failing: str) -> set[str]:
+    """`failing` and every base module that imports it, directly or not."""
+    imports = {}
+    for path in base.rglob("*.cinch"):
+        module = path.relative_to(base).with_suffix("").as_posix()
+        imports[module] = set(IMPORT.findall(path.read_text()))
+    reach = {failing}
+    grew = True
+    while grew:
+        grew = False
+        for module, wanted in imports.items():
+            if module not in reach and wanted & reach:
+                reach.add(module)
+                grew = True
+    return reach
 
 
 def marker_above(lines: list[str], name: str) -> list[int]:
@@ -97,7 +116,7 @@ def check(cinch: Path, modules: list[str]) -> tuple[int, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cinch", type=Path, default=ROOT / "build/bootstrap/stage0/cinch")
+    parser.add_argument("--cinch", type=Path, default=ROOT / "seed/target/release/cinch")
     parser.add_argument("--base", type=Path, default=ROOT / "seed/prelude")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-rounds", type=int, default=64)
@@ -124,11 +143,15 @@ def main() -> int:
                 print(f"round {round_number}: restored {where.group(1)}.{named.group(1)}")
                 continue
             # A module that does not check here (another platform, a missing
-            # package) is left out and the rest go on.
-            if not removed and where and where.group(1) in modules:
-                modules.remove(where.group(1))
-                print(f"round {round_number}: skipping {where.group(1)}: {first[:160]}")
-                continue
+            # package) is left out with everything that imports it, and the
+            # rest go on.
+            if where:
+                dropped = importers_of(args.base, where.group(1))
+                kept = [module for module in modules if module not in dropped]
+                if len(kept) < len(modules):
+                    print(f"round {round_number}: skipping {where.group(1)} and {len(modules) - len(kept) - 1} importers: {first[:160]}")
+                    modules = kept
+                    continue
             print(f"round {round_number}: the base library does not check: {first}", file=sys.stderr)
             return 1
         redundant = defaultdict(set)

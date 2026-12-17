@@ -19,7 +19,7 @@
 | `stdlib-bench.sh`, `stdlib-bench-compare.sh` | Native standard-library benchmark driver and paired interleaved comparison tool |
 | `base32-bench.sh`, `compare-base32-encoding.sh` | Base32 benchmark and comparison with byte-frozen source closures |
 | `generate-html-entities.sh`, `render-pem-consumer.sh`, `render-pem-kernels.sh` | Reproducible generated tables and corpus consumers |
-| `strip_redundant_diverges.py` | Removes base library `#[diverges]` markers a compiler proves unnecessary, to a fixed point; the pinned stage 0 seed judges by default, so run it with the new seed when the stage 0 pin moves |
+| `strip_redundant_diverges.py` | Removes base library `#[diverges]` markers the seed proves unnecessary, to a fixed point; run `tooling/bootstrap.sh check` afterwards, since the pinned stage 0 seed must still accept the modules the compiler imports |
 | `build_base_artifact.sh` | Builds and admits a current-source base library receipt for staged tests |
 | `generate_unicode_tables.sh`, `generate_unicode_names.sh` | Native Unicode model/source generation and freshness checks |
 | `audit-stdlib-surface.sh` | Audits `design/stdlib-surface.json` against a reference Go SDK |

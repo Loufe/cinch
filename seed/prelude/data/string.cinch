@@ -175,12 +175,9 @@ foreign import ccall "cinch.runtime.utf8Validate" utf8-validate-bytes: Bytes -> 
 -- | Validate UTF-8 from a byte boundary. Full-buffer validation (i == 0)
 -- dispatches to the runtime's SIMD validator; non-zero offsets use 8-byte
 -- SWAR for ASCII runs and scalar validation for non-ASCII sequences and tails.
--- `i` advances by the sequence width `utf8-at` reports, which is at
--- least one, so the walk is bounded by `bytes-len b - i`. The measure
--- cannot be proved as written: the `i + w` step needs `1 <= w`, a fact
--- about `utf8-at`'s result the measure prover does not see, so the
--- bootstrap admits the walk with the explicit marker.
-#[diverges]
+-- `i` advances by the sequence width `utf8-at` reports. The width is never
+-- zero, and the step says so where the checker can read it: a width of zero
+-- would move one byte, so the walk is bounded by `bytes-len b - i`.
 utf8-valid-from: Bytes -> Nat -> Bool
 utf8-valid-from b i =
   if i == 0 then utf8-validate-bytes b
@@ -189,7 +186,7 @@ utf8-valid-from b i =
   else case utf8-at b i of
     None -> False
     Some p -> case p of
-      (c, w) -> utf8-valid-from b (i + w)
+      (c, w) -> let next = if w == 0 then i + 1 else i + w in utf8-valid-from b next
 
 string-from-bytes: Bytes -> Option String
 string-from-bytes b =
@@ -604,14 +601,15 @@ char-code c = nat-from-i64 (u32-to-i64 (char-to-u32 c))
 
 -- Advance by the decoded byte width so each scalar is decoded once.
 --
--- The walk is bounded by `bytes-len b - i`, but the `i + width` step
--- needs `1 <= width`, a fact about `utf8-at`'s result the measure
--- prover does not see, so the bootstrap admits it with the marker.
-#[diverges]
+-- The width is never zero, and the step says so where the checker can
+-- read it: a width of zero would move one byte, so the walk is bounded by
+-- `bytes-len b - i`.
 unpack-from: Bytes -> Nat -> List Char -> List Char
-unpack-from b i acc = case utf8-at b i of
-  None -> reverse acc
-  Some (c, width) -> unpack-from b (i + width) (Cons c acc)
+unpack-from b i acc =
+  if i >= bytes-len b then reverse acc
+  else case utf8-at b i of
+    None -> reverse acc
+    Some (c, width) -> let next = if width == 0 then i + 1 else i + width in unpack-from b next (Cons c acc)
 
 -- Byte-wise comparison; UTF-8 preserves scalar value order under
 -- byte-wise lexicographic order, so this is also code point order.
