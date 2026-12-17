@@ -7,7 +7,9 @@ on:
       - "compiler/cinch/**"
       - "compiler/programs/Run.Pipeline.cinch"
       - "compiler/pins/**"
-      - "seed/runtime/**"
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
       - "packages/stdlib/**"
       - "packages/stdlib/text/args.cinch"
       - "packages/stdlib/text/lex.cinch"
@@ -34,7 +36,9 @@ on:
       - "compiler/cinch/**"
       - "compiler/programs/Run.Pipeline.cinch"
       - "compiler/pins/**"
-      - "seed/runtime/**"
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
       - "packages/stdlib/**"
       - "packages/stdlib/text/args.cinch"
       - "packages/stdlib/text/lex.cinch"
@@ -62,7 +66,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: compiler-distributions-${{ github.workflow }}-${{ github.ref }}
+  # Main builds each supply a distinct release. Never replace a pending one.
+  group: compiler-distributions-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -92,6 +97,31 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'x86_64-linux' && '0' || '1' }}
+      # Only the push event has the base SHA for the entire push. Signal
+      # eligibility to the publisher without granting this job write access.
+      - name: Detect Rust changes across the push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'x86_64-linux'
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            BEFORE=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA" -- '*.rs' Cargo.toml Cargo.lock '*/Cargo.toml' '*/Cargo.lock' > "$RUNNER_TEMP/rust-changes"
+          if [[ -s "$RUNNER_TEMP/rust-changes" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          fi
+        id: changes
+      - name: Mark this build for publication
+        if: steps.changes.outputs.rust == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-changes
+          path: ${{ runner.temp }}/rust-changes
+          overwrite: true
+          retention-days: 14
       - name: Check bootstrap driver diagnostics
         run: |
           cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml -j 2 \
@@ -127,7 +157,8 @@ jobs:
       - name: Check native tooling against the checked Stage 3 compiler
         shell: bash
         run: |
-          export CINCH_BOOTSTRAP_BUILD="$(readlink -f result-ladder)"
+          CINCH_BOOTSTRAP_BUILD="$(readlink -f result-ladder)"
+          export CINCH_BOOTSTRAP_BUILD
           export CINCH_ROOT="$PWD"
           for crate in cinch-bootstrap cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable cinch-unicode-tools cinch-base32-bench; do
             cargo test --offline --manifest-path "tools/$crate/Cargo.toml" -j 2

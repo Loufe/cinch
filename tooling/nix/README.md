@@ -60,9 +60,14 @@ configuration also pulls from and pushes to `cinch`; provide a personal
 cache-scoped token through `CACHIX_AUTH_TOKEN` to publish local builds.
 Never put a token in the repository.
 
-Ordinary builds produce 14-day Actions artifacts without creating releases.
-The separate `Publish compiler nightly` workflow runs at 02:23 UTC. It
-promotes the latest successful main `Compiler distributions` run that still
+Builds retain Actions artifacts for 14 days. Each successful push build on
+`main` that changes a Rust source file, `Cargo.toml`, or `Cargo.lock` also
+triggers an immediate GitHub prerelease. The Linux x86-64 job compares the
+entire push and uploads a `rust-changes` marker. The separate
+`Publish compiler nightly` workflow checks for that marker and promotes
+the exact completed run using its run ID.
+
+At 02:23 UTC the same workflow promotes the latest successful main `Compiler distributions` run that still
 has all three platform artifacts, without starting new compiler jobs or
 requesting macOS runners. It verifies binary checksums, Stage 3 receipts,
 the source revision, and platform names, retaining each compiler-source hash
