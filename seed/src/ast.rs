@@ -351,7 +351,21 @@ pub enum Specificity {
 }
 
 #[derive(crate::StackClone, Debug)]
+pub struct TypeSlot {
+    pub default: Option<Type>,
+}
+
+#[derive(crate::StackClone, Debug)]
+pub struct NamedApplication {
+    pub head: ConPath,
+    pub fields: Vec<(Name, Type)>,
+    /// None for a closed application, empty name for anonymous `..`.
+    pub rest: Option<Name>,
+}
+
+#[derive(crate::StackClone, Debug)]
 pub struct TypeBinder {
+    pub slot: Option<Box<TypeSlot>>,
     pub name: Name,
     /// Optional kind or domain annotation, as in `(a: Type)` or `{k: Type}`.
     pub ann: Option<Type>,
@@ -397,6 +411,8 @@ impl Oblig {
 
 #[derive(crate::StackClone, Debug)]
 pub enum Type {
+    /// Surface syntax resolved once nominal heads are in scope.
+    Named(Box<NamedApplication>, Span),
     /// A native macro's instantiated `Code` result expectation.
     Elaborated(Box<crate::types::Scheme>, Span),
     /// An already checked term operand used by the shared index converter.
@@ -462,7 +478,7 @@ pub enum Type {
 impl Type {
     pub fn span(&self) -> Span {
         match self {
-            Type::Elaborated(_, s)
+            Type::Named(_, s) | Type::Elaborated(_, s)
             | Type::IndexOperand(_, _, s)
             | Type::IndexAnnotated(_, _, s)
             | Type::Con(_, s)
@@ -1166,6 +1182,7 @@ impl Type {
     #[crate::grows_stack]
     pub fn visit_mut(&mut self, visit: &mut impl FnMut(&mut Type)) {
         match self {
+            Type::Named(app, _) => for (_, ty) in &mut app.fields { ty.visit_mut(visit); },
             Type::App(a, b, _) | Type::IndexAnnotated(a, b, _) | Type::DepFun(_, a, _, b, _) | Type::Sigma(_, a, b, _) | Type::Exists(_, a, b, _) => {
                 a.visit_mut(visit);
                 b.visit_mut(visit);
@@ -2666,6 +2683,11 @@ pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
         }
         Decl::Instance(i) => collect_inst_refs(i, out),
         Decl::Data(data) => {
+            for b in &data.params {
+                if let Some(default) = b.slot.as_ref().and_then(|s| s.default.as_ref()) {
+                    collect_type_refs(default, out);
+                }
+            }
             if let Some(k) = &data.kind {
                 collect_type_refs(k, out);
             }
@@ -2707,6 +2729,9 @@ pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
         }
         Decl::TypeAlias(a) => {
             for b in &a.params {
+                if let Some(default) = b.slot.as_ref().and_then(|s| s.default.as_ref()) {
+                    collect_type_refs(default, out);
+                }
                 if let Some(ann) = &b.ann {
                     collect_type_refs(ann, out);
                 }
@@ -2854,6 +2879,10 @@ pub fn collect_type_refs(t: &Type, out: &mut Vec<RefSite>) {
     }
     match t {
         Type::Con(p, span) => out.push(ref_of_path(RefKind::Type, &p.segments, *span)),
+        Type::Named(app, span) => {
+            out.push(ref_of_path(RefKind::Type, &app.head.segments, *span));
+            for (_, arg) in &app.fields { collect_type_refs(arg, out); }
+        }
         Type::Elaborated(_, _) | Type::IndexOperand(..) | Type::Var(_, _) | Type::Unit(_) | Type::Num(_, _) | Type::StrLit(_, _) => {}
         Type::App(a, b, _) | Type::IndexAnnotated(a, b, _) => {
             collect_type_refs(a, out);
@@ -3364,6 +3393,14 @@ fn hyg_effect_row(row: &EffectRow, cx: &mut HygCx, sc: &mut HygScope) -> Result<
 #[crate::grows_stack]
 fn hyg_type_scoped(t: &Type, cx: &mut HygCx, sc: &mut HygScope) -> Result<Type> {
     Ok(match t {
+        Type::Named(app, span) => {
+            let mut app = app.clone();
+            if let Type::Con(head, _) = hyg_type_scoped(&Type::Con(app.head.clone(), *span), cx, sc)? {
+                app.head = head;
+            }
+            for (_, arg) in &mut app.fields { *arg = hyg_type_scoped(arg, cx, sc)?; }
+            Type::Named(app, *span)
+        }
         Type::Elaborated(_, _) | Type::IndexOperand(..) => t.clone(),
         Type::IndexAnnotated(value, annotation, span) => Type::IndexAnnotated(
             Box::new(hyg_type_scoped(value, cx, sc)?), Box::new(hyg_type_scoped(annotation, cx, sc)?), *span),
@@ -5055,6 +5092,11 @@ pub fn subst_holes_type(ty: &Type, vals: &[Term]) -> Type {
                 Type::Constraint(new_cs, new_body, *sp)
             }
         }
+        Type::Named(app, span) => {
+            let mut app = app.clone();
+            for (_, arg) in &mut app.fields { *arg = subst_holes_type(arg, vals); }
+            Type::Named(app, *span)
+        }
         Type::App(a, b, s) => Type::App(
             Box::new(subst_holes_type(a, vals)),
             Box::new(subst_holes_type(b, vals)),
@@ -5076,6 +5118,7 @@ pub fn subst_holes_type(ty: &Type, vals: &[Term]) -> Type {
         Type::Forall(bs, body, s) => Type::Forall(
             bs.iter()
                 .map(|b| TypeBinder {
+                    slot: b.slot.clone(),
                     name: b.name.clone(),
                     ann: b.ann.as_ref().map(|a| subst_holes_type(a, vals)),
                     specificity: b.specificity,

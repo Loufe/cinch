@@ -1,6 +1,6 @@
 # Named type parameters and defaults
 
-**Design proposal.** The examples below show proposed Cinch syntax. The Rust seed and self-hosted compiler still use positional arguments for these types.
+See [named type parameters](../reference/04-types-and-kinds.md#named-type-parameters) for the language rules. The SQL examples show how a library could opt in. The existing SQL library keeps its positional declarations.
 
 A reader of [the SQL backend](../seed/prelude/effect/sql/backend.cinch) currently has to scan ten arguments to find the one type returned by `tx-conn`.
 

@@ -3199,7 +3199,7 @@ impl<'a> Parser<'a> {
         let span = outer_span.unwrap_or(dspan);
         let mult = self.parse_type_decl_mult(if opaque { "opaque data" } else { "data" })?;
         let name = self.parse_ctor_name("a data type name")?;
-        let params = self.parse_params()?;
+        let params = self.parse_nominal_params()?;
         let kind = if self.at(&Tok::Colon) {
             self.bump();
             let rk = self.parse_type()?;
@@ -3262,7 +3262,7 @@ impl<'a> Parser<'a> {
     fn parse_type_alias(&mut self) -> Result<TypeAliasDecl> {
         let span = self.expect(&Tok::TypeKw, "`type`")?.span;
         let name = self.parse_ctor_name("a type alias name")?;
-        let params = self.parse_params()?;
+        let params = self.parse_nominal_params()?;
         let kind = if self.at(&Tok::Colon) {
             self.bump();
             Some(self.parse_type()?)
@@ -3478,6 +3478,7 @@ impl<'a> Parser<'a> {
             self.expect_tight_colon("`:` in parameter list")?;
             let ann = self.parse_type()?;
             params.push(TypeBinder {
+                slot: None,
                 name,
                 ann: Some(ann),
                 specificity: Specificity::Specified,
@@ -3962,7 +3963,73 @@ impl<'a> Parser<'a> {
         true
     }
 
-    /// Parameters of `data`, `codata`, `type`, `signature`, and `instance`.
+    /// Only data types and transparent aliases opt in to named parameters.
+    #[crate::grows_stack]
+    fn parse_nominal_params(&mut self) -> Result<Vec<TypeBinder>> {
+        if !self.at(&Tok::At) { return self.parse_params(); }
+        self.bump();
+        self.expect(&Tok::LBrace, "named type parameter block")?;
+        let mut params: Vec<TypeBinder> = Vec::new();
+        loop {
+            let name = self.slot_name()?;
+            if params.iter().any(|b| b.name.text == name.text) {
+                return Err(Error::at(name.span, format!("duplicate type parameter {}", name.text)));
+            }
+            self.expect_tight_colon("kind of named type parameter")?;
+            let kind = self.parse_type()?;
+            let default = if self.at(&Tok::Equals) {
+                self.bump();
+                Some(self.parse_type()?)
+            } else { None };
+            params.push(TypeBinder {
+                name, ann: Some(kind), specificity: Specificity::Specified,
+                slot: Some(Box::new(TypeSlot { default })),
+            });
+            if !self.at(&Tok::Comma) { break; }
+            self.bump();
+            if self.at(&Tok::RBrace) { break; }
+        }
+        self.expect(&Tok::RBrace, "end of named type parameter block")?;
+        Ok(params)
+    }
+
+    fn slot_name(&mut self) -> Result<Name> {
+        match self.peek_tok().clone() {
+            Tok::VarId(label) if label != "_" => Ok(Name::new(label, self.bump().span)),
+            _ => Err(self.err("expected a type parameter name")),
+        }
+    }
+
+    #[crate::grows_stack]
+    fn parse_named_application(&mut self, head: ConPath, span: Span) -> Result<Type> {
+        self.bump();
+        let mut fields: Vec<(Name, Type)> = Vec::new();
+        let mut rest = None;
+        while !self.at(&Tok::RBrace) {
+            if self.at(&Tok::DotDot) {
+                let site = self.bump().span;
+                rest = Some(if matches!(self.peek_tok(), Tok::VarId(_)) {
+                    self.slot_name()?
+                } else { Name::new("", site) });
+                if self.at(&Tok::Comma) { self.bump(); }
+                break;
+            }
+            let name = self.slot_name()?;
+            if fields.iter().any(|(label, _)| label.text == name.text) {
+                return Err(Error::at(name.span, format!("duplicate type argument {}", name.text)));
+            }
+            let value = if self.at(&Tok::Equals) {
+                self.bump();
+                self.parse_type_without_on_stop()?
+            } else { Type::Var(name.clone(), name.span) };
+            fields.push((name, value));
+            if !self.at(&Tok::Comma) { break; }
+            self.bump();
+        }
+        self.expect(&Tok::RBrace, "end of named type arguments (remainder must be last)")?;
+        Ok(Type::Named(Box::new(NamedApplication { head, fields, rest }), span))
+    }
+
     #[crate::grows_stack]
     fn parse_params(&mut self) -> Result<Vec<TypeBinder>> {
         self.parse_params_impl(false)
@@ -3984,6 +4051,7 @@ impl<'a> Parser<'a> {
                     let name = Name::new(s.clone(), span);
                     self.bump();
                     binders.push(TypeBinder {
+                        slot: None,
                         name,
                         ann: None,
                         specificity: Specificity::Specified,
@@ -3994,6 +4062,7 @@ impl<'a> Parser<'a> {
                     let name = Name::new(s.clone(), span);
                     self.bump();
                     binders.push(TypeBinder {
+                        slot: None,
                         name,
                         ann: None,
                         specificity: Specificity::Specified,
@@ -7169,6 +7238,25 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn parse_type_atom(&mut self) -> Result<Type> {
         let mut atom = self.parse_type_atom_base()?;
+        if matches!(atom, Type::Con(..)) && self.at(&Tok::LBrace)
+            && !self.peek().virtual_
+            && (matches!(self.peek_tok_at(1), Some(Tok::DotDot | Tok::RBrace))
+                || (matches!(self.peek_tok_at(1), Some(Tok::VarId(_)))
+                    && matches!(self.peek_tok_at(2), Some(Tok::Equals | Tok::Comma | Tok::RBrace))))
+        {
+            if let Type::Con(head, span) = atom {
+                if matches!(head.parts().as_slice(), ["Thunk"] | ["Lazy"]) {
+                    let site = self.bump().span;
+                    let tail = if self.at(&Tok::RBrace) { None } else { Some(self.slot_name()?) };
+                    self.expect(&Tok::RBrace, "closing effect row")?;
+                    let row = EffectRow { labels: vec![], label_tys: vec![], tail, span: site };
+                    let arg = Type::Comp(row, Box::new(Type::Unit(site)), site);
+                    atom = Type::App(Box::new(Type::Con(head, span)), Box::new(arg), span);
+                } else {
+                    atom = self.parse_named_application(head, span)?;
+                }
+            }
+        }
         while self.at(&Tok::ProjDot) {
             if let Some(field) = self.peek_tok_at(1).and_then(token_as_field_name) {
                 let fspan = self.toks[self.pos + 1].span;
@@ -7508,6 +7596,7 @@ impl<'a> Parser<'a> {
             Tok::VarId(s) if s != "_" => {
                 self.bump();
                 Ok(TypeBinder {
+                    slot: None,
                     name: Name::new(s, span),
                     ann: None,
                     specificity: Specificity::Specified,
@@ -7516,6 +7605,7 @@ impl<'a> Parser<'a> {
             Tok::LParen => {
                 let (name, ann) = self.parse_typed_binder()?;
                 Ok(TypeBinder {
+                    slot: None,
                     name,
                     ann: Some(ann),
                     specificity: Specificity::Specified,
@@ -7553,6 +7643,7 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(&Tok::RBrace, "`}` closing the inferred binder")?;
                 Ok(TypeBinder {
+                    slot: None,
                     name,
                     ann,
                     specificity: Specificity::Inferred,
@@ -7914,6 +8005,9 @@ fn resolve_module_decl(d: &mut Decl, fix: &FixityTable) -> Result<()> {
         }
         Decl::Data(data) => {
             for b in &mut data.params {
+                if let Some(default) = b.slot.as_mut().and_then(|s| s.default.as_mut()) {
+                    resolve_type(default, fix)?;
+                }
                 if let Some(ann) = &mut b.ann {
                     resolve_type(ann, fix)?;
                 }
@@ -7944,6 +8038,9 @@ fn resolve_module_decl(d: &mut Decl, fix: &FixityTable) -> Result<()> {
         }
         Decl::TypeAlias(alias) => {
             for b in &mut alias.params {
+                if let Some(default) = b.slot.as_mut().and_then(|s| s.default.as_mut()) {
+                    resolve_type(default, fix)?;
+                }
                 if let Some(ann) = &mut b.ann {
                     resolve_type(ann, fix)?;
                 }
@@ -8677,6 +8774,9 @@ fn resolve_type_chain(
 #[crate::grows_stack]
 fn resolve_type(t: &mut Type, fix: &FixityTable) -> Result<()> {
     match t {
+        Type::Named(app, _) => {
+            for (_, value) in &mut app.fields { resolve_type(value, fix)?; }
+        }
         Type::Elaborated(_, _) | Type::IndexOperand(..) | Type::Con(_, _) | Type::Var(_, _) | Type::Unit(_) | Type::Num(_, _) | Type::StrLit(_, _) => {}
         Type::Lam(_, b, _) => resolve_type(b, fix)?,
         Type::App(f, a, _) | Type::IndexAnnotated(f, a, _) => {

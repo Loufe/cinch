@@ -5293,6 +5293,7 @@ impl Checker {
     fn collect_region_label_args(&self, ty: &ast::Type, out: &mut std::collections::BTreeSet<String>) {
         use ast::Type as T;
         match ty {
+            T::Named(app, _) => for (_, ty) in &app.fields { self.collect_region_label_args(ty, out); },
             T::Comp(row, inner, _) => {
                 for (idx, (path, args)) in row.labels.iter().enumerate() {
                     if let Some(Some(label_ty)) = row.label_tys.get(idx) {
@@ -6299,6 +6300,12 @@ impl Checker {
     #[crate::grows_stack]
     fn collect_ast_type_con_paths(ty: &ast::Type, out: &mut Vec<ast::ConPath>) {
         match ty {
+            ast::Type::Named(app, _) => {
+                out.push(app.head.clone());
+                for (_, arg) in &app.fields {
+                    Self::collect_ast_type_con_paths(arg, out);
+                }
+            }
             ast::Type::Con(p, _) => out.push(p.clone()),
             ast::Type::App(f, a, _) => {
                 Self::collect_ast_type_con_paths(f, out);
@@ -7119,6 +7126,14 @@ fn rewrite_rec_captures(
     }
 }
 
+fn has_slot_header(d: &ast::Decl) -> bool {
+    match d {
+        ast::Decl::Data(data) => data.params.first().is_some_and(|p| p.slot.is_some()),
+        ast::Decl::TypeAlias(alias) => alias.params.first().is_some_and(|p| p.slot.is_some()),
+        _ => false,
+    }
+}
+
 struct CollectedModuleState<'a> {
     module: &'a ast::Module,
     flat: Vec<(Vec<ast::Attribute>, ast::Decl)>,
@@ -7147,6 +7162,10 @@ impl Checker {
         }
         self.collect_module_pass2_heads(&state)?;
         self.collect_module_pass2_param_kinds(&state)?;
+        if !self.slot_contracts.is_empty() || state.flat.iter().any(|(_, d)| has_slot_header(d)) {
+            self.check_slot_defaults(&state)?;
+            self.lower_slot_uses(&mut state)?;
+        }
         self.check_type_alias_cycles()?;
         self.expand_pending_type_aliases(true)?;
         self.collect_module_pass2(&mut state)?;
@@ -10175,6 +10194,7 @@ impl Checker {
                         },
                     );
                     let inherited: Vec<ast::TypeBinder> = eff.params.iter().map(|p| ast::TypeBinder {
+                        slot: None,
                         name: p.clone(),
                         ann: None,
                         specificity: ast::Specificity::Specified,
@@ -40441,6 +40461,13 @@ impl Checker {
                 ]));
             }
         }
+        let slots: std::collections::BTreeMap<_,_> = surface.iter().filter_map(|(_, d)| {
+            let key = (d.module.clone(), d.name.clone());
+            self.slot_contracts.get(&key).map(|row| (key, row.clone()))
+        }).collect();
+        if !slots.is_empty() {
+            iface.exports.extra.insert("type_slots".into(), JsonValue::Arr(slots.into_values().collect()));
+        }
         if !exported_type_aliases.is_empty() {
             iface
                 .exports
@@ -42431,6 +42458,15 @@ fn check_program_multi_full_prepared_core(
             c.collect_module_pass2_param_kinds(&states[idx])
                 .map_err(|e| in_named_module(&c.module_files, &mname, e))?;
         }
+        for iface in scx.imported.values() { c.import_slot_contracts(iface)?; }
+        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some())) {
+            for &idx in &post_surface_order {
+                let state = &mut states[idx];
+                c.check_slot_defaults(state)
+                    .and_then(|_| c.lower_slot_uses(state))
+                    .map_err(|e| in_named_module(&c.module_files, &state.module.name.text, e))?;
+            }
+        }
         c.check_type_alias_cycles()?;
         c.expand_pending_type_aliases(true)?;
         // Step 4: Convert type declaration bodies (ctors, fields, obs,
@@ -42716,7 +42752,7 @@ fn check_program_multi_full_prepared_core(
                     c.set_scope(&module);
                     let resolve = |kind: ast::RefKind, parts: &[&str]| native_reference(&c, kind, parts);
                     let (written_len, unsupported, headers, provenance) = crate::native_wire::encode_decls_to_writer(
-                        source,
+                        c.positional_source(source)?.as_ref(),
                         &module,
                         &resolve,
                         &mut spill_file,
@@ -43041,7 +43077,7 @@ fn check_program_multi_full_prepared_core(
             spilled_jobs.push((module, source.span, source_hash, off, len, unsupported, headers, provenance, bindings));
         } else {
             let resolve = |kind: ast::RefKind, parts: &[&str]| native_reference(&c, kind, parts);
-            let (table, provenance) = crate::native_wire::encode(source, module, source_hash, &bindings, &resolve)
+            let (table, provenance) = crate::native_wire::encode(c.positional_source(source)?.as_ref(), module, source_hash, &bindings, &resolve)
                 .map_err(|message| Error::at(source.span, format!("native interface table for {module}: {message}")))?;
             publish(&c, module, provenance_file(&c, scx, module), table, provenance, None)?;
         }

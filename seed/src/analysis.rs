@@ -2442,6 +2442,11 @@ fn render_type_head(t: &interface::TypeExport) -> String {
 pub fn render_ast_type(t: &ast::Type) -> String {
     use ast::Type;
     match t {
+        Type::Named(app, _) => {
+            let mut fields = app.fields.iter().map(|(k, t)| format!("{} = {}", k.text, render_ast_type(t))).collect::<Vec<_>>();
+            if let Some(rest) = &app.rest { fields.push(format!("..{}", rest.text)); }
+            format!("{} {{ {} }}", app.head.parts().join("/"), fields.join(", "))
+        }
         Type::Elaborated(scheme, _) => scheme.ty.to_string(),
         Type::IndexOperand(value, _, _) => value.to_string(),
         Type::IndexAnnotated(value, annotation, _) => format!("({}: {})", render_ast_type(value), render_ast_type(annotation)),

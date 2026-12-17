@@ -671,7 +671,7 @@ impl Encoder<'_> {
                     Some(node("DClass", [self.definition(&class.name.text), self.params(&class.params)?, J::Arr(members)]))
                 },
                 Decl::Instance(instance) if attributes_supported => {
-                    let params = instance.params.iter().map(|n| ast::TypeBinder { name: n.clone(), ann: None, specificity: ast::Specificity::Specified }).collect::<Vec<_>>();
+                    let params = instance.params.iter().map(|n| ast::TypeBinder { slot: None, name: n.clone(), ann: None, specificity: ast::Specificity::Specified }).collect::<Vec<_>>();
                     let target = if instance.ctx.is_empty() {
                         self.ty(&instance.target)?
                     } else {

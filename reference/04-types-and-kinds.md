@@ -236,6 +236,54 @@ main = case area (Rect 2 3) of
 
 Empty types omit constructors (`data Empty`), unit-like types use `data Marker = {}` or `data Marker | Marker`, and coinductive streams use `codata Stream a = { head: a, tail: Stream a }`. Attach `deriving (Eq, Show)` either on the header or after the body.
 
+## Named type parameters
+
+A `data` declaration or transparent `type` alias can name its parameters in
+one `@{…}` block. Each slot binds a type variable in the body. The second
+block in `Change` declares the fields stored at runtime.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Change @{ before: Type, after: Type = before } = {
+  old: before,
+  new: after,
+}
+type Update @{ item: Type = Int } = Change { before = item }
+
+latest: Change { after, .. } -> after
+latest change = change.new
+
+keep: Change { ..pair } -> Change { ..pair }
+keep change = change
+
+answer: Update {} -> Int
+answer change = latest (keep change)
+
+main: Int
+main = answer (Change { old = 0, new = 42 })
+```
+
+- A closed application fills omitted slots in declaration order. For example,
+  `Change { before = Int }` means `Change Int Int`. An explicit argument
+  overrides the default, so `Change { after = Bool, before = Int }` means
+  `Change Int Bool`. Each argument can be a complete type expression.
+- Only a slot of kind `Type` can have a default. The compiler checks it in
+  the defining module, where it may refer to earlier slots. A missing
+  required slot is an error. Use `T {}` to request every default.
+- In a function signature, `after` abbreviates `after = after`. A final
+  `..` quantifies every omitted slot, including slots with defaults.
+  Each occurrence introduces independent variables. Repeating `..pair`
+  within a signature shares them by label, even across different types
+  with different parameter orders. The remaining labels and kinds must
+  agree. Explicit `forall` still binds the variables you write. Positional
+  `@T` skips the inferred remainder variables.
+- An application with braces supplies all parameters at once. Positional
+  applications still follow declaration order, and a bare constructor
+  retains its original kind. Named arguments add no runtime fields.
+
+See the [SQL examples](../design/named-type-parameters-proposal.md) for
+signatures that preserve a backend's configuration across several types.
+
 ## Multiplicity-annotated data
 
 A nominal type may declare its base runtime multiplicity between `data` (or `opaque`) and the type name:

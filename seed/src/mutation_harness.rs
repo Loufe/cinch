@@ -309,7 +309,7 @@ fn signature(text: &str, scheme: Scheme, span: Span) -> Decl {
         ty = Type::Constraint(obligations, Box::new(ty), span);
     }
     if !scheme.region_params.is_empty() {
-        ty = Type::Forall(scheme.region_params.iter().map(|region| TypeBinder { name: name(region, span), ann: Some(type_con("Region", span)), specificity: Specificity::Specified }).collect(), Box::new(ty), span);
+        ty = Type::Forall(scheme.region_params.iter().map(|region| TypeBinder { slot: None, name: name(region, span), ann: Some(type_con("Region", span)), specificity: Specificity::Specified }).collect(), Box::new(ty), span);
     }
     Decl::ValueSig { name: name(text, span), modifier: None, ty, span }
 }

@@ -4189,6 +4189,7 @@ mod tests {
             name: Name::new("route", sp),
             params: vec![
                 TypeBinder {
+                    slot: None,
                     name: Name::new("method", sp),
                     ann: Some(AstType::Con(
                         crate::ast::ConPath {
@@ -4199,6 +4200,7 @@ mod tests {
                     specificity: crate::ast::Specificity::Specified,
                 },
                 TypeBinder {
+                    slot: None,
                     name: Name::new("path", sp),
                     ann: Some(AstType::Con(
                         crate::ast::ConPath {

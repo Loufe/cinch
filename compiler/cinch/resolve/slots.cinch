@@ -1,0 +1,366 @@
+-- Resolve named applications after lexical renaming, before kind and
+-- positivity checks. Only the declaration contract survives this pass.
+import cinch/ast
+import cinch/ast/codec (source-identity-type)
+import cinch/document
+import cinch/parse/type (parse-scheme)
+import cinch/nominal (interface-global)
+import text/parse (Parsed, Failed)
+import cinch/contracts (type-references)
+import cinch/report (Diagnostic)
+import text/lex/token (Span)
+import text/show (nat-to-string)
+import text/scan (string-join, string-split-on)
+import algebra/semigroup
+import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup)
+import data/list (map, filter, filter-map, foldl, any, elem, lookup, reverse, map-accum)
+
+export lower-slots
+
+data Scope = {
+  headers: HashMap String Decl,
+  visiting: List String,
+  signature: Bool,
+  next: Nat,
+  groups: List (String, (List TypeParam, String)),
+  hidden: List TypeParam,
+  errors: List Diagnostic,
+}
+
+problem: Scope -> Span -> String -> Scope
+problem st sp message = Scope { ..st, errors = Diagnostic "resolve" sp message : st.errors }
+
+label-of: TypeParam -> String
+label-of p = p.name
+
+kind-eq: Option TypeExpr -> Option TypeExpr -> Bool
+kind-eq a b = case (a, b) of
+  (Some x, Some y) -> json-eq (source-identity-type x) (source-identity-type y)
+  (None, None) -> True
+  _ -> False
+
+difference: List TypeParam -> List TypeParam -> List String
+difference a b = filter-map (\p -> case p of
+  TypeParam _ label kind _ ->
+    if any (\other -> case other of TypeParam _ key k _ -> key == label && kind-eq kind k) b
+    then None else Some label) a
+
+-- Allocate stable hidden names once per group. No source identifier can
+-- contain '$'. Forwarding is by label even for differently ordered heads.
+remainder: Scope -> Span -> String -> List TypeParam -> (Scope, String)
+remainder st sp key missing = case lookup key st.groups of
+  Some (old, prefix) ->
+    let diff = difference old missing <> difference missing old in
+    case diff of
+      [] -> (st, prefix)
+      _ -> (problem st sp ("incompatible type remainder .." <> key <> ": differing slots " <> string-join ", " diff), prefix)
+  None ->
+    let prefix = "slot$" <> nat-to-string st.next <> "$"
+        groups = if key == "" then st.groups else (key, (missing, prefix)) : st.groups
+        extra = map (\p -> case p of TypeParam _ name kind _ -> TypeParam sp (prefix <> name) kind True) missing
+    in (Scope { ..st, groups = groups, next = st.next + 1, hidden = st.hidden <> extra }, prefix)
+
+-- TNoKind represents a pun at a use and a required slot in a header.
+arguments: Scope -> List String -> TypeExpr -> List (String, TypeExpr) -> (Scope, List (String, TypeExpr))
+arguments st labels fields found = case fields of
+  TBound sp key ty rest ->
+    let next = if not (elem key labels) then problem st sp ("unknown type argument " <> key)
+          else case lookup key found of
+            Some _ -> problem st sp ("duplicate type argument " <> key)
+            None -> st
+        actual = case ty of TNoKind _ -> TName sp key; _ -> ty
+    in arguments next labels rest ((key, actual) : found)
+  _ -> (st, found)
+
+omitted: List (String, TypeExpr) -> TypeParam -> Bool
+omitted supplied p = case lookup p.name supplied of None -> True; Some _ -> False
+
+-- One traversal handles substitution in defaults as well as nested
+-- applications. Substituted caller syntax is never visited a second time.
+#[diverges]
+walk: List (String, TypeExpr) -> Scope -> TypeExpr -> (Scope, TypeExpr)
+walk env st ty = case ty of
+  TNegate sp x -> single env st (TNegate sp) x
+  TIndexLambda sp name body -> single env st (TIndexLambda sp name) body
+  TProj sp base label -> single env st (\x -> TProj sp x label) base
+  TName sp name -> (st, case lookup name env of Some value -> value; None -> ty)
+  TNamed sp head fields tail -> case walk env st fields of
+    (next, args) -> apply-slots next sp head args tail
+  TApp s h args -> pair env st (TApp s) h args
+  TArg s a b -> pair env st (TArg s) a b
+  TBound s name (TNoKind at) rest -> case lookup name env of
+    Some actual -> single env st (TBound s name actual) rest
+    None -> single env st (TBound s name (TNoKind at)) rest
+  TBound s name a b -> pair env st (TBound s name) a b
+  TFun s a b -> pair env st (TFun s) a b
+  TFunEff s a row b -> case walk env st a of
+    (next, arg) -> pair env next (TFunEff s arg) row b
+  TForall s binders body -> pair env st (TForall s) binders body
+  TQuantifier s n implicit a b -> pair env st (TQuantifier s n implicit) a b
+  TUsing s a b -> pair env st (TUsing s) a b
+  TRow s labels tail -> single env st (\items -> TRow s items tail) labels
+  TTuple s items -> single env st (TTuple s) items
+  TList s items -> single env st (TList s) items
+  TUsageArrow s m body -> single env st (TUsageArrow s m) body
+  TUnpackField s flag body -> single env st (TUnpackField s flag) body
+  TAttrField s attr body -> single env st (TAttrField s attr) body
+  TEvidenceField s n body -> single env st (TEvidenceField s n) body
+  TMultishotOp s body -> single env st (TMultishotOp s) body
+  TRefined s a b -> pair env st (TRefined s) a b
+  TInfix s op a b -> pair env st (TInfix s op) a b
+  TSigma s key a b -> pair env st (TSigma s key) a b
+  TExists s key a b -> pair env st (TExists s key) a b
+  TVia s base inst -> single env st (\v -> TVia s v inst) base
+  _ -> (st, ty)
+
+#[diverges]
+single: List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr) -> TypeExpr -> (Scope, TypeExpr)
+single env st build input = case walk env st input of
+  (next, value) -> (next, build value)
+
+#[diverges]
+pair: List (String, TypeExpr) -> Scope -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (Scope, TypeExpr)
+pair env st build a b = case walk env st a of
+  (next, first) -> single env next (build first) b
+
+#[diverges]
+fill: Scope -> Span -> TypeExpr -> List (String, TypeExpr) -> Option String -> List TypeExpr -> List String -> (Scope, TypeExpr)
+fill st site defaults values prefix acc missing = case defaults of
+  TBound sp label fallback rest ->
+    let (checked, value, absent) = case lookup label values of
+          Some v -> (st, v, missing)
+          None -> (case prefix of
+            Some text -> (st, TName site (text <> label), missing)
+            None -> case fallback of
+              TNoKind _ -> (st, fallback, label : missing)
+              _ -> case walk values st fallback of (s1, v) -> (s1, v, missing))
+    in fill checked site rest ((label, value) : values) prefix (value : acc) absent
+  _ ->
+    let final = case missing of
+          [] -> st
+          _ -> problem st site ("missing required type arguments: " <> string-join ", " (reverse missing) <>
+            (if st.signature then " (use .. to quantify the remaining slots)" else ""))
+    in (final, type-arg-spine site (reverse acc))
+
+#[diverges]
+apply-slots: Scope -> Span -> String -> TypeExpr -> Option String -> (Scope, TypeExpr)
+apply-slots st sp head fields tail = case hash-map-lookup head st.headers of
+  Some (DTypeSlots _ _ params defaults) | elem head st.visiting ->
+    (problem st sp "cyclic named type default", TName sp head)
+  Some (DTypeSlots _ _ params defaults) ->
+    let (given, values) = arguments st (map label-of params) fields []
+        (shared, prefix) = case tail of
+          None -> (given, None)
+          Some key -> if not st.signature then (problem given sp "type remainder requires a function signature", None)
+            else case remainder given sp key (filter (omitted values) params) of (s, name) -> (s, Some name)
+        (complete, args) = fill (Scope { ..shared, visiting = head : st.visiting }) sp defaults values prefix [] []
+    in (Scope { ..complete, visiting = st.visiting }, TApp sp (TName sp head) args)
+  _ -> case (fields, tail) of
+    (TBoundsEnd _, None) -> (st, row-application sp head None)
+    (TBound _ key (TNoKind _) (TBoundsEnd _), None) -> (st, row-application sp head (Some key))
+    _ -> (problem st sp (head <> " has no named type parameters"), TName sp head)
+
+row-application: Span -> String -> Option String -> TypeExpr
+row-application sp head tail =
+  TApp sp (TName sp head) (type-arg-spine sp [TRow sp (TArgsEnd sp) tail])
+
+#[diverges]
+signature-type: Scope -> TypeExpr -> (Scope, TypeExpr)
+signature-type st ty =
+  let fresh = Scope { ..st, signature = True, next = 0, hidden = [], groups = [] }
+      (done, expanded) = walk [] fresh ty
+      result = case (expanded, done.hidden) of
+        (_, []) -> expanded
+        (TForall s qs body, hidden) -> TForall s (forall-param-spine s (forall-params-of qs <> hidden)) body
+        (_, hidden) ->
+          let s = type-expr-span expanded
+          in TForall s (forall-param-spine s hidden) expanded
+  in (Scope { ..st, errors = done.errors }, result)
+
+#[diverges]
+field-type: Scope -> (String, TypeExpr) -> (Scope, (String, TypeExpr))
+field-type st field = case field of
+  (label, ty) -> case walk [] st ty of (next, value) -> (next, (label, value))
+
+#[diverges]
+family-eq: Scope -> TypeFamilyEq -> (Scope, TypeFamilyEq)
+family-eq st eq = case eq of
+  TypeFamilyEq sp name lhs rhs -> case walk [] st lhs of
+    (next, args) -> case walk [] next rhs of (done, value) -> (done, TypeFamilyEq sp name args value)
+
+-- Annotations, local signatures and visible arguments occur inside terms.
+-- Avoid rebuilding any function bodies in programs without slot contracts.
+#[diverges]
+clause: Scope -> (List Pat, Expr) -> (Scope, (List Pat, Expr))
+clause st input = case input of
+  (pats, expr) -> case term st expr of (done, value) -> (done, (pats, value))
+
+#[diverges]
+one: Scope -> (Expr -> Expr) -> Expr -> (Scope, Expr)
+one st build x = case term st x of (done, value) -> (done, build value)
+
+#[diverges]
+two: Scope -> (Expr -> Expr -> Expr) -> Expr -> Expr -> (Scope, Expr)
+two st build x y = case term st x of (next, first) -> one next (build first) y
+
+#[diverges]
+term: Scope -> Expr -> (Scope, Expr)
+term st expr = case expr of
+  ELocalSignature s name ty body -> case signature-type st ty of
+    (next, value) -> one next (ELocalSignature s name value) body
+  EAnn s body ty -> case walk [] st ty of
+    (next, value) -> one next (\x -> EAnn s x value) body
+  ETypeApp s body ty -> case walk [] st ty of
+    (next, value) -> one next (\x -> ETypeApp s x value) body
+  EUsing s ty body -> case walk [] st ty of (next, value) -> one next (EUsing s value) body
+  EHandler s ty body -> case walk [] st ty of (next, value) -> one next (EHandler s value) body
+  EWithRepr s ty name body -> case walk [] st ty of (next, value) -> one next (EWithRepr s value name) body
+  EForget s ty body -> case walk [] st ty of (next, value) -> one next (EForget s value) body
+  EIf s test yes no -> case term st test of (next, t) -> two next (EIf s t) yes no
+  ERecordInit s fields (Some value) rest -> case term st value of
+    (next, v) -> one next (ERecordInit s fields (Some v)) rest
+  ERecordInit s fields None rest -> one st (ERecordInit s fields None) rest
+  EProject s body key -> one st (\x -> EProject s x key) body
+  ECon s name x -> one st (ECon s name) x
+  EFamilyCon s name pats x -> one st (EFamilyCon s name pats) x
+  ERecord s name x -> one st (ERecord s name) x
+  EDo s x -> one st (EDo s) x
+  EHandle s x y -> two st (EHandle s) x y
+  EWith s x y -> two st (EWith s) x y
+  ERecordField s name x y -> two st (ERecordField s name) x y
+  ERecordSpread s x y -> two st (ERecordSpread s) x y
+  ETuple s x -> one st (ETuple s) x
+  EList s x -> one st (EList s) x
+  ERange s x -> one st (ERange s) x
+  EMap s x -> one st (EMap s) x
+  EApp s x y -> two st (EApp s) x y
+  EBin s name x y -> two st (EBin s name) x y
+  ENeg s x -> one st (ENeg s) x
+  ELam s name x -> one st (ELam s name) x
+  ELet s x y -> two st (ELet s) x y
+  ELetScope s x -> one st (ELetScope s) x
+  ELocalGroup s x y -> two st (ELocalGroup s) x y
+  ELetRec s x y -> two st (ELetRec s) x y
+  ELocalStrict s name x y -> two st (ELocalStrict s name) x y
+  ELocalMemo s name x y -> two st (ELocalMemo s name) x y
+  ECase s x y -> two st (ECase s) x y
+  EGuarded s x y -> two st (EGuarded s) x y
+  EForall s name x -> one st (EForall s name) x
+  EBind s name x -> one st (EBind s name) x
+  EDoLet s name x -> one st (EDoLet s name) x
+  EHandlerClause s name pats opt x y -> two st (EHandlerClause s name pats opt) x y
+  ESupplied s x y -> two st (ESupplied s) x y
+  EOptic s name x -> one st (EOptic s name) x
+  EArg s x y -> two st (EArg s) x y
+  EBinding s name x y -> two st (EBinding s name) x y
+  EAlt s name x y -> two st (EAlt s name) x y
+  EQuote s x -> one st (EQuote s) x
+  ESplice s x -> one st (ESplice s) x
+  ETemplateScope s name x -> one st (ETemplateScope s name) x
+  ESyntaxCaptureUnder s name pats x -> one st (ESyntaxCaptureUnder s name pats) x
+  EClosedMutationQuote s name pats x -> one st (EClosedMutationQuote s name pats) x
+  EArgumentScope s x -> one st (EArgumentScope s) x
+  _ -> (st, expr)
+
+#[diverges]
+lower: Scope -> Decl -> (Scope, Decl)
+lower st d = case d of
+  DFun s name clauses | not (hash-map-is-empty st.headers) -> case map-accum clause st clauses of
+    (next, bodies) -> (next, DFun s name bodies)
+  DEffect s name ps ops -> case map-accum field-type st ops of (next, values) -> (next, DEffect s name ps values)
+  DOpenData s name owner ps cs -> case map-accum field-type st cs of (next, values) -> (next, DOpenData s name owner ps values)
+  DExtend s name cs -> case map-accum field-type st cs of (next, values) -> (next, DExtend s name values)
+  DTypeInstance s name lhs rhs -> case walk [] st lhs of
+    (next, args) -> case walk [] next rhs of (done, value) -> (done, DTypeInstance s name args value)
+  DDataInstance s name lhs cs -> case walk [] st lhs of
+    (next, args) -> case map-accum field-type next cs of (done, values) -> (done, DDataInstance s name args values)
+  DProp s name ps ty -> case walk [] st ty of (next, value) -> (next, DProp s name ps value)
+  DStatic s name ty flag count -> case walk [] st ty of (next, value) -> (next, DStatic s name value flag count)
+  DSig sp name ty -> case signature-type st ty of (s, value) -> (s, DSig sp name value)
+  DMethod sp label name ty -> case signature-type st ty of (s, value) -> (s, DMethod sp label name value)
+  DRecord sp name ps fs -> case map-accum field-type st fs of (s, fields) -> (s, DRecord sp name ps fields)
+  DData sp name ps cs -> case map-accum field-type st cs of (s, ctors) -> (s, DData sp name ps ctors)
+  DCodata sp name ps fs -> case map-accum field-type st fs of (s, fields) -> (s, DCodata sp name ps fields)
+  DTypeFamily sp name ps k closed eqs -> case map-accum family-eq st eqs of
+    (s, rules) -> (s, DTypeFamily sp name ps k closed rules)
+  DTypeSlots sp name ps defaults -> case walk [] (check-header st (map label-of ps) [] defaults) defaults of
+    (s, checked) -> (s, DTypeSlots sp name ps checked)
+  DForeign sp dir abi sym name ty -> case signature-type st ty of (s, value) -> (s, DForeign sp dir abi sym name value)
+  DPrim sp name ty contract-opt bodies -> case signature-type st ty of (s, value) -> (s, DPrim sp name value contract-opt bodies)
+  DClass sp name ps members -> case map-accum lower st (decls-of members) of
+    (s, rows) -> (s, DClass sp name ps (decl-spine sp rows))
+  DInstance sp flag name ps target members -> case walk [] st target of
+    (next, head) -> case map-accum lower next (decls-of members) of
+      (s, rows) -> (s, DInstance sp flag name ps head (decl-spine sp rows))
+  DProof sp inner -> case lower st inner of (s, body) -> (s, DProof sp body)
+  DSpec sp inner -> case lower st inner of (s, body) -> (s, DSpec sp body)
+  DCorec sp inner -> case lower st inner of (s, body) -> (s, DCorec sp body)
+  _ -> (st, d)
+
+check-header: Scope -> List String -> List String -> TypeExpr -> Scope
+check-header st later prior values = case (later, values) of
+  (key : more, TBound sp label ty rest) ->
+    let refs = type-references ty
+        checked = if elem key prior then problem st sp ("duplicate type parameter " <> key)
+          else if any (\name -> elem name later) refs then problem st sp ("default for " <> key <> " may only refer to earlier slots")
+          else st
+    in check-header checked more (key : prior) rest
+  _ -> st
+
+field: String -> Json -> Json
+field key doc = case doc of
+  JObj name value rest -> if name == key then value else field key rest
+  _ -> JNull
+
+-- Only a qualified identity is global. Bare names are slot variables
+-- or kernel types. Never resolve a producer's names in the caller's scope.
+#[diverges]
+read-type: Span -> String -> Option TypeExpr
+read-type sp text = case parse-scheme "type slot" (string-to-bytes text) of
+  Parsed ty [] ->
+    let bindings = filter-map (\name -> case string-split-on "." name of
+          first : second : rest -> Some (name, TName sp (interface-global name))
+          _ -> None) (type-references ty)
+    in case walk bindings (Scope hash-map-empty [] False 0 [] [] []) ty of (_, result) -> Some result
+  _ -> None
+
+#[diverges]
+read-slots: Span -> Json -> Option (List TypeParam, TypeExpr)
+read-slots sp rows = case rows of
+  JArrEnd -> Some ([], TBoundsEnd sp)
+  JArr row rest -> case (field "name" row, field "kind" row) of
+    (JStr name, JStr kind) ->
+      let fallback = case field "default" row of
+            JNull -> Some (TNoKind sp)
+            JStr text -> read-type sp text
+            _ -> None
+      in case (read-type sp kind, fallback, read-slots sp rest) of
+        (Some k, Some value, Some (ps, values)) ->
+          Some (TypeParam sp name (Some k) False : ps, TBound sp name value values)
+        _ -> None
+    _ -> None
+  _ -> None
+
+#[diverges]
+import-headers: Span -> HashMap String Decl -> Json -> HashMap String Decl
+import-headers sp table rows = case rows of
+  JArr row rest -> case (field "identity" row, read-slots sp (field "slots" row)) of
+    (JStr identity, Some (ps, values)) ->
+      let name = interface-global identity
+      in import-headers sp (hash-map-insert name (DTypeSlots sp name ps values) table) rest
+    _ -> import-headers sp table rest
+  _ -> table
+
+index-header: HashMap String Decl -> Decl -> HashMap String Decl
+index-header table d = case d of
+  DTypeSlots _ name _ _ -> hash-map-insert name d table
+  DInterface sp _ _ doc -> import-headers sp table (field "type_slots" (field "exports" doc))
+  _ -> table
+
+#[diverges]
+lower-slots: List Decl -> (List Decl, List Diagnostic)
+lower-slots decls =
+  let headers = foldl index-header hash-map-empty decls
+      start = Scope headers [] False 0 [] [] []
+      (done, expanded) = map-accum lower start decls
+  in (expanded, reverse done.errors)
