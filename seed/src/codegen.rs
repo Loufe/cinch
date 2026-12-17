@@ -1062,7 +1062,7 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_entry_slot_aborts(ptr, i64)",
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
-        "declare i64 @cinch_ev_trace_site(i64, i64, i64)",
+        "declare i64 @cinch_ev_trace_index(ptr, i32)",
         "declare i64 @cinch_ev_take_trace()",
         "declare i64 @cinch_ev_restore_trace(i64)",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
@@ -11706,7 +11706,8 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                Abort | Capture | TraceSite => {
+                TraceSite => unreachable!("site literals are lowered in the containing unit"),
+                Abort | Capture => {
                     let r = rt_call(
                         b,
                         ev_op.extern_name(),
@@ -14071,6 +14072,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         b,
         reg,
         unit: f.id.0.to_string(),
+        call_sites: Vec::new(),
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -14219,7 +14221,16 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
     e.b.line(&format!("br label %{loop_label}"));
     e.b.start(&loop_label);
     e.loop_label = loop_label;
-    e.emit_tail(&f.body)
+    e.emit_tail(&f.body)?;
+    if !e.call_sites.is_empty() {
+        // A widened tail worker has a different link symbol. Its private
+        // constants use the original function identity at both ends.
+        e.b.global(format!(
+            "@{} = private unnamed_addr constant [{} x {{ ptr, i32, i32 }}] [{}]",
+            quote(&format!("{}.callsites", e.unit)), e.call_sites.len(), e.call_sites.join(", "),
+        ));
+    }
+    Ok(())
 }
 
 /// The locals of `f` whose class is `Wide`: its wide parameters and every
@@ -14287,7 +14298,8 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
         if let Core::Prim(op) = node {
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
-            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }) {
+            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -14468,6 +14480,7 @@ struct CoreEmitter<'a, 'b> {
     reg: &'a Registry,
     /// The unit's name, for unique private constant names.
     unit: String,
+    call_sites: Vec<String>,
     /// The unit's declared arity (parameters are `LocalId(0..arity)`).
     arity: usize,
     /// The unit's parameter count (its arity, or the group width of a
@@ -15874,12 +15887,77 @@ impl CoreEmitter<'_, '_> {
             Core::Prim(
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
-                | PrimOp::ViewProxyCarrier { .. },
+                | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
             _ => None,
         }
+    }
+
+    fn string_address(&mut self, ctor: &crate::core::GlobalId, bytes: &[u8]) -> Result<String> {
+        // The runtime `String` constant (a string literal's
+        // value): ONE shared read-only data-section object, the
+        // representation constructor's block wrapping a static
+        // buffer, referenced directly (no construction, no
+        // allocation). `String` is immutable and its backing is
+        // never handed out mutably, so the shared object is
+        // semantics-transparent. The object is
+        // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
+        // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
+        // its tag in its header's layout id), words 3-4 the
+        // `Bytes` box (`Bytes { len; data }`, the runtime's
+        // `repr(C)` pair), the data bytes inline. Words 0 and 2
+        // are the two blocks' immortal headers, so both are
+        // addressed one word past their header like any block
+        // (an escaped `StrBuf` descriptor adds its word first).
+        // The buffer's header kind is `KIND_BYTES_STATIC`: a
+        // mutation attempt takes the defined read-only fault
+        // instead of writing to constant data.
+        let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
+            crate::Error::plain(format!("unknown constructor {ctor}"))
+        })?;
+        if fields != 1 {
+            return err(format!(
+                "the string constant's constructor {ctor} takes {fields} fields, expected 1"
+            ));
+        }
+        let desc = self.reg.ctor_desc(&ctor.0)?;
+        let field = desc_field(desc);
+        let unit = self.unit.clone();
+        let name = self.b.dec_name(&unit);
+        let qname = quote(&name);
+        let mut parts: Vec<(String, String)> = Vec::new();
+        if desc_escaped(desc) {
+            parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
+        }
+        let at = parts.len();
+        let data_ty = format!("[{} x i8]", bytes.len());
+        let ty = {
+            let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
+            t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
+            format!("{{ {} }}", t.join(", "))
+        };
+        let gep = |i: usize, tail: &str| {
+            format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
+        };
+        let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
+        let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
+        let data = if bytes.is_empty() {
+            "[0 x i8] zeroinitializer".to_string()
+        } else {
+            format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
+        };
+        parts.push((String::new(), format!("i64 {str_hdr}")));
+        parts.push((String::new(), format!("ptr {}", gep(3, ""))));
+        parts.push((String::new(), format!("i64 {buf_hdr}")));
+        parts.push((String::new(), format!("i64 {}", bytes.len())));
+        parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
+        parts.push((String::new(), data));
+        let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
+        self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+        Ok(gep(1, ""))
     }
 
     /// Emit `e`; the result is the name of an `i64`-valued operand (an SSA
@@ -15985,68 +16063,9 @@ impl CoreEmitter<'_, '_> {
                 Ok(r)
             }
             Core::ConstString { ctor, bytes } => {
-                // The runtime `String` constant (a string literal's
-                // value): ONE shared read-only data-section object, the
-                // representation constructor's block wrapping a static
-                // buffer, referenced directly (no construction, no
-                // allocation). `String` is immutable and its backing is
-                // never handed out mutably, so the shared object is
-                // semantics-transparent. The object is
-                // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
-                // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
-                // its tag in its header's layout id), words 3-4 the
-                // `Bytes` box (`Bytes { len; data }`, the runtime's
-                // `repr(C)` pair), the data bytes inline. Words 0 and 2
-                // are the two blocks' immortal headers, so both are
-                // addressed one word past their header like any block
-                // (an escaped `StrBuf` descriptor adds its word first).
-                // The buffer's header kind is `KIND_BYTES_STATIC`: a
-                // mutation attempt takes the defined read-only fault
-                // instead of writing to constant data.
-                let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
-                    crate::Error::plain(format!("unknown constructor {ctor}"))
-                })?;
-                if fields != 1 {
-                    return err(format!(
-                        "the string constant's constructor {ctor} takes {fields} fields, expected 1"
-                    ));
-                }
-                let desc = self.reg.ctor_desc(&ctor.0)?;
-                let field = desc_field(desc);
-                let unit = self.unit.clone();
-                let name = self.b.dec_name(&unit);
-                let qname = quote(&name);
-                let mut parts: Vec<(String, String)> = Vec::new();
-                if desc_escaped(desc) {
-                    parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
-                }
-                let at = parts.len();
-                let data_ty = format!("[{} x i8]", bytes.len());
-                let ty = {
-                    let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
-                    t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
-                    format!("{{ {} }}", t.join(", "))
-                };
-                let gep = |i: usize, tail: &str| {
-                    format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
-                };
-                let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
-                let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
-                let data = if bytes.is_empty() {
-                    "[0 x i8] zeroinitializer".to_string()
-                } else {
-                    format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
-                };
-                parts.push((String::new(), format!("i64 {str_hdr}")));
-                parts.push((String::new(), format!("ptr {}", gep(3, ""))));
-                parts.push((String::new(), format!("i64 {buf_hdr}")));
-                parts.push((String::new(), format!("i64 {}", bytes.len())));
-                parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
-                parts.push((String::new(), data));
-                let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
-                self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+                let address = self.string_address(ctor, bytes)?;
                 let r = self.b.reg();
-                self.b.line(&format!("{r} = ptrtoint ptr {} to i64", gep(1, "")));
+                self.b.line(&format!("{r} = ptrtoint ptr {address} to i64"));
                 Ok(r)
             }
             Core::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
@@ -17194,6 +17213,19 @@ impl CoreEmitter<'_, '_> {
     fn emit_app(&mut self, f: &Core, args: &[Core]) -> Result<String> {
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
+        }
+        if let Core::Prim(PrimOp::Ev { op: op @ crate::core::EvOp::TraceSite, .. }) = f {
+            let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
+                return err("trace site requires a constant name and source position");
+            };
+            let id = u32::try_from(self.call_sites.len())
+                .map_err(|_| crate::Error::plain("too many trace sites in one unit"))?;
+            let address = self.string_address(ctor, bytes)?;
+            self.call_sites.push(format!(
+                "{{ ptr, i32, i32 }} {{ ptr {address}, i32 {line}, i32 {column} }}"
+            ));
+            let table = quote(&format!("{}.callsites", self.unit));
+            return Ok(rt_call(self.b, op.extern_name(), &[format!("ptr @{table}"), format!("i32 {id}")]));
         }
         if let Core::Prim(PrimOp::Value(op)) = f {
             return self.emit_val_op(*op, args);

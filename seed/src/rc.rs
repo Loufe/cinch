@@ -2786,7 +2786,8 @@ impl Verifier<'_, '_, '_> {
             _ => {}
         }
         let immortal = match arg {
-            Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_) | Core::Ctor(..) => true,
+            Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_) | Core::ConstString { .. }
+            | Core::Ctor(..) => true,
             Core::Global(g, _) => arity_of(&g.0).is_some_and(|a| a > 0),
             Core::Prim(op) => op.arity() > 0,
             Core::ConstBig { digits, .. } => digits.parse::<i64>()
@@ -3239,8 +3240,10 @@ fn max_local_in(e: &Core) -> usize {
 fn trivial_argument(e: &Core, cx: &Callees<'_>) -> bool {
     matches!(
         e,
+        // String literals are immortal static blocks. Keep their addresses
+        // available to constant initializers, including the trace site table.
         Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_)
-            | Core::Prim(_) | Core::Ctor(..)
+            | Core::ConstString { .. } | Core::Prim(_) | Core::Ctor(..)
     ) || matches!(e, Core::Global(g, _) if cx.arity.get(g.0.as_str()).is_some_and(|n| *n > 0))
         || small_literal(e)
 }

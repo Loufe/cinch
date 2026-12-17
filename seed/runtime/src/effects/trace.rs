@@ -37,13 +37,29 @@ pub(super) fn start_abort() {
     });
 }
 
-/// The name is a static String word, never a borrowed user value.
+/// Per-unit LLVM `{ ptr, i32, i32 }`. Use a native pointer for the relocation
+/// (also on wasm32), not an integer cast embedded in global data.
+#[repr(C)]
+pub struct CallSiteMeta {
+    name: *const u8,
+    line: u32,
+    column: u32,
+}
+
+/// # Safety
+/// `table` names the emitting unit's immutable site array. `site` is a
+/// zero-based index into that array and the name is an immortal String.
 #[unsafe(no_mangle)]
-pub extern "C" fn cinch_ev_trace_site(name: i64, line: i64, column: i64) -> i64 {
+pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: u32) -> i64 {
     if EFFECTS.get().yielding == YIELD_ABORT {
         TRACE.with_borrow_mut(|state| {
             if !std::mem::take(&mut state.skip_dispatch) {
-                state.frames.push(Frame { name, line, column });
+                let meta = unsafe { &*table.add(site as usize) };
+                state.frames.push(Frame {
+                    name: meta.name as usize as i64,
+                    line: i64::from(meta.line),
+                    column: i64::from(meta.column),
+                });
             }
         });
     }

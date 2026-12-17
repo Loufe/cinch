@@ -16,12 +16,12 @@ import cinch/type (Scheme, mono, reduce-types, scheme-body, scheme-params, schem
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
-import data/string (string-compare, string-to-bytes, string-from-u64)
+import data/string (string-compare, string-to-bytes, string-from-u64, string-join)
 import cinch/nominal (global-data-string-string)
 import text/lex (span-line, span-col)
 import data/machine (le-u64, lt-u64, wrapping-sub-u64)
 import data/bytes (bytes-len, bytes-get)
-import data/list (any, all, filter-map)
+import data/list (any, all, filter-map, reverse)
 import prim/machine (ge-i64, lt-i64)
 import text/lex/token (Span)
 import data/array
@@ -37,7 +37,7 @@ import cinch/runtime-ir/foreign (evidence-uses, evidences-use, given-in, pattern
 
 export ExprHooks (..), allocate, allocate-typed, allocate-typed-fields, borrowed-operand, bundled-let, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, decimal, demand-worker, emit-load-at, emit-memcmp-eq, emit-store-at, eval-borrow-args, foreign-pointer-check, foreign-result-word, fresh-scoped, fuse-scoped-arity, fuse-scoped-call, given-uses, inline-int-mul, inline-nat-mul, match-fields-for, match-parameters-for, match-pattern-with-tag, materialize-value-ptr, read-slot, request-demand, runtime-source-demand, runtime-source-inline, runtime-source-worker, scalar-worker-shift, self-context-uses, self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with, store-typed-slots, string-literal, symbol-literal
 
-export trace-site
+export trace-site, finish-call-sites
 data ExprHooks = ExprHooks {
   hook-expr: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String),
   hook-exprs: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List String),
@@ -49,17 +49,17 @@ data ExprHooks = ExprHooks {
 }
 fresh-scoped: Writer -> String -> (Writer, String)
 fresh-scoped w prefix = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode) inlining) blk ->
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ->
     let worker = ge-i64 (string-compare prefix ".") 0 && lt-i64 (string-compare prefix "/") 0 in
     if scope == "" then fresh-serial w (if worker then prefix else cat ["@", prefix])
-    else (Writer (next + 1) globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode) inlining) blk,
+    else (Writer (next + 1) globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk,
       if worker then cat [scope, prefix, nat-to-string next] else cat ["@\"", scope, ".", prefix, nat-to-string next, "\""])
 request-demand: Demand -> Writer -> Writer
 request-demand demand w = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode) inlining) blk ->
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ->
     let key = demand-key demand in case hash-map-lookup key keys of
       Some found -> w
-      None -> let queue = WorkerQueue (arraylist-push pending (runtime-source-demand demand w)) (hash-map-insert key () keys) dictionaries scope serial unit-mode in
+      None -> let queue = WorkerQueue (arraylist-push pending (runtime-source-demand demand w)) (hash-map-insert key () keys) dictionaries scope serial unit-mode sites in
         Writer next globals code errors layouts (RuntimeContext datas bounds rigids queue inlining) blk
 demand-worker: String -> List Nat -> Writer -> Writer
 demand-worker name classes w = request-demand (Demand name classes) w
@@ -135,15 +135,35 @@ source-line origins current first = case origins of
 -- The name is an immutable String in the unit's constant data. Emit the
 -- reference only in the cold pad, never before the yielding test.
 trace-site: Span -> Writer -> Writer
-trace-site sp w =
-  case w.context.queue of
-    WorkerQueue _ _ _ scope _ _ ->
-      case string-literal w sp (UCon global-data-string-string KType) scope of
-        (ready, frame) -> insn-parts ready ["  call i64 @cinch_ev_trace_site(i64 ", frame,
-          ", i64 ", string-from-u64 (source-line (w.context.info.bindings.source-origins) (span-line sp) 1),
-          ", i64 ", string-from-u64 (span-col sp), ")"]
+trace-site sp w = case w.context.queue of
+  WorkerQueue _ _ _ scope _ _ (index, previous, rows) ->
+    let (ready, frame) = if index == 0 then string-address w sp (UCon global-data-string-string KType) scope else (w, previous)
+        source = source-line (ready.context.info.bindings.source-origins) (span-line sp) 1
+        row = cat ["{ ptr, i32, i32 } { ptr ", frame, ", i32 ", string-from-u64 source, ", i32 ", string-from-u64 (span-col sp), " }"]
+        updated = with-call-sites (index + 1, frame, row : rows) ready
+    in insn-parts updated ["  call i64 @cinch_ev_trace_index(ptr @\"", scope, ".callsites\", i32 ", nat-to-string index, ")"]
+
+with-call-sites: (Nat, String, List String) -> Writer -> Writer
+with-call-sites sites w = case w of
+  Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) block ->
+    Writer next globals code errors layouts (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode sites) plan) block
+
+-- Both queue drivers finish a demand here, before any parallel merge.
+finish-call-sites: Writer -> Writer
+finish-call-sites w = case w.context.queue of
+  WorkerQueue _ _ _ scope _ _ (count, _, rows) ->
+    if count == 0 then w else
+      global-parts (with-call-sites (0, "", []) w) ["@\"", scope, ".callsites\" = private unnamed_addr constant [",
+        nat-to-string count, " x { ptr, i32, i32 }] [", string-join (reverse rows) ", ", "]"]
+
 string-literal: Writer -> Span -> UType -> String -> (Writer, String)
-string-literal w sp ty text = case base ty of
+string-literal w sp ty text =
+  let (recorded, address) = string-address w sp ty text
+      (done, result) = fresh recorded "%imm"
+  in (insn5 done "  " result " = ptrtoint ptr " address " to i64", result)
+
+string-address: Writer -> Span -> UType -> String -> (Writer, String)
+string-address w sp ty text = case base ty of
   UCon name KType -> case (writer-program w).object of
     Some provider -> (case object-string-layout name provider of
       Some descriptor ->
@@ -157,8 +177,7 @@ string-literal w sp ty text = case base ty of
           ", i64 ", nat-to-string (static-header 9 2), ", i64 ", size, ", ptr ", struct-field shape storage 5,
           ", ", contents, " }, align 8"] in
         let recorded = runtime-source-string-constant storage shape length text declared in
-        let (done, result) = fresh recorded "%imm" in
-        (insn5 done "  " result " = ptrtoint ptr " (struct-field shape storage 1) " to i64", result)
+        (recorded, struct-field shape storage 1)
       None -> unsupported w sp "String literal has no checked defining wrapper layout")
     None -> unsupported w sp "String literal needs its checked library object layout"
   other -> unsupported w sp "String literal needs its checked library object layout"

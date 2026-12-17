@@ -2233,7 +2233,7 @@ impl EvOp {
             EvOp::EntrySlotAborts => "cinch_ev_entry_slot_aborts",
             EvOp::EntrySlotMode => "cinch_ev_entry_slot_mode",
             EvOp::Abort => "cinch_ev_abort",
-            EvOp::TraceSite => "cinch_ev_trace_site",
+            EvOp::TraceSite => "cinch_ev_trace_index",
             EvOp::TakeTrace => "cinch_ev_take_trace",
             EvOp::RestoreTrace => "cinch_ev_restore_trace",
             EvOp::Capture => "cinch_ev_capture",

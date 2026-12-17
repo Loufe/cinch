@@ -174,6 +174,36 @@ main = run
 }
 
 #[test]
+fn distinct_sites_in_one_function_select_their_own_coordinates() {
+    let source = r#"
+import effect/throw (Throw, throw, try-result, Trace, MkTrace, TraceSegment, MkTraceSegment)
+import data/result (Result, Ok, Err)
+import data/core (List, Nil, Cons)
+
+choose: Int -> [Throw Int] Int
+choose x = case x of
+  0 -> throw x
+  _ -> throw x
+
+position: Int -> Int
+position x = try
+    choose x
+  catch
+    e: Int with tr -> case tr of
+      MkTrace sites -> case sites of
+        Cons (MkTraceSegment _ 8 8) _ -> 2
+        Cons (MkTraceSegment _ 9 8) _ -> 5
+        _ -> 0
+
+main: Int
+main = case position 0 of
+  2 -> position 1
+  _ -> 0
+"#;
+    assert_eq!(run_program("try-catch-distinct-sites", source), 5);
+}
+
+#[test]
 fn partial_catch_keeps_the_origin_and_callers_in_unwind_order() {
     let source = r#"
 import effect/throw (Throw, throw, try-result, Trace, MkTrace, TraceSegment, MkTraceSegment)

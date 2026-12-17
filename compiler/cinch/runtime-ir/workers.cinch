@@ -24,7 +24,7 @@ import cinch/runtime-ir/plan (RuntimeContext, WorkerQueue, Writer, allocate-loop
 import cinch/runtime-ir/llvm (count-op, is-published-monomorphic-dict, is-source-dict-name, wide-code)
 import cinch/runtime-ir/ownership (drop-locals, typed-arguments, typed-values)
 import cinch/runtime-ir/array (all-i64-types, allocate-typed-loop-args, borrowed-parameter-roots, call-fastcc, capture-roots, capture-types, captured-bindings, def-isa-mask, definition-result-llvm, ev-root-pairs, foreign-null-declarations, function-hints, function-is-multiversion, known-rec-locals, llvm-hint, load-typed-loop-args, memo-worker, parameter-roots, pattern-types, plain-demand, recursive-width, runtime-source-captures, runtime-source-enter, runtime-source-reset, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-borrow-loop-safe, trmc-worker-eligible, typed-call-fastcc, value-param-llvms, value-sret-info, worker-open-isa, worker-uses-arena)
-import cinch/runtime-ir/alloc (runtime-source-demand, runtime-source-worker)
+import cinch/runtime-ir/alloc (finish-call-sites, runtime-source-demand, runtime-source-worker)
 import cinch/runtime-ir/ev (arena-helper-worker, ev-catch-dispatch-worker, ev-dispatch-worker)
 import cinch/runtime-ir/prim (array-worker, builtin-borrow-worker, builtin-worker, foreign-worker, mvar-worker, primitive-intrinsic-worker)
 import cinch/runtime-ir/match (match-clause, worker-result)
@@ -272,7 +272,11 @@ recursive-worker definitions member group bounds rigids saved w = case member of
               line (line (line-label done failed) "  unreachable") "}")
 #[diverges]
 dispatch-demand: List CoreDefinition -> Demand -> Writer -> Writer
-dispatch-demand definitions demand claimed = case demand of
+dispatch-demand definitions demand claimed = finish-call-sites (emit-demand definitions demand claimed)
+
+#[diverges]
+emit-demand: List CoreDefinition -> Demand -> Writer -> Writer
+emit-demand definitions demand claimed = case demand of
   SourceDemand actual source -> dispatch-demand-with-source definitions actual (runtime-source-worker source (runtime-source-reset claimed))
   actual -> let reset = runtime-source-reset claimed in
     case runtime-source-demand actual reset of
@@ -322,13 +326,13 @@ dispatch-demand-with-source definitions demand claimed = case demand of
 #[diverges]
 workers: List CoreDefinition -> Writer -> Writer
 workers definitions w = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode) inlining) blk -> case arraylist-pop pending of
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode _) inlining) blk -> case arraylist-pop pending of
     -- Between units nothing is in scope, so a later name is the module's.
-    None -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue arraylist-empty keys dictionaries "" serial unit-mode) inlining) blk
+    None -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue arraylist-empty keys dictionaries "" serial unit-mode (0, "", [])) inlining) blk
     Some (rest, demand) ->
       let emitted-dictionary = dictionaries || (case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && not (is-published-monomorphic-dict datas name classes); other -> False) in
       -- A unit starts its own numbering and names what it lifts by its
       -- demand key, which is what makes the unit unique in the queue.
-      let claimed = Writer 0 globals code errors layouts (RuntimeContext datas [] [] (WorkerQueue rest keys emitted-dictionary (llvm-data-bytes (demand-key demand)) serial unit-mode) inlining) "entry" in
+      let claimed = Writer 0 globals code errors layouts (RuntimeContext datas [] [] (WorkerQueue rest keys emitted-dictionary (llvm-data-bytes (demand-key demand)) serial unit-mode (0, "", [])) inlining) "entry" in
       workers definitions (dispatch-demand definitions demand claimed)
 
