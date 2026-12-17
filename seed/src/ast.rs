@@ -1792,6 +1792,22 @@ pub struct ResolveDecl {
     pub span: Span,
 }
 
+impl ResolveDecl {
+    /// A named ladder is selected by a lexical dictionary, not by bringing
+    /// its module into scope. The marker has no operations or implicit provider.
+    pub(crate) fn selection(&self) -> Option<Constraint> {
+        if !self.named { return None; }
+        let name = self.name.as_ref()?;
+        let span = name.span;
+        Some(Constraint {
+            name: None,
+            class: ConPath { segments: vec![Name::new(format!("ResolveChoice#{}", name.text), span)] },
+            args: vec![Type::Con(ConPath { segments: vec![Name::new("Unit", span)] }, span)],
+            span,
+        })
+    }
+}
+
 #[derive(crate::StackClone, Debug)]
 pub struct CtorDecl {
     /// `#[...]` attributes on the constructor declaration (attribute

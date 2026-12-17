@@ -7079,7 +7079,12 @@ fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDec
             Some(n) => n.text.clone(),
             None => format!("{rank}"),
         };
-        let synthetic_name = format!("_resolve_{}_{}", ladder, clause_name);
+        let synthetic_name = if let Some(marker) = resolve.selection() {
+            ctx.insert(0, ast::Oblig::Class(marker));
+            format!("_selected_resolve_{}_{}", ladder, clause_name)
+        } else {
+            format!("_resolve_{}_{}", ladder, clause_name)
+        };
         let equality_name = match &clause.guard {
             ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
                 if let ast::Type::Var(name, _) = &terms[0] { Some(name.text.clone()) } else { None }
@@ -7087,7 +7092,7 @@ fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDec
             _ => None,
         };
         out.push(ast::InstDecl {
-            named: resolve.named,
+            named: false,
             name: Some(ast::Name::new(synthetic_name, clause.span)),
             params: resolve.params.clone(),
             forall_binders: resolve.forall_binders.iter().filter(|b| Some(&b.name.text) != equality_name.as_ref()).cloned().collect(),
@@ -40326,11 +40331,57 @@ impl Checker {
         true
     }
 
+    /// A fallback depends on the absence of each earlier guard. Returning
+    /// to the same signature via *any* instance context makes that absence
+    /// recursive. Positive recursion alone (e.g. Eq (List a)) is legal.
+    fn check_ladder_strata(&self) -> Result<()> {
+        let instances = || self.instance_list.iter().filter(|i| i.implicit && !i.base);
+        let mut last = HashMap::new();
+        for inst in instances() {
+            if let Some(ladder) = &inst.resolve_ladder {
+                let rank = last.entry((&inst.module, ladder)).or_insert(0);
+                *rank = (*rank).max(inst.resolve_rank);
+            }
+        }
+        if !last.values().any(|&rank| rank > 0) { return Ok(()); }
+
+        let mut edges = HashMap::<&str, Vec<&str>>::new();
+        let mut negative = Vec::new();
+        for inst in instances() {
+            let from = inst.target.class.as_str();
+            let has_fallback = inst.resolve_ladder.as_ref()
+                .is_some_and(|ladder| inst.resolve_rank < last[&(&inst.module, ladder)]);
+            for item in &inst.ctx {
+                if let InstCtx::Dict(_, guard) = item {
+                    let to = guard.class.as_str();
+                    edges.entry(from).or_default().push(to);
+                    if has_fallback { negative.push((from, to)); }
+                }
+            }
+        }
+        for (from, to) in negative {
+            let mut seen = HashSet::new();
+            let mut pending = vec![to];
+            while let Some(node) = pending.pop() {
+                if node == from {
+                    return Err(Error::plain(format!(
+                        "unstratified resolve instance: fallback from {from} through {to} forms a cycle"
+                    )));
+                }
+                if seen.insert(node) {
+                    if let Some(next) = edges.get(node) { pending.extend(next.iter().copied()); }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Instance coherence across the compiled set (design note, section 3,
     /// rule 4): two instances of one class with unifiable targets are
     /// ambiguous. The metadata-level check in `interface.rs` is the fast
     /// path; this is the authoritative check with real type machinery.
     fn check_instance_coherence(&mut self) -> Result<()> {
+        self.check_ladder_strata()?;
         #[derive(Default)]
         struct ArgumentPeers<'a> {
             other: Vec<usize>,

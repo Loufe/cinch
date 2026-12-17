@@ -1050,7 +1050,30 @@ impl<'a> Parser<'a> {
     fn finish_module_decls(&mut self, decls: Vec<Decl>) -> Result<(Vec<Import>, Vec<Decl>)> {
         let decls = Self::hoist_machine_props(decls);
         let decls = crate::ast::splice_sig_members(decls);
-        let decls = Self::expand_axiom_decls(decls);
+        let mut decls = Self::expand_axiom_decls(decls);
+        let original_len = decls.len();
+        for index in 0..original_len {
+            if let Decl::Resolve(ladder) = &decls[index] {
+                if let Some(marker) = ladder.selection() {
+                    let span = marker.span;
+                    let name = ladder.name.clone();
+                    decls.push(Decl::Signature(SigDecl {
+                        name: marker.class.segments[0].clone(),
+                        params: vec![TypeBinder {
+                            slot: None,
+                            name: Name::new("policy", span), ann: None, specificity: Specificity::Specified,
+                        }],
+                        type_members: vec![], member_decls: vec![], methods: vec![], defaults: vec![], laws: vec![], span,
+                    }));
+                    decls.push(Decl::Instance(InstDecl {
+                        named: true, name, params: vec![], forall_binders: vec![], ctx: vec![],
+                        target: Type::App(Box::new(Type::Con(marker.class, span)), Box::new(marker.args[0].clone()), span),
+                        methods: vec![], method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![],
+                        repr_specializes: vec![], resolve_ladder: None, resolve_rank: 0, span,
+                    }));
+                }
+            }
+        }
         let mut imports = Vec::new();
         for d in &decls {
             if let Decl::Import(i) = d {

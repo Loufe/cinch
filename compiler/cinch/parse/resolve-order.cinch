@@ -116,15 +116,22 @@ order-clauses fuel pending ordered = case pending of
       None -> Err (decl-span first, "resolve instance clause order has a cycle")
       Some (d, rest) -> order-clauses (fuel - 1) rest (d : ordered)
 
-clause-instance: String -> Bool -> String -> List TypeParam -> TypeExpr -> (Nat, Decl) -> Decl
-clause-instance home implicit ladder params target entry = case entry of
+clause-instance: String -> Bool -> String -> List TypeParam -> TypeExpr -> Nat -> (Nat, Decl) -> Decl
+clause-instance home implicit ladder params target count entry = case entry of
   (rank, DResolveClause s label _ guard members) ->
     let (binders, head) = case guard of
           TInfix _ "~" (TName _ var) rhs -> (filter (\(TypeParam _ n _ _) -> n /= var) params, substitute [(var, rhs)] target)
           other -> (params, TUsing s (TBound s "" other (TBoundsEnd s)) target)
         suffix = case label of Some n -> n; None -> ""
-        name = string-concat-all ["__resolve_", nat-to-string rank, "_", ladder, "_", suffix]
-    in DInstance s implicit (global-name home name) binders head members
+        prefix = if implicit then "__resolve_" else "__selected__resolve_"
+        polarity = if rank + 1 < count then "__fallback" else ""
+        name = string-concat-all [polarity, prefix, nat-to-string rank, "_", ladder, "_", suffix]
+        selected = if implicit then head else
+          let marker = TApp s (TName s (global-name home ("ResolveChoice#" <> ladder))) (type-arg-spine s [TName s "Unit"])
+          in case head of
+            TUsing _ bounds body -> TUsing s (TBound s "" marker bounds) body
+            other -> TUsing s (TBound s "" marker (TBoundsEnd s)) other
+    in DInstance s True (global-name home name) binders selected members
   (_, d) -> DUnmodeled (decl-span d) "expected a resolve clause"
 
 expand-body: String -> List Ladder -> List Decl -> Result (Span, String) (List Decl, List Ladder)
@@ -142,7 +149,7 @@ expand-body home known ds = case ds of
           None -> case order-clauses (list-length clauses) clauses [] of
             Err problem -> Err problem
             Ok ordered ->
-              let instances = map (clause-instance home implicit name params target) (indexed ordered)
+              let instances = map (clause-instance home implicit name params target (list-length ordered)) (indexed ordered)
                   vars = map (\(TypeParam _ n _ _) -> n) params
                   next = if implicit then Ladder target vars clauses : known else known
               in case expand-body home next rest of

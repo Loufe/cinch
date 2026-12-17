@@ -1176,6 +1176,14 @@ impl<'a, B> DictionaryResolver<'a, B> {
     }
 }
 
+// Coherent direct instances, then an explicitly supplied policy, then
+// the implicit policy. Use the same order for choice and prefix apartness.
+fn resolution_priority(inst: &InstanceInfo) -> (u8, usize) {
+    if inst.resolve_ladder.is_none() { (0, 0) }
+    else if inst.name.starts_with("_selected_resolve_") { (1, inst.resolve_rank) }
+    else { (2, inst.resolve_rank) }
+}
+
 impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
     fn literal_metas(&self) -> Vec<EitherMeta> {
         let mut result = Vec::new();
@@ -1256,7 +1264,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         res
     }
 
-    fn ladder_context_possible<B>(
+    fn ladder_context_possible(
         &self,
         scope: &[(B, ClassApp)],
         inst: &InstanceInfo,
@@ -1839,6 +1847,11 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     continue;
                 }
                 let inst = &self.checker.resolution_instances()[i];
+                // Only an explicit lexical supply can enable the named ladder.
+                if inst.resolve_ladder.is_some() && inst.name.starts_with("_selected_resolve_") {
+                    let Some(InstCtx::Dict(_, marker)) = inst.ctx.first() else { continue };
+                    if !scope.iter().any(|(_, given)| given == marker) { continue; }
+                }
                 // One-way match: the instance's parameters become fresh
                 // metavariables and the target is unified with the wanted
                 // class application in a trial scope, so a candidate that
@@ -1903,7 +1916,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     if *rigid_goal.get_or_insert_with(|| wanted_app.mentions_rigid_parameter())
                         && !self.uni.with_ref(|u| u.class_apart(&inst.target, &inst.params, &wanted_z))
                     {
-                        let priority = inst.resolve_ladder.as_ref().map_or(0, |_| inst.resolve_rank + 1);
+                        let priority = resolution_priority(inst);
                         blocked_prefix = Some(priority.min(blocked_prefix.unwrap_or(priority)));
                     }
                     continue;
@@ -2143,13 +2156,13 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         if any_regular {
             matches.retain(|m| self.checker.resolution_instances()[m.idx].resolve_ladder.is_none());
         } else {
-            matches.sort_by_key(|m| self.checker.resolution_instances()[m.idx].resolve_rank);
-            let rank = self.checker.resolution_instances()[matches[0].idx].resolve_rank;
-            if blocked_prefix.is_some_and(|priority| priority <= rank) {
+            matches.sort_by_key(|m| resolution_priority(&self.checker.resolution_instances()[m.idx]));
+            let winner = resolution_priority(&self.checker.resolution_instances()[matches[0].idx]);
+            if blocked_prefix.is_some_and(|priority| priority < winner) {
                 self.uni.rollback_to(outer);
-                return Err(Error::at(span, crate::diagnostic!(
+                return Err(InternalSolveErr::plain(Error::at(span, crate::diagnostic!(
                     "resolve instance prefix is not apart for {}; require the dictionary as a constraint", wanted_z
-                )));
+                ))));
             }
         }
         let pick = if ladder_mode {

@@ -6,6 +6,10 @@ use std::process::Command;
 
 fn run_program(tag: &str, source: &str) -> i32 {
     let dir = common::project(tag, &[("Main.cinch", source)]);
+    run_project(&dir)
+}
+
+fn run_project(dir: &std::path::Path) -> i32 {
     let exe = common::build(&dir, "Main.cinch", "prog").expect("build resolve-instance program");
     let out = Command::new(&exe)
         .env("CINCH_LEAK_CHECK", "1")
@@ -13,6 +17,89 @@ fn run_program(tag: &str, source: &str) -> i32 {
         .output()
         .expect("run resolve-instance program");
     out.status.code().expect("exit code")
+}
+
+#[test]
+fn resolve_rejects_negative_cycles_even_without_a_use_site() {
+    for (tag, guard, other) in [
+        ("self", "Codec", ""),
+        ("indirect", "Format", "resolve instance Format a\n  | codec: Codec a => format _ = 1"),
+        ("ordinary", "Format", "instance ViaCodec a: (Codec a) => Format a\n  format _ = 1"),
+    ] {
+        let source = format!(r#"
+signature Codec a
+  encode: a -> Int
+signature Format a
+  format: a -> Int
+
+resolve instance Codec a
+  | preferred: {guard} a => encode _ = 1
+  | fallback: a ~ Int => encode _ = 2
+
+{other}
+
+main: Int
+main = 0
+"#);
+        let dir = common::project(tag, &[("Main.cinch", &source)]);
+        let err = common::build(&dir, "Main.cinch", "prog").expect_err("negative dependency cycle");
+        assert!(err.contains("unstratified resolve instance"), "{tag}: {err}");
+    }
+}
+
+#[test]
+fn resolve_payload_codecs_across_modules() {
+    let policy = r#"
+export PayloadCodec, encoding, Protobuf, proto, MsgPack, pack, Json, json, DefaultPolicy
+
+signature Protobuf a
+  proto: a -> Int
+signature MsgPack a
+  pack: a -> Int
+signature Json a
+  json: a -> Int
+signature PayloadCodec policy a
+  encoding: a -> Int
+data DefaultPolicy
+  | Default: DefaultPolicy
+
+resolve instance PayloadCodec DefaultPolicy a
+  | unit: a ~ Unit => encoding _ = 1
+  | bytes: a ~ Bytes => encoding _ = 2
+  | protobuf: Protobuf a => encoding x = proto x
+  | msgpack: MsgPack a => encoding x = pack x
+  | json: Json a => encoding x = json x
+"#;
+    let app = r#"
+import codecs (PayloadCodec, encoding, Protobuf, proto, MsgPack, pack, Json, json, DefaultPolicy)
+import data/bytes (bytes-from-list)
+
+data Event
+  | Sent: Event
+data Message
+  | Received: Message
+data Log
+  | Logged: Log
+
+instance Protobuf_Event: Protobuf Event
+  proto _ = 3
+instance MsgPack_Event: MsgPack Event
+  pack _ = 9
+instance MsgPack_Message: MsgPack Message
+  pack _ = 4
+instance Json_Message: Json Message
+  json _ = 9
+instance Json_Log: Json Log
+  json _ = 5
+
+run: (PayloadCodec DefaultPolicy a) => a -> Int
+run x = encoding x
+
+main: Int
+main = run () + run (bytes-from-list [1]) * 2 + run Sent * 4 + run Received * 8 + run Logged * 16
+"#;
+    let dir = common::project("resolve-codecs", &[("codecs.cinch", policy), ("Main.cinch", app)]);
+    assert_eq!(run_project(&dir), 129);
 }
 
 #[test]
@@ -247,6 +334,7 @@ signature Codec a
 
 named resolve instance Alternate: Codec a
   | preferred: a ~ Int => tag _ = 7
+  | unit: a ~ Unit => tag _ = 3
 
 resolve instance Codec a
   | guarded: Mark a => tag x = mark x
@@ -259,6 +347,9 @@ main: Int
 main = tag (1: Int) * 10 + wired 1
 "#;
     assert_eq!(run_program("resolve-named-guard", source), 26);
+    let selected = source.replace("tag (1: Int) * 10 + wired 1",
+        "with (choice = Alternate) in tag (1: Int) * 10 + tag ()");
+    assert_eq!(run_program("resolve-selected-ladder", &selected), 73);
 }
 
 #[test]
