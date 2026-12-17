@@ -695,7 +695,9 @@ pe-get-or-make-clone tables eligible def pos shape st =
                           [CoreClause _ _ rhs] | pe-term-nodes rhs <= 48 && pe-term-simple-for-inline rhs ->
                             let offset = pe-max-nat (pe-term-max-id reduced) (pe-pats-max-id new-pats) + 1
                                 fused = consume-callback cb offset reduced
-                            in pe-dce-term tables (propagate-aliases hash-map-empty fused)
+                            in if pe-term-nodes fused > pe-max-spec-nodes || not (pe-term-simple-for-inline fused) then reduced
+                            else case pe-freshen-term (pe-max-nat offset (pe-term-max-id fused + 1)) [] fused of
+                              (fresh, _) -> pe-dce-term tables (propagate-aliases hash-map-empty fresh)
                           _ -> reduced
                         None -> reduced)
                     _ -> reduced
@@ -920,6 +922,11 @@ pe-find-splittable-if-arg tables env def args idx = case args of
 #[diverges]
 pe-spec-term: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-term tables eligible caller env st term = case term of
+  -- Specialize calls in place under the same prompt. Do not propagate
+  -- caller aliases across it or rewrite the handler's resumption clauses.
+  CHandle sp ty label residual body h ->
+    case pe-spec-term tables eligible caller hash-map-empty st body of
+      (next, inner) -> (next, CHandle sp ty label residual inner h)
   CLet sp ty id name sc rhs body ->
     case pe-spec-term tables eligible caller env st rhs of
       (st1, r1) ->

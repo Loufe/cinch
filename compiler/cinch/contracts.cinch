@@ -176,6 +176,11 @@ index-externals: List Decl -> List Decl -> Nat -> List (Nat, Decl) -> HashMap St
 index-externals original declarations position kept index = case declarations of
   [] -> PreparedExternals original (reverse kept) index (position / 4)
   declaration : rest -> case declaration of
+    -- An operation can be the sole reference to its declaring effect.
+    -- Keep candidate slot tables until materialization sees the full
+    -- reference index. Retain each table at its original position once.
+    DExternal _ _ "type" _ metadata | (case field "kind" metadata of JStr "effect" -> True; _ -> False) ->
+      index-externals original rest (position + 1) ((position, declaration) : kept) index
     DExternal sp name category syntax metadata ->
       let earlier = (case hash-map-lookup name index of Some prior -> prior; None -> []) in
       index-externals original rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
@@ -365,6 +370,22 @@ materialize-externals-from references seen ds = materialize-externals-from-mode 
 materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
 materialize-externals-from-mode native references seen ds = case materialize-external-origins native references seen 0 ds of
   (materialized, extension, errors) -> (materialized, errors)
+-- An inferred effect row need never mention the effect type in source.
+-- Its operation still needs the defining label and slot table. Private
+-- operations occupy slots but their empty public names create no edges.
+operation-used: HashMap String Bool -> String -> Json -> Bool
+operation-used refs owner fields = case fields of
+  JArr (JStr op) rest ->
+    (op /= "" && referenced (interface-global (owner <> "." <> op)) refs)
+      || operation-used refs owner rest
+  _ -> False
+
+effect-needed: HashMap String Bool -> String -> Json -> Bool
+effect-needed refs kind metadata =
+  if kind /= "type" then False else case (field "kind" metadata, field "identity" metadata) of
+    (JStr "effect", JStr identity) -> operation-used refs (nominal-owner identity) (field "fields" metadata)
+    _ -> False
+
 -- Prefix rows originate in NativeMutation's actual additions. A retained
 -- deferred header becomes an extension only at its actual activation below.
 materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (List String) -> Nat -> List Decl -> (List Decl, List Decl, List Diagnostic)
@@ -378,7 +399,7 @@ materialize-external-origins native references seen fresh ds = case ds of
       DExternal s name kind scheme metadata ->
         if kind == "native-contract" then native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
         else if seen-entry name kind seen then materialize-external-origins native references seen next rest
-        else if not (referenced name references) then
+        else if not (referenced name references || effect-needed references kind metadata) then
           if native then native-materialized-output (fresh /= 0) (defer-external d) [] (materialize-external-origins native references seen next rest)
           else materialize-external-origins native references seen next rest
         else if kind == "stage-primitive" && (name == global-stage-str-nat || name == global-stage-str-append || name == global-stage-nat-str || name == global-stage-str-len) then

@@ -4,6 +4,7 @@
 -- to identical recursive calls the closed worker can omit it entirely.
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
 import cinch/core/syntax (CProved, CRefine, CForget, CCast, CDischarge, CArgument, CPrimitive, CRequire, CLet, CIf, CPVar, CPConstructor, CGuard, CorePattern, core-type, CAlternative, CAlternativesEnd, CApply, CApplyEff, CCase, CEGiven, CENonempty, CInt, CLocal, CQualifiedUse, CUse, CoreEvidence, CoreTerm)
+import cinch/partial-eval/env (pe-term-simple-for-inline)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
 import cinch/partial-eval/domain (pe-discardable, pe-spine, pe-types-closed, pe-has-usage-arrow, pe-max-spec-nodes, pe-max-nat, pe-term-max-id, pe-term-nodes)
@@ -107,8 +108,13 @@ consume-leaf alts term = case term of
       None -> None
     _ -> None
 
--- Each callback arm must select a distinct consumer arm. This prevents
--- both code duplication and duplicate binder identities.
+-- A known constructor jumps straight to its arm. An operation keeps the
+-- full consumer as its continuation, even if the current handler aborts.
+-- Bound the copied continuation and restrict it to freshenable syntax.
+operation-exit: CoreTerm -> CoreTerm -> Bool
+operation-exit alts term = case pe-spine term [] of
+  (CUse _ _ _ "operation" _, _ : _) -> pe-term-nodes alts <= 48 && pe-term-simple-for-inline alts
+  _ -> False
 consume-result: CoreTerm -> CoreTerm -> Option CoreTerm
 consume-result alts term = case term of
   CLet sp _ id name sc rhs body -> case consume-result alts body of
@@ -116,6 +122,10 @@ consume-result alts term = case term of
     None -> None
   CIf sp _ condition yes no -> case (consume-leaf alts yes, consume-leaf alts no) of
     (Some (a, y), Some (b, n)) | a /= b -> Some (CIf sp (core-type y) condition y n)
+    (Some (_, y), None) | operation-exit alts no ->
+      Some (CIf sp (core-type y) condition y (CCase sp (core-type y) no alts))
+    (None, Some (_, n)) | operation-exit alts yes ->
+      Some (CIf sp (core-type n) condition (CCase sp (core-type n) yes alts) n)
     _ -> None
   _ -> None
 

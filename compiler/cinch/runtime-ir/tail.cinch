@@ -1,3 +1,4 @@
+import cinch/runtime-ir/effect-loop (effect-loop-safe)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/partial-eval/closed-loop (remove-tail-alias)
@@ -20,7 +21,7 @@ import cinch/borrow (any-borrowed)
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
-import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base, call, case-dispatch, cat, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker, flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch, program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse, resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol, tail-move-call, tail-worker-name, take-parameter-root, value-llvm, value-llvms, value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type, worker-definition, worker-linkage, worker-open, writer-program, ww-plan)
+import cinch/runtime-ir/plan (term-uses-ev, ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base, call, case-dispatch, cat, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker, flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch, program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse, resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol, tail-move-call, tail-worker-name, take-parameter-root, value-llvm, value-llvms, value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type, worker-definition, worker-linkage, worker-open, writer-program, ww-plan)
 import cinch/runtime-ir/llvm (all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
 import cinch/runtime-ir/ownership (term-fields, borrowed-local-word, call-spine, collect-string-arms, collect-tag-groups, constructor-call-context, drop-locals, emit-niche-encode, emit-niche-pack, erased-constructor-call, is-bare-value-local, is-string-type, reset-partition-fields, stamp-reuse-header, store-reuse-words, tag-group-switch-entries, term-types, typed-arguments, typed-call, typed-values, wide-refusal, writer-type-is-non-nullary-unique)
 import cinch/runtime-ir/array (TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc, capture-roots, capture-types, capture-values, captured-bindings, cpr-agg-type, cpr-emit-insert, cpr-plan, def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result, ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, function-hints, function-is-multiversion, llvm-hint, load-typed-loop-args, niche-owner-ctor, parameter-roots, parameter-value, pattern-types, runtime-source-captures, runtime-source-result, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner, value-field-types, value-param-llvms, value-signature, value-sret-info, value-types, worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms)
@@ -125,7 +126,9 @@ worker-named definitions classes override-name w d = case d of
                   Some mask -> thin-borrow-owned-wrapper d classes types mask scoped
                   None -> if trmc-ok then
                       trmc-loop-worker definitions d classes prefix roots types (list-length parameters) False scoped
-                    else if not uses-ev && offset == 0 && list-is-singleton (proof-stage-arities patterns offset) && self-tail-present name classes (list-length parameters) (d.clauses) then
+                    else if offset == 0 && list-is-singleton (proof-stage-arities patterns offset)
+                      && (if uses-ev then is-trmc-override && not non-word && effect-loop-safe name (list-length parameters) d.clauses
+                          else self-tail-present name classes (list-length parameters) d.clauses) then
                       if not non-word then self-loop-worker definitions classes d prefix roots types (list-length parameters) scoped
                       else if value-signature (scoped.context) d types then
                         (case start-value-loop d base-name classes types scoped of
@@ -224,8 +227,10 @@ self-loop-result definitions self classes param-llvms result locals roots w fail
         line (store-typed-loop-args param-llvms values 0 ready) "  br label %self.loop"
     None -> self-loop-return definitions result locals roots w failed term
 self-loop-return: List CoreDefinition -> String -> List Local -> List Local -> Writer -> String -> CoreTerm -> Writer
-self-loop-return definitions result locals roots w failed body = case (worker-result (expr-hooks ())) definitions locals roots w failed body of
-  (done, word) -> insn4 done "  ret " result " " word
+self-loop-return definitions result locals roots w failed body =
+  let active = if term-uses-ev body then EvFunction result (ev-root-pairs roots) : locals else locals in
+  case (worker-result (expr-hooks ())) definitions active roots w failed body of
+    (done, word) -> insn4 done "  ret " result " " word
 -- | Companion CPR unboxed product analysis and lowering ({ i64, i64 }, { i128, i128 }, etc.).
 csr-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
 csr-worker definitions name classes w = case worker-definition name w of
