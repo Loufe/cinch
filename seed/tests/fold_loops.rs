@@ -93,10 +93,10 @@ fn targets(line: &str) -> impl Iterator<Item = &str> {
 
 #[test]
 fn closed_callbacks_lower_to_direct_loops() {
-    check_loops(source(), "fold-steps", &[0, 1], false);
+    check_loops(source(), "fold-steps", &[0, 1], None);
 }
 
-fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: bool) {
+fn check_loops(source: &str, driver: &str, expected_writes: &[usize], worker_arity: Option<usize>) {
     let ir = emit_project_source_ir_profile(source, &TargetProfile::native()).unwrap();
     let plain = format!(".{driver}");
     let encoded = plain.replace('-', "$2d");
@@ -120,9 +120,9 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
         expected_writes.len(),
         "expected specialized {driver} loops: {roots:?}"
     );
-    if pipeline {
-        // The adapter closures and TakeSt pair should also disappear at
-        // the call site. Only the accumulator, limit and state remain.
+    if let Some(arity) = worker_arity {
+        // Pass just the accumulator and the individual state fields.
+        // Check the caller as well as the loop for residual dispatch.
         for root in &roots {
             let signature = definitions[root].lines().next().unwrap();
             let params = signature
@@ -132,7 +132,7 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
                 .split_once(')')
                 .unwrap()
                 .0;
-            assert_eq!(params.split(',').count(), 3, "{signature}");
+            assert_eq!(params.split(',').count(), arity, "{signature}");
         }
         for (_, body) in definitions
             .iter()
@@ -142,12 +142,18 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
                 assert!(
                     !name.contains("__apply")
                         && !name.contains("cinch.apply")
-                        && !name.contains("TakeSt"),
+                        && !name.contains("TakeSt")
+                        && !name.contains(".buffer")
+                        && !name.contains(".Filling"),
                     "residual pipeline setup call {name}"
                 );
             }
         }
     }
+    // Allocations can also occur on exit paths (e.g. the final partial
+    // batch). Check all of them separately from the cycle comparison.
+    let mut manual_allocations = Vec::new();
+    let mut worker_allocations = Vec::new();
     let mut manual = Vec::new();
     let mut seen = BTreeSet::new();
     let mut pending: Vec<_> = definitions
@@ -160,6 +166,7 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
         if seen.insert(name) {
             let body = definitions[name];
             manual.extend(loop_work(body));
+            manual_allocations.extend(calls(body).filter(|n| n.contains("cinch_alloc")));
             pending.extend(calls(body).filter(|n| n.contains(".manual")));
         }
     }
@@ -189,12 +196,23 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
                 if callee.contains("ioWrite") || callee.contains("cinch_io_write") {
                     writes += 1;
                 }
+                if callee.contains("cinch_alloc") {
+                    assert!(
+                        callee.starts_with("cinch_alloc_ctor_"),
+                        "unexpected {callee}"
+                    );
+                    worker_allocations.push(callee);
+                }
                 for forbidden in [
                     "__apply",
                     "cinch.apply",
                     "evIsYielding",
                     "cinch_ev_",
-                    "cinch_alloc",
+                    "cinch_alloc_closure",
+                    ".Position",
+                    ".Again",
+                    ".advance",
+                    ".counter",
                     ".next-item",
                     ".bump",
                     ".keep",
@@ -208,6 +226,9 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
                     ".take$2dstep",
                     ".next$2ditem",
                     ".visit",
+                    ".buffered",
+                    ".Flushed",
+                    ".Filling",
                     ".pure-step",
                     ".pure$2dstep",
                     ".Yield",
@@ -222,6 +243,12 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: 
         }
         effects.push(writes);
     }
+    manual_allocations.sort();
+    worker_allocations.sort();
+    assert_eq!(
+        worker_allocations, manual_allocations,
+        "different allocations"
+    );
     manual.sort();
     folded.sort();
     assert_eq!(folded, manual, "different work inside the loop");
@@ -243,7 +270,7 @@ fn effectful_pull_preserves_order_and_stops_without_reading_ahead() {
     assert_eq!(exit, 0);
     // Each read prints r. The fifth item halts before the consumer writes.
     assert_eq!(output, "rxryrxrxr".repeat(2));
-    check_loops(source, "fold-pull", &[2], false);
+    check_loops(source, "fold-pull", &[2], None);
 }
 
 #[test]
@@ -261,7 +288,7 @@ fn pipeline() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline");
     let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!(exit, 0, "{output}");
-    check_loops(source, "fold-pull", &[0], true);
+    check_loops(source, "fold-pull", &[0], Some(3));
 }
 
 #[test]
@@ -270,7 +297,7 @@ fn pipeline_io() {
     let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!(exit, 0, "{output}");
     assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
-    check_loops(source, "fold-pull", &[4], true);
+    check_loops(source, "fold-pull", &[4], Some(3));
 }
 
 #[test]
@@ -288,5 +315,78 @@ fn pipeline_mixed() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline_mixed");
     let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, "cccc"));
-    check_loops(source, "fold-steps", &[1], true);
+    check_loops(source, "fold-steps", &[1], Some(3));
+}
+
+#[test]
+fn buffered() {
+    let source = common::cinch_corpus::source("fold_loops", "buffered");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "rrrwrrrwrrwrrrwrrrwrrw"));
+    check_loops(source, "fold-pull", &[3], Some(5));
+}
+
+#[test]
+fn buffered_pure() {
+    let source = common::cinch_corpus::source("fold_loops", "buffered_pure");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_loops(source, "fold-steps", &[0], Some(5));
+}
+
+#[test]
+fn buffered_edges() {
+    let source = common::cinch_corpus::source("fold_loops", "buffered_edges");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0);
+    // Width zero, empty source, singletons, exact multiple with Skip,
+    // Halt on a full batch, Halt on EOF flush, upstream take with Skip.
+    assert_eq!(
+        output,
+        concat!("", "r", "rwrwr", "rrrwrrwr", "rrrh", "rrrh", "rrrw")
+    );
+}
+
+#[test]
+fn buffered_throw() {
+    let source = common::cinch_corpus::source("fold_loops", "buffered_throw");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn user_defined_binary_transition_with_three_state_fields() {
+    let source = common::cinch_corpus::source("fold_loops", "walk");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "xxxxxx"));
+    check_loops(source, "walk-events", &[1], Some(4));
+}
+
+#[test]
+fn callbacks_exchanged_on_the_back_edge_are_not_constants() {
+    let source = common::cinch_corpus::source("fold_loops", "changing");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn monomorphic_loop_needs_no_evidence_or_state_wrapper() {
+    let source = common::cinch_corpus::source("fold_loops", "plain");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_loops(source, "count-down", &[0], Some(2));
+}
+
+#[test]
+fn simulation_rules_preserve_the_observed_step() {
+    let source = common::cinch_corpus::source("fold_loops", "simulation");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn swapping_events_is_not_a_valid_simulation() {
+    let source = common::cinch_corpus::source("fold_loops", "wrong_order");
+    let error = common::source_frontend::check_sources(source, "Main.cinch").unwrap_err();
+    assert!(error.contains("grind"), "{error}");
 }

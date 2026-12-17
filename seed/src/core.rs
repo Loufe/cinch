@@ -4372,6 +4372,10 @@ pub struct FnMeta {
     /// effect-evidence lowering (rather than a user `#[inline(never)]` hint),
     /// so simplification may clear it once all evidence ops are eliminated.
     pub ev_noinline: bool,
+    /// Local evidence lowering outlined this unit as the continuation of
+    /// a possibly suspending call. Imported units stay conservative.
+    #[serde(skip)]
+    pub ev_continuation: bool,
     /// The checked performed row is closed and contains only effects
     /// that cannot suspend through the evidence-passing ABI. Unlike
     /// purity this includes ordinary IO. Unknown metadata stays conservative.
@@ -4400,6 +4404,7 @@ impl Default for FnMeta {
             pure: true,
             prim_body: false,
             ev_noinline: false,
+            ev_continuation: false,
             no_evidence_yield: false,
             contract: FnContract::default(),
             param_refinements: Vec::new(),

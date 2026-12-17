@@ -194,7 +194,7 @@ pub(super) fn rejoin_continuations(
         if let Core::Global(id, _) = head.as_ref() {
             if let Some(def) = candidates
                 .get(id.0.as_str())
-                .filter(|_| id.0.contains("$evk"))
+                .filter(|f| f.meta.ev_continuation)
             {
                 let size = nodes(&def.body);
                 if size > *budget || args.len() != def.params.len() {

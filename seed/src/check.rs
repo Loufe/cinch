@@ -3948,7 +3948,10 @@ fn outline_ev_cont(
         prim: None,
         ctor: None,
         hints,
-        meta: crate::core::FnMeta::default(),
+        meta: crate::core::FnMeta {
+            ev_continuation: true,
+            ..Default::default()
+        },
         repr: crate::core::UnitRepr {
             tparams: cx.tparams.len(),
             params: param_classes,
@@ -28252,6 +28255,7 @@ fn shifted_meta(meta: &crate::core::FnMeta, k: usize) -> crate::core::FnMeta {
         pure: meta.pure,
         prim_body: meta.prim_body,
         ev_noinline: meta.ev_noinline,
+        ev_continuation: meta.ev_continuation,
         no_evidence_yield: meta.no_evidence_yield,
         contract: crate::core::FnContract {
             params: meta.contract.params.iter().skip(k).cloned().collect(),

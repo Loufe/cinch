@@ -4,9 +4,10 @@
 -- without asking the source for another item.
 import data/producer
 import data/nat
-import data/list (List, Nil, Cons)
+import data/list (List, Nil, Cons, reverse)
 
 export FoldStep (..), fold-steps, fold-pull, list-step, map-step, filter-step, take-step
+export Buffer, buffer, buffered
 
 data FoldStep b
   | More: b -> FoldStep b
@@ -67,3 +68,26 @@ take-step next state = case state of
     Done -> Done
     Skip rest -> Skip (TakeSt n rest)
     Yield x rest -> Yield x (TakeSt (n - 1) rest)
+
+-- Pass (buffer width initial) to a fold over (buffered next). A width
+-- of zero stops before the first pull. Only Yield fills a slot.
+data Buffer s a
+  | Filling: Nat -> Nat -> List a -> s -> Buffer s a
+  | Flushed: Buffer s a
+
+buffer: forall s a. Nat -> s -> Buffer s a
+buffer width initial = Filling width 0 Nil initial
+
+-- Store a reversed prefix, reversing once per emitted batch. Flushed is
+-- terminal even for a source whose Done performs an observable action.
+buffered: forall s a ef. (s -> [..ef] Step s a) -> Buffer s a -> [..ef] Step (Buffer s a) (List a)
+buffered next state = case state of
+  Flushed -> Done
+  Filling width used pending s -> if width == 0 then Done else case next s of
+    Done -> if used == 0 then Done else Yield (reverse pending) Flushed
+    Skip rest -> Skip (Filling width used pending rest)
+    Yield x rest ->
+      let count = used + 1 in
+      let items = Cons x pending in
+      if count == width then Yield (reverse items) (Filling width 0 Nil rest)
+      else Skip (Filling width count items rest)

@@ -5804,6 +5804,22 @@ fn arg_shape(
 /// - `Bool`: tested by `If`, `Case`, or a boolean primitive.
 /// - `Int`: scrutinized by `Case` or used in a machine primitive (`Cmp`, `Arith`, `Bit`, `Shift`, `Neg`).
 fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: ShapeKind, tables: &Tables) -> bool {
+    // A constructor known only at entry buys a peeled iteration and
+    // leaves a second loop for the changing case. Keep one uniform loop.
+    if kind == ShapeKind::Ctor {
+        let mut pending = vec![e];
+        while let Some(node) = pending.pop() {
+            if let Core::App(head, args) = node {
+                if matches!(&**head, Core::Global(g, _) if g.0 == unit)
+                    && !matches!(args.get(position), Some(Core::Var(x)) if *x == p)
+                {
+                    return false;
+                }
+                pending.push(head);
+            }
+            pending.extend(child_slots_imm(node));
+        }
+    }
     let mut aliases: HashSet<LocalId> = HashSet::new();
     aliases.insert(p);
     let mut stack = vec![e];
@@ -7516,7 +7532,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     tables.extend(foreign);
     let mut ticks = Ticks::default();
     let mut fresh = Fresh { local: max_local(program), join: max_join(program), projection, unit: None };
-    pipeline::specialize(program, &mut tables, &mut fresh);
+    pipeline::specialize(program, foreign, &mut tables, &mut fresh);
     // The growth bound is per unit: each has an allowance of its own (a
     // quarter of its size, with a floor for small bodies), spent across
     // every pass. A copy is code the linker and the instruction cache pay
@@ -9915,6 +9931,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             pure: f.meta.pure,
             prim_body: false,
             ev_noinline: f.meta.ev_noinline,
+            ev_continuation: f.meta.ev_continuation,
             no_evidence_yield: f.meta.no_evidence_yield,
             contract: crate::core::FnContract {
                 params: {

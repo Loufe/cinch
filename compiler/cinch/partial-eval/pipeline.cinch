@@ -1,30 +1,25 @@
--- Specialize a closed pull loop by interpreting only its finite tree of
--- named partial applications. Leave computations in strict field lets.
+-- Specialize a recursive function with a static prefix of known functions.
+-- Compose their case trees, then pass the fields of a stable constructor
+-- directly across each back edge. No source-level protocol is assumed.
 import cinch/core/ops (CoreClause, CoreDefinition)
-import cinch/core/syntax (CUse, CLocal, CPVar, CCase, CIf, CLet, CoreTerm, core-type)
+import cinch/core/syntax (CApply, CApplyEff, CInt, CUse, CLocal, CPVar, CCase, CIf, CLet, CoreTerm, CorePattern, core-type)
 import cinch/partial-eval/domain (pe-spine, pe-rebuild-spine, pe-term-nodes, pe-term-max-id, pe-types-closed, pe-has-usage-arrow)
 import cinch/partial-eval/online (pe-static-view)
-import cinch/partial-eval/env (pe-term-simple-for-inline)
-import cinch/partial-eval/closed-loop (select-arm, propagate-aliases)
+import cinch/partial-eval/env (pe-term-simple-for-inline, pe-mentions-global)
+import cinch/partial-eval/closed-loop (same-actuals, select-arm, propagate-aliases)
 import cinch/type (mono, scheme-body)
 import cinch/type/syntax (UFun, UFunEff, UType)
 import cinch/ownership (term-uses-id)
 import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-empty)
-import data/list (all, list-length)
+import data/list (all, any, list-length, reverse)
+import text/lex/token (Span)
 import algebra/semigroup
 
-export stream-member, fuse-pipeline, adapter-candidate
-
-stream-member: String -> String -> Bool
-stream-member name member =
-  name == "m.stream$2ffold." <> member
-
-take-state: String -> Bool
-take-state name = name == "i.data$2fproducer$2eTakeSt" || name == "m.data$2fproducer.TakeSt" || name == "data/producer.TakeSt"
+export fuse-pipeline, adapter-candidate
 
 adapter-candidate: CoreDefinition -> Bool
 adapter-candidate d = case (d.givens, d.private-types, d.clauses) of
-  ([], [], [CoreClause _ _ rhs]) -> pe-term-nodes rhs <= 96 && pe-term-simple-for-inline rhs
+  ([], [], [CoreClause _ (_ : _) rhs]) -> pe-term-nodes rhs <= 96 && pe-term-simple-for-inline rhs
     && not (pe-has-usage-arrow (scheme-body d.scheme))
   _ -> False
 
@@ -33,6 +28,7 @@ lookup-step defs name = case hash-map-lookup name defs of
   Some d -> if adapter-candidate d then Some d else None
   None -> hash-map-lookup ("#adapter:" <> name) defs
 
+-- An undersaturated call capturing only other known functions is a value.
 #[diverges]
 static-step: HashMap String CoreDefinition -> CoreTerm -> Bool
 static-step defs term = case pe-spine term [] of
@@ -43,24 +39,117 @@ static-step defs term = case pe-spine term [] of
     None -> False
   _ -> False
 
--- Scalar callbacks are strict at their original call site. In particular
--- a mapper must run once before its result is tested and consumed.
+prefix: HashMap String CoreDefinition -> List CoreTerm -> List CoreTerm -> (List CoreTerm, List CoreTerm)
+prefix defs args rev = case args of
+  x : rest | static-step defs x -> prefix defs rest (x : rev)
+  _ -> (reverse rev, args)
+
+-- Refuse recursive edges that would change a supposedly fixed argument.
+#[diverges]
+strip-fixed: List CoreTerm -> List CoreTerm -> Option (List CoreTerm)
+strip-fixed fixed args = case (fixed, args) of
+  ([], _) -> Some args
+  (x : xs, y : ys) -> case (pe-spine x [], pe-spine y []) of
+    ((CUse _ _ a "value" ts, as1), (CUse _ _ b "value" us, as2)) | a == b && same-actuals ts us ->
+      (case strip-fixed as1 as2 of Some [] -> strip-fixed xs ys; _ -> None)
+    _ -> None
+  _ -> None
+
+-- Preserve the call site for strict scalar computations.
+-- Only expose one layer of a scalar call. Recurse on the original
+-- operands, never the expanded body. The argument stays in its slot.
 scalar: HashMap String CoreDefinition -> Nat -> CoreTerm -> CoreTerm
-scalar defs nid term = case pe-spine term [] of
-  (CUse sp _ name "value" tys, args) -> case lookup-step defs name of
-    Some d -> case pe-static-view sp nid d tys [] args of
-      Some view -> propagate-aliases hash-map-empty view
-      None -> term
-    None -> term
-  _ -> term
+scalar defs nid term =
+  let descend = (\ignored -> case term of
+        CApply sp t f x -> CApply sp t (scalar defs nid f) (scalar defs nid x)
+        CApplyEff sp t row f x -> CApplyEff sp t row (scalar defs nid f) (scalar defs nid x)
+        _ -> term)
+  in case pe-spine term [] of
+    (CUse sp _ name "value" tys, args) -> case lookup-step defs name of
+      Some d -> case pe-static-view sp nid d tys [] args of
+        Some view -> propagate-aliases hash-map-empty view
+        None -> descend True
+      None -> descend True
+    _ -> descend True
+
+literal: CoreTerm -> Bool
+literal term = case term of
+  CInt _ _ _ -> True
+  CUse _ _ _ "constructor" _ -> True
+  _ -> False
+
+field-value: CoreTerm -> Bool
+field-value value = case value of
+  CLocal _ _ _ _ [] -> True
+  _ -> literal value
+
+-- Look through a constructor factory only if every argument appears once
+-- and in order. Intervening fields must be literals.
+factory-fields: List Nat -> List CoreTerm -> List CoreTerm -> Option (List CoreTerm)
+factory-fields ids args fields = case fields of
+  [] -> case (ids, args) of ([], []) -> Some []; _ -> None
+  x : xs -> case (x, ids, args) of
+    (CLocal _ _ id _ [], key : keys, a : rest) | id == key ->
+      (case factory-fields keys rest xs of Some ys -> Some (a : ys); None -> None)
+    _ -> if literal x then (case factory-fields ids args xs of Some ys -> Some (x : ys); None -> None) else None
+
+factory-view: List Nat -> List CoreTerm -> CoreTerm -> Option CoreTerm
+factory-view keys args term = case term of
+  CLet _ _ id _ _ value body ->
+    if any (\k -> term-uses-id k value) keys then None else factory-view (id : keys) (value : args) body
+  _ -> case pe-spine term [] of
+    (CUse sp ty name "constructor" ts, fields) -> case factory-fields (reverse keys) (reverse args) fields of
+      Some actual -> pe-rebuild-spine sp (CUse sp ty name "constructor" ts) actual
+      None -> None
+    _ -> None
+
+-- Split only the final argument. Replacing it by n arguments preserves
+-- the original effect row on the last arrow, including in an IO loop.
+telescope: List CoreTerm -> UType -> Option UType
+telescope args ty = case (args, ty) of
+  ([x], UFun _ r) -> Some (UFun (core-type x) r)
+  ([x], UFunEff _ row r) -> Some (UFunEff (core-type x) row r)
+  (x : rest, _) -> case telescope rest ty of
+    Some t -> Some (UFun (core-type x) t)
+    None -> None
+  _ -> None
+
+final-arrow: Nat -> UType -> Option UType
+final-arrow count ty = if count <= 1 then Some ty else case ty of
+  UFun _ r -> final-arrow (count - 1) r
+  _ -> None
+
+parameters: Span -> Nat -> List CoreTerm -> (List CorePattern, List CoreTerm)
+parameters sp nid values = case values of
+  [] -> ([], [])
+  x : rest -> case parameters sp (nid + 1) rest of
+    (pats, refs) -> (CPVar sp (core-type x) nid "#arg" : pats, CLocal sp (core-type x) nid "#arg" [] : refs)
+
+-- When fields contain work, keep all field evaluations in order even
+-- when the consumer ignores the constructor or stops early.
+bind-fields: Span -> Nat -> List CoreTerm -> CoreTerm -> CoreTerm
+bind-fields sp nid fields body = case fields of
+  [] -> body
+  x : rest -> CLet sp (core-type body) nid "#field" (mono (core-type x)) x (bind-fields sp (nid + 1) rest body)
+
+data Specialization = {
+  source: CoreDefinition,
+  target: String,
+  ty: UType,
+  fixed: List CoreTerm,
+  split: Option String,
+}
+
+matches-state: Option String -> String -> Bool
+matches-state split name = case split of Some tag -> tag == name; None -> False
 
 -- The case stack lets a constructor return directly into its consumer.
 -- Failure at any edge abandons the entire transformation.
 #[diverges]
-drive: HashMap String CoreDefinition -> String -> UType -> Bool -> Nat -> Nat -> List CoreTerm -> CoreTerm -> Option CoreTerm
-drive defs target ty split fuel nid stack term =
+drive: HashMap String CoreDefinition -> Specialization -> Bool -> Nat -> Nat -> List CoreTerm -> CoreTerm -> Option CoreTerm
+drive defs plan unrolled fuel nid stack term =
   if fuel == 0 then None else
-  let go = drive defs target ty split (fuel - 1) nid in
+  let go = drive defs plan unrolled (fuel - 1) nid in
   case term of
     CCase _ _ value arms -> go (arms : stack) value
     CIf sp _ c y n -> case go stack y of
@@ -69,70 +158,84 @@ drive defs target ty split fuel nid stack term =
         _ -> None
       None -> None
     CLet sp _ id name sc value body ->
-      let alias = case value of
-            CLocal _ _ _ _ [] -> True
-            _ -> static-step defs value || (case pe-spine value [] of
-              (CUse _ _ ctor-name "constructor" _, [CLocal _ _ _ _ [], CLocal _ _ _ _ []]) | take-state ctor-name -> True
-              _ -> False)
-      in if alias then
-        let copy = propagate-aliases (hash-map-insert id value hash-map-empty) body
-        in if term-uses-id id copy then None else go stack copy
-      else case pe-spine value [] of
-        (CUse loc t ctor-name "constructor" ts, [k, s]) | take-state ctor-name ->
-          -- Evaluate both fields now, even on an early Halt.
-          let ref = \i x -> CLocal loc (core-type x) i "#field" []
-              ctor = CUse loc t ctor-name "constructor" ts
-          in case pe-rebuild-spine loc ctor [ref nid k, ref (nid + 1) s] of
-            Some pair ->
-              let copy = propagate-aliases (hash-map-insert id pair hash-map-empty) body
-                  bind = \i x b -> CLet loc (core-type b) i "#field" (mono (core-type x)) x b
-              in if term-uses-id id copy then None else
-                drive defs target ty split (fuel - 1) (nid + 2) stack (bind nid k (bind (nid + 1) s copy))
+      let alias = (\v -> propagate-aliases (hash-map-insert id v hash-map-empty) body)
+      in case pe-spine value [] of
+        (CUse loc t tag "constructor" ts, fields) | matches-state plan.split tag && not (all field-value fields) ->
+          (case parameters loc nid fields of
+            (_, refs) -> case pe-rebuild-spine loc (CUse loc t tag "constructor" ts) refs of
+              Some pair ->
+                let copy = alias pair in
+                if term-uses-id id copy then None else
+                  drive defs plan unrolled (fuel - 1) (nid + list-length fields) stack (bind-fields loc nid fields copy)
+              None -> None)
+        _ ->
+          let safe = case pe-spine value [] of
+                (CUse _ _ tag "constructor" _, fields) -> matches-state plan.split tag || list-length fields == 0
+                _ -> (case value of CLocal _ _ _ _ [] -> True; _ -> static-step defs value)
+          in if safe then
+            let copy = alias value in if term-uses-id id copy then None else go stack copy
+          else case go stack body of
+            Some b -> Some (CLet sp (core-type b) id name sc (scalar defs nid value) b)
             None -> None
-        _ -> case go stack body of
-          Some b -> Some (CLet sp (core-type b) id name sc (scalar defs nid value) b)
-          None -> None
     _ -> case (pe-spine term [], stack) of
-      ((CUse sp _ name "value" _, [_, _, acc, state]), []) | name == target ->
-        let head = CUse sp ty target "value" [] in
-        if split then (case pe-spine state [] of
-          (CUse _ _ ctor-name "constructor" _, [k, s]) | take-state ctor-name -> pe-rebuild-spine sp head [acc, k, s]
-          _ -> None)
-        else pe-rebuild-spine sp head [acc, state]
+      ((CUse sp _ name "value" _, args), []) | name == plan.source.name ->
+        if unrolled then None else
+        (case strip-fixed plan.fixed args of
+          Some dynamic ->
+            let head = CUse sp plan.ty plan.target "value" [] in
+            (case (plan.split, reverse dynamic) of
+              (None, _) -> pe-rebuild-spine sp head dynamic
+              (Some tag, state : rest) -> case pe-spine state [] of
+                (CUse _ _ ctor "constructor" _, fields) | ctor == tag -> pe-rebuild-spine sp head (reverse rest <> fields)
+                -- Try a single residual iteration on a different nullary
+                -- constructor. It must terminate without another back edge.
+                (CUse _ _ _ "constructor" _, []) -> case pe-static-view sp nid plan.source [] [] args of
+                  Some view -> drive defs plan True (fuel - 1) (pe-term-max-id view + 1) [] view
+                  None -> None
+                _ -> None
+              _ -> None)
+          None -> None)
       ((CUse _ _ name "constructor" _, args), arms : rest) ->
         (case select-arm name args arms of
           Some selected -> go rest selected
           None -> None)
       ((CUse sp _ name "value" tys, args), _ : _) -> case lookup-step defs name of
         Some d -> case pe-static-view sp nid d tys [] args of
-          Some view -> drive defs target ty split (fuel - 1) (pe-term-max-id view + 1) stack view
+          Some view -> drive defs plan unrolled (fuel - 1) (pe-term-max-id view + 1) stack view
           None -> None
         None -> None
       (_, []) -> Some term
       _ -> None
 
-fuse-pipeline: HashMap String CoreDefinition -> CoreDefinition -> Nat -> List CoreTerm -> Option (CoreDefinition, List CoreTerm)
-fuse-pipeline defs d nid args = case (d.clauses, args, scheme-body d.scheme) of
-  ([CoreClause sp [_, _, acc, _] _], [step, visit, z, state], UFun _ (UFun _ (UFun a last))) ->
-    if not (static-step defs step && static-step defs visit && (case pe-spine step [] of (_, _ : _) -> True; _ -> False)) then None else
-    let finish = \s -> case last of
-          UFunEff _ row res -> UFunEff s row res
-          UFun _ res -> UFun s res
-          other -> other
-        local = \i x -> CLocal sp (core-type x) i "#state" []
-        pat = \i x -> CPVar sp (core-type x) i "#state"
-        shape = case pe-spine state [] of
-          (CUse csp cty ctor-name "constructor" ts, [k, s]) | take-state ctor-name ->
-            let ctor = CUse csp cty ctor-name "constructor" ts in
-            (True, [acc, pat nid k, pat (nid + 1) s], [z, k, s], UFun a (UFun (core-type k) (finish (core-type s))),
-              pe-rebuild-spine sp ctor [local nid k, local (nid + 1) s])
-          _ -> (False, [acc, pat nid state], [z, state], UFun a last, Some (local nid state))
-    in case (shape, acc) of
-      ((split, pats, actual, ty, Some initial), CPVar _ _ id name) ->
-        case pe-static-view sp (nid + 2) d [] [] [step, visit, CLocal sp a id name [], initial] of
-          Some view -> case drive defs d.name ty split 96 (pe-term-max-id view + 1) [] view of
-            Some result -> Some (CoreDefinition d.s d.name (mono ty) [] [] [] [CoreClause sp pats result], actual)
-            None -> None
+specialize: HashMap String CoreDefinition -> CoreDefinition -> String -> Span -> Nat -> List CoreTerm -> List CoreTerm -> Option (CoreDefinition, List CoreTerm)
+specialize defs d target sp nid fixed dynamic = case (reverse dynamic, final-arrow (list-length fixed + list-length dynamic) (scheme-body d.scheme)) of
+  (state : rest, Some last) ->
+    let initial = case factory-view [] [] (scalar defs nid state) of Some value -> value; None -> state
+        (split, inputs, rebuild) = case pe-spine initial [] of
+          (CUse loc t tag "constructor" ts, fields) | list-length fields > 0 && list-length fields <= 8 ->
+            (Some tag, fields, pe-rebuild-spine loc (CUse loc t tag "constructor" ts))
+          _ -> (None, [state], (\xs -> case xs of [x] -> Some x; _ -> None))
+        actual = reverse rest <> inputs
+        offset = nid + list-length rest
+    in case (parameters sp nid (reverse rest), parameters sp offset inputs, telescope actual last) of
+      ((ps, locals), (fs, refs), Some ty) -> case rebuild refs of
+        Some s -> case pe-static-view sp (offset + list-length inputs) d [] [] (fixed <> locals <> [s]) of
+          Some view ->
+            let plan = Specialization d target ty fixed split in
+            case drive defs plan False 128 (pe-term-max-id view + 1) [] view of
+              Some result | not (pe-mentions-global d.name result) && pe-term-nodes result <= 384 ->
+                Some (CoreDefinition d.s target (mono ty) [] [] [] [CoreClause sp (ps <> fs) result], actual)
+              _ -> None
           None -> None
+        None -> None
       _ -> None
+  _ -> None
+
+fuse-pipeline: HashMap String CoreDefinition -> CoreDefinition -> String -> Nat -> List CoreTerm -> Option (CoreDefinition, List CoreTerm)
+fuse-pipeline defs d target nid args = case d.clauses of
+  [CoreClause sp _ body] | pe-mentions-global d.name body ->
+    (case prefix defs args [] of
+      (fixed, dynamic) | any (\arg -> case pe-spine arg [] of (_, _ : _) -> True; _ -> False) fixed ->
+        specialize defs d target sp nid fixed dynamic
+      _ -> None)
   _ -> None

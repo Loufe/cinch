@@ -23,6 +23,7 @@ Architecture and design documents for the Cinch language, compilers (`seed/` and
 - [**Surface syntax & attributes**](surface-and-attributes.md) — AST attribute annotations (`#[...]`) and surface ergonomics (`letrec`, tail calls, identifiers).
 
 ### Compiler, IR & code generation
+- [**Loop specialization**](loop-specialization.md) — Recursive entry invariants, effect order and a proposal for checking generated workers.
 - [**Layouts, optimization & code generation**](layouts-and-codegen.md) — Representation classes (`Raw`, `Obj`, `TObj`, `Wide`), narrow boundary crossings, unboxed `I128`/`U128`, CPS-to-direct compilation (`tailcc`, contification, call-pattern specialization, constructed product results), inlining, inline target IR (`prim`), LLVM contract attributes, debug/unwind info, and JIT/supercompilation.
 - [**Textual Core format**](core-output.md) — Annotated, verifiable textual Core IR (`cinch core emit|verify|diff`), stage mappings, editor support, and normative Core text grammar.
 - [**Compilation modes & tradeoffs**](compilation-modes.md) — Direct Native fast SoA mode (`RAGreedy`, in-process Mach-O/ELF64 linker, APFS `clonefile`/reflink patching), `MAP_JIT`, `LoweringScope` modular incremental builds, LLVM `--opt-level 2|3` + PGO release mode, and verification invariants across modes.

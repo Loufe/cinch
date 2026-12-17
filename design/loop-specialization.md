@@ -1,0 +1,138 @@
+# Specializing recursive calls with a checked simulation
+
+## The optimization question
+
+For a call to a recursive function, which parts of its arguments can we
+reconstruct at the next entry? A function value may have the same code
+on every trip even when its captures change. A constructor may keep its
+tag while all of its fields change. Either fact can be useful on its own.
+
+The [cursor example](../seed/tests/cinch/fold_loops/walk.cinch) has a
+binary transition and three cursor fields. It imports no stream module.
+At its call site we can propose a reconstruction function
+
+    decode(acc, i, limit, n) =
+        (advance counter, acc, Position i limit n)
+
+The worker needs four runtime arguments. The fixed callback and the
+constructor tag are properties of the entry point. The observable body,
+in pseudocode, is
+
+    loop(acc, i, limit, n)
+        if i == limit then return acc
+        write("x")
+        goto loop(acc + i, i + 1, limit, n + 1)
+
+The IO action stays after the limit check. Inlining exposes the result
+constructor to the caller's case. Selecting that arm eliminates the tag
+test. Replacing the next call by a worker entry eliminates the new
+cursor. Tail lowering can now turn that call into a jump.
+
+## What the current implementation establishes
+
+The [self-hosted evaluator](../compiler/cinch/partial-eval/pipeline.cinch)
+and [seed evaluator](../seed/src/simplify/pipeline.rs) try a bounded
+specialization of a static prefix containing a partial application.
+They inspect actual definitions and handle a constructor in the final
+argument. They check the fixed arguments at recursive calls, keep strict
+field computations in order, and can expand one terminal state when it
+does not recur. The seed sees evidence passing and must also justify
+following the direct continuation. Ordinary IO can qualify. A callback
+that can suspend needs its handler and resumption path.
+
+These restrictions describe a useful first implementation. A recursion
+invariant should not depend on argument order. The rest of this note
+proposes a more general analysis and an independent acceptance check.
+
+## Infer entry invariants
+
+Use a worklist over the mutually recursive definitions visible in the
+current lowering scope. Keep a small number of versions per definition.
+A version has a vector of argument facts, a reconstruction expression,
+and a runtime parameter for each dynamic field. Types, effect rows,
+usage and evidence instantiations must agree before facts are merged.
+
+| Fact | What survives a join |
+| --- | --- |
+| Unreachable | The other incoming fact |
+| Known scalar | The same literal, otherwise a dynamic value |
+| Constructor with fields | An equal tag with fieldwise joins |
+| Function with captures | The same code and saturation with capture-wise joins |
+| Dynamic | A value of the original type |
+
+When tags or targets differ, use separate versions if profitable or
+forget that component. Use the existing [shape analysis](../compiler/cinch/partial-eval/spec.cinch)
+for projections and captures. The [lambda-set analysis](../compiler/cinch/lambda-set/analysis.cinch)
+already distinguishes closed, open and unknown sets. A singleton open
+set still permits other targets. The current import direction runs from
+lambda sets to partial evaluation, so share facts via a lower-level
+contract or a later pass to avoid a module cycle.
+
+1. Seed an entry from the actual call. Evaluate computed arguments once,
+   in source order. Only duplicate values whose usage permits it.
+2. Interpret the body with those facts. Reduce known cases and calls.
+   Split on unknown predicates and keep their original evaluation points.
+3. At each recursive edge, infer the next vector and find or create an
+   entry. Record its dependency on the current version. When a join
+   loses precision, invalidate and revisit every dependent decision.
+4. Bound the depth, versions and emitted body size. Widen changing
+   constants and growing constructor tails to dynamic fields. The
+   existing partial evaluator has budgets of six clones per callee and
+   128 total. Treat these as ceilings. Commit only profitable residual
+   code after reaching a fixed point.
+
+The [swapping example](../seed/tests/cinch/fold_loops/changing.cinch)
+shows why independent sets of possible functions lose information.
+The reachable pairs are (one, two) and (two, one). A pair of blocks
+can call the correct function directly and jump to each other. Freezing
+the first pair forever produces 5 instead of 6. The current test checks
+the result on fallback. Two-block specialization is a proposed extension.
+
+## Independently check the emitted worker
+
+A profitability heuristic can propose a worker. For proof-backed
+acceptance, a separate checker must read **both actual Core bodies**
+and reconstruct a relation for each entry. The optimizer must never get
+to supply both sides of the equality unchecked.
+
+For each worker entry j let D_j rebuild its source arguments. Relate
+worker state w to source state s when s equals D_j(w), up to a typed
+renaming of fresh locals. Require the initial call to establish this
+relation. Symbolically run both sides to their next observable boundary
+and discharge every reachable path under the same branch facts.
+
+| Boundary | Required evidence |
+| --- | --- |
+| Return | Equal result and no pending effects on either side |
+| Effect | Same operation, payload and handler context, then related continuations for every reply |
+| Recursive call | The source arguments equal D_k of the worker arguments for the selected successor k |
+| Exception or suspension | Matching exit or resumption behavior, otherwise decline specialization |
+
+Pure administrative reductions must terminate. A silent cycle cannot
+count as a proof of return. A recursive proof may close only after
+matching a source and worker transition. With these progress conditions,
+induction preserves every finite observation prefix. A divergence-sensitive
+simulation must also account for infinite silent execution. Keep resource
+usage, linearity, representation, identity and cleanup checks separate
+from equality of logical results. Changing the allocation of an observable
+object is outside the proposed rule.
+
+The [Cinch proofs](../seed/tests/cinch/fold_loops/simulation.cinch) check
+local congruence rules and a hand-written symbolic cursor step. The
+[negative obligation](../seed/tests/cinch/fold_loops/wrong_order.cinch)
+exchanges two events. The proofs use ordinary erased equality and
+`grind`. They do not establish that the emitted Core corresponds to the
+symbolic terms. That missing connection is the main trust boundary.
+A practical first validator could restrict itself to single-entry
+first-order workers, replay constructor selection and lexical substitution,
+and use Cinch equality proofs for the residual scalar obligations.
+Unknown or timed-out obligations must leave the original code in place.
+
+## Measure the residual code separately
+
+[Loop tests](../seed/tests/fold_loops.rs) compare reachable worker
+signatures, calls, comparisons, branches, and IO order with direct loops.
+A buffer still has to build the list its client observes. Extra protocol
+allocations and indirect calls are the avoidable costs. Equality of
+traces alone says nothing about either cost, and matching instructions
+in one target configuration does not establish a throughput bound.
