@@ -244,3 +244,17 @@ fn typed_metadata_filters_by_constructor_and_preserves_unwind_order() {
     );
     assert_eq!(run_program("typed-metadata", source), 37);
 }
+
+#[test]
+fn catch_must_belong_to_an_equation() {
+    expect_err(
+        "top-level-catch",
+        common::cinch_corpus::source("try_catch", "catch_must_belong_to_an_equation"),
+        &["indent `catch`"],
+    );
+    expect_err(
+        "retired-catch",
+        common::cinch_corpus::source("try_catch", "catch_must_belong_to_an_equation_2"),
+        &["try-result"],
+    );
+}

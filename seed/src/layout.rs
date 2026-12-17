@@ -513,8 +513,11 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
             }
             Tok::Catch => {
                 let Some((depth, _)) = try_stack.pop() else {
-                    return Err(Error::at(span, "`catch` without a matching `try`"));
+                    return Err(Error::at(span, "`catch` without a matching `try`. Use `try-result` to return a Result"));
                 };
+                if span.col() == 1 {
+                    return Err(Error::at(span, "indent `catch` inside the enclosing equation"));
+                }
                 while stack.len() > depth {
                     match stack.last() {
                         Some(Frame::Implicit { .. }) => {
