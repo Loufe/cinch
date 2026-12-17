@@ -1,8 +1,8 @@
 # Named type parameters and defaults
 
-See [named type parameters](../reference/04-types-and-kinds.md#named-type-parameters) for the language rules. The SQL examples show how a library could opt in. The existing SQL library keeps its positional declarations.
+See [named type parameters](../reference/04-types-and-kinds.md#named-type-parameters) for the language rules. The [SQL backend](../packages/stdlib/effect/sql/backend.cinch) uses named parameters on `BackendOps`, `Pool`, `TxHandle` and `PooledSlot`. These types still accept positional arguments in their original order.
 
-A reader of [the SQL backend](../seed/prelude/effect/sql/backend.cinch) currently has to scan ten arguments to find the one type returned by `tx-conn`.
+The previous signature of `tx-conn` made readers scan ten arguments to find the one type it returns.
 
 ```cinch
 tx-conn:
@@ -18,7 +18,7 @@ tx-conn: TxHandle { conn, .. } -> conn
 tx-conn h = h.slot.conn
 
 pool-stats: Pool { .. } -> [STM] PoolStats
-close-pool: Pool { region = r, .. } -> [IO r, STM] Unit
+close-pool: Pool { .. } -> [IO, STM] Unit
 ```
 
 Each type owns its labels. A reader can see which slots matter to the function without looking up a separate declaration for a group of parameters.
@@ -44,17 +44,17 @@ data Pool @{
   },
   config: cfg,
   state: TVar PoolState,
-  idle-slots: TVar (List (PooledSlot conn stmt-key prepared cancel-token)),
+  idle-slots: TVar (List (PooledSlot { conn, stmt-key, prepared, cancel-token })),
 }
 ```
 
-The first block binds parameters. The second declares runtime fields. Each label also names a type variable in the body. The example assumes `BackendOps` and `TxHandle` each declare the same ten labels and kinds. Their defaults can differ. The defaults here illustrate a lightweight backend and are an API choice for the library author.
+The first block binds parameters. The second declares runtime fields. Each label also names a type variable in the body. `BackendOps` and `TxHandle` declare the same ten slots and defaults. `PooledSlot` keeps the four slots used by a physical connection. The pool passes all four through explicitly, including the ones with defaults.
 
 Use one `@{…}` block on a `data` or transparent `type` declaration. The marker distinguishes even a single slot from an existing inferred binder such as [`data Empty {a: Type}`](../seed/tests/cinch/interface_kinds/interfaces_preserve_indexed_constructors_and_method_visibility.cinch). Keep the existing meaning of `forall {a}.`, value records and term-level `f @{…}` supplies.
 
 ## Choose a specialization
 
-[The SQL mock](../seed/tests/cinch/lib_sql_v2/sql_v2_e2e_main.cinch) currently returns `BackendOps MockPg r MockConn Unit String String U64 String Unit U64`. With the defaults above on `BackendOps`, it can say exactly what it customizes.
+[The SQL mock](../seed/tests/cinch/lib_sql_v2/sql_v2_e2e_main.cinch) uses the defaults for configuration, statement keys, server errors and transaction options. Its result type is equivalent to `BackendOps MockPg r MockConn Unit String String U64 String Unit U64`.
 
 ```cinch
 mock-ops: forall (r: Region). MockCounters -> BackendOps {
@@ -67,7 +67,7 @@ mock-ops: forall (r: Region). MockCounters -> BackendOps {
 }
 ```
 
-[PostgreSQL](../packages/postgres/src/postgres/pool.cinch) makes different choices for every optional slot. Keep its short public alias and name each choice once in the alias body.
+[PostgreSQL](../packages/postgres/src/postgres/pool.cinch) overrides every optional slot. Its public `PgPool` alias keeps the version and access mode visible to callers.
 
 ```cinch
 type PgPool (r: Region) (ver: Nat) access = Pool {
@@ -126,12 +126,13 @@ open-pool:
   [STM] Pool { cfg, ..db }
 
 with-tx:
-  Pool { region = r, tx-opts, server-error, ..db } ->
+  forall a tx-opts server-error.
+  Pool { tx-opts, server-error, ..db } ->
   tx-opts ->
   Bool ->
-  (TxHandle { region = r, tx-opts, server-error, ..db } ->
-    [IO r, STM] Result (BackendError server-error) a) ->
-  [IO r, STM] Result (BackendError server-error) a
+  (TxHandle { tx-opts, server-error, ..db } ->
+    [IO, STM] Result (BackendError server-error) a) ->
+  [IO, STM] Result (BackendError server-error) a
 ```
 
 In `open-pool`, the configuration argument must match the backend. The pool preserves the nine other choices, even if its own defaults differ. In `with-tx`, the callback receives a handle for the same backend and region.
@@ -139,6 +140,10 @@ In `open-pool`, the configuration argument must match the backend. The pool pres
 A named remainder is local shorthand for a finite set of variables. Each occurrence must leave exactly the same labels and kinds, matched by name regardless of declaration order. Reject a mismatch and list the differing labels. There is no standalone `db` type, projection, subtyping or runtime record. Anonymous remainders are independent on every occurrence.
 
 Allow remainders in function signatures. Introduce their hidden variables as inferred binders at the enclosing signature's quantifier, skipped by positional `@T`. They are rigid while checking the definition and fresh at each use. With explicit `forall`, source variables such as `cfg` must still be listed. Replacing an explicit ten-variable `forall` with `..` changes which arguments positional `@T` can select. Keep the explicit binders and supply their names in full on APIs that promise that order. Keep remainders out of aliases and data fields so they cannot silently introduce new declaration parameters.
+
+## Migrating SQL callers
+
+Ordinary calls continue to infer the backend from the pool or the operations record. Code that used explicit `@T` arguments for the old ten-variable function signatures should instead annotate the pool or the operations record. For example, `tx-conn` now exposes just `conn`. The callback result `a` stays first on `with-conn`, `with-tx` and `with-savepoint`.
 
 ## Compatibility and checking
 

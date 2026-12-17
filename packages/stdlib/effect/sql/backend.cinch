@@ -28,16 +28,16 @@ import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 import text/show (Show, show)
 
-export WireFormat, BinaryFormat, TextFormat
+export WireFormat (..)
 export ByteView (..), bytes-view, byte-view-slice, byte-view-u8, byte-view-to-bytes
 export WireCell (..), null-cell, data-cell
 export WireRow (..), row-cell
 export ParamCell, ParamNull, ParamBytes
-export DecodeError, UnexpectedNull, ColumnOutOfBounds, TypeCodeMismatch, MalformedPayload, RefinementFailed
+export DecodeError (..)
 export SqlCodec, codec-type-ident, codec-wire-format, codec-encode, codec-decode
 export RowDecoder (..), run-decoder, decode-col, decode-nullable-col, decode-col-with
 export CacheEntry (..), StmtCache (..), new-cache, lookup-stmt, insert-stmt, drain-cache
-export BackendError, NoRows, TxAborted, TxDone, PoolClosed, Cancelled, BadConn, DecodeFailed, ProtocolError, ServerError
+export BackendError (..)
 export BackendOps (..)
 export PooledSlot (..), PoolStats (..), Pool (..)
 export open-pool, pool-stats, bump-schema-epoch, set-max-open, set-max-idle, close-pool
@@ -412,20 +412,31 @@ instance Eq srv_err => Eq (BackendError srv_err)
     _ -> False
   (/=) a b = not (a == b)
 -- | Explicit capability record implementing a database engine backend (`Postgres`, `MySql`, `SqlMemory`).
-data BackendOps d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok = {
-  dialect: d,
-  connect: cfg -> [IO, STM] Result (BackendError srv_err) (conn, cancel_tok),
-  ping: conn -> [IO, STM] Result (BackendError srv_err) Unit,
-  close-conn: conn -> [IO, STM] Result (BackendError srv_err) Unit,
-  close-prepared: conn -> prepared -> [IO, STM] Result (BackendError srv_err) Unit,
-  begin-tx: conn -> tx_opts -> [IO, STM] Result (BackendError srv_err) Unit,
-  commit-tx: conn -> [IO, STM] Result (BackendError srv_err) Unit,
-  rollback-tx: conn -> [IO, STM] Result (BackendError srv_err) Unit,
-  savepoint: conn -> String -> [IO, STM] Result (BackendError srv_err) Unit,
-  rollback-to: conn -> String -> [IO, STM] Result (BackendError srv_err) Unit,
-  release-savepoint: conn -> String -> [IO, STM] Result (BackendError srv_err) Unit,
-  reset-session: conn -> [IO, STM] Result (BackendError srv_err) Unit,
-  cancel-query: cancel_tok -> [IO, STM] Result (BackendError srv_err) Unit,
+data BackendOps @{
+  dialect: Type,
+  region: Region,
+  conn: Type,
+  cfg: Type = Unit,
+  stmt-key: Type = String,
+  prepared: Type,
+  exec-meta: Type = Unit,
+  server-error: Type = String,
+  tx-opts: Type = Unit,
+  cancel-token: Type = Unit,
+} = {
+  dialect: dialect,
+  connect: cfg -> [IO, STM] Result (BackendError server-error) (conn, cancel-token),
+  ping: conn -> [IO, STM] Result (BackendError server-error) Unit,
+  close-conn: conn -> [IO, STM] Result (BackendError server-error) Unit,
+  close-prepared: conn -> prepared -> [IO, STM] Result (BackendError server-error) Unit,
+  begin-tx: conn -> tx-opts -> [IO, STM] Result (BackendError server-error) Unit,
+  commit-tx: conn -> [IO, STM] Result (BackendError server-error) Unit,
+  rollback-tx: conn -> [IO, STM] Result (BackendError server-error) Unit,
+  savepoint: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
+  rollback-to: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
+  release-savepoint: conn -> String -> [IO, STM] Result (BackendError server-error) Unit,
+  reset-session: conn -> [IO, STM] Result (BackendError server-error) Unit,
+  cancel-query: cancel-token -> [IO, STM] Result (BackendError server-error) Unit,
   conn-is-broken: conn -> [IO, STM] Bool,
   conn-tx-phase: conn -> [IO, STM] kernel/TxPhase,
   conn-session-dirty: conn -> [IO, STM] Bool,
@@ -436,10 +447,15 @@ data BackendOps d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_op
 -- =========================================================================
 
 -- | One pooled physical connection slot paired with its out-of-band cancel token and LRU statement cache.
-data PooledSlot conn stmt_key prepared cancel_tok = {
+data PooledSlot @{
+  conn: Type,
+  stmt-key: Type = String,
+  prepared: Type,
+  cancel-token: Type = Unit,
+} = {
   conn: conn,
-  cancel-token: cancel_tok,
-  stmt-cache: TVar (StmtCache stmt_key prepared),
+  cancel-token: cancel-token,
+  stmt-cache: TVar (StmtCache stmt-key prepared),
   slot-id: U64,
 }
 
@@ -459,11 +475,25 @@ data PoolState = {
 }
 
 -- | Verified STM connection pool for any `BackendOps` engine (`Postgres`, `MySql`, etc.).
-data Pool d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok = {
-  ops: BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok,
+data Pool @{
+  dialect: Type,
+  region: Region,
+  conn: Type,
+  cfg: Type = Unit,
+  stmt-key: Type = String,
+  prepared: Type,
+  exec-meta: Type = Unit,
+  server-error: Type = String,
+  tx-opts: Type = Unit,
+  cancel-token: Type = Unit,
+} = {
+  ops: BackendOps {
+    dialect, region, conn, cfg, stmt-key, prepared,
+    exec-meta, server-error, tx-opts, cancel-token,
+  },
   config: cfg,
   state: TVar PoolState,
-  idle-slots: TVar (List (PooledSlot conn stmt_key prepared cancel_tok)),
+  idle-slots: TVar (List (PooledSlot { conn, stmt-key, prepared, cancel-token })),
 }
 
 -- | Saturating `U64 -> I64` helper for pool statistics counters.
@@ -474,13 +504,9 @@ u64-to-i64-sat w = case checked-u64-to-i64 w of
 
 -- | Open a verified STM connection pool with `(max-open, max-idle, stmt-cache-cap)`.
 open-pool:
-  forall d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  cfg ->
-  U64 ->
-  U64 ->
-  U64 ->
-  [STM] Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok
+  BackendOps { cfg, ..db } ->
+  cfg -> U64 -> U64 -> U64 ->
+  [STM] Pool { cfg, ..db }
 open-pool ops cfg max-open max-idle stmt-cap =
   let
     clamped-idle = if max-open > 0 && max-idle > max-open then max-open else max-idle
@@ -516,10 +542,7 @@ data PoolStats = {
 }
 
 -- | Read a consistent `PoolStats` snapshot from `pool`.
-pool-stats:
-  forall d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  [STM] PoolStats
+pool-stats: Pool { .. } -> [STM] PoolStats
 pool-stats pool = do
   st <- tvar-read-io pool.state
   PoolStats {
@@ -534,10 +557,7 @@ pool-stats pool = do
 -- | Advance the pool-wide `schema-epoch` (e.g. after concurrent DDL or PostgreSQL `0A000` invalidation),
 -- causing each checked-out connection to drain and re-prepare cached statements lazily on next use.
 #[diverges]
-bump-schema-epoch:
-  forall d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  [STM] U64
+bump-schema-epoch: Pool { .. } -> [STM] U64
 bump-schema-epoch pool =
   atomically $ stm-bind (tvar-read pool.state) (\st ->
     let next-ep = wrapping-add-u64 st.schema-epoch 1 in
@@ -547,23 +567,20 @@ bump-schema-epoch pool =
 
 -- | Close a list of evicted prepared statements on `conn`, ignoring transport errors during teardown.
 close-prepared-list:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  conn ->
-  List prepared ->
-  [IO, STM] Unit
+  BackendOps { conn, prepared, .. } ->
+  conn -> List prepared -> [IO, STM] Unit
 close-prepared-list ops conn ps = case ps of
   Nil -> ()
   Cons p rest -> do
-    _ <- ignore (ops.close-prepared conn p)
+    closed <- ops.close-prepared conn p
+    let _ = ignore closed
     close-prepared-list ops conn rest
 
 -- | Close a physical pooled slot and all its cached prepared statements.
 #[diverges]
 destroy-slot:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  PooledSlot conn stmt_key prepared cancel_tok ->
+  BackendOps { conn, stmt-key, prepared, cancel-token, .. } ->
+  PooledSlot { conn, stmt-key, prepared, cancel-token } ->
   [IO, STM] Unit
 destroy-slot ops slot = do
   cur-c <- tvar-read-io slot.stmt-cache
@@ -571,15 +588,15 @@ destroy-slot ops slot = do
     (stmts, empty-c) -> do
       _ <- atomically (tvar-write slot.stmt-cache empty-c)
       _ <- close-prepared-list ops slot.conn stmts
-      _ <- ignore (ops.close-conn slot.conn)
+      closed <- ops.close-conn slot.conn
+      let _ = ignore closed
       ()
 
 -- | Close a list of pooled slots sequentially.
 #[diverges]
 destroy-slots:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  List (PooledSlot conn stmt_key prepared cancel_tok) ->
+  BackendOps { conn, stmt-key, prepared, cancel-token, .. } ->
+  List (PooledSlot { conn, stmt-key, prepared, cancel-token }) ->
   [IO, STM] Unit
 destroy-slots ops slots = case slots of
   Nil -> ()
@@ -602,11 +619,7 @@ split-at-u64 k xs kept =
 
 -- | Update `max-open` limit on `pool`, evicting surplus idle connections immediately.
 #[diverges]
-set-max-open:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  U64 ->
-  [IO, STM] Unit
+set-max-open: Pool { .. } -> U64 -> [IO, STM] Unit
 set-max-open pool n = do
   evicted <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     let new-mi = if n > 0 && st.max-idle > n then n else st.max-idle in
@@ -629,11 +642,7 @@ set-max-open pool n = do
 
 -- | Update `max-idle` limit on `pool`, evicting surplus idle connections immediately.
 #[diverges]
-set-max-idle:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  U64 ->
-  [IO, STM] Unit
+set-max-idle: Pool { .. } -> U64 -> [IO, STM] Unit
 set-max-idle pool n = do
   evicted <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     let new-mi = if st.max-open > 0 && n > st.max-open then st.max-open else n in
@@ -655,10 +664,7 @@ set-max-idle pool n = do
 
 -- | Mark `pool` closed and destroy all currently idle connections.
 #[diverges]
-close-pool:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  [IO, STM] Unit
+close-pool: Pool { .. } -> [IO, STM] Unit
 close-pool pool = do
   drained <- atomically $ stm-bind (tvar-read pool.state) (\st ->
     stm-bind (tvar-read pool.idle-slots) (\slots ->
@@ -720,9 +726,8 @@ stm-acquire-step pvar ivar blocking =
 -- | Acquire a pooled slot and synchronize its `schema-epoch` prepared-statement cache.
 #[diverges]
 acquire-slot:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  [IO, STM] Result (BackendError srv_err) (PooledSlot conn stmt_key prepared cancel_tok)
+  Pool { conn, stmt-key, prepared, cancel-token, server-error, .. } ->
+  [IO, STM] Result (BackendError server-error) (PooledSlot { conn, stmt-key, prepared, cancel-token })
 acquire-slot pool = do
   first <- atomically (stm-acquire-step pool.state pool.idle-slots False)
   outcome <- case first of
@@ -763,11 +768,9 @@ acquire-slot pool = do
 -- rolls back leaked open/aborted transactions, resets dirty session state, and closes broken or surplus sockets.
 #[diverges]
 release-slot:
-  forall d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  PooledSlot conn stmt_key prepared cancel_tok ->
-  Bool ->
-  [IO, STM] Unit
+  Pool { conn, stmt-key, prepared, cancel-token, .. } ->
+  PooledSlot { conn, stmt-key, prepared, cancel-token } ->
+  Bool -> [IO, STM] Unit
 release-slot pool slot force-drop = do
   let ops = pool.ops
   is-broken <- if force-drop then True else ops.conn-is-broken slot.conn
@@ -823,10 +826,11 @@ release-slot pool slot force-drop = do
 -- | Check out a pooled slot, run `body`, and guarantee verified hygiene checkin on every exit path.
 #[diverges]
 with-conn:
-  forall a d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  (PooledSlot conn stmt_key prepared cancel_tok -> [IO, STM] Result (BackendError srv_err) a) ->
-  [IO, STM] Result (BackendError srv_err) a
+  forall a conn stmt-key prepared cancel-token server-error.
+  Pool { conn, stmt-key, prepared, cancel-token, server-error, .. } ->
+  (PooledSlot { conn, stmt-key, prepared, cancel-token } ->
+    [IO, STM] Result (BackendError server-error) a) ->
+  [IO, STM] Result (BackendError server-error) a
 with-conn pool body = do
   slot <-? acquire-slot pool
   (do
@@ -842,29 +846,40 @@ with-conn pool body = do
 -- =========================================================================
 
 -- | Handle to an active transaction governed by `Kernel.TxState`.
-data TxHandle d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok = {
-  ops: BackendOps d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok,
-  slot: PooledSlot conn stmt_key prepared cancel_tok,
+data TxHandle @{
+  dialect: Type,
+  region: Region,
+  conn: Type,
+  cfg: Type = Unit,
+  stmt-key: Type = String,
+  prepared: Type,
+  exec-meta: Type = Unit,
+  server-error: Type = String,
+  tx-opts: Type = Unit,
+  cancel-token: Type = Unit,
+} = {
+  ops: BackendOps {
+    dialect, region, conn, cfg, stmt-key, prepared,
+    exec-meta, server-error, tx-opts, cancel-token,
+  },
+  slot: PooledSlot { conn, stmt-key, prepared, cancel-token },
   tx-state: TVar kernel/TxState,
 }
 
 -- | Borrow the underlying connection from an active `TxHandle`.
-tx-conn:
-  forall d (r: Region) conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  conn
+tx-conn: TxHandle { conn, .. } -> conn
 tx-conn h = h.slot.conn
 
 -- | Execute `body` inside a managed database transaction: commits on `Ok`, rolls back on `Err`,
 -- and enforces `Kernel.step-tx` so committing a poisoned `'E'` transaction is impossible.
 #[diverges]
 with-tx:
-  forall a d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  Pool d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  tx_opts ->
-  Bool ->
-  (TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok -> [IO, STM] Result (BackendError srv_err) a) ->
-  [IO, STM] Result (BackendError srv_err) a
+  forall a tx-opts server-error.
+  Pool { tx-opts, server-error, ..db } ->
+  tx-opts -> Bool ->
+  (TxHandle { tx-opts, server-error, ..db } ->
+    [IO, STM] Result (BackendError server-error) a) ->
+  [IO, STM] Result (BackendError server-error) a
 with-tx pool opts is-read-only body =
   with-conn pool (\slot ->
     let begin-evt = if is-read-only then kernel/BeginRo else kernel/BeginRw in
@@ -880,7 +895,8 @@ with-tx pool opts is-read-only body =
               cur-st <- tvar-read-io kvar
               case kernel/step-tx cur-st kernel/Commit of
                 None -> do
-                  _ <- ignore (pool.ops.rollback-tx slot.conn)
+                  rollback <- pool.ops.rollback-tx slot.conn
+                  let _ = ignore rollback
                   Err TxAborted
                 Some committed -> do
                   _ <- atomically (tvar-write kvar committed)
@@ -894,7 +910,8 @@ with-tx pool opts is-read-only body =
                     Some next -> next
                     None -> kernel/tx-init
               _ <- atomically (tvar-write kvar rolled)
-              _ <- ignore (pool.ops.rollback-tx slot.conn)
+              rollback <- pool.ops.rollback-tx slot.conn
+              let _ = ignore rollback
               Err err))
 
 -- | Execute `body` inside a nested `SAVEPOINT`: releases the savepoint on `Ok`,
@@ -902,10 +919,11 @@ with-tx pool opts is-read-only body =
 -- PostgreSQL `'E'` poisoned blocks via `kernel/step-tx` without aborting the outer transaction!).
 #[diverges]
 with-savepoint:
-  forall a d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok.
-  TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok ->
-  (TxHandle d r conn cfg stmt_key prepared exec_meta srv_err tx_opts cancel_tok -> [IO, STM] Result (BackendError srv_err) a) ->
-  [IO, STM] Result (BackendError srv_err) a
+  forall a server-error.
+  TxHandle { server-error, ..db } ->
+  (TxHandle { server-error, ..db } ->
+    [IO, STM] Result (BackendError server-error) a) ->
+  [IO, STM] Result (BackendError server-error) a
 with-savepoint txh body = do
   k0 <- tvar-read-io txh.tx-state
   case kernel/step-tx k0 kernel/Savepoint of
@@ -926,8 +944,10 @@ with-savepoint txh body = do
                     _ <-? txh.ops.release-savepoint txh.slot.conn sp-name
                     Ok val)
                 None -> do
-                  _ <- ignore (txh.ops.rollback-to txh.slot.conn sp-name)
-                  _ <- ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
+                  rollback <- txh.ops.rollback-to txh.slot.conn sp-name
+                  let _ = ignore rollback
+                  released <- txh.ops.release-savepoint txh.slot.conn sp-name
+                  let _ = ignore released
                   let recovered = case kernel/step-tx k-cur kernel/RollbackTo of
                         Some kr -> case kernel/step-tx kr kernel/ReleaseSavepoint of
                           Some kp -> kp
@@ -953,7 +973,8 @@ with-savepoint txh body = do
                           None -> kr
                         None -> k-cur
                   _ <- atomically (tvar-write txh.tx-state k-pop)
-                  _ <- ignore (txh.ops.release-savepoint txh.slot.conn sp-name)
+                  released <- txh.ops.release-savepoint txh.slot.conn sp-name
+                  let _ = ignore released
                   Err err)))
 
 -- =========================================================================
