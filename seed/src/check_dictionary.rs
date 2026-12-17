@@ -1,5 +1,6 @@
 // Dictionary selection with an explicit inference store, reusable by index checks.
 // Each resolver owns its inference store; term elaboration commits it explicitly.
+#[derive(Clone)]
 struct DictionaryTransfer {
     instance: usize,
     obligs: Vec<PropOblig>,
@@ -7,6 +8,96 @@ struct DictionaryTransfer {
     wanted: ClassApp,
     subdicts: Vec<(String, Vec<Ty>)>,
     span: ast::Span,
+}
+
+trait ScopeBinderKey {
+    fn binder_key(&self) -> String;
+}
+
+impl ScopeBinderKey for LocalId {
+    fn binder_key(&self) -> String {
+        format!("L{}", self.0)
+    }
+}
+
+impl ScopeBinderKey for IndexDictionaryBinding {
+    fn binder_key(&self) -> String {
+        format!("I{:?}", self.0)
+    }
+}
+
+struct ActiveDictGoal {
+    key: String,
+    display: String,
+}
+
+#[derive(Clone)]
+enum DictTableOutcome<B> {
+    Solved {
+        expr: DictExpr<B>,
+        transfers: Vec<DictionaryTransfer>,
+        searches: Vec<(String, String)>,
+    },
+    Failed {
+        message: String,
+        searches: Vec<(String, String)>,
+        cycle_root: Option<String>,
+    },
+}
+
+struct DictTable<B = LocalId> {
+    entries: HashMap<String, DictTableOutcome<B>>,
+    hits: usize,
+}
+
+impl<B> Default for DictTable<B> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            hits: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CheckerDictTable {
+    instance_count: usize,
+    type_count: usize,
+    type_alias_count: usize,
+    self_instance: Option<usize>,
+    collecting_declarations: bool,
+    provisional_declarations: bool,
+    cur_mod_params_len: usize,
+    current_module: String,
+    active_reprs_key: String,
+    table: DictTable<LocalId>,
+}
+
+struct InternalSolveErr {
+    error: Error,
+    cycle_root: Option<String>,
+}
+
+impl InternalSolveErr {
+    fn plain(error: Error) -> Self {
+        Self {
+            error,
+            cycle_root: None,
+        }
+    }
+
+    fn cycle(error: Error, root: String) -> Self {
+        Self {
+            error,
+            cycle_root: Some(root),
+        }
+    }
+}
+
+impl From<Error> for InternalSolveErr {
+    fn from(error: Error) -> Self {
+        Self::plain(error)
+    }
 }
 
 enum ResolverUni<'a> {
@@ -68,13 +159,570 @@ impl ResolverUni<'_> {
     fn set_defer_stuck_families(&mut self, enabled: bool) { self.with_mut(|u| u.set_defer_stuck_families(enabled)); }
 }
 
-struct DictionaryResolver<'a> {
+/// Tabled typeclass/dictionary resolver following Selsam, Ullrich, and de Moura,
+/// "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
+/// - Maintains an active-goal stack (`active`) of alpha-canonicalized goals for
+///   immediate cycle detection (`A -> B -> A`) instead of exhausting depth bounds.
+/// - Tables ground subgoal solutions and failures (`table`) keyed by scope and
+///   canonical goal so diamond typeclass hierarchies resolve in O(N) instead of O(2^N).
+struct DictionaryResolver<'a, B = LocalId> {
     checker: &'a Checker,
     uni: ResolverUni<'a>,
     transfers: Vec<DictionaryTransfer>,
+    table: DictTable<B>,
+    active: Vec<ActiveDictGoal>,
+    searches: Vec<(String, String)>,
 }
 
-impl DictionaryResolver<'_> {
+struct CanonState<'a> {
+    uni: &'a ResolverUni<'a>,
+    metas: HashMap<String, usize>,
+    is_ground: bool,
+}
+
+impl<'a> CanonState<'a> {
+    fn new(uni: &'a ResolverUni<'a>) -> Self {
+        Self {
+            uni,
+            metas: HashMap::new(),
+            is_ground: true,
+        }
+    }
+
+    fn intern_meta(&mut self, tag: &str, id: usize) -> usize {
+        self.is_ground = false;
+        let k = format!("{tag}:{id}");
+        if let Some(&slot) = self.metas.get(&k) {
+            slot
+        } else {
+            let slot = self.metas.len();
+            self.metas.insert(k, slot);
+            slot
+        }
+    }
+
+    fn check_region(&mut self, r: &crate::intern::Interned, out: &mut String) {
+        let resolved = self.uni.with_ref(|u| u.resolve_region(*r));
+        if self.uni.with_ref(|u| u.is_flex_region(resolved)) {
+            self.is_ground = false;
+        }
+        out.push_str(resolved.as_str());
+    }
+
+    #[crate::grows_stack]
+    fn write_row(&mut self, row: &EffRow, out: &mut String) {
+        let rz = self.uni.zonk_row(row);
+        out.push('{');
+        for (i, l) in rz.labels.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(l.head.as_str());
+            if let Some(arg) = &l.arg {
+                out.push('(');
+                self.check_region(arg, out);
+                out.push(')');
+            }
+            if let Some(ty) = &l.ty_arg {
+                out.push('[');
+                self.write_ty(ty, out);
+                out.push(']');
+            }
+        }
+        out.push('|');
+        match &rz.tail {
+            RowTail::Closed => out.push('.'),
+            RowTail::Rigid(name) => {
+                out.push('R');
+                out.push_str(name.as_str());
+            }
+            RowTail::Meta(m) => {
+                let slot = self.intern_meta("row", m.0);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?r{slot}"));
+            }
+        }
+        out.push('}');
+    }
+
+    #[crate::grows_stack]
+    fn write_idx(&mut self, term: &ITerm, out: &mut String) {
+        let tz = self.uni.with_ref(|u| u.resolve_idx(term));
+        match &tz {
+            ITerm::Var(v) => {
+                out.push_str("V(");
+                out.push_str(v.as_str());
+                out.push(')');
+            }
+            ITerm::LocalValue(id) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("LV({})", id.0));
+            }
+            ITerm::Evidence(ev) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("EV({ev:?})"));
+            }
+            ITerm::Num(n) => {
+                out.push_str("N(");
+                out.push_str(n.as_str());
+                out.push(')');
+            }
+            ITerm::Fn(f) => {
+                out.push_str("Fn(");
+                out.push_str(f.as_str());
+                out.push(')');
+            }
+            ITerm::Inst(inst) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Inst({:?}", inst.head));
+                for t in inst.embedded_types() {
+                    out.push(',');
+                    self.write_ty(&t, out);
+                }
+                for t in inst.terms() {
+                    out.push(',');
+                    self.write_idx(t, out);
+                }
+                out.push(')');
+            }
+            ITerm::Lam(x, body) => {
+                out.push_str("ILam(");
+                out.push_str(x.as_str());
+                out.push(',');
+                self.write_idx(body, out);
+                out.push(')');
+            }
+            ITerm::App(f, args) => {
+                out.push_str("IApp(");
+                self.write_idx(f, out);
+                for a in args {
+                    out.push(',');
+                    self.write_idx(a, out);
+                }
+                out.push(')');
+            }
+            ITerm::Bin(op, a, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("IBin({op:?},"));
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            ITerm::TyFamily(f, args) => {
+                out.push_str("ITF(");
+                out.push_str(f.as_str());
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            ITerm::Proj(b, f) => {
+                out.push_str("IProj(");
+                self.write_idx(b, out);
+                out.push(',');
+                out.push_str(f.as_str());
+                out.push(')');
+            }
+            ITerm::Force(x) => {
+                out.push_str("IForce(");
+                self.write_idx(x, out);
+                out.push(')');
+            }
+            ITerm::Delay(x) => {
+                out.push_str("IDelay(");
+                self.write_idx(x, out);
+                out.push(')');
+            }
+            ITerm::Codata(n, fs) => {
+                out.push_str("ICodata(");
+                out.push_str(n.as_str());
+                for (k, v) in fs {
+                    out.push(',');
+                    out.push_str(k.as_str());
+                    out.push('=');
+                    self.write_idx(v, out);
+                }
+                out.push(')');
+            }
+            ITerm::MVar(m) => {
+                let slot = self.intern_meta("idx", *m);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?i{slot}"));
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn write_prop(&mut self, prop: &PTerm, out: &mut String) {
+        let pz = self.uni.resolve_prop(prop);
+        match &pz {
+            PTerm::Lit(b) => out.push_str(if *b { "PTrue" } else { "PFalse" }),
+            PTerm::Cmp(op, a, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("PCmp({op:?},"));
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Eq(a, b) => {
+                out.push_str("PEq(");
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Bisim(ty, a, b) => {
+                out.push_str("PBisim(");
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_idx(a, out);
+                out.push(',');
+                self.write_idx(b, out);
+                out.push(')');
+            }
+            PTerm::Not(p) => {
+                out.push_str("PNot(");
+                self.write_prop(p, out);
+                out.push(')');
+            }
+            PTerm::And(a, b) => {
+                out.push_str("PAnd(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Or(a, b) => {
+                out.push_str("POr(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Implies(a, b) => {
+                out.push_str("PImp(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Iff(a, b) => {
+                out.push_str("PIff(");
+                self.write_prop(a, out);
+                out.push(',');
+                self.write_prop(b, out);
+                out.push(')');
+            }
+            PTerm::Forall(x, ty, body) => {
+                out.push_str("PAll(");
+                out.push_str(x);
+                out.push(':');
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_prop(body, out);
+                out.push(')');
+            }
+            PTerm::Exists(x, ty, body) => {
+                out.push_str("PEx(");
+                out.push_str(x);
+                out.push(':');
+                self.write_ty(ty, out);
+                out.push(',');
+                self.write_prop(body, out);
+                out.push(')');
+            }
+            PTerm::App(f, args) => {
+                out.push_str("PApp(");
+                out.push_str(f);
+                for a in args {
+                    out.push(',');
+                    self.write_idx(a, out);
+                }
+                out.push(')');
+            }
+            PTerm::Pred(p, a) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("PPred({p:?},"));
+                self.write_idx(a, out);
+                out.push(')');
+            }
+            PTerm::Var(v) => {
+                out.push_str("PV(");
+                out.push_str(v);
+                out.push(')');
+            }
+            PTerm::MVar(m) => {
+                let slot = self.intern_meta("prp", *m);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?p{slot}"));
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn write_ty(&mut self, ty: &Ty, out: &mut String) {
+        let tz = self.uni.zonk(ty);
+        match &tz {
+            Ty::Int => out.push_str("Int"),
+            Ty::Nat => out.push_str("Nat"),
+            Ty::Bool => out.push_str("Bool"),
+            Ty::Unit => out.push_str("Unit"),
+            Ty::Bytes => out.push_str("Bytes"),
+            Ty::Sym => out.push_str("Sym"),
+            Ty::Prim(s) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Prim({s:?})"));
+            }
+            Ty::Param(p) => {
+                out.push_str("Param(");
+                out.push_str(p.as_str());
+                out.push(')');
+            }
+            Ty::Region(r) => {
+                out.push_str("Reg(");
+                self.check_region(r, out);
+                out.push(')');
+            }
+            Ty::Meta(m) => {
+                let slot = self.intern_meta("ty", m.0);
+                let _ = std::fmt::Write::write_fmt(out, format_args!("?t{slot}"));
+            }
+            Ty::Adt(n, args) => {
+                out.push_str("Adt(");
+                out.push_str(n.as_str());
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Tuple(args) => {
+                out.push_str("Tup(");
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Fun(a, m, eff, b) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Fun({m:?},"));
+                self.write_ty(a, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(b, out);
+                out.push(')');
+            }
+            Ty::Thunk { eff, inner } => {
+                out.push_str("Thunk(");
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Row(eff) => {
+                out.push_str("Row(");
+                self.write_row(eff, out);
+                out.push(')');
+            }
+            Ty::Later { clock, inner } => {
+                out.push_str("Later(");
+                if let Some(c) = clock {
+                    self.check_region(c, out);
+                }
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Lazy { eff, region, inner } => {
+                out.push_str("Lazy(");
+                self.write_row(eff, out);
+                out.push(',');
+                self.check_region(region, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Ref(r, inner) => {
+                out.push_str("Ref(");
+                self.check_region(r, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Mut(r, inner) => {
+                out.push_str("Mut(");
+                self.check_region(r, out);
+                out.push(',');
+                self.write_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Handler {
+                label,
+                input,
+                output,
+                eff,
+                resumption,
+            } => {
+                let _ = std::fmt::Write::write_fmt(
+                    out,
+                    format_args!("Handler({},{resumption:?},", label.head),
+                );
+                if let Some(arg) = &label.arg {
+                    self.check_region(arg, out);
+                }
+                out.push(',');
+                if let Some(ty) = &label.ty_arg {
+                    self.write_ty(ty, out);
+                }
+                out.push(',');
+                self.write_ty(input, out);
+                out.push(',');
+                self.write_ty(output, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(')');
+            }
+            Ty::Sort(s) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Sort({s:?})"));
+            }
+            Ty::Idx(term) => {
+                out.push_str("Idx(");
+                self.write_idx(term, out);
+                out.push(')');
+            }
+            Ty::Prp(prop) => {
+                out.push_str("Prp(");
+                self.write_prop(prop, out);
+                out.push(')');
+            }
+            Ty::Pi {
+                var,
+                dom,
+                mult,
+                eff,
+                cod,
+            } => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Pi({var},{mult:?},"));
+                self.write_ty(dom, out);
+                out.push(',');
+                self.write_row(eff, out);
+                out.push(',');
+                self.write_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Sigma { var, dom, cod } => {
+                out.push_str("Sig(");
+                out.push_str(var.as_str());
+                out.push(',');
+                self.write_ty(dom, out);
+                out.push(',');
+                self.write_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Ptr { role, pointee } => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Ptr({role:?},"));
+                self.write_ty(pointee, out);
+                out.push(')');
+            }
+            Ty::App(f, args) => {
+                out.push_str("App(");
+                self.write_ty(f, out);
+                for a in args {
+                    out.push(',');
+                    self.write_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Former(f) => {
+                let _ = std::fmt::Write::write_fmt(out, format_args!("Former({f:?})"));
+            }
+            Ty::Forall(scheme) => {
+                let _ = std::fmt::Write::write_fmt(
+                    out,
+                    format_args!(
+                        "Forall({:?},{:?},{:?},{:?},",
+                        scheme.params, scheme.row_params, scheme.region_params, scheme.ctx
+                    ),
+                );
+                self.write_ty(&scheme.ty, out);
+                out.push(')');
+            }
+            Ty::Qual(ctx, body) => {
+                out.push_str("Qual(");
+                for (_, c) in ctx {
+                    self.write_class_app(c, out);
+                    out.push(';');
+                }
+                self.write_ty(body, out);
+                out.push(')');
+            }
+            Ty::Via(inner, inst) => {
+                out.push_str("Via(");
+                self.write_ty(inner, out);
+                out.push(',');
+                out.push_str(inst.as_str());
+                out.push(')');
+            }
+        }
+    }
+
+    fn write_class_app(&mut self, wanted: &ClassApp, out: &mut String) {
+        out.push_str(wanted.class.as_str());
+        out.push('[');
+        for (i, a) in wanted.args.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.write_ty(a, out);
+        }
+        out.push(']');
+    }
+}
+
+fn canon_class_app(uni: &ResolverUni<'_>, wanted: &ClassApp) -> (String, bool) {
+    let mut state = CanonState::new(uni);
+    let mut out = String::new();
+    state.write_class_app(wanted, &mut out);
+    (out, state.is_ground)
+}
+
+fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> String {
+    if scope.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, (b, c)) in scope.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        out.push_str(&b.binder_key());
+        out.push(':');
+        let cz = uni.zonk_class(c);
+        let (ckey, _) = canon_class_app(uni, &cz);
+        out.push_str(&ckey);
+    }
+    out
+}
+
+impl<'a, B> DictionaryResolver<'a, B> {
+    fn new(checker: &'a Checker, uni: ResolverUni<'a>) -> Self {
+        Self::with_table(checker, uni, DictTable::default())
+    }
+
+    fn with_table(checker: &'a Checker, uni: ResolverUni<'a>, table: DictTable<B>) -> Self {
+        Self {
+            checker,
+            uni,
+            transfers: Vec::new(),
+            table,
+            active: Vec::new(),
+            searches: Vec::new(),
+        }
+    }
+
+    fn record_search(&mut self, class: &str, head: &str) {
+        self.searches.push((class.to_string(), head.to_string()));
+        self.checker.record_instance_search(class, head);
+    }
+}
+
+impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
     fn literal_metas(&self) -> Vec<EitherMeta> {
         let mut result = Vec::new();
         for pending in &self.checker.literal_pends {
@@ -96,7 +744,7 @@ impl DictionaryResolver<'_> {
         result
     }
 
-    fn lexical<B: Clone>(&mut self, wanted: &ClassApp, scope: &[(B, ClassApp)]) -> Option<DictExpr<B>> {
+    fn lexical(&mut self, wanted: &ClassApp, scope: &[(B, ClassApp)]) -> Option<DictExpr<B>> {
         let wanted_z = self.uni.zonk_class(wanted);
         for (local, binder) in scope.iter().rev() {
             let binder_z = self.uni.zonk_class(binder);
@@ -116,13 +764,24 @@ impl DictionaryResolver<'_> {
         None
     }
 
-    fn solve<B: Clone + From<LocalId>>(
+    fn solve(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
         depth: usize,
         span: ast::Span,
     ) -> Result<SolveOutcome<B>> {
+        self.solve_core(wanted, scope, depth, span)
+            .map_err(|e| e.error)
+    }
+
+    fn solve_core(
+        &mut self,
+        wanted: &ClassApp,
+        scope: &[(B, ClassApp)],
+        depth: usize,
+        span: ast::Span,
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
         let saved_defer = self.uni.defer_stuck_families();
         self.uni.set_defer_stuck_families(false);
         let res = self.solve_inner(wanted, scope, depth, span);
@@ -136,7 +795,7 @@ impl DictionaryResolver<'_> {
     /// field, whose type `a` takes; any other type needs a `HasField`
     /// constraint in scope. A record's evidence is never guessed from the
     /// field name, so records may share field names freely.
-    fn solve_has_field<B: Clone>(
+    fn solve_has_field(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
@@ -211,22 +870,22 @@ impl DictionaryResolver<'_> {
         }
     }
 
-    fn solve_inner<B: Clone + From<LocalId>>(
+    fn solve_inner(
         &mut self,
         wanted: &ClassApp,
         scope: &[(B, ClassApp)],
         depth: usize,
         span: ast::Span,
-    ) -> Result<SolveOutcome<B>> {
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
         if depth > 64 {
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 "dictionary resolution too deep (recursive instance?)",
-            ));
+            )));
         }
         let wanted_z = self.uni.zonk_class(wanted);
         if wanted_z.class == "HasField" {
-            return self.solve_has_field(&wanted_z, scope, span);
+            return self.solve_has_field(&wanted_z, scope, span).map_err(InternalSolveErr::plain);
         }
         // The same lexical matcher serves term calls and law telescopes.
         if let Some(dictionary) = self.lexical(&wanted_z, scope) { return Ok(Solved(dictionary)); }
@@ -238,11 +897,137 @@ impl DictionaryResolver<'_> {
             } else {
                 "supply one lexically with `with (cap = ...) in` or `f @{cap = ...}`, or take it in a constraint"
             };
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("no {} capability in scope; {}", wanted_z, hint),
+            )));
+        }
+
+        let (goal_key, is_ground) = canon_class_app(&self.uni, &wanted_z);
+        let goal_disp = crate::diagnostic!("{}", wanted_z);
+        if let Some(pos) = self.active.iter().position(|g| g.key == goal_key) {
+            let chain: String = self.active[pos..]
+                .iter()
+                .map(|g| g.display.as_str())
+                .chain(std::iter::once(goal_disp.as_str()))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            return Err(InternalSolveErr::cycle(
+                Error::at(
+                    span,
+                    format!("recursive instance cycle in dictionary resolution: {chain}"),
+                ),
+                goal_key,
             ));
         }
+
+        let table_eligible = is_ground && !self.checker.provisional_declarations;
+        let table_key = if table_eligible {
+            let scope_key = scope_cache_key(&self.uni, scope);
+            let k = if scope_key.is_empty() {
+                goal_key.clone()
+            } else {
+                format!("{scope_key}|{goal_key}")
+            };
+            if let Some(entry) = self.table.entries.get(&k).cloned() {
+                match entry {
+                    DictTableOutcome::Solved {
+                        expr,
+                        transfers,
+                        searches,
+                    } => {
+                        self.table.hits += 1;
+                        for (c, h) in &searches {
+                            self.record_search(c, h);
+                        }
+                        for mut t in transfers {
+                            t.span = span;
+                            self.transfers.push(t);
+                        }
+                        return Ok(Solved(expr));
+                    }
+                    DictTableOutcome::Failed {
+                        message,
+                        searches,
+                        cycle_root,
+                    } => {
+                        if cycle_root.is_none() || cycle_root.as_deref() == Some(goal_key.as_str()) {
+                            self.table.hits += 1;
+                            for (c, h) in &searches {
+                                self.record_search(c, h);
+                            }
+                            return Err(InternalSolveErr::plain(Error::at(span, message)));
+                        }
+                    }
+                }
+            }
+            Some(k)
+        } else {
+            None
+        };
+
+        self.active.push(ActiveDictGoal {
+            key: goal_key.clone(),
+            display: goal_disp,
+        });
+        let transfers_start = self.transfers.len();
+        let searches_start = self.searches.len();
+        let res = self.solve_uncached(&wanted_z, scope, depth, span);
+        self.active.pop();
+
+        match res {
+            Ok(Solved(expr)) => {
+                if let Some(k) = table_key {
+                    let (_, still_ground) = canon_class_app(&self.uni, &self.uni.zonk_class(&wanted_z));
+                    if still_ground {
+                        self.table.entries.insert(
+                            k,
+                            DictTableOutcome::Solved {
+                                expr: expr.clone(),
+                                transfers: self.transfers[transfers_start..].to_vec(),
+                                searches: self.searches[searches_start..].to_vec(),
+                            },
+                        );
+                    }
+                }
+                Ok(Solved(expr))
+            }
+            Ok(Ambiguous) => {
+                self.transfers.truncate(transfers_start);
+                self.searches.truncate(searches_start);
+                Ok(Ambiguous)
+            }
+            Err(mut err) => {
+                self.transfers.truncate(transfers_start);
+                let self_contained_cycle = err.cycle_root.as_deref() == Some(goal_key.as_str());
+                if self_contained_cycle {
+                    err.cycle_root = None;
+                }
+                if let Some(k) = table_key {
+                    if err.cycle_root.is_none() {
+                        self.table.entries.insert(
+                            k,
+                            DictTableOutcome::Failed {
+                                message: err.error.message.clone(),
+                                searches: self.searches[searches_start..].to_vec(),
+                                cycle_root: None,
+                            },
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn solve_uncached(
+        &mut self,
+        wanted_z: &ClassApp,
+        scope: &[(B, ClassApp)],
+        depth: usize,
+        span: ast::Span,
+    ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
+        let wanted = wanted_z;
         let class = wanted_z.class.clone();
         // The `Copy` class is compiler-known with structural instances
         // (ownership and usage design, section 3); there are no user
@@ -256,19 +1041,19 @@ impl DictionaryResolver<'_> {
                 return if self.checker.copy_structural(t, scope, &mut Vec::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Copy evidence for {} (copying needs a Copy type or a `Copy a =>` constraint)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Copy expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Share" {
             if let [t] = wanted_z.args.as_slice() {
@@ -278,19 +1063,19 @@ impl DictionaryResolver<'_> {
                 return if self.checker.share_structural(t, scope, &mut Vec::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Share evidence for {} (sharing across concurrent/abandoned workers requires a Share type or a `Share a =>` constraint)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Share expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         // `Nonempty a` is compiler-known with structural instances: a type
         // is inhabited when one of its constructors has every field
@@ -304,19 +1089,19 @@ impl DictionaryResolver<'_> {
                 return if !self.checker.type_is_uninhabited(t, &mut std::collections::HashSet::new()) {
                     Ok(Solved(DictExpr::Marker))
                 } else {
-                    Err(Error::at(
+                    Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!(
                             "no Nonempty evidence for {} (a `#[diverges]` return type must be provably inhabited)",
                             t
                         ),
-                    ))
+                    )))
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Nonempty expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Kernel" {
             if let [t] = wanted_z.args.as_slice() {
@@ -325,16 +1110,16 @@ impl DictionaryResolver<'_> {
                 }
                 return match self.checker.kernel_structural(t, scope) {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no Kernel evidence for {}: {}", t, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Kernel expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if class == "Boxed" {
             if let [t] = wanted_z.args.as_slice() {
@@ -343,16 +1128,16 @@ impl DictionaryResolver<'_> {
                 }
                 return match self.checker.boxed_structural(t, scope) {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no Boxed evidence for {}: {}", t, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("Boxed expects exactly one type argument, got {}", wanted_z),
-            ));
+            )));
         }
         if matches!(class.as_str(), "Direct" | "Concurrent" | "ParSafe") {
             if let [r] = wanted_z.args.as_slice() {
@@ -378,16 +1163,16 @@ impl DictionaryResolver<'_> {
                 };
                 return match res {
                     Ok(()) => Ok(Solved(DictExpr::Marker)),
-                    Err(reason) => Err(Error::at(
+                    Err(reason) => Err(InternalSolveErr::plain(Error::at(
                         span,
                         crate::diagnostic!("no {} evidence for {}: {}", class, r, reason),
-                    )),
+                    ))),
                 };
             }
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!("{} expects exactly one row argument, got {}", class, wanted_z),
-            ));
+            )));
         }
         if class == "Is" {
             if let [have, need] = wanted_z.args.as_slice() {
@@ -430,26 +1215,26 @@ impl DictionaryResolver<'_> {
                         .get(&(span.line(), span.col()))
                     {
                         if let Some(weak) = facts.iter().rfind(|f| !Checker::optic_is_subkind(f.new_kind, n)) {
-                            return Err(Error::at(
+                            return Err(InternalSolveErr::plain(Error::at(
                                 weak.span,
                                 format!(
                                     "optic has kind `{have_disp}`, not `{need_disp}`: `{}` ({})",
                                     weak.seg_text, weak.reason
                                 ),
-                            ));
+                            )));
                         }
                     }
-                    return Err(Error::at(
+                    return Err(InternalSolveErr::plain(Error::at(
                         span,
                         format!(
                             "optic has kind `{have_disp}`, which cannot be used as `{need_disp}`"
                         ),
-                    ));
+                    )));
                 }
-                return Err(Error::at(
+                return Err(InternalSolveErr::plain(Error::at(
                     span,
                     crate::diagnostic!("optic kind `{}` does not satisfy `{}`", have_z, need_z),
-                ));
+                )));
             }
         }
         // Collection literals default their container when nothing else
@@ -495,7 +1280,7 @@ impl DictionaryResolver<'_> {
             .map(|t| self.uni.zonk(t).to_string())
             .and_then(|t| crate::driver::query::head_symbol(&t))
             .unwrap_or_else(|| "*".to_string());
-        self.checker.record_instance_search(&class, &bucket_head);
+        self.record_search(&class, &bucket_head);
         if let Some(idxs) = self.checker.resolution_class_indices(&class) {
             for &i in idxs {
                 if !self.checker.resolution_instances()[i].implicit && Some(i) != self.checker.self_instance
@@ -667,28 +1452,28 @@ impl DictionaryResolver<'_> {
                                                 || self.uni.unify(b1_out, t2_out).is_err()
                                             {
                                                 self.uni.commit(outer);
-                                                return Err(Error::at(
+                                                return Err(InternalSolveErr::plain(Error::at(
                                                     span,
                                                     format!(
                                                         "cannot compose incompatible optics `{}` and `{}`",
                                                         self.uni.zonk(f_arg),
                                                         self.uni.zonk(g_arg),
                                                     ),
-                                                ));
+                                                )));
                                             }
                                         }
                                         self.uni.commit(outer);
                                         return Ok(Solved(DictExpr::Marker));
                                     }
                                     self.uni.commit(outer);
-                                    return Err(Error::at(
+                                    return Err(InternalSolveErr::plain(Error::at(
                                         span,
                                         format!(
                                             "cannot compose {} optic with {} optic",
                                             Checker::optic_display_kind(n1),
                                             Checker::optic_display_kind(n2),
                                         ),
-                                    ));
+                                    )));
                                 }
                             }
                         }
@@ -698,25 +1483,25 @@ impl DictionaryResolver<'_> {
                             {
                                 if let Err(msg) = self.uni.unify_rows(fe, &EffRow::pure()) {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(span, msg));
+                                    return Err(InternalSolveErr::plain(Error::at(span, msg)));
                                 }
                                 if let Err(msg) = crate::types::unify_mults(*fm, Mult::Many) {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(span, msg));
+                                    return Err(InternalSolveErr::plain(Error::at(span, msg)));
                                 }
                                 if self.uni.unify(s, t).is_err()
                                     || self.uni.unify(a, b).is_err()
                                     || self.uni.unify(a, ga).is_err()
                                 {
                                     self.uni.rollback_to(outer);
-                                    return Err(Error::at(
+                                    return Err(InternalSolveErr::plain(Error::at(
                                         span,
                                         crate::diagnostic!(
                                             "cannot compose incompatible optics `{}` and `{}`",
                                             self.uni.zonk(f_arg),
                                             self.uni.zonk(g_arg),
                                         ),
-                                    ));
+                                    )));
                                 }
                                 let k1z = self.uni.zonk(k1);
                                 if !self.uni.free_metas(&k1z).is_empty() {
@@ -726,13 +1511,13 @@ impl DictionaryResolver<'_> {
                                 if let Some(n1) = Checker::optic_kind_name(&k1z) {
                                     if Checker::optic_join_kind(n1, "K_Getter").is_none() {
                                         self.uni.commit(outer);
-                                        return Err(Error::at(
+                                        return Err(InternalSolveErr::plain(Error::at(
                                             span,
                                             format!(
                                                 "cannot compose {} optic with plain function (Getter)",
                                                 Checker::optic_display_kind(n1),
                                             ),
-                                        ));
+                                        )));
                                     }
                                 }
                                 self.uni.commit(outer);
@@ -742,15 +1527,15 @@ impl DictionaryResolver<'_> {
                         (Ty::Fun(_, m1, e1, res1), Ty::Fun(arg2, m2, e2, _)) => {
                             if let Err(msg) = self.uni.unify_rows(e1, e2) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if let Err(msg) = crate::types::unify_mults(*m1, Mult::Many) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if let Err(msg) = crate::types::unify_mults(*m2, Mult::Many) {
                                 self.uni.rollback_to(outer);
-                                return Err(Error::at(span, msg));
+                                return Err(InternalSolveErr::plain(Error::at(span, msg)));
                             }
                             if self.uni.unify(res1, arg2).is_ok() {
                                 self.uni.commit(outer);
@@ -762,14 +1547,14 @@ impl DictionaryResolver<'_> {
                 }
             }
             self.uni.commit(outer);
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!(
                     "no instance for {}{}",
                     wanted_z,
                     self.uni.with_ref(|u| undetermined_hint(u, &wanted_z))
                 ),
-            ));
+            )));
         }
         // Most-specific lattice resolution (refinement types design,
         // "instance heads at refinements"): among the candidates whose
@@ -820,13 +1605,13 @@ impl DictionaryResolver<'_> {
                 None => &wanted_z,
             };
             self.uni.commit(outer);
-            return Err(Error::at(
+            return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!(
                     "coherence: instances `{}` (head {}) and `{}` (head {}) are incomparable constrained instances, and both match this refinement ({}) (the coherence rule: a use at a common refinement needs one most-specific instance; state one head with a predicate implying the other)",
                     a.name, a.target, b.name, b.target, point
                 ),
-            ));
+            )));
         } else {
             // One strongest class: a stated head beats the generic
             // transfer (most-specific, like typeclass instance selection);
@@ -969,10 +1754,10 @@ impl DictionaryResolver<'_> {
                     continue;
                 }
             };
-            let outcome = match self.solve(&c, scope, depth + 1, span) {
+            let outcome = match self.solve_core(&c, scope, depth + 1, span) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    self.uni.commit(selection);
+                    self.uni.rollback_to(selection);
                     return Err(error);
                 }
             };
@@ -991,11 +1776,11 @@ impl DictionaryResolver<'_> {
                             .find(|i| i.base_id == *id && !i.method_obligs.is_empty())
                         {
                             let cz = self.uni.zonk_class(&c);
-                            self.uni.commit(selection);
-                            return Err(Error::at(
+                            self.uni.rollback_to(selection);
+                            return Err(InternalSolveErr::plain(Error::at(
                                 span,
                                 Checker::method_oblig_refusal(si, &cz),
-                            ));
+                            )));
                         }
                     }
                     // The generic transfer's rep-identity
@@ -1034,5 +1819,215 @@ impl DictionaryResolver<'_> {
             .map(|p| sub.get(p).cloned().unwrap_or(Ty::Unit))
             .collect();
         Ok(Solved(DictExpr::Instance(base_id, subs, tys)))
+    }
+}
+
+#[cfg(test)]
+mod tabled_dict_tests {
+    use super::*;
+
+    fn mk_instance(
+        module: &str,
+        name: &str,
+        params: Vec<&str>,
+        ctx_classes: Vec<ClassApp>,
+        target: ClassApp,
+    ) -> InstanceInfo {
+        InstanceInfo {
+            module: module.to_string(),
+            name: name.to_string(),
+            base_id: GlobalId(format!("{module}.{name}").into()),
+            base: false,
+            implicit: true,
+            params: params.into_iter().map(String::from).collect(),
+            val_params: Vec::new(),
+            prop_params: Vec::new(),
+            row_params: Vec::new(),
+            region_params: Vec::new(),
+            ctx: ctx_classes
+                .into_iter()
+                .enumerate()
+                .map(|(i, c)| InstCtx::Dict(format!("d{i}"), c))
+                .collect(),
+            target,
+            method_obligs: Vec::new(),
+            method_contracts: Vec::new(),
+        }
+    }
+
+    fn register_inst(checker: &mut Checker, inst: InstanceInfo) {
+        let idx = checker.instance_list.len();
+        let class = inst.target.class.to_string();
+        let name = inst.name.clone();
+        checker.instance_list.push(inst);
+        checker.instances.entry(class).or_default().push(idx);
+        checker.instances_by_name.entry(name).or_default().push(idx);
+    }
+
+    #[test]
+    fn alpha_canonicalization_normalizes_metas_and_preserves_ground_distinctions() {
+        let mut raw_uni = Unifier::new();
+        let m1 = raw_uni.fresh();
+        let m2 = raw_uni.fresh();
+        let uni = ResolverUni::Owned(raw_uni);
+
+        let a = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m1.clone(), m2.clone()])],
+        };
+        let b = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m2.clone(), m1.clone()])],
+        };
+        let c = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![m1.clone(), m1])],
+        };
+        let g = ClassApp {
+            class: "Eq".into(),
+            args: vec![Ty::Adt("Pair".into(), vec![Ty::Int, Ty::Int])],
+        };
+
+        let (ka, ga) = canon_class_app(&uni, &a);
+        let (kb, gb) = canon_class_app(&uni, &b);
+        let (kc, gc) = canon_class_app(&uni, &c);
+        let (kg, gg) = canon_class_app(&uni, &g);
+
+        assert!(!ga && !gb && !gc && gg);
+        assert_eq!(ka, kb, "distinct metas in same order alpha-normalize identically");
+        assert_ne!(ka, kc, "repeated meta differs from distinct metas");
+        assert_ne!(ka, kg);
+    }
+
+    #[test]
+    fn diamond_hierarchy_hits_table_and_resolves_in_linear_steps() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance("M", "C0Int", vec![], vec![], ClassApp { class: "C0".into(), args: vec![Ty::Int] }),
+        );
+        for level in 1..=14 {
+            let prev = format!("C{}", level - 1);
+            let cur = format!("C{level}");
+            register_inst(
+                &mut checker,
+                mk_instance(
+                    "M",
+                    &format!("{cur}A"),
+                    vec!["a"],
+                    vec![
+                        ClassApp { class: prev.clone().into(), args: vec![Ty::Param("a".into())] },
+                        ClassApp { class: prev.into(), args: vec![Ty::Param("a".into())] },
+                    ],
+                    ClassApp { class: cur.into(), args: vec![Ty::Param("a".into())] },
+                ),
+            );
+        }
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let res = resolver
+            .solve(&ClassApp { class: "C14".into(), args: vec![Ty::Int] }, &[], 0, span)
+            .expect("diamond hierarchy must resolve");
+        assert!(matches!(res, SolveOutcome::Solved(_)));
+        assert_eq!(resolver.table.entries.len(), 15, "C0..C14 tabled exactly once");
+        assert_eq!(resolver.table.hits, 14, "each level C1..C14 reuses C(k-1) from the table");
+    }
+
+    #[test]
+    fn cycle_detection_catches_mutual_branching_cycles_immediately() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "InstA",
+                vec!["a"],
+                vec![
+                    ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+                    ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+                ],
+                ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+            ),
+        );
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "InstB",
+                vec!["a"],
+                vec![
+                    ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+                    ClassApp { class: "LoopA".into(), args: vec![Ty::Param("a".into())] },
+                ],
+                ClassApp { class: "LoopB".into(), args: vec![Ty::Param("a".into())] },
+            ),
+        );
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let err = resolver
+            .solve(&ClassApp { class: "LoopA".into(), args: vec![Ty::Int] }, &[], 0, span)
+            .err()
+            .expect("mutual cycle must fail immediately");
+        assert!(
+            err.message.contains("recursive instance cycle") && err.message.contains("->"),
+            "unexpected cycle diagnostic: {}",
+            err.message
+        );
+        assert!(resolver.active.is_empty(), "active goal stack must unwind cleanly");
+    }
+
+    #[test]
+    fn scope_shadowing_keeps_distinct_table_entries() {
+        let mut checker = Checker::new();
+        register_inst(
+            &mut checker,
+            mk_instance("M", "ScoreInt", vec![], vec![], ClassApp { class: "Score".into(), args: vec![Ty::Int] }),
+        );
+        register_inst(
+            &mut checker,
+            mk_instance(
+                "M",
+                "ScoreBox",
+                vec!["a"],
+                vec![ClassApp { class: "Score".into(), args: vec![Ty::Param("a".into())] }],
+                ClassApp {
+                    class: "Score".into(),
+                    args: vec![Ty::Adt("Box".into(), vec![Ty::Param("a".into())])],
+                },
+            ),
+        );
+
+        let uni = ResolverUni::Owned(Unifier::new());
+        let mut resolver = DictionaryResolver::<LocalId>::new(&checker, uni);
+        let span = ast::Span::new(1, 1);
+        let wanted = ClassApp {
+            class: "Score".into(),
+            args: vec![Ty::Adt("Box".into(), vec![Ty::Int])],
+        };
+
+        let Solved(outer_dict) = resolver.solve(&wanted, &[], 0, span).unwrap() else {
+            panic!("outer Score (Box Int) must resolve");
+        };
+        let local_scope = vec![(
+            LocalId(7),
+            ClassApp {
+                class: "Score".into(),
+                args: vec![Ty::Int],
+            },
+        )];
+        let Solved(inner_dict) = resolver.solve(&wanted, &local_scope, 0, span).unwrap() else {
+            panic!("inner Score (Box Int) must resolve");
+        };
+        match (&outer_dict, &inner_dict) {
+            (DictExpr::Instance(_, os, _), DictExpr::Instance(_, is, _)) => {
+                assert!(matches!(os[0], DictExpr::Instance(..)));
+                assert!(matches!(is[0], DictExpr::Binder(LocalId(7))));
+            }
+            _ => panic!("expected Instance dicts"),
+        }
     }
 }

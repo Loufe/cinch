@@ -760,11 +760,7 @@ impl Checker {
                 for w in &self.wants[wants_len..] {
                     let wanted = self.uni.zonk_class(&w.class);
                     let (_, _guard) = self.uni.enter_snapshot();
-                    let mut resolver = DictionaryResolver {
-                        checker: self,
-                        uni: ResolverUni::Shared(&self.uni),
-                        transfers: Vec::new(),
-                    };
+                    let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                     if resolver.solve(&wanted, &w.scope, 0, w.span).is_err() {
                         ok = false;
                         break;

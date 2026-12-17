@@ -113,8 +113,8 @@ impl Checker {
         let mut uni = self.uni.take();
         let checkpoint = uni.snapshot();
         let want = &self.wants[position];
-        let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Owned(uni), transfers: Vec::new() };
-        let result = resolver.solve::<LocalId>(&want.class, &want.scope, 0, want.span);
+        let mut resolver = DictionaryResolver::new(self, ResolverUni::Owned(uni));
+        let result = resolver.solve(&want.class, &want.scope, 0, want.span);
         let eligible = resolver.transfers.iter().all(|transfer| {
             let instance = &self.resolution_instances()[transfer.instance];
             !instance.base && instance.closed_declaration_header()

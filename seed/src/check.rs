@@ -9011,6 +9011,9 @@ struct Checker {
     dep_flow_summaries: HashMap<String, Vec<crate::interface::FlowEdgeExport>>,
     /// M1.3c R2: deferred `GuardMutation`/`NegativeMutation` `compiler/Test` entries executed post-Step-3/4.
     pending_negative_tests: Vec<(String, String, String, ast::Span)>,
+    /// Tabled dictionary resolution cache (Selsam, Ullrich, de Moura 2020)
+    /// across wants and definitions within a stable module/instance epoch.
+    dict_table: RefCell<CheckerDictTable>,
 }
 
 /// A `generate do` block collected for compile-time execution (staging).
@@ -9806,6 +9809,7 @@ impl Checker {
             ifds_dataflow_specs: Vec::new(),
             dep_flow_summaries: HashMap::new(),
             pending_negative_tests: Vec::new(),
+            dict_table: RefCell::new(CheckerDictTable::default()),
         }
     }
 
@@ -20004,11 +20008,7 @@ impl Checker {
         // nested snapshot, and the outer IndexInference guard rolls back all
         // speculative metas on drop.
         let snapshot = inference.uni.snapshot();
-        let mut resolver = DictionaryResolver {
-            checker: self,
-            uni: ResolverUni::Shared(inference.uni),
-            transfers: Vec::new(),
-        };
+        let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(inference.uni));
         let pending = std::mem::take(&mut inference.dictionaries);
         let resolved = self.resolve_index_dictionaries(&mut resolver, pending, &inference.watermarks);
         let DictionaryResolver { mut uni, transfers, .. } = resolver;
@@ -20035,7 +20035,7 @@ impl Checker {
         Ok(())
     }
 
-    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
+    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_, IndexDictionaryBinding>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
         while !pending.is_empty() {
             let mut remaining = Vec::new(); let mut progress = false;
             for request in pending {
@@ -22111,7 +22111,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 dictionary
             }
@@ -22133,7 +22133,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 Some(dictionary)
             }
@@ -22150,7 +22150,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 selected = dictionary;
                 &selected
@@ -27474,10 +27474,52 @@ impl Checker {
         // store as an argument), so the store moves in and back out instead
         // of being copied. The resolver's store replaces the checker's on
         // every outcome, as before.
-        let uni = ResolverUni::Owned(self.uni.take());
-        let mut resolver = DictionaryResolver { checker: self, uni, transfers: Vec::new() };
+        let uni_owned = self.uni.take();
+        let active_reprs_key = if uni_owned.active_reprs.is_empty() {
+            String::new()
+        } else {
+            let mut pairs: Vec<(&str, &str)> = uni_owned
+                .active_reprs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            pairs.sort_unstable();
+            pairs
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let table = {
+            let mut state = self.dict_table.borrow_mut();
+            let valid = state.instance_count == self.instance_list.len()
+                && state.type_count == self.types.len()
+                && state.type_alias_count == self.type_aliases.len()
+                && state.self_instance == self.self_instance
+                && state.collecting_declarations == self.collecting_declarations
+                && state.provisional_declarations == self.provisional_declarations
+                && state.cur_mod_params_len == self.cur_mod_params.len()
+                && state.current_module == self.current_module
+                && state.active_reprs_key == active_reprs_key;
+            if !valid {
+                state.instance_count = self.instance_list.len();
+                state.type_count = self.types.len();
+                state.type_alias_count = self.type_aliases.len();
+                state.self_instance = self.self_instance;
+                state.collecting_declarations = self.collecting_declarations;
+                state.provisional_declarations = self.provisional_declarations;
+                state.cur_mod_params_len = self.cur_mod_params.len();
+                state.current_module = self.current_module.clone();
+                state.active_reprs_key = active_reprs_key;
+                state.table.entries.clear();
+            }
+            std::mem::take(&mut state.table)
+        };
+        let uni = ResolverUni::Owned(uni_owned);
+        let mut resolver = DictionaryResolver::with_table(self, uni, table);
         let result = resolver.solve(wanted, scope, depth, span);
-        let DictionaryResolver { uni, transfers, .. } = resolver;
+        let DictionaryResolver { uni, transfers, table, .. } = resolver;
+        self.dict_table.borrow_mut().table = table;
         self.uni.set(uni.into_owned());
         for transfer in transfers {
             let instance = self.instance_list[transfer.instance].clone();
