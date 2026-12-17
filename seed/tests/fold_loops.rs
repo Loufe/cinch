@@ -31,7 +31,7 @@ fn calls(body: &str) -> impl Iterator<Item = &str> {
 // Compare calls, branches and comparisons on paths that can return to the loop header. On Halt
 // the producer has already evaluated its strict next state and must drop
 // it. Neither this exit nor unreachable cleanup blocks are loop costs.
-fn loop_work(body: &str) -> Option<Vec<&str>> {
+fn cycle_lines(body: &str) -> Option<Vec<&str>> {
     let mut blocks = BTreeMap::<_, Vec<_>>::new();
     let mut block = "";
     for line in body.lines().map(str::trim) {
@@ -68,16 +68,29 @@ fn loop_work(body: &str) -> Option<Vec<&str>> {
     {
         return None;
     }
-    let mut work = Vec::new();
-    for label in live {
-        for line in &blocks[label] {
-            if line.starts_with("br ") {
-                work.push("br");
-            } else if line.contains(" = icmp ") {
-                work.push("icmp");
-            } else if line.contains("call ") {
-                work.push(symbol(line).unwrap_or_else(|| panic!("indirect call in loop: {line}")));
-            }
+    Some(
+        live.into_iter()
+            .flat_map(|label| blocks[label].iter().copied())
+            .collect(),
+    )
+}
+
+fn cycle_calls<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    lines
+        .iter()
+        .filter(|line| line.contains("call "))
+        .map(|line| symbol(line).unwrap_or_else(|| panic!("indirect call in loop: {line}")))
+        .collect()
+}
+
+fn loop_work(body: &str) -> Option<Vec<&str>> {
+    let lines = cycle_lines(body)?;
+    let mut work = cycle_calls(&lines);
+    for line in lines {
+        if line.starts_with("br ") {
+            work.push("br");
+        } else if line.contains(" = icmp ") {
+            work.push("icmp");
         }
     }
     work.sort_unstable();
@@ -354,12 +367,70 @@ fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
     assert_eq!(output, concat!("xx", "xx", "rrxrxr", "r"));
 }
 
+fn driver_cycle<'a>(ir: &'a str, driver: &str) -> Vec<&'a str> {
+    let defs = definitions(ir);
+    let entry = entry_calls(&defs);
+    entry
+        .iter()
+        .filter(|n| n.contains(driver))
+        .find_map(|name| {
+            let body = defs.get(name)?;
+            cycle_lines(body).or_else(|| {
+                calls(body)
+                    .filter(|n| n.contains(driver))
+                    .find_map(|n| cycle_lines(defs.get(n)?))
+            })
+        })
+        .unwrap_or_else(|| panic!("no reachable back edge for {driver}"))
+}
+
+#[test]
+fn boxed_accumulator_survives_loop_releases() {
+    let source = common::cinch_corpus::source("fold_loops", "boxed");
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    check_direct_comparisons(&ir, &["fold$2dpull"], &[("ugt", 9223372036854775805, 1)]);
+}
+
 #[test]
 fn pipeline() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline");
     let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!(exit, 0, "{output}");
     check_loops(&ir, "fold-pull", &[0], Some(3));
+    check_direct_comparisons(
+        &ir,
+        &["fold$2dpull", ".manual"],
+        &[("eq", 0, 2), ("ne", 6, 1)],
+    );
+}
+
+// Parity alone would let both loops regress to dictionary calls.
+// An immediate Nat literal is distinguishable even from a boxed operand.
+fn check_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, usize)]) {
+    if std::env::var_os("CINCH_TEST_STANDALONE").is_none()
+        || common::external_frontend::configured().unwrap().is_none()
+    {
+        return;
+    }
+    for &driver in drivers {
+        let cycle = driver_cycle(ir, driver);
+        for &(predicate, literal, count) in expected {
+            let pattern = format!(" = icmp {predicate} i64 ");
+            let tagged = (literal * 2 + 1).to_string();
+            let matches = cycle
+                .iter()
+                .filter_map(|line| line.split_once(&pattern))
+                .filter(|(_, operands)| operands.split(", ").any(|v| v == tagged))
+                .count();
+            assert_eq!(matches, count, "{driver}: {cycle:?}");
+        }
+        for line in cycle_calls(&cycle) {
+            for forbidden in ["instance-method", "cinch_nat_cmp", "cinch_int_cmp", "apply"] {
+                assert!(!line.contains(forbidden), "{driver}: {line}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -369,6 +440,11 @@ fn pipeline_io() {
     assert_eq!(exit, 0, "{output}");
     assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
     check_loops(&ir, "fold-pull", &[4], Some(3));
+    check_direct_comparisons(
+        &ir,
+        &["fold$2dpull", ".manual"],
+        &[("eq", 0, 2), ("ne", 6, 1)],
+    );
 }
 
 #[test]
@@ -487,21 +563,8 @@ fn check_operation_cycles(ir: &str, drivers: &[&str]) {
     {
         return;
     }
-    let defs = definitions(ir);
-    let entry = entry_calls(&defs);
     for &driver in drivers {
-        let cycle = entry
-            .iter()
-            .filter(|n| n.contains(driver))
-            .find_map(|name| {
-                let body = defs.get(name)?;
-                loop_work(body).or_else(|| {
-                    calls(body)
-                        .filter(|n| n.contains(driver))
-                        .find_map(|n| loop_work(defs.get(n)?))
-                })
-            })
-            .unwrap_or_else(|| panic!("no reachable back edge for {driver}"));
+        let cycle = cycle_calls(&driver_cycle(ir, driver));
         for op in &cycle {
             for forbidden in ["cinch_ev_", ".checked", ".visit", "alloc", "apply", driver] {
                 assert!(!op.contains(forbidden), "{driver}: {cycle:?}");
@@ -516,6 +579,11 @@ fn operation_exit_leaves_the_success_cycle_free_of_handler_work() {
     let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
     check_operation_cycles(&ir, &["fold$2dpull", ".manual"]);
+    check_direct_comparisons(
+        &ir,
+        &["fold$2dpull", ".manual"],
+        &[("eq", 0, 1), ("eq", 3, 1)],
+    );
 }
 
 #[test]

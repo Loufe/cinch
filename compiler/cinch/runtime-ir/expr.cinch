@@ -299,9 +299,27 @@ application definitions locals w sp term f x = case head term of
       (case static-instance-method-call w name owner slot actuals evidence of
         Some (codes, own-codes, d, subdicts, extra) ->
           let noted = note-version owner slot own-codes w in
-          (case evidence-values definitions locals noted subdicts of
-            (with-subs, sub-vals) -> case evidences definitions locals with-subs extra of
-              (ready, extra-vals) -> function-call definitions locals ready sp d [] codes (sub-vals <> extra-vals) args)
+          -- Rechecking an imported body can also expose its dictionary.
+          -- A closed method still has the provider's checked total body.
+          let direct = case evidence of
+                [CEInstance _ _ factory ts (CEArgumentsEnd _)] | string-starts-with "i." factory ->
+                  (case imported-method-unit w name owner slot actuals factory ts of
+                    Some (unit, _, sc) | list-length (scheme-requirements sc) == 0 ->
+                      (case imported-native-body unit.symbol (writer-program w) of
+                        Some body ->
+                          let method-sc = qualified [] [] function in
+                          if list-length args == list-length (unit.params)
+                            && external-call-compatible w unit method-sc && inline-abi-agrees w unit method-sc then
+                            inline-checked-total definitions locals noted body args
+                          else None
+                        None -> None)
+                    _ -> None)
+                _ -> None
+          in case direct of
+            Some result -> result
+            None -> case evidence-values definitions locals noted subdicts of
+              (with-subs, sub-vals) -> case evidences definitions locals with-subs extra of
+                (ready, extra-vals) -> function-call definitions locals ready sp d [] codes (sub-vals <> extra-vals) args
         None -> case self-method-call definitions locals w sp name owner slot actuals evidence args of
           Some lowered -> lowered
           None -> case evidence of
@@ -653,19 +671,25 @@ inline-total definitions locals w found unit sc givens args = case givens of
   [] -> if list-length args /= list-length (unit.params) || not (inline-abi-agrees w unit sc) then None else
     (case found of
       None -> inline-known-unit definitions locals w (unit.symbol) args
-      Some function ->
-        let parameters = total-parameters function
-            count = list-length parameters
-        in if count /= list-length args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then
-          inline-known-unit definitions locals w (unit.symbol) args
-        else (case total-term function of
-          Some body -> (case plan-imported-operations body [] of
-            Some (plan, slots) | inline-linear slots count -> (case borrowed-operands definitions locals w args of
-              (ready, values) -> case inline-term ready (array-from-list values) plan of
-                (done, result, _) -> Some (done, result))
-            other -> inline-known-unit definitions locals w (unit.symbol) args)
-          None -> inline-known-unit definitions locals w (unit.symbol) args))
+      Some function -> case inline-checked-total definitions locals w function args of
+        Some lowered -> Some lowered
+        None -> inline-known-unit definitions locals w (unit.symbol) args)
   other -> None
+
+-- Only the checked operation tree justifies inlining a dictionary method.
+inline-checked-total: List CoreDefinition -> List Local -> Writer -> TotalFunction -> List CoreTerm -> Option (Writer, String)
+inline-checked-total definitions locals w function args =
+  let parameters = total-parameters function
+      count = list-length parameters
+  in if count /= list-length args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then None
+  else case total-term function of
+    Some body -> (case plan-imported-operations body [] of
+      Some (plan, slots) | inline-linear slots count -> (case borrowed-operands definitions locals w args of
+        (ready, values) -> case inline-term ready (array-from-list values) plan of
+          (done, result, _) -> Some (done, result))
+      _ -> None)
+    None -> None
+
 -- Borrow `#closure-env` on a live borrowed/local closure without dup/drop.
 borrowed-operands: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List (String, Bool))
 borrowed-operands definitions locals w terms = case terms of
