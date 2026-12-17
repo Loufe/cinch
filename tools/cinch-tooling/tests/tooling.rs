@@ -102,3 +102,18 @@ fn compiler_architecture_lint_enforces_budgets_layers_and_facades(){
  let repo=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
  assert_eq!(layout::check_compiler_architecture(repo).unwrap(),Vec::<String>::new());
 }
+
+#[test]
+fn compiler_layout_rejects_stray_regression_programs_and_archives() {
+    let root = sys::TempDir::new("cinch-layout-").unwrap();
+    let compiler = root.path().join("compiler");
+    for dir in ["cinch", "programs", "evidence"] {
+        fs::create_dir_all(compiler.join(dir)).unwrap();
+    }
+    assert!(layout::check_layout(root.path()).unwrap().is_empty());
+    fs::write(compiler.join("scratch.cinch"), "").unwrap();
+    fs::create_dir(compiler.join("repros")).unwrap();
+    let errors = layout::check_layout(root.path()).unwrap();
+    assert!(errors.iter().any(|e| e.contains("compiler/scratch.cinch")));
+    assert!(errors.iter().any(|e| e.contains("compiler/repros")));
+}

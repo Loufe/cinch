@@ -16,12 +16,17 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | Path | Contents |
 | --- | --- |
 | `cinch/` | The compiler implementation modules (one module per file matching its kebab-case slash path) |
-| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) and counterexample fixtures |
+| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) |
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
 | `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
-| `repros/` | Investigations and minimized reproducers |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
+
+### Regression tests
+
+Keep standalone regressions in [the Cinch corpus](../seed/tests/cinch/), grouped by the Rust suite that owns them. Add an `-- expect:` directive for cases the corpus runner can check independently. Keep multi-file projects and replay inputs together in [fixtures](../seed/tests/fixtures/). Reserve `programs/` for the bootstrap drivers.
+
+Frozen investigations, logs, obsolete probes and source snapshots are in Git at `3a498ab51`. For example, run `git show 3a498ab51:compiler/repros/pcg-wide-reuse-v1/review.md` from the repository root. To recover the full investigation tree, use `git archive 3a498ab51 compiler/repros | tar -x -C /path/to/scratch`.
 
 ### Stage 0 calling convention
 

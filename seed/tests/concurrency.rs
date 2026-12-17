@@ -227,7 +227,7 @@ fn an_unshared_mutable_capture_is_rejected() {
 
 #[test]
 fn local_task_callbacks_retain_their_captures_through_aliases() {
-    let opaque = include_str!("../../compiler/programs/task-capture-counterexamples/opaque-mutable-capture.cinch");
+    let opaque = common::cinch_corpus::source("task_capture", "opaque-mutable-capture");
     expect_err("opaque-bytes-capture", opaque, "without shareable evidence");
 
     let aliased = opaque.replace(
@@ -248,26 +248,20 @@ fn local_task_callbacks_retain_their_captures_through_aliases() {
 
 #[test]
 fn source_task_forwarders_check_actual_captures() {
-    let bad = include_str!("../../compiler/programs/task-capture-counterexamples/wrapped-mutable-capture.cinch");
+    let bad = common::cinch_corpus::source("task_capture", "wrapped-mutable-capture");
     expect_err("forwarded-bytes-capture", bad, "without shareable evidence");
-    let safe = include_str!("../../compiler/programs/task-capture-counterexamples/wrapper-safe.cinch");
-    let run = safe.replace("Bytes ->", "Unit ->").replace(
-        common::cinch_corpus::source("concurrency", "source_task_forwarders_check_actual_captures"),
-        common::cinch_corpus::source("concurrency", "source_task_forwarders_check_actual_captures_2"),
-    );
-    expect_ok("forwarded-closed-callback", &run, 0);
-    let interfaces = check_source_interfaces(safe, "source-forwarder.cinch").unwrap();
+    let safe = common::cinch_corpus::source("task_capture", "wrapper-safe");
+    let run = common::cinch_corpus::source("concurrency", "forwarded-closed-callback");
+    expect_ok("forwarded-closed-callback", run, 0);
+    let interfaces = check_source_interfaces(safe, "Main.cinch").unwrap();
     let main = interfaces.iter().find(|iface| iface.module == "Main").unwrap();
     // The forwarder's obligation is its `Concurrent` row, which its
     // interface carries, so an importer's calls are checked too.
     assert!(main.exports.values.iter().any(|value| value.name == "fork"));
-    let escaped = safe.replace(
-        common::cinch_corpus::source("concurrency", "source_task_forwarders_check_actual_captures_3"),
-        common::cinch_corpus::source("concurrency", "source_task_forwarders_check_actual_captures_4"),
-    );
-    expect_err("first-class-source-forwarder", &escaped, "must be fully applied");
-    let kernel = escaped.replace("alias = fork", "alias = spawn");
-    expect_err("first-class-spawn", &kernel, "spawn must be applied directly");
+    let escaped = common::cinch_corpus::source("concurrency", "first-class-source-forwarder");
+    expect_err("first-class-source-forwarder", escaped, "must be fully applied");
+    let kernel = common::cinch_corpus::source("concurrency", "first-class-spawn");
+    expect_err("first-class-spawn", kernel, "spawn must be applied directly");
 }
 
 #[test]

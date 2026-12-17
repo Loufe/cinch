@@ -20,6 +20,7 @@ import data/path
 import data/result
 import data/string
 import effect/fs (fs-read, fs-write, FsError)
+import text/scan (string-lines)
 import text/show (nat-to-string)
 
 root: Path
@@ -32,14 +33,12 @@ main: [IO r] Int
 main = run-all
 
 run-all: [IO r] Int
-run-all =
-  let one = report-one Nil "FIB" (under "fib.cinch") in
-  let two = report-one (snd-lines one) "CLASSES" (under "classes.cinch") in
-  let three = report-corpus (snd-lines two) (under "corpus.txt") in
-  case write-report (snd-lines three) of
-    w -> case all-ok one two three of
-      True -> 0
-      False -> 5
+run-all = do
+  one <- report-one Nil "FIB" (under "fib.cinch")
+  two <- report-one (snd-lines one) "CLASSES" (under "classes.cinch")
+  three <- report-corpus (snd-lines two) (under "corpus.txt")
+  _ <- write-report (snd-lines three)
+  if all-ok one two three then 0 else 5
 
 all-ok: (List String, Bool) -> (List String, Bool) -> (List String, Bool) -> Bool
 all-ok a b c = and-bool (fst-bool a) (and-bool (fst-bool b) (fst-bool c))
@@ -83,7 +82,7 @@ report-corpus acc path = case read-bytes path of
   None -> (Cons "CORPUS missing" acc, False)
   Some b -> case string-from-bytes b of
     None -> (Cons "CORPUS undecodable" acc, False)
-    Some text -> corpus-lines (lines-of text) acc True
+    Some text -> corpus-lines (string-lines text) acc True
 
 corpus-lines: List String -> List String -> Bool -> [IO r] (List String, Bool)
 corpus-lines ls acc ok = case ls of
@@ -119,10 +118,12 @@ dump-decls tag ds acc = case ds of
 
 dump-one: String -> Decl -> List String -> List String
 dump-one tag d acc = case d of
+  DDecl _ member rest -> dump-one tag rest (dump-one tag member acc)
+  DDeclsEnd _ -> acc
   DData s n params ctors -> dump-ctors tag n ctors (named-line tag n acc)
   DRecord s n params fields -> dump-ctors tag n fields (named-line tag n acc)
-  DClass s n ps members -> dump-decls tag (decls-of members) (mem-line tag n acc)
-  DInstance s i n params cls members -> dump-decls tag (decls-of members) (mem-line tag n acc)
+  DClass s n ps members -> dump-one tag members (named-line tag n acc)
+  DInstance s i n params cls members -> dump-one tag members (named-line tag n acc)
   DFixity s assoc prec ops -> dump-fixities tag assoc prec ops acc
   other -> named-line tag (case decl-name other of Some n -> n; None -> "") acc
 
@@ -130,9 +131,6 @@ named-line: String -> String -> List String -> List String
 named-line tag n acc =
   if string-length n == 0 then acc
   else Cons (string-concat "D " (string-concat tag (string-concat " " n))) acc
-
-mem-line: String -> String -> List String -> List String
-mem-line tag n acc = Cons (string-concat "D " (string-concat tag (string-concat " " n))) acc
 
 dump-ctors: String -> String -> List (String, TypeExpr) -> List String -> List String
 dump-ctors tag n ctors acc = case ctors of
@@ -145,36 +143,11 @@ dump-fixities tag assoc prec ops acc = case ops of
   Nil -> acc
   Cons o rest -> dump-fixities tag assoc prec rest (Cons (string-concat "X " (string-concat tag (string-concat " " (string-concat assoc (string-concat " " (string-concat (nat-to-string prec) (string-concat " " o))))))) acc)
 
--- ----------------------------------------------------------------
--- String splitting (ASCII inputs).
--- ----------------------------------------------------------------
-
-lines-of: String -> List String
-lines-of s = lines-from s 0 0 Nil
-
-lines-from: String -> Nat -> Nat -> List String -> List String
-lines-from s i start acc =
-  if nat-cmp i (string-length s) == 0 then reverse (finish-line s start i acc)
-  else case string-char-at s i of
-    Some c -> if eq-char c '\n' then lines-from s (i + 1) (i + 1) (Cons (string-slice s start i) acc)
-              else lines-from s (i + 1) start acc
-    None -> reverse acc
-
-finish-line: String -> Nat -> Nat -> List String -> List String
-finish-line s start end acc =
-  if nat-cmp start end == 0 then acc
-  else Cons (string-slice s start end) acc
-
+-- Each manifest row pairs a label with the path to its source.
 tab-split: String -> (String, String)
-tab-split line = tab-split-from line 0
-
-tab-split-from: String -> Nat -> (String, String)
-tab-split-from line i =
-  if nat-cmp i (string-length line) == 0 then (line, empty-string)
-  else case string-char-at line i of
-    Some c -> if eq-char c '\t' then (string-slice line 0 i, string-slice line (i + 1) (string-length line))
-              else tab-split-from line (i + 1)
-    None -> (line, empty-string)
+tab-split line = case string-substring-index "\t" line of
+  Some i -> (string-slice line 0 i, string-slice line (i + 1) (string-length line))
+  None -> (line, empty-string)
 
 and-bool: Bool -> Bool -> Bool
 and-bool a b = if a then b else False

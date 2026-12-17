@@ -28,36 +28,21 @@ fn checks(name: &str, src: &str) {
 
 const SHARE: &str = "without shareable evidence";
 
-macro_rules! counterexample {
-    ($file:literal) => {
-        include_str!(concat!("../../compiler/programs/task-capture-counterexamples/", $file))
-    };
-}
-
 #[test]
 fn counterexample_programs_refuse_mutable_captures_and_admit_shareable_ones() {
-    let pairs: [(&str, &str, &str, &str); 7] = [
-        ("direct-mutable-capture", counterexample!("direct-mutable-capture.cinch"),
-         "literal-safe", counterexample!("literal-safe.cinch")),
-        ("opaque-mutable-capture", counterexample!("opaque-mutable-capture.cinch"),
-         "literal-safe", counterexample!("literal-safe.cinch")),
-        ("wrapped-mutable-capture", counterexample!("wrapped-mutable-capture.cinch"),
-         "wrapper-safe", counterexample!("wrapper-safe.cinch")),
-        ("computation-forwarder-mutable-capture", counterexample!("computation-forwarder-mutable-capture.cinch"),
-         "computation-forwarder-safe", counterexample!("computation-forwarder-safe.cinch")),
-        ("function-forwarder-mutable-capture", counterexample!("function-forwarder-mutable-capture.cinch"),
-         "function-forwarder-safe", counterexample!("function-forwarder-safe.cinch")),
-        ("nested-forwarder-mutable-capture", counterexample!("nested-forwarder-mutable-capture.cinch"),
-         "nested-forwarder-safe", counterexample!("nested-forwarder-safe.cinch")),
-        ("tuple-thunk-mutable-capture", counterexample!("tuple-thunk-mutable-capture.cinch"),
-         "tuple-thunk-safe", counterexample!("tuple-thunk-safe.cinch")),
-    ];
-    for (bad_name, bad, safe_name, safe) in pairs {
-        refused(bad_name, bad, SHARE);
-        checks(safe_name, safe);
+    for (bad, safe) in [
+        ("direct-mutable-capture", "literal-safe"),
+        ("opaque-mutable-capture", "literal-safe"),
+        ("wrapped-mutable-capture", "wrapper-safe"),
+        ("computation-forwarder-mutable-capture", "computation-forwarder-safe"),
+        ("function-forwarder-mutable-capture", "function-forwarder-safe"),
+        ("nested-forwarder-mutable-capture", "nested-forwarder-safe"),
+        ("tuple-thunk-mutable-capture", "tuple-thunk-safe"),
+        ("partial-application-mutable-capture", "partial-application-safe"),
+    ] {
+        refused(bad, common::cinch_corpus::source("task_capture", bad), SHARE);
+        checks(safe, common::cinch_corpus::source("task_capture", safe));
     }
-    refused("partial-application-mutable-capture", counterexample!("partial-application-mutable-capture.cinch"), SHARE);
-    checks("partial-application-safe", counterexample!("partial-application-safe.cinch"));
 }
 
 #[test]

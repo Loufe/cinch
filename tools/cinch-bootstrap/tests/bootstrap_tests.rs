@@ -1505,3 +1505,26 @@ fn copy_tree(from: &Path, to: &Path) {
         }
     }
 }
+
+#[test]
+fn ladder_snapshot_contains_generated_modules_and_no_neighboring_programs() {
+    let temp = TempDir::new("ladder-sources-").unwrap();
+    let dir = temp.path().join("sources");
+    let collect = || std::process::Command::new(env!("CARGO_BIN_EXE_cinch-bootstrap"))
+        .env("CINCH_ROOT", repo_root())
+        .args(["collect-sources", "--output-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let result = collect();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/parse.cinch"] {
+        assert!(dir.join(name).is_file(), "{name}");
+    }
+    assert_eq!(
+        fs::read(dir.join("Main.cinch")).unwrap(),
+        fs::read(repo_root().join("compiler/programs/Run.Pipeline.cinch")).unwrap()
+    );
+    assert!(!dir.join("programs").exists());
+    assert!(!collect().status.success(), "must not merge with a previous snapshot");
+}
