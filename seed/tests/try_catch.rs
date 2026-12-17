@@ -312,18 +312,22 @@ main = case throwable-tag (7: Int) of
 }
 
 #[test]
-fn throw_rejects_linear_error_values() {
+fn throw_checks_the_payload_of_a_constrained_operation() {
     let source = r#"
-data %1 LinearError
-  | MkLinearError
+import effect/throw (Throw, throw)
 
-main: Int
-main = handle (throw MkLinearError) with (handler Throw LinearError
-    return x -> 0
-    throw e -> case e of MkLinearError -> 0)
+data MULT Resource
+  | Token: Int -> Resource
+
+data Fault
+  | Bad: Resource -> Fault
+
+fail: Int -> [Throw Fault] Int
+fail n = throw (Bad (Token n))
 "#;
-    let dir = common::project("try-catch-linear-throw", &[("Main.cinch", source)]);
-    let error = common::build(&dir, "Main.cinch", "prog")
-        .expect_err("throwing a linear resource must be rejected");
-    assert!(!error.is_empty(), "expected a diagnostic for throwing a linear value");
+    check_sources(&source.replace("MULT ", ""), "throw-many")
+        .expect("an ordinary value inside an error is legal");
+    for (name, mult) in [("throw-linear", "%1"), ("throw-affine", "%aff")] {
+        expect_err(name, &source.replace("MULT", mult), &["throw requires a %many value type"]);
+    }
 }
