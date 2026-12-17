@@ -65,7 +65,7 @@ def main() -> None:
     patches = {"candidate": proposals[:3], "baseline": proposals[1:]}
     patch_paths = {}
     for name, rows in patches.items():
-        path = ROOT / f"tooling/map-{name}-nominal-region-proposal.patch"
+        path = OUTPUT / f"map-{name}-nominal-region-proposal.patch"
         path.write_text("".join(row["patch"] for row in rows))
         patch_paths[name] = {"path": str(path.relative_to(ROOT)), "sha256": digest(path)}
     for proposal in proposals:

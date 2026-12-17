@@ -16,7 +16,7 @@ say whether they coincide.
 The first non-unifying union candidate exposed a second solver limitation:
 row matching treated labels as one-to-one occurrences even when unification
 made two flexible occurrences the same set member. `Effect.Clock` exposed it
-before the intended consumer checked. The exact initial patch, test harness,
+before the intended consumer checked. The [initial patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/repros/cross-region-effect-union/first-candidate.patch) is archived. The test harness,
 source hashes and failure log remain here. Its initially broad negative-test
 assertions were also masked by that dependency failure; they are not credited
 as exercised refusals. The corrected tests require the error to come from the

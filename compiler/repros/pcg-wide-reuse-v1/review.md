@@ -6,6 +6,20 @@ executed for this investigation. Only static source checks and disassembly of
 an independently verified existing executable were performed. Root's inputs,
 frozen compilers, providers, sources and failures remain unchanged.
 
+## Revisiting this proposal
+
+Recover the original diff from the repository root with
+`git show 3d3196068:compiler/repros/pcg-wide-reuse-v1/prototype.patch > /tmp/pcg-wide-reuse.patch`.
+Compare its SHA-256 with `inputs.json`. The diff targets an older compiler layout.
+
+Start with `pcg-uint64` in `packages/stdlib/data/rand.cinch`. It still constructs
+`Pcg t` from a U128. Check optimized IR and allocation counts for a loop using
+both the seed and Stage 3 before assuming the historical cost persists.
+At revision `058d9dfd6`, `Ctors::of` in `seed/src/rc.rs` excludes wide fields
+and `emit_reuse_vals` in `seed/src/codegen.rs` uses eight-byte field strides.
+Changing eligibility alone risks truncation. Verify both halves survive on
+unique and shared paths and that a live alias retains its original state.
+
 ## Observed overhead
 
 The independently qualified PCG source has SHA256

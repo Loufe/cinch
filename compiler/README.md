@@ -20,9 +20,15 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
 | `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
-| `proposals/`, `repros/` | Proposals and minimized reproducers |
+| `repros/` | Investigations and minimized reproducers |
 | `seed/` | Stage 0 seed patch (`seed/stage0.patch`) |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
+
+### Stage 0 calling convention
+
+The [Darwin investigation](CHECKPOINT.md) traced a Stage 1 crash during IR emission to the introduction of LLVM `tailcc`. The locked seed patch disables that convention when building Stage 1 on all targets. Ordinary seed builds still select it by target. Changing the live Rust source alone cannot affect the archived revision in the lock. At the next seed update, test IR emission and the cold bootstrap on Darwin before retiring the workaround. The bootstrap currently requires a patch path and digest even if the source needs no changes.
+
+Historical compiler patches are available in the [proposal archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/proposals) and [reproducer archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/repros). Use the same relative paths at revision `3d3196068` to recover patches named in old receipts.
 
 ### Module architecture
 
