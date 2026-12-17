@@ -104,3 +104,48 @@ a lower median than Metal even at 65,536 keys. Metal won two of the ten
 runs at that size. The frontends retain query-local CPU indexes. Revisit
 dispatch if real queries reach tens of thousands of candidates or if the
 inputs already reside in GPU buffers.
+
+## Frontend CPU joins
+
+The seed reuses the dictionary index's 16-byte control groups (NEON,
+SSE2 or the portable loop). When the argument patterns agree, each
+worker reads an immutable slice of prehashed ground rows and checks full
+argument equality on every hit. Other projections still need the unifier.
+The first 32 rows can settle a dense tie before dispatch. The remaining
+rows use at most four chunks when the smallest covering domain contains
+at least 262,144 rows and the pool has multiple workers.
+
+Run the production probe in both modes from the repository root.
+
+```sh
+for n in 2 4 8 18; do
+  CINCH_DICT_JOIN_SWEEP=1 RAYON_NUM_THREADS=$n \
+    cargo test --release --manifest-path seed/Cargo.toml --lib \
+    join_probe_sweep -- --nocapture --test-threads 1
+done
+```
+
+On the M5 Max on 17 December 2026, two prebuilt domains shared only the
+last row. Each process alternated the modes and took 31 timed samples per
+mode after two warmups. The table gives medians across five processes in
+microseconds, including exact checks and result reduction. Index building,
+inference and evidence checking are outside the timer.
+
+| Rows | Serial, 4-worker pool | Parallel, 4-worker pool | Parallel wins across 2, 4, 8 and 18 workers |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 15 | 31 | 0/20 |
+| 16,384 | 63 | 70 | 1/20 |
+| 32,768 | 130 | 187 | 0/20 |
+| 65,536 | 276 | 294 | 3/20 |
+| 131,072 | 697 | 729 | 12/20 |
+| 262,144 | 1,545 | 862 | 20/20 |
+
+Contention matters. In a separate heavily loaded sweep the parallel
+probe won only 4 of 20 trials at 262,144 rows. The cutoff is a conservative
+starting point for warm workers. This experiment measures probe cost alone.
+
+Stage 3 performs more work per row, including unification and canonical
+tree construction. It tries a 32-row prefix before distributing batches
+of 128 on domains with at least 1,024 rows. The public `tabled_dict`
+fixture checks zero, one and two shared rows through both compilers.
+No end-to-end speedup or Metal crossover follows from the seed timings.

@@ -293,20 +293,22 @@ unsafe fn match_ctrl_16(ptr: *const u8, needle: u8) -> u16 {
     }
 }
 
+type DictTable<B = LocalId> = GoalIndex<DictTableOutcome<B>>;
+
 /// Flat Structure-of-Arrays (SoA) SwissTable-style dictionary resolution table.
 /// Uses 16-way SIMD control-byte probing over parallel `ctrl`, `keys_lo`, `keys_hi`, and `val_idx`
 /// columns, indexing dense `outcomes` without heap-allocated `String` keys.
-struct DictTable<B = LocalId> {
+struct GoalIndex<T> {
     ctrl: Vec<u8>,
     keys_lo: Vec<u64>,
     keys_hi: Vec<u64>,
     val_idx: Vec<u32>,
-    outcomes: Vec<DictTableOutcome<B>>,
+    outcomes: Vec<T>,
     mask: usize,
     hits: usize,
 }
 
-impl<B> Default for DictTable<B> {
+impl<T> Default for GoalIndex<T> {
     fn default() -> Self {
         Self {
             ctrl: Vec::new(),
@@ -320,7 +322,7 @@ impl<B> Default for DictTable<B> {
     }
 }
 
-impl<B> DictTable<B> {
+impl<T> GoalIndex<T> {
     #[inline(always)]
     fn len(&self) -> usize {
         self.outcomes.len()
@@ -383,7 +385,7 @@ impl<B> DictTable<B> {
     }
 
     #[inline]
-    fn get(&self, key: GoalKey128) -> Option<&DictTableOutcome<B>> {
+    fn get(&self, key: GoalKey128) -> Option<&T> {
         if self.mask == 0 {
             return None;
         }
@@ -411,7 +413,7 @@ impl<B> DictTable<B> {
         }
     }
 
-    fn insert(&mut self, key: GoalKey128, outcome: DictTableOutcome<B>) {
+    fn insert(&mut self, key: GoalKey128, outcome: T) {
         self.reserve_for_insert();
         let tag = h2_tag(key.hi);
         let cap = self.mask + 1;
@@ -1239,6 +1241,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         Ok(Ambiguous)
     }
 
+    #[crate::grows_stack]
     fn solve_core(
         &mut self,
         wanted: &ClassApp,
@@ -1341,13 +1344,15 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         depth: usize,
         span: ast::Span,
     ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
-        if depth > 64 {
+        let wanted_z = self.uni.zonk_class(wanted);
+        // Long finite proofs can outlive the shallow path. Cycle checking
+        // below is still mandatory. Limit term growth and unsupported kinds.
+        if depth > 64 && !check_dictionary_answers::bounded(&self.uni, &wanted_z) {
             return Err(InternalSolveErr::plain(Error::at(
                 span,
                 "dictionary resolution too deep (recursive instance?)",
             )));
         }
-        let wanted_z = self.uni.zonk_class(wanted);
         if wanted_z.class == "HasField" && !matches!(wanted_z.args.get(1), Some(Ty::Adt(..))) {
             return self.solve_has_field(&wanted_z, scope, span).map_err(InternalSolveErr::plain);
         }
@@ -2441,6 +2446,36 @@ mod tabled_dict_tests {
 
     fn unary(class: &str, ty: Ty) -> ClassApp {
         ClassApp { class: class.into(), args: vec![ty] }
+    }
+
+    #[test]
+    fn mutually_recursive_generators_drain_more_than_4096_jobs() {
+        let mut checker = Checker::new();
+        let value = |n: usize| Ty::Adt(format!("Node{n}").into(), Vec::new());
+        let a = Ty::Param("a".into());
+        for (lhs, rhs) in [("Path", "Reach"), ("Reach", "Path")] {
+            register_inst(&mut checker, mk_instance("M", lhs, vec!["a"],
+                vec![unary(rhs, a.clone())], unary(lhs, a.clone())));
+        }
+        // Every base fact triggers both subscribers, then the duplicate
+        // answer must stop propagating around the cycle.
+        for n in 0..1200 {
+            register_inst(&mut checker, mk_instance("M", &format!("Base{n}"),
+                vec![], vec![], unary("Reach", value(n))));
+        }
+        register_inst(&mut checker, mk_instance("M", "Only", vec![], vec![], unary("End", value(0))));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("Path", x.clone()), unary("End", x.clone())];
+        let before = uni.snapshot();
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), value(0));
+        assert_eq!(searches.iter().filter(|(name, _)| name == "Reach").count(), 1);
+        uni.rollback_to(before);
+        register_inst(&mut checker, mk_instance("M", "Also", vec![], vec![], unary("End", value(1199))));
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
     }
 
     #[test]

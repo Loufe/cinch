@@ -93,3 +93,33 @@ fn shared_type_in_tuple_and_pure_arrow_patterns() {
 fn covering_goal_avoids_the_six_way_cartesian_product() {
     assert_eq!(run_source(source("tabled_dict", "covering_join")).unwrap(), 42);
 }
+
+#[test]
+fn long_recursive_search_and_evidence_replay_reach_the_last_answer() {
+    use common::cinch_corpus::fill;
+    let n = 72;
+    let links: String = (1..=n).map(|i| fill(source("tabled_dict", "link"),
+        &[("i", &i.to_string()), ("prev", &(i - 1).to_string())])).collect();
+    let program = fill(source("tabled_dict", "long_chain"), &[("links", &links), ("n", &n.to_string())]);
+    assert_eq!(run_source(&program).unwrap(), 42);
+}
+
+#[test]
+fn parallel_join_checks_all_rows_before_committing() {
+    use common::cinch_corpus::fill;
+    let row = source("tabled_dict", "domain_row");
+    for overlap in [1, 0, 2] {
+        let facts: String = (0..1024).map(|i| {
+            let side = if i < overlap { "L" } else { "R" };
+            fill(row, &[("i", &i.to_string()), ("side", side)])
+        }).collect();
+        let program = fill(source("tabled_dict", "large_domains"), &[("facts", &facts)]);
+        let result = check_sources(&program, "Main.cinch");
+        if overlap == 1 {
+            result.unwrap();
+        } else {
+            let msg = result.unwrap_err();
+            assert!(msg.contains("ambiguous"), "{overlap} shared rows: {msg}");
+        }
+    }
+}

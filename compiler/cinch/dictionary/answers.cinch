@@ -1,11 +1,13 @@
 -- A query-local table for open dictionaries. An answer is a
 -- substitution (the instantiated head), never permission to bypass the
 -- ordinary evidence checker. The caller rechecks the unique joint answer.
-import cinch/type/syntax (KType, ReplaceMeta, Store, UType, merge-ids, store-error-count)
+import cinch/type/syntax (KType, ReplaceMeta, Store, UType, carrier-tree, merge-ids, store-error-count)
 import cinch/type/subst (fresh-meta, normalize, normalized-free-metas, same-shape, transform-type, unify)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-values)
-import data/list (map, all, elem)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-values, hash-map-size)
+import data/list (map, all, elem, list-length, foldl, split-at)
+import cinch/parallel (chunk-list)
 import text/lex/token (Span)
+import cinch/document (canonical-json)
 
 export unique-substitution
 
@@ -16,15 +18,10 @@ data Consumer = {
   outputs: List UType,
   goals: List UType,
   snapshot: Store,
-  -- Nesting bounds discovery of new generators. Proof height bounds
-  -- recursive derivations. Sibling goals never deepen one another.
-  depth: Nat,
-  height: Nat,
 }
 data Answer = {
   head: UType,
   slots: List Nat,
-  height: Nat,
 }
 data Generator = {
   answers: List Answer,
@@ -66,12 +63,12 @@ notify-all answer waiters jobs = case waiters of
   [] -> jobs
   waiter : rest -> notify-all answer rest (Deliver waiter answer : jobs)
 
-branches: String -> UType -> Nat -> List (List UType, Store) -> List Job -> List Job
-branches key head depth trials jobs = case trials of
+branches: String -> UType -> List (List UType, Store) -> List Job -> List Job
+branches key head trials jobs = case trials of
   [] -> jobs
   (goals, trial) : rest ->
-    let branch = Consumer (Some key) [head] goals trial depth 1 in
-    branches key head depth rest (Run branch : jobs)
+    let branch = Consumer (Some key) [head] goals trial in
+    branches key head rest (Run branch : jobs)
 
 save-generator: String -> Generator -> Search -> Search
 save-generator key gen state =
@@ -88,11 +85,11 @@ subscribe waiter goal state jobs =
       Some gen ->
         let next = Generator { ..gen, waiting = waiter : gen.waiting } in
         Some (save-generator key next state, send-known waiter (gen.answers) jobs)
-      None -> if waiter.depth >= 64 then None else case (state.expand) st goal of
+      None -> case (state.expand) st goal of
         None -> None
         Some trials ->
           let gen = Generator [] hash-map-empty [waiter] in
-          Some (save-generator key gen state, branches key goal (waiter.depth + 1) trials jobs)
+          Some (save-generator key gen state, branches key goal trials jobs)
 
 complete: Consumer -> Search -> List Job -> Option (Search, List Job)
 complete waiter state jobs =
@@ -108,7 +105,7 @@ complete waiter state jobs =
       (Some gen, Some identity) -> case hash-map-lookup identity (gen.seen) of
         Some _ -> Some (state, jobs)
         None ->
-          let answer = Answer head (normalized-free-metas st head) (waiter.height)
+          let answer = Answer head (normalized-free-metas st head)
               next = Generator (answer : gen.answers) (hash-map-insert identity True (gen.seen)) (gen.waiting) in
           Some (save-generator key next state, notify-all answer (gen.waiting) jobs)
       other -> None
@@ -125,20 +122,22 @@ step sp job state jobs = case job of
       (pairs, st) ->
         let fresh = transform-type ReplaceMeta pairs (answer.head)
             trial = unify sp ty fresh st
-            height = if answer.height >= waiter.height then answer.height + 1 else waiter.height
-            next = Consumer { ..waiter, goals = rest, snapshot = trial, height = height } in
+            next = Consumer { ..waiter, goals = rest, snapshot = trial } in
         if store-error-count trial /= 0 then Some (state, jobs)
-        else if height > 64 then None else Some (state, Run next : jobs)
+        else Some (state, Run next : jobs)
 
--- A prefix can never establish uniqueness. Exhaustion, unsupported heads
--- and a second distinct solution all leave the caller's store untouched.
+-- Each bounded, alpha-canonical goal has finitely many distinct bounded
+-- answers over the module's constructors. Each rule has a finite spine,
+-- and each consumer/answer pair runs once. Drain to quiescence regardless
+-- of proof height. A growing term rejected by identify aborts the entire
+-- search, even if a candidate was already found.
 #[diverges]
-drain: Span -> Nat -> Search -> List Job -> Option Store
-drain sp fuel state jobs = case jobs of
+drain: Span -> Search -> List Job -> Option Store
+drain sp state jobs = case jobs of
   [] -> case state.winner of None -> None; Some (_, st) -> Some st
-  job : rest -> if fuel == 0 then None else case step sp job state rest of
+  job : rest -> case step sp job state rest of
     None -> None
-    Some (next, more) -> drain sp (fuel - 1) next more
+    Some (next, more) -> drain sp next more
 
 -- A closed instance head with no premises contributes one row. Index
 -- each distinct goal variant once, checking the actual type on every hit.
@@ -180,7 +179,11 @@ domain-for state st goal seen = case (state.identify) st goal of
 covering: List Nat -> List Probe -> Option Probe
 covering slots probes = case probes of
   [] -> None
-  p : rest -> if all (\id -> elem id (p.slots)) slots then Some p else covering slots rest
+  p : rest ->
+    let best = covering slots rest in
+    if not (all (\id -> elem id (p.slots)) slots) then best else case best of
+      None -> Some p
+      Some q -> if hash-map-size (p.index.rows) < hash-map-size (q.index.rows) then Some p else best
 
 prepare: Search -> Store -> List UType -> HashMap String Domain -> List Nat -> List Probe -> Option (Probe, List Probe)
 prepare state st goals seen slots probes = case goals of
@@ -194,31 +197,66 @@ prepare state st goals seen slots probes = case goals of
       None -> None
       Some (domain, next) -> prepare state st rest next (merge-ids ids slots) (Probe goal domain ids : probes)
 
-accepts: Search -> Store -> List Probe -> Option Bool
-accepts state st probes = case probes of
+accepts: Store -> List Probe -> Option Bool
+accepts st probes = case probes of
   [] -> Some True
   p : rest ->
     let head = normalize st (p.goal) in
-    case (normalized-free-metas st head, (state.identify) st head) of
-      ([], Some key) -> case hash-map-lookup key (p.index.rows) of
-        Some old -> if same-shape old head then accepts state st rest else None
+    -- Ground heads have no slots to alpha-rename. Their key is the
+    -- canonical carrier tree, independent of generator state.
+    case normalized-free-metas st head of
+      [] -> case hash-map-lookup (canonical-json (carrier-tree head)) (p.index.rows) of
+        Some old -> if same-shape old head then accepts st rest else None
         None -> Some False
       other -> None
 
--- None requests the general worklist. Some None means the finite join
--- completed and proved that no unique substitution exists. Its work is
--- bounded by the source inventory, independently of recursive search fuel.
-join-facts: Span -> Search -> Store -> UType -> List Probe -> List UType -> Option Store -> Option (Option Store)
-join-facts sp state st source probes rows winner = case rows of
-  [] -> Some winner
+-- Only immutable rows and snapshots cross worker boundaries. Each row
+-- binds every unknown. Two hits in different chunks prove ambiguity just
+-- as two hits in one chunk do. Recheck the sole winning row on the caller.
+data Matches
+  | Unsupported
+  | NoRows
+  | OneRow: UType -> Matches
+  | SeveralRows
+
+combine: Matches -> Matches -> Matches
+combine x y = case (x, y) of
+  (Unsupported, _) -> Unsupported
+  (_, Unsupported) -> Unsupported
+  (NoRows, _) -> y
+  (_, NoRows) -> x
+  other -> SeveralRows
+
+probe-rows: Span -> Store -> UType -> List Probe -> List UType -> Matches -> Matches
+probe-rows sp st source probes rows winner = case rows of
+  [] -> winner
   row : rest ->
     let trial = unify sp source row st in
-    if store-error-count trial /= 0 then None else case accepts state trial probes of
-      None -> None
-      Some False -> join-facts sp state st source probes rest winner
+    if store-error-count trial /= 0 then Unsupported else case accepts trial probes of
+      None -> Unsupported
+      Some False -> probe-rows sp st source probes rest winner
       Some True -> case winner of
-        Some _ -> Some None
-        None -> join-facts sp state st source probes rest (Some trial)
+        NoRows -> probe-rows sp st source probes rest (OneRow row)
+        other -> SeveralRows
+
+-- None requests general resolution. Some None is a completed join with
+-- no unique answer. Preserve short-circuiting on small sets and dense ties.
+join-facts: Span -> Store -> UType -> List Probe -> List UType -> Option (Option Store)
+join-facts sp st source probes rows =
+  let matches = if list-length rows < 1024 then probe-rows sp st source probes rows NoRows
+                else case split-at 32 rows of
+                  (prefix, rest) -> case probe-rows sp st source probes prefix NoRows of
+                    Unsupported -> Unsupported
+                    SeveralRows -> SeveralRows
+                    found ->
+                      let batches = chunk-list 128 rest
+                          results = parMap (\batch -> probe-rows sp st source probes batch NoRows) batches in
+                      foldl combine found results in
+  case matches of
+    Unsupported -> None
+    NoRows -> Some None
+    SeveralRows -> Some None
+    OneRow row -> Some (Some (unify sp source row st))
 
 unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (List (List UType, Store))) -> Store -> List UType -> Option Store
 unique-substitution sp identify expand st goals =
@@ -226,8 +264,8 @@ unique-substitution sp identify expand st goals =
       joined = case goals of
         _ : _ : _ -> case prepare state st goals hash-map-empty [] [] of
           None -> None
-          Some (source, probes) -> join-facts sp state st (source.goal) probes (hash-map-values (source.index.rows)) None
+          Some (source, probes) -> join-facts sp st (source.goal) probes (hash-map-values (source.index.rows))
         other -> None in
   case joined of
     Some solution -> solution
-    None -> drain sp 4096 state [Run (Consumer None goals goals st 0 0)]
+    None -> drain sp state [Run (Consumer None goals goals st)]
