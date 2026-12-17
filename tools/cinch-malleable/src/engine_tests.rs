@@ -212,8 +212,8 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     });
     case!("only_declared_library_dependencies_are_expanded", {
         for (file, names) in [
-            ("Html", vec!["Ui"]),
-            ("Choreography", vec!["LocalWire", "Checkout"]),
+            ("Html", vec!["ui"]),
+            ("Choreography", vec!["local-wire", "checkout"]),
         ] {
             let path = here.join(format!("examples/{file}.cinch"));
             let e = Engine::new(fs::read_to_string(&path).map_err(|e| e.to_string())?, &path)
