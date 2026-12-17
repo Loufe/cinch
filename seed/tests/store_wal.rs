@@ -53,6 +53,10 @@ fn fresh_dir(tag: &str) -> PathBuf {
 }
 
 fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) {
+    build_and_run_leak_checked_with_heap_limit(tag, src, expected_code, "2048M");
+}
+
+fn build_and_run_leak_checked_with_heap_limit(tag: &str, src: &str, expected_code: i32, heap_limit: &str) {
     let dir = fresh_dir(tag);
     std::fs::write(dir.join("Main.cinch"), src).expect("write Main.cinch");
     let exe = common::build_executable(&dir, "Main.cinch", &format!("store-wal-{tag}"))
@@ -61,7 +65,7 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) {
     let out = Command::new(&exe)
         .env("CINCH_RC_DEBUG", "1")
         .env("CINCH_LEAK_CHECK", "1")
-        .env("CINCH_HEAP_LIMIT", "2048M")
+        .env("CINCH_HEAP_LIMIT", heap_limit)
         .output()
         .expect("run built binary");
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -84,9 +88,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) {
 fn store_wal_manifest_docs_no_alloc_and_format_tamper_checks() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, path) in [
-        ("Store.Wal.Format", "Store/Wal/Format.cinch"),
-        ("Store.Wal.Engine", "Store/Wal/Engine.cinch"),
-        ("Store.Wal.Spec", "Store/Wal/Spec.cinch"),
+        ("store/wal/format", "store/wal/format.cinch"),
+        ("store/wal/engine", "store/wal/engine.cinch"),
+        ("store/wal/spec", "store/wal/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -660,7 +664,12 @@ main = do
               int-from-i64 (u32-to-i64 rc2)
 "#;
 
-    build_and_run_leak_checked("chaos-10000-seeds", src, 0);
+    // `CINCH_RC_DEBUG=1` poisons and quarantines every freed block instead of
+    // recycling it, and quarantined bytes count against `CINCH_HEAP_LIMIT`. The
+    // 10,000 seeds free about 2,298 MB in total (peak 2,297,567,635 bytes, 13 MB
+    // resident without `CINCH_RC_DEBUG`), so this one run needs a cap above
+    // the shared 2048M; 2304M is the smallest 128M step that holds it.
+    build_and_run_leak_checked_with_heap_limit("chaos-10000-seeds", src, 0, "2304M");
 }
 
 #[cfg(target_os = "macos")]
@@ -864,10 +873,10 @@ test-zero-alloc50k scratch =
     None -> 20
     Some eng -> do
       _f <- fill-live-payload scratch 42 0 64
-      _rst <- engine-thread-counters-reset ()
+      _rst <- engine-thread-counters-reset
       done <- hot-stage-loop eng scratch 50000 0
-      allocs <- engine-thread-alloc-count ()
-      atomic-rcs <- engine-thread-atomic-rc-count ()
+      allocs <- engine-thread-alloc-count
+      atomic-rcs <- engine-thread-atomic-rc-count
       _d <- wal-engine-destroy eng
       if ne-u64 done 50000 then 21
         else if ne-u64 allocs 0 then 22

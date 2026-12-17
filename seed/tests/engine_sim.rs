@@ -86,16 +86,16 @@ fn engine_sim_registered_in_stdlib_package_manifest_and_documented() {
     let faults = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim.Faults")
+        .find(|m| m.name == "engine/sim/faults")
         .expect("Engine.Sim.Faults listed in seed/prelude/package.toml modules");
-    assert_eq!(faults.path, "Engine/Sim/Faults.cinch");
+    assert_eq!(faults.path, "engine/sim/faults.cinch");
 
     let sim = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim")
+        .find(|m| m.name == "engine/sim")
         .expect("Engine.Sim listed in seed/prelude/package.toml modules");
-    assert_eq!(sim.path, "Engine/Sim.cinch");
+    assert_eq!(sim.path, "engine/sim.cinch");
 
     common::assert_documented("Engine.Sim.Faults", ENGINE_SIM_FAULTS);
     // Verify Engine.Sim module & declaration docs (`sim-disk-crash-power-loss!`
@@ -526,10 +526,10 @@ capability-protocol: forall (r: Region).
      (rx: ReactorOps r, clk: ClockOps r, rng: EntropyOps r)
   => Fd -> Fd -> Fd -> Fd -> SimUdpAddr -> Fd -> [IO r, Mut r] U64
 capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
-  t0 <- engine-clock-mono-ns ()
-  w0 <- engine-clock-wall-ns ()
-  e64 <- engine-entropy-next-u64 ()
-  e32 <- engine-entropy-next-u32 ()
+  t0 <- engine-clock-mono-ns
+  w0 <- engine-clock-wall-ns
+  e64 <- engine-entropy-next-u64
+  e32 <- engine-entropy-next-u32
   -- 1. TCP send + recv through ReactorOps
   let tx-buf = make-seq-bytes 32
   let rx-buf = bytes-new 32
@@ -537,11 +537,11 @@ capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   let tok-recv = io-token-pack op-code-recv 1 2
   _ <- engine-reactor-submit (IoSqe op-code-recv 0 0 tcp-b.fd-raw (wrapping-i64-to-u64 (bytes-data rx-buf)) 32 0 0 tok-recv.io-token-raw)
   _ <- engine-reactor-submit (IoSqe op-code-send 0 0 tcp-a.fd-raw (wrapping-i64-to-u64 (bytes-data tx-buf)) 32 0 0 tok-send.io-token-raw)
-  _ <- engine-reactor-flush ()
+  _ <- engine-reactor-flush
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  c1 <- engine-reactor-pop-cqe ()
+  c1 <- engine-reactor-pop-cqe
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  c2 <- engine-reactor-pop-cqe ()
+  c2 <- engine-reactor-pop-cqe
   let tcp-ok = (rx-buf == tx-buf) && eq-i32 c1.cqe-res 32 && eq-i32 c2.cqe-res 32
   -- 2. UDP sendmsg + recvmsg through ReactorOps (with packed addr in sqe-aux/cqe-flags)
   let u-tx = make-tagged-pkt 0x7A
@@ -550,11 +550,11 @@ capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   let tok-ur = io-token-pack op-code-recv-msg 2 2
   _ <- engine-reactor-submit (IoSqe op-code-recv-msg 0 0 udp-b.fd-raw (wrapping-i64-to-u64 (bytes-data u-rx)) 16 0 0 tok-ur.io-token-raw)
   _ <- engine-reactor-submit (IoSqe op-code-send-msg 0 0 udp-a.fd-raw (wrapping-i64-to-u64 (bytes-data u-tx)) 4 (sim-udp-addr-pack udp-b-addr) 0 tok-us.io-token-raw)
-  _ <- engine-reactor-flush ()
+  _ <- engine-reactor-flush
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  cu1 <- engine-reactor-pop-cqe ()
+  cu1 <- engine-reactor-pop-cqe
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  cu2 <- engine-reactor-pop-cqe ()
+  cu2 <- engine-reactor-pop-cqe
   let udp-ok = eq-i32 cu1.cqe-res 4 && eq-i32 cu2.cqe-res 4 && eq-u8 (bytes-get-u8 u-rx 0) 0x7A && gt-u32 cu2.cqe-flags 0
   -- 3. Disk OpWriteDirect + OpFsync + OpReadDirect through ReactorOps
   let d-tx = make-seq-bytes 64
@@ -564,26 +564,26 @@ capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   let tok-dr = io-token-pack op-code-read-direct 3 3
   _ <- engine-reactor-submit (IoSqe op-code-write-direct 0 0 disk-fd.fd-raw (wrapping-i64-to-u64 (bytes-data d-tx)) 64 0 512 tok-dw.io-token-raw)
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  cd1 <- engine-reactor-pop-cqe ()
+  cd1 <- engine-reactor-pop-cqe
   _ <- engine-reactor-submit (IoSqe op-code-fsync 0 0 disk-fd.fd-raw 0 0 0 0 tok-df.io-token-raw)
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  cd2 <- engine-reactor-pop-cqe ()
+  cd2 <- engine-reactor-pop-cqe
   _ <- engine-reactor-submit (IoSqe op-code-read-direct 0 0 disk-fd.fd-raw (wrapping-i64-to-u64 (bytes-data d-rx)) 64 0 512 tok-dr.io-token-raw)
   _ <- engine-reactor-wait (time-ns-of 50000000)
-  cd3 <- engine-reactor-pop-cqe ()
+  cd3 <- engine-reactor-pop-cqe
   let disk-ok = (d-rx == d-tx) && eq-i32 cd1.cqe-res 64 && eq-i32 cd2.cqe-res 0 && eq-i32 cd3.cqe-res 64
   -- 4. OpTimeout + OpCancel
   let tok-tm = io-token-pack op-code-timeout 4 1
   let tok-cn = io-token-pack op-code-cancel 4 2
   _ <- engine-reactor-submit (IoSqe op-code-timeout 0 0 (-1) 0 0 0 1000000 tok-tm.io-token-raw)
   _ <- engine-reactor-submit (IoSqe op-code-cancel 0 0 (-1) 0 0 0 tok-tm.io-token-raw tok-cn.io-token-raw)
-  _ <- engine-reactor-flush ()
-  c-cn <- engine-reactor-pop-cqe ()
+  _ <- engine-reactor-flush
+  c-cn <- engine-reactor-pop-cqe
   _ <- engine-reactor-wait (time-ns-of 5000000)
-  c-tm <- engine-reactor-pop-cqe ()
+  c-tm <- engine-reactor-pop-cqe
   let cancel-ok = eq-i32 c-cn.cqe-res 0 && completion-is-err c-tm
-  t1 <- engine-clock-mono-ns ()
-  w1 <- engine-clock-wall-ns ()
+  t1 <- engine-clock-mono-ns
+  w1 <- engine-clock-wall-ns
   let clk-ok = time-ns-lt t0 t1 && time-ns-lt w0 w1
   -- Hold buffers alive
   let _ = bytes-len tx-buf
@@ -617,8 +617,8 @@ run-cap-harness seed = do
   udp-a <- case sim-udp-bind w 0 7000 of Ok f -> f; Err _ -> fd-invalid ()
   udp-b <- case sim-udp-bind w 1 8000 of Ok f -> f; Err _ -> fd-invalid ()
   disk <- sim-disk-open w 512 8
-  out <- with-engine-ops (sim-reactor-ops w) (sim-clock-ops w) (sim-entropy-ops w) (\() ->
-    capability-protocol tcp-a tcp-b udp-a udp-b (sim-udp-addr-make 1 8000) disk)
+  out <- with-engine-ops (sim-reactor-ops w) (sim-clock-ops w) (sim-entropy-ops w)
+    (capability-protocol tcp-a tcp-b udp-a udp-b (sim-udp-addr-make 1 8000) disk)
   th <- sim-world-trace-hash w
   (out, th)
 
@@ -720,8 +720,8 @@ main = do
                               else
                                 -- Split-brain preset check: 0->4 blocked, 0->3 open, 4->7 open
                                 if not (partition-is-blocked faults-split-brain.partition-mask 0 4)
-                                  | partition-is-blocked faults-split-brain.partition-mask 0 3
-                                  | partition-is-blocked faults-split-brain.partition-mask 4 7 then 8
+                                  || partition-is-blocked faults-split-brain.partition-mask 0 3
+                                  || partition-is-blocked faults-split-brain.partition-mask 4 7 then 8
                                 else do
                                   -- D. UDP byte corruption (`udp-corrupt-ppm = 1_000_000`) & ChaCha8 PRNG determinism
                                   let cor-cfg = SimFaultConfig {
@@ -756,11 +756,11 @@ main = do
     let dir = project_with_engine_sim("engine-sim-ifaces", src);
     let ifaces = common::check_interfaces(&dir, "Main.cinch").expect("check_interfaces");
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim.Faults"),
+        ifaces.iter().any(|i| i.module == "engine/sim/faults"),
         "Engine.Sim.Faults interface emitted"
     );
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim"),
+        ifaces.iter().any(|i| i.module == "engine/sim"),
         "Engine.Sim interface emitted"
     );
     common::cleanup(&dir);

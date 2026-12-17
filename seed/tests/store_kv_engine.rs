@@ -127,9 +127,9 @@ fn build_and_run_leak_checked(
 fn store_kv_engine_manifest_docs_and_no_alloc_check() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, path) in [
-        ("Store.Kv.Engine", "Store/Kv/Engine.cinch"),
-        ("Store.Kv.Server", "Store/Kv/Server.cinch"),
-        ("Store.Kv.Spec", "Store/Kv/Spec.cinch"),
+        ("store/kv/engine", "store/kv/engine.cinch"),
+        ("store/kv/server", "store/kv/server.cinch"),
+        ("store/kv/spec", "store/kv/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -851,6 +851,7 @@ dma-eq-bytes addr b i n =
   else False
 
 -- Discover a short ASCII key whose `kv-owner-core(key, 2) == want-core`.
+#[diverges]
 find-key-for-core: I64 -> U16 -> U32 -> [MVar] U32
 find-key-for-core dst want-core idx = do
   _0 <- raw-store-u8 dst 115 -- 's'
@@ -893,6 +894,7 @@ run-phase1-incrs srv k0 k0-len k1 k1-len scratch i total =
       else False
 
 -- Core 0 steady-state loop: pump SPSC inbox + accept/serve live loopback RESP TCP client
+#[diverges]
 server-worker-loop: WorkerState -> KvMeshServer -> Fd -> I32 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO, MVar] I32
 server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-addr proto-addr =
   if worker-is-shutdown-requested ws then peer-raw
@@ -909,7 +911,7 @@ server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-a
       False -> peer-raw
     next-peer <- case ge-i32 cur-peer 0 of
       True -> do
-        ns <- darwin-clock-monotonic-ns ()
+        ns <- darwin-clock-monotonic-ns
         let now-ms = div-u64 ns 1000000
         rc <- kv-darwin-serve-once srv (fd-of cur-peer) rx-buf 16384 rx-used-addr tx-buf 16384 cmds-buf args-buf proto-addr now-ms
         case lt-i32 rc 0 of
@@ -918,22 +920,23 @@ server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-a
             -1
           False -> cur-peer
       False -> cur-peer
-    _p <- cpu-pause ()
+    _p <- cpu-pause
     server-worker-loop ws srv lfd next-peer rx-buf tx-buf cmds-buf args-buf rx-used-addr proto-addr
 
 -- Core 1 steady-state loop: pump SPSC inbox for cross-core forwarded requests until shutdown
+#[diverges]
 peer-worker-loop: WorkerState -> KvMeshServer -> [IO, MVar] Unit
 peer-worker-loop ws srv =
   if worker-is-shutdown-requested ws then ()
   else do
     n <- kv-mesh-poll-inbox srv 32
-    _p <- if eq-u32 n 0 then cpu-pause ()
+    _p <- if eq-u32 n 0 then cpu-pause
       else ()
     peer-worker-loop ws srv
 
 worker-entry: I64 -> [IO, MVar] I64
 worker-entry slot-addr = do
-  ns <- darwin-clock-monotonic-ns ()
+  ns <- darwin-clock-monotonic-ns
   let now-ms = div-u64 ns 1000000
   case runtime-boot-init slot-addr now-ms of
     None -> -1
@@ -1016,9 +1019,10 @@ wait-atomic-ge addr want rem =
   if ge-i64 (atomic-load-acquire-i64 addr) want then True
   else if eq-u64 rem 0 then False
   else do
-    _p <- cpu-pause ()
+    _p <- cpu-pause
     wait-atomic-ge addr want (wrapping-sub-u64 rem 1)
 
+#[diverges]
 send-all-cli: Fd -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Bool
 send-all-cli fd buf sent total budget =
   if ge-u32 sent total then True
@@ -1028,10 +1032,11 @@ send-all-cli fd buf sent total budget =
     nw <- darwin-send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
     if gt-i32 nw 0 then send-all-cli fd buf (wrapping-add-u32 sent (wrapping-i32-to-u32 nw)) total budget
       else if eq-i32 nw (-35) || eq-i32 nw (-4) || eq-i32 nw (-57) then do
-        _p <- cpu-pause ()
+        _p <- cpu-pause
         send-all-cli fd buf sent total (wrapping-sub-u32 budget 1)
       else False
 
+#[diverges]
 recv-exact-cli: Fd -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Bool
 recv-exact-cli fd buf got want budget =
   if ge-u32 got want then True
@@ -1041,7 +1046,7 @@ recv-exact-cli fd buf got want budget =
     nr <- darwin-recv-dma fd (wrapping-add-i64 buf (u32-to-i64 got)) rem
     if gt-i32 nr 0 then recv-exact-cli fd buf (wrapping-add-u32 got (wrapping-i32-to-u32 nr)) want budget
       else if eq-i32 nr (-35) || eq-i32 nr (-4) then do
-        _p <- cpu-pause ()
+        _p <- cpu-pause
         recv-exact-cli fd buf got want (wrapping-sub-u32 budget 1)
       else False
 
@@ -1154,9 +1159,9 @@ main = do
           k1-len <- find-key-for-core k1 1 0
           _6 <- raw-store-u32 (wrapping-add-i64 coord 64) k0-len
           _7 <- raw-store-u32 (wrapping-add-i64 coord 68) k1-len
-          _fn <- atomic-fence-release ()
+          _fn <- atomic-fence-release
           let cfg = WorkerConfig 2 4096 8 32 32 32 256 2 16384 128 500000 coord
-          clo-raw <- getKvWorkerClo ()
+          clo-raw <- getKvWorkerClo
           let clo = wrapping-i64-to-u64 clo-raw
           case runtime-spawn-workers cfg clo of
             None -> do
@@ -1256,10 +1261,10 @@ main = do
           -- Warm up key once before resetting counters
           _warm <- kv-server-handle-conn-dma sh rx rx-len tx 4096 cmds args 2 1000
           -- Reset thread allocation & atomic RC counters immediately before 100,000-op hot loop!
-          _rst <- engine-thread-counters-reset ()
+          _rst <- engine-thread-counters-reset
           handled <- hot-loop sh rx rx-len tx cmds args 50000 0
-          allocs <- engine-thread-alloc-count ()
-          atomic-rcs <- engine-thread-atomic-rc-count ()
+          allocs <- engine-thread-alloc-count
+          atomic-rcs <- engine-thread-atomic-rc-count
           _ds <- kv-shard-destroy sh
           _f <- engine-dma-free dma 16384
           if ne-u64 handled 100000 then 1

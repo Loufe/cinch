@@ -718,6 +718,10 @@ fn emit_module_cow(
                     && f.ctor.is_none()
                     && !f.meta.prim_body
                     && !reg.tail_width.contains_key(f.id.0.as_str())
+                    // A unit with a by-value parameter or result keeps its
+                    // own header under its own symbol, so it has no
+                    // separate body to wrap.
+                    && !reg.val_sigs.contains_key(f.id.0.as_str())
                     && emitted_symbol(&f.id.0, emit_modules)
             })
             .map(|f| f.id.0.to_string())

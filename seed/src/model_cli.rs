@@ -6,14 +6,14 @@
 //!   cinch model trace <file.cinch> <MachineName> [--state <N> | --deadlock | --where <pred>]
 //!   cinch model dot <file.cinch> <MachineName> [-o <out.dot>]
 
-use crate::check::{self, MachineReport, StageMode, StagingCx};
+use crate::check::{self, MachineReport, StagingCx};
 use crate::core::TargetProfile;
 use crate::driver;
 use crate::lexer;
 use crate::parser;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MODEL_USAGE: &str = "\
 usage:
@@ -32,79 +32,16 @@ struct LoadedSources {
     fixities: parser::FixityTable,
 }
 
+/// Load the entry's project the way `cinch check` does
+/// ([`driver::load_project_sources`]), so a machine's module resolves its
+/// imports, base modules outside the facade included, by the one rule.
 fn load_entry_sources(entry: &Path) -> crate::Result<LoadedSources> {
-    let prelude = driver::parse_prelude(&[])?;
-    let root = entry.parent().unwrap_or_else(|| Path::new("."));
-    let pkg_root = crate::manifest::find_project_root(root);
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut ordered_files: Vec<(PathBuf, String)> = Vec::new();
-    let mut queue: Vec<PathBuf> = vec![entry.to_path_buf()];
-
-    while let Some(path) = queue.pop() {
-        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !visited.insert(canon) {
-            continue;
-        }
-        let text = fs::read_to_string(&path).map_err(|e| {
-            crate::Error::plain(format!("{}: {e}", path.display()))
-        })?;
-        // Discover sibling and package-root sources for `import path/name`.
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("import ") {
-                let mod_name = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if mod_name.is_empty() || mod_name == "data" {
-                    continue;
-                }
-                if prelude.modules.iter().any(|m| m.name.text == mod_name) {
-                    continue;
-                }
-                let relative = format!("{mod_name}.cinch");
-                for dir in std::iter::once(root).chain(pkg_root.as_deref()) {
-                    let candidate = dir.join(&relative);
-                    if candidate.is_file() {
-                        queue.push(candidate);
-                        break;
-                    }
-                }
-            }
-        }
-        ordered_files.push((path, text));
-    }
-    ordered_files.reverse();
-
-    let mut modules = Vec::new();
-    let mut files = HashMap::new();
-    let mut fixity_map = prelude.fixities.clone();
-    let mut entry_modules = Vec::new();
-    for (idx, (path, text)) in ordered_files.iter().enumerate() {
-        let label = path.display().to_string();
-        let parsed = driver::parse_source(text, &label, &prelude.base, &HashMap::new())?;
-        for (m, f) in parsed.fixities {
-            fixity_map.insert(m, f);
-        }
-        for m in parsed.modules {
-            files.insert(m.name.text.clone(), label.clone());
-            if idx + 1 == ordered_files.len() {
-                entry_modules.push(m.name.text.clone());
-            }
-            modules.push(m);
-        }
-    }
-    let fixities = prelude.base.clone();
-    let mut scx = StagingCx::default();
-    scx.mode = StageMode::Refresh;
-    scx.fixities = fixity_map;
-    scx.files = files;
-    scx.entry_modules = entry_modules;
+    let loaded = driver::load_project_sources(entry, &TargetProfile::native())?;
+    let fixities = loaded.prelude.base.clone();
     Ok(LoadedSources {
-        prelude,
-        modules,
-        scx,
+        prelude: loaded.prelude,
+        modules: loaded.modules,
+        scx: loaded.scx,
         fixities,
     })
 }

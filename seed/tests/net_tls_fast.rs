@@ -79,10 +79,10 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn net_tls_fast_modules_registered_in_stdlib_package_manifest() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, rel_path) in [
-        ("Net.Tls.Fast", "Net/Tls/Fast.cinch"),
-        ("Net.Tls.Ktls", "Net/Tls/Ktls.cinch"),
-        ("Net.Tls.QuicBridge", "Net/Tls/QuicBridge.cinch"),
-        ("Net.Tls.Fast.Spec", "Net/Tls/Fast/Spec.cinch"),
+        ("net/tls/fast", "net/tls/fast.cinch"),
+        ("net/tls/ktls", "net/tls/ktls.cinch"),
+        ("net/tls/quic-bridge", "net/tls/quic-bridge.cinch"),
+        ("net/tls/fast/spec", "net/tls/fast/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -541,17 +541,17 @@ main =
               Err _ -> 10
               Ok dec ->
                 if ne-u64 dec.tp-max-idle-timeout 60000
-                  | ne-u64 dec.tp-max-udp-payload-size 1472
-                  | ne-u64 dec.tp-initial-max-data 4194304
-                  | ne-u64 dec.tp-initial-max-stream-data-bidi-local 524288
-                  | ne-u64 dec.tp-initial-max-stream-data-bidi-remote 524288
-                  | ne-u64 dec.tp-initial-max-stream-data-uni 262144
-                  | ne-u64 dec.tp-initial-max-streams-bidi 256
-                  | ne-u64 dec.tp-initial-max-streams-uni 64
-                  | ne-u64 dec.tp-ack-delay-exponent 4
-                  | ne-u64 dec.tp-max-ack-delay 50
-                  | ne-u64 dec.tp-active-connection-id-limit 8
-                  | ne-u64 dec.tp-max-datagram-frame-size 1200
+                  || ne-u64 dec.tp-max-udp-payload-size 1472
+                  || ne-u64 dec.tp-initial-max-data 4194304
+                  || ne-u64 dec.tp-initial-max-stream-data-bidi-local 524288
+                  || ne-u64 dec.tp-initial-max-stream-data-bidi-remote 524288
+                  || ne-u64 dec.tp-initial-max-stream-data-uni 262144
+                  || ne-u64 dec.tp-initial-max-streams-bidi 256
+                  || ne-u64 dec.tp-initial-max-streams-uni 64
+                  || ne-u64 dec.tp-ack-delay-exponent 4
+                  || ne-u64 dec.tp-max-ack-delay 50
+                  || ne-u64 dec.tp-active-connection-id-limit 8
+                  || ne-u64 dec.tp-max-datagram-frame-size 1200
                 then 11
                 else do
                   -- 4. 0-RTT AntiReplayFilter: reject duplicates, survive 1 rotation, expire after 2, 0 allocs
@@ -559,10 +559,10 @@ main =
                   case not (anti-replay-is-valid ar) of
                     True -> 12
                     False -> do
-                      _ <- engine-thread-counters-reset ()
+                      _ <- engine-thread-counters-reset
                       hot-ok <- check-anti-replay-hot ar 0 500 1000
-                      allocs <- engine-thread-alloc-count ()
-                      rcs <- engine-thread-atomic-rc-count ()
+                      allocs <- engine-thread-alloc-count
+                      rcs <- engine-thread-atomic-rc-count
                       -- After 1 window rotation: nonce 1000000 is in prev-gen -> STILL rejected!
                       ins1 <- anti-replay-check-and-insert ar 1000000 1000001500
                       let still-rej = not ins1
@@ -645,10 +645,10 @@ run-suite5000 suite key iv rec-addr = do
   case not (tls-fast-conn-is-valid conn) of
     True -> 10
     False -> do
-      _ <- engine-thread-counters-reset ()
+      _ <- engine-thread-counters-reset
       done <- hot-loop conn rec-addr 0 5000
-      allocs <- engine-thread-alloc-count ()
-      rcs <- engine-thread-atomic-rc-count ()
+      allocs <- engine-thread-alloc-count
+      rcs <- engine-thread-atomic-rc-count
       _ <- tls-fast-conn-destroy conn
       if ne-u32 done 5000 then 11
         else if ne-u64 allocs 0 then 12

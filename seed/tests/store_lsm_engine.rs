@@ -100,9 +100,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn store_lsm_engine_manifest_docs_and_no_alloc_check() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, path) in [
-        ("Store.Lsm.MemTable", "Store/Lsm/MemTable.cinch"),
-        ("Store.Lsm.Compaction", "Store/Lsm/Compaction.cinch"),
-        ("Store.Lsm.Engine", "Store/Lsm/Engine.cinch"),
+        ("store/lsm/mem-table", "store/lsm/mem-table.cinch"),
+        ("store/lsm/compaction", "store/lsm/compaction.cinch"),
+        ("store/lsm/engine", "store/lsm/engine.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -208,10 +208,10 @@ main = do
           let kbuf = wrapping-u64-to-i64 dma
           let vbuf = wrapping-add-i64 kbuf 128
           let obuf = wrapping-add-i64 kbuf 256
-          _rst <- engine-thread-counters-reset ()
+          _rst <- engine-thread-counters-reset
           rc <- audit-lsm-no-alloc mt eng kbuf vbuf obuf
-          allocs <- engine-thread-alloc-count ()
-          atomic-rcs <- engine-thread-atomic-rc-count ()
+          allocs <- engine-thread-alloc-count
+          atomic-rcs <- engine-thread-atomic-rc-count
           _d0 <- lsm-engine-destroy eng
           _d1 <- memtable-destroy mt
           _d2 <- engine-dma-free dma 4096
@@ -358,7 +358,7 @@ run-lifecycle scratch = do
   w <- sim-world-new 0x123456789ABCDEF0 faults-clean
   wal-fd <- sim-disk-open w 4096 4096
   man-fd <- sim-disk-open w 4096 16
-  sst-map <- hash-table-new ()
+  sst-map <- hash-table-new
   ops <- lsm-sim-storage-ops w 4096 1024 sst-map
   let cfg = LsmConfig 65536 60000 64 4 4 64 4194304 16384 1
   case lsm-engine-new wal-fd man-fd cfg of
@@ -796,7 +796,7 @@ run-one-seed sc seed-idx = do
   w <- sim-world-new seed-val faults-clean
   wal-fd <- sim-disk-open w 4096 1024
   man-fd <- sim-disk-open w 4096 8
-  sst-map <- hash-table-new ()
+  sst-map <- hash-table-new
   ops <- lsm-sim-storage-ops w 4096 256 sst-map
   let cfg = LsmConfig 16384 6144 16 2 2 16 131072 8192 1
   case lsm-engine-new wal-fd man-fd cfg of
@@ -971,9 +971,9 @@ hot-lookup50k eng kbuf obuf hist i limit ok-acc =
     let sel = rem-u32 i 250
     let k = if lt-u32 sel 200 then sel else wrapping-add-u32 sel 300
     _wk <- write-live-key kbuf k
-    t0 <- darwin-clock-monotonic-ns ()
+    t0 <- darwin-clock-monotonic-ns
     res <- lsm-get-cached-raw eng kbuf 8 obuf 64
-    t1 <- darwin-clock-monotonic-ns ()
+    t1 <- darwin-clock-monotonic-ns
     let dt-ns = saturating-sub-u64 t1 t0
     let dt-us = div-u64 dt-ns 1000
     let bkt = if gt-u64 dt-us 511 then (511: U32) else wrapping-u64-to-u32 dt-us
@@ -1068,10 +1068,10 @@ run-live-darwin sc = do
                             False -> do
                               -- Steady-state 50,000 point-lookup benchmark:
                               -- assert p99 < 250 us, allocs == 0, atomic_rc == 0!
-                              _rst <- engine-thread-counters-reset ()
+                              _rst <- engine-thread-counters-reset
                               ok-cnt <- hot-lookup50k eng2 kbuf obuf hist 0 50000 0
-                              allocs <- engine-thread-alloc-count ()
-                              atomic-rcs <- engine-thread-atomic-rc-count ()
+                              allocs <- engine-thread-alloc-count
+                              atomic-rcs <- engine-thread-atomic-rc-count
                               p50-us <- hist-percentile hist 0 0 25000
                               p99-us <- hist-percentile hist 0 0 49500
                               _p0 <- write-kv "LOOKUP_OK=" (u32-to-u64 ok-cnt)
