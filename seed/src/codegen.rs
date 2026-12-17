@@ -5771,6 +5771,12 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
+                // Returning a bare i128 would settle the reuse token (freeing
+                // the cell), then box it again for every boxed caller. Keep the
+                // owned update in place. Fresh products can still use CPR.
+                if reg.unit_params.get(ctor.0.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
+                    return false;
+                }
                 out.push(Leaf::Ctor(ctor.0.to_string()));
                 reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
             }
@@ -16708,6 +16714,18 @@ impl CoreEmitter<'_, '_> {
                 vals.len()
             ));
         }
+        let wide = self.reg.unit_params.get(ctor).is_some_and(|cs| cs.as_slice() == [Class::Wide]);
+        if wide && !self.token_ctors.get(&token).is_some_and(|(_, old)| old == &[Class::Wide]) {
+            return err(format!("missing wide source layout for reuse of {ctor}"));
+        }
+        let bytes = if wide { 16 } else { 8 * fields };
+        let store = |b: &mut Builder, ptr: &str, i: usize, v: &str| {
+            if wide {
+                b.line(&format!("store i128 {v}, ptr {ptr}, align 8"));
+            } else {
+                b.store_at(ptr, 8 * i, v);
+            }
+        };
         let desc = self.reg.ctor_desc(ctor)?;
         let same_header = self.token_ctors.get(&token).is_some_and(|(old_tag, old_classes)| {
             same_inline_ctor_desc(*old_tag, old_classes, desc)
@@ -16734,7 +16752,7 @@ impl CoreEmitter<'_, '_> {
             }
             for (i, v) in vals.iter().enumerate() {
                 if !already_set.contains(&(i as u32)) {
-                    self.b.store_at(&cell, 8 * i, v);
+                    store(self.b, &cell, i, v);
                 }
             }
             return Ok(t);
@@ -16746,9 +16764,9 @@ impl CoreEmitter<'_, '_> {
         // A fresh block holds nothing, so the cold path writes every word.
         self.b.start(&lcold);
         let fresh = self.b.reg();
-        self.b.line(&ctor_alloc_call_reg(self.reg, &fresh, 8 * fields, desc));
+        self.b.line(&ctor_alloc_call_reg(self.reg, &fresh, bytes, desc));
         for (i, v) in vals.iter().enumerate() {
-            self.b.store_at(&fresh, 8 * i, v);
+            store(self.b, &fresh, i, v);
         }
         self.b.line(&format!("br label %{ljoin}"));
         // The kept cell already holds the words the arm's own binders name
@@ -16784,7 +16802,7 @@ impl CoreEmitter<'_, '_> {
         }
         for (i, v) in vals.iter().enumerate() {
             if !already_set.contains(&(i as u32)) {
-                self.b.store_at(&cell, 8 * i, v);
+                store(self.b, &cell, i, v);
             }
         }
         self.b.line(&format!("br label %{ljoin}"));
