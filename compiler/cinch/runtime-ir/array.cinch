@@ -1,4 +1,5 @@
 
+import cinch/runtime-ir/family-spec (type-is-closed)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/body-contract (ForeignParameter)
@@ -721,7 +722,10 @@ copy-givens givens locals w = case givens of
     Some (ty, value) -> case copy-givens rest locals (count-op True ty value w) of (done, values) -> (done, value : values)
     None -> (refuse w (Span 0 0 1 1) "factory context is absent from its actual lexical scope", [])
 request-dictionary-shape: Span -> List Nat -> Writer -> (Writer, Nat)
-request-dictionary-shape sp classes w = if wide-code classes then (refuse w sp wide-refusal, 0) else if val-code classes then (refuse w sp val-refusal, 0) else if list-length classes > 15 then (refuse w sp "dictionary needs an extended runtime descriptor", 0)
+request-dictionary-shape sp classes w = if wide-code classes then (refuse w sp wide-refusal, 0) else if val-code classes then (refuse w sp val-refusal, 0) else
+  -- Both static-block and shaped-allocation support escaped masks.
+  -- The descriptor packs the count word plus the fields in 16 bits.
+  if list-length classes >= 65535 then (refuse w sp "dictionary exceeds the runtime descriptor word count", 0)
   else (w, shape-description 3 0 classes)
 dictionary-map: CoreInstance -> List MethodSlot -> Writer -> Option (List Nat)
 dictionary-map owner fields w = case fields of
@@ -1108,11 +1112,18 @@ worker-uses-arena: String -> Writer -> Bool
 worker-uses-arena name w =
   let info = writer-program w in
   info.reclaim && not (program-wasm info) && (case hash-map-lookup name (program-arena-phases info) of Some True -> True; other -> False)
+-- Each worker binds its own type variables to the demanded word classes.
+-- Substituting an open caller type would introduce a free rigid in the
+-- worker (or capture an unrelated one with the same numeric id).
+ev-substitutable: Quant -> UType -> Bool
+ev-substitutable q actual =
+  (kind-equal q.kind KType || kind-equal q.kind KEffect) && type-is-closed actual
+
 ev-opening-rigid-pairs: List Quant -> List (Nat, UType) -> List UType -> List (Nat, UType)
 ev-opening-rigid-pairs qs openings actuals = case (qs, actuals) of
   (q : qrest, actual : arest) ->
     let more = ev-opening-rigid-pairs qrest openings arest in
-    if kind-equal (q.kind) KType || kind-equal (q.kind) KEffect then
+    if ev-substitutable q actual then
       (case lookup (q.id) openings of
         Some (URigid rid rname rlvl rkind) -> (rid, actual) : more
         other -> more)
@@ -1122,7 +1133,7 @@ ev-bound-pairs: List Quant -> List UType -> List (Nat, UType)
 ev-bound-pairs qs actuals = case (qs, actuals) of
   (q : qrest, actual : arest) ->
     let more = ev-bound-pairs qrest arest in
-    if kind-equal (q.kind) KType || kind-equal (q.kind) KEffect then (q.id, actual) : more
+    if ev-substitutable q actual then (q.id, actual) : more
     else more
   other -> []
 ev-subst-clauses: (UType -> UType) -> List CoreClause -> List CoreClause

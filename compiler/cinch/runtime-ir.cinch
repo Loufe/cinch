@@ -45,7 +45,7 @@ import cinch/soa/table (any-flag, or-flag-lists)
 import cinch/runtime-ir/llvm (class-owner, class-vector, constructor-supported, data-descriptor, description-escaped, description-field, has-strict-values, is-immortal-enum-type, library-monomorphic-instance, repr-param-count, same-classes, storage-fields, val-code, wide-code)
 import cinch/runtime-ir/foreign (program-frame-borrows)
 import cinch/runtime-ir/ownership (builtin-known, constructor-call-context, is-string-type, native-classes, symbol-for-dictionary, typed-arguments, typed-call, typed-values)
-import cinch/runtime-ir/array (call-fastcc, class-llvm, class-method-slots, default-own, external-param-types, pattern-types, program-consumed-params, value-field-types, value-types)
+import cinch/runtime-ir/array (dictionary-map, call-fastcc, class-llvm, class-method-slots, default-own, external-param-types, pattern-types, program-consumed-params, value-field-types, value-types)
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
@@ -450,13 +450,30 @@ library-method-family-facts w descriptions = case descriptions of
     Ok public -> JArr (JObj "class" (JStr public)
       (JObj "declared_methods" (JNum (nat-to-int (list-length (description.methods))))
         (JObj "slots" (library-method-slot-facts (class-method-slots w description)) JObjEnd))) (library-method-family-facts w rest)
+-- A closed factory can be exported even when its polymorphic methods
+-- have no individually callable object units. Use the same physical
+-- layout as dictionary-worker-planned, including representation variants.
+library-factory-facts: Writer -> List CoreInstance -> Json
+library-factory-facts w instances = case instances of
+  [] -> JObjEnd
+  inst : rest ->
+    let more = library-factory-facts w rest in
+    if not (library-monomorphic-instance inst) then more else
+      case (export-global (inst.name), class-owner (scheme-body (inst.scheme))) of
+        (Ok identity, Some owner) -> case (export-global owner, find-class owner ((writer-program w).classes)) of
+          (Ok public, Some description) -> case dictionary-map inst (class-method-slots w description) w of
+            Some fields -> JObj identity (JObj "class" (JStr public) (JObj "context_arity" (JNum 0)
+              (JObj "fields" (library-classes fields) (JObj "methods" JArrEnd JObjEnd)))) more
+            None -> more
+          other -> more
+        other -> more
 library-object-facts: Writer -> Json
 library-object-facts w = case w of
   Writer next globals code errors (LayoutPlan names) context blk ->
     let datas = program-data (writer-program w) in
     let dictionary-demand = (case context of RuntimeContext info bounds rigids (WorkerQueue pending keys emitted scope serial unit-mode) inlining -> emitted) in
-    JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
-      (JObj "constructors" (library-constructor-layout-facts names datas) JObjEnd))
+    JObj "dictionaries" (library-factory-facts w ((writer-program w).instances)) (JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
+      (JObj "constructors" (library-constructor-layout-facts names datas) JObjEnd)))
 
 -- The alias in each root is a physical symbol chosen by the caller from
 -- checked export identities. The pipeline owns that source-name authority.

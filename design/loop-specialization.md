@@ -157,6 +157,39 @@ partial evaluation, dead-code elimination and backend lowering. It
 does not generate a kernel theorem about the interpreter or verify the
 final machine code.
 
+## Short-circuiting across container boundaries
+
+A `Foldable` instance now supplies `fold-until`. Its callback receives the
+accumulator and the next element in `to-list` order. `More` continues
+with the new accumulator. `Halt` returns the supplied result and forbids
+any further callback, even one whose result would be discarded. Empty
+input returns the seed. Always returning `More` with a pure update must
+agree with `foldl`.
+
+A traversal of nested storage must preserve this distinction until the
+outer boundary. A completed leaf passes control to its sibling, whereas
+a halted leaf skips every remaining sibling and the tail buffer. The
+`regroup` and `stop-skips-suffix` proofs in the
+[segment laws](../seed/tests/cinch/lib_foldable/segment_laws.cinch)
+establish these laws by structural induction over finite observations.
+The seed compiler checks the induction proofs. The self-hosted compiler
+checks the local congruence step with explicit premises. These proofs
+do not establish that the storage cursor visits the right indices.
+The [container test](../seed/tests/cinch/fold_loops/containers.cinch)
+checks offsets, head, middle and tail paths with observable IO.
+
+## Evidence shared by separately compiled workers
+
+A dictionary projection is valid only when both sides agree on the
+physical field for a logical method and its representation arguments.
+The seed compiler checks that imported layouts agree on their shared
+prefix, preserves that prefix and appends newly demanded variants.
+It follows checked templates for demand collection even when a caller
+cannot inline them. Both the caller and the instantiation cache use
+the resulting layout. A method that closes over strict dictionary
+values must also retain the ordered list of captured fields across
+serialization. Losing a captured field changes the call arity.
+
 ## Measure the residual code separately
 
 [Loop tests](../seed/tests/fold_loops.rs) compare reachable worker

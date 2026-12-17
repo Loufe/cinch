@@ -9966,6 +9966,12 @@ fn driver_with_profile_opts_impl(
         program.imported_lss = imported_lss;
         program.imported_units = imported_units;
         program.imported_dictionaries = package_dictionaries(&opts.package_objects)?;
+        for object in &opts.package_objects {
+            let abi = read_package_execution_shared(object)?;
+            if let Some(rows) = abi.get("method_families") {
+                crate::specialize::import_families(&mut program, rows)?;
+            }
+        }
         program.external_modules = ext_list;
     }
     // The instantiations the linked package objects demand: copies of
@@ -9993,7 +9999,7 @@ fn driver_with_profile_opts_impl(
     // that can demand an instantiation keeps it: one checking dependencies
     // from their interfaces, one lowering below `whole` scope, and a final
     // link whose packages demand some.
-    let instantiator = (!package_templates.is_empty()
+    let mut instantiator = (!package_templates.is_empty()
         && mode != Mode::Check
         && (active_base.is_some() || opts.dependency_checking == DependencyChecking::Interface
             || lowering_scope != crate::interface::LoweringScope::Whole
@@ -10021,7 +10027,9 @@ fn driver_with_profile_opts_impl(
         Ok(crate::instantiate::Instantiator::new(source, package_templates, contracts))
     })
     .transpose()?;
-    if let Some(inst) = &instantiator {
+    if let Some(inst) = &mut instantiator {
+        crate::specialize::plan_linked_families(&mut program, &inst.templates, &package_demands);
+        inst.source.imported_families = program.imported_families.clone();
         crate::instantiate::bind_dictionary_slots(&mut program, &inst.templates);
     }
     // Core dumps (design/core-output.md section 2): the checked program

@@ -89,6 +89,15 @@ tooling/bootstrap.sh --seed-stage3 auto check
 ```
 
 ### Roots management & conflict-free git merge driver
+When a new stdlib API needs a specialization that the pinned library
+does not define, add the request with
+`tooling/bootstrap.sh add-roots requested-roots.json --into compiler/pins/current-library-object-roots.json`.
+The current-base artifact merges these requests with the ordinary roots
+and verifies the merged bytes on admission. The pinned producer still
+reads only `library-object-roots.json`. When the provider advances to a
+revision that implements the API, merge the supported requests into the
+ordinary roots and remove them from the current-only file.
+
 Missing specialization roots discovered during modular builds are recorded in `<out>/discovered-roots.json` (and shared across lanes in `CINCH_SHARED_CACHE/module-roots.json`), and stale non-pinned roots are automatically pruned if a module refuses them. Add newly required roots and install the 3-way set-merge driver once per clone to avoid merge conflicts on `compiler/pins/*-roots.json`:
 
 ```sh

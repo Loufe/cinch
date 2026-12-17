@@ -5183,6 +5183,8 @@ pub struct Program {
     /// only by its header: code generation builds or reads the dictionary
     /// from these rows instead of the method units' definitions.
     pub imported_dictionaries: std::collections::BTreeMap<String, ImportedDictionaryAbi>,
+    /// Fixed dictionary prefixes read by separately compiled projections.
+    pub imported_families: std::collections::BTreeMap<String, crate::specialize::MethodFamily>,
     /// Module names owned by external `.cpk` package objects in this build:
     /// `lambda_set` treats units in these modules as external boundaries fed by
     /// `imported_lss` rather than peeking at their checked bodies.
@@ -5385,6 +5387,7 @@ impl Program {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -5446,6 +5449,7 @@ impl Program {
             imported_lss: self.imported_lss.clone(),
             imported_units: self.imported_units.clone(),
             imported_dictionaries: self.imported_dictionaries.clone(),
+            imported_families: self.imported_families.clone(),
             external_modules: self.external_modules.clone(),
             lent_entries: self.lent_entries.clone(),
             private_modules: self.private_modules.clone(),
@@ -12473,6 +12477,7 @@ mod tests {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -12553,6 +12558,7 @@ mod tests {
             imported_lss: Default::default(),
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),

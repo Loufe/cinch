@@ -14884,6 +14884,8 @@ impl Checker {
         &self,
         ret_ty: &Ty,
         scheme: &Scheme,
+        domains: &[Ty],
+        mults: &[Mult],
         span: ast::Span,
         name: &str,
     ) -> Result<()> {
@@ -14906,7 +14908,13 @@ impl Checker {
                         matches!(a, Ty::Param(q) if base(q) == base(p))
                     })
             });
-            if !has_nonempty {
+            // A strict, unrestricted argument of exactly this rigid
+            // type is itself a witness. No projection from a container
+            // or evaluation of a suspended computation is justified.
+            let witnessed = domains.iter().zip(mults).any(|(ty, mult)| {
+                *mult == Mult::Many && matches!(self.uni.zonk(ty), Ty::Param(q) if &q == p)
+            });
+            if !has_nonempty && !witnessed {
                 return Err(Error::at(
                     span,
                     format!(
@@ -20033,7 +20041,7 @@ impl Checker {
             let is_diverges = self.diverges_defs.contains(id.0.as_str());
             let mut local_has_unguarded = false;
             if is_diverges {
-                self.check_diverges_nonempty(&rest, &scheme, eqs[0].span, name)?;
+                self.check_diverges_nonempty(&rest, &scheme, &param_domains, &mults, eqs[0].span, name)?;
                 local_has_unguarded = self.local_rec_has_unguarded_cycle(
                     id,
                     name,
@@ -61799,6 +61807,15 @@ mod draft_03_m1_2c_tests {
         // Unbounded negative `#[decreases(x)]` on `Int` without `x >= 0` must fail!
         let bad_neg = crate::cinch_corpus::source("src_check_decls", "default_total_and_decreases_verification_5");
         assert!(check_d03_m12c(bad_neg).is_err(), "unbounded Int measure without >= 0 must fail");
+    }
+
+    #[test]
+    fn diverging_result_requires_an_actual_inhabitant() {
+        let direct = crate::cinch_corpus::source("src_check_decls", "diverges_witness");
+        check_d03_m12c(direct).unwrap();
+        let hidden = crate::cinch_corpus::source("src_check_decls", "diverges_no_witness");
+        let err = check_d03_m12c(hidden).unwrap_err().message;
+        assert!(err.contains("Nonempty"), "{err}");
     }
 
     #[test]

@@ -434,3 +434,18 @@ fn selected_pinned_provider_keeps_its_recorded_epoch_and_llvm_authority() {
     assert_eq!(selected.identity(), &identity);
     assert_eq!(cinch_bootstrap::base_artifact::library_ir(selected.provider()).unwrap().sha256, sha256::digest(b"LLVM"));
 }
+
+#[test]
+fn current_only_method_demands_are_bound_to_the_artifact() {
+    let mut f = Fixture::new();
+    let pins = f.ctx.root.join("compiler/pins");
+    let pinned = fs::read(pins.join("library-object-roots.json")).unwrap();
+    let extra = doc(r#"{"schema":1,"methods":[{"class":"Example.C","slot":3,"own":"TT"}]}"#);
+    bootstrap::write_json(&pins.join("current-library-object-roots.json"), &extra).unwrap();
+    f.rejected("requested object roots differ");
+    let merged = bootstrap_objects::current_library_roots(&f.ctx.root).unwrap();
+    assert_eq!(fs::read(pins.join("library-object-roots.json")).unwrap(), pinned);
+    fs::write(f.directory.join("roots.json"), merged).unwrap();
+    f.seal(true);
+    f.rejected("method specialization is absent");
+}

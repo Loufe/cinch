@@ -142,22 +142,18 @@ fn sequence_short_circuits_on_first_error() {
     );
 }
 
-/// The shared `Main` header for the free-combinator checks below: the
-/// imports and the structural equality helpers, because `List` and
-/// `Option` ship no `Eq` instance (decision D119: the instances live
-/// with whoever declares the container, and a program's own declaration
-/// is the only unambiguous one). Each body below is therefore only its
-/// `check-*` functions and `main`; the checks are top-level because a
-/// `case` in a `let` binder's right-hand side must indent past the
-/// binder's column under the layout rules, and each returns 0 or its bit
-/// so a nonzero exit code names the failing check.
+/// Shared imports and structural equality helpers for the fragments.
 fn combinators_src() -> &'static str {
     common::cinch_corpus::source("lib_foldable", "combinators")
 }
 
 /// Run `COMBINATORS` plus a body that ends in `main`, asserting exit 0.
 fn expect_combinators(name: &str, body: &str) {
-    expect_ok(name, &format!("{COMBINATORS}\n{body}\n", COMBINATORS = combinators_src()));
+    // Fragments have one extra layout level. Join them at the same
+    // top-level indentation as the declarations in the shared header.
+    let top_level = body.lines().map(|line| line.strip_prefix("  ").unwrap_or(line))
+        .collect::<Vec<_>>().join("\n");
+    expect_ok(name, &format!("{}\n{top_level}\n", combinators_src()));
 }
 
 /// The Foldable free combinators over `List`: `fold-map`, `sum` and
@@ -227,5 +223,13 @@ fn traversable_free_combinators_sequence_in_order() {
     expect_combinators(
         "traversable-free",
         common::cinch_corpus::source("lib_foldable", "traversable_free_combinators_sequence_in_order"),
+    );
+}
+
+#[test]
+fn foldable_segment_laws_by_structural_induction() {
+    expect_ok(
+        "foldable-segment-laws",
+        common::cinch_corpus::source("lib_foldable", "segment_laws"),
     );
 }

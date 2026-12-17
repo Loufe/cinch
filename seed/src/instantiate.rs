@@ -108,6 +108,11 @@ impl Instantiator {
         line(crate::base_artifact::COMPILER_IDENTITY.clone());
         line(crate::base_artifact::BASE_DIGEST.clone());
         line(format!("profile={profile:?}"));
+        // A projection embeds the physical offset even when the source
+        // contract and the logical method number have not changed.
+        for family in self.source.imported_families.values() {
+            line(format!("dictionary={family:?}"));
+        }
         line(format!("opt_level={:?}\nsimplifier={:?}", opts.opt_level, opts.simplifier()));
         line(format!("unit={}\nclasses={}", demand.0, crate::repr::letters(&demand.1)));
         let closure = self.closure(&demand.0);
@@ -126,6 +131,7 @@ impl Instantiator {
                 template.ctor,
                 crate::repr::letters(&template.repr.fields),
             ));
+            line(format!("captures={:?}", template.repr.dictionary_values));
             referenced_units(&template.body, &mut called);
         }
         // The contracts of the package modules the templates call into: a

@@ -608,3 +608,12 @@ fn operation_exit_releases_the_old_accumulator_and_transfers_the_error() {
     assert_eq!((exit, output.as_str()), (0, ""));
     check_operation_cycles(&ir, &["fold$2dsteps"]);
 }
+
+#[test]
+fn foldable_stops_at_the_decisive_element_across_storage_boundaries() {
+    let source = common::cinch_corpus::source("fold_loops", "containers");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0, "{output}");
+    // Observe every visit, even a discarded result after Halt.
+    assert_eq!(output, "x".repeat(2 + 1 + 2 + 2 + 66 + 1 + 97 + 2));
+}
