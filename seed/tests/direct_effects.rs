@@ -170,3 +170,62 @@ main = run True * 10 + run False
 "#;
     assert_eq!(run_program("direct-net", source), 17);
 }
+
+#[test]
+fn with_file_commits_and_closes_on_throw() {
+    let source = r#"
+import effect/file (FileEffect, FileHandle, MkFileHandle, file-open!, file-read-bytes!, file-write-bytes!, file-sync-close!, with-file!)
+import effect/fs (FsError, NotFound)
+import effect/throw (Throw, throw)
+import data/bytes
+import data/path (path-from-string)
+
+run: Bool -> Int
+run fail = handle
+    (handle
+      (with-file! (file-open! (path-from-string "/tmp/mock"))
+        (\_ -> if fail then throw NotFound else pure (7: Int)))
+      with (handler FileEffect
+        return x -> x
+        file-open! _ resume k -> k (MkFileHandle (1: I64))
+        file-read-bytes! _ resume k -> let b = bytes-new (0: Nat) in k b
+        file-write-bytes! _ _ resume k -> k ()
+        file-sync-close! h resume k -> case h of MkFileHandle _ -> k ()))
+  with (handler Throw FsError
+    return x -> x
+    throw e -> 1)
+
+main: Int
+main = run True * 10 + run False
+"#;
+    assert_eq!(run_program("direct-with-file", source), 17);
+}
+
+#[test]
+fn with_fs_file_commits_and_closes_on_throw() {
+    let source = r#"
+import effect/fs (FsEffect, FsFile, MkFsFile, FsError, NotFound, fs-open-file!, fs-read-file!, fs-write-file!, fs-close-file!, with-fs-file!)
+import effect/throw (Throw, throw)
+import data/path (path-from-string)
+import data/bytes
+
+run: Bool -> Int
+run fail = handle
+    (handle
+      (with-fs-file! (fs-open-file! (path-from-string "/tmp/mock"))
+        (\_ -> if fail then throw NotFound else pure (7: Int)))
+      with (handler FsEffect
+        return x -> x
+        fs-open-file! _ resume k -> k (MkFsFile (1: I64))
+        fs-read-file! _ resume k -> let b = bytes-new (0: Nat) in k b
+        fs-write-file! _ _ resume k -> k ()
+        fs-close-file! h resume k -> case h of MkFsFile _ -> k ()))
+  with (handler Throw FsError
+    return x -> x
+    throw e -> 1)
+
+main: Int
+main = run True * 10 + run False
+"#;
+    assert_eq!(run_program("direct-with-fs-file", source), 17);
+}
