@@ -74,9 +74,12 @@ fn managed_constructors_borrows_and_mutation_agree_on_seed_and_stage3() {
     let source = r#"
 import foreign/managed
 
+release: ReclaimFn Int
+release _ = ()
+
 main: Int
 main = do
-  let shared = managed-new (20: Int) (\x -> ())
+  let shared = managed-new (20: Int) release
   let local = local-managed-new (11: Int) (\x -> ())
   let owned = owned-new (5: Int) (\x -> ())
   a <- with-managed shared (\r -> copyOut r)
