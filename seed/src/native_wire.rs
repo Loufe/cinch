@@ -2176,6 +2176,7 @@ mod tests {
                 Decl::Fixity(d) => d.span,
                 Decl::Signature(d) => d.span,
                 Decl::Instance(d) => d.span,
+                Decl::Resolve(d) => d.span,
                 Decl::Prim(d) => d.span,
                 Decl::Equation { eq, .. } => eq.span,
                 Decl::Prop(d) => d.span,
