@@ -295,3 +295,36 @@ main = run
 "#;
     assert_eq!(run_program("serde-deserialize-list", source), 1);
 }
+
+#[test]
+fn serialize_tuple_records_fields() {
+    let source = r#"
+import data/serde
+import effect/throw (Throw, throw)
+
+make-sink: forall (r: Region). Mut r I64 -> SerSink r Int
+make-sink _m = SerSink {
+  ser-unit = \_ -> pure (),
+  ser-bool = \_ -> pure (),
+  ser-i64 = \n -> if n == (7: I64) then pure () else if n == (8: I64) then pure () else throw 98,
+  ser-string = \_ -> pure (),
+  ser-list-begin = \_ -> pure (),
+  ser-list-end = \_ -> pure (),
+  ser-record-begin = \n -> if n == (1: I64) then pure () else throw 99,
+  ser-field = \name -> pure (),
+  ser-record-end = \_ -> pure (),
+}
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    serialize-into (make-sink m) ((7: I64), (8: I64))
+    pure 0) with (handler Throw Int
+    return x -> x
+    throw e -> e))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-serialize-tuple", source), 0);
+}
