@@ -127,3 +127,30 @@ fn a_denied_caller_answers_for_an_imported_definition() {
         Err(error) => assert!(error.contains(UNMARKED), "viral-imported: {error:?}"),
     }
 }
+
+/// The marker is owed whether or not the loop can be cancelled: a
+/// cancellation checkpoint bounds how long a caller waits, not whether the
+/// loop ends on its own.
+#[test]
+fn a_cancellable_loop_owes_the_marker_too() {
+    let wait = "#[diverges]\n\
+                spin-cancel: Runtime r => Nat -> [Cancel r] Int\n\
+                spin-cancel n = if pollCancel () then 0 else spin-cancel n\n\
+                \n";
+    rejects(
+        "viral-cancellable",
+        &format!(
+            "{wait}#[deny(undeclared-diverges)]\n\
+             wait: Runtime r => Nat -> [Cancel r] Int\n\
+             wait n = spin-cancel n\n"
+        ),
+    );
+    accepts(
+        "viral-cancellable-marked",
+        &format!(
+            "{wait}#[deny(undeclared-diverges)]\n#[diverges]\n\
+             wait: Runtime r => Nat -> [Cancel r] Int\n\
+             wait n = spin-cancel n\n"
+        ),
+    );
+}

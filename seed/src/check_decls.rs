@@ -947,6 +947,11 @@ fn uses_world_constructor(body: &crate::core::Core, checker: &Checker) -> bool {
 /// The prelude signature an `instance Upgrade Old New` names (`data/upgrade`).
 const UPGRADE_CLASS: &str = "data/upgrade.Upgrade";
 
+/// The interface fact of a definition that reaches a diverging one only
+/// past a cancellation checkpoint. It is not a cancellation status (those
+/// are `diverges=...`); only the viral reading consults it.
+const DIVERGES_REACHED: &str = "diverges:reached";
+
 impl Checker {
     /// Methods and laws classify quantified binders by the same native kind
     /// rules as ordinary signatures. Class indices are erased dictionary
@@ -14322,37 +14327,68 @@ impl Checker {
     }
 
 
-    /// Definitions that reach uncancellable divergence without declaring
-    /// it: what a viral `#[diverges]` asks to be marked. Each comes with
-    /// its `(module, name)` and the diverging definitions it calls
-    /// directly, a declared one prefixed `!`.
-    fn undeclared_divergence(
-        &self,
-    ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
-        let diverging = |callee: &(String, String)| {
-            let cid = fn_id(&callee.0, &callee.1);
-            self.reaches_uncancellable_diverges.contains(cid.0.as_str())
-                && !self.diverges_has_cancel.contains(cid.0.as_str())
-        };
-        let mut via = std::collections::BTreeMap::new();
+    /// The runtime edges as `(key, caller, callees)` and the least set of
+    /// definitions that may diverge under the viral reading: closed over
+    /// those edges from every marked or recorded diverging definition.
+    #[allow(clippy::type_complexity)]
+    fn may_diverge(&self) -> (Vec<(&(String, String), String, Vec<String>)>, HashSet<String>) {
         let refs = self.runtime_refs.iter().map(|(k, v)| (k, v.iter().collect::<Vec<_>>()));
         let sites = self
             .runtime_call_sites
             .iter()
             .map(|(k, (_, sites))| (k, sites.iter().map(|s| &s.callee).collect::<Vec<_>>()));
-        for (key, callees) in refs.chain(sites) {
-            let caller = fn_id(&key.0, &key.1);
-            if self.diverges_defs.contains(caller.0.as_str())
-                || !self.reaches_uncancellable_diverges.contains(caller.0.as_str())
-            {
+        let edges: Vec<(&(String, String), String, Vec<String>)> = refs
+            .chain(sites)
+            .map(|(key, callees)| {
+                let caller = fn_id(&key.0, &key.1).0.to_string();
+                let callees = callees.into_iter().map(|c| fn_id(&c.0, &c.1).0.to_string()).collect();
+                (key, caller, callees)
+            })
+            .collect();
+        let mut may: HashSet<String> = self
+            .diverges_defs
+            .iter()
+            .chain(&self.reaches_uncancellable_diverges)
+            .chain(&self.diverges_has_cancel)
+            .chain(&self.diverges_reached)
+            .cloned()
+            .collect();
+        loop {
+            let before = may.len();
+            for (_, caller, callees) in &edges {
+                if !may.contains(caller) && callees.iter().any(|c| may.contains(c)) {
+                    may.insert(caller.clone());
+                }
+            }
+            if may.len() == before {
+                break;
+            }
+        }
+        (edges, may)
+    }
+
+    /// Definitions that may diverge without declaring it: what a viral
+    /// `#[diverges]` asks to be marked. The reading is on the marker, not
+    /// on cancellation: a definition that calls a diverging one may
+    /// diverge whether or not a cancellation checkpoint sits on the way,
+    /// so the roots are every marked or recorded diverging definition and
+    /// the closure runs over every runtime edge. Each entry comes with its
+    /// `(module, name)` and the diverging definitions it calls directly, a
+    /// declared one prefixed `!`.
+    fn undeclared_divergence(
+        &self,
+    ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
+        let (edges, may) = self.may_diverge();
+        let mut via = std::collections::BTreeMap::new();
+        for (key, caller, callees) in edges {
+            if self.diverges_defs.contains(caller.as_str()) || !may.contains(&caller) {
                 continue;
             }
             let row: &mut (_, std::collections::BTreeSet<String>) =
-                via.entry(caller.0.to_string()).or_insert_with(|| (key.clone(), Default::default()));
-            for callee in callees.into_iter().filter(|c| diverging(c)) {
-                let cid = fn_id(&callee.0, &callee.1);
-                let mark = if self.diverges_defs.contains(cid.0.as_str()) { "!" } else { "" };
-                row.1.insert(format!("{mark}{}", cid.0));
+                via.entry(caller).or_insert_with(|| (key.clone(), Default::default()));
+            for cid in callees.into_iter().filter(|c| may.contains(c)) {
+                let mark = if self.diverges_defs.contains(cid.as_str()) { "!" } else { "" };
+                row.1.insert(format!("{mark}{cid}"));
             }
         }
         via
@@ -14360,7 +14396,7 @@ impl Checker {
 
     /// The viral reading of `#[diverges]`, where a module or a definition
     /// asks for it with `deny(undeclared-diverges)`: a definition there
-    /// that reaches uncancellable divergence must carry the marker itself.
+    /// that may diverge must carry the marker itself, cancellable or not.
     /// The lint is off unless denied, so the transitive fact stays a
     /// recorded one everywhere else.
     fn check_undeclared_diverges(&self) -> Result<()> {
@@ -14560,6 +14596,27 @@ impl Checker {
                     facts.push("diverges=uncancellable".to_string());
                     facts.sort();
                 }
+            }
+        }
+        // A definition that reaches a diverging one only past a cancellation
+        // checkpoint has no cancellation status to record, yet an importer
+        // under the viral reading answers for it all the same.
+        let reached: Vec<String> = {
+            let (_, may) = self.may_diverge();
+            may.into_iter()
+                .filter(|id| {
+                    !self.diverges_defs.contains(id)
+                        && !self.reaches_uncancellable_diverges.contains(id)
+                        && !self.diverges_has_cancel.contains(id)
+                        && !self.diverges_reached.contains(id)
+                })
+                .collect()
+        };
+        for id in reached {
+            let facts = self.safety_facts.entry(id).or_default();
+            if !facts.iter().any(|f| f == DIVERGES_REACHED) {
+                facts.push(DIVERGES_REACHED.to_string());
+                facts.sort();
             }
         }
         if std::env::var_os("CINCH_DEBUG_VIRAL_DIVERGES").is_some() {
@@ -15165,6 +15222,9 @@ impl Checker {
             }
             if facts.iter().any(|f| f == "diverges=cancellable") {
                 self.diverges_has_cancel.insert(gid.0.to_string());
+            }
+            if facts.iter().any(|f| f == DIVERGES_REACHED) {
+                self.diverges_reached.insert(gid.0.to_string());
             }
             if facts.iter().any(|f| f == "diverges=uncancellable") {
                 self.reaches_uncancellable_diverges.insert(gid.0.to_string());

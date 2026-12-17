@@ -37,19 +37,22 @@ pub fn local_words(source: &str, class_only: bool) -> Result<String> {
     let mut result=String::new();
     // A documentation line starts each generator definition group, as in the original transform.
     let mut starts=vec![0];
-    if class_only { for (at,_) in source.match_indices("  -- |") { if at>0 && source.as_bytes()[at-1]==b'\n' {starts.push(at);} } }
+    for (at,_) in source.match_indices("  -- |") { if at>0 && source.as_bytes()[at-1]==b'\n' {starts.push(at);} }
     starts.push(source.len());
     for pair in starts.windows(2) {
         let mut chunk=source[pair[0]..pair[1]].to_owned();
         let name=chunk.lines().find_map(|line| {let rest=line.strip_prefix("  ")?;let (name,_)=rest.split_once(" ::")?;Some(name)});
-        if !class_only || name.is_some_and(|n|n=="class-search" || n.starts_with("unicode-data-class")) {
+        // `class-search` keeps the machine-word primitives of its bounds and
+        // midpoint: the termination checker reads those, not the private
+        // `table-*` wrappers, and the search is proved total from them.
+        if name==Some("class-search") {
+            chunk=chunk.replace("bit-and-u32","table-and");
+        } else if !class_only || name.is_some_and(|n|n.starts_with("unicode-data-class")) {
             for (old,new) in [("wrapping-add-u32","table-add"),("wrapping-sub-u32","table-sub"),("wrapping-shr-u32","table-shr"),("bit-and-u32","table-and"),("lt-u32","table-lt"),("le-u32","table-le")] {chunk=chunk.replace(old,new);}
         }
         result.push_str(&chunk);
     }
-    result=result.replace("let middle = table-shr (table-add low high) 1 in","let total = table-add low high in let middle = table-shr total 1 in")
-        .replace("else class-search (table-add middle 1) high byte","else let next = table-add middle 1 in class-search next high byte")
-        .replace("let index = class-search start (table-add start count) low in","let limit = table-add start count in let index = class-search start limit low in");
+    result=result.replace("let index = class-search start (table-add start count) low in","let limit = table-add start count in let index = class-search start limit low in");
     let at=result.find("  -- | Number of complete preserved simple-case").ok_or("missing generated case-count insertion point")?;
     result.insert_str(at,&definitions); Ok(result)
 }

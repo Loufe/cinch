@@ -8884,6 +8884,10 @@ struct Checker {
     diverges_defs: HashSet<String>,
     /// M1.2c: `#[diverges]` functions whose unbounded cycles all pass a `Cancel` checkpoint.
     diverges_has_cancel: HashSet<String>,
+    /// Imported definitions an interface records as reaching a diverging
+    /// definition only past a cancellation checkpoint (`diverges:reached`):
+    /// roots of the viral reading and nothing else.
+    diverges_reached: HashSet<String>,
     /// M1.2c: functions whose call graph reaches a `#[diverges]` function without a `Cancel` checkpoint.
     reaches_uncancellable_diverges: HashSet<String>,
     /// M1.2c: `#[decreases(expr, ...)]` attributes attached per `Module.name`.
@@ -9735,6 +9739,7 @@ impl Checker {
             result_params: Vec::new(),
             diverges_defs: HashSet::new(),
             diverges_has_cancel: HashSet::new(),
+            diverges_reached: HashSet::new(),
             reaches_uncancellable_diverges: HashSet::new(),
             decreases_attrs: HashMap::new(),
             synth_decreases: HashMap::new(),
