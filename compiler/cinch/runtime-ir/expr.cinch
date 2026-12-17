@@ -226,14 +226,17 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
   CPrimitive sp ty "forward-trace" (CArgument _ tr (CArgument _ err (CArgumentsEnd _))) ->
     case expression definitions locals w tr of
       (ready, trace) -> expression definitions locals (insn3 ready "  call i64 @cinch_ev_restore_trace(i64 " trace ")") err
-  CPrimitive sp ty op args | op == "using-cleanup" || op == "using-consumed" ->
+  CPrimitive sp ty op args | op == "using-cleanup" || op == "using-unwind" || op == "using-consumed" ->
     using-cleanup-expression definitions locals w sp ty op args
   CPrimitive sp ty op args ->
     if ev-in-ev-function locals && op /= "val-local-scope" && op /= "thunk-delay" then
       let fid = ev-fresh-id locals term in
       (case ev-lift-arg-spine fid args of
         Some (lifted, args2) -> expression definitions locals w (CLet sp ty fid "#evp" (mono (core-type lifted)) lifted (CPrimitive sp ty op args2))
-        None -> (primitive (expr-hooks ())) definitions locals w sp ty op args)
+        None -> case (primitive (expr-hooks ())) definitions locals w sp ty op args of
+          (ready, result) -> if op == "thunk-force" && term-can-yield term then
+            emit-yield-guard locals ty result ready
+            else (ready, result))
     else (primitive (expr-hooks ())) definitions locals w sp ty op args
   CProved sp ty evidence body -> expression definitions locals w body
   CRefine sp ty evidence body -> expression definitions locals w body
@@ -1468,17 +1471,18 @@ using-cleanup-expression definitions locals w sp ty op args =
             (w1, close-ty, close-word) ->
               let (ready, site) = register-site sp w1
                   marker = UsingCleanup res-ty res-word close-ty close-word site
-              in (case expression definitions (marker : locals) ready body of
-                (w2, value) ->
-                  let (w3, yflag) = fresh w2 "%useyf"
-                      (w4, is-y) = fresh w3 "%useyi"
-                      (w5, norm-l) = fresh w4 "usingnorm"
-                      (w6, done-l) = fresh w5 "usingdone"
-                      w7 = insn-parts (insn5 (insn3 w6 "  " yflag " = call i64 @cinch_ev_is_yielding()") "  " is-y " = icmp ne i64 " yflag ", 0") ["  br i1 ", is-y, ", label %", done-l, ", label %", norm-l]
-                      w8 = emit-using-close res-ty res-word close-ty close-word (line-label w7 norm-l)
-                      w9 = insn2 w8 "  br label %" done-l
-                      w10 = line-label w9 done-l
-                  in (w10, value)))
+              in if op == "using-unwind" then expression definitions (marker : locals) ready body
+                 else (case expression definitions (marker : locals) ready body of
+                    (w2, value) ->
+                      let (w3, yflag) = fresh w2 "%useyf"
+                          (w4, is-y) = fresh w3 "%useyi"
+                          (w5, norm-l) = fresh w4 "usingnorm"
+                          (w6, done-l) = fresh w5 "usingdone"
+                          w7 = insn-parts (insn5 (insn3 w6 "  " yflag " = call i64 @cinch_ev_is_yielding()") "  " is-y " = icmp ne i64 " yflag ", 0") ["  br i1 ", is-y, ", label %", done-l, ", label %", norm-l]
+                          w8 = emit-using-close res-ty res-word close-ty close-word (line-label w7 norm-l)
+                          w9 = insn2 w8 "  br label %" done-l
+                          w10 = line-label w9 done-l
+                      in (w10, value)))
     other -> unsupported w sp "using cleanup needs resource, close, and body arguments")
 
 lambda: List CoreDefinition -> List Local -> Writer -> Span -> CorePattern -> CoreTerm -> (Writer, String)

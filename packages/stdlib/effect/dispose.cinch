@@ -4,7 +4,26 @@
 -- implements `Dispose`. `dispose` consumes the resource exactly once; the
 -- `using` statement calls it on every exit where the binding is still live.
 
-export Dispose, dispose
+import effect/throw (Throw)
+
+export Dispose, dispose, bracket
 
 signature Dispose a (e: Row)
   dispose: Direct e => a %1 -> [..e] Unit
+
+-- | Acquire once and lend the resource to the body. Roll back on a throw
+-- from the body. Commit takes ownership before it runs, so a failed commit
+-- cannot trigger a second close. Acquisition has no live guard on failure.
+-- The direct cleanup row is shared with the body and its typed Throw.
+bracket:
+  forall (clean: Row) err a b. Direct clean =>
+  [Throw err, ..clean] a ->
+  (a %1 -> [..clean] Unit) ->
+  (a %1 -> [Throw err, ..clean] Unit) ->
+  (forall (s: Region). Mut s a -> [Throw err, ..clean] b) ->
+  [Throw err, ..clean] b
+bracket acquire rollback commit body = do
+  using resource <- acquire with rollback
+  result <- body resource
+  commit resource
+  pure result

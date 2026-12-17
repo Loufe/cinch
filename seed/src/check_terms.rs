@@ -2095,6 +2095,31 @@ impl Checker {
         ))
     }
 
+    // A forced computation can abort just like an effectful application.
+    // Check it before binding its result or installing a new using guard.
+    fn force_computation(
+        &mut self, env: &Env, thunk: ECore, row: &EffRow, result: &Ty, span: ast::Span,
+    ) -> Result<ECore> {
+        let row = self.uni.zonk_row(row);
+        self.check_performed_blocking(&row, span)?;
+        self.perform(&row)?;
+        if !self.deferred_runs_clean(&thunk) {
+            self.note_deferred_run_of_core(&thunk, span);
+        }
+        let call = app_spine(ECore::Prim(PrimOp::Force), vec![thunk]);
+        if !row_can_yield(&row) {
+            return Ok(call);
+        }
+        if row.labels.iter().any(|label| self.label_is_multishot(label)) {
+            self.check_multishot_safety(env, span)?;
+        } else if row.labels.iter().any(|label| self.label_may_abort(label)) {
+            self.check_no_live_linear_across_abort(env, span)?;
+        }
+        let ty = self.uni.zonk(result);
+        let checked = ECore::EffCheck(Box::new(call), ty.clone());
+        Ok(self.with_abort_cleanups(ECore::At(span, Box::new(checked)), ty))
+    }
+
     #[crate::grows_stack]
     fn infer(&mut self, env: &mut Env, term: &ast::Term) -> Result<(ECore, Ty)> {
         let (core, ty) = self.infer_raw(env, term)?;
@@ -2116,10 +2141,7 @@ impl Checker {
             self.record_elab_info(env, term.span(), None, &ty_z, None, None);
         }
         if let Ty::Thunk { eff, inner } = ty_z {
-            self.check_performed_blocking(&eff, term.span())?;
-            self.perform(&eff)?;
-            if !self.deferred_runs_clean(&core) { self.note_deferred_run_of_core(&core, term.span()); }
-            return Ok((app_spine(ECore::Prim(PrimOp::Force), vec![core]), *inner));
+            return Ok((self.force_computation(env, core, &eff, &inner, term.span())?, *inner));
         }
         Ok((core, ty))
     }
@@ -5013,10 +5035,7 @@ impl Checker {
                 let exp_z = self.uni.zonk(expected);
                 if !matches!(exp_z, Ty::Thunk { .. } | Ty::Meta(_)) {
                     if let Ty::Thunk { eff, inner } = self.uni.zonk(&ty) {
-                        self.check_performed_blocking(&eff, term.span())?;
-                        self.perform(&eff)?;
-                        if !self.deferred_runs_clean(&core) { self.note_deferred_run_of_core(&core, term.span()); }
-                        core = app_spine(ECore::Prim(PrimOp::Force), vec![core]);
+                        core = self.force_computation(env, core, &eff, &inner, term.span())?;
                         ty = *inner;
                     }
                 }
@@ -6260,10 +6279,7 @@ impl Checker {
                     .map_err(|m| {
                         Error::at(args[0].span(), format!("{m} (force expects a [E] T computation or Later)"))
                     })?;
-                self.check_performed_blocking(&eff, span)?;
-                self.perform(&eff)?;
-                if !self.deferred_runs_clean(&arg) { self.note_deferred_run_of_core(&arg, span); }
-                Ok((app_spine(ECore::Prim(PrimOp::Force), vec![arg]), inner))
+                Ok((self.force_computation(env, arg, &eff, &inner, span)?, inner))
             }
             "demand" => {
                 // `demand` yields a borrow of the cached value, so the
@@ -24251,12 +24267,12 @@ impl Checker {
                     name,
                     l,
                     Scheme::mono(payload.clone()),
-                    None,
+                    Some(Mult::One),
                     *pat_span,
                 )?;
             }
             ast::Pat::Wild(_) => {
-                self.register_obligation(l, "_", None, payload.clone(), sspan);
+                self.register_obligation(l, "_", Some(Mult::One), payload.clone(), sspan);
             }
             other => {
                 return Err(Error::at(
@@ -24266,6 +24282,7 @@ impl Checker {
             }
         }
         self.using_resources.insert(l);
+        let cleanup_wants = self.wants.len();
         let (close_core, close_ty) = if let Some(close_term) = close {
             let mut close_env = env.clone();
             self.infer(&mut close_env, close_term)?
@@ -24294,6 +24311,54 @@ impl Checker {
             let mut close_env = env.clone();
             self.infer(&mut close_env, &lambda)?
         };
+        // A cleanup is called by generated Core, so it must satisfy the
+        // same argument, result and effect checks as an explicit call.
+        let (domain, effects, result) = match self.uni.zonk(&close_ty) {
+            Ty::Fun(domain, _, effects, result)
+            | Ty::Pi { dom: domain, eff: effects, cod: result, .. } => (domain, effects, result),
+            _ => return Err(Error::at(sspan, "using cleanup must be a function returning Unit")),
+        };
+        self.uni.unify(&domain, &payload)
+            .map_err(|m| Error::at(sspan, format!("using cleanup argument: {m}")))?;
+        self.uni.unify(&result, &Ty::Unit)
+            .map_err(|m| Error::at(sspan, format!("using cleanup must return Unit: {m}")))?;
+        // A handler can close its residual row before the final dictionary
+        // pass. Determine the default disposer’s row first, while it can
+        // still unify with the instance head (e.g. Dispose File [FileEffect]).
+        if close.is_none() {
+            for i in cleanup_wants..self.wants.len() {
+                let want = &self.wants[i];
+                if want.solved.is_some() || !want.method {
+                    continue;
+                }
+                let (class, scope, span) = (want.class.clone(), want.scope.clone(), want.span);
+                if let Solved(dictionary) = self.solve(&class, &scope, 0, span)? {
+                    if let Some(index) = &self.wants[i].evidence_index {
+                        let actual = dictionary.index_with(&self.uni.borrow(), &|local| {
+                            IndexDictionaryBinding::from(*local).0
+                        });
+                        self.uni.unify_idx(index, &actual).map_err(|m| Error::at(span, m))?;
+                    }
+                    self.wants[i].solved = Some(dictionary);
+                }
+            }
+        }
+        let effects = self.uni.zonk_row(&effects);
+        if matches!(effects.tail, RowTail::Meta(_)) {
+            // The Dispose instance may still determine its cleanup row.
+            let known = EffRow { labels: effects.labels.clone(), tail: RowTail::Closed };
+            self.direct_row_structural(&Ty::Row(known), &env.dicts)
+                .map_err(|m| Error::at(sspan, format!("using cleanup must be Direct: {m}")))?;
+            self.new_want(
+                ClassApp { class: "Direct".into(), args: vec![Ty::Row(effects.clone())] },
+                sspan,
+                env,
+            );
+        } else {
+            self.direct_row_structural(&Ty::Row(effects.clone()), &env.dicts)
+                .map_err(|m| Error::at(sspan, format!("using cleanup must be Direct: {m}")))?;
+        }
+        self.perform(&effects)?;
         let close_l = self.fresh_local();
         self.note_local_ty(close_l, &close_ty);
         self.using_guards.push(UsingGuard {

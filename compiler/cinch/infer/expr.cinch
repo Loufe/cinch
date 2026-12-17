@@ -14,7 +14,6 @@ import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import text/show (int-to-string, nat-to-string)
 import text/scan (string-drop, string-contains, string-starts-with, string-strip)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CEArgumentsEnd, CEGiven, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CoreTerm, core-effects, core-type, handler-body-direct, handler-clause-type, handler-is-evidence, handler-operation-scheme, handler-parts, handler-residual, handler-type, mutable-borrow)
-import cinch/core/syntax (runtime-term-children)
 import cinch/core/ops (abstract-term, alternative-covers-using, borrowed-carrier, copy-out-type, map-term-types, normalize-pattern-types, normalize-term-types, recursive-value-writes, scope-region-closed, scope-type, task-result-type, task-type, thunk-function-parts)
 import cinch/core/total (erasable-value-argument, replace-utype)
 import cinch/core/grind/poly (reflexive-equality)
@@ -56,7 +55,7 @@ import cinch/infer/record (apply-argument-lets, apply-runtime-argument, bisim-de
 import cinch/infer/pattern (CheckThunkHooks, PELater, PEObsFun, PEProp, ProofElim, RecordUpdateHooks, RecursiveDefinition, RecursiveMember, active-fact-names, application-spine-spans, apply-unwrapped-sing-args, auto-force-thunk, auto-force-thunk-for, bisim-reflexive-eq, check-auto-thunk, check-capability-escape, check-concurrent-forwarder-arity, check-sing-value, clock-quant-pairs, collect-goal-context, core-value-binding, delayed-observations, ensure-match-coverage, expression-spine-valid, fixed-array-kind, goal-expr-label, goals-diff, has-projection-head, infer-conc-builtin, infer-record-update-with, inferred-lambda-effects, is-core-error, is-nil-list, join-field-path, last-failure-reason, later-combinator-head, lookup-expression-value, lookup-place-path-type, lookup-record-field-type, measured-case-binding, memo-demand-head, method-arrows, method-callback-slots, obs-elim-outcome, open-recursive-members, or-else-branch-steps, or-else-success-status, order-recursive-members, ordered-recursive-bindings, ownership-syntax-head, par-map-array-call, par-operation-name, par-syntax-at-head, patterns-names, place-projection-chain, poly-elim-all, proof-spine1, proof-spine2, ptr-decay-pointee, qual-evidence-holes, quotation-global-environment, range-expression, record-initializer-lets, record-local-name, record-value-arguments, record-value-hole, recursive-graph, recursive-guard-error, recursive-memo-graph, recursive-memo-names, recursive-names, recursive-observation-order, refl-failure, rigid-region-ids, scheme-expects-sing, scoped-let, search-proof, search-proof-extended, snapshot-proof-goal, spawn-body-check, subsume-term, take-types, task-syntax-at-head, task-wanted, thunk-syntax-operation, todo-proof, type-contains-rigid-id, unify-proof-against-expected, winning-step-name, with-region)
 import cinch/infer/bisim (align-handler-row, checked-quotation-origin-present, checked-recursive-closures, comparable, comparable-names, conjuncts, forget-predicates, handled-do-error, handler-answer-type, handler-opening-scope, hint-record-receiver, infer-record-projection-with, inferred-if-result, is-capability-target, later-combinator-call, maybe-upgrade-finite-float-app, ownership-syntax-call, par-syntax-head, prime-lambda-domains, proof-combinator-symbol, record-projection-pattern, recursive-dependency-graph, recursive-function-exports, recursive-group-bindings, recursive-knot-name, recursive-use-graph, recursive-value-spine, remaining-conjunction, source-effect, source-handler-lambda-type, synthesizes-polytype, take-supply, task-syntax-head)
 
-import cinch/infer/try-catch (active-try-groups, build-try-dispatch, build-try-nest, catch-arm-list, group-catch-arms, throw-binding-symbol)
+import cinch/infer/resource (check-using-bind, infer-cause-scope, infer-try-catch)
 import cinch/infer/decision (DecisionHooks, check-try-bind, decision-unary, infer-decision-with, infer-decision-expected-with)
 import cinch/infer/proof-elim (proof-elim-erased-argument-checked, proof-elim-infer-proof-elim, proof-elim-proof-goal, proof-elim-proof-goal-authorized)
 export check, check-required, erased-argument-checked, infer, infer-closed-quotation
@@ -787,9 +786,9 @@ visible-application classes kinds env locals head args st = case head of
 infer-raw: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> Store -> (CoreTerm, Store)
 infer-raw classes kinds families env locals expr st = case expr of
   ETypeApp _ head arg -> visible-application classes kinds env locals head [arg] st
-  EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch classes kinds families env locals sp body arms None st
+  EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch (DecisionHooks infer check) classes kinds families env locals sp body arms None st
   EApp sp (EApp _ (EVar _ "#with-cause") cause) body ->
-    infer-cause-scope classes kinds families env locals sp cause body None st
+    infer-cause-scope (DecisionHooks infer check) classes kinds families env locals sp cause body None st
   EVar sp "#take-trace" ->
     (CPrimitive sp (UCon (interface-global "effect/throw.Trace") KType) "take-trace" (CArgumentsEnd sp), st)
   EApp sp (EApp _ (EVar _ "#forward-trace") trace) err ->
@@ -1022,9 +1021,9 @@ apply-spine-at classes kinds families env locals fun args st = case args of
 #[diverges]
 infer-expected: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store)
 infer-expected classes kinds families env locals expr expected st = case expr of
-  EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch classes kinds families env locals sp body arms (Some expected) st
+  EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch (DecisionHooks infer check) classes kinds families env locals sp body arms (Some expected) st
   EApp sp (EApp _ (EVar _ "#with-cause") cause) body ->
-    infer-cause-scope classes kinds families env locals sp cause body (Some expected) st
+    infer-cause-scope (DecisionHooks infer check) classes kinds families env locals sp cause body (Some expected) st
   EApp _ (EApp _ (EVar _ "#forward-trace") _) _ -> infer classes kinds families env locals expr st
   ELetScope sp body -> scoped-let sp (infer-expected classes kinds families env locals body expected) st
   ERecord sp name fields -> infer-record-construction classes kinds families env locals sp name fields (Some expected) st
@@ -1863,7 +1862,7 @@ check-do-statements direct owner classes kinds families env locals sp statements
   EArg at (EBind location name rhs) rest | string-starts-with "#try:" name ->
     check-try-bind (DecisionHooks infer check) classes kinds families env locals sp location name rhs rest expected st
   EArg at (EBind location name rhs) rest | string-starts-with "#using:" name ->
-    check-using-bind classes kinds families env locals sp location (string-drop 7 name) rhs rest expected st
+    check-using-bind (DecisionHooks infer check) check-do classes kinds families env locals sp location (string-drop 7 name) rhs rest expected st
   EArg at (EBind location name rhs) rest | not direct ->
     check-provider-bind owner classes kinds families env locals location name rhs rest expected st
   EArg at (EBind location name rhs) rest -> (case infer classes kinds families env locals rhs st of
@@ -1876,96 +1875,6 @@ check-do-statements direct owner classes kinds families env locals sp statements
     (value, checked) -> bind-do-value classes kinds families env locals sp at "_" value rest expected checked)
   EArgsEnd at -> term-error at "a do block must contain a final expression" st
   other -> term-error sp "malformed do statement spine" st
-#[diverges]
-using-body-consumes: Nat -> CoreTerm -> Bool
-using-body-consumes needle term = case term of
-  CLocal _ _ id _ _ -> id == needle
-  CArgument _ first rest -> using-body-consumes needle first || using-body-consumes needle rest
-  CArgumentsEnd _ -> False
-  CPrimitive _ _ op args ->
-    if elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc", "mut-reborrow-ref", "val-place-subborrow"] then False
-    else using-children-consume needle (runtime-term-children term)
-  other -> using-children-consume needle (runtime-term-children term)
-#[diverges]
-using-children-consume: Nat -> List CoreTerm -> Bool
-using-children-consume needle terms = case terms of
-  [] -> False
-  first : rest -> using-body-consumes needle first || using-children-consume needle rest
-check-using-bind: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
-check-using-bind classes kinds families env locals sp location binder rhs rest expected st =
-  case rhs of
-    ETuple _ (EArg _ acquire (EArg _ close (EArgsEnd _))) ->
-      (case infer classes kinds families env locals acquire st of
-        (resource, checked) ->
-          (case fresh-id checked of
-            (res-id, after-res) ->
-              let res-ty = normalize after-res (core-type resource)
-                  res-scheme = mono res-ty
-                  env-res = if binder == "_" then env else proof-let-env env (MkLocalBinding binder res-scheme res-id (after-res.level)) res-id res-scheme resource after-res
-              in case infer classes kinds families env locals close after-res of
-                (close-term, after-close) ->
-                  let default-dispose-close = case close of
-                        ELam _ [PVar _ binder] _ -> string-starts-with "#using_res" binder
-                        _ -> False
-                      close-domain = if default-dispose-close then case normalize after-close (core-type close-term) of
-                          UFun domain _ -> Some domain
-                          UFunEff domain _ _ -> Some domain
-                          _ -> None
-                        else None
-                      after-close-domain = case close-domain of
-                        Some domain -> unify location domain res-ty after-close
-                        None -> after-close
-                  in case fresh-id after-close-domain of
-                    (close-id, after-close-id) ->
-                      let close-ty = normalize after-close-id (core-type close-term)
-                          close-scheme = mono close-ty
-                      in case check-do classes kinds families env-res locals sp rest expected (check-borrow-binding location env (normalize after-close-id res-ty) after-close-id) of
-                        (body, done) ->
-                          let consumes = using-body-consumes res-id body
-                              res-local = CLocal location res-ty res-id binder []
-                              close-local = CLocal location close-ty close-id "#using-close" []
-                              primitive = if consumes then
-                                  CPrimitive location expected "using-consumed" (CArgument location body (CArgumentsEnd location))
-                                else
-                                  CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
-                          in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme close-term primitive), done)))
-    other -> term-error location "using binding needs an acquisition and cleanup pair" st
-infer-cause-scope: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
-infer-cause-scope classes kinds families env locals sp cause body expected st =
-  case (case expected of
-    Some wanted -> check classes kinds families env locals body wanted st
-    None -> infer classes kinds families env locals body st) of
-    (arm, checked) -> case normalize checked (core-effects arm) of
-      URow UEnd -> (arm, checked)
-      _ -> case infer classes kinds families env locals cause checked of
-        (segment, done) -> (CPrimitive sp (core-type arm) "with-cause" (CArgument sp segment (CArgument sp arm (CArgumentsEnd sp))), done)
-
-infer-try-catch: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
-infer-try-catch classes kinds families env locals sp body-expr arms-expr expected st =
-  let arms = catch-arm-list arms-expr in
-  case infer classes kinds families env locals body-expr st of
-    (body-core, s1) -> case group-catch-arms kinds env locals [] arms s1 of
-      (groups, s2) -> case groups of
-        [] -> term-error sp "try expression needs at least one catch arm with an error type" s2
-        other -> let active = active-try-groups s2 (core-effects body-core) groups in
-          case build-try-nest classes kinds families env sp active body-core s2 of
-            (nested, s3) ->
-              let nested-ty = normalize s3 (core-type nested) in
-              case fresh-id s3 of
-                (id, s4) ->
-                  let local-name = string-concat "#try-result-" (nat-to-string id)
-                      sc = mono nested-ty
-                      binding = MkLocalBinding local-name sc id (s4.level)
-                      env2 = proof-let-env env binding id sc nested s4
-                      throw-sym = throw-binding-symbol env2
-                      dispatch = build-try-dispatch sp families env2 active 0 local-name throw-sym s4
-                  in case (case expected of
-                        Some want -> check classes kinds families env2 locals dispatch want s4
-                        None -> infer classes kinds families env2 locals dispatch s4) of
-                    (dispatch-core, s5) ->
-                      let term = CLet sp (normalize s5 (core-type dispatch-core)) id local-name sc nested dispatch-core
-                      in (normalize-term-types s5 term, s5)
-
 check-provider-bind: String -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
 check-provider-bind owner classes kinds families env locals sp name value rest expected st =
   let binder = if name == "_" then PWild sp else PVar sp name

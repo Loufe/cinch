@@ -99,7 +99,7 @@ main =
   run-mut (do
     v <- var-new 0
     res <- try-result (do
-      using x <- MkRes 5 with (\_ -> var-write v 1)
+      using x <- MkRes 5 with (\r -> case r of MkRes _ -> var-write v 1)
       consume-res x
       throw (7: Int)
       0)
@@ -190,7 +190,7 @@ consume-res r = case r of MkRes _ -> ()
 main: Int
 main =
   run-mut (do
-    using x <- MkRes 1 with (\_ -> ())
+    using x <- MkRes 1 with consume-res
     if True then consume-res x else ()
     0)
 "#;
@@ -199,4 +199,59 @@ main =
         source,
         &["using resource", "continuing paths"],
     );
+}
+
+#[test]
+fn using_checks_the_generated_cleanup_call() {
+    for (name, close, expected) in [
+        ("argument", "close-bool", "Bool"),
+        ("result", "(\\_ -> (3: Int))", "Unit"),
+        ("abort", "(\\_ -> throw (7: Int))", "Direct"),
+    ] {
+        let src = format!(r#"
+import effect/throw
+close-bool: Bool -> Unit
+close-bool _ = ()
+
+main: Int
+main = do
+  using value <- (5: Int) with {close}
+  0
+"#);
+        expect_err(&format!("using-invalid-{name}"), &src, &[expected]);
+    }
+}
+
+#[test]
+fn bracket_distinguishes_acquisition_body_and_commit_failures() {
+    let source = r#"
+import effect/dispose (bracket)
+import effect/throw
+import data/result
+import data/mutable
+import data/mutable/var
+
+data %1 Resource
+  | Open: Int -> Resource
+
+attempt: Int -> Int
+attempt phase = run-mut (do
+  log <- var-new (0: Int)
+  result <- try-result (bracket
+    (if phase == 1 then throw (1: Int) else Open 42)
+    (\r -> case r of Open _ -> var-modify log (\n -> n * 10 + 3))
+    (\r -> case r of
+      Open _ -> do
+        var-modify log (\n -> n * 10 + 2)
+        if phase == 3 then throw (3: Int) else pure ())
+    (\_ -> if phase == 2 then throw (2: Int) else pure (7: Int)))
+  seen <- var-read log
+  case result of
+    Ok value -> if phase == 0 && value == 7 && seen == 2 then 1 else 0
+    Err e -> if e == phase && seen == (if phase == 1 then 0 else if phase == 2 then 3 else 2) then 1 else 0)
+
+main: Int
+main = attempt 0 + 2 * attempt 1 + 4 * attempt 2 + 8 * attempt 3
+"#;
+    assert_eq!(run_program("bracket-exits", source), 15);
 }
