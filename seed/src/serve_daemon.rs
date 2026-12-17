@@ -1,6 +1,6 @@
 //! Resident Unix-socket frontend daemon (`cinch --serve [--socket <path>]`).
 //!
-//! Keeps `seed/prelude` (base library) and decoded `.cpk` package interfaces hot in RAM
+//! Keeps `packages/stdlib` (base library) and decoded `.cpk` package interfaces hot in RAM
 //! inside one persistent process across repeated `cinch check` invocations, plus a
 //! content-addressed in-RAM check result cache so unchanged files verify in <0.1 ms.
 //!

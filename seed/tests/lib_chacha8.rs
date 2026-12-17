@@ -20,10 +20,10 @@ fn chacha8_matches_reference() {
         format!("refused {data:?} {msg:?}")
     }));
     let dir = common::project("chacha8", &[
-        ("data/chacha8.cinch", include_str!("../prelude/data/chacha8.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("data/chacha8.cinch", include_str!("../../packages/stdlib/data/chacha8.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_chacha8", "chacha8_matches_reference"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row; 200 means all passed");
@@ -50,9 +50,9 @@ fn chacha8_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Data.ChaCha8", include_str!("../prelude/data/chacha8.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Data.ChaCha8", include_str!("../../packages/stdlib/data/chacha8.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -84,7 +84,7 @@ fn chacha8_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn chacha8_declarations_have_canonical_documentation() {
-    common::assert_documented("Data.ChaCha8", include_str!("../prelude/data/chacha8.cinch"));
+    common::assert_documented("Data.ChaCha8", include_str!("../../packages/stdlib/data/chacha8.cinch"));
 }
 
 /// Checked consumer helpers.

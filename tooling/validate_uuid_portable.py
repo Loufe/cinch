@@ -26,7 +26,7 @@ def main() -> None:
         directory=args.artifacts/triple;directory.mkdir()
         modules=('Data.Uuid','Text.Hex','Data.Bytes.Word')
         for module in modules:
-            source=ROOT/'seed/prelude'/(module.replace('.','/')+'.cinch')
+            source=ROOT/'packages/stdlib'/(module.replace('.','/')+'.cinch')
             if args.candidate_sources and module=='Data.Uuid':
                 candidate=args.candidate_sources.resolve()/(module+'.cinch')
                 if candidate.is_file():source=candidate

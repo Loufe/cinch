@@ -8,17 +8,17 @@ fn run(name: &str, body: &str) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("effect/stream.cinch"),
-        include_str!("../prelude/effect/stream.cinch"),
+        include_str!("../../packages/stdlib/effect/stream.cinch"),
     )
     .unwrap();
     std::fs::write(
         directory.path().join("effect/stream/section.cinch"),
-        include_str!("../prelude/effect/stream/section.cinch"),
+        include_str!("../../packages/stdlib/effect/stream/section.cinch"),
     )
     .unwrap();
     std::fs::write(
         directory.path().join("effect/stream/offset.cinch"),
-        include_str!("../prelude/effect/stream/offset.cinch"),
+        include_str!("../../packages/stdlib/effect/stream/offset.cinch"),
     )
     .unwrap();
     let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_stream", "run"), &[("_n_body", &(body).to_string())]);
@@ -118,7 +118,7 @@ fn descriptor_adapters_transfer_real_files_and_preserve_ownership() {
 #[test]
 fn stream_documentation_is_complete_and_well_formed() {
     let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../prelude/effect/stream.cinch"),
+        include_str!("../../packages/stdlib/effect/stream.cinch"),
         Some("Effect.Stream"),
         "effect/stream.cinch",
         None,
@@ -146,11 +146,11 @@ fn write_all_uses_linear_fresh_windows_with_bounded_memory() {
     for (name, source) in [
         (
             "Effect.Stream",
-            include_str!("../prelude/effect/stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();

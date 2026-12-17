@@ -9,17 +9,17 @@ mod common;
 /// Compile and run one batch of fixture rows; exit status 200 means every row passed.
 fn run_batch(rows: &[String]) {
     let dir = common::project("p384", &[
-        ("crypto/ecdsa.cinch", include_str!("../prelude/crypto/ecdsa.cinch")),
-        ("crypto/p256.cinch", include_str!("../prelude/crypto/p256.cinch")),
-        ("crypto/p384.cinch", include_str!("../prelude/crypto/p384.cinch")),
-        ("crypto/hmac.cinch", include_str!("../prelude/crypto/hmac.cinch")),
-        ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-        ("text/digest.cinch", include_str!("../prelude/text/digest.cinch")),
-        ("text/sha512.cinch", include_str!("../prelude/text/sha512.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
+        ("crypto/ecdsa.cinch", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+        ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+        ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+        ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+        ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_p384", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -70,15 +70,15 @@ fn p384_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Crypto.Ecdsa", include_str!("../prelude/crypto/ecdsa.cinch")),
-            ("Crypto.P256", include_str!("../prelude/crypto/p256.cinch")),
-            ("Crypto.P384", include_str!("../prelude/crypto/p384.cinch")),
-            ("Crypto.Hmac", include_str!("../prelude/crypto/hmac.cinch")),
-            ("Crypto.ConstantTime", include_str!("../prelude/crypto/constant-time.cinch")),
-            ("Text.Digest", include_str!("../prelude/text/digest.cinch")),
-            ("Text.Sha512", include_str!("../prelude/text/sha512.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Crypto.Ecdsa", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+            ("Crypto.P256", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+            ("Crypto.P384", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+            ("Crypto.Hmac", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+            ("Crypto.ConstantTime", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+            ("Text.Digest", include_str!("../../packages/stdlib/text/digest.cinch")),
+            ("Text.Sha512", include_str!("../../packages/stdlib/text/sha512.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -121,8 +121,8 @@ fn p384_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration in Crypto.P384 has canonical documentation.
 #[test]
 fn p384_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.P384", include_str!("../prelude/crypto/p384.cinch"));
-    common::assert_documented("Crypto.Ecdsa", include_str!("../prelude/crypto/ecdsa.cinch"));
+    common::assert_documented("Crypto.P384", include_str!("../../packages/stdlib/crypto/p384.cinch"));
+    common::assert_documented("Crypto.Ecdsa", include_str!("../../packages/stdlib/crypto/ecdsa.cinch"));
 }
 
 /// Checked consumer helpers.

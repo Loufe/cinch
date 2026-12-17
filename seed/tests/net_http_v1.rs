@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +77,7 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 
 #[test]
 fn net_http_v1_manifest_registration_and_no_alloc_check() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
         ("Net.Http.V1.Parser", "Net/Http/V1/Parser.cinch"),
         ("Net.Http.V1.Conn", "Net/Http/V1/Conn.cinch"),
@@ -87,7 +87,7 @@ fn net_http_v1_manifest_registration_and_no_alloc_check() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, rel_path);
     }
 
@@ -121,7 +121,7 @@ fn net_http_v1_manifest_registration_and_no_alloc_check() {
 #[test]
 fn formal_model_m5_http1_machine_verifies_uncapped_zero_violations() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let spec_path = manifest_dir.join("prelude/net/http/v1/spec.cinch");
+    let spec_path = manifest_dir.join("../packages/stdlib/net/http/v1/spec.cinch");
     let spec_str = spec_path.to_string_lossy().into_owned();
     let cinch_bin = env!("CARGO_BIN_EXE_cinch");
 

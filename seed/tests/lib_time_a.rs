@@ -35,10 +35,10 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/data/time/duration.cinch");
-const MONOTONIC: &str = include_str!("../prelude/data/time/monotonic.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/data/time/timestamp.cinch");
-const EFFECT_TIME: &str = include_str!("../prelude/effect/time.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const MONOTONIC: &str = include_str!("../../packages/stdlib/data/time/monotonic.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const EFFECT_TIME: &str = include_str!("../../packages/stdlib/effect/time.cinch");
 
 const DURATION_UNITS: &str = include_str!("fixtures/time/a/duration_units.cinch");
 const DURATION_BOUNDS: &str = include_str!("fixtures/time/a/duration_bounds.cinch");

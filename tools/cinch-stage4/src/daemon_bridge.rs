@@ -4,7 +4,7 @@
 //!    binary `IRSLAB1` wire format (zero ASCII `.ll` on disk!) and streams it over a
 //!    Unix socket to a resident `cinch-llvm-daemon` (falling back cleanly to local
 //!    piped `clang -x ir -O{opt} -` when no daemon is running).
-//! 2. **Resident frontend daemon (`cinch-stage4 serve`)**: keeps the decoded `seed/prelude`
+//! 2. **Resident frontend daemon (`cinch-stage4 serve`)**: keeps the decoded `packages/stdlib`
 //!    SoA token/AST/header tables warm in RAM across module checks over a Unix socket,
 //!    with a content-addressed check cache so repeated/unchanged checks return in <0.1 ms.
 

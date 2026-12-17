@@ -249,7 +249,7 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
 /// fixtures, and the synthetics.
 fn whole_corpus(root: &Path) -> Vec<(String, String)> {
     let mut corpus = Vec::new();
-    collect(&root.join("prelude"), &mut corpus);
+    collect(&root.join("../packages/stdlib"), &mut corpus);
     collect(&root.join("../examples/compiler"), &mut corpus);
     collect(&root.join("../examples/source"), &mut corpus);
     collect(&root.join("tests/fixtures/prim"), &mut corpus);

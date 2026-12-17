@@ -5,7 +5,7 @@ use cinch::interface::{Iface, SCHEMA_VERSION};
 #[test]
 fn resolved_contracts_keep_region_binders_and_closed_kernel_effects() {
     let dir = common::project("region_contracts", &[
-        ("data/mutable/var.cinch", include_str!("../prelude/data/mutable/var.cinch")),
+        ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
         ("A.cinch", common::cinch_corpus::source("interface_region_effects", "resolved_contracts_keep_region_binders_and_closed_kernel_effects")),
         ("Main.cinch", common::cinch_corpus::source("interface_region_effects", "resolved_contracts_keep_region_binders_and_closed_kernel_effects_2")),
     ]);

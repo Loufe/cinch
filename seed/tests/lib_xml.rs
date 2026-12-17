@@ -34,11 +34,11 @@ fn tokens(v: &Value) -> String {
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("xml", &[
-        ("text/xml.cinch", include_str!("../prelude/text/xml.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
+        ("text/xml.cinch", include_str!("../../packages/stdlib/text/xml.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_xml", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -74,7 +74,7 @@ fn xml_encodes_reference_bytes_escapes_and_builds_trees() {
 
 fn wireform_xml_project(entry: &str) -> std::path::PathBuf {
     let dir = common::project("wireform-xml", &[("Main.cinch", entry)]);
-    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     for module in [
         "Data.Bytes.Build", "Data.Bytes.Utf8", "Text.Scan",
         "Text.Xml", "Text.Xml.Value",
@@ -143,8 +143,8 @@ fn xml_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Text.Xml", include_str!("../prelude/text/xml.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
+            ("Text.Xml", include_str!("../../packages/stdlib/text/xml.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -179,7 +179,7 @@ fn xml_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn xml_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Xml", include_str!("../prelude/text/xml.cinch"));
+    common::assert_documented("Text.Xml", include_str!("../../packages/stdlib/text/xml.cinch"));
 }
 
 /// Checked consumer helpers.

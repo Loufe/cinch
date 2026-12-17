@@ -16,18 +16,18 @@ fn hex(s: &str) -> String {
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("template", &[
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("data/unicode/kernel.cinch", include_str!("../prelude/data/unicode/kernel.cinch")),
-        ("data/unicode/tables.cinch", include_str!("../prelude/data/unicode/tables.cinch")),
-        ("text/builder.cinch", include_str!("../prelude/text/builder.cinch")),
-        ("text/json.cinch", include_str!("../prelude/text/json.cinch")),
-        ("text/lex.cinch", include_str!("../prelude/text/lex.cinch")),
-        ("text/parse.cinch", include_str!("../prelude/text/parse.cinch")),
-        ("text/scan.cinch", include_str!("../prelude/text/scan.cinch")),
-        ("text/template.cinch", include_str!("../prelude/text/template.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+        ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+        ("text/builder.cinch", include_str!("../../packages/stdlib/text/builder.cinch")),
+        ("text/json.cinch", include_str!("../../packages/stdlib/text/json.cinch")),
+        ("text/lex.cinch", include_str!("../../packages/stdlib/text/lex.cinch")),
+        ("text/parse.cinch", include_str!("../../packages/stdlib/text/parse.cinch")),
+        ("text/scan.cinch", include_str!("../../packages/stdlib/text/scan.cinch")),
+        ("text/template.cinch", include_str!("../../packages/stdlib/text/template.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_template", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -73,18 +73,18 @@ fn template_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
-            ("Data.Unicode.Kernel", include_str!("../prelude/data/unicode/kernel.cinch")),
-            ("Data.Unicode.Tables", include_str!("../prelude/data/unicode/tables.cinch")),
-            ("Text.Builder", include_str!("../prelude/text/builder.cinch")),
-            ("Text.Json", include_str!("../prelude/text/json.cinch")),
-            ("Text.Lex", include_str!("../prelude/text/lex.cinch")),
-            ("Text.Parse", include_str!("../prelude/text/parse.cinch")),
-            ("Text.Scan", include_str!("../prelude/text/scan.cinch")),
-            ("Text.Template", include_str!("../prelude/text/template.cinch")),
-            ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
-            ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("Data.Unicode.Kernel", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+            ("Data.Unicode.Tables", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+            ("Text.Builder", include_str!("../../packages/stdlib/text/builder.cinch")),
+            ("Text.Json", include_str!("../../packages/stdlib/text/json.cinch")),
+            ("Text.Lex", include_str!("../../packages/stdlib/text/lex.cinch")),
+            ("Text.Parse", include_str!("../../packages/stdlib/text/parse.cinch")),
+            ("Text.Scan", include_str!("../../packages/stdlib/text/scan.cinch")),
+            ("Text.Template", include_str!("../../packages/stdlib/text/template.cinch")),
+            ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+            ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -119,7 +119,7 @@ fn template_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn template_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Template", include_str!("../prelude/text/template.cinch"));
+    common::assert_documented("Text.Template", include_str!("../../packages/stdlib/text/template.cinch"));
 }
 
 /// Checked consumer helpers.

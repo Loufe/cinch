@@ -21,10 +21,10 @@ fn describe(e: &Value) -> String {
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("tar", &[
-        ("text/tar.cinch", include_str!("../prelude/text/tar.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("text/tar.cinch", include_str!("../../packages/stdlib/text/tar.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_tar", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(checks.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
@@ -68,7 +68,7 @@ fn tar_errors_are_precise() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn tar_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Tar", include_str!("../prelude/text/tar.cinch"));
+    common::assert_documented("Text.Tar", include_str!("../../packages/stdlib/text/tar.cinch"));
 }
 
 /// Checked consumer helpers.

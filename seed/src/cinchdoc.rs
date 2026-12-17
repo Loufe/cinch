@@ -2046,7 +2046,7 @@ fn parse_index(args: &[String]) -> Result<(), String> {
 
 fn parse_lookup(args: &[String]) -> Result<(), String> {
     let mut symbol = None;
-    let mut root = PathBuf::from("seed/prelude");
+    let mut root = PathBuf::from("packages/stdlib");
     let mut legacy = false;
     let mut as_json = false;
     let mut index = 0;
@@ -2144,7 +2144,7 @@ fn search_entries_from_value(data: &Value) -> Vec<SearchEntry> {
 
 fn parse_search(args: &[String]) -> Result<(), String> {
     let mut query_parts = Vec::new();
-    let mut root = PathBuf::from("seed/prelude");
+    let mut root = PathBuf::from("packages/stdlib");
     let mut index_file: Option<PathBuf> = None;
     let mut legacy = true;
     let mut as_json = false;

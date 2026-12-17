@@ -49,7 +49,7 @@ def source_closure(project: Path) -> list[Path]:
         if name in found or name in embedded:
             continue
         found.add(name)
-        path = ROOT / "seed/prelude" / (name.replace(".", "/") + ".cinch")
+        path = ROOT / "packages/stdlib" / (name.replace(".", "/") + ".cinch")
         source = path.read_text()
         destination = project / f"{name}.cinch"
         destination.write_text(source)

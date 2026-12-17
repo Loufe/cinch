@@ -495,7 +495,15 @@ __kernel void stencil2d_u8_tiled(
     dst[fbase + gy * width + gx] = (uchar)clamp(q, 0, 255);
 }
 
-__kernel void stencil2d_f32_tiled(
+// Every work item reads its nine taps straight from `src`. Interior texels take
+// the branch-free path; only the one-texel border resolves the edge policy.
+inline float stencil_tap_f32(__global const float* src, uint fbase, int y, int x, int h, int w, uint policy) {
+    int ry = resolve_coord(y, h, policy);
+    int rx = resolve_coord(x, w, policy);
+    return (ry < 0 || rx < 0) ? 0.0f : src[fbase + (uint)(ry * w + rx)];
+}
+
+__kernel void stencil2d_f32_direct(
     __global const float* src,
     __global float* dst,
     const uint frames,
@@ -509,40 +517,33 @@ __kernel void stencil2d_f32_tiled(
     uint gx = get_global_id(0);
     uint gy = get_global_id(1);
     uint frame = get_global_id(2);
-    if (frame >= frames) return;
+    if (gx >= width || gy >= height || frame >= frames) return;
     int h = (int)height;
     int w = (int)width;
+    int y = (int)gy;
+    int x = (int)gx;
     uint fbase = frame * height * width;
-
-    __local float tile[18][18];
-    int tile_x0 = (int)get_group_id(0) * 16 - 1;
-    int tile_y0 = (int)get_group_id(1) * 16 - 1;
-    uint lx0 = get_local_id(0);
-    uint ly0 = get_local_id(1);
-    uint flat_tid = ly0 * 16u + lx0;
-
-    for (uint k = flat_tid; k < 18u * 18u; k += 256u) {
-        int ty = (int)(k / 18u);
-        int tx = (int)(k % 18u);
-        int ry = resolve_coord(tile_y0 + ty, h, edge_policy);
-        int rx = resolve_coord(tile_x0 + tx, w, edge_policy);
-        tile[ty][tx] = (ry < 0 || rx < 0) ? 0.0f : src[fbase + (uint)(ry * w + rx)];
+    uint c = fbase + gy * width + gx;
+    float acc;
+    if (x >= 1 && y >= 1 && x + 1 < w && y + 1 < h) {
+        __global const float* r0 = src + (c - width);
+        __global const float* r1 = src + c;
+        __global const float* r2 = src + (c + width);
+        acc = w0 * r0[-1] + w1 * r0[0] + w2 * r0[1]
+            + w3 * r1[-1] + w4 * r1[0] + w5 * r1[1]
+            + w6 * r2[-1] + w7 * r2[0] + w8 * r2[1];
+    } else {
+        acc = w0 * stencil_tap_f32(src, fbase, y - 1, x - 1, h, w, edge_policy)
+            + w1 * stencil_tap_f32(src, fbase, y - 1, x, h, w, edge_policy)
+            + w2 * stencil_tap_f32(src, fbase, y - 1, x + 1, h, w, edge_policy)
+            + w3 * stencil_tap_f32(src, fbase, y, x - 1, h, w, edge_policy)
+            + w4 * stencil_tap_f32(src, fbase, y, x, h, w, edge_policy)
+            + w5 * stencil_tap_f32(src, fbase, y, x + 1, h, w, edge_policy)
+            + w6 * stencil_tap_f32(src, fbase, y + 1, x - 1, h, w, edge_policy)
+            + w7 * stencil_tap_f32(src, fbase, y + 1, x, h, w, edge_policy)
+            + w8 * stencil_tap_f32(src, fbase, y + 1, x + 1, h, w, edge_policy);
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    if (gx >= width || gy >= height) return;
-    uint ly = ly0 + 1u;
-    uint lx = lx0 + 1u;
-    float acc = w0 * tile[ly - 1][lx - 1]
-              + w1 * tile[ly - 1][lx]
-              + w2 * tile[ly - 1][lx + 1]
-              + w3 * tile[ly][lx - 1]
-              + w4 * tile[ly][lx]
-              + w5 * tile[ly][lx + 1]
-              + w6 * tile[ly + 1][lx - 1]
-              + w7 * tile[ly + 1][lx]
-              + w8 * tile[ly + 1][lx + 1];
-    dst[fbase + gy * width + gx] = acc;
+    dst[c] = acc;
 }
 
 // 6. Row Reduction (Adaptive Outer-Parallel vs Inner-Parallel)
@@ -692,7 +693,18 @@ __kernel void spmv_csr_f32_exact(
 pub struct OpenClBuffer {
     pub mem: ClMem,
     pub bytes: usize,
+    /// The context that allocated `mem`: its key in [`CL_RECYCLE`].
+    context: ClContext,
 }
+
+unsafe fn release_mem(mem: *mut c_void) {
+    if let Some(a) = api() {
+        unsafe { (a.release_mem_object)(mem.cast()) };
+    }
+}
+
+/// Released OpenCL buffers awaiting reuse; see [`crate::device_recycle`].
+static CL_RECYCLE: crate::device_recycle::Recycler = crate::device_recycle::Recycler::new(release_mem);
 
 unsafe impl Send for OpenClBuffer {}
 unsafe impl Sync for OpenClBuffer {}
@@ -700,9 +712,7 @@ unsafe impl Sync for OpenClBuffer {}
 impl Drop for OpenClBuffer {
     fn drop(&mut self) {
         if !self.mem.is_null() {
-            if let Some(a) = api() {
-                unsafe { (a.release_mem_object)(self.mem) };
-            }
+            CL_RECYCLE.give(self.context as usize, self.bytes, self.mem.cast());
         }
     }
 }
@@ -721,6 +731,7 @@ unsafe impl Sync for OpenClState {}
 
 impl Drop for OpenClState {
     fn drop(&mut self) {
+        CL_RECYCLE.close(self.context as usize);
         if let Some(a) = api() {
             for (_, k) in self.kernels.drain() {
                 unsafe { (a.release_kernel)(k) };
@@ -844,6 +855,7 @@ impl OpenClState {
             return Err(format!("clBuildProgram failed ({build_rc}): {msg}"));
         }
 
+        CL_RECYCLE.open(context as usize);
         Ok(Self {
             device_name,
             device: chosen_dev,
@@ -881,12 +893,23 @@ impl OpenClState {
         if mem.is_null() || err != CL_SUCCESS {
             return Err(format!("clCreateBuffer({alloc_bytes} bytes) failed ({err})"));
         }
-        Ok(OpenClBuffer { mem, bytes })
+        Ok(OpenClBuffer { mem, bytes, context: self.context })
+    }
+
+    /// A buffer whose contents are unspecified: a recycled one of the same
+    /// size when this context has released one, a fresh one otherwise. The
+    /// caller must write every byte it later reads.
+    pub fn alloc_scratch(&self, bytes: usize) -> Result<OpenClBuffer, String> {
+        match CL_RECYCLE.take(self.context as usize, bytes) {
+            Some(mem) => Ok(OpenClBuffer { mem: mem.cast(), bytes, context: self.context }),
+            None => self.alloc_buf(bytes),
+        }
     }
 
     pub fn upload(&self, src: *const u8, bytes: usize) -> Result<OpenClBuffer, String> {
         let a = api().ok_or_else(|| "OpenCL unavailable".to_string())?;
-        let buf = self.alloc_buf(bytes)?;
+        // A null source leaves the buffer as allocated, so it must be a fresh one.
+        let buf = if src.is_null() { self.alloc_buf(bytes)? } else { self.alloc_scratch(bytes)? };
         if bytes > 0 && !src.is_null() {
             let rc = unsafe {
                 (a.enqueue_write_buffer)(
@@ -1011,7 +1034,7 @@ impl OpenClState {
         let n_u32 = n as u32;
         if exact {
             let nblocks = (n + 1023) / 1024;
-            let partial_buf = self.alloc_buf(nblocks * 4)?;
+            let partial_buf = self.alloc_scratch(nblocks * 4)?;
             telemetry.note_alloc(nblocks * 4);
             let k = self.kernel("dot_f32_exact_block")?;
             self.set_arg_mem(k, 0, a_buf.mem)?;
@@ -1038,7 +1061,7 @@ impl OpenClState {
             Ok(par_arrays::f32_exact_tree_sum(&partials))
         } else {
             let ngroups = ((n + 255) / 256).clamp(1, 1024);
-            let partial_buf = self.alloc_buf(ngroups * 4)?;
+            let partial_buf = self.alloc_scratch(ngroups * 4)?;
             telemetry.note_alloc(ngroups * 4);
             let k = self.kernel("dot_f32_relaxed")?;
             self.set_arg_mem(k, 0, a_buf.mem)?;
@@ -1242,14 +1265,14 @@ impl OpenClState {
         }
 
         let ping = if nsteps >= 1 {
-            let b = self.alloc_buf(total_pixels)?;
+            let b = self.alloc_scratch(total_pixels)?;
             telemetry.note_alloc(total_pixels);
             Some(b)
         } else {
             None
         };
         let pong = if nsteps >= 2 {
-            let b = self.alloc_buf(total_pixels)?;
+            let b = self.alloc_scratch(total_pixels)?;
             telemetry.note_alloc(total_pixels);
             Some(b)
         } else {
@@ -1370,16 +1393,16 @@ impl OpenClState {
         telemetry: &mut DeviceTelemetry,
     ) -> Result<OpenClBuffer, String> {
         let total = f * h * w;
-        let ping = self.alloc_buf(total * 4)?;
+        let ping = self.alloc_scratch(total * 4)?;
         telemetry.note_alloc(total * 4);
         let pong = if nsteps >= 2 {
-            let b = self.alloc_buf(total * 4)?;
+            let b = self.alloc_scratch(total * 4)?;
             telemetry.note_alloc(total * 4);
             Some(b)
         } else {
             None
         };
-        let kst = self.kernel("stencil2d_f32_tiled")?;
+        let kst = self.kernel("stencil2d_f32_direct")?;
         let gx = ((w + 15) / 16) * 16;
         let gy = ((h + 15) / 16) * 16;
         let f_u32 = f as u32;
@@ -1425,10 +1448,10 @@ impl OpenClState {
         });
         telemetry.last_plan = DeviceLaunchPlan {
             op: format!("stencil2d-f32(steps={nsteps})"),
-            schedule: format!("opencl-tiled-16x16-halo(frames={f},h={h},w={w},pingpong=2bufs)"),
+            schedule: format!("opencl-direct-3x3(frames={f},h={h},w={w},pingpong=2bufs)"),
             grid: [gx, gy, f],
             threadgroup: [16, 16, 1],
-            threadgroup_mem_bytes: 18 * 18 * 4,
+            threadgroup_mem_bytes: 0,
             numerical_mode: "ieee754-f32".to_string(),
         };
         Ok(out_buf)
@@ -1449,7 +1472,7 @@ impl OpenClState {
         exact: bool,
         telemetry: &mut DeviceTelemetry,
     ) -> Result<OpenClBuffer, String> {
-        let out_y = self.alloc_buf(r * 4)?;
+        let out_y = self.alloc_scratch(r * 4)?;
         telemetry.note_alloc(r * 4);
         if r == 0 {
             return Ok(out_y);

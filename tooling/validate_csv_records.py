@@ -12,10 +12,10 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
-    "Data.Bytes.Word": ROOT / "seed/prelude/data/bytes/word.cinch",
-    "Effect.Stream": ROOT / "seed/prelude/effect/stream.cinch",
-    "Text.Csv.Record": ROOT / "seed/prelude/text/csv/record.cinch",
-    "Effect.Csv": ROOT / "seed/prelude/effect/csv.cinch",
+    "Data.Bytes.Word": ROOT / "packages/stdlib/data/bytes/word.cinch",
+    "Effect.Stream": ROOT / "packages/stdlib/effect/stream.cinch",
+    "Text.Csv.Record": ROOT / "packages/stdlib/text/csv/record.cinch",
+    "Effect.Csv": ROOT / "packages/stdlib/effect/csv.cinch",
 }
 
 

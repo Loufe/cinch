@@ -1,0 +1,240 @@
+-- Cancel a construction at the point where its consumer is lowered. Inlining
+-- has already been planned here: shrinking a body cannot buy another inline.
+-- The self-hosted matcher still has *nested* patterns at this point. Shared
+-- failures are the remaining rows of CCase, not CJoin (which joins tasks).
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CArgument, CArgumentsEnd, CCase, CChar, CGuard, CIf, CInt, CLet, CLocal, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CPrimitive, CRequire, CTuple, CUnit, CUse, CorePattern, CoreTerm, core-type, term-children)
+import cinch/type (mono)
+import cinch/type/syntax (UType)
+import cinch/partial-eval/domain (pe-arg-list, pe-bool-ty, pe-has-usage-arrow, pe-is-word-int-ty, pe-spine, pe-zero-for-ty)
+import cinch/partial-eval/spec (pe-freshen-term)
+import data/list (any)
+import text/lex/token (Span)
+import text/scan (string-contains)
+
+export cancel-construction
+
+-- Only unfold an already admitted, saturated monomorphic producer. Copies
+-- carry no internal binders, implicit value witnesses or evidence. Bind its
+-- actuals before any fields, including unused and multiply read arguments.
+plain: CoreTerm -> Bool
+plain term = case term of
+  CLocal _ _ _ _ [] -> True
+  CUse _ _ _ "constructor" _ -> True
+  CUse _ _ _ _ [] -> True
+  CInt _ _ _ -> True
+  CChar _ _ _ -> True
+  CUnit _ _ -> True
+  CApply _ _ f x -> plain f && plain x
+  CIf _ _ c y n -> plain c && plain y && plain n
+  CTuple _ _ fs -> plain fs
+  CPrimitive _ _ _ args -> plain args
+  CArgument _ a rest -> plain a && plain rest
+  CArgumentsEnd _ -> True
+  other -> False
+
+data Binding = { id: Nat, name: String, value: CoreTerm }
+
+bind: Span -> Binding -> CoreTerm -> CoreTerm
+bind sp (Binding id name value) body = CLet sp (core-type body) id name (mono (core-type value)) value body
+
+bind-all: Span -> List Binding -> CoreTerm -> CoreTerm
+bind-all sp bindings body = case bindings of
+  [] -> body
+  first : rest -> bind sp first (bind-all sp rest body)
+
+instantiate: Nat -> List (Nat, Nat) -> List CorePattern -> List CoreTerm -> CoreTerm -> Option (Nat, List Binding, CoreTerm)
+instantiate next ren pats args body = case (pats, args) of
+  ([], []) -> case pe-freshen-term next ren body of
+    (copy, end) -> Some (end, [], copy)
+  (CPVar _ ty id name : ps, arg : rest) | not (pe-has-usage-arrow ty) ->
+    case instantiate (next + 1) ((id, next) : ren) ps rest body of
+      Some (end, binds, copy) -> Some (end, Binding next name arg : binds, copy)
+      None -> None
+  other -> None
+
+-- Reject ordinary calls before finding fresh ids: walking every alternative
+-- of every case just to discover that its producer is opaque is quadratic.
+constructed: CoreTerm -> Bool
+constructed value = case value of
+  CTuple _ _ _ -> True
+  CApply _ _ f _ -> constructed f
+  CUse _ _ _ "constructor" _ -> True
+  CIf _ _ _ yes no -> constructed yes && constructed no
+  other -> False
+
+-- A successful exposure must remove the call as well as the construction.
+-- Otherwise leave it alone, so normal CSR/CPR and call lowering still apply.
+expose: (String -> Option (List CorePattern, CoreTerm)) -> (Unit -> Nat) -> CoreTerm -> Option (Nat, List Binding, CoreTerm)
+expose lookup fresh value = case value of
+  CApply _ _ _ _ -> case pe-spine value [] of
+    (CUse _ _ name "value" [], args) -> case lookup name of
+      Some (params, body) | constructed body && plain body -> instantiate (fresh ()) [] params args body
+      other -> None
+    other -> None
+  other -> None
+
+identity-bearing: String -> Bool
+identity-bearing name = string-contains "MutCell" name || string-contains "Thunk" name || string-contains "Memo" name
+
+construction: CoreTerm -> Option (String, List CoreTerm)
+construction value = case value of
+  CTuple _ _ fs -> case pe-arg-list fs of
+    Some args -> Some ("", args)
+    None -> None
+  other -> case pe-spine value [] of
+    (CUse _ _ name "constructor" _, args) | not (identity-bearing name) -> Some (name, args)
+    other -> None
+
+guarded: CoreTerm -> Bool
+guarded body = case body of
+  CLet _ _ _ _ _ _ inner -> guarded inner
+  CRequire _ _ inner -> guarded inner
+  CGuard _ _ _ _ -> True
+  other -> False
+
+-- Includes closure captures and implicit index witnesses. Never eliminate a
+-- let when a failure row, guard or success arm can still read the block.
+#[diverges]
+reads: Nat -> CoreTerm -> Bool
+reads key term = case term of
+  CLocal _ _ id _ _ -> id == key
+  other -> any (reads key) (term-children term)
+
+-- Keep tests separate from evaluations. Even when the first field misses,
+-- every later field must already have been evaluated, exactly once.
+data Test
+  | Tag: CoreTerm -> Bool -> Test
+  | Match: CoreTerm -> CorePattern -> Test
+
+-- Tests are accumulated backwards. A nontrivial failure row must not be
+-- copied; combine the tag predicates and give that row a single successor.
+finish: Span -> List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
+finish sp tests body rest = case tests of
+  [] -> Some body
+  first : more -> case rest of
+    CAlternative _ (CPWild _ _) miss (CAlternativesEnd _) | not (guarded miss) ->
+      case predicates sp tests (CUse sp pe-bool-ty "True" "constructor" []) of
+        Some ok -> Some (CIf sp (core-type body) ok body miss)
+        None -> if cheap miss || (case more of [] -> True; _ -> False) then Some (decisions sp tests body miss) else None
+    other -> None
+
+cheap: CoreTerm -> Bool
+cheap term = case term of
+  CInt _ _ _ -> True
+  CLocal _ _ _ _ [] -> True
+  CUnit _ _ -> True
+  CUse _ _ _ "constructor" _ -> True
+  other -> False
+
+predicates: Span -> List Test -> CoreTerm -> Option CoreTerm
+predicates sp tests ok = case tests of
+  [] -> Some ok
+  Tag flag positive : rest ->
+    let no = CUse sp pe-bool-ty "False" "constructor" []
+    in predicates sp rest (if positive then CIf sp pe-bool-ty flag ok no else CIf sp pe-bool-ty flag no ok)
+  Match _ _ : rest -> None
+
+decisions: Span -> List Test -> CoreTerm -> CoreTerm -> CoreTerm
+decisions sp tests body miss = case tests of
+  [] -> body
+  Tag flag positive : rest -> decisions sp rest (if positive then CIf sp (core-type body) flag body miss else CIf sp (core-type body) flag miss body) miss
+  Match value pat : rest ->
+    let fallback = CAlternative sp (CPWild sp (core-type value)) miss (CAlternativesEnd sp)
+    in decisions sp rest (CCase sp (core-type body) value (CAlternative sp pat body fallback)) miss
+
+-- The common checked-conversion shape. Materialize the tag and one raw
+-- payload separately; zero is never observed on the nullary path. In
+-- particular, do not speculate the payload computation on that path.
+split-sum: Span -> Nat -> CorePattern -> CoreTerm -> Option (Binding, Binding, Test)
+split-sum sp next pat value = case (pat, value) of
+  (CPConstructor _ _ wanted _ _ (CPField _ (CPVar _ ty id name) (CPDone _)), CIf _ _ cond yes no) | pe-is-word-int-ty ty ->
+    case (construction yes, construction no) of
+      (Some (a, [x]), Some (b, [])) | a == wanted && a /= b -> Some (split-payload sp next id name ty cond True x)
+      (Some (a, []), Some (b, [x])) | b == wanted && a /= b -> Some (split-payload sp next id name ty cond False x)
+      other -> None
+  other -> None
+
+split-payload: Span -> Nat -> Nat -> String -> UType -> CoreTerm -> Bool -> CoreTerm -> (Binding, Binding, Test)
+split-payload sp next id name ty cond positive payload =
+  let flag = CLocal sp pe-bool-ty next "#tag" []
+      zero = pe-zero-for-ty sp ty
+      result = if positive then CIf sp ty flag payload zero else CIf sp ty flag zero payload
+  in (Binding next "#tag" cond, Binding id name result, Tag flag positive)
+
+-- The binder ids on a checked pattern already belong to this clause. Reuse
+-- them as let ids, keeping dependent references in the chosen arm intact.
+-- Fresh ids are only needed for temporaries and the producer's formals.
+#[diverges]
+fields: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> List (CorePattern, List CoreTerm) -> List Test -> CoreTerm -> CoreTerm -> Option CoreTerm
+fields lookup sp next work tests body rest = case work of
+  [] -> finish sp tests body rest
+  (CPDone _, []) : more -> fields lookup sp next more tests body rest
+  (CPField _ pat ps, arg : args) : more ->
+    let todo = (ps, args) : more in case pat of
+      CPVar _ ty id name | not (pe-has-usage-arrow ty) ->
+        case fields lookup sp next todo tests body rest of
+          Some inner -> Some (bind sp (Binding id name arg) inner)
+          None -> None
+      CPWild _ _ -> case fields lookup sp (next + 1) todo tests body rest of
+        Some inner -> Some (bind sp (Binding next "#unused" arg) inner)
+        None -> None
+      CPConstructor _ _ name _ _ nested -> nested-field lookup sp next todo tests body rest pat name nested arg
+      CPTuple _ _ nested -> nested-field lookup sp next todo tests body rest pat "" nested arg
+      other -> None
+  other -> None
+
+#[diverges]
+nested-field: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> List (CorePattern, List CoreTerm) -> List Test -> CoreTerm -> CoreTerm -> CorePattern -> String -> CorePattern -> CoreTerm -> Option CoreTerm
+nested-field lookup sp next todo tests body rest pat name nested arg =
+  let (fresh, binds, value) = case expose lookup (\_ -> next) arg of
+        Some opened -> opened
+        None -> (next, [], arg)
+  in case construction value of
+    Some (actual, args) | actual == name ->
+      case fields lookup sp fresh ((nested, args) : todo) tests body rest of
+        Some inner -> Some (bind-all sp binds inner)
+        None -> None
+    other -> case split-sum sp fresh pat value of
+      Some (tag, payload, test) -> case fields lookup sp (fresh + 1) todo (test : tests) body rest of
+        Some inner -> Some (bind-all sp binds (bind sp tag (bind sp payload inner)))
+        None -> None
+      None ->
+        let local = CLocal sp (core-type arg) next "#field" [] in
+        case fields lookup sp (next + 1) todo (Match local pat : tests) body rest of
+          Some inner -> Some (bind sp (Binding next "#field" arg) inner)
+          None -> None
+
+select: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> String -> List CoreTerm -> CoreTerm -> Option CoreTerm
+select lookup sp next name args alts = case alts of
+  CAlternative _ (CPConstructor _ _ candidate _ _ ps) body rest | name /= "" ->
+    if candidate /= name then select lookup sp next name args rest
+    else if guarded body then None else fields lookup sp next [(ps, args)] [] body rest
+  CAlternative _ (CPTuple _ _ ps) body rest | name == "" && not (guarded body) ->
+    fields lookup sp next [(ps, args)] [] body rest
+  CAlternative _ (CPWild _ _) body _ | not (guarded body) ->
+    case args of [] -> Some body; other -> None
+  other -> None
+
+fold-value: (String -> Option (List CorePattern, CoreTerm)) -> Span -> Nat -> CoreTerm -> CoreTerm -> Option CoreTerm
+fold-value lookup sp next value alts = case construction value of
+  Some (name, args) -> select lookup sp next name args alts
+  None -> case value of
+    CIf _ _ cond yes no -> case (construction yes, construction no, alts) of
+      (Some (a, xs), Some (b, ys), CAlternative _ (CPConstructor _ _ first _ _ _) _ _)
+        | a /= b && (first == a || first == b) -> case (select lookup sp next a xs alts, select lookup sp next b ys alts) of
+        (Some y, Some n) -> Some (CIf sp (core-type y) cond y n)
+        other -> None
+      other -> None
+    other -> None
+
+cancel-construction: (String -> Option (List CorePattern, CoreTerm)) -> (Unit -> Nat) -> Span -> CoreTerm -> CoreTerm -> Option Nat -> Option CoreTerm
+cancel-construction lookup fresh sp value alts bound =
+  let result = if constructed value then fold-value lookup sp (fresh ()) value alts
+        else case expose lookup fresh value of
+          Some (next, binds, copy) -> case fold-value lookup sp next copy alts of
+            Some folded -> Some (bind-all sp binds folded)
+            None -> None
+          None -> None
+  in case (bound, result) of
+    (Some id, Some folded) | reads id alts -> None
+    other -> result

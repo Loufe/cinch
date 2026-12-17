@@ -1301,7 +1301,7 @@ impl Checker {
                     ),
                     Mult::Many,
                     EffRow {
-                        labels: vec![arg("IO", "r")],
+                        labels: vec![EffLabel::plain("IO")],
                         tail: RowTail::Rigid("e".to_string().into()),
                     },
                     a.clone(),
@@ -1402,13 +1402,13 @@ impl Checker {
                 val_params: Vec::new(),
                 prop_params: Vec::new(),
                 row_params: Vec::new(),
-                region_params: vec!["r".to_string().into()],
+                region_params: Vec::new(),
                 quantifiers: Vec::new(),
                 ctx: Vec::new(),
                 ty: Ty::fun_mult(
                     bytes.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r")]),
+                    closed(vec![EffLabel::plain("IO")]),
                     unit.clone(),
                 ),
             },
@@ -1426,13 +1426,13 @@ impl Checker {
                 val_params: Vec::new(),
                 prop_params: Vec::new(),
                 row_params: Vec::new(),
-                region_params: vec!["r".to_string().into()],
+                region_params: Vec::new(),
                 quantifiers: Vec::new(),
                 ctx: Vec::new(),
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r")]),
+                    closed(vec![EffLabel::plain("IO")]),
                     Ty::Adt(crate::known::OPTION.into(), vec![bytes.clone()]),
                 ),
             },
@@ -1456,7 +1456,7 @@ impl Checker {
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r"), arg("Cancel", "r")]),
+                    closed(vec![EffLabel::plain("IO"), arg("Cancel", "r")]),
                     unit.clone(),
                 ),
             },
@@ -1506,7 +1506,7 @@ impl Checker {
                 ty: Ty::fun_mult(
                     nat.clone(),
                     Mult::Many,
-                    closed(vec![arg("IO", "r"), arg("Cancel", "r")]),
+                    closed(vec![EffLabel::plain("IO"), arg("Cancel", "r")]),
                     bool_ty.clone(),
                 ),
             },
@@ -1682,7 +1682,7 @@ impl Checker {
                     ClassApp { class: "Concurrent".into(), args: vec![Ty::Row(open("e"))] },
                 )],
                 ty: Ty::fun_mult(
-                    Ty::Thunk { eff: closed(vec![arg("IO", "r")]), inner: Box::new(unit) },
+                    Ty::Thunk { eff: closed(vec![EffLabel::plain("IO")]), inner: Box::new(unit) },
                     Mult::Many,
                     EffRow::pure(),
                     Ty::fun_mult(
@@ -19704,14 +19704,14 @@ impl Checker {
         };
         let widen_host_row = |row: &EffRow, root_r: &str| -> EffRow {
             let has_root_io = matches!(row.tail, RowTail::Closed)
-                && row.labels.iter().any(|l| {
-                    l.head.as_str() == "IO" && l.arg.as_deref() == Some(root_r)
-                });
+                && row.labels.iter().any(|l| l.head.as_str() == "IO" && l.arg.is_none());
             if !has_root_io {
                 return row.clone();
             }
+            // `IO` takes no region and is already in the row; the regioned
+            // capabilities are granted at the root region.
             let mut out = row.clone();
-            for head in ["IO", "Fs", "Net", "Clock", "Async", "Cancel"] {
+            for head in ["Fs", "Net", "Clock", "Async", "Cancel"] {
                 let lbl = EffLabel::with_arg(head, root_r);
                 if !out.labels.contains(&lbl) {
                     out.labels.push(lbl);
@@ -19935,7 +19935,11 @@ impl Checker {
                         ),
                     ));
                 }
-                if lbl.head.as_str() != "Blocking"
+                // `IO` and `Blocking` take no region; every other host
+                // capability must name the test's root region.
+                let regionless = matches!(lbl.head.as_str(), "IO" | "Blocking") && lbl.arg.is_none();
+                if !regionless
+                    && lbl.head.as_str() != "Blocking"
                     && (main_root_region.is_none() || lbl.arg.as_deref() != main_root_region.as_deref())
                 {
                     return Err(Error::at(
@@ -47576,8 +47580,14 @@ impl Checker {
                 } else {
                     big_of(&args[0], "`Nat`")?
                 };
-                let b = if args.len() > 1 { big_of(&args[1], "`Nat`")? } else { Big::zero() };
+                let b = if args.len() > 1 && nat != NatOp::WordAt {
+                    big_of(&args[1], "`Nat`")?
+                } else {
+                    Big::zero()
+                };
                 Ok(match nat {
+                    NatOp::WordCount => Value::Word(a.magnitude_word(None)),
+                    NatOp::WordAt => Value::Word(a.magnitude_word(Some(word_of(&args[1], "a word index")?))),
                     NatOp::FromU128 | NatOp::ToU128 => unreachable!("refused at `eval_prim`'s entry (`touches_wide`)"),
                     NatOp::Add => big_value(a.add(&b), true),
                     NatOp::Mul => big_value(a.mul(&b), true),
@@ -47620,8 +47630,14 @@ impl Checker {
                 } else {
                     big_of(&args[0], "`Int`")?
                 };
-                let b = if args.len() > 1 { big_of(&args[1], "`Int`")? } else { Big::zero() };
+                let b = if args.len() > 1 && int != IntOp::WordAt {
+                    big_of(&args[1], "`Int`")?
+                } else {
+                    Big::zero()
+                };
                 Ok(match int {
+                    IntOp::WordCount => Value::Word(a.magnitude_word(None)),
+                    IntOp::WordAt => Value::Word(a.magnitude_word(Some(word_of(&args[1], "a word index")?))),
                     IntOp::FromI128 | IntOp::ToI128 => unreachable!("refused at `eval_prim`'s entry (`touches_wide`)"),
                     IntOp::Add => big_value(a.add(&b), false),
                     IntOp::Sub => big_value(a.sub(&b), false),
@@ -48277,51 +48293,6 @@ impl Checker {
                         })
                     }
                 })
-            }
-            PrimOp::Text(crate::core::TextOp::NatToDecimal | crate::core::TextOp::IntToDecimal) => {
-                let Value::Big { digits, .. } = &args[0] else {
-                    return Err(Error::plain(format!(
-                        "expected an integer at compile time, found {}",
-                        value_kind_name(&args[0])
-                    )));
-                };
-                // The staging value already stores canonical decimal digits.
-                Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(
-                    digits.as_bytes().to_vec(),
-                ))))
-            }
-            PrimOp::Utf8(uop) => {
-                use crate::core::Utf8Op;
-                match uop {
-                    Utf8Op::Validate => {
-                        let Value::Bytes(b) = &args[0] else {
-                            return Err(Error::plain(format!(
-                                "expected a `Bytes` buffer at compile time, found {}",
-                                value_kind_name(&args[0])
-                            )));
-                        };
-                        Ok(Value::Bool(std::str::from_utf8(&b.borrow()).is_ok()))
-                    }
-                    Utf8Op::CountChars => {
-                        let Value::Bytes(b) = &args[0] else {
-                            return Err(Error::plain(format!(
-                                "expected a `Bytes` buffer at compile time, found {}",
-                                value_kind_name(&args[0])
-                            )));
-                        };
-                        let buf = b.borrow();
-                        let s = std::str::from_utf8(&buf).map_err(|_| {
-                            Error::plain(
-                                "`utf8CountChars` on invalid UTF-8 faults at compile time (the runtime fault path is exit 71)",
-                            )
-                        })?;
-                        Ok(big_value(Big::from_i64(s.chars().count() as i64), true))
-                    }
-                    _ => Err(Error::plain(format!(
-                        "primitive `{}` is not available at compile time in this slice",
-                        op.symbol()
-                    ))),
-                }
             }
             PrimOp::BitScan { .. } => Err(Error::plain(
                 "bit-scan primitives are not available at compile time in this slice",
@@ -61644,22 +61615,22 @@ mod draft_03_m1_2c_tests {
 
         // Verify Draft 0.3 Ty::Display and render_effect_row formatting (`..e` and `-> [E]`).
         let row_open = EffRow {
-            labels: vec![EffLabel::with_arg("IO", "r")],
+            labels: vec![EffLabel::with_arg("Fs", "r")],
             tail: RowTail::Rigid("e".into()),
         };
         let fn_ty = Ty::fun_mult(Ty::Int, Mult::Many, row_open.clone(), Ty::Int);
         let rendered_fn = fn_ty.to_string();
-        assert!(rendered_fn.contains("-> [IO r, ..e]"), "{rendered_fn}");
+        assert!(rendered_fn.contains("-> [Fs r, ..e]"), "{rendered_fn}");
         assert!(!rendered_fn.contains("->{"), "{rendered_fn}");
 
         let thunk_ty = Ty::Thunk { eff: row_open.clone(), inner: Box::new(Ty::Int) };
         let rendered_thunk = thunk_ty.to_string();
-        assert!(rendered_thunk.contains("[IO r, ..e] Int"), "{rendered_thunk}");
+        assert!(rendered_thunk.contains("[Fs r, ..e] Int"), "{rendered_thunk}");
         assert!(!rendered_thunk.contains("Thunk"), "{rendered_thunk}");
 
         let ast_row = ast::EffectRow {
             labels: vec![(
-                ast::ConPath { segments: vec![ast::Name::new("IO", ast::Span::new(1, 1))] },
+                ast::ConPath { segments: vec![ast::Name::new("Fs", ast::Span::new(1, 1))] },
                 vec![ast::Name::new("r", ast::Span::new(1, 1))],
             )],
             label_tys: vec![None],
@@ -61667,7 +61638,7 @@ mod draft_03_m1_2c_tests {
             span: ast::Span::new(1, 1),
         };
         let rendered_analysis = crate::analysis::render_effect_row(&ast_row);
-        assert_eq!(rendered_analysis, "IO r, ..e");
+        assert_eq!(rendered_analysis, "Fs r, ..e");
     }
 
     #[test]
@@ -62199,7 +62170,7 @@ fn check_meta_on_base(
     let mut base_srcs: Vec<(&str, String)> = Vec::new();
     for (module, wanted) in [("meta/compiler", derive || uses("meta/compiler")), ("meta/derive", derive)] {
         if wanted {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("prelude/{module}.cinch"));
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../packages/stdlib/{module}.cinch"));
             let src = std::fs::read_to_string(&path).map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
             base_srcs.push((module, src));
         }

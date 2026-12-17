@@ -252,11 +252,11 @@ fn quoted_printable_declarations_have_canonical_documentation() {
     for (module, source) in [
         (
             "Text.QuotedPrintable",
-            include_str!("../prelude/text/quoted-printable.cinch"),
+            include_str!("../../packages/stdlib/text/quoted-printable.cinch"),
         ),
         (
             "Effect.QuotedPrintable",
-            include_str!("../prelude/effect/quoted-printable.cinch"),
+            include_str!("../../packages/stdlib/effect/quoted-printable.cinch"),
         ),
     ] {
         let parsed =

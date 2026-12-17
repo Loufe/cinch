@@ -14,8 +14,8 @@ fn nominal_region_payload_classes_execute_without_identity_arguments() {
         let directory = tempfile::tempdir().unwrap();
         for (name, source) in [
             ("Main.cinch", source_src()),
-            ("data/mutable/var.cinch", include_str!("../prelude/data/mutable/var.cinch")),
-            ("data/wide.cinch", include_str!("../prelude/data/wide.cinch")),
+            ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
+            ("data/wide.cinch", include_str!("../../packages/stdlib/data/wide.cinch")),
         ] {
             std::fs::write(directory.path().join(name), source).unwrap();
         }

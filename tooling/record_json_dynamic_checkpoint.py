@@ -35,7 +35,7 @@ def main() -> None:
         assert receipt["opt_level"] == 2 and receipt["compiler_host_stack_kib"] == 65536
         assert receipt["consumer_stack_limit"] == "8M"
         for module, identity in receipt["sources"].items():
-            assert digest(ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")) == identity, (name, module)
+            assert digest(ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")) == identity, (name, module)
         if frontend == "native-raw":
             assert receipt["interfaces_sha256"] == "1d22f22c4e4e0831e1176b70b4dd77cfa13c5d6db83869a596f64b34cd252256"
             assert receipt["objects_manifest_sha256"] == "22ab850df180636adac27eafb7a789dfd89009000c572b194c05d0a192bc5624"
@@ -47,7 +47,7 @@ def main() -> None:
                 for module in ["Data.Json", "Text.Codec", "Data.Machine"]:
                     assert digest(Path(embedded[module]["interface_path"])) == embedded[module]["interface_sha256"]
                 for module in ["Data.Json", "Text.Codec"]:
-                    assert digest(ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")) == embedded[module]["unchanged_source_sha256"]
+                    assert digest(ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")) == embedded[module]["unchanged_source_sha256"]
         for suite in receipt["suites"]:
             label = suite["suite"]
             assert (frontend, label) not in covered
@@ -71,7 +71,7 @@ def main() -> None:
     for module in ["Binary32", "Value", "Codec", "Dynamic", "Legacy"]:
         path = ROOT / f"build/json-dynamic-docs/{module}.json"
         parsed = json.loads(path.read_text())
-        assert parsed["sourceSha256"] == digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch")
+        assert parsed["sourceSha256"] == digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch")
         assert not parsed["diagnostics"] and not parsed["orphans"]
         pending, count = list(parsed["declarations"]), 0
         while pending:
@@ -91,8 +91,8 @@ def main() -> None:
     assert plan["reference_declarations"] == len(plan["declarations"]) == 92
     report = {
         "status": "Dynamic values, explicit established-codec bridges and owned semantic context increment; full92 remains partial",
-        "sources": {name: digest(ROOT / f"seed/prelude/Text/Json/{name}.cinch") for name in docs},
-        "utf8_dependency": {"source_sha256": digest(ROOT / "seed/prelude/data/bytes/utf8.cinch"), "published_parent": "7e8575", "implementation_unchanged": True},
+        "sources": {name: digest(ROOT / f"packages/stdlib/Text/Json/{name}.cinch") for name in docs},
+        "utf8_dependency": {"source_sha256": digest(ROOT / "packages/stdlib/data/bytes/utf8.cinch"), "published_parent": "7e8575", "implementation_unchanged": True},
         "compiler_epochs": COMPILERS, "runtime_epochs": RUNTIMES,
         "rust_embedded_sources": {"Data.String": "e5b79f9ddb1266a75a198096921b62e4fd6db172fc9111496f37bf7fa9cd04d6", "Data.Bytes": "1e1eba93c135f07ba6eb9245a75faf3d22312110677cf1b180e795a33c88a146"},
         "documentation": docs, "matrices": matrices, "same_selected_source_memory_processes": len(matrices) * 2,

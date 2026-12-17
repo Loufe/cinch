@@ -20,20 +20,20 @@ fn execute(name: &str, source: &str) {
     for (module, source) in [
         (
             "Text.Ascii85",
-            include_str!("../prelude/text/ascii85.cinch"),
+            include_str!("../../packages/stdlib/text/ascii85.cinch"),
         ),
         (
             "Effect.Ascii85",
-            include_str!("../prelude/effect/ascii85.cinch"),
+            include_str!("../../packages/stdlib/effect/ascii85.cinch"),
         ),
         (
             "Effect.Stream",
-            include_str!("../prelude/effect/stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();
@@ -121,11 +121,11 @@ fn ascii85_declarations_have_canonical_documentation() {
     for (module, source) in [
         (
             "Text.Ascii85",
-            include_str!("../prelude/text/ascii85.cinch"),
+            include_str!("../../packages/stdlib/text/ascii85.cinch"),
         ),
         (
             "Effect.Ascii85",
-            include_str!("../prelude/effect/ascii85.cinch"),
+            include_str!("../../packages/stdlib/effect/ascii85.cinch"),
         ),
     ] {
         let parsed =
@@ -176,7 +176,7 @@ fn ascii85_simd_kernels_compile_for_arm_and_big_endian() {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
             project.join("text/ascii85.cinch"),
-            include_str!("../prelude/text/ascii85.cinch"),
+            include_str!("../../packages/stdlib/text/ascii85.cinch"),
         )
         .unwrap();
         std::fs::write(

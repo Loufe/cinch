@@ -321,7 +321,7 @@ fn adapter_effect(scheme: &Scheme, reporting: bool) -> EffRow {
     let renaming = scheme.region_params.iter().map(|r| (r.clone(), "mutation-r".to_string())).collect();
     let mut row = row.rename(&renaming);
     if reporting {
-        let io = EffLabel::with_arg("IO", "mutation-r");
+        let io = EffLabel::plain("IO");
         if !row.labels.contains(&io) { row.labels.push(io); }
     }
     row
@@ -337,8 +337,8 @@ fn exit_scheme(effect: EffRow, needs_io: bool) -> Scheme {
 fn check_scheme(list: bool) -> Scheme {
     let check = Ty::Adt("effect/test.Check".into(), Vec::new());
     let domain = if list { Ty::Adt(crate::known::LIST.into(), vec![check]) } else { check };
-    let mut scheme = exit_scheme(EffRow { labels: vec![EffLabel::with_arg("IO", "mutation-r")], tail: RowTail::Closed }, true);
-    scheme.ty = Ty::fun_mult(domain, Mult::Many, EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), Ty::Int);
+    let mut scheme = exit_scheme(EffRow { labels: vec![EffLabel::plain("IO")], tail: RowTail::Closed }, true);
+    scheme.ty = Ty::fun_mult(domain, Mult::Many, EffRow::closed(vec![EffLabel::plain("IO")]), Ty::Int);
     scheme
 }
 fn import(owner: &str, alias: &str, span: Span) -> Import { Import { path: ModPath { segments: path(owner, span).segments }, alias: Some(name(alias, span)), args: Vec::new(), members: Vec::new(), hidden: Vec::new(), span } }
@@ -437,7 +437,7 @@ mod tests {
 
     fn prelude_with_effect_test() -> (crate::driver::PreludeSources, Vec<Module>) {
         let prelude = crate::driver::parse_prelude(&[]).unwrap();
-        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../prelude/effect/test.cinch")).unwrap()).unwrap();
+        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../../packages/stdlib/effect/test.cinch")).unwrap()).unwrap();
         let extra = crate::parser::parse_modules_with_root(&toks, "effect/test", &prelude.base, &prelude.exported_fixities).unwrap();
         let mut prelude_mods = prelude.modules.clone();
         prelude_mods.extend(extra.modules);
@@ -456,8 +456,8 @@ mod tests {
             let result = match test {
                 "boolean" => Ty::Bool,
                 "output" => {
-                    let mut scheme = exit_scheme(EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), false);
-                    scheme.ty = Ty::fun_mult(Ty::Unit, Mult::Many, EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), Ty::Bool);
+                    let mut scheme = exit_scheme(EffRow::closed(vec![EffLabel::plain("IO")]), false);
+                    scheme.ty = Ty::fun_mult(Ty::Unit, Mult::Many, EffRow::closed(vec![EffLabel::plain("IO")]), Ty::Bool);
                     return Ok(scheme);
                 }
                 "integer" => return Ok(Scheme::mono(Ty::Int)),

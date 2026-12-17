@@ -13,13 +13,13 @@ use cinch::core::TargetProfile;
 use cinch::driver::{DriverOptions, Mode, Package};
 use std::process::Command;
 
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const PRIM_ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const ENGINE_TIMER: &str = include_str!("../prelude/engine/timer.cinch");
-const ENGINE_TIMER_SPEC: &str = include_str!("../prelude/engine/timer/spec.cinch");
-const DATA_FINITE: &str = include_str!("../prelude/data/finite.cinch");
-const EFFECT_TEST_PROPERTY: &str = include_str!("../prelude/effect/test/property.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const ENGINE_TIMER: &str = include_str!("../../packages/stdlib/engine/timer.cinch");
+const ENGINE_TIMER_SPEC: &str = include_str!("../../packages/stdlib/engine/timer/spec.cinch");
+const DATA_FINITE: &str = include_str!("../../packages/stdlib/data/finite.cinch");
+const EFFECT_TEST_PROPERTY: &str = include_str!("../../packages/stdlib/effect/test/property.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn project_with_timer(tag: &str, main_src: &str) -> std::path::PathBuf {
     common::project(
@@ -63,7 +63,7 @@ fn run_leak_checked(tag: &str, src: &str, expected: i32) {
 
 #[test]
 fn engine_timer_and_spec_registered_in_stdlib_package_manifest() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Engine.Timer", "Engine/Timer.cinch"),
         ("Engine.Timer.Spec", "Engine/Timer/Spec.cinch"),
@@ -72,7 +72,7 @@ fn engine_timer_and_spec_registered_in_stdlib_package_manifest() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} listed in seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} listed in packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 }

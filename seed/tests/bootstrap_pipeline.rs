@@ -477,7 +477,7 @@ fn checked_interfaces(dir: &Path, exe: &Path) {
 
 fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, library: &Path) {
     use cinch::interface::Iface;
-    let original = include_str!("../prelude/data/core.cinch");
+    let original = include_str!("../../packages/stdlib/data/core.cinch");
     let main = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_4");
     let edited = original.replace(common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_5"), common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_6"));
     let invoke = |mode: &str, input: &str, name: &str| {

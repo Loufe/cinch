@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -179,7 +179,7 @@ where
 
 #[test]
 fn http_client_manifest_and_docs() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
         ("Effect.Http", "Effect/Http.cinch"),
         ("Net.Http.Client.Compat", "Net/Http/Client/Compat.cinch"),
@@ -188,15 +188,15 @@ fn http_client_manifest_and_docs() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, rel_path);
     }
 
     for (name, src) in [
-        ("Effect.Http", include_str!("../prelude/effect/http.cinch")),
+        ("Effect.Http", include_str!("../../packages/stdlib/effect/http.cinch")),
         (
             "Net.Http.Client.Compat",
-            include_str!("../prelude/net/http/client/compat.cinch"),
+            include_str!("../../packages/stdlib/net/http/client/compat.cinch"),
         ),
     ] {
         let parsed = cinch::cinchdoc::parse_source(src, Some(name), name, None, false).unwrap();

@@ -8,12 +8,12 @@ use cinch::prim_verify::{Policy, TrustTier, VerificationStatus, VerifierEngine};
 use std::path::Path;
 use std::process::Command;
 
-/// `cinch verify-prims --policy=jpl seed/prelude/prim/simd-ext.cinch` must discharge
+/// `cinch verify-prims --policy=jpl packages/stdlib/prim/simd-ext.cinch` must discharge
 /// 100% of obligations to LRAT-certified `TrustTier::KernelCert` with 0 Disproved and 0 Assumed.
 #[test]
 fn prim_simd_ext_verify_prims_jpl_100_percent_kernel_cert() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let simd_ext_path = manifest_dir.join("prelude/prim/simd-ext.cinch");
+    let simd_ext_path = manifest_dir.join("../packages/stdlib/prim/simd-ext.cinch");
 
     // 1. Run the `cinch verify-prims --policy=jpl --json` CLI and assert zero skips/failures.
     let output = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -132,7 +132,7 @@ fn prim_simd_ext_and_bytes_word_le128_native_execution() {
 #[test]
 fn prim_simd_ext_compiles_for_x86_aarch64_and_wasm32() {
     let dir = tempfile::tempdir().unwrap();
-    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("prim_simd_ext", "prim_simd_ext_compiles_for_x86_aarch64_and_wasm32"), &[("_p0", &(include_str!("../prelude/prim/simd-ext.cinch")).to_string())]);
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("prim_simd_ext", "prim_simd_ext_compiles_for_x86_aarch64_and_wasm32"), &[("_p0", &(include_str!("../../packages/stdlib/prim/simd-ext.cinch")).to_string())]);
     for (triple, arch) in [
         ("x86_64-unknown-linux-gnu", "x86_64"),
         ("aarch64-unknown-linux-gnu", "aarch64"),

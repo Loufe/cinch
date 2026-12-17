@@ -2,7 +2,7 @@
 //! `Consensus.Vsr.Replica`, and Formal Model M12 `VsrMachine` in
 //! `Consensus.Vsr.Spec`):
 //!
-//!   1. Stdlib manifest registration (`seed/prelude/package.toml`), canonical
+//!   1. Stdlib manifest registration (`packages/stdlib/package.toml`), canonical
 //!      documentation, exact 64-byte `VsrHeader` POD ABI layout, `#[no-alloc]`
 //!      hot-path interface verification, and `#[profile("jpl")]` cleanliness
 //!      check on `Consensus.Vsr.Protocol` / core replica helpers.
@@ -41,10 +41,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const VSR_PROTOCOL: &str = include_str!("../prelude/consensus/vsr/protocol.cinch");
-const VSR_REPLICA: &str = include_str!("../prelude/consensus/vsr/replica.cinch");
-const VSR_SPEC: &str = include_str!("../prelude/consensus/vsr/spec.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const VSR_PROTOCOL: &str = include_str!("../../packages/stdlib/consensus/vsr/protocol.cinch");
+const VSR_REPLICA: &str = include_str!("../../packages/stdlib/consensus/vsr/replica.cinch");
+const VSR_SPEC: &str = include_str!("../../packages/stdlib/consensus/vsr/spec.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -93,7 +93,7 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 
 #[test]
 fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
         ("Consensus.Vsr.Protocol", "Consensus/Vsr/Protocol.cinch"),
         ("Consensus.Vsr.Replica", "Consensus/Vsr/Replica.cinch"),
@@ -103,7 +103,7 @@ fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, rel_path);
     }
 

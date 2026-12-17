@@ -20,7 +20,7 @@ use std::sync::LazyLock;
 /// builders (`module-path`), `string-to-bytes` for an artifact's `Bytes`
 /// content, and list literals.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     unsafe {
         std::env::set_var("CINCH_BASE", &p);
         std::env::set_var("CINCH_STDLIB", &p);

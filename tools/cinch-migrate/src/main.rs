@@ -67,7 +67,7 @@ mod tests {
     }
 
     fn conv(src: &str) -> String {
-        convert_file(src, "seed/prelude/Test.cinch", &map()).0
+        convert_file(src, "packages/stdlib/Test.cinch", &map()).0
     }
 
     #[test]
@@ -183,7 +183,7 @@ mod tests {
     fn unbound_extra_predicate_name_is_reported() {
         // Two names no parameter binds: the migrator must not pick the first.
         let src = "module M where\n\n  f :: (lim :: refined (r == lim16-n) I64) -> Int\n";
-        let (out, rep) = convert_file(src, "seed/prelude/B.cinch", &map());
+        let (out, rep) = convert_file(src, "packages/stdlib/B.cinch", &map());
         assert!(out.contains("refined (r == lim16-n) I64"), "{out}");
         assert!(
             rep.iter().any(|r| r.contains(":3: MIGRATE:") && r.contains("r, lim16-n")),
@@ -221,7 +221,7 @@ mod tests {
     #[test]
     fn ambiguous_refinement_is_reported_not_guessed() {
         let src = "module M where\n\n  h :: refined (u <= r && s <= r) Nat\n";
-        let (out, rep) = convert_file(src, "seed/prelude/A.cinch", &map());
+        let (out, rep) = convert_file(src, "packages/stdlib/A.cinch", &map());
         // Left as it was: a guess here would silently bind the wrong name.
         assert!(out.contains("refined (u <= r && s <= r) Nat"), "{out}");
         assert!(!out.contains("{ "), "{out}");
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn retired_constructs_are_reported_not_rewritten() {
         let src = "module M where\n\n  contract safety s for M where\n    always = True\n  rewrite r forall (x :: U32). where\n    match x\n";
-        let (out, rep) = convert_file(src, "seed/prelude/S.cinch", &map());
+        let (out, rep) = convert_file(src, "packages/stdlib/S.cinch", &map());
         assert!(out.contains("contract safety s for M where"), "{out}");
         assert!(rep.iter().any(|r| r.contains(":3: contract:")), "{rep:?}");
         assert!(rep.iter().any(|r| r.contains(":5: rewrite:")), "{rep:?}");
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn import_when_clause_is_reported_and_dropped() {
         let src = "module M where\n\n  import Engine.Reactor.Darwin when os darwin\n";
-        let (out, rep) = convert_file(src, "seed/prelude/R.cinch", &map());
+        let (out, rep) = convert_file(src, "packages/stdlib/R.cinch", &map());
         assert_eq!(out, "\nimport engine/reactor/darwin\n");
         assert!(rep.iter().any(|r| r.contains("when")), "{rep:?}");
     }
@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn keyword_binders_and_uppercase_forall_binders_are_reported() {
         let src = "module M where\n\n  f :: forall (R :: Region) a. Carrier R a -> Carrier R a\n  meta :: Int\n  meta = 0\n  entry-meta :: Int\n  entry-meta = 1\n  h x = let snapshot = x in snapshot\n";
-        let (_, rep) = convert_file(src, "seed/prelude/K.cinch", &map());
+        let (_, rep) = convert_file(src, "packages/stdlib/K.cinch", &map());
         assert!(rep.iter().any(|r| r.contains("uppercase binder")), "{rep:?}");
         assert!(rep.iter().any(|r| r.contains("contextual keyword")), "{rep:?}");
         // A kebab identifier that merely ends in a keyword is not reported.

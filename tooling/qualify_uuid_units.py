@@ -28,7 +28,7 @@ def main() -> None:
     fixture=ROOT/'seed/tests/fixtures/uuid-vectors.json';assert digest(fixture)=='af3900f51bd4ed04fc660d988bfa4a36391cac5c58eb9cc3cde2c638df90a44e'
     vectors=json.loads(fixture.read_text());path=ROOT/'build/uuid-qualification-progress.json'
     ledger=json.loads(path.read_text()) if path.exists() else {'kind':'partial-UUID-exact-tuple-qualification','compiler_sha256':digest(COMPILER),'runtime_sha256':digest(RUNTIME),'fixture_sha256':digest(fixture),'candidate_selected':False,'package_complete':False,'units':{}}
-    sources={name:digest(ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch')) for name in ('Data.Uuid','Effect.Uuid')}
+    sources={name:digest(ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch')) for name in ('Data.Uuid','Effect.Uuid')}
     if 'source_sha256' in ledger:assert ledger['source_sha256']==sources,'A source change needs its own qualification epoch'
     ledger['source_sha256']=sources
     first=ROOT/'build/uuid-parse-0-a1-results.json'

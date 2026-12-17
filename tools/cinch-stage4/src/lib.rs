@@ -199,7 +199,7 @@ main = double (fib 8)
 
     #[test]
     fn stage4_cold_stdlib_524_modules_under_70ms_and_gpu_parity() {
-        let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../seed/prelude");
+        let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/stdlib");
         if !prelude.join("package.toml").exists() {
             return;
         }
@@ -1118,8 +1118,8 @@ main =
     _ = io-print-int (cli-argc)
   in if s5 == 55 && tco == 500000500000 && ts == 150 && pv == 123 && cl == 42 && d0 == 0xbf1678ba then 0 else 1
 ";
-        // Build `prelude.cpk` from ALL 525 modules of `seed/prelude/` using pure-Cinch `S3`!
-        let prelude_dir = repo_root.join("seed/prelude");
+        // Build `prelude.cpk` from ALL 525 modules of `packages/stdlib/` using pure-Cinch `S3`!
+        let prelude_dir = repo_root.join("packages/stdlib");
         let prelude_cpk = tmp_dir.join("prelude.cpk");
         let out_pre = std::process::Command::new(&s3_path)
             .args([
@@ -1133,7 +1133,7 @@ main =
             .expect("S3 check 525 prelude modules");
         assert!(
             out_pre.status.success(),
-            "S3 failed to check 525-module seed/prelude: stdout={} stderr={}",
+            "S3 failed to check 525-module packages/stdlib: stdout={} stderr={}",
             String::from_utf8_lossy(&out_pre.stdout),
             String::from_utf8_lossy(&out_pre.stderr)
         );

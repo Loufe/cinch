@@ -22,7 +22,7 @@ import algebra/semigroup
 import data/path (path-from-string)
 import effect/fs (fs-read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
-import data/list (elem, any, zip-with, foldl, find, map)
+import data/list (any, zip-with, foldl, find, map)
 import data/string (string-concat-all)
 
 export RuntimeObject (..), RuntimeUnit (..), LentContract (..), parse-runtime-object, read-runtime-object, extend-runtime-object
@@ -36,6 +36,7 @@ export PackedClient (..), read-packed-client, packed-client-key, admit-packed-cl
 export object-unit, object-lent-fns, object-lent-methods, object-non-escape-fns
 export LssTarget (..), LssUnitSummary (..), object-lss-summaries, object-exported-units
 export read-object-unit-roots
+export encode-val-class
 export llvm-object-symbol
 export object-variant, object-dictionary, object-family, object-conditional-unit, object-closed-method-unit, object-specialized-method-unit
 export object-string-layout, object-constructor-layout, llvm-data-bytes, object-has-unit-symbol
@@ -269,11 +270,39 @@ object-constructor-layout name codes value = case (raw-interface-global name, va
           Some (nat-from-int tag, nat-from-int arity, nat-from-int descriptor, escaped)
         other -> None)
   other -> None
+-- Package ABI V<size>a<alignment>: u32 bytes, u16 alignment. Codes
+-- below 4 are reserved for the four scalar and pointer classes.
+encode-val-class: Nat -> Nat -> Nat
+encode-val-class sz al = 4 + sz * 65536 + al
+
+class-digits: Bytes -> Nat -> Nat -> Nat -> Option (Nat, Nat)
+class-digits bs i limit acc =
+  if i < bytes-len bs then
+    let d = bytes-get bs i in
+    if 48 <= d && d <= 57 then
+      let n = 10 * acc + (d - 48) in
+      if n <= limit then class-digits bs (i + 1) limit n else None
+    else Some (i, acc)
+  else Some (i, acc)
+
+value-class: Bytes -> Option Nat
+value-class bs =
+  if byte-at bs 0 /= 86 then None else case class-digits bs 1 4294967295 0 of
+    Some (sep, size) | sep > 1 && byte-at bs sep == 97 ->
+      case class-digits bs (sep + 1) 65535 0 of
+        Some (end, align) | end == bytes-len bs && align > 0 -> Some (encode-val-class size align)
+        _ -> None
+    _ -> None
+
 class-code: Json -> Option Nat
 class-code doc = case doc of
   -- `W` is the wide scalars' class (design/wide-scalars.md): never counted,
   -- two payload words, an `i128` at a call.
-  JStr name -> if name == "R" then Some 0 else if name == "O" then Some 1 else if name == "T" then Some 2 else if name == "W" then Some 3 else None
+  JStr "R" -> Some 0
+  JStr "O" -> Some 1
+  JStr "T" -> Some 2
+  JStr "W" -> Some 3
+  JStr name -> value-class (string-to-bytes name)
 
   other -> None
 classes: Json -> Option (List Nat)
@@ -329,7 +358,7 @@ parse-bools doc = case doc of
 
 has-wide-signature: List Nat -> Option Nat -> Bool
 has-wide-signature params result =
-  elem 3 params || (case result of Some code -> code == 3; None -> True)
+  any (\code -> code >= 3) params || (case result of Some code -> code >= 3; None -> True)
 
 parse-lent-contract: List Nat -> Option Nat -> Json -> Json -> Json -> Result String (Option LentContract)
 parse-lent-contract params result lent-doc entry-doc width-doc = case (lent-doc, entry-doc, width-doc) of

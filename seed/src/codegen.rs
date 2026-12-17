@@ -86,7 +86,7 @@ mod sync_codegen;
 use crate::core::{
     AbiClass, AbiParam, ArithMode, ArithOp, BitOp, BitScanOp, BytesOp, CAlt, CBranch, CPat, Class,
     CmpOp, ConcOp, ConvMode, Core, CtorLayout, FieldAccess, FieldShape, FnDef, ForeignPlan, JoinId, LocalId, NetOp, PlatformOp, PrimAbiTy, PrimOp, PrimPlan, ProcOp,
-    Program, PtyOp, ShiftOp, SymOp, TextOp, Utf8Op, symbol_in_modules,
+    Program, PtyOp, ShiftOp, SymOp, TextOp, symbol_in_modules,
 };
 use crate::types::Scalar;
 use crate::Result;
@@ -883,6 +883,7 @@ fn emit_module_cow(
         // sinking past any drop/free (unlike `readnone`) while allowing CSE/LICM.
         crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatCmp.descriptor().llvm_declaration,
         "declare i64 @cinch_nat_from_decimal(ptr, i64) nounwind",
+        "declare i64 @cinch_integer_literal(ptr, ptr, i64, i64) nounwind",
         "declare i64 @cinch_int_from_i64(i64) nounwind",
         "declare i64 @cinch_int_to_i64(i64) nounwind willreturn memory(read)",
         "declare i64 @cinch_int_from_nat(i64) nounwind",
@@ -893,6 +894,10 @@ fn emit_module_cow(
         "declare i64 @cinch_int_div(i64, i64) nounwind",
         "declare i64 @cinch_int_rem(i64, i64) nounwind",
         "declare i64 @cinch_int_neg(i64) nounwind",
+        "declare i64 @cinch_nat_word_count(i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_nat_word_at(i64, i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_int_word_count(i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_int_word_at(i64, i64) nounwind willreturn memory(read)",
         "declare noundef range(i64 -1, 2) i64 @cinch_int_cmp(i64, i64) nounwind willreturn memory(read)",
         "declare i64 @cinch_int_from_decimal(ptr, i64) nounwind",
         "declare i64 @cinch_array_from_list(i64, i64)",
@@ -986,10 +991,6 @@ fn emit_module_cow(
         // symbol intrinsics read buffer contents through it.
         "declare i64 @cinch_bytes_data(i64) nounwind willreturn memory(read)",
         // UTF-8 SIMD runtime operations (`seed/runtime/src/string.rs`).
-        "declare i64 @cinch_utf8_validate(i64, i64) nounwind willreturn memory(read)",
-        "declare i64 @cinch_utf8_count_chars(i64, i64) nounwind willreturn memory(read)",
-        "declare i64 @cinch_utf8_decode_at(i64, i64, i64)",
-        "declare i64 @cinch_utf8_encode(i64, i64, i64)",
         // The interned symbol table (`seed/runtime/src/sym.rs`):
         // cells in and out as words, names over the pointer-length
         // crossing above.
@@ -1002,13 +1003,7 @@ fn emit_module_cow(
         // formatting and parsing of `F64` (JSON and canonical
         // serialization).
         "declare i64 @cinch_text_sha256(i64)",
-        "declare i64 @cinch_text_sha512(i64)",
-        "declare i64 @cinch_text_sha1(i64)",
-        "declare i64 @cinch_text_md5(i64)",
-        "declare i64 @cinch_text_hmac_sha256(i64, i64)",
         "declare i64 @cinch_text_f64_to_decimal(double)",
-        "declare i64 @cinch_text_nat_to_decimal(i64)",
-        "declare i64 @cinch_text_int_to_decimal(i64)",
         "declare double @cinch_text_f64_from_decimal(i64)",
         // The platform operations beyond the clock/fs-read/process homes
         // (`seed/runtime/src/platform.rs`): the mutating filesystem,
@@ -5617,6 +5612,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
                 Core::Global(g, _) => {
                     if g.0 != unit
                         && !blocked.contains(g.0.as_str())
+                        && !reg.val_sigs.contains_key(g.0.as_str())
                         && reg.arity.get(g.0.as_str()) == Some(&args.len())
                         && reg.fn_units.contains(g.0.as_str())
                         && result(reg, &g.0) == result(reg, unit)
@@ -5655,6 +5651,15 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for f in &p.fns {
         if !reg.fn_units.contains(f.id.0.as_str()) || blocked.contains(f.id.0.as_str()) {
+            continue;
+        }
+        // A unit that passes or returns a value record keeps its own
+        // signature (the record travels by reference under the C
+        // convention), so it has no `tailcc` body and is neither a member
+        // nor a callee a member can reach by a guaranteed tail call. Counting
+        // it as one emitted the unit twice: once with its value signature
+        // and once as a wrapper around a `#cc` body that does not exist.
+        if reg.val_sigs.contains_key(f.id.0.as_str()) {
             continue;
         }
         let (mut known, mut unknown) = (Vec::new(), false);
@@ -6508,11 +6513,17 @@ fn build_unit(
                                 | crate::core::NatOp::Rem
                                 | crate::core::NatOp::FromI64
                                 | crate::core::NatOp::ToI64
+                                | crate::core::NatOp::WordAt
+                                | crate::core::NatOp::WordCount
                         )
                         | PrimOp::Int(
                             crate::core::IntOp::Mul
                                 | crate::core::IntOp::Div
                                 | crate::core::IntOp::Rem
+                                | crate::core::IntOp::Cmp
+                                | crate::core::IntOp::ToI64
+                                | crate::core::IntOp::WordAt
+                                | crate::core::IntOp::WordCount
                         )
                         | PrimOp::Bytes(
                             BytesOp::Len
@@ -6977,6 +6988,24 @@ fn fn_declare_val(
         }
     }
     format!("declare {ret_ty} @{}({})", quote(name), params.join(", "))
+}
+
+/// Whether a unit's body calls the unit itself, saturated, in tail position.
+#[crate::grows_stack]
+fn has_self_tail_call(e: &Core, unit: &str, arity: usize) -> bool {
+    match e {
+        Core::App(head, args) => {
+            matches!(&**head, Core::Global(g, _) if g.0.as_str() == unit) && args.len() == arity
+        }
+        Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_self_tail_call(b, unit, arity),
+        Core::Release(rel) => has_self_tail_call(&rel.body, unit, arity),
+        Core::If(_, a, b) => has_self_tail_call(&a.body, unit, arity) || has_self_tail_call(&b.body, unit, arity),
+        Core::Case { alts, .. } => alts.iter().any(|a| has_self_tail_call(&a.body, unit, arity)),
+        Core::Join { body, rest, .. } => {
+            has_self_tail_call(body, unit, arity) || has_self_tail_call(rest, unit, arity)
+        }
+        _ => false,
+    }
 }
 
 fn emit_val_memcpy(b: &mut Builder, dst: &str, src: &str, bytes: u64, align: u64) {
@@ -9246,9 +9275,13 @@ fn rt_call(b: &mut Builder, f: &str, args: &[String]) -> String {
     r
 }
 
-/// Decode an immediate natural locally; heap naturals retain the runtime's
-/// range checks. Narrow targets decode at pointer width, matching the ABI.
 fn nat_to_i64_word(b: &mut Builder, word: &str) -> String {
+    integer_to_i64_word(b, word, false)
+}
+
+/// Decode at pointer width, sign extending only Int. Heap values retain
+/// the runtime range check even when called from hand-built Core.
+fn integer_to_i64_word(b: &mut Builder, word: &str, signed: bool) -> String {
     let tag = b.reg();
     b.line(&format!("{tag} = and i64 {word}, {}", nat_format::IMMEDIATE_MASK));
     let immediate = b.reg();
@@ -9260,17 +9293,22 @@ fn nat_to_i64_word(b: &mut Builder, word: &str) -> String {
     b.start(&fast_l);
     let narrow = b.to_size(word.to_string());
     let decoded = b.reg();
-    b.line(&format!("{decoded} = lshr {} {narrow}, {}", b.size_ty(), nat_format::IMMEDIATE_SHIFT));
+    let (shift, extend, entry) = if signed {
+        ("ashr", "sext", "cinch_int_to_i64")
+    } else {
+        ("lshr", "zext", "cinch_nat_to_i64")
+    };
+    b.line(&format!("{decoded} = {shift} {} {narrow}, {}", b.size_ty(), nat_format::IMMEDIATE_SHIFT));
     let fast = if b.pointer_bytes == 4 {
         let wide = b.reg();
-        b.line(&format!("{wide} = zext i32 {decoded} to i64"));
+        b.line(&format!("{wide} = {extend} i32 {decoded} to i64"));
         wide
     } else {
         decoded
     };
     b.line(&format!("br label %{done_l}"));
     b.start(&slow_l);
-    let slow = rt_call(b, "cinch_nat_to_i64", &[format!("i64 {word}")]);
+    let slow = rt_call(b, entry, &[format!("i64 {word}")]);
     b.line(&format!("br label %{done_l}"));
     b.start(&done_l);
     let result = b.reg();
@@ -9382,6 +9420,43 @@ fn nat_divrem_word(b: &mut Builder, operation: crate::core::NatOp) -> String {
         "{result} = phi i64 [ {fast}, %{fast_l} ], [ {slow}, %{slow_l} ]"
     ));
     result
+}
+
+/// Observe a magnitude without constructing an absolute-value bignum.
+/// The ABI carries signed immediates sign-extended in the i64 word.
+fn integer_word_observation(b: &mut Builder, entry: &str, signed: bool, at: bool) {
+    b.line("%small = trunc i64 %p0 to i1");
+    b.line("br i1 %small, label %immediate, label %boxed");
+    b.line("immediate:");
+    if at {
+        if signed {
+            b.line("%value = ashr i64 %p0, 1");
+            b.line("%negative = icmp slt i64 %p0, 0");
+            b.line("%negated = sub i64 0, %value");
+            b.line("%magnitude = select i1 %negative, i64 %negated, i64 %value");
+        } else {
+            b.line("%magnitude = lshr i64 %p0, 1");
+        }
+        b.line("%low = icmp eq i64 %p1, 0");
+        b.line("%quick = select i1 %low, i64 %magnitude, i64 0");
+    } else {
+        b.line("%nz = icmp ne i64 %p0, 1");
+        if signed {
+            b.line("%negative = icmp slt i64 %p0, 0");
+            b.line("%sign = select i1 %negative, i64 -1, i64 1");
+            b.line("%quick = select i1 %nz, i64 %sign, i64 0");
+        } else {
+            b.line("%quick = zext i1 %nz to i64");
+        }
+    }
+    b.line("br label %join");
+    b.line("boxed:");
+    let args = if at { "i64 %p0, i64 %p1" } else { "i64 %p0" };
+    b.line(&format!("%large = call i64 @{entry}({args})"));
+    b.line("br label %join");
+    b.line("join:");
+    b.line("%answer = phi i64 [ %quick, %immediate ], [ %large, %boxed ]");
+    ret(b, "%answer");
 }
 
 /// Multiply immediate naturals inline via `umul.with.overflow` on `(2*x) * y`.
@@ -9888,12 +9963,15 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
             b.line(&format!("{c} = icmp ult i64 {index}, {len}"));
             c
         } else {
+            // Match source loops guarded by i + width <= len. The unsigned
+            // comparison rejects signed overflow; the first test rejects
+            // negative indices even when adding width wraps back to zero.
             let fits = b.reg();
-            b.line(&format!("{fits} = icmp sge i64 {len}, {width}"));
-            let limit = b.reg();
-            b.line(&format!("{limit} = sub i64 {len}, {width}"));
+            b.line(&format!("{fits} = icmp sge i64 {index}, 0"));
+            let end = b.reg();
+            b.line(&format!("{end} = add i64 {index}, {width}"));
             let in_range = b.reg();
-            b.line(&format!("{in_range} = icmp ule i64 {index}, {limit}"));
+            b.line(&format!("{in_range} = icmp ule i64 {end}, {len}"));
             let both = b.reg();
             b.line(&format!("{both} = and i1 {fits}, {in_range}"));
             both
@@ -10014,9 +10092,13 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
                     }
                     16 => {
                         let raw = b.reg();
-                        b.line(&format!("{raw} = load i128, ptr {at}, align 1, !tbaa {tbaa_b}"));
+                        // Freeze in the vector register file. Freezing i128
+                        // first splits SIMD operands into two GPRs on AArch64.
+                        b.line(&format!("{raw} = load <16 x i8>, ptr {at}, align 1, !tbaa {tbaa_b}"));
+                        let lanes = b.reg();
+                        b.line(&format!("{lanes} = freeze <16 x i8> {raw}"));
                         let frozen = b.reg();
-                        b.line(&format!("{frozen} = freeze i128 {raw}"));
+                        b.line(&format!("{frozen} = bitcast <16 x i8> {lanes} to i128"));
                         if cx.big_endian {
                             let s = b.reg();
                             b.line(&format!("{s} = call i128 @llvm.bswap.i128(i128 {frozen})"));
@@ -10739,7 +10821,36 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             // is still the tag, and the shift-back cannot overflow for
             // any pair whose sum is immediate.
             match n {
-                crate::core::NatOp::Add | crate::core::NatOp::Sub | crate::core::NatOp::Cmp => {
+                crate::core::NatOp::WordCount | crate::core::NatOp::WordAt => {
+                    integer_word_observation(b, n.extern_name(), false, n == crate::core::NatOp::WordAt);
+                }
+                crate::core::NatOp::Cmp => {
+                    // A canonical boxed natural exceeds every immediate. Only
+                    // two boxes need limb inspection. With one constant small
+                    // operand LLVM can fold away the entire slow path.
+                    b.line("%left = trunc i64 %p0 to i1");
+                    b.line("%right = trunc i64 %p1 to i1");
+                    b.line("%small = or i1 %left, %right");
+                    b.line("br i1 %small, label %compare, label %boxes");
+                    b.line("compare:");
+                    b.line("%gt = icmp ugt i64 %p0, %p1");
+                    b.line("%lt = icmp ult i64 %p0, %p1");
+                    b.line("%positive = select i1 %left, i1 %gt, i1 true");
+                    b.line("%negative = select i1 %right, i1 %lt, i1 true");
+                    b.line("%above = and i1 %right, %positive");
+                    b.line("%below = and i1 %left, %negative");
+                    b.line("%a = zext i1 %above to i64");
+                    b.line("%b = zext i1 %below to i64");
+                    b.line("%quick = sub i64 %a, %b");
+                    b.line("br label %join");
+                    b.line("boxes:");
+                    let slow = rt_call(b, n.extern_name(), &["i64 %p0".into(), "i64 %p1".into()]);
+                    b.line("br label %join");
+                    b.line("join:");
+                    b.line(&format!("%order = phi i64 [ %quick, %compare ], [ {slow}, %boxes ]"));
+                    ret(b, "%order");
+                }
+                crate::core::NatOp::Add | crate::core::NatOp::Sub => {
                     let both = b.reg();
                     b.line(&format!("{both} = and i64 %p0, %p1"));
                     let tag = b.reg();
@@ -10749,78 +10860,53 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     let (fast_l, slow_l, done_l) = (b.label(), b.label(), b.label());
                     b.line(&format!("br i1 {fast}, label %{fast_l}, label %{slow_l}"));
                     b.line(&format!("{fast_l}:"));
-                    // The block that reaches `done` from the fast side: the
-                    // borrow check of `sub` adds one.
-                    let mut fast_exit = fast_l.clone();
-                    let out = match n {
-                        // `(a >> 1) + (b >> 1)` re-encoded, and the
-                        // reverse for subtraction.
-                        crate::core::NatOp::Add | crate::core::NatOp::Sub => {
-                            let av = b.reg();
-                            b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
-                            let bv = b.reg();
-                            b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
-                            let sum = b.reg();
-                            let is_sub = matches!(n, crate::core::NatOp::Sub);
-                            let o = if is_sub { "sub" } else { "add" };
-                            b.line(&format!("{sum} = {o} i64 {av}, {bv}"));
-                            // `nat-sub`'s scheme is
-                            // `using (b <= a) => (a :: Nat) -> (b :: Nat)
-                            // -> Nat` (`prelude/data/nat.cinch`), so a
-                            // subtraction the checker produced cannot go
-                            // negative. Hand-built Core can, and the runtime
-                            // traps on it, so the borrow still takes the
-                            // slow path: one predictable branch, not a
-                            // second runtime call. Subtraction cannot go
-                            // negative under `nat-sub`'s `b <= a` scheme,
-                            // so a borrow means hand-built Core and the
-                            // runtime's trap is the answer. Addition *can*
-                            // carry: two 63-bit payloads may sum past
-                            // `2^63 - 1`, and `(sum << 1) | 1` would then
-                            // drop the high bit and report a smaller value
-                            // (the seed's own checker misread `2^63` as
-                            // zero through exactly this path). The carry
-                            // check sends that case to the runtime.
-                            if is_sub {
-                                let borrow = b.reg();
-                                b.line(&format!("{borrow} = icmp ugt i64 {bv}, {av}"));
-                                let ok = b.label();
-                                b.line(&format!("br i1 {borrow}, label %{slow_l}, label %{ok}"));
-                                b.line(&format!("{ok}:"));
-                                fast_exit = ok.clone();
-                            } else {
-                                let carry = b.reg();
-                                b.line(&format!(
-                                    "{carry} = icmp ugt i64 {sum}, {}",
-                                    nat_format::immediate_max(b.pointer_bytes)
-                                ));
-                                let ok = b.label();
-                                b.line(&format!("br i1 {carry}, label %{slow_l}, label %{ok}"));
-                                b.line(&format!("{ok}:"));
-                                fast_exit = ok.clone();
-                            }
-                            let enc = b.reg();
-                            b.line(&format!("{enc} = shl i64 {sum}, {}", nat_format::IMMEDIATE_SHIFT));
-                            let word = b.reg();
-                            b.line(&format!("{word} = or i64 {enc}, {}", nat_format::IMMEDIATE_TAG));
-                            word
+                    let fast_exit = b.label();
+                    let out = {
+                    // `(a >> 1) + (b >> 1)` re-encoded, and the
+                    // reverse for subtraction.
+                        let av = b.reg();
+                        b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
+                        let bv = b.reg();
+                        b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
+                        let sum = b.reg();
+                        let is_sub = matches!(n, crate::core::NatOp::Sub);
+                        let o = if is_sub { "sub" } else { "add" };
+                        b.line(&format!("{sum} = {o} i64 {av}, {bv}"));
+                        // `nat-sub`'s scheme is
+                        // `using (b <= a) => (a :: Nat) -> (b :: Nat)
+                        // -> Nat` (`prelude/data/nat.cinch`), so a
+                        // subtraction the checker produced cannot go
+                        // negative. Hand-built Core can, and the runtime
+                        // traps on it, so the borrow still takes the
+                        // slow path: one predictable branch, not a
+                        // second runtime call. Subtraction cannot go
+                        // negative under `nat-sub`'s `b <= a` scheme,
+                        // so a borrow means hand-built Core and the
+                        // runtime's trap is the answer. Addition *can*
+                        // carry: two 63-bit payloads may sum past
+                        // `2^63 - 1`, and `(sum << 1) | 1` would then
+                        // drop the high bit and report a smaller value
+                        // (the seed's own checker misread `2^63` as
+                        // zero through exactly this path). The carry
+                        // check sends that case to the runtime.
+                        if is_sub {
+                            let borrow = b.reg();
+                            b.line(&format!("{borrow} = icmp ugt i64 {bv}, {av}"));
+                            b.line(&format!("br i1 {borrow}, label %{slow_l}, label %{fast_exit}"));
+                        } else {
+                            let carry = b.reg();
+                            b.line(&format!(
+                                "{carry} = icmp ugt i64 {sum}, {}",
+                                nat_format::immediate_max(b.pointer_bytes)
+                            ));
+                            b.line(&format!("br i1 {carry}, label %{slow_l}, label %{fast_exit}"));
                         }
-                        // `cmp` is the raw -1/0/1 on the payloads.
-                        _ => {
-                            let av = b.reg();
-                            b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
-                            let bv = b.reg();
-                            b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
-                            let lt = b.reg();
-                            b.line(&format!("{lt} = icmp ult i64 {av}, {bv}"));
-                            let gt = b.reg();
-                            b.line(&format!("{gt} = icmp ugt i64 {av}, {bv}"));
-                            let neg = b.reg();
-                            b.line(&format!("{neg} = select i1 {lt}, i64 -1, i64 0"));
-                            let res = b.reg();
-                            b.line(&format!("{res} = select i1 {gt}, i64 1, i64 {neg}"));
-                            res
-                        }
+                        b.line(&format!("{fast_exit}:"));
+                        let enc = b.reg();
+                        b.line(&format!("{enc} = shl i64 {sum}, {}", nat_format::IMMEDIATE_SHIFT));
+                        let word = b.reg();
+                        b.line(&format!("{word} = or i64 {enc}, {}", nat_format::IMMEDIATE_TAG));
+                        word
                     };
                     b.line(&format!("br label %{done_l}"));
                     b.line(&format!("{slow_l}:"));
@@ -10859,6 +10945,32 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             }
         }
         Int(i) => match i {
+            crate::core::IntOp::WordCount | crate::core::IntOp::WordAt => {
+                integer_word_observation(b, i.extern_name(), true, i == crate::core::IntOp::WordAt);
+            }
+            crate::core::IntOp::ToI64 => {
+                let result = integer_to_i64_word(b, "%p0", true);
+                ret(b, &result);
+            }
+            crate::core::IntOp::Cmp => {
+                // Signed order of two tagged immediates is their value order.
+                b.line("%both = and i64 %p0, %p1");
+                b.line("%small = trunc i64 %both to i1");
+                b.line("br i1 %small, label %compare, label %boxes");
+                b.line("compare:");
+                b.line("%gt = icmp sgt i64 %p0, %p1");
+                b.line("%lt = icmp slt i64 %p0, %p1");
+                b.line("%a = zext i1 %gt to i64");
+                b.line("%b = zext i1 %lt to i64");
+                b.line("%quick = sub i64 %a, %b");
+                b.line("br label %join");
+                b.line("boxes:");
+                let slow = rt_call(b, i.extern_name(), &["i64 %p0".into(), "i64 %p1".into()]);
+                b.line("br label %join");
+                b.line("join:");
+                b.line(&format!("%order = phi i64 [ %quick, %compare ], [ {slow}, %boxes ]"));
+                ret(b, "%order");
+            }
             crate::core::IntOp::Mul => {
                 let result = int_mul_word(b);
                 ret(b, &result);
@@ -10883,100 +10995,6 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
         ViewProxyNew { .. } | ViewProxyIs | ViewProxyCarrier { .. } => {
             unreachable!("view proxy primitives are emitted inline");
         }
-        Utf8(k) => {
-            // The UTF-8 runtime (`seed/runtime/src/string.rs`) takes
-            // pointer and length over the `Bytes` payload; the units pass
-            // the buffer through `cinch_bytes_data`/`cinch_bytes_len` and build
-            // the surface results over the prelude `Option` and tuple
-            // blocks (a malformed buffer in `utf8CountChars` or a
-            // non-scalar `utf8Encode` argument is a contract violation:
-            // the defined fault path, never a value).
-            use Utf8Op::*;
-            let ptr = rt_call(b, "cinch_bytes_data", &["i64 %p0".to_string()]);
-            let len = rt_call(b, "cinch_bytes_len", &["i64 %p0".to_string()]);
-            match k {
-                Validate => {
-                    let r = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[format!("i64 {ptr}"), format!("i64 {len}")],
-                    );
-                    ret(b, &r);
-                }
-                CountChars => {
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[format!("i64 {ptr}"), format!("i64 {len}")],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    fault_when(
-                        b,
-                        name,
-                        &bad,
-                        "utf8CountChars: the buffer is not valid UTF-8 (the count is undefined)",
-                    );
-                    let r = rt_call(b, "cinch_nat_from_i64", &[format!("i64 {n}")]);
-                    ret(b, &r);
-                }
-                DecodeAt => {
-                    // A clamped index past `i64` is past every buffer's
-                    // end, so it decodes as `None`.
-                    let i = rt_call(b, "cinch_nat_to_len", &["i64 %p1".to_string()]);
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[
-                            format!("i64 {ptr}"),
-                            format!("i64 {len}"),
-                            format!("i64 {i}"),
-                        ],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    ret_option(b, reg, op, name, &bad, |b| {
-                        // The extern packs the scalar value in the low
-                        // 32 bits and the byte width above them.
-                        let cp = b.reg();
-                        b.line(&format!("{cp} = and i64 {n}, 4294967295"));
-                        let w = b.reg();
-                        b.line(&format!("{w} = lshr i64 {n}, 32"));
-                        let nw = rt_call(b, "cinch_nat_from_i64", &[format!("i64 {w}")]);
-                        // `(Char, Nat)`: the code point is raw, the width a
-                        // `Nat` word.
-                        ctor_block_word(b, reg, reg.shape_desc(&[Class::Raw, Class::TObj], 0), &[cp, nw])
-                    });
-                }
-                Encode => {
-                    let tmp = rt_call(b, "cinch_bytes_new", &["i64 4".to_string()]);
-                    let out = rt_call(b, "cinch_bytes_data", &[format!("i64 {tmp}")]);
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[
-                            "i64 %p0".to_string(),
-                            format!("i64 {out}"),
-                            "i64 4".to_string(),
-                        ],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    fault_when(
-                        b,
-                        name,
-                        &bad,
-                        "utf8Encode: the value is not a Unicode scalar value",
-                    );
-                    let r = rt_call(
-                        b,
-                        "cinch_bytes_from_data",
-                        &[format!("i64 {out}"), format!("i64 {n}")],
-                    );
-                    ret(b, &r);
-                }
-            }
-        }
         Bytes(k) => {
             // The `Bytes` externs take machine counts, indices and byte
             // values; immediate `Nat` words convert locally, with runtime
@@ -10989,7 +11007,17 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             let args: Vec<String> = (0..op.arity()).map(|i| format!("i64 %p{i}")).collect();
             match k {
                 BytesOp::New => {
-                    let n = rt_call(b, crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatToLen.descriptor().symbol, &[args[0].clone()]);
+                    // On 64-bit targets every boxed natural is too large
+                    // for a length. Saturate just as NatToLen does; narrow
+                    // targets can also have representable boxed lengths.
+                    let n = if b.pointer_bytes == 8 {
+                        b.line("%small = trunc i64 %p0 to i1");
+                        b.line("%len = lshr i64 %p0, 1");
+                        b.line("%size = select i1 %small, i64 %len, i64 9223372036854775807");
+                        "%size".to_owned()
+                    } else {
+                        rt_call(b, crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatToLen.descriptor().symbol, &args)
+                    };
                     let r = rt_call(b, k.extern_name(), &[format!("i64 {n}")]);
                     ret(b, &r);
                 }
@@ -11108,16 +11136,8 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             // canonical word like the other `F64` primals.
             use TextOp::*;
             match k {
-                Sha256 | Sha512 | Sha1 | Md5 | NatToDecimal | IntToDecimal => {
+                Sha256 => {
                     let r = rt_call(b, k.extern_name(), &["i64 %p0".to_string()]);
-                    ret(b, &r);
-                }
-                HmacSha256 => {
-                    let r = rt_call(
-                        b,
-                        k.extern_name(),
-                        &["i64 %p0".to_string(), "i64 %p1".to_string()],
-                    );
                     ret(b, &r);
                 }
                 F64ToDecimal => {
@@ -14018,6 +14038,8 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
         deep_unique_lam_locals: HashSet::new(),
         trmc: None,
+        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.0.as_str(), f.arity()),
+        val_tail_dst: None,
     };
     for i in 0..f.arity() {
         if let Some((sz, al)) = vsig.as_ref().and_then(|s| s.param(i)) {
@@ -14035,6 +14057,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
                 ValueAbi::SmallPair => {
                     let buf = e.b.alloca_bytes(16, al.max(8));
                     e.b.line(&format!("store {{ i64, i64 }} %p{i}, ptr {buf}, align 8"));
+                    e.val_slots.insert(LocalId(i), (buf, (sz, al)));
+                }
+                // The caller's storage is not this unit's to write. A unit
+                // that loops on itself copies the record in once, and each
+                // turn of the loop then replaces the copy.
+                ValueAbi::Indirect { .. } if e.val_self_loop => {
+                    let buf = e.b.alloca_bytes(sz.max(1), al.max(1));
+                    emit_val_memcpy(e.b, &buf, &format!("%p{i}"), sz, 1);
                     e.val_slots.insert(LocalId(i), (buf, (sz, al)));
                 }
                 ValueAbi::Indirect { .. } => {
@@ -14467,6 +14497,15 @@ struct CoreEmitter<'a, 'b> {
     /// Destination-passing Tail Recursion Modulo Cons (TRMC) state:
     /// `(root_slot :: alloca i64, hole_slot :: alloca ptr)`.
     trmc: Option<(String, String)>,
+    /// True when this unit passes or returns a value record and calls itself
+    /// in tail position: every value-record parameter then lives in a slot
+    /// of this frame, so the self tail call can overwrite the slots and jump
+    /// to the loop header as it does for a unit of words.
+    val_self_loop: bool,
+    /// Where this unit's value-record result is being built, while the
+    /// expression being emitted is the result itself: an expression emitted
+    /// into this destination is in tail position.
+    val_tail_dst: Option<String>,
 }
 
 /// A join's code generation site: the block its body starts at, the slot
@@ -14696,15 +14735,35 @@ impl CoreEmitter<'_, '_> {
     /// both monomorphic `ValOp` aggregates and specialized polymorphic `Class::Val`
     /// expressions (ADTs, closures, indirect calls, `Case`/`If`/`Join`).
     #[crate::grows_stack]
+    /// Emit this unit's value-record result into `dst`. While it is being
+    /// emitted, an expression delivered to `dst` is in tail position, which
+    /// is where a self call becomes a jump ([`CoreEmitter::val_self_loop`]).
+    fn emit_val_result(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
+        let outer = self.val_tail_dst.replace(dst.to_string());
+        let done = self.emit_val_into_sa(e, dst, sa);
+        self.val_tail_dst = outer;
+        done
+    }
+
     fn emit_val_into_sa(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
         let (size, align) = sa;
+        if self.val_self_loop && self.val_tail_dst.as_deref() == Some(dst) {
+            if let Core::App(f, args) = e {
+                if matches!(&**f, Core::Global(g, _) if g.0.as_str() == self.unit) && args.len() == self.arity {
+                    // The result of this call is the result of the unit:
+                    // nothing of this turn is read again, so the call is a
+                    // turn of the loop.
+                    return self.emit_self_tail_jump(args, 0);
+                }
+            }
+        }
         match e {
             Core::Var(x) => {
                 if let Some((src, _)) = self.val_slots.get(x).cloned() {
                     emit_val_memcpy(self.b, dst, &src, size, 1);
                     return Ok(());
                 }
-                err(format!("internal error: Val local {} has no val slot", x.0))
+                err(format!("internal error: Val local {} has no val slot in {}", x.0, self.unit))
             }
             Core::Proj(d, idx) => {
                 let dv = self.emit_expr(d)?;
@@ -15836,22 +15895,8 @@ impl CoreEmitter<'_, '_> {
                 Ok(r)
             }
             Core::ConstBig { nat, digits } => {
-                // A literal that fits an immediate is its own word (no
-                // call, no box). Otherwise the `i64` path boxes a machine
-                // integer and the slow path parses a private decimal
-                // constant through the runtime.
                 if let Some(w) = immediate_word(self.b.pointer_bytes, *nat, digits) {
                     return Ok(w.to_string());
-                }
-                let (from_i64, from_dec) = if *nat {
-                    ("cinch_nat_from_i64", "cinch_nat_from_decimal")
-                } else {
-                    ("cinch_int_from_i64", "cinch_int_from_decimal")
-                };
-                if let Ok(v) = digits.parse::<i64>() {
-                    let r = self.b.reg();
-                    self.b.line(&format!("{r} = call i64 @{from_i64}(i64 {v})"));
-                    return Ok(r);
                 }
                 let unit = self.unit.clone();
                 let name = self.b.dec_name(&unit);
@@ -15861,10 +15906,20 @@ impl CoreEmitter<'_, '_> {
                     quote(&name)
                 ));
                 let r = self.b.reg();
-                self.b.line(&format!(
-                    "{r} = call i64 @{from_dec}(ptr @{}, i64 {len})",
-                    quote(&name)
-                ));
+                if self.b.pointer_bytes == 8 {
+                    let slot = quote(&format!("{name}.slot"));
+                    self.b.global(format!("@{slot} = private global i64 0, align 8"));
+                    self.b.line(&format!(
+                        "{r} = call i64 @cinch_integer_literal(ptr @{slot}, ptr @{}, i64 {len}, i64 {})",
+                        quote(&name), u8::from(*nat)
+                    ));
+                } else {
+                    let kind = if *nat { "nat" } else { "int" };
+                    self.b.line(&format!(
+                        "{r} = call i64 @cinch_{kind}_from_decimal(ptr @{}, i64 {len})",
+                        quote(&name)
+                    ));
+                }
                 Ok(r)
             }
             Core::ConstString { ctor, bytes } => {
@@ -17271,7 +17326,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallWord => {
                         let buf = self.b.alloca_bytes(8, al.max(8));
                         self.b.line(&format!("store i64 0, ptr {buf}, align 8"));
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load i64, ptr {buf}, align 8"));
@@ -17282,7 +17337,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallPair => {
                         let buf = self.b.alloca_bytes(16, al.max(8));
                         emit_val_memset_zero(self.b, &buf, 16, 8);
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load {{ i64, i64 }}, ptr {buf}, align 8"));
@@ -17291,7 +17346,7 @@ impl CoreEmitter<'_, '_> {
                         }
                     }
                     ValueAbi::Indirect { .. } => {
-                        self.emit_val_into_sa(e, "%sret", (sz, al))?;
+                        self.emit_val_result(e, "%sret", (sz, al))?;
                         if !self.b.terminated {
                             self.settle_tokens(0);
                             self.b.line("ret void");
@@ -17610,7 +17665,9 @@ impl CoreEmitter<'_, '_> {
             Core::App(f, args) if matches!(dest, Dest::Ret) => {
                 let direct = self.known_unit(f).filter(|(_, arity)| *arity == args.len());
                 match direct {
-                    Some((unit, _)) if unit == self.unit && !self.reg.val_sigs.contains_key(&self.unit) => {
+                    Some((unit, _))
+                        if unit == self.unit && (self.val_self_loop || !self.reg.val_sigs.contains_key(&self.unit)) =>
+                    {
                         self.emit_self_tail_jump(args, dest.base())
                     }
                     // A product result's own constructor: its fields are
@@ -18069,19 +18126,37 @@ impl CoreEmitter<'_, '_> {
         // cross-assignment like `sum (acc + n) (n - 1)`
         // must not clobber a slot mid-update), then the
         // parameter slots, then the jump.
+        //
+        // A value-record argument is built in a temporary of its own for
+        // the same reason: it may read the parameters it replaces. The
+        // temporaries are entry-block slots, so a loop reuses them.
         let mut vals = Vec::with_capacity(args.len());
+        let mut records = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if self.ptr_slots.contains_key(&LocalId(i)) {
+            if let Some((slot, sa)) = self.val_slots.get(&LocalId(i)).cloned() {
+                let tmp = self.b.alloca_bytes(sa.0.max(1), sa.1.max(1));
+                self.emit_val_into_sa(a, &tmp, sa)?;
+                records.push((slot, tmp, sa.0));
+                vals.push(String::new());
+            } else if self.ptr_slots.contains_key(&LocalId(i)) {
                 vals.push(self.emit_as_ptr(a)?);
             } else {
                 vals.push(self.emit_expr(a)?);
             }
+        }
+        for (slot, tmp, size) in records {
+            emit_val_memcpy(self.b, &slot, &tmp, size, 1);
         }
         self.store_self_tail_vals(&vals, base)
     }
 
     fn store_self_tail_vals(&mut self, vals: &[String], base: usize) -> Result<()> {
         for (i, v) in vals.iter().enumerate() {
+            if self.val_slots.contains_key(&LocalId(i)) {
+                // A value-record parameter: the caller has already copied
+                // the new record over its slot.
+                continue;
+            }
             if let Some(pslot) = self.ptr_slots.get(&LocalId(i)).cloned() {
                 self.b.line(&format!("store ptr {v}, ptr {pslot}"));
             } else {
@@ -21271,6 +21346,20 @@ int main(void) {{
             assert!(b.code.contains("urem i64"));
             assert!(b.code.contains("icmp ne i64 %p1, 1"));
             assert_eq!(b.code.contains("4294967295"), pointer_bytes == 4);
+        }
+    }
+
+    #[test]
+    fn nat_cmp_orders_canonical_boxes_above_immediates() {
+        let small = "9223372036854775807";
+        let large = "9223372036854775808";
+        let cases = [
+            (small, small, 0), (small, large, 255), (large, small, 1),
+            (large, large, 0), (large, "18446744073709551616", 255),
+        ];
+        for (i, (x, y, expected)) in cases.into_iter().enumerate() {
+            let cmp = app(p(PrimOp::Nat(NatOp::Cmp)), vec![cnat(x), cnat(y)]);
+            assert_eq!(run(&format!("cmp_tag_{i}"), &main_prog(vec![], cmp)), expected);
         }
     }
 

@@ -7,7 +7,7 @@ fn actions_src() -> &'static str { common::cinch_corpus::source("explicit_region
 /// Copy actual source dependencies without replacing the embedded base family.
 fn project(main: &str) -> std::path::PathBuf {
     common::project("explicit_region_quantifiers", &[
-        ("data/mutable/var.cinch", include_str!("../prelude/data/mutable/var.cinch")),
+        ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
         ("Actions.cinch", actions_src()),
         ("Main.cinch", main),
     ])

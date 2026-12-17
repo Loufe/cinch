@@ -1,7 +1,7 @@
 //! Integration tests for Wave 5 `Store.Kv` (`Store.Kv.Engine`,
 //! `Store.Kv.Server`, and Formal Model M11 `KvMeshMachine` in `Store.Kv.Spec`):
 //!
-//!   1. Stdlib manifest registration (`seed/prelude/package.toml`), CinchDoc
+//!   1. Stdlib manifest registration (`packages/stdlib/package.toml`), CinchDoc
 //!      coverage, and compile-time `#[no-alloc]` hot-path verification.
 //!   2. Formal Model **M11 `KvMeshMachine`** & **`AbstractAtomicKv`** via both
 //!      `common::drive_with_profile_opts` (`model_fail_on_capped = true`) and
@@ -35,10 +35,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const STORE_KV_ENGINE: &str = include_str!("../prelude/store/kv/engine.cinch");
-const STORE_KV_SERVER: &str = include_str!("../prelude/store/kv/server.cinch");
-const STORE_KV_SPEC: &str = include_str!("../prelude/store/kv/spec.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const STORE_KV_ENGINE: &str = include_str!("../../packages/stdlib/store/kv/engine.cinch");
+const STORE_KV_SERVER: &str = include_str!("../../packages/stdlib/store/kv/server.cinch");
+const STORE_KV_SPEC: &str = include_str!("../../packages/stdlib/store/kv/spec.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -125,7 +125,7 @@ fn build_and_run_leak_checked(
 
 #[test]
 fn store_kv_engine_manifest_docs_and_no_alloc_check() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Store.Kv.Engine", "Store/Kv/Engine.cinch"),
         ("Store.Kv.Server", "Store/Kv/Server.cinch"),
@@ -135,7 +135,7 @@ fn store_kv_engine_manifest_docs_and_no_alloc_check() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 

@@ -368,7 +368,7 @@ fn cinch_cli_emits_a_closed_object_that_another_cinch_invocation_can_consume() {
     common::editable_object_fixture(&object, &provider.join("build"));
     let objects = dir.join("provider.objects.json"); configuration(&objects, &object, &manifest);
     let library = dir.join("library.source");
-    let source = format!("{}\n{}\n{}\n{}", include_str!("../prelude/data/array.cinch"), include_str!("../prelude/data/tensor.cinch"), include_str!("../prelude/data/columnar.cinch"), common::cinch_corpus::source("bootstrap_library_object", "cinch_cli_emits_a_closed_object_that_another_cinch_invocation_can_consume_2"));
+    let source = format!("{}\n{}\n{}\n{}", include_str!("../../packages/stdlib/data/array.cinch"), include_str!("../../packages/stdlib/data/tensor.cinch"), include_str!("../../packages/stdlib/data/columnar.cinch"), common::cinch_corpus::source("bootstrap_library_object", "cinch_cli_emits_a_closed_object_that_another_cinch_invocation_can_consume_2"));
     std::fs::write(&library, &source).unwrap();
     let ir = dir.join("library.ll"); let out = dir.join("library.o"); let abi = out.with_extension("cpk");
     let build = dir.join("object-interfaces");

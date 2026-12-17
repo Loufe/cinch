@@ -18,7 +18,7 @@ const NOTE: &str = "cinch: base artifact: ";
 use common::compiler_executable as exe;
 
 fn base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib")
 }
 
 /// A program that uses base instances and a class, a meta rule that builds
@@ -237,7 +237,7 @@ fn unresolved_accessors(ir: &str, base_ir: &str, cache: &Path) -> BTreeSet<Strin
 fn an_artifact_is_found_by_its_content_and_rebuilt_when_the_base_changes() {
     let cache = tempfile::tempdir().unwrap();
     let copy = tempfile::tempdir().unwrap();
-    let base = copy.path().join("prelude");
+    let base = copy.path().join("../packages/stdlib");
     copy_tree(&base_dir(), &base);
 
     let (first, notes) = artifact(cache.path(), &base);

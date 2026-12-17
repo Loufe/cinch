@@ -15,13 +15,13 @@ use cinch::driver::{Mode, Package};
 use std::process::Command;
 use std::time::Instant;
 
-const PRIM_ATOMIC: &str = include_str!("../prelude/prim/atomic.cinch");
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const NET_HTTP_TYPES: &str = include_str!("../prelude/net/http/types.cinch");
-const HPACK_STATIC: &str = include_str!("../prelude/net/http/hpack/static-table.cinch");
-const HPACK_HUFFMAN: &str = include_str!("../prelude/net/http/hpack/huffman.cinch");
-const HPACK_CODEC: &str = include_str!("../prelude/net/http/hpack/codec.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const PRIM_ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const NET_HTTP_TYPES: &str = include_str!("../../packages/stdlib/net/http/types.cinch");
+const HPACK_STATIC: &str = include_str!("../../packages/stdlib/net/http/hpack/static-table.cinch");
+const HPACK_HUFFMAN: &str = include_str!("../../packages/stdlib/net/http/hpack/huffman.cinch");
+const HPACK_CODEC: &str = include_str!("../../packages/stdlib/net/http/hpack/codec.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn project_with_hpack(tag: &str, main_src: &str) -> std::path::PathBuf {
     common::project(
@@ -72,7 +72,7 @@ fn run_leak_checked(tag: &str, src: &str, expected: i32) -> (String, std::time::
 
 #[test]
 fn net_http_hpack_manifest_abi_and_no_alloc_check() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
         ("Net.Http.Hpack.StaticTable", "Net/Http/Hpack/StaticTable.cinch"),
         ("Net.Http.Hpack.Huffman", "Net/Http/Hpack/Huffman.cinch"),
@@ -82,7 +82,7 @@ fn net_http_hpack_manifest_abi_and_no_alloc_check() {
             .modules
             .iter()
             .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing from seed/prelude/package.toml modules"));
+            .unwrap_or_else(|| panic!("{name} missing from packages/stdlib/package.toml modules"));
         assert_eq!(entry.path, path);
     }
 

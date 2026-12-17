@@ -18666,15 +18666,8 @@ impl Checker {
             }
         } else {
             match args.as_slice() {
-                [] => Ok(EffLabel { head: head.into(), arg: None, ty_arg: None }),
-                [ast::Type::Var(n, _)] => {
-                    self.check_declared_region_role(&n.text, n.span)?;
-                    Ok(EffLabel {
-                        head: head.into(),
-                        arg: Some(n.text.clone().into()),
-                        ty_arg: None,
-                    })
-                }
+                [] => Ok(EffLabel::plain(head)),
+                [ast::Type::Var(n, _)] => self.written_region_label(head, n),
                 [other] => Err(Error::at(
                     other.span(),
                     "effect label argument must be a region variable",
@@ -18749,6 +18742,20 @@ impl Checker {
     }
 
     /// Preserve an explicit declaration's namespace at existing runtime-identity sites.
+    /// The label for `head` written with the region variable `region`.
+    ///
+    /// `IO` takes no region. The retired `IO r` spelling is still read: it
+    /// means `IO`, and `r` stays a region variable of the signature, as it was
+    /// when the label carried it.
+    fn written_region_label(&self, head: impl Into<crate::intern::Interned>, region: &ast::Name) -> Result<EffLabel> {
+        self.check_declared_region_role(&region.text, region.span)?;
+        let label = EffLabel::written(head, Some(region.text.clone().into()));
+        if label.arg.is_none() {
+            self.note_kind(&region.text, ParamKind::Region);
+        }
+        Ok(label)
+    }
+
     fn check_declared_region_role(&self, name: &str, span: ast::Span) -> Result<()> {
         if self.declared_parameter_kind(name).is_some_and(|kind| kind != ParamKind::Region) {
             return Err(Error::at(span, "a Region argument cannot use an explicitly typed parameter"));
@@ -22950,20 +22957,16 @@ impl Checker {
                 let ty = self.conv_type(&ty_ast, vars)?;
                 labels.push(EffLabel::with_ty(head, ty));
             } else {
-                let arg = match args.as_slice() {
-                    [] => None,
-                    [n] => {
-                        self.check_declared_region_role(&n.text, n.span)?;
-                        Some(n.text.clone())
-                    }
+                labels.push(match args.as_slice() {
+                    [] => EffLabel::plain(head),
+                    [n] => self.written_region_label(head, n)?,
                     _ => {
                         return Err(Error::at(
                             path.span(),
                             "effect labels take at most one region argument in the bootstrap slice",
                         ));
                     }
-                };
-                labels.push(EffLabel { head: head.into(), arg: arg.map(|a| a.as_str().into()), ty_arg: None });
+                });
             }
         }
         let tail = match &e.tail {

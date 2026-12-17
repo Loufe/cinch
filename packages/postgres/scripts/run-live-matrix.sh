@@ -36,7 +36,7 @@ VERSIONS="15 16 17 18 19"
 DO_BUILD=1
 BIN_PATH="${PG_MATRIX_BIN:-/tmp/cinch_pg_live_matrix}"
 CINCH_BIN="${CINCH_BIN:-$REPO_ROOT/seed/target/debug/cinch}"
-CINCH_BASE_DIR="${CINCH_BASE:-$REPO_ROOT/seed/prelude}"
+CINCH_BASE_DIR="${CINCH_BASE:-$REPO_ROOT/packages/stdlib}"
 
 while [ $# -gt 0 ]; do
   case "$1" in

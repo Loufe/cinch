@@ -7,7 +7,7 @@
 //!
 //! Every program is a real `Main` compiled and run through the same
 //! driver the CLI uses. The toolkit modules beside it are the checked
-//! in `seed/prelude/Text/*.cinch` sources (the driver does not
+//! in `packages/stdlib/Text/*.cinch` sources (the driver does not
 //! embed them: the P30 note). Test programs import the two toolkits
 //! by name selection (`import text/json (parse-json, ...)`) because
 //! both export the P30 combinator vocabulary; P19's qualified import
@@ -21,12 +21,12 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-const LEX_SRC: &str = include_str!("../prelude/text/lex.cinch");
-const SCAN_SRC: &str = include_str!("../prelude/text/scan.cinch");
-const PARSE_SRC: &str = include_str!("../prelude/text/parse.cinch");
-const JSON_SRC: &str = include_str!("../prelude/text/json.cinch");
-const BUILDER_SRC: &str = include_str!("../prelude/text/builder.cinch");
-const ARGS_SRC: &str = include_str!("../prelude/text/args.cinch");
+const LEX_SRC: &str = include_str!("../../packages/stdlib/text/lex.cinch");
+const SCAN_SRC: &str = include_str!("../../packages/stdlib/text/scan.cinch");
+const PARSE_SRC: &str = include_str!("../../packages/stdlib/text/parse.cinch");
+const JSON_SRC: &str = include_str!("../../packages/stdlib/text/json.cinch");
+const BUILDER_SRC: &str = include_str!("../../packages/stdlib/text/builder.cinch");
+const ARGS_SRC: &str = include_str!("../../packages/stdlib/text/args.cinch");
 
 // ----------------------------------------------------------------
 // Shared harness
@@ -48,7 +48,7 @@ fn write_project(name: &str, files: &[(&str, &str)]) -> PathBuf {
     std::fs::write(dir.join("text/scan.cinch"), SCAN_SRC).expect("write Text.Scan");
     std::fs::write(dir.join("text/parse.cinch"), PARSE_SRC).expect("write Text.Parse");
     std::fs::write(dir.join("text/json.cinch"), JSON_SRC).expect("write Text.Json");
-    std::fs::write(dir.join("data/bytes/word.cinch"), include_str!("../prelude/data/bytes/word.cinch"))
+    std::fs::write(dir.join("data/bytes/word.cinch"), include_str!("../../packages/stdlib/data/bytes/word.cinch"))
         .expect("write Data.Bytes.Word");
     std::fs::write(dir.join("text/builder.cinch"), BUILDER_SRC).expect("write Text.Builder");
     std::fs::write(dir.join("text/args.cinch"), ARGS_SRC).expect("write Text.Args");

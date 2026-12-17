@@ -9,25 +9,25 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("hpke", &[
-        ("crypto/hpke.cinch", include_str!("../prelude/crypto/hpke.cinch")),
-        ("crypto/chacha20-poly1305.cinch", include_str!("../prelude/crypto/chacha20-poly1305.cinch")),
-        ("crypto/aes.cinch", include_str!("../prelude/crypto/aes.cinch")),
-        ("crypto/cipher.cinch", include_str!("../prelude/crypto/cipher.cinch")),
-        ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-        ("crypto/field25519.cinch", include_str!("../prelude/crypto/field25519.cinch")),
-        ("crypto/hmac.cinch", include_str!("../prelude/crypto/hmac.cinch")),
-        ("crypto/kdf.cinch", include_str!("../prelude/crypto/kdf.cinch")),
-        ("crypto/ml-kem.cinch", include_str!("../prelude/crypto/ml-kem.cinch")),
-        ("crypto/p256.cinch", include_str!("../prelude/crypto/p256.cinch")),
-        ("crypto/p384.cinch", include_str!("../prelude/crypto/p384.cinch")),
-        ("crypto/x25519.cinch", include_str!("../prelude/crypto/x25519.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("text/digest.cinch", include_str!("../prelude/text/digest.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/sha3.cinch", include_str!("../prelude/text/sha3.cinch")),
-        ("text/sha512.cinch", include_str!("../prelude/text/sha512.cinch")),
+        ("crypto/hpke.cinch", include_str!("../../packages/stdlib/crypto/hpke.cinch")),
+        ("crypto/chacha20-poly1305.cinch", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch")),
+        ("crypto/aes.cinch", include_str!("../../packages/stdlib/crypto/aes.cinch")),
+        ("crypto/cipher.cinch", include_str!("../../packages/stdlib/crypto/cipher.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("crypto/field25519.cinch", include_str!("../../packages/stdlib/crypto/field25519.cinch")),
+        ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+        ("crypto/kdf.cinch", include_str!("../../packages/stdlib/crypto/kdf.cinch")),
+        ("crypto/ml-kem.cinch", include_str!("../../packages/stdlib/crypto/ml-kem.cinch")),
+        ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+        ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+        ("crypto/x25519.cinch", include_str!("../../packages/stdlib/crypto/x25519.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/sha3.cinch", include_str!("../../packages/stdlib/text/sha3.cinch")),
+        ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_hpke", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -60,7 +60,7 @@ fn hpke_suites_and_modes_match_reference() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn hpke_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.Hpke", include_str!("../prelude/crypto/hpke.cinch"));
+    common::assert_documented("Crypto.Hpke", include_str!("../../packages/stdlib/crypto/hpke.cinch"));
 }
 
 /// Checked consumer helpers.

@@ -44,12 +44,12 @@ fn consumer() -> String {
 fn run(source: &str) {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Text.Html", include_str!("../prelude/text/html.cinch")),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
-        ("Text.Fnv", include_str!("../prelude/text/fnv.cinch")),
+        ("Text.Html", include_str!("../../packages/stdlib/text/html.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -110,7 +110,7 @@ fn html_inline_descriptor_accepts_checked_byte_bindings() {
 #[test]
 fn html_native_document_pipeline() {
     let directory = tempfile::tempdir().unwrap();
-    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     for (name, path) in [
         ("Text.Html", "Text/Html.cinch"),
         ("Text.Html.Tokenizer", "Text/Html/Tokenizer.cinch"),
@@ -150,7 +150,7 @@ fn html_native_document_pipeline() {
 /// Every module-owned declaration has canonical documentation without borrowed language comparisons.
 #[test]
 fn html_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/text/html.cinch");
+    let source = include_str!("../../packages/stdlib/text/html.cinch");
     let parsed =
         cinch::cinchdoc::parse_source(source, Some("Text.Html"), "Text.Html", None, false).unwrap();
     assert!(parsed.doc.is_some());
@@ -195,7 +195,7 @@ fn html_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
             project.join("text/html.cinch"),
-            include_str!("../prelude/text/html.cinch"),
+            include_str!("../../packages/stdlib/text/html.cinch"),
         )
         .unwrap();
         std::fs::write(

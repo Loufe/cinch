@@ -77,7 +77,7 @@ fn byte_contents_unknown_foreign_functions_and_recursion_are_not_stable_bodies()
 
 #[test]
 fn closed_selected_ordering_retains_its_actual_body_and_unknown_providers_stay_opaque() {
-    let original = include_str!("../prelude/data/nat.cinch");
+    let original = include_str!("../../packages/stdlib/data/nat.cinch");
     let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
     assert_eq!(original.matches(method).count(), 1);
     // Changing the global ordering also invalidates real consumers in the
@@ -105,7 +105,7 @@ fn closed_selected_ordering_retains_its_actual_body_and_unknown_providers_stay_o
 
 #[test]
 fn changed_ordering_cannot_reuse_the_embedded_string_proofs() {
-    let original = include_str!("../prelude/data/nat.cinch");
+    let original = include_str!("../../packages/stdlib/data/nat.cinch");
     let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
     for (replacement, consumer) in [
         ("(<) x y = False", "Data.Bytes"),
@@ -119,7 +119,7 @@ fn changed_ordering_cannot_reuse_the_embedded_string_proofs() {
             // In the complete family, byte-list writers encounter the changed
             // ordering first. Prove their bounds with the independent Nat
             // comparison so the checker reaches the original String bodies.
-            let bytes = include_str!("../prelude/data/bytes.cinch");
+            let bytes = include_str!("../../packages/stdlib/data/bytes.cinch");
             let guarded = bytes.replace("if i < bytes-len out then", "if i + 1 <= bytes-len out then");
             assert_ne!(guarded, bytes);
             let parsed = cinch::driver::parse_source(&guarded, "Data.Bytes", &family.base, &family.exported_fixities).unwrap();

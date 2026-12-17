@@ -23,26 +23,26 @@ use cinch::core::TargetProfile;
 use cinch::driver::{Mode, Package};
 use std::process::Command;
 
-const ENGINE_TYPES: &str = include_str!("../prelude/engine/types.cinch");
-const ENGINE_SIM_FAULTS: &str = include_str!("../prelude/engine/sim/faults.cinch");
-const ENGINE_SIM: &str = include_str!("../prelude/engine/sim.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
+const ENGINE_SIM_FAULTS: &str = include_str!("../../packages/stdlib/engine/sim/faults.cinch");
+const ENGINE_SIM: &str = include_str!("../../packages/stdlib/engine/sim.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 /// Non-base stdlib source closure needed by `Engine.Sim` & `Engine.Sim.Faults`.
 const SIM_MODULES: &[(&str, &str)] = &[
-    ("data/hash.cinch", include_str!("../prelude/data/hash.cinch")),
-    ("data/wide.cinch", include_str!("../prelude/data/wide.cinch")),
-    ("data/float.cinch", include_str!("../prelude/data/float.cinch")),
-    ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
-    ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-    ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-    ("data/chacha8.cinch", include_str!("../prelude/data/chacha8.cinch")),
-    ("data/rand.cinch", include_str!("../prelude/data/rand.cinch")),
-    ("data/mutable/deque.cinch", include_str!("../prelude/data/mutable/deque.cinch")),
-    ("data/mutable/hash-table.cinch", include_str!("../prelude/data/mutable/hash-table.cinch")),
-    ("data/mutable/heap.cinch", include_str!("../prelude/data/mutable/heap.cinch")),
-    ("data/mutable/var.cinch", include_str!("../prelude/data/mutable/var.cinch")),
-    ("data/mutable/vec.cinch", include_str!("../prelude/data/mutable/vec.cinch")),
+    ("data/hash.cinch", include_str!("../../packages/stdlib/data/hash.cinch")),
+    ("data/wide.cinch", include_str!("../../packages/stdlib/data/wide.cinch")),
+    ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
+    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+    ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+    ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+    ("data/chacha8.cinch", include_str!("../../packages/stdlib/data/chacha8.cinch")),
+    ("data/rand.cinch", include_str!("../../packages/stdlib/data/rand.cinch")),
+    ("data/mutable/deque.cinch", include_str!("../../packages/stdlib/data/mutable/deque.cinch")),
+    ("data/mutable/hash-table.cinch", include_str!("../../packages/stdlib/data/mutable/hash-table.cinch")),
+    ("data/mutable/heap.cinch", include_str!("../../packages/stdlib/data/mutable/heap.cinch")),
+    ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
+    ("data/mutable/vec.cinch", include_str!("../../packages/stdlib/data/mutable/vec.cinch")),
     ("engine/types.cinch", ENGINE_TYPES),
     ("engine/sim/faults.cinch", ENGINE_SIM_FAULTS),
     ("engine/sim.cinch", ENGINE_SIM),
@@ -81,20 +81,20 @@ fn run_leak_checked(tag: &str, src: &str, expected: i32) {
 
 #[test]
 fn engine_sim_registered_in_stdlib_package_manifest_and_documented() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
 
     let faults = pkg
         .modules
         .iter()
         .find(|m| m.name == "Engine.Sim.Faults")
-        .expect("Engine.Sim.Faults listed in seed/prelude/package.toml modules");
+        .expect("Engine.Sim.Faults listed in packages/stdlib/package.toml modules");
     assert_eq!(faults.path, "Engine/Sim/Faults.cinch");
 
     let sim = pkg
         .modules
         .iter()
         .find(|m| m.name == "Engine.Sim")
-        .expect("Engine.Sim listed in seed/prelude/package.toml modules");
+        .expect("Engine.Sim listed in packages/stdlib/package.toml modules");
     assert_eq!(sim.path, "Engine/Sim.cinch");
 
     common::assert_documented("Engine.Sim.Faults", ENGINE_SIM_FAULTS);

@@ -64,31 +64,31 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Lane A (machine time) and lane B (civil time).
-const DURATION: &str = include_str!("../prelude/data/time/duration.cinch");
-const MONOTONIC: &str = include_str!("../prelude/data/time/monotonic.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/data/time/timestamp.cinch");
-const EFFECT_TIME: &str = include_str!("../prelude/effect/time.cinch");
-const WEEKDAY: &str = include_str!("../prelude/data/time/weekday.cinch");
-const DATE: &str = include_str!("../prelude/data/time/date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/data/time/time-of-day.cinch");
-const DATE_TIME: &str = include_str!("../prelude/data/time/date-time.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const MONOTONIC: &str = include_str!("../../packages/stdlib/data/time/monotonic.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const EFFECT_TIME: &str = include_str!("../../packages/stdlib/effect/time.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
 
 // Lane C (zones).
-const OFFSET: &str = include_str!("../prelude/data/time/offset.cinch");
-const ZONE_TYPES: &str = include_str!("../prelude/data/time/zone/types.cinch");
-const ZONE_POSIX: &str = include_str!("../prelude/data/time/zone/posix.cinch");
-const ZONE: &str = include_str!("../prelude/data/time/zone.cinch");
-const ZONE_TZIF: &str = include_str!("../prelude/data/time/zone/tzif.cinch");
-const ZONED: &str = include_str!("../prelude/data/time/zoned.cinch");
-const EFFECT_TIME_ZONE: &str = include_str!("../prelude/effect/time/zone.cinch");
+const OFFSET: &str = include_str!("../../packages/stdlib/data/time/offset.cinch");
+const ZONE_TYPES: &str = include_str!("../../packages/stdlib/data/time/zone/types.cinch");
+const ZONE_POSIX: &str = include_str!("../../packages/stdlib/data/time/zone/posix.cinch");
+const ZONE: &str = include_str!("../../packages/stdlib/data/time/zone.cinch");
+const ZONE_TZIF: &str = include_str!("../../packages/stdlib/data/time/zone/tzif.cinch");
+const ZONED: &str = include_str!("../../packages/stdlib/data/time/zoned.cinch");
+const EFFECT_TIME_ZONE: &str = include_str!("../../packages/stdlib/effect/time/zone.cinch");
 
 // Lane D (spans and civil arithmetic).
-const UNIT: &str = include_str!("../prelude/data/time/unit.cinch");
-const SPAN: &str = include_str!("../prelude/data/time/span.cinch");
-const ARITHMETIC: &str = include_str!("../prelude/data/time/arithmetic.cinch");
+const UNIT: &str = include_str!("../../packages/stdlib/data/time/unit.cinch");
+const SPAN: &str = include_str!("../../packages/stdlib/data/time/span.cinch");
+const ARITHMETIC: &str = include_str!("../../packages/stdlib/data/time/arithmetic.cinch");
 
 // Lane F.
-const ZONED_ARITHMETIC: &str = include_str!("../prelude/data/time/zoned/arithmetic.cinch");
+const ZONED_ARITHMETIC: &str = include_str!("../../packages/stdlib/data/time/zoned/arithmetic.cinch");
 
 const FIX_ADD_SPAN: &str = include_str!("fixtures/time/f/add_span.cinch");
 const FIX_DAYS: &str = include_str!("fixtures/time/f/days.cinch");

@@ -10,7 +10,7 @@ Keep three components distinct when working with packages:
 
 # The manifest (`package.toml`)
 
-A package manifest is a TOML file named `package.toml` declaring package metadata, module paths, target conditions, link requirements, and dependencies. Module check order is derived automatically from `import` declarations rather than listed in the manifest. The standard library itself ships as a regular `cinch/stdlib` package (`seed/prelude/package.toml`, inspectable with `cinch pkg info cinch/stdlib`), with `prelude.cinch` marked `facade = true` and no embedded special case:
+A package manifest is a TOML file named `package.toml` declaring package metadata, module paths, target conditions, link requirements, and dependencies. Module check order is derived automatically from `import` declarations rather than listed in the manifest. The standard library itself ships as a regular `cinch/stdlib` package (`packages/stdlib/package.toml`, inspectable with `cinch pkg info cinch/stdlib`), with `prelude.cinch` marked `facade = true` and no embedded special case:
 
 ```toml
 schema = 2

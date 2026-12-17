@@ -37,12 +37,12 @@ fn swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("text/hex.cinch"),
-        include_str!("../prelude/text/hex.cinch"),
+        include_str!("../../packages/stdlib/text/hex.cinch"),
     )
     .unwrap();
     std::fs::write(
         directory.path().join("data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
     // A line-oriented corpus is a runtime file, not compiler constant folding.
@@ -51,7 +51,7 @@ fn swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries() {
     let quoted = serde_json::to_string(&corpus_path.to_string_lossy()).unwrap();
     std::fs::write(
         directory.path().join("text/scan.cinch"),
-        include_str!("../prelude/text/scan.cinch"),
+        include_str!("../../packages/stdlib/text/scan.cinch"),
     )
     .unwrap();
     let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_utf8", "swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries"), &[("quoted", &(quoted).to_string())]);
@@ -69,7 +69,7 @@ fn bounded_word_loads_retain_ephemeral_buffers_and_release_them_afterwards() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
     std::fs::write(directory.path().join("Main.cinch"), common::cinch_corpus::source("lib_word_utf8", "bounded_word_loads_retain_ephemeral_buffers_and_release_them_afterwards")).unwrap();

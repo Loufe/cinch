@@ -6,12 +6,12 @@ mod common;
 use std::process::Command;
 
 const SOURCES: &[(&str, &str)] = &[
-    ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
-    ("data/array/packed.cinch", include_str!("../prelude/data/array/packed.cinch")),
-    ("data/tensor.cinch", include_str!("../prelude/data/tensor.cinch")),
-    ("data/columnar.cinch", include_str!("../prelude/data/columnar.cinch")),
-    ("data/array/compute.cinch", include_str!("../prelude/data/array/compute.cinch")),
-    ("data/array/nd.cinch", include_str!("../prelude/data/array/nd.cinch")),
+    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+    ("data/array/packed.cinch", include_str!("../../packages/stdlib/data/array/packed.cinch")),
+    ("data/tensor.cinch", include_str!("../../packages/stdlib/data/tensor.cinch")),
+    ("data/columnar.cinch", include_str!("../../packages/stdlib/data/columnar.cinch")),
+    ("data/array/compute.cinch", include_str!("../../packages/stdlib/data/array/compute.cinch")),
+    ("data/array/nd.cinch", include_str!("../../packages/stdlib/data/array/nd.cinch")),
 ];
 
 fn run_cinch(tag: &str, extra_modules: &[(&str, &str)], main_src: &str) {

@@ -13,7 +13,7 @@ use std::process::Command;
 fn run(source: &str) -> (Option<i32>, String) {
     let dir = tempfile::tempdir().expect("project dir");
     std::fs::write(dir.path().join("Main.cinch"), source).unwrap();
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     let out = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_cinch")))
         .current_dir(dir.path())
         .args(["run", "Main.cinch"])

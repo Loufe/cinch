@@ -6,8 +6,8 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 
 ## Two compiler trees
 
-- **`compiler/` (this directory)** is the self-hosted Cinch compiler. All compiler modules live under the `cinch/` namespace and can import any module from `seed/prelude/` via automatic stdlib closure bundling.
-- **`seed/` (beside this directory)** is the Rust bootstrap seed: it builds Stage 1 from scratch, owns the `cinchruntime` archive, and holds the `seed/prelude/` standard library sources.
+- **`compiler/` (this directory)** is the self-hosted Cinch compiler. All compiler modules live under the `cinch/` namespace and can import any module from `packages/stdlib/` via automatic stdlib closure bundling.
+- **`seed/` (beside this directory)** is the Rust bootstrap seed: it builds Stage 1 from scratch, owns the `cinchruntime` archive, and holds the `packages/stdlib/` standard library sources.
 
 ## Directory layout
 
@@ -44,7 +44,7 @@ final unified context; this does not add implicit floating-point conversions.
 
 Self-hosting builds progress through four isolated stages under `build/bootstrap/stageN/`:
 
-1. **Stage 0 (pinned Rust seed):** built from the revision, patch, and hashes pinned in `pins/stage0.lock.json`, loading `seed/prelude/package.toml` from disk at runtime (`CINCH_BASE` / sysroot / repo tree). Local edits to `seed/` do not silently alter Stage 0.
+1. **Stage 0 (pinned Rust seed):** built from the revision, patch, and hashes pinned in `pins/stage0.lock.json`, loading `packages/stdlib/package.toml` from disk at runtime (`CINCH_BASE` / sysroot / repo tree). Local edits to `seed/` do not silently alter Stage 0.
 2. **Stage 1 (Cinch built by Stage 0):** compiles the frozen `cinch/**/*.cinch` snapshot into per-module LLVM IR (`emit-ir --per-module`) and parallel `.o` files, links against the pinned `--release` `cinchruntime`, and keys its cache on `base_prelude_sha256` as well as compiler sources.
 3. **Stage 2 (Cinch built by Stage 1):** compiles each `cinch/**/*.cinch` module in parallel via `--emit-object` (`cinch_bootstrap::module_build`) with decoupled frontend/backend caching, linking with the prebuilt base library object from `pins/library-provider.lock.json` (which provides base library units only, never `cinch/*`).
 4. **Stage 3 (fixed-point verification):** compiles the frozen snapshot again with Stage 2, asserts byte-identical per-module LLVM IR (`modules.json`), compiled interfaces (`compiler.ll.cpk`), and linked executables between Stage 2 and Stage 3 (failing fast before Clang link on any module divergence), followed by a changed-source diagnostic probe.

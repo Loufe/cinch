@@ -10,10 +10,10 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("chacha", &[
-        ("crypto/chacha20-poly1305.cinch", include_str!("../prelude/crypto/chacha20-poly1305.cinch")),
-        ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("crypto/chacha20-poly1305.cinch", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_chacha", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -71,9 +71,9 @@ fn chacha_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Crypto.ChaCha20Poly1305", include_str!("../prelude/crypto/chacha20-poly1305.cinch")),
-            ("Crypto.ConstantTime", include_str!("../prelude/crypto/constant-time.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Crypto.ChaCha20Poly1305", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch")),
+            ("Crypto.ConstantTime", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
@@ -105,7 +105,7 @@ fn chacha_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn chacha_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.ChaCha20Poly1305", include_str!("../prelude/crypto/chacha20-poly1305.cinch"));
+    common::assert_documented("Crypto.ChaCha20Poly1305", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch"));
 }
 
 /// Checked consumer helpers.

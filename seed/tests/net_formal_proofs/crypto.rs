@@ -9,8 +9,8 @@ use cinch::prim_verify::{
     VerifierEngine,
 };
 
-const TLS: &str = include_str!("../../prelude/net/tls/fast.cinch");
-const CHACHA: &str = include_str!("../../prelude/crypto/chacha20-poly1305.cinch");
+const TLS: &str = include_str!("../../../packages/stdlib/net/tls/fast.cinch");
+const CHACHA: &str = include_str!("../../../packages/stdlib/crypto/chacha20-poly1305.cinch");
 fn header_src() -> &'static str { crate::common::cinch_corpus::source("net_formal_proofs_crypto", "header") }
 fn main_src() -> &'static str { crate::common::cinch_corpus::source("net_formal_proofs_crypto", "main") }
 

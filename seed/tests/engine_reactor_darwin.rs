@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const ENGINE_REACTOR_DARWIN: &str = include_str!("../prelude/engine/reactor/darwin.cinch");
-const STDLIB_PKG: &str = include_str!("../prelude/package.toml");
+const ENGINE_REACTOR_DARWIN: &str = include_str!("../../packages/stdlib/engine/reactor/darwin.cinch");
+const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
 fn fresh_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -68,12 +68,12 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) {
 
 #[test]
 fn engine_reactor_darwin_registered_documented_and_checks() {
-    let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
+    let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     let entry = pkg
         .modules
         .iter()
         .find(|m| m.name == "Engine.Reactor.Darwin")
-        .expect("Engine.Reactor.Darwin listed in seed/prelude/package.toml modules");
+        .expect("Engine.Reactor.Darwin listed in packages/stdlib/package.toml modules");
     assert_eq!(entry.path, "Engine/Reactor/Darwin.cinch");
 
     common::assert_documented("Engine.Reactor.Darwin", ENGINE_REACTOR_DARWIN);

@@ -234,7 +234,7 @@ pub fn source_closure(
     entry: &str,
     overrides: &BTreeMap<String, PathBuf>,
 ) -> (BTreeMap<String, PathBuf>, Vec<String>) {
-    let prelude = repo.join("seed/prelude");
+    let prelude = repo.join("packages/stdlib");
     let pkg_text =
         fs::read_to_string(prelude.join("package.toml")).expect("read package.toml");
     let pkg: Value =

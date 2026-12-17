@@ -34,12 +34,12 @@ fn flag(value: &Value) -> &'static str {
 fn run(checks: Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Data.Word", include_str!("../prelude/data/word.cinch")),
+        ("Data.Word", include_str!("../../packages/stdlib/data/word.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(dir.path().join(format!("{name}.cinch")), source).unwrap();
     }
@@ -264,7 +264,7 @@ fn word_machine_proof_ordering_preserves_signedness() {
 /// Public operations and private arithmetic kernels use canonical, language-owned documentation.
 #[test]
 fn word_operation_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/data/word.cinch");
+    let source = include_str!("../../packages/stdlib/data/word.cinch");
     let parsed =
         cinch::cinchdoc::parse_source(source, Some("Data.Word"), "Data.Word", None, false).unwrap();
     assert!(parsed.diagnostics.is_empty());
@@ -285,7 +285,7 @@ fn word_operation_declarations_have_canonical_documentation() {
 /// The private checked wrapper rejects a zero divisor before its trusted LLVM fragment is reachable.
 #[test]
 fn word_private_division_wrapper_requires_nonzero_evidence() {
-    let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_ops", "word_private_division_wrapper_requires_nonzero_evidence"), &[("_p0", &(include_str!("../prelude/data/word.cinch")).to_string())]);
+    let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_ops", "word_private_division_wrapper_requires_nonzero_evidence"), &[("_p0", &(include_str!("../../packages/stdlib/data/word.cinch")).to_string())]);
     let result = std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || common::source_frontend::check_sources(&source, "zero-word-divisor.cinch"))
@@ -334,7 +334,7 @@ fn word_kernels_compile_for_32_bit_arm_and_big_endian_targets() {
         assert_eq!(profile.arch, arch);
         assert_eq!(profile.endian, endian);
         assert_eq!(profile.word_size, width);
-        let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_ops", "word_kernels_compile_for_32_bit_arm_and_big_endian_targets"), &[("_p0", &(include_str!("../prelude/data/word.cinch")).to_string()), ("_n_width", &(width).to_string()), ("_n_maximum", &(maximum).to_string())]);
+        let source=common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_ops", "word_kernels_compile_for_32_bit_arm_and_big_endian_targets"), &[("_p0", &(include_str!("../../packages/stdlib/data/word.cinch")).to_string()), ("_n_width", &(width).to_string()), ("_n_maximum", &(maximum).to_string())]);
         let ir = std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(move || common::source_frontend::emit_ir_profile(&source, &profile))

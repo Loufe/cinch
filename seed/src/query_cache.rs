@@ -218,6 +218,7 @@ pub fn compute_epoch_key(
         let _ = writeln!(w, "max_simplifier_iterations:{:?}", opts.max_simplifier_iterations);
         let _ = writeln!(w, "no_direct_dict_calls:{}", opts.no_direct_dict_calls);
         let _ = writeln!(w, "known_ctor_computed:{}", opts.known_ctor_computed);
+        let _ = writeln!(w, "no_late_known_ctor:{}", opts.no_late_known_ctor);
         let _ = writeln!(w, "no_projection:{}", opts.no_projection);
         let _ = writeln!(w, "no_saturate_partial:{}", opts.no_saturate_partial);
         let _ = writeln!(w, "no_inline:{}", opts.no_inline);

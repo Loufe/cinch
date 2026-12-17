@@ -11,16 +11,16 @@ use serde_json::Value;
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("zip", &[
-        ("text/zip.cinch", include_str!("../prelude/text/zip.cinch")),
-        ("text/zlib.cinch", include_str!("../prelude/text/zlib.cinch")),
-        ("text/flate.cinch", include_str!("../prelude/text/flate.cinch")),
-        ("text/checksum.cinch", include_str!("../prelude/text/checksum.cinch")),
-        ("text/adler32.cinch", include_str!("../prelude/text/adler32.cinch")),
-        ("text/crc64.cinch", include_str!("../prelude/text/crc64.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("text/zip.cinch", include_str!("../../packages/stdlib/text/zip.cinch")),
+        ("text/zlib.cinch", include_str!("../../packages/stdlib/text/zlib.cinch")),
+        ("text/flate.cinch", include_str!("../../packages/stdlib/text/flate.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_zip", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(checks.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
@@ -60,15 +60,15 @@ fn zip_deflate_compresses_prose_and_interoperates_with_oracle() {
     let prose = "{\"event\":\"commit\",\"module\":\"Text.Zip\",\"codec\":\"deflate\",\"status\":\"ok\"}\n".repeat(120);
     let mut main_src = String::from(common::cinch_corpus::source("lib_zip", "zip_deflate_compresses_prose_and_interoperates_with_oracle"));
     let dir = common::project("zip_flate", &[
-        ("text/zip.cinch", include_str!("../prelude/text/zip.cinch")),
-        ("text/zlib.cinch", include_str!("../prelude/text/zlib.cinch")),
-        ("text/flate.cinch", include_str!("../prelude/text/flate.cinch")),
-        ("text/checksum.cinch", include_str!("../prelude/text/checksum.cinch")),
-        ("text/adler32.cinch", include_str!("../prelude/text/adler32.cinch")),
-        ("text/crc64.cinch", include_str!("../prelude/text/crc64.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
+        ("text/zip.cinch", include_str!("../../packages/stdlib/text/zip.cinch")),
+        ("text/zlib.cinch", include_str!("../../packages/stdlib/text/zlib.cinch")),
+        ("text/flate.cinch", include_str!("../../packages/stdlib/text/flate.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
     ]);
     let prose_path = dir.join("prose.json");
     let archive_path = dir.join("out.zip");
@@ -108,7 +108,7 @@ fn zip_deflate_compresses_prose_and_interoperates_with_oracle() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn zip_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Zip", include_str!("../prelude/text/zip.cinch"));
+    common::assert_documented("Text.Zip", include_str!("../../packages/stdlib/text/zip.cinch"));
 }
 
 /// Checked consumer helpers.

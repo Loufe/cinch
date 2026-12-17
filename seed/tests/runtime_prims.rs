@@ -1,15 +1,4 @@
-//! Runtime platform and crypto externs (P34 + the content-integrity
-//! family): the mutating filesystem operations, OS entropy and signal
-//! delivery wired through `cinch.runtime.*` intrinsics, and the SHA-512
-//! / SHA-1 / MD5 / HMAC-SHA-256 digests.
-//!
-//! Every program is a real project: a small `Prims` module carries the
-//! `foreign import ccall "cinch.runtime.…"` declarations the prelude
-//! will wrap, and a `Main` module drives each extern and reports a
-//! bitmask (check k contributes bit 2^(k-1), `main` sums them), so a
-//! nonzero exit code names the failed check. The digest checks compare
-//! against the published vectors (FIPS 180-4, FIPS 180-1, RFC 1321 and
-//! RFC 4231).
+//! Platform externs and published digest vectors through the standard library.
 
 mod common;
 
@@ -74,10 +63,13 @@ fn lit(p: &Path) -> String {
 
 #[test]
 fn crypto_digests_match_published_vectors() {
-    expect_ok(
-        "crypto",
-        common::cinch_corpus::source("runtime_prims", "crypto_digests_match_published_vectors"),
-    );
+    let source = common::cinch_corpus::source("runtime_prims", "crypto_digests_match_published_vectors");
+    // Recycle intermediate blocks in the million-byte vectors. Keeping every
+    // freed block in quarantine measures cumulative allocation, not peak use.
+    let (code, output) = common::source_frontend::run_project_source_io(
+        source, &[], &[("CINCH_RC_DEBUG", "0")],
+    ).unwrap();
+    assert_eq!(code, 0, "{output}");
 }
 
 #[test]

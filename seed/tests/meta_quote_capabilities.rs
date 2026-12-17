@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 /// The real base package, set before the in-process driver loads its base.
 static BASE: LazyLock<PathBuf> = LazyLock::new(|| {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     unsafe {
         std::env::set_var("CINCH_BASE", &p);
         std::env::set_var("CINCH_STDLIB", &p);

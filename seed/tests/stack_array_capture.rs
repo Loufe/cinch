@@ -71,11 +71,11 @@ fn retained_managed_array_values_outlive_default_and_forwarding_call_frames() {
     for (name, source) in [
         (
             "data/array.cinch",
-            include_str!("../prelude/data/array.cinch"),
+            include_str!("../../packages/stdlib/data/array.cinch"),
         ),
         (
             "data/tensor.cinch",
-            include_str!("../prelude/data/tensor.cinch"),
+            include_str!("../../packages/stdlib/data/tensor.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(name), source).unwrap();

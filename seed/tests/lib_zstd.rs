@@ -8,9 +8,9 @@ fn zstd_rfc8878_roundtrip_huffman_fse_and_vectors() {
     let dir = common::project(
         "zstd_rfc8878",
         &[
-            ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-            ("text/xx-hash.cinch", include_str!("../prelude/text/xx-hash.cinch")),
-            ("text/zstd.cinch", include_str!("../prelude/text/zstd.cinch")),
+            ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("text/xx-hash.cinch", include_str!("../../packages/stdlib/text/xx-hash.cinch")),
+            ("text/zstd.cinch", include_str!("../../packages/stdlib/text/zstd.cinch")),
             ("Main.cinch", include_str!("fixtures/zstd-consumer.cinch")),
         ],
     );

@@ -1,0 +1,184 @@
+-- | X25519 Diffie-Hellman key agreement (RFC 7748) in constant time.
+-- A private key is 32 secret bytes, clamped as the function requires; the
+-- public key is the private key applied to the base point u = 9. Scalar
+-- multiplication is the Montgomery ladder over the u-coordinate with masked
+-- conditional swaps and a fixed iteration count, so its timing and memory
+-- accesses do not depend on the secret. A shared secret of all zero bytes,
+-- produced by low-order peer keys, is rejected. Private keys should come from
+-- a cryptographic random source such as Effect.Random.
+
+import algebra/bits
+import crypto/ed25519 (Curve25519Base, curve25519-base-montgomery)
+import crypto/field25519
+import data/bytes
+import data/bytes/word
+import data/machine
+import data/nat
+import data/result
+import data/string
+import data/wide
+
+export X25519Error, InvalidX25519KeySize, InvalidX25519PeerSize, LowOrderPeer, x25519-error-message
+export X25519PrivateKey, x25519-private-key, x25519-private-key-with, x25519-private-bytes, x25519-public-key, x25519-shared, x25519, x25519-base, x25519-key-size
+
+-- | Key, scalar and coordinate size in bytes, always 32.
+x25519-key-size: Nat
+x25519-key-size = 32
+
+-- | A rejected key or a degenerate shared secret.
+data X25519Error
+  -- | A private key must be 32 bytes; the actual length follows.
+  | InvalidX25519KeySize: Nat -> X25519Error
+  -- | A peer public key must be 32 bytes; the actual length follows.
+  | InvalidX25519PeerSize: Nat -> X25519Error
+  -- | The peer key has low order, so the shared secret would be all zero bytes.
+  | LowOrderPeer: X25519Error
+
+-- | Render an X25519 error.
+x25519-error-message: X25519Error -> String
+x25519-error-message error = case error of
+  InvalidX25519KeySize n -> string-concat "X25519 private key must be 32 bytes; received " (nat-to-string n)
+  InvalidX25519PeerSize n -> string-concat "X25519 public key must be 32 bytes; received " (nat-to-string n)
+  LowOrderPeer -> "X25519 peer public key has low order"
+
+-- | A private key: its 32 secret bytes (copied) and the derived public key.
+data X25519PrivateKey
+  -- | Private fields: secret bytes and public key bytes.
+  | PrivateKey: Bytes -> Bytes -> X25519PrivateKey
+
+-- | Accept 32 secret bytes as a private key and derive its public key.
+x25519-private-key: Bytes -> Result X25519Error X25519PrivateKey
+x25519-private-key secret =
+  if bytes-len secret == 32 then
+    Ok (PrivateKey (clone secret) (ladder secret (base-point ())))
+  else Err (InvalidX25519KeySize (bytes-len secret))
+
+-- | The same, deriving the public key through a table of multiples of the base
+-- point, which is several times cheaper. For a caller that makes many keys,
+-- such as a server answering one key exchange per connection.
+x25519-private-key-with: Curve25519Base -> Bytes -> Result X25519Error X25519PrivateKey
+x25519-private-key-with base secret =
+  if bytes-len secret == 32 then
+    let copy = clone secret in Ok (PrivateKey copy (curve25519-base-montgomery base (clamp copy)))
+  else Err (InvalidX25519KeySize (bytes-len secret))
+
+-- | The private key's secret bytes, in fresh storage.
+x25519-private-bytes: X25519PrivateKey -> Bytes
+x25519-private-bytes key = case key of PrivateKey secret public -> clone secret
+
+-- | The 32-byte public key, in fresh storage.
+x25519-public-key: X25519PrivateKey -> Bytes
+x25519-public-key key = case key of PrivateKey secret public -> clone public
+
+-- | The shared secret with a peer's 32-byte public key; low-order peers are rejected.
+x25519-shared: X25519PrivateKey -> Bytes -> Result X25519Error Bytes
+x25519-shared key peer = case key of PrivateKey secret public -> x25519 secret peer
+
+-- | The raw function X25519(scalar, u) with clamping, rejecting an all-zero result.
+x25519: Bytes -> Bytes -> Result X25519Error Bytes
+x25519 scalar point =
+  if bytes-len scalar /= 32 then Err (InvalidX25519KeySize (bytes-len scalar))
+  else if bytes-len point /= 32 then Err (InvalidX25519PeerSize (bytes-len point))
+  else
+    let out = ladder scalar (fe-from-bytes point 0) in
+    if all-zero out then Err LowOrderPeer else Ok out
+
+-- | X25519(scalar, 9): the public key for a private scalar.
+x25519-base: Bytes -> Result X25519Error Bytes
+x25519-base scalar = if bytes-len scalar == 32 then Ok (ladder scalar (base-point ())) else Err (InvalidX25519KeySize (bytes-len scalar))
+
+-- | The base point's u-coordinate, 9.
+base-point: Unit -> Fe
+base-point _ = fe-from-u64 9
+
+-- | Copy bytes into fresh storage.
+clone: Bytes -> Bytes
+clone input = do
+  let out = bytes-new (bytes-len input)
+  bytes-copy-range out input 0 0 (bytes-len input)
+  out
+
+-- | Clear the three low bits and the top bit and set bit 254 of a copy of the scalar.
+clamp: Bytes -> Bytes
+clamp scalar = do
+  let out = clone scalar
+  if 0 < bytes-len out then bytes-set out 0 (u8-to-nat (byte-at out 0 & 248))
+    else ()
+  if 31 < bytes-len out then bytes-set out 31 (u8-to-nat ((byte-at out 31 & 127) | 64))
+    else ()
+  out
+
+-- | A byte as a machine value, or zero past the end.
+byte-at: Bytes -> Nat -> U8
+byte-at input i = if i < bytes-len input then wrapping-i64-to-u8 (nat-to-i64 (bytes-get input i)) else 0
+
+-- | Whether every byte is zero, examined in full without early exit.
+all-zero: Bytes -> Bool
+all-zero input = or-words input 0 0 == (0: U64)
+
+-- | Bitwise OR of every eight-byte word of a 32-byte buffer.
+#[diverges]
+or-words: Bytes -> Nat -> U64 -> U64
+or-words input i acc = if i + 8 <= bytes-len input then or-words input (i + 8) (acc | bytes-read-le64 input (nat-to-i64 i)) else acc
+
+-- | The ladder state: x2, z2, x3, z3 and the pending swap bit.
+-- A value record, like the field elements in it: a ladder step allocates nothing.
+#[repr(C, value)]
+data Ladder = {
+  ladder-x2: Fe,
+  ladder-z2: Fe,
+  ladder-x3: Fe,
+  ladder-z3: Fe,
+  ladder-swap: U64,
+
+}
+
+-- | Clamp while loading: clear bits 0..2, set bit 254 and skip bit 255.
+-- Multiply the point with u-coordinate u and encode the affine result.
+ladder: (32 <= bytes-len scalar) => (scalar: Bytes) -> Fe -> Bytes
+ladder scalar u =
+  let
+    lo = bytes-load-u128 scalar 0 & (max-bound-u128 ^ 7)
+    hi = bytes-load-u128 scalar 16 | ((1: U128) << 126)
+    initial = Ladder (fe-one ()) (fe-zero ()) u (fe-one ()) 0
+  in case steps lo hi u 255 initial of
+    -- The final bit of a clamped scalar is zero, so no swap remains.
+    Ladder x2 z2 _ _ _ -> fe-to-bytes (x2 * fe-invert z2)
+
+-- | Walk the scalar from bit 254 to bit 0 with deferred conditional swaps.
+-- Shift it in registers instead of reading a byte buffer with a Nat per bit.
+steps: U128 -> U128 -> Fe -> U64 -> Ladder -> Ladder
+steps lo hi x1 left state =
+  if left == 0 then state
+  else case state of
+    Ladder x2 z2 x3 z3 swap ->
+      let
+        k = wrapping-u128-to-u64 (hi >> 126) & 1
+        next = swapped-step x1 x2 z2 x3 z3 (swap ^ k) k
+      in steps (lo << 1) ((hi << 1) | (lo >> 127)) x1 (wrapping-sub-u64 left 1) next
+
+-- | Apply the pending conditional swap, then one ladder step.
+swapped-step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> U64 -> Ladder
+swapped-step x1 x2 z2 x3 z3 pending k =
+  step x1 (fe-select pending x2 x3) (fe-select pending z2 z3) (fe-select pending x3 x2) (fe-select pending z3 z2) k
+
+-- | The differential addition and doubling of RFC 7748, section 5.
+#[inline(always)]
+step: Fe -> Fe -> Fe -> Fe -> Fe -> U64 -> Ladder
+step x1 x2 z2 x3 z3 k =
+  let
+    a = fe-sum x2 z2
+    aa = loose-square a
+    b = fe-difference x2 z2
+    bb = loose-square b
+    e = fe-difference aa bb
+    da = loose-mul (fe-difference x3 z3) a
+    cb = loose-mul (fe-sum x3 z3) b
+    nx3 = loose-square (fe-sum da cb)
+    -- Keep both products in the step; loose-mul scales its second operand
+    -- by 19, so putting the fixed peer coordinate there permits hoisting.
+    nz3 = loose-mul (fe-loose (loose-square (fe-difference da cb))) (fe-loose x1)
+    nx2 = loose-mul (fe-loose aa) (fe-loose bb)
+    nz2 = loose-mul e (fe-sum aa (loose-scale e 121665))
+  in
+  Ladder nx2 nz2 nx3 nz3 k

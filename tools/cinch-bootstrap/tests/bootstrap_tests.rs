@@ -600,7 +600,7 @@ fn test_compiler_sources_keep_main_verbatim_without_synthetic_imports() {
     assert!(!entry.contains(" as CompilerSource"));
 
     let pkg = toml::parse(
-        &fs::read_to_string(ctx.root.join("seed/prelude/package.toml")).unwrap(),
+        &fs::read_to_string(ctx.root.join("packages/stdlib/package.toml")).unwrap(),
     )
     .unwrap();
     let base_names: Vec<String> = pkg
@@ -1059,14 +1059,14 @@ fn test_nix_and_workflow_cover_all_compiler_prelude_sources_and_prebuilt_distinc
     let nix_text = fs::read_to_string(root.join("tooling/nix/default.nix")).unwrap();
     let workflow_text = fs::read_to_string(root.join(".github/workflows/ladder-cache.yml")).unwrap();
     assert!(workflow_text.contains("compiler/cinch/**"));
-    let nix_covers_all_prelude = nix_text.contains("(src + \"/seed/prelude\")");
-    let workflow_covers_all_prelude = workflow_text.contains("\"seed/prelude/**\"");
+    let nix_covers_all_prelude = nix_text.contains("(src + \"/packages/stdlib\")");
+    let workflow_covers_all_prelude = workflow_text.contains("\"packages/stdlib/**\"");
     let ctx = BootstrapContext::from_env();
     for name in ctx.collect_compiler_sources(None).unwrap().keys() {
         if name.starts_with("cinch/") || name == "Main.cinch" || !name.ends_with(".cinch") {
             continue;
         }
-        let rel = format!("seed/prelude/{name}");
+        let rel = format!("packages/stdlib/{name}");
         assert!(root.join(&rel).is_file(), "missing prelude file {rel}");
         assert!(
             nix_covers_all_prelude || nix_text.contains(&format!("/{rel}\"")),
@@ -1303,9 +1303,9 @@ fn test_library_provider_concurrent_build_and_corrupt_rebuild() {
     )
     .unwrap();
     let snapshot = dir.join("pinned-source");
-    fs::create_dir_all(snapshot.join("seed/prelude")).unwrap();
+    fs::create_dir_all(snapshot.join("packages/stdlib")).unwrap();
     fs::write(
-        snapshot.join("seed/prelude/package.toml"),
+        snapshot.join("packages/stdlib/package.toml"),
         "modules = [{ name = \"Data.Core\" }]\n",
     )
     .unwrap();

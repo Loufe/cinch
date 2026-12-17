@@ -355,7 +355,7 @@ pub fn source_snapshot(ctx: &BootstrapContext, lock: &Json) -> Result<PathBuf, S
     Ok(snapshot)
 }
 
-fn is_generated_tuple_symbol(symbol: &str) -> bool {
+fn is_generated_tuple_symbol(symbol: &str, unit: &Json) -> bool {
     let Some(rest) = symbol.strip_prefix("Tuple.") else {
         return false;
     };
@@ -366,10 +366,41 @@ fn is_generated_tuple_symbol(symbol: &str) -> bool {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    match suffix {
-        None => true,
-        Some(s) => !s.is_empty() && s.bytes().all(|b| matches!(b, b'R' | b'O' | b'T')),
+    let Some(mut suffix) = suffix else { return true };
+    let Some(params) = unit.get("params").and_then(Json::as_array) else { return false };
+    if params.is_empty() || digits.parse::<usize>() != Ok(params.len()) {
+        return false;
     }
+    // A value class is a whole V<size>a<align> token, not one character.
+    // Use the ABI's parameter boundaries and require an exact name match.
+    for param in params {
+        let Some(class) = param.as_str() else { return false };
+        if !matches!(class, "R" | "O" | "T" | "W") {
+            let Some((size, align)) = class.strip_prefix('V').and_then(|s| s.split_once('a')) else {
+                return false;
+            };
+            if !size.bytes().all(|b| b.is_ascii_digit()) || size.parse::<u32>().is_err()
+                || !align.bytes().all(|b| b.is_ascii_digit())
+                || !align.parse::<u16>().is_ok_and(u16::is_power_of_two)
+            {
+                return false;
+            }
+        }
+        let Some(rest) = suffix.strip_prefix(class) else { return false };
+        suffix = rest;
+    }
+    suffix.is_empty()
+}
+
+#[test]
+fn tuple_specializations_must_match_their_abi() {
+    let unit = json::parse_unique(r#"{"params":["W","V32a8"]}"#).unwrap();
+    assert!(is_generated_tuple_symbol("Tuple.2@WV32a8", &unit));
+    for name in ["Tuple.3@WV32a8", "Tuple.2@WV32a4", "Tuple.2@WV32a8O", "Tuple.2@W"] {
+        assert!(!is_generated_tuple_symbol(name, &unit));
+    }
+    let invalid = json::parse_unique(r#"{"params":["V32a0","W"]}"#).unwrap();
+    assert!(!is_generated_tuple_symbol("Tuple.2@V32a0W", &invalid));
 }
 
 /// Reserved multiversion probes synthesized by seed/src/multiversion.rs.
@@ -467,7 +498,7 @@ pub fn admitted_interface_identities(
             let generated = symbol.starts_with("<builtin>.")
                 || symbol.starts_with("cinch.prim.")
                 || symbol.starts_with("cinch.runtime.")
-                || is_generated_tuple_symbol(symbol)
+                || is_generated_tuple_symbol(symbol, unit)
                 || is_generated_cpu_probe(unit, metadata);
             if !generated
                 && !closure
@@ -707,9 +738,9 @@ fn admit_artifact(
     if !producer_ok {
         return refuse("producer identity is incomplete or inconsistent");
     }
-    let seed_prelude = crate::bootstrap::seed_source_root(&ctx.root).join("prelude");
+    let base_library = crate::bootstrap::base_library_root(&ctx.root);
     if selected.is_none() {
-        let live_pkg_hash = sha256::file_hash(&seed_prelude.join("package.toml"))
+        let live_pkg_hash = sha256::file_hash(&base_library.join("package.toml"))
             .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
         if artifacts["base/package.toml"].as_str() != Some(&live_pkg_hash) {
             return refuse("base package differs from current sources");
@@ -773,7 +804,7 @@ fn admit_artifact(
             return refuse(&format!("unretained base source: {name}"));
         }
         if selected.is_none() {
-            let live_mod_hash = sha256::file_hash(&seed_prelude.join(m_path))
+            let live_mod_hash = sha256::file_hash(&base_library.join(m_path))
                 .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
             if artifacts[&relative].as_str() != Some(&live_mod_hash) {
                 return refuse(&format!("base module differs from current sources: {name}"));
@@ -917,7 +948,7 @@ pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     } else {
         source_snapshot(ctx, &lock)?
     };
-    let prelude_pkg = crate::bootstrap::seed_source_root(&snapshot).join("prelude/package.toml");
+    let prelude_pkg = crate::bootstrap::base_library_root(&snapshot).join("package.toml");
     let entry_bytes = provider_entry_for_roots(&ctx.root, &prelude_pkg, &roots)?;
     let inputs = json::obj([
         ("protocol", Json::Int(3)),
@@ -1043,7 +1074,7 @@ fn build_provider(
     let mut emit_env = BTreeMap::new();
     emit_env.insert(
         "CINCH_BASE".to_string(),
-        seed_root.join("prelude").to_string_lossy().into_owned(),
+        crate::bootstrap::base_library_root(snapshot).to_string_lossy().into_owned(),
     );
     let code = ctx.run_cmd(&emit_cmd, &library, &log, true, Some(&emit_env))?;
     if code != 0 {
@@ -1053,7 +1084,7 @@ fn build_provider(
         ));
     }
 
-    let package = crate::bootstrap::read_toml(&seed_root.join("prelude/package.toml"));
+    let package = crate::bootstrap::read_toml(&crate::bootstrap::base_library_root(snapshot).join("package.toml"));
     let metadata = packed_provider_metadata(&directory.join("library.cpk"), &package)
         .map_err(|e| format!("invalid packed library producer output: {e}"))?;
     let expected_abi = lock.get_i64("runtime_abi");

@@ -65,7 +65,7 @@ fn parse_leaked(out: &Output) -> u64 {
 
 fn run_v2_suite(tag: &str, main_src: &str, rc_debug: bool) {
     std::env::set_var("CINCH_MODEL_FAIL_ON_CAPPED", "1");
-    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     std::env::set_var("CINCH_BASE", &prelude);
 
     let dir = fresh_dir(tag);
@@ -128,19 +128,19 @@ fn assert_headerless_documented(name: &str, source: &str) {
 
 #[test]
 fn sql_v2_modules_have_canonical_documentation() {
-    assert_headerless_documented("data/sql", include_str!("../prelude/data/sql.cinch"));
+    assert_headerless_documented("data/sql", include_str!("../../packages/stdlib/data/sql.cinch"));
     assert_headerless_documented(
         "data/sql/kernel",
-        include_str!("../prelude/data/sql/kernel.cinch"),
+        include_str!("../../packages/stdlib/data/sql/kernel.cinch"),
     );
     assert_headerless_documented(
         "data/sql/dialect",
-        include_str!("../prelude/data/sql/dialect.cinch"),
+        include_str!("../../packages/stdlib/data/sql/dialect.cinch"),
     );
-    assert_headerless_documented("effect/sql", include_str!("../prelude/effect/sql.cinch"));
+    assert_headerless_documented("effect/sql", include_str!("../../packages/stdlib/effect/sql.cinch"));
     assert_headerless_documented(
         "effect/sql/backend",
-        include_str!("../prelude/effect/sql/backend.cinch"),
+        include_str!("../../packages/stdlib/effect/sql/backend.cinch"),
     );
 }
 
@@ -153,10 +153,10 @@ fn sql_v2_kernel_dialect_and_backend_e2e_leak_free() {
 #[test]
 fn sql_v2_negative_mutation_rejects_broken_aborted_tx_and_dirty_checkin_guards() {
     std::env::set_var("CINCH_MODEL_FAIL_ON_CAPPED", "1");
-    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     std::env::set_var("CINCH_BASE", &prelude);
 
-    let orig = include_str!("../prelude/data/sql/kernel.cinch");
+    let orig = include_str!("../../packages/stdlib/data/sql/kernel.cinch");
 
     // Non-vacuity baseline: unmutated kernel.cinch must check cleanly under CINCH_MODEL_FAIL_ON_CAPPED=1.
     let dir0 = fresh_dir("unmutated_kernel");

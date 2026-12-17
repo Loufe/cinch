@@ -12,7 +12,7 @@ code is compared:
   (`cinch core emit`), with join labels renumbered and the tick count
   dropped, since both vary with unrelated compiler state.
 
-The corpus is the deriving modules of `seed/prelude`, `packages/*` and
+The corpus is the deriving modules of `packages/stdlib`, `packages/*` and
 `examples/`, every Cinch program embedded in a `seed/tests/*.rs` string
 literal, the `cinch` fences of `learn/` and `reference/`, and the
 fixtures in `tooling/derive-corpus/`. The base library itself is compared
@@ -26,7 +26,7 @@ build `seed/` at the commit before the migration and copy its
     tooling/derive_corpus.py \\
       --baseline-compiler /tmp/derive-baseline/cinch \\
       --baseline-base /tmp/derive-baseline/prelude \\
-      --compiler seed/target/debug/cinch --base seed/prelude
+      --compiler seed/target/debug/cinch --base packages/stdlib
 
 A program neither side checks is listed as skipped (a multi-module test
 fixture, a `format!` template); one only one side checks is a difference.
@@ -205,8 +205,8 @@ def compare(item, base, cand, candidate, work):
 
 def corpus():
     items = []
-    for path in deriving_files(ROOT / "seed/prelude"):
-        rel = path.relative_to(ROOT / "seed/prelude")
+    for path in deriving_files(ROOT / "packages/stdlib"):
+        rel = path.relative_to(ROOT / "packages/stdlib")
         items.append({"name": f"base-{str(rel).replace('/', '-')}",
                       "locate": lambda side, rel=rel: (str((side.base / rel).parent), (side.base / rel).name)})
     for top in ("packages", "examples"):

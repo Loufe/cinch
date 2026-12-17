@@ -276,7 +276,7 @@ fn run_stdlib_closure(args: &[String]) -> ExitCode {
             "data/array",
             "data/bytes/word",
         ] {
-            let p = root.join(format!("seed/prelude/{m}.cinch"));
+            let p = root.join(format!("packages/stdlib/{m}.cinch"));
             files.insert(
                 format!("{m}.cinch"),
                 fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?,

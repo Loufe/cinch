@@ -9,19 +9,19 @@ fn run(body: &str) {
     for (name, source) in [
         (
             "Text.Fnv.State",
-            include_str!("../prelude/text/fnv/state.cinch"),
+            include_str!("../../packages/stdlib/text/fnv/state.cinch"),
         ),
-        ("Text.Fnv", include_str!("../prelude/text/fnv.cinch")),
-        ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
-        ("Effect.Fnv", include_str!("../prelude/effect/fnv.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Effect.Fnv", include_str!("../../packages/stdlib/effect/fnv.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/effect/stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -175,9 +175,9 @@ fn fnv_state_and_stream_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Fnv.State",
-            include_str!("../prelude/text/fnv/state.cinch"),
+            include_str!("../../packages/stdlib/text/fnv/state.cinch"),
         ),
-        ("Effect.Fnv", include_str!("../prelude/effect/fnv.cinch")),
+        ("Effect.Fnv", include_str!("../../packages/stdlib/effect/fnv.cinch")),
     ] {
         let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
         assert!(parsed.doc.is_some());

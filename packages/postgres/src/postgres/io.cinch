@@ -92,15 +92,15 @@ instance Eq PgSslMode
 
 -- | Abstract full-duplex byte transport (TCP socket, Unix socket, TLS stream, or deterministic test pipe).
 data PgByteStream (r: Region) = {
-  read-chunk: Nat -> [IO r, STM] Result (BackendError PgServerError) Bytes,
-  write-all: Bytes -> [IO r, STM] Result (BackendError PgServerError) Unit,
-  close-raw: Unit -> [IO r, STM] Unit,
+  read-chunk: Nat -> [IO, STM] Result (BackendError PgServerError) Bytes,
+  write-all: Bytes -> [IO, STM] Result (BackendError PgServerError) Unit,
+  close-raw: Unit -> [IO, STM] Unit,
   tls-channel-binding: Option (String, Bytes),
 }
 
 -- | Callback upgrading a plaintext `PgByteStream r` after `'S'` (`SSLRequest` accepted) to a TLS-encrypted `PgByteStream r`.
 type PgTlsUpgrader (r: Region) =
-  String -> PgByteStream r -> [IO r, STM] Result (BackendError PgServerError) (PgByteStream r)
+  String -> PgByteStream r -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 
 -- | Deterministic in-memory full-duplex byte pipe for unit and fault-injection protocol tests.
 data MemoryPipe = {
@@ -197,7 +197,7 @@ fd-to-byte-stream fd = PgByteStream {
 
 -- | Open a TCP `PgByteStream r` to `(host, port)`.
 #[diverges]
-open-tcp-stream: forall (r: Region). String -> I64 -> [IO r, STM] Result (BackendError PgServerError) (PgByteStream r)
+open-tcp-stream: forall (r: Region). String -> I64 -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 open-tcp-stream host port =
   case rt-tcp-connect (string-to-bytes host) port of
     Ok fd -> Ok (fd-to-byte-stream fd)
@@ -205,7 +205,7 @@ open-tcp-stream host port =
 
 -- | Open a Unix-domain socket `PgByteStream r` to `sock-path` (e.g. `"/tmp/.s.PGSQL.5432"`).
 #[diverges]
-open-unix-stream: forall (r: Region). String -> [IO r, STM] Result (BackendError PgServerError) (PgByteStream r)
+open-unix-stream: forall (r: Region). String -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 open-unix-stream sock-path =
   case rt-unix-connect (string-to-bytes sock-path) of
     Ok fd -> Ok (fd-to-byte-stream fd)
@@ -213,7 +213,7 @@ open-unix-stream sock-path =
 
 -- | Open a `PgByteStream r` for `endpoint`.
 #[diverges]
-open-endpoint-stream: forall (r: Region). PgEndpoint -> [IO r, STM] Result (BackendError PgServerError) (PgByteStream r)
+open-endpoint-stream: forall (r: Region). PgEndpoint -> [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 open-endpoint-stream ep = case ep of
   TcpEndpoint host port -> open-tcp-stream host port
   UnixEndpoint path -> open-unix-stream path
@@ -228,7 +228,7 @@ data PgCancelToken = {
 
 -- | Issue an out-of-band PostgreSQL `CancelRequest` packet over a dedicated ephemeral connection.
 #[diverges]
-cancel-pg-query: forall (r: Region). PgCancelToken -> [IO r, STM] Result (BackendError PgServerError) Unit
+cancel-pg-query: PgCancelToken -> [IO, STM] Result (BackendError PgServerError) Unit
 cancel-pg-query tok =
   if bytes-len-i64 tok.secret-key == 0 then Ok ()
   else
@@ -410,7 +410,7 @@ compact-rx-if-needed conn = do
 -- | Read and decode the next complete `PgBackendMsg`, automatically capturing async
 -- `ParameterStatus` (`'S'`), `NoticeResponse` (`'N'`), and `NotificationResponse` (`'A'`) frames!
 #[diverges]
-recv-next-msg: forall (r: Region). PgRawConn r -> [IO r, STM] Result (BackendError PgServerError) PgBackendMsg
+recv-next-msg: forall (r: Region). PgRawConn r -> [IO, STM] Result (BackendError PgServerError) PgBackendMsg
 recv-next-msg conn = do
   buf <- tvar-read-io conn.rx-buf
   off <- tvar-read-io conn.rx-off
@@ -451,7 +451,7 @@ negotiate-ssl:
   forall (r: Region).
   PgConnectConfig r ->
   PgByteStream r ->
-  [IO r, STM] Result (BackendError PgServerError) (PgByteStream r)
+  [IO, STM] Result (BackendError PgServerError) (PgByteStream r)
 negotiate-ssl cfg base-stream =
   if cfg.ssl-mode == SslDisable then Ok base-stream
   else
@@ -498,7 +498,7 @@ drive-sasl-handshake:
   PgRawConn r ->
   PgConnectConfig r ->
   List String ->
-  [IO r, STM] Result (BackendError PgServerError) Unit
+  [IO, STM] Result (BackendError PgServerError) Unit
 drive-sasl-handshake conn cfg mechs =
   let
     cb = case conn.stream.tls-channel-binding of
@@ -557,7 +557,7 @@ drive-sasl-handshake conn cfg mechs =
 
 -- | Drain post-auth startup frames (`NegotiateProtocolVersion`, `BackendKeyData`, `ReadyForQuery`).
 #[diverges]
-await-startup-ready: forall (r: Region). PgRawConn r -> [IO r, STM] Result (BackendError PgServerError) Unit
+await-startup-ready: forall (r: Region). PgRawConn r -> [IO, STM] Result (BackendError PgServerError) Unit
 await-startup-ready conn =
   case recv-next-msg conn of
     Err e -> Err e
@@ -580,7 +580,7 @@ startup-on-stream:
   forall (r: Region).
   PgConnectConfig r ->
   PgByteStream r ->
-  [IO r, STM] Result (BackendError PgServerError) (PgRawConn r)
+  [IO, STM] Result (BackendError PgServerError) (PgRawConn r)
 startup-on-stream cfg base-stream =
   case negotiate-ssl cfg base-stream of
     Err e -> do
@@ -634,7 +634,7 @@ complete-auth-phase:
   forall (r: Region).
   PgRawConn r ->
   PgConnectConfig r ->
-  [IO r, STM] Result (BackendError PgServerError) (PgRawConn r)
+  [IO, STM] Result (BackendError PgServerError) (PgRawConn r)
 complete-auth-phase conn cfg =
   case recv-next-msg conn of
     Err e -> do
@@ -690,7 +690,7 @@ connect-pg-raw:
   forall (r: Region).
   PgConnectConfig r ->
   Option (PgByteStream r) ->
-  [IO r, STM] Result (BackendError PgServerError) (PgRawConn r)
+  [IO, STM] Result (BackendError PgServerError) (PgRawConn r)
 connect-pg-raw cfg custom-stream =
   case custom-stream of
     Some s -> startup-on-stream cfg s
@@ -701,7 +701,7 @@ connect-pg-raw cfg custom-stream =
 
 -- | Gracefully send `'X'` `Terminate` (when `WireReady`) and close underlying stream.
 #[diverges]
-raw-close-conn: forall (r: Region). PgRawConn r -> [IO r, STM] Result (BackendError PgServerError) Unit
+raw-close-conn: forall (r: Region). PgRawConn r -> [IO, STM] Result (BackendError PgServerError) Unit
 raw-close-conn conn = do
   st <- tvar-read-io conn.kstate
   _ <- if st.wire-phase == WireReady then ignore (conn.stream.write-all (bb-finish (encode-terminate (bb-new ())))) else ()
@@ -716,7 +716,7 @@ collect-simple-loop:
   PgRawConn r ->
   PgExecMeta ->
   Option (BackendError PgServerError) ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 collect-simple-loop conn last-meta first-err =
   case recv-next-msg conn of
     Err e -> Err e
@@ -742,7 +742,7 @@ raw-simple-exec:
   forall (r: Region).
   PgRawConn r ->
   String ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 raw-simple-exec conn sql =
   case apply-kernel-event conn EvSendSimpleQuery of
     Err e -> Err e
@@ -764,7 +764,7 @@ collect-extended-rows:
   List a ->
   PgExecMeta ->
   Option (BackendError PgServerError) ->
-  [IO r, STM] Result (BackendError PgServerError) (List a, PgExecMeta)
+  [IO, STM] Result (BackendError PgServerError) (List a, PgExecMeta)
 collect-extended-rows dialect conn decoder col-descs rev-rows emeta first-err =
   case recv-next-msg conn of
     Err e -> Err e
@@ -809,7 +809,7 @@ raw-extended-query:
   List U32 ->
   List (WireFormat, Option Bytes) ->
   RowDecoder d a ->
-  [IO r, STM] Result (BackendError PgServerError) (List a, PgExecMeta)
+  [IO, STM] Result (BackendError PgServerError) (List a, PgExecMeta)
 raw-extended-query dialect conn stmt-name sql needs-parse param-oids params decoder =
   case apply-kernel-event conn EvSendPipelineStep of
     Err e -> Err e
@@ -840,7 +840,7 @@ raw-extended-exec:
   Bool ->
   List U32 ->
   List (WireFormat, Option Bytes) ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 raw-extended-exec dialect conn stmt-name sql needs-parse param-oids params =
   let unit-dec = RowDecoder { decode = \_ _ -> Ok () } in
   (\(_, emeta) -> emeta)
@@ -864,7 +864,7 @@ collect-pipeline-metas:
   PgRawConn r ->
   List PgExecMeta ->
   Option (BackendError PgServerError) ->
-  [IO r, STM] Result (BackendError PgServerError) (List PgExecMeta)
+  [IO, STM] Result (BackendError PgServerError) (List PgExecMeta)
 collect-pipeline-metas conn rev-metas first-err =
   case recv-next-msg conn of
     Err e -> Err e
@@ -891,7 +891,7 @@ raw-pipeline-batch:
   forall (r: Region).
   PgRawConn r ->
   List PgPipelineOp ->
-  [IO r, STM] Result (BackendError PgServerError) (List PgExecMeta)
+  [IO, STM] Result (BackendError PgServerError) (List PgExecMeta)
 raw-pipeline-batch conn ops =
   if is-empty ops then Ok Nil
   else
@@ -920,7 +920,7 @@ raw-copy-in-binary:
   PgRawConn r ->
   String ->
   List (List (Option Bytes)) ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 raw-copy-in-binary conn copy-in-sql binary-rows =
   case apply-kernel-event conn EvSendSimpleQuery of
     Err e -> Err e
@@ -958,7 +958,7 @@ collect-copy-out-chunks:
   forall (r: Region).
   PgRawConn r ->
   BytesBuilder %1 ->
-  [IO r, STM] Result (BackendError PgServerError) Bytes
+  [IO, STM] Result (BackendError PgServerError) Bytes
 collect-copy-out-chunks conn bb =
   case recv-next-msg conn of
     Err e ->
@@ -989,7 +989,7 @@ raw-copy-out-binary:
   String ->
   List PgFieldDesc ->
   RowDecoder d a ->
-  [IO r, STM] Result (BackendError PgServerError) (List a)
+  [IO, STM] Result (BackendError PgServerError) (List a)
 raw-copy-out-binary dialect conn copy-out-sql field-descs decoder =
   case apply-kernel-event conn EvSendSimpleQuery of
     Err e -> Err e
@@ -1043,7 +1043,7 @@ raw-listen:
   forall (r: Region).
   PgRawConn r ->
   String ->
-  [IO r, STM] Result (BackendError PgServerError) Unit
+  [IO, STM] Result (BackendError PgServerError) Unit
 raw-listen conn channel =
   let quoted = quote-ident DoubleQuoteIdent channel in
   case raw-simple-exec conn ("LISTEN " <> quoted) of
@@ -1057,7 +1057,7 @@ raw-notify:
   PgRawConn r ->
   String ->
   String ->
-  [IO r, STM] Result (BackendError PgServerError) Unit
+  [IO, STM] Result (BackendError PgServerError) Unit
 raw-notify conn channel payload =
   let
     params = [

@@ -3,8 +3,8 @@
 //! examples), percent-encoding round trips, and the IPv4/IPv6 parse,
 //! render, byte and order behavior.
 //!
-//! Each program is the real module sources (seed/prelude/text/uri.cinch
-//! and seed/prelude/data/ip-addr.cinch) written beside a Main module and
+//! Each program is the real module sources (packages/stdlib/text/uri.cinch
+//! and packages/stdlib/data/ip-addr.cinch) written beside a Main module and
 //! driven through the CLI pipeline, the shape lib_foldable.rs uses.
 //!
 //! Each check contributes one bit (check k contributes 2^(k-1)); the
@@ -17,8 +17,8 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const IPADDR: &str = include_str!("../prelude/data/ip-addr.cinch");
-const URI: &str = include_str!("../prelude/text/uri.cinch");
+const IPADDR: &str = include_str!("../../packages/stdlib/data/ip-addr.cinch");
+const URI: &str = include_str!("../../packages/stdlib/text/uri.cinch");
 
 fn header_src() -> &'static str { common::cinch_corpus::source("lib_uri_ipaddr", "header") }
 

@@ -1182,7 +1182,7 @@ fn a_package_checked_against_another_base_contract_is_refused() {
     // This build's base differs from the one the package was checked
     // against: `data/int` exports one more value.
     let base = tempfile::tempdir().expect("base copy");
-    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     let copied = Command::new("cp").arg("-R").arg(format!("{}/.", prelude.display())).arg(base.path()).status().expect("copy the base");
     assert!(copied.success());
     let int = base.path().join("data/int.cinch");

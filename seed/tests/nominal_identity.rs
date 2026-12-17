@@ -79,8 +79,8 @@ fn imported_interfaces_record_the_actual_type_owner() {
 
 #[test]
 fn familiar_module_names_cannot_grant_new_types_intrinsic_identity() {
-    let functor = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity"), &[("_p0", &(include_str!("../prelude/category/functor.cinch")).to_string())]);
-    let applicative = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity_2"), &[("_p0", &(include_str!("../prelude/category/applicative.cinch")).to_string())]);
+    let functor = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity"), &[("_p0", &(include_str!("../../packages/stdlib/category/functor.cinch")).to_string())]);
+    let applicative = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity_2"), &[("_p0", &(include_str!("../../packages/stdlib/category/applicative.cinch")).to_string())]);
     let dir = common::project("base_module_nominals", &[
         ("Functor.cinch", &functor), ("Applicative.cinch", &applicative),
         ("Main.cinch", common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity_3")),

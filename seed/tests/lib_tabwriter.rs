@@ -27,10 +27,10 @@ fn tabwriter_matches_reference_output_and_flush_points() {
         .collect::<Vec<_>>();
     for batch in checks.chunks(44) {
         let dir = common::project("tabwriter", &[
-            ("text/tab-writer.cinch", include_str!("../prelude/text/tab-writer.cinch")),
-            ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-            ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-            ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+            ("text/tab-writer.cinch", include_str!("../../packages/stdlib/text/tab-writer.cinch")),
+            ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
             ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_tabwriter", "tabwriter_matches_reference_output_and_flush_points"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(batch.join(",\n    ")).to_string())])),
         ]);
         assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
@@ -41,7 +41,7 @@ fn tabwriter_matches_reference_output_and_flush_points() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn tabwriter_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.TabWriter", include_str!("../prelude/text/tab-writer.cinch"));
+    common::assert_documented("Text.TabWriter", include_str!("../../packages/stdlib/text/tab-writer.cinch"));
 }
 
 /// Checked consumer helpers.

@@ -1,0 +1,499 @@
+-- | AES-128, AES-192 and AES-256 block encryption with hardware instructions and a constant-time portable fallback.
+-- Keys are expanded once into immutable round-key schedules. On x86-64 the
+-- AES-NI instructions are used after CPUID detection; on AArch64 the ARMv8
+-- cryptography extension is used when the target profile supplies ArmAes
+-- evidence. Otherwise every round runs in pure Cinch across all sixteen state
+-- bytes in parallel using SIMD lane operations and bit-sliced tower-field
+-- GF(2^8) inversion plus the affine map, so the fallback performs no table
+-- lookups and no data-dependent branches. Blocks are U128 values with byte i in
+-- bits 8i..8i+7; byte-buffer operations return fresh storage. aes-cipher adapts
+-- a key to Crypto.Cipher's CTR, CBC, OFB, CFB and GCM modes.
+
+import algebra/bits
+import crypto/cipher
+import data/bytes
+import data/bytes/word
+import data/machine
+import data/wide
+import data/nat
+import data/result
+import data/string
+
+export AesKey, aes-key, aes-portable-key, aes-key-size, aes-key-hardware, aes-block-size
+export AesKeyError, InvalidAesKeySize, InvalidAesBlockSize, aes-key-error-message
+export aes-encrypt-word, aes-decrypt-word, aes-encrypt-block, aes-decrypt-block, aes-cipher
+export ArmAes
+
+-- | AES block size in bytes, always 16.
+aes-block-size: Nat
+aes-block-size = 16
+
+-- | Private round keys in application order for 10, 12 or 14 rounds.
+data AesSchedule
+  -- | Eleven round keys for AES-128.
+  | Schedule10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> AesSchedule
+  -- | Thirteen round keys for AES-192.
+  | Schedule12: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> AesSchedule
+  -- | Fifteen round keys for AES-256.
+  | Schedule14: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> AesSchedule
+
+-- | An expanded key: key size in bytes, whether hardware rounds are used, and encryption and decryption schedules.
+-- With hardware rounds the decryption schedule holds the equivalent inverse cipher's keys.
+data AesKey
+  -- | Private fields in the order listed above.
+  | Key: Nat -> Bool -> AesSchedule -> AesSchedule -> AesKey
+
+-- | A key or block of the wrong length.
+data AesKeyError
+  -- | Keys must be 16, 24 or 32 bytes; the actual length is recorded.
+  | InvalidAesKeySize: Nat -> AesKeyError
+  -- | Block operations take exactly 16 bytes; the actual length is recorded.
+  | InvalidAesBlockSize: Nat -> AesKeyError
+
+-- | Render a key or block size error.
+aes-key-error-message: AesKeyError -> String
+aes-key-error-message error = case error of
+  InvalidAesKeySize size -> string-concat "AES key must be 16, 24 or 32 bytes; received " (nat-to-string size)
+  InvalidAesBlockSize size -> string-concat "AES block must be 16 bytes; received " (nat-to-string size)
+
+-- | Expand a 16-, 24- or 32-byte key, selecting hardware rounds when the processor supports them.
+aes-key: Bytes -> Result AesKeyError AesKey
+aes-key key = expand-key key (hardware-aes-available 0 /= (0: U32))
+
+-- | Expand a key that always uses the constant-time portable rounds, whatever the processor supports.
+aes-portable-key: Bytes -> Result AesKeyError AesKey
+aes-portable-key key = expand-key key False
+
+-- | Key size in bytes: 16, 24 or 32.
+aes-key-size: AesKey -> Nat
+aes-key-size key = case key of Key size hardware enc dec -> size
+
+-- | Whether this key's rounds run on hardware AES instructions.
+aes-key-hardware: AesKey -> Bool
+aes-key-hardware key = case key of Key size hardware enc dec -> hardware
+
+-- | Load the key once. Each expansion step produces four schedule words;
+-- neither schedule needs a mutable copy of the key.
+expand-key: Bytes -> Bool -> Result AesKeyError AesKey
+expand-key key hardware =
+  let size = bytes-len key in
+  if size == 16 then Ok (expand128 hardware (bytes-load-u128 key 0))
+  else if size == 24 then Ok (expand192 hardware (bytes-load-u128 key 0) (bytes-read-le64 key 16))
+  else if size == 32 then Ok (expand256 hardware (bytes-load-u128 key 0) (bytes-load-u128 key 16))
+  else Err (InvalidAesKeySize size)
+
+-- | The four new words are the prefix XORs of the old words, each XORed
+-- with the same feedback. Replicating the last word makes ShiftRows in
+-- AESENCLAST a no-op. A zero constant denotes AES-256's SubWord-only step.
+#[inline(always)]
+expand-round: Bool -> U128 -> U128 -> U32 -> U128
+expand-round hw back previous rc =
+  let
+    word = wrapping-u128-to-u32 (previous >> (96: U32))
+    columns = simd-u32x4-splat (if rc == 0 then word else rotate-right word 8)
+    pairs = back ^ (back << (32: U32))
+    prefix = pairs ^ (pairs << (64: U32)) ^ simd-u32x4-splat rc
+  in
+  if hw then aes-enc-last columns prefix else aes-sub-bytes columns ^ prefix
+
+-- | Apply InvMixColumns to an inner decryption round key when hardware rounds are selected.
+dec-inner: Bool -> U128 -> U128
+dec-inner hardware k = if hardware then aes-inverse-mix k else k
+
+-- | One group of four words per round.
+expand128: Bool -> U128 -> AesKey
+expand128 hw k0 =
+  let
+    k1 = expand-round hw k0 k0 1
+    k2 = expand-round hw k1 k1 2
+    k3 = expand-round hw k2 k2 4
+    k4 = expand-round hw k3 k3 8
+    k5 = expand-round hw k4 k4 16
+    k6 = expand-round hw k5 k5 32
+    k7 = expand-round hw k6 k6 64
+    k8 = expand-round hw k7 k7 128
+    k9 = expand-round hw k8 k8 27
+    k10 = expand-round hw k9 k9 54
+    enc = Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+    dec = Schedule10 k10 (dec-inner hw k9) (dec-inner hw k8) (dec-inner hw k7)
+      (dec-inner hw k6) (dec-inner hw k5) (dec-inner hw k4)
+      (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 16 hw enc dec
+
+-- | Finish a six-word group by propagating its fourth word through
+-- the two remaining words. Keep them in the high half for expand-round.
+tail192: U128 -> U128 -> U128
+tail192 back group =
+  let fourth = group & (u64-to-u128 0xffffffff00000000 << (64: U32)) in
+  back ^ (back << (32: U32)) ^ fourth ^ (fourth >> (32: U32))
+
+-- | Two six-word groups make three round keys. The middle key spans
+-- the boundary between the groups.
+expand192: Bool -> U128 -> U64 -> AesKey
+expand192 hw k0 tail =
+  let
+    b0 = u64-to-u128 tail << (64: U32)
+    a1 = expand-round hw k0 b0 1
+    b1 = tail192 b0 a1
+    k1 = (b0 >> (64: U32)) | (a1 << (64: U32))
+    k2 = (a1 >> (64: U32)) | b1
+    k3 = expand-round hw a1 b1 2
+    b2 = tail192 b1 k3
+    a3 = expand-round hw k3 b2 4
+    b3 = tail192 b2 a3
+    k4 = (b2 >> (64: U32)) | (a3 << (64: U32))
+    k5 = (a3 >> (64: U32)) | b3
+    k6 = expand-round hw a3 b3 8
+    b4 = tail192 b3 k6
+    a5 = expand-round hw k6 b4 16
+    b5 = tail192 b4 a5
+    k7 = (b4 >> (64: U32)) | (a5 << (64: U32))
+    k8 = (a5 >> (64: U32)) | b5
+    k9 = expand-round hw a5 b5 32
+    b6 = tail192 b5 k9
+    a7 = expand-round hw k9 b6 64
+    b7 = tail192 b6 a7
+    k10 = (b6 >> (64: U32)) | (a7 << (64: U32))
+    k11 = (a7 >> (64: U32)) | b7
+    k12 = expand-round hw a7 b7 128
+    enc = Schedule12 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+    dec = Schedule12 k12 (dec-inner hw k11) (dec-inner hw k10) (dec-inner hw k9)
+      (dec-inner hw k8) (dec-inner hw k7) (dec-inner hw k6) (dec-inner hw k5)
+      (dec-inner hw k4) (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 24 hw enc dec
+
+-- | Alternate RotWord/SubWord/Rcon and SubWord-only steps.
+expand256: Bool -> U128 -> U128 -> AesKey
+expand256 hw k0 k1 =
+  let
+    k2 = expand-round hw k0 k1 1
+    k3 = expand-round hw k1 k2 0
+    k4 = expand-round hw k2 k3 2
+    k5 = expand-round hw k3 k4 0
+    k6 = expand-round hw k4 k5 4
+    k7 = expand-round hw k5 k6 0
+    k8 = expand-round hw k6 k7 8
+    k9 = expand-round hw k7 k8 0
+    k10 = expand-round hw k8 k9 16
+    k11 = expand-round hw k9 k10 0
+    k12 = expand-round hw k10 k11 32
+    k13 = expand-round hw k11 k12 0
+    k14 = expand-round hw k12 k13 64
+    enc = Schedule14 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+    dec = Schedule14 k14 (dec-inner hw k13) (dec-inner hw k12) (dec-inner hw k11)
+      (dec-inner hw k10) (dec-inner hw k9) (dec-inner hw k8) (dec-inner hw k7)
+      (dec-inner hw k6) (dec-inner hw k5) (dec-inner hw k4)
+      (dec-inner hw k3) (dec-inner hw k2) (dec-inner hw k1) k0
+  in Key 32 hw enc dec
+
+-- | Encrypt one canonical block.
+aes-encrypt-word: AesKey -> U128 -> U128
+aes-encrypt-word key block = case key of
+  Key size hardware enc dec -> case enc of
+    Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 ->
+      if hardware then hardware-encrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+      else portable-encrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+    Schedule12 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 ->
+      if hardware then hardware-encrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+      else portable-encrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+    Schedule14 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 ->
+      if hardware then hardware-encrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+      else portable-encrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+
+-- | Decrypt one canonical block.
+aes-decrypt-word: AesKey -> U128 -> U128
+aes-decrypt-word key block = case key of
+  Key size hardware enc dec -> case dec of
+    Schedule10 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 ->
+      if hardware then hardware-decrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+      else portable-decrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10
+    Schedule12 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 ->
+      if hardware then hardware-decrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+      else portable-decrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12
+    Schedule14 k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 ->
+      if hardware then hardware-decrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+      else portable-decrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14
+
+-- | Encrypt exactly sixteen bytes into fresh storage.
+aes-encrypt-block: AesKey -> Bytes -> Result AesKeyError Bytes
+aes-encrypt-block key input = case block-from-bytes input 0 of
+  Some block -> if bytes-len input == 16 then Ok (block-to-bytes (aes-encrypt-word key block)) else Err (InvalidAesBlockSize (bytes-len input))
+  None -> Err (InvalidAesBlockSize (bytes-len input))
+
+-- | Decrypt exactly sixteen bytes into fresh storage.
+aes-decrypt-block: AesKey -> Bytes -> Result AesKeyError Bytes
+aes-decrypt-block key input = case block-from-bytes input 0 of
+  Some block -> if bytes-len input == 16 then Ok (block-to-bytes (aes-decrypt-word key block)) else Err (InvalidAesBlockSize (bytes-len input))
+  None -> Err (InvalidAesBlockSize (bytes-len input))
+
+-- | Adapt a key to the generic block-cipher modes.
+aes-cipher: AesKey -> BlockCipher
+aes-cipher key = block-cipher (\block -> aes-encrypt-word key block) (\block -> aes-decrypt-word key block)
+
+-- | Encrypt one block with 10 portable constant-time rounds over round keys k0..k10.
+portable-encrypt10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-encrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 =
+  aes-encrypt-last (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10
+
+-- | Decrypt one block with 10 portable constant-time inverse rounds over round keys in application order.
+portable-decrypt10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-decrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 =
+  aes-decrypt-last (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10
+
+-- | Encrypt one block with 12 portable constant-time rounds over round keys k0..k12.
+portable-encrypt12: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-encrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 =
+  aes-encrypt-last (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12
+
+-- | Decrypt one block with 12 portable constant-time inverse rounds over round keys in application order.
+portable-decrypt12: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-decrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 =
+  aes-decrypt-last (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12
+
+-- | Encrypt one block with 14 portable constant-time rounds over round keys k0..k14.
+portable-encrypt14: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-encrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 =
+  aes-encrypt-last (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (aes-encrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12) k13) k14
+
+-- | Decrypt one block with 14 portable constant-time inverse rounds over round keys in application order.
+portable-decrypt14: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+portable-decrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 =
+  aes-decrypt-last (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (aes-decrypt-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12) k13) k14
+
+
+-- | Constant-time bit-sliced GF(2^8) inversion over all sixteen byte lanes in parallel.
+-- Uses Canright's normal-basis tower field GF(((2^2)^2)^2) so every gate is a
+-- data-independent U128 bitwise AND or XOR with zero table lookups or branches.
+gf256-inv: U128 -> U128
+gf256-inv v =
+  let
+    m01 = simd-u8x16-splat 1
+    x0 = v & m01
+    x1 = (v >> (1: U32)) & m01
+    x2 = (v >> (2: U32)) & m01
+    x3 = (v >> (3: U32)) & m01
+    x4 = (v >> (4: U32)) & m01
+    x5 = (v >> (5: U32)) & m01
+    x6 = (v >> (6: U32)) & m01
+    x7 = (v >> (7: U32)) & m01
+    u03 = x0 ^ x3
+    u034 = u03 ^ x4
+    u67 = x6 ^ x7
+    u15 = x1 ^ x5
+    a3 = u03 ^ u67
+    a2 = u034 ^ u67
+    a1 = u03 ^ u15
+    a0 = u03 ^ x2 ^ x7
+    b3 = u034
+    b2 = u034 ^ u15 ^ x6
+    b1 = x0 ^ x2 ^ x5
+    b0 = x0 ^ x4 ^ x6
+    ab3 = a3 ^ b3
+    ab2 = a2 ^ b2
+    ab1 = a1 ^ b1
+    ab0 = a0 ^ b0
+    s3 = ab2 ^ ab3
+    s2 = ab2
+    s1 = ab2 ^ ab0
+    s0 = ab3 ^ ab1
+    ah1 = a3 ^ a1
+    ah0 = a2 ^ a0
+    bh1 = b3 ^ b1
+    bh0 = b2 ^ b0
+    at = a3 ^ a2
+    al = a1 ^ a0
+    bt = b3 ^ b2
+    bl = b1 ^ b0
+    ah = ah1 ^ ah0
+    bh = bh1 ^ bh0
+    p00 = ah0 & bh0
+    p1 = (ah & bh) ^ p00
+    p0 = (ah1 & bh1) ^ p00
+    mh = at & bt
+    ml = al & bl
+    n3 = mh ^ (a3 & b3) ^ (p1 ^ s3)
+    n2 = mh ^ (a2 & b2) ^ (p0 ^ s2)
+    n1 = ml ^ (a1 & b1) ^ (p1 ^ s1)
+    n0 = ml ^ (a0 & b0) ^ (p0 ^ s0)
+    d1 = n3 ^ n1
+    d0 = n2 ^ n0
+    nh = n3 ^ n2
+    nl = n1 ^ n0
+    nt = nh & nl
+    inv0 = nt ^ (n3 & n1) ^ d1
+    inv1 = nt ^ (n2 & n0) ^ (d0 ^ d1)
+    inv10 = inv1 ^ inv0
+    j1 = inv10 & nl
+    j0 = inv10 & nh
+    i3 = j1 ^ (inv1 & n1)
+    i2 = j1 ^ (inv0 & n0)
+    i1 = j0 ^ (inv1 & n3)
+    i0 = j0 ^ (inv0 & n2)
+    ih1 = i3 ^ i1
+    ih0 = i2 ^ i0
+    ih = ih1 ^ ih0
+    itop = i3 ^ i2
+    ibot = i1 ^ i0
+    qb00 = ih0 & bh0
+    qb1 = (ih & bh) ^ qb00
+    qb0 = (ih1 & bh1) ^ qb00
+    qbh = itop & bt
+    qbl = ibot & bl
+    o7 = qbh ^ (i3 & b3) ^ qb1
+    o6 = qbh ^ (i2 & b2) ^ qb0
+    o5 = qbl ^ (i1 & b1) ^ qb1
+    o4 = qbl ^ (i0 & b0) ^ qb0
+    qa00 = ih0 & ah0
+    qa1 = (ih & ah) ^ qa00
+    qa0 = (ih1 & ah1) ^ qa00
+    qah = itop & at
+    qal = ibot & al
+    o3 = qah ^ (i3 & a3) ^ qa1
+    o2 = qah ^ (i2 & a2) ^ qa0
+    o1 = qal ^ (i1 & a1) ^ qa1
+    o0 = qal ^ (i0 & a0) ^ qa0
+    v76 = o7 ^ o6
+    v52 = o5 ^ o2
+    v75 = o7 ^ o5
+    v410 = o4 ^ (o1 ^ o0)
+    y0 = v52 ^ o0
+    y1 = v75 ^ o3 ^ v410
+    y2 = o6 ^ o4 ^ v52
+    y3 = v76 ^ v52 ^ (o3 ^ o0)
+    y4 = v76
+    y5 = o6 ^ v410
+    y6 = v76 ^ v52
+    y7 = v75 ^ o3 ^ o2
+    lo4 = y0 | (y1 << (1: U32)) | (y2 << (2: U32)) | (y3 << (3: U32))
+    hi4 = (y4 << (4: U32)) | (y5 << (5: U32)) | (y6 << (6: U32)) | (y7 << (7: U32))
+  in
+  lo4 | hi4
+
+-- | Rotate every byte lane of a block left by shl bits (with shr = 8 - shl and lane masks hi and lo).
+aes-byte-rotl: U128 -> U32 -> U32 -> U8 -> U8 -> U128
+aes-byte-rotl v shl shr hi lo =
+  ((v << shl) & simd-u8x16-splat hi) | ((v >> shr) & simd-u8x16-splat lo)
+
+-- | Apply the AES forward affine map to all sixteen byte lanes in parallel.
+aes-affine: U128 -> U128
+aes-affine v =
+  let
+    t = v ^ aes-byte-rotl v 1 7 254 1
+    u = t ^ aes-byte-rotl t 2 6 252 3
+  in
+  u ^ aes-byte-rotl v 4 4 240 15 ^ simd-u8x16-splat 99
+
+-- | Apply the AES inverse affine map to all sixteen byte lanes in parallel.
+aes-inv-affine: U128 -> U128
+aes-inv-affine v =
+  let
+    r1 = aes-byte-rotl v 1 7 254 1
+    r3 = aes-byte-rotl v 3 5 248 7
+    r6 = aes-byte-rotl v 6 2 192 63
+  in
+  r1 ^ r3 ^ r6 ^ simd-u8x16-splat 5
+
+-- | Apply the S-box to every byte.
+aes-sub-bytes: U128 -> U128
+aes-sub-bytes v = aes-affine (gf256-inv v)
+
+-- | Apply the inverse S-box to every byte in parallel.
+aes-inv-sub-bytes: U128 -> U128
+aes-inv-sub-bytes v = gf256-inv (aes-inv-affine v)
+
+-- | Rotate row r of the column-major AES state left by r columns.
+aes-shift-rows: U128 -> U128
+aes-shift-rows v =
+  let
+    r0 = v & simd-u32x4-splat 255
+    r1 = rotate-right v 32 & simd-u32x4-splat 65280
+    r2 = rotate-right v 64 & simd-u32x4-splat 16711680
+    r3 = rotate-right v 96 & simd-u32x4-splat 4278190080
+  in
+  r0 | r1 | r2 | r3
+
+-- | Rotate row r of the column-major AES state right by r columns.
+aes-inv-shift-rows: U128 -> U128
+aes-inv-shift-rows v =
+  let
+    r0 = v & simd-u32x4-splat 255
+    r1 = rotate-left v 32 & simd-u32x4-splat 65280
+    r2 = rotate-left v 64 & simd-u32x4-splat 16711680
+    r3 = rotate-left v 96 & simd-u32x4-splat 4278190080
+  in
+  r0 | r1 | r2 | r3
+
+-- | Multiply every byte lane by x in GF(2^8), reducing by 0x1b through a lane mask.
+aes-xtime: U128 -> U128
+aes-xtime v =
+  let
+    doubled = simd-u8x16-add v v
+    high = simd-u8x16-cmpgt v (simd-u8x16-splat 127)
+  in
+  doubled ^ (high & simd-u8x16-splat 27)
+
+-- | Apply MixColumns across all four columns using 32-bit lane rotations and xtime.
+aes-mix-columns: U128 -> U128
+aes-mix-columns v =
+  let
+    r1 = simd-u32x4-rotr v 8
+    r2 = simd-u32x4-rotr v 16
+    r3 = simd-u32x4-rotr v 24
+  in
+  aes-xtime (v ^ r1) ^ r1 ^ (r2 ^ r3)
+
+-- | Apply InvMixColumns to a block or round key, forming the equivalent inverse cipher's keys.
+aes-inverse-mix: U128 -> U128
+aes-inverse-mix v =
+  let r2 = simd-u32x4-rotr v 16 in
+  aes-mix-columns (v ^ aes-xtime (aes-xtime (v ^ r2)))
+
+-- | One full encryption round: SubBytes, ShiftRows and MixColumns in byte lanes, then AddRoundKey.
+aes-encrypt-round: U128 -> U128 -> U128
+aes-encrypt-round state rk = aes-mix-columns (aes-shift-rows (aes-sub-bytes state)) ^ rk
+
+-- | The final encryption round, which omits MixColumns.
+aes-encrypt-last: U128 -> U128 -> U128
+aes-encrypt-last state rk = aes-shift-rows (aes-sub-bytes state) ^ rk
+
+-- | One inverse round: InvShiftRows and InvSubBytes in byte lanes, AddRoundKey, then InvMixColumns.
+aes-decrypt-round: U128 -> U128 -> U128
+aes-decrypt-round state rk = aes-inverse-mix (aes-inv-sub-bytes (aes-inv-shift-rows state) ^ rk)
+
+-- | The final inverse round, which omits InvMixColumns.
+aes-decrypt-last: U128 -> U128 -> U128
+aes-decrypt-last state rk = aes-inv-sub-bytes (aes-inv-shift-rows state) ^ rk
+
+-- | Encrypt one block with 10 rounds of hardware AES over 11 round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-encrypt10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-encrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 =
+  aes-enc-last (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10
+
+-- | Decrypt one block with 10 rounds of hardware AES over 11 equivalent-inverse round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-decrypt10: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-decrypt10 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 =
+  aes-dec-last (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10
+
+-- | Encrypt one block with 12 rounds of hardware AES over 13 round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-encrypt12: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-encrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 =
+  aes-enc-last (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12
+
+-- | Decrypt one block with 12 rounds of hardware AES over 13 equivalent-inverse round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-decrypt12: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-decrypt12 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 =
+  aes-dec-last (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12
+
+-- | Encrypt one block with 14 rounds of hardware AES over 15 round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-encrypt14: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-encrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 =
+  aes-enc-last (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (aes-enc-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12) k13) k14
+
+-- | Decrypt one block with 14 rounds of hardware AES over 15 equivalent-inverse round keys in application order. Callers select this path only after hardware detection succeeds.
+hardware-decrypt14: U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128 -> U128
+hardware-decrypt14 block k0 k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 =
+  aes-dec-last (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (aes-dec-round (block ^ k0) k1) k2) k3) k4) k5) k6) k7) k8) k9) k10) k11) k12) k13) k14
+
+-- | Report whether hardware AES may execute: CPUID's AES-NI bit on x86-64, ArmAes target evidence on AArch64, and zero elsewhere. Detection is feature discovery and never depends on key or message bytes.
+hardware-aes-available: U32 -> U32
+hardware-aes-available probe = cpu-has-aes probe

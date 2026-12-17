@@ -138,7 +138,7 @@ struct Options {
 }
 fn parse(args: Vec<String>, root: &Path) -> Result<Options> {
     let compare = args.first().is_some_and(|a| a == "compare");
-    let mut opts = Options { compare, compiler: None, compiler_snapshot: None, source_root: root.join("seed/prelude"), overrides: BTreeMap::new(), reference_go: "/tmp/cinch-go-current/go/bin/go".into(), artifacts: None, output: None, build_only: false, measure_only: false, cpu: 0, sizes: if compare { vec![32,16384,65536] } else { vec![32,1024,16384] }, iterations: 64, samples: if compare { 7 } else { 5 }, workloads: if compare { vec!["stream-decode64".into(), "encode-bytes".into(), "decode-bytes".into()] } else { WORKLOADS.iter().map(|s| (*s).into()).collect() }, before: None, after: None, allowed: vec!["Effect.Base32".into()] };
+    let mut opts = Options { compare, compiler: None, compiler_snapshot: None, source_root: root.join("packages/stdlib"), overrides: BTreeMap::new(), reference_go: "/tmp/cinch-go-current/go/bin/go".into(), artifacts: None, output: None, build_only: false, measure_only: false, cpu: 0, sizes: if compare { vec![32,16384,65536] } else { vec![32,1024,16384] }, iterations: 64, samples: if compare { 7 } else { 5 }, workloads: if compare { vec!["stream-decode64".into(), "encode-bytes".into(), "decode-bytes".into()] } else { WORKLOADS.iter().map(|s| (*s).into()).collect() }, before: None, after: None, allowed: vec!["Effect.Base32".into()] };
     let mut at = usize::from(compare);
     while at < args.len() {
         let token = &args[at];

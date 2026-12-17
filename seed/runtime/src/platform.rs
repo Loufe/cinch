@@ -38,7 +38,7 @@
 //!   (`fs-rename` is the atomic one).
 //!
 //! File READS and WRITES are no longer here. They moved to the
-//! language: `seed/prelude/Prim/Sys/Darwin.cinch` declares the
+//! language: `packages/stdlib/Prim/Sys/Darwin.cinch` declares the
 //! `libSystem` calls with `foreign import ccall` and `Effect.Fs` composes
 //! them, so there is no Rust in that path at all. The exports below are
 //! the areas that have not moved yet.
@@ -1740,7 +1740,7 @@ mod tests {
 
     /// The filesystem operations still provided by the runtime, over a
     /// real scratch directory. Read and write moved to the language
-    /// (`seed/prelude/Prim/Sys/Darwin.cinch`), so this probe prepares
+    /// (`packages/stdlib/Prim/Sys/Darwin.cinch`), so this probe prepares
     /// the file with the standard library and checks the words that are
     /// still here.
     #[test]

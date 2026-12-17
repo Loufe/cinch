@@ -59,7 +59,7 @@ if git -C "$REPO_ROOT" diff --quiet "$BASE" HEAD -- \
   library \
   compiler/evidence/other/bootstrap-telemetry-baseline.json \
   compiler/evidence/other/bootstrap-telemetry-history.jsonl \
-  ':(glob)seed/prelude/**/*.cinch' \
+  ':(glob)packages/stdlib/**/*.cinch' \
   tooling/editors/vscode/syntaxes/cinch.tmLanguage.json \
   ':(exclude)website/design' \
   ':(exclude)website/screenshots' \

@@ -39,7 +39,7 @@
 ### Per-module compilation across all stages
 Stages 1, 2, and 3 compile one `.ll` / `.o` unit per compiler module in parallel (without string-bundling `compiler.cinch` or injecting synthetic `CompilerSource` imports):
 
-- **Stage 1 (`seed` → Stage 1):** invokes `seed emit-ir --per-module` to partition LLVM IR by Cinch module (`ir-modules/<Mod>.ll`), compiles modules in parallel with content-addressed `.o` caching, and tracks `base_prelude_sha256` in `stage1/stage.json` so edits to disk-loaded `seed/prelude/` invalidate Stage 1 automatically.
+- **Stage 1 (`seed` → Stage 1):** invokes `seed emit-ir --per-module` to partition LLVM IR by Cinch module (`ir-modules/<Mod>.ll`), compiles modules in parallel with content-addressed `.o` caching, and tracks `base_prelude_sha256` in `stage1/stage.json` so edits to disk-loaded `packages/stdlib/` invalidate Stage 1 automatically.
 - **Stages 2 and 3 (self-hosted):** runs `cinch_bootstrap::module_build` as a parallel DAG of per-module `--emit-object` compiles with `modules.json` receipts. Stage 3 compares each module's `unit.ll` and `layer.cpk` digest against Stage 2 and fails fast before Clang linking if any module diverges.
 - **Decoupled frontend & backend caching:** frontend outputs (`unit.ll`, `layer.cpk`, `delta.json`) are keyed only by compiler binary, base provider identity, module source, roots, and dependency interface/ABI deltas (independent of `-O` level, Clang version, or PGO flags), while compiled `.o` lists are keyed separately per backend (`objects.<backend_key>.json`). Switching `-O1` ↔ `-O2` or `-fprofile-generate` → `-fprofile-use` gets a 0-frontend cache hit.
 

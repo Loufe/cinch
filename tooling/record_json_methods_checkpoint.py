@@ -24,7 +24,7 @@ for stage,fixture in selected:
         assert report['artifact_bytes']<=20*1024*1024,path
         if common is None:common=report['sources']
         assert report['sources']==common,path
-        for name,expected in report['sources'].items():assert digest(ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch'))==expected,(path,name)
+        for name,expected in report['sources'].items():assert digest(ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch'))==expected,(path,name)
         assert len(report['runs'])==2,path
         for poisoned,run in zip([False,True],report['runs']):
             assert run['poisoned_free_validation']==poisoned and run['heap_limit']==('256M' if poisoned else '32M'),path
@@ -45,7 +45,7 @@ docs={}
 for name in ['Value','Codec','Dynamic','Binary32','Legacy']:
     folder='json-method-protocol-docs-v1' if name in {'Value','Codec','Dynamic'} else 'json-dynamic-docs'
     path=ROOT/'build'/folder/(name+'.json');doc=json.loads(path.read_text())
-    assert doc['sourceSha256']==digest(ROOT/f'seed/prelude/Text/Json/{name}.cinch')
+    assert doc['sourceSha256']==digest(ROOT/f'packages/stdlib/Text/Json/{name}.cinch')
     assert not doc['diagnostics'] and not doc['orphans']
     rows=list(walk(doc['declarations']))
     for row in rows:

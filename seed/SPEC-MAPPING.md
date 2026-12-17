@@ -3,7 +3,7 @@
 Requirement-by-requirement mapping of the specification suite onto the
 compiler, per the P15 item in `CONFORMANCE.md`. Produced 2026-10-25 by a
 read-only audit of `specifications/*.md` against `seed/src`,
-`seed/prelude`, `seed/runtime`, and the test suites; entries
+`packages/stdlib`, `seed/runtime`, and the test suites; entries
 updated against post-audit verification where noted. Swept 2026-10-28
 (P15 conformance sweep): every row re-audited against the post-rename
 Cinch tree (`.cinch` sources, `.cinchif` interfaces, `cinch_*` externs),

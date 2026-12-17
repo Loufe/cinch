@@ -39,10 +39,9 @@ pub enum Mode {
 /// 1. `CINCH_BASE` environment variable when set and containing a non-empty `package.toml`.
 /// 2. `CINCH_STDLIB` environment variable when set and containing a non-empty `package.toml`.
 /// 3. Toolchain-adjacent sysroot (`<exe>/../share/cinch/base`, `<exe>/../share/cinch/stdlib`,
-///    `<exe>/base`, `<exe>/stdlib`, `<exe>/../prelude`).
-/// 4. Ancestor search from `current_exe()` and `current_dir()` for `seed/prelude/package.toml`
-///    or `prelude/package.toml`.
-/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/prelude`) for development builds.
+///    `<exe>/base`, `<exe>/stdlib`).
+/// 4. Ancestor search from `current_exe()` and `current_dir()` for `packages/stdlib/package.toml`.
+/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/../packages/stdlib`) for development builds.
 pub fn base_dir() -> Option<PathBuf> {
     fn has_base_manifest(dir: &Path) -> bool {
         let manifest_path = dir.join(crate::manifest::PACKAGE_MANIFEST);
@@ -74,14 +73,13 @@ pub fn base_dir() -> Option<PathBuf> {
                 exe_dir.join("../share/cinch/stdlib"),
                 exe_dir.join("base"),
                 exe_dir.join("stdlib"),
-                exe_dir.join("../prelude"),
             ] {
                 if has_base_manifest(&candidate) {
                     return Some(candidate);
                 }
             }
             for ancestor in exe_dir.ancestors() {
-                for rel in ["seed/prelude", "src/seed/prelude", "prelude"] {
+                for rel in ["packages/stdlib", "src/packages/stdlib"] {
                     let candidate = ancestor.join(rel);
                     if has_base_manifest(&candidate) {
                         return Some(candidate);
@@ -92,15 +90,13 @@ pub fn base_dir() -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            for rel in ["seed/prelude", "prelude"] {
-                let candidate = ancestor.join(rel);
-                if has_base_manifest(&candidate) {
-                    return Some(candidate);
-                }
+            let candidate = ancestor.join("packages/stdlib");
+            if has_base_manifest(&candidate) {
+                return Some(candidate);
             }
         }
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     if has_base_manifest(&dev) {
         return Some(dev);
     }
@@ -1320,10 +1316,9 @@ pub fn is_prelude_module(name: &str) -> bool {
 /// 1. `CINCH_STDLIB` environment variable when set and containing `package.toml`.
 /// 2. `CINCH_BASE` environment variable when set and containing `package.toml`.
 /// 3. Toolchain-adjacent sysroot (`<exe>/../share/cinch/stdlib`, `<exe>/../share/cinch/base`,
-///    `<exe>/stdlib`, `<exe>/base`, `<exe>/../prelude`).
-/// 4. Ancestor search from `current_exe()` and `current_dir()` for `seed/prelude/package.toml`
-///    or `prelude/package.toml`.
-/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/prelude`) for development builds.
+///    `<exe>/stdlib`, `<exe>/base`).
+/// 4. Ancestor search from `current_exe()` and `current_dir()` for `packages/stdlib/package.toml`.
+/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/../packages/stdlib`) for development builds.
 pub fn stdlib_dir() -> Option<PathBuf> {
     // An installed base is not an invitation to discover a second
     // prelude beside the compiler executable.
@@ -1350,14 +1345,13 @@ pub fn stdlib_dir() -> Option<PathBuf> {
                 exe_dir.join("../share/cinch/base"),
                 exe_dir.join("stdlib"),
                 exe_dir.join("base"),
-                exe_dir.join("../prelude"),
             ] {
                 if has_pkg_manifest(&candidate) {
                     return Some(candidate);
                 }
             }
             for ancestor in exe_dir.ancestors() {
-                for rel in ["seed/prelude", "src/seed/prelude", "prelude"] {
+                for rel in ["packages/stdlib", "src/packages/stdlib"] {
                     let candidate = ancestor.join(rel);
                     if has_pkg_manifest(&candidate) {
                         return Some(candidate);
@@ -1368,15 +1362,13 @@ pub fn stdlib_dir() -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            for rel in ["seed/prelude", "prelude"] {
-                let candidate = ancestor.join(rel);
-                if has_pkg_manifest(&candidate) {
-                    return Some(candidate);
-                }
+            let candidate = ancestor.join("packages/stdlib");
+            if has_pkg_manifest(&candidate) {
+                return Some(candidate);
             }
         }
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     if has_pkg_manifest(&dev) {
         return Some(dev);
     }
@@ -7080,6 +7072,10 @@ pub struct DriverOptions {
     /// constructor application. Off by default (the rule's documentation
     /// carries the measurement that keeps it off).
     pub known_ctor_computed: bool,
+    /// `--no-late-known-ctor`: skip the sweep that runs the same fold after
+    /// the last inlining decision (on by default; the measurement's other
+    /// arm).
+    pub no_late_known_ctor: bool,
     /// `--no-projection`: keep a record field projection of a constructor
     /// application instead of replacing it by the field.
     pub no_projection: bool,
@@ -7227,6 +7223,7 @@ impl DriverOptions {
             max_iterations: self.max_simplifier_iterations.unwrap_or(4),
             direct_dict_calls: !self.no_direct_dict_calls,
             known_constructor_computed: self.known_ctor_computed,
+            late_known_constructor: !self.no_late_known_ctor,
             projection: !self.no_projection,
             saturate_partial: !self.no_saturate_partial,
             inline: !self.no_inline,
@@ -7641,6 +7638,7 @@ fn core_emit(args: &[String]) -> i32 {
             }
             "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
             "--known-ctor-computed" => opts.known_ctor_computed = true,
+            "--no-late-known-ctor" => opts.no_late_known_ctor = true,
             "--no-projection" => opts.no_projection = true,
             "--no-saturate-partial" => opts.no_saturate_partial = true,
             "--no-inline" => opts.no_inline = true,

@@ -53,7 +53,7 @@ fn package_copy(tag: &str) -> PathBuf {
 
 fn setup_env() {
     std::env::set_var("CINCH_MODEL_FAIL_ON_CAPPED", "1");
-    std::env::set_var("CINCH_BASE", Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude"));
+    std::env::set_var("CINCH_BASE", Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib"));
 }
 
 fn run_with_timeout(exe: &Path, cwd: &Path) -> Output {

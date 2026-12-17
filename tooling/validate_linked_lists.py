@@ -13,8 +13,8 @@ import subprocess
 from generate_linked_list_cases import source
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = {'Data.Mutable.LinkedList': ROOT / 'seed/prelude/data/mutable/linked-list.cinch',
-           'Data.Mutable.Vec': ROOT / 'seed/prelude/data/mutable/vec.cinch'}
+MODULES = {'Data.Mutable.LinkedList': ROOT / 'packages/stdlib/data/mutable/linked-list.cinch',
+           'Data.Mutable.Vec': ROOT / 'packages/stdlib/data/mutable/vec.cinch'}
 
 
 def digest(path: Path) -> str:

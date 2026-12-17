@@ -53,16 +53,16 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/data/time/duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/data/time/timestamp.cinch");
-const WEEKDAY: &str = include_str!("../prelude/data/time/weekday.cinch");
-const DATE: &str = include_str!("../prelude/data/time/date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/data/time/time-of-day.cinch");
-const DATE_TIME: &str = include_str!("../prelude/data/time/date-time.cinch");
-const UNIT: &str = include_str!("../prelude/data/time/unit.cinch");
-const SPAN: &str = include_str!("../prelude/data/time/span.cinch");
-const SCAN: &str = include_str!("../prelude/text/time/scan.cinch");
-const DURATION_TEXT: &str = include_str!("../prelude/text/time/duration.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const UNIT: &str = include_str!("../../packages/stdlib/data/time/unit.cinch");
+const SPAN: &str = include_str!("../../packages/stdlib/data/time/span.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/time/scan.cinch");
+const DURATION_TEXT: &str = include_str!("../../packages/stdlib/text/time/duration.cinch");
 
 const FIX_ISO_PARSE: &str = include_str!("fixtures/time/h/iso_parse.cinch");
 const FIX_ISO_REFUSALS: &str = include_str!("fixtures/time/h/iso_refusals.cinch");

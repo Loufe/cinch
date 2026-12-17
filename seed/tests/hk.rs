@@ -9,7 +9,7 @@
 //! law statements over the shipped class surface (it CHECKS),
 //! `lib_category_check.cinch` is the shipped family end to end (it
 //! RUNS). Since the D127 collapse both fixtures reference the SHIPPED
-//! modules (seed/prelude/**, assembled below) instead of carrying
+//! modules (packages/stdlib/**, assembled below) instead of carrying
 //! inline class copies, so what they check is the surface users get.
 //! Probe1-probe17 map each gap to its checker site. Probe
 //! expectations: 1/2/5/6 flipped from rejection to acceptance at this
@@ -41,20 +41,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// (`Relation.Eq`, `Data.Ordering`, `Function.Combinators`) is
 /// registered before the shadow point and needs no copy.
 const SHIPPED: &str = concat!(
-    include_str!("../prelude/algebra/semigroup.cinch"),
-    include_str!("../prelude/algebra/group.cinch"),
-    include_str!("../prelude/algebra/semiring.cinch"),
-    include_str!("../prelude/algebra/monoid.cinch"),
-    include_str!("../prelude/category/functor.cinch"),
-    include_str!("../prelude/category/applicative.cinch"),
-    include_str!("../prelude/category/monad.cinch"),
-    include_str!("../prelude/category/alternative.cinch"),
-    include_str!("../prelude/category/foldable.cinch"),
-    include_str!("../prelude/category/traversable.cinch"),
-    include_str!("../prelude/data/identity.cinch"),
-    include_str!("../prelude/data/const.cinch"),
-    include_str!("../prelude/data/compose.cinch"),
-    include_str!("../prelude/data/non-empty.cinch"),
+    include_str!("../../packages/stdlib/algebra/semigroup.cinch"),
+    include_str!("../../packages/stdlib/algebra/group.cinch"),
+    include_str!("../../packages/stdlib/algebra/semiring.cinch"),
+    include_str!("../../packages/stdlib/algebra/monoid.cinch"),
+    include_str!("../../packages/stdlib/category/functor.cinch"),
+    include_str!("../../packages/stdlib/category/applicative.cinch"),
+    include_str!("../../packages/stdlib/category/monad.cinch"),
+    include_str!("../../packages/stdlib/category/alternative.cinch"),
+    include_str!("../../packages/stdlib/category/foldable.cinch"),
+    include_str!("../../packages/stdlib/category/traversable.cinch"),
+    include_str!("../../packages/stdlib/data/identity.cinch"),
+    include_str!("../../packages/stdlib/data/const.cinch"),
+    include_str!("../../packages/stdlib/data/compose.cinch"),
+    include_str!("../../packages/stdlib/data/non-empty.cinch"),
 );
 const HK_SURFACE: &str = include_str!("fixtures/hk/hk_surface_fixture.cinch");
 const LIB_CATEGORY_CHECK: &str = include_str!("fixtures/hk/lib_category_check.cinch");
@@ -123,12 +123,12 @@ fn shipped_category_functor_imports_across_files() {
     std::fs::create_dir_all(&dir).expect("temp project dir");
     std::fs::write(
         dir.join("Functor.cinch"),
-        include_str!("../prelude/category/functor.cinch"),
+        include_str!("../../packages/stdlib/category/functor.cinch"),
     )
     .expect("write Functor");
     std::fs::write(
         dir.join("Applicative.cinch"),
-        include_str!("../prelude/category/applicative.cinch"),
+        include_str!("../../packages/stdlib/category/applicative.cinch"),
     )
     .expect("write Applicative");
     let main = common::cinch_corpus::source("hk", "shipped_category_functor_imports_across_files");

@@ -2,7 +2,7 @@
 
 This is a static proposal. No compiler, linker or runtime was invoked, no historical interface was rewritten, and no production source changed. C839 remains unselected. The new explicit nominal Region feature requires its own qualified compiler epoch; the frozen855 source results do not qualify the proposed declarations.
 
-The original C839 source remains `build/maps-entry-candidate/sources/Data.Mutable.Map.cinch`, SHA256 `c839d9b0868aaddfc9914fe515eeb613ba23bd934cc07dc4fa58e44463c00078`. The baseline remains `seed/prelude/Data/Mutable/Map.cinch`, SHA256 `0fc095f0bdcbe26f9ba3f26e5db8cb76891698784b744bb76e2e420dc14eb7c6`.
+The original C839 source remains `build/maps-entry-candidate/sources/Data.Mutable.Map.cinch`, SHA256 `c839d9b0868aaddfc9914fe515eeb613ba23bd934cc07dc4fa58e44463c00078`. The baseline remains `packages/stdlib/Data/Mutable/Map.cinch`, SHA256 `0fc095f0bdcbe26f9ba3f26e5db8cb76891698784b744bb76e2e420dc14eb7c6`.
 
 | Declaration | Exposure and role | Proposed declaration |
 | --- | --- | --- |

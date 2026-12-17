@@ -31,9 +31,9 @@ fn float_functions_match_reference() {
     let f: Value = serde_json::from_str(include_str!("fixtures/float-vectors.json")).unwrap();
     let rows = ROWS.iter().map(|(key, check)| format!("{check} {:?}", f[*key].as_str().unwrap())).collect::<Vec<_>>();
     let dir = common::project("float", &[
-        ("data/float.cinch", include_str!("../prelude/data/float.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_float", "float_functions_match_reference"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row; 200 means all passed");
@@ -59,7 +59,7 @@ fn float_kernels_compile_for_arm_wasm_and_big_endian_targets() {
             });
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("data/float.cinch"), include_str!("../prelude/data/float.cinch")).unwrap();
+        std::fs::write(project.join("data/float.cinch"), include_str!("../../packages/stdlib/data/float.cinch")).unwrap();
         std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_float", "float_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let source_project = project.clone();
@@ -89,7 +89,7 @@ fn float_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn float_declarations_have_canonical_documentation() {
-    common::assert_documented("Data.Float", include_str!("../prelude/data/float.cinch"));
+    common::assert_documented("Data.Float", include_str!("../../packages/stdlib/data/float.cinch"));
 }
 
 /// Checked consumer helpers.

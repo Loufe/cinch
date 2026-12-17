@@ -33,7 +33,7 @@ def digest(path: Path) -> str:
 
 def module_inventory(module: str) -> dict:
     """Record actual exports and their declaration lines, not inferred names."""
-    path = Path("seed/prelude") / (module.replace(".", "/") + ".cinch")
+    path = Path("packages/stdlib") / (module.replace(".", "/") + ".cinch")
     lines = (ROOT / path).read_text().splitlines()
     exports = [name.strip() for line in lines if line.startswith("  export ")
                for name in line.removeprefix("  export ").split(",")]

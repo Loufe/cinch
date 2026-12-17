@@ -39,7 +39,7 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
         execute(vec!["cargo".into(), "build".into(), "--locked".into(), "--release".into(), "--bin".into(), "cinch".into(), "--target-dir".into(), arg(&cargo_target)], &seed, &output.join("compiler-build.log"))?;
         copy(&cargo_target.join("release/cinch"), &output.join("cinch"))?;
     }
-    let package_path = seed.join("prelude/package.toml");
+    let package_path = bootstrap::base_library_root(&ctx.root).join("package.toml");
     let package = toml::parse(&fs::read_to_string(&package_path).map_err(|e| e.to_string())?).map_err(|e| e.0)?;
     let mut sources = BTreeMap::new();
     for module in package.get("modules").and_then(Json::as_array).ok_or("base package has no modules")? {

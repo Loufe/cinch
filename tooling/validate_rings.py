@@ -13,10 +13,10 @@ import subprocess
 from generate_ring_cases import source
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = {'Data.Mutable.Ring': ROOT / 'seed/prelude/data/mutable/ring.cinch',
-           'Data.Mutable.Vec': ROOT / 'seed/prelude/data/mutable/vec.cinch',
-           'Data.Mutable.Var': ROOT / 'seed/prelude/data/mutable/var.cinch',
-           'Data.Array': ROOT / 'seed/prelude/data/array.cinch'}
+MODULES = {'Data.Mutable.Ring': ROOT / 'packages/stdlib/data/mutable/ring.cinch',
+           'Data.Mutable.Vec': ROOT / 'packages/stdlib/data/mutable/vec.cinch',
+           'Data.Mutable.Var': ROOT / 'packages/stdlib/data/mutable/var.cinch',
+           'Data.Array': ROOT / 'packages/stdlib/data/array.cinch'}
 
 
 def digest(path: Path) -> str:

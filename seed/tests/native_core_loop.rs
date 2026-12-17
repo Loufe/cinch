@@ -25,7 +25,7 @@ fn proof_thread(run: impl FnOnce() + Send) {
 }
 
 fn checked_with_edits(extra: &str, overrides: &[(&str, String)]) -> cinch::Result<CheckedSourceProgram> {
-    let prelude = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     let path = prelude.join("NativeLoopControl.cinch");
     let mut edits = BTreeMap::from([(path.display().to_string(), format!("{CONTROL_MODULE}\n{extra}", CONTROL_MODULE = control_module_src()))]);
     for (relative, text) in overrides { edits.insert(prelude.join(relative).display().to_string(), text.clone()); }
@@ -125,7 +125,7 @@ fn actual_positional_result_preserves_checked_arithmetic_and_observation_epoch()
         let short = copy_src().replace("bytes-new (bytes-len src + 1)", "bytes-new 0");
         let error = checked_with_edits(&short, &[]).err().expect("a too-short actual allocation cannot satisfy the copy bound");
         assert!(error.message.contains("needs `Dec` evidence"), "{error:?}");
-        let nat = include_str!("../prelude/data/nat.cinch");
+        let nat = include_str!("../../packages/stdlib/data/nat.cinch");
         let arithmetic = "(+) x y = nat-add x y";
         assert_eq!(nat.matches(arithmetic).count(), 1);
         let false_arithmetic = nat.replacen(arithmetic, "(+) x y = 0", 1);

@@ -8,10 +8,10 @@ use serde_json::Value;
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("asn1", &[
-        ("text/asn1.cinch", include_str!("../prelude/text/asn1.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
+        ("text/asn1.cinch", include_str!("../../packages/stdlib/text/asn1.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_asn1", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(checks.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
@@ -33,7 +33,7 @@ fn asn1_matches_reference_der() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn asn1_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Asn1", include_str!("../prelude/text/asn1.cinch"));
+    common::assert_documented("Text.Asn1", include_str!("../../packages/stdlib/text/asn1.cinch"));
 }
 
 /// Checked consumer helpers.

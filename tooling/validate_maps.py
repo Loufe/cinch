@@ -76,7 +76,7 @@ def main() -> None:
         if not separator or name not in MODULES or name in overrides:
             parser.error("source overrides must name each selected module at most once as MODULE=PATH")
         overrides[name] = Path(value).resolve()
-    modules = {name: overrides.get(name, ROOT / "seed/prelude" / (name.replace(".", "/") + ".cinch")).read_bytes() for name in MODULES}
+    modules = {name: overrides.get(name, ROOT / "packages/stdlib" / (name.replace(".", "/") + ".cinch")).read_bytes() for name in MODULES}
     report = {"format": 1, "frontend": args.frontend, "compiler_sha256": digest(compiler), "runtime_sha256": digest(runtime),
               "runner_sha256": digest(Path(__file__)), "cpu_affinity": [args.cpu], "opt_level": args.opt_level,
               "sources": {name: hashlib.sha256(data).hexdigest() for name, data in modules.items()}, "suites": [], "status": "running"}

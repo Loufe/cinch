@@ -530,7 +530,7 @@ fn run_serve_subcommand(args: &[String]) {
         }
     }
     if prelude_dir.is_none() {
-        let default_prelude = PathBuf::from("seed/prelude");
+        let default_prelude = PathBuf::from("packages/stdlib");
         if default_prelude.is_dir() {
             prelude_dir = Some(default_prelude);
         }
@@ -632,7 +632,7 @@ fn main() {
         .get(1)
         .filter(|s| !s.starts_with('-'))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("seed/prelude"));
+        .unwrap_or_else(|| PathBuf::from("packages/stdlib"));
     let run_gpu = args.iter().any(|a| a == "--gpu-bench");
     let target = args
         .iter()

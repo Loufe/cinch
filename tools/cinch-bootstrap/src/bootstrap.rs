@@ -37,6 +37,9 @@ pub const NATIVE_BUILD_SCRIPT: &str = "compiler/build.rs";
 pub const NATIVE_GRAMMAR: &str = "tooling/tree-sitter-cinch";
 pub const SEED_TREE: &str = "compiler";
 pub const SEED_WORKING_TREE: &str = "seed";
+/// Where the base library lives. A revision from before it moved here keeps
+/// it at `<seed>/prelude`, and a pinned stage 0 or library provider can be one.
+pub const BASE_LIBRARY_TREE: &str = "packages/stdlib";
 pub const NATIVE_GRAMMAR_INPUTS: &[&str] = &["grammar.js", "tree-sitter.json", "src/scanner.c"];
 pub const NATIVE_GRAMMAR_BINDINGS: &[&str] =
     &["Cargo.toml", "bindings/rust/build.rs", "bindings/rust/lib.rs"];
@@ -192,6 +195,17 @@ impl BootstrapContext {
             SEED_TREE
         };
         let mut paths = vec![tree.to_string()];
+        let has_base = Command::new("git")
+            .args(["ls-tree", "--name-only", revision, "--", BASE_LIBRARY_TREE])
+            .current_dir(&where_dir)
+            .output()
+            .map_err(|e| format!("git ls-tree base library: {e}"))?;
+        if !has_base.status.success() {
+            return Err("git ls-tree base library failed".into());
+        }
+        if !has_base.stdout.is_empty() {
+            paths.push(BASE_LIBRARY_TREE.into());
+        }
         let manifest = Command::new("git")
             .args(["show", &format!("{revision}:{tree}/Cargo.toml")])
             .current_dir(&where_dir).output()
@@ -611,7 +625,7 @@ impl BootstrapContext {
             let roots = fs::read(&roots_path).ok()?;
             let entry_bytes = bootstrap_objects::provider_entry_for_roots(
                 &self.root,
-                &self.root.join("seed/prelude/package.toml"),
+                &self.root.join("packages/stdlib/package.toml"),
                 &roots,
             )
             .unwrap_or_else(|_| bootstrap_objects::ENTRY.to_vec());
@@ -893,7 +907,7 @@ impl BootstrapContext {
             if base_mods.contains(module) {
                 continue;
             }
-            let p = self.root.join(format!("seed/prelude/{module}.cinch"));
+            let p = self.root.join(format!("packages/stdlib/{module}.cinch"));
             let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
             files.insert(format!("{module}.cinch"), data);
         }
@@ -1240,7 +1254,7 @@ impl BootstrapContext {
 
     fn seed_env(&self, extra: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
         let mut map = extra.cloned().unwrap_or_else(|| environment().unwrap_or_default());
-        let prelude_dir = self.root.join("seed/prelude");
+        let prelude_dir = self.root.join("packages/stdlib");
         if prelude_dir.join("package.toml").is_file() {
             map.entry("CINCH_BASE".into())
                 .or_insert_with(|| prelude_dir.to_string_lossy().into_owned());
@@ -2869,11 +2883,23 @@ pub fn seed_source_root(directory: &Path) -> PathBuf {
     }
 }
 
+/// The base library's directory in the source tree at `directory`.
+pub fn base_library_root(directory: &Path) -> PathBuf {
+    let shared = directory.join(BASE_LIBRARY_TREE);
+    if shared.is_dir() {
+        shared
+    } else {
+        seed_source_root(directory).join("prelude")
+    }
+}
+
 pub fn collect_seed_sources(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let root = seed_source_root(directory);
     let mut files = BTreeMap::new();
+    // The base library is keyed as `prelude` wherever it lives, so moving the
+    // directory does not change a source hash.
     for part in ["src", "prelude", "runtime/src"] {
-        let base = root.join(part);
+        let base = if part == "prelude" { base_library_root(directory) } else { root.join(part) };
         for path in sys::walk_files(&base).map_err(|e| format!("walk {}: {e}", base.display()))? {
             let rel = path
                 .strip_prefix(&base)
@@ -3005,7 +3031,7 @@ pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, Strin
 }
 
 pub fn base_prelude_hash(root: &Path) -> Result<Option<String>, String> {
-    base_prelude_hash_dir(&root.join("seed/prelude"))
+    base_prelude_hash_dir(&root.join("packages/stdlib"))
 }
 
 fn base_prelude_hash_for_stage1(root: &Path) -> Result<Option<String>, String> {
@@ -4551,7 +4577,7 @@ mod telemetry_tests {
     #[test]
     fn base_prelude_hash_invalidates_on_module_or_facade_edit() {
         let dir = sys::TempDir::new("base-prelude-hash-").unwrap();
-        let prelude = dir.path().join("seed/prelude");
+        let prelude = dir.path().join("packages/stdlib");
         fs::create_dir_all(prelude.join("data")).unwrap();
         fs::write(
             prelude.join("package.toml"),

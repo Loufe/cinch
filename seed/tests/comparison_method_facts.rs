@@ -40,7 +40,7 @@ fn check_with_family(mut family: cinch::driver::PreludeSources, module: &str, or
     Ok(program)
 }
 
-const NAT: &str = include_str!("../prelude/data/nat.cinch");
+const NAT: &str = include_str!("../../packages/stdlib/data/nat.cinch");
 const LESS: &str = "(<) x y = lt-i64 (nat-cmp x y) 0";
 fn nat_client_src() -> &'static str { common::cinch_corpus::source("comparison_method_facts", "nat_client") }
 
@@ -68,7 +68,7 @@ fn changing_the_selected_nat_order_cannot_prove_a_false_result() {
 
 #[test]
 fn int_equality_requires_its_selected_body_too() {
-    let original = include_str!("../prelude/data/int.cinch");
+    let original = include_str!("../../packages/stdlib/data/int.cinch");
     let equality = "(==) x y = eq-i64 (int-cmp x y) 0";
     let source = common::cinch_corpus::source("comparison_method_facts", "int_equality_requires_its_selected_body_too");
     check_with_method("Data.Int", original, equality, equality, source).unwrap();
@@ -77,7 +77,7 @@ fn int_equality_requires_its_selected_body_too() {
 
 #[test]
 fn machine_comparisons_retain_their_exact_carrier() {
-    let original = include_str!("../prelude/data/machine.cinch");
+    let original = include_str!("../../packages/stdlib/data/machine.cinch");
     let less = "(<) x y = lt-u8 x y";
     let source = common::cinch_corpus::source("comparison_method_facts", "machine_comparisons_retain_their_exact_carrier");
     check_with_method("Data.Machine", original, less, less, source).unwrap();
@@ -116,7 +116,7 @@ fn ordinary_lexical_dispatch_requires_no_numeric_certificate() {
 
 #[test]
 fn an_arbitrary_selected_method_can_still_drive_an_ordinary_runtime_branch() {
-    let original = include_str!("../prelude/data/char.cinch");
+    let original = include_str!("../../packages/stdlib/data/char.cinch");
     let less = "(<) x y = lt-char x y";
     let source = common::cinch_corpus::source("comparison_method_facts", "an_arbitrary_selected_method_can_still_drive_an_ordinary_runtime_branch");
     assert_eq!(run(check_with_method("Data.Char", original, less, less, source).unwrap()), 42);
@@ -191,7 +191,7 @@ fn named_helpers_do_not_unfold_runtime_operators_as_mathematical_axioms() {
 
 #[test]
 fn contextual_integer_literals_retain_the_actual_runtime_carrier() {
-    let original = include_str!("../prelude/data/int.cinch");
+    let original = include_str!("../../packages/stdlib/data/int.cinch");
     let addition = "(+) x y = int-add x y";
     let changed = "(+) x y = if lt-i64 (int-cmp x 100) 0 then int-add x y else x";
     let source = common::cinch_corpus::source("comparison_method_facts", "contextual_integer_literals_retain_the_actual_runtime_carrier");

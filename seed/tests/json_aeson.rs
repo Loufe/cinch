@@ -19,13 +19,13 @@ mod common;
 use std::path::PathBuf;
 use std::process::Command;
 
-const GENERIC_SRC: &str = include_str!("../prelude/data/generic.cinch");
-const SCIENTIFIC_SRC: &str = include_str!("../prelude/data/scientific.cinch");
-const ARRAY_SRC: &str = include_str!("../prelude/data/array.cinch");
-const BASE64_ENC_SRC: &str = include_str!("../prelude/text/base64/encoding.cinch");
-const JSON_TYPES_SRC: &str = include_str!("../prelude/text/json/types.cinch");
-const JSON_GENERIC_SRC: &str = include_str!("../prelude/text/json/generic.cinch");
-const JSON_AESON_SRC: &str = include_str!("../prelude/text/json/aeson.cinch");
+const GENERIC_SRC: &str = include_str!("../../packages/stdlib/data/generic.cinch");
+const SCIENTIFIC_SRC: &str = include_str!("../../packages/stdlib/data/scientific.cinch");
+const ARRAY_SRC: &str = include_str!("../../packages/stdlib/data/array.cinch");
+const BASE64_ENC_SRC: &str = include_str!("../../packages/stdlib/text/base64/encoding.cinch");
+const JSON_TYPES_SRC: &str = include_str!("../../packages/stdlib/text/json/types.cinch");
+const JSON_GENERIC_SRC: &str = include_str!("../../packages/stdlib/text/json/generic.cinch");
+const JSON_AESON_SRC: &str = include_str!("../../packages/stdlib/text/json/aeson.cinch");
 
 fn write_project(name: &str, main: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

@@ -7,14 +7,14 @@ fn source_family_homes_precede_embedded_consumers_with_checked_hashes() {
     let cases: &[(&str, &[(&str, &str)], &str, &str, &str)] = &[
         (
             "core",
-            &[("data/core.cinch", include_str!("../prelude/data/core.cinch"))],
+            &[("data/core.cinch", include_str!("../../packages/stdlib/data/core.cinch"))],
             "Data.Core",
             "Data.Nat",
             common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes"),
         ),
         (
             "ordering",
-            &[("data/ordering.cinch", include_str!("../prelude/data/ordering.cinch"))],
+            &[("data/ordering.cinch", include_str!("../../packages/stdlib/data/ordering.cinch"))],
             "Data.Ordering",
             "Relation.Ord",
             common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes_2"),
@@ -22,8 +22,8 @@ fn source_family_homes_precede_embedded_consumers_with_checked_hashes() {
         (
             "category",
             &[
-                ("Functor.cinch", include_str!("../prelude/category/functor.cinch")),
-                ("Applicative.cinch", include_str!("../prelude/category/applicative.cinch")),
+                ("Functor.cinch", include_str!("../../packages/stdlib/category/functor.cinch")),
+                ("Applicative.cinch", include_str!("../../packages/stdlib/category/applicative.cinch")),
             ],
             "Category.Applicative",
             "Category.Traversable",
@@ -32,8 +32,8 @@ fn source_family_homes_precede_embedded_consumers_with_checked_hashes() {
         (
             "algebra",
             &[
-                ("Semigroup.cinch", include_str!("../prelude/algebra/semigroup.cinch")),
-                ("Monoid.cinch", include_str!("../prelude/algebra/monoid.cinch")),
+                ("Semigroup.cinch", include_str!("../../packages/stdlib/algebra/semigroup.cinch")),
+                ("Monoid.cinch", include_str!("../../packages/stdlib/algebra/monoid.cinch")),
             ],
             "Algebra.Monoid",
             "Category.Foldable",

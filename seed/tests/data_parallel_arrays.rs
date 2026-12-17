@@ -7,12 +7,12 @@ mod common;
 use std::process::Command;
 
 const SOURCES: &[(&str, &str)] = &[
-    ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
-    ("data/array/packed.cinch", include_str!("../prelude/data/array/packed.cinch")),
-    ("data/tensor.cinch", include_str!("../prelude/data/tensor.cinch")),
-    ("data/columnar.cinch", include_str!("../prelude/data/columnar.cinch")),
-    ("data/array/compute.cinch", include_str!("../prelude/data/array/compute.cinch")),
-    ("data/device.cinch", include_str!("../prelude/data/device.cinch")),
+    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+    ("data/array/packed.cinch", include_str!("../../packages/stdlib/data/array/packed.cinch")),
+    ("data/tensor.cinch", include_str!("../../packages/stdlib/data/tensor.cinch")),
+    ("data/columnar.cinch", include_str!("../../packages/stdlib/data/columnar.cinch")),
+    ("data/array/compute.cinch", include_str!("../../packages/stdlib/data/array/compute.cinch")),
+    ("data/device.cinch", include_str!("../../packages/stdlib/data/device.cinch")),
 ];
 
 fn run_cinch(tag: &str, extra_modules: &[(&str, &str)], main_src: &str) {
@@ -199,7 +199,7 @@ fn self_hosted_compiler_packed_execution_and_cross_module_fusion() {
     let fixities = cinch::parser::FixityTable::new();
     let tables = std::collections::HashMap::new();
     let prelude_source = "\n";
-    let core_source = include_str!("../prelude/data/core.cinch");
+    let core_source = include_str!("../../packages/stdlib/data/core.cinch");
     let dummy_main = common::cinch_corpus::source("data_parallel_arrays", "self_hosted_compiler_packed_execution_and_cross_module_fusion_2");
     let prelude = cinch::driver::parse_source(prelude_source, "Prelude.cinch", &fixities, &tables).unwrap();
     let core = cinch::driver::parse_source(core_source, "data/core.cinch", &fixities, &tables).unwrap();
