@@ -111,6 +111,54 @@ main =
 }
 
 #[test]
+fn partial_rethrow_preserves_only_completed_unwind_cleanups_in_lifo_order() {
+    let source = r#"
+import effect/throw
+import data/result (Result, Ok, Err)
+import data/core (List, Nil, Cons)
+
+data Fault
+  | Bad: Int -> Fault
+  | Other: Fault
+
+data %1 Res
+  | MkRes: Int -> Res
+
+consume: Res %1 -> Unit
+consume r = case r of MkRes _ -> ()
+
+work: Int -> [Throw Fault] Int
+work n = do
+  using outer <- 1 with (\_ -> ())
+  using early <- MkRes n with consume
+  consume early
+  using inner <- 2 with (\_ -> ())
+  throw (Bad n)
+
+forward: Int -> [Throw Fault] Int
+forward n =
+  try
+    work n
+  catch
+    Other -> 0
+
+main: Int
+main =
+  try
+    forward 7
+  catch
+    Other -> 0
+    Bad n with tr -> case tr of
+      MkTrace sites -> case sites of
+        Cons (MkTraceSegment _ 22 _) (Cons (CleanupReceipt _ 21 3) (Cons (CleanupReceipt _ 18 3) callers)) -> case callers of
+          Cons (MkTraceSegment _ 27 _) (Cons (MkTraceSegment _ 34 _) Nil) -> n
+          _ -> 0
+        _ -> 0
+"#;
+    assert_eq!(run_program("using-receipts", source), 7);
+}
+
+#[test]
 fn using_accepts_default_dispose_instance() {
     let source = r#"
 data Res

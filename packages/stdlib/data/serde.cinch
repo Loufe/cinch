@@ -13,7 +13,7 @@ import data/list (List, Nil, Cons)
 import data/option (Option, Some, None, option-to-list, list-to-option)
 import data/result (Result, result-to-option, either)
 import data/string
-import effect/throw (Throw, Trace, MkTrace, TraceSegment, MkTraceSegment, RepeatedFrames, Caught, MkCaught, ErrorReport, MkErrorReport)
+import effect/throw (Throw, Trace, MkTrace, TraceSegment, MkTraceSegment, RepeatedFrames, CleanupReceipt, Caught, MkCaught, ErrorReport, MkErrorReport)
 import relation/eq
 
 export SerSink (..), DeSource (..), Serialize, Deserialize
@@ -84,17 +84,21 @@ instance Serialize_ErrorReport: Serialize repr => Serialize (ErrorReport repr)
       serialize-into sink payload
       sink.ser-record-end ()
 
+serialize-site: forall (r: Region) err. SerSink r err -> I64 -> String -> I64 -> I64 -> [Mut r, Throw err] Unit
+serialize-site sink tag frame line column = do
+  sink.ser-record-begin tag
+  sink.ser-field "frame"
+  sink.ser-string frame
+  sink.ser-field "line"
+  sink.ser-i64 line
+  sink.ser-field "column"
+  sink.ser-i64 column
+  sink.ser-record-end ()
+
 instance Serialize_TraceSegment: Serialize TraceSegment
   serialize-into sink seg = case seg of
-    MkTraceSegment frame line column -> do
-      sink.ser-record-begin (1: I64)
-      sink.ser-field "frame"
-      serialize-into sink frame
-      sink.ser-field "line"
-      serialize-into sink line
-      sink.ser-field "column"
-      serialize-into sink column
-      sink.ser-record-end ()
+    MkTraceSegment frame line column -> serialize-site sink 1 frame line column
+    CleanupReceipt frame line column -> serialize-site sink 3 frame line column
     RepeatedFrames period omitted -> do
       sink.ser-record-begin (2: I64)
       sink.ser-field "period"
@@ -150,7 +154,7 @@ instance Deserialize_TraceSegment: Deserialize TraceSegment
       _ <- src.de-field "column"
       column <- src.de-i64 ()
       src.de-record-end ()
-      pure (MkTraceSegment frame line column))
+      pure (if tag == (3: I64) then CleanupReceipt frame line column else MkTraceSegment frame line column))
 
 instance Deserialize_Trace: Deserialize Trace
   deserialize-from src = do

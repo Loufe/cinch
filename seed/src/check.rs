@@ -225,7 +225,7 @@ pub(crate) enum ECore {
     /// run before propagating a cooperative abort. Each pair is a resource
     /// local and its close-function local, in LIFO order.
     AbortCleanup {
-        cleanups: Vec<(LocalId, LocalId)>,
+        cleanups: Vec<(LocalId, LocalId, ast::Span)>,
         body: Box<ECore>,
         ret_ty: Ty,
     },
@@ -743,7 +743,7 @@ fn free_locals(e: &ECore, bound: &mut Vec<LocalId>, out: &mut Vec<LocalId>) {
             free_locals(body, bound, out)
         }
         ECore::AbortCleanup { cleanups, body, .. } => {
-            for (resource, close) in cleanups {
+            for (resource, close, _) in cleanups {
                 if !bound.contains(resource) && !out.contains(resource) { out.push(*resource); }
                 if !bound.contains(close) && !out.contains(close) { out.push(*close); }
             }
@@ -1133,7 +1133,7 @@ fn assign_locals(e: &ECore, map: &mut HashMap<LocalId, LocalId>, next: &mut usiz
             assign_locals(body, map, next)
         }
         ECore::AbortCleanup { cleanups, body, .. } => {
-            for (resource, close) in cleanups {
+            for (resource, close, _) in cleanups {
                 note_local(*resource, map, next);
                 note_local(*close, map, next);
             }
@@ -1352,7 +1352,7 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
         },
         ECore::At(sp, body) => ECore::At(*sp, Box::new(remap_ecore(body, r))),
         ECore::AbortCleanup { cleanups, body, ret_ty } => ECore::AbortCleanup {
-            cleanups: cleanups.iter().map(|(resource, close)| (m(resource), m(close))).collect(),
+            cleanups: cleanups.iter().map(|(resource, close, span)| (m(resource), m(close), *span)).collect(),
             body: Box::new(remap_ecore(body, r)),
             ret_ty: r.ty(ret_ty),
         },
@@ -4212,16 +4212,27 @@ fn lower_ev(
     if !ecore_has_ev(e) {
         return lower_plain(e, cx);
     }
+    let site_call = |op, span: &ast::Span| {
+        let frame = C::ConstString {
+            ctor: cx.ck.string_ctor_id(),
+            bytes: cx.unit_name().into_bytes(),
+        };
+        ev_prim_call(op, Class::Raw, vec![
+            frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
+        ])
+    };
     match e {
         ECore::AbortCleanup { cleanups, body, ret_ty } => {
             let mut cleanup_bubble = bubble.clone();
-            for (resource, close) in cleanups.iter().rev() {
+            for (resource, close, span) in cleanups.iter().rev() {
                 let unit_l = fresh(next_id);
                 cx.inferred.borrow_mut().insert(unit_l, Class::Raw);
                 let close_call = C::App(
                     Box::new(C::Var(*close)),
                     vec![C::Var(*resource)],
                 );
+                let receipt = site_call(EvOp::CleanupSite, span);
+                cleanup_bubble = C::Let(fresh(next_id), Class::Raw, Box::new(receipt), Box::new(cleanup_bubble));
                 cleanup_bubble = C::Let(
                     unit_l,
                     Class::Raw,
@@ -4758,13 +4769,7 @@ fn lower_ev(
         ECore::At(span, body) if matches!(body.as_ref(), ECore::Perform { .. } | ECore::EffCheck(..)) => {
             // No trace operation on the normal edge. A capture follows the
             // same edge as an abort; only the latter records a frame.
-            let frame = C::ConstString {
-                ctor: cx.ck.string_ctor_id(),
-                bytes: cx.unit_name().into_bytes(),
-            };
-            let site = ev_prim_call(EvOp::TraceSite, Class::Raw, vec![
-                frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
-            ]);
+            let site = site_call(EvOp::TraceSite, span);
             let traced = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(bubble.clone()));
             lower_ev(body, cx, next_id, &traced)
         }
@@ -6733,6 +6738,7 @@ impl UseNode {
 /// A binder's usage obligation (ownership and usage design, section 2).
 #[derive(Clone, Debug)]
 pub(crate) struct UsingGuard {
+    pub span: ast::Span,
     pub resource: LocalId,
     pub close: LocalId,
     pub lam: usize,

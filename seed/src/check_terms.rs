@@ -24285,6 +24285,7 @@ impl Checker {
         let close_l = self.fresh_local();
         self.note_local_ty(close_l, &close_ty);
         self.using_guards.push(UsingGuard {
+            span: sspan,
             resource: l,
             close: close_l,
             lam: self.lam_depth,
@@ -26207,7 +26208,7 @@ impl Checker {
         Ok(())
     }
 
-    fn active_abort_cleanups(&self) -> Vec<(LocalId, LocalId)> {
+    fn active_abort_cleanups(&self) -> Vec<(LocalId, LocalId, ast::Span)> {
         let mut cleanups = Vec::new();
         for guard in self.using_guards.iter().rev() {
             if guard.lam != self.lam_depth {
@@ -26216,7 +26217,7 @@ impl Checker {
             if self.is_local_consumed_so_far(guard.resource) {
                 continue;
             }
-            cleanups.push((guard.resource, guard.close));
+            cleanups.push((guard.resource, guard.close, guard.span));
         }
         cleanups
     }
@@ -28826,7 +28827,7 @@ fn rec_walk(
         }
         ECore::EffCheck(inner, _) => rec_walk(inner, guard, owner, by_local, edges),
         ECore::AbortCleanup { cleanups, body, .. } => {
-            for (resource, close) in cleanups {
+            for (resource, close, _) in cleanups {
                 record(resource, None);
                 record(close, None);
             }
@@ -28841,7 +28842,7 @@ fn rec_collect_refs(e: &ECore, by_local: &HashMap<LocalId, usize>, out: &mut Vec
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => rec_collect_refs(body, by_local, out),
         ECore::AbortCleanup { cleanups, body, .. } => {
-            for (resource, close) in cleanups {
+            for (resource, close, _) in cleanups {
                 if let Some(&r) = by_local.get(resource) { out.push(r); }
                 if let Some(&r) = by_local.get(close) { out.push(r); }
             }
@@ -29399,7 +29400,7 @@ fn ecore_mentions_local(e: &ECore, target: LocalId) -> bool {
             ecore_mentions_local(handler, target) || ecore_mentions_local(body, target)
         }
         ECore::AbortCleanup { cleanups, body, .. } => {
-            cleanups.iter().any(|(resource, close)| *resource == target || *close == target)
+            cleanups.iter().any(|(resource, close, _)| *resource == target || *close == target)
                 || ecore_mentions_local(body, target)
         }
         ECore::Int(_)
@@ -29492,7 +29493,7 @@ fn ecore_local_escapes(e: &ECore, k: LocalId) -> bool {
             ecore_local_escapes(handler, k) || ecore_local_escapes(body, k)
         }
         ECore::AbortCleanup { cleanups, body, .. } => {
-            cleanups.iter().any(|(resource, close)| *resource == k || *close == k)
+            cleanups.iter().any(|(resource, close, _)| *resource == k || *close == k)
                 || ecore_local_escapes(body, k)
         }
         ECore::Perform { args, .. } => args.iter().any(|a| ecore_local_escapes(a, k)),

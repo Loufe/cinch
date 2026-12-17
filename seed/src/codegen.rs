@@ -1063,6 +1063,7 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
         "declare i64 @cinch_ev_trace_index(ptr, i32)",
+        "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
         "declare i64 @cinch_ev_take_trace()",
         "declare i64 @cinch_ev_restore_trace(i64)",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
@@ -3659,7 +3660,7 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::Push => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw],
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
-            crate::core::EvOp::TraceSite => vec![Class::Obj, Class::Raw, Class::Raw],
+            crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
@@ -11706,7 +11707,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                TraceSite => unreachable!("site literals are lowered in the containing unit"),
+                TraceSite | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
                 Abort | Capture => {
                     let r = rt_call(
                         b,
@@ -14299,7 +14300,7 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
             } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
-                | PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. }) {
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -15888,7 +15889,7 @@ impl CoreEmitter<'_, '_> {
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
                 | PrimOp::ViewProxyCarrier { .. }
-                | PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. },
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
@@ -17214,7 +17215,7 @@ impl CoreEmitter<'_, '_> {
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
         }
-        if let Core::Prim(PrimOp::Ev { op: op @ crate::core::EvOp::TraceSite, .. }) = f {
+        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite), .. }) = f {
             let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
                 return err("trace site requires a constant name and source position");
             };

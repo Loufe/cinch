@@ -9,6 +9,7 @@ use std::cell::RefCell;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Frame {
     Site { name: i64, line: i64, column: i64 },
+    Cleanup { name: i64, line: i64, column: i64 },
     Repeat { period: usize, omitted: i64 },
 }
 
@@ -104,6 +105,26 @@ pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: 
     0
 }
 
+/// Only the unwind edge calls this, after the disposer has returned.
+/// Unlike a synthetic partial rethrow, an actual close is never skipped.
+///
+/// # Safety
+/// `table` and `site` have the same contract as `cinch_ev_trace_index`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_ev_cleanup_index(table: *const CallSiteMeta, site: u32) -> i64 {
+    if EFFECTS.get().yielding == YIELD_ABORT {
+        let meta = unsafe { &*table.add(site as usize) };
+        TRACE.with_borrow_mut(|state| {
+            state.push_site(Frame::Cleanup {
+                name: meta.name as usize as i64,
+                line: i64::from(meta.line),
+                column: i64::from(meta.column),
+            });
+        });
+    }
+    0
+}
+
 // Native ABI of effect/throw and data/core. The head of the list is the
 // throw site, followed by callers in unwind order. Only the String field
 // of a segment is counted; line and column are raw I64s.
@@ -123,6 +144,7 @@ pub extern "C" fn cinch_ev_take_trace() -> i64 {
             let segment = match frame {
                 Frame::Site { name, line, column } => ctor(shape_field(0, 1), [name, line, column]),
                 Frame::Repeat { period, omitted } => ctor(shape_field(1, 0), [period as i64, omitted]),
+                Frame::Cleanup { name, line, column } => ctor(shape_field(2, 1), [name, line, column]),
             };
             list = ctor(shape_field(1, 3), [segment, list]);
         }
@@ -142,10 +164,11 @@ pub unsafe extern "C" fn cinch_ev_restore_trace(trace: i64) -> i64 {
         let mut list = *(trace as usize as *const i64) as usize as *const i64;
         while ctor_tag_of(list.cast()) == 1 {
             let fields = *list as usize as *const i64;
-            state.frames.push(if ctor_tag_of(fields.cast()) == 0 {
-                Frame::Site { name: *fields, line: *fields.add(1), column: *fields.add(2) }
-            } else {
-                Frame::Repeat { period: *fields as usize, omitted: *fields.add(1) }
+            state.frames.push(match ctor_tag_of(fields.cast()) {
+                0 => Frame::Site { name: *fields, line: *fields.add(1), column: *fields.add(2) },
+                1 => Frame::Repeat { period: *fields as usize, omitted: *fields.add(1) },
+                2 => Frame::Cleanup { name: *fields, line: *fields.add(1), column: *fields.add(2) },
+                _ => unreachable!("unknown trace segment"),
             });
             list = *list.add(1) as usize as *const i64;
         }
