@@ -10,6 +10,10 @@ import cinch/ast (DData, DFun, DGeneratedGroup, DImport, DInstance, DMeta, Decl,
 import cinch/meta/eval (MetaEvalState, MetaFnEnv, build-fn-env, eval-meta-expr, eval-quote-payload, eval-rule-body)
 import cinch/meta/tables (builtin-compiler-row-decls, collect-class-mods, collect-snapshot-paths, head-ctor-symbol, is-derive-req-stub, populate-reflection-tables, populate-snapshots, render-table-record-decls, sig-symbol-of-head)
 import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVModulePath, MVSpan, MVString, MVSymbol, MVTypeDeclAst, MVValueDeclAst, empty-table-store, has-meta-work, table-insert-row, table-rows, table-total-rows)
+import cinch/core/ops (CoreDefinition)
+import cinch/meta/tables (populate-resolved-instances)
+import cinch/meta/types (normalize-table-name)
+import data/list (foldl, concat-map)
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
 import cinch/report (Diagnostic)
@@ -20,11 +24,11 @@ import data/list (List, Nil, Cons, map, reverse, any, find, filter-map, elem, lo
 import data/nat
 import data/option (Option, None, Some)
 import data/result (Result, Err, Ok)
-import data/string (pack, string-from-bytes, unpack)
+import data/string (pack, string-from-bytes, string-to-bytes, unpack)
 import text/lex/token (Span)
 import text/scan (string-contains, string-drop, string-index-of, string-join, string-split-on, string-starts-with, string-strip)
 
-export collect-snapshot-paths, has-meta-work, run-meta-program
+export collect-snapshot-paths, has-meta-work, run-meta-program, run-resolution-lints
 
 default-meta-fixes: List (String, Fix)
 default-meta-fixes =
@@ -73,7 +77,73 @@ run-meta-program prog loaded-snaps =
         store2 = insert-fact-decls fn-env prog store1
         store3 = run-rules-fixpoint 8 fn-env (prog.modules) store2
         cap-errs = check-manifest-capabilities loaded-snaps store3
-    in materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs)
+    in case materialize-sinks fn-env prog store3 (snap-errs <> quote-args-errs <> cap-errs) of
+      (updated, notes, errors) ->
+        if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, notes, errors)
+        else let frozen = filter-map freeze-input (hash-map-to-list loaded-snaps)
+             in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), notes, errors)
+
+-- Parsed module headers cross parMap. Bytes is mutable, so retain the
+-- validated JSON and manifest text as immutable Strings.
+freeze-input: (String, Bytes) -> Option (String, String)
+freeze-input (path, raw) = case string-from-bytes raw of
+  Some txt -> Some (path, txt)
+  None -> None
+
+-- Resolution lints must not run with an empty table before type checking:
+-- negative queries would report a false failure. Keep the same snapshots
+-- and plugin grants for the late pass, including in the in-memory server.
+reads-resolution: Expr -> Bool
+reads-resolution expr = case expr of
+  EDo _ stmts -> reads-resolution stmts
+  EArg _ stmt rest -> reads-resolution stmt || reads-resolution rest
+  EBind _ _ rhs -> reads-resolution rhs
+  EApp _ fn arg -> reads-resolution fn || reads-resolution arg
+  EBin _ _ l r -> reads-resolution l || reads-resolution r
+  EVar _ n -> normalize-table-name n == "meta/resolved-instances"
+  ECon _ n _ -> normalize-table-name n == "meta/resolved-instances"
+  ERecord _ n _ -> normalize-table-name n == "meta/resolved-instances"
+  _ -> False
+
+late-lint: Decl -> Bool
+late-lint d = case d of
+  DMeta _ (MetaLint _ _ _ body _) -> reads-resolution body
+  _ -> False
+
+retain-lint-inputs: List (String, String) -> Module -> Module
+retain-lint-inputs snaps m =
+  let ds = module-decls m
+  in if not (any late-lint ds) then m else
+    Module (m.span) (m.name) (decl-spine (m.span) (map (retain-lint-input snaps) ds))
+
+retain-lint-input: List (String, String) -> Decl -> Decl
+retain-lint-input snaps d = case d of
+  DMeta sp (MetaLint s scoped n body _) | reads-resolution body ->
+    DMeta sp (MetaLint s scoped n body (Some snaps))
+  _ -> d
+
+resolution-lints: Module -> List (String, Span, Expr, List (String, String))
+resolution-lints m = filter-map (\d -> case d of
+  DMeta sp (MetaLint _ _ _ body (Some snaps)) -> Some (m.name, sp, body, snaps)
+  _ -> None) (module-decls m)
+
+run-resolution-lints: Program -> List CoreDefinition -> List Diagnostic
+run-resolution-lints prog defs =
+  if not (has-meta-work prog) then [] else
+  let lints = concat-map resolution-lints (prog.modules)
+  in case lints of
+    [] -> []
+    (_, _, _, frozen) : _ ->
+      let env = build-fn-env prog
+          snaps = foldl (\acc (path, txt) -> hash-map-insert path (string-to-bytes txt) acc) hash-map-empty frozen
+          (reflected, errors) = populate-snapshots prog snaps (populate-reflection-tables prog empty-table-store)
+          facts = insert-fact-decls env prog reflected
+          rules = run-rules-fixpoint 8 env (prog.modules) facts
+          rows = populate-resolved-instances defs rules
+          checked = foldl (\store (owner, sp, body, _) ->
+            eval-rule-body 20000 (MetaEvalState env store (MetaSiteCtx owner sp)) body) rows lints
+          (_, diagnostics) = collect-diag-rows (table-rows "compiler/Diagnostic" checked) [] []
+      in errors <> check-manifest-capabilities snaps checked <> diagnostics
 
 -- ---------------------------------------------------------------------------
 -- Manifest `[[meta_plugins]]` capability enforcement (`E-META-CAPABILITY`)
@@ -365,7 +435,7 @@ run-mod-rules fn-env mname ds store = case ds of
             DMeta sp (MetaRule _ _ _ _ body) ->
               let st = MetaEvalState fn-env store (MetaSiteCtx mname sp) in
               eval-rule-body 20000 st body
-            DMeta sp (MetaLint _ _ _ body) ->
+            DMeta sp (MetaLint _ _ _ body _) | not (reads-resolution body) ->
               let st = MetaEvalState fn-env store (MetaSiteCtx mname sp) in
               eval-rule-body 20000 st body
             _ -> store in
@@ -490,7 +560,7 @@ imports-meta-compiler-consumer ds = case ds of
 
 builtin-meta-compiler-import: String
 builtin-meta-compiler-import =
-  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaSyntaxIslands)"
+  "import meta/compiler (TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands)"
 
 has-emitted-instance-for: String -> List (List (String, MetaVal)) -> Bool
 has-emitted-instance-for mname rows = any (row-is-instance-for mname) rows

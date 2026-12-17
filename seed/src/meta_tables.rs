@@ -2971,6 +2971,20 @@ impl TableRegistry {
         // --- Step 3 `meta/*` (Eager call/dispatch/verification) ---
         add_set(
             &mut r,
+            "meta/resolved-instances",
+            TableStep::Step3CoreLint,
+            PopulationMode::Eager,
+            vec![
+                col("caller", MetaColType::Symbol, 0, true),
+                col("signature", MetaColType::Symbol, 1, true),
+                col("clause", MetaColType::String, 2, true),
+                col("rank", MetaColType::Nat, 3, false),
+            ],
+            &["caller", "signature", "clause", "rank"],
+            true,
+        );
+        add_set(
+            &mut r,
             "meta/calls",
             TableStep::Step3CoreLint,
             PopulationMode::Eager,

@@ -53310,7 +53310,9 @@ impl Checker {
                     }
                 }
                 for inst in &self.instance_list {
-                    if !inst.implicit || inst.base || self.embedded_modules.contains(&inst.module) {
+                    // A ladder intentionally has competing heads. Its selected
+                    // factories belong to the Step 3 audit, not this Const index.
+                    if !inst.implicit || inst.base || inst.resolve_ladder.is_some() || self.embedded_modules.contains(&inst.module) {
                         continue;
                     }
                     let head_ty = inst
@@ -53334,7 +53336,7 @@ impl Checker {
                         .map_err(|e| Error::plain(e.to_string()))?;
                 }
                 for (module, inst_decl) in &self.pending_instance_heads {
-                    if inst_decl.named || self.embedded_modules.contains(module) {
+                    if inst_decl.named || inst_decl.resolve_ladder.is_some() || self.embedded_modules.contains(module) {
                         continue;
                     }
                     let iname = inst_decl_name(inst_decl);
@@ -57628,6 +57630,20 @@ impl Checker {
 
         let calls_tid = engine.registry.id_of("meta/calls");
         let mcalls_tid = engine.registry.id_of("meta/method-calls");
+        let resolved_tid = engine.registry.id_of("meta/resolved-instances");
+        // Index only the ladder factories. A solver trial may be rolled
+        // back; only evidence surviving in checked Core is a selection.
+        let mut clauses = HashMap::new();
+        if resolved_tid.is_some() {
+            for inst in &self.instance_list {
+                let Some(ladder) = inst.resolve_ladder.as_deref() else { continue };
+                let Some(label) = inst.name.strip_prefix("_selected_resolve_")
+                    .or_else(|| inst.name.strip_prefix("_resolve_"))
+                    .and_then(|s| s.strip_prefix(ladder))
+                    .and_then(|s| s.strip_prefix('_')) else { continue };
+                clauses.insert(inst.base_id, (inst.target.class.as_str(), label, inst.resolve_rank));
+            }
+        }
         let eff_ops_tid = engine.registry.id_of("meta/effect-ops");
         let handlers_tid = engine.registry.id_of("meta/handler-bindings");
         let param_calls_tid = engine.registry.id_of("meta/param-calls");
@@ -57685,6 +57701,8 @@ impl Checker {
             cs: &'a mut crate::interface::CallSummaryExport,
             calls_tid: Option<crate::meta_tables::TableId>,
             mcalls_tid: Option<crate::meta_tables::TableId>,
+            resolved_tid: Option<crate::meta_tables::TableId>,
+            clauses: &'a HashMap<GlobalId, (&'a str, &'a str, usize)>,
             eff_ops_tid: Option<crate::meta_tables::TableId>,
             handlers_tid: Option<crate::meta_tables::TableId>,
             param_calls_tid: Option<crate::meta_tables::TableId>,
@@ -57836,6 +57854,16 @@ impl Checker {
                     }
                 }
                 Core::InstDict(gid, args, _) => {
+                    if let Some((signature, clause, rank)) = cx.clauses.get(gid) {
+                        if let Some(tid) = cx.resolved_tid {
+                            cx.engine.insert_fact(tid, &[
+                                MetaValue::global_symbol(cx.caller_sym),
+                                MetaValue::global_symbol(signature),
+                                MetaValue::String((*clause).to_owned()),
+                                MetaValue::Nat(*rank as u128),
+                            ]);
+                        }
+                    }
                     if let Some(tid) = cx.deps_tid {
                         cx.engine.insert_fact(
                             tid,
@@ -58936,6 +58964,8 @@ impl Checker {
                     cs,
                     calls_tid,
                     mcalls_tid,
+                    resolved_tid,
+                    clauses: &clauses,
                     eff_ops_tid,
                     handlers_tid,
                     param_calls_tid,

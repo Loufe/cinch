@@ -48,6 +48,34 @@ main = 0
 }
 
 #[test]
+fn resolution_lint_observes_only_the_winning_clause() {
+    let source = r#"
+import meta/compiler (diag)
+
+signature Codec a
+  tag: a -> Int
+
+resolve instance Codec a
+  | losing: a ~ Int => tag _ = 9
+  | winning (before losing): a ~ Int => tag _ = 4
+
+meta lint prohibit-codec = do
+  f <- meta/functions { name = "main" }
+  chosen <- meta/resolved-instances { clause = "winning" }
+  guard (chosen.caller == f.symbol)
+  insert compiler/Diagnostic (diag/error "E-CODEC" f.span "prohibited codec selected")
+
+main: Int
+main = tag (1: Int)
+"#;
+    let dir = common::project("resolve-audit", &[("Main.cinch", source)]);
+    let err = common::build(&dir, "Main.cinch", "prog").expect_err("lint must see the ranked winner");
+    assert!(err.contains("prohibited codec selected"), "{err}");
+    let allowed = source.replace("clause = \"winning\"", "clause = \"losing\"");
+    assert_eq!(run_program("resolve-audit-loser", &allowed), 4);
+}
+
+#[test]
 fn resolve_payload_codecs_across_modules() {
     let policy = r#"
 export PayloadCodec, encoding, Protobuf, proto, MsgPack, pack, Json, json, DefaultPolicy
