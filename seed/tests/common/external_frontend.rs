@@ -7,6 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod modules;
+
 pub struct Frontend {
     pub compiler: PathBuf,
     pub interfaces: PathBuf,
@@ -276,7 +278,7 @@ pub fn configured() -> Result<Option<Frontend>, String> {
     }
 }
 
-fn validate_interfaces(path: &Path) -> Result<BTreeSet<String>, String> {
+pub(super) fn validate_interfaces(path: &Path) -> Result<BTreeSet<String>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read external interfaces: {e}"))?;
     if bytes.starts_with(b"CINCHPK1") || bytes.starts_with(b"CINCHPK4") {
         let names = packed_interface_names(&bytes).ok_or("invalid external packed interface directory")?;
@@ -655,25 +657,37 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     let invocation_id = next_invocation_id();
     let work = dir.join(".cinch-self-tests").join(&invocation_id);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let mut bundle = String::new();
-    let mut inputs = Vec::new();
-    for (relative, text) in prelude_files {
-        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
-        inputs.push(Json::obj(vec![("path", Json::Str(relative)), ("hash", Json::Str(cinch::interface::content_hash(&text)))]));
-    }
-    for file in files {
+    let requested_output = out.is_some();
+    let exe = out.map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| dir.clone()).join(p) }).unwrap_or_else(|| if mode == Mode::EmitObject { entry.with_extension("o") } else { work.join("program") });
+    let mut sources = prelude_files;
+    for file in &files {
         let relative = file.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
-        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        // Escape labels so a newline in a filename cannot become source text.
-        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
-        inputs.push(Json::obj(vec![("path", Json::Str(relative)), ("hash", Json::Str(cinch::interface::content_hash(&text)))]));
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        sources.push((relative, text));
     }
-    // The entry stem also names the build manifest emitted by the frontend.
+    let inputs = sources.iter().map(|(relative, text)| Json::obj(vec![
+        ("path", Json::Str(relative.clone())),
+        ("hash", Json::Str(cinch::interface::content_hash(text))),
+    ])).collect();
+    // Count reachable project files before adding implicit prelude sources.
+    // A standalone snippet still uses the source frontend, where declarations
+    // such as effect operation tables can remain in the same compilation unit.
+    // Custom targets and explicit IR/object requests retain their own commands.
+    if matches!(mode, Mode::Build | Mode::Run) && files.len() > 1
+        && objects.is_none() && request.flags.is_empty() && request.link.is_none()
+        && request.unit_roots.is_empty() && !request.emit_core
+        && std::env::var_os("CINCH_TEST_STANDALONE").is_some()
+        && project_module_root(&dir, &entry, &entry) == "Main"
+    {
+        return modules::drive(&dir, &entry, &work, &interfaces, &exe, mode, request, sources, inputs);
+    }
+    let mut bundle = String::new();
+    for (relative, text) in sources {
+        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
+    }
     let source = work.join(entry.file_name().ok_or("external test entry needs a filename")?);
     std::fs::write(&source, bundle).map_err(|e| e.to_string())?;
     let mut ir = work.join("output.ll");
-    let requested_output = out.is_some();
-    let exe = out.map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| dir.clone()).join(p) }).unwrap_or_else(|| if mode == Mode::EmitObject { entry.with_extension("o") } else { work.join("program") });
     let report = work.join("link-report.txt");
     let flag = match mode { Mode::Check => "--check", Mode::EmitIr => "--emit-ir", Mode::EmitObject => "--emit-object", Mode::Build | Mode::Run => "--compile-only" };
     let flag = if request.emit_core {
