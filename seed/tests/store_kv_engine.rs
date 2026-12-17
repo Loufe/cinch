@@ -475,6 +475,7 @@ insert-range sh kbuf vbuf i end tag =
     if ne-u8 st kv-ok then False
       else insert-range sh kbuf vbuf (wrapping-add-u32 i 1) end tag
 
+#[diverges]
 delete-even: KvShard -> I64 -> U32 -> U32 -> [MVar] Bool
 delete-even sh kbuf i end =
   if ge-u32 i end then True
@@ -484,6 +485,7 @@ delete-even sh kbuf i end =
     if ne-u8 d 1 then False
       else delete-even sh kbuf (wrapping-add-u32 i 2) end
 
+#[diverges]
 verify-range: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] Bool
 verify-range sh kbuf vbuf i end step tag =
   if ge-u32 i end then True

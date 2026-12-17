@@ -483,6 +483,7 @@ send-n-udp w fd dst i limit =
     send-n-udp w fd dst (wrapping-add-u8 i 1) limit
   else ()
 
+#[diverges]
 count-udp-and-reorders: forall r. SimWorld r -> I32 -> U8 -> U32 -> U32 -> [Mut r] (U32, U32)
 count-udp-and-reorders w fd-raw prev-tag seen reorders =
   case sim-udp-recv w (fd-of fd-raw) of
@@ -494,6 +495,7 @@ count-udp-and-reorders w fd-raw prev-tag seen reorders =
       count-udp-and-reorders w fd-raw tag (wrapping-add-u32 seen 1) next-reorders
 
 -- | Reassemble partial TCP reads into `out` and verify `partial-count > 0`.
+#[diverges]
 read-all-tcp: forall r. SimWorld r -> I32 -> Bytes -> Nat -> U32 -> [Mut r] (Nat, U32)
 read-all-tcp w fd-raw out pos reads =
   case sim-tcp-recv w (fd-of fd-raw) 64 of
@@ -504,6 +506,7 @@ read-all-tcp w fd-raw out pos reads =
     Err _ -> (pos, reads)
 
 -- | Send a full payload over TCP looping through forced partial writes.
+#[diverges]
 write-all-tcp: forall r. SimWorld r -> Fd -> Bytes -> Nat -> U32 -> [Mut r] U32
 write-all-tcp w fd src pos writes =
   if pos >= bytes-len src then writes
