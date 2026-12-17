@@ -2357,6 +2357,11 @@ impl Checker {
                 Ok(value)
             }
             ast::Term::App(f, args, span) => {
+                if let ast::Term::Var(p) = &**f {
+                    if matches!(p.name.text.as_str(), "$trace-prompt" | "$with-cause") {
+                        return self.trace_scope(env, &p.name.text, args, None, *span);
+                    }
+                }
                 if matches!(&**f, ast::Term::Var(p) if p.name.text == "$forward-trace") {
                     let [trace, error] = args.as_slice() else {
                         return Err(Error::at(*span, "malformed partial catch dispatch"));
@@ -4597,6 +4602,13 @@ impl Checker {
             };
             let lam = self.capture_ev_closure(lam, env, uses_start, unit_param);
             return Ok(app_spine(ECore::Prim(PrimOp::Delay), vec![lam]));
+        }
+        if let ast::Term::App(f, args, span) = term {
+            if let ast::Term::Var(p) = &**f {
+                if matches!(p.name.text.as_str(), "$trace-prompt" | "$with-cause") {
+                    return self.trace_scope(env, &p.name.text, args, Some(expected), *span).map(|p| p.0);
+                }
+            }
         }
         // Bidirectional checking against zero-cost `Sing carrier val` (`sing`,
         // literals, constructors, lists, tuples).
@@ -24986,6 +24998,34 @@ impl Checker {
         Ok(ast::ConPath { segments: vec![resolved] })
     }
 
+    fn trace_scope(&mut self, env: &mut Env, name: &str, args: &[ast::Term], expected: Option<&Ty>, span: ast::Span) -> Result<(ECore, Ty)> {
+        use crate::core::EvOp;
+        let ev = |op, arg| ECore::App(Box::new(ECore::Prim(PrimOp::Ev { op, class: Class::Raw })), vec![arg]);
+        let body = args.last().expect("internal trace scope needs a body");
+        let (body, ty) = match expected {
+            Some(ty) => (self.check(env, body, ty)?, ty.clone()),
+            None => self.infer(env, body)?,
+        };
+        if !ecore_has_ev(&body) {
+            return Ok((body, ty));
+        }
+        let marker = self.fresh_local();
+        self.note_local_ty(marker, &Ty::Unit);
+        if name == "$trace-prompt" {
+            return Ok((ECore::Let(marker, Box::new(ev(EvOp::TracePrompt, ECore::Int(0))), Box::new(body)), ty));
+        }
+        let cause = self.resolved_prelude_value("effect/throw", "caught-cause", span)?;
+        let term = ast::Term::App(Box::new(ast::Term::Var(cause)), args[..2].to_vec(), span);
+        let (segment, _) = self.infer(env, &term)?;
+        let result = self.fresh_local();
+        self.note_local_ty(result, &ty);
+        let leave = self.fresh_local();
+        self.note_local_ty(leave, &Ty::Unit);
+        let done = ECore::Let(leave, Box::new(ev(EvOp::LeaveCause, ECore::Int(0))), Box::new(ECore::Var(result)));
+        let run = ECore::Let(result, Box::new(body), Box::new(done));
+        Ok((ECore::Let(marker, Box::new(ev(EvOp::EnterCause, segment)), Box::new(run)), ty))
+    }
+
     fn catch_arm_error_ty(&mut self, env: &mut Env, arm: &ast::CatchArm) -> Result<Ty> {
         if let Some(error_ty) = &arm.error_ty {
             return self.annotation_type(env, error_ty);
@@ -25078,7 +25118,10 @@ impl Checker {
                 )),
                 span,
             );
-            nested = Some(ast::Term::App(Box::new(typed), vec![arg], span));
+            let marked = ast::Term::App(Box::new(ast::Term::Var(ast::VarPath {
+                quals: Vec::new(), name: ast::Name::new("$trace-prompt", span),
+            })), vec![arg], span);
+            nested = Some(ast::Term::App(Box::new(typed), vec![marked], span));
         }
         let nested = nested.expect("try/catch has at least one error group");
         fn build_error_match(
@@ -25095,6 +25138,12 @@ impl Checker {
                 .1
                 .iter()
                 .map(|arm| {
+                    let scoped = ast::Term::App(Box::new(ast::Term::Var(ast::VarPath {
+                        quals: Vec::new(), name: ast::Name::new("$with-cause", arm.span),
+                    })), vec![
+                        ast::Term::Var(ast::VarPath { quals: Vec::new(), name: err_name.clone() }),
+                        captured_var.clone(), arm.body.clone(),
+                    ], arm.span);
                     ast::Alt::Arm(ast::AltArm {
                         attrs: Vec::new(),
                         pat: arm.pat.clone(),
@@ -25108,12 +25157,12 @@ impl Checker {
                                     pat: ast::Pat::Var(trace_name.clone(), arm.span),
                                     guard: None,
                                     guard_attrs: Vec::new(),
-                                    body: arm.body.clone(),
+                                    body: scoped,
                                     span: arm.span,
                                 })],
                                 arm.span,
                             ),
-                            None => arm.body.clone(),
+                            None => scoped,
                         },
                         span: arm.span,
                     })
@@ -25148,9 +25197,6 @@ impl Checker {
                 alts,
                 span,
             );
-            if exhaustive && group.1.iter().all(|arm| arm.trace.is_none()) {
-                return dispatch;
-            }
             // Snapshot before evaluating guards: a guard can catch a different error.
             ast::Term::Case(
                 Box::new(ast::Term::Var(take_trace.clone())),

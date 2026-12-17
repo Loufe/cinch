@@ -1066,6 +1066,9 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
         "declare i64 @cinch_ev_take_trace()",
         "declare i64 @cinch_ev_restore_trace(i64)",
+        "declare i64 @cinch_ev_trace_prompt()",
+        "declare i64 @cinch_ev_enter_cause(i64)",
+        "declare i64 @cinch_ev_leave_cause()",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
         "declare i64 @cinch_ev_is_yielding()",
         "declare i64 @cinch_ev_is_caught(i64)",
@@ -3661,7 +3664,7 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
             crate::core::EvOp::TraceSite | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
-            crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace => vec![Class::Obj],
+            crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::EnterCause => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
             }
@@ -3711,7 +3714,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => i == 0,
         PrimOp::Conc(operation) => operation.consumes(i),
         PrimOp::Ev { op: crate::core::EvOp::Abort | crate::core::EvOp::Capture, .. } => i == 2,
-        PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace, .. } => i == 0,
+        PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::EnterCause, .. } => i == 0,
         PrimOp::ViewProxyNew { .. } => i == 0,
         PrimOp::WordOp { op: crate::core::WordOp::TagOr | crate::core::WordOp::Untag } => true,
         _ => false,
@@ -11716,7 +11719,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsCaught | YieldExtend | RestoreTrace => {
+                IsCaught | YieldExtend | RestoreTrace | EnterCause => {
                     let r = rt_call(b, ev_op.extern_name(), &["i64 %p0".to_string()]);
                     ret(b, &r);
                 }
@@ -11734,7 +11737,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace => {
+                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | LeaveCause => {
                     let r = rt_call(b, ev_op.extern_name(), &[]);
                     ret(b, &r);
                 }

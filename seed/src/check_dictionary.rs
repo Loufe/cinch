@@ -1180,7 +1180,7 @@ impl<'a, B> DictionaryResolver<'a, B> {
 // the implicit policy. Use the same order for choice and prefix apartness.
 fn resolution_priority(inst: &InstanceInfo) -> (u8, usize) {
     if inst.resolve_ladder.is_none() { (0, 0) }
-    else if inst.name.starts_with("_selected_resolve_") { (1, inst.resolve_rank) }
+    else if inst.name.trim_start_matches("__fallback").starts_with("__selected__resolve_") { (1, inst.resolve_rank) }
     else { (2, inst.resolve_rank) }
 }
 
@@ -1848,7 +1848,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 }
                 let inst = &self.checker.resolution_instances()[i];
                 // Only an explicit lexical supply can enable the named ladder.
-                if inst.resolve_ladder.is_some() && inst.name.starts_with("_selected_resolve_") {
+                if inst.resolve_ladder.is_some() && inst.name.trim_start_matches("__fallback").starts_with("__selected__resolve_") {
                     let Some(InstCtx::Dict(_, marker)) = inst.ctx.first() else { continue };
                     if !scope.iter().any(|(_, given)| given == marker) { continue; }
                 }

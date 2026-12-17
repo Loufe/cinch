@@ -413,6 +413,7 @@ pub extern "C" fn cinch_ev_take_yield_arg() -> i64 {
     EFFECTS.with(|c| {
         let mut s = c.get();
         let arg = s.yield_arg;
+        trace::finish_dispatch();
         s.yielding = YIELD_NONE;
         s.yield_marker = 0;
         s.yield_slot = 0;

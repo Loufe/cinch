@@ -7019,7 +7019,7 @@ fn extend_resolve_ladder(child: &mut ast::ResolveDecl, parent: &ast::ResolveDecl
 fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDecl>, Error> {
     let ladder = match &resolve.name {
         Some(n) => format!("{}", n.text),
-        None => format!("@resolve_{}_{}", resolve.span.line(), resolve.span.col()),
+        None => format!("r{}_{}", resolve.span.line(), resolve.span.col()),
     };
     let combined = &resolve.clauses;
     let n = combined.len();
@@ -7079,12 +7079,16 @@ fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDec
             Some(n) => n.text.clone(),
             None => format!("{rank}"),
         };
-        let synthetic_name = if let Some(marker) = resolve.selection() {
+        // Match parse/resolve-order's exported factory identities. `@` is
+        // reserved for representation specializations in object templates.
+        let selection = if let Some(marker) = resolve.selection() {
             ctx.insert(0, ast::Oblig::Class(marker));
-            format!("_selected_resolve_{}_{}", ladder, clause_name)
+            "__selected"
         } else {
-            format!("_resolve_{}_{}", ladder, clause_name)
+            ""
         };
+        let polarity = if rank + 1 < n { "__fallback" } else { "" };
+        let synthetic_name = format!("{polarity}{selection}__resolve_{rank}_{ladder}__clause__{clause_name}");
         let equality_name = match &clause.guard {
             ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
                 if let ast::Type::Var(name, _) = &terms[0] { Some(name.text.clone()) } else { None }
@@ -47614,7 +47618,8 @@ impl Checker {
                 "compile-time evaluation needs the instance {module}.{name}, which is not available"
             )));
         };
-        if imported {
+        // Imported policies already supplied their method templates in DResolve.
+        if imported && inst.resolve_ladder.is_none() {
             let iface = self.fold_scx.as_ref().and_then(|scx| scx.imported.get(module))
                 .ok_or_else(|| Error::plain(format!("missing interface for `{module}`")))?;
             inst.methods = crate::native_wire::instance_methods(iface, name).map_err(Error::plain)?;
@@ -57658,11 +57663,8 @@ impl Checker {
         let mut clauses = HashMap::new();
         if resolved_tid.is_some() {
             for inst in &self.instance_list {
-                let Some(ladder) = inst.resolve_ladder.as_deref() else { continue };
-                let Some(label) = inst.name.strip_prefix("_selected_resolve_")
-                    .or_else(|| inst.name.strip_prefix("_resolve_"))
-                    .and_then(|s| s.strip_prefix(ladder))
-                    .and_then(|s| s.strip_prefix('_')) else { continue };
+                if inst.resolve_ladder.is_none() { continue; }
+                let Some((_, label)) = inst.name.split_once("__clause__") else { continue };
                 clauses.insert(inst.base_id, (inst.target.class.as_str(), label, inst.resolve_rank));
             }
         }

@@ -15,7 +15,7 @@ import cinch/infer/imports (term-error, value-locals)
 import algebra/semigroup
 import cinch/infer/singleton (MatrixComplete, matrix-coverage)
 import cinch/infer/record (apply-runtime-argument, lookup-value)
-import cinch/nominal (global-data-core-err, global-data-core-ok)
+import cinch/nominal (interface-global, global-data-core-err, global-data-core-ok)
 import text/lex/token (Span)
 import text/show (nat-to-string)
 
@@ -148,7 +148,8 @@ apply-try-result classes kinds families env sp err-ty body st = case specialize-
         None -> term-error sp "try-result thunk type is malformed" with-result
         Some (row, res) ->
           let unit = primitive-type "Unit"
-              lam = CLambda sp (UFunEff unit row res) (CPWild sp unit) (normalize-term-types with-result body)
+              marked = CPrimitive sp res "trace-prompt" (CArgument sp (normalize-term-types with-result body) (CArgumentsEnd sp))
+              lam = CLambda sp (UFunEff unit row res) (CPWild sp unit) marked
               thunk = CPrimitive sp thunk-ty "thunk-delay" (CArgument sp lam (CArgumentsEnd sp))
           in apply-runtime-argument kinds.handling classes sp env fn-term thunk with-result
 
@@ -191,18 +192,18 @@ try-default-arm sp throw-sym err-name =
   let forwarded = EApp sp (EApp sp (EVar sp "#forward-trace") (EVar sp "#caught-trace")) (EVar sp err-name)
   in EAlt sp (PWild sp) (EApp sp (EVar sp throw-sym) forwarded) (EAltsEnd sp)
 
-uses-trace: List (Pat, Expr) -> Bool
-uses-trace arms = case arms of
-  [] -> False
-  (_, body) : rest -> case body of
-    EApp _ _ (EVar _ "#caught-trace") -> True
-    EGuarded _ _ (EApp _ _ (EVar _ "#caught-trace")) -> True
-    _ -> uses-trace rest
+scope-catch-arm: Span -> String -> Expr -> Expr
+scope-catch-arm sp err-name body =
+  let cause = EApp sp (EApp sp (EVar sp (interface-global "effect/throw.caught-cause")) (EVar sp err-name)) (EVar sp "#caught-trace")
+      enter = EApp sp (EVar sp "#with-cause") cause
+  in case body of
+    EGuarded at guard rhs -> EGuarded at guard (EApp sp enter rhs)
+    rhs -> EApp sp enter rhs
 
 arms-to-alt-spine: Span -> List (Pat, Expr) -> Bool -> String -> String -> Expr
 arms-to-alt-spine sp arms need-default throw-sym err-name = case arms of
   [] -> if need-default then try-default-arm sp throw-sym err-name else EAltsEnd sp
-  (pat, body) : rest -> EAlt sp pat body (arms-to-alt-spine sp rest need-default throw-sym err-name)
+  (pat, body) : rest -> EAlt sp pat (scope-catch-arm sp err-name body) (arms-to-alt-spine sp rest need-default throw-sym err-name)
 
 build-try-dispatch: Span -> ConstructorFamilies -> List CheckedBinding -> List TryCatchGroup -> Nat -> String -> String -> Store -> Expr
 build-try-dispatch sp families env groups level local-name throw-sym st = case groups of
@@ -220,6 +221,5 @@ build-try-dispatch sp families env groups level local-name throw-sym st = case g
                 MatrixComplete -> True
                 other -> False
           dispatch = ECase sp (EVar sp err-name) (arms-to-alt-spine sp arms (not exhaustive) throw-sym err-name)
-          err-body = if exhaustive && not (uses-trace arms) then dispatch
-            else ECase sp (EVar sp "#take-trace") (EAlt sp (PVar sp "#caught-trace") dispatch (EAltsEnd sp))
+          err-body = ECase sp (EVar sp "#take-trace") (EAlt sp (PVar sp "#caught-trace") dispatch (EAltsEnd sp))
       in ECase sp (EVar sp local-name) (EAlt sp ok-pat ok-body (EAlt sp err-pat err-body (EAltsEnd sp)))

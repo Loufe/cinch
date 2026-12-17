@@ -59,8 +59,54 @@ pub struct Instantiator {
     pub contracts: Vec<(String, String)>,
 }
 
+/// A rank-n introduction in a package template constructs a private
+/// dictionary. It has no source-level instance header: the InstDict node
+/// supplies the capture count and outer vector, and its hoisted method
+/// supplies the remaining (universally quantified) parameters.
+fn restore_poly_instances(source: &mut Program, templates: &[FnDef]) {
+    use crate::core::{GlobalId, InstanceDef};
+    use std::collections::HashMap;
+
+    let mut methods = HashMap::new();
+    for template in templates {
+        let Some((_, ordinal)) = template.id.0.rsplit_once(".poly") else { continue };
+        if ordinal.parse::<usize>().is_ok() {
+            methods.insert(crate::check::poly_instance_id(&template.id), template);
+        }
+    }
+    for instance in &source.instances {
+        methods.remove(&instance.id);
+    }
+
+    #[crate::grows_stack]
+    fn visit(body: &Core, methods: &mut HashMap<GlobalId, &FnDef>, out: &mut Vec<InstanceDef>) {
+        if let Core::InstDict(id, captures, vector) = body {
+            if let Some(method) = methods.remove(id) {
+                let Some(own) = method.repr.tparams.checked_sub(vector.len()) else { return };
+                out.push(InstanceDef {
+                    id: *id,
+                    method_count: 1,
+                    subdict_count: captures.len(),
+                    methods: vec![method.id],
+                    class: crate::check::poly_family_of(own),
+                    tparams: vector.len(),
+                    own: vec![own],
+                });
+            }
+        }
+        if let Core::App(head, _) = body { visit(head, methods, out); }
+        crate::core::each_child(body, &mut |child| visit(child, methods, out));
+    }
+
+    for template in templates {
+        if methods.is_empty() { break; }
+        visit(&template.body, &mut methods, &mut source.instances);
+    }
+}
+
 impl Instantiator {
-    pub fn new(source: Program, templates: Vec<FnDef>, contracts: Vec<(String, String)>) -> Instantiator {
+    pub fn new(mut source: Program, templates: Vec<FnDef>, contracts: Vec<(String, String)>) -> Instantiator {
+        restore_poly_instances(&mut source, &templates);
         let template_ids = templates.iter().map(|f| f.id.0.to_string()).collect();
         Instantiator { source, templates, template_ids, contracts }
     }
@@ -83,6 +129,12 @@ impl Instantiator {
     fn closure(&self, unit: &str) -> Vec<&FnDef> {
         let by_id: std::collections::HashMap<&str, &FnDef> =
             self.templates.iter().map(|f| (&*f.id.0, f)).collect();
+        // InstDict references the factory, not its method. A change to a
+        // private rank-n body must invalidate the instantiation just like a
+        // direct reference to the same template.
+        let poly_methods: std::collections::HashMap<&str, &str> = self.source.instances.iter()
+            .filter(|i| i.class.starts_with("#poly."))
+            .map(|i| (i.id.0.as_str(), i.methods[0].0.as_str())).collect();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut work = vec![unit];
         while let Some(name) = work.pop() {
@@ -92,7 +144,7 @@ impl Instantiator {
             }
             let mut names = Vec::new();
             referenced_units(&f.body, &mut names);
-            work.extend(names.into_iter().filter(|n| by_id.contains_key(n)));
+            work.extend(names.into_iter().map(|n| poly_methods.get(n).copied().unwrap_or(n)));
         }
         seen.into_iter().map(|name| by_id[name]).collect()
     }
@@ -283,9 +335,7 @@ fn referenced_units<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
         Core::App(head, _) => referenced_units(head, out),
         _ => {}
     }
-    for child in crate::core::child_slots_imm(e) {
-        referenced_units(child, out);
-    }
+    crate::core::each_child(e, &mut |child| referenced_units(child, out));
 }
 
 /// A cache hit is a use: `cache gc` evicts an instantiation object by the

@@ -788,6 +788,8 @@ infer-raw: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List Che
 infer-raw classes kinds families env locals expr st = case expr of
   ETypeApp _ head arg -> visible-application classes kinds env locals head [arg] st
   EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch classes kinds families env locals sp body arms None st
+  EApp sp (EApp _ (EVar _ "#with-cause") cause) body ->
+    infer-cause-scope classes kinds families env locals sp cause body None st
   EVar sp "#take-trace" ->
     (CPrimitive sp (UCon (interface-global "effect/throw.Trace") KType) "take-trace" (CArgumentsEnd sp), st)
   EApp sp (EApp _ (EVar _ "#forward-trace") trace) err ->
@@ -1021,6 +1023,8 @@ apply-spine-at classes kinds families env locals fun args st = case args of
 infer-expected: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store)
 infer-expected classes kinds families env locals expr expected st = case expr of
   EApp sp (EApp _ (EVar _ "#try-catch") body) arms -> infer-try-catch classes kinds families env locals sp body arms (Some expected) st
+  EApp sp (EApp _ (EVar _ "#with-cause") cause) body ->
+    infer-cause-scope classes kinds families env locals sp cause body (Some expected) st
   EApp _ (EApp _ (EVar _ "#forward-trace") _) _ -> infer classes kinds families env locals expr st
   ELetScope sp body -> scoped-let sp (infer-expected classes kinds families env locals body expected) st
   ERecord sp name fields -> infer-record-construction classes kinds families env locals sp name fields (Some expected) st
@@ -1919,6 +1923,16 @@ check-using-bind classes kinds families env locals sp location binder rhs rest e
                                   CPrimitive location expected "using-cleanup" (CArgument location body (CArgument location res-local (CArgument location close-local (CArgumentsEnd location))))
                           in (CLet location expected res-id (string-concat "#using:" binder) res-scheme resource (CLet location expected close-id "#using-close" close-scheme close-term primitive), done)))
     other -> term-error location "using binding needs an acquisition and cleanup pair" st
+infer-cause-scope: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-cause-scope classes kinds families env locals sp cause body expected st =
+  case (case expected of
+    Some wanted -> check classes kinds families env locals body wanted st
+    None -> infer classes kinds families env locals body st) of
+    (arm, checked) -> case normalize checked (core-effects arm) of
+      URow UEnd -> (arm, checked)
+      _ -> case infer classes kinds families env locals cause checked of
+        (segment, done) -> (CPrimitive sp (core-type arm) "with-cause" (CArgument sp segment (CArgument sp arm (CArgumentsEnd sp))), done)
+
 infer-try-catch: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> Expr -> Option UType -> Store -> (CoreTerm, Store)
 infer-try-catch classes kinds families env locals sp body-expr arms-expr expected st =
   let arms = catch-arm-list arms-expr in

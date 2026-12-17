@@ -4606,6 +4606,24 @@ fn lower_ev(
             core
         }
         ECore::Let(l, v, body) => {
+            // Prompt markers are cold-only. The ordinary return from an
+            // entered arm leaves explicitly; an abort bypasses that let.
+            let mut scoped = None;
+            if let ECore::App(head, _) = v.as_ref() {
+                if let ECore::Prim(PrimOp::Ev { op, .. }) = head.as_ref() {
+                    let on_exit = |op, id| C::Let(id, Class::Raw,
+                        Box::new(ev_prim_call(op, Class::Raw, vec![C::Int(0)])), Box::new(bubble.clone()));
+                    match op {
+                        EvOp::TracePrompt => {
+                            let marked = on_exit(EvOp::TracePrompt, fresh(next_id));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
+                        EvOp::EnterCause => scoped = Some(on_exit(EvOp::LeaveCause, fresh(next_id))),
+                        _ => {}
+                    }
+                }
+            }
+            let bubble = scoped.as_ref().unwrap_or(bubble);
             let c = cx.let_class(*l, v);
             cx.inferred.borrow_mut().insert(*l, c);
             let lb = lower_ev(body, cx, next_id, bubble);

@@ -34,6 +34,7 @@ make-sink _m = SerSink {
   ser-record-begin = \n -> pure (),
   ser-field = \_ -> pure (),
   ser-record-end = \_ -> pure (),
+  ser-error = \_ -> throw 90,
 }
 
 run: Int
@@ -106,6 +107,7 @@ make-sink _m = SerSink {
   ser-record-begin = \n -> pure (),
   ser-field = \_ -> pure (),
   ser-record-end = \_ -> pure (),
+  ser-error = \_ -> throw 90,
 }
 
 run: Int
@@ -140,6 +142,7 @@ make-sink _m = SerSink {
   ser-record-begin = \n -> if n == (1: I64) then pure () else throw 97,
   ser-field = \name -> if name == "value" then pure () else throw 96,
   ser-record-end = \_ -> pure (),
+  ser-error = \_ -> throw 90,
 }
 
 run: Int
@@ -174,6 +177,7 @@ make-sink _m = SerSink {
   ser-record-begin = \n -> if n == (1: I64) then pure () else throw 95,
   ser-field = \name -> if name == "err" then pure () else throw 94,
   ser-record-end = \_ -> pure (),
+  ser-error = \_ -> throw 90,
 }
 
 result-value: Result I64 Bool
@@ -327,6 +331,7 @@ make-sink _m = SerSink {
   ser-record-begin = \n -> if n == (1: I64) then pure () else throw 99,
   ser-field = \name -> pure (),
   ser-record-end = \_ -> pure (),
+  ser-error = \_ -> throw 90,
 }
 
 run: Int
@@ -564,6 +569,7 @@ import data/serde/json
 import data/serde/binary
 import data/core (List, Nil, Cons, Result, Ok, Err)
 import effect/throw
+import data/option (Some)
 
 data Inner
   | Refused: I64 -> Trace -> Inner
@@ -602,13 +608,12 @@ matches: Result String (Caught Bool) -> Bool
 matches result = case result of
   Ok (MkCaught False (MkTrace (Cons (Cause a (MkTrace (Cons (Metadata b) Nil))) Nil))) ->
     case (attachment-value a, attachment-value b) of
-      (InnerValue (Refused 19 (MkTrace (Cons (Metadata nested) Nil))), ContextValue (Account name)) ->
+      (Some (InnerValue (Refused 19 (MkTrace (Cons (Metadata nested) Nil)))), Some (ContextValue (Account name))) ->
         case attachment-value nested of
-          ContextValue (Account inner) -> name == "blue" && inner == name
+          Some (ContextValue (Account inner)) -> name == "blue" && inner == name
           _ -> False
       _ -> False
   _ -> False
-
 unknown: Result String (Caught Bool) -> Bool
 unknown result = case result of
   Err msg -> msg == "unregistered trace payload"
@@ -635,4 +640,79 @@ main = 0
 "#;
     let error = common::source_frontend::check_sources(source, "closed-trace").unwrap_err();
     assert!(error.contains("E-OPEN-NOT-OPEN"), "{error}");
+}
+
+#[test]
+fn translated_cause_survives_partial_rethrow_but_not_recovery() {
+    let source = r#"
+import data/serde
+import data/serde/binary
+import data/serde/json
+import data/core (List, Nil, Cons, Result, Ok, Err, Option, Some, None)
+import effect/throw
+
+data Inner
+  | Refused: I64 -> Inner
+
+data Outer
+  | Failed: Int -> Outer
+
+extend AttachmentValue | OriginalError Inner
+
+instance Serialize_Inner: Serialize Inner
+  serialize-into sink inner = case inner of Refused n -> sink.ser-i64 n
+
+instance Deserialize_Inner: Deserialize Inner
+  deserialize-from src = do
+    n <- src.de-i64 ()
+    pure (Refused n)
+
+instance Throwable_Inner: Throwable Inner
+  throwable-attachment inner = attachment "Main.Inner" OriginalError inner
+
+translated: Bool -> [Throw Outer] Int
+translated recover = try
+    throw (Refused 41)
+  catch
+    Refused n -> if recover then 5 else throw (Failed 9)
+
+partial: Bool -> [Throw Outer] Int
+partial recover = try
+    translated recover
+  catch
+    Failed 0 -> 6
+
+capture: Bool -> Caught Bool
+capture recover = try (do
+    n <- partial recover
+    throw (Failed n))
+  catch
+    Failed n with trace -> MkCaught (n == 9) trace
+
+has-cause: List TraceSegment -> Bool
+has-cause segments = case segments of
+  Cons (Cause entry (MkTrace (Cons (MkTraceSegment _ _ _) Nil))) Nil -> case attachment-value entry of
+    Some (OriginalError (Refused 41)) -> True
+    _ -> False
+  Cons (MkTraceSegment _ _ _) rest -> has-cause rest
+  _ -> False
+
+valid: Result String (Caught Bool) -> Bool
+valid result = case result of
+  Ok (MkCaught True (MkTrace segments)) -> has-cause segments
+  _ -> False
+
+registry: TypeRegistry
+registry = register-type "Main.Inner" OriginalError empty-registry
+
+main: Int
+main = case capture True of
+  MkCaught False (MkTrace (Cons (MkTraceSegment _ _ _) Nil)) -> case try-result (translated False) of
+    Err (Failed 9) -> case (encode-binary (capture False), encode-json (capture False)) of
+      (Ok bytes, Ok json) -> if valid (decode-binary-with registry bytes) && valid (decode-json-with registry json) then 7 else 1
+      _ -> 2
+    _ -> 3
+  _ -> 4
+"#;
+    assert_eq!(run_program("serde-translated", source), 7);
 }

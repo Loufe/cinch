@@ -10,13 +10,23 @@
 import data/core (Result, Ok, Err, List, Nil)
 import data/string (String)
 export SerSink (..), ErasedAttachment (..), AttachmentValue
-export Throw, Throwable, throwable-tag, throw, try-result, try-throw, Trace (..), TraceSegment (..), Caught (..), caught-error, caught-trace, ErrorReport (..), error-report-message, error-report-trace, error-report-payload, empty-trace
+export Throw, Throwable, throwable-tag, throwable-attachment, caught-cause, throw, try-result, try-throw, Trace (..), TraceSegment (..), Caught (..), caught-error, caught-trace, ErrorReport (..), error-report-message, error-report-trace, error-report-payload, empty-trace
 
 signature Throwable a
-  throwable-tag: a -> String
+  throwable-attachment: a -> ErasedAttachment
 
-instance Throwable_Any: Throwable a
-  throwable-tag _ = "error"
+-- A more specific instance can supply a typed constructor and its writer.
+-- Keep the original value even when there is no codec for this type.
+resolve instance ThrowableDefault: Throwable a
+  | fallback: a ~ a => throwable-attachment value = OpaqueAttachment (\visit -> visit value)
+
+throwable-tag: forall a. Throwable a => a -> String
+throwable-tag value = case throwable-attachment value of
+  MkAttachment key _ _ -> key
+  OpaqueAttachment _ -> "error"
+
+caught-cause: forall a. Throwable a => a -> Trace -> TraceSegment
+caught-cause error trace = Cause (throwable-attachment error) trace
 
 effect Throw (e: Type)
   throw: forall a. Throwable e => e -> [Throw e] a
@@ -44,6 +54,7 @@ data SerSink (r: Region) err = {
   ser-record-begin: I64 -> [Mut r, Throw err] Unit,
   ser-field: String -> [Mut r, Throw err] Unit,
   ser-record-end: Unit -> [Mut r, Throw err] Unit,
+  ser-error: String -> [Mut r, Throw err] Unit,
 }
 
 -- An extension packages its live ADT in a nominal constructor. A wire
@@ -51,6 +62,7 @@ data SerSink (r: Region) err = {
 open data AttachmentValue (scope = world)
 
 data ErasedAttachment
+  | OpaqueAttachment: (forall result. (forall a. a -> result) -> result) -> ErasedAttachment
   | MkAttachment: String -> AttachmentValue -> (forall (r: Region) err. SerSink r err -> [Mut r, Throw err] Unit) -> ErasedAttachment
 
 -- | One captured trace segment. The trace value threaded into `catch`

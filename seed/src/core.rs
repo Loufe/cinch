@@ -2158,6 +2158,9 @@ pub enum EvOp {
     CleanupSite,
     TakeTrace,
     RestoreTrace,
+    TracePrompt,
+    EnterCause,
+    LeaveCause,
     Capture,
     IsYielding,
     IsCaught,
@@ -2185,6 +2188,9 @@ impl EvOp {
             EvOp::CleanupSite => "evCleanupSite",
             EvOp::TakeTrace => "evTakeTrace",
             EvOp::RestoreTrace => "evRestoreTrace",
+            EvOp::TracePrompt => "evTracePrompt",
+            EvOp::EnterCause => "evEnterCause",
+            EvOp::LeaveCause => "evLeaveCause",
             EvOp::Capture => "evCapture",
             EvOp::IsYielding => "evIsYielding",
             EvOp::IsCaught => "evIsCaught",
@@ -2212,6 +2218,9 @@ impl EvOp {
             "evCleanupSite" => EvOp::CleanupSite,
             "evTakeTrace" => EvOp::TakeTrace,
             "evRestoreTrace" => EvOp::RestoreTrace,
+            "evTracePrompt" => EvOp::TracePrompt,
+            "evEnterCause" => EvOp::EnterCause,
+            "evLeaveCause" => EvOp::LeaveCause,
             "evCapture" => EvOp::Capture,
             "evIsYielding" => EvOp::IsYielding,
             "evIsCaught" => EvOp::IsCaught,
@@ -2240,6 +2249,9 @@ impl EvOp {
             EvOp::CleanupSite => "cinch_ev_cleanup_index",
             EvOp::TakeTrace => "cinch_ev_take_trace",
             EvOp::RestoreTrace => "cinch_ev_restore_trace",
+            EvOp::TracePrompt => "cinch_ev_trace_prompt",
+            EvOp::EnterCause => "cinch_ev_enter_cause",
+            EvOp::LeaveCause => "cinch_ev_leave_cause",
             EvOp::Capture => "cinch_ev_capture",
             EvOp::IsYielding => "cinch_ev_is_yielding",
             EvOp::IsCaught => "cinch_ev_is_caught",
@@ -2257,7 +2269,7 @@ impl EvOp {
             EvOp::PushEx | EvOp::YieldRehandle | EvOp::TakeYieldCont => 5,
             EvOp::Push => 4,
             EvOp::TraceSite | EvOp::CleanupSite | EvOp::Abort | EvOp::Capture => 3,
-            EvOp::TakeTrace | EvOp::RestoreTrace => 1,
+            EvOp::TakeTrace | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::EnterCause | EvOp::LeaveCause => 1,
             EvOp::VtableSlot | EvOp::EntrySlotAborts | EvOp::EntrySlotMode => 2,
             EvOp::Pop | EvOp::Lookup | EvOp::EntryMarker | EvOp::IsCaught | EvOp::YieldExtend => 1,
             // Zero-arg runtime queries take a dummy Unit/0 arg in Core::App so
@@ -11581,7 +11593,7 @@ pub(crate) fn child_slots_imm(e: &Core) -> Vec<&Core> {
 
 /// Visit a term's immediate children in `child_slots` order without
 /// collecting them.
-fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
+pub(crate) fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
     match e {
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)

@@ -1387,14 +1387,12 @@ impl<'a> Parser<'a> {
                 Ok(Decl::Instance(self.parse_instance(true)?))
             }
             Tok::VarId(s) if s == "resolve" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
-                self.bump();
                 Ok(Decl::Resolve(self.parse_resolve_decl(false)?))
             }
             Tok::VarId(s) if s == "named"
                 && matches!(self.peek_tok_at(1), Some(Tok::VarId(w)) if w == "resolve")
                 && matches!(self.peek_tok_at(2), Some(Tok::Instance)) =>
             {
-                self.bump();
                 self.bump();
                 Ok(Decl::Resolve(self.parse_resolve_decl(true)?))
             }
@@ -2789,7 +2787,7 @@ impl<'a> Parser<'a> {
 
     #[crate::grows_stack]
     fn parse_resolve_decl(&mut self, named: bool) -> Result<ResolveDecl> {
-        let start = self.peek().span;
+        let start = self.bump().span; // resolve
         self.expect(&Tok::Instance, "`instance` after `resolve`")?;
         let (name, params, forall_binders) = if named || self.resolve_has_name() {
             let n = match self.peek_tok() {
