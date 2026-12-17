@@ -38,7 +38,7 @@ fn inert(e: &Core) -> bool {
 // This marker requests a representation choice during specialization.
 // Constructor cancellation works on the logical value before that choice.
 // Only discard the marker if the entire case disappears.
-fn logical_scrutinee(e: &Core) -> &Core {
+pub(super) fn logical_scrutinee(e: &Core) -> &Core {
     if let Core::App(h, args) = e {
         if matches!(&**h, Core::Global(id, _) if id.0.starts_with("$poly_niche_scrut$"))
             && args.len() == 1
@@ -544,6 +544,8 @@ fn worker(
     if carries_join(&out) || nodes(&out) > 384 || core_has_ev_or_bubble(&out) {
         return None;
     }
+    let fixed = d.fixed;
+    let split = d.split;
     let mut renames = HashMap::new();
     rename_binders(&mut out, &mut renames, fresh);
     fresh.copied_here(&renames);
@@ -554,6 +556,18 @@ fn worker(
         .params
         .resize_with(copy.params.len(), Default::default);
     copy.meta.pure_arrows.clear();
+    let relation = simulation::Relation {
+        defs,
+        tables,
+        original: def,
+        types: ts,
+        worker: &copy,
+        fixed: &fixed,
+        split: split.as_ref(),
+    };
+    if !relation.validates(args, &inputs) {
+        return None;
+    }
     *node = Core::App(Box::new(Core::Global(target, vec![])), inputs);
     Some(copy)
 }

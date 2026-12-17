@@ -4799,6 +4799,7 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
 }
 
 mod closed_loop;
+mod simulation;
 pub(crate) mod pipeline;
 
 fn case_of_case(

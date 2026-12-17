@@ -7308,7 +7308,7 @@ pub fn condition_context(build: &BuildProfiles, context: BuildContext) -> &Targe
 /// Structural equality of core terms (pattern matching needs it for a
 /// repeated pattern variable).
 #[crate::grows_stack]
-fn core_eq(a: &Core, b: &Core) -> bool {
+pub(crate) fn core_eq(a: &Core, b: &Core) -> bool {
     match (a, b) {
         (Core::Int(x), Core::Int(y)) => x == y,
         (Core::Wide(x), Core::Wide(y)) => x == y,

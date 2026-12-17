@@ -41,8 +41,8 @@ following the direct continuation. Ordinary IO can qualify. A callback
 that can suspend needs its handler and resumption path.
 
 These restrictions describe a useful first implementation. A recursion
-invariant should not depend on argument order. The rest of this note
-proposes a more general analysis and an independent acceptance check.
+invariant should not depend on argument order. The next section proposes a more general search. The acceptance check
+below already runs for the single-entry case.
 
 ## Infer entry invariants
 
@@ -117,16 +117,45 @@ usage, linearity, representation, identity and cleanup checks separate
 from equality of logical results. Changing the allocation of an observable
 object is outside the proposed rule.
 
-The [Cinch proofs](../seed/tests/cinch/fold_loops/simulation.cinch) check
-local congruence rules and a hand-written symbolic cursor step. The
+### What runs at compile time
+
+The [Cinch validator](../compiler/cinch/partial-eval/simulation.cinch)
+reads the candidate definition and the actual operands that replace
+the call. It reconstructs the source arguments from the proposed fixed
+prefix and optional constructor. When an initializer expands a factory,
+the checker requires the factory to forward every strict operand once
+in the original order. This matters even if the worker ignores a field.
+
+For the step, replace each worker argument with a fresh variable. Start
+the original body with the decoded variables and the worker with the
+variables themselves. A separate lexical evaluator follows known
+constructor cases, unfolds small definitions and records unknown calls
+in order. Each call gets a distinct symbolic reply. A decision requires
+the same predicate and two successful subproofs. A return must match a
+return. A jump must match a jump after decoding. A terminal constructor
+may discharge one extra source step only when that step cannot recur.
+
+The checker uses the typed equality routine from Cinch's rewrite proof
+checker, `rewrite-term-equal`, for the remaining terms. These obligations
+are intentionally limited to structural equality. An algebraic identity
+that would require additional reasoning declines the optimization.
+The [seed checker](../seed/src/simplify/simulation.rs) checks the lowered
+representation with Core equality, representation classes, and evidence
+guards. Both reject unsupported terms and budget exhaustion.
+
+The [Cinch mutation test](../compiler/programs/Run.LoopSimulation.cinch)
+changes the entry, event order, selected reply and recursive argument
+independently. The [Cinch proofs](../seed/tests/cinch/fold_loops/simulation.cinch)
+use `grind` on a model of the local rules and a cursor step. The
 [negative obligation](../seed/tests/cinch/fold_loops/wrong_order.cinch)
-exchanges two events. The proofs use ordinary erased equality and
-`grind`. They do not establish that the emitted Core corresponds to the
-symbolic terms. That missing connection is the main trust boundary.
-A practical first validator could restrict itself to single-entry
-first-order workers, replay constructor selection and lexical substitution,
-and use Cinch equality proofs for the residual scalar obligations.
-Unknown or timed-out obligations must leave the original code in place.
+exchanges two events.
+
+The trusted boundary includes the validator, typed Core, instantiation,
+the primitive and constructor semantics, and evidence lowering. The
+check starts after ordinary monomorphization and ends before further
+partial evaluation, dead-code elimination and backend lowering. It
+does not generate a kernel theorem about the interpreter or verify the
+final machine code.
 
 ## Measure the residual code separately
 
