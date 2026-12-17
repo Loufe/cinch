@@ -51,3 +51,56 @@ Each GPU thread owns its answers. A thread that exceeds its stack or memo
 capacity requests a CPU retry. A missing device or failed dispatch falls back
 to the CPU. Rerun the sweep before tuning this heuristic for another device
 or a substantially different mix of search depths.
+
+## Probing finite answer domains
+
+The seed and self-hosted frontends can join finite sets of instance heads
+when one goal binds every unknown in the group. For example, each row of
+`Permit a b` supplies both keys for looking up `Choose a` and `Choose b`.
+This requires one membership test per projected goal, with no recursive
+resolution inside the probe. The recursive Stage 4 crossover above applies
+to a different workload.
+
+Run the filter experiment on a Metal Mac from the repository root.
+
+```sh
+mkdir -p build
+clang++ -O3 -std=c++17 -fobjc-arc -framework Metal -framework Foundation \
+  tools/cinch-stage4/benchmarks/answer_join.mm -o build/answer_join
+build/answer_join
+```
+
+The benchmark uses a prebuilt, half-full linear-probing table of synthetic
+128-bit keys with 50% hits. It checks every result against a serial CPU loop
+and a parallel CPU loop using 1,024-key chunks. Metal buffers are allocated
+once per size. Timings include copying the table and queries, dispatch,
+waiting and reading the answers. All three paths exclude extracting keys,
+constructing the index, verifying type equality and checking evidence.
+The production frontends use their own type representations and perform
+the full checks. These numbers measure the proposed filter in isolation.
+
+On an M5 Max on 17 December 2026, the median of ten runs of 15 warm trials
+gave the following times in microseconds. Other compiler builds shared the
+machine. A Metal win means Metal beat both CPU paths in the same run.
+
+| Keys | Serial CPU | Parallel CPU | Metal | Metal wins |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 0.2 | 0.9 | 201.4 | 0/10 |
+| 32 | 0.3 | 0.7 | 166.2 | 0/10 |
+| 64 | 0.6 | 0.9 | 164.7 | 0/10 |
+| 128 | 1.1 | 1.4 | 159.5 | 0/10 |
+| 256 | 1.7 | 1.8 | 156.7 | 0/10 |
+| 512 | 2.9 | 2.9 | 157.0 | 0/10 |
+| 1,024 | 7.5 | 6.5 | 166.0 | 0/10 |
+| 2,048 | 15.8 | 18.6 | 163.8 | 0/10 |
+| 4,096 | 43.9 | 33.3 | 181.5 | 0/10 |
+| 8,192 | 91.7 | 56.0 | 187.3 | 0/10 |
+| 16,384 | 189.3 | 111.0 | 225.9 | 0/10 |
+| 32,768 | 419.5 | 167.0 | 257.4 | 1/10 |
+| 65,536 | 940.4 | 283.7 | 323.6 | 2/10 |
+
+Metal overtook the serial probe at 32,768 keys. The parallel probe had
+a lower median than Metal even at 65,536 keys. Metal won two of the ten
+runs at that size. The frontends retain query-local CPU indexes. Revisit
+dispatch if real queries reach tens of thousands of candidates or if the
+inputs already reside in GPU buffers.

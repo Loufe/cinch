@@ -1,10 +1,10 @@
--- A query-local table for open, nominal dictionaries. An answer is a
+-- A query-local table for open dictionaries. An answer is a
 -- substitution (the instantiated head), never permission to bypass the
 -- ordinary evidence checker. The caller rechecks the unique joint answer.
-import cinch/type/syntax (KType, ReplaceMeta, Store, UType, store-error-count)
+import cinch/type/syntax (KType, ReplaceMeta, Store, UType, merge-ids, store-error-count)
 import cinch/type/subst (fresh-meta, normalize, normalized-free-metas, same-shape, transform-type, unify)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (map, all)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-values)
+import data/list (map, all, elem)
 import text/lex/token (Span)
 
 export unique-substitution
@@ -16,7 +16,10 @@ data Consumer = {
   outputs: List UType,
   goals: List UType,
   snapshot: Store,
+  -- Nesting bounds discovery of new generators. Proof height bounds
+  -- recursive derivations. Sibling goals never deepen one another.
   depth: Nat,
+  height: Nat,
 }
 data Answer = {
   head: UType,
@@ -67,7 +70,7 @@ branches: String -> UType -> Nat -> List (List UType, Store) -> List Job -> List
 branches key head depth trials jobs = case trials of
   [] -> jobs
   (goals, trial) : rest ->
-    let branch = Consumer (Some key) [head] goals trial depth in
+    let branch = Consumer (Some key) [head] goals trial depth 1 in
     branches key head depth rest (Run branch : jobs)
 
 save-generator: String -> Generator -> Search -> Search
@@ -105,7 +108,7 @@ complete waiter state jobs =
       (Some gen, Some identity) -> case hash-map-lookup identity (gen.seen) of
         Some _ -> Some (state, jobs)
         None ->
-          let answer = Answer head (normalized-free-metas st head) (waiter.depth)
+          let answer = Answer head (normalized-free-metas st head) (waiter.height)
               next = Generator (answer : gen.answers) (hash-map-insert identity True (gen.seen)) (gen.waiting) in
           Some (save-generator key next state, notify-all answer (gen.waiting) jobs)
       other -> None
@@ -122,10 +125,10 @@ step sp job state jobs = case job of
       (pairs, st) ->
         let fresh = transform-type ReplaceMeta pairs (answer.head)
             trial = unify sp ty fresh st
-            depth = if answer.height >= waiter.depth then answer.height + 1 else waiter.depth
-            next = Consumer { ..waiter, goals = rest, snapshot = trial, depth = depth } in
+            height = if answer.height >= waiter.height then answer.height + 1 else waiter.height
+            next = Consumer { ..waiter, goals = rest, snapshot = trial, height = height } in
         if store-error-count trial /= 0 then Some (state, jobs)
-        else if depth > 64 then None else Some (state, Run next : jobs)
+        else if height > 64 then None else Some (state, Run next : jobs)
 
 -- A prefix can never establish uniqueness. Exhaustion, unsupported heads
 -- and a second distinct solution all leave the caller's store untouched.
@@ -137,6 +140,94 @@ drain sp fuel state jobs = case jobs of
     None -> None
     Some (next, more) -> drain sp (fuel - 1) next more
 
+-- A closed instance head with no premises contributes one row. Index
+-- each distinct goal variant once, checking the actual type on every hit.
+data Domain = {
+  rows: HashMap String UType,
+}
+data Probe = {
+  goal: UType,
+  index: Domain,
+  slots: List Nat,
+}
+
+fact-domain: Search -> UType -> List (List UType, Store) -> HashMap String UType -> Option Domain
+fact-domain state goal trials acc = case trials of
+  [] -> Some (Domain acc)
+  ([], st) : rest ->
+    let head = normalize st goal in
+    case (normalized-free-metas st head, (state.identify) st head) of
+      ([], Some key) -> case hash-map-lookup key acc of
+        Some old -> if same-shape old head then fact-domain state goal rest acc else None
+        None -> fact-domain state goal rest (hash-map-insert key head acc)
+      other -> None
+  other -> None
+
+domain-for: Search -> Store -> UType -> HashMap String Domain -> Option (Domain, HashMap String Domain)
+domain-for state st goal seen = case (state.identify) st goal of
+  None -> None
+  Some key -> case hash-map-lookup key seen of
+    Some domain -> Some (domain, seen)
+    None -> case (state.expand) st goal of
+      None -> None
+      Some trials -> case fact-domain state goal trials hash-map-empty of
+        None -> None
+        Some domain -> Some (domain, hash-map-insert key domain seen)
+
+-- A covering goal binds every variable in the conjunction. Starting with
+-- Permit a b lets us check Choose a and Choose b by lookup, without ever
+-- enumerating the Cartesian product of their domains.
+covering: List Nat -> List Probe -> Option Probe
+covering slots probes = case probes of
+  [] -> None
+  p : rest -> if all (\id -> elem id (p.slots)) slots then Some p else covering slots rest
+
+prepare: Search -> Store -> List UType -> HashMap String Domain -> List Nat -> List Probe -> Option (Probe, List Probe)
+prepare state st goals seen slots probes = case goals of
+  [] -> case covering slots probes of
+    None -> None
+    Some source -> Some (source, probes)
+  ty : rest ->
+    let goal = normalize st ty
+        ids = normalized-free-metas st goal in
+    case domain-for state st goal seen of
+      None -> None
+      Some (domain, next) -> prepare state st rest next (merge-ids ids slots) (Probe goal domain ids : probes)
+
+accepts: Search -> Store -> List Probe -> Option Bool
+accepts state st probes = case probes of
+  [] -> Some True
+  p : rest ->
+    let head = normalize st (p.goal) in
+    case (normalized-free-metas st head, (state.identify) st head) of
+      ([], Some key) -> case hash-map-lookup key (p.index.rows) of
+        Some old -> if same-shape old head then accepts state st rest else None
+        None -> Some False
+      other -> None
+
+-- None requests the general worklist. Some None means the finite join
+-- completed and proved that no unique substitution exists. Its work is
+-- bounded by the source inventory, independently of recursive search fuel.
+join-facts: Span -> Search -> Store -> UType -> List Probe -> List UType -> Option Store -> Option (Option Store)
+join-facts sp state st source probes rows winner = case rows of
+  [] -> Some winner
+  row : rest ->
+    let trial = unify sp source row st in
+    if store-error-count trial /= 0 then None else case accepts state trial probes of
+      None -> None
+      Some False -> join-facts sp state st source probes rest winner
+      Some True -> case winner of
+        Some _ -> Some None
+        None -> join-facts sp state st source probes rest (Some trial)
+
 unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (List (List UType, Store))) -> Store -> List UType -> Option Store
 unique-substitution sp identify expand st goals =
-  drain sp 4096 (Search identify expand hash-map-empty None) [Run (Consumer None goals goals st 0)]
+  let state = Search identify expand hash-map-empty None
+      joined = case goals of
+        _ : _ : _ -> case prepare state st goals hash-map-empty [] [] of
+          None -> None
+          Some (source, probes) -> join-facts sp state st (source.goal) probes (hash-map-values (source.index.rows)) None
+        other -> None in
+  case joined of
+    Some solution -> solution
+    None -> drain sp 4096 state [Run (Consumer None goals goals st 0 0)]

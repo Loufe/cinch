@@ -1,4 +1,4 @@
-//! Query-local answer sets for ordinary nominal class goals. A substitution
+//! Query-local answer sets for class goals with ordinary type slots. A substitution
 //! merely refines the request. The regular resolver still selects and checks
 //! every dictionary, records transfers and enforces coherence.
 use super::*;
@@ -11,6 +11,7 @@ struct Consumer {
     outputs: Vec<ClassApp>,
     pending: Vec<ClassApp>,
     depth: usize,
+    height: usize,
 }
 
 struct Generator {
@@ -23,7 +24,7 @@ struct Generator {
 struct Answer {
     variant: ClassApp,
     slots: usize,
-    depth: usize,
+    height: usize,
 }
 
 enum Job {
@@ -42,7 +43,7 @@ struct Search {
 
 // Exclude families, primitive evidence, refinement conditions, rows and
 // regions. Such goals have additional dependencies beyond type slots.
-fn nominal(u: &Unifier, ty: &Ty, remaining: &mut usize) -> bool {
+fn supported_type(u: &Unifier, ty: &Ty, remaining: &mut usize) -> bool {
     if *remaining == 0 {
         return false;
     }
@@ -53,7 +54,11 @@ fn nominal(u: &Unifier, ty: &Ty, remaining: &mut usize) -> bool {
                 && !name
                     .as_str()
                     .starts_with(crate::promote::PROMOTED_FN_PREFIX)
-                && args.iter().all(|arg| nominal(u, arg, remaining))
+                && args.iter().all(|arg| supported_type(u, arg, remaining))
+        }
+        Ty::Tuple(args) => args.iter().all(|arg| supported_type(u, arg, remaining)),
+        Ty::Fun(a, Mult::Many, row, b) if row.is_pure() => {
+            supported_type(u, a, remaining) && supported_type(u, b, remaining)
         }
         Ty::Prim(_)
         | Ty::Int
@@ -72,6 +77,13 @@ fn rename(goal: &ClassApp, fresh: &mut impl FnMut(MetaId) -> Ty) -> ClassApp {
         match ty {
             Ty::Meta(m) => fresh(*m),
             Ty::Adt(name, args) => Ty::Adt(*name, args.iter().map(|t| go(t, fresh)).collect()),
+            Ty::Tuple(items) => Ty::Tuple(items.iter().map(|t| go(t, fresh)).collect()),
+            Ty::Fun(a, m, row, b) => Ty::Fun(
+                Box::new(go(a, fresh)),
+                *m,
+                row.clone(),
+                Box::new(go(b, fresh)),
+            ),
             t => t.clone(),
         }
     }
@@ -82,7 +94,7 @@ fn rename(goal: &ClassApp, fresh: &mut impl FnMut(MetaId) -> Ty) -> ClassApp {
 }
 
 fn variant(uni: &ResolverUni<'_>, goal: &ClassApp) -> Option<(GoalKey128, ClassApp, usize)> {
-    if !uni.with_ref(|u| goal.args.iter().all(|ty| nominal(u, ty, &mut 512))) {
+    if !uni.with_ref(|u| goal.args.iter().all(|ty| supported_type(u, ty, &mut 512))) {
         return None;
     }
     let mut state = CanonState::new(uni);
@@ -116,17 +128,16 @@ impl Consumer {
 }
 
 impl Search {
-    fn expand(
-        &mut self,
+    // Both algorithms enumerate identical admissible heads. The callback
+    // sees each substitution before rollback, never an escaping trial.
+    fn trials(
         checker: &Checker,
         uni: &mut ResolverUni<'_>,
         goal: &ClassApp,
-        id: usize,
-        depth: usize,
+        mut emit: impl FnMut(&ResolverUni<'_>, Vec<ClassApp>) -> Option<()>,
     ) -> Option<()> {
         let class = &goal.class;
-        if depth >= 64
-            || checker.is_capability(class)
+        if checker.is_capability(class)
             || matches!(
                 class.as_str(),
                 "HasField"
@@ -147,7 +158,6 @@ impl Search {
         {
             return None;
         }
-        self.searched.push(class.clone());
         let indices = checker.resolution_class_indices(class).unwrap_or_default();
         for &idx in indices {
             let inst = &checker.resolution_instances()[idx];
@@ -169,7 +179,7 @@ impl Search {
                 .map(|p| (p.clone(), uni.fresh()))
                 .collect();
             let head = Checker::subst_class(&inst.target, &params);
-            if !uni.with_ref(|u| head.args.iter().all(|t| nominal(u, t, &mut 512))) {
+            if !uni.with_ref(|u| head.args.iter().all(|t| supported_type(u, t, &mut 512))) {
                 return None;
             }
             let trial = uni.snapshot();
@@ -183,18 +193,148 @@ impl Search {
                     };
                     pending.push(Checker::subst_class(c, &params));
                 }
-                let mut job = Consumer {
-                    destination: Some(id),
-                    outputs: vec![goal.clone()],
-                    pending,
-                    depth: depth + 1,
-                };
-                job.freeze(uni);
-                self.jobs.push(Job::Run(job));
+                let result = emit(uni, pending);
+                uni.rollback_to(trial);
+                result?;
+            } else {
+                uni.rollback_to(trial);
             }
-            uni.rollback_to(trial);
         }
         Some(())
+    }
+
+    // Only nesting, never the number of earlier siblings, determines
+    // discovery depth. Height separately bounds growing recursive answers.
+    fn expand(
+        &mut self,
+        checker: &Checker,
+        uni: &mut ResolverUni<'_>,
+        goal: &ClassApp,
+        id: usize,
+        depth: usize,
+    ) -> Option<()> {
+        if depth >= 64 {
+            return None;
+        }
+        self.searched.push(goal.class.clone());
+        Self::trials(checker, uni, goal, |u, pending| {
+            let mut job = Consumer {
+                destination: Some(id),
+                outputs: vec![goal.clone()],
+                pending,
+                depth: depth + 1,
+                height: 1,
+            };
+            job.freeze(u);
+            self.jobs.push(Job::Run(job));
+            Some(())
+        })
+    }
+
+    // A covering goal binds every variable in the conjunction. Probe the
+    // other domains with each row of that goal instead of generating their
+    // Cartesian product. None means use the general worklist. Some(None)
+    // means the finite join completed with zero or multiple assignments.
+    fn join_facts(
+        &mut self,
+        checker: &Checker,
+        uni: &mut ResolverUni<'_>,
+        roots: &[ClassApp],
+    ) -> Option<Option<Vec<ClassApp>>> {
+        if roots.len() < 2 {
+            return None;
+        }
+        let slots: Vec<HashSet<_>> = roots
+            .iter()
+            .map(|goal| goal.args.iter().flat_map(|ty| uni.free_metas(ty)).collect())
+            .collect();
+        let all: HashSet<_> = slots.iter().flatten().copied().collect();
+        if all.is_empty() || !slots.contains(&all) {
+            return None;
+        }
+        // Avoid opening recursive generators speculatively.
+        if roots.iter().any(|g| {
+            checker
+                .resolution_class_indices(&g.class)
+                .unwrap_or_default()
+                .iter()
+                .any(|&i| !checker.resolution_instances()[i].ctx.is_empty())
+        }) {
+            return None;
+        }
+
+        // Index a variant once, retaining the actual ground type to check
+        // every hash hit. A collision always falls back to ordinary search.
+        let mut domains = HashMap::new();
+        let mut keys = Vec::with_capacity(roots.len());
+        let mut anchor = None;
+        for (i, goal) in roots.iter().enumerate() {
+            let (key, shape, _) = variant(uni, goal)?;
+            keys.push(key);
+            let (existing, rows) = match domains.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    self.searched.push(goal.class.clone());
+                    let mut rows = HashMap::new();
+                    Self::trials(checker, uni, goal, |u, pending| {
+                        if !pending.is_empty() {
+                            return None;
+                        }
+                        let head = u.zonk_class(goal);
+                        let (key, _, count) = variant(u, &head)?;
+                        if count != 0 {
+                            return None;
+                        }
+                        if let Some(old) = rows.get(&key) {
+                            if old != &head {
+                                return None;
+                            }
+                        } else {
+                            rows.insert(key, head);
+                        }
+                        Some(())
+                    })?;
+                    e.insert((shape.clone(), rows))
+                }
+            };
+            if *existing != shape {
+                return None;
+            }
+            if slots[i] == all && anchor.is_none_or(|(_, size)| rows.len() < size) {
+                anchor = Some((i, rows.len()));
+            }
+        }
+
+        let (source, _) = anchor?;
+        let mut winner = None;
+        for row in domains[&keys[source]].1.values() {
+            let trial = uni.snapshot();
+            let matched = unify(uni, &roots[source], row);
+            let projected: Vec<_> = roots.iter().map(|g| uni.zonk_class(g)).collect();
+            uni.rollback_to(trial);
+            if !matched {
+                return None;
+            }
+            let mut accept = true;
+            for (goal, domain) in projected.iter().zip(&keys) {
+                let (key, _, count) = variant(uni, goal)?;
+                if count != 0 {
+                    return None;
+                }
+                match domains[domain].1.get(&key) {
+                    None => {
+                        accept = false;
+                        break;
+                    }
+                    Some(old) if old != goal => return None,
+                    _ => {}
+                }
+            }
+            if accept && winner.replace(projected).is_some() {
+                return Some(None);
+            }
+        }
+        Some(winner)
     }
 
     fn subscribe(
@@ -255,7 +395,7 @@ impl Search {
         let answer = Rc::new(Answer {
             variant: shape,
             slots,
-            depth: job.depth,
+            height: job.height,
         });
         generator.answers.insert(key, answer.clone());
         generator.order.push(answer.clone());
@@ -271,11 +411,15 @@ impl Search {
         uni: &mut ResolverUni<'_>,
         roots: Vec<ClassApp>,
     ) -> Option<Vec<ClassApp>> {
+        if let Some(result) = self.join_facts(checker, uni, &roots) {
+            return result;
+        }
         self.jobs.push(Job::Run(Consumer {
             destination: None,
             pending: roots.iter().rev().cloned().collect(),
             outputs: roots,
             depth: 0,
+            height: 0,
         }));
         // A truncated search cannot prove uniqueness. Keep the existing
         // ambiguity or cycle diagnostic if a search grows without bound.
@@ -296,8 +440,8 @@ impl Search {
                     }
                     uni.rollback_to(trial);
                     if matched {
-                        next.depth = next.depth.max(answer.depth + 1);
-                        if next.depth > 64 {
+                        next.height = next.height.max(answer.height + 1);
+                        if next.height > 64 {
                             return None;
                         }
                         self.jobs.push(Job::Run(next));

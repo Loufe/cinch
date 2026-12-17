@@ -2434,6 +2434,66 @@ mod tabled_dict_tests {
     }
 
     #[test]
+    fn large_fact_join_exhausts_both_domains_before_choosing() {
+        let mut checker = Checker::new();
+        let value = |n: usize| Ty::Adt(format!("Value{n}").into(), Vec::new());
+        // More successful head trials than the recursive worklist budget.
+        // The last fact in A is the first in B. Adding a final match must
+        // invalidate the unique solution without leaking its substitution.
+        for (class, start) in [("A", 0), ("B", 2048)] {
+            for n in start..=start + 2048 {
+                let name = format!("{class}{n}");
+                register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], unary(class, value(n))));
+            }
+        }
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("A", x.clone()), unary("B", x.clone())];
+        let before = uni.snapshot();
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), value(2048));
+        assert_eq!(searches.len(), 2);
+        uni.rollback_to(before);
+        register_inst(&mut checker, mk_instance("M", "Late", vec![], vec![], unary("B", value(0))));
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+    }
+
+    #[test]
+    fn independent_sibling_goals_do_not_consume_recursion_depth() {
+        let mut checker = Checker::new();
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let mut goals = Vec::new();
+        for n in 0..96 {
+            let name = format!("C{n}");
+            register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], unary(&name, Ty::Int)));
+            goals.push(unary(&name, uni.fresh()));
+        }
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert!(goals.iter().all(|goal| uni.zonk(&goal.args[0]) == Ty::Int));
+    }
+
+    #[test]
+    fn finite_domains_join_in_the_callers_slot_order() {
+        let mut checker = Checker::new();
+        let pair = |class: &str, x, y| ClassApp { class: class.into(), args: vec![x, y] };
+        for (class, x, y) in [("A", Ty::Int, Ty::Bool), ("B", Ty::Bool, Ty::Int),
+                              ("A", Ty::Nat, Ty::Int), ("B", Ty::Nat, Ty::Int)] {
+            let name = format!("{class}{}", checker.instance_list.len());
+            register_inst(&mut checker, mk_instance("M", &name, vec![], vec![], pair(class, x, y)));
+        }
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let (x, y) = (uni.fresh(), uni.fresh());
+        let goals = [pair("A", x.clone(), y.clone()), pair("B", y.clone(), x.clone())];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), Ty::Int);
+        assert_eq!(uni.zonk(&y), Ty::Bool);
+        assert_eq!(searches.len(), 2);
+    }
+
+    #[test]
     fn one_generator_serves_independent_slots_and_replays_earlier_answers() {
         let mut checker = Checker::new();
         for (name, ty) in [("A", Ty::Int), ("B", Ty::Bool)] {

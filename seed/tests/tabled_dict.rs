@@ -81,3 +81,15 @@ fn a_recursive_consumer_accepts_a_later_base_answer() {
 fn shared_generator_consumers_keep_their_own_type_arguments() {
     assert_eq!(run_source(source("tabled_dict", "independent_consumers")).unwrap(), 42);
 }
+
+#[test]
+fn shared_type_in_tuple_and_pure_arrow_patterns() {
+    for case in ["tuple_join", "function_join"] {
+        assert_eq!(run_source(source("tabled_dict", case)).unwrap_or_else(|e| panic!("{case}: {e}")), 42);
+    }
+}
+
+#[test]
+fn covering_goal_avoids_the_six_way_cartesian_product() {
+    assert_eq!(run_source(source("tabled_dict", "covering_join")).unwrap(), 42);
+}
