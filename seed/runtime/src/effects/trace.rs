@@ -6,10 +6,25 @@ use crate::block::{allocate_ctor, ctor_tag_of, shape_field};
 use crate::rc::{cinch_drop, cinch_dup};
 use std::cell::RefCell;
 
+// Specializations may emit separate constants for the same source name.
+// Compare the backing bytes only on a pointer miss at equal coordinates.
+#[derive(Clone, Copy, Debug, Eq)]
+struct SiteName(i64);
+
+impl PartialEq for SiteName {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 { return true; }
+        // Both words borrow immutable StrBuf constructors from site tables.
+        // A relocation is native pointer sized even on wasm32.
+        let backing = |name: Self| unsafe { *(name.0 as usize as *const usize) as i64 };
+        unsafe { crate::abi::cinch_bytes_eq(backing(*self), backing(*other)) != 0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Frame {
-    Site { name: i64, line: i64, column: i64 },
-    Cleanup { name: i64, line: i64, column: i64 },
+    Site { line: i64, column: i64, name: SiteName },
+    Cleanup { line: i64, column: i64, name: SiteName },
     Repeat { period: usize, omitted: i64 },
     // Distinct captures are never interchangeable, even at the same site.
     Dynamic(usize),
@@ -41,6 +56,7 @@ pub(crate) struct TraceState {
     frames: Vec<Frame>,
     dynamic: Vec<Segment>,
     active: Vec<Segment>,
+    suspended: Vec<PendingAbort>,
     cause: Option<Segment>,
     observed: bool,
     forwarding: bool,
@@ -149,14 +165,51 @@ pub extern "C" fn cinch_ev_leave_cause() -> i64 {
     0
 }
 
+/// A pure metadata expression can still handle an internal throw. Suspend
+/// the outer abort while evaluating it, leaving the evidence stack intact.
+struct PendingAbort {
+    marker: u64,
+    slot: u64,
+    arg: i64,
+    trace: TraceState,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cinch_ev_begin_attachment() -> i64 {
+    let mut effects = EFFECTS.get();
+    if effects.yielding != YIELD_ABORT { return 0; }
+    TRACE.with_borrow_mut(|state| {
+        let mut stack = std::mem::take(&mut state.suspended);
+        stack.push(PendingAbort {
+            marker: std::mem::take(&mut effects.yield_marker),
+            slot: std::mem::take(&mut effects.yield_slot),
+            arg: std::mem::take(&mut effects.yield_arg),
+            trace: std::mem::take(state),
+        });
+        state.suspended = stack;
+    });
+    effects.yielding = super::YIELD_NONE;
+    EFFECTS.set(effects);
+    1
+}
+
 /// # Safety
-/// `segment` transfers one owned `Metadata` from a cold unwind edge.
+/// `segment` transfers one owned `Metadata` after a successful begin.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_ev_attach(segment: i64) -> i64 {
-    let owned = Segment(segment);
-    if EFFECTS.get().yielding == YIELD_ABORT {
-        TRACE.with_borrow_mut(|state| state.append_segment(owned));
-    }
+    let mut effects = EFFECTS.get();
+    TRACE.with_borrow_mut(|state| {
+        let pending = state.suspended.pop().expect("metadata outside an abort");
+        effects.yielding = YIELD_ABORT;
+        effects.yield_marker = pending.marker;
+        effects.yield_slot = pending.slot;
+        effects.yield_arg = pending.arg;
+        let stack = std::mem::take(&mut state.suspended);
+        *state = pending.trace;
+        state.suspended = stack;
+        state.append_segment(Segment(segment));
+    });
+    EFFECTS.set(effects);
     0
 }
 
@@ -179,7 +232,7 @@ pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: 
             if !std::mem::take(&mut state.skip_dispatch) {
                 let meta = unsafe { &*table.add(site as usize) };
                 state.push_site(Frame::Site {
-                    name: meta.name as usize as i64,
+                    name: SiteName(meta.name as usize as i64),
                     line: i64::from(meta.line),
                     column: i64::from(meta.column),
                 });
@@ -200,7 +253,7 @@ pub unsafe extern "C" fn cinch_ev_cleanup_index(table: *const CallSiteMeta, site
         let meta = unsafe { &*table.add(site as usize) };
         TRACE.with_borrow_mut(|state| {
             state.push_site(Frame::Cleanup {
-                name: meta.name as usize as i64,
+                name: SiteName(meta.name as usize as i64),
                 line: i64::from(meta.line),
                 column: i64::from(meta.column),
             });
@@ -230,9 +283,9 @@ pub extern "C" fn cinch_ev_take_trace() -> i64 {
         let TraceState { frames, dynamic, .. } = state;
         for frame in frames.drain(..).rev() {
             let segment = match frame {
-                Frame::Site { name, line, column } => ctor(shape_field(0, 1), [name, line, column]),
+                Frame::Site { name, line, column } => ctor(shape_field(0, 1), [name.0, line, column]),
                 Frame::Repeat { period, omitted } => ctor(shape_field(1, 0), [period as i64, omitted]),
-                Frame::Cleanup { name, line, column } => ctor(shape_field(2, 1), [name, line, column]),
+                Frame::Cleanup { name, line, column } => ctor(shape_field(2, 1), [name.0, line, column]),
                 Frame::Dynamic(index) => {
                     debug_assert_eq!(index + 1, dynamic.len());
                     dynamic.pop().unwrap().into_word()
@@ -257,9 +310,9 @@ pub unsafe extern "C" fn cinch_ev_restore_trace(trace: i64) -> i64 {
         while ctor_tag_of(list.cast()) == 1 {
             let fields = *list as usize as *const i64;
             match ctor_tag_of(fields.cast()) {
-                0 => state.frames.push(Frame::Site { name: *fields, line: *fields.add(1), column: *fields.add(2) }),
+                0 => state.frames.push(Frame::Site { name: SiteName(*fields), line: *fields.add(1), column: *fields.add(2) }),
                 1 => state.frames.push(Frame::Repeat { period: *fields as usize, omitted: *fields.add(1) }),
-                2 => state.frames.push(Frame::Cleanup { name: *fields, line: *fields.add(1), column: *fields.add(2) }),
+                2 => state.frames.push(Frame::Cleanup { name: SiteName(*fields), line: *fields.add(1), column: *fields.add(2) }),
                 3 => {
                     cinch_dup(*list);
                     state.append_segment(Segment(*list));
@@ -285,7 +338,7 @@ mod tests {
     use super::*;
 
     fn site(line: i64) -> Frame {
-        Frame::Site { name: 1, line, column: 1 }
+        Frame::Site { name: SiteName(1), line, column: 1 }
     }
 
     #[test]
@@ -302,7 +355,11 @@ mod tests {
             cinch_dup(cause);
             cinch_dup(meta);
             cinch_ev_enter_cause(cause);
+            assert_eq!(cinch_ev_begin_attachment(), 0);
             cinch_ev_abort(marker, 0, 42);
+            assert_eq!(cinch_ev_begin_attachment(), 1);
+            cinch_ev_abort(marker, 0, 11);
+            assert_eq!(cinch_ev_take_yield_arg(), 11);
             cinch_ev_attach(meta);
             cinch_ev_leave_cause();
             cinch_ev_trace_prompt();
@@ -324,6 +381,26 @@ mod tests {
             cinch_drop(cause);
             cinch_ev_pop(entry.as_mut_ptr());
         }
+    }
+
+    #[test]
+    fn distinct_constant_copies_of_one_source_site_fold_together() {
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let name = |bytes: &[u8]| {
+            let buf = unsafe { crate::abi::cinch_bytes_from_data(bytes.as_ptr(), bytes.len() as i64) };
+            SiteName(ctor(shape_field(0, 1), [buf]))
+        };
+        let original = name(b"Main.ping");
+        let worker = name(b"Main.ping");
+        let other = name(b"Main.pong");
+        assert_ne!(original.0, worker.0);
+        let frame = |name| Frame::Site { line: 12, column: 8, name };
+        let mut state = TraceState::default();
+        for _ in 0..19 { state.push_site(frame(original)); }
+        state.push_site(frame(worker));
+        state.push_site(frame(other));
+        assert_eq!(state.frames, [frame(original), Frame::Repeat { period: 1, omitted: 18 }, frame(worker), frame(other)]);
+        for word in [original, worker, other] { unsafe { cinch_drop(word.0) }; }
     }
 
     #[test]

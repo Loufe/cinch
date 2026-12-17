@@ -331,3 +331,148 @@ fail n = throw (Bad (Token n))
         expect_err(name, &source.replace("MULT", mult), &["throw requires a %many value type"]);
     }
 }
+
+#[test]
+fn try_throw_forwards_the_error_dictionary() {
+    let source = r#"
+import effect/throw
+import data/core (Result, Ok, Err)
+
+data Fault
+  | Broken: Int -> Fault
+
+lift: forall e. Throwable e => Result e Int -> [Throw e] Int
+lift result = try-throw result
+
+run: Result Fault Int -> Int
+run result = try
+    lift result
+  catch
+    Broken n -> n
+
+main: Int
+main = run (Ok 3) + run (Err (Broken 4))
+"#;
+    assert_eq!(run_program("try-throw-evidence", source), 7);
+}
+
+#[test]
+fn metadata_is_cold_and_keeps_the_original_abort() {
+    let source = r#"
+import effect/throw
+import data/core (List, Nil, Cons)
+import data/serde
+
+data Problem
+  | Broken: Int -> Problem
+
+data Context
+  | Account: I64 -> Context
+
+extend AttachmentValue | AccountValue Context
+
+instance Serialize_Context: Serialize Context
+  serialize-into sink context = case context of Account n -> sink.ser-i64 n
+
+instance Throwable_Context: Throwable Context
+  throwable-attachment value = attachment "Main.Context" AccountValue value
+
+#[noinline]
+recipe: I64 -> Context
+recipe id = try
+    throw (Broken 3)
+  catch
+    Broken _ -> Account id
+
+#[noinline]
+operation: I64 -> Bool -> [Throw Problem] Int
+operation id fail = do
+  meta (recipe id)
+  if fail then throw (Broken 9) else 5
+
+run: Bool -> Int
+run fail = try
+    operation 41 fail
+  catch
+    Broken n with tr -> case tr of
+      MkTrace (Cons (MkTraceSegment _ _ _) (Cons (Metadata entry) (Cons (MkTraceSegment _ _ _) Nil))) -> case attachment-value entry of
+        Some (AccountValue (Account 41)) -> n
+        _ -> 1
+      _ -> 2
+
+main: Int
+main = run False + run True
+"#;
+    let dir = common::project("cold-metadata", &[("Main.cinch", source)]);
+    let exe = common::build(&dir, "Main.cinch", "prog").expect("build cold metadata");
+    let out = Command::new(exe).env("CINCH_LEAK_CHECK", "1").env("CINCH_RC_DEBUG", "1").output().unwrap();
+    assert_eq!(out.status.code(), Some(14), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("leaked=0"));
+    let ir = std::fs::read_to_string(dir.join("prog.ll")).expect("read emitted IR");
+    let mut calls = 0;
+    for unit in ir.split("\ndefine ").skip(1) {
+        let Some((header, body)) = unit.split_once('\n') else { continue };
+        if !header.contains("operation") { continue; }
+        let mut guard = false;
+        let mut abort_label = None;
+        let mut in_abort = false;
+        for line in body.lines().take_while(|line| !line.starts_with('}')) {
+            let line = line.trim();
+            if let Some(label) = line.strip_suffix(':') {
+                in_abort = abort_label == Some(label);
+            } else if line.contains("call ") {
+                if line.contains("cinch_ev_begin_attachment") || line.contains("evBeginAttachment") {
+                    guard = true;
+                } else if line.contains("recipe") {
+                    calls += 1;
+                    assert!(in_abort, "metadata outside abort guard: {line}");
+                }
+            } else if guard && line.starts_with("br i1 ") {
+                abort_label = line.split_once("label %").and_then(|(_, s)| s.split_once(',')).map(|(l, _)| l);
+                guard = false;
+            }
+        }
+    }
+    assert_ne!(calls, 0, "expected the non-inlined metadata builder");
+    common::cleanup(&dir);
+}
+
+#[test]
+fn metadata_rejects_effects_and_restricted_payloads() {
+    let source = r#"
+import effect/throw
+
+data MULT Resource
+  | Token: Int -> Resource
+
+run: Int -> [Throw Int] Int
+run n = do
+  meta (Token n)
+  throw n
+"#;
+    check_sources(&source.replace("MULT ", ""), "meta-many").expect("ordinary metadata");
+    for (name, mult) in [("meta-linear", "%1"), ("meta-affine", "%aff")] {
+        expect_err(name, &source.replace("MULT", mult), &["meta requires a %many value type"]);
+    }
+    let capture = r#"
+import effect/throw
+
+data MULT Resource
+  | Token: Int -> Resource
+
+consume: Resource %1 -> Int
+consume token = case token of Token n -> n
+
+run: Resource %1 -> [Throw Int] Int
+run token = do
+  meta (consume token)
+  throw 1
+"#;
+    for (name, mult) in [("meta-linear-capture", "%1"), ("meta-affine-capture", "%aff")] {
+        expect_err(name, &capture.replace("MULT", mult).replace("%1 ->", &format!("{mult} ->")), &["meta cannot capture"]);
+    }
+    let pure = source.replace("[Throw Int] Int", "Int").replace("throw n", "n");
+    expect_err("meta-restricted-pure-rest", &pure.replace("MULT", "%aff"), &["meta requires a %many value type"]);
+    let effectful = source.replace("MULT ", "").replace("(Token n)", "(if n == 1 then throw n else Token n)");
+    expect_err("meta-effectful", &effectful, &["must be pure", "effect row", "effects"]);
+}

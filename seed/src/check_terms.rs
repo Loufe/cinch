@@ -24395,6 +24395,18 @@ impl Checker {
                     "`$(#stmts ...)` splice is only valid inside a quotation",
                 ));
             }
+            ast::DoStmt::Expr { term: ast::Term::App(head, args, at), .. }
+                if matches!(&**head, ast::Term::Var(path) if path.name.text == "$meta") => {
+                let segment = self.trace_metadata(env, &args[0], *at)?;
+                let body = self.elab_do_with_mode(env, mode, rest, shape, kv, span)?;
+                if !ecore_has_ev(&body) { return Ok(body); }
+                let marker = self.fresh_local();
+                self.note_local_ty(marker, &Ty::Unit);
+                let attach = ECore::App(Box::new(ECore::Prim(PrimOp::Ev {
+                    op: crate::core::EvOp::Attach, class: Class::Raw,
+                })), vec![segment]);
+                return Ok(ECore::Let(marker, Box::new(attach), Box::new(body)));
+            }
             ast::DoStmt::Expr { term, span } => (None, false, term, *span),
             ast::DoStmt::Let { decls, span: lspan } => {
                 // `let` plus its local block binds one pure group
@@ -24996,6 +25008,50 @@ impl Checker {
         let resolved = ast::Name::new(name, span);
         resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
         Ok(ast::ConPath { segments: vec![resolved] })
+    }
+
+    /// The attachment is checked at its lexical site but evaluated only
+    /// when the remaining statements leave through an abort edge.
+    fn trace_metadata(&mut self, env: &mut Env, value: &ast::Term, span: ast::Span) -> Result<ECore> {
+        let saved = self.enter_perf();
+        let writes = self.ev_writes.len();
+        let inferred = self.infer(env, value);
+        let performed = self.exit_perf(saved);
+        let (payload, ty) = inferred?;
+        self.uni.unify_rows(&performed, &EffRow::pure())
+            .map_err(|_| Error::at(span, "a meta expression must be pure"))?;
+        if self.ev_writes[writes..].iter().any(|w| w.loc.as_deref().is_some_and(|loc| loc != BYTE_CONTENT_EPOCH)) {
+            return Err(Error::at(span, "a meta expression cannot mutate a borrow"));
+        }
+        if self.type_mult(&self.uni.zonk(&ty)) != Mult::Many {
+            return Err(Error::at(span, "meta requires a %many value type"));
+        }
+        let mut free = Vec::new();
+        free_locals(&payload, &mut Vec::new(), &mut free);
+        let mut borrows = Vec::new();
+        borrow_regions(&self.uni.zonk(&ty), &mut borrows);
+        for id in free {
+            if matches!(self.effective_mult(id), Some(Mult::One | Mult::Aff)) {
+                return Err(Error::at(span, "meta cannot capture a linear or affine binding"));
+            }
+            if let Some(binding) = self.obligations.get(&id) {
+                borrow_regions(&self.uni.zonk(&binding.ty), &mut borrows);
+            }
+        }
+        if !borrows.is_empty() {
+            return Err(Error::at(span, "meta cannot capture a borrow"));
+        }
+        let local = self.fresh_local();
+        self.note_local_ty(local, &ty);
+        let name = ast::Name::new("$meta-value", span);
+        let mut inner = env.clone();
+        self.bind_syntax_local(&mut inner, &name, local, Scheme::mono(ty), None, span)?;
+        let pack = self.resolved_prelude_value("effect/throw", "metadata-segment", span)?;
+        let call = ast::Term::App(Box::new(ast::Term::Var(pack)), vec![ast::Term::Var(ast::VarPath {
+            quals: Vec::new(), name,
+        })], span);
+        let (segment, _) = self.infer(&mut inner, &call)?;
+        Ok(ECore::Let(local, Box::new(payload), Box::new(segment)))
     }
 
     fn trace_scope(&mut self, env: &mut Env, name: &str, args: &[ast::Term], expected: Option<&Ty>, span: ast::Span) -> Result<(ECore, Ty)> {

@@ -5,6 +5,8 @@ import cinch/body-contract (ForeignParameter)
 import cinch/total (TotalFunction, TotalTerm, TotalArguments, total-identity, total-term, total-parameters, total-result, term-node, argument-node, LocalTerm, NumberTerm, PrimitiveTerm, NextArgument, NoArguments)
 import cinch/object (RuntimeUnit, LentContract, object-variant, object-dictionary, object-family, object-conditional-unit, llvm-object-symbol)
 import cinch/core/syntax (CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENonempty, CEProperty, CEShare, CErasedApply, CForget, CHandle, CHandler, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm, NicheNullary, NichePacked, UnboxedData, UnpackedRecord, ValueData, ValueField, core-constructor-fields, core-data-layout, core-data-params, core-type, evidence-type, handler-is-evidence, recursive-member-use)
+import cinch/core/syntax (core-effects)
+import cinch/type/syntax (URow)
 import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types, string-length-function)
 import cinch/core/total (core-float-literal-word)
 import cinch/core/grind/simplex (erased-pattern)
@@ -37,7 +39,7 @@ import cinch/runtime-ir/array (any-val-term, args-have-frame-borrowed, capture-t
 import cinch/runtime-ir/foreign (apply-values, class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-lift-app, ev-lift-arg-spine, ev-op-arity, ev-operation-closure, external-field-map, float-app-let-chain, hashmap-mono-target, imported-native-body, known-self, lambda-parameters, lookup-known-worker, lower-handler, method-physical-slot, moved-local, note-version, poly-class-binders, recursive-parameters, request-class-layout, stack-cell-local, static-instance-method, static-with-instance, task-load-words, task-result-abi, task-result-types, task-stack-array, task-tuple-types, task-zero-words)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, borrowed-operand, bundled-let, captures-from-patterns, closure, closure-with, decimal, demand-worker, emit-load-at, emit-memcmp-eq, eval-borrow-args, foreign-result-word, fresh-scoped, fuse-scoped-call, given-uses, inline-int-mul, inline-nat-mul, request-demand, self-context-uses, self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with, store-typed-slots, string-literal, symbol-literal)
 import cinch/runtime-ir/alloc (register-site, trace-site)
-import cinch/runtime-ir/ownership (emit-yield-guard-with)
+import cinch/runtime-ir/ownership (emit-bubble-walk, emit-yield-guard-with)
 import cinch/runtime-ir/ev (emit-let, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape)
 import cinch/runtime-ir/prim (allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case, memo-scope, mvar-call, primitive, store-value-fields)
 import cinch/runtime-ir/match (branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, late-case, poly-components, poly-project, tuple)
@@ -193,6 +195,25 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
             let is-uniq = term-is-unique-alloc (program-returns-unique (w.context.info)) [] value in
             (case expression definitions locals w value of
               (ready, word) -> (case-value-mode-u (expr-hooks ())) definitions locals ready (core-type value) word True is-uniq alternatives)
+  CPrimitive sp ty "with-metadata" (CArgument _ segment (CArgument _ body (CArgumentsEnd _))) | (case core-effects body of URow UEnd -> True; _ -> False) ->
+    expression definitions locals w body
+  CPrimitive sp ty "with-metadata" (CArgument _ segment (CArgument _ body (CArgumentsEnd _))) ->
+    let (one, cold) = fresh w "metacold"
+        (two, capture) = fresh one "metacapture"
+        (three, propagate) = fresh two "metaresume"
+        (four, success) = fresh three "metaok"
+    in case expression definitions (EvScope cold : locals) four body of
+      (done, value) ->
+        let pad = line-label (insn2 done "  br label %" success) cold
+            (start, flag) = call pad "@cinch_ev_begin_attachment" []
+            (next, test) = fresh start "%ismetacold"
+            cmp = insn5 next "  " test " = icmp eq i64 " flag ", 1"
+            split = insn6 cmp "  br i1 " test ", label %" capture ", label %" propagate
+        in case expression definitions locals (line-label split capture) segment of
+          (ready, word) ->
+            let attached = insn3 ready "  call i64 @cinch_ev_attach(i64 " word ")"
+                unwind = emit-bubble-walk locals (line-label (insn2 attached "  br label %" propagate) propagate)
+            in (line-label unwind success, value)
   CPrimitive sp ty "trace-prompt" (CArgument _ body (CArgumentsEnd _)) ->
     expression definitions (TracePrompt : locals) w body
   CPrimitive sp ty "with-cause" (CArgument _ segment (CArgument _ body (CArgumentsEnd _))) ->
@@ -559,7 +580,7 @@ call-name definitions locals w sp name actuals givens args = if (case program-fo
             (case args of [cap] -> emit-unique-channel-new definitions locals w cap; _ -> external-call definitions locals w sp name actuals givens args)
           else if dname == "effect/throw.try-result" && (case (givens, args) of ([], [single]) -> True; other -> False) then
             (case args of [single] -> (ev-external-catch (expr-hooks ())) definitions locals w sp actuals single; other -> external-call definitions locals w sp name actuals givens args)
-          else if dname == "effect/throw.try-throw" && (case (givens, args) of ([], [single]) -> True; other -> False) then
+          else if dname == "effect/throw.try-throw" then
             (case args of [single] -> (ev-external-try-throw (expr-hooks ())) definitions locals w sp actuals single; other -> external-call definitions locals w sp name actuals givens args)
           else if dname == "effect/arena.arena-abort" && (case (givens, args) of ([], [tok, err]) -> True; other -> False) then
             (case args of [tok, err] -> (ev-external-arena-abort (expr-hooks ())) definitions locals w sp tok err; other -> external-call definitions locals w sp name actuals givens args)

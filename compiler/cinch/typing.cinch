@@ -101,8 +101,13 @@ alternatives-typed-with context scope gamma facts scrutinee expected priors alte
 #[diverges]
 throw-argument-valid: TypingContext -> CoreTerm -> CoreTerm -> Bool
 throw-argument-valid context callee argument =
-  if op-head-is-throw callee then not (context-has-type-mults context && context-type-is-restricted context (core-type argument))
+  if op-head-is-throw callee || metadata-pack callee then not (context-has-type-mults context && context-type-is-restricted context (core-type argument))
   else True
+metadata-pack: CoreTerm -> Bool
+metadata-pack term = case term of
+  CQualifiedUse _ _ name _ _ _ -> name == interface-global "effect/throw.metadata-segment"
+  CUse _ _ name _ _ -> name == interface-global "effect/throw.metadata-segment"
+  _ -> False
 checked-term: TypingContext -> TypeScope -> ProofScope -> List Proposition -> CoreTerm -> Bool
 checked-term context scope gamma facts term = checked-term-carrier (core-type term) && wf context scope (core-type term) && (case term of
   CUse sp ty name role actuals -> actual-types context scope actuals
@@ -237,9 +242,10 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
         equal-type-in context (core-type tr) (UCon (interface-global "effect/throw.Trace") KType)
         && equal-type-in context ty (core-type err)
       _ -> False)
-    else if name == "with-cause" then (case args of
+    else if name == "with-cause" || name == "with-metadata" then (case args of
       CArgument _ segment (CArgument _ body (CArgumentsEnd _)) ->
-        equal-type-in context (core-type segment) (UCon (interface-global "effect/throw.TraceSegment") KType)
+        effects-fit (core-effects segment) (URow UEnd)
+        && equal-type-in context (core-type segment) (UCon (interface-global "effect/throw.TraceSegment") KType)
         && equal-type-in context ty (core-type body)
       _ -> False)
     else if name == "using-consumed" || name == "trace-prompt" then (case args of
@@ -1023,8 +1029,13 @@ task-call-trace context env scopes sp result f x = case task-forwarded-scope con
     let input = task-trace context env scopes False x
         is-ctor = task-constructor-call f
         skip-honesty = is-ctor || is-oneshot-resume-call env f
-        honesty = if throw-argument-valid context f x then
+        honesty = if metadata-pack f && any (\(id, ty) -> transferable-local context env id || context-type-is-restricted context ty) (task-free [] x) then
+            Some (sp, "meta cannot capture a linear or affine binding")
+          else if metadata-pack f && (type-holds-borrow (core-type x) || escaping-k-captures-region (task-free [] x)) then
+            Some (sp, "meta cannot capture a borrow")
+          else if throw-argument-valid context f x then
             signature-honesty-call-error (context.data-map) (context.usage) sp skip-honesty (core-type f) x
+          else if metadata-pack f then Some (sp, "meta requires a %many value type")
           else Some (sp, "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error")
         escapes = if is-ctor then None else knot-escape sp (input.trace-regions)
         failure = first-task-error (function.trace-error) (first-task-error (input.trace-error) (first-task-error honesty escapes))

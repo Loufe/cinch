@@ -4618,6 +4618,16 @@ fn lower_ev(
                             let marked = on_exit(EvOp::TracePrompt, fresh(next_id));
                             return lower_ev(body, cx, next_id, &marked);
                         }
+                        EvOp::Attach => {
+                            let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                            let attach = C::If(
+                                Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                                CBranch::new(lower_ev(v, cx, next_id, &C::Zero(Class::Raw))),
+                                CBranch::new(C::Int(0)),
+                            );
+                            let marked = C::Let(*l, Class::Raw, Box::new(attach), Box::new(bubble.clone()));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
                         EvOp::EnterCause => scoped = Some(on_exit(EvOp::LeaveCause, fresh(next_id))),
                         _ => {}
                     }

@@ -6851,6 +6851,12 @@ impl<'a> Parser<'a> {
             let decls = self.parse_block_items("the local block", |p| p.parse_local_decl())?;
             return Ok(DoStmt::Let { decls, span });
         }
+        if self.at(&Tok::Meta) && !self.starts_slash_path() {
+            self.bump();
+            let marker = Term::Var(VarPath { quals: Vec::new(), name: Name::new("$meta", span) });
+            let term = Term::App(Box::new(marker), vec![self.parse_term()?], span);
+            return Ok(DoStmt::Expr { term, span });
+        }
         if self.at_splice_slot("stmts") {
             let (sspan, body) = self.parse_splice_slot("stmts")?;
             return Ok(DoStmt::Splice { body, span: sspan });
