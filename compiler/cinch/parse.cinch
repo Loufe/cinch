@@ -330,9 +330,9 @@ lex-and-header-sections:
   Bytes ->
   Bytes ->
   List (String, Nat, Nat, Nat) ->
-  List (String, List LToken) ->
+  List (String, Nat, List LToken) ->
   List Module ->
-  Result ParseErrorBundle (List (String, List LToken), List Module)
+  Result ParseErrorBundle (List (String, Nat, List LToken), List Module)
 lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case sections of
   [] -> Ok (reverse tok-acc, flatten-modules-submodules hdr-acc)
   (mname, start-b, end-b, start-l) : rest ->
@@ -342,21 +342,28 @@ lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case se
         let hs = case parse-modules (list-length toks * 4 + 64) mname toks src hash-map-empty (("$bootstrap-header", Fix "header" 0) : (scan-fixities toks)) [] of
               POk headers _ -> headers
               PBad -> [] in
-        lex-and-header-sections prog-name src lex-src rest ((mname, toks) : tok-acc) (hdr-acc <> hs)
+        lex-and-header-sections prog-name src lex-src rest ((mname, start-l, toks) : tok-acc) (hdr-acc <> hs)
 
 parse-body-sections:
   Bytes ->
   HashMap String Module ->
-  List (String, List LToken) ->
+  List (String, Nat, List LToken) ->
   List Module ->
   List Module
 parse-body-sections src indexed section-toks acc = case section-toks of
   [] -> flatten-modules-submodules acc
-  (mname, toks) : rest ->
+  (mname, start-l, toks) : rest ->
     let ms = case parse-modules (list-length toks * 4 + 64) mname toks src indexed [] [] of
           POk parsed _ -> parsed
-          PBad -> [] in
-    parse-body-sections src indexed rest (acc <> ms)
+          PBad -> []
+        -- Keep diagnostic spans in bundle coordinates. Trace lines are
+        -- relative to the file, including blank lines before its first token.
+        origin = Span 0 0 (parse-nat-to-u64 start-l) 1
+        marked = case ms of
+          (Module sp name body) : more ->
+            Module sp name (decl-spine sp (DSource origin "#source-origin" (JStr mname) : decls-of body)) : more
+          [] -> []
+    in parse-body-sections src indexed rest (acc <> marked)
 
 parse-program-with-index-tuned: CompileTuning -> String -> Bytes -> HashMap String Module -> ParseOutcome Program
 parse-program-with-index-tuned tuning name raw-src interfaces =

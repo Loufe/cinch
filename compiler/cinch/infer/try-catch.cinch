@@ -188,7 +188,16 @@ build-try-nest classes kinds families env sp groups body st = case groups of
 
 try-default-arm: Span -> String -> String -> Expr
 try-default-arm sp throw-sym err-name =
-  EAlt sp (PWild sp) (EApp sp (EVar sp throw-sym) (EVar sp err-name)) (EAltsEnd sp)
+  let forwarded = EApp sp (EApp sp (EVar sp "#forward-trace") (EVar sp "#caught-trace")) (EVar sp err-name)
+  in EAlt sp (PWild sp) (EApp sp (EVar sp throw-sym) forwarded) (EAltsEnd sp)
+
+uses-trace: List (Pat, Expr) -> Bool
+uses-trace arms = case arms of
+  [] -> False
+  (_, body) : rest -> case body of
+    EApp _ _ (EVar _ "#caught-trace") -> True
+    EGuarded _ _ (EApp _ _ (EVar _ "#caught-trace")) -> True
+    _ -> uses-trace rest
 
 arms-to-alt-spine: Span -> List (Pat, Expr) -> Bool -> String -> String -> Expr
 arms-to-alt-spine sp arms need-default throw-sym err-name = case arms of
@@ -210,5 +219,7 @@ build-try-dispatch sp families env groups level local-name throw-sym st = case g
           exhaustive = case matrix-coverage families env [err-ty] (catch-unguarded-patterns arms) st of
                 MatrixComplete -> True
                 other -> False
-          err-body = ECase sp (EVar sp err-name) (arms-to-alt-spine sp arms (not exhaustive) throw-sym err-name)
+          dispatch = ECase sp (EVar sp err-name) (arms-to-alt-spine sp arms (not exhaustive) throw-sym err-name)
+          err-body = if exhaustive && not (uses-trace arms) then dispatch
+            else ECase sp (EVar sp "#take-trace") (EAlt sp (PVar sp "#caught-trace") dispatch (EAltsEnd sp))
       in ECase sp (EVar sp local-name) (EAlt sp ok-pat ok-body (EAlt sp err-pat err-body (EAltsEnd sp)))

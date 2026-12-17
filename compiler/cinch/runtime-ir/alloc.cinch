@@ -16,7 +16,10 @@ import cinch/type (Scheme, mono, reduce-types, scheme-body, scheme-params, schem
 import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
-import data/string (string-compare, string-to-bytes)
+import data/string (string-compare, string-to-bytes, string-from-u64)
+import cinch/nominal (global-data-string-string)
+import text/lex (span-line, span-col)
+import data/machine (le-u64, lt-u64, wrapping-sub-u64)
 import data/bytes (bytes-len, bytes-get)
 import data/list (any, all, filter-map)
 import prim/machine (ge-i64, lt-i64)
@@ -34,6 +37,7 @@ import cinch/runtime-ir/foreign (evidence-uses, evidences-use, given-in, pattern
 
 export ExprHooks (..), allocate, allocate-typed, allocate-typed-fields, borrowed-operand, bundled-let, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, decimal, demand-worker, emit-load-at, emit-memcmp-eq, emit-store-at, eval-borrow-args, foreign-pointer-check, foreign-result-word, fresh-scoped, fuse-scoped-arity, fuse-scoped-call, given-uses, inline-int-mul, inline-nat-mul, match-fields-for, match-parameters-for, match-pattern-with-tag, materialize-value-ptr, read-slot, request-demand, runtime-source-demand, runtime-source-inline, runtime-source-worker, scalar-worker-shift, self-context-uses, self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with, store-typed-slots, string-literal, symbol-literal
 
+export trace-site
 data ExprHooks = ExprHooks {
   hook-expr: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String),
   hook-exprs: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List String),
@@ -122,6 +126,22 @@ decimal w ty text = case immediate-literal (named ty "Nat") text of
         stored = global-parts numbered [slot, " = private global i64 0, align 8"]
         natural = if named ty "Nat" then "1" else "0"
       in (insn-parts stored ["  ", result, " = call i64 @cinch_integer_literal(ptr ", slot, ", ptr ", name, ", i64 ", len, ", i64 ", natural, ")"], result)
+-- Resolution orders modules by dependencies, not by their physical
+-- positions. Find the nearest preceding section even after reordering.
+source-line: List U64 -> U64 -> U64 -> U64
+source-line origins current first = case origins of
+  [] -> wrapping-sub-u64 current (wrapping-sub-u64 first 1)
+  start : rest -> source-line rest current (if lt-u64 first start && le-u64 start current then start else first)
+-- The name is an immutable String in the unit's constant data. Emit the
+-- reference only in the cold pad, never before the yielding test.
+trace-site: Span -> Writer -> Writer
+trace-site sp w =
+  case w.context.queue of
+    WorkerQueue _ _ _ scope _ _ ->
+      case string-literal w sp (UCon global-data-string-string KType) scope of
+        (ready, frame) -> insn-parts ready ["  call i64 @cinch_ev_trace_site(i64 ", frame,
+          ", i64 ", string-from-u64 (source-line (w.context.info.bindings.source-origins) (span-line sp) 1),
+          ", i64 ", string-from-u64 (span-col sp), ")"]
 string-literal: Writer -> Span -> UType -> String -> (Writer, String)
 string-literal w sp ty text = case base ty of
   UCon name KType -> case (writer-program w).object of

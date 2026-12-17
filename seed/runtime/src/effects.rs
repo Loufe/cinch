@@ -36,6 +36,8 @@
 //! `wasm32`.
 
 use std::cell::Cell;
+mod trace;
+pub(crate) use trace::{TraceState, swap_trace};
 use std::mem::MaybeUninit;
 
 use crate::block::{
@@ -347,6 +349,7 @@ pub unsafe extern "C" fn cinch_ev_entry_slot_mode(entry: *mut EvEntry, slot: i64
 #[inline(never)]
 #[unsafe(no_mangle)]
 pub extern "C" fn cinch_ev_abort(marker: i64, slot: i64, arg: i64) -> i64 {
+    trace::start_abort();
     EFFECTS.with(|c| {
         let mut s = c.get();
         s.yielding = YIELD_ABORT;

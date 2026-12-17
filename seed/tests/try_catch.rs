@@ -152,11 +152,11 @@ main = try
 }
 
 #[test]
-fn try_catch_binds_empty_trace_metadata() {
+fn try_catch_binds_throw_site_without_importing_empty_trace() {
     let source = r#"
-import effect/throw (Throw, throw, try-result, Trace, MkTrace, empty-trace)
+import effect/throw (Throw, throw, try-result, Trace, MkTrace, TraceSegment, MkTraceSegment)
 import data/result (Result, Ok, Err)
-import data/core (List, Nil)
+import data/core (List, Nil, Cons)
 
 run: Int
 run = try
@@ -164,13 +164,44 @@ run = try
   catch
     e: Int with tr -> case tr of
       MkTrace segments -> case segments of
-        Nil -> e
+        Cons (MkTraceSegment _ 8 5) Nil -> e
         _ -> 0
 
 main: Int
 main = run
 "#;
     assert_eq!(run_program("try-catch-trace-binder", source), 7);
+}
+
+#[test]
+fn partial_catch_keeps_the_origin_and_callers_in_unwind_order() {
+    let source = r#"
+import effect/throw (Throw, throw, try-result, Trace, MkTrace, TraceSegment, MkTraceSegment)
+import data/result (Result, Ok, Err)
+import data/core (List, Nil, Cons)
+
+data Fault
+  | Bad: Int -> Fault
+
+leaf: Int -> [Throw Fault] Int
+leaf n = throw (Bad n)
+
+middle: Int -> [Throw Fault] Int
+middle n = try
+    leaf n
+  catch
+    Bad 0 -> 42
+
+main: Int
+main = try
+    middle 9
+  catch
+    Bad n with tr -> case tr of
+      MkTrace sites -> case sites of
+        Cons (MkTraceSegment _ 10 _) (Cons (MkTraceSegment _ 14 _) (Cons (MkTraceSegment _ 20 _) Nil)) -> n
+        _ -> 0
+"#;
+    assert_eq!(run_program("try-catch-forward-trace", source), 9);
 }
 
 #[test]

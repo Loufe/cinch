@@ -2331,6 +2331,11 @@ impl Checker {
                 *span,
                 "typed holes are not supported in the bootstrap slice",
             )),
+            ast::Term::Var(p) if p.name.text == "$take-trace" => {
+                let ty = self.prelude_value("effect/throw", "empty-trace")?.scheme.ty.clone();
+                let op = PrimOp::Ev { op: crate::core::EvOp::TakeTrace, class: Class::Obj };
+                Ok((ECore::App(Box::new(ECore::Prim(op)), vec![ECore::Int(0)]), ty))
+            }
             ast::Term::Var(p) => self.infer_variable(env, p, 0).map(|(core, ty, _, _)| (core, ty)),
             ast::Term::Con(p) => {
                 // A capitalized module parameter (`Seq :: OptionSequencing
@@ -2352,6 +2357,19 @@ impl Checker {
                 Ok(value)
             }
             ast::Term::App(f, args, span) => {
+                if matches!(&**f, ast::Term::Var(p) if p.name.text == "$forward-trace") {
+                    let [trace, error] = args.as_slice() else {
+                        return Err(Error::at(*span, "malformed partial catch dispatch"));
+                    };
+                    let trace_type = self.prelude_value("effect/throw", "empty-trace")?;
+                    let trace = self.check(env, trace, &trace_type.scheme.ty)?;
+                    let (error, error_ty) = self.infer(env, error)?;
+                    let op = PrimOp::Ev { op: crate::core::EvOp::RestoreTrace, class: Class::Raw };
+                    let restore = ECore::App(Box::new(ECore::Prim(op)), vec![trace]);
+                    let id = self.fresh_local();
+                    self.note_local_ty(id, &Ty::Unit);
+                    return Ok((ECore::Let(id, Box::new(restore), Box::new(error)), error_ty));
+                }
                 if let Some(site) = self.infer_meta_site(env, f, args, *span) {
                     return site;
                 }
@@ -2995,7 +3013,7 @@ impl Checker {
                         }
                         let ret_ty = self.uni.zonk(&ty);
                         let checked = ECore::EffCheck(Box::new(core), ret_ty.clone());
-                        core = self.with_abort_cleanups(checked, ret_ty);
+                        core = self.with_abort_cleanups(ECore::At(*span, Box::new(checked)), ret_ty);
                     }
                     // An effectful arrow completes before the next argument is evaluated.
                     // Retain that application as a strict binding: flattening it into an
@@ -23622,7 +23640,7 @@ impl Checker {
                     tuple_ctor: None,
                     ret_ty: ret_ty.clone(),
                 };
-                let perform = self.with_abort_cleanups(perform, ret_ty);
+                let perform = self.with_abort_cleanups(ECore::At(span, Box::new(perform)), ret_ty);
                 if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
                 if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
                 return Ok((perform, *inner));
@@ -23699,7 +23717,7 @@ impl Checker {
                     tuple_ctor,
                     ret_ty: perform_ty.clone(),
                 };
-                let perform = self.with_abort_cleanups(wrap_lets(binds, perform), perform_ty);
+                let perform = self.with_abort_cleanups(wrap_lets(binds, ECore::At(span, Box::new(perform))), perform_ty);
                 if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
                 if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
                 return Ok((perform, ty));
@@ -23792,7 +23810,7 @@ impl Checker {
                 tuple_ctor,
                 ret_ty: perform_ty.clone(),
             };
-            let perform = self.with_abort_cleanups(perform, perform_ty);
+            let perform = self.with_abort_cleanups(ECore::At(span, Box::new(perform)), perform_ty);
             let rv = self.fresh_local();
             self.note_local_ty(rv, &result);
             return Ok(ECore::Let(
@@ -25047,7 +25065,7 @@ impl Checker {
         let throw_path = self.resolved_prelude_value("effect/throw", "throw", span)?;
         let ok_path = self.resolved_prelude_con("data/core", "Ok", span)?;
         let err_path = self.resolved_prelude_con("data/core", "Err", span)?;
-        let empty_trace = self.resolved_prelude_value("effect/throw", "empty-trace", span)?;
+        let take_trace = ast::VarPath { quals: Vec::new(), name: ast::Name::new("$take-trace", span) };
         let mut nested: Option<ast::Term> = None;
         for (group_ty, _) in groups.iter().rev() {
             let arg = nested.take().unwrap_or_else(|| body.clone());
@@ -25066,10 +25084,12 @@ impl Checker {
             group: &(Ty, Vec<ast::CatchArm>),
             err_name: &ast::Name,
             throw_path: &ast::VarPath,
-            empty_trace: &ast::VarPath,
+            take_trace: &ast::VarPath,
             exhaustive: bool,
             span: ast::Span,
         ) -> ast::Term {
+            let captured = ast::Name::new("$caught-trace", span);
+            let captured_var = ast::Term::Var(ast::VarPath { quals: Vec::new(), name: captured.clone() });
             let mut alts: Vec<ast::Alt> = group
                 .1
                 .iter()
@@ -25081,7 +25101,7 @@ impl Checker {
                         guard_attrs: Vec::new(),
                         body: match &arm.trace {
                             Some(trace_name) => ast::Term::Case(
-                                Box::new(ast::Term::Var(empty_trace.clone())),
+                                Box::new(captured_var.clone()),
                                 vec![ast::Alt::Arm(ast::AltArm {
                                     attrs: Vec::new(),
                                     pat: ast::Pat::Var(trace_name.clone(), arm.span),
@@ -25110,18 +25130,37 @@ impl Checker {
                     guard_attrs: Vec::new(),
                     body: ast::Term::App(
                         Box::new(ast::Term::Var(throw_path.clone())),
-                        vec![err_var],
+                        vec![ast::Term::App(
+                            Box::new(ast::Term::Var(ast::VarPath {
+                                quals: Vec::new(), name: ast::Name::new("$forward-trace", span),
+                            })),
+                            vec![captured_var, err_var],
+                            span,
+                        )],
                         span,
                     ),
                     span,
                 }));
             }
-            ast::Term::Case(
-                Box::new(ast::Term::Var(ast::VarPath {
-                    quals: Vec::new(),
-                    name: err_name.clone(),
-                })),
+            let dispatch = ast::Term::Case(
+                Box::new(ast::Term::Var(ast::VarPath { quals: Vec::new(), name: err_name.clone() })),
                 alts,
+                span,
+            );
+            if exhaustive && group.1.iter().all(|arm| arm.trace.is_none()) {
+                return dispatch;
+            }
+            // Snapshot before evaluating guards: a guard can catch a different error.
+            ast::Term::Case(
+                Box::new(ast::Term::Var(take_trace.clone())),
+                vec![ast::Alt::Arm(ast::AltArm {
+                    attrs: Vec::new(),
+                    pat: ast::Pat::Var(captured, span),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: dispatch,
+                    span,
+                })],
                 span,
             )
         }
@@ -25132,7 +25171,7 @@ impl Checker {
             ok_path: &ast::ConPath,
             err_path: &ast::ConPath,
             throw_path: &ast::VarPath,
-            empty_trace: &ast::VarPath,
+            take_trace: &ast::VarPath,
             span: ast::Span,
             level: usize,
         ) -> ast::Term {
@@ -25151,11 +25190,11 @@ impl Checker {
                 ok_path,
                 err_path,
                 throw_path,
-                empty_trace,
+                take_trace,
                 span,
                 level + 1,
             );
-            let err_body = build_error_match(group, &err_name, throw_path, empty_trace, ex, span);
+            let err_body = build_error_match(group, &err_name, throw_path, take_trace, ex, span);
             ast::Term::Case(
                 Box::new(expr),
                 vec![
@@ -25190,7 +25229,7 @@ impl Checker {
             &ok_path,
             &err_path,
             &throw_path,
-            &empty_trace,
+            &take_trace,
             span,
             0,
         ))

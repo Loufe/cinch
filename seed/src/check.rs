@@ -4755,6 +4755,19 @@ fn lower_ev(
             }
             core
         }
+        ECore::At(span, body) if matches!(body.as_ref(), ECore::Perform { .. } | ECore::EffCheck(..)) => {
+            // No trace operation on the normal edge. A capture follows the
+            // same edge as an abort; only the latter records a frame.
+            let frame = C::ConstString {
+                ctor: cx.ck.string_ctor_id(),
+                bytes: cx.unit_name().into_bytes(),
+            };
+            let site = ev_prim_call(EvOp::TraceSite, Class::Raw, vec![
+                frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
+            ]);
+            let traced = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(bubble.clone()));
+            lower_ev(body, cx, next_id, &traced)
+        }
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
             lower_ev(body, cx, next_id, bubble)
         }

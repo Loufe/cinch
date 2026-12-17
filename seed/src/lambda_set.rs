@@ -505,7 +505,10 @@ impl Analyzer {
             | EvOp::Lookup
             | EvOp::Abort
             | EvOp::Capture
+            | EvOp::TraceSite
+            | EvOp::RestoreTrace
             | EvOp::YieldRehandle => AbsVal::bottom(),
+            EvOp::TakeTrace => AbsVal::top(),
             EvOp::IdClosure => AbsVal::lam(ClosureTarget {
                 fn_id: EV_ID_TARGET.to_string(),
                 env_len: 0,
@@ -1244,6 +1247,9 @@ impl Analyzer {
                                 | EvOp::IsCaught
                                 | EvOp::YieldSlot
                                 | EvOp::IdClosure
+                                | EvOp::TraceSite
+                                | EvOp::RestoreTrace
+                                | EvOp::TakeTrace
                                 | EvOp::VtableSlot => {}
                                 EvOp::Push | EvOp::PushEx => {
                                     let cap_mask = if *ev_op == EvOp::Push {
@@ -9841,7 +9847,10 @@ impl<'a> SumAnalyzer<'a> {
                                 | EvOp::EntrySlotMode
                                 | EvOp::IsYielding
                                 | EvOp::IsCaught
+                                | EvOp::TraceSite
+                                | EvOp::RestoreTrace
                                 | EvOp::YieldSlot => SumAbsVal::bottom(),
+                                EvOp::TakeTrace => SumAbsVal::top(),
                                 EvOp::Push
                                 | EvOp::PushEx
                                 | EvOp::Pop
