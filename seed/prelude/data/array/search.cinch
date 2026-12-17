@@ -24,13 +24,16 @@ export STreeI64, stree-i64-from-sorted, stree-i64-lower-bound, stree-i64-contain
 
 -- | Locate the first element satisfying a predicate, visiting elements in order.
 array-index-by: forall (e: Row) a. (a -> [..e] Bool) -> Array a -> [..e] Option Nat
-array-index-by predicate items = index-from predicate items 0
+array-index-by predicate items = index-from predicate items 0 (array-length items)
 
--- | Linear scan helper from an index.
-index-from: forall (e: Row) a. (a -> [..e] Bool) -> Array a -> Nat -> [..e] Option Nat
-index-from predicate items at = case array-get items at of
-  None -> None
-  Some item -> if predicate item then Some at else index-from predicate items (at + 1)
+-- | Linear scan helper from an index, bounded by the length read at entry.
+index-from: forall (e: Row) a. (a -> [..e] Bool) -> Array a -> Nat -> Nat -> [..e] Option Nat
+index-from predicate items at n =
+  if at < n then
+    case array-get items at of
+      None -> None
+      Some item -> if predicate item then Some at else index-from predicate items (at + 1) n
+  else None
 
 -- | Locate the first element equal to the requested value.
 array-index: forall a. (equal: Eq a) => Array a -> a -> Option Nat
@@ -47,14 +50,17 @@ array-contains items value = case array-index items value of Some _ -> True; Non
 -- | Compare lengths before calling the element equality predicate. An unequal
 -- pair ends comparison immediately. The two element types may differ.
 array-equal-by: forall (e: Row) a b. (a -> b -> [..e] Bool) -> Array a -> Array b -> [..e] Bool
-array-equal-by equal left right = if array-length left == array-length right then equal-from equal left right 0 else False
+array-equal-by equal left right = if array-length left == array-length right then equal-from equal left right 0 (array-length left) else False
 
--- | Elementwise equality loop from an index.
-equal-from: forall (e: Row) a b. (a -> b -> [..e] Bool) -> Array a -> Array b -> Nat -> [..e] Bool
-equal-from equal left right at = case (array-get left at, array-get right at) of
-  (Some x, Some y) -> if equal x y then equal-from equal left right (at + 1) else False
-  (None, None) -> True
-  _ -> False
+-- | Elementwise equality loop from an index, bounded by the common length.
+equal-from: forall (e: Row) a b. (a -> b -> [..e] Bool) -> Array a -> Array b -> Nat -> Nat -> [..e] Bool
+equal-from equal left right at n =
+  if at < n then
+    case (array-get left at, array-get right at) of
+      (Some x, Some y) -> if equal x y then equal-from equal left right (at + 1) n else False
+      (None, None) -> True
+      _ -> False
+  else True
 
 -- | Compare corresponding elements using their equality instance.
 array-equal: forall a. (equal: Eq a) => Array a -> Array a -> Bool
@@ -62,17 +68,23 @@ array-equal left right = array-equal-by (\x y -> x == y) left right
 
 -- | Lexicographically compare arrays, putting a proper prefix before the longer array.
 array-compare-by: forall (e: Row) a b. (a -> b -> [..e] Ordering) -> Array a -> Array b -> [..e] Ordering
-array-compare-by order left right = compare-from order left right 0
+array-compare-by order left right = compare-from order left right 0 (array-length left)
 
--- | Elementwise lexicographic comparison loop from an index.
-compare-from: forall (e: Row) a b. (a -> b -> [..e] Ordering) -> Array a -> Array b -> Nat -> [..e] Ordering
-compare-from order left right at = case (array-get left at, array-get right at) of
-  (Some x, Some y) -> case order x y of
-    EQ -> compare-from order left right (at + 1)
-    other -> other
-  (None, Some _) -> LT
-  (Some _, None) -> GT
-  (None, None) -> EQ
+-- | Elementwise lexicographic comparison loop from an index, bounded by
+-- the left length: past it the left array is exhausted.
+compare-from: forall (e: Row) a b. (a -> b -> [..e] Ordering) -> Array a -> Array b -> Nat -> Nat -> [..e] Ordering
+compare-from order left right at n =
+  if at < n then
+    case (array-get left at, array-get right at) of
+      (Some x, Some y) -> case order x y of
+        EQ -> compare-from order left right (at + 1) n
+        other -> other
+      (None, Some _) -> LT
+      (Some _, None) -> GT
+      (None, None) -> EQ
+  else case array-get right at of
+    Some _ -> LT
+    None -> EQ
 
 -- | Lexicographic comparison using the element Compare instance.
 array-compare: forall a. (ordered: Compare a) => Array a -> Array a -> Ordering
@@ -105,15 +117,18 @@ array-binary-search items value = array-binary-search-by compare items value
 array-is-sorted-by: forall (e: Row) a. (a -> a -> [..e] Ordering) -> Array a -> [..e] Bool
 array-is-sorted-by order items = case array-get items 0 of
   None -> True
-  Some first -> sorted-from order items first 1
+  Some first -> sorted-from order items first 1 (array-length items)
 
--- | Nondecreasing adjacency check from an index.
-sorted-from: forall (e: Row) a. (a -> a -> [..e] Ordering) -> Array a -> a -> Nat -> [..e] Bool
-sorted-from order items previous at = case array-get items at of
-  None -> True
-  Some item -> case order previous item of
-    GT -> False
-    _ -> sorted-from order items item (at + 1)
+-- | Nondecreasing adjacency check from an index, bounded by the length.
+sorted-from: forall (e: Row) a. (a -> a -> [..e] Ordering) -> Array a -> a -> Nat -> Nat -> [..e] Bool
+sorted-from order items previous at n =
+  if at < n then
+    case array-get items at of
+      None -> True
+      Some item -> case order previous item of
+        GT -> False
+        _ -> sorted-from order items item (at + 1) n
+  else True
 
 -- | Test nondecreasing order using Compare, including its floating NaN policy.
 array-is-sorted: forall a. (ordered: Compare a) => Array a -> Bool

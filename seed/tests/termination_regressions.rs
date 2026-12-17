@@ -1796,7 +1796,7 @@ fn a_trusted_foreign_contract_proves_no_termination() {
          \n\
          #[decreases(n - i)]\n\
          walk: I64 -> I64 -> [IO] I64\n\
-         walk n i = if lt-i64 i n then (let j = up i in walk n j) else i\n\
+         walk n i = if lt-i64 i n then (do { j <- up i; walk n j }) else i\n\
          \n\
          main: Int\n\
          main = 0\n";
@@ -3458,7 +3458,7 @@ w: Nat -> Nat
 w n = w (n + 1)
 
 main: [IO r] Int
-main = with-background (let _ = f 0 in ()) 0
+main = with-background (do { _ <- f 0; () }) 0
 "#,
         ),
         (
@@ -3519,7 +3519,7 @@ spin u = spin u
 instance Div_T: Div T
   div-m _ = spin ()
 
-wrap-bg: (Div a, Runtime r) => a -> [Async r, Cancel r] Int
+wrap-bg: (Div a, Share a, Runtime r) => a -> [Async r, Cancel r] Int
 wrap-bg x = with-background (let _ = div-m x in ()) 0
 
 main: [IO r] Int
@@ -3670,13 +3670,13 @@ fn round5_diverges_local_letrec_cancellable_scopes_and_sct_guards() {
             r#"
 #[diverges]
 spin-local: Runtime r => Nat -> [Cancel r] Int
-spin-local n =
-  let _ = poll-cancel ()
-  in letrec go u = go u
-  in go ()
+spin-local n = do
+  _ <- poll-cancel ()
+  letrec go u = go u
+    in go ()
 
 main: [IO r] Int
-main = with-background (let _ = spin-local 0 in ()) 0
+main = with-background (do { _ <- spin-local 0; () }) 0
 "#,
             "diverges",
         ),
@@ -3690,10 +3690,10 @@ export main
 #[recursion "tail"]
 #[stack "constant"]
 spin-local: Runtime r => Nat -> [Cancel r] Int
-spin-local n =
-  let _ = poll-cancel ()
-  in letrec go u = go u
-  in go ()
+spin-local n = do
+  _ <- poll-cancel ()
+  letrec go u = go u
+    in go ()
 
 main: Nat -> Nat
 main x =
@@ -3725,11 +3725,11 @@ spin: Unit -> Int
 spin u = spin u
 
 bad: Runtime r => Unit -> [IO r, Async r, Cancel r] Result Int (Int, Int)
-bad _ = withScope (\sc ->
+bad _ = withScope (\sc -> do
   let f = \() -> Ok (spin ())
-  in let t1 = spawn sc f
-  in let t2 = spawn sc (\() -> Ok 0)
-  in joinAllOrCancel sc t1 t2)
+  t1 <- spawn sc f
+  t2 <- spawn sc (\() -> Ok 0)
+  joinAllOrCancel sc t1 t2)
 
 main: Int
 main = 0
@@ -3755,7 +3755,7 @@ poly: Div a => a -> Unit
 poly x = div-m x
 
 #[diverges]
-div-wrap: (Div a, Runtime r) => a -> [Async r, Cancel r] Int
+div-wrap: (Div a, Share a, Runtime r) => a -> [Async r, Cancel r] Int
 div-wrap x =
   if poll-cancel ()
   then 0
@@ -3855,7 +3855,7 @@ spin-local-ok n =
   in go ()
 
 main: [IO r] Int
-main = with-background (let _ = spin-local-ok 0 in ()) 0
+main = with-background (do { _ <- spin-local-ok 0; () }) 0
 "#,
     )
     .expect("write positive control");
@@ -3883,14 +3883,14 @@ data Wrap (r: Region) | Wrap (Unit -> [Cancel r] Int)
 
 #[diverges]
 spin-knot: Runtime r => Nat -> [Cancel r] Int
-spin-knot n =
-  let _ = poll-cancel ()
-  in letrec
+spin-knot n = do
+  _ <- poll-cancel ()
+  letrec
        x = Wrap (\() -> case x of Wrap g -> g ())
      in case x of Wrap g -> g ()
 
 main: [IO r] Int
-main = with-background (let _ = spin-knot 0 in ()) 0
+main = with-background (do { _ <- spin-knot 0; () }) 0
 "#,
             "diverges",
         ),
@@ -3906,9 +3906,9 @@ data Wrap (r: Region) | Wrap (Unit -> [Cancel r] Int)
 #[recursion "tail"]
 #[stack "constant"]
 spin-knot: Runtime r => Nat -> [Cancel r] Int
-spin-knot n =
-  let _ = poll-cancel ()
-  in letrec
+spin-knot n = do
+  _ <- poll-cancel ()
+  letrec
        x = Wrap (\() -> case x of Wrap g -> g ())
      in case x of Wrap g -> g ()
 
@@ -3966,11 +3966,11 @@ data BoxI | BoxI Int
 bad: Runtime r => Unit -> [IO r, Async r, Cancel r] Result Int (Int, Int)
 bad _ = withScope (\sc ->
   case BoxI 1 of
-    BoxI n ->
+    BoxI n -> do
       let f = \() -> if n == 0 then Ok (spin ()) else Ok 0
-      in let t1 = spawn sc f
-      in let t2 = spawn sc (\() -> Ok 0)
-      in joinAllOrCancel sc t1 t2)
+      t1 <- spawn sc f
+      t2 <- spawn sc (\() -> Ok 0)
+      joinAllOrCancel sc t1 t2)
 
 main: Int
 main = 0
@@ -4045,7 +4045,7 @@ instance Div_T: Div T
   div-m _ = spin ()
 
 poly: (Div a, Runtime r) => a %1 -> [IO r, Async r, Cancel r] Int
-poly x = withScope (\s -> let h = spawn s (\() -> (Ok (div-m x): Result Int Unit)) in case joinAllOrCancel s h of Ok _ -> 0; Err _ -> 0)
+poly x = withScope (\s -> do { h <- spawn s (\() -> (Ok (div-m x): Result Int Unit)); case joinAllOrCancel s h of { Ok _ -> 0; Err _ -> 0 } })
 
 main: [IO r] Int
 main = poly T0
@@ -4322,7 +4322,7 @@ keep-snd: forall a b. a -> b -> b
 keep-snd _ y = y
 
 badBindRowSkolem: Unit -> Unit
-badBindRowSkolem _ = (\f -> keep-snd (\h -> let _ = h () in f h) (run-eff (\g -> let _ = f g in ()))) (\_ -> ())
+badBindRowSkolem _ = (\f -> keep-snd (\h -> do { _ <- h (); f h }) (run-eff (\g -> let _ = f g in ()))) (\_ -> ())
 
 main: Int
 main = 0
@@ -5962,9 +5962,9 @@ ok: Unit -> Unit
 ok _ = ()
 
 use-mut: forall r. [Mut r] Unit
-use-mut =
-  let a = mut-array-new 2 ok in
-  let _ = mut-array-set a 0 (\() -> spin ()) in
+use-mut = do
+  a <- mut-array-new 2 ok
+  mut-array-set a 0 (\() -> spin ())
   case mut-array-get a 0 of
     Some f -> f ()
     None -> ()
@@ -5984,7 +5984,7 @@ effect GetFn
   get-fn: Unit -> [GetFn] (Unit -> Unit)
 
 main: [IO r] Int
-main = with-background (handle (let f = get-fn () in f ()) with (handler GetFn
+main = with-background (handle (do { f <- get-fn (); f () }) with (handler GetFn
   return x -> x
   get-fn _ resume k -> k (\() -> spin ()))) 0
 "#,
@@ -6001,13 +6001,13 @@ effect Ping
   ping: Unit -> [Ping] Unit
 
 run-body: [Ping] Int
-run-body =
-  let _ = ping () in
-  let _ = spin () in
+run-body = do
+  ping ()
+  let _ = spin ()
   0
 
 main: [IO r] Int
-main = with-background (handle (let _ = run-body in ()) with (handler Ping
+main = with-background (handle (do { _ <- run-body; () }) with (handler Ping
   return x -> x
   ping _ resume k -> k ())) 0
 "#,
@@ -6049,7 +6049,7 @@ instance Outer_Box: Inner a => Outer (Box a)
   outer-run (BoxOf x) = inner-run x
 
 invoke-outer: forall a (r: Region). (Outer a, Runtime r) => a %1 -> [IO r, Async r, Cancel r] Int
-invoke-outer x = withScope (\s -> let h = spawn s (\() -> (Ok (outer-run x): Result Int Unit)) in case joinAllOrCancel s h of Ok _ -> 0; Err _ -> 0)
+invoke-outer x = withScope (\s -> do { h <- spawn s (\() -> (Ok (outer-run x): Result Int Unit)); case joinAllOrCancel s h of { Ok _ -> 0; Err _ -> 0 } })
 
 main: [IO r] Int
 main = invoke-outer (BoxOf Tok0)
@@ -6165,8 +6165,8 @@ unused-spin: Unit -> Unit
 unused-spin _ = spin ()
 
 main: [IO r] Int
-main =
-  let _ = with-background (ok ()) 0 in
+main = do
+  _ <- with-background (ok ()) 0
   (loop-wrap nine noop) ok
 "#,
         ),
@@ -6187,7 +6187,7 @@ unused: Unit -> Unit
 unused _ = spin ()
 
 main: [IO r] Int
-main = with-background (handle (let f = get-fn () in f ()) with (handler GetFn
+main = with-background (handle (do { f <- get-fn (); f () }) with (handler GetFn
   return x -> x
   get-fn _ resume k -> k ok)) 0
 "#,
@@ -6209,9 +6209,9 @@ unused: Unit -> Unit
 unused _ = spin ()
 
 use-mut-safe: forall r. [Mut r] Unit
-use-mut-safe =
-  let a = mut-array-new 2 ok in
-  let _ = mut-array-set a 1 ok in
+use-mut-safe = do
+  a <- mut-array-new 2 ok
+  mut-array-set a 1 ok
   case mut-array-get a 1 of
     Some f -> f ()
     None -> ()
@@ -6304,9 +6304,9 @@ named instance FnRep: Represent FnWrap FnCar
             format!(
                 r#"{common_preamble}
 main: [IO r] Int
-main = with-background (handle (let f = get-fn () in handle (f ()) with (handler GetFn
+main = with-background (handle (do {{ f <- get-fn (); handle (f ()) with (handler GetFn
   return x -> x
-  get-fn _ resume k -> k ok)) with (handler GetFn
+  get-fn _ resume k -> k ok) }}) with (handler GetFn
   return x -> x
   get-fn _ resume k -> k (\() -> spin ()))) 0
 "#
@@ -6351,7 +6351,7 @@ ask-fn _ = ask ()
 
 main: [IO r] Int
 main = with-background (
-  let _ = handle (handle (let _ = ask-int () in let f = ask-fn () in let _ = f () in 0) with (handler Ask Int
+  let _ = handle (handle (do {{ _ <- ask-int (); f <- ask-fn (); (let _ = f () in 0) }}) with (handler Ask Int
         return x -> x
         ask _ resume k -> k 42)) with (handler Ask (Unit -> Unit)
         return x -> x
@@ -6365,9 +6365,9 @@ main = with-background (
                 r#"{common_preamble}
 main: [IO r] Int
 main = with-background (
-  let _ = handle (handle (let f = get-fn () in let _ = f () in 0) with (handler GetFn
+  let _ = handle (handle (do {{ f <- get-fn (); (let _ = f () in 0) }}) with (handler GetFn
         return x -> x
-        get-fn _ resume k -> let g = get-fn () in k g)) with (handler GetFn
+        get-fn _ resume k -> do {{ g <- get-fn (); k g }})) with (handler GetFn
         return x -> x
         get-fn _ resume k -> k (\() -> spin ())) in ()) 0
 "#
@@ -6414,8 +6414,8 @@ main = with-background (
             format!(
                 r#"{common_preamble}
 main: [IO r] Int
-main = with-background (withScope (\s ->
-  let h = spawn s (\() -> Ok (\() -> spin ())) in
+main = with-background (withScope (\s -> do
+  h <- spawn s (\() -> Ok (\() -> spin ()))
   case joinAllOrCancel s h of
     Ok f -> f ()
     Err _ -> ())) 0
@@ -6471,7 +6471,7 @@ ask-fn _ = ask ()
 
 main: [IO r] Int
 main = with-background (
-  let _ = handle (handle (let _ = ask-int () in let f = ask-fn () in f ()) with (handler Ask Int
+  let _ = handle (handle (do {{ _ <- ask-int (); f <- ask-fn (); f () }}) with (handler Ask Int
         return x -> x
         ask _ resume k -> k 42)) with (handler Ask (Unit -> Unit)
         return x -> x
@@ -6506,10 +6506,10 @@ main = with-background (
   let _ = f1 () in
   let _ = f2 () in
   let _ = f3 () in
-  withScope (\s ->
-    let _ = run-safe-via () in
-    let _ = run-safe-ask () in
-    let h = spawn s (\() -> Ok ok) in
+  withScope (\s -> do
+    let _ = run-safe-via ()
+    let _ = run-safe-ask ()
+    h <- spawn s (\() -> Ok ok)
     case joinAllOrCancel s h of
       Ok g -> g ()
       Err _ -> ())) 0
@@ -6554,9 +6554,9 @@ effect GetFn
   get-fn: Unit -> [GetFn] (Unit -> Unit)
 
 rec-get: Int -> [GetFn] Int
-rec-get n =
-  let f = get-fn () in
-  let _ = f () in
+rec-get n = do
+  f <- get-fn ()
+  let _ = f ()
   if n <= 0 then 0 else rec-get (n - 1)
 "#;
 
@@ -6600,13 +6600,15 @@ main = with-background (
             format!(
                 r#"{common}
 main: [IO r] Int
-main =
-  let _ = with-background (let _ = handle (rec-get 1) with (handler GetFn
-    return x -> x
-    get-fn _ resume k -> k (\() -> spin ())) in ()) 0 in
-  with-background (let _ = handle (rec-get 1) with (handler GetFn
-    return x -> x
-    get-fn _ resume k -> k ok) in ()) 0
+main = do
+  _ <- with-background (
+    let _ = handle (rec-get 1) with (handler GetFn
+          return x -> x
+          get-fn _ resume k -> k (\() -> spin ())) in ()) 0
+  with-background (
+    let _ = handle (rec-get 1) with (handler GetFn
+          return x -> x
+          get-fn _ resume k -> k ok) in ()) 0
 "#
             ),
         ),
@@ -6712,7 +6714,7 @@ main = case timeout 50 (blocking-helper 1) of
             format!(
                 r#"{common}
 main: [IO r] Int
-main = with-background (let _ = blocking-helper 1 in ()) 0
+main = with-background (do {{ _ <- blocking-helper 1; () }}) 0
 "#
             ),
         ),
@@ -6864,15 +6866,15 @@ safe-bypass: forall r e. (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [A
 safe-bypass bg = with-background (bg ()) 0
 
 main: [IO r] Int
-main =
-  let x = blocking-helper 1 in
-  let _ = with-background (ok ()) x in
-  let _ = safe-bypass ok in
-  let _ = if True then with-background (ok ()) 0 else with-background (ok ()) 0 in
-  let _ = with-background (
+main = do
+  x <- blocking-helper 1
+  _ <- with-background (ok ()) x
+  _ <- safe-bypass ok
+  _ <- if True then with-background (ok ()) 0 else with-background (ok ()) 0
+  _ <- with-background (
     let q = [| ok |] in
     let r = [| \() -> $(q) () |] in
-    (eval r) ()) 0 in
+    (eval r) ()) 0
   x
 "#
             ),
@@ -6924,8 +6926,9 @@ effect Ping
                 r#"{common}
 main: [IO r] Int
 main =
-  let h = choose-hook True spin (\() -> ()) in
-  with-background (let _ = run-blocking-with-cancel (h ()) (raw-block 1) in ()) 0
+  with-background (
+    let h = choose-hook True spin (\() -> ()) in
+    do {{ _ <- run-blocking-with-cancel (h ()) (raw-block 1); () }}) 0
 "#
             ),
         ),
@@ -6969,12 +6972,12 @@ main = case timeout 10 (local-fake ()) of
                 r#"{common}
 #[diverges]
 bad-arg: forall (r: Region). Unit -> [Cancel r] Nat
-bad-arg _ =
-  let _ = sleep-or-cancel (bad-arg ()) in
+bad-arg _ = do
+  _ <- sleep-or-cancel (bad-arg ())
   0
 
 main: [IO r] Int
-main = case timeout 10 (let _ = bad-arg () in 1) of
+main = case timeout 10 (do {{ _ <- bad-arg (); 1 }}) of
   None -> 0
   Some x -> x
 "#
@@ -6986,7 +6989,7 @@ main = case timeout 10 (let _ = bad-arg () in 1) of
                 r#"{common}
 #[diverges]
 bad-rbwc: forall (r: Region). Runtime r => Unit -> [IO r, Async r, Cancel r] Int
-bad-rbwc _ = run-blocking-with-cancel () (\() -> let _ = raw-block 1 in bad-rbwc ())
+bad-rbwc _ = run-blocking-with-cancel () (\() -> do {{ _ <- raw-block 1; bad-rbwc () }})
 
 main: [IO r] Int
 main = case timeout 10 (bad-rbwc ()) of
@@ -7005,9 +7008,9 @@ cps-bad _ =
   let h = (handler Ping
              return x -> x
              ping _ resume k -> k ()) in
-  handle (
-    let _ = ping () in
-    let _ = cps-bad () in
+  handle (do
+    ping ()
+    _ <- cps-bad ()
     if poll-cancel () then 0 else 1
   ) with h
 
@@ -7059,18 +7062,18 @@ safe-local _ =
 
 #[diverges]
 safe-rbwc-before-rec: forall (r: Region). Runtime r => Unit -> [IO r, Async r, Cancel r] Int
-safe-rbwc-before-rec _ =
-  let x = run-blocking-with-cancel () (raw-block 1) in
+safe-rbwc-before-rec _ = do
+  x <- run-blocking-with-cancel () (raw-block 1)
   if x == 0 then 0 else safe-rbwc-before-rec ()
 
 safe-hook: Unit -> Unit
 safe-hook _ = ()
 
 main: [IO r] Int
-main =
-  let _ = with-background (let _ = run-blocking-with-cancel (safe-hook ()) (raw-block 1) in ()) 0 in
-  let _ = timeout 10 (safe-top ()) in
-  let _ = timeout 10 (safe-local ()) in
+main = do
+  _ <- with-background (do {{ _ <- run-blocking-with-cancel (safe-hook ()) (raw-block 1); () }}) 0
+  _ <- timeout 10 (safe-top ())
+  _ <- timeout 10 (safe-local ())
   case timeout 10 (safe-rbwc-before-rec ()) of
     None -> 0
     Some x -> x
@@ -7147,7 +7150,7 @@ bad-handler-val: Unit -> Int
 bad-handler-val _ =
   let _ = (handler Ping
              return x -> x
-             ping _ resume k -> let _ = poll-cancel () in k ()) in
+             ping _ resume k -> do {{ _ <- poll-cancel (); k () }}) in
   bad-handler-val ()
 
 main: [IO r] Int
@@ -7164,7 +7167,7 @@ main = case timeout 10 (bad-handler-val ()) of
 #[diverges]
 bad-lazy: forall (r: Region). Unit -> [Cancel r] Int
 bad-lazy _ =
-  let ~unused = (let _ = poll-cancel () in 0) in
+  let ~unused = (do {{ _ <- poll-cancel (); 0 }}) in
   bad-lazy ()
 
 main: [IO r] Int
@@ -7181,7 +7184,7 @@ main = case timeout 10 (bad-lazy ()) of
 #[diverges]
 bad-letrec-lazy: forall (r: Region). Unit -> [Cancel r] Int
 bad-letrec-lazy _ =
-  letrec ~unused = (let _ = poll-cancel () in 0) in
+  letrec ~unused = (do {{ _ <- poll-cancel (); 0 }}) in
   bad-letrec-lazy ()
 
 main: [IO r] Int
@@ -7197,14 +7200,14 @@ main = case timeout 10 (bad-letrec-lazy ()) of
                 r#"{common}
 #[diverges]
 bad-handle-abort: forall (r: Region). Unit -> [Cancel r] Int
-bad-handle-abort _ =
-  let _ = handle (
-    let _ = abort () in
-    let _ = poll-cancel () in
+bad-handle-abort _ = do
+  _ <- handle (do
+    _ <- abort ()
+    _ <- poll-cancel ()
     0
   ) with (handler Abort
             return x -> x
-            abort _ resume _ -> 0) in
+            abort _ resume _ -> 0)
   bad-handle-abort ()
 
 main: [IO r] Int
@@ -7221,14 +7224,14 @@ main = case timeout 10 (bad-handle-abort ()) of
 #[diverges]
 bad-letrec-handle-abort: forall (r: Region). Unit -> [Cancel r] Int
 bad-letrec-handle-abort _ =
-  letrec loop u = (
-    let _ = handle (
-      let _ = abort () in
-      let _ = poll-cancel () in
+  letrec loop u = (do
+    _ <- handle (do
+      _ <- abort ()
+      _ <- poll-cancel ()
       0
     ) with (handler Abort
               return x -> x
-              abort _ resume _ -> 0) in
+              abort _ resume _ -> 0)
     loop u)
   in loop ()
 
@@ -7246,10 +7249,10 @@ main = case timeout 10 (bad-letrec-handle-abort ()) of
 #[diverges]
 bad-ambient-do: forall (r: Region). (seq: OptionSequencing) => Unit -> [Cancel r] Int
 bad-ambient-do _ =
-  let _ = (do
+  case (do
     _ <- none-unit
-    if poll-cancel () then pure () else pure ()) in
-  bad-ambient-do ()
+    if poll-cancel () then pure () else pure ()) of
+    _ -> bad-ambient-do ()
 
 main: [IO r] Int
 main = case timeout 10 (bad-ambient-do ()) of
@@ -7268,11 +7271,12 @@ bad-cps-bind-poly _ =
   let h = (handler PingPoly
              return x -> x
              ping-poly _ resume _ -> 0) in
-  let _ = handle (
-    let _ = ((ping-poly ()) @Bool) (poll-cancel ()) in
-    0
-  ) with h in
-  bad-cps-bind-poly ()
+  do
+    _ <- handle (do
+      _ <- ((ping-poly ()) @Bool) (poll-cancel ())
+      0
+    ) with h
+    bad-cps-bind-poly ()
 
 main: [IO r] Int
 main = case timeout 10 (bad-cps-bind-poly ()) of
@@ -7312,25 +7316,26 @@ main = case timeout 10 (bad-cps-bind-poly ()) of
                 r#"{common}
 #[diverges]
 safe-outer-before-handle: forall (r: Region). Unit -> [Cancel r] Int
-safe-outer-before-handle _ =
-  let _ = poll-cancel () in
-  let _ = handle (let _ = abort () in 0) with (handler Abort
+safe-outer-before-handle _ = do
+  _ <- poll-cancel ()
+  let _ = handle (do {{ _ <- abort (); 0 }}) with (handler Abort
                                                 return x -> x
-                                                abort _ resume _ -> 0) in
+                                                abort _ resume _ -> 0)
   safe-outer-before-handle ()
 
 #[diverges]
 safe-outer-before-do: forall (r: Region). (seq: OptionSequencing) => Unit -> [Cancel r] Int
 safe-outer-before-do _ =
-  let _ = poll-cancel () in
-  let _ = (do
-    _ <- none-unit
-    pure ()) in
-  safe-outer-before-do ()
+  case poll-cancel () of
+    _ ->
+      let _ = (do
+        _ <- none-unit
+        pure ()) in
+      safe-outer-before-do ()
 
 main: [IO r] Int
-main =
-  let _ = timeout 10 (safe-outer-before-handle ()) in
+main = do
+  _ <- timeout 10 (safe-outer-before-handle ())
   case timeout 10 (safe-outer-before-do ()) of
     None -> 0
     Some x -> x

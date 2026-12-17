@@ -117,15 +117,17 @@ fn a_diverging_polymorphic_return_needs_nonempty_evidence() {
 
 #[test]
 fn diverges_on_an_uninhabited_return_is_rejected() {
-    // `#[diverges] loop: False` would prove anything, so the kernel
-    // refuses it outright (surface syntax v2 section 7.7).
+    // `#[diverges] loop: Never` would prove anything, so the kernel
+    // refuses it outright (surface syntax v2 section 7.7). The empty type
+    // is the program's own: `False` names the built-in proposition, which
+    // is refused earlier and for a different reason.
     rejects(
-        "diverges-on-false",
-        "data False\n\
+        "diverges-on-empty",
+        "data Never\n\
          \n\
          #[diverges]\n\
-         boom: False\n\
-         boom = boom\n\
+         boom: Nat -> Never\n\
+         boom n = boom n\n\
          \n\
          main: Int\n\
          main = 0\n",
@@ -153,11 +155,59 @@ fn nonempty_resolves_structurally() {
         "data Void\n\
          \n\
          need: forall a. (ne: Nonempty a) => a -> a\n\
-         bad: Void -> U32\n\
-         bad v = need 0\n\
+         need x = x\n\
+         \n\
+         bad: (Unit -> Void) -> Void\n\
+         bad make = need (make ())\n\
          \n\
          main: Int\n\
          main = 0\n",
         "Nonempty",
+    );
+}
+
+#[test]
+fn a_type_with_no_inhabited_constructor_is_uninhabited_too() {
+    // Emptiness is structural: a constructor that needs a value of an
+    // empty type builds nothing.
+    rejects(
+        "diverges-on-wrapped-empty",
+        "data Never\n\
+         \n\
+         data Wrap\n\
+         \x20 | MkWrap: Never -> Wrap\n\
+         \n\
+         #[diverges]\n\
+         boom: Nat -> Wrap\n\
+         boom n = boom n\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "inhabited",
+    );
+}
+
+#[test]
+fn a_polymorphic_diverging_return_states_nonempty() {
+    // An unconstrained `a` could be instantiated at an empty type, so the
+    // marker asks the signature to say `Nonempty a`.
+    rejects(
+        "diverges-at-any-type",
+        "#[diverges]\n\
+         spin: forall a. Nat -> a\n\
+         spin n = spin n\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "Nonempty",
+    );
+    accepts(
+        "diverges-at-nonempty-type",
+        "#[diverges]\n\
+         spin: forall a. (ne: Nonempty a) => Nat -> a\n\
+         spin n = spin n\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
     );
 }

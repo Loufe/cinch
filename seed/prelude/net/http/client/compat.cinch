@@ -39,8 +39,8 @@ export compat-client-response-from-dma, compat-client-wire-response-from-dma
 copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
 copy-dma-to-bytes src dst i n =
   if i >= n then ()
-  else if i < bytes-len dst then
-    let _ = bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i))) in
+  else if i < bytes-len dst then do
+    _ <- bytes-set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (nat-to-i64 i)))
     copy-dma-to-bytes src dst (i + 1) n
   else ()
 
@@ -48,10 +48,10 @@ copy-dma-to-bytes src dst i n =
 dma-to-bytes: I64 -> U32 -> [MVar] Bytes
 dma-to-bytes addr len =
   if eq-i64 addr 0 || eq-u32 len 0 then bytes-new 0
-  else
-    let n = u32-to-nat len in
-    let out = bytes-new n in
-    let _ = copy-dma-to-bytes addr out 0 n in
+  else do
+    let n = u32-to-nat len
+    let out = bytes-new n
+    _ <- copy-dma-to-bytes addr out 0 n
     out
 
 -- | Materialize `len` UTF-8 bytes from DMA address `addr` as a `String`.
@@ -75,7 +75,6 @@ str-eq-ci a b =
   else str-eq-ci-loop a b 0 la
 
 -- | Byte-by-byte case-insensitive comparison loop.
-#[diverges]
 str-eq-ci-loop: String -> String -> I64 -> I64 -> Bool
 str-eq-ci-loop a b i len =
   if ge-i64 i len then True
@@ -106,13 +105,13 @@ stage-extra-headers hs acc cnt = case hs of
     (k, v) ->
       let kb = string-to-bytes k in
       let vb = string-to-bytes v in
-      if is-client-managed-header k then
-        let klen = wrapping-i64-to-u32 (bytes-len-i64 kb) in
-        let vlen = wrapping-i64-to-u32 (bytes-len-i64 vb) in
-        let valid = h1-validate-header-name-dma (bytes-data kb) klen
-                 && h1-validate-header-value-dma (bytes-data vb) vlen in
-        let _keep-k = bytes-len kb in
-        let _keep-v = bytes-len vb in
+      if is-client-managed-header k then do
+        let klen = wrapping-i64-to-u32 (bytes-len-i64 kb)
+        let vlen = wrapping-i64-to-u32 (bytes-len-i64 vb)
+        valid <- h1-validate-header-name-dma (bytes-data kb) klen
+                 && h1-validate-header-value-dma (bytes-data vb) vlen
+        let _keep-k = bytes-len kb
+        let _keep-v = bytes-len vb
         if valid then stage-extra-headers rest acc cnt else None
       else
         stage-extra-headers rest (Cons (kb, vb) acc) (wrapping-add-u32 cnt 1)
@@ -122,10 +121,10 @@ fill-header-descriptors: I64 -> U32 -> List (Bytes, Bytes) -> [MVar] Unit
 fill-header-descriptors arr-addr idx pairs = case pairs of
   Nil -> ()
   Cons kv rest -> case kv of
-    (kb, vb) ->
-      let klen = wrapping-i64-to-u32 (bytes-len-i64 kb) in
-      let vlen = wrapping-i64-to-u32 (bytes-len-i64 vb) in
-      let _ = h1-req-header-set arr-addr idx (bytes-data kb) klen (bytes-data vb) vlen in
+    (kb, vb) -> do
+      let klen = wrapping-i64-to-u32 (bytes-len-i64 kb)
+      let vlen = wrapping-i64-to-u32 (bytes-len-i64 vb)
+      _ <- h1-req-header-set arr-addr idx (bytes-data kb) klen (bytes-data vb) vlen
       fill-header-descriptors arr-addr (wrapping-add-u32 idx 1) rest
 
 -- | Keep staged `(Bytes, Bytes)` pairs live across the DMA serialization call.
@@ -160,23 +159,23 @@ compat-client-serialize-request-dma-port req default-port keep-alive tx-base pos
       if port-nat > 65535 then wrapping-add-u32 cap 1
       else case stage-extra-headers headers Nil 0 of
         None -> wrapping-add-u32 cap 1
-        Some (staged, extra-cnt) ->
-          let mb = string-to-bytes method in
-          let tb = string-to-bytes (normalize-target path) in
-          let hb = string-to-bytes host in
-          let bb = case body-opt of Some b -> b; None -> empty-bytes in
-          let mlen = wrapping-i64-to-u32 (bytes-len-i64 mb) in
-          let tlen = wrapping-i64-to-u32 (bytes-len-i64 tb) in
-          let hlen = wrapping-i64-to-u32 (bytes-len-i64 hb) in
-          let blen = wrapping-i64-to-u32 (bytes-len-i64 bb) in
-          let baddr = if eq-u32 blen 0 then 0 else bytes-data bb in
+        Some (staged, extra-cnt) -> do
+          let mb = string-to-bytes method
+          let tb = string-to-bytes (normalize-target path)
+          let hb = string-to-bytes host
+          let bb = case body-opt of Some b -> b; None -> empty-bytes
+          let mlen = wrapping-i64-to-u32 (bytes-len-i64 mb)
+          let tlen = wrapping-i64-to-u32 (bytes-len-i64 tb)
+          let hlen = wrapping-i64-to-u32 (bytes-len-i64 hb)
+          let blen = wrapping-i64-to-u32 (bytes-len-i64 bb)
+          let baddr = if eq-u32 blen 0 then 0 else bytes-data bb
           let arr-len = (
             if eq-u32 extra-cnt 0 then 0
-            else u32-to-nat (wrapping-mul-u32 extra-cnt h1-req-header-stride)) in
-          let arr-bytes = bytes-new arr-len in
-          let arr-addr = if eq-u32 extra-cnt 0 then 0 else bytes-data arr-bytes in
-          let _fill = if eq-u32 extra-cnt 0 then () else fill-header-descriptors arr-addr 0 staged in
-          let end-pos = (
+            else u32-to-nat (wrapping-mul-u32 extra-cnt h1-req-header-stride))
+          let arr-bytes = bytes-new arr-len
+          let arr-addr = if eq-u32 extra-cnt 0 then 0 else bytes-data arr-bytes
+          _fill <- if eq-u32 extra-cnt 0 then () else fill-header-descriptors arr-addr 0 staged
+          end-pos <- (
             h1-serialize-request-dma
               tx-base pos cap
               (bytes-data mb) mlen
@@ -184,10 +183,10 @@ compat-client-serialize-request-dma-port req default-port keep-alive tx-base pos
               (bytes-data hb) hlen
               port-u16 default-port keep-alive
               arr-addr extra-cnt
-              baddr blen) in
+              baddr blen)
           -- Keep all backing Bytes allocations live until DMA reads complete
-          let _k0 = bytes-len mb + bytes-len tb + bytes-len hb + bytes-len bb + bytes-len arr-bytes in
-          let _k1 = keep-staged-headers staged in
+          let _k0 = bytes-len mb + bytes-len tb + bytes-len hb + bytes-len bb + bytes-len arr-bytes
+          let _k1 = keep-staged-headers staged
           end-pos
 
 -- | Serialize an `Effect.Http.HttpRequest` directly into caller's DMA TX buffer
@@ -207,29 +206,29 @@ compat-client-serialize-request-dma req keep-alive tx-base pos cap =
 materialize-resp-headers: ResponseView -> I64 -> U16 -> List (String, String) -> [MVar] List (String, String)
 materialize-resp-headers rv rx-base idx acc =
   if ge-u16 idx rv.respv-header-count then reverse acc
-  else
-    let hp = response-view-header-at rv idx in
-    let name = dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-name-off)) hp.hp-name-len in
-    let val = dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-val-off)) hp.hp-val-len in
+  else do
+    hp <- response-view-header-at rv idx
+    name <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-name-off)) hp.hp-name-len
+    val <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-val-off)) hp.hp-val-len
     materialize-resp-headers rv rx-base (wrapping-add-u16 idx 1) (Cons (name, val) acc)
 
 -- | Materialize an `Effect.Http.HttpResponse` from a SIMD-parsed `ResponseView`,
 -- its DMA RX buffer base address `rx-base`, and decoded body slice
 -- `[body-addr, body-addr + body-len)`.
 compat-client-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] HttpResponse
-compat-client-response-from-dma rv rx-base body-addr body-len =
-  let status = u16-to-nat rv.respv-status-code in
-  let reason = dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.respv-reason-off)) rv.respv-reason-len in
-  let headers = materialize-resp-headers rv rx-base 0 Nil in
-  let body = dma-to-bytes body-addr body-len in
+compat-client-response-from-dma rv rx-base body-addr body-len = do
+  let status = u16-to-nat rv.respv-status-code
+  reason <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.respv-reason-off)) rv.respv-reason-len
+  headers <- materialize-resp-headers rv rx-base 0 Nil
+  body <- dma-to-bytes body-addr body-len
   MkHttpResponse status reason headers body
 
 -- | Materialize a `Text.Http.HttpWireResponse` from a SIMD-parsed `ResponseView`,
 -- its DMA RX buffer base address `rx-base`, and decoded body slice
 -- `[body-addr, body-addr + body-len)`.
 compat-client-wire-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] HttpWireResponse
-compat-client-wire-response-from-dma rv rx-base body-addr body-len =
-  let resp = compat-client-response-from-dma rv rx-base body-addr body-len in
-  let hd = http-header-from-pairs (http-headers resp) in
-  let base = http-response-new (http-status resp) hd (http-body resp) in
+compat-client-wire-response-from-dma rv rx-base body-addr body-len = do
+  resp <- compat-client-response-from-dma rv rx-base body-addr body-len
+  let hd = http-header-from-pairs (http-headers resp)
+  let base = http-response-new (http-status resp) hd (http-body resp)
   resp-with-reason base (http-reason resp)

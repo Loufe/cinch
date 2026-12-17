@@ -117,41 +117,38 @@ ht-put ht k v = hash-table-insert ht k v
 
 -- | Byte-wise tail copy helper (`#[no-alloc]`).
 #[no-alloc]
-#[diverges]
 copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma-tail dst src rem =
   if eq-u32 rem 0 then ()
-  else
-    let b = raw-load-u8 src in
-    let _ = raw-store-u8 dst b in
+  else do
+    b <- raw-load-u8 src
+    _ <- raw-store-u8 dst b
     copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
 
 -- | Copy `len` raw DMA bytes from `src` to `dst` (`#[no-alloc]`).
 #[no-alloc]
-#[diverges]
 copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
 copy-dma dst src len =
-  if ge-u32 len 8 then
-    let w = raw-load-u64 src in
-    let _ = raw-store-u64 dst w in
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    _ <- raw-store-u64 dst w
     copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
   else copy-dma-tail dst src len
 
 -- | Lexicographically compare two raw DMA byte slices (`-1`, `0`, or `1`).
 #[no-alloc]
-#[diverges]
 cmp-bytes-loop: I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] I32
 cmp-bytes-loop a a-len b b-len i min-len =
   if ge-u32 i min-len then
     if lt-u32 a-len b-len then -1
     else if gt-u32 a-len b-len then 1
     else 0
-  else
-    let ca = raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i)) in
-    let cb = raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i)) in
+  else do
+    ca <- raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i))
+    cb <- raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i))
     if lt-u8 ca cb then -1
-    else if gt-u8 ca cb then 1
-    else cmp-bytes-loop a a-len b b-len (wrapping-add-u32 i 1) min-len
+      else if gt-u8 ca cb then 1
+      else cmp-bytes-loop a a-len b b-len (wrapping-add-u32 i 1) min-len
 
 -- | Three-way lexicographical comparison of raw DMA byte slices.
 #[inline(always)]
@@ -171,17 +168,17 @@ nat-to-u32-clamped n =
 dma-to-bytes-loop: Bytes -> I64 -> Nat -> Nat -> [MVar] Unit
 dma-to-bytes-loop dst src pos rem =
   if rem == 0 then ()
-  else if pos < bytes-len dst then
-    let _ = bytes-set-u8 dst pos (raw-load-u8 src) in
+  else if pos < bytes-len dst then do
+    _ <- bytes-set-u8 dst pos (raw-load-u8 src)
     dma-to-bytes-loop dst (wrapping-add-i64 src 1) (pos + 1) (rem - 1)
   else ()
 
 -- | Materialize `len` raw DMA bytes at `src` into a `Bytes` buffer.
 dma-to-bytes: I64 -> U32 -> [MVar] Bytes
-dma-to-bytes src len =
-  let n = u32-to-nat len in
-  let out = bytes-new n in
-  let _ = dma-to-bytes-loop out src 0 n in
+dma-to-bytes src len = do
+  let n = u32-to-nat len
+  let out = bytes-new n
+  _ <- dma-to-bytes-loop out src 0 n
   out
 
 -- =========================================================================
@@ -271,7 +268,6 @@ data LsmStorageOps (r: Region) = {
 
 }
 -- | Count decimal digits of a `U32`.
-#[diverges]
 dec-digits-u32: U32 -> Nat
 dec-digits-u32 n =
   if lt-u32 n 10 then 1
@@ -324,8 +320,9 @@ lsm-darwin-storage-ops dir-prefix =
         Ok fd -> fd
         Err _ -> fd-invalid ()),
     lsm-close-sst = (\_fid fd ->
-      if fd-is-valid fd then
-        let _ = darwin-close-fd fd in ()
+      if fd-is-valid fd then do
+        _ <- darwin-close-fd fd
+        ()
       else ())
   }
 
@@ -340,9 +337,9 @@ lsm-sim-storage-ops w sec-size sec-count sst-fd-map =
       let key = u32-to-nat fid in
       case ht-get sst-fd-map key of
         Some raw -> fd-of raw
-        None ->
-          let fd = sim-disk-open w sec-size sec-count in
-          let _ = ht-put sst-fd-map key fd.fd-raw in
+        None -> do
+          fd <- sim-disk-open w sec-size sec-count
+          _ <- ht-put sst-fd-map key fd.fd-raw
           fd),
     lsm-close-sst = (\_fid _fd -> ())
   }
@@ -450,45 +447,45 @@ lsm-engine-new wal-fd manifest-fd cfg =
 -- | Scalar-parameter worker for `lsm-engine-new`.
 #[inline(never)]
 lsm-engine-new-raw: I32 -> I32 -> LsmConfig -> [IO, MVar] Option LsmEngine
-lsm-engine-new-raw wal-fd-raw manifest-fd-raw cfg =
-  let state-u64 = engine-dma-alloc 12288 4096 in
+lsm-engine-new-raw wal-fd-raw manifest-fd-raw cfg = do
+  state-u64 <- engine-dma-alloc 12288 4096
   if eq-u64 state-u64 0 then None
-  else
-    let active-mt = memtable-new-seeded cfg.cfg-memtable-bytes 0x534B49504C495354 in
-    let imm-mt = memtable-new-seeded cfg.cfg-memtable-bytes 0x534B49504C495355 in
-    let vm = version-manifest-new in
-    let pool = s3fifo-pool-new cfg.cfg-pool-pages in
-    if not (memtable-is-valid active-mt) || not (memtable-is-valid imm-mt)
-      || not (version-manifest-is-valid vm) || not (s3fifo-pool-is-valid pool) then
-      let _0 = memtable-destroy active-mt in
-      let _1 = memtable-destroy imm-mt in
-      let _2 = version-manifest-destroy vm in
-      let _3 = s3fifo-pool-destroy pool in
-      let _4 = engine-dma-free state-u64 12288 in
-      None
-    else
-      case wal-engine-new (fd-of wal-fd-raw) cfg.cfg-wal-segment-size cfg.cfg-wal-batch-size cfg.cfg-wal-epoch of
-        None ->
-          let _0 = memtable-destroy active-mt in
-          let _1 = memtable-destroy imm-mt in
-          let _2 = version-manifest-destroy vm in
-          let _3 = s3fifo-pool-destroy pool in
-          let _4 = engine-dma-free state-u64 12288 in
+    else do
+      active-mt <- memtable-new-seeded cfg.cfg-memtable-bytes 0x534B49504C495354
+      imm-mt <- memtable-new-seeded cfg.cfg-memtable-bytes 0x534B49504C495355
+      vm <- version-manifest-new
+      pool <- s3fifo-pool-new cfg.cfg-pool-pages
+      if not (memtable-is-valid active-mt) || not (memtable-is-valid imm-mt)
+          || not (version-manifest-is-valid vm) || not (s3fifo-pool-is-valid pool) then do
+          _0 <- memtable-destroy active-mt
+          _1 <- memtable-destroy imm-mt
+          _2 <- version-manifest-destroy vm
+          _3 <- s3fifo-pool-destroy pool
+          _4 <- engine-dma-free state-u64 12288
           None
-        Some wal ->
-          let st = wrapping-u64-to-i64 state-u64 in
-          let _0 = raw-store-i64 st active-mt.mt-slab-addr in
-          let _1 = raw-store-i64 (wrapping-add-i64 st 8) imm-mt.mt-slab-addr in
-          let _2 = raw-store-i64 (wrapping-add-i64 st 16) vm.vm-slab-addr in
-          let _3 = raw-store-u32 (wrapping-add-i64 st 24) (wrapping-i32-to-u32 manifest-fd-raw) in
-          let _4 = raw-store-u32 (wrapping-add-i64 st 28) (wrapping-i32-to-u32 wal-fd-raw) in
-          let _5 = raw-store-u32 (wrapping-add-i64 st 32) 0 in
-          let _6 = raw-store-u32 (wrapping-add-i64 st 36) cfg.cfg-flush-threshold in
-          let _7 = raw-store-u64 (wrapping-add-i64 st 40) 1 in
-          let _8 = raw-store-u32 (wrapping-add-i64 st 88) cfg.cfg-l0-trigger in
-          let _9 = raw-store-u32 (wrapping-add-i64 st 92) cfg.cfg-l1-trigger in
-          let _10 = raw-store-u32 (wrapping-add-i64 st 96) cfg.cfg-max-output-blocks in
-          Some (LsmEngine st wal pool)
+        else
+          case wal-engine-new (fd-of wal-fd-raw) cfg.cfg-wal-segment-size cfg.cfg-wal-batch-size cfg.cfg-wal-epoch of
+            None -> do
+              _0 <- memtable-destroy active-mt
+              _1 <- memtable-destroy imm-mt
+              _2 <- version-manifest-destroy vm
+              _3 <- s3fifo-pool-destroy pool
+              _4 <- engine-dma-free state-u64 12288
+              None
+            Some wal -> do
+              let st = wrapping-u64-to-i64 state-u64
+              _0 <- raw-store-i64 st active-mt.mt-slab-addr
+              _1 <- raw-store-i64 (wrapping-add-i64 st 8) imm-mt.mt-slab-addr
+              _2 <- raw-store-i64 (wrapping-add-i64 st 16) vm.vm-slab-addr
+              _3 <- raw-store-u32 (wrapping-add-i64 st 24) (wrapping-i32-to-u32 manifest-fd-raw)
+              _4 <- raw-store-u32 (wrapping-add-i64 st 28) (wrapping-i32-to-u32 wal-fd-raw)
+              _5 <- raw-store-u32 (wrapping-add-i64 st 32) 0
+              _6 <- raw-store-u32 (wrapping-add-i64 st 36) cfg.cfg-flush-threshold
+              _7 <- raw-store-u64 (wrapping-add-i64 st 40) 1
+              _8 <- raw-store-u32 (wrapping-add-i64 st 88) cfg.cfg-l0-trigger
+              _9 <- raw-store-u32 (wrapping-add-i64 st 92) cfg.cfg-l1-trigger
+              _10 <- raw-store-u32 (wrapping-add-i64 st 96) cfg.cfg-max-output-blocks
+              Some (LsmEngine st wal pool)
 
 -- | Format and `fsync` the initial WAL segment header for a brand-new database.
 lsm-engine-init: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] IoError
@@ -496,13 +493,12 @@ lsm-engine-init ops eng =
   wal-init-segment ops.lsm-disk-ops eng.lsm-wal
 
 -- | Close every open SSTable descriptor tracked in `vm` via `ops.lsm-close-sst`.
-#[diverges]
 close-all-manifest-fds: forall (r: Region). LsmStorageOps r -> VersionManifest -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Unit
 close-all-manifest-fds ops vm i n =
   if ge-u32 i n then ()
-  else
-    let f = version-manifest-get-table vm i in
-    let _cl = if sst-file-is-valid f then ops.lsm-close-sst (sst-file-id f) (sst-file-fd f) else () in
+  else do
+    f <- version-manifest-get-table vm i
+    _cl <- if sst-file-is-valid f then ops.lsm-close-sst (sst-file-id f) (sst-file-fd f) else ()
     close-all-manifest-fds ops vm (wrapping-add-u32 i 1) n
 
 -- | Close all open SSTable descriptors via `ops` and release every DMA slab
@@ -513,9 +509,9 @@ lsm-engine-destroy-with ops eng =
   let st = eng.lsm-state-addr in
   if eq-i64 st 0 then ()
   else if ne-u32 (raw-load-u32 (wrapping-add-i64 st 32)) 0 then ()
-  else
-    let vm = VersionManifest (raw-load-i64 (wrapping-add-i64 st 16)) in
-    let _cl = close-all-manifest-fds ops vm 0 (version-manifest-table-count vm) in
+  else do
+    vm <- VersionManifest (raw-load-i64 (wrapping-add-i64 st 16))
+    _cl <- close-all-manifest-fds ops vm 0 (version-manifest-table-count vm)
     lsm-engine-destroy eng
 
 -- | Release every DMA slab owned by `eng` without closing external file descriptors. Idempotent.
@@ -524,17 +520,17 @@ lsm-engine-destroy eng =
   let st = eng.lsm-state-addr in
   if eq-i64 st 0 then ()
   else if ne-u32 (raw-load-u32 (wrapping-add-i64 st 32)) 0 then ()
-  else
-    let _d = raw-store-u32 (wrapping-add-i64 st 32) 1 in
-    let active-mt = LsmMemTable (raw-load-i64 st) in
-    let imm-mt = LsmMemTable (raw-load-i64 (wrapping-add-i64 st 8)) in
-    let vm = VersionManifest (raw-load-i64 (wrapping-add-i64 st 16)) in
-    let _0 = memtable-destroy active-mt in
-    let _1 = memtable-destroy imm-mt in
-    let _2 = version-manifest-destroy vm in
-    let _3 = wal-engine-destroy eng.lsm-wal in
-    let _4 = s3fifo-pool-destroy eng.lsm-pool in
-    let _5 = engine-dma-free (wrapping-i64-to-u64 st) 12288 in
+  else do
+    _d <- raw-store-u32 (wrapping-add-i64 st 32) 1
+    active-mt <- LsmMemTable (raw-load-i64 st)
+    imm-mt <- LsmMemTable (raw-load-i64 (wrapping-add-i64 st 8))
+    vm <- VersionManifest (raw-load-i64 (wrapping-add-i64 st 16))
+    _0 <- memtable-destroy active-mt
+    _1 <- memtable-destroy imm-mt
+    _2 <- version-manifest-destroy vm
+    _3 <- wal-engine-destroy eng.lsm-wal
+    _4 <- s3fifo-pool-destroy eng.lsm-pool
+    _5 <- engine-dma-free (wrapping-i64-to-u64 st) 12288
     ()
 
 -- | Return the active `LsmMemTable` handle (`#[no-alloc]`).
@@ -636,13 +632,13 @@ lsm-compact-count eng = raw-load-u64 (wrapping-add-i64 eng.lsm-state-addr 80)
 -- `+16: key[klen]`, `+16+klen: val[vlen]`.
 #[no-alloc]
 encode-wal-kv: I64 -> U8 -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
-encode-wal-kv dst op seq key-addr key-len val-addr val-len =
-  let hdr0 = bit-or-u32 (u8-to-u32 op) (wrapping-shl-u32 (bit-and-u32 key-len 65535) 16) in
-  let _0 = raw-store-u32 dst hdr0 in
-  let _1 = raw-store-u32 (wrapping-add-i64 dst 4) val-len in
-  let _2 = raw-store-u64 (wrapping-add-i64 dst 8) seq in
-  let _3 = if gt-u32 key-len 0 then copy-dma (wrapping-add-i64 dst 16) key-addr key-len else () in
-  let _4 = if gt-u32 val-len 0 then copy-dma (wrapping-add-i64 (wrapping-add-i64 dst 16) (u32-to-i64 key-len)) val-addr val-len else () in
+encode-wal-kv dst op seq key-addr key-len val-addr val-len = do
+  let hdr0 = bit-or-u32 (u8-to-u32 op) (wrapping-shl-u32 (bit-and-u32 key-len 65535) 16)
+  _0 <- raw-store-u32 dst hdr0
+  _1 <- raw-store-u32 (wrapping-add-i64 dst 4) val-len
+  _2 <- raw-store-u64 (wrapping-add-i64 dst 8) seq
+  _3 <- if gt-u32 key-len 0 then copy-dma (wrapping-add-i64 dst 16) key-addr key-len else ()
+  _4 <- if gt-u32 val-len 0 then copy-dma (wrapping-add-i64 (wrapping-add-i64 dst 16) (u32-to-i64 key-len)) val-addr val-len else ()
   wrapping-add-u32 16 (wrapping-add-u32 key-len val-len)
 
 -- | Build the engine's `CompactionPlanner` from its DMA header configuration.
@@ -669,36 +665,36 @@ engine-runner eng =
 -- configured triggers (L0 -> L1 and L1 -> L2).
 #[diverges]
 lsm-compact-auto: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] CompactionResult
-lsm-compact-auto ops eng =
-  let st = eng.lsm-state-addr in
-  let mfd = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24))) in
-  let vm = lsm-manifest eng in
-  let res = lsm-compact-level ops.lsm-disk-ops mfd ops.lsm-open-sst ops.lsm-close-sst (engine-planner eng) (engine-runner eng) vm False in
-  if eq-u32 res.cres-status compact-ok then
-    let _inc = raw-store-u64 (wrapping-add-i64 st 80) (wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 st 80)) 1) in
-    let next-res = lsm-compact-auto ops eng in
-    if eq-u32 next-res.cres-status compact-ok then
-      CompactionResult compact-ok
-        (wrapping-add-u32 res.cres-output-count next-res.cres-output-count)
-        (wrapping-add-u64 res.cres-entries-read next-res.cres-entries-read)
-        (wrapping-add-u64 res.cres-entries-written next-res.cres-entries-written)
-        (wrapping-add-u64 res.cres-tombstones-dropped next-res.cres-tombstones-dropped)
-        (wrapping-add-u64 res.cres-dups-dropped next-res.cres-dups-dropped)
+lsm-compact-auto ops eng = do
+  let st = eng.lsm-state-addr
+  mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
+  vm <- lsm-manifest eng
+  res <- lsm-compact-level ops.lsm-disk-ops mfd ops.lsm-open-sst ops.lsm-close-sst (engine-planner eng) (engine-runner eng) vm False
+  if eq-u32 res.cres-status compact-ok then do
+      _inc <- raw-store-u64 (wrapping-add-i64 st 80) (wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 st 80)) 1)
+      next-res <- lsm-compact-auto ops eng
+      if eq-u32 next-res.cres-status compact-ok then
+          CompactionResult compact-ok
+            (wrapping-add-u32 res.cres-output-count next-res.cres-output-count)
+            (wrapping-add-u64 res.cres-entries-read next-res.cres-entries-read)
+            (wrapping-add-u64 res.cres-entries-written next-res.cres-entries-written)
+            (wrapping-add-u64 res.cres-tombstones-dropped next-res.cres-tombstones-dropped)
+            (wrapping-add-u64 res.cres-dups-dropped next-res.cres-dups-dropped)
+        else res
     else res
-  else res
 
 -- | Run one forced leveled compaction pass (compacting L0 -> L1 if L0 is
 -- non-empty, otherwise L1 -> L2 if L1 is non-empty) and atomically `fsync`
 -- the updated `VersionManifest`.
 lsm-compact: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] CompactionResult
-lsm-compact ops eng =
-  let st = eng.lsm-state-addr in
-  let mfd = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24))) in
-  let vm = lsm-manifest eng in
-  let res = lsm-compact-level ops.lsm-disk-ops mfd ops.lsm-open-sst ops.lsm-close-sst (engine-planner eng) (engine-runner eng) vm True in
-  let _inc = (if eq-u32 res.cres-status compact-ok then
+lsm-compact ops eng = do
+  let st = eng.lsm-state-addr
+  mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
+  vm <- lsm-manifest eng
+  res <- lsm-compact-level ops.lsm-disk-ops mfd ops.lsm-open-sst ops.lsm-close-sst (engine-planner eng) (engine-runner eng) vm True
+  _inc <- (if eq-u32 res.cres-status compact-ok then
       raw-store-u64 (wrapping-add-i64 st 80) (wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 st 80)) 1)
-    else ()) in
+    else ())
   res
 
 -- | Freeze the active `LsmMemTable` into the immutable slot in O(1), swap in
@@ -707,81 +703,81 @@ lsm-compact ops eng =
 -- + `fsync`), atomically switch + `fsync` the `VersionManifest`, reset the
 -- flushed immutable MemTable, and run automatic compaction if triggers fire.
 lsm-flush: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] U32
-lsm-flush ops eng =
-  let st = eng.lsm-state-addr in
-  let active-mt = lsm-active-memtable eng in
+lsm-flush ops eng = do
+  let st = eng.lsm-state-addr
+  active-mt <- lsm-active-memtable eng
   if eq-u32 (memtable-count active-mt) 0 then lsm-ok
-  else
-    let imm-mt = lsm-imm-memtable eng in
-    let _r = memtable-reset imm-mt in
-    -- O(1) freeze active -> swap active/imm pointers
-    let _fz = memtable-freeze active-mt in
-    let _s0 = raw-store-i64 st imm-mt.mt-slab-addr in
-    let _s1 = raw-store-i64 (wrapping-add-i64 st 8) active-mt.mt-slab-addr in
-    let vm = lsm-manifest eng in
-    let fid = version-manifest-alloc-file-id vm in
-    let fd = ops.lsm-open-sst fid in
-    if not (fd-is-valid fd) then lsm-err-io
-    else
-      let sst = lsm-flush-memtable-to-sst ops.lsm-disk-ops fd fid 0 active-mt in
-      if not (sst-file-is-valid sst) then
-        let _cl = ops.lsm-close-sst fid fd in
-        lsm-err-io
-      else
-        let max-seq = memtable-max-seq active-mt in
-        if not (version-manifest-add-table vm sst) then
-          let _d = sst-file-destroy sst in
-          let _cl = ops.lsm-close-sst fid fd in
-          lsm-err-full
-        else
-          let _fs = version-manifest-set-flushed-seq vm max-seq in
-          let mfd = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24))) in
-          let serr = version-manifest-sync ops.lsm-disk-ops mfd vm in
-          if not (io-error-is-ok serr) then
-            let _rm = version-manifest-remove-table-id vm fid in
-            let _d = sst-file-destroy sst in
-            let _cl = ops.lsm-close-sst fid fd in
-            lsm-err-io
-          else
-            let _rst = memtable-reset active-mt in
-            let _fc = raw-store-u64 (wrapping-add-i64 st 72) (wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 st 72)) 1) in
-            let _ac = lsm-compact-auto ops eng in
-            lsm-ok
+    else do
+      imm-mt <- lsm-imm-memtable eng
+      _r <- memtable-reset imm-mt
+      -- O(1) freeze active -> swap active/imm pointers
+      _fz <- memtable-freeze active-mt
+      _s0 <- raw-store-i64 st imm-mt.mt-slab-addr
+      _s1 <- raw-store-i64 (wrapping-add-i64 st 8) active-mt.mt-slab-addr
+      vm <- lsm-manifest eng
+      fid <- version-manifest-alloc-file-id vm
+      fd <- ops.lsm-open-sst fid
+      if not (fd-is-valid fd) then lsm-err-io
+        else do
+          sst <- lsm-flush-memtable-to-sst ops.lsm-disk-ops fd fid 0 active-mt
+          if not (sst-file-is-valid sst) then do
+              _cl <- ops.lsm-close-sst fid fd
+              lsm-err-io
+            else do
+              max-seq <- memtable-max-seq active-mt
+              if not (version-manifest-add-table vm sst) then do
+                  _d <- sst-file-destroy sst
+                  _cl <- ops.lsm-close-sst fid fd
+                  lsm-err-full
+                else do
+                  _fs <- version-manifest-set-flushed-seq vm max-seq
+                  mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
+                  serr <- version-manifest-sync ops.lsm-disk-ops mfd vm
+                  if not (io-error-is-ok serr) then do
+                      _rm <- version-manifest-remove-table-id vm fid
+                      _d <- sst-file-destroy sst
+                      _cl <- ops.lsm-close-sst fid fd
+                      lsm-err-io
+                    else do
+                      _rst <- memtable-reset active-mt
+                      _fc <- raw-store-u64 (wrapping-add-i64 st 72) (wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 st 72)) 1)
+                      _ac <- lsm-compact-auto ops eng
+                      lsm-ok
 
 -- | Internal WAL-first mutation worker for `lsm-put-raw` and `lsm-delete-raw`.
 lsm-write-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> U8 -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
 lsm-write-raw ops eng op key-addr key-len val-addr val-len =
   if gt-u32 key-len sst-max-key-len || gt-u32 val-len 2048 then lsm-err-invalid
-  else
-    let st = eng.lsm-state-addr in
-    let seq = raw-load-u64 (wrapping-add-i64 st 40) in
-    let wal-buf = wrapping-add-i64 st 4096 in
-    let plen = encode-wal-kv wal-buf op seq key-addr key-len val-addr val-len in
-    let lsn = wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen in
+  else do
+    let st = eng.lsm-state-addr
+    seq <- raw-load-u64 (wrapping-add-i64 st 40)
+    let wal-buf = wrapping-add-i64 st 4096
+    plen <- encode-wal-kv wal-buf op seq key-addr key-len val-addr val-len
+    lsn <- wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen
     if eq-u64 lsn 0 then lsm-err-io
-    else
-      case wal-group-commit ops.lsm-disk-ops eng.lsm-wal of
-        Err _ ->
-          let _ = wal-stage-reset eng.lsm-wal in
-          lsm-err-io
-        Ok _ ->
-          -- WAL is durably fsynced: now advance next-seq and mutate Active MemTable!
-          let _ns = raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 seq 1) in
-          let is-tomb = if eq-u8 op lsm-wal-op-delete then (1: U8) else (0: U8) in
-          let mt0 = lsm-active-memtable eng in
-          let rc0 = memtable-insert-raw mt0 key-addr key-len val-addr val-len seq is-tomb in
-          let rc1 = (if eq-u32 rc0 mt-err-full then
-              let fl = lsm-flush ops eng in
-              if ne-u32 fl lsm-ok then mt-err-full
-              else memtable-insert-raw (lsm-active-memtable eng) key-addr key-len val-addr val-len seq is-tomb
-            else rc0) in
-          if ne-u32 rc1 mt-ok then lsm-err-full
-          else
-            let thresh = u32-to-u64 (raw-load-u32 (wrapping-add-i64 st 36)) in
-            let cur-mt = lsm-active-memtable eng in
-            if gt-u64 thresh 0 && ge-u64 (memtable-approx-bytes cur-mt) thresh then
-              lsm-flush ops eng
-            else lsm-ok
+      else
+        case wal-group-commit ops.lsm-disk-ops eng.lsm-wal of
+          Err _ -> do
+            _ <- wal-stage-reset eng.lsm-wal
+            lsm-err-io
+          Ok _ -> do
+            -- WAL is durably fsynced: now advance next-seq and mutate Active MemTable!
+            _ns <- raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 seq 1)
+            let is-tomb = if eq-u8 op lsm-wal-op-delete then (1: U8) else (0: U8)
+            mt0 <- lsm-active-memtable eng
+            rc0 <- memtable-insert-raw mt0 key-addr key-len val-addr val-len seq is-tomb
+            rc1 <- (if eq-u32 rc0 mt-err-full then do
+                fl <- lsm-flush ops eng
+                if ne-u32 fl lsm-ok then mt-err-full
+                  else memtable-insert-raw (lsm-active-memtable eng) key-addr key-len val-addr val-len seq is-tomb
+              else rc0)
+            if ne-u32 rc1 mt-ok then lsm-err-full
+              else do
+                thresh <- u32-to-u64 (raw-load-u32 (wrapping-add-i64 st 36))
+                cur-mt <- lsm-active-memtable eng
+                if gt-u64 thresh 0 && ge-u64 (memtable-approx-bytes cur-mt) thresh then
+                    lsm-flush ops eng
+                  else lsm-ok
 
 -- | Durable `PUT`: appends + `fsync`s WAL first, then inserts `(key, val)`
 -- into the active DMA `LsmMemTable` (auto-flushing when threshold is reached).
@@ -791,12 +787,12 @@ lsm-put-raw ops eng key-addr key-len val-addr val-len =
 
 -- | Durable `PUT` convenience wrapper over `Bytes` keys and values.
 lsm-put: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> Bytes -> [IO, IO r, MVar, Mut r] U32
-lsm-put ops eng key val =
-  let klen = nat-to-u32-clamped (bytes-len key) in
-  let vlen = nat-to-u32-clamped (bytes-len val) in
-  let rc = lsm-put-raw ops eng (bytes-data key) klen (bytes-data val) vlen in
-  let _k0 = bytes-len key in
-  let _k1 = bytes-len val in
+lsm-put ops eng key val = do
+  let klen = nat-to-u32-clamped (bytes-len key)
+  let vlen = nat-to-u32-clamped (bytes-len val)
+  rc <- lsm-put-raw ops eng (bytes-data key) klen (bytes-data val) vlen
+  let _k0 = bytes-len key
+  let _k1 = bytes-len val
   rc
 
 -- | Durable `DELETE`: appends + `fsync`s tombstone record into WAL first,
@@ -807,42 +803,42 @@ lsm-delete-raw ops eng key-addr key-len =
 
 -- | Durable `DELETE` convenience wrapper over `Bytes` keys.
 lsm-delete: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, IO r, MVar, Mut r] U32
-lsm-delete ops eng key =
-  let klen = nat-to-u32-clamped (bytes-len key) in
-  let rc = lsm-delete-raw ops eng (bytes-data key) klen in
-  let _k0 = bytes-len key in
+lsm-delete ops eng key = do
+  let klen = nat-to-u32-clamped (bytes-len key)
+  rc <- lsm-delete-raw ops eng (bytes-data key) klen
+  let _k0 = bytes-len key
   rc
 
 -- | Stage an UNCOMMITTED `PUT` record into the WAL and flush it into volatile
 -- disk cache WITHOUT calling `fsync` and WITHOUT mutating the committed MemTable.
 -- Used by deterministic crash chaos suites to inject torn WAL tails.
 lsm-stage-unfsynced-put-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
-lsm-stage-unfsynced-put-raw ops eng key-addr key-len val-addr val-len =
-  let st = eng.lsm-state-addr in
-  let seq = raw-load-u64 (wrapping-add-i64 st 40) in
-  let wal-buf = wrapping-add-i64 st 4096 in
-  let plen = encode-wal-kv wal-buf lsm-wal-op-put seq key-addr key-len val-addr val-len in
-  let lsn = wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen in
+lsm-stage-unfsynced-put-raw ops eng key-addr key-len val-addr val-len = do
+  let st = eng.lsm-state-addr
+  seq <- raw-load-u64 (wrapping-add-i64 st 40)
+  let wal-buf = wrapping-add-i64 st 4096
+  plen <- encode-wal-kv wal-buf lsm-wal-op-put seq key-addr key-len val-addr val-len
+  lsn <- wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen
   if eq-u64 lsn 0 then 0
-  else
-    let nw = wal-flush-unfsynced ops.lsm-disk-ops eng.lsm-wal in
-    let _rst = wal-stage-reset eng.lsm-wal in
-    nw
+    else do
+      nw <- wal-flush-unfsynced ops.lsm-disk-ops eng.lsm-wal
+      _rst <- wal-stage-reset eng.lsm-wal
+      nw
 
 -- | Stage an UNCOMMITTED `DELETE` record into the WAL and flush it unfsynced
 -- into volatile disk cache for torn-tail chaos testing.
 lsm-stage-unfsynced-delete-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> [IO, IO r, MVar, Mut r] U32
-lsm-stage-unfsynced-delete-raw ops eng key-addr key-len =
-  let st = eng.lsm-state-addr in
-  let seq = raw-load-u64 (wrapping-add-i64 st 40) in
-  let wal-buf = wrapping-add-i64 st 4096 in
-  let plen = encode-wal-kv wal-buf lsm-wal-op-delete seq key-addr key-len 0 0 in
-  let lsn = wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen in
+lsm-stage-unfsynced-delete-raw ops eng key-addr key-len = do
+  let st = eng.lsm-state-addr
+  seq <- raw-load-u64 (wrapping-add-i64 st 40)
+  let wal-buf = wrapping-add-i64 st 4096
+  plen <- encode-wal-kv wal-buf lsm-wal-op-delete seq key-addr key-len 0 0
+  lsn <- wal-append-dma eng.lsm-wal wal-flag-data wal-buf plen
   if eq-u64 lsn 0 then 0
-  else
-    let nw = wal-flush-unfsynced ops.lsm-disk-ops eng.lsm-wal in
-    let _rst = wal-stage-reset eng.lsm-wal in
-    nw
+    else do
+      nw <- wal-flush-unfsynced ops.lsm-disk-ops eng.lsm-wal
+      _rst <- wal-stage-reset eng.lsm-wal
+      nw
 
 -- =========================================================================
 -- 5. Point Lookup (`#[no-alloc]` Cached Fast Path + Disk Miss Fallback)
@@ -862,19 +858,19 @@ eng-inc-u64 st off =
 lookup-memtable-into: LsmMemTable -> I64 -> U32 -> I64 -> U32 -> [MVar] LsmGetResult
 lookup-memtable-into mt key-addr key-len out-val-addr out-val-cap =
   if eq-u32 (memtable-count mt) 0 then LsmGetResult lsm-status-cache-miss 0 0 0 0
-  else
-    let lk = memtable-get-raw mt key-addr key-len 0xFFFFFFFFFFFFFFFF in
-    if eq-u32 lk.ml-status mt-status-found then
-      let _cp = (if ne-i64 out-val-addr 0 then
-          let clen = if lt-u32 lk.ml-val-len out-val-cap then lk.ml-val-len else out-val-cap in
-          if gt-u32 clen 0 then copy-dma out-val-addr lk.ml-val-addr clen else ()
-        else ()) in
-      LsmGetResult lsm-status-found lk.ml-val-len lk.ml-seq-no 0xFFFFFFFF 0
-    else if eq-u32 lk.ml-status mt-status-tombstone then
-      LsmGetResult lsm-status-not-found 0 lk.ml-seq-no 0xFFFFFFFF 0
-    else
-      -- Not found in this MemTable: signal caller to continue to lower levels
-      LsmGetResult lsm-status-cache-miss 0 0 0 0
+  else do
+    lk <- memtable-get-raw mt key-addr key-len 0xFFFFFFFFFFFFFFFF
+    if eq-u32 lk.ml-status mt-status-found then do
+        _cp <- (if ne-i64 out-val-addr 0 then
+            let clen = if lt-u32 lk.ml-val-len out-val-cap then lk.ml-val-len else out-val-cap in
+            if gt-u32 clen 0 then copy-dma out-val-addr lk.ml-val-addr clen else ()
+          else ())
+        LsmGetResult lsm-status-found lk.ml-val-len lk.ml-seq-no 0xFFFFFFFF 0
+      else if eq-u32 lk.ml-status mt-status-tombstone then
+        LsmGetResult lsm-status-not-found 0 lk.ml-seq-no 0xFFFFFFFF 0
+      else
+        -- Not found in this MemTable: signal caller to continue to lower levels
+        LsmGetResult lsm-status-cache-miss 0 0 0 0
 
 -- | Search all SSTables at `level` in reverse manifest order (newest-to-oldest!)
 -- using ONLY `S3FifoPool` cache hits (`#[no-alloc]`).
@@ -883,32 +879,32 @@ lookup-memtable-into mt key-addr key-len out-val-addr out-val-cap =
 lookup-level-cached-loop: LsmEngine -> VersionManifest -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] LsmGetResult
 lookup-level-cached-loop eng vm target-lvl rem key-addr key-len out-val-addr out-val-cap =
   if eq-u32 rem 0 then LsmGetResult lsm-status-not-found 0 0 target-lvl 0
-  else
-    let idx = wrapping-sub-u32 rem 1 in
-    let f = version-manifest-get-table vm idx in
+  else do
+    let idx = wrapping-sub-u32 rem 1
+    f <- version-manifest-get-table vm idx
     if ne-u32 (sst-file-level f) target-lvl then
-      lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else if not (sst-file-in-range f key-addr key-len) then
-      lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else if not (bloom-may-contain-raw (sst-file-bloom f) key-addr key-len) then
-      let _bs = eng-inc-u64 eng.lsm-state-addr 48 in
-      lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else
-      let lk = sst-file-get-cached-raw f eng.lsm-pool key-addr key-len out-val-addr out-val-cap in
-      if eq-u32 lk.sst-status sst-status-found then
-        let _ch = eng-inc-u64 eng.lsm-state-addr 56 in
-        LsmGetResult lsm-status-found lk.sst-val-len lk.sst-seq-no target-lvl 0
-      else if eq-u32 lk.sst-status sst-status-tombstone then
-        let _ch = eng-inc-u64 eng.lsm-state-addr 56 in
-        LsmGetResult lsm-status-not-found 0 lk.sst-seq-no target-lvl 0
-      else if eq-u32 lk.sst-status sst-status-cache-miss then
-        LsmGetResult lsm-status-cache-miss 0 0 target-lvl 0
-      else if na-or (eq-u32 lk.sst-status sst-status-bad-crc) (eq-u32 lk.sst-status sst-status-corrupt) then
-        LsmGetResult lsm-status-corrupt 0 0 target-lvl 0
-      else
-        -- False positive Bloom hit on cached page: continue to older tables
-        let _ch = eng-inc-u64 eng.lsm-state-addr 56 in
         lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else if not (sst-file-in-range f key-addr key-len) then
+        lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else if not (bloom-may-contain-raw (sst-file-bloom f) key-addr key-len) then do
+        _bs <- eng-inc-u64 eng.lsm-state-addr 48
+        lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else do
+        lk <- sst-file-get-cached-raw f eng.lsm-pool key-addr key-len out-val-addr out-val-cap
+        if eq-u32 lk.sst-status sst-status-found then do
+            _ch <- eng-inc-u64 eng.lsm-state-addr 56
+            LsmGetResult lsm-status-found lk.sst-val-len lk.sst-seq-no target-lvl 0
+          else if eq-u32 lk.sst-status sst-status-tombstone then do
+            _ch <- eng-inc-u64 eng.lsm-state-addr 56
+            LsmGetResult lsm-status-not-found 0 lk.sst-seq-no target-lvl 0
+          else if eq-u32 lk.sst-status sst-status-cache-miss then
+            LsmGetResult lsm-status-cache-miss 0 0 target-lvl 0
+          else if na-or (eq-u32 lk.sst-status sst-status-bad-crc) (eq-u32 lk.sst-status sst-status-corrupt) then
+            LsmGetResult lsm-status-corrupt 0 0 target-lvl 0
+          else do
+            -- False positive Bloom hit on cached page: continue to older tables
+            _ch <- eng-inc-u64 eng.lsm-state-addr 56
+            lookup-level-cached-loop eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
 
 -- | Zero-allocation (`#[no-alloc]`) steady-state point lookup across Active
 -- MemTable -> Immutable MemTable -> L0 (newest-to-oldest) -> L1 -> L2 using
@@ -918,22 +914,22 @@ lookup-level-cached-loop eng vm target-lvl rem key-addr key-len out-val-addr out
 -- SSTable data block is not yet resident in `S3FifoPool`.
 #[no-alloc]
 lsm-get-cached-raw: LsmEngine -> I64 -> U32 -> I64 -> U32 -> [MVar] LsmGetResult
-lsm-get-cached-raw eng key-addr key-len out-val-addr out-val-cap =
-  let r0 = lookup-memtable-into (lsm-active-memtable eng) key-addr key-len out-val-addr out-val-cap in
+lsm-get-cached-raw eng key-addr key-len out-val-addr out-val-cap = do
+  r0 <- lookup-memtable-into (lsm-active-memtable eng) key-addr key-len out-val-addr out-val-cap
   if ne-u32 r0.lg-status lsm-status-cache-miss then r0
-  else
-    let r1 = lookup-memtable-into (lsm-imm-memtable eng) key-addr key-len out-val-addr out-val-cap in
-    if ne-u32 r1.lg-status lsm-status-cache-miss then r1
-    else
-      let vm = lsm-manifest eng in
-      let n = version-manifest-table-count vm in
-      let rl0 = lookup-level-cached-loop eng vm 0 n key-addr key-len out-val-addr out-val-cap in
-      if na-or (ne-u32 rl0.lg-status lsm-status-not-found) (gt-u64 rl0.lg-seq-no 0) then rl0
-      else
-        let rl1 = lookup-level-cached-loop eng vm 1 n key-addr key-len out-val-addr out-val-cap in
-        if na-or (ne-u32 rl1.lg-status lsm-status-not-found) (gt-u64 rl1.lg-seq-no 0) then rl1
-        else
-          lookup-level-cached-loop eng vm 2 n key-addr key-len out-val-addr out-val-cap
+    else do
+      r1 <- lookup-memtable-into (lsm-imm-memtable eng) key-addr key-len out-val-addr out-val-cap
+      if ne-u32 r1.lg-status lsm-status-cache-miss then r1
+        else do
+          vm <- lsm-manifest eng
+          n <- version-manifest-table-count vm
+          rl0 <- lookup-level-cached-loop eng vm 0 n key-addr key-len out-val-addr out-val-cap
+          if na-or (ne-u32 rl0.lg-status lsm-status-not-found) (gt-u64 rl0.lg-seq-no 0) then rl0
+            else do
+              rl1 <- lookup-level-cached-loop eng vm 1 n key-addr key-len out-val-addr out-val-cap
+              if na-or (ne-u32 rl1.lg-status lsm-status-not-found) (gt-u64 rl1.lg-seq-no 0) then rl1
+                else
+                  lookup-level-cached-loop eng vm 2 n key-addr key-len out-val-addr out-val-cap
 
 -- | Search all SSTables at `level` in reverse manifest order (newest-to-oldest!),
 -- using `S3FifoPool` hits with zero heap allocations and transparently reading
@@ -942,32 +938,32 @@ lsm-get-cached-raw eng key-addr key-len out-val-addr out-val-cap =
 lookup-level-disk-loop: forall (r: Region). LsmStorageOps r -> LsmEngine -> VersionManifest -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] LsmGetResult
 lookup-level-disk-loop ops eng vm target-lvl rem key-addr key-len out-val-addr out-val-cap =
   if eq-u32 rem 0 then LsmGetResult lsm-status-not-found 0 0 target-lvl 0
-  else
-    let idx = wrapping-sub-u32 rem 1 in
-    let f = version-manifest-get-table vm idx in
+  else do
+    let idx = wrapping-sub-u32 rem 1
+    f <- version-manifest-get-table vm idx
     if ne-u32 (sst-file-level f) target-lvl then
-      lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else if not (sst-file-in-range f key-addr key-len) then
-      lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else if not (bloom-may-contain-raw (sst-file-bloom f) key-addr key-len) then
-      let _bs = eng-inc-u64 eng.lsm-state-addr 48 in
-      lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
-    else
-      let cached = sst-file-get-cached-raw f eng.lsm-pool key-addr key-len out-val-addr out-val-cap in
-      let lk = (if eq-u32 cached.sst-status sst-status-cache-miss then
-          let _dr = eng-inc-u64 eng.lsm-state-addr 64 in
-          sst-file-get-raw ops.lsm-disk-ops f eng.lsm-pool key-addr key-len out-val-addr out-val-cap
-        else
-          let _ch = eng-inc-u64 eng.lsm-state-addr 56 in
-          cached) in
-      if eq-u32 lk.sst-status sst-status-found then
-        LsmGetResult lsm-status-found lk.sst-val-len lk.sst-seq-no target-lvl 0
-      else if eq-u32 lk.sst-status sst-status-tombstone then
-        LsmGetResult lsm-status-not-found 0 lk.sst-seq-no target-lvl 0
-      else if eq-u32 lk.sst-status sst-status-bad-crc || eq-u32 lk.sst-status sst-status-corrupt then
-        LsmGetResult lsm-status-corrupt 0 0 target-lvl 0
-      else
         lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else if not (sst-file-in-range f key-addr key-len) then
+        lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else if not (bloom-may-contain-raw (sst-file-bloom f) key-addr key-len) then do
+        _bs <- eng-inc-u64 eng.lsm-state-addr 48
+        lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
+      else do
+        cached <- sst-file-get-cached-raw f eng.lsm-pool key-addr key-len out-val-addr out-val-cap
+        lk <- (if eq-u32 cached.sst-status sst-status-cache-miss then do
+            _dr <- eng-inc-u64 eng.lsm-state-addr 64
+            sst-file-get-raw ops.lsm-disk-ops f eng.lsm-pool key-addr key-len out-val-addr out-val-cap
+          else do
+            _ch <- eng-inc-u64 eng.lsm-state-addr 56
+            cached)
+        if eq-u32 lk.sst-status sst-status-found then
+            LsmGetResult lsm-status-found lk.sst-val-len lk.sst-seq-no target-lvl 0
+          else if eq-u32 lk.sst-status sst-status-tombstone then
+            LsmGetResult lsm-status-not-found 0 lk.sst-seq-no target-lvl 0
+          else if eq-u32 lk.sst-status sst-status-bad-crc || eq-u32 lk.sst-status sst-status-corrupt then
+            LsmGetResult lsm-status-corrupt 0 0 target-lvl 0
+          else
+            lookup-level-disk-loop ops eng vm target-lvl idx key-addr key-len out-val-addr out-val-cap
 
 -- | Full LSM point lookup: checks Active MemTable -> Immutable MemTable ->
 -- L0 (newest-to-oldest) -> L1 -> L2, skipping negative SSTables via
@@ -975,37 +971,37 @@ lookup-level-disk-loop ops eng vm target-lvl rem key-addr key-len out-val-addr o
 -- and reading cold 4 KiB blocks through `ops` with full Castagnoli CRC32C
 -- verification.
 lsm-get-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> [IO, IO r, MVar, Mut r] LsmGetResult
-lsm-get-raw ops eng key-addr key-len out-val-addr out-val-cap =
-  let r0 = lookup-memtable-into (lsm-active-memtable eng) key-addr key-len out-val-addr out-val-cap in
+lsm-get-raw ops eng key-addr key-len out-val-addr out-val-cap = do
+  r0 <- lookup-memtable-into (lsm-active-memtable eng) key-addr key-len out-val-addr out-val-cap
   if ne-u32 r0.lg-status lsm-status-cache-miss then r0
-  else
-    let r1 = lookup-memtable-into (lsm-imm-memtable eng) key-addr key-len out-val-addr out-val-cap in
-    if ne-u32 r1.lg-status lsm-status-cache-miss then r1
-    else
-      let vm = lsm-manifest eng in
-      let n = version-manifest-table-count vm in
-      let rl0 = lookup-level-disk-loop ops eng vm 0 n key-addr key-len out-val-addr out-val-cap in
-      if ne-u32 rl0.lg-status lsm-status-not-found || gt-u64 rl0.lg-seq-no 0 then rl0
-      else
-        let rl1 = lookup-level-disk-loop ops eng vm 1 n key-addr key-len out-val-addr out-val-cap in
-        if ne-u32 rl1.lg-status lsm-status-not-found || gt-u64 rl1.lg-seq-no 0 then rl1
-        else
-          lookup-level-disk-loop ops eng vm 2 n key-addr key-len out-val-addr out-val-cap
+    else do
+      r1 <- lookup-memtable-into (lsm-imm-memtable eng) key-addr key-len out-val-addr out-val-cap
+      if ne-u32 r1.lg-status lsm-status-cache-miss then r1
+        else do
+          vm <- lsm-manifest eng
+          n <- version-manifest-table-count vm
+          rl0 <- lookup-level-disk-loop ops eng vm 0 n key-addr key-len out-val-addr out-val-cap
+          if ne-u32 rl0.lg-status lsm-status-not-found || gt-u64 rl0.lg-seq-no 0 then rl0
+            else do
+              rl1 <- lookup-level-disk-loop ops eng vm 1 n key-addr key-len out-val-addr out-val-cap
+              if ne-u32 rl1.lg-status lsm-status-not-found || gt-u64 rl1.lg-seq-no 0 then rl1
+                else
+                  lookup-level-disk-loop ops eng vm 2 n key-addr key-len out-val-addr out-val-cap
 
 -- | Convenience `Bytes`-based point lookup returning `Ok (Some val)`,
 -- `Ok None` (absent or tombstoned), or `Err lsm-status-corrupt`.
 lsm-get: forall (r: Region). LsmStorageOps r -> LsmEngine -> Bytes -> [IO, IO r, MVar, Mut r] Result U32 (Option Bytes)
-lsm-get ops eng key =
-  let klen = nat-to-u32-clamped (bytes-len key) in
-  let out-buf = wrapping-add-i64 eng.lsm-state-addr 8192 in
-  let res = lsm-get-raw ops eng (bytes-data key) klen out-buf 4096 in
-  let _k = bytes-len key in
+lsm-get ops eng key = do
+  let klen = nat-to-u32-clamped (bytes-len key)
+  let out-buf = wrapping-add-i64 eng.lsm-state-addr 8192
+  res <- lsm-get-raw ops eng (bytes-data key) klen out-buf 4096
+  let _k = bytes-len key
   if eq-u32 res.lg-status lsm-status-found then
-    id-res (Ok (Some (dma-to-bytes out-buf res.lg-val-len)))
-  else if eq-u32 res.lg-status lsm-status-not-found then
-    id-res (Ok None)
-  else
-    id-res (Err res.lg-status)
+      id-res (Ok (Some (dma-to-bytes out-buf res.lg-val-len)))
+    else if eq-u32 res.lg-status lsm-status-not-found then
+      id-res (Ok None)
+    else
+      id-res (Err res.lg-status)
 
 -- =========================================================================
 -- 6. Sorted Range Scan Across MemTable + All SSTable Levels (`lsm-range-scan-raw`)
@@ -1026,27 +1022,26 @@ lsm-get ops eng key =
 open-scan-sst-iters: forall (r: Region). WalDiskOps r -> VersionManifest -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] U32
 open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr i n count =
   if ge-u32 i n || ge-u32 count 64 then count
-  else
-    let f = version-manifest-get-table vm i in
-    if sst-file-overlaps-range f start-addr start-len end-addr end-len then
-      let it = sst-table-iter-new f in
-      if eq-i64 it.sti-slab-addr 0 then
-        open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n count
+  else do
+    f <- version-manifest-get-table vm i
+    if sst-file-overlaps-range f start-addr start-len end-addr end-len then do
+        it <- sst-table-iter-new f
+        if eq-i64 it.sti-slab-addr 0 then
+            open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n count
+          else do
+            _sk <- sst-table-iter-seek-raw ops it start-addr start-len
+            _st <- raw-store-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 count) 3)) it.sti-slab-addr
+            open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n (wrapping-add-u32 count 1)
       else
-        let _sk = sst-table-iter-seek-raw ops it start-addr start-len in
-        let _st = raw-store-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 count) 3)) it.sti-slab-addr in
-        open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n (wrapping-add-u32 count 1)
-    else
-      open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n count
+        open-scan-sst-iters ops vm start-addr start-len end-addr end-len iters-arr (wrapping-add-u32 i 1) n count
 
 -- | Destroy all `n` temporary `SstTableIter`s opened for a range scan.
-#[diverges]
 close-scan-sst-iters: I64 -> U32 -> U32 -> [IO, MVar] Unit
 close-scan-sst-iters iters-arr i n =
   if ge-u32 i n then ()
-  else
-    let p = raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3)) in
-    let _d = if ne-i64 p 0 then sst-table-iter-destroy (SstTableIter p) else () in
+  else do
+    p <- raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3))
+    _d <- if ne-i64 p 0 then sst-table-iter-destroy (SstTableIter p) else ()
     close-scan-sst-iters iters-arr (wrapping-add-u32 i 1) n
 
 -- | Compare candidate `(ka, kla, sa)` against current best `(kb, klb, sb)` in
@@ -1054,38 +1049,36 @@ close-scan-sst-iters iters-arr i n =
 #[inline(always)]
 #[no-alloc]
 is-better-entry: I64 -> U32 -> U64 -> I64 -> U32 -> U64 -> [MVar] Bool
-is-better-entry ka kla sa kb klb sb =
-  let c = cmp-bytes-dma ka kla kb klb in
+is-better-entry ka kla sa kb klb sb = do
+  c <- cmp-bytes-dma ka kla kb klb
   if lt-i32 c 0 then na-true
-  else if gt-i32 c 0 then na-false
-  else gt-u64 sa sb
+    else if gt-i32 c 0 then na-false
+    else gt-u64 sa sb
 
 -- | Find the best (smallest `(key ASC, seq DESC)`) among `sst-iters[0..n-1]`.
 #[no-alloc]
-#[diverges]
 pick-best-sst-iter: I64 -> U32 -> U32 -> U32 -> [MVar] U32
 pick-best-sst-iter iters-arr i n best =
   if ge-u32 i n then best
-  else
-    let it = SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3))) in
+  else do
+    it <- SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3)))
     if not (sst-table-iter-valid it) then pick-best-sst-iter iters-arr (wrapping-add-u32 i 1) n best
-    else if eq-u32 best 0xFFFFFFFF then pick-best-sst-iter iters-arr (wrapping-add-u32 i 1) n i
-    else
-      let bit = SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 best) 3))) in
-      let better = (is-better-entry (sst-table-iter-key-addr it) (sst-table-iter-key-len it) (sst-table-iter-seq it)
-                                    (sst-table-iter-key-addr bit) (sst-table-iter-key-len bit) (sst-table-iter-seq bit)) in
-      pick-best-sst-iter iters-arr (wrapping-add-u32 i 1) n (if better then i else best)
+      else if eq-u32 best 0xFFFFFFFF then pick-best-sst-iter iters-arr (wrapping-add-u32 i 1) n i
+      else do
+        bit <- SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 best) 3)))
+        better <- (is-better-entry (sst-table-iter-key-addr it) (sst-table-iter-key-len it) (sst-table-iter-seq it)
+                                      (sst-table-iter-key-addr bit) (sst-table-iter-key-len bit) (sst-table-iter-seq bit))
+        pick-best-sst-iter iters-arr (wrapping-add-u32 i 1) n (if better then i else best)
 
 -- | Check whether any SSTable scan iterator encountered a CRC32C error.
 #[no-alloc]
-#[diverges]
 any-scan-corrupt: I64 -> U32 -> U32 -> [MVar] Bool
 any-scan-corrupt iters-arr i n =
   if ge-u32 i n then na-false
-  else
-    let it = SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3))) in
+  else do
+    it <- SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 i) 3)))
     if sst-table-iter-corrupt it then na-true
-    else any-scan-corrupt iters-arr (wrapping-add-u32 i 1) n
+      else any-scan-corrupt iters-arr (wrapping-add-u32 i 1) n
 
 -- | Multi-source K-way merge loop for `lsm-range-scan-raw` across Active
 -- MemTable + Immutable MemTable + `n-sst` overlapping SSTables.
@@ -1093,58 +1086,58 @@ any-scan-corrupt iters-arr i n =
 range-scan-loop: forall (r: Region). WalDiskOps r -> I64 -> U32 -> I64 -> U32 -> LsmMemIter -> LsmMemIter -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool) -> [IO, IO r, MVar, Mut r] U32
 range-scan-loop ops sc n-sst end-addr end-len act-it imm-it on-kv =
   let iters-arr = wrapping-add-i64 sc 64 in
-  if any-scan-corrupt iters-arr 0 n-sst then
-    let _ = raw-store-u32 (wrapping-add-i64 sc 16) 1 in
+  if any-scan-corrupt iters-arr 0 n-sst then do
+    _ <- raw-store-u32 (wrapping-add-i64 sc 16) 1
     raw-load-u32 (wrapping-add-i64 sc 12)
-  else
+  else do
     -- Source tag: 0 = none, 1 = active MemTable, 2 = imm MemTable, 3 = SSTable[best-sst]
-    let best-sst = pick-best-sst-iter iters-arr 0 n-sst 0xFFFFFFFF in
-    let src0 = if ne-u32 best-sst 0xFFFFFFFF then (3: U32) else (0: U32) in
-    let sst-it = if eq-u32 src0 3 then SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 best-sst) 3))) else sst-table-iter-invalid () in
-    let k0 = if eq-u32 src0 3 then sst-table-iter-key-addr sst-it else 0 in
-    let kl0 = if eq-u32 src0 3 then sst-table-iter-key-len sst-it else 0 in
-    let sq0 = if eq-u32 src0 3 then sst-table-iter-seq sst-it else 0 in
+    best-sst <- pick-best-sst-iter iters-arr 0 n-sst 0xFFFFFFFF
+    let src0 = if ne-u32 best-sst 0xFFFFFFFF then (3: U32) else (0: U32)
+    sst-it <- if eq-u32 src0 3 then SstTableIter (raw-load-i64 (wrapping-add-i64 iters-arr (wrapping-shl-i64 (u32-to-i64 best-sst) 3))) else sst-table-iter-invalid ()
+    k0 <- if eq-u32 src0 3 then sst-table-iter-key-addr sst-it else 0
+    kl0 <- if eq-u32 src0 3 then sst-table-iter-key-len sst-it else 0
+    sq0 <- if eq-u32 src0 3 then sst-table-iter-seq sst-it else 0
     -- Compare against active MemTable
-    let pick-act = memtable-iter-valid act-it && (eq-u32 src0 0 || is-better-entry (memtable-iter-key-addr act-it) (memtable-iter-key-len act-it) (memtable-iter-seq act-it) k0 kl0 sq0) in
-    let src1 = if pick-act then (1: U32) else src0 in
-    let k1 = if pick-act then memtable-iter-key-addr act-it else k0 in
-    let kl1 = if pick-act then memtable-iter-key-len act-it else kl0 in
-    let sq1 = if pick-act then memtable-iter-seq act-it else sq0 in
+    pick-act <- memtable-iter-valid act-it && (eq-u32 src0 0 || is-better-entry (memtable-iter-key-addr act-it) (memtable-iter-key-len act-it) (memtable-iter-seq act-it) k0 kl0 sq0)
+    let src1 = if pick-act then (1: U32) else src0
+    k1 <- if pick-act then memtable-iter-key-addr act-it else k0
+    kl1 <- if pick-act then memtable-iter-key-len act-it else kl0
+    sq1 <- if pick-act then memtable-iter-seq act-it else sq0
     -- Compare against immutable MemTable
-    let pick-imm = memtable-iter-valid imm-it && (eq-u32 src1 0 || is-better-entry (memtable-iter-key-addr imm-it) (memtable-iter-key-len imm-it) (memtable-iter-seq imm-it) k1 kl1 sq1) in
-    let src = if pick-imm then (2: U32) else src1 in
+    pick-imm <- memtable-iter-valid imm-it && (eq-u32 src1 0 || is-better-entry (memtable-iter-key-addr imm-it) (memtable-iter-key-len imm-it) (memtable-iter-seq imm-it) k1 kl1 sq1)
+    let src = if pick-imm then (2: U32) else src1
     if eq-u32 src 0 then raw-load-u32 (wrapping-add-i64 sc 12)
-    else
-      let ka = if eq-u32 src 1 then memtable-iter-key-addr act-it else if eq-u32 src 2 then memtable-iter-key-addr imm-it else sst-table-iter-key-addr sst-it in
-      let kl = if eq-u32 src 1 then memtable-iter-key-len act-it else if eq-u32 src 2 then memtable-iter-key-len imm-it else sst-table-iter-key-len sst-it in
-      let va = if eq-u32 src 1 then memtable-iter-val-addr act-it else if eq-u32 src 2 then memtable-iter-val-addr imm-it else sst-table-iter-val-addr sst-it in
-      let vl = if eq-u32 src 1 then memtable-iter-val-len act-it else if eq-u32 src 2 then memtable-iter-val-len imm-it else sst-table-iter-val-len sst-it in
-      let sq = if eq-u32 src 1 then memtable-iter-seq act-it else if eq-u32 src 2 then memtable-iter-seq imm-it else sst-table-iter-seq sst-it in
-      let tb = if eq-u32 src 1 then memtable-iter-is-tombstone act-it else if eq-u32 src 2 then memtable-iter-is-tombstone imm-it else sst-table-iter-is-tombstone sst-it in
-      -- Stop once key exceeds upper bound `end-key` (when `end-len > 0`)
-      if gt-u32 end-len 0 && gt-i32 (cmp-bytes-dma ka kl end-addr end-len) 0 then
-        raw-load-u32 (wrapping-add-i64 sc 12)
-      else
-        let has-prev = ne-u32 (raw-load-u32 (wrapping-add-i64 sc 4)) 0 in
-        let prev-buf = wrapping-add-i64 sc 640 in
-        let prev-kl = raw-load-u32 (wrapping-add-i64 sc 8) in
-        let is-dup = has-prev && eq-i32 (cmp-bytes-dma ka kl prev-buf prev-kl) 0 in
-        let keep-going = (if is-dup then True
-          else
-            let _cp = if gt-u32 kl 0 && le-u32 kl sst-max-key-len then copy-dma prev-buf ka kl else () in
-            let _hp = raw-store-u32 (wrapping-add-i64 sc 4) 1 in
-            let _pl = raw-store-u32 (wrapping-add-i64 sc 8) kl in
-            if ne-u8 tb 0 then True
-            else
-              let em = raw-load-u32 (wrapping-add-i64 sc 12) in
-              let _ue = raw-store-u32 (wrapping-add-i64 sc 12) (wrapping-add-u32 em 1) in
-              on-kv ka kl va vl sq) in
-        if not keep-going then raw-load-u32 (wrapping-add-i64 sc 12)
-        else
-          let next-act = if eq-u32 src 1 then memtable-iter-next act-it else act-it in
-          let next-imm = if eq-u32 src 2 then memtable-iter-next imm-it else imm-it in
-          let _ns = if eq-u32 src 3 then sst-table-iter-next ops sst-it else () in
-          range-scan-loop ops sc n-sst end-addr end-len next-act next-imm on-kv
+      else do
+        ka <- if eq-u32 src 1 then memtable-iter-key-addr act-it else if eq-u32 src 2 then memtable-iter-key-addr imm-it else sst-table-iter-key-addr sst-it
+        kl <- if eq-u32 src 1 then memtable-iter-key-len act-it else if eq-u32 src 2 then memtable-iter-key-len imm-it else sst-table-iter-key-len sst-it
+        va <- if eq-u32 src 1 then memtable-iter-val-addr act-it else if eq-u32 src 2 then memtable-iter-val-addr imm-it else sst-table-iter-val-addr sst-it
+        vl <- if eq-u32 src 1 then memtable-iter-val-len act-it else if eq-u32 src 2 then memtable-iter-val-len imm-it else sst-table-iter-val-len sst-it
+        sq <- if eq-u32 src 1 then memtable-iter-seq act-it else if eq-u32 src 2 then memtable-iter-seq imm-it else sst-table-iter-seq sst-it
+        tb <- if eq-u32 src 1 then memtable-iter-is-tombstone act-it else if eq-u32 src 2 then memtable-iter-is-tombstone imm-it else sst-table-iter-is-tombstone sst-it
+        -- Stop once key exceeds upper bound `end-key` (when `end-len > 0`)
+        if gt-u32 end-len 0 && gt-i32 (cmp-bytes-dma ka kl end-addr end-len) 0 then
+            raw-load-u32 (wrapping-add-i64 sc 12)
+          else do
+            has-prev <- ne-u32 (raw-load-u32 (wrapping-add-i64 sc 4)) 0
+            let prev-buf = wrapping-add-i64 sc 640
+            prev-kl <- raw-load-u32 (wrapping-add-i64 sc 8)
+            is-dup <- has-prev && eq-i32 (cmp-bytes-dma ka kl prev-buf prev-kl) 0
+            keep-going <- (if is-dup then True
+              else do
+                _cp <- if gt-u32 kl 0 && le-u32 kl sst-max-key-len then copy-dma prev-buf ka kl else ()
+                _hp <- raw-store-u32 (wrapping-add-i64 sc 4) 1
+                _pl <- raw-store-u32 (wrapping-add-i64 sc 8) kl
+                if ne-u8 tb 0 then True
+                  else do
+                    em <- raw-load-u32 (wrapping-add-i64 sc 12)
+                    _ue <- raw-store-u32 (wrapping-add-i64 sc 12) (wrapping-add-u32 em 1)
+                    on-kv ka kl va vl sq)
+            if not keep-going then raw-load-u32 (wrapping-add-i64 sc 12)
+              else do
+                next-act <- if eq-u32 src 1 then memtable-iter-next act-it else act-it
+                next-imm <- if eq-u32 src 2 then memtable-iter-next imm-it else imm-it
+                _ns <- if eq-u32 src 3 then sst-table-iter-next ops sst-it else ()
+                range-scan-loop ops sc n-sst end-addr end-len next-act next-imm on-kv
 
 -- | Sorted range scan across Active MemTable + Immutable MemTable + all L0,
 -- L1, and L2 SSTables for live keys in `[start-key .. end-key]` (inclusive;
@@ -1156,23 +1149,23 @@ range-scan-loop ops sc n-sst end-addr end-len act-it imm-it on-kv =
 -- each live entry until exhausted or `on-kv` returns `False`.
 -- Returns the number of live entries emitted (`0xFFFFFFFF` on corrupt SSTable).
 lsm-range-scan-raw: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> I64 -> U32 -> (I64 -> U32 -> I64 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool) -> [IO, IO r, MVar, Mut r] U32
-lsm-range-scan-raw ops eng start-addr start-len end-addr end-len on-kv =
-  let sc-u64 = engine-dma-alloc 4096 4096 in
+lsm-range-scan-raw ops eng start-addr start-len end-addr end-len on-kv = do
+  sc-u64 <- engine-dma-alloc 4096 4096
   if eq-u64 sc-u64 0 then 0xFFFFFFFF
-  else
-    let sc = wrapping-u64-to-i64 sc-u64 in
-    let iters-arr = wrapping-add-i64 sc 64 in
-    let act-mt = lsm-active-memtable eng in
-    let imm-mt = lsm-imm-memtable eng in
-    let act-it = if eq-u32 start-len 0 then memtable-iter-first act-mt else memtable-iter-seek-raw act-mt start-addr start-len 0xFFFFFFFFFFFFFFFF in
-    let imm-it = if eq-u32 start-len 0 then memtable-iter-first imm-mt else memtable-iter-seek-raw imm-mt start-addr start-len 0xFFFFFFFFFFFFFFFF in
-    let vm = lsm-manifest eng in
-    let n-sst = open-scan-sst-iters ops.lsm-disk-ops vm start-addr start-len end-addr end-len iters-arr 0 (version-manifest-table-count vm) 0 in
-    let emitted = range-scan-loop ops.lsm-disk-ops sc n-sst end-addr end-len act-it imm-it on-kv in
-    let bad = ne-u32 (raw-load-u32 (wrapping-add-i64 sc 16)) 0 in
-    let _cl = close-scan-sst-iters iters-arr 0 n-sst in
-    let _fr = engine-dma-free sc-u64 4096 in
-    if bad then 0xFFFFFFFF else emitted
+    else do
+      let sc = wrapping-u64-to-i64 sc-u64
+      let iters-arr = wrapping-add-i64 sc 64
+      act-mt <- lsm-active-memtable eng
+      imm-mt <- lsm-imm-memtable eng
+      act-it <- if eq-u32 start-len 0 then memtable-iter-first act-mt else memtable-iter-seek-raw act-mt start-addr start-len 0xFFFFFFFFFFFFFFFF
+      imm-it <- if eq-u32 start-len 0 then memtable-iter-first imm-mt else memtable-iter-seek-raw imm-mt start-addr start-len 0xFFFFFFFFFFFFFFFF
+      vm <- lsm-manifest eng
+      n-sst <- open-scan-sst-iters ops.lsm-disk-ops vm start-addr start-len end-addr end-len iters-arr 0 (version-manifest-table-count vm) 0
+      emitted <- range-scan-loop ops.lsm-disk-ops sc n-sst end-addr end-len act-it imm-it on-kv
+      bad <- ne-u32 (raw-load-u32 (wrapping-add-i64 sc 16)) 0
+      _cl <- close-scan-sst-iters iters-arr 0 n-sst
+      _fr <- engine-dma-free sc-u64 4096
+      if bad then 0xFFFFFFFF else emitted
 
 -- =========================================================================
 -- 7. Crash Recovery (`lsm-recover`: Durable Manifest Load + WAL Tail Replay)
@@ -1190,50 +1183,50 @@ lsm-range-scan-raw ops eng start-addr start-len end-addr end-len on-kv =
 --   4. Restores `next-seq = max(flushed-seq, max-replayed-seq) + 1` so new
 --      writes resume seamlessly right after the recovered tail.
 lsm-recover: forall (r: Region). LsmStorageOps r -> LsmEngine -> [IO, IO r, MVar, Mut r] LsmRecoveryReport
-lsm-recover ops eng =
-  let st = eng.lsm-state-addr in
-  let mfd = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24))) in
-  let wfd = fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 28))) in
-  let vm = lsm-manifest eng in
-  let active-mt = lsm-active-memtable eng in
-  let imm-mt = lsm-imm-memtable eng in
-  let _ra = memtable-reset active-mt in
-  let _ri = memtable-reset imm-mt in
-  let merr = version-manifest-load ops.lsm-disk-ops mfd ops.lsm-open-sst vm in
+lsm-recover ops eng = do
+  let st = eng.lsm-state-addr
+  mfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 24)))
+  wfd <- fd-of (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 st 28)))
+  vm <- lsm-manifest eng
+  active-mt <- lsm-active-memtable eng
+  imm-mt <- lsm-imm-memtable eng
+  _ra <- memtable-reset active-mt
+  _ri <- memtable-reset imm-mt
+  merr <- version-manifest-load ops.lsm-disk-ops mfd ops.lsm-open-sst vm
   if not (io-error-is-ok merr) then
-    LsmRecoveryReport lsm-err-corrupt 0 0 0 0 0
-  else
-    let flushed-seq = version-manifest-flushed-seq vm in
-    let gen = version-manifest-generation vm in
-    let sst-cnt = version-manifest-table-count vm in
-    -- Scratch counters for WAL replay callback (replayed-count at +8192, max-seq at +8200)
-    let c-rep = wrapping-add-i64 st 8192 in
-    let c-max = wrapping-add-i64 st 8200 in
-    let _z0 = raw-store-u64 c-rep 0 in
-    let _z1 = raw-store-u64 c-max flushed-seq in
-    case wal-recover-with ops.lsm-disk-ops eng.lsm-wal wfd (\hdr paddr ->
-      if ge-u32 hdr.wal-payload-len 16 then
-        let h0 = raw-load-u32 paddr in
-        let op = wrapping-u32-to-u8 h0 in
-        let klen = wrapping-shr-u32 h0 16 in
-        let vlen = raw-load-u32 (wrapping-add-i64 paddr 4) in
-        let seq = raw-load-u64 (wrapping-add-i64 paddr 8) in
-        let need = wrapping-add-u32 16 (wrapping-add-u32 klen vlen) in
-        if le-u32 need hdr.wal-payload-len && gt-u64 seq flushed-seq then
-          let kaddr = wrapping-add-i64 paddr 16 in
-          let vaddr = wrapping-add-i64 kaddr (u32-to-i64 klen) in
-          let is-tomb = if eq-u8 op lsm-wal-op-delete then (1: U8) else (0: U8) in
-          let _ins = memtable-insert-raw active-mt kaddr klen vaddr vlen seq is-tomb in
-          let _rc = raw-store-u64 c-rep (wrapping-add-u64 (raw-load-u64 c-rep) 1) in
-          if gt-u64 seq (raw-load-u64 c-max) then raw-store-u64 c-max seq else ()
-        else ()
-      else ()) of
-      Err _ ->
-        -- Empty/uninitialized WAL segment before any writes: still valid if manifest loaded cleanly
-        let _ns = raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 flushed-seq 1) in
-        LsmRecoveryReport lsm-ok sst-cnt gen flushed-seq 0 flushed-seq
-      Ok _ ->
-        let rep = raw-load-u64 c-rep in
-        let max-seq = raw-load-u64 c-max in
-        let _ns = raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 max-seq 1) in
-        LsmRecoveryReport lsm-ok sst-cnt gen flushed-seq rep max-seq
+      LsmRecoveryReport lsm-err-corrupt 0 0 0 0 0
+    else do
+      flushed-seq <- version-manifest-flushed-seq vm
+      gen <- version-manifest-generation vm
+      sst-cnt <- version-manifest-table-count vm
+      -- Scratch counters for WAL replay callback (replayed-count at +8192, max-seq at +8200)
+      let c-rep = wrapping-add-i64 st 8192
+      let c-max = wrapping-add-i64 st 8200
+      _z0 <- raw-store-u64 c-rep 0
+      _z1 <- raw-store-u64 c-max flushed-seq
+      case wal-recover-with ops.lsm-disk-ops eng.lsm-wal wfd (\hdr paddr ->
+        if ge-u32 hdr.wal-payload-len 16 then do
+          h0 <- raw-load-u32 paddr
+          let op = wrapping-u32-to-u8 h0
+          let klen = wrapping-shr-u32 h0 16
+          vlen <- raw-load-u32 (wrapping-add-i64 paddr 4)
+          seq <- raw-load-u64 (wrapping-add-i64 paddr 8)
+          let need = wrapping-add-u32 16 (wrapping-add-u32 klen vlen)
+          if le-u32 need hdr.wal-payload-len && gt-u64 seq flushed-seq then do
+              let kaddr = wrapping-add-i64 paddr 16
+              let vaddr = wrapping-add-i64 kaddr (u32-to-i64 klen)
+              let is-tomb = if eq-u8 op lsm-wal-op-delete then (1: U8) else (0: U8)
+              _ins <- memtable-insert-raw active-mt kaddr klen vaddr vlen seq is-tomb
+              _rc <- raw-store-u64 c-rep (wrapping-add-u64 (raw-load-u64 c-rep) 1)
+              if gt-u64 seq (raw-load-u64 c-max) then raw-store-u64 c-max seq else ()
+            else ()
+        else ()) of
+        Err _ -> do
+          -- Empty/uninitialized WAL segment before any writes: still valid if manifest loaded cleanly
+          _ns <- raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 flushed-seq 1)
+          LsmRecoveryReport lsm-ok sst-cnt gen flushed-seq 0 flushed-seq
+        Ok _ -> do
+          rep <- raw-load-u64 c-rep
+          max-seq <- raw-load-u64 c-max
+          _ns <- raw-store-u64 (wrapping-add-i64 st 40) (wrapping-add-u64 max-seq 1)
+          LsmRecoveryReport lsm-ok sst-cnt gen flushed-seq rep max-seq

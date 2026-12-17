@@ -596,20 +596,20 @@ align-up4096 n = bit-and-u64 (wrapping-add-u64 n 4095) (bit-not-u64 4095)
 -- `words-per-gen` is rounded up to a power of two (minimum 16 words = 1024 bits/gen).
 -- `window-ns` is the rotation period in nanoseconds (`0` disables time-based rotation).
 anti-replay-new: U32 -> U64 -> [IO, MVar] AntiReplayFilter
-anti-replay-new req-words window-ns =
-  let min-w = if lt-u32 req-words 16 then 16 else req-words in
-  let words = next-pow2-u32 min-w 16 in
-  let gen-bytes = wrapping-shl-u64 (u32-to-u64 words) 3 in
-  let total = align-up4096 (wrapping-add-u64 64 (wrapping-shl-u64 gen-bytes 1)) in
-  let base = engine-dma-alloc total 4096 in
+anti-replay-new req-words window-ns = do
+  let min-w = if lt-u32 req-words 16 then 16 else req-words
+  let words = next-pow2-u32 min-w 16
+  let gen-bytes = wrapping-shl-u64 (u32-to-u64 words) 3
+  let total = align-up4096 (wrapping-add-u64 64 (wrapping-shl-u64 gen-bytes 1))
+  base <- engine-dma-alloc total 4096
   if eq-u64 base 0 then anti-replay-empty ()
-  else
-    let hdr = wrapping-u64-to-i64 base in
-    let _ = raw-store-u64 hdr 0 in
-    let _ = raw-store-u64 (wrapping-add-i64 hdr 8) 0 in
-    let _ = raw-store-u64 (wrapping-add-i64 hdr 16) 0 in
-    let _ = raw-store-u64 (wrapping-add-i64 hdr 24) 0 in
-    AntiReplayFilter base total window-ns words (wrapping-sub-u32 words 1)
+    else do
+      let hdr = wrapping-u64-to-i64 base
+      _ <- raw-store-u64 hdr 0
+      _ <- raw-store-u64 (wrapping-add-i64 hdr 8) 0
+      _ <- raw-store-u64 (wrapping-add-i64 hdr 16) 0
+      _ <- raw-store-u64 (wrapping-add-i64 hdr 24) 0
+      AntiReplayFilter base total window-ns words (wrapping-sub-u32 words 1)
 
 -- | Unmap the DMA region backing `filter`.
 anti-replay-destroy: AntiReplayFilter -> [IO] IoError
@@ -640,12 +640,11 @@ gen-base-addr f gen-idx =
   wrapping-u64-to-i64 (wrapping-add-u64 f.ar-dma-base off)
 
 #[no-alloc]
-#[diverges]
 zero-gen-words: I64 -> U32 -> U32 -> [MVar] Unit
 zero-gen-words base i words =
   if ge-u32 i words then ()
-  else
-    let _ = raw-store-u64 (wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 i) 3)) 0 in
+  else do
+    _ <- raw-store-u64 (wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 i) 3)) 0
     zero-gen-words base (wrapping-add-u32 i 1) words
 
 -- | Rotate generations when `now-ns` advances past `ar-window-ns` (zero allocs).
@@ -653,23 +652,23 @@ zero-gen-words base i words =
 anti-replay-rotate: AntiReplayFilter -> U64 -> [MVar] Unit
 anti-replay-rotate f now-ns =
   if ar-or (eq-u64 f.ar-dma-base 0) (eq-u64 f.ar-window-ns 0) then ()
-  else
-    let hdr = wrapping-u64-to-i64 f.ar-dma-base in
-    let last = raw-load-u64 (wrapping-add-i64 hdr 8) in
+  else do
+    let hdr = wrapping-u64-to-i64 f.ar-dma-base
+    last <- raw-load-u64 (wrapping-add-i64 hdr 8)
     if eq-u64 last 0 then
-      raw-store-u64 (wrapping-add-i64 hdr 8) now-ns
-    else if lt-u64 now-ns last then ()
-    else
-      let elapsed = wrapping-sub-u64 now-ns last in
-      if lt-u64 elapsed f.ar-window-ns then ()
-      else
-        let double-win = saturating-add-u64 f.ar-window-ns f.ar-window-ns in
-        let cur = raw-load-u64 hdr in
-        let next = bit-xor-u64 cur 1 in
-        let _ = zero-gen-words (gen-base-addr f next) 0 f.ar-words-per-gen in
-        let _ = if ge-u64 elapsed double-win then zero-gen-words (gen-base-addr f cur) 0 f.ar-words-per-gen else () in
-        let _ = raw-store-u64 hdr next in
         raw-store-u64 (wrapping-add-i64 hdr 8) now-ns
+      else if lt-u64 now-ns last then ()
+      else
+        let elapsed = wrapping-sub-u64 now-ns last in
+        if lt-u64 elapsed f.ar-window-ns then ()
+        else do
+          let double-win = saturating-add-u64 f.ar-window-ns f.ar-window-ns
+          cur <- raw-load-u64 hdr
+          let next = bit-xor-u64 cur 1
+          _ <- zero-gen-words (gen-base-addr f next) 0 f.ar-words-per-gen
+          _ <- if ge-u64 elapsed double-win then zero-gen-words (gen-base-addr f cur) 0 f.ar-words-per-gen else ()
+          _ <- raw-store-u64 hdr next
+          raw-store-u64 (wrapping-add-i64 hdr 8) now-ns
 
 -- | SplitMix64 bijective avalanche mixer for independent Bloom probe hashes.
 #[inline(always)]
@@ -684,21 +683,21 @@ mix64 x =
 #[inline(always)]
 #[no-alloc]
 bloom-bit-test: I64 -> U32 -> U64 -> [MVar] Bool
-bloom-bit-test gen-addr word-mask h =
-  let w-idx = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 h 6)) word-mask in
-  let b-idx = wrapping-u64-to-u32 (bit-and-u64 h 63) in
-  let word = raw-load-u64 (wrapping-add-i64 gen-addr (wrapping-shl-i64 (u32-to-i64 w-idx) 3)) in
-  let bit = wrapping-shl-u64 1 b-idx in
+bloom-bit-test gen-addr word-mask h = do
+  let w-idx = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 h 6)) word-mask
+  let b-idx = wrapping-u64-to-u32 (bit-and-u64 h 63)
+  word <- raw-load-u64 (wrapping-add-i64 gen-addr (wrapping-shl-i64 (u32-to-i64 w-idx) 3))
+  let bit = wrapping-shl-u64 1 b-idx
   ne-u64 (bit-and-u64 word bit) 0
 
 #[inline(always)]
 #[no-alloc]
 bloom-bit-set: I64 -> U32 -> U64 -> [MVar] Unit
-bloom-bit-set gen-addr word-mask h =
-  let w-idx = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 h 6)) word-mask in
-  let b-idx = wrapping-u64-to-u32 (bit-and-u64 h 63) in
-  let addr = wrapping-add-i64 gen-addr (wrapping-shl-i64 (u32-to-i64 w-idx) 3) in
-  let word = raw-load-u64 addr in
+bloom-bit-set gen-addr word-mask h = do
+  let w-idx = bit-and-u32 (wrapping-u64-to-u32 (wrapping-shr-u64 h 6)) word-mask
+  let b-idx = wrapping-u64-to-u32 (bit-and-u64 h 63)
+  let addr = wrapping-add-i64 gen-addr (wrapping-shl-i64 (u32-to-i64 w-idx) 3)
+  word <- raw-load-u64 addr
   raw-store-u64 addr (bit-or-u64 word (wrapping-shl-u64 1 b-idx))
 
 #[inline(always)]
@@ -720,28 +719,28 @@ bloom-present-in-gen gen-addr mask h0 h1 h2 h3 =
 anti-replay-check-and-insert: AntiReplayFilter -> U64 -> U64 -> [MVar] Bool
 anti-replay-check-and-insert f nonce now-ns =
   if eq-u64 f.ar-dma-base 0 then ar-false
-  else
-    let _ = anti-replay-rotate f now-ns in
-    let hdr = wrapping-u64-to-i64 f.ar-dma-base in
-    let cur = raw-load-u64 hdr in
-    let prev = bit-xor-u64 cur 1 in
-    let cur-addr = gen-base-addr f cur in
-    let prev-addr = gen-base-addr f prev in
-    let h0 = mix64 nonce in
-    let h1 = mix64 (bit-xor-u64 h0 0x9e3779b97f4a7c15) in
-    let h2 = mix64 (bit-xor-u64 h1 0xbf58476d1ce4e5b9) in
-    let h3 = mix64 (bit-xor-u64 h2 0x94d049bb133111eb) in
-    let seen-cur = bloom-present-in-gen cur-addr f.ar-word-mask h0 h1 h2 h3 in
-    let seen-prev = bloom-present-in-gen prev-addr f.ar-word-mask h0 h1 h2 h3 in
-    if ar-or seen-cur seen-prev then
-      let rej-addr = wrapping-add-i64 hdr 24 in
-      let _ = raw-store-u64 rej-addr (wrapping-add-u64 (raw-load-u64 rej-addr) 1) in
-      ar-false
-    else
-      let _ = bloom-bit-set cur-addr f.ar-word-mask h0 in
-      let _ = bloom-bit-set cur-addr f.ar-word-mask h1 in
-      let _ = bloom-bit-set cur-addr f.ar-word-mask h2 in
-      let _ = bloom-bit-set cur-addr f.ar-word-mask h3 in
-      let ins-addr = wrapping-add-i64 hdr 16 in
-      let _ = raw-store-u64 ins-addr (wrapping-add-u64 (raw-load-u64 ins-addr) 1) in
-      ar-true
+  else do
+    _ <- anti-replay-rotate f now-ns
+    let hdr = wrapping-u64-to-i64 f.ar-dma-base
+    cur <- raw-load-u64 hdr
+    let prev = bit-xor-u64 cur 1
+    let cur-addr = gen-base-addr f cur
+    let prev-addr = gen-base-addr f prev
+    let h0 = mix64 nonce
+    let h1 = mix64 (bit-xor-u64 h0 0x9e3779b97f4a7c15)
+    let h2 = mix64 (bit-xor-u64 h1 0xbf58476d1ce4e5b9)
+    let h3 = mix64 (bit-xor-u64 h2 0x94d049bb133111eb)
+    seen-cur <- bloom-present-in-gen cur-addr f.ar-word-mask h0 h1 h2 h3
+    seen-prev <- bloom-present-in-gen prev-addr f.ar-word-mask h0 h1 h2 h3
+    if ar-or seen-cur seen-prev then do
+        let rej-addr = wrapping-add-i64 hdr 24
+        _ <- raw-store-u64 rej-addr (wrapping-add-u64 (raw-load-u64 rej-addr) 1)
+        ar-false
+      else do
+        _ <- bloom-bit-set cur-addr f.ar-word-mask h0
+        _ <- bloom-bit-set cur-addr f.ar-word-mask h1
+        _ <- bloom-bit-set cur-addr f.ar-word-mask h2
+        _ <- bloom-bit-set cur-addr f.ar-word-mask h3
+        let ins-addr = wrapping-add-i64 hdr 16
+        _ <- raw-store-u64 ins-addr (wrapping-add-u64 (raw-load-u64 ins-addr) 1)
+        ar-true
