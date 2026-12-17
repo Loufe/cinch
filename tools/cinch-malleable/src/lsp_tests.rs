@@ -195,7 +195,7 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
 
     let mut bridge = initialized(here)?;
     let uri = path_uri(&here.join("examples/LspProbe.cinch"));
-    let library = here.join("libraries/Checkout.cinch");
+    let library = here.join("libraries/checkout.cinch");
     let library_uri = path_uri(&library);
     let mut versions = BTreeMap::new();
     let notifications = open(&mut bridge, &mut versions, &uri, SOURCE)?;

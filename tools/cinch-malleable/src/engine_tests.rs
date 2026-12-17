@@ -166,7 +166,7 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     case!(
         "declarative_projection_generates_participant_specific_apis",
         {
-            let path = here.join("libraries/Checkout.cinch");
+            let path = here.join("libraries/checkout.cinch");
             let s = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let a = Engine::new(s.clone(), &path)
                 .and_then(|mut e| e.expand())
@@ -193,7 +193,7 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
         }
     );
     case!("projection_checks_roles_and_names_before_emitting_code", {
-        let path = here.join("libraries/Checkout.cinch");
+        let path = here.join("libraries/checkout.cinch");
         let s = fs::read_to_string(&path).map_err(|e| e.to_string())?;
         for (old, new, reason) in [
             (
@@ -212,8 +212,8 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     });
     case!("only_declared_library_dependencies_are_expanded", {
         for (file, names) in [
-            ("Html", vec!["ui"]),
-            ("Choreography", vec!["local-wire", "checkout"]),
+            ("html", vec!["ui"]),
+            ("choreography", vec!["local-wire", "checkout"]),
         ] {
             let path = here.join(format!("examples/{file}.cinch"));
             let e = Engine::new(fs::read_to_string(&path).map_err(|e| e.to_string())?, &path)
@@ -226,7 +226,7 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
                     == names,
                 "library dependency order",
             )?;
-            if file == "Choreography" {
+            if file == "choreography" {
                 contains(
                     &libs.last().unwrap().1.fragment.text,
                     "send-Checkout-Buyer-Order",
