@@ -20,7 +20,7 @@ import text/lex/token (Span)
 import text/lex (span-start, span-end)
 import text/scan (string-starts-with)
 import data/string (pack, unpack)
-import data/list (all, elem)
+import data/list (all, elem, reverse)
 import algebra/semigroup
 
 export resolve-dictionary-definition, resolve-dictionary-term
@@ -747,7 +747,50 @@ instance-arguments context allowed table sp requirements st = case requirements 
     DictOk first t1 sf -> case instance-arguments context allowed t1 sp rest sf of
       DictOk more t2 done -> DictOk (CEArgument sp first more) t2 done
       DictErr _ t2 done msg root -> DictErr first t2 done msg root
-    DictErr first t1 sf msg root -> DictErr first t1 sf msg root
+    DictErr first t1 sf msg root ->
+      let before = normalize st (requirement.ty)
+          failure = DictErr first t1 sf msg root in
+      case (rest, normalized-free-metas st before) of
+        (_ : _, _ : _) -> resume-premises context allowed sp table st rest [WaitingFor before failure] False
+        other -> failure
+
+-- A suspended consumer retains the source slot and the diagnostic from
+-- its own trial. Never commit a failed store or a partially solved spine.
+data Premise
+  | WaitingFor: UType -> DictStep -> Premise
+  | Supplied: CoreEvidence -> Premise
+
+#[diverges]
+resume-premises: Resolution -> List CoreGiven -> Span -> DictTable -> Store -> List Requirement -> List Premise -> Bool -> DictStep
+resume-premises context scope sp table st fresh backwards progress = case fresh of
+  req : rest ->
+    let goal = normalize st (req.ty) in
+    case resolve-evidence context scope table (CENeeded sp goal scope) st of
+      DictOk ev next done -> resume-premises context scope sp next done rest (Supplied ev : backwards) True
+      failed -> resume-premises context scope sp table st rest (WaitingFor goal failed : backwards) progress
+  [] -> if progress then wake-premises context scope sp table st (reverse backwards) [] False
+        else finish-premises sp (reverse backwards) table st
+
+#[diverges]
+wake-premises: Resolution -> List CoreGiven -> Span -> DictTable -> Store -> List Premise -> List Premise -> Bool -> DictStep
+wake-premises context scope sp table st slots backwards progress = case slots of
+  [] -> resume-premises context scope sp table st [] backwards progress
+  (Supplied ev) : rest -> wake-premises context scope sp table st rest (Supplied ev : backwards) progress
+  (WaitingFor before failure) : rest ->
+    let goal = normalize st before in
+    if same-shape goal before then wake-premises context scope sp table st rest (WaitingFor before failure : backwards) progress
+    else case resolve-evidence context scope table (CENeeded sp goal scope) st of
+      DictOk ev next done -> wake-premises context scope sp next done rest (Supplied ev : backwards) True
+      failed -> wake-premises context scope sp table st rest (WaitingFor goal failed : backwards) progress
+
+finish-premises: Span -> List Premise -> DictTable -> Store -> DictStep
+finish-premises sp slots table st = case slots of
+  [] -> DictOk (CEArgumentsEnd sp) table st
+  (WaitingFor _ failure) : rest -> failure
+  (Supplied ev) : rest -> case finish-premises sp rest table st of
+    DictOk args next done -> DictOk (CEArgument sp ev args) next done
+    failed -> failed
+
 law-context-resolves: List (String, Kind) -> List (String, Scheme) -> Span -> List Requirement -> Store -> Bool
 law-context-resolves kinds instances sp requirements st =
   case instance-arguments (Resolution kinds (InstanceInventory instances [] []) False 64 []) [] (empty-dict-table st []) sp requirements st of

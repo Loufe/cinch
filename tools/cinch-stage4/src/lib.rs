@@ -1838,11 +1838,116 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         assert_eq!(cs.reduce_type_family(hash(b"Int"), &[hash(b"Wrap")]), Some(hash(b"U8")));
         let args = [b"A", b"B", b"C", b"D"].map(|v| hash(v));
         assert_eq!(cs.reduce_type_family(hash(b"Wide"), &args), None);
+        for name in [b"Int", b"U32", b"Int"] {
+            assert_eq!(cs.reduce_type_family(hash(b"Double"), &[hash(name)]), Some(hash(name)));
+        }
+        assert_eq!(cs.reduce_type_family(hash(b"Same"), &args[..2]), None);
+        assert_eq!(cs.reduce_type_family(hash(b"Spin"), &args[..2]), None);
+        assert_eq!(cs.reduce_type_family(hash(b"Bridge"), &[hash(b"U16")]), Some(hash(b"U32")));
+        assert_eq!(cs.reduce_type_family(hash(b"ToGround"), &[hash(b"Int")]), Some(hash(b"U64")));
+        assert_eq!(cs.reduce_type_family(hash(b"Free"), &args[..1]), None);
         let edge = |from, to| cs.lookup_represent_coercion(hash(from), hash(to));
         assert_eq!(edge(b"A", b"E"), Some(1));
         assert!(edge(b"E", b"A").is_some());
         assert_eq!(edge(b"B", b"B"), Some(0));
         assert_eq!(edge(b"A", b"G"), None);
+    }
+
+    #[test]
+    fn stage4_batch_follows_applied_families_and_leaves_cycles_indirect() {
+        let src = dict_fixture("stage4_graphs");
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut core) = check::check_and_lower_all(&s, &t, &a);
+        let mut cs = classes::build_and_check_classes(&t, &a, &h);
+        let id = |name| h.global_syms.get(parser::fnv1a(name)).unwrap();
+        let sites: Vec<_> = (0..core.tag.len()).filter(|&n| {
+            core.tag[n] == core_slab::CORE_GLOBAL && core.data_a[n] == id(b"unpack")
+        }).collect();
+        assert_eq!(sites.len(), 2);
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        assert_eq!(core.data_a[sites[0]], id(b"packed-int"));
+        assert_eq!(core.data_a[sites[1]], id(b"unpack"));
+        assert_eq!((cs.static_devirt_calls, cs.dicts_elaborated), (1, 1));
+    }
+
+    #[test]
+    fn stage4_batch_directs_calls_to_private_instance_bodies() {
+        let src = dict_fixture("instance_bodies");
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut core) = check::check_and_lower_all(&s, &t, &a);
+        let mut cs = classes::build_and_check_classes(&t, &a, &h);
+        let hash = parser::fnv1a;
+        let method = h.global_syms.get(hash(b"score")).unwrap();
+        assert_eq!(h.defs[method as usize].decl_tag, ast_slab::AST_DECL_SIGNATURE);
+        let sites: Vec<_> = (0..core.tag.len()).filter(|&n| {
+            core.tag[n] == core_slab::CORE_GLOBAL && core.data_a[n] == method
+        }).collect();
+        assert_eq!(sites.len(), 3);
+        let basis = h.global_syms.get(hash(b"basis")).unwrap();
+        let nested = (0..core.tag.len()).find(|&n| {
+            core.tag[n] == core_slab::CORE_GLOBAL && core.data_a[n] == basis
+        }).unwrap();
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        let targets: Vec<_> = sites.iter().map(|&n| core.data_a[n]).collect();
+        assert_eq!(cs.static_devirt_calls, 4, "{targets:?}");
+        let inner = h.defs[core.data_a[nested] as usize];
+        assert_eq!(inner.decl_tag, ast_slab::AST_DECL_INSTANCE);
+        assert_eq!(t.hash[inner.name_tok as usize], hash(b"basis"));
+        assert_eq!(targets[0], targets[1]);
+        assert_ne!(targets[1], targets[2]);
+        for id in targets {
+            let def = h.defs[id as usize];
+            assert_eq!(def.decl_tag, ast_slab::AST_DECL_INSTANCE);
+            assert!(core.fns.iter().any(|f| f.def_id == id && f.arity == 1));
+            assert_eq!(h.global_syms.get(def.name_hash), None);
+        }
+        // An unresolved dependency makes the Int body unavailable, even
+        // though dictionary resolution for the outer call still succeeds.
+        core.data_a[nested] = u32::MAX;
+        for &n in &sites { core.data_a[n] = method; }
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        assert_eq!(cs.static_devirt_calls, 1);
+        assert_eq!(core.data_a[sites[0]], method);
+        assert_eq!(core.data_a[sites[1]], method);
+        assert_ne!(core.data_a[sites[2]], method);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+    fn stage4_batch_executes_private_methods_in_the_jit() {
+        let src = CString::new(dict_fixture("instance_bodies")).unwrap();
+        let entry = CString::new("main").unwrap();
+        let mut out = 0i64;
+        let rc = unsafe { ffi::cinch_stage4_jit_eval_i64(src.as_ptr(), entry.as_ptr(), &mut out) };
+        assert_eq!(rc, 0);
+        assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn stage4_batch_preserves_module_ids_for_forwarders_and_private_methods() {
+        let forwarded = dict_fixture("batched_methods");
+        let bodies = dict_fixture("instance_bodies");
+        let s = slab::ingest_memory_modules(&[("helpers", &forwarded), ("main", &bodies)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut core) = check::check_and_lower_all(&s, &t, &a);
+        let mut cs = classes::build_and_check_classes(&t, &a, &h);
+        let original = core.data_a.clone();
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        let mut counts = [0; 2];
+        for (n, &source) in original.iter().enumerate() {
+            if core.tag[n] != core_slab::CORE_GLOBAL || core.data_a[n] == source { continue; }
+            let method = &h.defs[source as usize];
+            let target = &h.defs[core.data_a[n] as usize];
+            assert_eq!(method.decl_tag, ast_slab::AST_DECL_SIGNATURE);
+            assert_eq!(method.mod_id, target.mod_id);
+            counts[target.mod_id as usize] += 1;
+        }
+        assert_eq!(counts, [3, 4]);
     }
 
     #[test]

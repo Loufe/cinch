@@ -25,3 +25,29 @@ fn cyclic_instances_report_the_chain() {
         assert!(msg.contains("recursive instance cycle") && msg.contains("->"), "{msg}");
     }
 }
+
+#[test]
+fn polymorphic_family_reduces_shared_subexpressions() {
+    assert_eq!(run_source(source("tabled_dict", "family_diamond")).unwrap(), 42);
+}
+
+#[test]
+fn concrete_calls_use_the_instance_body() {
+    assert_eq!(run_source(source("tabled_dict", "instance_bodies")).unwrap(), 42);
+}
+
+#[test]
+fn carrier_paths_reject_implicit_back_edges() {
+    let msg = check_sources(source("tabled_dict", "carrier_cycle"), "Main.cinch").unwrap_err();
+    assert!(msg.contains("cyclic `Represent` chain"), "{msg}");
+}
+
+#[test]
+fn carrier_paths_keep_both_conversion_steps() {
+    assert_eq!(run_source(source("tabled_dict", "carrier_chain")).unwrap(), 42);
+}
+
+#[test]
+fn later_premise_fixes_the_ambiguous_witness() {
+    assert_eq!(run_source(source("tabled_dict", "resume_open")).unwrap(), 42);
+}

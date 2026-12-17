@@ -8553,6 +8553,7 @@ struct Checker {
     represent_instances: HashMap<String, RepresentInfo>,
     /// Coherent `implicit instance ... :: Represent T C` map (`target_key -> inst_id`).
     implicit_reprs: HashMap<String, String>,
+    carrier_paths: CarrierPaths,
     /// Lexical `with (T via Inst) in body` override stack.
     repr_scope_stack: Vec<(String, String)>,
     /// Target key currently being implemented inside a `Represent` instance (or `"*"` during raw ADT ctor emission).
@@ -9623,6 +9624,7 @@ impl Checker {
             layout_recipes: HashMap::new(),
             represent_instances: HashMap::new(),
             implicit_reprs: HashMap::new(),
+            carrier_paths: CarrierPaths::default(),
             repr_scope_stack: Vec::new(),
             in_repr_impl: None,
             poly_repr_templates: HashMap::new(),
@@ -27326,6 +27328,9 @@ impl Checker {
         }
         let mut solutions = HashMap::new();
         let mut pending: Vec<usize> = (0..wants.len()).collect();
+        let mut waiting = WaitingGoals::default();
+        let share = wants.len() > 1 && self.literal_pends.is_empty()
+            && self.pending_optics.is_empty() && !self.provisional_declarations;
         // Fixpoint: committing one want's unique instance can determine the
         // types behind the next want, and with them the deferred literals
         // (primitive types specification, section 7).
@@ -27334,6 +27339,10 @@ impl Checker {
             let mut next = Vec::new();
             for &i in &pending {
                 let already_selected = wants[i].solved.is_some();
+                let eligible = share && !already_selected && wants[i].scope.is_empty();
+                if eligible && waiting.attach(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                    continue;
+                }
                 let outcome = match wants[i].solved.take() {
                     Some(dictionary) => Solved(dictionary),
                     None => self.solve(&wants[i].class, &wants[i].scope, 0, wants[i].span)?,
@@ -27350,7 +27359,20 @@ impl Checker {
                         solutions.insert(wants[i].id, d);
                         progress = true;
                     }
-                    Ambiguous => next.push(i),
+                    Ambiguous => {
+                        if !eligible || !waiting.suspend(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                            next.push(i);
+                        }
+                    }
+                }
+            }
+            if !waiting.generators.is_empty() {
+                waiting.wake(&ResolverUni::Shared(&self.uni), |slot| &wants[slot].class, &mut next);
+                if !progress || next.is_empty() {
+                    // Quiescence. Hand every remaining slot to the existing
+                    // literal/row defaulting and diagnostic policy.
+                    waiting.drain(&mut next);
+                    progress = false;
                 }
             }
             pending = next;

@@ -23,6 +23,59 @@
 //     forced one constructor at a time on `case`) on outgoing edges and O(1)
 //     proxy-unwrapping `inject` on incoming edges.
 
+/// Implicit representations form a directed forest. Compress terminal
+/// lookups but keep actual edges separate for named overrides that can
+/// target an intermediate node. Never synthesize an inverse conversion.
+#[derive(Clone, Default)]
+struct CarrierPaths {
+    next: HashMap<String, String>,
+    terminal: HashMap<String, String>,
+}
+
+impl CarrierPaths {
+    fn reaches(&mut self, from: &str, target: &str) -> bool {
+        if self.next.contains_key(target) {
+            let mut cursor = from;
+            while let Some(next) = self.next.get(cursor) {
+                if cursor == target { return true; }
+                cursor = next;
+            }
+            return false;
+        }
+        let mut path = Vec::new();
+        let mut cursor = from;
+        while let Some(next) = self.terminal.get(cursor) {
+            path.push(cursor.to_owned());
+            cursor = next;
+        }
+        let end = cursor.to_owned();
+        for key in path { self.terminal.insert(key, end.clone()); }
+        end == target
+    }
+
+    fn link(&mut self, target: String, carrier: String) {
+        self.next.insert(target.clone(), carrier.clone());
+        self.terminal.insert(target, carrier);
+    }
+}
+
+#[test]
+fn carrier_paths_keep_suffixes_and_named_intermediate_targets() {
+    let mut paths = CarrierPaths::default();
+    for (a, b) in [("A", "B"), ("B", "C"), ("C", "D"), ("X", "B")] {
+        assert!(!paths.reaches(b, a));
+        paths.link(a.into(), b.into());
+    }
+    assert!(paths.reaches("A", "D"));
+    assert_eq!(paths.terminal["A"], "D");
+    assert!(paths.reaches("A", "B"));
+    assert!(!paths.reaches("D", "A"));
+    assert!(!paths.reaches("X", "A"));
+    paths.link("D".into(), "E".into());
+    assert!(paths.reaches("X", "E"));
+    assert!(paths.reaches("A", "E"));
+}
+
 #[derive(Clone, Debug)]
 struct RepresentCtorInfo {
     ctor_name: String,
@@ -250,29 +303,10 @@ impl Checker {
                 ),
             ));
         }
-        // Reject cyclic representation chains (e.g. A -> B and B -> A).
-        {
-            let mut cur_key = carrier_key.clone();
-            let mut visited = HashSet::new();
-            visited.insert(target_key.clone());
-            while let Some(next_id) = self.implicit_reprs.get(&cur_key) {
-                if let Some(next_info) = self.represent_instances.get(next_id) {
-                    let nk = crate::types::repr_type_key(&next_info.carrier_ty);
-                    if !visited.insert(nk.clone()) {
-                        return Err(Error::at(
-                            inst.span,
-                            crate::diagnostic!(
-                                "cyclic `Represent` chain involving {} and {}",
-                                target_ty,
-                                carrier_ty
-                            ),
-                        ));
-                    }
-                    cur_key = nk;
-                } else {
-                    break;
-                }
-            }
+        if self.carrier_paths.reaches(&carrier_key, &target_key) {
+            return Err(Error::at(inst.span, crate::diagnostic!(
+                "cyclic `Represent` chain involving {} and {}", target_ty, carrier_ty
+            )));
         }
         let inst_name = inst_decl_name(inst);
         let inst_id = format!("{module}.{inst_name}");
@@ -430,6 +464,7 @@ impl Checker {
         };
         self.represent_instances.insert(inst_id.clone(), info);
         if !inst.named {
+            self.carrier_paths.link(target_key.clone(), carrier_key);
             self.implicit_reprs.insert(target_key, inst_id);
             self.sync_uni_active_reprs();
         }

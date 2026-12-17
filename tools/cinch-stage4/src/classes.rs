@@ -6,6 +6,8 @@
 //! 637 `instance`s, 36 `type family`s, and `Represent` newtypes live in dense
 //! flat arrays indexed by `u32` IDs and 64-bit FNV-1a hashes.
 
+mod family;
+use family::{Patterns, family_equation};
 use crate::ast_slab::*;
 use crate::check::{FlatHashMap, HeaderIndex};
 use crate::core_slab::*;
@@ -440,6 +442,7 @@ pub struct InstanceMethodImpl {
     pub inst_id: u32,
     pub method_hash: u64,
     pub rhs_def_hash: u64,
+    pub body_def: Option<u32>,
 }
 
 #[repr(C)]
@@ -448,6 +451,9 @@ pub struct TypeFamilyEq {
     pub fam_hash: u64,
     pub lhs_hashes: [u64; 4],
     pub lhs_arity: u8,
+    pub lhs_vars: u8,
+    /// 1-based LHS slot for the RHS head and each argument. Zero denotes a constant.
+    pub rhs_bindings: [u8; 5],
     pub rhs_hash: u64,
     pub rhs_args: [u64; 4],
     pub rhs_arity: u8,
@@ -495,10 +501,12 @@ pub struct ClassSlab {
     /// Nominal identities are erased by machine representations (Int and U8
     /// both lower to CT_I64). Keep the original argument names for dispatch.
     parameter_types: HashMap<u32, Vec<u64>>,
+    return_types: HashMap<u32, (usize, u64)>,
     methods_by_def: HashMap<u32, usize>,
     pub class_by_hash: FlatHashMap,
     pub method_by_hash: FlatHashMap,
     pub tf_reduce_map: FlatHashMap,
+    patterns: Patterns,
     family_answers: SoaDictTable,
     representations: RepresentationGraph,
     pub coherence_errors: Vec<CoherenceError>,
@@ -511,14 +519,6 @@ pub struct ClassSlab {
 }
 
 impl ClassSlab {
-    /// Ground equations are normalized once when the inventory is sealed.
-    pub fn reduce_type_family(&self, fam_hash: u64, args: &[u64]) -> Option<u64> {
-        let id = equation(&self.type_family_eqs, &self.tf_reduce_map, fam_hash, args)?;
-        let answer = self.family_answers.lookup(id as u64, fam_hash)?;
-        if answer.status != DICT_STATUS_SOLVED { return None; }
-        Some(self.type_family_eqs[answer.inst_id as usize].rhs_hash)
-    }
-
     /// Returns the first edge of a valid path, or zero for reflexivity.
     pub fn lookup_represent_coercion(&self, src_hash: u64, dst_hash: u64) -> Option<u32> {
         self.representations.first_edge(src_hash, dst_hash)
@@ -672,29 +672,6 @@ fn tf_key(fam_hash: u64, args: &[u64]) -> u64 {
         h = mix2(h, a);
     }
     h
-}
-
-// Slab equations have a fixed width. Do not silently drop extra arguments
-// or mistake a variable for a ground constructor.
-fn family_term(tokens: &CpuTokenSlab, start: usize, end: usize) -> Option<(u64, [u64; 4], u8)> {
-    let (head, variable, mut pos) = parse_head_arg(tokens, start, end);
-    if head == 0 || variable { return None; }
-    let mut args = [0; 4];
-    let mut n = 0;
-    while pos < end {
-        let (arg, variable, next) = parse_head_arg(tokens, pos, end);
-        if arg == 0 || variable || n == 4 || next <= pos { return None; }
-        args[n] = arg;
-        n += 1;
-        pos = next;
-    }
-    Some((head, args, n as u8))
-}
-
-fn family_equation(tokens: &CpuTokenSlab, start: usize, eq: usize, end: usize, mod_id: u32) -> Option<TypeFamilyEq> {
-    let (fam_hash, lhs_hashes, lhs_arity) = family_term(tokens, start, eq)?;
-    let (rhs_hash, rhs_args, rhs_arity) = family_term(tokens, eq + 1, end)?;
-    Some(TypeFamilyEq { fam_hash, lhs_hashes, lhs_arity, rhs_hash, rhs_args, rhs_arity, mod_id })
 }
 
 fn equation(eqs: &[TypeFamilyEq], index: &FlatHashMap, head: u64, args: &[u64]) -> Option<u32> {
@@ -971,7 +948,7 @@ pub fn build_and_check_classes(
 
     struct ModClassChunk {
         classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>, [u64; 16])>,
-        instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>)>,
+        instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>, u32)>,
         tf_eqs: Vec<TypeFamilyEq>,
         coercions: Vec<(u64, u64, u8)>,
     }
@@ -1298,6 +1275,7 @@ pub fn build_and_check_classes(
                                 },
                                 impls,
                                 parsed_ctxs,
+                                d_idx,
                             ));
                         }
                     }
@@ -1339,15 +1317,26 @@ pub fn build_and_check_classes(
     let mut instances = Vec::with_capacity(1024);
     let mut inst_impls = Vec::with_capacity(2048);
     let mut inst_ctxs: Vec<InstanceCtx> = Vec::with_capacity(1024);
+    let mut patterns = Patterns::default();
     let mut type_family_eqs: Vec<TypeFamilyEq> = Vec::with_capacity(128);
     let mut represent_coercions = Vec::with_capacity(128);
 
     let mut parameter_types = HashMap::new();
     let mut methods_by_def = HashMap::new();
-    for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
-        if let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) {
-            let args = arrow_inputs(ast, tokens, sig.sig_node, AST_TY_CON);
-            if !args.is_empty() { parameter_types.insert(id, args); }
+    let mut return_types = HashMap::new();
+    let mut private_bodies = HashMap::new();
+    for def in &hdr.defs {
+        if def.decl_tag == AST_DECL_INSTANCE {
+            let hash = tokens.hash[def.name_tok as usize];
+            private_bodies.entry((def.decl_idx, hash)).and_modify(|id| *id = None).or_insert(Some(def.def_id));
+        } else if def.is_ctor != 0 {
+            let parent = &ast.decl_metas[def.decl_idx as usize];
+            let after_name = parent.name_tok as usize + 1;
+            // Do not collapse distinct instantiations of a polymorphic constructor.
+            if tokens.kind.get(after_name) != Some(&TOK_VAR)
+                && tokens.flags.get(after_name).is_some_and(|f| f & FLAG_OPEN_DELIM == 0) {
+                return_types.insert(def.def_id, (def.arity as usize, parent.name_hash));
+            }
         }
     }
     let mut class_by_hash = FlatHashMap::with_expected(512);
@@ -1401,7 +1390,7 @@ pub fn build_and_check_classes(
     }
 
     for ch in &per_mod {
-        for (mut inst, impls, ctxs) in &ch.instances {
+        for (mut inst, impls, ctxs, decl) in &ch.instances {
             let iid = instances.len() as u32;
             inst.inst_id = iid;
             inst.class_id = class_by_hash.get(inst.class_hash).unwrap_or(u32::MAX);
@@ -1415,15 +1404,39 @@ pub fn build_and_check_classes(
                 inst_ctxs.push(resolved_ctx);
             }
             for &(mh, rh) in impls {
+                let body_def = private_bodies.get(&(*decl, mh)).copied().flatten();
+                // A method's formal arguments acquire concrete types from the
+                // selected instance head. This also exposes calls to prerequisites
+                // inside the private equation, before we collect the batch.
+                if let (Some(id), Some(class)) = (body_def, classes.get(inst.class_id as usize)) {
+                    let start = class.method_start as usize;
+                    let group = &methods[start..start + class.method_len as usize];
+                    if let Some(method) = group.iter().find(|m| m.name_hash == mh) {
+                        let mut params = vec![0; hdr.defs[id as usize].arity as usize];
+                        for (i, &slot) in method.argument_slots.iter().enumerate() {
+                            if slot != u8::MAX && inst.var_mask & (1 << i) == 0 {
+                                if let Some(param) = params.get_mut(slot as usize) {
+                                    *param = inst.head_hashes[i];
+                                }
+                            }
+                        }
+                        parameter_types.insert(id, params);
+                    }
+                }
                 inst_impls.push(InstanceMethodImpl {
                     inst_id: iid,
                     method_hash: mh,
                     rhs_def_hash: rh,
+                    body_def,
                 });
             }
             instances.push(inst);
         }
         for eq in &ch.tf_eqs {
+            if eq.lhs_vars != 0 {
+                patterns.by_head.entry(eq.fam_hash).or_default().push(*eq);
+                continue;
+            }
             let key = tf_key(eq.fam_hash, &eq.lhs_hashes[..eq.lhs_arity as usize]);
             if let Some(prev_idx) = tf_reduce_map.get(key) {
                 let prev = type_family_eqs[prev_idx as usize];
@@ -1552,10 +1565,9 @@ pub fn build_and_check_classes(
         }
     }
 
-    let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-    ClassSlab {
+    let mut slab = ClassSlab {
         parameter_types,
+        return_types,
         methods_by_def,
         classes,
         methods,
@@ -1571,15 +1583,31 @@ pub fn build_and_check_classes(
         method_by_hash,
         tf_reduce_map,
         family_answers,
+        patterns,
         representations,
         coherence_errors,
         dicts_elaborated: 0,
         static_devirt_calls: 0,
         coercions_eliminated: 0,
         tf_reductions: 0,
-        build_ms,
+        build_ms: 0.0,
         elaborate_ms: 0.0,
+    };
+    for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
+        let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) else { continue };
+        let mut args = Vec::new();
+        let mut node = sig.sig_node as usize;
+        while ast.tag.get(node) == Some(&AST_TY_ARROW) {
+            args.push(slab.nominal_type(ast, tokens, ast.data_a[node] as usize).unwrap_or(0));
+            node = ast.data_b[node] as usize;
+        }
+        if let Some(result) = slab.nominal_type(ast, tokens, node) {
+            slab.return_types.insert(id, (args.len(), result));
+        }
+        if !args.is_empty() { slab.parameter_types.insert(id, args); }
     }
+    slab.build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    slab
 }
 
 fn arrow_inputs(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32, kind: u8) -> Vec<u64> {
@@ -1601,21 +1629,65 @@ struct Site {
     query: Option<DictGoalQuery>,
 }
 
-fn argument_hash(core: &CoreSlab, params: &[u64], arg: usize) -> Option<u64> {
-    let hash = match *core.tag.get(arg)? {
-        CORE_LOCAL => *params.get(core.data_a[arg] as usize)?,
-        CORE_LIT_INT if core.rep[arg] == crate::type_slab::CT_BOOL => fnv1a(b"Bool"),
-        CORE_LIT_INT => fnv1a(b"Int"),
-        CORE_LIT_FLOAT => fnv1a(b"Float"),
-        CORE_LIT_STR => fnv1a(b"String"),
-        CORE_LIT_CHAR => fnv1a(b"Char"),
-        _ => return None,
-    };
-    (hash != 0).then_some(hash)
+// Keep nominal identity through local aliases and saturated calls. The
+// runtime representation alone cannot tell Int, Nat and U8 apart.
+struct CallIndex {
+    parents: HashMap<usize, Option<usize>>,
+    locals: HashMap<usize, Option<usize>>,
+}
+
+impl CallIndex {
+    fn new(core: &CoreSlab, start: usize, end: usize) -> Self {
+        let mut parents = HashMap::new();
+        let mut locals = HashMap::new();
+        for n in start..end {
+            let child = core.data_a[n] as usize;
+            if child < start || child >= n { continue; }
+            match core.tag[n] {
+                CORE_APP => { parents.entry(child).and_modify(|v| *v = None).or_insert(Some(n)); }
+                CORE_LET => { locals.entry(core.aux[n] as usize).and_modify(|v| *v = None).or_insert(Some(child)); }
+                _ => {}
+            }
+        }
+        Self { parents, locals }
+    }
 }
 
 impl ClassSlab {
-    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize]) -> Option<DictGoalQuery> {
+    fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &CallIndex, mut arg: usize) -> Option<u64> {
+        let mut applied = 0;
+        loop {
+            let a = *core.data_a.get(arg)? as usize;
+            let hash = match *core.tag.get(arg)? {
+                CORE_LOCAL if a >= params.len() => {
+                    let rhs = (*index.locals.get(&a)?)?;
+                    if rhs >= arg { return None; }
+                    arg = rhs;
+                    continue;
+                }
+                CORE_LOCAL if applied == 0 => *params.get(a)?,
+                CORE_APP if a < arg => { applied += 1; arg = a; continue; }
+                CORE_GLOBAL | CORE_CTOR => {
+                    let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
+                    let &(arity, result) = self.return_types.get(&id)?;
+                    if applied != arity { return None; }
+                    result
+                }
+                _ if applied != 0 => return None,
+                CORE_LET if (core.data_b[arg] as usize) < arg => { arg = core.data_b[arg] as usize; continue; }
+                CORE_LIT_INT if core.rep[arg] == crate::type_slab::CT_BOOL => fnv1a(b"Bool"),
+                CORE_LIT_INT => fnv1a(b"Int"),
+                CORE_LIT_FLOAT => fnv1a(b"Float"),
+                CORE_LIT_STR => fnv1a(b"String"),
+                CORE_LIT_CHAR => fnv1a(b"Char"),
+                CORE_UNIT => fnv1a(b"Unit"),
+                _ => return None,
+            };
+            return (hash != 0).then_some(hash);
+        }
+    }
+
+    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize], index: &CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
         let params = self.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
@@ -1624,7 +1696,7 @@ impl ClassSlab {
             let slot = method.argument_slots[i];
             if slot == u8::MAX { return None; }
             let arg = *args.get(slot as usize)?;
-            let h = argument_hash(core, params, arg)?;
+            let h = self.argument_hash(core, params, index, arg)?;
             query.arg_hashes[i] = self.reduce_type_family(h, &[]).unwrap_or(h);
         }
         Some(query)
@@ -1636,17 +1708,51 @@ impl ClassSlab {
         if inst.class_id != method.class_id { return None; }
         let start = inst.impl_start as usize;
         let imp = self.inst_impls[start..start + inst.impl_len as usize].iter()
-            .find(|imp| imp.method_hash == method.name_hash && imp.rhs_def_hash != 0)?;
-        let target = hdr.mod_tables[inst.mod_id as usize].get(imp.rhs_def_hash)?;
+            .filter(|imp| imp.method_hash == method.name_hash);
+        let mut choices = imp;
+        let imp = choices.next()?;
+        if choices.next().is_some() { return None; }
+        if let Some(id) = imp.body_def { return Some(id); }
+        if imp.rhs_def_hash == 0 { return None; }
+        let module = inst.mod_id as usize;
+        let target = hdr.mod_tables[module].get(imp.rhs_def_hash).or_else(|| {
+            let mut candidates = hdr.mod_imports[module].iter()
+                .filter_map(|&m| hdr.mod_tables[m as usize].get(imp.rhs_def_hash));
+            let first = candidates.next()?;
+            candidates.all(|id| id == first).then_some(first)
+        })?;
         let def = hdr.defs.get(target as usize)?;
         (def.decl_tag == AST_DECL_VAL_DEF).then_some(target)
     }
+}
+
+/// Shared by the native compiler, JIT, and fast test runner. The profiling
+/// pipeline builds its own ClassSlab and retains it for diagnostics.
+pub fn check_for_codegen(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> (HeaderIndex, CoreSlab) {
+    let (hdr, mut core) = crate::check::check_and_lower_all(slab, tokens, ast);
+    if ast.decl_metas.iter().any(|d| d.decl_tag == AST_DECL_SIGNATURE) {
+        let mut classes = build_and_check_classes(tokens, ast, &hdr);
+        elaborate_classes_parallel(&mut classes, &hdr, &mut core);
+    }
+    (hdr, core)
 }
 
 /// Gather from immutable Core in function order, solve one flat batch, and
 /// scatter by site index. A missing premise leaves the dictionary projection.
 pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core: &mut CoreSlab) {
     let t0 = Instant::now();
+    // A reference to a lexical dictionary or an unknown constructor cannot
+    // be satisfied by a direct call to a standalone Core function.
+    let available: std::collections::HashSet<_> = core.fns.iter().filter(|f| {
+        if !hdr.defs.get(f.def_id as usize).is_some_and(|d| d.decl_tag == AST_DECL_INSTANCE) { return false; }
+        let start = f.node_start as usize;
+        let end = (start + f.node_count as usize).min(core.tag.len());
+        (start..end).all(|n| match core.tag[n] {
+            CORE_GLOBAL => core.data_a[n] != u32::MAX,
+            CORE_CTOR => core.data_b[n] != u32::MAX,
+            _ => true,
+        })
+    }).map(|f| f.def_id).collect();
     let chunks: Vec<_> = core.fns.par_iter().map(|f| {
         let mut sites = Vec::new();
         let mut coercions = 0;
@@ -1661,25 +1767,15 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
             if let Some(&mid) = cslab.methods_by_def.get(&id) {
                 // Most functions have no methods. Build their reverse application
                 // index only when needed. A shared callee has no unique spine.
-                let calls = calls.get_or_insert_with(|| {
-                    let mut parents = HashMap::new();
-                    for app in start..end {
-                        if core.tag[app] != CORE_APP { continue; }
-                        let callee = core.data_a[app] as usize;
-                        if callee >= start && callee < app {
-                            parents.entry(callee).and_modify(|v| *v = None).or_insert(Some(app));
-                        }
-                    }
-                    parents
-                });
+                let calls = calls.get_or_insert_with(|| CallIndex::new(core, start, end));
                 let method = cslab.methods[mid];
                 let mut node = n;
                 let mut args = Vec::new();
-                while let Some(&Some(app)) = calls.get(&node) {
+                while let Some(&Some(app)) = calls.parents.get(&node) {
                     args.push(core.data_b[app] as usize);
                     node = app;
                 }
-                let query = cslab.concrete_query(core, f, method, &args);
+                let query = cslab.concrete_query(core, f, method, &args, calls);
                 sites.push(Site { node: n, method, query });
             } else if def.name_hash == H_COERCE {
                 coercions += 1;
@@ -1701,7 +1797,8 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
         cslab.tf_reductions += reductions;
         for site in sites {
             let target = site.query.and_then(|_| answers.next())
-                .and_then(|result| cslab.target(hdr, site.method, result));
+                .and_then(|result| cslab.target(hdr, site.method, result))
+                .filter(|id| hdr.defs[*id as usize].decl_tag != AST_DECL_INSTANCE || available.contains(id));
             if let Some(id) = target {
                 core.data_a[site.node] = id;
                 // CORE_GLOBAL.aux is the zero-arity thunk flag, not a slot.

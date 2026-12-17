@@ -562,6 +562,64 @@ struct DictionaryResolver<'a, B = LocalId> {
     searches: Vec<(String, String)>,
 }
 
+/// A coherent instance head can produce at most one answer. A suspended
+/// generator owns no unifier snapshot. Its consumers keep their original
+/// evidence slots and resume against the caller's current substitution.
+/// This table lives for one binding or one selected instance, never across
+/// speculative rollbacks. Lexical and literal-dependent requests retry
+/// independently, as their key would need the surrounding environment too.
+#[derive(Default)]
+struct WaitingGoals {
+    generators: HashMap<GoalKey128, Vec<usize>>,
+}
+
+impl WaitingGoals {
+    fn key(uni: &ResolverUni<'_>, goal: &ClassApp) -> Option<GoalKey128> {
+        let current = uni.zonk_class(goal);
+        let mut state = CanonState::new(uni);
+        let mut hash = GoalHasher128::new();
+        state.write_class_app(&current, &mut hash);
+        (!state.is_ground && !state.flexible_region && !state.metas.is_empty()
+            && state.metas.iter().all(|&(tag, _)| tag == b't')).then(|| hash.finish())
+    }
+
+    // A variant has one producer. Retain the consumers separately, since
+    // different caller slots can become concrete at different times.
+    fn attach(&mut self, uni: &ResolverUni<'_>, goal: &ClassApp, slot: usize) -> bool {
+        if self.generators.is_empty() { return false; }
+        let Some(key) = Self::key(uni, goal) else { return false };
+        let Some(consumers) = self.generators.get_mut(&key) else { return false };
+        consumers.push(slot);
+        true
+    }
+
+    fn suspend(&mut self, uni: &ResolverUni<'_>, goal: &ClassApp, slot: usize) -> bool {
+        let Some(key) = Self::key(uni, goal) else { return false };
+        self.generators.entry(key).or_default().push(slot);
+        true
+    }
+
+    // Only improved consumers re-enter search. Sort by source position
+    // so hash iteration cannot affect instance selection or diagnostics.
+    fn wake<'a>(&mut self, uni: &ResolverUni<'_>, goal: impl Fn(usize) -> &'a ClassApp, ready: &mut Vec<usize>) {
+        self.generators.retain(|key, consumers| {
+            consumers.retain(|&slot| {
+                if Self::key(uni, goal(slot)) == Some(*key) { return true; }
+                ready.push(slot);
+                false
+            });
+            !consumers.is_empty()
+        });
+        ready.sort_unstable();
+    }
+
+    fn drain(&mut self, pending: &mut Vec<usize>) {
+        for (_, consumers) in self.generators.drain() { pending.extend(consumers); }
+        pending.sort_unstable();
+    }
+
+}
+
 struct CanonState<'a> {
     uni: &'a ResolverUni<'a>,
     /// Compact flat list of `(tag_byte, meta_id)` — zero allocation for ground goals!
@@ -2166,6 +2224,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let mut obligs: Vec<PropOblig> = Vec::new();
         let mut container: Option<GlobalId> = None;
         let mut subdicts: Vec<(String, Vec<Ty>)> = Vec::new();
+        let mut premises = Vec::new();
         for item in &ctx {
             let c = match item {
                 InstCtx::Dict(_, c) => Checker::subst_class_namespaces_rows(
@@ -2189,52 +2248,90 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     continue;
                 }
             };
-            let outcome = match self.solve_core(&c, scope, depth + 1, span) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    self.uni.rollback_to(selection);
-                    return Err(error);
-                }
-            };
-            match outcome {
-                Solved(d) => {
-                    // A sub-dictionary is applied inside the
-                    // outer instance's methods, never at a call
-                    // the caller sees: an instance whose methods
-                    // carry obligations over their own arguments
-                    // cannot serve one.
-                    if let DictExpr::Instance(id, _, _) = &d {
-                        if let Some(si) = self
-                            .checker
-                            .resolution_instances()
-                            .iter()
-                            .find(|i| i.base_id == *id && !i.method_obligs.is_empty())
-                        {
-                            let cz = self.uni.zonk_class(&c);
-                            self.uni.rollback_to(selection);
-                            return Err(InternalSolveErr::plain(Error::at(
-                                span,
-                                Checker::method_oblig_refusal(si, &cz),
-                            )));
+            premises.push(c);
+        }
+        let mut answers: Vec<Option<DictExpr<B>>> = (0..premises.len()).map(|_| None).collect();
+        let mut pending: Vec<_> = (0..premises.len()).collect();
+        let mut waiting = WaitingGoals::default();
+        let share = scope.is_empty() && lits.is_empty() && !self.checker.provisional_declarations;
+        // A later premise can fix an earlier argument. Keep the selected
+        // head alive while that work proceeds, preserving evidence order
+        // independently of the order in which answers become available.
+        while !pending.is_empty() {
+            let mut progress = false;
+            let mut stalled = Vec::new();
+            let mut cycle = None;
+            for slot in pending {
+                let c = &premises[slot];
+                if share && waiting.attach(&self.uni, c, slot) { continue; }
+                let trial = self.uni.snapshot();
+                match self.solve_core(c, scope, depth + 1, span) {
+                    Ok(Solved(answer)) => {
+                        self.uni.commit(trial);
+                        answers[slot] = Some(answer);
+                        progress = true;
+                    }
+                    Ok(Ambiguous) => {
+                        self.uni.rollback_to(trial);
+                        if !share || !waiting.suspend(&self.uni, c, slot) {
+                            stalled.push(slot);
                         }
                     }
-                    // The generic transfer's rep-identity
-                    // dictionary is the container's: the same-class
-                    // sub-dictionary names its owner for the law
-                    // rows.
-                    if container.is_none() && c.class == class {
-                        if let DictExpr::Instance(id, _, _) = &d {
-                            container = Some(id.clone());
-                        }
+                    Err(error) if error.cycle_root.is_some() && share && WaitingGoals::key(&self.uni, c).is_some() => {
+                        self.uni.rollback_to(trial);
+                        cycle.get_or_insert(error);
+                        stalled.push(slot);
                     }
-                    subdicts.push((c.class.clone(), c.args.clone()));
-                    subs.push(d);
-                }
-                Ambiguous => {
-                    self.uni.rollback_to(selection);
-                    return Ok(Ambiguous);
+                    Err(error) => {
+                        self.uni.rollback_to(trial);
+                        self.uni.rollback_to(selection);
+                        return Err(error);
+                    }
                 }
             }
+            waiting.wake(&self.uni, |slot| &premises[slot], &mut stalled);
+            if !progress || (stalled.is_empty() && !waiting.generators.is_empty()) {
+                self.uni.rollback_to(selection);
+                return match cycle {
+                    Some(error) => Err(error),
+                    None => Ok(Ambiguous),
+                };
+            }
+            pending = stalled;
+        }
+        for (c, answer) in premises.into_iter().zip(answers) {
+            let d = answer.expect("all prerequisite consumers resumed");
+            // A sub-dictionary is applied inside the
+            // outer instance's methods, never at a call
+            // the caller sees: an instance whose methods
+            // carry obligations over their own arguments
+            // cannot serve one.
+            if let DictExpr::Instance(id, _, _) = &d {
+                if let Some(si) = self
+                    .checker
+                    .resolution_instances()
+                    .iter()
+                    .find(|i| i.base_id == *id && !i.method_obligs.is_empty())
+                {
+                    let cz = self.uni.zonk_class(&c);
+                    self.uni.rollback_to(selection);
+                    return Err(InternalSolveErr::plain(Error::at(
+                        span,
+                        Checker::method_oblig_refusal(si, &cz),
+                    )));
+                }
+            }
+            // The generic transfer's rep-identity
+            // dictionary is the container's: the same-class
+            // sub-dictionary names its owner for the law
+            // rows.
+            if container.is_none() && c.class == class {
+                if let DictExpr::Instance(id, _, _) = &d {
+                    container = Some(id.clone());
+                }
+            }
+            subdicts.push((c.class.clone(), c.args.clone()));
+            subs.push(d);
         }
         self.uni.commit(selection);
         let inst_info = self.checker.resolution_instances()[idx].clone();
@@ -2374,6 +2471,31 @@ mod tabled_dict_tests {
         assert_eq!(params, vec![second.clone()]);
         r.uni.unify(&second, &Ty::Int).unwrap();
         assert_eq!(r.uni.zonk(&first), Ty::Bool);
+    }
+
+    #[test]
+    fn suspended_prerequisites_resume_in_evidence_order() {
+        let mut checker = Checker::new();
+        let goal = |class: &str, ty| ClassApp { class: class.into(), args: vec![ty] };
+        let a = Ty::Param("a".into());
+        register_inst(&mut checker, mk_instance("M", "ChooseInt", vec![], vec![], goal("Choose", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "ChooseBool", vec![], vec![], goal("Choose", Ty::Bool)));
+        register_inst(&mut checker, mk_instance("M", "DecideInt", vec![], vec![], goal("Decide", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "Resume", vec!["a"],
+            vec![goal("Choose", a.clone()), goal("Choose", a.clone()), goal("Decide", a.clone())],
+            goal("Root", Ty::Adt("Box".into(), vec![a]))));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let slot = r.uni.fresh();
+        let root = goal("Root", Ty::Adt("Box".into(), vec![slot.clone()]));
+        let result = r.solve(&root, &[], 0, ast::Span::new(1, 1)).unwrap();
+        let Solved(DictExpr::Instance(_, args, _)) = result else { panic!("root did not resume") };
+        assert_eq!(r.uni.zonk(&slot), Ty::Int);
+        let ids: Vec<_> = args.iter().map(|arg| match arg {
+            DictExpr::Instance(id, _, _) => id.0.as_str(),
+            _ => panic!("missing evidence"),
+        }).collect();
+        assert_eq!(ids, ["M.ChooseInt", "M.ChooseInt", "M.DecideInt"]);
+        assert!(r.table.hits > 0);
     }
 
     #[test]

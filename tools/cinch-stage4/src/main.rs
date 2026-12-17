@@ -1,7 +1,7 @@
 use cinch_stage4::aarch64::compile_aarch64_parallel;
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
-use cinch_stage4::classes::{build_and_check_classes, elaborate_classes_parallel};
+use cinch_stage4::classes::{build_and_check_classes, check_for_codegen, elaborate_classes_parallel};
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
 use cinch_stage4::effects::check_and_lower_effects;
 use cinch_stage4::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
@@ -247,7 +247,7 @@ fn run_build_subcommand(args: &[String]) {
         eprintln!("parse failed with {} error(s)", ast.error_count);
         std::process::exit(1);
     }
-    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
 
@@ -445,7 +445,7 @@ fn run_run_subcommand(args: &[String]) {
         eprintln!("parse failed with {} error(s)", ast.error_count);
         std::process::exit(1);
     }
-    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
 
