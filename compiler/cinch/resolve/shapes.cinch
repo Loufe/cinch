@@ -3,10 +3,10 @@
 import cinch/ast
 import cinch/document
 import cinch/load (LoadedInterface)
-import cinch/parse/shapes (expand-shapes, imported-views)
+import cinch/parse/shapes (expand-shapes, imported-views, public-views)
 import cinch/resolve/slots (read-type)
 import text/lex/token (Span)
-import text/scan (string-starts-with)
+import text/scan (string-starts-with, string-drop)
 import data/list
 import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -110,10 +110,29 @@ package-records packages d = case d of
     None -> []
   _ -> []
 
+-- Only signatures actually exported by the defining module can provide
+-- a caller-side adapter. The second method is the row-preserving update.
+view-headers: Json -> List (String, Bool)
+view-headers rows = case rows of
+  JArr row rest ->
+    let more = view-headers rest
+    in case (field "name" row, field "exports" row, field "methods" row) of
+      (JStr name, JArr (JStr exported) _, JArr _ methods) | name == exported && string-starts-with "View$" name ->
+        (string-drop 5 name, case methods of JArr _ _ -> True; _ -> False) : more
+      _ -> more
+  _ -> []
+
 resolve-shapes: List LoadedInterface -> List Module -> List Module
 resolve-shapes packages modules =
   let external = foldl (\acc pkg -> case field "structural_aliases" (field "exports" pkg.doc) of
         JArr row rest -> hash-map-insert pkg.name (JArr row rest) acc
         _ -> acc) hash-map-empty packages
       (_, ready) = map-accum expand external modules
-  in map (imported-views (package-records packages) ready) ready
+      packed = foldl (\acc pkg -> case view-headers (field "signatures" (field "exports" pkg.doc)) of
+        [] -> acc
+        views -> hash-map-insert pkg.name views acc) hash-map-empty packages
+      headers = foldl (\acc m -> case public-views (module-decls m) of
+        [] -> acc
+        views -> hash-map-insert m.name views acc) packed ready
+      lookup-views = \path -> case hash-map-lookup path headers of Some views -> views; None -> []
+  in map (imported-views (package-records packages) lookup-views ready) ready

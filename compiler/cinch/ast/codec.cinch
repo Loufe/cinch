@@ -970,9 +970,16 @@ default-expression sp globals bound syntax = case syntax of
     "ECon" -> (case (globals name, default-expression sp globals bound arguments) of
       (Some identity, Some args) -> Some (ECon sp identity args)
       other -> None)
-    "ERecord" -> (case (globals name, default-record-fields sp globals bound arguments) of
-      (Some identity, Some args) -> Some (ERecord sp identity args)
-      other -> None)
+    "ERecord" -> (case arguments of
+      JArr (JStr "ERecordSpread") (JArr original (JArr rest JArrEnd)) ->
+        -- A type-directed update has no constructor name. Its base and
+        -- every initializer are still resolved in the defining scope.
+        (case (if name == "" then Some "" else globals name, default-expression sp globals bound original, default-update-fields sp globals bound rest) of
+          (Some identity, Some value, Some more) -> Some (ERecord sp identity (ERecordSpread sp value more))
+          _ -> None)
+      _ -> case (globals name, default-record-fields sp globals bound arguments) of
+        (Some identity, Some args) -> Some (ERecord sp identity args)
+        other -> None)
     other -> None
   JArr (JStr tag) (JArr first (JArr second JArrEnd)) -> case tag of
     "ELam" ->
@@ -1095,6 +1102,17 @@ default-alt-list-flat sp globals bound syntax = case syntax of
         other -> None)
       None -> None)
   other -> None
+
+-- Field puns have already been expanded by name resolution. Replaying a
+-- missing value here would capture a variable from the consumer.
+default-update-fields: Span -> (String -> Option String) -> List String -> Json -> Option Expr
+default-update-fields sp globals bound syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> Some (EArgsEnd sp)
+  JArr (JStr "ERecordInit") (JArr path (JArr (JArr (JStr "ERecordInitValue") (JArr expr JArrEnd)) (JArr rest JArrEnd))) ->
+    (case (default-name-list path, default-expression sp globals bound expr, default-update-fields sp globals bound rest) of
+      (Some (label : labels), Some value, Some more) -> Some (ERecordInit sp (label : labels) (Some value) more)
+      _ -> None)
+  _ -> None
 
 default-record-fields: Span -> (String -> Option String) -> List String -> Json -> Option Expr
 default-record-fields sp globals bound syntax = case syntax of

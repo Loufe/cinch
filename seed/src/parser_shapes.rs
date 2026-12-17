@@ -335,6 +335,7 @@ fn generate(view: View, sp: Span, decls: &[Decl], out: &mut Vec<Decl>) {
         span: sp,
     }));
     adapters(
+        "",
         &key,
         view.update,
         sp,
@@ -345,6 +346,7 @@ fn generate(view: View, sp: Span, decls: &[Decl], out: &mut Vec<Decl>) {
 }
 
 fn adapters<'a>(
+    prefix: &str,
     key: &str,
     update: bool,
     sp: Span,
@@ -352,8 +354,8 @@ fn adapters<'a>(
     out: &mut Vec<Decl>,
 ) {
     let labels: Vec<_> = key.split('$').map(str::to_string).collect();
-    let class = format!("View${key}");
-    let shape = format!("Shape${key}");
+    let class = format!("{prefix}View${key}");
+    let shape = format!("{prefix}Shape${key}");
     let read = format!("view${key}");
     let write = format!("change${key}");
     let data_type = |data: &str, ps: &[TypeBinder]| {
@@ -423,7 +425,10 @@ fn adapters<'a>(
         }
         out.push(Decl::Instance(InstDecl {
             named: false,
-            name: Some(Name::new(format!("{class}${}", data.name.text), sp)),
+            name: Some(Name::new(
+                format!("View${key}${prefix}{}", data.name.text),
+                sp,
+            )),
             params: data.params.iter().map(|p| p.name.clone()).collect(),
             forall_binders: vec![],
             ctx: vec![],
@@ -478,11 +483,62 @@ fn package_record(t: &crate::interface::TypeExport, import: &Import) -> Option<D
     }))
 }
 
+pub(crate) fn generated_name(name: &str) -> bool {
+    ["Shape$", "View$", "view$", "change$"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+fn local_record(d: &Decl) -> bool {
+    matches!(d, Decl::Data(data) if matches!(data.body, DataBody::Record { .. }) && !data.name.text.starts_with("Shape$"))
+}
+
+// Index the generated contracts once. The class's second method, when
+// present, rebuilds the caller's record after a row-preserving update.
+fn public_views<'a>(
+    modules: &'a [Module],
+    packages: &'a HashMap<String, Iface>,
+) -> HashMap<&'a str, Vec<(&'a str, bool)>> {
+    let mut views = HashMap::<_, Vec<_>>::new();
+    for m in modules {
+        if packages.contains_key(&m.name.text) {
+            continue;
+        }
+        for d in &m.decls {
+            let Decl::Signature(sig) = d else { continue };
+            let Some(key) = sig.name.text.strip_prefix("View$") else {
+                continue;
+            };
+            if public(&m.decls, &sig.name.text) {
+                views
+                    .entry(m.name.text.as_str())
+                    .or_default()
+                    .push((key, sig.methods.len() > 1));
+            }
+        }
+    }
+    for (name, pkg) in packages {
+        for sig in &pkg.exports.signatures {
+            let Some(key) = sig.name.strip_prefix("View$") else {
+                continue;
+            };
+            if sig.exports.contains(&sig.name) {
+                views
+                    .entry(name.as_str())
+                    .or_default()
+                    .push((key, sig.methods.len() > 1));
+            }
+        }
+    }
+    views
+}
+
 pub(crate) fn imported_views(
     modules: &[Module],
     packages: &HashMap<String, Iface>,
 ) -> Option<Vec<Module>> {
     let mut expanded = None;
+    let headers = public_views(modules, packages);
     for (i, m) in modules.iter().enumerate() {
         let mut added = vec![];
         for d in &m.decls {
@@ -507,6 +563,7 @@ pub(crate) fn imported_views(
                             .filter_map(|t| package_record(t, import))
                             .collect::<Vec<_>>();
                         adapters(
+                            "",
                             key,
                             sig.methods.len() > 1,
                             sig.span,
@@ -525,13 +582,75 @@ pub(crate) fn imported_views(
                         source.decls.iter().filter_map(|d| if let Decl::Export(e) = d { Some(e) } else { None })
                             .all(|e| e.items.iter().any(|item| matches!(item, ExportItem::Full(p) if p.parts() == [label.as_str()])))
                 });
-                adapters(key, sig.methods.len() > 1, sig.span, selected, &mut added);
+                adapters(
+                    "",
+                    key,
+                    sig.methods.len() > 1,
+                    sig.span,
+                    selected,
+                    &mut added,
+                );
+            }
+        }
+        // The defining module owns the class and its carrier. Build only
+        // the missing instances for records declared here, using a fresh
+        // qualifier so equal field sets in two APIs remain distinct.
+        let mut extra_imports = vec![];
+        if !headers.is_empty()
+            && !packages.contains_key(&m.name.text)
+            && m.decls.iter().any(local_record)
+        {
+            let mut seen = HashSet::new();
+            for (index, import) in m.imports.iter().enumerate() {
+                let home = import.path.parts().join("/");
+                let Some(views) = headers.get(home.as_str()) else {
+                    continue;
+                };
+                if !import.args.is_empty() || !seen.insert(home) {
+                    continue;
+                }
+                let qualifier = format!("ShapeOwner${index}");
+                let prefix = format!("{qualifier}$");
+                let mut members = vec![];
+                for &(key, update) in views {
+                    let before = added.len();
+                    adapters(
+                        &prefix,
+                        key,
+                        update,
+                        import.span,
+                        m.decls.iter().filter(|d| local_record(d)),
+                        &mut added,
+                    );
+                    if added.len() == before {
+                        continue;
+                    }
+                    for source in [format!("View${key}"), format!("Shape${key}")] {
+                        members.push(ImportMember {
+                            as_name: Some(Name::new(format!("{prefix}{source}"), import.span)),
+                            name: Name::new(source, import.span),
+                        });
+                    }
+                }
+                if !members.is_empty() {
+                    extra_imports.push(Import {
+                        path: import.path.clone(),
+                        alias: Some(Name::new(qualifier, import.span)),
+                        members,
+                        hidden: vec![],
+                        args: vec![],
+                        span: import.span,
+                    });
+                }
             }
         }
         if !added.is_empty() {
-            expanded.get_or_insert_with(|| modules.to_vec())[i]
+            let ready = &mut expanded.get_or_insert_with(|| modules.to_vec())[i];
+            ready
                 .decls
-                .extend(added);
+                .extend(extra_imports.iter().cloned().map(Decl::Import));
+            ready.imports.extend(extra_imports);
+            ready.decls.extend(added);
         }
     }
     expanded
@@ -915,6 +1034,20 @@ fn expand(
                 }
             }
         }
+    }
+    // Export the internal dependencies of public shape-taking functions.
+    // These names contain '$' and cannot be written in source.
+    let mut dependencies = vec![];
+    for (key, (_, sp)) in &views {
+        if functions.iter().any(|(name, groups)| {
+            public(&decls, name) && groups.iter().any(|view| &view.key == key)
+        }) {
+            dependencies.push(ExportItem::Name(Name::new(format!("View${key}"), *sp)));
+            dependencies.push(ExportItem::Full(path(&format!("Shape${key}"), *sp)));
+        }
+    }
+    if let Some(Decl::Export(export)) = decls.iter_mut().find(|d| matches!(d, Decl::Export(_))) {
+        export.items.extend(dependencies);
     }
     let mut generated = vec![];
     for (_, (view, sp)) in views {

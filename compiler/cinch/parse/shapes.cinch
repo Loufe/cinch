@@ -12,7 +12,7 @@ import algebra/semigroup
 import data/list
 import data/ordering (Ordering, LT, EQ, GT)
 
-export lower-shapes, expand-shapes, carrier-name, imported-views
+export lower-shapes, expand-shapes, carrier-name, imported-views, public-views
 
 data Headers = {
   shapes: List (String, List (String, TypeExpr)),
@@ -199,20 +199,21 @@ updated-fields sp labels =
 data-type: Span -> String -> List TypeParam -> TypeExpr
 data-type sp name ps = apply-type sp name (map (\p -> TName sp p.name) ps)
 
-adapter: View -> Decl -> Option Decl
-adapter v d = case d of
+adapter: String -> View -> Decl -> Option Decl
+adapter owner v d = case d of
   DRecord sp name ps fields ->
     let labels = map fst v.fields
         types = filter-map (\label -> lookup label fields) labels
-        read = ERecord sp ("Shape$" <> v.key) (read-fields sp labels)
+        prefix = if owner == "" then "" else owner <> "$"
+        read = ERecord sp (prefix <> "Shape$" <> v.key) (read-fields sp labels)
         change = EApp sp (EVar sp "transform") read
         update = ELet sp (EBinding sp "updated" change (EBindingsEnd sp)) (ERecord sp name (updated-fields sp labels))
         reader = DFun sp ("view$" <> v.key) [([PVar sp "raw"], read)]
         writer = DFun sp ("change$" <> v.key) [([PVar sp "transform", PVar sp "raw"], update)]
         methods = if v.update then [reader,writer] else [reader]
-        target = apply-type sp ("View$" <> v.key) (data-type sp name ps : types)
+        target = apply-type sp (prefix <> "View$" <> v.key) (data-type sp name ps : types)
     in if list-length labels /= list-length types then None
-       else Some (DInstance sp True ("View$" <> v.key <> "$" <> name) ps target (decl-spine sp methods))
+       else Some (DInstance sp True ("View$" <> v.key <> "$" <> prefix <> name) ps target (decl-spine sp methods))
   _ -> None
 
 derive-view: List Decl -> View -> List Decl
@@ -228,7 +229,7 @@ derive-view ds v =
       writer = DSig sp ("change$" <> v.key) (TFun sp (TFun sp shape shape) (TFun sp raw raw))
       methods = if v.update then [reader,writer] else [reader]
       cls = DClass sp ("View$" <> v.key) (TypeParam sp "record" None False : params) (decl-spine sp methods)
-  in record : cls : filter-map (adapter v) (record : ds)
+  in record : cls : filter-map (adapter "" v) (record : ds)
 
 add-view: List View -> View -> List View
 add-view views v = case views of
@@ -328,6 +329,18 @@ partial-signature hs signatures d = case d of
     _ -> None
   _ -> None
 
+-- Public function contracts refer to the defining module's class and
+-- record constructor. Keep these compiler-only dependencies addressable
+-- even when an explicit export list names only the function.
+export-views: List Decl -> List (String, List View) -> List Decl
+export-views ds functions =
+  let visible = filter (\pair -> public-alias ds (fst pair)) functions
+      views = foldl add-view [] (concat-map snd visible)
+      items = concat-map (\v -> [ExportName v.site ["View$" <> v.key], ExportFull v.site ["Shape$" <> v.key]]) views
+  in case views of
+    first : _ | any (\d -> case d of DExport _ _ _ -> True; _ -> False) ds -> DExport first.site "" items : ds
+    _ -> ds
+
 -- Only publish the flattened contract. Its empty declaration makes import
 -- selection and hiding follow the same rules as other public type names.
 expand-shapes: List Decl -> List Decl -> List Decl
@@ -344,7 +357,7 @@ expand-shapes imported ds =
       all-decls = concat groups <> markers
   in case views of
     [] -> all-decls
-    _ -> map (wrap-decl functions) all-decls <> concat-map (derive-view all-decls) views
+    _ -> map (wrap-decl functions) (export-views all-decls functions) <> concat-map (derive-view all-decls) views
 
 -- Imports of abstract constructors cannot manufacture record evidence.
 exports-record: String -> Decl -> Bool
@@ -371,17 +384,56 @@ source-records modules d = case d of
 imported-view: Decl -> Option View
 imported-view d = case d of
   DClass sp name ps members | string-starts-with "View$" name ->
-    let key = string-drop 5 name
-        fields = map (\label -> (label, TNoKind sp)) (string-split-on "$" key)
-    in Some (View sp 0 key fields (list-length (decls-of members) > 1))
+    Some (view-header sp (string-drop 5 name, list-length (decls-of members) > 1))
   _ -> None
 
-imported-views: (Decl -> List Decl) -> List Module -> Module -> Module
-imported-views external modules m =
+view-header: Span -> (String, Bool) -> View
+view-header sp pair = case pair of
+  (key, update) ->
+    let fields = map (\label -> (label, TNoKind sp)) (string-split-on "$" key)
+    in View sp 0 key fields update
+
+public-views: List Decl -> List (String, Bool)
+public-views ds = filter-map (\d -> case d of
+  DClass _ name _ members | string-starts-with "View$" name && public-alias ds name ->
+    Some (string-drop 5 name, list-length (decls-of members) > 1)
+  _ -> None) ds
+
+-- A caller may introduce a new record after its dependency was compiled.
+-- Its reader must implement the producer's class and construct the
+-- producer's carrier, even when the caller uses the same labels locally.
+caller-views: (String -> List (String, Bool)) -> List Decl -> List String -> (Nat, Decl) -> (List String, List Decl)
+caller-views headers records seen pair = case pair of
+  (index, DImport sp path [] _ _ _ []) | not (elem path seen) ->
+    let owner = "ShapeOwner$" <> nat-to-string index
+        views = map (view-header sp) (headers path)
+        member = \name -> (name, Some (owner <> "$" <> name))
+        attach = \v -> case filter-map (adapter owner v) records of
+          [] -> None
+          added -> Some ([member ("View$" <> v.key), member ("Shape$" <> v.key)], added)
+    in case filter-map attach views of
+      [] -> (path : seen, [])
+      groups ->
+        let imports = DImport sp path [] (Some owner) (concat-map fst groups) [] []
+        in (path : seen, imports : concat-map snd groups)
+  _ -> (seen, [])
+
+local-record: Decl -> Bool
+local-record d = case d of
+  DRecord _ name _ _ -> not (string-starts-with "Shape$" name)
+  _ -> False
+
+imported-views: (Decl -> List Decl) -> (String -> List (String, Bool)) -> List Module -> Module -> Module
+imported-views external headers modules m =
   let ds = module-decls m
-  in case filter-map imported-view ds of
-    [] -> m
-    views ->
-      let records = concat-map (source-records modules) ds <> concat-map external ds
-          added = concat-map (\v -> filter-map (adapter v) records) views
-      in Module { ..m, decls = decl-spine m.span (ds <> added) }
+      local = case filter local-record ds of
+        [] -> []
+        records -> concat (snd (map-accum (caller-views headers records) [] (indexed ds)))
+      remote = case filter-map imported-view ds of
+        [] -> []
+        views ->
+          let records = concat-map (source-records modules) ds <> concat-map external ds
+          in concat-map (\v -> filter-map (adapter "" v) records) views
+  in case (local, remote) of
+    ([], []) -> m
+    _ -> Module { ..m, decls = decl-spine m.span (ds <> local <> remote) }

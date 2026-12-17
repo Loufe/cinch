@@ -44647,6 +44647,9 @@ impl Checker {
                 }
             };
             for n in names {
+                // Structural evidence is addressed through owner-specific
+                // compiler imports. Equal labels in two APIs never clash.
+                if crate::parser::shapes::generated_name(&n) { continue; }
                 let origin = || {
                     self.surface_def(&v.target, &n).unwrap_or_else(|| {
                         // A name with no surface entry yet (a generated

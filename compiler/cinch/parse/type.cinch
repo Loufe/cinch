@@ -74,12 +74,42 @@ bytes-to-string b = case string-from-bytes b of
   Some s -> s
   None -> empty-string
 
--- The span of a token run: the start of the caller's stream, the end
--- of what it consumed.
+-- Packed structural signatures contain compiler-only names such as
+-- Api.View$port$retry and source$0. Join their contiguous tokens only
+-- when reading a scheme, leaving source identifiers and spaced $ alone.
+scheme-names: List LToken -> List LToken
+scheme-names tokens = case tokens of
+  first : rest -> case lt-token first of
+    TCon name | name == "View" || name == "Shape" -> scheme-name first TCon name rest
+    TVar "source" -> scheme-name first TVar "source" rest
+    _ -> first : scheme-names rest
+  [] -> []
+
+scheme-name: LToken -> (String -> Token) -> String -> List LToken -> List LToken
+scheme-name first build name tokens = case tokens of
+  sep : part : rest | is-punct-t (lt-token sep) "$" && span-end (sp-of first) == span-start (sp-of sep)
+      && span-end (sp-of sep) == span-start (sp-of part) ->
+    case scheme-name-part (lt-token part) of
+      "" -> first : scheme-names tokens
+      suffix ->
+        let joined = name <> "$" <> suffix
+            sp = sp-of first
+            site = Span (span-start sp) (span-end (sp-of part)) (span-line sp) (span-col sp)
+        in scheme-name (mk-ltoken site False (build joined)) build joined rest
+  _ -> first : scheme-names tokens
+
+scheme-name-part: Token -> String
+scheme-name-part token = case token of
+  TVar s -> s
+  TCon s -> s
+  TWord s -> s
+  TInt s -> s
+  _ -> ""
+
 parse-scheme: String -> Bytes -> ParseOutcome TypeExpr
 parse-scheme name src = case lex-tokens src of
   LexedFail s k -> Failed (Bundle name src ([EFail s (lex-error-message k)]))
-  LexedTokens toks -> case parse-type toks src of
+  LexedTokens toks -> case parse-type (if any (\t -> is-punct-t (lt-token t) "$") toks then scheme-names toks else toks) src of
     POk ty rest -> if scheme-end rest && type-unmodeled-count ty == 0 then Parsed ty []
       else Failed (Bundle name src ([EFail (type-expr-span ty) "unsupported or trailing interface scheme syntax"]))
     PBad -> Failed (Bundle name src ([EFail (Span 0 0 1 1) "malformed interface scheme"]))

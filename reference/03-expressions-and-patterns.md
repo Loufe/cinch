@@ -385,11 +385,28 @@ or a compiled package can supply an adapter through an unqualified
 import when its constructor is exported with `(..)`. Exporting just the
 type keeps the representation abstract.
 
-The module defining a shape-taking function builds its adapters from
-records it declares or imports. A new record declared only by the caller
-doesn't get an adapter for an imported function. For an API that callers
-extend with their own records, export the shape and define the function
-that reads those records in the caller, as in the example above.
+A function exported by `Api` also accepts records declared in the calling
+module. Here `Api` can be compiled before `Config` exists.
+
+<!-- cinch:run exit=42 -->
+```cinch
+module Api
+  export Options, listen
+  shape Options = { port: Int }
+  listen: Options -> Int
+  listen cfg = cfg.port
+module main
+  import Api (Options, listen)
+  data Config = { ..Options, extra: Int }
+  main: Int
+  main = listen (Config { port = 42, extra = 1 })
+```
+
+The caller generates the adapter for `Config` from the imported function’s
+contract. The spread `..Options` is optional. Declaring `port: Int` directly
+works even if the caller imports only `listen`. A missing field or a field
+of the wrong type fails at compile time. An open shape update preserves
+the caller’s record type and its extra fields.
 
 Labels are resolved at compile time. The bootstrapped compiler specializes
 small, pure calls with known record types. Larger or higher-order calls

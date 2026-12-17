@@ -203,6 +203,17 @@ fn modules() {
     refuse("private_contract");
 }
 #[test]
+fn caller_records() {
+    run("caller");
+    run("caller_update");
+    run("caller_poly");
+    run("caller_partial");
+    run("caller_owners");
+    refuse("caller_wrong");
+    refuse("caller_missing");
+}
+
+#[test]
 fn public_contracts() {
     let producer = source("shape_syntax", "package");
     let api = common::source_frontend::check_package_client(
@@ -213,6 +224,16 @@ fn public_contracts() {
     .unwrap();
     let doc = api.to_json();
     let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    // A client needs the body to specialize the update for its own record.
+    let decls = json["exports"]["native_module"]["declarations"]
+        .as_array()
+        .expect("portable declarations");
+    assert!(
+        decls
+            .iter()
+            .any(|d| d[0] == "DFun" && d[1] == "i.Api$2erename"),
+        "missing portable rename body"
+    );
     let rows = json["exports"]["structural_aliases"]
         .as_array()
         .expect("public aliases");
@@ -326,6 +347,7 @@ fn manual_examples_match_the_shared_corpus() {
                 "partial",
                 "local_partial",
                 "contracts",
+                "caller",
                 "width",
                 "open",
             ][..],
