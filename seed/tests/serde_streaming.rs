@@ -223,3 +223,75 @@ main = run
 "#;
     assert_eq!(run_program("serde-deserialize-option", source), 1);
 }
+
+#[test]
+fn deserialize_result_reads_record_callbacks() {
+    let source = r#"
+import data/serde
+import data/result (Result, Ok, Err)
+import effect/throw (Throw, throw)
+
+make-source: forall (r: Region). Mut r I64 -> DeSource r Int
+make-source _m = DeSource {
+  de-unit = \_ -> pure (),
+  de-bool = \_ -> pure True,
+  de-i64 = \_ -> pure (7: I64),
+  de-string = \_ -> pure "",
+  de-list-begin = \_ -> pure (0: I64),
+  de-record-begin = \_ -> pure (1: I64),
+  de-field = \name -> pure (name == "Ok"),
+  de-record-end = \_ -> pure (),
+}
+
+decode-result: forall (r: Region). DeSource r Int -> [Mut r, Throw Int] (Result I64 I64)
+decode-result src = deserialize-from src
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    x <- decode-result (make-source m)
+    pure (case x of Ok n -> if n == (7: I64) then 1 else 0; Err _ -> 0)) with (handler Throw Int
+    return x -> x
+    throw e -> 0))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-deserialize-result", source), 1);
+}
+
+#[test]
+fn deserialize_list_reads_elements() {
+    let source = r#"
+import data/serde
+import data/list (List, Nil, Cons)
+import effect/throw (Throw, throw)
+
+make-source: forall (r: Region). Mut r I64 -> DeSource r Int
+make-source _m = DeSource {
+  de-unit = \_ -> pure (),
+  de-bool = \_ -> pure True,
+  de-i64 = \_ -> pure (7: I64),
+  de-string = \_ -> pure "",
+  de-list-begin = \_ -> pure (2: I64),
+  de-record-begin = \_ -> pure (0: I64),
+  de-field = \_ -> pure False,
+  de-record-end = \_ -> pure (),
+}
+
+decode-list: forall (r: Region). DeSource r Int -> [Mut r, Throw Int] (List I64)
+decode-list src = deserialize-from src
+
+run: Int
+run = withLocal (0: I64) (\m ->
+  handle (do
+    x <- decode-list (make-source m)
+    pure (case x of Cons a (Cons b _) -> if a == b then 1 else 0; _ -> 0)) with (handler Throw Int
+    return x -> x
+    throw e -> 0))
+
+main: Int
+main = run
+"#;
+    assert_eq!(run_program("serde-deserialize-list", source), 1);
+}
