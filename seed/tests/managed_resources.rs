@@ -28,11 +28,18 @@ fn expect_check(name: &str, src: &str) {
 }
 
 fn bytes_allocated(stderr: &str) -> u64 {
-    for line in stderr.lines().filter(|line| line.starts_with("cinch-alloc-kind: ")) {
+    for line in stderr
+        .lines()
+        .filter(|line| line.starts_with("cinch-alloc-kind: "))
+    {
         let mut fields = line.split_whitespace();
         let _ = fields.next();
-        let Some(kind) = fields.next().and_then(|f| f.strip_prefix("kind=")) else { continue };
-        let Some(blocks) = fields.next().and_then(|f| f.strip_prefix("blocks=")) else { continue };
+        let Some(kind) = fields.next().and_then(|f| f.strip_prefix("kind=")) else {
+            continue;
+        };
+        let Some(blocks) = fields.next().and_then(|f| f.strip_prefix("blocks=")) else {
+            continue;
+        };
         if kind == "bytes" {
             return blocks.parse().unwrap_or(0);
         }
@@ -41,11 +48,18 @@ fn bytes_allocated(stderr: &str) -> u64 {
 }
 
 fn finalized_blocks(stderr: &str) -> u64 {
-    for line in stderr.lines().filter(|line| line.starts_with("cinch-alloc-kind: ")) {
+    for line in stderr
+        .lines()
+        .filter(|line| line.starts_with("cinch-alloc-kind: "))
+    {
         let mut fields = line.split_whitespace();
         let _ = fields.next();
-        let Some(kind) = fields.next().and_then(|f| f.strip_prefix("kind=")) else { continue };
-        let Some(blocks) = fields.next().and_then(|f| f.strip_prefix("blocks=")) else { continue };
+        let Some(kind) = fields.next().and_then(|f| f.strip_prefix("kind=")) else {
+            continue;
+        };
+        let Some(blocks) = fields.next().and_then(|f| f.strip_prefix("blocks=")) else {
+            continue;
+        };
         if kind == "finalized" {
             return blocks.parse().unwrap_or(0);
         }
@@ -71,135 +85,98 @@ fn run_managed_program(tag: &str, source: &str) -> (i32, String, String) {
 
 #[test]
 fn managed_constructors_borrows_and_mutation_agree_on_seed_and_stage3() {
-    let source = r#"
-import foreign/managed
-
-release: ReclaimFn Int
-release _ = ()
-
-main: Int
-main = do
-  let shared = managed-new (20: Int) release
-  let local = local-managed-new (11: Int) (\x -> ())
-  let owned = owned-new (5: Int) (\x -> ())
-  a <- with-managed shared (\r -> copyOut r)
-  b <- with-local-managed local (\r -> copyOut r)
-  c <- with-owned owned (\r -> copyOut r)
-  d <- with-owned-mut owned (\m -> do
-      refSet m 10
-      copyOut m)
-  let raw = owned-into-raw owned
-  if a == 20 && b == 11 && c == 5 && d == 10 && raw == 10 then 0 else 1
-"#;
+    let source = common::cinch_corpus::source(
+        "managed_resources",
+        "managed_constructors_borrows_and_mutation_agree_on_seed_and_stage3",
+    );
     let (code, _, stderr) = run_managed_program("managed-constructors", source);
     assert_eq!(code, 0, "managed constructors/borrows/mutation\n{stderr}");
-    assert!(stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"), "{stderr}");
+    assert!(
+        stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+        "{stderr}"
+    );
     assert_eq!(finalized_blocks(&stderr), 3, "three finalized carriers\n{stderr}");
-    assert_eq!(bytes_allocated(&stderr), 0, "empty reclaimers allocate nothing\n{stderr}");
+    assert_eq!(
+        bytes_allocated(&stderr),
+        0,
+        "empty reclaimers allocate nothing\n{stderr}"
+    );
 }
 
 #[test]
 fn last_reference_runs_reclaimer_once_and_into_raw_disarms_it() {
-    let dropped = r#"
-import foreign/managed
-
-main: Int
-main =
-  let m = managed-new (7: Int) (\x -> let b = bytes-new 1 in ()) in
-  with-managed m (\r -> copyOut r)
-"#;
+    let dropped = common::cinch_corpus::source(
+        "managed_resources",
+        "last_reference_runs_reclaimer_once_and_into_raw_disarms_it",
+    );
     let (code, _, stderr) = run_managed_program("managed-drop-reclaimer", dropped);
     assert_eq!(code, 7, "{stderr}");
-    assert!(stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"), "{stderr}");
+    assert!(
+        stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+        "{stderr}"
+    );
     assert_eq!(finalized_blocks(&stderr), 1, "{stderr}");
     assert_eq!(bytes_allocated(&stderr), 1, "the reclaimer ran once\n{stderr}");
 
-    let disarmed = r#"
-import foreign/managed
-
-main: Int
-main =
-  let o = owned-new (7: Int) (\x -> let b = bytes-new 1 in ()) in
-  owned-into-raw o
-"#;
+    let disarmed = common::cinch_corpus::source(
+        "managed_resources",
+        "last_reference_runs_reclaimer_once_and_into_raw_disarms_it_2",
+    );
     let (code, _, stderr) = run_managed_program("managed-into-raw-disarm", disarmed);
     assert_eq!(code, 7, "{stderr}");
-    assert!(stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"), "{stderr}");
+    assert!(
+        stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+        "{stderr}"
+    );
     assert_eq!(finalized_blocks(&stderr), 1, "{stderr}");
-    assert_eq!(bytes_allocated(&stderr), 0, "owned-into-raw must not run the reclaimer\n{stderr}");
+    assert_eq!(
+        bytes_allocated(&stderr),
+        0,
+        "owned-into-raw must not run the reclaimer\n{stderr}"
+    );
 }
 
 #[test]
 fn local_managed_is_not_shareable_and_shared_managed_is_shareable() {
     expect_err(
         "local-managed-not-share",
-        r#"
-import foreign/managed
-
-needs-share: forall a. (Share a) => a -> Int
-needs-share x = 0
-
-main: Int
-main = needs-share (local-managed-new (1: Int) (\x -> ()))
-"#,
+        common::cinch_corpus::source(
+            "managed_resources",
+            "local_managed_is_not_shareable_and_shared_managed_is_shareable",
+        ),
         &["Share", "shareable"],
     );
     expect_check(
         "managed-shareable-payload",
-        r#"
-import foreign/managed
-
-needs-share: forall a. (Share a) => a -> Int
-needs-share x = 0
-
-main: Int
-main = needs-share (managed-new (1: Int) (\x -> ()))
-"#,
+        common::cinch_corpus::source(
+            "managed_resources",
+            "local_managed_is_not_shareable_and_shared_managed_is_shareable_2",
+        ),
     );
     expect_check(
         "foreign-ptr-alias",
-        r#"
-import foreign/managed
-import foreign/ptr
-
-alias-ptr: ForeignPtr Int -> Managed (Ptr Int)
-alias-ptr p = p
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source(
+            "managed_resources",
+            "local_managed_is_not_shareable_and_shared_managed_is_shareable_3",
+        ),
     );
 }
 
 #[test]
 fn local_managed_task_capture_is_rejected_while_managed_checks() {
-    let refused = r#"
-import foreign/managed
-
-work: forall r. LocalManaged Int -> [Async r, IO r, Cancel r] Result Int Int
-work m = withScope $ \s -> do
-  h <- spawn s (Ok (with-local-managed m (\r -> copyOut r)))
-  joinAllOrCancel s h
-
-main: Int
-main = 0
-"#;
+    let refused = common::cinch_corpus::source(
+        "managed_resources",
+        "local_managed_task_capture_is_rejected_while_managed_checks",
+    );
     match check_sources(refused, "local-managed-task-capture") {
         Ok(()) => panic!("LocalManaged task capture must be rejected"),
         Err(e) => assert!(e.contains("shareable evidence") || e.contains("Share"), "{e:?}"),
     }
     expect_check(
         "managed-task-capture",
-        r#"
-import foreign/managed
-
-work: forall r. Managed Int -> [Async r, IO r, Cancel r] Result Int Int
-work m = withScope $ \s -> do
-  h <- spawn s (Ok (with-managed m (\r -> copyOut r)))
-  joinAllOrCancel s h
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source(
+            "managed_resources",
+            "local_managed_task_capture_is_rejected_while_managed_checks_2",
+        ),
     );
 }

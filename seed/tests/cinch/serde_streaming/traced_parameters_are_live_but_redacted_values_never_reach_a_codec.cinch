@@ -1,0 +1,65 @@
+-- expect: run 7
+import data/serde
+import data/serde/binary
+import data/serde/json
+import data/core (List, Nil, Cons, Result, Ok, Err, Option, Some, None)
+import effect/throw
+
+#[redact]
+data Credential a
+  | Password: a -> Credential a
+
+data Account
+  | Account: I64 -> Account
+
+extend AttachmentValue | AccountValue Account
+
+instance Serialize_Account: Serialize Account
+  serialize-into sink value = case value of Account n -> sink.ser-i64 n
+
+instance Deserialize_Account: Deserialize Account
+  deserialize-from src = do
+    n <- src.de-i64 ()
+    pure (Account n)
+
+instance Throwable_Account: Throwable Account
+  throwable-attachment value = attachment "Main.Account" AccountValue value
+
+#[trace]
+login: Account -> Credential String -> [Throw Bool] Int
+login (Account n) _ = if n == 41 then throw True else 0
+
+#[trace]
+#[redact]
+private-login: Account -> [Throw Bool] Int
+private-login account = login account (Password "never-export-this")
+
+capture: Account -> Caught Bool
+capture account = try (do
+    n <- private-login account
+    throw False)
+  catch
+    True with tr -> MkCaught True tr
+    False -> MkCaught False empty-trace
+
+valid: Result String (Caught Bool) -> Bool
+valid result = case result of
+  Ok (MkCaught True (MkTrace segments)) -> case segments of
+    Cons (MkTraceSegment _ _ _) (Cons (Metadata RedactedAttachment) (Cons (Metadata entry) rest)) -> case rest of
+      Cons (MkTraceSegment _ _ _) (Cons (Metadata RedactedAttachment) (Cons (MkTraceSegment _ _ _) Nil)) -> case attachment-value entry of
+        Some (AccountValue (Account 41)) -> True
+        _ -> False
+      _ -> False
+    _ -> False
+  _ -> False
+
+registry: TypeRegistry
+registry = register-type "Main.Account" AccountValue empty-registry
+
+main: Int
+main = case capture (Account 1) of
+  MkCaught False (MkTrace Nil) -> let report = capture (Account 41) in
+    case (encode-binary report, encode-json report) of
+      (Ok bytes, Ok json) -> if valid (Ok report) && valid (decode-binary-with registry bytes) && valid (decode-json-with registry json) then 7 else 1
+      _ -> 2
+  _ -> 3
