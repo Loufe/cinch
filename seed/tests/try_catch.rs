@@ -476,3 +476,34 @@ run token = do
     let effectful = source.replace("MULT ", "").replace("(Token n)", "(if n == 1 then throw n else Token n)");
     expect_err("meta-effectful", &effectful, &["must be pure", "effect row", "effects"]);
 }
+
+#[test]
+fn typed_metadata_filters_by_constructor_and_preserves_unwind_order() {
+    let source = r#"
+import data/trace as trace
+import data/core (List, Nil, Cons)
+import data/option
+import effect/throw
+
+data Context
+  | Account: Int -> Context
+
+extend AttachmentValue | AccountValue Context | Unrelated Int
+
+instance ReadContext: trace/FromAttachment Context
+  from-attachment value = case value of
+    AccountValue context -> Some context
+    _ -> None
+
+entry: AttachmentValue -> TraceSegment
+entry value = Metadata (MkAttachment "same-key" value (\sink -> sink.ser-unit ()))
+
+main: Int
+main =
+  let tr = MkTrace [entry (AccountValue (Account 3)), Metadata RedactedAttachment, entry (Unrelated 9), entry (AccountValue (Account 7))] in
+  case trace/metas @Context tr of
+    Cons (Account a) (Cons (Account b) Nil) -> a * 10 + b
+    _ -> 0
+"#;
+    assert_eq!(run_program("typed-metadata", source), 37);
+}
