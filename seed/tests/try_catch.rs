@@ -194,6 +194,18 @@ main = checked 0
 }
 
 #[test]
+fn throwable_class_has_default_instance() {
+    let source = r#"
+import effect/throw (Throwable, throwable-tag)
+
+main: Int
+main = case throwable-tag (7: Int) of
+  name -> if name == "error" then 0 else 1
+"#;
+    assert_eq!(run_program("try-catch-throwable-default", source), 0);
+}
+
+#[test]
 fn throw_rejects_linear_error_values() {
     let source = r#"
 data %1 LinearError
