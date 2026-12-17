@@ -19980,7 +19980,9 @@ impl Checker {
             }
         }
         self.check_usage()?;
-        meta.pure = erased_suffix.is_some() || self.uni.resolve_row(&performed).is_pure();
+        let performed_row = self.uni.resolve_row(&performed);
+        meta.pure = erased_suffix.is_some() || performed_row.is_pure();
+        meta.no_evidence_yield = erased_suffix.is_none() && !row_can_yield(&performed_row);
         // P20: the safety assertions are verified at the definition
         // (attribute annotations specification section 10; decision
         // D112): a violation is a compile error naming the attribute,

@@ -16,6 +16,7 @@ import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
 import cinch/partial-eval/env (PeTables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-term-simple-for-inline)
+import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
 import cinch/partial-eval/online (pe-term, pe-wrap-lets)
 import cinch/parallel (chunk-list, flatten-lists)
 
@@ -619,7 +620,8 @@ pe-index-eligible: List CoreDefinition -> HashMap String CoreDefinition -> HashM
 pe-index-eligible defs acc = case defs of
   [] -> acc
   d : rest ->
-    let next = if pe-spec-eligible d then hash-map-insert (d.name) d acc else acc in
+    let next = if pe-spec-eligible d then hash-map-insert (d.name) d acc
+          else if loop-candidate d then hash-map-insert ("#loop:" <> d.name) d acc else acc in
     pe-index-eligible rest next
 
 pe-find-best-arg: PeTables -> HashMap Nat CoreTerm -> String -> CoreDefinition -> List CoreTerm -> Nat -> Nat -> Option (Nat, PeShape) -> PeSpecState -> Option (Nat, PeShape)
@@ -646,8 +648,8 @@ pe-find-best-arg tables env caller-name callee-def args idx base-id best st = ca
           other -> best in
     pe-find-best-arg tables env caller-name callee-def rest (idx + 1) base-id next-best st
 
-pe-get-or-make-clone: PeTables -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
-pe-get-or-make-clone tables def pos shape st =
+pe-get-or-make-clone: PeTables -> HashMap String CoreDefinition -> CoreDefinition -> Nat -> PeShape -> PeSpecState -> (PeSpecState, Option PeCloneInfo)
+pe-get-or-make-clone tables eligible def pos shape st =
   let callee = def.name
       key = callee <> "#" <> nat-to-string pos <> "#" <> shape.key
   in case hash-map-lookup key (st.memo) of
@@ -666,7 +668,19 @@ pe-get-or-make-clone tables def pos shape st =
               let free-vars = pe-free-locals (shape.free-tys) (shape.free-ids) in
               let redirected = pe-redirect-self callee arity pos pid cname new-ty free-vars body in
               let wrapped = CLet csp (core-type redirected) pid pname (mono pty) (shape.template) redirected in
-              let simplified = pe-dce-term tables (pe-term tables pe-empty-env 512 wrapped) in
+              let reduced = pe-dce-term tables (pe-term tables pe-empty-env 512 wrapped) in
+              let simplified = case shape.template of
+                    CUse _ _ name "value" [] | (case hash-map-lookup ("#loop:" <> base-callee) eligible of Some _ -> True; None -> False) ->
+                      (case hash-map-lookup name eligible of
+                        Some cb -> case cb.clauses of
+                          [CoreClause _ _ rhs] | pe-term-nodes rhs <= 48 && pe-term-simple-for-inline rhs ->
+                            let offset = pe-max-nat (pe-term-max-id reduced) (pe-pats-max-id new-pats) + 1
+                                fused = consume-callback cb offset reduced
+                            in pe-dce-term tables (propagate-aliases hash-map-empty fused)
+                          _ -> reduced
+                        None -> reduced)
+                    _ -> reduced
+              in
               let clone-def = CoreDefinition (def.s) cname (mono new-ty) [] [] [] [CoreClause csp new-pats simplified] in
               let info = PeCloneInfo cname new-ty in
               let next-st = PeSpecState
@@ -962,6 +976,23 @@ pe-spec-term tables eligible caller env st term = case term of
 pe-spec-app: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
 pe-spec-app tables eligible caller env st term =
   case pe-spine term [] of
+    (CQualifiedUse sp ty name "value" actuals evidence, args)
+      | pe-types-closed actuals && any (\arg -> case arg of CUse _ _ _ "value" [] -> True; _ -> False) args ->
+      let target = name <> "$pe" <> nat-to-string st.made
+          count = case hash-map-lookup name st.per-callee of Some n -> n; None -> 0
+      in if st.made >= pe-max-total-clones || count >= pe-max-per-callee then pe-spec-children tables eligible caller env st term
+      else case hash-map-lookup ("#loop:" <> name) eligible of
+        None -> pe-spec-children tables eligible caller env st term
+        Some d -> case close-loop d target ty actuals evidence (list-length args) of
+          Some closed | pe-spec-eligible closed ->
+            (case pe-rebuild-spine sp (CUse sp ty target "value" []) args of
+              Some call ->
+                let next = PeSpecState st.memo (hash-map-insert name (count + 1) st.per-callee)
+                      (st.made + 1) (closed : st.clones) st.next-id
+                      (source-emission-transform "close-loop" d closed [] [] st.source-request)
+                in pe-spec-app tables (hash-map-insert target closed eligible) caller env next call
+              None -> (st, term))
+          _ -> pe-spec-children tables eligible caller env st term
     (CUse usp uty gname "value" [], args) ->
       case pe-spec-list tables eligible caller env st args of
         (st1, args1) ->
@@ -972,7 +1003,7 @@ pe-spec-app tables eligible caller env st term =
                   let base-id = pe-max-nat (pe-pats-max-id pats) (pe-term-max-id body) in
                   (case pe-find-best-arg tables env caller def args1 0 base-id None st1 of
                     Some (pos, shape) ->
-                      (case pe-get-or-make-clone tables def pos shape st1 of
+                      (case pe-get-or-make-clone tables eligible def pos shape st1 of
                         (st2, Some (PeCloneInfo cname cty)) ->
                           let needs-hoist = not (pe-all-capture-vals (shape.free))
                                 && not (pe-all-capture-vals (pe-drop-terms (pos + 1) args1)) in
@@ -1013,7 +1044,11 @@ pe-spec-app tables eligible caller env st term =
                           (case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))))
                 other -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
             None -> case pe-rebuild-spine usp (CUse usp uty gname "value" []) args1 of Some r -> (st1, r); None -> (st1, term))
-    other -> case term of
+    other -> pe-spec-children tables eligible caller env st term
+
+#[diverges]
+pe-spec-children: PeTables -> HashMap String CoreDefinition -> String -> HashMap Nat CoreTerm -> PeSpecState -> CoreTerm -> (PeSpecState, CoreTerm)
+pe-spec-children tables eligible caller env st term = case term of
       CApply sp ty f x ->
         case pe-spec-term tables eligible caller env st f of
           (st1, f1) -> case pe-spec-term tables eligible caller env st1 x of

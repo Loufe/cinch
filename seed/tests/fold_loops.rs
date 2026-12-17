@@ -1,0 +1,178 @@
+//! An effect-row-polymorphic fold called with both a pure and an IO step.
+//! Use the selected frontend for execution and for code quality checks.
+mod common;
+
+use cinch::core::TargetProfile;
+use common::source_frontend::{emit_project_source_ir_profile, run_project_source_io};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn source() -> &'static str {
+    common::cinch_corpus::source("fold_loops", "row_polymorphic")
+}
+
+#[test]
+fn callbacks_stop_and_preserve_order() {
+    let (exit, output) = run_project_source_io(source(), b"", &[]).unwrap();
+    assert_eq!(exit, 0);
+    assert_eq!(output, "xyxxxyxx");
+}
+
+// Look only at workers reached by actual calls from main. The ABI may
+// retain a generic definition and closure entry points for other callers.
+fn symbol(line: &str) -> Option<&str> {
+    Some(line.split_once('@')?.1.split_once('(')?.0.trim_matches('"'))
+}
+
+fn calls(body: &str) -> impl Iterator<Item = &str> {
+    body.lines()
+        .filter(|l| l.contains("call "))
+        .filter_map(symbol)
+}
+
+// Compare calls, branches and comparisons on paths that can return to the loop header. On Halt
+// the producer has already evaluated its strict next state and must drop
+// it. Neither this exit nor unreachable cleanup blocks are loop costs.
+fn loop_work(body: &str) -> Option<Vec<&str>> {
+    let mut blocks = BTreeMap::<_, Vec<_>>::new();
+    let mut block = "";
+    for line in body.lines().map(str::trim) {
+        if let Some(label) = line.strip_suffix(':') {
+            block = label;
+        } else {
+            blocks.entry(block).or_default().push(line);
+        }
+    }
+    let header = blocks
+        .get("entry")?
+        .iter()
+        .find_map(|line| line.strip_prefix("br label %"))?;
+    let mut live = BTreeSet::from([header]);
+    loop {
+        let before = live.len();
+        for (&label, lines) in &blocks {
+            if label != "entry"
+                && lines
+                    .iter()
+                    .any(|line| targets(line).any(|t| live.contains(t)))
+            {
+                live.insert(label);
+            }
+        }
+        if before == live.len() {
+            break;
+        }
+    }
+    if !blocks
+        .get(header)?
+        .iter()
+        .any(|line| targets(line).any(|t| live.contains(t)))
+    {
+        return None;
+    }
+    let mut work = Vec::new();
+    for label in live {
+        for line in &blocks[label] {
+            if line.starts_with("br ") {
+                work.push("br");
+            } else if line.contains(" = icmp ") {
+                work.push("icmp");
+            } else if line.contains("call ") {
+                work.push(symbol(line).unwrap_or_else(|| panic!("indirect call in loop: {line}")));
+            }
+        }
+    }
+    work.sort_unstable();
+    Some(work)
+}
+
+fn targets(line: &str) -> impl Iterator<Item = &str> {
+    line.split("label %")
+        .skip(1)
+        .map(|s| s.split(',').next().unwrap())
+}
+
+#[test]
+fn closed_callbacks_lower_to_direct_loops() {
+    let ir = emit_project_source_ir_profile(source(), &TargetProfile::native()).unwrap();
+    let definitions: BTreeMap<_, _> = ir
+        .split("\ndefine ")
+        .skip(1)
+        .filter_map(|part| {
+            let body = part.split_once("\n}")?.0;
+            Some((symbol(body.lines().next()?)?, body))
+        })
+        .collect();
+    let roots: BTreeSet<_> = definitions
+        .iter()
+        .filter(|(name, _)| name.contains(".main"))
+        .flat_map(|(_, body)| calls(body))
+        .filter(|name| name.contains(".drive"))
+        .collect();
+    assert_eq!(
+        roots.len(),
+        2,
+        "expected separate pure and IO loops: {roots:?}"
+    );
+    let mut manual: Vec<_> = definitions
+        .iter()
+        .filter(|(name, _)| name.contains(".manual"))
+        .filter_map(|(_, body)| loop_work(body))
+        .collect();
+    assert_eq!(manual.len(), 2, "expected two hand-written reference loops");
+    let mut folded = Vec::new();
+    let mut effects = Vec::new();
+    for root in roots {
+        let mut seen = BTreeSet::new();
+        let mut work = vec![root];
+        let mut writes = 0;
+        while let Some(name) = work.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            let body = definitions[name];
+            if let Some(work) = loop_work(body) {
+                folded.push(work);
+            }
+            for callee in calls(body) {
+                if callee.contains(".drive") {
+                    work.push(callee);
+                }
+                if callee.contains("ioWrite") || callee.contains("cinch_io_write") {
+                    writes += 1;
+                }
+                for forbidden in [
+                    "__apply",
+                    "cinch.apply",
+                    "evIsYielding",
+                    "cinch_ev_",
+                    "cinch_alloc",
+                    ".next-item",
+                    ".next$2ditem",
+                    ".visit",
+                    ".pure-step",
+                    ".pure$2dstep",
+                    ".Yield",
+                    ".More",
+                    ".Halt",
+                    ".evk",
+                    "$evk",
+                ] {
+                    assert!(!callee.contains(forbidden), "residual {callee} in {name}");
+                }
+            }
+        }
+        effects.push(writes);
+    }
+    manual.sort();
+    folded.sort();
+    assert_eq!(folded, manual, "different work inside the loop");
+    effects.sort();
+    assert_eq!(effects, [0, 1], "only the IO loop should write");
+}
+
+#[test]
+fn yielding_callback_keeps_its_handler_and_skips() {
+    let source = common::cinch_corpus::source("fold_loops", "yielding");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+}

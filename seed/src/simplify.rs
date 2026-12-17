@@ -4798,6 +4798,8 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
     }
 }
 
+mod closed_loop;
+
 fn case_of_case(
     e: &mut Core,
     classes: &HashMap<LocalId, Class>,
@@ -5610,6 +5612,8 @@ fn static_field(e: &Core) -> bool {
 /// and its budget.
 #[derive(Default)]
 struct SpecState {
+    workers: HashSet<crate::core::InternedStr>,
+    callbacks: HashSet<crate::core::InternedStr>,
     copies: HashMap<(String, usize, String), String>,
     per_callee: HashMap<String, usize>,
     made: usize,
@@ -6205,12 +6209,12 @@ fn split_func_branches_in(
 /// that passes a known static shape (function, closure, constructor/record,
 /// boolean, or integer) where the unit inspects/calls/branches on that
 /// parameter calls a memoized specialized copy of the callee.
-fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, specs: &mut SpecState, t: &mut Ticks) {
+fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, specs: &mut SpecState, t: &mut Ticks, callbacks_only: bool) {
     let shapes: HashMap<String, (Vec<Class>, Vec<Class>)> =
         program.fns.iter().map(|f| (f.id.0.to_string(), (f.repr.params.clone(), f.repr.fields.clone()))).collect();
     // First split bounded `if` expressions carrying `ShapeKind::Func` shapes so
     // each branch exposes its static closure/record shape to specialization.
-    {
+    if !callbacks_only {
         let mut split_budget: usize = 16;
         let make_split_cand = |f: &FnDef| -> Option<(String, SplitCand)> {
             if !(f.prim.is_none()
@@ -6306,6 +6310,9 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
     let mut new_fns: Vec<FnDef> = Vec::new();
     let mut redirects: Vec<(usize, String, usize, String, String)> = Vec::new();
     for (ui, callee, i, shape) in sites {
+        if callbacks_only && (shape.kind != ShapeKind::Func || !specs.workers.contains(callee.as_str())) {
+            continue;
+        }
         let key = (callee.clone(), i, shape.key.clone());
         let caller_base = spec_base(&program.fns[ui].id.0).to_string();
         let callee_base = spec_base(&callee).to_string();
@@ -6338,6 +6345,17 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 CURRENT.with(|c| c.borrow_mut().clone_from(&callee));
                 rename_binders(&mut body, &mut renames, fresh);
                 let frees: Vec<Core> = (0..shape.free.len()).map(|j| Core::Var(LocalId(n + j))).collect();
+                if def.meta.ev_noinline && shape.kind == ShapeKind::Func {
+                    specs.workers.insert(copy_id.0);
+                    if let Core::Global(id, _) = &shape.template {
+                        specs.callbacks.insert(id.0);
+                    }
+                }
+                let mut continuations = Vec::new();
+                if def.meta.ev_noinline && shape.kind == ShapeKind::Func && callee == callee_base {
+                    let mut budget = 128;
+                    closed_loop::rejoin_continuations(&mut body, &candidates, fresh, &mut continuations, &mut budget);
+                }
                 redirect_self_calls(&mut body, &callee, n, i, LocalId(i), &copy_id, &frees);
                 let bound = fresh.local();
                 subst(&mut body, LocalId(i), &Core::Var(bound));
@@ -6364,6 +6382,9 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     for j in 0..n { if j != i { renames.insert(LocalId(j), LocalId(j)); } }
                     renames.insert(LocalId(i), bound);
                     projection.project_unit(&def.id, &copy.id, copy.params.len(), &renames);
+                    for (id, locals) in continuations {
+                        projection.copy_locals(&id, &copy.id, &locals);
+                    }
                     if matches!(shape.kind, ShapeKind::Int | ShapeKind::Bool) {
                         projection.mark_dead_scalar_parameter(&copy, i, bound);
                     }
@@ -7531,7 +7552,13 @@ pub(crate) fn simplify_with_foreign_and_projection(
         }
         log_simp(iter, "spec_static", program.fns.len());
         if opts.specialise_arguments {
-            specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks);
+            specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks, false);
+            // Each round fixes one argument. Close a second known callback
+            // before lambda-set lowering merges distinct consumers of a
+            // shared producer into a dispatcher. Keep the same clone budget.
+            if iter == 0 && !specs.workers.is_empty() {
+                specialise_arguments(program, &mut tables, &mut fresh, &mut specs, &mut ticks, true);
+            }
         }
         log_simp(iter, "specialise_args", program.fns.len());
         if opts.inline {
@@ -7604,6 +7631,15 @@ pub(crate) fn simplify_with_foreign_and_projection(
         log_simp(iter, "devirt", program.fns.len());
         if strip_dead_ev_checks(program, foreign) {
             ticks.changed = true;
+            // Removing a capture arm also removes YieldExtend. Recompute
+            // the recursive component before fusing the callback, while
+            // its checked effect row still describes the whole call.
+            if !specs.workers.is_empty() {
+                strip_dead_ev_checks(program, foreign);
+            }
+        }
+        if opts.inline && opts.specialise_arguments {
+            closed_loop::consume_callbacks(program, &specs, &tables, &mut fresh, &mut ticks);
         }
         log_simp(iter, "strip_ev", program.fns.len());
         report.iterations += 1;
@@ -9874,6 +9910,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             pure: f.meta.pure,
             prim_body: false,
             ev_noinline: f.meta.ev_noinline,
+            no_evidence_yield: f.meta.no_evidence_yield,
             contract: crate::core::FnContract {
                 params: {
                     let mut ps = Vec::with_capacity(arity - 1 + k);
@@ -10297,6 +10334,13 @@ fn strip_dead_ev_checks(program: &mut Program, foreign: &[FnDef]) -> bool {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
             continue;
         }
+        // A checked non-yielding callback may call opaque library
+        // functions. Their bodies are unavailable with a prebuilt base,
+        // but the checked effect row still bounds this call. Retain the
+        // conservative graph walk for handlers and open rows.
+        if f.meta.no_evidence_yield && !core_has_ev_or_bubble(&f.body) {
+            continue;
+        }
         let mut direct = false;
         let mut callees = Vec::new();
         collect_yield_info(&f.body, &defined, &mut direct, &mut callees);
@@ -10475,6 +10519,16 @@ fn strip_yield_guards_in(
     }
 
     if let Core::Let(r, _, rhs, body) = e {
+        if let Some(success) = closed_loop::fallthrough(*r, body) {
+            if !expr_may_yield(rhs, may_yield, defined) {
+                if matches!(success, Core::Var(v) if v == r) {
+                    *e = std::mem::replace(rhs.as_mut(), Core::Unit);
+                } else {
+                    *body = Box::new(success.clone());
+                }
+                return true;
+            }
+        }
         let can_strip = matches!(
             body.as_ref(),
             Core::If(cond, then_b, _)
