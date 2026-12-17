@@ -25,7 +25,7 @@ import algebra/semigroup
 
 export resolve-dictionary-definition, resolve-dictionary-term
 export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term, check-instance-coherence
-export DictTable, module-dict-table, resolve-tabled-definition
+export DictTable, module-dict-table, resolve-tabled-definition, defer-method-search
 export InstanceInventory (..), resolve-inventory-term, resolve-inventory-definition
 export law-context-resolves
 export check-law-term-evidence
@@ -294,6 +294,27 @@ nominal-request ty = case ty of
   UMeta id KType -> True
   UApp f x -> nominal-request f && nominal-request x
   other -> False
+
+-- Ordinary applications do not need a concrete implementation to infer
+-- their result. Leave the request for the shared definition pass. A guarded
+-- implementation must still be selected here, before the arguments escape.
+defer-method-search: InstanceInventory -> List CoreGiven -> CoreTerm -> Store -> Bool
+defer-method-search inventory scope term st = case term of
+  CMethod _ _ _ owner _ _ [CENeeded _ wanted []] -> case (scope, store-active-reprs st) of
+    ([], []) ->
+      let goal = normalize st wanted in
+      not (st.law-scope) && nominal-request goal && list-length (normalized-free-metas st goal) == 0 &&
+        not (capability-type (inventory.capabilities) goal) &&
+        not (conditional-owner owner (inventory.conditional))
+    other -> False
+  other -> False
+
+conditional-owner: String -> List (String, UType) -> Bool
+conditional-owner owner guarded = case guarded of
+  [] -> False
+  (_, head) : rest -> case class-root head of
+    Some (name, _) -> name == owner || conditional-owner owner rest
+    None -> True
 
 -- Pair unbound slots structurally, before consulting the new store. An old
 -- slot number can denote an unrelated solved variable in this definition.
