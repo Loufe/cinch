@@ -2210,6 +2210,8 @@ fn index_module(file: &str, base: u64, modu: &ast::Module) -> ModuleState {
     }
     for d in &modu.decls {
         match d {
+            // index_surface adds the alias under its written name.
+            _ if crate::parser::shapes::alias(d).is_some() => continue,
             Decl::Data(t) if crate::surface::generated(&t.name.text) => continue,
             Decl::Signature(t) if crate::surface::generated(&t.name.text) => continue,
             Decl::Instance(t) if t.name.as_ref().is_some_and(|n| crate::surface::generated(&n.text)) => continue,
