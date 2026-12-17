@@ -1749,14 +1749,8 @@ impl Checker {
             }
             let (op_ty, ctx, _, _) = self.instantiate_at_with(&v.scheme, &explicit_slots);
             if matches!(self.uni.zonk(&op_ty), Ty::Thunk { .. }) && call_arity == 0 {
-                if !ctx.is_empty() {
-                    return Err(Error::at(
-                        full_span,
-                        format!(
-                            "effect operation {} takes no class constraints in the bootstrap slice",
-                            v.name
-                        ),
-                    ));
+                for constraint in &ctx {
+                    self.new_context_want(constraint, full_span, env);
                 }
                 return self
                     .infer_operation_args(env, &v, op_ty, &[], full_span)
@@ -2413,14 +2407,8 @@ impl Checker {
                                     ));
                                 }
                                 let (op_ty, ctx, _, _) = self.instantiate_at_with(&v.scheme, &explicit_slots);
-                                if !ctx.is_empty() {
-                                    return Err(Error::at(
-                                        *span,
-                                        format!(
-                                            "effect operation {} takes no class constraints in the bootstrap slice",
-                                            v.name
-                                        ),
-                                    ));
+                                for constraint in &ctx {
+                                    self.new_context_want(constraint, *span, env);
                                 }
                                 return self.infer_operation_args(env, &v, op_ty, args, *span);
                             }
@@ -16846,8 +16834,8 @@ impl Checker {
         &mut self, env: &mut Env, path: &ast::VarPath, value: &ValueInfo, span: ast::Span,
     ) -> Result<(ECore, Ty)> {
         let (ty, context, _, _) = self.instantiate_at(&value.scheme);
-        if !context.is_empty() {
-            return Err(Error::at(span, "effect operation values cannot carry class constraints"));
+        for constraint in &context {
+            self.new_context_want(constraint, span, env);
         }
         let mut result = &ty;
         let mut patterns = Vec::new();
@@ -23392,11 +23380,8 @@ impl Checker {
         span: ast::Span,
     ) -> Result<ECore> {
         let (op_ty, ctx, _) = self.instantiate(&v.scheme);
-        if !ctx.is_empty() {
-            return Err(Error::at(
-                span,
-                format!("effect operation {} takes no class constraints in the bootstrap slice", v.name),
-            ));
+        for constraint in &ctx {
+            self.new_context_want(constraint, span, env);
         }
         self.cps_op_args(env, v, op_ty, args, kv, span, Vec::new())
     }
@@ -23589,14 +23574,8 @@ impl Checker {
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
         let (op_ty, ctx, _) = self.instantiate(&v.scheme);
-        if !ctx.is_empty() {
-            return Err(Error::at(
-                span,
-                format!(
-                    "effect operation {} takes no class constraints in the bootstrap slice",
-                    v.name
-                ),
-            ));
+        for constraint in &ctx {
+            self.new_context_want(constraint, span, env);
         }
         self.infer_operation_args(env, v, op_ty, args, span)
     }
@@ -25410,12 +25389,7 @@ impl Checker {
                     .map_err(|message| Error::at(slot_clause.span, message))?;
                 clause_rigids.insert(rigid, Ty::Unit);
             }
-            if !op_ctx.is_empty() {
-                return Err(Error::at(
-                    slot_clause.span,
-                    format!("effect operation {op_name} takes no class constraints"),
-                ));
-            }
+            let _ = &op_ctx;
             let mut ty = op_ty;
             let mut params: Vec<LocalId> = Vec::new();
             let mut param_tys: Vec<Ty> = Vec::new();

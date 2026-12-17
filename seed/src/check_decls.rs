@@ -10378,7 +10378,12 @@ impl Checker {
                         }
                         let mut all = base_vars.clone();
                         all.extend(extra.iter().cloned());
-                        let ty = self.conv_type(rest, &all)?;
+                        let mut ty = self.conv_type(rest, &all)?;
+                        let mut op_ctx = Vec::new();
+                        while let Ty::Qual(constraints, inner) = ty {
+                            op_ctx.extend(constraints);
+                            ty = *inner;
+                        }
                         let mut row_params: Vec<String> = Vec::new();
                         let mut region_params: Vec<String> = Vec::new();
                         collect_row_names(&ty, &mut row_params, &mut region_params);
@@ -10463,7 +10468,7 @@ impl Checker {
                             prop_params: Vec::new(),
                             row_params,
                             region_params,
-                            ctx: Vec::new(),
+                            ctx: op_ctx,
                             ty,
                         }.sync_legacy_quantifiers();
                         let slot = ops.len() + 1;
