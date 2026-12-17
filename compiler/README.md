@@ -21,12 +21,21 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
 | `repros/` | Investigations and minimized reproducers |
-| `seed/` | Stage 0 seed patch (`seed/stage0.patch`) |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
 
 ### Stage 0 calling convention
 
-The [Darwin investigation](CHECKPOINT.md) traced a Stage 1 crash during IR emission to the introduction of LLVM `tailcc`. The locked seed patch disables that convention when building Stage 1 on all targets. Ordinary seed builds still select it by target. Changing the live Rust source alone cannot affect the archived revision in the lock. At the next seed update, test IR emission and the cold bootstrap on Darwin before retiring the workaround. The bootstrap currently requires a patch path and digest even if the source needs no changes.
+Stage 0 builds the unmodified revision in [the seed lock](pins/stage0.lock.json).
+The bootstrap checks the source hash before using the compiler. If the seed
+and library provider pin identical sources, they can use the same executable.
+
+The [Darwin investigation](CHECKPOINT.md) records a Stage 1 crash after LLVM
+`tailcc` was introduced. Revision `22825184d` added a targeted AArch64 guard
+in [the Rust emitter](../seed/src/codegen.rs). Functions whose arguments spill
+past the eight integer registers use the C convention with widened tail workers.
+An `i128` counts as a pair of aligned registers. Register-only functions remain
+eligible for `tailcc`. Test both paths when updating the seed, including Stage 1
+compiling Stage 2, since checking alone missed the original crash.
 
 Historical compiler patches are available in the [proposal archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/proposals) and [reproducer archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/repros). Use the same relative paths at revision `3d3196068` to recover patches named in old receipts.
 

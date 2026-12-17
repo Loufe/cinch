@@ -81,7 +81,7 @@ fn shared_cache_publishes_and_hydrates_stage0_and_stage3_seed_across_lanes() {
     ctx_a.shared_cache = Some(shared.clone());
 
     // Populate a verified stage0 + seed-sources in lane A and publish.
-    let (lock, _) = ctx_a.seed_inputs().unwrap();
+    let lock = ctx_a.seed_inputs().unwrap();
     let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
     fs::create_dir_all(lane_a_build.join("seed-sources").join(&snapshot_id)).unwrap();
     fs::write(

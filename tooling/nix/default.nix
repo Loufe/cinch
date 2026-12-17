@@ -231,12 +231,9 @@ let
       src = tree;
       sourceRoot = "source/${seedDir}";
       cargoLock.lockFile = tree + "/${seedDir}/Cargo.lock";
-      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs pkgs.patch ];
+      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs ];
       postUnpack = ''
         chmod -R u+w source
-        ${lib.optionalString (lock ? patch) ''
-          patch --batch -p1 -d source -i ${src + "/${lock.patch}"}
-        ''}
       '';
       buildPhase = ''
         runHook preBuild
@@ -303,7 +300,7 @@ let
   );
 
   tools = [
-    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.patch pkgs.gnutar
+    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.gnutar
     llvmPackages.clang llvmPackages.llvm llvmPackages.bintools
   ];
 

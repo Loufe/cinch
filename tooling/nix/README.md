@@ -124,8 +124,8 @@ variables for that:
   pinned source hash.
 - `CINCH_PREBUILT_COMPILERS`: a directory of `<source_sha256>/cinch` (or
   legacy `<revision>/cinch`) executables, used instead of the cargo build of
-  that pin. Keying by `source_sha256` keeps a patched stage-0 seed distinct
-  from an unpatched library provider at the same commit. Whoever sets it
+  that pin. Stage 0 and the library provider can share one executable
+  when their verified source hashes agree. Whoever sets it
   vouches for the binary; unset, the driver builds from the snapshot as
   before.
 
