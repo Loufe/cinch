@@ -881,7 +881,6 @@ find-suffix-start ring-addr cap cur-op min-op used best-start =
 
 -- | Pack log entries `[cur .. end-op]` into `dst` starting at `off`.
 #[no-alloc]
-#[diverges]
 pack-suffix-entries: I64 -> U32 -> U64 -> U64 -> I64 -> U32 -> U32 -> [MVar] U32
 pack-suffix-entries ring-addr cap cur end-op dst off count =
   if gt-u64 cur end-op then do
@@ -911,7 +910,12 @@ pack-suffix-entries ring-addr cap cur end-op dst off count =
             _5 <- if gt-u32 plen 0 then vsr-copy-dma (wrapping-add-i64 out 32) (wrapping-add-i64 slot 32) plen else ()
             let pad-len = wrapping-sub-u32 (align8-u32 plen) plen
             _6 <- if gt-u32 pad-len 0 then vsr-zero-dma (wrapping-add-i64 out (u32-to-i64 (wrapping-add-u32 32 plen))) pad-len else ()
-            pack-suffix-entries ring-addr cap (wrapping-add-u64 cur 1) end-op dst (wrapping-add-u32 off step) (wrapping-add-u32 count 1)
+            let next-off = wrapping-add-u32 off step
+            let next-count = wrapping-add-u32 count 1
+            if lt-u64 cur end-op then pack-suffix-entries ring-addr cap (wrapping-add-u64 cur 1) end-op dst next-off next-count
+              else do
+                _7 <- raw-store-u32 (wrapping-add-i64 dst 8) next-count
+                next-off
 
 -- | Serialize the replica's log suffix up to `op-num` into `rep.rep-scratch-addr`.
 -- Returns serialized payload byte length (`>= 16`).
@@ -961,7 +965,6 @@ unpack-suffix-entries dst-ring cap payload-addr payload-len off rem ok-mask =
 -- | Copy active log entries `cur .. end-op` between two flat log rings,
 -- assigning `new-ok-mask` to every copied slot.
 #[no-alloc]
-#[diverges]
 copy-log-range: I64 -> I64 -> U32 -> U64 -> U64 -> U32 -> [MVar] Unit
 copy-log-range dst-ring src-ring cap cur end-op new-ok-mask =
   if gt-u64 cur end-op then ()
@@ -975,18 +978,19 @@ copy-log-range dst-ring src-ring cap cur end-op new-ok-mask =
         plen <- raw-load-u32 (wrapping-add-i64 s 24)
         write-log-slot dst-ring cap sop ev eh plen new-ok-mask (wrapping-add-i64 s 32)
       else ())
-    copy-log-range dst-ring src-ring cap (wrapping-add-u64 cur 1) end-op new-ok-mask
+    if lt-u64 cur end-op then copy-log-range dst-ring src-ring cap (wrapping-add-u64 cur 1) end-op new-ok-mask
+      else ()
 
 -- | Clear stale uncommitted log slots in `(new-op .. old-op]`.
 #[no-alloc]
-#[diverges]
 truncate-log-above: I64 -> U32 -> U64 -> U64 -> [MVar] Unit
 truncate-log-above ring-addr cap cur old-op =
   if gt-u64 cur old-op then ()
   else do
     let slot = log-slot-addr ring-addr cap cur
     _ <- raw-store-u64 slot 0
-    truncate-log-above ring-addr cap (wrapping-add-u64 cur 1) old-op
+    if lt-u64 cur old-op then truncate-log-above ring-addr cap (wrapping-add-u64 cur 1) old-op
+      else ()
 
 -- =========================================================================
 -- 5. Core VSR Protocol Transitions (`#[no-alloc]` Hot Path)
@@ -1222,7 +1226,6 @@ handle-prepare rep mh payload-addr now-tick = do
 -- | Mark `PrepareOk` from `src-bit` across `[cur .. end-op]` and return highest
 -- contiguous op reaching `quorum`.
 #[no-alloc]
-#[diverges]
 mark-prepare-ok-loop: VsrReplica -> U64 -> U64 -> U32 -> U32 -> U64 -> [MVar] U64
 mark-prepare-ok-loop rep cur end-op src-bit quorum best-commit =
   if gt-u64 cur end-op then best-commit
@@ -1235,7 +1238,8 @@ mark-prepare-ok-loop rep cur end-op src-bit quorum best-commit =
         let new-m = bit-or-u32 old-m src-bit
         _u <- raw-store-u32 (wrapping-add-i64 slot 28) new-m
         let next-best = if ge-u32 (vsr-popcount-u32 new-m) quorum then cur else best-commit
-        mark-prepare-ok-loop rep (wrapping-add-u64 cur 1) end-op src-bit quorum next-best
+        if lt-u64 cur end-op then mark-prepare-ok-loop rep (wrapping-add-u64 cur 1) end-op src-bit quorum next-best
+          else next-best
 
 -- | Handle inbound `PrepareOk` on primary, advancing `commit-num` on quorum.
 #[no-alloc]
@@ -1485,10 +1489,10 @@ vsr-replica-on-msg rep msg-addr msg-len now-tick =
 
 -- | Retransmit up to `lim` uncommitted `Prepare` entries `(cur .. end-op]` to peers.
 #[no-alloc]
-#[diverges]
 retransmit-uncommitted: VsrReplica -> U64 -> U64 -> U32 -> [MVar] Unit
 retransmit-uncommitted rep cur end-op lim =
-  if na-or (gt-u64 cur end-op) (eq-u32 lim 0) then ()
+  if eq-u32 lim 0 then ()
+  else if gt-u64 cur end-op then ()
   else do
     let slot = log-slot-addr rep.rep-log-addr rep.rep-log-cap cur
     sop <- raw-load-u64 slot

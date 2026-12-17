@@ -95,9 +95,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, rel_path) in [
-        ("Consensus.Vsr.Protocol", "Consensus/Vsr/Protocol.cinch"),
-        ("Consensus.Vsr.Replica", "Consensus/Vsr/Replica.cinch"),
-        ("Consensus.Vsr.Spec", "Consensus/Vsr/Spec.cinch"),
+        ("consensus/vsr/protocol", "consensus/vsr/protocol.cinch"),
+        ("consensus/vsr/replica", "consensus/vsr/replica.cinch"),
+        ("consensus/vsr/spec", "consensus/vsr/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -191,8 +191,8 @@ main =
         );
     };
 
-    let proto = iface_of("Consensus.Vsr.Protocol");
-    let repl = iface_of("Consensus.Vsr.Replica");
+    let proto = iface_of("consensus/vsr/protocol");
+    let repl = iface_of("consensus/vsr/replica");
     let main_i = iface_of("Main");
 
     // Exact 64-byte VsrHeader ABI layout
@@ -238,47 +238,47 @@ main =
     //    no-raw-ptr, no-macros, deny-warnings).
     let jpl_dir = fresh_dir("jpl-profile");
     let jpl_src = r#"
-#[profile("jpl")]
-  import data/machine
-  import data/nat
-  import consensus/vsr/protocol
-  import consensus/vsr/replica
+#![profile "jpl"]
+import data/machine
+import data/nat
+import consensus/vsr/protocol
+import consensus/vsr/replica
 
-  vsr-jpl-quorum-check: Nat -> U32 -> U64 -> U32
-  vsr-jpl-quorum-check n-nat mask view =
-    case decide (n-nat < 33) of
-      Yes _ -> case decide (0 < n-nat) of
-        Yes _ ->
-          let n32 = wrapping-i64-to-u32 (nat-to-i64 n-nat) in
-          let q = vsr-quorum-size n32 in
-          let p = vsr-primary-for-view view n32 in
-          let votes = vsr-popcount-u32 mask in
-          if ge-u32 votes q then p else n32
-        No _ -> 0
+vsr-jpl-quorum-check: Nat -> U32 -> U64 -> U32
+vsr-jpl-quorum-check n-nat mask view =
+  case decide (n-nat < 33) of
+    Yes _ -> case decide (0 < n-nat) of
+      Yes _ ->
+        let n32 = wrapping-i64-to-u32 (nat-to-i64 n-nat) in
+        let q = vsr-quorum-size n32 in
+        let p = vsr-primary-for-view view n32 in
+        let votes = vsr-popcount-u32 mask in
+        if ge-u32 votes q then p else n32
       No _ -> 0
+    No _ -> 0
 
-  vsr-jpl-step-replica: VsrReplica -> I64 -> U32 -> U64 -> Nat -> [MVar] U32
-  vsr-jpl-step-replica rep buf len tick guard-n =
-    case decide (guard-n < 100) of
-      Yes _ -> case decide (0 < guard-n) of
-        Yes _ -> do
-          _ <- vsr-replica-on-client-op rep buf len
-          _ <- vsr-replica-on-tick rep tick
-          out <- vsr-replica-poll-outbox rep buf 256
-          vsr-replica-on-msg rep buf out.out-len tick
-        No _ -> vsr-step-ignored
+vsr-jpl-step-replica: VsrReplica -> I64 -> U32 -> U64 -> Nat -> [MVar] U32
+vsr-jpl-step-replica rep buf len tick guard-n =
+  case decide (guard-n < 100) of
+    Yes _ -> case decide (0 < guard-n) of
+      Yes _ -> do
+        _ <- vsr-replica-on-client-op rep buf len
+        _ <- vsr-replica-on-tick rep tick
+        out <- vsr-replica-poll-outbox rep buf 256
+        vsr-replica-on-msg rep buf out.out-len tick
       No _ -> vsr-step-ignored
+    No _ -> vsr-step-ignored
 
-  main: Int
-  main =
-    let n = (3: Nat) in
-    case decide (n < 33) of
-      Yes _ -> case decide (0 < n) of
-        Yes _ ->
-          let p = vsr-jpl-quorum-check n 0x3 4 in
-          if eq-u32 p 1 then 0 else 1
-        No _ -> 2
-      No _ -> 3
+main: Int
+main =
+  let n = (3: Nat) in
+  case decide (n < 33) of
+    Yes _ -> case decide (0 < n) of
+      Yes _ ->
+        let p = vsr-jpl-quorum-check n 0x3 4 in
+        if eq-u32 p 1 then 0 else 1
+      No _ -> 2
+    No _ -> 3
 "#;
     std::fs::write(jpl_dir.join("Main.cinch"), jpl_src).expect("write JPL Main.cinch");
     common::drive_with_profile(
@@ -420,11 +420,29 @@ main =
         "M12 VsrMachine verified in {:.3}s: state_count={state_count}, edge_count={edge_count}, diameter={diameter}, capped=false",
         elapsed.as_secs_f64()
     );
+    // The budget is for the model. Every invocation also checks the base
+    // library from source, which alone outruns the budget on a debug seed, so
+    // that cost is measured on an empty program and taken off.
+    let baseline_path = dir.join("Baseline.cinch");
+    std::fs::write(&baseline_path, "main: Int\nmain = 0\n").expect("write Baseline.cinch");
+    let t1 = Instant::now();
+    let baseline_out = Command::new(bin)
+        .args(["check", &baseline_path.to_string_lossy()])
+        .output()
+        .expect("run cinch check Baseline.cinch");
+    let baseline = t1.elapsed();
+    assert!(
+        baseline_out.status.success(),
+        "cinch check Baseline.cinch failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&baseline_out.stderr)
+    );
+    let model_secs = elapsed.saturating_sub(baseline).as_secs_f64();
     let budget_secs = if cfg!(debug_assertions) { 10.0 } else { 5.0 };
     assert!(
-        elapsed.as_secs_f64() < budget_secs,
-        "M12 VsrMachine verification exceeded {budget_secs}s budget: {:.3}s",
-        elapsed.as_secs_f64()
+        model_secs < budget_secs,
+        "M12 VsrMachine verification exceeded {budget_secs}s budget: {model_secs:.3}s (total {:.3}s, base library {:.3}s)",
+        elapsed.as_secs_f64(),
+        baseline.as_secs_f64()
     );
     assert!(
         state_count >= 50 && state_count < 65536,
@@ -1231,10 +1249,10 @@ main = do
       r2 <- vsr-replica-new 2 3 7 64
       -- Warm up 1 cycle, then reset per-thread alloc & atomic RC telemetry counters!
       _ <- hot-cycle-loop r0 r1 r2 wire cmd 0 1
-      _ <- engine-thread-counters-reset ()
+      _ <- engine-thread-counters-reset
       done <- hot-cycle-loop r0 r1 r2 wire cmd 0 50000
-      allocs <- engine-thread-alloc-count ()
-      atomic-rc <- engine-thread-atomic-rc-count ()
+      allocs <- engine-thread-alloc-count
+      atomic-rc <- engine-thread-atomic-rc-count
       c0 <- vsr-replica-commit-num r0
       c1 <- vsr-replica-commit-num r1
       c2 <- vsr-replica-commit-num r2

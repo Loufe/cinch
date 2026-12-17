@@ -115,9 +115,9 @@ fn formal_model_m16_http_client_machine_verifies_uncapped_zero_violations() {
     let entry = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Net.Http.Client.Spec")
+        .find(|m| m.name == "net/http/client/spec")
         .expect("Net.Http.Client.Spec missing from seed/prelude/package.toml modules");
-    assert_eq!(entry.path, "Net/Http/Client/Spec.cinch");
+    assert_eq!(entry.path, "net/http/client/spec.cinch");
 
     // 1. Check via `common::drive_with_profile_opts` with `model_fail_on_capped = true`
     let check_src = r#"
@@ -500,8 +500,9 @@ machine BuggyClientMachine
   actions = [hc-step-start, hc-step-send, hc-step-finish-send, buggy-recv-head, hc-step-read-body, hc-step-reacquire]
   max_states = 8192
 
-contract safety noAuthLeak for BuggyClientMachine where
-  always = (\s -> not s.auth-leaked)
+#[invariant(BuggyClientMachine)]
+noAuthLeak: ClientModelState -> Bool
+noAuthLeak = (\s -> not s.auth-leaked)
 
 main: Int
 main = 0

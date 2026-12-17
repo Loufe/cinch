@@ -1383,6 +1383,14 @@ pub fn parse_source(
     let (mut nodes, by_line) = scan_declarations(&lines, &comments, &module_name, top, &interface);
     let mut diagnostics = Vec::new();
     let mut module_doc: Option<Doc> = None;
+    // A file with no `module` line is named by its path. Its module
+    // documentation is the block that leads the file, ahead of the imports.
+    let module_line = module_line.or_else(|| {
+        next_significant(&lines, &comments, 0).filter(|&line| {
+            let stripped = lines[line].trim_start();
+            stripped.starts_with("import ") || stripped.starts_with("export ")
+        })
+    });
 
     for block in scan_blocks(&lines, legacy) {
         let doc = match parse_doc(&block.text, block.start + 1, block.kind == "legacy")? {
@@ -2420,6 +2428,20 @@ add: Int -> Int -> Int
 -- | A nested binder.
 nested: forall a b c. (g: a -> (b -> c)) -> a -> b -> c
 "#;
+
+    #[test]
+    fn a_file_without_a_module_line_takes_its_leading_block_as_module_documentation() {
+        let source = "-- | The headless module.\n--\n-- More about it.\nimport data/core\n\n-- | One.\none: Int\none = 1\n";
+        let module = parse_source(source, Some("demo/headless"), "demo/headless.cinch", None, false).unwrap();
+        assert_eq!(module.doc.as_ref().unwrap().summary, "The headless module.");
+        assert_eq!(module.diagnostics.len(), 0);
+        assert_eq!(module.orphans.len(), 0);
+        // With no imports the leading block belongs to the first declaration.
+        let bare = "-- | One.\none: Int\none = 1\n";
+        let module = parse_source(bare, Some("demo/bare"), "demo/bare.cinch", None, false).unwrap();
+        assert!(module.doc.is_none());
+        assert_eq!(module.declarations[0].doc.as_ref().unwrap().summary, "One.");
+    }
 
     #[test]
     fn parses_canonical_docs() {

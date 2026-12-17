@@ -130,8 +130,8 @@ fn build_and_run_leak_checked(
 fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse seed/prelude/package.toml");
     for (name, rel_path) in [
-        ("Stream.Log.Partition", "Stream/Log/Partition.cinch"),
-        ("Stream.Log.Broker", "Stream/Log/Broker.cinch"),
+        ("stream/log/partition", "stream/log/partition.cinch"),
+        ("stream/log/broker", "stream/log/broker.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -230,8 +230,8 @@ main =
         );
     };
 
-    let part_i = iface_of("Stream.Log.Partition");
-    let broker_i = iface_of("Stream.Log.Broker");
+    let part_i = iface_of("stream/log/partition");
+    let broker_i = iface_of("stream/log/broker");
     let main_i = iface_of("Main");
 
     // Exact POD ABI sizes:
@@ -666,7 +666,7 @@ run-core0-workload b kbuf vbuf rx-buf tx-buf lat-arr i total =
     let pid = bit-and-u32 i 3
     let seq = u32-to-u64 i
     _f <- fill-rec kbuf vbuf pid seq
-    t0 <- darwin-clock-monotonic-ns ()
+    t0 <- darwin-clock-monotonic-ns
     -- 1. Encode & dispatch PRODUCE wire frame (auto-commit = durable + visible immediately)
     p-len <- broker-wire-encode-produce rx-buf 4096 (wrapping-add-u32 i 1) pid broker-flag-auto-commit (time-ns-of t0) kbuf 12 vbuf 32
     p-rep-len <- broker-handle-wire-frame-darwin b rx-buf p-len tx-buf 4096
@@ -679,7 +679,7 @@ run-core0-workload b kbuf vbuf rx-buf tx-buf lat-arr i total =
     rec-cnt <- raw-load-u32 (wrapping-add-i64 tx-buf 40)
     batch-bytes <- raw-load-u32 (wrapping-add-i64 tx-buf 44)
     view <- log-record-decode-dma (wrapping-add-i64 tx-buf 48) batch-bytes
-    t1 <- darwin-clock-monotonic-ns ()
+    t1 <- darwin-clock-monotonic-ns
     let lat = saturating-sub-u64 t1 t0
     _sl <- raw-store-u64 (wrapping-add-i64 lat-arr (wrapping-shl-i64 (u32-to-i64 i) 3)) lat
     -- 3. Encode & dispatch COMMIT_OFFSET wire frame for consumer group 0
@@ -711,7 +711,7 @@ run-core1-workload b kbuf vbuf dst i total =
     let pid = bit-and-u32 i 3
     let seq = wrapping-add-u64 10000 (u32-to-u64 i)
     _f <- fill-rec kbuf vbuf pid seq
-    ns <- darwin-clock-monotonic-ns ()
+    ns <- darwin-clock-monotonic-ns
     let ts = time-ns-of ns
     pr <- broker-produce-sync-darwin b pid ts kbuf 12 vbuf 32 True
     _in2 <- broker-mesh-poll-inbox-darwin b 16
@@ -744,10 +744,10 @@ accept-and-sendfile-loop ws b part0 lfd peer-raw sent-so-far total-want coord =
         let next-sent = if eq-u32 sf.sfr-status part-status-ok && gt-i64 sf.sfr-sent-bytes 0 then wrapping-add-u64 sent-so-far (wrapping-i64-to-u64 sf.sfr-sent-bytes) else sent-so-far
         _mark <- if ge-u64 next-sent total-want then atomic-store-release-i64 (wrapping-add-i64 coord 104) 1
           else ()
-        _p <- cpu-pause ()
+        _p <- cpu-pause
         accept-and-sendfile-loop ws b part0 lfd cur-peer next-sent total-want coord
       else do
-        _p <- cpu-pause ()
+        _p <- cpu-pause
         accept-and-sendfile-loop ws b part0 lfd cur-peer sent-so-far total-want coord
 
 -- Core 1 steady-state inbox pump until shutdown.
@@ -756,7 +756,7 @@ peer-pump-loop ws b =
   if worker-is-shutdown-requested ws then ()
   else do
     n <- broker-mesh-poll-inbox-darwin b 32
-    _p <- if eq-u32 n 0 then cpu-pause ()
+    _p <- if eq-u32 n 0 then cpu-pause
       else ()
     peer-pump-loop ws b
 
@@ -784,7 +784,7 @@ open-part pid path-str =
 
 worker-entry: I64 -> [IO, MVar] I64
 worker-entry slot-addr = do
-  ns <- darwin-clock-monotonic-ns ()
+  ns <- darwin-clock-monotonic-ns
   let now-ms = div-u64 ns 1000000
   case runtime-boot-init slot-addr now-ms of
     None -> -1
@@ -954,7 +954,7 @@ wait-peer-phase1 b addr budget =
   if ge-i64 (atomic-load-acquire-i64 addr) 2 || eq-u64 budget 0 then ()
   else do
     _in <- broker-mesh-poll-inbox-darwin b 16
-    _p <- cpu-pause ()
+    _p <- cpu-pause
     wait-peer-phase1 b addr (wrapping-sub-u64 budget 1)
 
 foreign export ccall "stream_broker_worker_entry" worker-entry: I64 -> [IO, MVar] I64
@@ -964,7 +964,7 @@ wait-atomic-gt addr thresh rem =
   if gt-i64 (atomic-load-acquire-i64 addr) thresh then True
   else if eq-u64 rem 0 then False
   else do
-    _p <- cpu-pause ()
+    _p <- cpu-pause
     wait-atomic-gt addr thresh (wrapping-sub-u64 rem 1)
 
 recv-exact: Fd -> I64 -> U64 -> U64 -> U64 -> [IO, MVar] Bool
@@ -977,7 +977,7 @@ recv-exact fd buf got want budget =
     nr <- darwin-recv-dma fd (wrapping-add-i64 buf (wrapping-u64-to-i64 got)) chunk
     if gt-i32 nr 0 then recv-exact fd buf (wrapping-add-u64 got (u32-to-u64 (wrapping-i32-to-u32 nr))) want budget
       else if eq-i32 nr (-35) || eq-i32 nr (-4) || eq-i32 nr (-57) then do
-        _p <- cpu-pause ()
+        _p <- cpu-pause
         recv-exact fd buf got want (wrapping-sub-u64 budget 1)
       else False
 
@@ -1054,9 +1054,9 @@ main = do
           _3 <- raw-store-u64 (wrapping-add-i64 coord 24) bxpool.bxp-slots-off
           _4 <- raw-store-u32 (wrapping-add-i64 coord 32) bxpool.bxp-cores
           _5 <- raw-store-u32 (wrapping-add-i64 coord 36) bxpool.bxp-slots-per-core
-          _fn <- atomic-fence-release ()
+          _fn <- atomic-fence-release
           let cfg = WorkerConfig 2 4096 8 32 32 32 256 2 16384 128 500000 coord
-          clo-raw <- getStreamWorkerClo ()
+          clo-raw <- getStreamWorkerClo
           let clo = wrapping-i64-to-u64 clo-raw
           case runtime-spawn-workers cfg clo of
             None -> do
@@ -1229,10 +1229,10 @@ main = do
                       4
                     Some broker -> do
                       -- Reset counters immediately before 50,000-cycle hot loop!
-                      _rst <- engine-thread-counters-reset ()
+                      _rst <- engine-thread-counters-reset
                       done <- hot-loop50k part broker kbuf vbuf wire-buf 50000 0
-                      allocs <- engine-thread-alloc-count ()
-                      atomic-rcs <- engine-thread-atomic-rc-count ()
+                      allocs <- engine-thread-alloc-count
+                      atomic-rcs <- engine-thread-atomic-rc-count
                       _db <- broker-destroy broker
                       _dx <- broker-xcore-pool-destroy bxpool
                       _dm <- core-mesh-destroy mesh
