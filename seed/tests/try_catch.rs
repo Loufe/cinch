@@ -174,6 +174,26 @@ main = run
 }
 
 #[test]
+fn trace_and_redact_attributes_are_accepted() {
+    let source = r#"
+data HiddenSecret
+  | MkHiddenSecret
+
+#[trace]
+checked: Int -> Int
+checked x = x
+
+#[redact]
+hidden: HiddenSecret -> Int
+hidden _ = 0
+
+main: Int
+main = checked 0
+"#;
+    assert_eq!(run_program("try-catch-trace-redact-attrs", source), 0);
+}
+
+#[test]
 fn throw_rejects_linear_error_values() {
     let source = r#"
 data %1 LinearError

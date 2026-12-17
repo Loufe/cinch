@@ -11261,6 +11261,18 @@ impl Checker {
                         "`#[profile \"jpl\"]` annotates a module header (attribute annotations specification section 10)",
                     ));
                 }
+                "trace" => {
+                    if site != AttrSite::FnDecl {
+                        return Err(Error::at(a.span, site.placement_error(&name)));
+                    }
+                    no_arg(a)?;
+                }
+                "redact" => {
+                    if !matches!(site, AttrSite::FnDecl | AttrSite::TypeDecl | AttrSite::Field) {
+                        return Err(Error::at(a.span, site.placement_error(&name)));
+                    }
+                    no_arg(a)?;
+                }
                 "diverges" => {
                     if site != AttrSite::FnDecl {
                         return Err(Error::at(a.span, site.placement_error("diverges")));
