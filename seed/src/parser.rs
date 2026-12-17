@@ -2788,26 +2788,14 @@ impl<'a> Parser<'a> {
             let span = target.span();
             target = Type::App(Box::new(target), Box::new(arg), span);
         }
-        while matches!(self.peek_tok(), Tok::VarId(s) if s == "extending") {
+        let extending = if matches!(self.peek_tok(), Tok::VarId(s) if s == "extending") {
             self.bump();
-            let parent = self.parse_type_app()?;
-            if !forall_binders.is_empty() { break; }
-            // Store the parent head in a forall-free slot below.
-            let span = start;
-            let clauses = self.parse_resolve_clauses()?;
-            return Ok(ResolveDecl {
-                named,
-                name,
-                params,
-                forall_binders,
-                target,
-                extending: Some(parent),
-                clauses,
-                span,
-            });
-        }
+            Some(self.parse_type_app()?)
+        } else {
+            None
+        };
         let clauses = self.parse_resolve_clauses()?;
-        Ok(ResolveDecl { named, name, params, forall_binders, target, extending: None, clauses, span: start })
+        Ok(ResolveDecl { named, name, params, forall_binders, target, extending, clauses, span: start })
     }
 
     fn resolve_has_name(&self) -> bool {

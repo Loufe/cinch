@@ -29,7 +29,6 @@ import cinch/parse/pattern (expect-punct-t, expect-word-t, inline-attribute, inl
 import cinch/parse/pattern (parse-value-name, stage-word-t)
 import cinch/parse/expr (at-boundary, parse-atom, parse-ctor-name, parse-do-statement, parse-expr, parse-prim, parse-splice)
 import cinch/parse/expr (prim-word)
-import cinch/parse/resolve-order
 import cinch/parse/pragma (derive-marker-owner, hiding-items, import-alias, import-hiding-tail, import-items, import-mods)
 import cinch/parse/data (parse-field-list, parse-codata, parse-data-decl, parse-extend, parse-open-data
   , parse-refinement-decl, parse-type-alias)
@@ -1313,30 +1312,10 @@ resolve-is-tilde t = case t of
   TPunct "~" -> True
   _ -> False
 
-resolve-type-subst: String -> TypeExpr -> TypeExpr -> TypeExpr
-resolve-type-subst name replacement ty = case ty of
-  TName _ s -> if s == name then replacement else ty
-  TApp sp f a -> TApp sp (resolve-type-subst name replacement f) (resolve-type-subst name replacement a)
-  TArg sp x rest -> TArg sp (resolve-type-subst name replacement x) (resolve-type-subst name replacement rest)
-  TTuple sp inner -> TTuple sp (resolve-type-subst name replacement inner)
-  TList sp inner -> TList sp (resolve-type-subst name replacement inner)
-  TInfix sp op a b -> TInfix sp op (resolve-type-subst name replacement a) (resolve-type-subst name replacement b)
-  TForall sp qs body -> TForall sp (resolve-type-subst name replacement qs) (resolve-type-subst name replacement body)
-  TUsing sp bs body -> TUsing sp (resolve-type-subst name replacement bs) (resolve-type-subst name replacement body)
-  TFun sp a b -> TFun sp (resolve-type-subst name replacement a) (resolve-type-subst name replacement b)
-  TFunEff sp a row b -> TFunEff sp (resolve-type-subst name replacement a) (resolve-type-subst name replacement row) (resolve-type-subst name replacement b)
-  TVia sp base via -> TVia sp (resolve-type-subst name replacement base) via
-  other -> other
-
-resolve-type-arg-spine: Span -> List TypeExpr -> TypeExpr
-resolve-type-arg-spine sp args = case args of
-  [] -> TArgsEnd sp
-  first : rest -> TArg sp first (resolve-type-arg-spine sp rest)
-
 resolve-app-type: TypeExpr -> List TypeExpr -> TypeExpr
 resolve-app-type head args = case args of
   [] -> head
-  _ -> TApp (type-expr-span head) head (resolve-type-arg-spine (type-expr-span head) args)
+  _ -> TApp (type-expr-span head) head (type-arg-spine (type-expr-span head) args)
 
 #[diverges]
 resolve-target-atom: List LToken -> Bytes -> Ps TypeExpr
@@ -1364,7 +1343,7 @@ resolve-clause-orders-f toks acc = case toks of
     else if is-punct-t (lt-token t) "," then resolve-clause-orders-f rest acc
     else case parse-value-name toks of
       POk rel more -> case parse-value-name more of
-        POk target rest2 -> resolve-clause-orders-f rest2 ((rel, target) : acc)
+        POk target rest2 -> if rel == "before" || rel == "after" then resolve-clause-orders-f rest2 ((rel, target) : acc) else PBad
         PBad -> PBad
       PBad -> PBad
   [] -> PBad
@@ -1421,7 +1400,7 @@ resolve-clause-members fuel toks src fix acc =
     [] -> POk (reverse acc) []
 
 #[decreases(fuel)]
-resolve-clause-parse: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps ResolveClauseDraft
+resolve-clause-parse: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 resolve-clause-parse fuel toks src fix =
   if fuel == 0 then PBad
   else case expect-punct-t toks "|" of
@@ -1436,13 +1415,13 @@ resolve-clause-parse fuel toks src fix =
           open : _ | is-punct-t (lt-token open) "{" ->
             (case parse-block-f (fuel - 1) body-toks src fix of
               PBad -> PBad
-              POk members rest2 -> POk (ResolveClauseDraft pipe-sp name orders guard members) rest2)
+              POk members rest2 -> POk (DResolveClause pipe-sp name orders guard (decl-spine pipe-sp members)) rest2)
           _ -> case resolve-clause-members (fuel - 1) body-toks src fix [] of
             PBad -> PBad
-            POk members rest2 -> POk (ResolveClauseDraft pipe-sp name orders guard members) rest2
+            POk members rest2 -> POk (DResolveClause pipe-sp name orders guard (decl-spine pipe-sp members)) rest2
 
 #[decreases(fuel)]
-resolve-clause-list: Nat -> List LToken -> Bytes -> List (String, Fix) -> List ResolveClauseDraft -> Ps (List ResolveClauseDraft)
+resolve-clause-list: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
 resolve-clause-list fuel toks src fix acc =
   if fuel == 0 then PBad
   else case toks of
@@ -1455,18 +1434,6 @@ resolve-clause-list fuel toks src fix acc =
         PBad -> PBad
         POk draft more -> resolve-clause-list (fuel - 1) more src fix (draft : acc)
     [] -> POk (reverse acc) []
-
-resolve-clause-instance: Span -> String -> Bool -> Nat -> TypeExpr -> ResolveClauseDraft -> Decl
-resolve-clause-instance sp ladder named rank base-target draft =
-  let guard = draft.draft_guard
-      head = case guard of
-        TInfix _ "~" (TName _ var) rhs -> resolve-type-subst var rhs base-target
-        other -> TUsing sp (TBound sp "" other (TBoundsEnd sp)) base-target
-      implicit-names = reverse (collect-free-inst-vars head [] [])
-      params = map (\v -> TypeParam sp v None False) implicit-names
-      clause-name = resolve-draft-name draft
-      synthetic = string-concat-all ["__resolve_", nat-to-string rank, "_", ladder, "_", clause-name]
-  in DInstance sp (not named) synthetic params head (decl-spine sp draft.draft_members)
 
 #[decreases(fuel)]
 parse-resolve-instance: Nat -> List LToken -> Bytes -> List (String, Fix) -> Bool -> Ps Decl
@@ -1503,13 +1470,13 @@ parse-resolve-name-part toks src =
       PBad -> (None, [], toks)
   else (None, [], toks)
 
-resolve-after-target-toks: List LToken -> Bytes -> List LToken
-resolve-after-target-toks toks src = case toks of
+resolve-parent: List LToken -> Bytes -> Ps (Option TypeExpr)
+resolve-parent toks src = case toks of
   t : more | resolve-keyword-t (lt-token t) "extending" ->
-    (case parse-type-app more src of
-      POk _ after -> after
-      PBad -> toks)
-  other -> toks
+    case parse-type-app more src of
+      POk parent after -> POk (Some parent) after
+      PBad -> PBad
+  other -> POk None toks
 
 resolve-after-clause-toks: List LToken -> List LToken
 resolve-after-clause-toks toks = case toks of
@@ -1520,32 +1487,22 @@ resolve-after-clause-toks toks = case toks of
 parse-resolve-instance-head: Nat -> Span -> Bool -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-resolve-instance-head fuel sp named toks src fix =
   if fuel == 0 then PBad
-  else let parsed-name = parse-resolve-name-part toks src in
-  let ladder-name = case parsed-name of (n, ps, r) -> case n of Some x -> x; None -> "" in
-  let after-name = case parsed-name of (n, ps, r) -> r in
-  case resolve-target-atom after-name src of
-    PBad -> PBad
-    POk target after-target ->
-      let after-parent = resolve-after-target-toks after-target src in
-      case after-parent of
-        open : rest | is-punct-t (lt-token open) "{" ->
+  else case parse-resolve-name-part toks src of
+    (None, _, _) | named -> PBad
+    (name, explicit, after-name) -> case resolve-target-atom after-name src of
+      PBad -> PBad
+      POk target after-target -> case resolve-parent after-target src of
+        POk parent (open : rest) | is-punct-t (lt-token open) "{" ->
           case resolve-clause-list (fuel - 1) rest src fix [] of
-            PBad -> PBad
-            POk drafts after-clauses ->
-              let rest2 = resolve-after-clause-toks after-clauses in
-              if resolve-has-cycle drafts then POk (DUnmodeled sp "resolve instance clause order has a cycle") rest2
-              else
-              let sorted = resolve-sort-by-rank (resolve-rank-list drafts) in
-              let ladder = if ladder-name == "" then string-concat-all ["r", nat-to-string (parse-decl-u64-to-nat (span-line sp)), "_", nat-to-string (parse-decl-u64-to-nat (span-col sp))] else ladder-name in
-              let instances = resolve-indexed-instances sorted 0 in
-              let decls = map (\(rank, d) -> resolve-clause-instance sp ladder named rank target d) instances in
-              POk (foldr (\d acc -> DDecl sp d acc) (DDeclsEnd sp) decls) rest2
-        other -> PBad
-
-resolve-indexed-instances: List ResolveClauseDraft -> Nat -> List (Nat, ResolveClauseDraft)
-resolve-indexed-instances drafts rank = case drafts of
-  [] -> []
-  d : rest -> (rank, d) : resolve-indexed-instances rest (rank + 1)
+            POk (first : more) after-clauses ->
+              let ladder = case name of
+                    Some n -> n
+                    None -> string-concat-all ["r", nat-to-string (parse-decl-u64-to-nat (span-line sp)), "_", nat-to-string (parse-decl-u64-to-nat (span-col sp))]
+                  free = reverse (collect-free-inst-vars target (inst-param-names explicit) [])
+                  params = explicit <> map (\v -> TypeParam sp v None False) free
+              in POk (DResolve sp (not named) ladder params target parent (decl-spine sp (first : more))) (resolve-after-clause-toks after-clauses)
+            _ -> PBad
+        _ -> PBad
 
 -- `instance Class Type` (unnamed by default) or `named instance name:
 -- Class Type`, with the body by indentation or in `{ ... }`. The

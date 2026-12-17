@@ -6983,57 +6983,64 @@ fn resolve_subst_type_map(ty: &ast::Type, map: &[(String, String)]) -> ast::Type
     }
 }
 
-fn resolve_rebase_clause(clause: &ast::ResolveClause, parent_target: &ast::Type, child_target: &ast::Type) -> ast::ResolveClause {
-    let (_, pargs) = resolve_class_head(parent_target);
-    let (_, cargs) = resolve_class_head(child_target);
+// Keep the full unsorted clause list. A descendant can constrain any
+// ancestor's labels, so a parent's computed ranks are not inherited.
+fn extend_resolve_ladder(child: &mut ast::ResolveDecl, parent: &ast::ResolveDecl) -> Result<(), Error> {
+    let (parent_class, pargs) = resolve_class_head(&parent.target);
+    let (child_class, cargs) = resolve_class_head(&child.target);
+    if parent_class != child_class || pargs.len() != cargs.len() {
+        return Err(Error::at(child.span, "resolve instance parent must have the same signature and arity"));
+    }
     let mut map = Vec::new();
     for (p, c) in pargs.iter().zip(&cargs) {
-        if let (ast::Type::Var(pn, _), ast::Type::Var(cn, _)) = (p, c) {
+        if let ast::Type::Var(pn, _) = p {
+            let ast::Type::Var(cn, _) = c else {
+                return Err(Error::at(c.span(), "resolve instance parent parameter requires a child parameter"));
+            };
             if pn.text != cn.text { map.push((pn.text.clone(), cn.text.clone())); }
         }
     }
-    ast::ResolveClause {
-        name: clause.name.clone(),
-        order: clause.order.clone(),
-        guard: resolve_subst_type_map(&clause.guard, &map),
-        methods: clause.methods.clone(),
-        method_sigs: clause.method_sigs.clone(),
-        span: clause.span,
+    let mut clauses = Vec::with_capacity(parent.clauses.len() + child.clauses.len());
+    for clause in &parent.clauses {
+        let mut inherited = clause.clone();
+        if !map.is_empty() {
+            inherited.guard = resolve_subst_type_map(&clause.guard, &map);
+            for (_, ty) in &mut inherited.method_sigs {
+                *ty = resolve_subst_type_map(ty, &map);
+            }
+        }
+        clauses.push(inherited);
     }
+    clauses.append(&mut child.clauses);
+    child.clauses = clauses;
+    Ok(())
 }
 
-fn resolve_decl_instances(resolve: &ast::ResolveDecl, parent: Option<&ast::ResolveDecl>) -> Result<Vec<ast::InstDecl>, Error> {
+fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDecl>, Error> {
     let ladder = match &resolve.name {
         Some(n) => format!("{}", n.text),
         None => format!("@resolve_{}_{}", resolve.span.line(), resolve.span.col()),
     };
-    let mut combined: Vec<(ast::ResolveClause, ast::Type)> = Vec::new();
-    if let Some(parent_decl) = parent {
-        for clause in &parent_decl.clauses {
-            combined.push((resolve_rebase_clause(clause, &parent_decl.target, &resolve.target), resolve.target.clone()));
+    let combined = &resolve.clauses;
+    let n = combined.len();
+    let mut names = HashMap::new();
+    for (i, clause) in combined.iter().enumerate() {
+        if let Some(name) = &clause.name {
+            if names.insert(name.text.as_str(), i).is_some() {
+                return Err(Error::at(name.span, format!("duplicate resolve clause `{}`", name.text)));
+            }
         }
     }
-    for clause in &resolve.clauses {
-        combined.push((clause.clone(), resolve.target.clone()));
-    }
-    // Stable topological order: declaration order is the default; `before`
-    // and `after` edges constrain it.
-    let n = combined.len();
-    let names: Vec<Option<String>> = combined.iter().map(|(c, _)| c.name.as_ref().map(|nn| nn.text.clone())).collect();
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, (clause, _)) in combined.iter().enumerate() {
+    let mut edges = vec![Vec::new(); n];
+    for (i, clause) in combined.iter().enumerate() {
         for rel in &clause.order {
+            use ast::ResolveOrderRel::{After, Before};
+            let (Before(t) | After(t)) = rel;
+            let &j = names.get(t.text.as_str()).ok_or_else(||
+                Error::at(t.span, format!("unknown resolve clause `{}`", t.text)))?;
             match rel {
-                ast::ResolveOrderRel::Before(t) => {
-                    if let Some(j) = names.iter().position(|nn| nn.as_deref() == Some(t.text.as_str())) {
-                        edges[i].push(j);
-                    }
-                }
-                ast::ResolveOrderRel::After(t) => {
-                    if let Some(j) = names.iter().position(|nn| nn.as_deref() == Some(t.text.as_str())) {
-                        edges[j].push(i);
-                    }
-                }
+                Before(_) => edges[i].push(j),
+                After(_) => edges[j].push(i),
             }
         }
     }
@@ -7050,8 +7057,8 @@ fn resolve_decl_instances(resolve: &ast::ResolveDecl, parent: Option<&ast::Resol
     }
     let mut out = Vec::new();
     for (rank, index) in order.into_iter().enumerate() {
-        let (clause, base_target) = &combined[index];
-        let mut target = base_target.clone();
+        let clause = &combined[index];
+        let mut target = resolve.target.clone();
         let mut ctx = Vec::new();
         match &clause.guard {
             ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
@@ -8006,10 +8013,19 @@ impl Checker {
                     )?;
                 }
                 ast::Decl::Resolve(resolve) => {
-                    let parent = resolve.extending.as_ref()
-                        .and_then(|ty| self.resolve_ladders.get(&resolve_ladder_key(ty)).cloned());
-                    let instances = resolve_decl_instances(resolve, parent.as_ref())?;
-                    self.resolve_ladders.insert(resolve_ladder_key(&resolve.target), resolve.clone());
+                    let mut ladder = resolve.clone();
+                    if let Some(head) = &resolve.extending {
+                        let parent = self.resolve_ladders.get(&resolve_ladder_key(head))
+                            .ok_or_else(|| Error::at(head.span(), "unknown resolve instance parent"))?;
+                        extend_resolve_ladder(&mut ladder, parent)?;
+                    }
+                    let instances = resolve_decl_instances(&ladder)?;
+                    if !ladder.named {
+                        let key = resolve_ladder_key(&ladder.target);
+                        if self.resolve_ladders.insert(key, ladder).is_some() {
+                            return Err(Error::at(resolve.span, "duplicate resolve instance ladder"));
+                        }
+                    }
                     for inst in instances {
                         self.pending_instance_heads.push((module.clone(), inst.clone()));
                         self.instance_defs_pending.entry(module.clone()).or_default().push(inst);
