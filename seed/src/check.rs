@@ -27475,20 +27475,20 @@ impl Checker {
         // of being copied. The resolver's store replaces the checker's on
         // every outcome, as before.
         let uni_owned = self.uni.take();
-        let active_reprs_key = if uni_owned.active_reprs.is_empty() {
-            String::new()
+        let active_reprs_hash = if uni_owned.active_reprs.is_empty() {
+            0u64
         } else {
-            let mut pairs: Vec<(&str, &str)> = uni_owned
-                .active_reprs
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            pairs.sort_unstable();
-            pairs
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(";")
+            // Commutative XOR-sum of per-pair hashes: order-independent and zero-allocation.
+            let mut acc = 0u64;
+            for (k, v) in &uni_owned.active_reprs {
+                let mut h = GoalHasher128::new();
+                h.push_str(k.as_str());
+                h.push('=');
+                h.push_str(v.as_str());
+                let f = h.finish();
+                acc ^= f.lo.wrapping_add(f.hi.rotate_left(17));
+            }
+            acc
         };
         let table = {
             let mut state = self.dict_table.borrow_mut();
@@ -27500,7 +27500,7 @@ impl Checker {
                 && state.provisional_declarations == self.provisional_declarations
                 && state.cur_mod_params_len == self.cur_mod_params.len()
                 && state.current_module == self.current_module
-                && state.active_reprs_key == active_reprs_key;
+                && state.active_reprs_hash == active_reprs_hash;
             if !valid {
                 state.instance_count = self.instance_list.len();
                 state.type_count = self.types.len();
@@ -27510,8 +27510,8 @@ impl Checker {
                 state.provisional_declarations = self.provisional_declarations;
                 state.cur_mod_params_len = self.cur_mod_params.len();
                 state.current_module = self.current_module.clone();
-                state.active_reprs_key = active_reprs_key;
-                state.table.entries.clear();
+                state.active_reprs_hash = active_reprs_hash;
+                state.table.clear();
             }
             std::mem::take(&mut state.table)
         };

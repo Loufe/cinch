@@ -85,6 +85,345 @@ pub struct InstanceInfo {
     pub is_represent: u8,
     pub impl_start: u32,
     pub impl_len: u16,
+    pub _pad0: u16,
+    /// Start index into `ClassSlab::inst_ctxs` (length = `ctx_count`).
+    pub ctx_start: u32,
+}
+
+/// Flat POD representation of an instance premise constraint `(Class A0..Ak) => ...`.
+/// Shared verbatim with `shaders/dict_resolve.metal` for zero-copy Metal GPU dispatch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InstanceCtx {
+    pub class_id: u32,
+    pub arg_arity: u8,
+    /// Bit `i` is 1 iff premise argument `i` refers to a head type variable.
+    pub var_mask: u8,
+    /// When `var_mask` bit `i` is 1, `head_var_slot[i]` is the head arg index (0..3) to substitute, else 0xFF.
+    pub head_var_slot: [u8; 4],
+    pub _pad0: u16,
+    pub class_hash: u64,
+    pub arg_hashes: [u64; 4],
+}
+
+/// Flat POD constraint query (`Class A0..Ak`), shared verbatim with `shaders/dict_resolve.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DictGoalQuery {
+    pub class_id: u32,
+    pub arity: u8,
+    pub _pad: [u8; 3],
+    pub arg_hashes: [u64; 4],
+}
+
+/// Compact resolution status returned by CPU SIMD/tabled and Metal GPU solvers.
+pub const DICT_STATUS_SOLVED: u32 = 1;
+pub const DICT_STATUS_NO_INSTANCE: u32 = 2;
+pub const DICT_STATUS_CYCLE: u32 = 3;
+pub const DICT_STATUS_DEPTH_LIMIT: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DictResolveOut {
+    pub inst_id: u32,
+    pub status: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DictResolveResult {
+    Solved(u32),
+    NoInstance,
+    Cycle,
+    DepthExceeded,
+}
+
+impl DictResolveResult {
+    #[inline(always)]
+    pub fn from_out(o: DictResolveOut) -> Self {
+        match o.status {
+            DICT_STATUS_SOLVED => Self::Solved(o.inst_id),
+            DICT_STATUS_CYCLE => Self::Cycle,
+            DICT_STATUS_DEPTH_LIMIT => Self::DepthExceeded,
+            _ => Self::NoInstance,
+        }
+    }
+}
+
+#[inline(always)]
+pub fn hash_dict_goal(q: &DictGoalQuery) -> (u64, u64) {
+    let mut lo = (q.class_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (q.arity as u64);
+    let mut hi = ((q.class_id as u64) ^ 0xbf58_476d_1ce4_e5b9).wrapping_mul(0x94d0_49bb_1331_11eb);
+    let n = (q.arity as usize).min(4);
+    for i in 0..n {
+        let a = q.arg_hashes[i];
+        lo = (lo ^ a).wrapping_mul(1099511628211);
+        hi = (hi.rotate_left(13) ^ a.wrapping_mul(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+    lo ^= lo >> 33;
+    hi ^= hi >> 31;
+    (lo, hi)
+}
+
+const SOA_CTRL_EMPTY: u8 = 0x00;
+
+#[inline(always)]
+fn soa_h2_tag(hi: u64) -> u8 {
+    0x80 | ((hi >> 57) as u8)
+}
+
+#[inline(always)]
+unsafe fn soa_match_ctrl_16(ptr: *const u8, needle: u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+        };
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let cmp = vceqq_u8(vld1q_u8(ptr), vdupq_n_u8(needle));
+        let masked = vandq_u8(cmp, vld1q_u8(WEIGHTS.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        return lo | (hi << 8);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, __m128i};
+        let cmp = _mm_cmpeq_epi8(_mm_loadu_si128(ptr as *const __m128i), _mm_set1_epi8(needle as i8));
+        return _mm_movemask_epi8(cmp) as u16;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut mask = 0u16;
+        for lane in 0..16 {
+            if *ptr.add(lane) == needle {
+                mask |= 1u16 << lane;
+            }
+        }
+        mask
+    }
+}
+
+/// Flat SoA SwissTable for tabled typeclass resolution (16-way SIMD control-byte probing).
+pub struct SoaDictTable {
+    ctrl: Vec<u8>,
+    keys_lo: Vec<u64>,
+    keys_hi: Vec<u64>,
+    out_inst: Vec<u32>,
+    out_status: Vec<u32>,
+    mask: usize,
+    pub len: usize,
+    pub hits: usize,
+}
+
+impl SoaDictTable {
+    pub fn with_capacity(cap_hint: usize) -> Self {
+        let cap = cap_hint.next_power_of_two().max(32);
+        Self {
+            ctrl: vec![SOA_CTRL_EMPTY; cap + 16],
+            keys_lo: vec![0u64; cap],
+            keys_hi: vec![0u64; cap],
+            out_inst: vec![u32::MAX; cap],
+            out_status: vec![0u32; cap],
+            mask: cap - 1,
+            len: 0,
+            hits: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.ctrl.fill(SOA_CTRL_EMPTY);
+        self.len = 0;
+        self.hits = 0;
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let new_mask = new_cap - 1;
+        let mut n_ctrl = vec![SOA_CTRL_EMPTY; new_cap + 16];
+        let mut n_lo = vec![0u64; new_cap];
+        let mut n_hi = vec![0u64; new_cap];
+        let mut n_inst = vec![u32::MAX; new_cap];
+        let mut n_stat = vec![0u32; new_cap];
+        let old_cap = self.mask + 1;
+        for i in 0..old_cap {
+            let tag = self.ctrl[i];
+            if tag == SOA_CTRL_EMPTY {
+                continue;
+            }
+            let lo = self.keys_lo[i];
+            let mut pos = (lo as usize) & new_mask;
+            loop {
+                let em = unsafe { soa_match_ctrl_16(n_ctrl.as_ptr().add(pos), SOA_CTRL_EMPTY) };
+                if em != 0 {
+                    let slot = (pos + em.trailing_zeros() as usize) & new_mask;
+                    n_ctrl[slot] = tag;
+                    if slot < 16 {
+                        n_ctrl[new_cap + slot] = tag;
+                    }
+                    n_lo[slot] = lo;
+                    n_hi[slot] = self.keys_hi[i];
+                    n_inst[slot] = self.out_inst[i];
+                    n_stat[slot] = self.out_status[i];
+                    break;
+                }
+                pos = (pos + 16) & new_mask;
+            }
+        }
+        self.ctrl = n_ctrl;
+        self.keys_lo = n_lo;
+        self.keys_hi = n_hi;
+        self.out_inst = n_inst;
+        self.out_status = n_stat;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    pub fn get(&mut self, lo: u64, hi: u64) -> Option<DictResolveOut> {
+        let tag = soa_h2_tag(hi);
+        let mut pos = (lo as usize) & self.mask;
+        loop {
+            let mut mm = unsafe { soa_match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while mm != 0 {
+                let lane = mm.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if unsafe { *self.keys_lo.get_unchecked(slot) == lo && *self.keys_hi.get_unchecked(slot) == hi } {
+                    self.hits += 1;
+                    return Some(DictResolveOut {
+                        inst_id: unsafe { *self.out_inst.get_unchecked(slot) },
+                        status: unsafe { *self.out_status.get_unchecked(slot) },
+                    });
+                }
+                mm &= mm - 1;
+            }
+            let em = unsafe { soa_match_ctrl_16(self.ctrl.as_ptr().add(pos), SOA_CTRL_EMPTY) };
+            if em != 0 {
+                return None;
+            }
+            pos = (pos + 16) & self.mask;
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, lo: u64, hi: u64, out: DictResolveOut) {
+        let cap = self.mask + 1;
+        if (self.len + 1) * 8 >= cap * 7 {
+            self.rehash(cap * 2);
+        }
+        let cap = self.mask + 1;
+        let tag = soa_h2_tag(hi);
+        let mut pos = (lo as usize) & self.mask;
+        loop {
+            let mut mm = unsafe { soa_match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while mm != 0 {
+                let lane = mm.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if self.keys_lo[slot] == lo && self.keys_hi[slot] == hi {
+                    self.out_inst[slot] = out.inst_id;
+                    self.out_status[slot] = out.status;
+                    return;
+                }
+                mm &= mm - 1;
+            }
+            let em = unsafe { soa_match_ctrl_16(self.ctrl.as_ptr().add(pos), SOA_CTRL_EMPTY) };
+            if em != 0 {
+                let slot = (pos + em.trailing_zeros() as usize) & self.mask;
+                self.ctrl[slot] = tag;
+                if slot < 16 {
+                    self.ctrl[cap + slot] = tag;
+                }
+                self.keys_lo[slot] = lo;
+                self.keys_hi[slot] = hi;
+                self.out_inst[slot] = out.inst_id;
+                self.out_status[slot] = out.status;
+                self.len += 1;
+                return;
+            }
+            pos = (pos + 16) & self.mask;
+        }
+    }
+}
+
+/// SIMD-accelerated 4-argument head match (`head_hashes[0..4]` vs `query_args[0..4]`) with `var_mask`.
+/// Returns `Some(specificity)` if matched, or `None`.
+#[inline(always)]
+fn simd_match_head4(head: &[u64; 4], var_mask: u8, n: usize, query: &[u64; 4]) -> Option<u8> {
+    let active_mask = ((1u8 << n) - 1) & !var_mask;
+    if active_mask == 0 {
+        return Some(0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{vceqq_u64, vgetq_lane_u64, vld1q_u64};
+        let c01 = vceqq_u64(vld1q_u64(head.as_ptr()), vld1q_u64(query.as_ptr()));
+        let c23 = vceqq_u64(vld1q_u64(head.as_ptr().add(2)), vld1q_u64(query.as_ptr().add(2)));
+        let eq_mask = ((vgetq_lane_u64::<0>(c01) != 0) as u8)
+            | (((vgetq_lane_u64::<1>(c01) != 0) as u8) << 1)
+            | (((vgetq_lane_u64::<0>(c23) != 0) as u8) << 2)
+            | (((vgetq_lane_u64::<1>(c23) != 0) as u8) << 3);
+        if (eq_mask & active_mask) == active_mask {
+            return Some(active_mask.count_ones() as u8);
+        }
+        return None;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for i in 0..n {
+            if (active_mask & (1u8 << i)) != 0 && head[i] != query[i] {
+                return None;
+            }
+        }
+        Some(active_mask.count_ones() as u8)
+    }
+}
+
+/// SIMD-accelerated SoA active-goal stack for immediate cycle detection (`A -> B -> A`).
+#[derive(Default)]
+struct SoaActiveStack {
+    lo: Vec<u64>,
+    hi: Vec<u64>,
+}
+
+impl SoaActiveStack {
+    #[inline]
+    fn contains(&self, k_lo: u64, k_hi: u64) -> bool {
+        let len = self.lo.len();
+        let mut i = 0;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::{vceqq_u64, vdupq_n_u64, vld1q_u64, vmaxvq_u32, vreinterpretq_u32_u64};
+            let needle = vdupq_n_u64(k_lo);
+            let ptr = self.lo.as_ptr();
+            while i + 2 <= len {
+                let cmp = vceqq_u64(vld1q_u64(ptr.add(i)), needle);
+                if vmaxvq_u32(vreinterpretq_u32_u64(cmp)) != 0 {
+                    if (*self.lo.get_unchecked(i) == k_lo && *self.hi.get_unchecked(i) == k_hi)
+                        || (*self.lo.get_unchecked(i + 1) == k_lo && *self.hi.get_unchecked(i + 1) == k_hi)
+                    {
+                        return true;
+                    }
+                }
+                i += 2;
+            }
+        }
+        while i < len {
+            if self.lo[i] == k_lo && self.hi[i] == k_hi {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn push(&mut self, k_lo: u64, k_hi: u64) {
+        self.lo.push(k_lo);
+        self.hi.push(k_hi);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) {
+        self.lo.pop();
+        self.hi.pop();
+    }
 }
 
 #[repr(C)]
@@ -134,6 +473,12 @@ pub struct ClassSlab {
     pub methods: Vec<MethodInfo>,
     pub fundeps: Vec<FundepInfo>,
     pub instances: Vec<InstanceInfo>,
+    /// CSR offsets by `class_id`: `csr_instances[class_inst_offsets[cid]..class_inst_offsets[cid+1]]`.
+    pub class_inst_offsets: Vec<u32>,
+    /// Instances grouped contiguously by `class_id` for O(k_c) SIMD/GPU matching.
+    pub csr_instances: Vec<InstanceInfo>,
+    /// Flat SoA premise constraints referenced by `InstanceInfo::{ctx_start, ctx_count}`.
+    pub inst_ctxs: Vec<InstanceCtx>,
     pub inst_impls: Vec<InstanceMethodImpl>,
     pub type_family_eqs: Vec<TypeFamilyEq>,
     pub represent_coercions: Vec<RepresentCoercion>,
@@ -168,37 +513,139 @@ impl ClassSlab {
         self.represent_pair_map.get(mix2(src_hash, dst_hash))
     }
 
-    /// Resolve a concrete typeclass constraint `Class T0..Tk` to its unique `InstanceInfo` index.
-    pub fn resolve_instance(&self, class_hash: u64, arg_hashes: &[u64]) -> Option<u32> {
-        let cid = self.class_by_hash.get(class_hash)?;
-        let mut best: Option<(u32, u8)> = None; // (inst_id, specificity = concrete count)
-        for inst in &self.instances {
-            if inst.class_id != cid {
+    /// Resolve a concrete typeclass constraint `Class T0..Tk` using CSR lookup + NEON SIMD 4-arg matching.
+    #[inline]
+    pub fn resolve_instance_by_id(&self, cid: u32, arity: usize, qargs: &[u64; 4]) -> Option<&InstanceInfo> {
+        let idx = cid as usize;
+        if idx + 1 >= self.class_inst_offsets.len() {
+            return None;
+        }
+        let s = self.class_inst_offsets[idx] as usize;
+        let e = self.class_inst_offsets[idx + 1] as usize;
+        let mut best: Option<(&InstanceInfo, u8)> = None;
+        for inst in &self.csr_instances[s..e] {
+            if inst.head_arity as usize != arity && inst.head_arity != 0 {
                 continue;
             }
-            if inst.head_arity as usize != arg_hashes.len() && inst.head_arity != 0 {
-                continue;
-            }
-            let n = (inst.head_arity as usize).min(arg_hashes.len()).min(4);
-            let mut matched = true;
-            let mut spec = 0u8;
-            for i in 0..n {
-                if (inst.var_mask & (1 << i)) != 0 {
-                    continue;
-                }
-                if inst.head_hashes[i] != arg_hashes[i] {
-                    matched = false;
-                    break;
-                }
-                spec += 1;
-            }
-            if matched {
+            let n = (inst.head_arity as usize).min(arity).min(4);
+            if let Some(spec) = simd_match_head4(&inst.head_hashes, inst.var_mask, n, qargs) {
                 if best.map_or(true, |(_, bs)| spec > bs) {
-                    best = Some((inst.inst_id, spec));
+                    best = Some((inst, spec));
                 }
             }
         }
-        best.map(|(id, _)| id)
+        best.map(|(inst, _)| inst)
+    }
+
+    /// Resolve a concrete typeclass constraint `Class T0..Tk` to its unique `InstanceInfo` index.
+    pub fn resolve_instance(&self, class_hash: u64, arg_hashes: &[u64]) -> Option<u32> {
+        let cid = self.class_by_hash.get(class_hash)?;
+        let mut qargs = [0u64; 4];
+        let n = arg_hashes.len().min(4);
+        qargs[..n].copy_from_slice(&arg_hashes[..n]);
+        self.resolve_instance_by_id(cid, arg_hashes.len(), &qargs).map(|inst| inst.inst_id)
+    }
+
+    /// Recursive tabled typeclass resolution with active-stack cycle detection and
+    /// NEON-SIMD SwissTable subgoal memoization (Selsam, Ullrich, de Moura 2020).
+    pub fn resolve_goal_tabled(&self, query: DictGoalQuery, table: &mut SoaDictTable) -> DictResolveResult {
+        let mut active = SoaActiveStack::default();
+        DictResolveResult::from_out(self.resolve_goal_rec(query, 0, table, &mut active))
+    }
+
+    fn resolve_goal_rec(
+        &self,
+        query: DictGoalQuery,
+        depth: u32,
+        table: &mut SoaDictTable,
+        active: &mut SoaActiveStack,
+    ) -> DictResolveOut {
+        if depth > 64 {
+            return DictResolveOut {
+                inst_id: u32::MAX,
+                status: DICT_STATUS_DEPTH_LIMIT,
+            };
+        }
+        let (k_lo, k_hi) = hash_dict_goal(&query);
+        if active.contains(k_lo, k_hi) {
+            return DictResolveOut {
+                inst_id: u32::MAX,
+                status: DICT_STATUS_CYCLE,
+            };
+        }
+        if let Some(cached) = table.get(k_lo, k_hi) {
+            return cached;
+        }
+        let Some(inst) = self.resolve_instance_by_id(query.class_id, query.arity as usize, &query.arg_hashes) else {
+            let out = DictResolveOut {
+                inst_id: u32::MAX,
+                status: DICT_STATUS_NO_INSTANCE,
+            };
+            table.insert(k_lo, k_hi, out);
+            return out;
+        };
+
+        active.push(k_lo, k_hi);
+        let c0 = inst.ctx_start as usize;
+        let c1 = (c0 + inst.ctx_count as usize).min(self.inst_ctxs.len());
+        let mut result = DictResolveOut {
+            inst_id: inst.inst_id,
+            status: DICT_STATUS_SOLVED,
+        };
+        for ctx in &self.inst_ctxs[c0..c1] {
+            if ctx.class_id == u32::MAX {
+                result = DictResolveOut {
+                    inst_id: u32::MAX,
+                    status: DICT_STATUS_NO_INSTANCE,
+                };
+                break;
+            }
+            let mut sub_args = ctx.arg_hashes;
+            let an = (ctx.arg_arity as usize).min(4);
+            for i in 0..an {
+                if (ctx.var_mask & (1u8 << i)) != 0 {
+                    let slot = ctx.head_var_slot[i] as usize;
+                    if slot < 4 {
+                        sub_args[i] = query.arg_hashes[slot];
+                    }
+                }
+            }
+            let sub_q = DictGoalQuery {
+                class_id: ctx.class_id,
+                arity: ctx.arg_arity,
+                _pad: [0; 3],
+                arg_hashes: sub_args,
+            };
+            let sub_out = self.resolve_goal_rec(sub_q, depth + 1, table, active);
+            if sub_out.status != DICT_STATUS_SOLVED {
+                result = sub_out;
+                break;
+            }
+        }
+        active.pop();
+        if result.status != DICT_STATUS_CYCLE {
+            table.insert(k_lo, k_hi, result);
+        }
+        result
+    }
+
+    /// Parallel multi-core batch constraint resolution using thread-local NEON-SIMD `SoaDictTable`s.
+    pub fn resolve_batch_parallel(&self, queries: &[DictGoalQuery]) -> Vec<DictResolveResult> {
+        if queries.len() < 64 {
+            let mut table = SoaDictTable::with_capacity(queries.len().max(32));
+            return queries.iter().map(|&q| self.resolve_goal_tabled(q, &mut table)).collect();
+        }
+        let chunk_size = (queries.len() / rayon::current_num_threads().max(1)).max(32);
+        queries
+            .par_chunks(chunk_size)
+            .flat_map_iter(|chunk| {
+                let mut table = SoaDictTable::with_capacity(chunk.len().min(4096));
+                chunk
+                    .iter()
+                    .map(|&q| self.resolve_goal_tabled(q, &mut table))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 }
 
@@ -417,7 +864,7 @@ pub fn build_and_check_classes(
 
     struct ModClassChunk {
         classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>)>,
-        instances: Vec<(InstanceInfo, Vec<(u64, u64)>)>,
+        instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>)>,
         tf_eqs: Vec<TypeFamilyEq>,
         coercions: Vec<(u64, u64, u8)>,
     }
@@ -588,7 +1035,6 @@ pub fn build_and_check_classes(
                         //   `instance Class Arg0`
                         let mut p = s + 1;
                         let mut inst_name = 0u64;
-                        let mut ctx_count = 0u8;
                         // Scan for top-level `:` (instance name separator) or `=>` (context separator)
                         let mut colon_pos = None;
                         let mut darrow_pos = None;
@@ -612,14 +1058,8 @@ pub fn build_and_check_classes(
                             }
                             p = cp + 1;
                         }
+                        let ctx_span = darrow_pos.map(|dp| (p, dp));
                         if let Some(dp) = darrow_pos {
-                            // Count constraints in `(c1, c2) =>`
-                            ctx_count = 1;
-                            for q in p..dp {
-                                if tokens.hash[q] == H_COMMA {
-                                    ctx_count = ctx_count.saturating_add(1);
-                                }
-                            }
                             p = dp + 1;
                         }
                         let mut class_hash = 0u64;
@@ -628,6 +1068,7 @@ pub fn build_and_check_classes(
                             p += 1;
                         }
                         let mut head_hashes = [0u64; 4];
+                        let mut head_var_names = [0u64; 4];
                         let mut head_arity = 0u8;
                         let mut var_mask = 0u8;
                         while p < hend && (head_arity as usize) < 4 {
@@ -637,6 +1078,7 @@ pub fn build_and_check_classes(
                             }
                             if is_v {
                                 var_mask |= 1u8 << head_arity;
+                                head_var_names[head_arity as usize] = ah;
                                 head_hashes[head_arity as usize] = 0;
                             } else {
                                 head_hashes[head_arity as usize] = ah;
@@ -644,6 +1086,67 @@ pub fn build_and_check_classes(
                             head_arity += 1;
                             p = np;
                         }
+                        // Parse premise constraints `(D0 a, D0 a) =>` or `(again: LoopCls a) =>` into flat `InstanceCtx`
+                        let mut parsed_ctxs: Vec<InstanceCtx> = Vec::new();
+                        if let Some((mut cs, mut ce)) = ctx_span {
+                            // Strip outer `(...)` if present
+                            if cs < ce && (tokens.flags[cs] & FLAG_OPEN_DELIM) != 0 && (tokens.flags[ce - 1] & FLAG_CLOSE_DELIM) != 0 {
+                                cs += 1;
+                                ce -= 1;
+                            }
+                            let mut seg = cs;
+                            while seg < ce {
+                                // Find next top-level comma
+                                let mut seg_end = seg;
+                                let mut d = 0i32;
+                                while seg_end < ce {
+                                    let fl = tokens.flags[seg_end];
+                                    if (fl & FLAG_OPEN_DELIM) != 0 { d += 1; }
+                                    else if (fl & FLAG_CLOSE_DELIM) != 0 && d > 0 { d -= 1; }
+                                    else if d == 0 && tokens.hash[seg_end] == H_COMMA { break; }
+                                    seg_end += 1;
+                                }
+                                let mut q = seg;
+                                // Optional named binder `again: LoopCls a`
+                                if q + 1 < seg_end && tokens.kind[q + 1] == TOK_COLON {
+                                    q += 2;
+                                }
+                                if q < seg_end && (tokens.kind[q] == TOK_CON || tokens.kind[q] == TOK_VAR) {
+                                    let c_hash = tokens.hash[q];
+                                    q += 1;
+                                    let mut c_args = [0u64; 4];
+                                    let mut c_arity = 0u8;
+                                    let mut c_vmask = 0u8;
+                                    let mut c_vslot = [0xFFu8; 4];
+                                    while q < seg_end && (c_arity as usize) < 4 {
+                                        let (ah, is_v, nq) = parse_head_arg(tokens, q, seg_end);
+                                        if nq == q { break; }
+                                        if is_v {
+                                            c_vmask |= 1u8 << c_arity;
+                                            if let Some(slot) = head_var_names[..head_arity as usize].iter().position(|&hv| hv == ah) {
+                                                c_vslot[c_arity as usize] = slot as u8;
+                                            }
+                                            c_args[c_arity as usize] = 0;
+                                        } else {
+                                            c_args[c_arity as usize] = ah;
+                                        }
+                                        c_arity += 1;
+                                        q = nq;
+                                    }
+                                    parsed_ctxs.push(InstanceCtx {
+                                        class_id: u32::MAX,
+                                        arg_arity: c_arity,
+                                        var_mask: c_vmask,
+                                        head_var_slot: c_vslot,
+                                        _pad0: 0,
+                                        class_hash: c_hash,
+                                        arg_hashes: c_args,
+                                    });
+                                }
+                                seg = seg_end + 1;
+                            }
+                        }
+                        let ctx_count = parsed_ctxs.len().min(255) as u8;
                         let is_rep = if class_hash == H_REPRESENT && head_arity >= 2 && (var_mask & 3) == 0 {
                             coercions.push((head_hashes[0], head_hashes[1], 0));
                             1
@@ -671,8 +1174,11 @@ pub fn build_and_check_classes(
                                     is_represent: is_rep,
                                     impl_start: 0,
                                     impl_len: impls.len() as u16,
+                                    _pad0: 0,
+                                    ctx_start: 0,
                                 },
                                 impls,
+                                parsed_ctxs,
                             ));
                         }
                     }
@@ -733,6 +1239,7 @@ pub fn build_and_check_classes(
     let mut fundeps = Vec::with_capacity(64);
     let mut instances = Vec::with_capacity(1024);
     let mut inst_impls = Vec::with_capacity(2048);
+    let mut inst_ctxs: Vec<InstanceCtx> = Vec::with_capacity(1024);
     let mut type_family_eqs: Vec<TypeFamilyEq> = Vec::with_capacity(128);
     let mut represent_coercions = Vec::with_capacity(128);
 
@@ -771,12 +1278,19 @@ pub fn build_and_check_classes(
     }
 
     for ch in &per_mod {
-        for (mut inst, impls) in &ch.instances {
+        for (mut inst, impls, ctxs) in &ch.instances {
             let iid = instances.len() as u32;
             inst.inst_id = iid;
             inst.class_id = class_by_hash.get(inst.class_hash).unwrap_or(u32::MAX);
             inst.impl_start = inst_impls.len() as u32;
             inst.impl_len = impls.len() as u16;
+            inst.ctx_start = inst_ctxs.len() as u32;
+            inst.ctx_count = ctxs.len().min(255) as u8;
+            for ctx in ctxs {
+                let mut resolved_ctx = *ctx;
+                resolved_ctx.class_id = class_by_hash.get(ctx.class_hash).unwrap_or(u32::MAX);
+                inst_ctxs.push(resolved_ctx);
+            }
             for &(mh, rh) in impls {
                 inst_impls.push(InstanceMethodImpl {
                     inst_id: iid,
@@ -917,6 +1431,18 @@ pub fn build_and_check_classes(
         }
     }
 
+    // Build CSR SoA instance table grouped contiguously by `class_id` for O(k_c) SIMD/GPU matching.
+    let mut class_inst_offsets = vec![0u32; classes.len() + 1];
+    for (cid, group) in by_class.iter().enumerate() {
+        class_inst_offsets[cid + 1] = class_inst_offsets[cid] + group.len() as u32;
+    }
+    let mut csr_instances = Vec::with_capacity(instances.len());
+    for group in &by_class {
+        for &idx in group {
+            csr_instances.push(instances[idx]);
+        }
+    }
+
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     ClassSlab {
@@ -924,6 +1450,9 @@ pub fn build_and_check_classes(
         methods,
         fundeps,
         instances,
+        class_inst_offsets,
+        csr_instances,
+        inst_ctxs,
         inst_impls,
         type_family_eqs,
         represent_coercions,

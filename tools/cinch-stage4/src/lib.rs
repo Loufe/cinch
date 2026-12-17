@@ -15,6 +15,7 @@ pub mod ir_slab;
 pub mod macho_link;
 pub mod match_spec;
 pub mod metal_bfs;
+pub mod metal_dict;
 pub mod metal_gpu;
 pub mod model_eval;
 pub mod parser;
@@ -1814,5 +1815,83 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
             lcpu_ms,
             lcpu_ms / lgpu.elapsed_ms.max(0.001)
         );
+    }
+
+    #[test]
+    fn stage4_tabled_dict_soa_simd_cycle_and_batch_gpu_or_cpu_parity() {
+        let mut src = String::from(
+            "signature D0 a\n  m0: a -> Int\ninstance D0Int: D0 Int\n  m0 x = x\n",
+        );
+        for k in 1..=16 {
+            src.push_str(&format!(
+                "signature D{k} a\n  m{k}: a -> Int\ninstance D{k}A a: (D{} a, D{} a) => D{k} a\n  m{k} x = m{} x\n",
+                k - 1,
+                k - 1,
+                k - 1
+            ));
+        }
+        src.push_str(
+            "signature CycA a\n  ca: a -> Int\n\
+             signature CycB a\n  cb: a -> Int\n\
+             instance InstCycA a: (CycB a, CycB a) => CycA a\n  ca x = cb x\n\
+             instance InstCycB a: (CycA a, CycA a) => CycB a\n  cb x = ca x\n\
+             data Missing\n  | MkMissing: Missing\n",
+        );
+
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, _core) = check::check_and_lower_all(&s, &t, &a);
+        let cs = classes::build_and_check_classes(&t, &a, &h);
+
+        let cid_d16 = cs.class_by_hash.get(parser::fnv1a(b"D16")).expect("D16");
+        let cid_ca = cs.class_by_hash.get(parser::fnv1a(b"CycA")).expect("CycA");
+        let h_int = parser::fnv1a(b"Int");
+        let h_missing = parser::fnv1a(b"Missing");
+
+        // 1. 16-level diamond (2^16 = 65,536 untabled paths) resolves in 17 tabled entries + 16 hits!
+        let mut table = classes::SoaDictTable::with_capacity(64);
+        let q_diamond = classes::DictGoalQuery {
+            class_id: cid_d16,
+            arity: 1,
+            _pad: [0; 3],
+            arg_hashes: [h_int, 0, 0, 0],
+        };
+        let res = cs.resolve_goal_tabled(q_diamond, &mut table);
+        assert!(matches!(res, classes::DictResolveResult::Solved(_)), "D16 Int must solve: {res:?}");
+        assert_eq!(table.len, 17, "D0..D16 tabled exactly once");
+        assert_eq!(table.hits, 16, "each D1..D16 reuses D(k-1) from SoaDictTable");
+
+        // 2. Mutual branching cycle is caught immediately
+        let q_cycle = classes::DictGoalQuery {
+            class_id: cid_ca,
+            arity: 1,
+            _pad: [0; 3],
+            arg_hashes: [h_int, 0, 0, 0],
+        };
+        assert_eq!(cs.resolve_goal_tabled(q_cycle, &mut table), classes::DictResolveResult::Cycle);
+
+        // 3. Missing leaf tables negative result
+        let q_miss = classes::DictGoalQuery {
+            class_id: cid_d16,
+            arity: 1,
+            _pad: [0; 3],
+            arg_hashes: [h_missing, 0, 0, 0],
+        };
+        assert_eq!(cs.resolve_goal_tabled(q_miss, &mut table), classes::DictResolveResult::NoInstance);
+
+        // 4. Batch GPU-or-CPU parity across 2,048 mixed diamond/cycle/missing queries
+        let mut queries = Vec::with_capacity(2048);
+        for i in 0..2048 {
+            queries.push(match i % 3 {
+                0 => q_diamond,
+                1 => q_cycle,
+                _ => q_miss,
+            });
+        }
+        let cpu_res = cs.resolve_batch_parallel(&queries);
+        let (disp_res, backend) = metal_dict::resolve_batch_gpu_or_cpu(&cs, &queries);
+        assert_eq!(cpu_res, disp_res, "batch backend {backend} must match CPU SIMD/tabled results");
+        eprintln!("stage4_tabled_dict_batch: 2048 queries resolved via {backend}");
     }
 }

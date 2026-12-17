@@ -4,7 +4,9 @@
 import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType, add-error, carrier-tree, effect-head, store-error-count, type-text)
 import cinch/type/pretty (enter-level, restore-level, store-active-reprs)
 import cinch/document (Json, JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, canonical-json)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/nat (nat-to-int)
+import prim/machine (wrapping-mul-u64, wrapping-add-u64, bit-xor-u64, bit-and-u64, eq-u64)
 import cinch/type/subst (free-metas, kind-equal, normalize, type-kind, unify, unify-kind, valid-app-arg-kind, valid-type)
 import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, default-numbers-for, finish-numbers, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, open-qualified, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type)
@@ -13,6 +15,7 @@ import cinch/instance (scheme-equivalent)
 import cinch/export-type (diagnostic-member-name, export-global)
 import cinch/nominal (interface-global, global-data-core-list, global-data-fromlist-fromlist)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash (hash)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 import data/string (pack, unpack)
@@ -66,17 +69,17 @@ data InstanceInventory = {
 -- - `DictTable` memoizes ground goal solutions and failures keyed by scope and
 --   canonical goal so diamond hierarchies resolve in O(N) instead of O(2^N).
 data ActiveGoal = {
-  ag-key: String,
-  ag-display: String,
+  ag-key: U64,
+  ag-ty: UType,
 }
 data DictTable = {
-  dt-scope-key: String,
-  dt-solved: HashMap String CoreEvidence,
-  dt-failed: HashMap String String,
+  dt-scope-key: U64,
+  dt-solved: HashMap Nat CoreEvidence,
+  dt-failed: HashMap Nat String,
 }
 data DictStep
   | DictOk: CoreEvidence -> DictTable -> Store -> DictStep
-  | DictErr: CoreEvidence -> DictTable -> Store -> String -> Option String -> DictStep
+  | DictErr: CoreEvidence -> DictTable -> Store -> String -> Option U64 -> DictStep
 data Resolution = {
   classes: List (String, Kind),
   instances: InstanceInventory,
@@ -88,9 +91,21 @@ resolution-instances: Resolution -> List (String, Scheme)
 resolution-instances context = case context of Resolution kinds instances deferred fuel active -> instances.candidates
 descend-resolution: Resolution -> Resolution
 descend-resolution context = case context of Resolution kinds instances deferred fuel active -> Resolution kinds instances deferred (if fuel > 0 then fuel - 1 else 0) active
-push-active-goal: String -> String -> Resolution -> Resolution
-push-active-goal key disp context = case context of
-  Resolution kinds instances deferred fuel active -> Resolution kinds instances deferred fuel ((ActiveGoal key disp) : active)
+push-active-goal: U64 -> UType -> Resolution -> Resolution
+push-active-goal key ty context = case context of
+  Resolution kinds instances deferred fuel active -> Resolution kinds instances deferred fuel ((ActiveGoal key ty) : active)
+
+hash-mix: U64 -> U64 -> U64
+hash-mix a b = wrapping-add-u64 (wrapping-mul-u64 (bit-xor-u64 a b) 1099511628211) 2654435761
+
+nat-to-u64-key: Nat -> U64
+nat-to-u64-key n = nat-to-u64-clamped n
+
+u64-to-nat-key: U64 -> Nat
+u64-to-nat-key h = u64-to-nat-clamped (bit-and-u64 h 4611686018427387903)
+
+hash-str-u64: String -> U64
+hash-str-u64 s = nat-to-u64-key (hash s)
 
 lookup-meta-slot: Int -> List (Int, Nat) -> Option Nat
 lookup-meta-slot id pairs = case pairs of
@@ -122,38 +137,88 @@ alpha-canon-json metas doc = case doc of
     in (JObj key v1 r1, m2)
   other -> (doc, metas)
 
-canon-goal-key: Store -> UType -> (String, Bool)
+-- Direct single-pass unboxed U64 structural FNV-1a hash of `UType` with alpha-normalized metas.
+-- Avoids `carrier-tree` + `canonical-json` string allocation and BigInt arithmetic on the common path.
+#[diverges]
+hash-utype: Store -> List (Int, Nat) -> U64 -> UType -> (U64, List (Int, Nat), Bool)
+hash-utype st metas acc ty = case ty of
+  UCon name _ -> (hash-mix (hash-mix acc 1) (hash-str-u64 name), metas, True)
+  UBound id name _ -> (hash-mix (hash-mix (hash-mix acc 2) (nat-to-u64-key id)) (hash-str-u64 name), metas, True)
+  URigid id name level _ -> (hash-mix (hash-mix (hash-mix (hash-mix acc 3) (nat-to-u64-key id)) (hash-str-u64 name)) (nat-to-u64-key level), metas, True)
+  UMeta id _ ->
+    let (slot, m1) = intern-meta-slot (nat-to-int id) metas in
+    (hash-mix (hash-mix acc 4) (nat-to-u64-key slot), m1, False)
+  UApp f x ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 5) f
+        (h2, m2, g2) = hash-utype st m1 h1 x
+    in (h2, m2, g1 && g2)
+  UFun a b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 6) a
+        (h2, m2, g2) = hash-utype st m1 h1 b
+    in (h2, m2, g1 && g2)
+  UFunEff a row b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 7) a
+        (h2, m2, g2) = hash-utype st m1 h1 row
+        (h3, m3, g3) = hash-utype st m2 h2 b
+    in (h3, m3, g1 && g2 && g3)
+  UProofFun p row r ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 8) p
+        (h2, m2, g2) = hash-utype st m1 h1 row
+        (h3, m3, g3) = hash-utype st m2 h2 r
+    in (h3, m3, g1 && g2 && g3)
+  UTuple xs -> hash-utype st metas (hash-mix acc 9) xs
+  UArg x rest ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 10) x
+        (h2, m2, g2) = hash-utype st m1 h1 rest
+    in (h2, m2, g1 && g2)
+  UEnd -> (hash-mix acc 11, metas, True)
+  URow labels -> hash-utype st metas (hash-mix acc 12) labels
+  URowJoin a b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 13) a
+        (h2, m2, g2) = hash-utype st m1 h1 b
+    in (h2, m2, g1 && g2)
+  USigma id name dom body ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix (hash-mix (hash-mix acc 14) (nat-to-u64-key id)) (hash-str-u64 name)) dom
+        (h2, m2, g2) = hash-utype st m1 h1 body
+    in (h2, m2, g1 && g2)
+  UError -> (hash-mix acc 15, metas, False)
+  other ->
+    let tree = carrier-tree other in
+    case free-metas st other of
+      [] -> (hash-mix (hash-mix acc 16) (hash-str-u64 (canonical-json tree)), metas, True)
+      _ : _ ->
+        let (norm, m1) = alpha-canon-json metas tree in
+        (hash-mix (hash-mix acc 16) (hash-str-u64 (canonical-json norm)), m1, False)
+
+canon-goal-key: Store -> UType -> (U64, Bool)
 canon-goal-key st ty =
-  let tree = carrier-tree ty in
-  case free-metas st ty of
-    [] -> (canonical-json tree, True)
-    _ : _ -> let (norm, _) = alpha-canon-json [] tree in (canonical-json norm, False)
+  let (h, _, is-ground) = hash-utype st [] 14695981039346656037 ty in
+  (h, is-ground)
 
-reprs-scope-key: List (String, String) -> String
-reprs-scope-key reprs = case reprs of
-  [] -> ""
-  (k, v) : rest -> string-concat-all [k, "=", v, ";", reprs-scope-key rest]
+reprs-scope-hash: U64 -> List (String, String) -> U64
+reprs-scope-hash acc reprs = case reprs of
+  [] -> acc
+  (k, v) : rest -> reprs-scope-hash (hash-mix (hash-mix acc (hash-str-u64 k)) (hash-str-u64 v)) rest
 
-givens-scope-key: Store -> List CoreGiven -> String
-givens-scope-key st scope = case scope of
-  [] -> ""
+givens-scope-hash: Store -> U64 -> List CoreGiven -> U64
+givens-scope-hash st acc scope = case scope of
+  [] -> acc
   g : rest ->
     let (gk, _) = canon-goal-key st (normalize st (g.ty)) in
-    string-concat-all [g.symbol, ":", gk, ";", givens-scope-key st rest]
+    givens-scope-hash st (hash-mix (hash-mix acc (hash-str-u64 (g.symbol))) gk) rest
 
-compute-scope-key: Store -> List CoreGiven -> String
+compute-scope-key: Store -> List CoreGiven -> U64
 compute-scope-key st scope =
-  let rs = reprs-scope-key (store-active-reprs st)
-      gs = givens-scope-key st scope
-  in if rs == "" then gs else string-concat-all [gs, "|R:", rs]
+  let h1 = givens-scope-hash st 0 scope in
+  reprs-scope-hash h1 (store-active-reprs st)
 
 empty-dict-table: Store -> List CoreGiven -> DictTable
 empty-dict-table st scope = DictTable (compute-scope-key st scope) hash-map-empty hash-map-empty
 
-dict-table-key: DictTable -> String -> String
+dict-table-key: DictTable -> U64 -> Nat
 dict-table-key table goal-key =
-  if (table.dt-scope-key) == "" then goal-key
-  else string-concat-all [table.dt-scope-key, "|", goal-key]
+  let combined = if eq-u64 (table.dt-scope-key) 0 then goal-key else hash-mix (table.dt-scope-key) goal-key in
+  u64-to-nat-key combined
 
 join-cycle-names: List String -> String
 join-cycle-names names = case names of
@@ -161,16 +226,16 @@ join-cycle-names names = case names of
   [x] -> x
   x : rest -> string-concat-all [x, " -> ", join-cycle-names rest]
 
-collect-cycle-chain: String -> List ActiveGoal -> List String -> Option (List String)
+collect-cycle-chain: U64 -> List ActiveGoal -> List String -> Option (List String)
 collect-cycle-chain target active acc = case active of
   [] -> None
   g : rest ->
-    let next = (g.ag-display) : acc in
-    if (g.ag-key) == target then Some next
+    let next = (diagnostic-dictionary (g.ag-ty)) : acc in
+    if eq-u64 (g.ag-key) target then Some next
     else collect-cycle-chain target rest next
 
-find-active-cycle: String -> String -> List ActiveGoal -> Option String
-find-active-cycle target disp active = case collect-cycle-chain target active [disp] of
+find-active-cycle: U64 -> UType -> List ActiveGoal -> Option String
+find-active-cycle target ty active = case collect-cycle-chain target active [diagnostic-dictionary ty] of
   None -> None
   Some chain -> Some (join-cycle-names chain)
 
@@ -223,9 +288,8 @@ choose-given context allowed table sp wanted candidates st = case candidates of
                    else "supply one lexically with `with (cap = ...) in` or `f @{cap = ...}`, or take it in a `using` clause" in
         fail-step sp wanted (string-concat-all ["no ", diagnostic-dictionary norm, " capability in scope; ", hint]) table st
       else
-        let (goal-key, is-ground) = canon-goal-key st norm
-            goal-disp = diagnostic-dictionary norm
-        in case find-active-cycle goal-key goal-disp (context.active) of
+        let (goal-key, is-ground) = canon-goal-key st norm in
+        case find-active-cycle goal-key norm (context.active) of
           Some chain ->
             let msg = string-concat "recursive instance cycle in dictionary resolution: " chain in
             DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg (Some goal-key)
@@ -239,19 +303,16 @@ choose-given context allowed table sp wanted candidates st = case candidates of
                 case cached-err of
                   Some msg -> DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg None
                   None ->
-                    let next-ctx = push-active-goal goal-key goal-disp context in
+                    let next-ctx = push-active-goal goal-key norm context in
                     case choose-given-uncached next-ctx allowed table sp norm st of
                       DictOk ev next-table done ->
                         if is-ground && clean done then
-                          let (_, still-ground) = canon-goal-key done (normalize done norm) in
-                          if still-ground then
-                            let updated = DictTable (next-table.dt-scope-key) (hash-map-insert tkey ev (next-table.dt-solved)) (next-table.dt-failed) in
-                            DictOk ev updated done
-                          else DictOk ev next-table done
+                          let updated = DictTable (next-table.dt-scope-key) (hash-map-insert tkey ev (next-table.dt-solved)) (next-table.dt-failed) in
+                          DictOk ev updated done
                         else DictOk ev next-table done
                       DictErr ev next-table done msg cycle-root ->
                         let resolved-root = case cycle-root of
-                              Some r -> if r == goal-key then None else Some r
+                              Some r -> if eq-u64 r goal-key then None else Some r
                               None -> None
                             updated = if is-ground then (case resolved-root of
                               None -> DictTable (next-table.dt-scope-key) (next-table.dt-solved) (hash-map-insert tkey msg (next-table.dt-failed))

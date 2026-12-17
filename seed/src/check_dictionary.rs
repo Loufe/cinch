@@ -10,25 +10,192 @@ struct DictionaryTransfer {
     span: ast::Span,
 }
 
+/// 128-bit structural fingerprint for alpha-canonicalized goals and scopes.
+/// Computed by streaming dual-lane FNV-1a / SplitMix64 mixing with zero heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct GoalKey128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl GoalKey128 {
+    #[inline(always)]
+    fn combine(scope: GoalKey128, goal: GoalKey128) -> Self {
+        let mut lo = scope.lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ goal.lo;
+        let mut hi = scope.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ goal.hi;
+        lo ^= hi.rotate_left(29);
+        lo = lo.wrapping_mul(0x94d0_49bb_1331_11eb);
+        hi ^= lo.rotate_right(31);
+        hi = hi.wrapping_mul(0x1000_0000_01b3);
+        Self { lo, hi }
+    }
+}
+
+/// Zero-allocation dual-lane 128-bit streaming hasher.
+/// Implements `push`, `push_str`, and `std::fmt::Write` so `CanonState`
+/// hashes arbitrary canonical types/rows/indices/props without allocating a `String`.
+struct GoalHasher128 {
+    lo: u64,
+    hi: u64,
+}
+
+impl GoalHasher128 {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0x9e37_79b9_7f4a_7c15,
+        }
+    }
+
+    #[inline(always)]
+    fn mix_byte(&mut self, b: u8) {
+        self.lo = (self.lo ^ (b as u64)).wrapping_mul(0x1000_0000_01b3);
+        self.hi = (self.hi.rotate_left(7) ^ (b as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline(always)]
+    fn mix_u64(&mut self, v: u64) {
+        self.lo = (self.lo ^ v).wrapping_mul(0x1000_0000_01b3);
+        self.hi = (self.hi.rotate_left(13) ^ v.wrapping_mul(0x94d0_49bb_1331_11eb))
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    }
+
+    #[inline(always)]
+    fn push(&mut self, c: char) {
+        if c.is_ascii() {
+            self.mix_byte(c as u8);
+        } else {
+            self.mix_u64(c as u64);
+        }
+    }
+
+    #[inline(always)]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i + 8 <= bytes.len() {
+            let chunk = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+            self.mix_u64(chunk);
+            i += 8;
+        }
+        while i < bytes.len() {
+            self.mix_byte(bytes[i]);
+            i += 1;
+        }
+        self.mix_byte(0xff);
+    }
+
+    #[inline(always)]
+    fn finish(mut self) -> GoalKey128 {
+        self.lo ^= self.lo >> 33;
+        self.lo = self.lo.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.lo ^= self.lo >> 33;
+        self.hi ^= self.hi >> 30;
+        self.hi = self.hi.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.hi ^= self.hi >> 27;
+        GoalKey128 {
+            lo: self.lo,
+            hi: self.hi,
+        }
+    }
+}
+
+impl std::fmt::Write for GoalHasher128 {
+    #[inline(always)]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn write_char(&mut self, c: char) -> std::fmt::Result {
+        self.push(c);
+        Ok(())
+    }
+}
+
 trait ScopeBinderKey {
-    fn binder_key(&self) -> String;
+    fn feed_binder_hash(&self, h: &mut GoalHasher128);
 }
 
 impl ScopeBinderKey for LocalId {
-    fn binder_key(&self) -> String {
-        format!("L{}", self.0)
+    #[inline(always)]
+    fn feed_binder_hash(&self, h: &mut GoalHasher128) {
+        h.mix_byte(b'L');
+        h.mix_u64(self.0 as u64);
     }
 }
 
 impl ScopeBinderKey for IndexDictionaryBinding {
-    fn binder_key(&self) -> String {
-        format!("I{:?}", self.0)
+    #[inline(always)]
+    fn feed_binder_hash(&self, h: &mut GoalHasher128) {
+        h.mix_byte(b'I');
+        let _ = std::fmt::Write::write_fmt(h, format_args!("{:?}", self.0));
     }
 }
 
-struct ActiveDictGoal {
-    key: String,
-    display: String,
+/// Flat Structure-of-Arrays (SoA) active goal stack for SIMD-accelerated immediate cycle detection.
+/// Cold `ClassApp` values are kept in a separate column and formatted only if a cycle is actually hit.
+#[derive(Default)]
+struct ActiveGoalStack {
+    keys_lo: Vec<u64>,
+    keys_hi: Vec<u64>,
+    goals: Vec<ClassApp>,
+}
+
+impl ActiveGoalStack {
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.keys_lo.is_empty()
+    }
+
+    #[inline(always)]
+    fn push(&mut self, key: GoalKey128, goal: ClassApp) {
+        self.keys_lo.push(key.lo);
+        self.keys_hi.push(key.hi);
+        self.goals.push(goal);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) {
+        self.keys_lo.pop();
+        self.keys_hi.pop();
+        self.goals.pop();
+    }
+
+    /// SIMD-accelerated search over contiguous `keys_lo` column (NEON 2x u64 on ARM64).
+    #[inline]
+    fn position(&self, key: GoalKey128) -> Option<usize> {
+        let len = self.keys_lo.len();
+        let mut i = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            use core::arch::aarch64::{vceqq_u64, vdupq_n_u64, vld1q_u64, vmaxvq_u32, vreinterpretq_u32_u64};
+            let needle = vdupq_n_u64(key.lo);
+            let ptr = self.keys_lo.as_ptr();
+            while i + 2 <= len {
+                let v = vld1q_u64(ptr.add(i));
+                let cmp = vceqq_u64(v, needle);
+                if vmaxvq_u32(vreinterpretq_u32_u64(cmp)) != 0 {
+                    if *self.keys_lo.get_unchecked(i) == key.lo && *self.keys_hi.get_unchecked(i) == key.hi {
+                        return Some(i);
+                    }
+                    if *self.keys_lo.get_unchecked(i + 1) == key.lo && *self.keys_hi.get_unchecked(i + 1) == key.hi {
+                        return Some(i + 1);
+                    }
+                }
+                i += 2;
+            }
+        }
+        while i < len {
+            if self.keys_lo[i] == key.lo && self.keys_hi[i] == key.hi {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -41,20 +208,203 @@ enum DictTableOutcome<B> {
     Failed {
         message: String,
         searches: Vec<(String, String)>,
-        cycle_root: Option<String>,
+        cycle_root: Option<GoalKey128>,
     },
 }
 
+const CTRL_EMPTY: u8 = 0x00;
+
+#[inline(always)]
+fn h2_tag(hi: u64) -> u8 {
+    0x80 | ((hi >> 57) as u8)
+}
+
+/// 16-way SIMD control-byte match (ARM64 NEON / x86-64 SSE2 / portable fallback).
+/// Caller guarantees `ptr` has at least 16 readable bytes (guaranteed by `ctrl`'s 16-byte mirror tail).
+#[inline(always)]
+unsafe fn match_ctrl_16(ptr: *const u8, needle: u8) -> u16 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+        };
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+        let group = vld1q_u8(ptr);
+        let cmp = vceqq_u8(group, vdupq_n_u8(needle));
+        let masked = vandq_u8(cmp, vld1q_u8(WEIGHTS.as_ptr()));
+        let lo = vaddv_u8(vget_low_u8(masked)) as u16;
+        let hi = vaddv_u8(vget_high_u8(masked)) as u16;
+        return lo | (hi << 8);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, __m128i};
+        let group = _mm_loadu_si128(ptr as *const __m128i);
+        let cmp = _mm_cmpeq_epi8(group, _mm_set1_epi8(needle as i8));
+        return _mm_movemask_epi8(cmp) as u16;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let mut mask = 0u16;
+        for lane in 0..16 {
+            if *ptr.add(lane) == needle {
+                mask |= 1u16 << lane;
+            }
+        }
+        mask
+    }
+}
+
+/// Flat Structure-of-Arrays (SoA) SwissTable-style dictionary resolution table.
+/// Uses 16-way SIMD control-byte probing over parallel `ctrl`, `keys_lo`, `keys_hi`, and `val_idx`
+/// columns, indexing dense `outcomes` without heap-allocated `String` keys.
 struct DictTable<B = LocalId> {
-    entries: HashMap<String, DictTableOutcome<B>>,
+    ctrl: Vec<u8>,
+    keys_lo: Vec<u64>,
+    keys_hi: Vec<u64>,
+    val_idx: Vec<u32>,
+    outcomes: Vec<DictTableOutcome<B>>,
+    mask: usize,
     hits: usize,
 }
 
 impl<B> Default for DictTable<B> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            ctrl: Vec::new(),
+            keys_lo: Vec::new(),
+            keys_hi: Vec::new(),
+            val_idx: Vec::new(),
+            outcomes: Vec::new(),
+            mask: 0,
             hits: 0,
+        }
+    }
+}
+
+impl<B> DictTable<B> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.outcomes.len()
+    }
+
+    fn clear(&mut self) {
+        self.ctrl.fill(CTRL_EMPTY);
+        self.outcomes.clear();
+        self.hits = 0;
+    }
+
+    fn reserve_for_insert(&mut self) {
+        let cap = if self.mask == 0 { 0 } else { self.mask + 1 };
+        if cap == 0 || (self.outcomes.len() + 1) * 8 >= cap * 7 {
+            let new_cap = (cap * 2).max(32);
+            self.rehash(new_cap);
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= 16);
+        let new_mask = new_cap - 1;
+        let mut new_ctrl = vec![CTRL_EMPTY; new_cap + 16];
+        let mut new_lo = vec![0u64; new_cap];
+        let mut new_hi = vec![0u64; new_cap];
+        let mut new_val = vec![u32::MAX; new_cap];
+
+        let old_cap = if self.mask == 0 { 0 } else { self.mask + 1 };
+        for i in 0..old_cap {
+            let tag = self.ctrl[i];
+            if tag == CTRL_EMPTY {
+                continue;
+            }
+            let lo = self.keys_lo[i];
+            let hi = self.keys_hi[i];
+            let v = self.val_idx[i];
+            let mut pos = (lo as usize) & new_mask;
+            loop {
+                let empty_mask = unsafe { match_ctrl_16(new_ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+                if empty_mask != 0 {
+                    let slot = (pos + empty_mask.trailing_zeros() as usize) & new_mask;
+                    new_ctrl[slot] = tag;
+                    if slot < 16 {
+                        new_ctrl[new_cap + slot] = tag;
+                    }
+                    new_lo[slot] = lo;
+                    new_hi[slot] = hi;
+                    new_val[slot] = v;
+                    break;
+                }
+                pos = (pos + 16) & new_mask;
+            }
+        }
+
+        self.ctrl = new_ctrl;
+        self.keys_lo = new_lo;
+        self.keys_hi = new_hi;
+        self.val_idx = new_val;
+        self.mask = new_mask;
+    }
+
+    #[inline]
+    fn get(&self, key: GoalKey128) -> Option<&DictTableOutcome<B>> {
+        if self.mask == 0 {
+            return None;
+        }
+        let tag = h2_tag(key.hi);
+        let mut pos = (key.lo as usize) & self.mask;
+        loop {
+            let mut match_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while match_mask != 0 {
+                let lane = match_mask.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if unsafe {
+                    *self.keys_lo.get_unchecked(slot) == key.lo
+                        && *self.keys_hi.get_unchecked(slot) == key.hi
+                } {
+                    let idx = unsafe { *self.val_idx.get_unchecked(slot) } as usize;
+                    return self.outcomes.get(idx);
+                }
+                match_mask &= match_mask - 1;
+            }
+            let empty_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+            if empty_mask != 0 {
+                return None;
+            }
+            pos = (pos + 16) & self.mask;
+        }
+    }
+
+    fn insert(&mut self, key: GoalKey128, outcome: DictTableOutcome<B>) {
+        self.reserve_for_insert();
+        let tag = h2_tag(key.hi);
+        let cap = self.mask + 1;
+        let mut pos = (key.lo as usize) & self.mask;
+        loop {
+            let mut match_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), tag) };
+            while match_mask != 0 {
+                let lane = match_mask.trailing_zeros() as usize;
+                let slot = (pos + lane) & self.mask;
+                if self.keys_lo[slot] == key.lo && self.keys_hi[slot] == key.hi {
+                    let idx = self.val_idx[slot] as usize;
+                    self.outcomes[idx] = outcome;
+                    return;
+                }
+                match_mask &= match_mask - 1;
+            }
+            let empty_mask = unsafe { match_ctrl_16(self.ctrl.as_ptr().add(pos), CTRL_EMPTY) };
+            if empty_mask != 0 {
+                let slot = (pos + empty_mask.trailing_zeros() as usize) & self.mask;
+                let idx = self.outcomes.len() as u32;
+                self.outcomes.push(outcome);
+                self.ctrl[slot] = tag;
+                if slot < 16 {
+                    self.ctrl[cap + slot] = tag;
+                }
+                self.keys_lo[slot] = key.lo;
+                self.keys_hi[slot] = key.hi;
+                self.val_idx[slot] = idx;
+                return;
+            }
+            pos = (pos + 16) & self.mask;
         }
     }
 }
@@ -69,13 +419,13 @@ struct CheckerDictTable {
     provisional_declarations: bool,
     cur_mod_params_len: usize,
     current_module: String,
-    active_reprs_key: String,
+    active_reprs_hash: u64,
     table: DictTable<LocalId>,
 }
 
 struct InternalSolveErr {
     error: Error,
-    cycle_root: Option<String>,
+    cycle_root: Option<GoalKey128>,
 }
 
 impl InternalSolveErr {
@@ -86,7 +436,7 @@ impl InternalSolveErr {
         }
     }
 
-    fn cycle(error: Error, root: String) -> Self {
+    fn cycle(error: Error, root: GoalKey128) -> Self {
         Self {
             error,
             cycle_root: Some(root),
@@ -170,13 +520,14 @@ struct DictionaryResolver<'a, B = LocalId> {
     uni: ResolverUni<'a>,
     transfers: Vec<DictionaryTransfer>,
     table: DictTable<B>,
-    active: Vec<ActiveDictGoal>,
+    active: ActiveGoalStack,
     searches: Vec<(String, String)>,
 }
 
 struct CanonState<'a> {
     uni: &'a ResolverUni<'a>,
-    metas: HashMap<String, usize>,
+    /// Compact flat list of `(tag_byte, meta_id)` — zero allocation for ground goals!
+    metas: Vec<(u8, usize)>,
     is_ground: bool,
 }
 
@@ -184,24 +535,24 @@ impl<'a> CanonState<'a> {
     fn new(uni: &'a ResolverUni<'a>) -> Self {
         Self {
             uni,
-            metas: HashMap::new(),
+            metas: Vec::new(),
             is_ground: true,
         }
     }
 
     fn intern_meta(&mut self, tag: &str, id: usize) -> usize {
         self.is_ground = false;
-        let k = format!("{tag}:{id}");
-        if let Some(&slot) = self.metas.get(&k) {
+        let tb = tag.as_bytes().first().copied().unwrap_or(0);
+        if let Some(slot) = self.metas.iter().position(|&(t, m)| t == tb && m == id) {
             slot
         } else {
             let slot = self.metas.len();
-            self.metas.insert(k, slot);
+            self.metas.push((tb, id));
             slot
         }
     }
 
-    fn check_region(&mut self, r: &crate::intern::Interned, out: &mut String) {
+    fn check_region(&mut self, r: &crate::intern::Interned, out: &mut GoalHasher128) {
         let resolved = self.uni.with_ref(|u| u.resolve_region(*r));
         if self.uni.with_ref(|u| u.is_flex_region(resolved)) {
             self.is_ground = false;
@@ -210,7 +561,7 @@ impl<'a> CanonState<'a> {
     }
 
     #[crate::grows_stack]
-    fn write_row(&mut self, row: &EffRow, out: &mut String) {
+    fn write_row(&mut self, row: &EffRow, out: &mut GoalHasher128) {
         let rz = self.uni.zonk_row(row);
         out.push('{');
         for (i, l) in rz.labels.iter().enumerate() {
@@ -245,7 +596,7 @@ impl<'a> CanonState<'a> {
     }
 
     #[crate::grows_stack]
-    fn write_idx(&mut self, term: &ITerm, out: &mut String) {
+    fn write_idx(&mut self, term: &ITerm, out: &mut GoalHasher128) {
         let tz = self.uni.with_ref(|u| u.resolve_idx(term));
         match &tz {
             ITerm::Var(v) => {
@@ -349,7 +700,7 @@ impl<'a> CanonState<'a> {
     }
 
     #[crate::grows_stack]
-    fn write_prop(&mut self, prop: &PTerm, out: &mut String) {
+    fn write_prop(&mut self, prop: &PTerm, out: &mut GoalHasher128) {
         let pz = self.uni.resolve_prop(prop);
         match &pz {
             PTerm::Lit(b) => out.push_str(if *b { "PTrue" } else { "PFalse" }),
@@ -454,7 +805,7 @@ impl<'a> CanonState<'a> {
     }
 
     #[crate::grows_stack]
-    fn write_ty(&mut self, ty: &Ty, out: &mut String) {
+    fn write_ty(&mut self, ty: &Ty, out: &mut GoalHasher128) {
         let tz = self.uni.zonk(ty);
         match &tz {
             Ty::Int => out.push_str("Int"),
@@ -662,7 +1013,7 @@ impl<'a> CanonState<'a> {
         }
     }
 
-    fn write_class_app(&mut self, wanted: &ClassApp, out: &mut String) {
+    fn write_class_app(&mut self, wanted: &ClassApp, out: &mut GoalHasher128) {
         out.push_str(wanted.class.as_str());
         out.push('[');
         for (i, a) in wanted.args.iter().enumerate() {
@@ -675,29 +1026,30 @@ impl<'a> CanonState<'a> {
     }
 }
 
-fn canon_class_app(uni: &ResolverUni<'_>, wanted: &ClassApp) -> (String, bool) {
+fn canon_class_app(uni: &ResolverUni<'_>, wanted: &ClassApp) -> (GoalKey128, bool) {
     let mut state = CanonState::new(uni);
-    let mut out = String::new();
+    let mut out = GoalHasher128::new();
     state.write_class_app(wanted, &mut out);
-    (out, state.is_ground)
+    (out.finish(), state.is_ground)
 }
 
-fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> String {
+fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> GoalKey128 {
     if scope.is_empty() {
-        return String::new();
+        return GoalKey128::default();
     }
-    let mut out = String::new();
+    let mut out = GoalHasher128::new();
     for (i, (b, c)) in scope.iter().enumerate() {
         if i > 0 {
             out.push(';');
         }
-        out.push_str(&b.binder_key());
+        b.feed_binder_hash(&mut out);
         out.push(':');
         let cz = uni.zonk_class(c);
         let (ckey, _) = canon_class_app(uni, &cz);
-        out.push_str(&ckey);
+        out.mix_u64(ckey.lo);
+        out.mix_u64(ckey.hi);
     }
-    out
+    out.finish()
 }
 
 impl<'a, B> DictionaryResolver<'a, B> {
@@ -711,7 +1063,7 @@ impl<'a, B> DictionaryResolver<'a, B> {
             uni,
             transfers: Vec::new(),
             table,
-            active: Vec::new(),
+            active: ActiveGoalStack::default(),
             searches: Vec::new(),
         }
     }
@@ -904,12 +1256,11 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         }
 
         let (goal_key, is_ground) = canon_class_app(&self.uni, &wanted_z);
-        let goal_disp = crate::diagnostic!("{}", wanted_z);
-        if let Some(pos) = self.active.iter().position(|g| g.key == goal_key) {
-            let chain: String = self.active[pos..]
+        if let Some(pos) = self.active.position(goal_key) {
+            let chain: String = self.active.goals[pos..]
                 .iter()
-                .map(|g| g.display.as_str())
-                .chain(std::iter::once(goal_disp.as_str()))
+                .map(|g| crate::diagnostic!("{}", g))
+                .chain(std::iter::once(crate::diagnostic!("{}", wanted_z)))
                 .collect::<Vec<_>>()
                 .join(" -> ");
             return Err(InternalSolveErr::cycle(
@@ -924,12 +1275,12 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let table_eligible = is_ground && !self.checker.provisional_declarations;
         let table_key = if table_eligible {
             let scope_key = scope_cache_key(&self.uni, scope);
-            let k = if scope_key.is_empty() {
-                goal_key.clone()
+            let k = if scope.is_empty() {
+                goal_key
             } else {
-                format!("{scope_key}|{goal_key}")
+                GoalKey128::combine(scope_key, goal_key)
             };
-            if let Some(entry) = self.table.entries.get(&k).cloned() {
+            if let Some(entry) = self.table.get(k).cloned() {
                 match entry {
                     DictTableOutcome::Solved {
                         expr,
@@ -951,7 +1302,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                         searches,
                         cycle_root,
                     } => {
-                        if cycle_root.is_none() || cycle_root.as_deref() == Some(goal_key.as_str()) {
+                        if cycle_root.is_none() || cycle_root == Some(goal_key) {
                             self.table.hits += 1;
                             for (c, h) in &searches {
                                 self.record_search(c, h);
@@ -966,10 +1317,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             None
         };
 
-        self.active.push(ActiveDictGoal {
-            key: goal_key.clone(),
-            display: goal_disp,
-        });
+        self.active.push(goal_key, wanted_z.clone());
         let transfers_start = self.transfers.len();
         let searches_start = self.searches.len();
         let res = self.solve_uncached(&wanted_z, scope, depth, span);
@@ -980,7 +1328,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 if let Some(k) = table_key {
                     let (_, still_ground) = canon_class_app(&self.uni, &self.uni.zonk_class(&wanted_z));
                     if still_ground {
-                        self.table.entries.insert(
+                        self.table.insert(
                             k,
                             DictTableOutcome::Solved {
                                 expr: expr.clone(),
@@ -999,13 +1347,13 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             }
             Err(mut err) => {
                 self.transfers.truncate(transfers_start);
-                let self_contained_cycle = err.cycle_root.as_deref() == Some(goal_key.as_str());
+                let self_contained_cycle = err.cycle_root == Some(goal_key);
                 if self_contained_cycle {
                     err.cycle_root = None;
                 }
                 if let Some(k) = table_key {
                     if err.cycle_root.is_none() {
-                        self.table.entries.insert(
+                        self.table.insert(
                             k,
                             DictTableOutcome::Failed {
                                 message: err.error.message.clone(),
@@ -1931,7 +2279,7 @@ mod tabled_dict_tests {
             .solve(&ClassApp { class: "C14".into(), args: vec![Ty::Int] }, &[], 0, span)
             .expect("diamond hierarchy must resolve");
         assert!(matches!(res, SolveOutcome::Solved(_)));
-        assert_eq!(resolver.table.entries.len(), 15, "C0..C14 tabled exactly once");
+        assert_eq!(resolver.table.len(), 15, "C0..C14 tabled exactly once");
         assert_eq!(resolver.table.hits, 14, "each level C1..C14 reuses C(k-1) from the table");
     }
 
