@@ -26,7 +26,7 @@ import text/parse (Parsed)
 import text/scan (string-contains, string-drop, string-ends-with, string-index-of, string-join, string-split-on, string-starts-with, string-strip, string-take)
 
 export SnapshotSpec (..), is-derive-req-stub
-export collect-class-mods, head-ctor-symbol, resolve-derive-sig, sig-symbol-of-head
+export reflect-generated-instances, collect-class-mods, head-ctor-symbol, resolve-derive-sig, sig-symbol-of-head
 export collect-snapshot-specs, collect-snapshot-paths
 export populate-snapshots, populate-reflection-tables, populate-resolved-instances
 export render-table-record-decls, builtin-compiler-row-decls
@@ -741,6 +741,9 @@ resolve-derive-sig mname cls class-map =
           if cls == "Generic" then "data/generic/Generic"
           else if cls == "Eq" then "relation/eq/Eq"
           else if cls == "Show" then "text/show/Show"
+          else if cls == "Serialize" || cls == "Deserialize" then "data/serde/" <> cls
+          else if cls == "FromAttachment" then "data/trace/FromAttachment"
+          else if cls == "Throwable" then "effect/throw/Throwable"
           else if cls == "ToJSON" then "text/json/types/ToJSON"
           else if cls == "FromJSON" then "text/json/types/FromJSON"
           else mname <> "/" <> cls
@@ -1005,7 +1008,9 @@ populate-mods attr-schemas class-map type-owners ms store = case ms of
           , ("span", span-to-mv (m.span))
           ] in
     let s1 = table-insert-row "meta/modules" mod-row store
-        s2 = populate-mod-decls attr-schemas class-map type-owners tattrs mname ds s1
+        -- Local type names shadow equally named types in sibling modules.
+        local-owners = collect-mod-type-owners mname ds type-owners
+        s2 = populate-mod-decls attr-schemas class-map local-owners tattrs mname ds s1
     in populate-mods attr-schemas class-map type-owners rest s2
 
 normalize-ctor-name: String -> String -> String
@@ -1023,17 +1028,60 @@ ctor-name-of-type mname ty = case ty of
   TForall _ _ body -> ctor-name-of-type mname body
   _ -> ""
 
-#[diverges]
+-- Reflection keys an instance by the first argument of the signature.
+-- The other arguments are not part of head_type, even for an applied head.
+instance-target: TypeExpr -> Option TypeExpr
+instance-target ty = case ty of
+  TApp _ _ args -> case type-args-of args of
+    first : _ -> Some first
+    [] -> None
+  TUsing _ _ body -> instance-target body
+  TForall _ _ body -> instance-target body
+  _ -> None
+
 head-ctor-symbol: String -> TypeExpr -> String
-head-ctor-symbol mname head-ty = case head-ty of
-  TName _ n -> normalize-ctor-name mname n
-  TApp _ f args ->
-    case reverse (type-args-of args) of
-      last-arg : _ -> ctor-name-of-type mname last-arg
-      [] -> head-ctor-symbol mname f
-  TUsing _ _ body -> head-ctor-symbol mname body
-  TForall _ _ body -> head-ctor-symbol mname body
-  _ -> ""
+head-ctor-symbol mname head-ty = case instance-target head-ty of
+  Some ty -> ctor-name-of-type mname ty
+  None -> ""
+
+instance-constraints: String -> HashMap String String -> TypeExpr -> List MetaVal
+instance-constraints home classes ty = case ty of
+  TUsing _ bounds body ->
+    let items = case bounds of TTuple _ args -> type-args-of args; _ -> [bounds] in
+    map (\bound -> MVString (sig-symbol-of-head home classes bound)) items <> instance-constraints home classes body
+  TForall _ _ body -> instance-constraints home classes body
+  _ -> []
+
+reflect-instance: Bool -> HashMap String String -> HashMap String String -> String -> Decl -> MetaTableStore -> MetaTableStore
+reflect-instance source classes owners home d store = case d of
+  DInstance sp implicit name params head-ty _ ->
+    let pnames = map (\(TypeParam _ pname _ _) -> pname) params
+        target = case instance-target head-ty of
+          Some ty -> render-qualified-type-expr owners pnames ty
+          None -> ""
+        ctor = head-ctor-symbol home head-ty
+        row =
+          [ ("symbol", MVSymbol (home <> "/" <> name))
+          , ("module", MVModulePath home)
+          , ("signature", MVSymbol (sig-symbol-of-head home classes head-ty))
+          , ("head_type", MVTypeExpr target)
+          , ("head_ctor", MVSymbol ctor)
+          , ("constraints", MVList (instance-constraints home classes head-ty))
+          , ("is_implicit", MVBool implicit)
+          , ("span", span-to-mv sp)
+          ]
+        frozen = if source then table-insert-row "meta/source-instances" row store else store
+        origin = if source then "Source" else "Derived"
+    in table-insert-row "meta/instances" (row <> [("origin", MVSymbol origin)]) frozen
+  _ -> store
+
+reflect-generated-instances: List Module -> List (String, List Decl) -> MetaTableStore -> MetaTableStore
+reflect-generated-instances ms groups store = case groups of
+  [] -> store
+  _ ->
+    let classes = collect-class-mods ms hash-map-empty
+        owners = collect-type-owners ms default-prelude-type-owners
+    in foldl (\acc (home, ds) -> foldl (\st d -> reflect-instance False classes owners home d st) acc ds) store groups
 
 sig-symbol-of-head: String -> HashMap String String -> TypeExpr -> String
 sig-symbol-of-head mname class-map head-ty = case head-ty of
@@ -1158,19 +1206,7 @@ populate-mod-decls attr-schemas class-map type-owners tattrs mname ds store = ca
                     , ("span", span-to-mv sp)
                     ] in
               insert-type-attr-rows attr-schemas mname sym raw-attrs (table-insert-row "meta/types" trow store)
-            DInstance sp is-imp iname _ head-ty _ ->
-              let sig-sym = sig-symbol-of-head mname class-map head-ty in
-              let hctor = head-ctor-symbol mname head-ty in
-              let irow =
-                    [ ("symbol", MVSymbol (mname <> "/" <> iname))
-                    , ("module", MVModulePath mname)
-                    , ("signature", MVSymbol sig-sym)
-                    , ("head_type", MVTypeExpr (render-type-expr head-ty))
-                    , ("head_ctor", MVSymbol hctor)
-                    , ("is_implicit", MVBool is-imp)
-                    , ("span", span-to-mv sp)
-                    ] in
-              table-insert-row "meta/source-instances" irow store
+            DInstance _ _ _ _ _ _ -> reflect-instance True class-map type-owners mname d store
             DSig sp fname _ ->
               let sym = mname <> "/" <> fname in
               let raw-attrs = case hash-map-lookup fname tattrs of Some xs -> xs; None -> [] in
@@ -1337,7 +1373,7 @@ builtin-compiler-row-decls: Module -> Option String
 builtin-compiler-row-decls m =
   if m.name /= "meta/compiler" || has-decl-named "CompilerDiagnostic" (module-decls m) then None
   else Some (string-join "\n"
-    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands"
+    [ "export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep, CompilerTypeDecl, CompilerInstanceDecl, CompilerValueDecl, CompilerOpenVariant, CompilerDeriveRequest, CompilerDiagnostic, CompilerHideSymbol, CompilerAllowLint, CompilerDenyLint, CompilerTest, CompilerArtifact, CompilerWrapFn, CompilerWrapOrder, MetaTypes, MetaFields, MetaCtors, MetaSourceInstances, MetaModules, MetaFunctions, MetaInstances, MetaResolvedInstances, MetaSyntaxIslands"
     , "data TypeDeclAst | TypeDeclAst: String -> TypeDeclAst"
     , "data InstanceDeclAst | InstanceDeclAst: String -> InstanceDeclAst"
     , "data ValueDeclAst | ValueDeclAst: String -> ValueDeclAst"
@@ -1347,6 +1383,7 @@ builtin-compiler-row-decls m =
     , "data CompilerTypeDecl = { module: ModulePath, decl: TypeDeclAst, origin: Span }"
     , "data CompilerInstanceDecl = { module: ModulePath, decl: InstanceDeclAst, origin: Span }"
     , "data CompilerValueDecl = { module: ModulePath, decl: ValueDeclAst, origin: Span }"
+    , "data CompilerOpenVariant = { open_type: Symbol, ctor_name: String, arg_types: List TypeExpr, owner_module: ModulePath, span: Span }"
     , "data CompilerDeriveRequest = { target: Symbol, signature: Symbol, options: Option MetaDyn, target_module: ModulePath, span: Span }"
     , "data CompilerDiagnostic = { severity: Symbol, code: String, span: Span, message: String, notes: List (Span, String), code_flow: List (Span, String), suggest_edit: Option (Span, String, String), target: Option Symbol }"
     , "data CompilerHideSymbol = { in_module: ModulePath, symbol: Symbol, reason: String, span: Span }"

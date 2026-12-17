@@ -145,6 +145,33 @@ fn registry_reconstructs_live_heterogeneous_causes_and_metadata() {
 }
 
 #[test]
+fn generated_registry_distinguishes_applied_types() {
+    let source = common::cinch_corpus::source(
+        "serde_streaming",
+        "generated_registry_distinguishes_applied_types",
+    );
+    assert_eq!(
+        run_program("generated-registry-distinguishes-applied-types", source),
+        7
+    );
+}
+
+#[test]
+fn generated_registry_round_trips_causes_and_nested_metadata() {
+    let source = common::cinch_corpus::source(
+        "serde_streaming",
+        "generated_registry_round_trips_causes_and_nested_metadata",
+    );
+    assert_eq!(
+        run_program(
+            "generated-registry-round-trips-causes-and-nested-metadata",
+            source
+        ),
+        7
+    );
+}
+
+#[test]
 fn extension_cannot_add_a_variant_to_a_closed_trace() {
     let source = common::cinch_corpus::source(
         "serde_streaming",

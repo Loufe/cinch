@@ -1,0 +1,73 @@
+-- expect: run 7
+import meta/trace-registry
+import meta/compiler (decl)
+import data/trace as trace
+import data/serde
+import data/serde/json
+import data/serde/binary
+import data/core (List, Nil, Cons, Result, Ok, Err)
+import effect/throw
+import data/option (Some)
+
+data Inner
+  | Refused: I64 -> Trace -> Inner
+
+data Context
+  | Account: String -> Context
+
+meta rule derive-payloads = do
+  i <- codecs current-module
+  insert compiler/OpenVariant (variant i)
+  insert compiler/InstanceDecl (decl/here (writer i))
+  insert compiler/InstanceDecl (decl/here (reader i))
+
+meta rule register = do
+  xs <- sort-by (.symbol) (codecs current-module)
+  insert compiler/ValueDecl (decl/here (registry-decl 'registry xs))
+
+instance Serialize_Inner: Serialize Inner
+  serialize-into sink x = case x of Refused n trace -> serialize-into sink (n, trace)
+
+instance Deserialize_Inner: Deserialize Inner
+  deserialize-from src = do
+    pair <- deserialize-from src
+    case pair of (n, trace) -> pure (Refused n trace)
+
+instance Serialize_Context: Serialize Context
+  serialize-into sink x = case x of Account name -> sink.ser-string name
+
+instance Deserialize_Context: Deserialize Context
+  deserialize-from src = do
+    name <- src.de-string ()
+    pure (Account name)
+
+original: Caught Bool
+original =
+  let context = throwable-attachment (Account "blue")
+      cause = throwable-attachment (Refused 19 (MkTrace [Metadata context]))
+  in MkCaught False (MkTrace [Cause cause (MkTrace [Metadata context])])
+
+matches: Result String (Caught Bool) -> Bool
+matches result = case result of
+  Ok (MkCaught False (MkTrace (Cons (Cause a (MkTrace (Cons (Metadata b) Nil))) Nil))) ->
+    case attachment-value a of
+      Some value -> case trace/from-attachment value of
+        Some (Refused 19 inner) -> case (trace/metas @Context inner, trace/metas @Context (MkTrace [Metadata b])) of
+          (Cons (Account x) Nil, Cons (Account y) Nil) -> x == "blue" && y == x
+          _ -> False
+        _ -> False
+      _ -> False
+  _ -> False
+
+unknown: Result String (Caught Bool) -> Bool
+unknown result = case result of
+  Err msg -> msg == "unregistered trace payload"
+  _ -> False
+
+main: Int
+main = case (encode-binary original, encode-json original) of
+  (Ok bytes, Ok json) ->
+    if not (matches (decode-binary-with registry bytes)) then 1
+    else if not (matches (decode-json-with registry json)) then 2
+    else if unknown (decode-json json) && unknown (decode-binary bytes) then 7 else 3
+  _ -> 4
