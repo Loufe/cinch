@@ -1,4 +1,4 @@
-//! Exercise the same project with a changed dependency and an unchanged entry.
+//! Check dependency interfaces and execution across separately built modules.
 mod common;
 use common::cinch_corpus::source;
 
@@ -24,11 +24,41 @@ fn build_uses_the_current_dependency_and_publishes_its_interface() {
     )
     .unwrap();
     assert_eq!(common::run_executable(&dir, "Main.cinch").unwrap(), 11);
+    assert_module_builds(&dir, 2, &["fixture__value"]);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn parameterized_effect_and_its_operations_cross_a_module_boundary() {
+    let dir = common::project(
+        "staged_effect",
+        &[
+            ("Main.cinch", source("staged_project", "client")),
+            ("fixture/reply.cinch", source("staged_project", "effect")),
+        ],
+    );
+    assert_eq!(common::run_executable(&dir, "Main.cinch").unwrap(), 0);
+    assert_module_builds(&dir, 1, &["fixture__reply"]);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn single_entry_with_stdlib_imports_builds_dependency_layers() {
+    let dir = common::project(
+        "staged_stdlib",
+        &[("Main.cinch", source("fold_loops", "buffered_throw"))],
+    );
+    assert_eq!(common::run_executable(&dir, "Main.cinch").unwrap(), 0);
+    assert_module_builds(&dir, 1, &["effect__throw", "stream__fold"]);
+    common::cleanup(&dir);
+}
+
+fn assert_module_builds(dir: &std::path::Path, expected: usize, modules: &[&str]) {
     if std::env::var_os("CINCH_TEST_STANDALONE").is_some()
         && common::external_frontend::configured().unwrap().is_some()
     {
-        // Both invocations must have compiled real dependency modules.
-        // The bundled frontend could also produce the two exit codes.
+        // Every invocation must compile real dependency modules.
+        // The bundled frontend could also produce the same exit codes.
         let builds = std::fs::read_dir(dir.join(".cinch-self-tests")).unwrap();
         let mut count = 0;
         for build in builds {
@@ -36,10 +66,12 @@ fn build_uses_the_current_dependency_and_publishes_its_interface() {
             let receipt = std::fs::read(path.join("invocation.json")).unwrap();
             let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
             assert_eq!(receipt["driver"], "module-build");
-            assert!(path.join("modules/fixture__value/layer.cpk").is_file());
+            for module in modules {
+                let layer = path.join("modules").join(module).join("layer.cpk");
+                assert!(layer.is_file(), "missing {}", layer.display());
+            }
             count += 1;
         }
-        assert_eq!(count, 2);
+        assert_eq!(count, expected);
     }
-    common::cleanup(&dir);
 }

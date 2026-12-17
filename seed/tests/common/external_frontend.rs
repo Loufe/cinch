@@ -669,11 +669,10 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
         ("path", Json::Str(relative.clone())),
         ("hash", Json::Str(cinch::interface::content_hash(text))),
     ])).collect();
-    // Count reachable project files before adding implicit prelude sources.
-    // A standalone snippet still uses the source frontend, where declarations
-    // such as effect operation tables can remain in the same compilation unit.
+    // Source dependencies discovered outside the project use the same
+    // checked module boundaries as explicitly supplied files.
     // Custom targets and explicit IR/object requests retain their own commands.
-    if matches!(mode, Mode::Build | Mode::Run) && files.len() > 1
+    if matches!(mode, Mode::Build | Mode::Run) && sources.len() > 1
         && objects.is_none() && request.flags.is_empty() && request.link.is_none()
         && request.unit_roots.is_empty() && !request.emit_core
         && std::env::var_os("CINCH_TEST_STANDALONE").is_some()
