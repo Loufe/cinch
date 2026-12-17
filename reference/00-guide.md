@@ -2,6 +2,20 @@
 
 This manual specifies the Cinch language, compiler CLI, type and effect systems, memory model, and toolchain for working developers. Use it when you need exact syntax, flags, or diagnostic rules; start with the [language tutorial](../learn/00-tutorial.md) if you want guided lessons with exercises.
 
+# Reading a signature with braces
+
+| Form | What it means |
+| --- | --- |
+| [`data Engine @{ input, output, error = String }`](04-types-and-kinds.md#named-type-parameters) | Declare named type slots. A missing kind means `Type`. |
+| [`Engine { input = Bytes, ..e }`](04-types-and-kinds.md#named-type-parameters) | Fix one slot and capture the rest. Use `e.output` elsewhere in this signature. |
+| [`forall b {..}.`](04-types-and-kinds.md#partially-explicit-quantification) | Choose `b` with `@T` and infer the remaining free variables. |
+| [`{ port: Int } -> Int`](03-expressions-and-patterns.md#shape-arguments) | Accept one argument with a public `port` field. Name and compose these requirements with `shape`. |
+| [`{ port = 8080 }` and `{ ..config, port = 8080 }`](03-expressions-and-patterns.md#contextual-construction-and-record-bindings) | Construct a record from context or update a known record. |
+| [`listen _ { port = _ }`](03-expressions-and-patterns.md#argument-holes) | Leave two arguments for later, in written order. |
+| [`effects App = [..Base, STM]`](09-effects-and-capabilities.md#effect-row-aliases) | Compose a named effect row with another effect. |
+
+For a complete program, see [Reading a signature in the editor](27-language-server.md#reading-a-signature-in-the-editor).
+
 # Chapters
 
 ## Toolchain and workflow

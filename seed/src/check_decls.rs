@@ -7133,6 +7133,8 @@ fn rewrite_rec_captures(
 
 fn has_slot_header(d: &ast::Decl) -> bool {
     match d {
+        ast::Decl::Attributed { inner, .. } => has_slot_header(inner),
+        ast::Decl::ValueSig { ty, .. } => matches!(ty, ast::Type::Forall(ps, _, _) if ps.iter().any(|p| p.name.text == "..")),
         ast::Decl::Data(data) => data.params.first().is_some_and(|p| p.slot.is_some()),
         ast::Decl::TypeAlias(alias) => alias.params.first().is_some_and(|p| p.slot.is_some()),
         _ => false,
@@ -41242,6 +41244,9 @@ impl Checker {
         if !slots.is_empty() {
             iface.exports.extra.insert("type_slots".into(), JsonValue::Arr(slots.into_values().collect()));
         }
+        if let Some(rows) = self.structural_aliases.get(module) {
+            iface.exports.extra.insert("structural_aliases".into(), JsonValue::Arr(rows.clone()));
+        }
         if !exported_type_aliases.is_empty() {
             iface
                 .exports
@@ -42840,6 +42845,11 @@ fn check_program_multi_full_prepared_core(
         let views = target_views(modules_buf.as_slice(), resolve_profile)?;
         modules_buf = ModuleSlice::Owned(views);
     }
+    let (expanded, structural_aliases) = crate::parser::shapes::prepare(modules_buf.as_slice(), &scx.imported)?;
+    if let Some(ready) = expanded { modules_buf = ModuleSlice::Owned(ready); }
+    if let Some(expanded) = crate::parser::shapes::imported_views(modules_buf.as_slice(), &scx.imported) {
+        modules_buf = ModuleSlice::Owned(expanded);
+    }
     let already_isolated = IN_ISOLATED_CHECK.with(|flag| flag.get());
     let (compile_fail_cases, mutation_targets) = if !already_isolated {
         if crate::mutate::any_compile_fail_attr(modules_buf.as_slice()) {
@@ -42927,6 +42937,7 @@ fn check_program_multi_full_prepared_core(
     }
     let editor_enabled = reference_sink.is_some();
     let apply_program = |c: &mut Checker| -> Result<()> {
+        c.structural_aliases = structural_aliases.clone();
         c.entry_modules = scx.entry_modules.iter().cloned().collect();
         c.allow_world_root_scope = scx.is_root_target;
         c.jpl_user_modules = modules.iter().map(|m| m.name.text.clone()).collect();
@@ -43233,7 +43244,8 @@ fn check_program_multi_full_prepared_core(
                 .map_err(|e| in_named_module(&c.module_files, &mname, e))?;
         }
         for iface in scx.imported.values() { c.import_slot_contracts(iface)?; }
-        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some())) {
+        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some()))
+            || states.iter().any(|s| s.flat.iter().any(|(_, d)| has_slot_header(d))) {
             for &idx in &post_surface_order {
                 let state = &mut states[idx];
                 c.check_slot_defaults(state)
@@ -45405,6 +45417,9 @@ impl Checker {
                 }
             };
             for n in names {
+                // Structural evidence is addressed through owner-specific
+                // compiler imports. Equal labels in two APIs never clash.
+                if crate::parser::shapes::generated_name(&n) { continue; }
                 let origin = || {
                     self.surface_def(&v.target, &n).unwrap_or_else(|| {
                         // A name with no surface entry yet (a generated

@@ -324,6 +324,7 @@ fn test_compiler_snapshot_excludes_neighboring_reproduction_clients() {
     std::os::unix::fs::symlink(original.join("compiler/programs"), root.join("compiler/programs"))
         .unwrap();
     std::os::unix::fs::symlink(original.join("seed"), root.join("seed")).unwrap();
+    std::os::unix::fs::symlink(original.join("packages"), root.join("packages")).unwrap();
     fs::copy(
         original.join("compiler/pins/library-provider.lock.json"),
         root.join("compiler/pins/library-provider.lock.json"),
@@ -340,6 +341,26 @@ fn test_compiler_snapshot_excludes_neighboring_reproduction_clients() {
     let after = ctx.collect_compiler_sources(None).unwrap();
     assert_eq!(before, after);
     assert!(!String::from_utf8_lossy(&after["Main.cinch"]).contains("regression-client"));
+}
+
+#[test]
+fn seed_lock_accepts_only_an_unmodified_archive() {
+    let temp = TempDir::new("seed-lock-").unwrap();
+    let ctx = ctx_in(temp.path().to_path_buf(), temp.path().join("build"));
+    let pins = ctx.root.join("compiler/pins");
+    fs::create_dir_all(&pins).unwrap();
+    let path = pins.join("stage0.lock.json");
+    let lock = json::parse(&fs::read_to_string(
+        repo_root().join("compiler/pins/library-provider.lock.json"),
+    ).unwrap()).unwrap();
+    fs::write(&path, lock.to_python_default()).unwrap();
+    assert_eq!(ctx.seed_inputs().unwrap(), lock);
+    for field in ["patch", "patch_sha256"] {
+        let mut stale = lock.clone();
+        stale.as_object_mut().unwrap().insert(field.into(), Json::Str("obsolete".into()));
+        fs::write(&path, stale.to_python_default()).unwrap();
+        assert!(ctx.seed_inputs().unwrap_err().contains("unmodified seed revision"));
+    }
 }
 
 #[test]
@@ -363,7 +384,7 @@ fn test_seed_runtime_failure_cannot_fall_back_to_debug_archive() {
     fs::write(&debug, b"working debug runtime").unwrap();
 
     let mut ctx = ctx_in(repo_root(), build.to_path_buf());
-    ctx.override_seed_inputs = Some((lock, Vec::new()));
+    ctx.override_seed_inputs = Some(lock);
     ctx.override_seed_sources = Some(files);
     ctx.run_hook = Some(Arc::new(|_, _, _, _, _| Ok(1)));
     let err = ctx.build_seed_runtime().unwrap_err();
@@ -1429,12 +1450,15 @@ fn test_admitted_interface_identities_and_source_pin_check() {
         ),
         (
             "units",
-            Json::Array(
-                ["<builtin>.Fin", "Tuple.2@OT", "cinch.prim.eqChar", "cinch.runtime.bytesGet"]
-                    .iter()
-                    .map(|s| json::obj([("symbol", Json::Str((*s).into()))]))
-                    .collect(),
-            ),
+            Json::Array(vec![
+                json::obj([("symbol", Json::Str("<builtin>.Fin".into()))]),
+                json::obj([
+                    ("symbol", Json::Str("Tuple.2@OT".into())),
+                    ("params", Json::Array(vec![Json::Str("O".into()), Json::Str("T".into())])),
+                ]),
+                json::obj([("symbol", Json::Str("cinch.prim.eqChar".into()))]),
+                json::obj([("symbol", Json::Str("cinch.runtime.bytesGet".into()))]),
+            ]),
         ),
     ]);
     let pkg = json::obj([("modules", Json::Array(vec![json::obj([("name", Json::Str("Data.Core".into()))])]))]);
@@ -1480,4 +1504,27 @@ fn copy_tree(from: &Path, to: &Path) {
             fs::copy(entry.path(), &target).unwrap();
         }
     }
+}
+
+#[test]
+fn ladder_snapshot_contains_generated_modules_and_no_neighboring_programs() {
+    let temp = TempDir::new("ladder-sources-").unwrap();
+    let dir = temp.path().join("sources");
+    let collect = || std::process::Command::new(env!("CARGO_BIN_EXE_cinch-bootstrap"))
+        .env("CINCH_ROOT", repo_root())
+        .args(["collect-sources", "--output-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let result = collect();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/parse.cinch"] {
+        assert!(dir.join(name).is_file(), "{name}");
+    }
+    assert_eq!(
+        fs::read(dir.join("Main.cinch")).unwrap(),
+        fs::read(repo_root().join("compiler/programs/Run.Pipeline.cinch")).unwrap()
+    );
+    assert!(!dir.join("programs").exists());
+    assert!(!collect().status.success(), "must not merge with a previous snapshot");
 }

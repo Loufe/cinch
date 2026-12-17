@@ -56,4 +56,6 @@ python3 tooling/audit_stdlib_surface.py --go /path/to/go --package io
 
 ## Recorded snapshots and module notes
 
-This directory holds retained JSON measurement snapshots (`*.json`), reconstruction patches (`*.patch`), specialized workload drivers (`*.cinch`), and per-area investigation notes (`*-notes.md`, `base32-benchmark-report-*.md`, `multipart-*.md`) documenting historical experiments and remaining codegen costs.
+The [historical reconstruction patches](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib) reproduce variants against the sources recorded in each report. To recover one from the repository root, use e.g. `git show 3d3196068:benchmarks/stdlib/csv-record-counter-baseline.patch > /tmp/csv-baseline.patch`. Verify the reconstructed source hash before comparing measurements.
+
+This directory holds retained JSON measurement snapshots (`*.json`), specialized workload drivers (`*.cinch`), and per-area investigation notes (`*-notes.md`, `base32-benchmark-report-*.md`, `multipart-*.md`) documenting historical experiments and remaining codegen costs.

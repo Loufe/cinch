@@ -15,7 +15,7 @@ import algebra/semigroup
 import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup)
 import data/list (map, filter, filter-map, foldl, any, elem, lookup, reverse, map-accum)
 
-export lower-slots
+export lower-slots, read-type
 
 data Scope = {
   headers: HashMap String Decl,
@@ -82,6 +82,10 @@ walk: List (String, TypeExpr) -> Scope -> TypeExpr -> (Scope, TypeExpr)
 walk env st ty = case ty of
   TNegate sp x -> single env st (TNegate sp) x
   TIndexLambda sp name body -> single env st (TIndexLambda sp name) body
+  TProj sp (TName at key) label | st.signature -> case lookup key st.groups of
+    Some (ps, prefix) -> if elem label (map label-of ps) then (st, TName sp (prefix <> label))
+      else (problem st sp ("unknown slot " <> key <> "." <> label), ty)
+    None -> single env st (\x -> TProj sp x label) (TName at key)
   TProj sp base label -> single env st (\x -> TProj sp x label) base
   TName sp name -> (st, case lookup name env of Some value -> value; None -> ty)
   TNamed sp head fields tail -> case walk env st fields of
@@ -168,7 +172,10 @@ row-application sp head tail =
 signature-type: Scope -> TypeExpr -> (Scope, TypeExpr)
 signature-type st ty =
   let fresh = Scope { ..st, signature = True, next = 0, hidden = [], groups = [] }
-      (done, expanded) = walk [] fresh ty
+      (collected, positional) = walk [] fresh ty
+      (done, expanded) = case collected.groups of
+        [] -> (collected, positional)
+        _ -> walk [] collected positional
       result = case (expanded, done.hidden) of
         (_, []) -> expanded
         (TForall s qs body, hidden) -> TForall s (forall-param-spine s (forall-params-of qs <> hidden)) body

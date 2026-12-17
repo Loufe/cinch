@@ -102,7 +102,7 @@ PowerPC. Foreign execution is not claimed. Cargo integration remains parent-owne
 
 `tooling/bench_binary_layout.py` retains a scalar-array source baseline using the
 same concrete descriptors and checked element callbacks. The baseline patch is
-`binary-scalar-array-baseline.patch`; only the packed array dispatch changes.
+[`binary-scalar-array-baseline.patch`](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/binary-scalar-array-baseline.patch); only the packed array dispatch changes.
 The driver measures public encode and encode/decode pipelines, mutates a runtime
 head value to prevent repeated-work elimination, consumes all decoded bits, and
 checks both an independent exact wire digest and an integer-only checksum.

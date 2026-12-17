@@ -159,6 +159,9 @@ seed/
     jit.rs, jit_specialize.rs, native_jit.rs  optional LLVM ORC JIT, host-ISA specialization, atomic slot patching
     cxx/                      C++ binding generator and Godot GDExtension builder
   tests/                      integration, runtime, FFI, LSP, REPL, and bootstrap suites
+    cinch/<suite>/            regression programs and source templates loaded by suite and case name
+    fixtures/                 multi-file inputs, replay bundles, vectors and external test data
+    core/                     source and expected Core output pairs
 ```
 
 ## Status and tracking

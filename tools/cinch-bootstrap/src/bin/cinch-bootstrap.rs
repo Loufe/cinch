@@ -306,11 +306,38 @@ fn run_stdlib_closure(args: &[String]) -> ExitCode {
 
 fn run_collect_sources(args: &[String]) -> ExitCode {
     let mut ctx = BootstrapContext::from_env();
-    if let Some(root_arg) = args.first() {
-        ctx.root = PathBuf::from(root_arg);
-    }
+    let dest = match args {
+        [] => None,
+        [root] => {
+            ctx.root = PathBuf::from(root);
+            None
+        }
+        [flag, dir] if flag == "--output-dir" => Some(PathBuf::from(dir)),
+        _ => {
+            eprintln!("usage: cinch-bootstrap collect-sources [root | --output-dir NEW_DIR]");
+            return ExitCode::from(2);
+        }
+    };
     match ctx.collect_compiler_sources(None) {
         Ok(sources) => {
+            // The ladder needs exactly the same generated modules as bootstrap.
+            // Start in a new directory so stale programs cannot join the project.
+            if let Some(dir) = dest {
+                let write = || -> std::io::Result<()> {
+                    fs::create_dir(&dir)?;
+                    for (name, data) in &sources {
+                        let path = dir.join(name);
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        fs::write(path, data)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = write() {
+                    eprintln!("bootstrap collect-sources: {}: {e}", dir.display());
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
             let mut map = BTreeMap::new();
             for (name, data) in sources {
                 let text = match String::from_utf8(data) {

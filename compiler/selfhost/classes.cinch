@@ -10,7 +10,13 @@ data ClassSlab = {
   cl-method-cls: FlatMap,  -- method_name_hash -> class_id
   cl-rep-map: FlatMap,     -- newtype_hash -> underlying_type_hash (`Represent`)
   cl-assoc-map: FlatMap,   -- hash(assoc_ty_h, head_ty_h) -> rhs_ty_h
-  cl-stats: Int,           -- U64Vec[8]: 0=classes, 1=insts, 2=fundeps, 3=assoc, 4=rep, 5=coh_errs, 6=devirts
+  cl-stats: Int,           -- U64Vec[8]: 0=classes, 1=insts, 2=fundeps, 3=assoc, 4=rep, 5=coh_errs, 6=devirts, 7=table_hits
+  cl-inst-ctx-off: Int,    -- U32Vec[ninsts]: start index in `cl-ctx-cls` / `cl-ctx-arg`
+  cl-inst-ctx-len: Int,    -- U32Vec[ninsts]: number of premise constraints for `inst_id`
+  cl-ctx-cls: Int,         -- U64Vec: flat SoA premise class hashes
+  cl-ctx-arg: Int,         -- U64Vec: flat SoA premise arg hashes (0 = head type var)
+  cl-dict-table: FlatMap,  -- Tabled typeclass resolution cache: mix(cls_h, arg_h) -> 1=solved, 2=no_inst
+  cl-active: Int,          -- U64Vec: flat SoA active-goal stack for immediate cycle detection
 }
 
 class-slab-new : Int -> ClassSlab
@@ -24,6 +30,12 @@ class-slab-new cap =
     (fm-new 64)
     (fm-new 64)
     (buf-resize-zero (buf-new 64) 64)
+    (buf-new (sh-max cap 128))
+    (buf-new (sh-max cap 128))
+    (buf-new (sh-max cap 256))
+    (buf-new (sh-max cap 256))
+    (fm-new (sh-max cap 256))
+    (buf-new 64)
 
 cl-mix-key : Int -> Int -> Int
 cl-mix-key a b =
@@ -105,12 +117,88 @@ cl-hash-head-toks toks p e acc =
       next = cl-mix-key acc th
     in cl-hash-head-toks toks (p + 1) e next
 
+-- Parse flat SoA premise constraints in `[p .. fat)` into `cl-ctx-cls` / `cl-ctx-arg`.
+cl-parse-ctx-premises : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-parse-ctx-premises cs toks p e count =
+  if p >= e then count
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      h = u64v-get toks.ts-hash p
+    in if k == tk-word && h /= sh-hash-str "instance" then
+      let
+        is-named = p + 1 < e && tok-is-colon toks (p + 1)
+      in if is-named then
+        cl-parse-ctx-premises cs toks (p + 2) e count
+      else
+        let
+          arg-h = if p + 1 < e && buf-get-u8 toks.ts-kind (p + 1) == tk-word then u64v-get toks.ts-hash (p + 1) else 0
+          _ = u64v-push cs.cl-ctx-cls h
+          _ = u64v-push cs.cl-ctx-arg arg-h
+          next-p = if arg-h /= 0 then p + 2 else p + 1
+        in cl-parse-ctx-premises cs toks next-p e (count + 1)
+    else
+      cl-parse-ctx-premises cs toks (p + 1) e count
+
+-- Flat SoA active-goal stack scan (`A -> B -> A` immediate cycle detection)
+cl-active-contains : Int -> Int -> Int -> Int -> Bool
+cl-active-contains vec i len key =
+  if i >= len then False
+  else if u64v-get vec i == key then True
+  else cl-active-contains vec (i + 1) len key
+
+-- Tabled typeclass resolution (Selsam, Ullrich, de Moura 2020) over flat SoA `ClassSlab`:
+-- returns 1 = solved, 2 = no_instance, 3 = recursive cycle detected immediately.
+cl-resolve-ctx-loop : ClassSlab -> Int -> Int -> Int -> Int -> Int
+cl-resolve-ctx-loop cs ci cend arg-h depth =
+  if ci >= cend then 1
+  else
+    let
+      sub-cls = u64v-get cs.cl-ctx-cls ci
+      raw-arg = u64v-get cs.cl-ctx-arg ci
+      sub-arg = if raw-arg == 0 then arg-h else raw-arg
+      res = cl-resolve-tabled cs sub-cls sub-arg (depth + 1)
+    in if res /= 1 then res
+    else cl-resolve-ctx-loop cs (ci + 1) cend arg-h depth
+
+cl-resolve-tabled : ClassSlab -> Int -> Int -> Int -> Int
+cl-resolve-tabled cs cls-h arg-h depth =
+  if depth > 64 then 2
+  else
+    let
+      goal-key = cl-mix-key cls-h arg-h
+      act-len = u64v-len cs.cl-active
+    in if cl-active-contains cs.cl-active 0 act-len goal-key then
+      3
+    else
+      let cached = fm-get cs.cl-dict-table goal-key in
+      if cached >= 0 then
+        let _ = u64v-set cs.cl-stats 7 (u64v-get cs.cl-stats 7 + 1) in
+        cached
+      else
+        let
+          iid0 = fm-get cs.cl-inst-map goal-key
+          iid = if iid0 >= 0 then iid0 else fm-get cs.cl-inst-map cls-h
+        in if iid < 0 then
+          let _ = fm-insert cs.cl-dict-table goal-key 2 in
+          2
+        else
+          let
+            _ = u64v-push cs.cl-active goal-key
+            c0 = if iid < u32v-len cs.cl-inst-ctx-off then u32v-get cs.cl-inst-ctx-off iid else 0
+            clen = if iid < u32v-len cs.cl-inst-ctx-len then u32v-get cs.cl-inst-ctx-len iid else 0
+            res = cl-resolve-ctx-loop cs c0 (c0 + clen) arg-h depth
+            _ = buf-set-len cs.cl-active (act-len * 8)
+            _ = if res /= 3 then fm-insert cs.cl-dict-table goal-key res else 0
+          in res
+
 cl-index-one-inst : ClassSlab -> TokSlab -> Int -> Int -> Int
 cl-index-one-inst cs toks s e =
   let
     wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
     hdr-e = if wh >= 0 then wh else e
-    hp = cl-inst-head-pos toks (s + 1) hdr-e
+    fat = tc-find-top-arrow toks (s + 1) hdr-e 0 (sh-hash-str "=>")
+    hp = if fat >= 0 then fat + 1 else s + 1
   in if hp >= hdr-e then 0
   else
     let
@@ -121,6 +209,10 @@ cl-index-one-inst cs toks s e =
       prev = fm-get cs.cl-inst-map full-head-h
       iid = u64v-get cs.cl-stats 1
       _ = u64v-set cs.cl-stats 1 (iid + 1)
+      ctx-off = u64v-len cs.cl-ctx-cls
+      ctx-len = if fat >= 0 then cl-parse-ctx-premises cs toks (s + 1) fat 0 else 0
+      _ = u32v-push cs.cl-inst-ctx-off ctx-off
+      _ = u32v-push cs.cl-inst-ctx-len ctx-len
       -- Coherence check #1: duplicate / overlapping instance for same `(Class, FullHead)`!
       _ = if prev >= 0 then
         let

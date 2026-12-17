@@ -1,19 +1,6 @@
-// Cinch VS Code / Cursor extension: language registration plus LSP
-// hookup.
-//
-// The server command: `cinch lsp` dispatches to
-// `cinch::lsp::LspServer::run` over stdio (Content-Length framed
-// JSON-RPC), exactly the invocation exercised by seed/tests/lsp.rs.
-// The default command is this repository's driver crate
-// (tooling/lsp-driver), the same invocation in a standalone binary;
-// bin/cinch-lsp prefers `cinch lsp` when the binary is on PATH. Set
-// `cinch.lsp.command` (or change DEFAULT_COMMAND below) to override.
-//
-// One client serves both languages: the server keys its behaviour on the
-// document's extension (`.cinch` surface syntax, `.core` Cinch Core), so
-// the selector below only has to attach for both language ids.
-
-const { workspace, ExtensionContext } = require('vscode');
+// Register syntax even in restricted mode. Starting a configured compiler
+// requires workspace trust because the executable can live in the project.
+const { workspace } = require('vscode');
 const { LanguageClient } = require('vscode-languageclient/node');
 const path = require('path');
 
@@ -25,13 +12,18 @@ const LANGUAGE_IDS = ['cinch', 'cinch-core'];
 let client;
 
 function activate(context) {
+  if (workspace.isTrusted) return start();
+  context.subscriptions.push(workspace.onDidGrantWorkspaceTrust(start));
+}
+
+function start() {
   const config = workspace.getConfiguration('cinch');
   const command = config.get('lsp.command') || DEFAULT_COMMAND;
 
   client = new LanguageClient(
     'cinch',
     'Cinch Language Server',
-    { command: command },
+    { command, args: config.get('lsp.args', []) },
     {
       documentSelector: LANGUAGE_IDS.map((language) => ({
         scheme: 'file',
@@ -39,8 +31,7 @@ function activate(context) {
       })),
     },
   );
-  client.start();
-  context.subscriptions.push({ dispose: () => client && client.stop() });
+  return client.start();
 }
 
 function deactivate() {

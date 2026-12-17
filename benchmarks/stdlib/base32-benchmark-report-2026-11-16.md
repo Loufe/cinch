@@ -15,7 +15,7 @@ zero leaks. The full baseline library harnesses belong to the parent lane.
 
 ## Private reader cursor
 
-The [cursor-copy baseline patch](base32-cursor-copy-baseline.patch) reverses only
+The [cursor-copy baseline patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/base32-cursor-copy-baseline.patch) reverses only
 the private surplus drain: every positive read copies its remaining surplus
 instead of retaining a buffer and cursor. Scalar decoder fields, zero-coded
 inverse tables and bounded legacy helpers are identical. This baseline is built
@@ -34,7 +34,7 @@ include startup/preparation, and finish with zero live allocations.
 
 The legacy padded text convenience scans `string-length raw` only to determine
 padding, although both fixed alphabets guarantee ASCII output. The
-[padding-only patch](base32-o1-padding-candidate.patch) replaces that Unicode
+[padding-only patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/base32-o1-padding-candidate.patch) replaces that Unicode
 scan with the input-length remainder map 0→0, 1→6, 2→4, 3→3, 4→1. The first
 zero is explicitly typed `Nat` to avoid local numeric defaulting.
 
@@ -63,7 +63,7 @@ The [validation record](base32-benchmark-validation-2026-11-16.json) and
 [snapshot manifest](base32-source-snapshots-2026-11-16.json) identify each source
 role. Source snapshots and executable/LLVM/assembly artifacts remain at the
 recorded local paths. The committed text module has adopted the padding patch: reverse
-`base32-o1-padding-candidate.patch` to reconstruct its pre-padding baseline,
+[`base32-o1-padding-candidate.patch`](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/base32-o1-padding-candidate.patch) to reconstruct its pre-padding baseline,
 then verify the recorded hash. Apply the cursor-copy patch independently to
 the unchanged Effect module. Pass the reconstructed sources via
 `--source-override` when building. Pass all other frozen modules as overrides to keep the comparison

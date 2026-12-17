@@ -1,6 +1,10 @@
 name: Publish compiler nightly
 
 on:
+  workflow_run:
+    workflows: ["Compiler distributions"]
+    branches: [main]
+    types: [completed]
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
@@ -18,11 +22,17 @@ permissions:
 # cancelling an active draft upload.
 concurrency:
   group: compiler-nightly-publication
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/ladder-cache.yml'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -31,14 +41,30 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      BUILD_RUN_ID: ${{ github.event.workflow_run.id || inputs.build_run_id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Select successful Rust pushes
+        id: select
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            count=$(gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID/artifacts?name=rust-changes" --jq .total_count)
+            if [[ "$count" == 0 ]]; then
+              echo "No Rust changes in this push"
+              exit 0
+            fi
+            test "$count" = 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - if: steps.select.outputs.publish == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check publication tooling
+        if: steps.select.outputs.publish == 'true'
         run: cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml --test nightly_tests
       - name: Verify and promote the complete checked build
+        if: steps.select.outputs.publish == 'true'
         shell: bash
         run: |
           args=()

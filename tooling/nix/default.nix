@@ -231,12 +231,9 @@ let
       src = tree;
       sourceRoot = "source/${seedDir}";
       cargoLock.lockFile = tree + "/${seedDir}/Cargo.lock";
-      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs pkgs.patch ];
+      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs ];
       postUnpack = ''
         chmod -R u+w source
-        ${lib.optionalString (lock ? patch) ''
-          patch --batch -p1 -d source -i ${src + "/${lock.patch}"}
-        ''}
       '';
       buildPhase = ''
         runHook preBuild
@@ -303,7 +300,7 @@ let
   );
 
   tools = [
-    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.patch pkgs.gnutar
+    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.gnutar
     llvmPackages.clang llvmPackages.llvm llvmPackages.bintools
   ];
 
@@ -320,7 +317,7 @@ let
   # Only what the pins and their driver read.
   pinSourceFiles = bootstrapSourceFiles ++ [
     (src + "/compiler/pins/stage0.lock.json") (src + "/compiler/pins/library-provider.lock.json")
-    (src + "/compiler/pins/library-object-roots.json") (src + "/compiler/seed")
+    (src + "/compiler/pins/library-object-roots.json")
     (src + "/compiler/cinch/runtime-abi.cinch")
   ];
   pinSources = select pinSourceFiles;
@@ -375,6 +372,7 @@ let
   };
 in
 {
+  cinch-clang = llvmPackages.clang;
   inherit cinch-bootstrap-tools cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable
     cinch-unicode-tools cinch-base32-bench cinch-llvm-daemon cinch-llvm-daemon-native
     stdTool seed-compiler provider-compiler pins ladder;

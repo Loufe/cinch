@@ -213,6 +213,18 @@ impl Decoder<'_> {
             }
             ("EProject", [v, label]) => Term::Proj(Box::new(self.body_term(v)?), self.name(label)?, span),
             ("ERecord", [ctor, fields]) => {
+                if let Some((base, updates)) = super::record_update(fields)? {
+                    let con = if super::text(ctor)? == "" { None }
+                        else { Some(ast::ConPath { segments: vec![reference(ctor, span)?] }) };
+                    let spread = Some(Box::new(self.body_term(base)?));
+                    let mut items = Vec::with_capacity(updates.len());
+                    for (labels, rhs) in updates {
+                        let path = labels.iter().map(|label| self.name(label).map(ast::OpticSeg::Field)).collect::<R<Vec<_>>>()?;
+                        let value = Some(self.body_term(rhs)?);
+                        items.push(ast::RecordFieldInit::Field { span: path[0].span(), path, value });
+                    }
+                    return Ok(Term::Record { con, fields: items, spread, span });
+                }
                 let con = Some(ast::ConPath { segments: vec![reference(ctor, span)?] });
                 let mut items = Vec::new();
                 for field in array(fields)? {

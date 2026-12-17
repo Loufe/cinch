@@ -439,7 +439,12 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
 
 fn clang() -> String {
     std::env::var("CINCH_CLANG").ok().filter(|value| !value.is_empty())
-        .unwrap_or_else(|| sys::which("clang-19").or_else(|| sys::which("clang")).map(|p| display(&p)).expect("clang is required for real native ownership checks"))
+        .unwrap_or_else(|| {
+            ["clang-20", "clang-19", "clang"].into_iter()
+                .find_map(sys::which)
+                .map(|p| display(&p))
+                .expect("clang is required for real native ownership checks")
+        })
 }
 
 fn ownership(concurrent: bool) {

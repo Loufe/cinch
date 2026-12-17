@@ -28,7 +28,7 @@ import cinch/parse/expr (at-boundary)
 import text/scan (string-strip)
 
 export parse-codata, parse-data-decl, parse-extend, parse-open-data, parse-opaque, parse-opaque-data-decl
-export parse-optional-type-mult, parse-pipe-ctors, parse-refinement-decl, parse-type-alias
+export parse-field-list, parse-optional-type-mult, parse-pipe-ctors, parse-refinement-decl, parse-type-alias
 
 -- ------------------------------------------------------------------
 -- Shared helpers.
@@ -144,6 +144,9 @@ parse-pipe-ctors-f fuel toks src head params acc =
 -- is counted rather than claimed.
 parse-record-field: List LToken -> Bytes -> Ps (String, TypeExpr)
 parse-record-field toks src = case toks of
+  dots : key : tail | is-punct-t (lt-token dots) ".." -> case lt-token key of
+    TCon name -> POk ("..", TName (sp-of key) name) tail
+    _ -> PBad
   t : rest -> case lt-token t of
     TAttr text ->
       let attr = string-strip-attr text in
@@ -299,6 +302,11 @@ slot-default toks src sp = case toks of
   eq : rest | is-punct-t (lt-token eq) "=" -> parse-type rest src
   _ -> POk (TNoKind sp) toks
 
+slot-kind: Span -> List LToken -> Bytes -> Ps TypeExpr
+slot-kind sp toks src = case toks of
+  colon : rest | is-colon-t (lt-token colon) -> parse-type rest src
+  _ -> POk (TName sp "Type") toks
+
 #[decreases(fuel)]
 slot-params: Nat -> List LToken -> Bytes -> List TypeParam -> List (String, TypeExpr) -> Ps (List TypeParam, Option TypeExpr)
 slot-params fuel toks src ps values =
@@ -309,8 +317,8 @@ slot-params fuel toks src ps values =
         let sp = sp-of t
             defaults = foldl (\acc pair -> case pair of (key, ty) -> TBound (type-expr-span ty) key ty acc) (TBoundsEnd sp) values
         in POk (reverse ps, Some defaults) rest
-    t : colon : rest | is-colon-t (lt-token colon) -> case lt-token t of
-      TVar key -> case parse-type rest src of
+    t : remaining -> case lt-token t of
+      TVar key -> case slot-kind (sp-of t) remaining src of
         POk kind more -> case slot-default more src (sp-of t) of
           POk value (sep : tail) ->
             let next = TypeParam (sp-of t) key (Some kind) False : ps

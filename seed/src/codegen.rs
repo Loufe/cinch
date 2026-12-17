@@ -673,7 +673,7 @@ fn emit_module_cow(
     let tail_conv = profile.word_size == 64
         && matches!(profile.arch.as_str(), "x86_64" | "aarch64");
     let tail_groups = OnceCell::new();
-    let mut reg = Registry::build(program, (profile.word_size / 8) as usize, tail_conv, &tail_groups)?;
+    let mut reg = Registry::build(program, (profile.word_size / 8) as usize, tail_conv.then_some(profile.arch.as_str()), &tail_groups)?;
     reg.coop_tasks = cx.coop_tasks;
     // An apply stub's prefix data holds the tail twin's address as an
     // absolute integer, and Mach-O cannot encode an absolute address in a
@@ -2885,11 +2885,12 @@ impl Registry {
     fn build(
         p: &Program,
         pointer_bytes: usize,
-        tail_conv: bool,
+        tail_arch: Option<&str>,
         tail_groups: &OnceCell<Vec<(crate::core::TailGroup, Option<usize>)>>,
     ) -> Result<Registry> {
         let groups = || tail_groups.get_or_init(|| crate::core::tail_groups(p));
         let mut reg = Registry::default();
+        let tail_conv = tail_arch.is_some();
         reg.tail_conv = tail_conv;
         // Set first: the narrowed signatures below resolve `csize`
         // crossings against it.
@@ -3143,6 +3144,24 @@ impl Registry {
             let sig = NarrowSig { params: plan.params.iter().map(cross).collect(), ret: cross(&plan.result) };
             if !sig.is_word() {
                 reg.narrow_sigs.insert(name.clone(), sig);
+            }
+        }
+        // A mixed-arity cycle cannot use tailcc on just the register-only
+        // side. Give every member the same C worker prototype, including
+        // the widest one, so even a short member with other tail edges
+        // cannot be selected for a tailcc body. Only word signatures can
+        // use the existing padding ABI.
+        if tail_arch == Some("aarch64") {
+            for (group, width) in groups() {
+                let Some(width) = *width else { continue };
+                if width <= AARCH64_ARG_REGS || group.members.iter().any(|m| {
+                    wide_units.contains(m.as_str()) || reg.val_sigs.contains_key(m)
+                }) {
+                    continue;
+                }
+                for member in &group.members {
+                    reg.tail_width.insert(member.clone(), width);
+                }
             }
         }
         let widened: HashSet<String> = reg.tail_width.keys().cloned().collect();
@@ -5540,28 +5559,8 @@ impl Csr {
 /// AArch64 returns eight, so the bound is the portable one.
 const CPR_MAX_FIELDS: usize = 3;
 
-/// The units whose body runs under `tailcc`, which are exactly the units
-/// whose tail calls are guaranteed (`musttail`). A unit is one when it
-///
-/// - makes a saturated tail call through a closure it does not know (when
-///   the target has apply twins), or
-/// - makes a saturated known tail call to another member: a function unit
-///   of this module whose result crosses like its own (the same product,
-///   the same unboxed sum, or the same word or narrowed type). `tailcc`
-///   lets the parameter lists differ.
-///
-/// The set is the greatest fixed point of that rule, so a cycle of known
-/// tail calls (mutual recursion) keeps all of its members. A tail call to a
-/// unit outside the set is an ordinary call: such a unit makes no tail call
-/// the set has to guarantee, and the tail calls among units outside it form
-/// no cycle, so a chain of them is bounded by the program, not by its
-/// input. That keeps a tail call into a small leaf (a class method that
-/// adds) from moving the leaf under `tailcc`, where on x86-64 every
-/// ordinary call into it would pay the callee-pops stack adjustment.
-///
-/// A self tail call is a jump and counts for neither rule. An apply twin
-/// enters a unit outside the set with an ordinary call, which adds one
-/// frame that the next call does not grow.
+const AARCH64_ARG_REGS: usize = 8;
+
 /// LLVM's AArch64 backend miscompiles `musttail call tailcc` when a function's
 /// arguments spill past the 8 integer argument registers (`x0..x7`) onto the
 /// stack: under `-O0` (GlobalISel), callee-pops stack argument copy corrupts
@@ -5586,13 +5585,35 @@ fn has_stack_param_on_aarch64(f: &FnDef, reg: &Registry, arch: &str) -> bool {
         } else {
             regs += 1;
         }
-        if regs > 8 {
+        if regs > AARCH64_ARG_REGS {
             return true;
         }
     }
     false
 }
 
+/// The units whose body runs under `tailcc`, which are exactly the units
+/// whose tail calls are guaranteed (`musttail`). A unit is one when it
+///
+/// - makes a saturated tail call through a closure it does not know (when
+///   the target has apply twins), or
+/// - makes a saturated known tail call to another member: a function unit
+///   of this module whose result crosses like its own (the same product,
+///   the same unboxed sum, or the same word or narrowed type). `tailcc`
+///   lets the parameter lists differ.
+///
+/// The set is the greatest fixed point of that rule, so a cycle of known
+/// tail calls (mutual recursion) keeps all of its members. A tail call to a
+/// unit outside the set is an ordinary call: such a unit makes no tail call
+/// the set has to guarantee, and the tail calls among units outside it form
+/// no cycle, so a chain of them is bounded by the program, not by its
+/// input. That keeps a tail call into a small leaf (a class method that
+/// adds) from moving the leaf under `tailcc`, where on x86-64 every
+/// ordinary call into it would pay the callee-pops stack adjustment.
+///
+/// A self tail call is a jump and counts for neither rule. An apply twin
+/// enters a unit outside the set with an ordinary call, which adds one
+/// frame that the next call does not grow.
 fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     let blocked: HashSet<&str> = p
         .fns
@@ -5754,6 +5775,12 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
+                // Returning a bare i128 would settle the reuse token (freeing
+                // the cell), then box it again for every boxed caller. Keep the
+                // owned update in place. Fresh products can still use CPR.
+                if reg.unit_params.get(ctor.0.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
+                    return false;
+                }
                 out.push(Leaf::Ctor(ctor.0.to_string()));
                 reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
             }
@@ -6425,7 +6452,7 @@ const TAIL_ARGS: usize = 16;
 /// back.
 fn tail_regs(arch: &str) -> usize {
     match arch {
-        "aarch64" => 6,
+        "aarch64" => AARCH64_ARG_REGS - 2,
         _ => 4,
     }
 }
@@ -16691,6 +16718,18 @@ impl CoreEmitter<'_, '_> {
                 vals.len()
             ));
         }
+        let wide = self.reg.unit_params.get(ctor).is_some_and(|cs| cs.as_slice() == [Class::Wide]);
+        if wide && !self.token_ctors.get(&token).is_some_and(|(_, old)| old == &[Class::Wide]) {
+            return err(format!("missing wide source layout for reuse of {ctor}"));
+        }
+        let bytes = if wide { 16 } else { 8 * fields };
+        let store = |b: &mut Builder, ptr: &str, i: usize, v: &str| {
+            if wide {
+                b.line(&format!("store i128 {v}, ptr {ptr}, align 8"));
+            } else {
+                b.store_at(ptr, 8 * i, v);
+            }
+        };
         let desc = self.reg.ctor_desc(ctor)?;
         let same_header = self.token_ctors.get(&token).is_some_and(|(old_tag, old_classes)| {
             same_inline_ctor_desc(*old_tag, old_classes, desc)
@@ -16717,7 +16756,7 @@ impl CoreEmitter<'_, '_> {
             }
             for (i, v) in vals.iter().enumerate() {
                 if !already_set.contains(&(i as u32)) {
-                    self.b.store_at(&cell, 8 * i, v);
+                    store(self.b, &cell, i, v);
                 }
             }
             return Ok(t);
@@ -16729,9 +16768,9 @@ impl CoreEmitter<'_, '_> {
         // A fresh block holds nothing, so the cold path writes every word.
         self.b.start(&lcold);
         let fresh = self.b.reg();
-        self.b.line(&ctor_alloc_call_reg(self.reg, &fresh, 8 * fields, desc));
+        self.b.line(&ctor_alloc_call_reg(self.reg, &fresh, bytes, desc));
         for (i, v) in vals.iter().enumerate() {
-            self.b.store_at(&fresh, 8 * i, v);
+            store(self.b, &fresh, i, v);
         }
         self.b.line(&format!("br label %{ljoin}"));
         // The kept cell already holds the words the arm's own binders name
@@ -16767,7 +16806,7 @@ impl CoreEmitter<'_, '_> {
         }
         for (i, v) in vals.iter().enumerate() {
             if !already_set.contains(&(i as u32)) {
-                self.b.store_at(&cell, 8 * i, v);
+                store(self.b, &cell, i, v);
             }
         }
         self.b.line(&format!("br label %{ljoin}"));
@@ -19270,7 +19309,7 @@ mod tests {
         let mut checked = option_inventory();
         checked.certify_builtin_constructors().unwrap();
         checked.fns.retain(|unit| unit.id.0 == "data/core.None");
-        Registry::build(&checked, 8, true, &OnceCell::new()).unwrap();
+        Registry::build(&checked, 8, Some("x86_64"), &OnceCell::new()).unwrap();
         let dump = crate::coretext::print(
             &checked,
             crate::coretext::Stage::Lowered,
@@ -19282,7 +19321,7 @@ mod tests {
         crate::coretext::verify(&dump).expect("a valid pruned lowered dump still verifies");
         assert!(crate::coretext::diff(&dump, &dump).is_none());
         let independent = Program::from_functions(checked.fns.clone());
-        let error = Registry::build(&independent, 8, true, &OnceCell::new()).err().unwrap();
+        let error = Registry::build(&independent, 8, Some("x86_64"), &OnceCell::new()).err().unwrap();
         assert!(
             error
                 .message
@@ -19334,7 +19373,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(
-                Registry::build(&changed, 8, true, &OnceCell::new()).is_err(),
+                Registry::build(&changed, 8, Some("x86_64"), &OnceCell::new()).is_err(),
                 "variant {variant}"
             );
         }
@@ -19342,7 +19381,7 @@ mod tests {
         representation_copy.fns[1].id.0 = crate::core::InternedStr::intern(&format!("{}@W", representation_copy.fns[1].id.0));
         representation_copy.fns[1].repr.fields = vec![Class::Wide];
         representation_copy.fns[1].repr.params = vec![Class::Wide];
-        Registry::build(&representation_copy, 8, true, &OnceCell::new()).unwrap();
+        Registry::build(&representation_copy, 8, Some("x86_64"), &OnceCell::new()).unwrap();
     }
 
     /// All three anonymous runtime ABI families retain their complete inventory
@@ -21077,6 +21116,31 @@ int main(void) {{
         assert_eq!(groups.len(), 1, "{groups:?}");
         assert_eq!(groups[0].members, vec!["T.f", "T.g"]);
         assert_eq!(groups[0].mark, "marked");
+    }
+
+    #[test]
+    fn mixed_arity_spill_uses_one_c_worker_signature_on_aarch64() {
+        let f = fndef(
+            "T.short", &["n"],
+            app(g("T.long"), vec![v(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7), n(42)]),
+        );
+        let long = fndef(
+            "T.long", &["n", "a", "b", "c", "d", "e", "f", "g", "answer"],
+            Core::If(
+                Box::new(app(p(cmp(CmpOp::Eq)), vec![v(0), n(0)])),
+                CBranch::new(v(8)),
+                CBranch::new(app(g("T.short"), vec![app(p(arith(ArithOp::Sub)), vec![v(0), n(1)])])),
+            ),
+        );
+        let prog = main_prog(vec![f, long], app(g("T.short"), vec![n(1_000_000)]));
+        let mut arm = crate::core::TargetProfile::native();
+        arm.arch = "aarch64".into();
+        let ir = emit_for(&arm, &prog).expect("emit AArch64");
+        for name in ["T.short", "T.long"] {
+            assert!(ir.contains(&format!("musttail call i64 @\"{name}#tail\"(")), "{ir}");
+            assert!(!ir.contains(&format!("{name}#cc")), "{ir}");
+        }
+        assert_eq!(run("mixed_arity_spill", &prog), 42);
     }
 
     #[test]

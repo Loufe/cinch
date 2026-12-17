@@ -100,7 +100,7 @@ static RE_FIXITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(infixl|infixr|infix)\s+\d+\s+(.+)$").unwrap());
 static RE_FIXITY_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*,\s*").unwrap());
 static RE_CONTAINER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(opaque\s+|open\s+)?(data|codata|signature|type|effect)\s+([A-Za-z_][\w'-]*)")
+    Regex::new(r"^\s*(opaque\s+|open\s+)?(data|codata|signature|type|effect|shape|effects)\s+([A-Za-z_][\w'-]*)")
         .unwrap()
 });
 static RE_OTHER: LazyLock<Regex> = LazyLock::new(|| {
@@ -810,6 +810,7 @@ fn interface_index(iface: Option<&Value>) -> HashMap<Vec<String>, InterfaceEntry
     let Some(exports) = iface.get("exports").and_then(Value::as_object) else {
         return index;
     };
+    let slots = crate::surface::Slots::from_json(iface);
     if let Some(values) = exports.get("values").and_then(Value::as_array) {
         for value in values {
             let name = json_str(value, "name");
@@ -817,7 +818,7 @@ fn interface_index(iface: Option<&Value>) -> HashMap<Vec<String>, InterfaceEntry
                 .unwrap_or_else(|| format!("{module}.{name}"));
             index.insert(
                 vec!["value".to_string(), name],
-                InterfaceEntry { id, signature: json_str(value, "scheme") },
+                InterfaceEntry { id, signature: slots.display(&json_str(value, "scheme")) },
             );
         }
     }
@@ -1156,13 +1157,15 @@ fn scan_declarations(
     module: &str,
     top: usize,
     interface: &HashMap<Vec<String>, InterfaceEntry>,
+    headers: &HashMap<usize, usize>,
 ) -> (Vec<FlatNode>, HashMap<usize, Vec<usize>>) {
     let mut nodes: Vec<FlatNode> = Vec::new();
     let mut by_line = HashMap::new();
     let mut containers: Vec<usize> = Vec::new();
 
+    let mut skip_until = 0;
     for (index, line) in lines.iter().enumerate() {
-        if comments.contains(&index) || line.trim().is_empty() {
+        if index < skip_until || comments.contains(&index) || line.trim().is_empty() {
             continue;
         }
         if RE_HASH_LINE.is_match(line) {
@@ -1208,7 +1211,8 @@ fn scan_declarations(
         if let Some(capture) = RE_CONTAINER.captures(line) {
             let keyword = capture.get(2).unwrap().as_str();
             let name = capture.get(3).unwrap().as_str();
-            let kind = if keyword == "signature" { "signature" } else { keyword };
+            let kind = keyword;
+            skip_until = headers.get(&index).copied().unwrap_or(index + 1);
             let decl = add_decl(
                 &mut nodes, &mut by_line, &containers, module, interface,
                 kind, name, index, indent, line.trim(), &[],
@@ -1380,7 +1384,29 @@ pub fn parse_source(
         });
     let top = top_indent(&lines, module_line, &comments);
     let interface = interface_index(iface);
-    let (mut nodes, by_line) = scan_declarations(&lines, &comments, &module_name, top, &interface);
+    // Keep the checked identity, but prefer the public spelling of sugar
+    // that disappears before interface emission.
+    let items = crate::surface::items(text);
+    let headers = items.iter().filter(|item| item.kind != "value")
+        .map(|item| (item.site.line() as usize - 1, item.last_line as usize)).collect();
+    let (mut nodes, by_line) = scan_declarations(&lines, &comments, &module_name, top, &interface, &headers);
+    let aliases: HashSet<_> = items.iter().filter(|i| matches!(i.kind, "shape" | "effects"))
+        .map(|i| i.name.as_str()).collect();
+
+    for item in &items {
+        let line = item.site.line() as usize;
+        let Some(indices) = by_line.get(&(line - 1)) else { continue };
+        for &idx in indices {
+            let decl = &mut nodes[idx].decl;
+            if decl.name != item.name || !matches!(decl.kind.as_str(), "data" | "type" | "value" | "shape" | "effects" | "method") { continue; }
+            if item.kind != "value" || item.spelling.contains('{')
+                || item.spelling.split(|c: char| !c.is_alphanumeric() && c != '-').any(|word| aliases.contains(word))
+                || (item.last_line > item.site.line() && iface.is_none()) {
+                decl.signature = item.spelling.clone();
+            }
+        }
+    }
+
     let mut diagnostics = Vec::new();
     let mut module_doc: Option<Doc> = None;
     // A file with no `module` line is named by its path. Its module
@@ -1651,7 +1677,7 @@ pub fn render_module(module: &ModuleDoc, plain: bool) -> String {
         let mut instances = Vec::new();
         for decl in &module.declarations {
             match decl.kind.as_str() {
-                "data" | "record" | "codata" | "type" => types.push(decl),
+                "data" | "record" | "codata" | "type" | "shape" | "effects" => types.push(decl),
                 "signature" => signatures.push(decl),
                 "fixity" => fixities.push(decl),
                 "instance" => instances.push(decl),

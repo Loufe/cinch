@@ -104,6 +104,7 @@
           vm = mkVmTools pkgs;
         in
         {
+          cinch-clang = ladder.cinch-clang;
           cinch-bootstrap-tools = ladder.cinch-bootstrap-tools;
           cinch-gates-bench = ladder.cinch-gates-bench;
           cinch-tooling = ladder.cinch-tooling;

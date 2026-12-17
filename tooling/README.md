@@ -8,11 +8,11 @@
 | --- | --- |
 | `bootstrap.sh` | Four-stage self-hosting ladder driver (`build`, `smoke`, `check`, `status`, `hydrate`, `cache status\|gc\|clear`, `add-roots`), backed by `tools/cinch-bootstrap` |
 | `shard-ir.sh` | Per-module LLVM IR partitioner and deterministic IR splitter for parallel Clang compilation and linking |
-| `module-build.sh` | Fast incremental, per-module parallel builder (`--fixpoint`, shared cache reuse) for `compiler/*.cinch` |
+| `module-build.sh` | Fast incremental, per-module parallel builder (`--fixpoint`, shared cache reuse) for `compiler/cinch/**/*.cinch` |
 | `setup-git-drivers.sh`, `merge-roots-driver.sh` | One-time git config installer and 3-way set-merge driver for `compiler/pins/*-roots.json` |
 | `integration-train.sh` | CI release train / integration-wave driver (`assemble`, `land`, `status`, `board`, `dispatch`) |
 | `verify-bootstrap.sh` | Frozen-snapshot end-to-end verification across compiler, runtime, tooling, and Stage 3 |
-| `run-bootstrap-ladder.sh` | Type-checks `compiler/*.cinch` modules or runs individual `compiler/programs/Run.*.cinch` rungs |
+| `run-bootstrap-ladder.sh` | Type-checks `compiler/cinch/**/*.cinch` modules or runs individual `compiler/programs/Run.*.cinch` rungs |
 | `run-stage-targets.sh` | Routes portable Rust integration suites through a staged Cinch compiler; `--filter TEST` selects a focused test |
 | `check-compiler-layout.sh` | Guards `compiler/` top-level layout, evidence categories, and stale path references |
 | `profile-build.sh`, `bench-compiler.sh` | Stage build profiler and compiler latency regression harness |
@@ -75,7 +75,7 @@ CINCH_HEAP_LIMIT=2G tooling/bootstrap.sh build --stage 3 --no-pgo
 Profiles train on the `Text.{Lex,Scan,Parse,Json,Builder}` toolkit workload, merge with `llvm-profdata`, and reuse the newest compatible profile in the shared PGO cache across minor source edits (`--retrain-pgo` forces a fresh profile; `--no-pgo-reuse` requires an exact source-hash match). When a profile is trained from scratch, decoupled frontend caching avoids re-running the Cinch frontend between `-fprofile-generate` and `-fprofile-use`.
 
 ### Fast development builds & N-1 Stage 3 seeding
-For iterating on `compiler/*.cinch` in a feature lane before running a full cold `tooling/bootstrap.sh check` on `main`:
+For iterating on `compiler/cinch/**/*.cinch` in a feature lane before running a full cold `tooling/bootstrap.sh check` on `main`:
 
 ```sh
 # Fast inner-loop per-module build (reuses unchanged modules & .o files from CINCH_SHARED_CACHE)

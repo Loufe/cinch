@@ -8207,6 +8207,7 @@ struct Checker {
     interface_binders: HashMap<(String, String), Vec<ast::TypeBinder>>,
     /// Portable contracts by declaring type, and source modules which need
     /// positional expansion again when encoding native declarations.
+    structural_aliases: HashMap<String, Vec<crate::interface::JsonValue>>,
     slot_contracts: HashMap<(String, String), crate::interface::JsonValue>,
     slot_sources: HashSet<String>,
     /// Captured while checking each source signature: the contract text
@@ -8553,6 +8554,7 @@ struct Checker {
     represent_instances: HashMap<String, RepresentInfo>,
     /// Coherent `implicit instance ... :: Represent T C` map (`target_key -> inst_id`).
     implicit_reprs: HashMap<String, String>,
+    carrier_paths: CarrierPaths,
     /// Lexical `with (T via Inst) in body` override stack.
     repr_scope_stack: Vec<(String, String)>,
     /// Target key currently being implemented inside a `Represent` instance (or `"*"` during raw ADT ctor emission).
@@ -9020,6 +9022,9 @@ struct Checker {
     dep_flow_summaries: HashMap<String, Vec<crate::interface::FlowEdgeExport>>,
     /// M1.3c R2: deferred `GuardMutation`/`NegativeMutation` `compiler/Test` entries executed post-Step-3/4.
     pending_negative_tests: Vec<(String, String, String, ast::Span)>,
+    /// Tabled dictionary resolution cache (Selsam, Ullrich, de Moura 2020)
+    /// across wants and definitions within a stable module/instance epoch.
+    dict_table: RefCell<CheckerDictTable>,
 }
 
 /// A `generate do` block collected for compile-time execution (staging).
@@ -9498,6 +9503,7 @@ impl Checker {
             nested_children: HashMap::new(),
             param_inst_defs: HashMap::new(),
             module_fixities: Vec::new(),
+            structural_aliases: HashMap::new(),
             slot_contracts: HashMap::new(),
             slot_sources: HashSet::new(),
             interface_binders: HashMap::new(),
@@ -9629,6 +9635,7 @@ impl Checker {
             layout_recipes: HashMap::new(),
             represent_instances: HashMap::new(),
             implicit_reprs: HashMap::new(),
+            carrier_paths: CarrierPaths::default(),
             repr_scope_stack: Vec::new(),
             in_repr_impl: None,
             poly_repr_templates: HashMap::new(),
@@ -9817,6 +9824,7 @@ impl Checker {
             ifds_dataflow_specs: Vec::new(),
             dep_flow_summaries: HashMap::new(),
             pending_negative_tests: Vec::new(),
+            dict_table: RefCell::new(CheckerDictTable::default()),
         }
     }
 
@@ -18452,7 +18460,9 @@ impl Checker {
             .cloned()
             .ok_or_else(|| Error::at(span, format!("unknown constructor {name}")))?;
         if matches!(v.kind, ValueKind::Ctor { .. }) {
-            self.ctor_export_gate(&module, &name, span)?;
+            // Instantiation units forward constructors unchanged. Check the
+            // defining module's exports, since the unit has no export list.
+            self.ctor_export_gate(&v.module, &name, span)?;
         }
         v.name = name;
         Ok(v)
@@ -20015,11 +20025,7 @@ impl Checker {
         // nested snapshot, and the outer IndexInference guard rolls back all
         // speculative metas on drop.
         let snapshot = inference.uni.snapshot();
-        let mut resolver = DictionaryResolver {
-            checker: self,
-            uni: ResolverUni::Shared(inference.uni),
-            transfers: Vec::new(),
-        };
+        let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(inference.uni));
         let pending = std::mem::take(&mut inference.dictionaries);
         let resolved = self.resolve_index_dictionaries(&mut resolver, pending, &inference.watermarks);
         let DictionaryResolver { mut uni, transfers, .. } = resolver;
@@ -20046,7 +20052,7 @@ impl Checker {
         Ok(())
     }
 
-    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
+    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_, IndexDictionaryBinding>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
         while !pending.is_empty() {
             let mut remaining = Vec::new(); let mut progress = false;
             for request in pending {
@@ -22122,7 +22128,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 dictionary
             }
@@ -22144,7 +22150,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 Some(dictionary)
             }
@@ -22161,7 +22167,7 @@ impl Checker {
                     return None;
                 }
                 let (_, _guard) = self.uni.enter_snapshot();
-                let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                 let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                 selected = dictionary;
                 &selected
@@ -27381,6 +27387,9 @@ impl Checker {
         }
         let mut solutions = HashMap::new();
         let mut pending: Vec<usize> = (0..wants.len()).collect();
+        let mut waiting = WaitingGoals::default();
+        let share = wants.len() > 1 && self.literal_pends.is_empty()
+            && self.pending_optics.is_empty() && !self.provisional_declarations;
         // Fixpoint: committing one want's unique instance can determine the
         // types behind the next want, and with them the deferred literals
         // (primitive types specification, section 7).
@@ -27389,6 +27398,10 @@ impl Checker {
             let mut next = Vec::new();
             for &i in &pending {
                 let already_selected = wants[i].solved.is_some();
+                let eligible = share && !already_selected && wants[i].scope.is_empty();
+                if eligible && waiting.attach(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                    continue;
+                }
                 let outcome = match wants[i].solved.take() {
                     Some(dictionary) => Solved(dictionary),
                     None => self.solve(&wants[i].class, &wants[i].scope, 0, wants[i].span)?,
@@ -27405,7 +27418,20 @@ impl Checker {
                         solutions.insert(wants[i].id, d);
                         progress = true;
                     }
-                    Ambiguous => next.push(i),
+                    Ambiguous => {
+                        if !eligible || !waiting.suspend(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                            next.push(i);
+                        }
+                    }
+                }
+            }
+            if !waiting.generators.is_empty() {
+                waiting.wake(&ResolverUni::Shared(&self.uni), |slot| &wants[slot].class, &mut next);
+                if !progress || next.is_empty() {
+                    // Quiescence. Hand every remaining slot to the existing
+                    // literal/row defaulting and diagnostic policy.
+                    waiting.drain(&mut next);
+                    progress = false;
                 }
             }
             pending = next;
@@ -27417,6 +27443,12 @@ impl Checker {
                 self.record_call_dict_actuals(&wants, &solutions);
                 self.record_method_dispatch(&wants, &solutions);
                 return Ok(Some(solutions));
+            }
+            if !progress && share && pending.len() > 1 && pending.iter().all(|&i| wants[i].scope.is_empty()) {
+                let goals: Vec<_> = pending.iter().map(|&i| wants[i].class.clone()).collect();
+                if check_dictionary_answers::improve(self, &mut ResolverUni::Shared(&self.uni), &goals, &mut Vec::new()) {
+                    continue;
+                }
             }
             if !progress {
                 if allow_defer {
@@ -27529,10 +27561,52 @@ impl Checker {
         // store as an argument), so the store moves in and back out instead
         // of being copied. The resolver's store replaces the checker's on
         // every outcome, as before.
-        let uni = ResolverUni::Owned(self.uni.take());
-        let mut resolver = DictionaryResolver { checker: self, uni, transfers: Vec::new() };
+        let uni_owned = self.uni.take();
+        let active_reprs_hash = if uni_owned.active_reprs.is_empty() {
+            0u64
+        } else {
+            // Commutative XOR-sum of per-pair hashes: order-independent and zero-allocation.
+            let mut acc = 0u64;
+            for (k, v) in &uni_owned.active_reprs {
+                let mut h = GoalHasher128::new();
+                h.push_str(k.as_str());
+                h.push('=');
+                h.push_str(v.as_str());
+                let f = h.finish();
+                acc ^= f.lo.wrapping_add(f.hi.rotate_left(17));
+            }
+            acc
+        };
+        let table = {
+            let mut state = self.dict_table.borrow_mut();
+            let valid = state.instance_count == self.instance_list.len()
+                && state.type_count == self.types.len()
+                && state.type_alias_count == self.type_aliases.len()
+                && state.self_instance == self.self_instance
+                && state.collecting_declarations == self.collecting_declarations
+                && state.provisional_declarations == self.provisional_declarations
+                && state.cur_mod_params_len == self.cur_mod_params.len()
+                && state.current_module == self.current_module
+                && state.active_reprs_hash == active_reprs_hash;
+            if !valid {
+                state.instance_count = self.instance_list.len();
+                state.type_count = self.types.len();
+                state.type_alias_count = self.type_aliases.len();
+                state.self_instance = self.self_instance;
+                state.collecting_declarations = self.collecting_declarations;
+                state.provisional_declarations = self.provisional_declarations;
+                state.cur_mod_params_len = self.cur_mod_params.len();
+                state.current_module = self.current_module.clone();
+                state.active_reprs_hash = active_reprs_hash;
+                state.table.clear();
+            }
+            std::mem::take(&mut state.table)
+        };
+        let uni = ResolverUni::Owned(uni_owned);
+        let mut resolver = DictionaryResolver::with_table(self, uni, table);
         let result = resolver.solve(wanted, scope, depth, span);
-        let DictionaryResolver { uni, transfers, .. } = resolver;
+        let DictionaryResolver { uni, transfers, table, .. } = resolver;
+        self.dict_table.borrow_mut().table = table;
         self.uni.set(uni.into_owned());
         for transfer in transfers {
             let instance = self.instance_list[transfer.instance].clone();
@@ -28255,6 +28329,8 @@ include!("check_optics.rs");
 include!("check_pattern_fallback.rs");
 include!("check_code.rs");
 include!("check_dictionary.rs");
+#[path = "check_dictionary_answers.rs"]
+mod check_dictionary_answers;
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

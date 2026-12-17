@@ -13,6 +13,8 @@
 //!   with fresh metavariables, generalization quantifies the metavariables
 //!   that are not free in the environment.
 
+mod reduction;
+use reduction::FamilyTable;
 use crate::intern::Interned;
 use crate::lexer::Span;
 use crate::spelling::{Spell, Spelling};
@@ -7204,13 +7206,9 @@ impl Unifier {
             let cur = self.shallow_ref(&ty).clone();
             match cur {
                 Ty::Adt(ref head, ref args) if self.type_families.contains_key(head.as_str()) => {
-                    let zargs: Vec<Ty> = args.iter().map(|a| self.zonk(a)).collect();
-                    if let Some(TypeFamilyRhs::Type(next)) = self.match_family_rule(head.as_str(), &zargs) {
-                        ty = next;
-                        fuel -= 1;
-                        continue;
-                    }
-                    return Ty::Adt(head.clone(), zargs);
+                    let table = FamilyTable::new();
+                    let zargs = args.iter().map(|a| self.zonk_in(a, None, fuel, &table)).collect();
+                    return self.zonk_family_fuel(head, zargs, None, fuel, &table);
                 }
                 Ty::Adt(ref head, ref args) => {
                     if let Some(fn_id) = head.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
@@ -7257,46 +7255,55 @@ impl Unifier {
 
     #[crate::grows_stack]
     fn resolve_idx_types(&self, t: &ITerm, map: &mut dyn FnMut(&Ty) -> Ty) -> ITerm {
+        self.resolve_idx_types_fuel(t, map, TYPE_FAMILY_FUEL, &FamilyTable::new())
+    }
+
+    #[crate::grows_stack]
+    fn resolve_idx_types_fuel(
+        &self, t: &ITerm, map: &mut dyn FnMut(&Ty) -> Ty, fuel: u32, table: &FamilyTable<ITerm>,
+    ) -> ITerm {
         match t {
             ITerm::Inst(call) => {
                 let types = call.types.iter().map(&mut *map).collect();
-                let dictionaries = call.dictionaries.iter().map(|term| self.resolve_idx_types(term, map)).collect();
+                let dictionaries = call.dictionaries.iter().map(|term| self.resolve_idx_types_fuel(term, map, fuel, table)).collect();
                 let arguments = call.arguments.iter().map(|argument| match argument {
                     IndexArgument::Value { value, carrier, runtime } => {
                         let carrier = map(carrier);
-                        IndexArgument::Value { value: self.resolve_idx_types(value, map), carrier, runtime: *runtime }
+                        IndexArgument::Value { value: self.resolve_idx_types_fuel(value, map, fuel, table), carrier, runtime: *runtime }
                     }
-                    IndexArgument::Evidence(value) => IndexArgument::Evidence(self.resolve_idx_types(value, map)),
+                    IndexArgument::Evidence(value) => IndexArgument::Evidence(self.resolve_idx_types_fuel(value, map, fuel, table)),
                     _ => argument.map(map, &mut |term| term.clone()),
                 }).collect();
                 ITerm::Inst(Box::new(IndexInstantiation { head: call.head.clone(), types, dictionaries, arguments }))
             }
-            ITerm::Lam(name, body) => ITerm::Lam(name.clone(), Box::new(self.resolve_idx_types(body, map))),
+            ITerm::Lam(name, body) => ITerm::Lam(name.clone(), Box::new(self.resolve_idx_types_fuel(body, map, fuel, table))),
             ITerm::MVar(m) => match self.idx_subst.get(*m).and_then(|s| s.as_ref()) {
-                Some(next) => self.resolve_idx_types(next, map),
+                Some(next) => self.resolve_idx_types_fuel(next, map, fuel, table),
                 None => t.clone(),
             },
             ITerm::App(f, args) => {
                 ITerm::App(
-                    Box::new(self.resolve_idx_types(f, map)),
-                    args.iter().map(|a| self.resolve_idx_types(a, map)).collect(),
+                    Box::new(self.resolve_idx_types_fuel(f, map, fuel, table)),
+                    args.iter().map(|a| self.resolve_idx_types_fuel(a, map, fuel, table)).collect(),
                 )
             }
             ITerm::Bin(op, a, b) => ITerm::Bin(
                 *op,
-                Box::new(self.resolve_idx_types(a, map)),
-                Box::new(self.resolve_idx_types(b, map)),
+                Box::new(self.resolve_idx_types_fuel(a, map, fuel, table)),
+                Box::new(self.resolve_idx_types_fuel(b, map, fuel, table)),
             ),
             ITerm::TyFamily(name, args) => {
                 let zargs: Vec<Ty> = args.iter().map(&mut *map).collect();
-                self.reduce_idx_family_fuel(name, zargs, map, TYPE_FAMILY_FUEL)
+                table.reduce(name, &zargs, fuel, false,
+                    || ITerm::TyFamily(*name, zargs.clone()),
+                    || self.reduce_idx_family_fuel(name, &zargs, map, fuel, table))
             }
-            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types(base, map)), field.clone()),
-            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types(inner, map))),
-            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types(body, map))),
+            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types_fuel(base, map, fuel, table)), field.clone()),
+            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types_fuel(inner, map, fuel, table))),
+            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types_fuel(body, map, fuel, table))),
             ITerm::Codata(name, fields) => ITerm::Codata(
                 name.clone(),
-                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types(v, map))).collect(),
+                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types_fuel(v, map, fuel, table))).collect(),
             ),
             other => other.clone(),
         }
@@ -7306,64 +7313,30 @@ impl Unifier {
     fn reduce_idx_family_fuel(
         &self,
         name: &Interned,
-        zargs: Vec<Ty>,
+        zargs: &[Ty],
         map: &mut dyn FnMut(&Ty) -> Ty,
         fuel: u32,
+        table: &FamilyTable<ITerm>,
     ) -> ITerm {
         if fuel == 0 {
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
         if let Some(fn_id) = name.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
-            if let Some(next) = self.promoted.eval_to_iterm(fn_id, &zargs) {
-                let unchanged = ITerm::TyFamily(name.clone(), zargs.clone());
+            if let Some(next) = self.promoted.eval_to_iterm(fn_id, zargs) {
+                let unchanged = ITerm::TyFamily(name.clone(), zargs.to_vec());
                 if next != unchanged {
-                    return self.resolve_idx_types_fuel(&next, map, fuel - 1).normalize();
+                    return self.resolve_idx_types_fuel(&next, map, fuel - 1, table).normalize();
                 }
             }
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
         if self.type_families.is_empty() {
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
-        if let Some(TypeFamilyRhs::Idx(next)) = self.match_family_rule(name.as_str(), &zargs) {
-            return self.resolve_idx_types_fuel(&next, map, fuel - 1).normalize();
+        if let Some(TypeFamilyRhs::Idx(next)) = self.match_family_rule(name.as_str(), zargs) {
+            return self.resolve_idx_types_fuel(&next, map, fuel - 1, table).normalize();
         }
-        ITerm::TyFamily(name.clone(), zargs)
-    }
-
-    #[crate::grows_stack]
-    fn resolve_idx_types_fuel(
-        &self,
-        t: &ITerm,
-        map: &mut dyn FnMut(&Ty) -> Ty,
-        fuel: u32,
-    ) -> ITerm {
-        if fuel == 0 {
-            return t.clone();
-        }
-        match t {
-            ITerm::TyFamily(name, args) => {
-                let zargs: Vec<Ty> = args.iter().map(&mut *map).collect();
-                self.reduce_idx_family_fuel(name, zargs, map, fuel)
-            }
-            ITerm::Bin(op, a, b) => ITerm::Bin(
-                *op,
-                Box::new(self.resolve_idx_types_fuel(a, map, fuel)),
-                Box::new(self.resolve_idx_types_fuel(b, map, fuel)),
-            ),
-            ITerm::App(f, args) => ITerm::App(
-                Box::new(self.resolve_idx_types_fuel(f, map, fuel)),
-                args.iter().map(|a| self.resolve_idx_types_fuel(a, map, fuel)).collect(),
-            ),
-            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types_fuel(base, map, fuel)), field.clone()),
-            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types_fuel(inner, map, fuel))),
-            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types_fuel(body, map, fuel))),
-            ITerm::Codata(name, fields) => ITerm::Codata(
-                name.clone(),
-                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types_fuel(v, map, fuel))).collect(),
-            ),
-            _ => self.resolve_idx_types(t, map),
-        }
+        ITerm::TyFamily(name.clone(), zargs.to_vec())
     }
 
     /// Follow proposition metavariable bindings.
@@ -7918,7 +7891,7 @@ impl Unifier {
     /// Resolve all metavar bindings.
     #[crate::grows_stack]
     pub fn zonk(&self, ty: &Ty) -> Ty {
-        self.zonk_in(ty, None, TYPE_FAMILY_FUEL)
+        self.zonk_in(ty, None, TYPE_FAMILY_FUEL, &FamilyTable::new())
     }
 
     /// Resolve the ordinary arrow being consumed and leave its result for
@@ -7939,7 +7912,7 @@ impl Unifier {
     /// one instantiation of a let-generalized local's quantified
     /// metavariables.
     pub fn subst_metas(&self, ty: &Ty, map: &HashMap<MetaId, Ty>) -> Ty {
-        self.zonk_in(ty, Some(map), TYPE_FAMILY_FUEL)
+        self.zonk_in(ty, Some(map), TYPE_FAMILY_FUEL, &FamilyTable::new())
     }
 
     #[crate::grows_stack]
@@ -7949,35 +7922,36 @@ impl Unifier {
         zargs: Vec<Ty>,
         map: Option<&HashMap<MetaId, Ty>>,
         fuel: u32,
+        table: &FamilyTable<Ty>,
     ) -> Ty {
-        if fuel == 0 {
-            return Ty::Adt(head.clone(), zargs);
-        }
-        if let Some(TypeFamilyRhs::Type(next)) = self.match_family_rule(head.as_str(), &zargs) {
-            return self.zonk_in(&next, map, fuel - 1);
-        }
-        Ty::Adt(head.clone(), zargs)
+        let stuck = || Ty::Adt(*head, zargs.clone());
+        table.reduce(head, &zargs, fuel, map.is_some(), stuck, || {
+            match self.match_family_rule(head.as_str(), &zargs) {
+                Some(TypeFamilyRhs::Type(next)) => self.zonk_in(&next, map, fuel - 1, table),
+                _ => stuck(),
+            }
+        })
     }
 
     #[crate::grows_stack]
-    fn zonk_in(&self, ty: &Ty, map: Option<&HashMap<MetaId, Ty>>, fuel: u32) -> Ty {
-        let z = |t: &Ty| self.zonk_in(t, map, fuel);
+    fn zonk_in(&self, ty: &Ty, map: Option<&HashMap<MetaId, Ty>>, fuel: u32, table: &FamilyTable<Ty>) -> Ty {
+        let z = |t: &Ty| self.zonk_in(t, map, fuel, table);
         match self.shallow_ref(ty) {
             Ty::Meta(m) => match map.and_then(|mp| mp.get(m)) {
-                Some(t) => self.zonk_in(t, None, fuel),
+                Some(t) => self.zonk_in(t, None, fuel, table),
                 None => Ty::Meta(*m),
             },
             Ty::Adt(t, args) => {
                 let zargs: Vec<Ty> = args.iter().map(z).collect();
-                if fuel > 0 && !self.type_families.is_empty() && self.type_families.contains_key(t.as_str()) {
-                    return self.zonk_family_fuel(t, zargs, map, fuel);
+                if !self.type_families.is_empty() && self.type_families.contains_key(t.as_str()) {
+                    return self.zonk_family_fuel(t, zargs, map, fuel, table);
                 }
                 if fuel > 0 {
                     if let Some(fn_id) = t.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
                         let unchanged = Ty::Adt(t.clone(), zargs.clone());
                         if let Some(next) = self.promoted.eval_to_ty(fn_id, &zargs) {
                             if next != unchanged {
-                                return self.zonk_in(&next, map, fuel - 1);
+                                return self.zonk_in(&next, map, fuel - 1, table);
                             }
                         }
                         return unchanged;
@@ -8005,8 +7979,8 @@ impl Unifier {
                 ctx.iter().map(|(n, c)| (n.clone(), ClassApp { class: c.class.clone(), args: c.args.iter().map(&z).collect() })).collect(),
                 Box::new(z(body)),
             ),
-            Ty::Idx(t) => Ty::Idx(Box::new(self.resolve_idx_types(&t, &mut |ty| self.zonk_in(ty, map, fuel)))),
-            Ty::Prp(p) => Ty::Prp(Box::new(self.resolve_prop_types(&p, &mut |ty| self.zonk_in(ty, map, fuel)))),
+            Ty::Idx(t) => Ty::Idx(Box::new(self.resolve_idx_types(&t, &mut |ty| self.zonk_in(ty, map, fuel, table)))),
+            Ty::Prp(p) => Ty::Prp(Box::new(self.resolve_prop_types(&p, &mut |ty| self.zonk_in(ty, map, fuel, table)))),
             Ty::Thunk { eff, inner } => Ty::Thunk {
                 eff: self.resolve_row(&eff),
                 inner: Box::new(z(&inner)),

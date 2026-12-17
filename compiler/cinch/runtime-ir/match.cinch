@@ -19,14 +19,14 @@ import data/array
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc, alts-have-reuse-alloc)
 import cinch/document
 import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, arguments, arity, arm-plan, base, call, case-dispatch, cat, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, entry, ev-in-ev-function, flat-pattern-fields, fresh, head, insn-parts, insn2, insn3, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-null, local, named, program-has-view-proxies, refuse, resolve-view-proxy, row-guarded, scheme-supported, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, word-type, worker-definition, writer-program, ww-plan)
-import cinch/runtime-ir/llvm (all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, typed-words, unsupported, val-code, value-live-in-body, wide-code)
+import cinch/runtime-ir/llvm (all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (SwitchJoin, alternatives-llvm, borrowed-local-word, call-spine, clause-pattern-irrefutable, collect-string-arms, collect-tag-groups, deferred-constructor, drop-locals, erased-constructor-call, field-words, flat-field-types, free-reuse-token, fval-field-ids, inline-body-shape, is-bare-value-local, is-string-type, knot-local, knot-pointer, local-isa-scope, matching-reuse-ctor, request-layout, reset-partition-fields, stamp-reuse-header, store-reuse-words, switch-join, tag-group-switch-entries, term-fields, term-types, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-non-nullary-unique)
 import cinch/runtime-ir/array (all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots, cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline, release-terms, runtime-source-position, runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms)
 import cinch/runtime-ir/foreign (CsrPlan, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type, csr-emit-extract-words, csr-plan, ev-fresh-id, fold-alternatives, fold-field-locals, inline-scrutinee, known-constructor-fields, poly-class-positions, select-positions, vector-index, with-writer-rigids, writer-rigids, zip-classes)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, bundled-let, concrete-ctor-descriptor, demand-worker, emit-memcmp-eq, match-fields-for, match-parameters-for, match-pattern-with-tag, request-demand, runtime-source-inline, specialize-local)
 
 export FieldMove (..), branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, emit-reset-reuse, evaluate-move, fold-known-case, inline-call, knot-expression, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, poly-components, poly-project, tuple, worker-result
-export late-case
+export late-case, reset-reuse-arm
 
 decision-constructor: Span -> Bool -> Writer -> (Writer, String)
 decision-constructor sp positive w = allocate w (if positive then 0 else 1) []
@@ -667,6 +667,16 @@ reuse-case hooks definitions locals w is-uniq arity old-desc-opt old-fvals tok s
         (ready-w, hoisted) ->
           case (reuse-case-rows hooks) hoisted definitions locals ready-w scrut-ty sval sowned joined is-uniq arity old-desc-opt old-fvals tok alts [] of
             (finished, incoming) -> emit-phi-join finished joined result-ty incoming
+-- A single inline i128 occupies two words. Only the direct, same-constructor
+-- rebuild admitted by reset-reuse-arm can supply this kind of token.
+match-reset-cell: Writer -> Nat -> Option Nat -> List (Option Nat, UType, String) -> CoreTerm -> Option (Writer, Nat, List CoreTerm)
+match-reset-cell w arity old-desc fields term = case (old-desc, fields) of
+  (Some desc, [(_, ty, _)]) | wide-type (w.context) ty ->
+    (case arguments term [] of
+      [arg] | wide-type (w.context) (core-type arg) -> Some (w, desc, [arg])
+      other -> None)
+  other -> matching-reuse-ctor w arity old-desc term
+
 #[diverges]
 expression-with-reuse: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Bool -> Nat -> Option Nat -> List (Option Nat, UType, String) -> String -> CoreTerm -> (Writer, String)
 expression-with-reuse hooks definitions locals w is-uniq arity old-desc-opt old-fvals tok term = case term of
@@ -717,11 +727,11 @@ expression-with-reuse hooks definitions locals w is-uniq arity old-desc-opt old-
             else case (expression-with-reuse hooks) definitions ((Local id lty val) : locals) bound is-uniq arity old-desc-opt old-fvals tok body of
               (done, res) -> (count-op False lty val done, res))
       else hooks.hook-expr definitions locals (free-reuse-token tok w) term
-    None -> case matching-reuse-ctor w arity old-desc-opt term of
+    None -> case match-reset-cell w arity old-desc-opt old-fvals term of
       Some (planned, new-desc, args) ->
         case hooks.hook-exprs definitions locals planned args of
           (ready, vals) ->
-            let w-words = typed-words vals in
+            let w-words = typed-values (value-llvms (w.context) (term-types args)) vals in
             if is-uniq then
               let (w1, rptr) = fresh ready "%rptr" in
               let w2 = insn5 w1 "  " rptr " = inttoptr i64 " tok " to ptr"
@@ -885,7 +895,14 @@ reset-reuse-arm hooks definitions locals w ty value pointer is-uniq pattern body
                   UniformData -> (case source-scheme-classes (w.context) (scheme-params (c.constructor-scheme)) actuals of
                     Some classes -> (case constructor-context d classes w of
                       Some ctx ->
-                        if not (all-i64-llvms (value-llvms ctx (core-constructor-fields c))) then None
+                        let field-types = value-llvms ctx (core-constructor-fields c)
+                            wide-rebuild = case (field-types, flat, head body, arguments body []) of
+                              (["i128"], [(_, fty, _)], CUse _ _ ctor role _, [arg]) ->
+                                not live-val && name == ctor && role == "constructor"
+                                  && scheme-equivalent (mono ty) (mono (core-type body))
+                                  && wide-type (w.context) fty && wide-type (w.context) (core-type arg)
+                              other -> False
+                        in if not (all-i64-llvms field-types || wide-rebuild) then None
                         else (case request-data sp d classes w of
                           (planned, descriptors) ->
                             let old-desc = data-descriptor descriptors tag in

@@ -130,6 +130,7 @@ Common kind diagnostics:
 | Form | Meaning |
 | --- | --- |
 | `forall a. ...` | Implicit specified type variable (bound by positional `@T`). |
+| `forall b {..}. ...` | Choose `b` with `@T` and infer all remaining free variables. [Partially explicit quantification](#partially-explicit-quantification) |
 | `forall {a}. ...` | Implicit inferred variable (skipped by positional `@T`, set via `@{a = T}`). |
 | `forall (n: Nat). ...` | Implicit index variable usable in types and dependent binders. |
 | `forall (e: Row). ...` | Implicit effect-row variable. |
@@ -240,7 +241,9 @@ Empty types omit constructors (`data Empty`), unit-like types use `data Marker =
 
 A `data` declaration or transparent `type` alias can name its parameters in
 one `@{…}` block. Each slot binds a type variable in the body. The second
-block in `Change` declares the fields stored at runtime.
+block in `Change` declares the fields stored at runtime. A slot without an
+annotation has kind `Type`. Write other kinds explicitly, as in
+`@{ input, output, error = String, region: Region }`.
 
 <!-- cinch:run exit=42 -->
 ```cinch
@@ -280,6 +283,48 @@ main = answer (Change { old = 0, new = 42 })
 - An application with braces supplies all parameters at once. Positional
   applications still follow declaration order, and a bare constructor
   retains its original kind. Named arguments add no runtime fields.
+
+When two applications of the same type disagree, the diagnostic names
+the type and lists the differing slots in declaration order. For example,
+a mismatch in two of four slots reads as follows.
+
+```text
+type mismatch: Engine
+  slot input expected String, found Bool
+  slot log expected Bool, found String
+  2 other slots agree
+```
+
+A named remainder also introduces projections throughout that signature.
+In the following example `e.input` has the type of the engine’s input slot.
+The order of the argument and the engine is immaterial. A projection must
+refer to a slot captured by that remainder.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Engine @{ input, output, error = String } = { apply: input -> output, err: error }
+start: e.input -> Engine { ..e } -> e.output
+start arg engine = engine.apply arg
+engine: Engine { input = Bool, output = Int }
+engine = Engine { apply = (\b -> if b then 42 else 0), err = "" }
+main: Int
+main = start True engine
+```
+
+## Partially explicit quantification
+
+End a `forall` with `{..}` to infer the remaining free variables. Only the
+specified parameters take visible type arguments. Here `@Int` instantiates
+`b`, and the first argument determines `a`. Without `{..}`, an explicit
+`forall` requires all free variables to be bound.
+
+<!-- cinch:run exit=42 -->
+```cinch
+choose: forall b {..}. a -> b -> b
+choose x y = y
+main: Int
+main = choose @Int True 42
+```
 
 See the [SQL examples](../design/named-type-parameters-proposal.md) for
 signatures that preserve a backend's configuration across several types.

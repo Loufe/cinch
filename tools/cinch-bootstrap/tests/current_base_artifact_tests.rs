@@ -13,11 +13,11 @@ impl Fixture {
         let root = base.join("checkout");
         let directory = base.join("artifact");
         fs::create_dir_all(root.join("compiler/pins")).unwrap();
-        fs::create_dir_all(root.join("packages/stdlib/Data")).unwrap();
+        fs::create_dir_all(root.join("packages/stdlib/data")).unwrap();
         fs::create_dir_all(&directory).unwrap();
         fs::write(
             root.join("packages/stdlib/package.toml"),
-            "modules = [{ name = \"Data.String\", path = \"Data/String.cinch\" }]\n",
+            "modules = [{ name = \"Data.String\", path = \"data/string.cinch\" }]\n",
         )
         .unwrap();
         let source = b"-- | Retain the exact construction source identity.\nmodule Data.String where\n";
@@ -43,10 +43,10 @@ impl Fixture {
         set(&mut metadata, "interfaces", Json::Array(interfaces));
         set(&mut metadata, "object_content_hash", text(content_hash(b"object")));
         set(&mut metadata, "ir_content_hash", text(content_hash(b"LLVM")));
-        let files: Vec<(&str, Vec<u8>)> = vec![("cinch", b"producer".to_vec()), ("library.o", b"object".to_vec()), ("library.ll", b"LLVM".to_vec()), ("libcinchruntime.a", b"matching runtime".to_vec()), ("base/Data/String.cinch", source.to_vec()), ("base/package.toml", fs::read(root.join("packages/stdlib/package.toml")).unwrap()), ("roots.json", fs::read(root.join("compiler/pins/library-object-roots.json")).unwrap()), ("library/CinchBaseObject.cinch", ARTIFACT_ENTRY.to_vec())];
+        let files: Vec<(&str, Vec<u8>)> = vec![("cinch", b"producer".to_vec()), ("library.o", b"object".to_vec()), ("library.ll", b"LLVM".to_vec()), ("libcinchruntime.a", b"matching runtime".to_vec()), ("base/data/string.cinch", source.to_vec()), ("base/package.toml", fs::read(root.join("packages/stdlib/package.toml")).unwrap()), ("roots.json", fs::read(root.join("compiler/pins/library-object-roots.json")).unwrap()), ("library/CinchBaseObject.cinch", ARTIFACT_ENTRY.to_vec())];
         for (name, raw) in files { let path = directory.join(name); fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(path, raw).unwrap(); }
         sys::set_mode(&directory.join("cinch"), 0o755).unwrap();
-        let mut receipt = doc(r#"{"schema":1,"kind":"current-base-artifact","host":{"machine":"x86_64","system":"Linux"},"target":"x86_64-unknown-linux-gnu","runtime_abi":10,"producer":{"mode":"fresh-embedded"},"runtime":{"runtime_abi":10},"sources":{"Data.String":{"path":"base/Data/String.cinch"}}}"#);
+        let mut receipt = doc(r#"{"schema":1,"kind":"current-base-artifact","host":{"machine":"x86_64","system":"Linux"},"target":"x86_64-unknown-linux-gnu","runtime_abi":10,"producer":{"mode":"fresh-embedded"},"runtime":{"runtime_abi":10},"sources":{"Data.String":{"path":"base/data/string.cinch"}}}"#);
         set(receipt.as_object_mut().unwrap().get_mut("producer").unwrap(), "source_sha256", text("a".repeat(64)));
         set(receipt.as_object_mut().unwrap().get_mut("runtime").unwrap(), "source_sha256", text("b".repeat(64)));
         let mut ctx = BootstrapContext::from_env();
@@ -67,7 +67,7 @@ impl Fixture {
         set(self.receipt.as_object_mut().unwrap().get_mut("producer").unwrap(), "compiler_sha256", artifacts["cinch"].clone());
         set(self.receipt.as_object_mut().unwrap().get_mut("runtime").unwrap(), "sha256", artifacts["libcinchruntime.a"].clone());
         let source = self.receipt.as_object_mut().unwrap().get_mut("sources").unwrap().as_object_mut().unwrap().get_mut("Data.String").unwrap();
-        set(source, "sha256", artifacts["base/Data/String.cinch"].clone());
+        set(source, "sha256", artifacts["base/data/string.cinch"].clone());
         set(&mut self.receipt, "artifacts", Json::Object(artifacts)); self.write_receipt();
     }
     fn write_receipt(&self) { bootstrap::write_json(&self.directory.join("provider.json"), &self.receipt).unwrap(); }
@@ -219,7 +219,7 @@ fn test_builder_uses_fresh_embedded_producer_without_source_shadow() {
     assert_eq!(commands.lock().unwrap().len(), 2);
     assert_eq!(provider.identity.get("producer").unwrap().get_str("mode"), Some("fresh-embedded"));
     assert_eq!(provider.interface_package, output.join("library.cpk"));
-    assert_eq!(fs::read(output.join("base/Data/String.cinch")).unwrap(), fs::read(f.ctx.root.join("packages/stdlib/data/string.cinch")).unwrap());
+    assert_eq!(fs::read(output.join("base/data/string.cinch")).unwrap(), fs::read(f.ctx.root.join("packages/stdlib/data/string.cinch")).unwrap());
     let proof = bootstrap::read_json(&output.join("source-proof.json"));
     assert_eq!(proof.get_bool("source_shadow_used"), Some(false));
     assert_eq!(proof.get_str("provider_receipt_sha256"), Some(sha256::file_hash(&receipt).unwrap().as_str()));

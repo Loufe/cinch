@@ -102,7 +102,7 @@ block; SIMD kernels are unchanged. Final code still calls checked word/byte outp
 helpers and remains slower than the reference public pipelines; no throughput
 or allocation parity is claimed.
 
-The [baseline patch](base64-decoder-state-baseline.patch) reconstructs the
+The [baseline patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/base64-decoder-state-baseline.patch) reconstructs the
 measured state-per-block source from the final module. Apply it to a temporary
 copy, verify the hash against the [baseline report](base64-before-fields-O2-2026-11-16.json),
 then compile with `bench_base64_encoding.py --source-override Text.Base64.Encoding=PATH`.

@@ -4,7 +4,7 @@
 
 use crate::aarch64::compile_aarch64_parallel;
 use crate::check::check_and_lower_all;
-use crate::classes::{build_and_check_classes, elaborate_classes_parallel};
+use crate::classes::{build_and_check_classes, check_for_codegen, elaborate_classes_parallel};
 use crate::cpu_lex::lex_and_split_cpu;
 use crate::effects::check_and_lower_effects;
 use crate::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
@@ -209,7 +209,7 @@ pub unsafe extern "C" fn cinch_stage4_jit_eval_i64(
     };
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
-    let (hdr, core) = check_and_lower_all(&slab, &tok, &ast);
+    let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let h = fnv1a(entry.as_bytes());
 

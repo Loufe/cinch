@@ -1,6 +1,6 @@
 
 import cinch/ast
-import cinch/type/syntax (Quant, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, URefine, URequire, URigid, URow, USigma, UTuple, UType, UVia, add-error, borrow-constructor-kind, cell, core-list-type, escapes, index-of-type, mapped, quants-list, quants-of, store-error-count, type-all-ids, type-text, value-kind)
+import cinch/type/syntax (Quant, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, UQCons, UQEnd, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UVia, add-error, borrow-constructor-kind, cell, core-list-type, escapes, index-of-type, mapped, quants-list, quants-of, store-error-count, type-all-ids, type-text, value-kind)
 import cinch/type/pretty (apply-app-spine, display-type-text, enter-level, fresh-id, promoted-fn-kind, repr-type-key, restore-level, store-active-reprs)
 import cinch/type/subst (ascii-carrier, borrow-type-parts, float-carrier, fresh-meta, include-effects, instantiate-params, kind-equal, length-carrier, make-index-math, normalize, ordered-carrier, refinement-view, same-shape, store-errors, substitute-rigid-types, type-kind, typed-index-carrier, unify, union-effects)
 import cinch/type (scheme-params, MkScheme, Requirement, Scheme, arrow-shape, clocked-later-parts, clocked-later-type, erased-value-arrow, finish-numbers, generalize-application-with, later-parts, later-type, lazy-parts, lazy-type, make-same-type, make-sing-type, mono, open-pi, open-qualified, open-scheme, open-sigma, pending-comparison, record-closed-quote-origin, scheme-body, scheme-requirements, scheme-runtime-arity, sing-type-parts, store-collect-goals, store-current-decl, store-intrinsic-origins, store-raw-goals, store-with-goals, substitute-bound, thunk-parts, thunk-type, uquals-list, with-active-reprs)
@@ -12,7 +12,7 @@ import cinch/guarded
 import cinch/proof-goals (GoalFailed, GoalHole, StepFailed, StepSkipped, TacticStepOutcome, SiteTactic, SiteProofHole, SiteProofFailure)
 import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import text/show (int-to-string, nat-to-string)
-import text/scan (string-contains, string-starts-with, string-strip)
+import text/scan (string-drop, string-contains, string-starts-with, string-strip)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CEArgumentsEnd, CEGiven, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CoreTerm, core-effects, core-type, handler-body-direct, handler-clause-type, handler-is-evidence, handler-operation-scheme, handler-parts, handler-residual, handler-type, mutable-borrow)
 import cinch/core/ops (abstract-term, alternative-covers-using, borrowed-carrier, copy-out-type, map-term-types, normalize-pattern-types, normalize-term-types, recursive-value-writes, scope-region-closed, scope-type, task-result-type, task-type, thunk-function-parts)
 import cinch/core/total (erasable-value-argument, replace-utype)
@@ -41,7 +41,7 @@ import cinch/elaboration (MkLocalBinding, MkMemoBinding)
 import cinch/elaboration (MkProofDefinition)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (checked-role, checked-scheme)
-import data/list (elem, map)
+import data/list (elem, map, foldr)
 import cinch/elaboration (lookup-binding, mutation-global-bindings)
 import cinch/elaboration (primitive-type, same-type)
 import cinch/elaboration (source-method-symbol)
@@ -950,7 +950,38 @@ check-inferred classes kinds families env locals expr expected st =
     Some done -> done
     None -> case infer-expected classes kinds families env locals expr expected st of
       (term, ss) -> case auto-force-thunk-for (expr-span expr) env expr expected term ss of
-        (forced, ready) -> subsume-term (expr-span expr) forced expected ready
+        (forced, ready) -> case subsume-term (expr-span expr) forced expected ready of
+          (result, done) -> if store-error-count done == store-error-count ready then (result, done)
+            else case slot-issue (context-aliases kinds) (normalize ready (core-type forced)) (normalize ready expected) [] of
+              "" -> (result, done)
+              message -> (result, add-error (expr-span expr) ("type mismatch: " <> message) ready)
+
+-- A failed nominal unification can otherwise report only its innermost
+-- differing argument. Use the declaration order only to recover labels.
+slot-issue: List Decl -> UType -> UType -> List (UType, UType) -> String
+slot-issue ds x y pairs = case (x,y) of
+  (UApp a arg, UApp b wanted) -> slot-issue ds a b ((arg,wanted) : pairs)
+  (UCon a k, UCon b _) | a == b -> slot-header-issue ds a (display-type-text (UCon a k)) pairs
+  _ -> ""
+
+slot-header-issue: List Decl -> String -> String -> List (UType, UType) -> String
+slot-header-issue ds name display pairs = case ds of
+  [] -> ""
+  DTypeSlots _ owner ps _ : _ | name == owner -> case slot-differences ps pairs of
+    ("", _) -> ""
+    (details, count) -> display <> details <> (case count of
+      0 -> ""
+      1 -> "\n  1 other slot agrees"
+      _ -> "\n  " <> nat-to-string count <> " other slots agree")
+  _ : rest -> slot-header-issue rest name display pairs
+
+slot-differences: List TypeParam -> List (UType, UType) -> (String, Nat)
+slot-differences ps pairs = case (ps,pairs) of
+  (p : more, (x,y) : rest) -> case slot-differences more rest of
+    (tail, count) -> if same-shape x y then (tail, count + 1)
+      else ("\n  slot " <> p.name <> " expected " <> display-type-text y <> ", found " <> display-type-text x <> tail, count)
+  _ -> ("", 0)
+
 apply-spine: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> CoreTerm -> List Expr -> Store -> (CoreTerm, Store)
 apply-spine classes kinds families env locals fun args st = case args of
   [] -> (fun, st)
@@ -1037,7 +1068,49 @@ infer-strict-rhs: List (String, Kind) -> TypeContext -> ConstructorFamilies -> L
 infer-strict-rhs classes kinds families env locals syntax st = case syntax of
   EAnn sp expression (TForall at binders body) ->
     infer-forall-annotation-with True classes kinds families env locals sp expression binders body st
+  EApp sp _ _ -> case infer classes kinds families env locals syntax st of
+    (value, checked) -> case arrow-shape (normalize checked (core-type value)) of
+      UFun (UMeta id _) _ -> qualify-partial sp id syntax value checked
+      UFunEff (UMeta id _) _ _ -> qualify-partial sp id syntax value checked
+      _ -> (value, checked)
   other -> infer classes kinds families env locals syntax st
+
+-- Bind only evidence for an unsupplied structural argument. Building the
+-- abstraction directly keeps each inferred argument and literal constraint
+-- intact and avoids deferring a local dictionary until after generalization.
+qualify-partial: Span -> Nat -> Expr -> CoreTerm -> Store -> (CoreTerm, Store)
+qualify-partial sp id syntax term st =
+  if not (strict-value-pure term st) then (term, st)
+  else case partial-views id syntax term st of
+    (body, [], _) -> (term, st)
+    (body, givens, ready) ->
+      let qs = foldr (\given rest -> UQCons "" given.ty rest) UQEnd givens
+      in (CQualIntro sp (UQual qs (core-type body)) givens body, ready)
+
+partial-views: Nat -> Expr -> CoreTerm -> Store -> (CoreTerm, List CoreGiven, Store)
+partial-views id syntax term st = case (syntax, term) of
+  (EApp _ f arg, CApply sp ty fun value) | strict-syntactic-value arg || (case arg of ELitStr _ _ -> True; _ -> False) ->
+    case partial-views id f fun st of
+      (callee, givens, ready) -> (CApply sp ty callee value, givens, ready)
+  (EVar _ _, CQualifiedUse sp ty owner role actuals holes) -> case view-holes id holes st of
+    (evidence, givens, ready) -> (CQualifiedUse sp ty owner role actuals evidence, givens, ready)
+  _ -> (term, [], st)
+
+view-holes: Nat -> List CoreEvidence -> Store -> (List CoreEvidence, List CoreGiven, Store)
+view-holes id holes st = case holes of
+  [] -> ([], [], st)
+  first : rest -> case view-holes id rest st of
+    (tail, givens, ready) -> case first of
+      CENeeded sp ty _ | view-carrier id (normalize st ty) -> case fresh-id ready of
+        (n, next) -> let name = "#qual_" <> nat-to-string n
+                     in (CEGiven sp ty name : tail, CoreGiven sp name ty : givens, next)
+      _ -> (first : tail, givens, ready)
+
+view-carrier: Nat -> UType -> Bool
+view-carrier id ty = case ty of
+  UApp (UCon name _) (UMeta m _) -> id == m && string-contains ".View$24" name
+  UApp f _ -> view-carrier id f
+  _ -> False
 
 -- | Match strict local value generalization: functions, names, numeric/unit literals and value-only aggregates.
 -- Applications and annotations are evaluated once and remain monomorphic.
@@ -1853,7 +1926,15 @@ record-initializers classes kinds families env locals declared fields st = case 
               (case record-initializers classes kinds families bound locals declared rest prepared of
                 (finished, more, done) -> (finished, (id, name, sc, value) : more, done))))))
 infer-record-construction: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Option UType -> Store -> (CoreTerm, Store)
-infer-record-construction classes kinds families env locals sp name fields wanted st = case hash-map-lookup name (context-records kinds) of
+infer-record-construction classes kinds families env locals sp name fields wanted st =
+  let anon = string-starts-with "#anon:" name
+      owner-name = if name /= "" && not anon then name else case wanted of
+        Some ty -> (case root-name (normalize st ty) of Some owner -> owner; None -> if anon then string-drop 6 name else "")
+        None -> case fields of
+          ERecordSpread _ base _ -> (case infer classes kinds families env locals base st of
+            (value, opened) -> case root-name (normalize opened (core-type value)) of Some owner -> owner; None -> "")
+          _ -> ""
+  in case hash-map-lookup owner-name (context-records kinds) of
   Some (RecordShape owner declared observations) -> (case record-expression-fields fields of
     Some values -> (case record-field-error declared (record-expression-labels values) [] of
       Some message -> term-error sp message st
@@ -1866,7 +1947,7 @@ infer-record-construction classes kinds families env locals sp name fields wante
                   (result, done) -> (record-initializer-lets sp bindings result, done)))
             None -> term-error sp "record constructor fields disagree with the checked declaration" ready)))
     None -> infer-record-update-with (RecordUpdateHooks infer check) classes kinds families env locals sp owner declared observations fields wanted st)
-  None -> term-error sp "record construction has no defining field contract" st
+  None -> term-error sp (if name == "" then "anonymous record needs an expected record type" else "record construction has no defining field contract") st
 infer-record-projection: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> String -> Store -> (CoreTerm, Store)
 infer-record-projection classes kinds families env locals sp value label st = infer-record-projection-with (RecordUpdateHooks infer check) classes kinds families env locals sp value label st
 -- The declared contracts are already parsed, and each one's identity is

@@ -177,7 +177,10 @@ impl Checker {
             Type::Var(n, _) => {
                 scope.names.insert(n.text.clone());
             }
-            Type::Forall(ps, _, _) => scope.names.extend(ps.iter().map(|p| p.name.text.clone())),
+            Type::Forall(ps, _, _) => {
+                changed |= ps.iter().any(|p| p.name.text == "..");
+                scope.names.extend(ps.iter().map(|p| p.name.text.clone()));
+            }
             _ => {}
         });
         if !changed {
@@ -195,12 +198,33 @@ impl Checker {
             }
         });
         status?;
-        if scope.hidden.is_empty() {
-            return Ok(true);
+        let mut status = Ok(());
+        // Resolve projections only after collecting every group. A projection
+        // may precede the argument that introduces its remainder.
+        if !scope.groups.is_empty() {
+            ty.visit_mut(&mut |node| {
+                let Type::Proj(base, label, site) = node else { return };
+                let Type::Var(key, _) = base.as_ref() else { return };
+                let Some(group) = scope.groups.get(&key.text) else { return };
+                if let Some((_, name)) = group.get(&label.text) {
+                    *node = Type::Var(name.clone(), *site);
+                } else {
+                    status = Err(Error::at(label.span, format!("unknown slot {}.{}", key.text, label.text)));
+                }
+            });
+            status?;
         }
-        if let Type::Forall(binders, _, _) = ty {
+        if let Type::Forall(binders, body, _) = ty {
+            if binders.last().is_some_and(|p| p.name.text == "..") {
+                binders.pop();
+                let mut bound = inherited.to_vec();
+                bound.extend(binders.iter().chain(&scope.hidden).map(|p| p.name.text.clone()));
+                let mut inferred = self.collect_free_auto_binders(body, &bound);
+                for p in &mut inferred { p.specificity = Specificity::Inferred; }
+                binders.extend(inferred);
+            }
             binders.extend(scope.hidden);
-        } else {
+        } else if !scope.hidden.is_empty() {
             let mut vars = self.collect_free_auto_binders(ty, inherited);
             vars.retain(|b| !scope.hidden.iter().any(|h| h.name.text == b.name.text));
             vars.extend(scope.hidden);

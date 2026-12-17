@@ -23,7 +23,8 @@ import cinch/ast (Program, Module, Decl, TypeExpr, TypeParam, module-decls, modu
 import cinch/contracts (interface-headers, interface-fixity-headers)
 import cinch/document (Json, JObj, JObjEnd, JArr, JArrEnd, JStr, JNum, JFloat, JBool, JNull, parse-json, canonical-bytes)
 import cinch/export-type (diagnostic-member-name)
-import cinch/elaboration (Elaboration, CheckedBinding, checked-name, checked-scheme, checked-role)
+import cinch/lsp/surface (Surface, surface-items, generated-name, named-type, slot-labels)
+import cinch/elaboration (Elaboration, elaboration-declarations, CheckedBinding, checked-name, checked-scheme, checked-role)
 import cinch/infer/proof (elaboration-all-bindings, elaboration-proof-goals)
 import cinch/infer (elaborate-for-lsp)
 import cinch/inputs (read-interfaces)
@@ -45,7 +46,7 @@ import data/bool
 import data/bytes (bytes-compare, bytes-copy-range, bytes-get, bytes-len, bytes-new)
 import data/char (char-code, char-from-code, is-ascii-alpha, is-ascii-digit)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete)
-import data/list (map, reverse, sort-by, any, filter, lookup, nth)
+import data/list (foldl, map, reverse, sort-by, any, filter, lookup, nth)
 import data/machine (max-bound-u64, checked-u64-to-i64, wrapping-i64-to-u64, eq-u64)
 import data/nat (nat-from-int, nat-to-int, saturating-sub, checked-nat-to-i64)
 import data/option (Option, Some, None)
@@ -687,8 +688,8 @@ render-type-expr ty = case ty of
   TTuple _ xs -> string-concat-all ["(", string-join (map render-type-expr (type-args-of xs)) ", ", ")"]
   TList _ xs -> string-concat-all ["[", string-join (map render-type-expr (type-args-of xs)) ", ", "]"]
   TStrLit _ s -> string-concat-all ["\"", s, "\""]
-  TSigma _ v d b -> string-concat-all ["Sigma (", v, " :: ", render-type-expr d, "). ", render-type-expr b]
-  TExists _ v d b -> string-concat-all ["exists (", v, " :: ", render-type-expr d, "). ", render-type-expr b]
+  TSigma _ v d b -> string-concat-all ["Sigma (", v, ": ", render-type-expr d, "). ", render-type-expr b]
+  TExists _ v d b -> string-concat-all ["exists (", v, ": ", render-type-expr d, "). ", render-type-expr b]
   TForall _ vs b -> string-concat-all ["forall ", render-quant-spine vs, ". ", render-type-expr b]
   TUsing _ bs b -> string-concat-all ["using (", render-bound-pairs (type-bounds-of bs), ") => ", render-type-expr b]
   TUnmodeled _ t -> t
@@ -698,27 +699,27 @@ render-quant-spine: TypeExpr -> String
 render-quant-spine q = case q of
   TQuantifier _ name _ (TNoKind _) (TQuantifiersEnd _) -> name
   TQuantifier _ name _ (TNoKind _) rest -> string-concat-all [name, " ", render-quant-spine rest]
-  TQuantifier _ name _ k (TQuantifiersEnd _) -> string-concat-all ["(", name, " :: ", render-type-expr k, ")"]
-  TQuantifier _ name _ k rest -> string-concat-all ["(", name, " :: ", render-type-expr k, ") ", render-quant-spine rest]
+  TQuantifier _ name _ k (TQuantifiersEnd _) -> string-concat-all ["(", name, ": ", render-type-expr k, ")"]
+  TQuantifier _ name _ k rest -> string-concat-all ["(", name, ": ", render-type-expr k, ") ", render-quant-spine rest]
   other -> ""
 
 render-bound-pairs: List (String, TypeExpr) -> String
 render-bound-pairs bs = case bs of
   [] -> ""
-  [(n, t)] -> string-concat-all [n, " :: ", render-type-expr t]
-  (n, t) : rest -> string-concat-all [n, " :: ", render-type-expr t, ", ", render-bound-pairs rest]
+  [(n, t)] -> string-concat-all [n, ": ", render-type-expr t]
+  (n, t) : rest -> string-concat-all [n, ": ", render-type-expr t, ", ", render-bound-pairs rest]
 
-render-scheme-text: Scheme -> String
-render-scheme-text sc =
+render-scheme-text: List (String, List String) -> Scheme -> String
+render-scheme-text slots sc =
   let params = scheme-params sc in
   let reqs = scheme-requirements sc in
-  let body = display-type-text (scheme-body sc) in
+  let body = case slots of [] -> display-type-text (scheme-body sc); _ -> named-type slots (scheme-body sc) in
   let pfx = case params of
         [] -> ""
         ps -> string-concat-all ["forall ", string-join (map (\q -> q.name) ps) " ", ". "] in
   let rfx = case reqs of
         [] -> ""
-        rs -> string-concat-all ["using (", string-join (map (\r -> let req = (r: Requirement) in string-concat-all [req.name, " :: ", display-type-text (req.ty)]) rs) ", ", ") => "] in
+        rs -> string-concat-all ["using (", string-join (map (\r -> let req = (r: Requirement) in string-concat-all [req.name, ": ", display-type-text (req.ty)]) rs) ", ", ") => "] in
   string-concat-all [pfx, rfx, body]
 
 -- LSP CompletionItemKind: Function=3, Method=2, Constructor=4, Field=5, Class=7, TypeParameter=25
@@ -730,6 +731,7 @@ index-decl-defs mod-name bands d acc = case d of
   DData sp name _ ctors ->
     let a1 = push-def sp mod-name name 25 "type" "Type" bands acc in
     index-ctors sp mod-name ctors bands a1
+  DRecord sp name _ fields | generated-name name -> acc
   DRecord sp name _ fields ->
     let a1 = push-def sp mod-name name 25 "type" "Type" bands acc in
     index-fields sp mod-name fields bands a1
@@ -739,6 +741,7 @@ index-decl-defs mod-name bands d acc = case d of
   DEffect sp name _ ops ->
     let a1 = push-def sp mod-name name 25 "type" "Effect" bands acc in
     index-ops sp mod-name ops bands a1
+  DClass sp name _ members | generated-name name -> acc
   DClass sp name _ members ->
     let a1 = push-def sp mod-name name 7 "class" "Constraint" bands acc in
     index-decls-defs mod-name bands (decls-of members) a1
@@ -762,7 +765,7 @@ index-decl-defs mod-name bands d acc = case d of
 
 push-def: Span -> String -> String -> Nat -> String -> String -> List FileBand -> List SymDef -> List SymDef
 push-def sp mod-name name kind tok-kind sig bands acc = case unband-span-start sp bands of
-  Some (file, line, col) -> (SymDef file mod-name name kind tok-kind line col sig) : acc
+  Some (file, line, col) -> if generated-name name then acc else (SymDef file mod-name name kind tok-kind line col sig) : acc
   None -> acc
 
 index-ctors: Span -> String -> List (String, TypeExpr) -> List FileBand -> List SymDef -> List SymDef
@@ -791,20 +794,20 @@ index-program-defs mods bands acc = case mods of
   m : rest -> index-program-defs rest bands (index-decls-defs (m.name) bands (module-decls m) acc)
 
 -- Index checked schemes by both qualified and bare names for fast hover/completion.
-index-checked-schemes: List CheckedBinding -> HashMap String String -> HashMap String String
-index-checked-schemes bs acc = case bs of
+index-checked-schemes: List (String, List String) -> List CheckedBinding -> HashMap String String -> HashMap String String
+index-checked-schemes slots bs acc = case bs of
   [] -> acc
   b : rest ->
     let name = checked-name b
         role = checked-role b
     in if string-length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof" then
-      index-checked-schemes rest acc
+      index-checked-schemes slots rest acc
     else
-      let txt = render-scheme-text (checked-scheme b)
+      let txt = render-scheme-text slots (checked-scheme b)
           bare = diagnostic-member-name name
           a1 = hash-map-insert name txt acc
           a2 = hash-map-insert bare txt a1
-      in index-checked-schemes rest a2
+      in index-checked-schemes slots rest a2
 
 index-interface-schemes: List LoadedInterface -> HashMap String String -> HashMap String String
 index-interface-schemes ifaces acc = case ifaces of
@@ -870,6 +873,41 @@ todo-warnings-from-goals gs errs = case gs of
           diag : todo-warnings-from-goals rest errs
       other -> todo-warnings-from-goals rest errs
 
+-- Match signatures against parsed declaration sites. A binder inside a
+-- dependent type also has a colon, but must never become a workspace name.
+site-key: String -> Nat -> Nat -> String
+site-key file line col = file <> ":" <> nat-to-string line <> ":" <> nat-to-string col
+
+data SurfaceIndex = {
+  signatures: HashMap String (String, String),
+  aliases: List SymDef,
+}
+
+add-source-item: String -> SurfaceIndex -> Surface -> SurfaceIndex
+add-source-item file acc item =
+  let line = lsp-u64-to-nat (span-line item.site)
+      col = lsp-u64-to-nat (span-col item.site)
+      key = site-key file line col
+  in if item.kind == "value" then
+    SurfaceIndex { ..acc, signatures = hash-map-insert key (item.name, item.spelling) acc.signatures }
+  else SurfaceIndex { ..acc, aliases = SymDef file "" item.name 25 "type" line col item.spelling : acc.aliases }
+
+source-defs: List (String, String) -> List SymDef -> List SymDef
+source-defs docs defs =
+  let index = foldl add-doc (SurfaceIndex hash-map-empty []) docs
+      decorate = \d -> case hash-map-lookup (site-key d.def-file d.def-line d.def-col) index.signatures of
+        Some (name, sig) | name == d.def-name -> SymDef { ..d, def-sig = sig }
+        _ -> d
+  in index.aliases <> map decorate defs
+  where
+    add-doc acc pair = case pair of
+      (file, source) -> foldl (add-source-item file) acc (surface-items source)
+
+prefer-written: List SymDef -> HashMap String String -> HashMap String String
+prefer-written defs checked = foldl (\acc d ->
+  if d.def-sig == "" || (d.def-kind /= 3 && d.def-module /= "") then acc
+  else hash-map-insert d.def-name d.def-sig acc) checked defs
+
 reanalyze: LspState -> LspState
 reanalyze st =
   let docs = st.lsp-docs
@@ -886,7 +924,7 @@ reanalyze st =
           let diags = diags-from-parse-errors bands (bundle-errors bundle) in
           LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] [] base-schemes (st.lsp-fingerprints) (st.lsp-shutdown)
         Parsed prog _ ->
-          let defs = index-program-defs (prog.modules) bands []
+          let defs = source-defs docs (index-program-defs (prog.modules) bands [])
               resolve-fn = \input -> resolve-program-with input ifaces
           in case expand-stages-with-report resolve-fn (\_ -> interface-headers ifaces) prog of
             Err exp-errs ->
@@ -901,7 +939,7 @@ reanalyze st =
               let err-diags = map (diag-from-compiler bands) raw-diags
                   goals = sort-by compare-located-goal (unband-goals bands (elaboration-proof-goals elab))
                   diags = err-diags <> todo-warnings-from-goals goals err-diags
-                  schemes = index-checked-schemes (elaboration-all-bindings elab) base-schemes
+                  schemes = prefer-written defs (index-checked-schemes (slot-labels (elaboration-declarations elab)) (elaboration-all-bindings elab) base-schemes)
               in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags goals defs schemes (st.lsp-fingerprints) (st.lsp-shutdown)
 
 -- ---------------------------------------------------------- goal queries
@@ -1048,17 +1086,22 @@ hover-at st file line col =
         None -> JNull
         Some ident ->
           let bare = bare-ident ident in
-          let scheme-opt = case hash-map-lookup ident (st.lsp-schemes) of
-                Some s -> Some s
-                None -> case hash-map-lookup bare (st.lsp-schemes) of
+          let scheme-opt = case find-def-by-name file ident st.lsp-defs of
+                Some d | d.def-file == file && d.def-sig /= "" -> Some d.def-sig
+                other -> case hash-map-lookup ident st.lsp-schemes of
                   Some s -> Some s
-                  None -> case find-def-by-name file ident (st.lsp-defs) of
-                    Some d | string-length (d.def-sig) > 0 -> Some (d.def-sig)
-                    other -> None in
+                  None -> case hash-map-lookup bare st.lsp-schemes of
+                    Some s -> Some s
+                    None -> case other of
+                      Some d | d.def-sig /= "" -> Some d.def-sig
+                      _ -> None in
           case scheme-opt of
             None -> JNull
             Some sch ->
-              let md = string-concat-all ["```cinch\n", bare, " :: ", sch, "\n```"] in
+              let shown = if string-starts-with "data " sch || string-starts-with "type " sch ||
+                                  string-starts-with "shape " sch || string-starts-with "effects " sch
+                              then sch else bare <> ": " <> sch
+                  md = string-concat-all ["```cinch\n", shown, "\n```"] in
               JObj "contents"
                 (JObj "kind" (JStr "markdown")
                   (JObj "value" (JStr md) JObjEnd))
@@ -1086,7 +1129,7 @@ collect-def-completions prefix defs schemes seen acc = case defs of
   [] -> (seen, acc)
   d : rest ->
     let lbl = d.def-name in
-    if (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
+    if not (generated-name lbl) && (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
       let detail = case hash-map-lookup lbl schemes of
             Some s -> s
             None -> d.def-sig in
@@ -1105,7 +1148,7 @@ collect-ival-completions prefix vals seen acc = case vals of
   [] -> (seen, acc)
   v : rest ->
     let lbl = v.name in
-    if (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
+    if not (generated-name lbl) && (string-length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
       collect-ival-completions prefix rest (hash-map-insert lbl 1 seen) ((CompItem lbl 3 (v.scheme)) : acc)
     else collect-ival-completions prefix rest seen acc
 
@@ -1144,6 +1187,17 @@ def-token-index name defs = case find-def-matching (\d -> d.def-name == name) de
     else if d.def-kind-token == "property" then 7
     else 1
 
+-- These two words are also legal identifiers. Only the declaration
+-- introducer takes the keyword colour.
+alias-intro: String -> List LToken -> Bool
+alias-intro word rest =
+  if word /= "shape" && word /= "effects" then False
+  else case rest of
+    owner : eq : _ -> case (lt-token owner, lt-token eq) of
+      (TCon _, TPunct "=") -> True
+      _ -> False
+    _ -> False
+
 classify-sem-tokens: List LToken -> List SymDef -> List SemTok -> List SemTok
 classify-sem-tokens toks defs acc = case toks of
   [] -> reverse acc
@@ -1156,7 +1210,7 @@ classify-sem-tokens toks defs acc = case toks of
       in case lt-token t of
         TWord w -> classify-sem-tokens rest defs ((SemTok l c (string-length w) 0) : acc)
         TVar v ->
-          let idx = if v == "by" then 0 else def-token-index v defs in
+          let idx = if v == "by" || alias-intro v rest then 0 else def-token-index v defs in
           classify-sem-tokens rest defs ((SemTok l c (string-length v) idx) : acc)
         TCon cn ->
           let idx = case find-def-matching (\d -> d.def-name == cn) defs of
@@ -1317,6 +1371,17 @@ try-load-first-interfaces candidates = case candidates of
     Ok loaded -> loaded
     Err _ -> try-load-first-interfaces rest
 
+-- Desugaring can give two different written signatures the same checked
+-- tree, for example after renaming a shape. Keep hover and definition
+-- locations current even when the semantic hashes are unchanged.
+same-surface: List Surface -> List Surface -> Bool
+same-surface before after = case (before, after) of
+  ([], []) -> True
+  (a : xs, b : ys) -> a.name == b.name && a.spelling == b.spelling &&
+    eq-u64 (span-line a.site) (span-line b.site) && eq-u64 (span-col a.site) (span-col b.site) &&
+    same-surface xs ys
+  _ -> False
+
 lsp-semantic-fingerprint: String -> String -> Option (String, String)
 lsp-semantic-fingerprint key text = case parse-program key (string-to-bytes text) of
   Parsed prog [] -> case prog.modules of
@@ -1384,7 +1449,9 @@ handle-message st body = case parse-json "<lsp>" body of
         let fps1 = update-fingerprint key new-fp (st.lsp-fingerprints) in
         let st1 = LspState (st.lsp-root-uri) (st.lsp-root-path) (st.lsp-interfaces) (st.lsp-explicit-ifaces) (upsert-doc key text (st.lsp-docs)) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (st.lsp-schemes) fps1 (st.lsp-shutdown) in
         let same-semantic = case (hash-map-lookup key (st.lsp-fingerprints), new-fp) of
-              (Some (t1, b1), Some (t2, b2)) -> t1 == t2 && b1 == b2
+              (Some (t1, b1), Some (t2, b2)) | t1 == t2 && b1 == b2 -> case prev-text of
+                Some old -> same-surface (surface-items old) (surface-items text)
+                None -> False
               _ -> False in
         if same-semantic then (st1, [], False)
         else

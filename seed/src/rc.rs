@@ -509,8 +509,9 @@ fn reuse_scrutinees<const MEASURE: bool>(body: &Core, ctors: &Ctors, out: &mut S
     if let Core::Case { scrut, alts } = body {
         if let Core::Var(p) = &**scrut {
             for a in alts {
-                if let CPat::Con { tag, fields, .. } = &a.pat {
-                    if reuse_allocation_anywhere::<MEASURE>(&a.body, fields.len(), *tag, ctors, work) {
+                if let CPat::Con { tag, fields, classes } = &a.pat {
+                    let layout = ReuseLayout::of(fields.len(), classes.iter().copied());
+                    if reuse_allocation_anywhere::<MEASURE>(&a.body, layout, *tag, ctors, work) {
                         out.insert(p.0);
                     }
                 }
@@ -1149,13 +1150,34 @@ fn binder_classes(params: &[Class], body: &Core) -> HashMap<usize, Class> {
     out
 }
 
+/// A single wide scalar needs two uncounted words. Keep it separate
+/// from a pair of word fields, even when their payload sizes agree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseLayout {
+    Words(usize),
+    SingleWide,
+    Unsupported,
+}
+
+impl ReuseLayout {
+    fn of(arity: usize, classes: impl Iterator<Item = Class>) -> Self {
+        for class in classes {
+            if class == Class::Wide && arity == 1 {
+                return Self::SingleWide;
+            }
+            if class == Class::Wide || class.is_val() {
+                return Self::Unsupported;
+            }
+        }
+        Self::Words(arity)
+    }
+}
+
 /// What the reuse insertion reads about one constructor unit.
 #[derive(Clone)]
 struct CtorFact {
-    /// The runtime field count. A constructor without a boundary layout
-    /// plan allocates exactly one payload word per field, so this is also
-    /// its payload word count.
     fields: usize,
+    tag: usize,
     /// The constructor has a boundary layout plan (attribute annotations
     /// specification section 4.3): its payload words are its recorded C
     /// layout, not its fields, so its cells are not interchangeable with
@@ -1194,8 +1216,8 @@ impl Ctors {
             // interchangeable with a uniform constructor of its field count.
             let planned = program.plans.contains_key(f.id.0.as_str())
                 || program.plans.contains_key(crate::repr::base_unit(&f.id.0).as_ref())
-                || f.repr.fields.iter().any(|c| *c == Class::Wide || c.is_val());
-            let fact = CtorFact { fields, planned, data: f.repr.data.clone(), classes: f.repr.fields.clone() };
+                || ReuseLayout::of(fields, f.repr.fields.iter().copied()) == ReuseLayout::Unsupported;
+            let fact = CtorFact { tag, fields, planned, data: f.repr.data.clone(), classes: f.repr.fields.clone() };
             if let Some(d) = &f.repr.data {
                 by_data.entry(d.clone()).or_default().push((tag, fact.clone()));
             }
@@ -1217,7 +1239,7 @@ impl Ctors {
     /// what the reuse overwrites.
     fn payload_words(&self, data: &str, tag: usize, fields: usize) -> Option<usize> {
         let ctor = self.at_tag(data, tag)?;
-        (!ctor.planned && ctor.fields == fields).then_some(fields)
+        (!ctor.planned && ctor.fields == fields && !ctor.classes.contains(&Class::Wide)).then_some(fields)
     }
 }
 
@@ -1243,39 +1265,39 @@ impl Ctors {
 fn insert_reuse(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<Core> {
-    if let Some(r) = reuse_allocation(e, token, words, tag, fields, relaxed, ctors) {
+    if let Some(r) = reuse_allocation(e, token, layout, tag, fields, relaxed, ctors) {
         return Some(r);
     }
     match e {
         Core::Let(x, c, v, b) => {
             // The value is evaluated first, so its allocation is the
             // earlier one: reuse it and leave the continuation alone.
-            if let Some(v2) = insert_reuse(v, token, words, tag, fields, relaxed, ctors) {
+            if let Some(v2) = insert_reuse(v, token, layout, tag, fields, relaxed, ctors) {
                 return Some(Core::Let(*x, *c, Box::new(v2), b.clone()));
             }
-            let b2 = insert_reuse(b, token, words, tag, fields, relaxed, ctors)?;
+            let b2 = insert_reuse(b, token, layout, tag, fields, relaxed, ctors)?;
             Some(Core::Let(*x, *c, v.clone(), Box::new(b2)))
         }
-        Core::Dup(x, c, b) => insert_reuse(b, token, words, tag, fields, relaxed, ctors)
+        Core::Dup(x, c, b) => insert_reuse(b, token, layout, tag, fields, relaxed, ctors)
             .map(|b2| Core::Dup(*x, *c, Box::new(b2))),
-        Core::Drop(x, c, b) => insert_reuse(b, token, words, tag, fields, relaxed, ctors)
+        Core::Drop(x, c, b) => insert_reuse(b, token, layout, tag, fields, relaxed, ctors)
             .map(|b2| Core::Drop(*x, *c, Box::new(b2))),
         // The computed head runs before the arguments and the transfer.
         // Its unconditional spine can take the token under the same rule
         // as an argument. Leaf heads cannot allocate here.
         Core::App(f, args) => {
             if computed_call_head(e).is_some() {
-                if let Some(head) = insert_reuse(f, token, words, tag, fields, relaxed, ctors) {
+                if let Some(head) = insert_reuse(f, token, layout, tag, fields, relaxed, ctors) {
                     return Some(Core::App(Box::new(head), args.clone()));
                 }
             }
-            let (i, a2) = insert_reuse_in_args(args, token, words, tag, fields, relaxed, ctors)?;
+            let (i, a2) = insert_reuse_in_args(args, token, layout, tag, fields, relaxed, ctors)?;
             let mut args = args.clone();
             args[i] = a2;
             Some(Core::App(f.clone(), args))
@@ -1284,7 +1306,7 @@ fn insert_reuse(
         // same order and with the same "evaluated before the transfer"
         // rule, so its arguments are on the spine for the same reason.
         Core::Jump { id, args } => {
-            let (i, a2) = insert_reuse_in_args(args, token, words, tag, fields, relaxed, ctors)?;
+            let (i, a2) = insert_reuse_in_args(args, token, layout, tag, fields, relaxed, ctors)?;
             let mut args = args.clone();
             args[i] = a2;
             Some(Core::Jump { id: *id, args })
@@ -1299,14 +1321,14 @@ fn insert_reuse(
 fn insert_reuse_in_args(
     args: &[Core],
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<(usize, Core)> {
     for (i, a) in args.iter().enumerate() {
-        if let Some(a2) = insert_reuse(a, token, words, tag, fields, relaxed, ctors) {
+        if let Some(a2) = insert_reuse(a, token, layout, tag, fields, relaxed, ctors) {
             return Some((i, a2));
         }
     }
@@ -1353,13 +1375,13 @@ fn insert_reuse_in_args(
 fn branch_reuse(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     ctors: &Ctors,
 ) -> Option<Core> {
-    if let Some(reused) = insert_reuse(e, token, words, tag, fields, false, ctors)
-        .or_else(|| insert_reuse(e, token, words, tag, fields, true, ctors))
+    if let Some(reused) = insert_reuse(e, token, layout, tag, fields, false, ctors)
+        .or_else(|| insert_reuse(e, token, layout, tag, fields, true, ctors))
     {
         return Some(reused);
     }
@@ -1368,16 +1390,16 @@ fn branch_reuse(
             // `v` has no unconditional straight-line reuse (checked by
             // `insert_reuse(e)` above), so descending only into `b` consumes
             // `token` at most once on any execution path.
-            let b2 = branch_reuse(b, token, words, tag, fields, ctors)?;
+            let b2 = branch_reuse(b, token, layout, tag, fields, ctors)?;
             Some(Core::Let(*x, *c, v.clone(), Box::new(b2)))
         }
-        Core::Dup(x, c, b) => branch_reuse(b, token, words, tag, fields, ctors)
+        Core::Dup(x, c, b) => branch_reuse(b, token, layout, tag, fields, ctors)
             .map(|b2| Core::Dup(*x, *c, Box::new(b2))),
-        Core::Drop(x, c, b) => branch_reuse(b, token, words, tag, fields, ctors)
+        Core::Drop(x, c, b) => branch_reuse(b, token, layout, tag, fields, ctors)
             .map(|b2| Core::Drop(*x, *c, Box::new(b2))),
         Core::Release(rel) => {
             let crate::core::CoreRelease { block, moved, rest, token: inner_tok, body  } = &**rel;
-            let b2 = branch_reuse(body, token, words, tag, fields, ctors)?;
+            let b2 = branch_reuse(body, token, layout, tag, fields, ctors)?;
             Some(Core::Release(Box::new(crate::core::CoreRelease {
                 block: *block,
                 moved: moved.clone(),
@@ -1390,7 +1412,7 @@ fn branch_reuse(
             let mut bodies = Vec::with_capacity(alts.len());
             let mut any = false;
             for a in alts {
-                match branch_reuse(&a.body, token, words, tag, fields, ctors) {
+                match branch_reuse(&a.body, token, layout, tag, fields, ctors) {
                     Some(body) => {
                         any = true;
                         bodies.push(body);
@@ -1415,8 +1437,8 @@ fn branch_reuse(
             Some(Core::Case { scrut: scrut.clone(), alts })
         }
         Core::If(c, t, f) => {
-            let then_r = branch_reuse(&t.body, token, words, tag, fields, ctors);
-            let else_r = branch_reuse(&f.body, token, words, tag, fields, ctors);
+            let then_r = branch_reuse(&t.body, token, layout, tag, fields, ctors);
+            let else_r = branch_reuse(&f.body, token, layout, tag, fields, ctors);
             if then_r.is_none() && else_r.is_none() {
                 return None;
             }
@@ -1462,21 +1484,21 @@ fn already_set(args: &[Core], fields: &[LocalId]) -> Vec<u32> {
 /// ownership question, which ignores whether the spine makes the reuse
 /// legal).
 #[crate::grows_stack]
-fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, words: usize, tag: usize, ctors: &Ctors, work: &mut BorrowWork) -> bool {
+fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, layout: ReuseLayout, tag: usize, ctors: &Ctors, work: &mut BorrowWork) -> bool {
     if MEASURE { work.allocation_nodes += 1; }
     // Both passes are asked, so the forced-ownership rule covers exactly
     // what either pass could reuse.
-    if compatible_ctor(e, words, tag, false, ctors).is_some()
-        || compatible_ctor(e, words, tag, true, ctors).is_some()
+    if compatible_ctor(e, layout, tag, false, ctors).is_some()
+        || compatible_ctor(e, layout, tag, true, ctors).is_some()
     {
         return true;
     }
-    if computed_call_head(e).is_some_and(|head| reuse_allocation_anywhere::<MEASURE>(head, words, tag, ctors, work)) {
+    if computed_call_head(e).is_some_and(|head| reuse_allocation_anywhere::<MEASURE>(head, layout, tag, ctors, work)) {
         return true;
     }
     crate::core::child_slots_imm(e)
         .into_iter()
-        .any(|k| reuse_allocation_anywhere::<MEASURE>(k, words, tag, ctors, work))
+        .any(|k| reuse_allocation_anywhere::<MEASURE>(k, layout, tag, ctors, work))
 }
 
 /// The constructor and fields of a saturated allocation whose cell is
@@ -1498,7 +1520,7 @@ fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, words: usize, tag: u
 /// disagreement there would be a live-reference bug and is refused.
 fn compatible_ctor<'a>(
     e: &'a Core,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     relaxed: bool,
     ctors: &Ctors,
@@ -1515,6 +1537,16 @@ fn compatible_ctor<'a>(
         return None;
     }
     let fact = ctors.by_unit.get(id.0.as_str())?;
+    if layout == ReuseLayout::SingleWide {
+        // Both cells have the same tag and exactly one inline i128.
+        // No class parameters, boundary layouts or counted fields.
+        return (!relaxed && !fact.planned && fact.tag == tag && fact.fields == 1
+            && args.len() == 1 && fact.classes == [Class::Wide]).then_some((id, args));
+    }
+    let ReuseLayout::Words(words) = layout else { return None };
+    if fact.classes.contains(&Class::Wide) {
+        return None;
+    }
     // Nullary constructors (`words == 0`) are immortal static singletons with
     // no heap cell to reuse. Rejecting them here also prevents `reuse_scrutinees`
     // from forcing ownership on borrowed lookups whose base arm is `Tip -> None`.
@@ -1529,7 +1561,7 @@ fn compatible_ctor<'a>(
     }
     // The family-crossing proof: both sides unplanned, the same payload
     // word count, and a word class agreeing at every slot.
-    if dying.planned || dying.fields != words {
+    if dying.planned || dying.fields != words || dying.classes.contains(&Class::Wide) {
         return None;
     }
     if dying.classes.len() != fact.classes.len() || dying.classes.is_empty() {
@@ -1545,13 +1577,13 @@ fn compatible_ctor<'a>(
 fn reuse_allocation(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<Core> {
-    let (ctor, args) = compatible_ctor(e, words, tag, relaxed, ctors)?;
+    let (ctor, args) = compatible_ctor(e, layout, tag, relaxed, ctors)?;
     Some(Core::Reuse {
         token: LocalId(token),
         ctor: ctor.clone(),
@@ -2264,9 +2296,9 @@ impl Pass<'_> {
             .filter(|x| self.counted(*x) && !used.contains(x))
             .map(with_class)
             .collect();
-        let words = fields.len();
-        let found = insert_reuse(&body, self.next, words, tag, fields, false, self.ctors)
-            .or_else(|| insert_reuse(&body, self.next, words, tag, fields, true, self.ctors));
+        let layout = ReuseLayout::of(fields.len(), fields.iter().map(|x| self.class_of(x.0)));
+        let found = insert_reuse(&body, self.next, layout, tag, fields, false, self.ctors)
+            .or_else(|| insert_reuse(&body, self.next, layout, tag, fields, true, self.ctors));
         match found {
             Some(body) => {
                 let token = self.fresh(Class::Raw);
@@ -2280,7 +2312,7 @@ impl Pass<'_> {
             }
             None => {
                 let token = self.fresh(Class::Raw);
-                match branch_reuse(&body, token, words, tag, fields, self.ctors) {
+                match branch_reuse(&body, token, layout, tag, fields, self.ctors) {
                     Some(body) => Core::Release(Box::new(crate::core::CoreRelease {
                         block: LocalId(s),
                         moved,

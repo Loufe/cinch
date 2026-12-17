@@ -103,10 +103,10 @@ cumulative bytes and 196998 peak bytes. Startup and common input setup remain
 included. Every probe ends with zero live allocations and zero leaks; these
 are not isolated kernel allocation counts.
 
-The [initial baseline](html-initial-baseline.patch),
-[first fast path](html-first-fastpath.patch),
-[fixed-store intermediate](html-fixed-store-intermediate.patch) and
-[pre-binding bulk candidate](html-bulk-prebinding.patch) reconstruct every
+The [initial baseline](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/html-initial-baseline.patch),
+[first fast path](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/html-first-fastpath.patch),
+[fixed-store intermediate](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/html-fixed-store-intermediate.patch) and
+[pre-binding bulk candidate](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/html-bulk-prebinding.patch) reconstruct every
 measured source from the final module. Apply a patch to a temporary copy, check
 its hash against the report and pass it to `bench_html.py build --source-override`.
 Compilation and timing are separate invocations so the coordinating agent can

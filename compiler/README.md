@@ -16,13 +16,33 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 | Path | Contents |
 | --- | --- |
 | `cinch/` | The compiler implementation modules (one module per file matching its kebab-case slash path) |
-| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) and counterexample fixtures |
+| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) |
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
 | `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
-| `proposals/`, `repros/` | Proposals and minimized reproducers |
-| `seed/` | Stage 0 seed patch (`seed/stage0.patch`) |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
+
+### Regression tests
+
+Keep standalone regressions in [the Cinch corpus](../seed/tests/cinch/), grouped by the Rust suite that owns them. Add an `-- expect:` directive for cases the corpus runner can check independently. Keep multi-file projects and replay inputs together in [fixtures](../seed/tests/fixtures/). Reserve `programs/` for the bootstrap drivers.
+
+Frozen investigations, logs, obsolete probes and source snapshots are in Git at `3a498ab51`. For example, run `git show 3a498ab51:compiler/repros/pcg-wide-reuse-v1/review.md` from the repository root. To recover the full investigation tree, use `git archive 3a498ab51 compiler/repros | tar -x -C /path/to/scratch`.
+
+### Stage 0 calling convention
+
+Stage 0 builds the unmodified revision in [the seed lock](pins/stage0.lock.json).
+The bootstrap checks the source hash before using the compiler. If the seed
+and library provider pin identical sources, they can use the same executable.
+
+The [Darwin investigation](CHECKPOINT.md) records a Stage 1 crash after LLVM
+`tailcc` was introduced. Revision `22825184d` added a targeted AArch64 guard
+in [the Rust emitter](../seed/src/codegen.rs). Functions whose arguments spill
+past the eight integer registers use the C convention with widened tail workers.
+An `i128` counts as a pair of aligned registers. Register-only functions remain
+eligible for `tailcc`. Test both paths when updating the seed, including Stage 1
+compiling Stage 2, since checking alone missed the original crash.
+
+Historical compiler patches are available in the [proposal archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/proposals) and [reproducer archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/repros). Use the same relative paths at revision `3d3196068` to recover patches named in old receipts.
 
 ### Module architecture
 

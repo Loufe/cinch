@@ -3736,11 +3736,22 @@ impl Checker {
                 if let Some(spread_expr) = spread {
                     return self.elab_record_update(env, con.as_ref(), spread_expr, fields, None, *span);
                 }
-                let Some(path) = con else {
-                    return Err(Error::at(
-                        *span,
-                        "anonymous record literals are not yet lowered in M1.1 (deferred to M1.3)",
-                    ));
+                let inferred;
+                let path = match con {
+                    Some(path) => path,
+                    None => {
+                        inferred = if matches!(expected.as_ref().map(|t| self.uni.zonk(t)), Some(Ty::Meta(_))) {
+                            let mut names: Vec<_> = simple_record_fields(fields)?.into_iter().map(|(n,_)| n.text).collect();
+                            names.sort();
+                            let name = format!("Shape${}", names.join("$"));
+                            let path = ast::ConPath { segments: vec![ast::Name::new(name, *span)] };
+                            if self.resolve_con(&path, *span).is_err() {
+                                return Err(Error::at(*span, "anonymous record needs an expected record type or exact shape fields"));
+                            }
+                            path
+                        } else { self.anonymous_record_path(expected.as_ref(), *span)? };
+                        &inferred
+                    }
                 };
                 let simple_fields = simple_record_fields(fields)?;
                 let parts = path.parts();
@@ -4659,7 +4670,7 @@ impl Checker {
             // application does: `R { a = 7 }` at `R ResultCtx` sees the
             // field type `Col ResultCtx (...)`, which reduces, rather than
             // `Col ?ctx (...)`.
-            ast::Term::Record { con: Some(_), spread: None, .. } => {
+            ast::Term::Record { spread: None, .. } => {
                 let saved = self.app_expected.replace(expected.clone());
                 let res = self.infer(env, term);
                 self.app_expected = saved;
@@ -17565,10 +17576,12 @@ impl Checker {
                             form,
                             group.as_ref(),
                         )?;
+                        let eligible = is_syntactic_value(body)
+                            || self.shape_partial(body, &core, &ty, effects.as_ref());
                         if let Some(row) = effects {
                             strict_effects.push((out.len(), *span, row));
                         }
-                        (core, ty, is_syntactic_value(body))
+                        (core, ty, eligible)
                     } else {
                         // A local function is a lambda; `check_lam` enforces
                         // the per-arrow effect discipline.
@@ -17622,6 +17635,8 @@ impl Checker {
                 ast::LocalDecl::Bind { pat, body, span } => {
                     let (bc, bt, effects) =
                         self.elab_local_strict(env, body, *span, None, form, group.as_ref())?;
+                    let eligible = is_syntactic_value(body)
+                        || self.shape_partial(body, &bc, &bt, effects.as_ref());
                     if let Some(row) = effects {
                         strict_effects.push((out.len(), *span, row));
                     }
@@ -17651,7 +17666,7 @@ impl Checker {
                     }
                     match pat {
                         ast::Pat::Var(n, _) => {
-                            let def = is_syntactic_value(body).then_some(&bc);
+                            let def = eligible.then_some(&bc);
                             let scheme = self.generalize_local(env, l, &bt, def);
                             let equation = self.checked_nat_let_fact(env, &n.text, l, &bc, &bt);
                             self.note_value_alias(l, &bc);
@@ -18536,8 +18551,31 @@ impl Checker {
         Ok(())
     }
 
+    // A structural partial is a dictionary abstraction. Only copy a prefix
+    // of values, and only if a remaining argument determines the evidence.
+    fn shape_partial(&self, body: &ast::Term, core: &ECore, ty: &Ty, effects: Option<&EffRow>) -> bool {
+        if effects.is_some_and(|row| !self.uni.resolve_row(row).is_pure()) {
+            return false;
+        }
+        let ast::Term::App(head, args, _) = body else { return false };
+        if !matches!(&**head, ast::Term::Var(_))
+            || !args.iter().all(|a| is_syntactic_value(a) || matches!(a, ast::Term::Str(..)))
+        {
+            return false;
+        }
+        let Ty::Fun(domain, ..) = self.uni.zonk(ty) else { return false };
+        let Ty::Meta(id) = *domain else { return false };
+        let mut parts = CopyParts::default();
+        def_parts(core, &mut parts);
+        self.wants.iter().any(|w| {
+            parts.wants.contains(&w.id)
+                && w.class.class.rsplit('.').next().unwrap_or("").starts_with("View$")
+                && matches!(w.class.args.first().map(|t| self.uni.zonk(t)), Some(Ty::Meta(m)) if m == id)
+        })
+    }
+
     /// Generalize a local binding (let-polymorphism) under the value
-    /// restriction: only syntactic values generalize, so a memo cell or an
+    /// restriction: only values and eligible structural prefixes generalize, so a memo cell or an
     /// effectful computation is never shared polymorphically. `def` is the
     /// binding's definition when it is a syntactic value (`None`: it stays
     /// monomorphic). The quantified type metavariables of `l` and its
@@ -21432,6 +21470,19 @@ impl Checker {
     }
 
     /// Find the `TypeKind` that owns `ctor`, verifying it is a record type.
+    fn anonymous_record_path(&self, expected: Option<&Ty>, span: ast::Span) -> Result<ast::ConPath> {
+        let missing = || Error::at(span, "anonymous record needs an expected record type");
+        let Some(Ty::Adt(id, _)) = expected.map(|ty| self.uni.zonk(ty)) else { return Err(missing()) };
+        let info = self.lookup_known_type(&id)?;
+        if info.fields.is_none() { return Err(missing()); }
+        let (ctor, _) = info.ctors.first().ok_or_else(missing)?;
+        let path = ast::ConPath { segments: vec![ast::Name::new(ctor.clone(), span)] };
+        if self.resolve_con(&path, span)?.module != info.module {
+            return Err(Error::at(span, "record constructor is not visible"));
+        }
+        Ok(path)
+    }
+
     fn owning_record_type_for_ctor(
         &self,
         ctor: &ValueInfo,
@@ -23240,7 +23291,29 @@ impl Checker {
                 return self.uni.unify(ap, pp);
             }
         }
-        self.uni.unify(inferred, expected)
+        self.uni.unify(inferred, expected).map_err(|message| {
+            self.slot_mismatch(inferred, expected).unwrap_or(message)
+        })
+    }
+
+    fn slot_mismatch(&self, actual: &Ty, expected: &Ty) -> Option<String> {
+        let (Ty::Adt(a, xs), Ty::Adt(b, ys)) = (self.uni.zonk(actual), self.uni.zonk(expected)) else { return None };
+        if a != b { return None; }
+        let owner = self.lookup_known_type(&a).ok()?;
+        let slots = self.interface_binders.get(&(owner.module, owner.name))?;
+        let differences: Vec<_> = slots.iter().zip(xs.iter().zip(&ys))
+            .filter(|(p, (x, y))| p.slot.is_some() && x != y)
+            .map(|(p,(x,y))| format!("slot {} expected {y}, found {x}", p.name.text))
+            .collect();
+        if differences.is_empty() { return None; }
+        let matches = slots.iter().zip(xs.iter().zip(&ys))
+            .filter(|(p, (x, y))| p.slot.is_some() && x == y).count();
+        let summary = match matches {
+            0 => String::new(),
+            1 => "\n  1 other slot agrees".into(),
+            n => format!("\n  {n} other slots agree"),
+        };
+        Some(format!("type mismatch: {a}\n  {}{summary}", differences.join("\n  ")))
     }
 
     #[crate::grows_stack]
@@ -24203,10 +24276,17 @@ impl Checker {
                 match pat {
                     ast::Pat::Var(_, _) | ast::Pat::Wild(_) => true,
                     ast::Pat::Tuple(elems, _) => elems.iter().all(is_irrefutable_tuple_leaf),
+                    ast::Pat::Record { fields, .. } => fields.iter().all(|field| match field {
+                        ast::PatRecordField::Field(_, pat) => pat.as_ref().is_none_or(is_irrefutable_tuple_leaf),
+                        _ => false,
+                    }),
                     _ => false,
                 }
             }
-            if matches!(p, ast::Pat::Tuple(elems, _) if elems.iter().all(is_irrefutable_tuple_leaf)) {
+            if matches!(p, ast::Pat::Record { .. }) && !is_irrefutable_tuple_leaf(p) {
+                return Err(Error::at(p.span(), "refutable do binding needs a typed provider failure operation"));
+            }
+            if matches!(p, ast::Pat::Tuple(..) | ast::Pat::Record { .. }) && is_irrefutable_tuple_leaf(p) {
                 let tmp = ast::Name::new(format!("__do_pat_{}", self.fresh_local().0), sspan);
                 let mut desugared = Vec::with_capacity(rest.len() + 2);
                 desugared.push(ast::DoStmt::Bind {

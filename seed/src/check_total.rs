@@ -81,7 +81,7 @@ impl Checker {
             // Pending wants retain ordinary lexical selection without
             // committing speculative constraints or proof transfers.
             let (_, _guard) = self.uni.enter_snapshot();
-            let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+            let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
             let Solved(DictExpr::Instance(id, dictionaries, types)) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
             if !dictionaries.is_empty() || !types.is_empty()
                 || resolver.transfers.iter().any(|transfer| !transfer.obligs.is_empty() || transfer.container.is_some() || !transfer.subdicts.is_empty()) { return None; }
@@ -175,7 +175,7 @@ impl Checker {
                             // Pending inspection borrows a snapshot on the
                             // unifier; already selected wants never resolve again.
                             let (_, _guard) = self.uni.enter_snapshot();
-                            let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                            let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                             let Solved(DictExpr::Instance(id, contexts, types)) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                             if !contexts.is_empty() || !types.is_empty() { return None; }
                             resolved = id;

@@ -1202,6 +1202,24 @@ bench-worker-roots bs defs =
       r3 = add-if (need-bencher || need-c1) "effect/benchmark.bench-harness-emit-one" r2
   in add-if need-cl "effect/benchmark.bench-harness-emit-list" r3
 
+-- Calls emitted directly by the harness bypass worker dependency discovery.
+-- Declare only helpers supplied by the library, with their public word ABI.
+bench-library-declarations: List DiscoveredBench -> List CoreDefinition -> String -> String
+bench-library-declarations benches defs globals =
+  let (_, bencher, single, suite) = benches-need-kind benches
+      declare-helper = \needed name args ->
+        let sym = cat ["@\"", name, "\""] in
+        if not needed || string-contains sym globals then ""
+        else case find-core-name-by-display name defs of
+          Some _ -> ""
+          None -> cat ["declare i64 ", sym, "(", args, ")\n"]
+  in cat [
+    declare-helper bencher "effect/benchmark.bench-harness-make-bencher" "i64, i64, i64, i64, i64, i64, i64",
+    declare-helper (single || suite) "effect/benchmark.bench-harness-make-criterion" "i64, i64, i64, i64, i64",
+    declare-helper (bencher || single) "effect/benchmark.bench-harness-emit-one" "i64",
+    declare-helper suite "effect/benchmark.bench-harness-emit-list" "i64"
+  ]
+
 bench-harness-globals-ir: Bool -> Bool -> Bool -> String
 bench-harness-globals-ir wasm32 need-clock-decl reclaim =
   let drop-line = \v -> if reclaim then cat ["  call void @cinch.typed.rc.drop(i64 ", v, ")\n"] else "" in
@@ -1460,7 +1478,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 ", string-from-u64 tpk, ", i64 ", string-from-u64 tpv, ", i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
     BKCriterionOne ->
@@ -1482,7 +1500,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
     BKCriterionList ->
@@ -1504,7 +1522,7 @@ bench-call-block b defs _reclaim =
         "  %q_", idx, " = load i64, ptr @cinch.bench.quick, align 8\n",
         "  %arg_", idx, " = call i64 ", mk-sym, "(i64 %w_", idx, ", i64 %m_", idx, ", i64 %s_", idx, ", i64 %r_", idx, ", i64 %q_", idx, ")\n",
         call-user,
-        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 0, i64 %out_", idx, ")\n",
+        "  %exit_", idx, " = call i64 ", emit-sym, "(i64 %out_", idx, ")\n",
         "  ret i64 %exit_", idx, "\n"
       ]
 
@@ -1609,7 +1627,7 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
             Writer next globals code [] layouts context blk ->
               let rendered-globals = render-globals globals
                   need-clock-decl = not (string-contains "@cinch_clock_monotonic_ns(" rendered-globals)
-              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
+              in Ok (assemble-ir-module header (declarations-counting-vp-arch (caps.caps-arch) debug reclaim concurrent has-vp) (par-preamble info definitions) rendered-globals (apply-entry-with-linkage wasm "") code (bench-library-declarations benches definitions rendered-globals <> bench-harness-entry wasm need-clock-decl benches definitions reclaim), benches)
             Writer next globals code errors layouts context blk -> Err errors
 
 -- This extracts only the exact residual LLVM identifier emitted on this

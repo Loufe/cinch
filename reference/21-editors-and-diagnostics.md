@@ -55,6 +55,9 @@ Because the parser runs before name or type resolution, it names unexpected toke
 | Category | Example message | Rule violated |
 | --- | --- | --- |
 | Type mismatch | `type mismatch: expected String, got Int` | Two unified types disagree (see the `expected`/`got` order note below). |
+| Named slot mismatch | `slot input expected String, found Bool` | Compare the labelled arguments of the two applications of the same type. Check defaults on omitted slots. |
+| Shape mismatch | `shape mismatch` | Check required field names and types, then check whether the defining module exports the record constructor. An inline literal must have exactly the requested fields. |
+| Open shape update | `open shape must preserve its row` | Use the same named remainder and the same field types on both sides of the final arrow. |
 | Literal type | `integer literal cannot have type String` | Numeric literal does not inhabit the expected type. |
 | Application | `cannot apply a value of type Int` | Non-function value in callee position. |
 | Unknown name | `unknown name quad` | Identifier is not declared or imported in scope. |

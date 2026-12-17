@@ -8,7 +8,7 @@ pub const NO_CORE: u32 = u32::MAX;
 // ── Core IR node tags ───────────────────────────────────────────────────────
 pub const CORE_LOCAL: u8 = 1;     // data_a = local_slot, data_b = 0
 pub const CORE_GLOBAL: u8 = 2;    // data_a = def_id, data_b = 0
-pub const CORE_CTOR: u8 = 3;      // data_a = ctor_tag/def_id, data_b = arity
+pub const CORE_CTOR: u8 = 3;      // data_a = ctor_tag, data_b = def_id or NO_NODE, aux = arity
 pub const CORE_LIT_INT: u8 = 4;   // data_a = imm_lo, data_b = imm_hi (full 64-bit i64!)
 pub const CORE_LIT_FLOAT: u8 = 5; // data_a = f64_lo, data_b = f64_hi
 pub const CORE_LIT_STR: u8 = 6;   // data_a = src_off, data_b = src_len

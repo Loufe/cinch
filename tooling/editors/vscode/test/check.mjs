@@ -194,6 +194,11 @@ const surfaceScope = (text) => {
 };
 
 for (const [text, scope] of [
+  ['shape Options = {', 'storage.type.declaration.cinch'],
+  ['effects App = [', 'storage.type.declaration.cinch'],
+  ['shape x', 'variable.other.cinch'],
+  ['effects x', 'variable.other.cinch'],
+  ['..config', 'keyword.operator.spread.cinch'],
   ['empty? x', 'variable.other.cinch'],
   ['print! x', 'variable.other.cinch'],
   ['read!? x', 'variable.other.cinch'],

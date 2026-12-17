@@ -292,7 +292,7 @@ fn open_and_change_produce_diagnostics_with_correct_spans() {
     did_open(&mut client, "file:///project/B.cinch", b_src());
     let note = client.wait_note(|m| published_uri(m).ends_with("B.cinch"));
     assert!(published_diagnostics(&note).is_empty(), "{note:?}");
-    // A change introduces a type error at `True` (line 5, col 9 of the
+    // A change introduces a type error at `True` (line 4, col 7 of the
     // source: 1-based), reported on B with that span.
     did_change(&mut client, "file:///project/B.cinch", b_bad_src());
     let note = client.wait_note(|m| {
@@ -309,11 +309,11 @@ fn open_and_change_produce_diagnostics_with_correct_spans() {
         .and_then(|r| r.get("start"))
         .cloned()
         .unwrap_or(Json::Null);
-    // 0-based line 4, character 8: the `True` token.
-    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(4.0), "{start:?}");
+    // 0-based line 3, character 6: the `True` token.
+    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(3.0), "{start:?}");
     assert_eq!(
         start.get("character").and_then(|c| c.as_num()),
-        Some(8.0),
+        Some(6.0),
         "{start:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -324,12 +324,12 @@ fn hover_shows_a_scheme() {
     let (mut client, handle) = start("file:///project");
     did_open(&mut client, "file:///project/A.cinch", a_src());
     did_open(&mut client, "file:///project/B.cinch", b_src());
-    // `double` in `g = double 21` (1-based 7:7; 0-based 6:6).
+    // `double` in `g = double 21` (1-based 6:5, 0-based 5:4).
     let resp = client.request(
         "textDocument/hover",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     let value = resp
@@ -352,7 +352,7 @@ fn definition_crosses_files() {
         "textDocument/definition",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     let uri = resp
@@ -367,11 +367,11 @@ fn definition_crosses_files() {
         .and_then(|r| r.get("start"))
         .cloned()
         .unwrap_or(Json::Null);
-    // A's `double :: Int -> Int` name (1-based 3:3).
-    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(2.0), "{start:?}");
+    // A's `double: Int -> Int` name (1-based 2:1).
+    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(1.0), "{start:?}");
     assert_eq!(
         start.get("character").and_then(|c| c.as_num()),
-        Some(2.0),
+        Some(0.0),
         "{start:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -382,12 +382,12 @@ fn completions_offer_imported_and_prelude_names() {
     let (mut client, handle) = start("file:///project");
     did_open(&mut client, "file:///project/A.cinch", a_src());
     did_open(&mut client, "file:///project/B.cinch", b_src());
-    // Inside `g = double 21`, completing `d` (0-based 6:8).
+    // Inside `g = double 21`, completing `do` (0-based 5:6).
     let resp = client.request(
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 8)),
+            ("position", position(5, 6)),
         ]),
     );
     let items = resp
@@ -405,7 +405,7 @@ fn completions_offer_imported_and_prelude_names() {
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 2)),
+            ("position", position(5, 0)),
         ]),
     );
     let items = resp
@@ -448,14 +448,14 @@ fn semantic_tokens_are_delta_encoded() {
     }
     let keyword = TOKEN_TYPES.iter().position(|t| *t == "keyword").expect("legend") as f64;
     let function = TOKEN_TYPES.iter().position(|t| *t == "function").expect("legend") as f64;
-    // `module` (line 2, col 1 of the source: 0-based 1:0), length 6.
+    // `export` at the beginning of the file, length 6.
     assert!(
-        tokens.contains(&(1.0, 0.0, 6.0, keyword)),
+        tokens.contains(&(0.0, 0.0, 6.0, keyword)),
         "{tokens:?}"
     );
-    // The `double` definition (0-based 2:2), length 6, as a function.
+    // The `double` definition (0-based 1:0), length 6, as a function.
     assert!(
-        tokens.contains(&(2.0, 2.0, 6.0, function)),
+        tokens.contains(&(1.0, 0.0, 6.0, function)),
         "{tokens:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -488,12 +488,12 @@ fn comments_are_reported_as_semantic_tokens() {
         tokens.push((line, col, c[2], c[3]));
     }
     let comment = TOKEN_TYPES.iter().position(|t| *t == "comment").expect("legend") as f64;
-    // `-- a note` (0-based line 2, column 2, 9 characters).
-    assert!(tokens.contains(&(2.0, 2.0, 9.0, comment)), "{tokens:?}");
+    // `-- a note` (0-based line 1, column 0, 9 characters).
+    assert!(tokens.contains(&(1.0, 0.0, 9.0, comment)), "{tokens:?}");
     // The block comment reports one token per line: `{- block`, then the
     // remainder of the line that closes it (the whole line is comment text).
-    assert!(tokens.contains(&(3.0, 2.0, 8.0, comment)), "{tokens:?}");
-    assert!(tokens.contains(&(4.0, 0.0, 14.0, comment)), "{tokens:?}");
+    assert!(tokens.contains(&(2.0, 0.0, 8.0, comment)), "{tokens:?}");
+    assert!(tokens.contains(&(3.0, 0.0, 12.0, comment)), "{tokens:?}");
     let _ = shutdown(&mut client, handle);
 }
 
@@ -545,21 +545,21 @@ fn no_output_carries_an_absolute_path() {
         "textDocument/hover",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     client.request(
         "textDocument/definition",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     client.request(
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 8)),
+            ("position", position(5, 6)),
         ]),
     );
     client.request(
@@ -591,7 +591,10 @@ fn walk_strings(v: &Json, key_path: &[String]) {
                 for bad in ["/project/", "/Users/", "/home/", "/tmp/", "/var/", "/private/"] {
                     assert!(!s.contains(bad), "absolute path {bad:?} in output: {s:?}");
                 }
-                assert!(!s.starts_with('/'), "absolute path in output: {s:?}");
+                // An operator completion such as division has no path component.
+                let operator = key_path.last().is_some_and(|k| k == "label")
+                    && s.chars().all(|c| "+-*/%=<>!".contains(c));
+                assert!(operator || !s.starts_with('/'), "absolute path in output: {s:?} at {key_path:?}");
             }
         }
         Json::Arr(items) => {
@@ -1205,4 +1208,43 @@ fn a_missing_span_warns_and_a_bad_header_is_a_parse_error() {
         Some("core/parse")
     );
     assert_eq!(diags[0].get("severity").and_then(Json::as_num), Some(1.0));
+}
+
+#[test]
+fn shapes_and_slots_use_source_spelling_in_editor_queries() {
+    let src = common::cinch_corpus::source("shape_syntax", "surface");
+    let mut editor = cinch::analysis::Analysis::new(".");
+    editor.set_document("Main.cinch", src);
+    editor.update();
+    assert!(editor.diagnostics().is_empty(), "{:?}", editor.diagnostics());
+    let tokens = editor.semantic_tokens("Main.cinch");
+    for word in ["shape", "effects"] {
+        let line = src.lines().position(|line| line.starts_with(word)).unwrap() as u32 + 1;
+        assert!(tokens.iter().any(|t| t.line == line && t.col == 1 && t.kind == "keyword" && t.len == word.len() as u32));
+    }
+    let keys = editor.completions_matching("Main.cinch", "");
+    for (name, expected) in [
+        ("start", "Engine { ..e }"),
+        ("Options", "shape Options"),
+        ("App", "effects App"),
+        ("serve", "{ port: Int } -> App Int"),
+        ("choose", "forall b {..}"),
+        ("Engine", "error = String"),
+    ] {
+        let item = keys.iter().find(|item| item.label == name).unwrap_or_else(|| panic!("missing {name}"));
+        assert!(item.detail.contains(expected), "{item:?}");
+    }
+    assert!(keys.iter().all(|key| !key.label.starts_with("Shape$") && !key.label.starts_with("View$")));
+    let line = src.lines().position(|line| line.starts_with("main =")).unwrap() as u32 + 1;
+    let hover = editor.hover("Main.cinch", line, 8).unwrap();
+    assert!(hover.contains("e.input -> Engine { ..e } -> e.output"), "{hover}");
+    for (use_site, name, decl) in [("read-port: ", "Options", "shape Options"), ("serve: { port: Int } -> ", "App", "effects App")] {
+        let line = src.lines().position(|line| line.starts_with(use_site)).unwrap() as u32 + 1;
+        let col = use_site.len() as u32 + 1;
+        let hover = editor.hover("Main.cinch", line, col).unwrap();
+        assert!(hover.starts_with(&format!("```cinch\n{decl}")), "{hover}");
+        let target = editor.definition("Main.cinch", line, col).unwrap();
+        let declaration = src.lines().nth(target.1 as usize - 1).unwrap();
+        assert!(declaration[target.2 as usize - 1..].starts_with(name), "{target:?}");
+    }
 }

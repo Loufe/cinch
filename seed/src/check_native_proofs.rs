@@ -377,11 +377,7 @@ impl Checker {
                     instance
                 } else {
                     let (_, _guard) = self.uni.enter_snapshot();
-                    let mut resolver = DictionaryResolver {
-                        checker: self,
-                        uni: ResolverUni::Shared(&self.uni),
-                        transfers: Vec::new(),
-                    };
+                    let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                     let Ok(Solved(DictExpr::Instance(instance, contexts, _types))) =
                         resolver.solve(&wanted, &want.scope, 0, want.span)
                     else { return true };

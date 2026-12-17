@@ -1,0 +1,138 @@
+-- Resolve alias imports in dependency order. A checked package and a
+-- module in this compilation expose the same flattened contracts.
+import cinch/ast
+import cinch/document
+import cinch/load (LoadedInterface)
+import cinch/parse/shapes (expand-shapes, imported-views, public-views)
+import cinch/resolve/slots (read-type)
+import text/lex/token (Span)
+import text/scan (string-starts-with, string-drop)
+import data/list
+import algebra/semigroup
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+
+export resolve-shapes, structural-contracts
+
+field: String -> Json -> Json
+field key doc = case doc of
+  JObj name value rest -> if name == key then value else field key rest
+  _ -> JNull
+
+structural-contracts: List Decl -> Json
+structural-contracts ds = case ds of
+  DSource _ "#structural" rows : _ -> rows
+  _ : rest -> structural-contracts rest
+  [] -> JArrEnd
+
+read-fields: Span -> Json -> Option (List (String, TypeExpr))
+read-fields sp rows = case rows of
+  JArrEnd -> Some []
+  JArr item rest -> case (field "name" item, field "type" item) of
+    (JStr label, JStr text) -> case (read-type sp text, read-fields sp rest) of
+      (Some ty, Some more) -> Some ((label, ty) : more)
+      _ -> None
+    _ -> None
+  _ -> None
+
+read-alias: Span -> String -> Json -> Decl
+read-alias sp name row =
+  let invalid = DUnmodeled sp "invalid structural alias contract"
+  in case field "effects" row of
+    JStr text -> case read-type sp ("Int -> " <> text <> " Int") of
+      Some (TFunEff _ _ effects _) -> DSig sp ("$effects$" <> name) effects
+      _ -> invalid
+    _ -> case read-fields sp (field "fields" row) of
+      Some fs -> DRecord sp ("$shape$" <> name) [] fs
+      _ -> invalid
+
+aliases: Span -> List (String, Option String) -> List String -> Json -> List Decl
+aliases sp members hidden rows = case rows of
+  JArr row rest ->
+    let more = aliases sp members hidden rest
+    in case field "name" row of
+      JStr name | not (elem name hidden) -> case lookup name members of
+        Some (Some local) -> read-alias sp local row : more
+        Some None -> read-alias sp name row : more
+        None -> case members of [] -> read-alias sp name row : more; _ -> more
+      _ -> more
+  _ -> []
+
+imports: HashMap String Json -> Decl -> List Decl
+imports contracts d = case d of
+  DImport sp path _ None members hidden _ -> case hash-map-lookup path contracts of
+    Some rows -> aliases sp members hidden rows
+    None -> []
+  _ -> []
+
+expand: HashMap String Json -> Module -> (HashMap String Json, Module)
+expand contracts m =
+  let ds = module-decls m
+      ready = expand-shapes (concat-map (imports contracts) ds) ds
+      next = case structural-contracts ready of
+        JArrEnd -> contracts
+        rows -> hash-map-insert m.name rows contracts
+  in (next, Module { ..m, decls = decl-spine m.span ready })
+
+-- Reconstruct only the public record header needed to type the projection.
+-- Abstract constructors and erased fields are never adapter candidates.
+record-fields: Span -> Json -> Json -> Json -> Option (List (String, TypeExpr))
+record-fields sp labels carriers flags = case (labels, carriers, flags) of
+  (JArrEnd, JArrEnd, JArrEnd) -> Some []
+  (JArr (JStr label) ns, JArr (JStr text) ts, JArr (JBool False) es) ->
+    case (read-type sp text, record-fields sp ns ts es) of
+      (Some ty, Some more) -> Some ((label, ty) : more)
+      _ -> None
+  _ -> None
+
+record-params: Span -> Json -> List TypeParam
+record-params sp params = case params of
+  JArr (JStr name) rest -> TypeParam sp name None False : record-params sp rest
+  _ -> []
+
+records: Span -> List (String, Option String) -> List String -> Json -> List Decl
+records sp members hidden rows = case rows of
+  JArr row rest ->
+    let more = records sp members hidden rest
+    in case (field "kind" row, field "exposure" row, field "name" row, field "ctors" row) of
+      (JStr "record", JStr "full", JStr name, JArr ctor JArrEnd) ->
+        let selected = case members of [] -> True; _ -> case lookup name members of Some None -> True; _ -> False
+        in if not selected || elem name hidden || string-starts-with "Shape$" name then more
+           else case record-fields sp (field "fields" row) (field "fields" ctor) (field "erased" ctor) of
+             Some fs -> DRecord sp name (record-params sp (field "params" row)) fs : more
+             None -> more
+      _ -> more
+  _ -> []
+
+package-records: List LoadedInterface -> Decl -> List Decl
+package-records packages d = case d of
+  DImport sp path _ None members hidden _ -> case find (\pkg -> pkg.name == path) packages of
+    Some pkg -> records sp members hidden (field "types" (field "exports" pkg.doc))
+    None -> []
+  _ -> []
+
+-- Only signatures actually exported by the defining module can provide
+-- a caller-side adapter. The second method is the row-preserving update.
+view-headers: Json -> List (String, Bool)
+view-headers rows = case rows of
+  JArr row rest ->
+    let more = view-headers rest
+    in case (field "name" row, field "exports" row, field "methods" row) of
+      (JStr name, JArr (JStr exported) _, JArr _ methods) | name == exported && string-starts-with "View$" name ->
+        (string-drop 5 name, case methods of JArr _ _ -> True; _ -> False) : more
+      _ -> more
+  _ -> []
+
+resolve-shapes: List LoadedInterface -> List Module -> List Module
+resolve-shapes packages modules =
+  let external = foldl (\acc pkg -> case field "structural_aliases" (field "exports" pkg.doc) of
+        JArr row rest -> hash-map-insert pkg.name (JArr row rest) acc
+        _ -> acc) hash-map-empty packages
+      (_, ready) = map-accum expand external modules
+      packed = foldl (\acc pkg -> case view-headers (field "signatures" (field "exports" pkg.doc)) of
+        [] -> acc
+        views -> hash-map-insert pkg.name views acc) hash-map-empty packages
+      headers = foldl (\acc m -> case public-views (module-decls m) of
+        [] -> acc
+        views -> hash-map-insert m.name views acc) packed ready
+      lookup-views = \path -> case hash-map-lookup path headers of Some views -> views; None -> []
+  in map (imported-views (package-records packages) lookup-views ready) ready

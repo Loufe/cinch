@@ -619,21 +619,23 @@ fn logical_literal_preconditions_are_propositions_without_runtime_boolean_coerci
 
 #[test]
 fn signature_predicates_keep_checked_index_carrier_kinds() {
-    for (name, body, accepted) in [
-        ("numeric argument", "good: (n > 0) => (n: Nat) -> Nat\n  good n = 0", true),
-        ("proof remains usable as proof", common::cinch_corpus::source("refinements", "signature_predicates_keep_checked_index_carrier_kinds"), true),
-        ("numeric argument after erased proof", "good: (n > 0) => (h: True) -> (n: Nat) -> Nat\n  good h n = 0", true),
-        ("numeric argument before erased proof", "good: (n > 0) => (n: Nat) -> (h: True) -> Nat\n  good n h = 0", true),
-        ("checked byte-length measure", "good: (j <= bytes-len b) => (b: Bytes) -> (j: Nat) -> Nat\n  good b j = j", true),
-        ("checked mutable numeric place", common::cinch_corpus::source("refinements", "signature_predicates_keep_checked_index_carrier_kinds_2"), true),
-        ("erased proof is not a number", "bad: (h > 0) => (h: True) -> Nat\n  bad h = 0", false),
-        ("function is not a number", "bad: (f > 0) => (f: Unit -> Nat) -> Nat\n  bad f = 0", false),
-        ("Boolean is not a number", "bad: (flag > 0) => (flag: Bool) -> Nat\n  bad flag = 0", false),
-        ("Bytes needs an actual numeric measure", "bad: (b > 0) => (b: Bytes) -> Nat\n  bad b = 0", false),
-        ("proof ordering without literals is invalid", "bad: (h > h) => (h: True) -> Nat\n  bad h = 0", false),
-        ("proof arithmetic is invalid", "bad: (h + h > 0) => (h: True) -> Nat\n  bad h = 0", false),
+    let template = common::cinch_corpus::source("refinements", "index-carrier");
+    for (name, case, accepted) in [
+        ("numeric argument", "index-numeric-control", true),
+        ("proof remains usable as proof", "index-proof-control", true),
+        ("numeric argument after erased proof", "index-after-proof", true),
+        ("numeric argument before erased proof", "index-before-proof", true),
+        ("checked byte-length measure", "index-byte-length", true),
+        ("checked mutable numeric place", "index-mutable-place", true),
+        ("erased proof is not a number", "index-erased-proof", false),
+        ("function is not a number", "index-function", false),
+        ("Boolean is not a number", "index-boolean", false),
+        ("Bytes needs an actual numeric measure", "index-bytes", false),
+        ("proof ordering without literals is invalid", "index-proof-order", false),
+        ("proof arithmetic is invalid", "index-proof-arithmetic", false),
     ] {
-        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "signature_predicates_keep_checked_index_carrier_kinds_3"), &[("_n_body", &(body).to_string())]);
+        let body = common::cinch_corpus::source("refinements", case);
+        let source = common::cinch_corpus::fill(template, &[("body", body)]);
         let result = common::source_frontend::check_sources(&source, "signature-index-carriers.cinch");
         assert_eq!(result.is_ok(), accepted, "{name}: {}\n{source}",
             result.as_ref().err().map(ToString::to_string).unwrap_or_else(|| "accepted".into()));

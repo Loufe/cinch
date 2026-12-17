@@ -8,6 +8,8 @@
 //! right-associative application looser than every ordinary operator.
 
 use crate::ast::*;
+#[path = "parser_shapes.rs"]
+pub(crate) mod shapes;
 use crate::lexer::{Span, Tok, Token};
 use crate::{Error, Result};
 use std::collections::BTreeMap;
@@ -119,7 +121,7 @@ pub struct ParsedModules {
 #[crate::grows_stack]
 pub fn parse_module(tokens: &[Token], imported: &FixityTable) -> Result<ParsedModule> {
     let mut p = Parser::new(tokens);
-    let mut module = p.parse_file_module()?;
+    let mut module = p.parse_file_module(true)?;
     p.expect_eof()?;
     if module.inner_attrs.is_empty()
         && module.params.is_empty()
@@ -358,8 +360,20 @@ pub fn fixity_headers_with_root_opts(
     default_root: &str,
     allow_multi_wrapper: bool,
 ) -> Result<Vec<(Module, FixityTable)>> {
+    file_headers(tokens, default_root, allow_multi_wrapper, true)
+}
+
+// A REPL entry is a fragment. Preserve aliases and spreads while deciding
+// which signatures to hold. The complete session goes through normal lowering.
+pub(crate) fn repl_declarations(tokens: &[Token], root: &str, fix: &FixityTable) -> Result<ParsedModules> {
+    resolve_fixity_headers(file_headers(tokens, root, true, false)?, fix, &std::collections::HashMap::new())
+}
+
+fn file_headers(tokens: &[Token], default_root: &str, allow_multi_wrapper: bool, lower_shapes: bool)
+    -> Result<Vec<(Module, FixityTable)>>
+{
     let mut p = Parser::new(tokens);
-    let mut root = p.parse_file_module()?;
+    let mut root = p.parse_file_module(lower_shapes)?;
     p.expect_eof()?;
     if allow_multi_wrapper
         && !root.explicit_name
@@ -828,10 +842,43 @@ fn token_as_field_name(tok: &Tok) -> Option<String> {
     }
 }
 
+// Parentheses already close their own section. Walk only the application
+// and operator spine, including record arguments, never under a binder.
+fn section(mut term: Term) -> Term {
+    #[crate::grows_stack]
+    fn collect(t: &mut Term, args: &mut Vec<Pat>) {
+        match t {
+            Term::Hole(sp) => {
+                let name = Name::new(format!("section${}", args.len()), *sp);
+                args.push(Pat::Var(name.clone(), *sp));
+                *t = Term::Var(VarPath { quals: vec![], name });
+            }
+            Term::Infix(xs, _, _) | Term::App(_, xs, _) => {
+                for x in xs { collect(x, args); }
+            }
+            Term::Record { fields, .. } => {
+                for field in fields {
+                    if let RecordFieldInit::Field { value: Some(x), .. } = field {
+                        collect(x, args);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !matches!(term, Term::Infix(..) | Term::App(..) | Term::Record { .. }) { return term; }
+    let mut args = vec![];
+    collect(&mut term, &mut args);
+    if args.is_empty() { return term; }
+    let span = term.span();
+    Term::Lam(args, Box::new(term), span)
+}
+
 struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     own_fixities: FixityTable,
+    in_meta: bool,
     stop_at_by: bool,
     stop_at_on: bool,
     island_ordinal: u64,
@@ -844,6 +891,7 @@ impl<'a> Parser<'a> {
             toks,
             pos: 0,
             own_fixities: FixityTable::new(),
+            in_meta: false,
             stop_at_by: false,
             stop_at_on: false,
             island_ordinal: 0,
@@ -1041,7 +1089,7 @@ impl<'a> Parser<'a> {
     }
 
     #[crate::grows_stack]
-    fn parse_file_module(&mut self) -> Result<Module> {
+    fn parse_file_module(&mut self, lower_shapes: bool) -> Result<Module> {
         let inner_attrs = self.parse_inner_attr_list()?;
         let start = self.peek().span;
         if self.at(&Tok::Eof) {
@@ -1103,7 +1151,8 @@ impl<'a> Parser<'a> {
         } else {
             self.bump();
         }
-        let (imports, decls) = self.finish_module_decls(raw_decls)?;
+        let decls = if lower_shapes { shapes::lower(raw_decls)? } else { raw_decls };
+        let (imports, decls) = self.finish_module_decls(decls)?;
         Ok(Module {
             inner_attrs,
             attrs: Vec::new(),
@@ -1175,7 +1224,7 @@ impl<'a> Parser<'a> {
         }
         self.own_fixities = saved_fixities;
         let mod_name = path.parts().join("/");
-        let (imports, decls) = self.finish_module_decls(raw_decls)?;
+        let (imports, decls) = self.finish_module_decls(shapes::lower(raw_decls)?)?;
         Ok(Module {
             inner_attrs,
             attrs,
@@ -1283,6 +1332,24 @@ impl<'a> Parser<'a> {
             }
             Tok::Import => Ok(Decl::Import(self.parse_import()?)),
             Tok::Export => Ok(Decl::Export(self.parse_export()?)),
+            Tok::VarId(s) if (s == "shape" || s == "effects")
+                && matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) && matches!(self.peek_tok_at(2), Some(Tok::Equals))
+                && matches!(self.peek_tok_at(3), Some(Tok::LBrace | Tok::LBracket)) => {
+                let span = self.bump().span;
+                let mut name = self.parse_ctor_name("an alias name")?;
+                self.bump();
+                if s == "shape" {
+                    name.text.insert_str(0, "$shape$");
+                    let fields = self.parse_field_list("shape", false)?;
+                    Ok(Decl::Data(DataDecl { name, params: vec![], mult: None, kind: None, opaque: false,
+                        body: DataBody::Record { ctor: None, fields }, deriving: vec![], span }))
+                } else {
+                    name.text.insert_str(0, "$effects$");
+                    let row = self.parse_effect_row()?;
+                    Ok(Decl::TypeAlias(TypeAliasDecl { name, params: vec![], kind: None,
+                        rhs: Type::Comp(row, Box::new(Type::Unit(span)), span), span }))
+                }
+            }
             Tok::Signature => Ok(Decl::Signature(self.parse_signature()?)),
             Tok::Instance => Ok(Decl::Instance(self.parse_instance(false)?)),
             Tok::VarId(s) if s == "named" && matches!(self.peek_tok_at(1), Some(Tok::Instance)) => {
@@ -3144,7 +3211,11 @@ impl<'a> Parser<'a> {
         self.expect(&Tok::LBrace, &format!("`{{` starting {what}"))?;
         let mut fields = Vec::new();
         while !self.at(&Tok::RBrace) {
-            if self.at_splice_slot("fields") {
+            if self.at(&Tok::DotDot) && matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) {
+                let span = self.bump().span;
+                let ty = Type::Con(self.parse_con_path()?, span);
+                fields.push(FieldDecl::Field(FieldItem { attrs: vec![], name: Name::new("..", span), ty, erased: false, span }));
+            } else if self.at_splice_slot("fields") {
                 let (sspan, body) = self.parse_splice_slot("fields")?;
                 fields.push(FieldDecl::Splice(Box::new(body), sspan));
             } else {
@@ -3501,6 +3572,14 @@ impl<'a> Parser<'a> {
 
     #[crate::grows_stack]
     fn parse_meta_decl(&mut self, scoped: bool) -> Result<MetaDecl> {
+        let saved = std::mem::replace(&mut self.in_meta, true);
+        let result = self.parse_meta_body(scoped);
+        self.in_meta = saved;
+        result
+    }
+
+    #[crate::grows_stack]
+    fn parse_meta_body(&mut self, scoped: bool) -> Result<MetaDecl> {
         let span = self.expect(&Tok::Meta, "`meta`")?.span;
         if matches!(self.peek_tok(), Tok::Colon) {
             return Err(self.err(
@@ -3975,8 +4054,12 @@ impl<'a> Parser<'a> {
             if params.iter().any(|b| b.name.text == name.text) {
                 return Err(Error::at(name.span, format!("duplicate type parameter {}", name.text)));
             }
-            self.expect_tight_colon("kind of named type parameter")?;
-            let kind = self.parse_type()?;
+            let kind = if self.at(&Tok::Colon) {
+                self.bump();
+                self.parse_type()?
+            } else {
+                Type::Con(ConPath { segments: vec![Name::new("Type", name.span)] }, name.span)
+            };
             let default = if self.at(&Tok::Equals) {
                 self.bump();
                 Some(self.parse_type()?)
@@ -4468,6 +4551,7 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn starts_postfix(&self) -> bool {
         self.at_splice()
+            || (self.at(&Tok::LBrace) && !self.peek().virtual_)
             || matches!(
                 self.peek_tok(),
                 Tok::VarId(_)
@@ -5515,7 +5599,7 @@ impl<'a> Parser<'a> {
     /// `infix_expr [ ":" type ]` (tight colon).
     #[crate::grows_stack]
     fn parse_annotation(&mut self) -> Result<Term> {
-        let t = self.parse_infix_chain()?;
+        let t = section(self.parse_infix_chain()?);
         if self.at(&Tok::Colon) {
             self.bump();
             let ty = self.parse_type()?;
@@ -5820,7 +5904,8 @@ impl<'a> Parser<'a> {
                         t = Term::MacroCall { path: Box::new(path), args: Box::new(args), span };
                     }
                 }
-                Tok::LBrace if !self.peek().virtual_ => match t {
+                // Keep keyed table queries inside meta declarations.
+                Tok::LBrace if self.in_meta && !self.peek().virtual_ => match t {
                     Term::Var(vp) => {
                         let rspan = vp.name.span;
                         let mut segs = vp.quals;
@@ -6251,6 +6336,13 @@ impl<'a> Parser<'a> {
                 Ok(first)
             }
             Tok::LBrace if !self.peek().virtual_ => {
+                if matches!(self.peek_tok_at(1), Some(Tok::DotDot))
+                    || (self.peek_tok_at(1).and_then(token_as_field_name).is_some()
+                        && matches!(self.peek_tok_at(2), Some(Tok::Equals | Tok::Comma | Tok::RBrace)))
+                {
+                    let (spread, fields) = self.parse_record_field_inits()?;
+                    return Ok(Term::Record { con: None, spread: spread.map(Box::new), fields, span });
+                }
                 self.bump();
                 let mut kvs = Vec::new();
                 if !self.at(&Tok::RBrace) {
@@ -6850,8 +6942,17 @@ impl<'a> Parser<'a> {
     fn parse_forall(&mut self) -> Result<Type> {
         let span = self.expect(&Tok::Forall, "`forall`")?.span;
         let mut binders = Vec::new();
-        binders.push(self.parse_type_binder()?);
         loop {
+            if self.at(&Tok::LBrace) && matches!(self.peek_tok_at(1), Some(Tok::DotDot)) {
+                let site = self.bump().span;
+                self.bump();
+                self.expect(&Tok::RBrace, "end of inferred forall remainder")?;
+                binders.push(TypeBinder {
+                    name: Name::new("..", site), ann: None,
+                    specificity: Specificity::Inferred, slot: None,
+                });
+                break;
+            }
             match self.peek_tok() {
                 Tok::VarId(s) if s != "_" => binders.push(self.parse_type_binder()?),
                 Tok::LParen => binders.push(self.parse_type_binder()?),
@@ -6859,6 +6960,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
+        if binders.is_empty() { return Err(self.err("expected a forall binder")); }
         self.expect(&Tok::Dot, "`.` after the `forall` binders")?;
         let body = self.parse_type()?;
         Ok(Type::Forall(binders, Box::new(body), span))
@@ -7339,6 +7441,25 @@ impl<'a> Parser<'a> {
                 };
                 self.expect_tight_colon("`:` in refinement type `{ x: T | P }`")?;
                 let base = self.parse_type_without_on_stop()?;
+                if self.at(&Tok::Comma) || self.at(&Tok::RBrace) {
+                    let mut fields = vec![(binder, base)];
+                    let mut rest = None;
+                    while self.at(&Tok::Comma) {
+                        self.bump();
+                        if self.at(&Tok::RBrace) { break; }
+                        if self.at(&Tok::DotDot) {
+                            self.bump();
+                            rest = Some(self.slot_name()?);
+                            break;
+                        }
+                        let key = self.slot_name()?;
+                        self.expect_tight_colon("in shape")?;
+                        fields.push((key, self.parse_type()?));
+                    }
+                    self.expect(&Tok::RBrace, "end of shape")?;
+                    let head = ConPath { segments: vec![Name::new("$shape", span)] };
+                    return Ok(Type::Named(Box::new(NamedApplication { head, fields, rest }), span));
+                }
                 self.expect(&Tok::Pipe, "`|` before refinement predicate in `{ x: T | P }`")?;
                 let pred = self.parse_type_without_on_stop()?;
                 self.expect(&Tok::RBrace, "`}` closing refinement type `{ x: T | P }`")?;
@@ -7458,7 +7579,7 @@ impl<'a> Parser<'a> {
         let mut labels = Vec::new();
         let mut label_tys = Vec::new();
         let mut tail = None;
-        if self.at(&Tok::DotDot) {
+        if self.at(&Tok::DotDot) && !matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) {
             self.bump();
             let t_span = self.peek().span;
             match self.peek_tok().clone() {
@@ -7483,6 +7604,16 @@ impl<'a> Parser<'a> {
             }
         } else if !self.at(&Tok::RBracket) {
             loop {
+                if self.at(&Tok::DotDot) && matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) {
+                    self.bump();
+                    let mut alias = self.parse_ctor_name("an effect alias")?;
+                    alias.text.insert_str(0, "..");
+                    labels.push((ConPath { segments: vec![alias] }, vec![]));
+                    label_tys.push(None);
+                    if !self.at(&Tok::Comma) { break; }
+                    self.bump();
+                    continue;
+                }
                 if self.at(&Tok::DotDot) {
                     self.bump();
                     let t_span = self.peek().span;
