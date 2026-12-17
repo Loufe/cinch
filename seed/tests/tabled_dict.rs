@@ -51,3 +51,33 @@ fn carrier_paths_keep_both_conversion_steps() {
 fn later_premise_fixes_the_ambiguous_witness() {
     assert_eq!(run_source(source("tabled_dict", "resume_open")).unwrap(), 42);
 }
+
+#[test]
+fn neither_premise_alone_determines_the_unique_dictionary() {
+    for case in ["intersection", "joint_call"] {
+        assert_eq!(run_source(source("tabled_dict", case)).unwrap_or_else(|e| panic!("{case}: {e}")), 42);
+    }
+}
+
+#[test]
+fn an_unproductive_alternative_cannot_hide_a_base_answer() {
+    assert_eq!(run_source(source("tabled_dict", "recursive_answers")).unwrap(), 42);
+}
+
+#[test]
+fn missing_and_nonunique_intersections_never_pick_a_factory() {
+    for case in ["two_answers", "no_intersection"] {
+        let msg = check_sources(source("tabled_dict", case), "Main.cinch").unwrap_err();
+        assert!(msg.contains("ambiguous"), "{case}: {msg}");
+    }
+}
+
+#[test]
+fn a_recursive_consumer_accepts_a_later_base_answer() {
+    assert_eq!(run_source(source("tabled_dict", "productive")).unwrap(), 42);
+}
+
+#[test]
+fn shared_generator_consumers_keep_their_own_type_arguments() {
+    assert_eq!(run_source(source("tabled_dict", "independent_consumers")).unwrap(), 42);
+}

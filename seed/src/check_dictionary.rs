@@ -1223,8 +1223,20 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         depth: usize,
         span: ast::Span,
     ) -> Result<SolveOutcome<B>> {
-        self.solve_core(wanted, scope, depth, span)
-            .map_err(|e| e.error)
+        let outcome = self.solve_core(wanted, scope, depth, span).map_err(|e| e.error)?;
+        if !matches!(outcome, Ambiguous) || !scope.is_empty() {
+            return Ok(outcome);
+        }
+        let trial = self.uni.snapshot();
+        if check_dictionary_answers::improve(self.checker, &mut self.uni, std::slice::from_ref(wanted), &mut self.searches) {
+            let checked = self.solve_core(wanted, scope, depth, span);
+            if matches!(checked, Ok(Solved(_))) {
+                self.uni.commit(trial);
+                return checked.map_err(|e| e.error);
+            }
+        }
+        self.uni.rollback_to(trial);
+        Ok(Ambiguous)
     }
 
     fn solve_core(
@@ -1754,6 +1766,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let wanted_z = self.uni.zonk_class(wanted);
         let wanted_app = Ty::Adt(class.clone().into(), wanted_z.args.clone());
         let mut matches: Vec<MatchCand> = Vec::new();
+        let mut open_rule = false;
         // Candidate trials run inside `outer`. Every trial is rolled back
         // after its candidate is measured, so between trials the store only
         // gains the candidates' fresh instance parameters. The counters
@@ -1881,6 +1894,11 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     sub.insert(p.clone(), t);
                 }
                 if !determined {
+                    // A premise may still determine a private parameter.
+                    // Keep the open goal suspended instead of committing
+                    // a competing nullary head before the join runs.
+                    open_rule |= !inst.ctx.is_empty()
+                        && inst.ctx.iter().all(|c| matches!(c, InstCtx::Dict(..)));
                     self.uni.rollback_to(trial);
                     continue;
                 }
@@ -1910,6 +1928,13 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     generic_head: !prop_params.is_empty() || !inst.prop_params.is_empty(),
                 });
             }
+        }
+        if open_rule && scope.is_empty()
+            && check_dictionary_answers::eligible(self.checker, &self.uni)
+            && WaitingGoals::key(&self.uni, &wanted_z).is_some()
+        {
+            self.uni.rollback_to(outer);
+            return Ok(Ambiguous);
         }
         if matches.is_empty() {
             if class == "Compose" {
@@ -2291,6 +2316,14 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             }
             waiting.wake(&self.uni, |slot| &premises[slot], &mut stalled);
             if !progress || (stalled.is_empty() && !waiting.generators.is_empty()) {
+                waiting.drain(&mut stalled);
+                if share && !stalled.is_empty() {
+                    let goals: Vec<_> = stalled.iter().map(|&i| premises[i].clone()).collect();
+                    if check_dictionary_answers::improve(self.checker, &mut self.uni, &goals, &mut self.searches) {
+                        pending = stalled;
+                        continue;
+                    }
+                }
                 self.uni.rollback_to(selection);
                 return match cycle {
                     Some(error) => Err(error),
@@ -2394,6 +2427,90 @@ mod tabled_dict_tests {
         checker.instance_list.push(inst);
         checker.instances.entry(class).or_default().push(idx);
         checker.instances_by_name.entry(name).or_default().push(idx);
+    }
+
+    fn unary(class: &str, ty: Ty) -> ClassApp {
+        ClassApp { class: class.into(), args: vec![ty] }
+    }
+
+    #[test]
+    fn one_generator_serves_independent_slots_and_replays_earlier_answers() {
+        let mut checker = Checker::new();
+        for (name, ty) in [("A", Ty::Int), ("B", Ty::Bool)] {
+            register_inst(&mut checker, mk_instance("M", name, vec![], vec![], unary("Choose", ty)));
+        }
+        let pair = |x, y| ClassApp { class: "Pair".into(), args: vec![x, y] };
+        register_inst(&mut checker, mk_instance("M", "Only", vec![], vec![], pair(Ty::Int, Ty::Bool)));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let y = uni.fresh();
+        let goals = [unary("Choose", x.clone()), unary("Choose", y.clone()), pair(x.clone(), y.clone())];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&x), Ty::Int);
+        assert_eq!(uni.zonk(&y), Ty::Bool);
+        assert_eq!(searches.iter().filter(|(c, _)| c == "Choose").count(), 1);
+    }
+
+    #[test]
+    fn generic_answers_freshen_shared_variables_for_every_delivery() {
+        let mut checker = Checker::new();
+        let same = |x, y| ClassApp { class: "Same".into(), args: vec![x, y] };
+        let a = Ty::Param("a".into());
+        register_inst(&mut checker, mk_instance("M", "Refl", vec!["a"], vec![], same(a.clone(), a)));
+        register_inst(&mut checker, mk_instance("M", "First", vec![], vec![], unary("First", Ty::Int)));
+        register_inst(&mut checker, mk_instance("M", "Next", vec![], vec![], unary("Next", Ty::Bool)));
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let (x, y, z, w) = (uni.fresh(), uni.fresh(), uni.fresh(), uni.fresh());
+        let goals = [same(x.clone(), y.clone()), same(z.clone(), w.clone()),
+            unary("First", x), unary("Next", z)];
+        let mut searches = Vec::new();
+        assert!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches));
+        assert_eq!(uni.zonk(&y), Ty::Int);
+        assert_eq!(uni.zonk(&w), Ty::Bool);
+        assert_eq!(searches.iter().filter(|(c, _)| c == "Same").count(), 1);
+    }
+
+    #[test]
+    fn recursive_subscription_reaches_a_fixed_point_or_discards_the_prefix() {
+        let step = |t| Ty::Adt("Step".into(), vec![t]);
+        for bounded in [false, true] {
+            let mut checker = Checker::new();
+            let a = Ty::Param("a".into());
+            let mut ctx = vec![unary("Reach", a.clone())];
+            if bounded {
+                register_inst(&mut checker, mk_instance("M", "Stop", vec![], vec![], unary("Stop", Ty::Int)));
+                ctx.push(unary("Stop", a.clone()));
+            }
+            register_inst(&mut checker, mk_instance("M", "Start", vec![], vec![], unary("Reach", Ty::Int)));
+            register_inst(&mut checker, mk_instance("M", "Grow", vec!["a"], ctx, unary("Reach", step(a))));
+            register_inst(&mut checker, mk_instance("M", "Limit", vec![], vec![], unary("Limit", step(Ty::Int))));
+            let mut uni = ResolverUni::Owned(Unifier::new());
+            let x = uni.fresh();
+            let goals = [unary("Reach", x.clone()), unary("Limit", x.clone())];
+            let mut searches = Vec::new();
+            assert_eq!(check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut searches), bounded);
+            assert_eq!(searches.iter().filter(|(c, _)| c == "Reach").count(), 1);
+            assert_eq!(uni.zonk(&x), if bounded { step(Ty::Int) } else { x });
+        }
+    }
+
+    #[test]
+    fn no_guess_on_a_tie_or_a_missing_answer_and_no_named_instances() {
+        let mut checker = Checker::new();
+        let mut uni = ResolverUni::Owned(Unifier::new());
+        let x = uni.fresh();
+        let goals = [unary("Choice", x.clone())];
+        let mut named = mk_instance("M", "Named", vec![], vec![], unary("Choice", Ty::Nat));
+        named.implicit = false;
+        register_inst(&mut checker, named);
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
+        for (name, ty) in [("A", Ty::Int), ("B", Ty::Bool)] {
+            register_inst(&mut checker, mk_instance("M", name, vec![], vec![], unary("Choice", ty)));
+        }
+        assert!(!check_dictionary_answers::improve(&checker, &mut uni, &goals, &mut Vec::new()));
+        assert_eq!(uni.zonk(&x), x);
     }
 
     #[test]

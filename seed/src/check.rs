@@ -27385,6 +27385,12 @@ impl Checker {
                 self.record_method_dispatch(&wants, &solutions);
                 return Ok(Some(solutions));
             }
+            if !progress && share && pending.len() > 1 && pending.iter().all(|&i| wants[i].scope.is_empty()) {
+                let goals: Vec<_> = pending.iter().map(|&i| wants[i].class.clone()).collect();
+                if check_dictionary_answers::improve(self, &mut ResolverUni::Shared(&self.uni), &goals, &mut Vec::new()) {
+                    continue;
+                }
+            }
             if !progress {
                 if allow_defer {
                     for template in templates {
@@ -28264,6 +28270,8 @@ include!("check_optics.rs");
 include!("check_pattern_fallback.rs");
 include!("check_code.rs");
 include!("check_dictionary.rs");
+#[path = "check_dictionary_answers.rs"]
+mod check_dictionary_answers;
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

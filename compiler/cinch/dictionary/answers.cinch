@@ -1,0 +1,142 @@
+-- A query-local table for open, nominal dictionaries. An answer is a
+-- substitution (the instantiated head), never permission to bypass the
+-- ordinary evidence checker. The caller rechecks the unique joint answer.
+import cinch/type/syntax (KType, ReplaceMeta, Store, UType, store-error-count)
+import cinch/type/subst (fresh-meta, normalize, normalized-free-metas, same-shape, transform-type, unify)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (map, all)
+import text/lex/token (Span)
+
+export unique-substitution
+
+-- A consumer owns its store. Subscribe before generating, so even a rule
+-- which asks for its own variant can see a later base answer.
+data Consumer = {
+  publish: Option String,
+  outputs: List UType,
+  goals: List UType,
+  snapshot: Store,
+  depth: Nat,
+}
+data Answer = {
+  head: UType,
+  slots: List Nat,
+  height: Nat,
+}
+data Generator = {
+  answers: List Answer,
+  seen: HashMap String Bool,
+  waiting: List Consumer,
+}
+data Job
+  | Run: Consumer -> Job
+  | Deliver: Consumer -> Answer -> Job
+
+data Search = {
+  identify: Store -> UType -> Option String,
+  expand: Store -> UType -> Option (List (List UType, Store)),
+  generators: HashMap String Generator,
+  winner: Option (List UType, Store),
+}
+
+-- Residual slots belong to a producer, even when the numeric IDs happen
+-- to coincide with the caller's. Rename each distinct slot exactly once.
+rename-slots: List Nat -> Store -> List (Nat, UType) -> (List (Nat, UType), Store)
+rename-slots slots st acc = case slots of
+  [] -> (acc, st)
+  id : rest -> case fresh-meta KType st of
+    (ty, next) -> rename-slots rest next ((id, ty) : acc)
+
+equal-results: List UType -> List UType -> Bool
+equal-results xs ys = case (xs, ys) of
+  ([], []) -> True
+  (x : more, y : rest) -> same-shape x y && equal-results more rest
+  other -> False
+
+send-known: Consumer -> List Answer -> List Job -> List Job
+send-known waiter answers jobs = case answers of
+  [] -> jobs
+  answer : rest -> send-known waiter rest (Deliver waiter answer : jobs)
+
+notify-all: Answer -> List Consumer -> List Job -> List Job
+notify-all answer waiters jobs = case waiters of
+  [] -> jobs
+  waiter : rest -> notify-all answer rest (Deliver waiter answer : jobs)
+
+branches: String -> UType -> Nat -> List (List UType, Store) -> List Job -> List Job
+branches key head depth trials jobs = case trials of
+  [] -> jobs
+  (goals, trial) : rest ->
+    let branch = Consumer (Some key) [head] goals trial depth in
+    branches key head depth rest (Run branch : jobs)
+
+save-generator: String -> Generator -> Search -> Search
+save-generator key gen state =
+  Search { ..state, generators = hash-map-insert key gen (state.generators) }
+
+-- A consumer/answer pair enters the queue exactly once. A repeated demand
+-- subscribes to an existing generator and drains its earlier answers.
+subscribe: Consumer -> UType -> Search -> List Job -> Option (Search, List Job)
+subscribe waiter goal state jobs =
+  let st = waiter.snapshot in
+  case (state.identify) st goal of
+    None -> None
+    Some key -> case hash-map-lookup key (state.generators) of
+      Some gen ->
+        let next = Generator { ..gen, waiting = waiter : gen.waiting } in
+        Some (save-generator key next state, send-known waiter (gen.answers) jobs)
+      None -> if waiter.depth >= 64 then None else case (state.expand) st goal of
+        None -> None
+        Some trials ->
+          let gen = Generator [] hash-map-empty [waiter] in
+          Some (save-generator key gen state, branches key goal (waiter.depth + 1) trials jobs)
+
+complete: Consumer -> Search -> List Job -> Option (Search, List Job)
+complete waiter state jobs =
+  let st = waiter.snapshot
+      results = map (normalize st) (waiter.outputs) in
+  case (waiter.publish, results) of
+    (None, _) ->
+      if not (all (\ty -> case normalized-free-metas st ty of [] -> True; other -> False) results) then None
+      else case state.winner of
+        None -> Some (Search { ..state, winner = Some (results, st) }, jobs)
+        Some (old, _) -> if equal-results old results then Some (state, jobs) else None
+    (Some key, [head]) -> case (hash-map-lookup key (state.generators), (state.identify) st head) of
+      (Some gen, Some identity) -> case hash-map-lookup identity (gen.seen) of
+        Some _ -> Some (state, jobs)
+        None ->
+          let answer = Answer head (normalized-free-metas st head) (waiter.depth)
+              next = Generator (answer : gen.answers) (hash-map-insert identity True (gen.seen)) (gen.waiting) in
+          Some (save-generator key next state, notify-all answer (gen.waiting) jobs)
+      other -> None
+    other -> None
+
+step: Span -> Job -> Search -> List Job -> Option (Search, List Job)
+step sp job state jobs = case job of
+  Run waiter -> case waiter.goals of
+    [] -> complete waiter state jobs
+    ty : rest -> subscribe waiter (normalize (waiter.snapshot) ty) state jobs
+  Deliver waiter answer -> case waiter.goals of
+    [] -> None
+    ty : rest -> case rename-slots (answer.slots) (waiter.snapshot) [] of
+      (pairs, st) ->
+        let fresh = transform-type ReplaceMeta pairs (answer.head)
+            trial = unify sp ty fresh st
+            depth = if answer.height >= waiter.depth then answer.height + 1 else waiter.depth
+            next = Consumer { ..waiter, goals = rest, snapshot = trial, depth = depth } in
+        if store-error-count trial /= 0 then Some (state, jobs)
+        else if depth > 64 then None else Some (state, Run next : jobs)
+
+-- A prefix can never establish uniqueness. Exhaustion, unsupported heads
+-- and a second distinct solution all leave the caller's store untouched.
+#[diverges]
+drain: Span -> Nat -> Search -> List Job -> Option Store
+drain sp fuel state jobs = case jobs of
+  [] -> case state.winner of None -> None; Some (_, st) -> Some st
+  job : rest -> if fuel == 0 then None else case step sp job state rest of
+    None -> None
+    Some (next, more) -> drain sp (fuel - 1) next more
+
+unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (List (List UType, Store))) -> Store -> List UType -> Option Store
+unique-substitution sp identify expand st goals =
+  drain sp 4096 (Search identify expand hash-map-empty None) [Run (Consumer None goals goals st 0)]
