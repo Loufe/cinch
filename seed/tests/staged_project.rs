@@ -13,18 +13,36 @@ fn build_uses_the_current_dependency_and_publishes_its_interface() {
     );
     let exe = common::build(&dir, "Main.cinch", "answer").unwrap();
     assert_eq!(
-        std::process::Command::new(exe).status().unwrap().code(),
+        std::process::Command::new(&exe).status().unwrap().code(),
         Some(7)
     );
     assert!(dir.join("build/Main.manifest.json").is_file());
     common::project_interface(&dir, "Main.cinch", "fixture/value");
+    let emitted = dir.join("entry.ll");
+    let status = common::drive_with_profile(
+        cinch::driver::Mode::EmitIr,
+        cinch::check::StageMode::Refresh,
+        &dir,
+        "Main.cinch",
+        Some(emitted.clone()),
+        &cinch::core::TargetProfile::native(),
+    )
+    .unwrap();
+    assert_eq!(status, 0);
+    if staged() {
+        let build_ir = std::fs::read(exe.with_extension("ll")).unwrap();
+        assert!(
+            build_ir == std::fs::read(emitted).unwrap(),
+            "standalone IR differs from the module build"
+        );
+    }
     std::fs::write(
         dir.join("fixture/value.cinch"),
         source("staged_project", "second"),
     )
     .unwrap();
     assert_eq!(common::run_executable(&dir, "Main.cinch").unwrap(), 11);
-    assert_module_builds(&dir, 2, &["fixture__value"]);
+    assert_module_builds(&dir, 3, &["fixture__value"]);
     common::cleanup(&dir);
 }
 
@@ -53,10 +71,13 @@ fn single_entry_with_stdlib_imports_builds_dependency_layers() {
     common::cleanup(&dir);
 }
 
-fn assert_module_builds(dir: &std::path::Path, expected: usize, modules: &[&str]) {
-    if std::env::var_os("CINCH_TEST_STANDALONE").is_some()
+fn staged() -> bool {
+    std::env::var_os("CINCH_TEST_STANDALONE").is_some()
         && common::external_frontend::configured().unwrap().is_some()
-    {
+}
+
+fn assert_module_builds(dir: &std::path::Path, expected: usize, modules: &[&str]) {
+    if staged() {
         // Every invocation must compile real dependency modules.
         // The bundled frontend could also produce the same exit codes.
         let builds = std::fs::read_dir(dir.join(".cinch-self-tests")).unwrap();

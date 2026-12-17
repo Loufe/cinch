@@ -1,4 +1,4 @@
-//! Native executable fixtures use the bootstrap module driver with the
+//! Native executable and IR fixtures use the bootstrap module driver with the
 //! selected stage, library and runtime. All module bodies come from the
 //! fixture's reachable project files, including any test overrides.
 use super::{Json, Mode, Request};
@@ -100,7 +100,7 @@ pub(super) fn drive(
             compare_modules: None,
             compare_main_ir: None,
             target_triple: None,
-            skip_link: false,
+            skip_link: mode == Mode::EmitIr,
             link_flags: vec![],
         },
     );
@@ -118,6 +118,10 @@ pub(super) fn drive(
             "modules/Main/main.ll.manifest.json",
             build.join("Main.manifest.json"),
         )?;
+    }
+    if mode == Mode::EmitIr {
+        copy("modules/Main/main.ll", exe.to_owned())?;
+        return Ok((0, String::new()));
     }
     fs::copy(&pass.executable, exe).map_err(|e| e.to_string())?;
     if mode == Mode::Build {

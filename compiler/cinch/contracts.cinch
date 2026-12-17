@@ -14,7 +14,7 @@ import cinch/nominal (global-stage-name-operation, global-stage-name-to-sym-oper
 import cinch/report (Diagnostic)
 
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
+import data/list (filter, sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
 import data/nat (nat-from-int)
 import cinch/document
 import text/lex/token (Span)
@@ -242,10 +242,39 @@ core-value-abi-references refs =
       ]
   else []
 
+specialization-roots: List Decl -> List String
+specialization-roots ds = concat-map (\d -> case d of
+  DSource _ "#native-proof-roots" doc -> root-symbols (field "specialize" doc)
+  _ -> []) ds
+root-symbols: Json -> List String
+root-symbols rows = case rows of
+  JArr (JStr name) rest -> name : root-symbols rest
+  _ -> []
+
+-- Leave ordinary public calls at their ABI unless the caller asked for
+-- the body. Private helpers still travel with the requested definition.
+external-values: List Decl -> HashMap String Bool -> HashMap String Bool
+external-values ds acc = case ds of
+  [] -> acc
+  DExternal _ name "value" _ _ : rest -> external-values rest (hash-map-insert name True acc)
+  _ : rest -> external-values rest acc
+
 materialize-externals: HashMap String Bool -> List Decl -> List (String, String) -> (List Decl, List Diagnostic)
 materialize-externals refs ds seen =
   let references = reference-index-from (core-value-abi-references refs) refs in
-  case native-expansion (\name -> referenced name references) declaration-reference ds [] of
+  -- Preserve the normal mutation closure when the source needs one.
+  -- Otherwise admit only supported requests and their defining dependencies.
+  let used = \name -> referenced name references in
+  let expansion = case specialization-roots ds of
+        [] -> native-expansion used declaration-reference ds []
+        _ | native-root-requested used ds -> native-expansion used declaration-reference ds []
+        roots ->
+          let external = external-values ds hash-map-empty
+              needed = \d -> filter (\name -> not (referenced name external) || elem name roots) (declaration-reference d)
+          in case native-proof-expansion-partition (\d -> d) used needed ds roots of
+            Err errors -> Err errors
+            Ok (added, kept, _, dependencies, changed) -> Ok (added <> kept, declaration-references added <> dependencies, changed)
+  in case expansion of
   Err errors -> (ds, errors)
   Ok (expanded, dependencies, changed) ->
     let (extra-sigs, sig-errs) = if changed then synthesize-missing-native-sigs expanded else ([], []) in

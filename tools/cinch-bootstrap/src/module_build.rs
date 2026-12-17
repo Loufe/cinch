@@ -2322,7 +2322,11 @@ impl Builder {
                 .sources
                 .get("Main")
                 .ok_or("compiler graph has no Main")?;
+            // Optimized executable entries can specialize checked portable
+            // bodies. Their contents can change without changing the ABI.
+            let release = c.opt >= 2;
             let main_front_key = hash(&array([
+                Json::Bool(release),
                 n(MODULE_CACHE_SCHEMA),
                 s(&c.compiler_id),
                 s(&c.base.identity),
@@ -2337,6 +2341,7 @@ impl Builder {
                                 s(name),
                                 b.delta.get("iface_hash").cloned().unwrap_or(Json::Null),
                                 s(hash(&b.delta)),
+                                if release { s(&b.layer_sha256) } else { Json::Null },
                             ])
                         })
                         .collect::<Vec<_>>(),
@@ -2430,6 +2435,9 @@ impl Builder {
                     path_str(&c.compiler),
                     mode.into(),
                 ];
+                if release {
+                    argv.push("--release".into());
+                }
                 if let Some(ref triple) = c.target_triple {
                     argv.extend(["--target".into(), triple.clone()]);
                 }

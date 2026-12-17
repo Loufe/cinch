@@ -671,14 +671,19 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     ])).collect();
     // Source dependencies discovered outside the project use the same
     // checked module boundaries as explicitly supplied files.
-    // Custom targets and explicit IR/object requests retain their own commands.
-    if matches!(mode, Mode::Build | Mode::Run) && sources.len() > 1
+    // Native entry IR follows the same graph as the executable. Custom targets
+    // and object requests retain their own commands.
+    if matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr) && sources.len() > 1
         && objects.is_none() && request.flags.is_empty() && request.link.is_none()
         && request.unit_roots.is_empty() && !request.emit_core
         && std::env::var_os("CINCH_TEST_STANDALONE").is_some()
         && project_module_root(&dir, &entry, &entry) == "Main"
     {
-        return modules::drive(&dir, &entry, &work, &interfaces, &exe, mode, request, sources, inputs);
+        let result = modules::drive(&dir, &entry, &work, &interfaces, &exe, mode, request, sources, inputs)?;
+        if mode == Mode::EmitIr && !requested_output {
+            print!("{}", std::fs::read_to_string(&exe).map_err(|e| e.to_string())?);
+        }
+        return Ok(result);
     }
     let mut bundle = String::new();
     for (relative, text) in sources {

@@ -2,8 +2,7 @@
 //! Use the selected frontend for execution and for code quality checks.
 mod common;
 
-use cinch::core::TargetProfile;
-use common::source_frontend::{emit_project_source_ir_profile, run_project_source_io};
+use common::source_frontend::{run_project_source_io, run_project_with_ir};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn source() -> &'static str {
@@ -93,26 +92,38 @@ fn targets(line: &str) -> impl Iterator<Item = &str> {
 
 #[test]
 fn closed_callbacks_lower_to_direct_loops() {
-    check_loops(source(), "fold-steps", &[0, 1], None);
+    let (exit, output, ir) = run_project_with_ir(source()).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "xyxxxyxx"));
+    check_loops(&ir, "fold-steps", &[0, 1], None);
 }
 
-fn check_loops(source: &str, driver: &str, expected_writes: &[usize], worker_arity: Option<usize>) {
-    let ir = emit_project_source_ir_profile(source, &TargetProfile::native()).unwrap();
-    let plain = format!(".{driver}");
-    let encoded = plain.replace('-', "$2d");
-    let is_driver = |name: &str| name.contains(&plain) || name.contains(&encoded);
-    let definitions: BTreeMap<_, _> = ir
-        .split("\ndefine ")
+fn definitions(ir: &str) -> BTreeMap<&str, &str> {
+    ir.split("\ndefine ")
         .skip(1)
         .filter_map(|part| {
             let body = part.split_once("\n}")?.0;
             Some((symbol(body.lines().next()?)?, body))
         })
-        .collect();
-    let roots: BTreeSet<_> = definitions
+        .collect()
+}
+
+fn entry_calls<'a>(definitions: &BTreeMap<&'a str, &'a str>) -> BTreeSet<&'a str> {
+    definitions
         .iter()
         .filter(|(name, _)| name.contains(".main"))
         .flat_map(|(_, body)| calls(body))
+        .collect()
+}
+
+fn check_loops(ir: &str, driver: &str, expected_writes: &[usize], worker_arity: Option<usize>) {
+    let plain = format!(".{driver}");
+    let encoded = plain.replace('-', "$2d");
+    let imported = encoded.replace('.', "$2e");
+    let is_driver =
+        |name: &str| name.contains(&plain) || name.contains(&encoded) || name.contains(&imported);
+    let definitions = definitions(ir);
+    let roots: BTreeSet<_> = entry_calls(&definitions)
+        .into_iter()
         .filter(|name| is_driver(name))
         .collect();
     assert_eq!(
@@ -259,18 +270,40 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize], worker_ari
 #[test]
 fn yielding_callback_keeps_its_handler_and_skips() {
     let source = common::cinch_corpus::source("fold_loops", "yielding");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
+    // The staged entry must resolve both direct callbacks even when they
+    // can suspend. Handler continuations are still expected in this case.
+    if std::env::var_os("CINCH_TEST_STANDALONE").is_some()
+        && common::external_frontend::configured().unwrap().is_some()
+    {
+        let definitions = definitions(&ir);
+        let roots = entry_calls(&definitions);
+        for driver in ["fold$2dsteps", "fold$2dpull"] {
+            let direct = roots
+                .iter()
+                .filter(|name| name.contains(driver))
+                .any(|name| {
+                    definitions.get(name).is_some_and(|body| {
+                        !calls(body).any(|c| c.contains("__apply") || c.contains("cinch.apply"))
+                    })
+                });
+            assert!(
+                direct,
+                "missing direct throwing callback worker for {driver}"
+            );
+        }
+    }
 }
 
 #[test]
 fn effectful_pull_preserves_order_and_stops_without_reading_ahead() {
     let source = common::cinch_corpus::source("fold_loops", "effectful_pull");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!(exit, 0);
     // Each read prints r. The fifth item halts before the consumer writes.
     assert_eq!(output, "rxryrxrxr".repeat(2));
-    check_loops(source, "fold-pull", &[2], None);
+    check_loops(&ir, "fold-pull", &[2], None);
 }
 
 #[test]
@@ -286,18 +319,18 @@ fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
 #[test]
 fn pipeline() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!(exit, 0, "{output}");
-    check_loops(source, "fold-pull", &[0], Some(3));
+    check_loops(&ir, "fold-pull", &[0], Some(3));
 }
 
 #[test]
 fn pipeline_io() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline_io");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!(exit, 0, "{output}");
     assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
-    check_loops(source, "fold-pull", &[4], Some(3));
+    check_loops(&ir, "fold-pull", &[4], Some(3));
 }
 
 #[test]
@@ -313,25 +346,25 @@ fn pipeline_order() {
 #[test]
 fn pipeline_mixed() {
     let source = common::cinch_corpus::source("fold_loops", "pipeline_mixed");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, "cccc"));
-    check_loops(source, "fold-steps", &[1], Some(3));
+    check_loops(&ir, "fold-steps", &[1], Some(3));
 }
 
 #[test]
 fn buffered() {
     let source = common::cinch_corpus::source("fold_loops", "buffered");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, "rrrwrrrwrrwrrrwrrrwrrw"));
-    check_loops(source, "fold-pull", &[3], Some(5));
+    check_loops(&ir, "fold-pull", &[3], Some(5));
 }
 
 #[test]
 fn buffered_pure() {
     let source = common::cinch_corpus::source("fold_loops", "buffered_pure");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_loops(source, "fold-steps", &[0], Some(5));
+    check_loops(&ir, "fold-steps", &[0], Some(5));
 }
 
 #[test]
@@ -357,9 +390,26 @@ fn buffered_throw() {
 #[test]
 fn user_defined_binary_transition_with_three_state_fields() {
     let source = common::cinch_corpus::source("fold_loops", "walk");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, "xxxxxx"));
-    check_loops(source, "walk-events", &[1], Some(4));
+    check_loops(&ir, "walk-events", &[1], Some(4));
+}
+
+#[test]
+fn separate_user_defined_driver_specializes_in_its_caller() {
+    let (exit, output, ir) = common::source_frontend::run_project_files_with_ir(&[
+        (
+            "Main.cinch",
+            common::cinch_corpus::source("fold_loops", "listener"),
+        ),
+        (
+            "fixture/events.cinch",
+            common::cinch_corpus::source("fold_loops", "events"),
+        ),
+    ])
+    .unwrap();
+    assert_eq!((exit, output.as_str()), (0, "xxxxxx"));
+    check_loops(&ir, "walk-events", &[1], Some(4));
 }
 
 #[test]
@@ -372,9 +422,9 @@ fn callbacks_exchanged_on_the_back_edge_are_not_constants() {
 #[test]
 fn monomorphic_loop_needs_no_evidence_or_state_wrapper() {
     let source = common::cinch_corpus::source("fold_loops", "plain");
-    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    let (exit, output, ir) = run_project_with_ir(source).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_loops(source, "count-down", &[0], Some(2));
+    check_loops(&ir, "count-down", &[0], Some(2));
 }
 
 #[test]
