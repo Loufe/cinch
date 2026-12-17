@@ -4799,6 +4799,7 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
 }
 
 mod closed_loop;
+pub(crate) mod pipeline;
 
 fn case_of_case(
     e: &mut Core,
@@ -7515,6 +7516,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     tables.extend(foreign);
     let mut ticks = Ticks::default();
     let mut fresh = Fresh { local: max_local(program), join: max_join(program), projection, unit: None };
+    pipeline::specialize(program, &mut tables, &mut fresh);
     // The growth bound is per unit: each has an allowance of its own (a
     // quarter of its size, with a floor for small bodies), spent across
     // every pass. A copy is code the linker and the instruction cache pay

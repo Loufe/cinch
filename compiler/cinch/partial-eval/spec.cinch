@@ -16,6 +16,7 @@ import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
 import cinch/partial-eval/env (PeTables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-term-simple-for-inline)
+import cinch/partial-eval/pipeline (adapter-candidate, stream-member, fuse-pipeline)
 import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
 import cinch/partial-eval/online (pe-term, pe-wrap-lets)
 import cinch/parallel (chunk-list, flatten-lists)
@@ -621,8 +622,25 @@ pe-index-eligible defs acc = case defs of
   [] -> acc
   d : rest ->
     let next = if pe-spec-eligible d then hash-map-insert (d.name) d acc
-          else if loop-candidate d then hash-map-insert ("#loop:" <> d.name) d acc else acc in
+          else if loop-candidate d then hash-map-insert ("#loop:" <> d.name) d acc
+          else if (stream-member d.name "map$2dstep" || stream-member d.name "filter$2dstep" || stream-member d.name "take$2dstep") && adapter-candidate d then hash-map-insert ("#adapter:" <> d.name) d acc else acc in
     pe-index-eligible rest next
+
+-- A literal used as a changing loop counter specializes only the first
+-- iteration, leaving a call to the original worker on the back edge.
+#[diverges]
+pe-changing-tail: String -> Nat -> Nat -> CoreTerm -> Bool
+pe-changing-tail name pos pid term =
+  let go = pe-changing-tail name pos pid in
+  case term of
+    CLet _ _ _ _ _ _ b -> go b
+    CIf _ _ _ y n -> go y || go n
+    CCase _ _ _ arms -> go arms
+    CAlternative _ _ b rest -> go b || go rest
+    _ -> case pe-spine term [] of
+      (CUse _ _ callee "value" _, args) | callee == name ->
+        (case pe-arg-at pos args of Some arg -> not (pe-is-var pid arg); None -> False)
+      _ -> False
 
 pe-find-best-arg: PeTables -> HashMap Nat CoreTerm -> String -> CoreDefinition -> List CoreTerm -> Nat -> Nat -> Option (Nat, PeShape) -> PeSpecState -> Option (Nat, PeShape)
 pe-find-best-arg tables env caller-name callee-def args idx base-id best st = case args of
@@ -637,7 +655,8 @@ pe-find-best-arg tables env caller-name callee-def args idx base-id best st = ca
                     let key = (callee-def.name) <> "#" <> nat-to-string idx <> "#" <> shape.key in
                     let memoized = case hash-map-lookup key (st.memo) of Some _ -> True; None -> False in
                     let same-fn = pe-base-name caller-name == pe-base-name (callee-def.name)
-                        blocked = not memoized && same-fn && (shape.kind == 1 || shape.kind == 3)
+                        blocked = not memoized && ((same-fn && (shape.kind == 1 || shape.kind == 3))
+                          || (shape.kind == 3 && pe-changing-tail callee-def.name idx pid body))
                     in if blocked then best
                     else if not memoized && not (pe-interesting-param body pid (callee-def.name) idx (shape.kind)) then best
                     else (case best of
@@ -985,13 +1004,27 @@ pe-spec-app tables eligible caller env st term =
         None -> pe-spec-children tables eligible caller env st term
         Some d -> case close-loop d target ty actuals evidence (list-length args) of
           Some closed | pe-spec-eligible closed ->
-            (case pe-rebuild-spine sp (CUse sp ty target "value" []) args of
-              Some call ->
-                let next = PeSpecState st.memo (hash-map-insert name (count + 1) st.per-callee)
-                      (st.made + 1) (closed : st.clones) st.next-id
-                      (source-emission-transform "close-loop" d closed [] [] st.source-request)
-                in pe-spec-app tables (hash-map-insert target closed eligible) caller env next call
-              None -> (st, term))
+            (case (if stream-member name "fold$2dpull" || stream-member name "fold$2dsteps" then fuse-pipeline eligible closed st.next-id args else None) of
+              Some (worker, inputs) -> case worker.clauses of
+                [CoreClause loc ps rhs] ->
+                  let body = pe-dce-term tables (pe-term tables pe-empty-env 512 rhs) in
+                  case pe-freshen-term (st.next-id + 2) [] body of
+                    (fresh, nid) ->
+                      let fused = CoreDefinition worker.s target worker.scheme [] [] [] [CoreClause loc ps fresh]
+                      in case pe-rebuild-spine sp (CUse sp (scheme-body worker.scheme) target "value" []) inputs of
+                        Some call -> (PeSpecState st.memo (hash-map-insert name (count + 1) st.per-callee)
+                          (st.made + 1) (fused : st.clones) nid
+                          (source-emission-transform "close-loop" d fused [] [] st.source-request), call)
+                        None -> (st, term)
+                _ -> (st, term)
+              None ->
+                (case pe-rebuild-spine sp (CUse sp ty target "value" []) args of
+                  Some call ->
+                    let next = PeSpecState st.memo (hash-map-insert name (count + 1) st.per-callee)
+                          (st.made + 1) (closed : st.clones) st.next-id
+                          (source-emission-transform "close-loop" d closed [] [] st.source-request)
+                    in pe-spec-app tables (hash-map-insert target closed eligible) caller env next call
+                  None -> (st, term)))
           _ -> pe-spec-children tables eligible caller env st term
     (CUse usp uty gname "value" [], args) ->
       case pe-spec-list tables eligible caller env st args of

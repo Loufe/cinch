@@ -11301,6 +11301,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
     // Public hand-built Core enters without checker provenance. Validate it
     // before driving can erase a malformed, unreferenced constructor.
     let checked_builtin_constructors = crate::codegen::check_builtin_constructors(&program)?;
+    crate::simplify::pipeline::prepare(&mut program, projection.as_deref_mut());
     let pure = build_purity(&program);
     let mut def_index: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
     let mut def_sizes: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());

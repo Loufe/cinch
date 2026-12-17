@@ -93,10 +93,10 @@ fn targets(line: &str) -> impl Iterator<Item = &str> {
 
 #[test]
 fn closed_callbacks_lower_to_direct_loops() {
-    check_loops(source(), "fold-steps", &[0, 1]);
+    check_loops(source(), "fold-steps", &[0, 1], false);
 }
 
-fn check_loops(source: &str, driver: &str, expected_writes: &[usize]) {
+fn check_loops(source: &str, driver: &str, expected_writes: &[usize], pipeline: bool) {
     let ir = emit_project_source_ir_profile(source, &TargetProfile::native()).unwrap();
     let plain = format!(".{driver}");
     let encoded = plain.replace('-', "$2d");
@@ -120,11 +120,49 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize]) {
         expected_writes.len(),
         "expected specialized {driver} loops: {roots:?}"
     );
-    let mut manual: Vec<_> = definitions
+    if pipeline {
+        // The adapter closures and TakeSt pair should also disappear at
+        // the call site. Only the accumulator, limit and state remain.
+        for root in &roots {
+            let signature = definitions[root].lines().next().unwrap();
+            let params = signature
+                .split_once('(')
+                .unwrap()
+                .1
+                .split_once(')')
+                .unwrap()
+                .0;
+            assert_eq!(params.split(',').count(), 3, "{signature}");
+        }
+        for (_, body) in definitions
+            .iter()
+            .filter(|(name, body)| name.contains(".main") && calls(body).any(is_driver))
+        {
+            for name in calls(body) {
+                assert!(
+                    !name.contains("__apply")
+                        && !name.contains("cinch.apply")
+                        && !name.contains("TakeSt"),
+                    "residual pipeline setup call {name}"
+                );
+            }
+        }
+    }
+    let mut manual = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut pending: Vec<_> = definitions
         .iter()
-        .filter(|(name, _)| name.contains(".manual"))
-        .filter_map(|(_, body)| loop_work(body))
+        .filter(|(name, _)| name.contains(".main"))
+        .flat_map(|(_, body)| calls(body))
+        .filter(|n| n.contains(".manual"))
         .collect();
+    while let Some(name) = pending.pop() {
+        if seen.insert(name) {
+            let body = definitions[name];
+            manual.extend(loop_work(body));
+            pending.extend(calls(body).filter(|n| n.contains(".manual")));
+        }
+    }
     assert_eq!(
         manual.len(),
         expected_writes.len(),
@@ -158,6 +196,16 @@ fn check_loops(source: &str, driver: &str, expected_writes: &[usize]) {
                     "cinch_ev_",
                     "cinch_alloc",
                     ".next-item",
+                    ".bump",
+                    ".keep",
+                    ".add-item",
+                    ".add$2ditem",
+                    ".map-step",
+                    ".filter-step",
+                    ".take-step",
+                    ".map$2dstep",
+                    ".filter$2dstep",
+                    ".take$2dstep",
                     ".next$2ditem",
                     ".visit",
                     ".pure-step",
@@ -195,7 +243,7 @@ fn effectful_pull_preserves_order_and_stops_without_reading_ahead() {
     assert_eq!(exit, 0);
     // Each read prints r. The fifth item halts before the consumer writes.
     assert_eq!(output, "rxryrxrxr".repeat(2));
-    check_loops(source, "fold-pull", &[2]);
+    check_loops(source, "fold-pull", &[2], false);
 }
 
 #[test]
@@ -206,4 +254,39 @@ fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
     // Two visits per source. Skip, Halt and Done pull without visiting
     // the consumer's writing branch. The empty list has no effects.
     assert_eq!(output, concat!("xx", "xx", "rrxrxr", "r"));
+}
+
+#[test]
+fn pipeline() {
+    let source = common::cinch_corpus::source("fold_loops", "pipeline");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0, "{output}");
+    check_loops(source, "fold-pull", &[0], true);
+}
+
+#[test]
+fn pipeline_io() {
+    let source = common::cinch_corpus::source("fold_loops", "pipeline_io");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(output, "rmfcrmfcrmfrmfc".repeat(2));
+    check_loops(source, "fold-pull", &[4], true);
+}
+
+#[test]
+fn pipeline_order() {
+    let source = common::cinch_corpus::source("fold_loops", "pipeline_order");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0, "{output}");
+    // Zero reads nothing. Taking two before filtering stops at the
+    // rejection, while taking two afterwards needs one more accepted item.
+    assert_eq!(output, concat!("rfcrrf", "rfcrrfrfc", "rfcrfc", "r"));
+}
+
+#[test]
+fn pipeline_mixed() {
+    let source = common::cinch_corpus::source("fold_loops", "pipeline_mixed");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "cccc"));
+    check_loops(source, "fold-steps", &[1], true);
 }
