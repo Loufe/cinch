@@ -495,10 +495,12 @@ impl Checker {
         fields: &[String],
         erased_vec: &[bool],
     ) -> Vec<Ty> {
-        let mut map: HashMap<String, Ty> = HashMap::new();
-        for (p, arg) in v.scheme.params.iter().zip(ty_args.iter()) {
-            map.insert(p.clone(), arg.clone());
-        }
+        // ADT arguments follow declaration order, including regions and
+        // indices. Scheme.params contains only the ordinary type slots.
+        let ValueKind::Ctor { ty_params, .. } = &v.kind else {
+            unreachable!("record fields require a constructor")
+        };
+        let map = ty_params.iter().cloned().zip(ty_args.iter().cloned()).collect();
         let mut tys = Vec::with_capacity(fields.len());
         let mut cur = v.scheme.ty.clone();
         for i in 0..fields.len() {

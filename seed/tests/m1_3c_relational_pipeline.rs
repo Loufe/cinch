@@ -479,7 +479,8 @@ fn m1_3c_open_data_package_and_world_cross_package_native_link_and_meta_count_wi
         dir.join("app_pkg/vendor/open-dep/package.toml"),
         no_prelude_manifest(
             "acme/open-dep",
-            r#"[{ "path": "Dep.cinch", "name": "Dep", "exposed": true }]"#,
+            r#"[{ "path": "Dep.cinch", "name": "Dep", "exposed": true },
+                { "path": "Consumer.cinch", "name": "Consumer", "exposed": true }]"#,
         ),
     )
     .unwrap();
@@ -489,14 +490,21 @@ fn m1_3c_open_data_package_and_world_cross_package_native_link_and_meta_count_wi
     )
     .unwrap();
 
+    // Consumer's checked import points at Dep's unsealed interface. AppKey
+    // sorts before DepClick, so sealing must also republish that edge.
+    std::fs::write(
+        dir.join("app_pkg/vendor/open-dep/Consumer.cinch"),
+        "import Dep\nexport consume\nconsume: Event -> Int\nconsume ev = handle-event ev\n",
+    )
+    .unwrap();
     let dep_obj = dir.join("app_pkg/vendor/open-dep/dep.o");
     let dep_cpk = dir.join("app_pkg/vendor/open-dep/build/package.cpk");
     let mut dep_opts = cinch::driver::DriverOptions::default();
-    dep_opts.emit_modules = vec!["Dep".to_string()];
+    dep_opts.emit_modules = vec!["Dep".to_string(), "Consumer".to_string()];
     let dep_code = cinch::driver::driver_with_profile_opts(
         cinch::driver::Mode::EmitObject,
         cinch::driver::StageMode::Refresh,
-        &dir.join("app_pkg/vendor/open-dep/Dep.cinch"),
+        &dir.join("app_pkg/vendor/open-dep/Consumer.cinch"),
         Some(&dep_obj),
         &cinch::core::TargetProfile::native(),
         &dep_opts,

@@ -67,6 +67,7 @@ make-source _m = DeSource {
   de-field = \_ -> pure False,
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -210,6 +211,7 @@ make-source _m = DeSource {
   de-field = \name -> pure (name == "value"),
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -248,6 +250,7 @@ make-source _m = DeSource {
   de-field = \name -> pure (name == "ok"),
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -286,6 +289,7 @@ make-source _m = DeSource {
   de-field = \_ -> pure False,
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -378,6 +382,7 @@ make-source _m = DeSource {
   de-field = \_ -> pure True,
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -416,6 +421,7 @@ make-source _m = DeSource {
   de-field = \_ -> pure True,
   de-list-end = \_ -> pure (),
   de-error = \_ -> throw 90,
+  de-attachment = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -548,4 +554,85 @@ main = case decode " [1, {\"$tag\":2, \"period\":8, \"omitted\":9223372036854775
   _ -> 8
 "#;
     assert_eq!(run_program("serde-json-external", source), 7);
+}
+
+#[test]
+fn registry_reconstructs_live_heterogeneous_causes_and_metadata() {
+    let source = r#"
+import data/serde
+import data/serde/json
+import data/serde/binary
+import data/core (List, Nil, Cons, Result, Ok, Err)
+import effect/throw
+
+data Inner
+  | Refused: I64 -> Trace -> Inner
+
+data Context
+  | Account: String -> Context
+
+extend AttachmentValue | InnerValue Inner | ContextValue Context
+
+instance Serialize_Inner: Serialize Inner
+  serialize-into sink x = case x of Refused n trace -> serialize-into sink (n, trace)
+
+instance Deserialize_Inner: Deserialize Inner
+  deserialize-from src = do
+    pair <- deserialize-from src
+    case pair of (n, trace) -> pure (Refused n trace)
+
+instance Serialize_Context: Serialize Context
+  serialize-into sink x = case x of Account name -> sink.ser-string name
+
+instance Deserialize_Context: Deserialize Context
+  deserialize-from src = do
+    name <- src.de-string ()
+    pure (Account name)
+
+registry: TypeRegistry
+registry = register-type "Main.Inner" InnerValue (register-type "Main.Context" ContextValue empty-registry)
+
+original: Caught Bool
+original =
+  let context = attachment "Main.Context" ContextValue (Account "blue")
+      cause = attachment "Main.Inner" InnerValue (Refused 19 (MkTrace [Metadata context]))
+  in MkCaught False (MkTrace [Cause cause (MkTrace [Metadata context])])
+
+matches: Result String (Caught Bool) -> Bool
+matches result = case result of
+  Ok (MkCaught False (MkTrace (Cons (Cause a (MkTrace (Cons (Metadata b) Nil))) Nil))) ->
+    case (attachment-value a, attachment-value b) of
+      (InnerValue (Refused 19 (MkTrace (Cons (Metadata nested) Nil))), ContextValue (Account name)) ->
+        case attachment-value nested of
+          ContextValue (Account inner) -> name == "blue" && inner == name
+          _ -> False
+      _ -> False
+  _ -> False
+
+unknown: Result String (Caught Bool) -> Bool
+unknown result = case result of
+  Err msg -> msg == "unregistered trace payload"
+  _ -> False
+
+main: Int
+main = case (encode-binary original, encode-json original) of
+  (Ok bytes, Ok json) ->
+    if not (matches (decode-binary-with registry bytes)) then 1
+    else if not (matches (decode-json-with registry json)) then 2
+    else if unknown (decode-json json) && unknown (decode-binary bytes) then 7 else 3
+  _ -> 4
+"#;
+    assert_eq!(run_program("serde-registry", source), 7);
+}
+
+#[test]
+fn extension_cannot_add_a_variant_to_a_closed_trace() {
+    let source = r#"
+import effect/throw
+extend Trace | ForgedTrace String
+main: Int
+main = 0
+"#;
+    let error = common::source_frontend::check_sources(source, "closed-trace").unwrap_err();
+    assert!(error.contains("E-OPEN-NOT-OPEN"), "{error}");
 }

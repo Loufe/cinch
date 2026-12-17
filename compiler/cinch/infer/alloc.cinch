@@ -12,7 +12,7 @@ import cinch/index
 import cinch/total
 import cinch/body-contract
 import cinch/guarded
-import data/list (any, concat-map, elem, filter-map, foldl, map)
+import data/list (any, concat-map, elem, filter-map, foldl, map, sort-by)
 import data/nat (nat-from-int, nat-to-int)
 import text/show (int-to-string)
 import text/scan (string-starts-with, string-ends-with)
@@ -246,6 +246,16 @@ register-ctors kinds owner group qs cs env st = case cs of
               constructor = if string-starts-with "#codata:" name then owner else name
               sp = check-positive kinds (type-expr-span ty) ty constructor group 0 (domains (scheme-body sc)) sr
           in case add-binding (type-expr-span ty) name sc "constructor" env sp of (e, se) -> register-ctors kinds owner group qs rest e se
+-- A provider with no variants has no embedded layout decisions. The
+-- consuming world supplies all constructors and seals their tags together.
+extensible-world-type: String -> List Decl -> Bool
+extensible-world-type owner ds = case ds of
+  [] -> False
+  DExternal _ name "type" _ metadata : rest | name == owner ->
+    (case (field "open_scope" metadata, field "ctors" metadata, field "parameters" metadata) of
+      (JStr "World", JArrEnd, JArrEnd) -> True
+      _ -> False)
+  _ : rest -> extensible-world-type owner rest
 operation-syntax: Span -> List TypeParam -> TypeExpr -> TypeExpr
 operation-syntax sp inherited ty = case ty of
   TForall at binders body -> TForall sp (forall-param-spine sp (inherited <> forall-params-of binders)) body
@@ -593,6 +603,10 @@ register-declaration vcfg all rows classes kinds d env st =
   DEffect s owner ps ops -> register-operations classes kinds ps ops env st
   DData s owner ps cs -> case parameters False kinds [] (inferred-data-parameters kinds ps cs) 0 [] st of
     (qs, sq) -> register-ctors kinds owner (data-group all owner) qs cs env sq
+  DExtend s owner cs ->
+    if extensible-world-type owner (all.graph-declarations) then
+      register-ctors kinds owner (data-group all owner) [] cs env st
+    else (env, add-error s ("E-OPEN-NOT-OPEN: extend requires an imported world-open type with no fixed constructors: " <> diagnostic-member-name owner) st)
   DDataFamily s owner ps -> (env, st)
   DDataInstance s owner pat-args cs ->
     let pat-qs = pattern-vars-to-quants kinds owner (type-args-of pat-args) in
@@ -1289,12 +1303,24 @@ data-instance-decls-ctors owner ds = case ds of
 append-data-instance-ctors: List Decl -> List CheckedBinding -> List CoreData -> Store -> (List CoreData, Store)
 append-data-instance-ctors ds env datas st = case ds of
   [] -> (datas, st)
+  DExtend sp name cs : rest -> case checked-constructors cs env st of
+    (ctors, s1) -> append-data-instance-ctors rest env (seal-world-ctors name ctors datas) s1
   (DDataInstance sp name pat-args cs) : rest ->
     case checked-constructors cs env st of
       (ctors, s1) ->
         let updated = append-ctors-to-core-data name ctors datas in
         append-data-instance-ctors rest env updated s1
   _ : rest -> append-data-instance-ctors rest env datas st
+-- Use nominal owner and constructor spelling rather than extension order.
+seal-world-ctors: String -> List CoreConstructor -> List CoreData -> List CoreData
+seal-world-ctors owner ctors datas = case datas of
+  [] -> []
+  d : rest -> if core-data-name d == owner then
+    let all = sort-by world-ctor-order (core-data-constructors d <> ctors) in
+    MkCoreData zero owner (core-data-kind d) (core-data-params d) all : rest
+    else d : seal-world-ctors owner ctors rest
+world-ctor-order: CoreConstructor -> CoreConstructor -> Ordering
+world-ctor-order a b = if a.constructor-name == b.constructor-name then EQ else if a.constructor-name < b.constructor-name then LT else GT
 append-ctors-to-core-data: String -> List CoreConstructor -> List CoreData -> List CoreData
 append-ctors-to-core-data owner ctors datas = case datas of
   [] -> []

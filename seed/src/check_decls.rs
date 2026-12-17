@@ -43781,6 +43781,10 @@ fn check_program_multi_full_prepared_core(
     let mut ifaces: Vec<crate::interface::Iface> = Vec::new();
     let mut hashes = Vec::new();
     let mut built: HashMap<String, String> = HashMap::new(); // module -> iface_hash
+    // A world variant can move when the executable adds constructors.
+    // Check existing package edges against the original, authenticated
+    // surface, then publish the resealed hashes through the import chain.
+    let mut before_sealing = HashMap::<String, String>::new();
     let mut frozen_meta_inputs = std::mem::take(&mut c.frozen_meta_inputs);
     let mut emitted_byte_free: HashMap<GlobalId, usize> = HashMap::new();
     let members = InterfaceMembers::new(&c, quoted_totals);
@@ -43818,12 +43822,19 @@ fn check_program_multi_full_prepared_core(
                 // Import closure (design/interface-checking.md section 4.2):
                 // the package was checked against exactly the interfaces
                 // this build has for its dependencies.
-                for dependency in &package.imports {
+                let mut published = package.clone();
+                let mut resealed = false;
+                for dependency in &mut published.imports {
                     if dependency.in_scc || dependency.iface_hash == "intra-family" {
                         continue;
                     }
                     match built.get(&dependency.module) {
-                        Some(hash) if *hash == dependency.iface_hash => {}
+                        Some(hash) if *before_sealing.get(&dependency.module).unwrap_or(hash) == dependency.iface_hash => {
+                            if *hash != dependency.iface_hash {
+                                dependency.iface_hash.clone_from(hash);
+                                resealed = true;
+                            }
+                        }
                         found => {
                             return Err(Error::plain(format!(
                                 "{module}: its package was checked against {} with interface {}, and this build's {} is {}; \
@@ -43841,7 +43852,6 @@ fn check_program_multi_full_prepared_core(
                 // computes them (the package's own build recorded its
                 // root's), and this build computes them over its own world
                 // exactly as the source path does.
-                let mut published = package.clone();
                 published.meta_schemas = std::mem::take(&mut iface.meta_schemas);
                 published.meta_facts = std::mem::take(&mut iface.meta_facts);
                 // World tags belong to this link. Only their ordinals may
@@ -43852,6 +43862,7 @@ fn check_program_multi_full_prepared_core(
                         return Err(Error::plain(format!("{module}: missing open variant {}", variant.ctor_symbol)));
                     };
                     if c.open_type_scopes.get(&variant.type_identity) == Some(&ast::OpenScope::World) {
+                        resealed |= variant.tag_hint != sealed.tag_hint;
                         variant.tag_hint = sealed.tag_hint;
                     }
                     if variant != sealed {
@@ -43860,6 +43871,9 @@ fn check_program_multi_full_prepared_core(
                 }
                 if published.open_variants.len() != iface.open_variants.len() {
                     return Err(Error::plain(format!("{module}: open variants differ from its interface")));
+                }
+                if resealed {
+                    before_sealing.insert(module.to_owned(), package.iface_hash());
                 }
                 scc_ifaces.push(published);
                 continue;
