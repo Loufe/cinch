@@ -19172,6 +19172,10 @@ impl Checker {
             self.stage_definition_scopes.insert(id.0.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
         }
         let saved_tparams = std::mem::take(&mut self.body_tparams);
+        // Folding a literal can check an imported method on demand. Restore
+        // the enclosing definition's representation parameters before lowering
+        // resumes (e.g. FromList_List.from-list inside a polymorphic record).
+        let saved_cur_tparams = std::mem::take(&mut self.cur_tparams);
         let saved_regions = self.caller_regions.len();
         // The instance searches this check performs are the declaration's
         // dependencies (design/compilation-speed.md section 3): a negative
@@ -19209,6 +19213,7 @@ impl Checker {
         self.current_declaration = saved_declaration;
         self.caller_regions.truncate(saved_regions);
         self.body_tparams = saved_tparams;
+        self.cur_tparams = saved_cur_tparams;
         self.code_quantifiers = saved;
         self.body_annotation_scope = saved_annotations;
         self.concurrent_params = saved_concurrent_params;
