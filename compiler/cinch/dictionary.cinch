@@ -1,15 +1,15 @@
 -- Scope-checked lexical dictionary evidence. Instance selection is a
 -- separate step: a display instance target is never executable evidence.
 
-import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType, add-error, carrier-tree, effect-head, store-error-count, type-text)
+import cinch/type/syntax (KEffect, KFun, KRegion, KRow, KType, Kind, Quant, ReplaceMeta, Store, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType, add-error, carrier-tree, kind-is-ground, effect-head, store-error-count, type-text)
 import cinch/type/pretty (enter-level, restore-level, store-active-reprs)
 import cinch/document (Json, JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, canonical-json)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/nat (nat-to-int)
 import prim/machine (wrapping-mul-u64, wrapping-add-u64, bit-xor-u64, bit-and-u64, eq-u64)
-import cinch/type/subst (free-metas, kind-equal, normalize, type-kind, unify, unify-kind, valid-app-arg-kind, valid-type)
+import cinch/type/subst (free-metas, normalized-free-metas, transform-type, same-shape, kind-equal, normalize, type-kind, unify, unify-kind, valid-app-arg-kind, valid-type)
 import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, default-numbers-for, finish-numbers, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, open-qualified, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type)
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type, map-evidence)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/instance (scheme-equivalent)
 import cinch/export-type (diagnostic-member-name, export-global)
@@ -17,6 +17,7 @@ import cinch/nominal (interface-global, global-data-core-list, global-data-froml
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/hash (hash)
 import text/lex/token (Span)
+import text/lex (span-start, span-end)
 import text/scan (string-starts-with)
 import data/string (pack, unpack)
 import data/list (all, elem)
@@ -24,6 +25,7 @@ import algebra/semigroup
 
 export resolve-dictionary-definition, resolve-dictionary-term
 export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term, check-instance-coherence
+export DictTable, module-dict-table, resolve-tabled-definition
 export InstanceInventory (..), resolve-inventory-term, resolve-inventory-definition
 export law-context-resolves
 export check-law-term-evidence
@@ -66,7 +68,7 @@ data InstanceInventory = {
 -- "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
 -- - `active` tracks alpha-canonicalized goals on the current DFS stack to catch
 --   cycles (`A -> B -> A`) immediately instead of burning 64-deep recursion.
--- - `DictTable` memoizes ground goal solutions and failures keyed by scope and
+-- - `DictTable` memoizes solutions and ground failures keyed by scope and
 --   canonical goal so diamond hierarchies resolve in O(N) instead of O(2^N).
 data ActiveGoal = {
   ag-key: U64,
@@ -74,8 +76,8 @@ data ActiveGoal = {
 }
 data DictTable = {
   dt-scope-key: U64,
-  dt-solved: HashMap Nat CoreEvidence,
-  dt-failed: HashMap Nat String,
+  dt-solved: HashMap Nat (UType, CoreEvidence),
+  dt-failed: HashMap Nat (UType, String),
 }
 data DictStep
   | DictOk: CoreEvidence -> DictTable -> Store -> DictStep
@@ -267,9 +269,78 @@ resolve-dictionary-definition-with: List (String, Kind) -> List (String, Scheme)
 resolve-dictionary-definition-with kinds instances definition st = resolve-inventory-definition kinds (InstanceInventory instances [] []) definition st
 resolve-inventory-definition: List (String, Kind) -> InstanceInventory -> CoreDefinition -> Store -> (CoreDefinition, Store)
 resolve-inventory-definition kinds inventory definition st =
-  let level = st.level in
-  case resolve-dictionary-definition-in (Resolution kinds inventory False 64 []) definition (enter-level st) of
-    (out, done) -> (out, restore-level level (finish-numbers done))
+  case resolve-tabled-definition kinds inventory module-dict-table definition st of
+    (out, _, done) -> (out, done)
+
+-- A table belongs to a single immutable instance/type inventory. Definition
+-- stores number their metas independently. Never carry lexical evidence out
+-- of the scope which introduced it.
+module-dict-table: DictTable
+module-dict-table = DictTable 0 hash-map-empty hash-map-empty
+
+resolve-tabled-definition: List (String, Kind) -> InstanceInventory -> DictTable -> CoreDefinition -> Store -> (CoreDefinition, DictTable, Store)
+resolve-tabled-definition kinds inventory table definition st =
+  let context = Resolution kinds inventory False 64 []
+      shared = case (definition.givens, store-active-reprs st) of ([], []) -> True; other -> False
+      initial = if shared then table else empty-dict-table st (definition.givens)
+  in case resolve-dictionary-definition-in context initial definition (enter-level st) of
+    (out, next, done) -> (out, if shared then next else table, restore-level (st.level) (finish-numbers done))
+
+-- Open templates contain only ordinary type slots. Numeric defaults and
+-- lexical binders depend on the caller’s store.
+nominal-request: UType -> Bool
+nominal-request ty = case ty of
+  UCon name kind -> kind-is-ground kind
+  UMeta id KType -> True
+  UApp f x -> nominal-request f && nominal-request x
+  other -> False
+
+-- Pair unbound slots structurally, before consulting the new store. An old
+-- slot number can denote an unrelated solved variable in this definition.
+slot-pairs: List Nat -> List Nat -> List (Nat, UType)
+slot-pairs old fresh = case (old, fresh) of
+  (a : rest, b : more) -> (a, UMeta b KType) : slot-pairs rest more
+  other -> []
+
+-- Rebase evidence at the new use site. Cache the rebuilt subtrees within
+-- this replay so a diamond stays shared even when the caller span changes.
+#[diverges]
+rebase-evidence: Store -> Span -> CoreEvidence -> HashMap Nat CoreEvidence -> (CoreEvidence, HashMap Nat CoreEvidence)
+rebase-evidence st sp ev seen = case ev of
+  CEInstance old ty name actuals args ->
+    if eq-u64 (span-start old) (span-start sp) && eq-u64 (span-end old) (span-end sp) then (ev, seen) else
+    let (key, ground) = canon-goal-key st ty
+        index = u64-to-nat-key key
+    in case hash-map-lookup index seen of
+      Some cached | same-shape (evidence-type cached) ty -> (cached, seen)
+      other -> case rebase-evidence st sp args seen of
+        (rebuilt, next) ->
+          let value = CEInstance sp ty name actuals rebuilt in
+          (value, hash-map-insert index value next)
+  CEArgument old arg rest -> case rebase-evidence st sp arg seen of
+    (first, next) -> case rebase-evidence st sp rest next of
+      (more, final) -> (CEArgument sp first more, final)
+  CEArgumentsEnd old -> (CEArgumentsEnd sp, seen)
+  CEGiven old ty name -> (CEGiven sp ty name, seen)
+  CEProperty old ty -> (CEProperty sp ty, seen)
+  CECopy old ty -> (CECopy sp ty, seen)
+  CEKernel old ty -> (CEKernel sp ty, seen)
+  CEBoxed old ty -> (CEBoxed sp ty, seen)
+  CENonempty old ty -> (CENonempty sp ty, seen)
+  CEShare old ty -> (CEShare sp ty, seen)
+  CENeeded old ty scope -> (CENeeded sp ty scope, seen)
+
+replay-answer: Store -> Span -> Bool -> UType -> Option (UType, CoreEvidence) -> Option (CoreEvidence, Store)
+replay-answer st sp ground norm cached = case cached of
+  None -> None
+  Some (request, template) ->
+    let pairs = if ground then [] else slot-pairs (normalized-free-metas st request) (normalized-free-metas st norm)
+        rename = transform-type ReplaceMeta pairs
+    in if not (same-shape (rename request) norm) then None else
+       let answer = if ground then template else map-evidence rename template
+           trial = if ground then st else unify sp norm (evidence-type answer) st
+       in if not (clean trial) then None else case rebase-evidence trial sp answer hash-map-empty of
+         (rebuilt, _) -> Some (rebuilt, trial)
 
 -- Candidate order is lexical, nearest first. A failed trial leaves the
 -- caller's substitution untouched. Only symbols present in the current
@@ -294,30 +365,35 @@ choose-given context allowed table sp wanted candidates st = case candidates of
             let msg = string-concat "recursive instance cycle in dictionary resolution: " chain in
             DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg (Some goal-key)
           None ->
-            let tkey = dict-table-key table goal-key in
-            let cached-ok = if is-ground then hash-map-lookup tkey (table.dt-solved) else None in
-            case cached-ok of
-              Some cached -> DictOk cached table st
+            let tkey = dict-table-key table goal-key
+                eligible = is-ground || (case (allowed, st.numbers) of
+                  ([], []) -> nominal-request norm
+                  other -> False)
+                cached = if eligible then hash-map-lookup tkey (table.dt-solved) else None
+            in case replay-answer st sp is-ground norm cached of
+              Some (answer, trial) -> DictOk answer table trial
               None ->
                 let cached-err = if is-ground then hash-map-lookup tkey (table.dt-failed) else None in
                 case cached-err of
-                  Some msg -> DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg None
-                  None ->
+                  Some (request, msg) | same-shape request norm -> DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg None
+                  other ->
                     let next-ctx = push-active-goal goal-key norm context in
                     case choose-given-uncached next-ctx allowed table sp norm st of
                       DictOk ev next-table done ->
-                        if is-ground && clean done then
-                          let updated = DictTable (next-table.dt-scope-key) (hash-map-insert tkey ev (next-table.dt-solved)) (next-table.dt-failed) in
-                          DictOk ev updated done
+                        let portable = is-ground || metas-in (free-metas done (evidence-type ev)) (normalized-free-metas st norm) in
+                        if eligible && portable && clean done then
+                          let template = if is-ground then ev else map-evidence (normalize done) ev
+                              solved = hash-map-insert tkey (norm, template) (next-table.dt-solved) in
+                          DictOk ev (DictTable { ..next-table, dt-solved = solved }) done
                         else DictOk ev next-table done
                       DictErr ev next-table done msg cycle-root ->
                         let resolved-root = case cycle-root of
                               Some r -> if eq-u64 r goal-key then None else Some r
                               None -> None
-                            updated = if is-ground then (case resolved-root of
-                              None -> DictTable (next-table.dt-scope-key) (next-table.dt-solved) (hash-map-insert tkey msg (next-table.dt-failed))
-                              Some _ -> next-table)
-                              else next-table
+                            updated = case resolved-root of
+                              None | is-ground && msg /= "dictionary instance resolution cycle or search depth exceeded" ->
+                                DictTable { ..next-table, dt-failed = hash-map-insert tkey (norm, msg) (next-table.dt-failed) }
+                              other -> next-table
                         in DictErr ev updated done msg resolved-root
   candidate : rest -> case find-given (candidate.symbol) allowed of
     None -> fail-step sp wanted "dictionary evidence refers to an out-of-scope binder" table st
@@ -556,17 +632,17 @@ resolve-term context scope table term st = case term of
           -- A polymorphic factory may need the carrier of a method used
           -- inside the scope. Retry its prerequisites in the outer scope
           -- after those method uses constrain the binder.
-          let inner-table = DictTable (compute-scope-key supplied (given : scope)) (t1.dt-solved) (t1.dt-failed) in
+          let inner-table = empty-dict-table supplied (given : scope) in
           (case resolve-term context (given : scope) inner-table body supplied of
             (result, t2, constrained) ->
-              let outer-table = DictTable (compute-scope-key constrained scope) (t2.dt-solved) (t2.dt-failed) in
+              let outer-table = empty-dict-table constrained scope in
               case resolve-term context scope outer-table value constrained of
                 (factory, t3, done) -> (CWith sp ty given factory result, t3, unify sp ty (core-type result) done))
           else
-            let inner-table = DictTable (compute-scope-key checked (given : scope)) (t1.dt-solved) (t1.dt-failed) in
+            let inner-table = empty-dict-table checked (given : scope) in
             (case resolve-term context (given : scope) inner-table body checked of
               (result, t2, done) ->
-                let outer-table = DictTable (t1.dt-scope-key) (t2.dt-solved) (t2.dt-failed) in
+                let outer-table = t1 in
                 (CWith sp ty given out result, outer-table, unify sp ty (core-type result) done))
   CLambda sp ty pattern body -> case resolve-term context scope table body st of (out, t1, checked) -> (CLambda sp ty pattern out, t1, checked)
   CLet sp ty id name scheme rhs body -> case resolve-term context scope table rhs st of
@@ -586,9 +662,9 @@ resolve-term context scope table term st = case term of
   CPolyIntro sp ty ids body -> case resolve-term context scope table body st of (out, t1, checked) -> (CPolyIntro sp ty ids out, t1, checked)
   CPolyElim sp ty value args -> case resolve-term context scope table value st of (out, t1, checked) -> (CPolyElim sp ty out args, t1, checked)
   CQualIntro sp ty givens body ->
-    let inner-table = DictTable (compute-scope-key st (givens <> scope)) (table.dt-solved) (table.dt-failed) in
+    let inner-table = empty-dict-table st (givens <> scope) in
     case resolve-term context (givens <> scope) inner-table body st of
-      (out, t1, checked) -> (CQualIntro sp ty givens out, DictTable (table.dt-scope-key) (t1.dt-solved) (t1.dt-failed), checked)
+      (out, t1, checked) -> (CQualIntro sp ty givens out, table, checked)
   CQualElim sp ty value evidence -> case resolve-term context scope table value st of
     (out, t1, checked) -> case resolve-evidences context scope t1 evidence checked of
       (resolved, t2, done) -> (CQualElim sp ty out resolved, t2, done)
@@ -623,18 +699,20 @@ check-givens context requirements givens seen st = case (requirements, givens) o
     else if not (valid-goal (context.classes) (normalize st ty)) || not (valid-goal (context.classes) (normalize st (requirement.ty))) then add-error sp "dictionary definition has an invalid signature constraint" st
     else check-givens context rest more (name : seen) (unify sp ty (requirement.ty) st)
   other -> add-error (Span 0 0 1 1) "dictionary definition does not bind its declared constraints" st
-resolve-clauses: Resolution -> List CoreGiven -> List CoreClause -> Store -> (List CoreClause, Store)
-resolve-clauses context scope clauses st = case clauses of
-  [] -> ([], st)
-  (CoreClause sp patterns body) : rest -> case resolve-dictionary-term-in context scope body st of
-    (out, checked) -> case resolve-clauses context scope rest checked of (more, done) -> ((CoreClause sp patterns out) : more, done)
-resolve-dictionary-definition-in: Resolution -> CoreDefinition -> Store -> (CoreDefinition, Store)
-resolve-dictionary-definition-in context definition st = case definition of
+resolve-clauses: Resolution -> List CoreGiven -> DictTable -> List CoreClause -> Store -> (List CoreClause, DictTable, Store)
+resolve-clauses context scope table clauses st = case clauses of
+  [] -> ([], table, st)
+  (CoreClause sp patterns body) : rest -> if not (clean st) then (clauses, table, st) else
+    case resolve-term context scope table body st of
+      (out, next, checked) -> case resolve-clauses context scope next rest checked of
+        (more, final, done) -> ((CoreClause sp patterns out) : more, final, done)
+resolve-dictionary-definition-in: Resolution -> DictTable -> CoreDefinition -> Store -> (CoreDefinition, DictTable, Store)
+resolve-dictionary-definition-in context table definition st = case definition of
   CoreDefinition sp name scheme openings givens private clauses ->
     let requirements = map-requirements (substitute-bound openings) (scheme-requirements scheme)
         checked = check-givens context requirements givens [] st
-    in case resolve-clauses context givens clauses checked of
-      (out, done) -> (CoreDefinition sp name scheme openings givens private out, done)
+    in case resolve-clauses context givens table clauses checked of
+      (out, next, done) -> (CoreDefinition sp name scheme openings givens private out, next, done)
 
 find-instance: String -> List (String, Scheme) -> Option Scheme
 find-instance name instances = case instances of [] -> None; (symbol, sc) : rest -> if name == symbol then Some sc else find-instance name rest

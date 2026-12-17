@@ -14,6 +14,7 @@ use crate::parser::fnv1a;
 use crate::slab::*;
 use rayon::prelude::*;
 use std::time::Instant;
+use std::collections::HashMap;
 
 const H_EQ_OP: u64 = fnv1a(b"=");
 const H_DARROW: u64 = fnv1a(b"=>");
@@ -56,6 +57,8 @@ pub struct MethodInfo {
     pub class_id: u32,
     pub name_hash: u64,
     pub slot_idx: u16,
+    /// For each class parameter, the method argument which supplies it.
+    pub argument_slots: [u8; 4],
 }
 
 #[repr(C)]
@@ -278,6 +281,12 @@ impl SoaDictTable {
 
     #[inline]
     pub fn get(&mut self, lo: u64, hi: u64) -> Option<DictResolveOut> {
+        let value = self.lookup(lo, hi);
+        self.hits += usize::from(value.is_some());
+        value
+    }
+
+    fn lookup(&self, lo: u64, hi: u64) -> Option<DictResolveOut> {
         let tag = soa_h2_tag(hi);
         let mut pos = (lo as usize) & self.mask;
         loop {
@@ -286,7 +295,6 @@ impl SoaDictTable {
                 let lane = mm.trailing_zeros() as usize;
                 let slot = (pos + lane) & self.mask;
                 if unsafe { *self.keys_lo.get_unchecked(slot) == lo && *self.keys_hi.get_unchecked(slot) == hi } {
-                    self.hits += 1;
                     return Some(DictResolveOut {
                         inst_id: unsafe { *self.out_inst.get_unchecked(slot) },
                         status: unsafe { *self.out_status.get_unchecked(slot) },
@@ -441,6 +449,8 @@ pub struct TypeFamilyEq {
     pub lhs_hashes: [u64; 4],
     pub lhs_arity: u8,
     pub rhs_hash: u64,
+    pub rhs_args: [u64; 4],
+    pub rhs_arity: u8,
     pub mod_id: u32,
 }
 
@@ -482,10 +492,15 @@ pub struct ClassSlab {
     pub inst_impls: Vec<InstanceMethodImpl>,
     pub type_family_eqs: Vec<TypeFamilyEq>,
     pub represent_coercions: Vec<RepresentCoercion>,
+    /// Nominal identities are erased by machine representations (Int and U8
+    /// both lower to CT_I64). Keep the original argument names for dispatch.
+    parameter_types: HashMap<u32, Vec<u64>>,
+    methods_by_def: HashMap<u32, usize>,
     pub class_by_hash: FlatHashMap,
     pub method_by_hash: FlatHashMap,
     pub tf_reduce_map: FlatHashMap,
-    pub represent_pair_map: FlatHashMap,
+    family_answers: SoaDictTable,
+    representations: RepresentationGraph,
     pub coherence_errors: Vec<CoherenceError>,
     pub dicts_elaborated: usize,
     pub static_devirt_calls: usize,
@@ -496,21 +511,17 @@ pub struct ClassSlab {
 }
 
 impl ClassSlab {
-    /// O(1) type-family / associated-type reduction `F A1..Ak -> R`.
-    #[inline]
-    pub fn reduce_type_family(&self, fam_hash: u64, arg_hashes: &[u64]) -> Option<u64> {
-        let key = tf_key(fam_hash, arg_hashes);
-        let idx = self.tf_reduce_map.get(key)? as usize;
-        self.type_family_eqs.get(idx).map(|eq| eq.rhs_hash)
+    /// Ground equations are normalized once when the inventory is sealed.
+    pub fn reduce_type_family(&self, fam_hash: u64, args: &[u64]) -> Option<u64> {
+        let id = equation(&self.type_family_eqs, &self.tf_reduce_map, fam_hash, args)?;
+        let answer = self.family_answers.lookup(id as u64, fam_hash)?;
+        if answer.status != DICT_STATUS_SOLVED { return None; }
+        Some(self.type_family_eqs[answer.inst_id as usize].rhs_hash)
     }
 
-    /// O(1) `Represent` zero-cost coercion lookup (reflexive, symmetric, transitive!).
-    #[inline]
+    /// Returns the first edge of a valid path, or zero for reflexivity.
     pub fn lookup_represent_coercion(&self, src_hash: u64, dst_hash: u64) -> Option<u32> {
-        if src_hash == dst_hash && src_hash != 0 {
-            return Some(0);
-        }
-        self.represent_pair_map.get(mix2(src_hash, dst_hash))
+        self.representations.first_edge(src_hash, dst_hash)
     }
 
     /// Resolve a concrete typeclass constraint `Class T0..Tk` using CSR lookup + NEON SIMD 4-arg matching.
@@ -523,18 +534,23 @@ impl ClassSlab {
         let s = self.class_inst_offsets[idx] as usize;
         let e = self.class_inst_offsets[idx + 1] as usize;
         let mut best: Option<(&InstanceInfo, u8)> = None;
+        let mut tied = false;
+        if arity > 4 { return None; }
         for inst in &self.csr_instances[s..e] {
-            if inst.head_arity as usize != arity && inst.head_arity != 0 {
+            if inst.head_arity as usize != arity {
                 continue;
             }
             let n = (inst.head_arity as usize).min(arity).min(4);
             if let Some(spec) = simd_match_head4(&inst.head_hashes, inst.var_mask, n, qargs) {
                 if best.map_or(true, |(_, bs)| spec > bs) {
                     best = Some((inst, spec));
+                    tied = false;
+                } else if best.is_some_and(|(_, bs)| bs == spec) {
+                    tied = true;
                 }
             }
         }
-        best.map(|(inst, _)| inst)
+        if tied { None } else { best.map(|(inst, _)| inst) }
     }
 
     /// Resolve a concrete typeclass constraint `Class T0..Tk` to its unique `InstanceInfo` index.
@@ -623,7 +639,7 @@ impl ClassSlab {
             }
         }
         active.pop();
-        if result.status != DICT_STATUS_CYCLE {
+        if matches!(result.status, DICT_STATUS_SOLVED | DICT_STATUS_NO_INSTANCE) {
             table.insert(k_lo, k_hi, result);
         }
         result
@@ -651,11 +667,121 @@ impl ClassSlab {
 
 #[inline(always)]
 fn tf_key(fam_hash: u64, args: &[u64]) -> u64 {
-    let mut h = fam_hash;
+    let mut h = fam_hash.rotate_left(21) ^ args.len() as u64;
     for &a in args.iter().take(4) {
         h = mix2(h, a);
     }
     h
+}
+
+// Slab equations have a fixed width. Do not silently drop extra arguments
+// or mistake a variable for a ground constructor.
+fn family_term(tokens: &CpuTokenSlab, start: usize, end: usize) -> Option<(u64, [u64; 4], u8)> {
+    let (head, variable, mut pos) = parse_head_arg(tokens, start, end);
+    if head == 0 || variable { return None; }
+    let mut args = [0; 4];
+    let mut n = 0;
+    while pos < end {
+        let (arg, variable, next) = parse_head_arg(tokens, pos, end);
+        if arg == 0 || variable || n == 4 || next <= pos { return None; }
+        args[n] = arg;
+        n += 1;
+        pos = next;
+    }
+    Some((head, args, n as u8))
+}
+
+fn family_equation(tokens: &CpuTokenSlab, start: usize, eq: usize, end: usize, mod_id: u32) -> Option<TypeFamilyEq> {
+    let (fam_hash, lhs_hashes, lhs_arity) = family_term(tokens, start, eq)?;
+    let (rhs_hash, rhs_args, rhs_arity) = family_term(tokens, eq + 1, end)?;
+    Some(TypeFamilyEq { fam_hash, lhs_hashes, lhs_arity, rhs_hash, rhs_args, rhs_arity, mod_id })
+}
+
+fn equation(eqs: &[TypeFamilyEq], index: &FlatHashMap, head: u64, args: &[u64]) -> Option<u32> {
+    let id = index.get(tf_key(head, args))?;
+    let eq = &eqs[id as usize];
+    (eq.fam_hash == head && &eq.lhs_hashes[..eq.lhs_arity as usize] == args).then_some(id)
+}
+
+// The exact ground slab has at most one successor per equation. Memoize
+// terminal equation IDs and cycles, including paths leading into a cycle.
+fn normalize_equations(eqs: &[TypeFamilyEq], index: &FlatHashMap) -> SoaDictTable {
+    let mut answers = SoaDictTable::with_capacity(eqs.len().max(16));
+    let mut active = SoaActiveStack::default();
+    for root in 0..eqs.len() as u32 {
+        let mut id = root;
+        let answer = loop {
+            let eq = &eqs[id as usize];
+            if let Some(done) = answers.get(id as u64, eq.fam_hash) { break done; }
+            if active.contains(id as u64, eq.fam_hash) {
+                break DictResolveOut { inst_id: u32::MAX, status: DICT_STATUS_CYCLE };
+            }
+            active.push(id as u64, eq.fam_hash);
+            match equation(eqs, index, eq.rhs_hash, &eq.rhs_args[..eq.rhs_arity as usize]) {
+                Some(next) => id = next,
+                None => break DictResolveOut { inst_id: id, status: DICT_STATUS_SOLVED },
+            }
+        };
+        while let Some(&key) = active.lo.last() {
+            answers.insert(key, eqs[key as usize].fam_hash, answer);
+            active.pop();
+        }
+    }
+    answers
+}
+
+// A spanning forest tables reachability in linear space. A visited endpoint
+// closes a diamond or a back edge. No quadratic transitive-closure expansion.
+struct RepresentationGraph {
+    vertices: SoaDictTable,
+    // component, parent, edge to parent, depth
+    paths: Vec<(usize, usize, u32, usize)>,
+    direct: SoaDictTable,
+}
+
+impl RepresentationGraph {
+    fn build(edges: &[RepresentCoercion]) -> Self {
+        let mut vertices = SoaDictTable::with_capacity(edges.len().max(16));
+        let mut direct = SoaDictTable::with_capacity(edges.len().max(16));
+        let mut adj: HashMap<u64, Vec<(u64, u32)>> = HashMap::new();
+        for edge in edges {
+            for (a, b) in [(edge.src_hash, edge.dst_hash), (edge.dst_hash, edge.src_hash)] {
+                adj.entry(a).or_default().push((b, edge.coercion_id));
+                direct.insert(a, b, DictResolveOut { inst_id: edge.coercion_id, status: DICT_STATUS_SOLVED });
+            }
+        }
+        let mut paths = Vec::new();
+        for edge in edges {
+            let root = paths.len();
+            let mut work = vec![(edge.src_hash, root, 0, 0)];
+            while let Some((node, parent, via, depth)) = work.pop() {
+                if vertices.lookup(node, 0).is_some() { continue; }
+                let id = paths.len();
+                vertices.insert(node, 0, DictResolveOut { inst_id: id as u32, status: DICT_STATUS_SOLVED });
+                paths.push((root, parent, via, depth));
+                for &(dst, next) in &adj[&node] {
+                    work.push((dst, id, next, depth + 1));
+                }
+            }
+        }
+        Self { vertices, paths, direct }
+    }
+
+    fn first_edge(&self, src: u64, dst: u64) -> Option<u32> {
+        if src == 0 || dst == 0 { return None; }
+        if src == dst { return Some(0); }
+        if let Some(edge) = self.direct.lookup(src, dst) { return Some(edge.inst_id); }
+        let a = self.vertices.lookup(src, 0)?.inst_id as usize;
+        let mut b = self.vertices.lookup(dst, 0)?.inst_id as usize;
+        let (component, _, via, depth) = self.paths[a];
+        if component != self.paths[b].0 { return None; }
+        while self.paths[b].3 > depth {
+            let (_, parent, edge, _) = self.paths[b];
+            if parent == a { return Some(edge); }
+            b = parent;
+        }
+        Some(via)
+    }
 }
 
 /// Extract the primary type-head hash for an argument starting at `pos` inside `[pos..end)`.
@@ -790,31 +916,12 @@ fn scan_block_methods(
             // Class law — handled by verify.rs
         } else if h0 == H_TYPE && item_start + 1 < scan {
             // Associated type declaration or instance equation: `type Elem a = Int`
-            let fam_h = tokens.hash[item_start + 1];
-            let mut eq_pos = item_start + 2;
-            let mut lhs = [0u64; 4];
-            let mut lhs_n = 0usize;
-            while eq_pos < scan && tokens.hash[eq_pos] != H_EQ_OP {
-                let (ah, _is_v, next_p) = parse_head_arg(tokens, eq_pos, scan);
-                if lhs_n < 4 && ah != 0 {
-                    lhs[lhs_n] = ah;
-                    lhs_n += 1;
-                }
-                eq_pos = next_p;
-            }
-            if eq_pos + 1 < scan && tokens.hash[eq_pos] == H_EQ_OP {
-                let (rhs_h, _, _) = parse_head_arg(tokens, eq_pos + 1, scan);
-                if rhs_h != 0 {
-                    assoc_eqs.push(TypeFamilyEq {
-                        fam_hash: fam_h,
-                        lhs_hashes: lhs,
-                        lhs_arity: lhs_n as u8,
-                        rhs_hash: rhs_h,
-                        mod_id: 0,
-                    });
+            if let Some(eq) = (item_start + 2..scan).find(|&p| tokens.hash[p] == H_EQ_OP) {
+                if let Some(rule) = family_equation(tokens, item_start + 1, eq, scan, 0) {
+                    assoc_eqs.push(rule);
                 }
             } else {
-                methods.push(fam_h);
+                methods.push(tokens.hash[item_start + 1]);
             }
         } else {
             // Operator method `(<>): ...` or normal method `foo: ...` / `foo x = ...`
@@ -838,7 +945,7 @@ fn scan_block_methods(
                     while eq_p < scan && tokens.hash[eq_p] != H_EQ_OP {
                         eq_p += 1;
                     }
-                    let rhs_h = if eq_p + 1 < scan {
+                    let rhs_h = if eq_p == after_name && eq_p + 2 == scan {
                         tokens.hash[eq_p + 1]
                     } else {
                         0
@@ -857,13 +964,13 @@ fn scan_block_methods(
 pub fn build_and_check_classes(
     tokens: &CpuTokenSlab,
     ast: &AstSlab,
-    _hdr: &HeaderIndex,
+    hdr: &HeaderIndex,
 ) -> ClassSlab {
     let t0 = Instant::now();
     let num_mods = ast.mod_decl_ranges.len();
 
     struct ModClassChunk {
-        classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>)>,
+        classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>, [u64; 16])>,
         instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>)>,
         tf_eqs: Vec<TypeFamilyEq>,
         coercions: Vec<(u64, u64, u8)>,
@@ -1024,6 +1131,7 @@ pub fn build_and_check_classes(
                                 },
                                 methods,
                                 fundeps,
+                                param_hashes,
                             ));
                         }
                     }
@@ -1071,9 +1179,11 @@ pub fn build_and_check_classes(
                         let mut head_var_names = [0u64; 4];
                         let mut head_arity = 0u8;
                         let mut var_mask = 0u8;
+                        let mut malformed = false;
                         while p < hend && (head_arity as usize) < 4 {
                             let (ah, is_v, np) = parse_head_arg(tokens, p, hend);
-                            if np == p {
+                            if np == p || ah == 0 {
+                                malformed = true;
                                 break;
                             }
                             if is_v {
@@ -1120,7 +1230,7 @@ pub fn build_and_check_classes(
                                     let mut c_vslot = [0xFFu8; 4];
                                     while q < seg_end && (c_arity as usize) < 4 {
                                         let (ah, is_v, nq) = parse_head_arg(tokens, q, seg_end);
-                                        if nq == q { break; }
+                                        if nq == q || ah == 0 { malformed = true; break; }
                                         if is_v {
                                             c_vmask |= 1u8 << c_arity;
                                             if let Some(slot) = head_var_names[..head_arity as usize].iter().position(|&hv| hv == ah) {
@@ -1133,6 +1243,7 @@ pub fn build_and_check_classes(
                                         c_arity += 1;
                                         q = nq;
                                     }
+                                    if q != seg_end { malformed = true; }
                                     parsed_ctxs.push(InstanceCtx {
                                         class_id: u32::MAX,
                                         arg_arity: c_arity,
@@ -1142,12 +1253,20 @@ pub fn build_and_check_classes(
                                         class_hash: c_hash,
                                         arg_hashes: c_args,
                                     });
-                                }
+                                } else { malformed = true; }
                                 seg = seg_end + 1;
                             }
                         }
-                        let ctx_count = parsed_ctxs.len().min(255) as u8;
-                        let is_rep = if class_hash == H_REPRESENT && head_arity >= 2 && (var_mask & 3) == 0 {
+                        // Do not dispatch on truncated heads, missing substitutions,
+                        // or repeated variables that the flat mask cannot constrain.
+                        let unsupported = malformed || p < hend || parsed_ctxs.len() > 255 ||
+                            head_var_names.iter().enumerate().any(|(i, h)| *h != 0 && head_var_names[..i].contains(h)) ||
+                            parsed_ctxs.iter().any(|ctx| (0..ctx.arg_arity as usize).any(|i| {
+                                ctx.var_mask & (1 << i) != 0 && ctx.head_var_slot[i] == 0xff
+                            }));
+                        if unsupported { continue; }
+                        let ctx_count = parsed_ctxs.len() as u8;
+                        let is_rep = if class_hash == H_REPRESENT && head_arity == 2 && var_mask == 0 && ctx_count == 0 {
                             coercions.push((head_hashes[0], head_hashes[1], 0));
                             1
                         } else {
@@ -1190,30 +1309,10 @@ pub fn build_and_check_classes(
                         if p < e && (tokens.kind[p] == TOK_WORD || tokens.kind[p] == TOK_VAR) {
                             p += 1;
                         }
-                        if p < e {
-                            let fam_h = tokens.hash[p];
-                            p += 1;
-                            let mut lhs = [0u64; 4];
-                            let mut lhs_n = 0usize;
-                            while p < e && tokens.hash[p] != H_EQ_OP && tokens.hash[p] != H_WHERE {
-                                let (ah, _, np) = parse_head_arg(tokens, p, e);
-                                if np == p { break; }
-                                if lhs_n < 4 {
-                                    lhs[lhs_n] = ah;
-                                    lhs_n += 1;
-                                }
-                                p = np;
-                            }
-                            if p + 1 < e && tokens.hash[p] == H_EQ_OP {
-                                let (rhs_h, _, _) = parse_head_arg(tokens, p + 1, e);
-                                if fam_h != 0 && rhs_h != 0 {
-                                    tf_eqs.push(TypeFamilyEq {
-                                        fam_hash: fam_h,
-                                        lhs_hashes: lhs,
-                                        lhs_arity: lhs_n as u8,
-                                        rhs_hash: rhs_h,
-                                        mod_id: m_idx as u32,
-                                    });
+                        if let Some(eq) = (p..e).find(|&i| tokens.hash[i] == H_EQ_OP || tokens.hash[i] == H_WHERE) {
+                            if tokens.hash[eq] == H_EQ_OP {
+                                if let Some(rule) = family_equation(tokens, p, eq, e, m_idx as u32) {
+                                    tf_eqs.push(rule);
                                 }
                             }
                         }
@@ -1243,13 +1342,21 @@ pub fn build_and_check_classes(
     let mut type_family_eqs: Vec<TypeFamilyEq> = Vec::with_capacity(128);
     let mut represent_coercions = Vec::with_capacity(128);
 
+    let mut parameter_types = HashMap::new();
+    let mut methods_by_def = HashMap::new();
+    for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
+        if let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) {
+            let args = arrow_inputs(ast, tokens, sig.sig_node, AST_TY_CON);
+            if !args.is_empty() { parameter_types.insert(id, args); }
+        }
+    }
     let mut class_by_hash = FlatHashMap::with_expected(512);
     let mut method_by_hash = FlatHashMap::with_expected(1024);
-    let mut tf_reduce_map = FlatHashMap::with_expected(256);
+    let mut tf_reduce_map = FlatHashMap::with_expected(per_mod.iter().map(|m| m.tf_eqs.len()).sum());
     let mut coherence_errors = Vec::new();
 
     for ch in &per_mod {
-        for (mut cinfo, ms, fds) in &ch.classes {
+        for (mut cinfo, ms, fds, params) in &ch.classes {
             let cid = classes.len() as u32;
             cinfo.class_id = cid;
             cinfo.method_start = methods.len() as u32;
@@ -1259,7 +1366,23 @@ pub fn build_and_check_classes(
             class_by_hash.insert(cinfo.name_hash, cid);
             for (slot, &mh) in ms.iter().enumerate() {
                 let mid = methods.len() as u32;
+                let mut argument_slots = [u8::MAX; 4];
+                if let Some(id) = hdr.mod_tables[cinfo.mod_id as usize].get(mh) {
+                    let def = &hdr.defs[id as usize];
+                    let node = def.root_node as usize;
+                    if def.decl_tag == AST_DECL_SIGNATURE && ast.tag.get(node) == Some(&AST_DECL_VAL_SIG)
+                        && ast.decl_metas[def.decl_idx as usize].name_hash == cinfo.name_hash {
+                        let args = arrow_inputs(ast, tokens, ast.data_b[node], AST_TY_VAR);
+                        for (dst, param) in argument_slots.iter_mut().zip(params) {
+                            if let Some(pos) = args.iter().position(|a| a == param && *a != 0) {
+                                *dst = u8::try_from(pos).unwrap_or(u8::MAX);
+                            }
+                        }
+                        methods_by_def.insert(id, mid as usize);
+                    }
+                }
                 methods.push(MethodInfo {
+                    argument_slots,
                     class_id: cid,
                     name_hash: mh,
                     slot_idx: slot as u16,
@@ -1304,7 +1427,7 @@ pub fn build_and_check_classes(
             let key = tf_key(eq.fam_hash, &eq.lhs_hashes[..eq.lhs_arity as usize]);
             if let Some(prev_idx) = tf_reduce_map.get(key) {
                 let prev = type_family_eqs[prev_idx as usize];
-                if prev.rhs_hash != eq.rhs_hash {
+                if prev.rhs_hash != eq.rhs_hash || prev.rhs_args != eq.rhs_args || prev.rhs_arity != eq.rhs_arity {
                     coherence_errors.push(CoherenceError {
                         kind: CoherenceErrorKind::TypeFamilyConflict,
                         class_or_fam_hash: eq.fam_hash,
@@ -1329,22 +1452,8 @@ pub fn build_and_check_classes(
         }
     }
 
-    // Build symmetric + transitive `Represent` coercion lookup table
-    let mut represent_pair_map = FlatHashMap::with_expected(represent_coercions.len() * 4 + 16);
-    for c in &represent_coercions {
-        represent_pair_map.insert(mix2(c.src_hash, c.dst_hash), c.coercion_id);
-        represent_pair_map.insert(mix2(c.dst_hash, c.src_hash), c.coercion_id);
-    }
-    // 1-hop transitive closure (covers A <-> B <-> C chains cleanly!)
-    let snap = represent_coercions.clone();
-    for a in &snap {
-        for b in &snap {
-            if a.dst_hash == b.src_hash && a.src_hash != b.dst_hash {
-                represent_pair_map.insert(mix2(a.src_hash, b.dst_hash), a.coercion_id);
-                represent_pair_map.insert(mix2(b.dst_hash, a.src_hash), a.coercion_id);
-            }
-        }
-    }
+    let representations = RepresentationGraph::build(&represent_coercions);
+    let family_answers = normalize_equations(&type_family_eqs, &tf_reduce_map);
 
     // ── Coherence: Instance Overlap & Functional Dependency Consistency ─────
     // Group instances by class_id for O(sum(k_c^2)) fast verification (k_c avg ~4, max ~60!)
@@ -1446,6 +1555,8 @@ pub fn build_and_check_classes(
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     ClassSlab {
+        parameter_types,
+        methods_by_def,
         classes,
         methods,
         fundeps,
@@ -1459,7 +1570,8 @@ pub fn build_and_check_classes(
         class_by_hash,
         method_by_hash,
         tf_reduce_map,
-        represent_pair_map,
+        family_answers,
+        representations,
         coherence_errors,
         dicts_elaborated: 0,
         static_devirt_calls: 0,
@@ -1470,94 +1582,137 @@ pub fn build_and_check_classes(
     }
 }
 
-/// Phase 3B Wave 1: Parallel dictionary elaboration, static instance devirtualization,
-/// associated-type/type-family reduction, and zero-cost `Represent` coercion elimination
-/// across all functions in `CoreSlab`!
-pub fn elaborate_classes_parallel(
-    cslab: &mut ClassSlab,
-    hdr: &HeaderIndex,
-    core: &mut CoreSlab,
-) {
-    let t0 = Instant::now();
-    let num_fns = core.fns.len();
-    if num_fns == 0 || cslab.classes.is_empty() {
-        cslab.elaborate_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        return;
+fn arrow_inputs(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32, kind: u8) -> Vec<u64> {
+    let mut inputs = Vec::new();
+    while ast.tag.get(node as usize) == Some(&AST_TY_ARROW) {
+        let arg = ast.data_a[node as usize] as usize;
+        let hash = if ast.tag.get(arg) == Some(&kind) {
+            tokens.hash.get(ast.tok[arg] as usize).copied().unwrap_or(0)
+        } else { 0 };
+        inputs.push(hash);
+        node = ast.data_b[node as usize];
+    }
+    inputs
+}
+
+struct Site {
+    node: usize,
+    method: MethodInfo,
+    query: Option<DictGoalQuery>,
+}
+
+fn argument_hash(core: &CoreSlab, params: &[u64], arg: usize) -> Option<u64> {
+    let hash = match *core.tag.get(arg)? {
+        CORE_LOCAL => *params.get(core.data_a[arg] as usize)?,
+        CORE_LIT_INT if core.rep[arg] == crate::type_slab::CT_BOOL => fnv1a(b"Bool"),
+        CORE_LIT_INT => fnv1a(b"Int"),
+        CORE_LIT_FLOAT => fnv1a(b"Float"),
+        CORE_LIT_STR => fnv1a(b"String"),
+        CORE_LIT_CHAR => fnv1a(b"Char"),
+        _ => return None,
+    };
+    (hash != 0).then_some(hash)
+}
+
+impl ClassSlab {
+    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize]) -> Option<DictGoalQuery> {
+        let class = self.classes[method.class_id as usize];
+        if class.arity > 4 { return None; }
+        let params = self.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
+        let mut query = DictGoalQuery { class_id: method.class_id, arity: class.arity as u8, ..Default::default() };
+        for i in 0..class.arity as usize {
+            let slot = method.argument_slots[i];
+            if slot == u8::MAX { return None; }
+            let arg = *args.get(slot as usize)?;
+            let h = argument_hash(core, params, arg)?;
+            query.arg_hashes[i] = self.reduce_type_family(h, &[]).unwrap_or(h);
+        }
+        Some(query)
     }
 
-    // Build O(1) map: method_hash -> (class_id, slot_idx, first_concrete_impl_def_id)
-    let mut method_devirt = FlatHashMap::with_expected(cslab.methods.len() * 2 + 16);
-    for inst in &cslab.instances {
-        let s = inst.impl_start as usize;
-        let e = s + inst.impl_len as usize;
-        for im in &cslab.inst_impls[s..e] {
-            if im.rhs_def_hash != 0 {
-                if let Some(target_def) = hdr.global_syms.get(im.rhs_def_hash) {
-                    method_devirt.insert(mix2(inst.class_hash, im.method_hash), target_def);
+    fn target(&self, hdr: &HeaderIndex, method: MethodInfo, answer: DictResolveResult) -> Option<u32> {
+        let DictResolveResult::Solved(id) = answer else { return None };
+        let inst = self.instances.get(id as usize)?;
+        if inst.class_id != method.class_id { return None; }
+        let start = inst.impl_start as usize;
+        let imp = self.inst_impls[start..start + inst.impl_len as usize].iter()
+            .find(|imp| imp.method_hash == method.name_hash && imp.rhs_def_hash != 0)?;
+        let target = hdr.mod_tables[inst.mod_id as usize].get(imp.rhs_def_hash)?;
+        let def = hdr.defs.get(target as usize)?;
+        (def.decl_tag == AST_DECL_VAL_DEF).then_some(target)
+    }
+}
+
+/// Gather from immutable Core in function order, solve one flat batch, and
+/// scatter by site index. A missing premise leaves the dictionary projection.
+pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core: &mut CoreSlab) {
+    let t0 = Instant::now();
+    let chunks: Vec<_> = core.fns.par_iter().map(|f| {
+        let mut sites = Vec::new();
+        let mut coercions = 0;
+        let mut reductions = 0;
+        let start = f.node_start as usize;
+        let end = (start + f.node_count as usize).min(core.tag.len());
+        let mut calls = None;
+        for n in start..end {
+            if core.tag[n] != CORE_GLOBAL { continue; }
+            let id = core.data_a[n];
+            let Some(def) = hdr.defs.get(id as usize) else { continue };
+            if let Some(&mid) = cslab.methods_by_def.get(&id) {
+                // Most functions have no methods. Build their reverse application
+                // index only when needed. A shared callee has no unique spine.
+                let calls = calls.get_or_insert_with(|| {
+                    let mut parents = HashMap::new();
+                    for app in start..end {
+                        if core.tag[app] != CORE_APP { continue; }
+                        let callee = core.data_a[app] as usize;
+                        if callee >= start && callee < app {
+                            parents.entry(callee).and_modify(|v| *v = None).or_insert(Some(app));
+                        }
+                    }
+                    parents
+                });
+                let method = cslab.methods[mid];
+                let mut node = n;
+                let mut args = Vec::new();
+                while let Some(&Some(app)) = calls.get(&node) {
+                    args.push(core.data_b[app] as usize);
+                    node = app;
                 }
+                let query = cslab.concrete_query(core, f, method, &args);
+                sites.push(Site { node: n, method, query });
+            } else if def.name_hash == H_COERCE {
+                coercions += 1;
+            } else if cslab.reduce_type_family(def.name_hash, &[]).is_some() {
+                reductions += 1;
+            }
+        }
+        (sites, coercions, reductions)
+    }).collect();
+    let queries: Vec<_> = chunks.iter().flat_map(|(sites, _, _)| sites.iter().filter_map(|s| s.query)).collect();
+    let (results, _) = crate::metal_dict::resolve_batch_gpu_or_cpu(cslab, &queries);
+    let mut answers = results.into_iter();
+    cslab.static_devirt_calls = 0;
+    cslab.dicts_elaborated = 0;
+    cslab.coercions_eliminated = 0;
+    cslab.tf_reductions = 0;
+    for (sites, coercions, reductions) in chunks {
+        cslab.coercions_eliminated += coercions;
+        cslab.tf_reductions += reductions;
+        for site in sites {
+            let target = site.query.and_then(|_| answers.next())
+                .and_then(|result| cslab.target(hdr, site.method, result));
+            if let Some(id) = target {
+                core.data_a[site.node] = id;
+                // CORE_GLOBAL.aux is the zero-arity thunk flag, not a slot.
+                core.aux[site.node] = u16::from(hdr.defs[id as usize].arity == 0);
+                cslab.static_devirt_calls += 1;
+            } else {
+                core.data_b[site.node] = site.method.slot_idx as u32;
+                cslab.dicts_elaborated += 1;
             }
         }
     }
-
-    // Parallel per-function scan & in-place tag specialization (disjoint node ranges per fn!)
-    let core_tag_addr = core.tag.as_mut_ptr() as usize;
-    let core_a_addr = core.data_a.as_mut_ptr() as usize;
-    let core_b_addr = core.data_b.as_mut_ptr() as usize;
-    let core_aux_addr = core.aux.as_mut_ptr() as usize;
-    let total_nodes = core.tag.len();
-
-    let (dicts, devirts, coercions, tf_reds) = core
-        .fns
-        .par_iter()
-        .map(|f| {
-            let mut local_dicts = 0usize;
-            let mut local_devirts = 0usize;
-            let mut local_coercions = 0usize;
-            let mut local_tf_reds = 0usize;
-
-            let n0 = f.node_start as usize;
-            let n1 = (f.node_start + f.node_count).min(total_nodes as u32) as usize;
-            for ni in n0..n1 {
-                let tag = unsafe { *(core_tag_addr as *const u8).add(ni) };
-                if tag == CORE_GLOBAL {
-                    let def_id = unsafe { *(core_a_addr as *const u32).add(ni) };
-                    if (def_id as usize) < hdr.defs.len() {
-                        let dname = hdr.defs[def_id as usize].name_hash;
-                        if dname == H_COERCE {
-                            local_coercions += 1;
-                        } else if let Some(mid) = cslab.method_by_hash.get(dname) {
-                            let minfo = cslab.methods[mid as usize];
-                            let chash = cslab.classes[minfo.class_id as usize].name_hash;
-                            if let Some(concrete_def) = method_devirt.get(mix2(chash, dname)) {
-                                // Static devirtualization when a concrete instance method exists
-                                unsafe {
-                                    *(core_a_addr as *mut u32).add(ni) = concrete_def;
-                                    *(core_aux_addr as *mut u16).add(ni) = minfo.slot_idx;
-                                }
-                                local_devirts += 1;
-                            } else {
-                                // Polymorphic dictionary slot projection
-                                unsafe {
-                                    *(core_b_addr as *mut u32).add(ni) = minfo.slot_idx as u32;
-                                }
-                                local_dicts += 1;
-                            }
-                        } else if cslab.reduce_type_family(dname, &[]).is_some() {
-                            local_tf_reds += 1;
-                        }
-                    }
-                }
-            }
-            (local_dicts, local_devirts, local_coercions, local_tf_reds)
-        })
-        .reduce(
-            || (0, 0, 0, 0),
-            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
-        );
-
-    cslab.dicts_elaborated = dicts;
-    cslab.static_devirt_calls = devirts;
-    cslab.coercions_eliminated = coercions;
-    cslab.tf_reductions = tf_reds;
+    debug_assert!(answers.next().is_none());
     cslab.elaborate_ms = t0.elapsed().as_secs_f64() * 1000.0;
 }

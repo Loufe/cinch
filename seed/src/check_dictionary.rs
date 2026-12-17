@@ -198,9 +198,47 @@ impl ActiveGoalStack {
     }
 }
 
+// Slot order is first occurrence in the canonical goal. The substitution
+// and every type in evidence/transfer payloads use the same namespace.
+#[derive(Clone)]
+struct OpenAnswer {
+    slots: Vec<MetaId>,
+    values: Vec<Ty>,
+}
+
+fn map_answer_types<B>(
+    expr: &mut DictExpr<B>,
+    transfers: &mut [DictionaryTransfer],
+    span: ast::Span,
+    f: &mut impl FnMut(&Ty) -> Option<Ty>,
+) -> Option<()> {
+    match expr {
+        DictExpr::Instance(_, children, args) => {
+            for arg in args { *arg = f(arg)?; }
+            for child in children { map_answer_types(child, &mut [], span, f)?; }
+        }
+        DictExpr::Field(record, _, at) => {
+            *record = f(record)?;
+            *at = span;
+        }
+        DictExpr::Marker | DictExpr::Binder(_) => {}
+        DictExpr::Getter(_) => return None,
+    }
+    for t in transfers {
+        // Proof obligations can mention private inference variables.
+        if !t.obligs.is_empty() { return None; }
+        for arg in &mut t.wanted.args { *arg = f(arg)?; }
+        for (_, args) in &mut t.subdicts {
+            for arg in args { *arg = f(arg)?; }
+        }
+    }
+    Some(())
+}
+
 #[derive(Clone)]
 enum DictTableOutcome<B> {
     Solved {
+        answer: Option<OpenAnswer>,
         expr: DictExpr<B>,
         transfers: Vec<DictionaryTransfer>,
         searches: Vec<(String, String)>,
@@ -513,8 +551,8 @@ impl ResolverUni<'_> {
 /// "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
 /// - Maintains an active-goal stack (`active`) of alpha-canonicalized goals for
 ///   immediate cycle detection (`A -> B -> A`) instead of exhausting depth bounds.
-/// - Tables ground subgoal solutions and failures (`table`) keyed by scope and
-///   canonical goal so diamond typeclass hierarchies resolve in O(N) instead of O(2^N).
+/// - Tables ground results and reusable open answers by scope and canonical
+///   goal. Open failures and ambiguous trials must be retried after improvement.
 struct DictionaryResolver<'a, B = LocalId> {
     checker: &'a Checker,
     uni: ResolverUni<'a>,
@@ -529,6 +567,7 @@ struct CanonState<'a> {
     /// Compact flat list of `(tag_byte, meta_id)` — zero allocation for ground goals!
     metas: Vec<(u8, usize)>,
     is_ground: bool,
+    flexible_region: bool,
 }
 
 impl<'a> CanonState<'a> {
@@ -537,6 +576,7 @@ impl<'a> CanonState<'a> {
             uni,
             metas: Vec::new(),
             is_ground: true,
+            flexible_region: false,
         }
     }
 
@@ -556,6 +596,7 @@ impl<'a> CanonState<'a> {
         let resolved = self.uni.with_ref(|u| u.resolve_region(*r));
         if self.uni.with_ref(|u| u.is_flex_region(resolved)) {
             self.is_ground = false;
+            self.flexible_region = true;
         }
         out.push_str(resolved.as_str());
     }
@@ -1033,9 +1074,9 @@ fn canon_class_app(uni: &ResolverUni<'_>, wanted: &ClassApp) -> (GoalKey128, boo
     (out.finish(), state.is_ground)
 }
 
-fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> GoalKey128 {
+fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassApp)]) -> Option<GoalKey128> {
     if scope.is_empty() {
-        return GoalKey128::default();
+        return Some(GoalKey128::default());
     }
     let mut out = GoalHasher128::new();
     for (i, (b, c)) in scope.iter().enumerate() {
@@ -1045,11 +1086,12 @@ fn scope_cache_key<B: ScopeBinderKey>(uni: &ResolverUni<'_>, scope: &[(B, ClassA
         b.feed_binder_hash(&mut out);
         out.push(':');
         let cz = uni.zonk_class(c);
-        let (ckey, _) = canon_class_app(uni, &cz);
+        let (ckey, ground) = canon_class_app(uni, &cz);
+        if !ground { return None; }
         out.mix_u64(ckey.lo);
         out.mix_u64(ckey.hi);
     }
-    out.finish()
+    Some(out.finish())
 }
 
 impl<'a, B> DictionaryResolver<'a, B> {
@@ -1236,11 +1278,13 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             )));
         }
         let wanted_z = self.uni.zonk_class(wanted);
-        if wanted_z.class == "HasField" {
+        if wanted_z.class == "HasField" && !matches!(wanted_z.args.get(1), Some(Ty::Adt(..))) {
             return self.solve_has_field(&wanted_z, scope, span).map_err(InternalSolveErr::plain);
         }
         // The same lexical matcher serves term calls and law telescopes.
-        if let Some(dictionary) = self.lexical(&wanted_z, scope) { return Ok(Solved(dictionary)); }
+        if wanted_z.class != "HasField" {
+            if let Some(dictionary) = self.lexical(&wanted_z, scope) { return Ok(Solved(dictionary)); }
+        }
         // Runtime and user lexical capabilities are lexical evidence only:
         // there are no global instances (decision D21).
         if self.checker.is_capability(&wanted_z.class) {
@@ -1255,7 +1299,11 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             )));
         }
 
-        let (goal_key, is_ground) = canon_class_app(&self.uni, &wanted_z);
+        let mut canonical = CanonState::new(&self.uni);
+        let mut hash = GoalHasher128::new();
+        canonical.write_class_app(&wanted_z, &mut hash);
+        let goal_key = hash.finish();
+        let is_ground = canonical.is_ground;
         if let Some(pos) = self.active.position(goal_key) {
             let chain: String = self.active.goals[pos..]
                 .iter()
@@ -1272,9 +1320,16 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             ));
         }
 
-        let table_eligible = is_ground && !self.checker.provisional_declarations;
-        let table_key = if table_eligible {
-            let scope_key = scope_cache_key(&self.uni, scope);
+        let slots = if !is_ground && !canonical.flexible_region && scope.is_empty() {
+            let literals = self.literal_metas();
+            canonical.metas.iter().map(|&(tag, id)| {
+                (tag == b't' && !literals.contains(&EitherMeta::Type(MetaId(id)))).then_some(MetaId(id))
+            }).collect::<Option<Vec<_>>>().filter(|v| !v.is_empty())
+        } else { None };
+        let scope_key = if (is_ground || slots.is_some()) && !self.checker.provisional_declarations {
+            scope_cache_key(&self.uni, scope)
+        } else { None };
+        let table_key = if let Some(scope_key) = scope_key {
             let k = if scope.is_empty() {
                 goal_key
             } else {
@@ -1282,20 +1337,37 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             };
             if let Some(entry) = self.table.get(k).cloned() {
                 match entry {
-                    DictTableOutcome::Solved {
-                        expr,
-                        transfers,
-                        searches,
-                    } => {
-                        self.table.hits += 1;
-                        for (c, h) in &searches {
-                            self.record_search(c, h);
+                    DictTableOutcome::Solved { answer, mut expr, mut transfers, searches } => {
+                        let replayed = match (answer, &slots) {
+                            (None, None) => {
+                                if let DictExpr::Field(_, _, at) = &mut expr { *at = span; }
+                                true
+                            }
+                            (Some(answer), Some(ids)) if ids.len() == answer.slots.len() => {
+                                // Never zonk old slot IDs in the caller's store. They may
+                                // already name unrelated types after a rollback.
+                                let rename: HashMap<_, _> = answer.slots.into_iter()
+                                    .zip(ids.iter().copied().map(Ty::Meta)).collect();
+                                let empty = Unifier::new();
+                                let snapshot = self.uni.snapshot();
+                                let ok = ids.iter().zip(&answer.values).all(|(&id, value)| {
+                                    self.uni.unify(&Ty::Meta(id), &empty.subst_metas(value, &rename)).is_ok()
+                                }) && map_answer_types(&mut expr, &mut transfers, span,
+                                    &mut |ty| Some(empty.subst_metas(ty, &rename))).is_some();
+                                if ok { self.uni.commit(snapshot); } else { self.uni.rollback_to(snapshot); }
+                                ok
+                            }
+                            _ => false,
+                        };
+                        if replayed {
+                            self.table.hits += 1;
+                            for (c, h) in &searches { self.record_search(c, h); }
+                            for mut t in transfers {
+                                t.span = span;
+                                self.transfers.push(t);
+                            }
+                            return Ok(Solved(expr));
                         }
-                        for mut t in transfers {
-                            t.span = span;
-                            self.transfers.push(t);
-                        }
-                        return Ok(Solved(expr));
                     }
                     DictTableOutcome::Failed {
                         message,
@@ -1326,16 +1398,28 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         match res {
             Ok(Solved(expr)) => {
                 if let Some(k) = table_key {
-                    let (_, still_ground) = canon_class_app(&self.uni, &self.uni.zonk_class(&wanted_z));
-                    if still_ground {
-                        self.table.insert(
-                            k,
-                            DictTableOutcome::Solved {
-                                expr: expr.clone(),
-                                transfers: self.transfers[transfers_start..].to_vec(),
-                                searches: self.searches[searches_start..].to_vec(),
-                            },
-                        );
+                    let mut saved = expr.clone();
+                    let mut transfers = self.transfers[transfers_start..].to_vec();
+                    let answer = slots.and_then(|slots| {
+                        let mut freeze = |ty: &Ty| {
+                            let ty = self.uni.zonk(ty);
+                            let mut state = CanonState::new(&self.uni);
+                            state.write_ty(&ty, &mut GoalHasher128::new());
+                            let portable = state.is_ground || (!state.flexible_region && !state.metas.is_empty() &&
+                                state.metas.iter().all(|&(tag, id)| tag == b't' && slots.contains(&MetaId(id))));
+                            portable.then_some(ty)
+                        };
+                        let values = slots.iter().map(|&id| freeze(&Ty::Meta(id))).collect::<Option<Vec<_>>>()?;
+                        map_answer_types(&mut saved, &mut transfers, span, &mut freeze)?;
+                        Some(OpenAnswer { slots, values })
+                    });
+                    if is_ground || answer.is_some() {
+                        self.table.insert(k, DictTableOutcome::Solved {
+                            answer,
+                            expr: saved,
+                            transfers,
+                            searches: self.searches[searches_start..].to_vec(),
+                        });
                     }
                 }
                 Ok(Solved(expr))
@@ -1352,7 +1436,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     err.cycle_root = None;
                 }
                 if let Some(k) = table_key {
-                    if err.cycle_root.is_none() {
+                    if is_ground && err.cycle_root.is_none() && !err.error.message.starts_with("dictionary resolution too deep") {
                         self.table.insert(
                             k,
                             DictTableOutcome::Failed {
@@ -1375,6 +1459,9 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         depth: usize,
         span: ast::Span,
     ) -> std::result::Result<SolveOutcome<B>, InternalSolveErr> {
+        if wanted_z.class == "HasField" {
+            return self.solve_has_field(wanted_z, scope, span).map_err(InternalSolveErr::plain);
+        }
         let wanted = wanted_z;
         let class = wanted_z.class.clone();
         // The `Copy` class is compiler-known with structural instances
@@ -2245,6 +2332,48 @@ mod tabled_dict_tests {
         assert_eq!(ka, kb, "distinct metas in same order alpha-normalize identically");
         assert_ne!(ka, kc, "repeated meta differs from distinct metas");
         assert_ne!(ka, kg);
+    }
+
+    #[test]
+    fn open_answer_replays_bindings_and_transfers_after_rollback() {
+        let mut checker = Checker::new();
+        let goal = |ty| ClassApp { class: "Determined".into(), args: vec![Ty::Int, ty] };
+        register_inst(&mut checker, mk_instance("M", "DeterminedInt", vec![], vec![], goal(Ty::Bool)));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let snapshot = r.uni.snapshot();
+        let first = r.uni.fresh();
+        assert!(matches!(r.solve(&goal(first), &[], 0, ast::Span::new(1, 1)), Ok(Solved(_))));
+        r.uni.rollback_to(snapshot);
+        let unrelated = r.uni.fresh();
+        r.uni.unify(&unrelated, &Ty::Int).unwrap();
+        let second = r.uni.fresh();
+        let at = ast::Span::new(9, 2);
+        assert!(matches!(r.solve(&goal(second.clone()), &[], 0, at), Ok(Solved(_))));
+        assert_eq!(r.table.hits, 1);
+        assert_eq!(r.uni.zonk(&second), Ty::Bool);
+        assert_eq!(r.uni.zonk(&unrelated), Ty::Int);
+        let replay = r.transfers.last().unwrap();
+        assert_eq!(replay.span, at);
+        assert_eq!(replay.wanted.args[1], Ty::Bool);
+    }
+
+    #[test]
+    fn polymorphic_answer_renames_residual_slots_in_evidence() {
+        let mut checker = Checker::new();
+        let goal = |ty| ClassApp { class: "Generic".into(), args: vec![Ty::Adt("Box".into(), vec![ty])] };
+        register_inst(&mut checker, mk_instance("M", "GenericBox", vec!["a"], vec![], goal(Ty::Param("a".into()))));
+        let mut r = DictionaryResolver::<LocalId>::new(&checker, ResolverUni::Owned(Unifier::new()));
+        let span = ast::Span::new(1, 1);
+        let first = r.uni.fresh();
+        assert!(matches!(r.solve(&goal(first.clone()), &[], 0, span), Ok(Solved(_))));
+        r.uni.unify(&first, &Ty::Bool).unwrap();
+        let second = r.uni.fresh();
+        let Ok(Solved(DictExpr::Instance(_, _, params))) = r.solve(&goal(second.clone()), &[], 0, span)
+            else { panic!("expected generic instance") };
+        assert_eq!(r.table.hits, 1);
+        assert_eq!(params, vec![second.clone()]);
+        r.uni.unify(&second, &Ty::Int).unwrap();
+        assert_eq!(r.uni.zonk(&first), Ty::Bool);
     }
 
     #[test]

@@ -47,17 +47,12 @@ struct DictGpuParams {
     uint num_queries;
     uint num_classes;
     uint num_ctxs;
-    uint table_mask;
 };
 
 constant uint DICT_STATUS_SOLVED      = 1u;
 constant uint DICT_STATUS_NO_INSTANCE = 2u;
 constant uint DICT_STATUS_CYCLE       = 3u;
 constant uint DICT_STATUS_DEPTH_LIMIT = 4u;
-
-constant uint TBL_EMPTY   = 0u;
-constant uint TBL_WRITING = 1u;
-constant uint TBL_READY   = 2u;
 
 constant uint MAX_STACK_DEPTH = 32u;
 
@@ -83,14 +78,14 @@ inline int match_csr_instance(
     uchar arity,
     thread const ulong qargs[4]
 ) {
-    if (cid >= num_classes) return -1;
+    if (cid >= num_classes || arity > 4u) return -1;
     uint s = offsets[cid];
     uint e = offsets[cid + 1u];
     int best_idx = -1;
     int best_spec = -1;
     for (uint idx = s; idx < e; ++idx) {
         InstanceInfo inst = csr_insts[idx];
-        if (inst.head_arity != arity && inst.head_arity != 0u) continue;
+        if (inst.head_arity != arity) continue;
         uint n = min(min(uint(inst.head_arity), uint(arity)), 4u);
         uint active = ((1u << n) - 1u) & (~uint(inst.var_mask));
         bool ok = true;
@@ -107,61 +102,43 @@ inline int match_csr_instance(
         if (ok && spec > best_spec) {
             best_spec = spec;
             best_idx = int(idx);
+        } else if (ok && spec == best_spec) {
+            best_idx = -1;
         }
     }
     return best_idx;
 }
 
-inline bool gpu_table_lookup(
-    device const atomic_uint* tbl_state,
-    device const ulong2* tbl_keys,
-    device const DictResolveOut* tbl_vals,
-    uint table_mask,
-    ulong2 key,
-    thread DictResolveOut& out
-) {
-    uint slot = uint(key.x) & table_mask;
-    for (uint probe = 0u; probe < 16u; ++probe) {
-        uint st = atomic_load_explicit(&tbl_state[slot], memory_order_relaxed);
-        if (st == TBL_EMPTY) return false;
-        if (st == TBL_READY) {
-            ulong2 k = tbl_keys[slot];
-            if (k.x == key.x && k.y == key.y) {
-                out = tbl_vals[slot];
+// A relaxed atomic state word cannot publish a separate key/value pair
+// to another GPU thread. Each query owns its memo, so there is no race
+// with other threadgroups. Overflow requests an exact CPU retry.
+struct Memo {
+    ulong2 keys[64];
+    ulong occupied;
+
+    bool contains(ulong2 key) const thread {
+        uint slot = uint(key.x) & 63u;
+        for (uint i = 0; i < 64; ++i) {
+            if (!(occupied & (1UL << slot))) return false;
+            if (all(keys[slot] == key)) return true;
+            slot = (slot + 1u) & 63u;
+        }
+        return false;
+    }
+
+    bool insert(ulong2 key) thread {
+        uint slot = uint(key.x) & 63u;
+        for (uint i = 0; i < 64; ++i) {
+            if (!(occupied & (1UL << slot))) {
+                keys[slot] = key;
+                occupied |= 1UL << slot;
                 return true;
             }
+            slot = (slot + 1u) & 63u;
         }
-        slot = (slot + 1u) & table_mask;
+        return false;
     }
-    return false;
-}
-
-inline void gpu_table_insert(
-    device atomic_uint* tbl_state,
-    device ulong2* tbl_keys,
-    device DictResolveOut* tbl_vals,
-    uint table_mask,
-    ulong2 key,
-    DictResolveOut val
-) {
-    uint slot = uint(key.x) & table_mask;
-    for (uint probe = 0u; probe < 16u; ++probe) {
-        uint expected = TBL_EMPTY;
-        if (atomic_compare_exchange_weak_explicit(
-                &tbl_state[slot], &expected, TBL_WRITING,
-                memory_order_relaxed, memory_order_relaxed)) {
-            tbl_keys[slot] = key;
-            tbl_vals[slot] = val;
-            atomic_store_explicit(&tbl_state[slot], TBL_READY, memory_order_relaxed);
-            return;
-        }
-        if (expected == TBL_READY) {
-            ulong2 k = tbl_keys[slot];
-            if (k.x == key.x && k.y == key.y) return;
-        }
-        slot = (slot + 1u) & table_mask;
-    }
-}
+};
 
 struct Frame {
     uint  class_id;
@@ -174,7 +151,7 @@ struct Frame {
 };
 
 // GPU Kernel: Massively parallel tabled typeclass resolution with active-stack cycle
-// detection and lock-free shared device-memory memoization table.
+// detection and thread-private memoization.
 kernel void dict_resolve_tabled_batch(
     constant DictGpuParams&       params      [[buffer(0)]],
     device const uint*            offsets     [[buffer(1)]],
@@ -182,9 +159,6 @@ kernel void dict_resolve_tabled_batch(
     device const InstanceCtx*     inst_ctxs   [[buffer(3)]],
     device const DictGoalQuery*   queries     [[buffer(4)]],
     device DictResolveOut*        outputs     [[buffer(5)]],
-    device atomic_uint*           tbl_state   [[buffer(6)]],
-    device ulong2*                tbl_keys    [[buffer(7)]],
-    device DictResolveOut*        tbl_vals    [[buffer(8)]],
     uint                          gid         [[thread_position_in_grid]]
 ) {
     if (gid >= params.num_queries) return;
@@ -193,21 +167,15 @@ kernel void dict_resolve_tabled_batch(
     ulong root_args[4];
     for (uint i = 0u; i < 4u; ++i) root_args[i] = root.arg_hashes[i];
 
-    // Fast path: check shared GPU table first
     ulong2 root_key = hash_goal(root.class_id, root.arity, root_args);
-    DictResolveOut cached;
-    if (gpu_table_lookup(tbl_state, tbl_keys, tbl_vals, params.table_mask, root_key, cached)) {
-        outputs[gid] = cached;
-        return;
-    }
-
+    Memo memo;
+    memo.occupied = 0UL;
     Frame stack[MAX_STACK_DEPTH];
     uint sp = 0u;
 
     int root_idx = match_csr_instance(offsets, csr_insts, params.num_classes, root.class_id, root.arity, root_args);
     if (root_idx < 0) {
         DictResolveOut miss = { 0xFFFFFFFFu, DICT_STATUS_NO_INSTANCE };
-        gpu_table_insert(tbl_state, tbl_keys, tbl_vals, params.table_mask, root_key, miss);
         outputs[gid] = miss;
         return;
     }
@@ -227,7 +195,10 @@ kernel void dict_resolve_tabled_batch(
         thread Frame& cur = stack[sp - 1u];
         if (cur.ctx_idx >= cur.ctx_end) {
             DictResolveOut solved = { cur.inst_id, DICT_STATUS_SOLVED };
-            gpu_table_insert(tbl_state, tbl_keys, tbl_vals, params.table_mask, cur.key, solved);
+            if (sp > 1u && !memo.insert(cur.key)) {
+                final_out = { 0xFFFFFFFFu, DICT_STATUS_DEPTH_LIMIT };
+                break;
+            }
             final_out = solved;
             sp -= 1u;
             continue;
@@ -266,16 +237,7 @@ kernel void dict_resolve_tabled_batch(
             break;
         }
 
-        // Shared GPU table probe
-        DictResolveOut hit;
-        if (gpu_table_lookup(tbl_state, tbl_keys, tbl_vals, params.table_mask, sub_key, hit)) {
-            if (hit.status != DICT_STATUS_SOLVED) {
-                final_out = hit;
-                break;
-            }
-            continue;
-        }
-
+        if (memo.contains(sub_key)) continue;
         if (sp >= MAX_STACK_DEPTH) {
             final_out = { 0xFFFFFFFFu, DICT_STATUS_DEPTH_LIMIT };
             break;
@@ -284,7 +246,6 @@ kernel void dict_resolve_tabled_batch(
         int sub_idx = match_csr_instance(offsets, csr_insts, params.num_classes, ctx.class_id, ctx.arg_arity, sub_args);
         if (sub_idx < 0) {
             DictResolveOut miss = { 0xFFFFFFFFu, DICT_STATUS_NO_INSTANCE };
-            gpu_table_insert(tbl_state, tbl_keys, tbl_vals, params.table_mask, sub_key, miss);
             final_out = miss;
             break;
         }
@@ -300,8 +261,5 @@ kernel void dict_resolve_tabled_batch(
         sp += 1u;
     }
 
-    if (final_out.status != DICT_STATUS_CYCLE) {
-        gpu_table_insert(tbl_state, tbl_keys, tbl_vals, params.table_mask, root_key, final_out);
-    }
     outputs[gid] = final_out;
 }

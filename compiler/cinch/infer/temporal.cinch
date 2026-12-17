@@ -29,7 +29,7 @@ import cinch/export-type (export-global)
 import cinch/typing/context (TypingContext, append-typing-forwarders, close-typing-context-with-indexes, closure-refusal, with-typing-promoted, with-typing-proof-lemmas, with-typing-type-families)
 import cinch/typing (checked-definition-error)
 import cinch/task-capture (task-capture-module-check)
-import cinch/dictionary (check-instance-coherence)
+import cinch/dictionary (check-instance-coherence, module-dict-table)
 import cinch/nominal (interface-global, resolved-text, resolved-nominals)
 import cinch/document
 import text/lex (span-line, span-col)
@@ -69,7 +69,7 @@ import cinch/infer/expr (check)
 import cinch/infer/proof (collect-kinds-with, imported-kinds, kind-arrow, phantom-signature-groups, refine-phantom-data-kinds, validate-refinements)
 import cinch/infer/body (add-binding, check-imported-refinements, class-kinds, clause-index, collect-body-contracts, collect-family-metadata, collect-nominal-kinds, context-add-total, context-native-transitions, context-with-native-transitions, imported-runtime-class-kinds, json-rows, native-transition-instance, source-instance-nominals, source-native-transition-contracts, typed-class)
 import cinch/infer/alloc (DataGraph, checked-data, checked-data-declaration, closed-conditional-scheme, collect-source-classes, conditional-precondition, register-with-verify, registration-index, source-class-kinds, source-default-definitions)
-import cinch/infer/laws (BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, add-families, cache-body-context, check-body-work-batch, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, data-graph, env-body-bindings, extend-external-families, families-of, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-publish-group, source-run-store, source-unit-declarations)
+import cinch/infer/laws (BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports, InstanceBodyPlans, SourceBodyRun, SourceModuleRun, add-families, cache-body-context, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, data-graph, env-body-bindings, extend-external-families, families-of, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-publish-group, source-run-store, source-unit-declarations)
 
 export add-record-shape, attach-proof-equations, check-bodies, check-global-core, check-global-core-retaining, checked-nominal-data, codata-present, collect-body-work, collect-spec-record-defs, collect-usage, complete-runtime-data, conditional-declarations, env-instances, finish-bindings, has-imported-method-body, index-codata-cycles, instance-exports, module-has-jpl-profile, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, source-body-definition-order, source-check-declarations, source-complete-native, source-module-core, source-module-families, unwrap-corec, unwrap-corec-declarations
 
@@ -96,9 +96,13 @@ source-check-groups-with tuning imports vcfg graph rows classes families all con
     let defaults = source-default-definitions headers (linked.source-classes) in
     let work-declarations = defaults <> runtime in
     let work-clauses = case defaults of [] -> clauses; first : rest -> clause-index (defaults <> all) in
-    let outcomes = if store-error-count data-store == 0 then
-          check-body-work-parallel tuning classes linked families bindings work-clauses data-store (collect-body-work hash-map-empty work-clauses work-declarations [])
-          else [] in
+    -- Each signed function can have a separate declaration unit. A value
+    -- signature alone does not change the instance or type inventory.
+    let invalidate = any (\d -> case d of DSig _ _ _ -> False; other -> True) headers || source-group-instances runtime
+        initial-dicts = if invalidate then module-dict-table else run.run-dicts in
+    let (outcomes, dicts) = if store-error-count data-store == 0 then
+          check-body-work-parallel tuning classes linked families bindings work-clauses data-store (collect-body-work hash-map-empty work-clauses work-declarations []) initial-dicts
+          else ([], initial-dicts) in
     let (_, checked) = merge-body-outcomes outcomes [] data-store in
     let all-data = datas <> run.run-data in
     let (retained-sources, context-store) = case (env-proof-core-scope bindings).core-sources of
@@ -111,7 +115,7 @@ source-check-groups-with tuning imports vcfg graph rows classes families all con
             Some current -> checked-source-instances-with rows classes linked families current bindings all runtime (source-header-descriptions headers (linked.source-classes) (run.run-descriptions)) context-store
             None -> (run.run-descriptions, [], add-error zero "checked source instance context conflicts with actual defining bodies" context-store))
           else (if store-error-count context-store == 0 then source-header-descriptions headers (linked.source-classes) (run.run-descriptions) else run.run-descriptions, [], context-store) in
-    let accumulated = SourceBodyRun linked bindings (reverse outcomes <> run.run-outcomes) sources all-data (run.run-todos <> todos) source-store (reverse instances <> run.run-instances) descriptions (reverse new-effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) in
+    let accumulated = SourceBodyRun linked bindings (reverse outcomes <> run.run-outcomes) sources all-data (run.run-todos <> todos) source-store (reverse instances <> run.run-instances) descriptions (reverse new-effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) dicts in
     let failed = source-group-failed outcomes || store-error-count source-store /= 0 in
     let completed = if failed then accumulated else source-publish-group (source-group-definitions outcomes) accumulated in
     let retained = case prior-errors of
@@ -148,12 +152,12 @@ source-check-simple-run tuning classes families all contract-index clauses runti
       let prior-errors = if store-collect-goals (run.run-store) then store-errors (run.run-store) else [] in
       let group-store = if store-collect-goals (run.run-store) then store-clear-errors (run.run-store) else run.run-store in
       let validated = source-header-contracts-indexed classes (run.run-kinds) (run.run-bindings) all contract-index runtimes group-store in
-      let (outcomes, checked) = if store-error-count validated == 0 then
+      let (outcomes, checked, dicts) = if store-error-count validated == 0 then
             let work = collect-body-work hash-map-empty clauses runtimes []
-                raw-outcomes = check-body-work-parallel tuning classes (run.run-kinds) families (run.run-bindings) clauses validated work
-            in case merge-body-outcomes raw-outcomes [] validated of (_, st-done) -> (raw-outcomes, st-done)
-            else ([], validated) in
-      let accumulated = SourceBodyRun (run.run-kinds) (run.run-bindings) (reverse outcomes <> run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements)
+                (raw-outcomes, answers) = check-body-work-parallel tuning classes (run.run-kinds) families (run.run-bindings) clauses validated work (run.run-dicts)
+            in case merge-body-outcomes raw-outcomes [] validated of (_, st-done) -> (raw-outcomes, st-done, answers)
+            else ([], validated, run.run-dicts) in
+      let accumulated = SourceBodyRun (run.run-kinds) (run.run-bindings) (reverse outcomes <> run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) dicts
           failed = source-group-failed outcomes || store-error-count checked /= 0
           completed = if failed && not (store-collect-goals checked) then accumulated else source-publish-group (source-group-definitions outcomes) accumulated
       in case prior-errors of
@@ -223,7 +227,7 @@ source-check-declarations tuning imports classes families all declarations run =
       let all-data = datas <> run.run-data in
       let data-sources = case datas of [] -> run.run-sources; first : rest -> with-core-source-declarations all-data (run.run-sources) in
       let sources = extend-core-source-primitives (source-header-primitives base bindings) data-sources
-          prepared = SourceBodyRun linked bindings (run.run-outcomes) sources all-data (run.run-todos) checked (run.run-instances) (source-header-descriptions base (linked.source-classes) (run.run-descriptions)) (reverse effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements)
+          prepared = SourceBodyRun linked bindings (run.run-outcomes) sources all-data (run.run-todos) checked (run.run-instances) (source-header-descriptions base (linked.source-classes) (run.run-descriptions)) (reverse effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) module-dict-table
           ready = if store-error-count checked == 0 then source-publish-group [] prepared else prepared
       in source-check-waves tuning imports vcfg (data-graph all) rows classes families all contract-index body-clauses plan (source-plan-waves plan) ready
 source-module-families: ElaborationImports -> List Decl -> ConstructorFamilies
@@ -387,7 +391,7 @@ source-retire-native-transitions imports classes transitions original added reti
       let kinds = (case run.run-kinds of
             TypeContext handling declarations aliases active observations effects source-classes payloads fams ->
               TypeContext handling declarations aliases active (source-native-retained-observations names observations) effects source-classes payloads fams) in
-      SourceBodyRun kinds (source-native-retained-bindings names (run.run-bindings)) (run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements)
+      SourceBodyRun kinds (source-native-retained-bindings names (run.run-bindings)) (run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) module-dict-table
 source-retire-native-headers: List Decl -> List Decl -> SourceBodyRun -> SourceBodyRun
 source-retire-native-headers retired added run =
   let bindings = source-retain-bindings (source-retired-names False retired hash-map-empty) (run.run-bindings) in
@@ -402,7 +406,7 @@ source-retire-native-headers retired added run =
           TypeContext handling (kind-declarations (source-retain-kinds names replayed (declarations.kinds))) aliases active observers effects classes payloads families in
   let datas = if retires-types then source-retain-data names (run.run-data) else run.run-data
       sources = if retires-types then with-core-source-declarations datas (run.run-sources) else run.run-sources
-  in SourceBodyRun kinds bindings (run.run-outcomes) sources datas (run.run-todos) (run.run-store) (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements)
+  in SourceBodyRun kinds bindings (run.run-outcomes) sources datas (run.run-todos) (run.run-store) (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) module-dict-table
 source-native-kinds-match: List Decl -> TypeContext -> TypeContext -> Store -> Store
 source-native-kinds-match declarations original current st = case declarations of
   [] -> st
@@ -460,7 +464,7 @@ source-complete-native retain remaining tuning imports current =
           let stable = source-native-kinds-match retired (run.run-kinds) kinds checked
               specifications = current.module-specifications <> new-specs
               families = source-module-families imports materialized
-              prepared = SourceBodyRun kinds (retired-run.run-bindings) (retired-run.run-outcomes) (retired-run.run-sources) (retired-run.run-data) (retired-run.run-todos) stable (retired-run.run-instances) (retired-run.run-descriptions) (retired-run.run-effects) (retired-run.run-defaults) refinements
+              prepared = SourceBodyRun kinds (retired-run.run-bindings) (retired-run.run-outcomes) (retired-run.run-sources) (retired-run.run-data) (retired-run.run-todos) stable (retired-run.run-instances) (retired-run.run-descriptions) (retired-run.run-effects) (retired-run.run-defaults) refinements module-dict-table
               completed = source-check-declarations tuning imports classes families (materialized <> specifications) ds prepared
           in source-complete-native retain (remaining - 1) tuning imports (SourceModuleRun materialized specifications classes families completed)
 collect-body-work: HashMap String Nat -> HashMap String (List (List Pat, Expr)) -> List Decl -> List BodyWork -> List BodyWork
@@ -501,13 +505,9 @@ check-body-loop-tuned: CompileTuning -> List (String, Kind) -> TypeContext -> Co
 check-body-loop-tuned tuning classes kinds families env seen clauses ds backwards st =
   if (case store-errors st of [] -> False; other -> True) && not (store-collect-goals st) then (reverse backwards, st)
   else
-    let work = collect-body-work seen clauses ds []
-        total = list-length work
-    in if total <= 1 then merge-body-outcomes (check-body-work-batch classes kinds families env clauses st work []) backwards st
-    else
-      let chunks = chunk-list (tuning-chunk-size tuning total) work
-          batches = parMap (\batch -> check-body-work-batch classes kinds families env clauses st batch []) chunks
-      in merge-body-outcomes (flatten-lists batches) backwards st
+    let work = collect-body-work seen clauses ds [] in
+    case check-body-work-parallel tuning classes kinds families env clauses st work module-dict-table of
+      (outcomes, _) -> merge-body-outcomes outcomes backwards st
 finish-binding: Store -> CheckedBinding -> CheckedBinding
 finish-binding st b = case b of
   MkBodyBinding binding -> b

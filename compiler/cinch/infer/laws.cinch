@@ -27,7 +27,7 @@ import cinch/contracts (expr-references, ImportedClasses, imported-class-row, re
 import cinch/load (InterfaceSet, nominal-owner)
 import cinch/usage (UsageShape)
 import cinch/export-type (export-global, diagnostic-member-name)
-import cinch/dictionary (resolve-inventory-definition)
+import cinch/dictionary (DictTable, InstanceInventory, resolve-tabled-definition, resolve-inventory-definition)
 import cinch/nominal (interface-global, resolved-nominals)
 import cinch/report (Diagnostic)
 import cinch/document
@@ -66,7 +66,7 @@ import cinch/infer/proof (context-add-identity, identity-scheme, imported-kinds,
 import cinch/infer/body (NominalStep, add-binding, context-add-total, decl-has-hint, indexed-clauses, reverse-prepend, split-body-context, typed-class)
 import cinch/infer/alloc (DataGraph, bind-value-parameters, check-definition-with-annotations, check-native-binding-contracts, checked-imported-default, checked-member-annotation, class-member-names, data-neighbors, inherited-default-clauses, instance-member-errors, is-multishot-op, member-annotation)
 
-export BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports (..), InstanceBodyPlans (..), SourceBodyRun (..), SourceModuleRun (..), add-families, cache-body-context, check-body-work-batch, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, codata-cycle-member, collect-clauses-proof-todos, collect-defs-proof-todos, data-graph, env-body-bindings, extend-external-families, families-of, first-recursive-reference, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, native-source-headers, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-native-proof-type-children, source-publish-group, source-run-store, source-unit-declarations
+export BodyErr, BodyOk, BodyOutcome, BodyWork, CheckFunctionWork, CheckMissingWork, ElaborationImports (..), InstanceBodyPlans (..), SourceBodyRun (..), SourceModuleRun (..), add-families, cache-body-context, check-body-work-parallel, check-corec-proof-rules-loop, checked-effects, checked-source-instances-with, codata-cycle-member, collect-clauses-proof-todos, collect-defs-proof-todos, data-graph, env-body-bindings, extend-external-families, families-of, first-recursive-reference, has-native-source-header, imported-families, index-native-contracts, name-set, native-defining-header, native-source-headers, proof-signatures, proof-syntax-concludes-bisim, proof-syntax-is-quantified, register-source-proofs, source-dictionary-instance-definitions, source-group-definitions, source-group-failed, source-group-instances, source-header-contracts-indexed, source-header-descriptions, source-header-primitives, source-native-proof-type-children, source-publish-group, source-run-store, source-unit-declarations
 
 structural-type-names-list: List TypeExpr -> List String
 structural-type-names-list elems = concat-map structural-type-names elems
@@ -266,6 +266,7 @@ data SourceBodyRun = {
   run-effects: List CoreEffect,
   run-defaults: List Decl,
   run-refinements: HashMap String String,
+  run-dicts: DictTable,
 }
 data SourceModuleRun = {
   module-declarations: List Decl,
@@ -275,7 +276,7 @@ data SourceModuleRun = {
   module-bodies: SourceBodyRun,
 }
 source-run-store: Store -> SourceBodyRun -> SourceBodyRun
-source-run-store st run = SourceBodyRun (run.run-kinds) (run.run-bindings) (run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) st (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements)
+source-run-store st run = SourceBodyRun (run.run-kinds) (run.run-bindings) (run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) st (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) (run.run-dicts)
 source-unit-declarations: SourceDeclarationPlan -> List String -> (List Decl, List Decl, List Decl)
 source-unit-declarations plan names = case names of
   [] -> ([], [], [])
@@ -473,7 +474,7 @@ source-publish-group definitions run = case extend-total-core-sources definition
     let bindings = source-upgrade-guarded-bindings guarded with-totals
         context = extend-structural-core-registry (core-sources-index sources) definitions (env-body-context bindings)
         scope = with-proof-core-sources sources (with-checked-body-bindings context (make-proof-scope [] []))
-    in SourceBodyRun (source-group-context kinds scope) (MkCheckedBodies scope : strip-first-checked-bodies bindings) (run.run-outcomes) sources (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements)
+    in SourceBodyRun (source-group-context kinds scope) (MkCheckedBodies scope : strip-first-checked-bodies bindings) (run.run-outcomes) sources (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) (run.run-dicts)
 source-header-primitives: List Decl -> List CheckedBinding -> List (String, Scheme, PrimitiveImplementation)
 source-header-primitives declarations bindings = case declarations of
   [] -> []
@@ -539,14 +540,14 @@ source-header-descriptions declarations actual prior = case declarations of
   other : rest -> source-header-descriptions rest actual prior
 source-group-instances: List Decl -> Bool
 source-group-instances declarations = case declarations of [] -> False; DInstance sp flag name params head members : rest -> True; other : rest -> source-group-instances rest
-check-body-work-parallel: CompileTuning -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> List BodyWork -> List BodyOutcome
-check-body-work-parallel tuning classes kinds families env clauses st work =
-  let total = list-length work in
-  if total <= 1 then check-body-work-batch classes kinds families env clauses st work []
-  else
-    let chunks = chunk-list (tuning-chunk-size tuning total) work
-        batches = parMap (\batch -> check-body-work-batch classes kinds families env clauses st batch []) chunks
-    in flatten-lists batches
+-- Inference workers keep independent stores. Only the ordered evidence
+-- pass sees answers from earlier definitions in this inventory.
+check-body-work-parallel: CompileTuning -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> List BodyWork -> DictTable -> (List BodyOutcome, DictTable)
+check-body-work-parallel tuning classes kinds families env clauses st work table =
+  let total = list-length work
+      inferred = if total <= 1 then map (infer-body-item classes kinds families env clauses st) work else
+        flatten-lists (parMap (\batch -> map (infer-body-item classes kinds families env clauses st) batch) (chunk-list (tuning-chunk-size tuning total) work))
+  in finish-body-items classes kinds env (env-inventory env) inferred table []
 data BodyWork
   | CheckFunctionWork: Span -> String -> BodyWork
   | CheckMissingWork: Span -> String -> BodyWork
@@ -554,35 +555,35 @@ data BodyOutcome
   | BodyOk: Option CoreDefinition -> List ProofGoalSnapshot -> List IntrinsicOrigin -> List (String, Span, String) -> BodyOutcome
   | BodyErr: List Diagnostic -> List ProofGoalSnapshot -> BodyOutcome
 
-check-body-work-item: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> BodyWork -> BodyOutcome
-check-body-work-item classes kinds families env clauses st item =
+infer-body-item: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> BodyWork -> (Option CoreDefinition, Store)
+infer-body-item classes kinds families env clauses st item =
   let base-st = store-with-pattern-warnings [] (if store-collect-goals st then store-clear-errors (store-with-goals [] st) else st) in
   case item of
-    CheckMissingWork s name ->
-      BodyErr (store-errors (add-error s (string-concat "missing defining equation for " (diagnostic-member-name name)) base-st)) []
-    CheckFunctionWork s name -> case check-definition classes kinds families env s name (indexed-clauses name clauses) base-st of
-      (definition, ss) -> case definition of
-        None -> case store-errors ss of
-          [] -> BodyOk None (store-proof-goals ss) [] (store-pattern-warnings ss)
-          errors -> BodyErr errors (store-proof-goals ss)
-        Some core -> case resolve-inventory-definition classes (env-inventory env) core ss of
-          (resolved, checked) -> let completed = default-task-failure-clauses (resolved.clauses) checked in
-            case store-errors completed of
-              [] -> BodyOk (Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed resolved)) (store-proof-goals completed) (body-intrinsic-origins name completed) (store-pattern-warnings completed)
-              errors -> BodyErr errors (store-proof-goals completed)
+    CheckMissingWork s name -> (None, add-error s (string-concat "missing defining equation for " (diagnostic-member-name name)) base-st)
+    CheckFunctionWork s name -> check-definition classes kinds families env s name (indexed-clauses name clauses) base-st
+
+finish-body-items: List (String, Kind) -> TypeContext -> List CheckedBinding -> InstanceInventory -> List (Option CoreDefinition, Store) -> DictTable -> List BodyOutcome -> (List BodyOutcome, DictTable)
+finish-body-items classes kinds env inventory items table backwards = case items of
+  [] -> (reverse backwards, table)
+  (definition, st) : rest ->
+    let (result, next, completed) = case definition of
+          None -> (None, table, st)
+          Some core -> case resolve-tabled-definition classes inventory table core st of
+            (resolved, updated, checked) -> (Some resolved, updated, default-task-failure-clauses (resolved.clauses) checked)
+        goals = store-proof-goals completed
+        outcome = case store-errors completed of
+          [] -> case result of
+            None -> BodyOk None goals [] (store-pattern-warnings completed)
+            Some resolved ->
+              let sealed = seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed resolved in
+              BodyOk (Some sealed) goals (body-intrinsic-origins (resolved.name) completed) (store-pattern-warnings completed)
+          errors -> BodyErr errors goals
+    in if store-error-count completed > 0 && not (store-collect-goals completed) then (reverse (outcome : backwards), table)
+       else finish-body-items classes kinds env inventory rest next (outcome : backwards)
 body-intrinsic-origins: String -> Store -> List IntrinsicOrigin
 body-intrinsic-origins owner st = own-intrinsic-origins owner (normalized-intrinsic-origins st)
 own-intrinsic-origins: String -> List IntrinsicOrigin -> List IntrinsicOrigin
 own-intrinsic-origins owner origins = case origins of [] -> []; origin : rest -> if origin.owner == owner then origin : own-intrinsic-origins owner rest else own-intrinsic-origins owner rest
-check-body-work-batch: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> HashMap String (List (List Pat, Expr)) -> Store -> List BodyWork -> List BodyOutcome -> List BodyOutcome
-check-body-work-batch classes kinds families env clauses st items backwards = case items of
-  [] -> reverse backwards
-  item : rest -> case check-body-work-item classes kinds families env clauses st item of
-    BodyErr errors goals ->
-      if store-collect-goals st then check-body-work-batch classes kinds families env clauses st rest ((BodyErr errors goals) : backwards)
-      else reverse ((BodyErr errors goals) : backwards)
-    BodyOk definition goals origins pws -> check-body-work-batch classes kinds families env clauses st rest ((BodyOk definition goals origins pws) : backwards)
-
 checked-operations: Nat -> List (String, TypeExpr) -> List CheckedBinding -> Store -> (List CoreOperation, Store)
 checked-operations next ops env st = case ops of
   [] -> ([], st)

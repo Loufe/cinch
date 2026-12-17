@@ -1817,27 +1817,66 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         );
     }
 
+    fn dict_fixture(name: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../seed/tests/cinch/tabled_dict").join(format!("{name}.cinch"));
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn stage4_tabled_graphs_terminate_and_follow_reverse_edges() {
+        let src = dict_fixture("stage4_graphs");
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, _) = check::check_and_lower_all(&s, &t, &a);
+        let cs = classes::build_and_check_classes(&t, &a, &h);
+        let hash = parser::fnv1a;
+        assert_eq!(cs.reduce_type_family(hash(b"Start"), &[]), Some(hash(b"U32")));
+        assert_eq!(cs.reduce_type_family(hash(b"LeftCycle"), &[]), None);
+        assert_eq!(cs.reduce_type_family(hash(b"Wrap"), &[hash(b"Int")]), Some(hash(b"U64")));
+        assert_eq!(cs.reduce_type_family(hash(b"Int"), &[hash(b"Wrap")]), Some(hash(b"U8")));
+        let args = [b"A", b"B", b"C", b"D"].map(|v| hash(v));
+        assert_eq!(cs.reduce_type_family(hash(b"Wide"), &args), None);
+        let edge = |from, to| cs.lookup_represent_coercion(hash(from), hash(to));
+        assert_eq!(edge(b"A", b"E"), Some(1));
+        assert!(edge(b"E", b"A").is_some());
+        assert_eq!(edge(b"B", b"B"), Some(0));
+        assert_eq!(edge(b"A", b"G"), None);
+    }
+
+    #[test]
+    fn stage4_batch_picks_the_proven_instance_only() {
+        let src = dict_fixture("batched_methods");
+        let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
+        let t = cpu_lex::lex_and_split_cpu(&s);
+        let a = parser::parse_all_decls_parallel(&t);
+        let (h, mut core) = check::check_and_lower_all(&s, &t, &a);
+        let mut cs = classes::build_and_check_classes(&t, &a, &h);
+        let original = core.data_a.clone();
+        let id = |name| h.global_syms.get(parser::fnv1a(name)).unwrap();
+        let value = id(b"value");
+        let sites: Vec<_> = original.iter().enumerate().filter(|(i, v)| {
+            core.tag[*i] == core_slab::CORE_GLOBAL && **v == value
+        }).map(|(i, _)| i).collect();
+        assert_eq!(sites.len(), 3);
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        assert_eq!(cs.static_devirt_calls, 3);
+        assert_eq!(core.data_a[sites[0]], id(b"int-value"));
+        assert_eq!(core.data_a[sites[1]], id(b"int-value"));
+        assert_eq!(core.data_a[sites[2]], id(b"bool-value"));
+        core.data_a = original;
+        assert!(!cs.inst_ctxs.is_empty());
+        for ctx in &mut cs.inst_ctxs { ctx.class_id = u32::MAX; }
+        classes::elaborate_classes_parallel(&mut cs, &h, &mut core);
+        assert_eq!(cs.static_devirt_calls, 0);
+        assert_eq!(cs.dicts_elaborated, 3);
+        assert!(sites.iter().all(|&i| core.data_a[i] == value));
+    }
+
     #[test]
     fn stage4_tabled_dict_soa_simd_cycle_and_batch_gpu_or_cpu_parity() {
-        let mut src = String::from(
-            "signature D0 a\n  m0: a -> Int\ninstance D0Int: D0 Int\n  m0 x = x\n",
-        );
-        for k in 1..=16 {
-            src.push_str(&format!(
-                "signature D{k} a\n  m{k}: a -> Int\ninstance D{k}A a: (D{} a, D{} a) => D{k} a\n  m{k} x = m{} x\n",
-                k - 1,
-                k - 1,
-                k - 1
-            ));
-        }
-        src.push_str(
-            "signature CycA a\n  ca: a -> Int\n\
-             signature CycB a\n  cb: a -> Int\n\
-             instance InstCycA a: (CycB a, CycB a) => CycA a\n  ca x = cb x\n\
-             instance InstCycB a: (CycA a, CycA a) => CycB a\n  cb x = ca x\n\
-             data Missing\n  | MkMissing: Missing\n",
-        );
-
+        let src = dict_fixture("stage4_batch");
         let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
         let t = cpu_lex::lex_and_split_cpu(&s);
         let a = parser::parse_all_decls_parallel(&t);
@@ -1891,7 +1930,59 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         }
         let cpu_res = cs.resolve_batch_parallel(&queries);
         let (disp_res, backend) = metal_dict::resolve_batch_gpu_or_cpu(&cs, &queries);
-        assert_eq!(cpu_res, disp_res, "batch backend {backend} must match CPU SIMD/tabled results");
+        assert_eq!(cpu_res.len(), disp_res.len());
+        for (i, (cpu, actual)) in cpu_res.iter().zip(&disp_res).enumerate() {
+            assert_eq!(cpu, actual, "query {i} on {backend}");
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(backend, "cpu-simd-rayon");
+            let sweep = std::env::var_os("CINCH_DICT_METAL_SWEEP").is_some();
+            match metal_dict::macos_impl::resolve_batch_metal(&cs, &queries) {
+                Ok(actual) => assert!(actual == cpu_res, "Metal mixed batch disagreed with CPU"),
+                Err(e) if !sweep && (e == "no Metal GPU device available" || e == "Metal.framework unavailable") => return,
+                Err(e) => panic!("Metal dictionary kernel failed: {e}"),
+            }
+            // Give D0 a generic leaf as well, so every distinct root can
+            // exercise both branches all the way down and return a solution.
+            let mut cs = cs;
+            let leaf = cs.class_by_hash.get(parser::fnv1a(b"D0")).unwrap();
+            let index = cs.class_inst_offsets[leaf as usize] as usize;
+            let n = metal_dict::GPU_DICT_MIN_BATCH;
+            let varied: Vec<_> = (0..n).map(|i| classes::DictGoalQuery {
+                arg_hashes: [i as u64 + 1, 0, 0, 0], ..q_diamond
+            }).collect();
+            for workload in ["mixed", "missing", "solved"] {
+                if workload == "solved" {
+                    cs.csr_instances[index].var_mask = 1;
+                    let (actual, selected) = metal_dict::resolve_batch_gpu_or_cpu(&cs, &varied);
+                    assert_eq!(selected, "metal-gpu");
+                    assert!(actual.iter().all(|v| *v == res));
+                }
+                if !sweep { continue; }
+                for power in 8..=16 {
+                    let batch: Vec<_> = (0..1 << power).map(|i| {
+                        if workload == "mixed" { queries[i % 3] } else {
+                            classes::DictGoalQuery { arg_hashes: [i as u64 + 1, 0, 0, 0], ..q_diamond }
+                        }
+                    }).collect();
+                    let mut cpu = Vec::new();
+                    let mut gpu = Vec::new();
+                    for _ in 0..11 {
+                        let start = std::time::Instant::now();
+                        let expected = cs.resolve_batch_parallel(&batch);
+                        cpu.push(start.elapsed().as_micros());
+                        let start = std::time::Instant::now();
+                        let actual = metal_dict::macos_impl::resolve_batch_metal(&cs, &batch).unwrap();
+                        gpu.push(start.elapsed().as_micros());
+                        assert!(actual == expected, "Metal mismatch at {}", batch.len());
+                    }
+                    cpu.sort_unstable();
+                    gpu.sort_unstable();
+                    eprintln!("{workload} {} queries: CPU {}us Metal {}us (median)", batch.len(), cpu[5], gpu[5]);
+                }
+            }
+        }
         eprintln!("stage4_tabled_dict_batch: 2048 queries resolved via {backend}");
     }
 }

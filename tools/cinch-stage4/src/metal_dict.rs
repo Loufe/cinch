@@ -1,7 +1,7 @@
 //! Zero-Copy Apple Silicon Metal GPU Compute Driver for Tabled Typeclass / Dictionary Resolution.
 //!
 //! Dispatches `shaders/dict_resolve.metal` (`dict_resolve_tabled_batch`) over
-//! `MTLStorageModeShared` Unified Memory buffers with a lock-free atomic shared GPU
+//! `MTLStorageModeShared` Unified Memory buffers with a thread-private GPU
 //! memoization table and per-thread active-stack cycle detection.
 //! Falls back seamlessly to CPU NEON-SIMD + Rayon `ClassSlab::resolve_batch_parallel`
 //! when no Metal GPU device is available or for small query batches below GPU launch crossover.
@@ -15,11 +15,23 @@ const _: () = {
     assert!(std::mem::size_of::<DictResolveOut>() == 8);
 };
 
-/// Minimum batch size where Metal GPU dispatch amortizes command-buffer launch overhead.
-pub const GPU_DICT_MIN_BATCH: usize = 256;
+/// The distinct 16-level workload crosses over near 1K on Apple Silicon.
+/// Leave launch headroom. Repeated goals benefit more from CPU chunk caches.
+pub const GPU_DICT_MIN_BATCH: usize = 2048;
 
 #[cfg(target_os = "macos")]
-mod macos_impl {
+fn prefer_metal(queries: &[DictGoalQuery]) -> bool {
+    if queries.len() < GPU_DICT_MIN_BATCH { return false; }
+    let mut sample = [0u64; 64];
+    for (i, hash) in sample.iter_mut().enumerate() {
+        *hash = crate::classes::hash_dict_goal(&queries[i * queries.len() / 64]).0;
+    }
+    sample.sort_unstable();
+    sample.windows(2).filter(|pair| pair[0] != pair[1]).count() >= 31
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_impl {
     use super::*;
     use crate::classes::{InstanceCtx, InstanceInfo};
     use libc::{dlopen, dlsym, RTLD_LAZY};
@@ -49,7 +61,6 @@ mod macos_impl {
         num_queries: u32,
         num_classes: u32,
         num_ctxs: u32,
-        table_mask: u32,
     }
 
     struct Api {
@@ -267,12 +278,10 @@ mod macos_impl {
         }
         let eng = engine()?;
         let a = &eng.api;
-        let table_slots = (queries.len().saturating_mul(4).max(1024)).next_power_of_two();
         let params = DictGpuParams {
             num_queries: queries.len() as u32,
             num_classes: cslab.classes.len() as u32,
             num_ctxs: cslab.inst_ctxs.len() as u32,
-            table_mask: (table_slots - 1) as u32,
         };
 
         unsafe {
@@ -281,10 +290,19 @@ mod macos_impl {
             let b_ctxs = new_shared_buf(a, eng.device, std::mem::size_of_val(cslab.inst_ctxs.as_slice()));
             let b_queries = new_shared_buf(a, eng.device, std::mem::size_of_val(queries));
             let b_outs = new_shared_buf(a, eng.device, queries.len() * std::mem::size_of::<DictResolveOut>());
-            let b_tstate = new_shared_buf(a, eng.device, table_slots * std::mem::size_of::<u32>());
-            let b_tkeys = new_shared_buf(a, eng.device, table_slots * std::mem::size_of::<[u64; 2]>());
-            let b_tvals = new_shared_buf(a, eng.device, table_slots * std::mem::size_of::<DictResolveOut>());
 
+            struct Buffers<'a>(&'a Api, [Id; 5]);
+            impl Drop for Buffers<'_> {
+                fn drop(&mut self) {
+                    for b in self.1 {
+                        unsafe { msg0_void(self.0, b, sel(self.0, b"release\0")) }
+                    }
+                }
+            }
+            let buffers = Buffers(a, [b_offsets, b_insts, b_ctxs, b_queries, b_outs]);
+            if buffers.1.iter().any(|b| b.is_null()) {
+                return Err("Metal dictionary buffer allocation failed".into());
+            }
             std::ptr::copy_nonoverlapping(
                 cslab.class_inst_offsets.as_ptr(),
                 buf_contents(a, b_offsets) as *mut u32,
@@ -309,7 +327,6 @@ mod macos_impl {
                 buf_contents(a, b_queries) as *mut DictGoalQuery,
                 queries.len(),
             );
-            std::ptr::write_bytes(buf_contents(a, b_tstate) as *mut u8, 0, table_slots * 4);
 
             let cb = msg0(a, eng.queue, sel(a, b"commandBuffer\0"));
             let enc = msg0(a, cb, sel(a, b"computeCommandEncoder\0"));
@@ -320,9 +337,6 @@ mod macos_impl {
             set_buf(a, enc, b_ctxs, 0, 3);
             set_buf(a, enc, b_queries, 0, 4);
             set_buf(a, enc, b_outs, 0, 5);
-            set_buf(a, enc, b_tstate, 0, 6);
-            set_buf(a, enc, b_tkeys, 0, 7);
-            set_buf(a, enc, b_tvals, 0, 8);
 
             let tg_w = (queries.len() as u64).min(256).max(1);
             dispatch_threads(
@@ -335,15 +349,21 @@ mod macos_impl {
             msg0_void(a, cb, sel(a, b"commit\0"));
             msg0_void(a, cb, sel(a, b"waitUntilCompleted\0"));
 
+            let status: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(a.objc_msg_send);
+            if status(cb, sel(a, b"status\0")) != 4 {
+                return Err(format!("Metal dictionary command failed: {}", err_desc(a, msg0(a, cb, sel(a, b"error\0")))));
+            }
             let out_slice = std::slice::from_raw_parts(
                 buf_contents(a, b_outs) as *const DictResolveOut,
                 queries.len(),
             );
-            let res: Vec<DictResolveResult> = out_slice.iter().map(|&o| DictResolveResult::from_out(o)).collect();
-
-            for b in [b_offsets, b_insts, b_ctxs, b_queries, b_outs, b_tstate, b_tkeys, b_tvals] {
-                msg0_void(a, b, sel(a, b"release\0"));
-            }
+            let mut retry = None;
+            let res = out_slice.iter().zip(queries).map(|(&o, &query)| {
+                match DictResolveResult::from_out(o) {
+                    DictResolveResult::DepthExceeded => cslab.resolve_goal_tabled(query, retry.get_or_insert_with(|| crate::classes::SoaDictTable::with_capacity(32))),
+                    result => result,
+                }
+            }).collect();
             Ok(res)
         }
     }
@@ -357,7 +377,7 @@ pub fn resolve_batch_gpu_or_cpu(
 ) -> (Vec<DictResolveResult>, &'static str) {
     #[cfg(target_os = "macos")]
     {
-        if queries.len() >= GPU_DICT_MIN_BATCH {
+        if prefer_metal(queries) {
             if let Ok(res) = macos_impl::resolve_batch_metal(cslab, queries) {
                 return (res, "metal-gpu");
             }
