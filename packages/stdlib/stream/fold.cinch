@@ -1,0 +1,43 @@
+-- Consume a stream one item at a time. The same step can run over a
+-- list, a Producer, or a state machine with a separate initial state.
+-- More carries the next accumulator. Halt returns its value immediately,
+-- without asking the source for another item.
+import data/producer
+import data/list (List, Nil, Cons)
+
+export FoldStep (..), fold-steps, fold-pull, list-step
+
+data FoldStep b
+  | More: b -> FoldStep b
+  | Halt: b -> FoldStep b
+
+-- Use fold-steps next visit initial state for a pure source. For a
+-- Producer next state, unpack it at the call site so both functions
+-- are visible to the optimizer. A source may skip forever. Only Yield
+-- runs the consumer, and Done returns the current accumulator.
+#[diverges]
+fold-steps: forall s a b ef. (ne: Nonempty b) => (s -> Step s a) -> (b -> a -> [..ef] FoldStep b) -> b -> s -> [..ef] b
+fold-steps next f acc s = case next s of
+  Done -> acc
+  Skip rest -> fold-steps next f acc rest
+  Yield x rest -> case f acc x of
+    Halt r -> r
+    More r -> fold-steps next f r rest
+
+-- Here the pull and consumer share an effect row. A pull runs exactly
+-- once per step, including Skip and Done. Keep the two loops direct
+-- because an effect variable cannot stand in for the pure source row.
+#[diverges]
+fold-pull: forall s a b ef. (ne: Nonempty b) => (s -> [..ef] Step s a) -> (b -> a -> [..ef] FoldStep b) -> b -> s -> [..ef] b
+fold-pull next f acc s = case next s of
+  Done -> acc
+  Skip rest -> fold-pull next f acc rest
+  Yield x rest -> case f acc x of
+    Halt r -> r
+    More r -> fold-pull next f r rest
+
+-- Pass a list itself as the initial state. The tail is the next state.
+list-step: forall a. List a -> Step (List a) a
+list-step xs = case xs of
+  Nil -> Done
+  Cons x rest -> Yield x rest

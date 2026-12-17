@@ -6345,7 +6345,10 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 CURRENT.with(|c| c.borrow_mut().clone_from(&callee));
                 rename_binders(&mut body, &mut renames, fresh);
                 let frees: Vec<Core> = (0..shape.free.len()).map(|j| Core::Var(LocalId(n + j))).collect();
-                if def.meta.ev_noinline && shape.kind == ShapeKind::Func {
+                // Specializing the consumer can discharge the last yield
+                // guard before a producer unpacked by case becomes visible.
+                // Keep tracking its worker through that second clone.
+                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.0)) {
                     specs.workers.insert(copy_id.0);
                     if let Core::Global(id, _) = &shape.template {
                         specs.callbacks.insert(id.0);

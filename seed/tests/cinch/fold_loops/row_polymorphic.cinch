@@ -4,24 +4,12 @@ import data/nat
 import data/int
 import data/bytes
 import data/string
-
-data Control a
-  | More: a -> Control a
-  | Halt: a -> Control a
-
-#[diverges]
-drive: forall s a b ef. (ne: Nonempty b) => (s -> Step s a) -> (b -> a -> [..ef] Control b) -> b -> s -> [..ef] b
-drive next f acc s = case next s of
-  Done -> acc
-  Skip rest -> drive next f acc rest
-  Yield x rest -> case f acc x of
-    Halt r -> r
-    More r -> drive next f r rest
+import stream/fold
 
 next-item: Nat -> Step Nat Nat
 next-item n = if n == 0 then Done else Yield n (n - 1)
 
-visit: Nat -> Nat -> [IO] Control Nat
+visit: Nat -> Nat -> [IO] FoldStep Nat
 visit acc x = if x == 3 then Halt acc else
   do { _written <- ioWrite (string-to-bytes (if x == 6 then "y" else "x")); More (acc + x) }
 
@@ -30,7 +18,7 @@ manual: Nat -> Nat -> [IO] Nat
 manual acc n = if n == 0 then acc else if n == 3 then acc else
   do { _written <- ioWrite (string-to-bytes (if n == 6 then "y" else "x")); manual (acc + n) (n - 1) }
 
-pure-step: Nat -> Nat -> [] Control Nat
+pure-step: Nat -> Nat -> [] FoldStep Nat
 pure-step acc x = if x == 3 then Halt acc else More (acc + x)
 
 #[decreases(n)]
@@ -42,7 +30,9 @@ manual-pure acc n = if n == 0 then acc else if n == 3 then acc else
 -- the two loses the closed row and the statically known callbacks.
 main: [IO] Int
 main = do
-  a <- drive next-item visit 0 7
+  a <- case Producer next-item 7 of
+    Producer step initial -> fold-steps step visit 0 initial
   b <- manual 0 7
-  let c = drive next-item pure-step 0 7
+  let c = case Producer next-item 7 of
+        Producer step initial -> fold-steps step pure-step 0 initial
   if a == b && b == 22 && c == manual-pure 0 7 && c == 22 then 0 else 1

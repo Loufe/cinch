@@ -1,4 +1,4 @@
-//! An effect-row-polymorphic fold called with both a pure and an IO step.
+//! Row-polymorphic stream folds with pure and effectful sources and consumers.
 //! Use the selected frontend for execution and for code quality checks.
 mod common;
 
@@ -93,7 +93,14 @@ fn targets(line: &str) -> impl Iterator<Item = &str> {
 
 #[test]
 fn closed_callbacks_lower_to_direct_loops() {
-    let ir = emit_project_source_ir_profile(source(), &TargetProfile::native()).unwrap();
+    check_loops(source(), "fold-steps", &[0, 1]);
+}
+
+fn check_loops(source: &str, driver: &str, expected_writes: &[usize]) {
+    let ir = emit_project_source_ir_profile(source, &TargetProfile::native()).unwrap();
+    let plain = format!(".{driver}");
+    let encoded = plain.replace('-', "$2d");
+    let is_driver = |name: &str| name.contains(&plain) || name.contains(&encoded);
     let definitions: BTreeMap<_, _> = ir
         .split("\ndefine ")
         .skip(1)
@@ -106,19 +113,23 @@ fn closed_callbacks_lower_to_direct_loops() {
         .iter()
         .filter(|(name, _)| name.contains(".main"))
         .flat_map(|(_, body)| calls(body))
-        .filter(|name| name.contains(".drive"))
+        .filter(|name| is_driver(name))
         .collect();
     assert_eq!(
         roots.len(),
-        2,
-        "expected separate pure and IO loops: {roots:?}"
+        expected_writes.len(),
+        "expected specialized {driver} loops: {roots:?}"
     );
     let mut manual: Vec<_> = definitions
         .iter()
         .filter(|(name, _)| name.contains(".manual"))
         .filter_map(|(_, body)| loop_work(body))
         .collect();
-    assert_eq!(manual.len(), 2, "expected two hand-written reference loops");
+    assert_eq!(
+        manual.len(),
+        expected_writes.len(),
+        "missing hand-written reference loops"
+    );
     let mut folded = Vec::new();
     let mut effects = Vec::new();
     for root in roots {
@@ -134,7 +145,7 @@ fn closed_callbacks_lower_to_direct_loops() {
                 folded.push(work);
             }
             for callee in calls(body) {
-                if callee.contains(".drive") {
+                if is_driver(callee) {
                     work.push(callee);
                 }
                 if callee.contains("ioWrite") || callee.contains("cinch_io_write") {
@@ -167,7 +178,7 @@ fn closed_callbacks_lower_to_direct_loops() {
     folded.sort();
     assert_eq!(folded, manual, "different work inside the loop");
     effects.sort();
-    assert_eq!(effects, [0, 1], "only the IO loop should write");
+    assert_eq!(effects, expected_writes, "unexpected IO call sites");
 }
 
 #[test]
@@ -175,4 +186,24 @@ fn yielding_callback_keeps_its_handler_and_skips() {
     let source = common::cinch_corpus::source("fold_loops", "yielding");
     let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
+}
+
+#[test]
+fn effectful_pull_preserves_order_and_stops_without_reading_ahead() {
+    let source = common::cinch_corpus::source("fold_loops", "effectful_pull");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0);
+    // Each read prints r. The fifth item halts before the consumer writes.
+    assert_eq!(output, "rxryrxrxr".repeat(2));
+    check_loops(source, "fold-pull", &[2]);
+}
+
+#[test]
+fn one_consumer_runs_on_producers_lists_and_effectful_pulls() {
+    let source = common::cinch_corpus::source("fold_loops", "shared");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
+    assert_eq!(exit, 0);
+    // Two visits per source. Skip, Halt and Done pull without visiting
+    // the consumer's writing branch. The empty list has no effects.
+    assert_eq!(output, concat!("xx", "xx", "rrxrxr", "r"));
 }

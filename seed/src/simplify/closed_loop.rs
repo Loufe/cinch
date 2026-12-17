@@ -29,7 +29,7 @@ pub(super) fn consume_callbacks(
                 && f.ctor.is_none()
                 && !f.meta.prim_body
                 && f.hints.inline != Some(crate::core::InlineHint::Never)
-                && matches!(f.body, Core::If(..))
+                && matches!(f.body, Core::Let(..) | Core::If(..))
                 && nodes(&f.body) <= 128
                 && !carries_quote(&f.body)
                 && !carries_count_ops(&f.body)
@@ -125,7 +125,13 @@ fn fuse(
     let mut renames = local_arguments(args)?;
     let mut copy = cb.body.clone();
     rename_binders(&mut copy, &mut renames, fresh);
-    let Core::If(_, yes, no) = &mut copy else {
+    // Keep strict work before the decision (for example reading the
+    // next item) in place, exactly once, including on the Done path.
+    let mut result = &mut copy;
+    while let Core::Let(_, _, _, body) = result {
+        result = body;
+    }
+    let Core::If(_, yes, no) = result else {
         return None;
     };
     // Distinct tags select distinct arms, so neither work nor binder IDs
@@ -204,6 +210,9 @@ pub(super) fn rejoin_continuations(
                     copies.push((id.clone(), names));
                 }
                 *budget -= size;
+                // An effectful source followed by an effectful consumer
+                // has nested continuations. Charge both to the same budget.
+                rejoin_continuations(&mut body, candidates, fresh, copies, budget);
                 *term = body;
                 return;
             }
