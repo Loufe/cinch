@@ -19,9 +19,9 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/hash (hash)
 import text/lex/token (Span)
 import text/lex (span-start, span-end)
-import text/scan (string-starts-with)
+import text/scan (string-starts-with, string-drop, string-split-on, string-join)
 import data/string (pack, unpack)
-import data/list (all, elem, reverse, any)
+import data/list (all, elem, reverse, any, zip-with)
 import algebra/semigroup
 
 export resolve-dictionary-definition, resolve-dictionary-term
@@ -918,9 +918,20 @@ diagnostic-dictionary-argument: UType -> String
 diagnostic-dictionary-argument ty = case ty of
   UApp head argument -> string-concat-all ["(", diagnostic-dictionary ty, ")"]
   other -> diagnostic-dictionary ty
+missing-dictionary: UType -> List UType -> UType -> String
+missing-dictionary ty args original = case ty of
+  UApp h a -> missing-dictionary h (a : args) original
+  UCon name _ | string-starts-with "View$" (diagnostic-member-name name) -> case args of
+    record : types ->
+      let labels = string-split-on "$" (string-drop 5 (diagnostic-member-name name))
+          fields = zip-with (\label field -> label <> ": " <> diagnostic-dictionary field) labels types
+      in "shape mismatch: " <> diagnostic-dictionary record <> " must expose { " <> string-join ", " fields <> " }"
+    [] -> "shape mismatch: missing record type"
+  _ -> string-concat "dictionary instance resolution failed: no instance for " (diagnostic-dictionary original)
+
 missing-instance: UType -> List (String, UType) -> String
 missing-instance wanted heads = case heads of
-  [] -> string-concat "dictionary instance resolution failed: no instance for " (diagnostic-dictionary wanted)
+  [] -> missing-dictionary wanted [] wanted
   (name, head) : rest -> if scheme-equivalent (mono wanted) (mono head) then
     string-concat-all ["instance `", diagnostic-member-name name, "` serves ", diagnostic-dictionary wanted,
       " only when its method is applied directly to arguments that establish its obligations"]

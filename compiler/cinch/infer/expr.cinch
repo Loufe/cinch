@@ -12,7 +12,7 @@ import cinch/guarded
 import cinch/proof-goals (GoalFailed, GoalHole, StepFailed, StepSkipped, TacticStepOutcome, SiteTactic, SiteProofHole, SiteProofFailure)
 import data/nat (nat-from-int, nat-to-int, saturating-sub)
 import text/show (int-to-string, nat-to-string)
-import text/scan (string-contains, string-starts-with, string-strip)
+import text/scan (string-drop, string-contains, string-starts-with, string-strip)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CEArgumentsEnd, CEGiven, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPProof, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEffect, CoreEvidence, CoreGiven, CoreOperation, CoreTerm, core-effects, core-type, handler-body-direct, handler-clause-type, handler-is-evidence, handler-operation-scheme, handler-parts, handler-residual, handler-type, mutable-borrow)
 import cinch/core/ops (abstract-term, alternative-covers-using, borrowed-carrier, copy-out-type, map-term-types, normalize-pattern-types, normalize-term-types, recursive-value-writes, scope-region-closed, scope-type, task-result-type, task-type, thunk-function-parts)
 import cinch/core/total (erasable-value-argument, replace-utype)
@@ -950,7 +950,34 @@ check-inferred classes kinds families env locals expr expected st =
     Some done -> done
     None -> case infer-expected classes kinds families env locals expr expected st of
       (term, ss) -> case auto-force-thunk-for (expr-span expr) env expr expected term ss of
-        (forced, ready) -> subsume-term (expr-span expr) forced expected ready
+        (forced, ready) -> case subsume-term (expr-span expr) forced expected ready of
+          (result, done) -> if store-error-count done == store-error-count ready then (result, done)
+            else case slot-issue (context-aliases kinds) (normalize ready (core-type forced)) (normalize ready expected) [] of
+              "" -> (result, done)
+              message -> (result, add-error (expr-span expr) ("type mismatch: " <> message) ready)
+
+-- A failed nominal unification can otherwise report only its innermost
+-- differing argument. Use the declaration order only to recover labels.
+slot-issue: List Decl -> UType -> UType -> List (UType, UType) -> String
+slot-issue ds x y pairs = case (x,y) of
+  (UApp a arg, UApp b wanted) -> slot-issue ds a b ((arg,wanted) : pairs)
+  (UCon a _, UCon b _) | a == b -> slot-header-issue ds a pairs
+  _ -> ""
+
+slot-header-issue: List Decl -> String -> List (UType, UType) -> String
+slot-header-issue ds name pairs = case ds of
+  [] -> ""
+  DTypeSlots _ owner ps _ : _ | name == owner -> slot-differences ps pairs
+  _ : rest -> slot-header-issue rest name pairs
+
+slot-differences: List TypeParam -> List (UType, UType) -> String
+slot-differences ps pairs = case (ps,pairs) of
+  (p : more, (x,y) : rest) ->
+    let tail = slot-differences more rest in
+    if same-shape x y then tail else "slot " <> p.name <> " expected " <> display-type-text y <> ", found " <> display-type-text x <>
+      (if tail == "" then "" else ", " <> tail)
+  _ -> ""
+
 apply-spine: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> CoreTerm -> List Expr -> Store -> (CoreTerm, Store)
 apply-spine classes kinds families env locals fun args st = case args of
   [] -> (fun, st)
@@ -1853,7 +1880,15 @@ record-initializers classes kinds families env locals declared fields st = case 
               (case record-initializers classes kinds families bound locals declared rest prepared of
                 (finished, more, done) -> (finished, (id, name, sc, value) : more, done))))))
 infer-record-construction: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> String -> Expr -> Option UType -> Store -> (CoreTerm, Store)
-infer-record-construction classes kinds families env locals sp name fields wanted st = case hash-map-lookup name (context-records kinds) of
+infer-record-construction classes kinds families env locals sp name fields wanted st =
+  let anon = string-starts-with "#anon:" name
+      owner-name = if name /= "" && not anon then name else case wanted of
+        Some ty -> (case root-name (normalize st ty) of Some owner -> owner; None -> if anon then string-drop 6 name else "")
+        None -> case fields of
+          ERecordSpread _ base _ -> (case infer classes kinds families env locals base st of
+            (value, opened) -> case root-name (normalize opened (core-type value)) of Some owner -> owner; None -> "")
+          _ -> ""
+  in case hash-map-lookup owner-name (context-records kinds) of
   Some (RecordShape owner declared observations) -> (case record-expression-fields fields of
     Some values -> (case record-field-error declared (record-expression-labels values) [] of
       Some message -> term-error sp message st
@@ -1866,7 +1901,7 @@ infer-record-construction classes kinds families env locals sp name fields wante
                   (result, done) -> (record-initializer-lets sp bindings result, done)))
             None -> term-error sp "record constructor fields disagree with the checked declaration" ready)))
     None -> infer-record-update-with (RecordUpdateHooks infer check) classes kinds families env locals sp owner declared observations fields wanted st)
-  None -> term-error sp "record construction has no defining field contract" st
+  None -> term-error sp (if name == "" then "anonymous record needs an expected record type" else "record construction has no defining field contract") st
 infer-record-projection: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> String -> Store -> (CoreTerm, Store)
 infer-record-projection classes kinds families env locals sp value label st = infer-record-projection-with (RecordUpdateHooks infer check) classes kinds families env locals sp value label st
 -- The declared contracts are already parsed, and each one's identity is

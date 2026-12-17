@@ -38,6 +38,27 @@ main: Int
 main = if a == 6 && b == -3 && c == -42 then 0 else 1
 ```
 
+## Argument holes
+
+Each `_` in an application or operator expression introduces a parameter,
+in written order. Parentheses delimit a section. For example, `map (_ + 1)`
+passes a single function to `map`. A hole in a record field belongs to the
+surrounding application, so the two arguments of `serve` below are the host
+and port. An isolated `_` still needs an expression.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Config = { port: Int, backlog: Int }
+listen: Int -> Config -> Int
+listen host config = host + config.port + config.backlog
+serve: Int -> Int -> Int
+serve = listen _ { port = _, backlog = 2 }
+add: Int -> Int -> Int
+add x y = x + y
+main: Int
+main = serve ((add 10 _) 5) ((_ + 1) 24)
+```
+
 # Conditionals, case expressions, and guards
 
 `if cond then e1 else e2` is an expression whose condition must have type `Bool`. Non-boolean values (such as integers) never coerce implicitly and fail with `integer literal cannot have type Bool`.
@@ -218,6 +239,108 @@ main = sum-x (Point { x = 2, y = 5 })
 
 See [attributes and pragmas](23-attributes-and-pragmas.md) and [type layout](24-type-layout.md) for `erased` fields and representation guarantees.
 
+## Contextual construction and record bindings
+
+When the expected type fixes the constructor, a literal can omit its name.
+A spread supplies the base type for an update. A record pattern in `let`,
+`<-` or `<-?` can bind several fields at once. The pattern must be
+irrefutable. In particular, `<-?` propagates a failure of the computation
+and still requires the success pattern to match every success value.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Point = { x: Int, y: Int, z: Int }
+origin: Point
+origin = { x = 0, y = 0, z = 2 }
+move: Point -> Point
+move p = { ..p, x = p.x + 40 }
+total: Point -> Int
+total p = let Point { x, z, .. } = p in x + z
+main: Int
+main = total { x = (move origin).x, y = 0, z = 2 }
+```
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Response = { status: Int, body: Int, extra: Bool }
+get: Unit -> Result Int Int
+get u = do
+  Response { status, body, .. } <-? Ok (Response { status = 40, body = 2, extra = True })
+  Ok (status + body)
+main: Int
+main = case get () of Ok x -> x; Err e -> 0
+```
+
+## Shape arguments
+
+A shape groups labelled fields into **one ordinary argument**. Partially
+applying `listen` below supplies the host and leaves one argument. That
+argument can be any eligible record whose public fields have the required
+names and types, in any declaration order. A literal written at the call
+must supply exactly the required fields. A misspelt or additional field
+is an error. Ordinary record parameters still require their nominal type.
+
+<!-- cinch:run exit=42 -->
+```cinch
+shape Retry = { retries: Int }
+shape Options = { ..Retry, port: Int }
+data Config = { ..Options, secret: Bool }
+listen: Int -> Options -> Int
+listen host cfg = host + cfg.port + cfg.retries
+main: Int
+main = let local = listen 10 in local (Config { retries = 2, port = 30, secret = False })
+```
+
+To reuse a partial application with different record types, give it a shape
+signature. Ordinary local bindings retain Cinch’s value restriction.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Config = { port: Int, extra: Bool }
+listen: Int -> { port: Int } -> Int
+listen host cfg = host + cfg.port
+local: { port: Int } -> Int
+local = listen 10
+main: Int
+main = local (Config { port = 20, extra = True }) + local { port = 2 }
+```
+
+The named declaration is local to the module. Spread a shape into another
+shape or a record declaration to reuse its fields. Spreads cannot form a
+cycle or introduce duplicate labels. An anonymous shape works in a
+signature too, including a polymorphic callback.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data User = { name: String, ident: Int }
+get-id: { ident: a } -> a
+get-id u = u.ident
+main: Int
+main = case map get-id [User { name = "test", ident = 42 }] of
+  n : _ -> n
+  [] -> 0
+```
+
+Use the same open row in the final argument and result to preserve the
+caller’s record type and all unmentioned fields. Here the result still
+has type `Account`.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Account = { name: String, age: Int }
+rename: String -> { name: String, ..r } -> { name: String, ..r }
+rename name account = { ..account, name }
+main: Int
+main =
+  let next = rename "B" (Account { name = "A", age = 42 })
+  in if next.name == "B" then next.age else 0
+```
+
+The compiler generates constrained functions and record adapters using
+ordinary projections and updates. The initial implementation covers local
+record declarations and unqualified source imports with exported constructors.
+It does not search for a nominal type by field name.
+
 ## Field names shared across records
 
 Any number of records may declare the same field name, in one module or several, the prelude's included. `value.field` reads the record that `value`'s type names, so declaring a `name` field never conflicts with another record's `name`. When the operand's type is not known where the access is written (a lambda parameter whose type a later argument fixes, say), the access waits as a compiler-solved `HasField "field" r a` obligation and is solved once the definition's other constraints fix `r`; the result is the same direct projection a known type gets. An access whose operand's type nothing fixes is an error that names the field: annotate the operand, or constrain the function.
@@ -294,7 +417,7 @@ main: Int
 main = eq2 (1, 1)
 ```
 
-`_` is valid only in pattern position; using `_` as a term-level hole is rejected. Inline type annotations on patterns (such as `(v: Int)` in a `case` alternative) are also unsupported.
+A lone `_` in expression position is rejected. See [argument holes](#argument-holes) for partial application. Inline type annotations on patterns (such as `(v: Int)` in a `case` alternative) are also unsupported.
 
 <!-- cinch:reject contains="typed holes are not supported in the bootstrap slice" -->
 ```cinch
@@ -407,7 +530,7 @@ main =
 | `constructor Some is not covered by an unguarded row (...)` | Every row matching that constructor carries a guard. |
 | `variable a is bound twice in the same pattern` | Duplicate binder in a single pattern. |
 | `record pattern is missing field y` | A record pattern omits a declared field without `..`. |
-| `typed holes are not supported...` | `_` used in expression position. |
+| `typed holes are not supported...` | A lone `_` outside an argument section. |
 | `pattern type annotations are not supported...` | Type annotation `(v: T)` written inside a pattern. |
 | `a let statement in do must be pure` | An effectful expression appears in a `do` block's `let` binding. |
 | `cannot mutate a Mut borrow` | `refSet` or a mutating helper appears in a pure `let`/`where` binding; move it into `do`. |

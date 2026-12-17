@@ -633,6 +633,37 @@ parse-calc fuel toks src fix =
       other -> PBad
     other -> PBad
 
+-- A section owns the holes of this application or operator spine.
+-- Nested parenthesized sections have already become lambdas.
+section: Expr -> Expr
+section raw = case raw of
+  EVar _ _ -> raw
+  _ -> case section-body [] raw of
+    ([], _) -> raw
+    (args, body) -> ELam (expr-span raw) (reverse args) body
+
+#[diverges]
+section-body: List Pat -> Expr -> (List Pat, Expr)
+section-body args e = case e of
+  EVar sp "_" ->
+    let name = "section$" <> nat-to-string (list-length args)
+    in (PVar sp name : args, EVar sp name)
+  EApp sp f x -> section-pair args (EApp sp) f x
+  EBin sp op a b -> section-pair args (EBin sp op) a b
+  ERecord sp name fields -> case section-body args fields of
+    (ps, values) -> (ps, ERecord sp name values)
+  ERecordField sp label value rest -> section-pair args (ERecordField sp label) value rest
+  ERecordSpread sp base rest -> section-pair args (ERecordSpread sp) base rest
+  ERecordInit sp path (Some x) rest -> section-pair args (\a b -> ERecordInit sp path (Some a) b) x rest
+  ERecordInit sp path None rest -> case section-body args rest of
+    (ps, tail) -> (ps, ERecordInit sp path None tail)
+  _ -> (args, e)
+
+#[diverges]
+section-pair: List Pat -> (Expr -> Expr -> Expr) -> Expr -> Expr -> (List Pat, Expr)
+section-pair args build a b = case section-body args a of
+  (next, x) -> case section-body next b of (ps, y) -> (ps, build x y)
+
 parse-expr: List LToken -> Bytes -> List (String, Fix) -> Ps Expr
 parse-expr toks src fix = parse-expr-f (expr-fuel toks) toks src fix
 
@@ -649,7 +680,7 @@ parse-expr-f fuel toks src fix =
         PBad -> case parse-have-by (fuel - 1) toks src fix of
           POk e rest -> POk e rest
           PBad -> case parse-chain (fuel - 1) toks src 0 fix of
-            POk e rest -> case rest of
+            POk raw rest -> let e = section raw in case rest of
               t : rest2 ->
                 if is-colon-t (lt-token t) then
                   case parse-type rest2 src of
@@ -720,7 +751,7 @@ app-args fuel head toks src fix acc =
   else case toks of
     t : rest ->
       if is-word-t (lt-token t) "with" then finish-app head toks acc
-      else if starts-atom (lt-token t) then
+      else if starts-atom (lt-token t) || (is-punct-t (lt-token t) "{" && not (lt-virtual t)) then
         case parse-atom-f (fuel - 1) toks src fix of
           POk a rest2 -> app-args (fuel - 1) head rest2 src fix (a : acc)
           PBad -> finish-app head toks acc
@@ -864,9 +895,10 @@ parse-postfix fuel value toks src fix =
       ECon sp name (EArgsEnd end) -> (case parse-record-expr-fields-f (fuel - 1) sp (\at fields -> ERecord at name fields) rest src fix [] of
         POk constructed more -> parse-postfix (fuel - 1) constructed more src fix
         PBad -> PBad)
-      EVar sp name -> (case parse-record-expr-fields-f (fuel - 1) sp (\at fields -> ERecord at name fields) rest src fix [] of
-        POk constructed more -> parse-postfix (fuel - 1) constructed more src fix
-        PBad -> PBad)
+      EVar sp name | (case fix of ("$meta-query", _) : _ -> True; _ -> False) ->
+        (case parse-record-expr-fields-f (fuel - 1) sp (\at fields -> ERecord at name fields) rest src fix [] of
+          POk query more -> parse-postfix (fuel - 1) query more src fix
+          PBad -> PBad)
       other -> POk value toks)
       else if is-punct-t (lt-token t) "@" then (case rest of
         brace : fields | is-punct-t (lt-token brace) "{" -> (case parse-record-expr-fields-f (fuel - 1) (expr-span value) (\at supplied -> ESupplied at value supplied) fields src fix [] of
@@ -928,7 +960,9 @@ parse-atom-base fuel toks src fix =
         if p == "(" then parse-paren-expr (fuel - 1) (sp-of t) rest src fix
         else if p == "{" && not (lt-virtual t) then (case rest of
           close : tail | is-punct-t (lt-token close) "}" -> POk (EMap (span-join (sp-of t) (sp-of close)) (EArgsEnd (sp-of close))) tail
-          other -> map-items (fuel - 1) (sp-of t) rest src fix [])
+          other -> case parse-record-expr-fields-f (fuel - 1) (sp-of t) (\at fields -> ERecord at "" fields) rest src fix [] of
+            POk record more -> POk record more
+            PBad -> map-items (fuel - 1) (sp-of t) rest src fix [])
         else if p == "[" then parse-list-expr (fuel - 1) (sp-of t) rest src fix
         else if p == "[|" then parse-quotation (fuel - 1) (sp-of t) rest src fix
         else if p == "$" then parse-splice-f (fuel - 1) (sp-of t) rest src fix
@@ -1041,17 +1075,20 @@ is-irrefutable-do-leaf: Pat -> Bool
 is-irrefutable-do-leaf pat = case pat of
   PVar _ _ -> True
   PWild _ -> True
+  PRecord _ _ ps -> is-irrefutable-do-spine ps
   PTuple _ ps -> is-irrefutable-do-spine ps
   _ -> False
 
 is-irrefutable-do-spine: Pat -> Bool
 is-irrefutable-do-spine ps = case ps of
+  PRecordField _ _ first rest -> is-irrefutable-do-leaf first && is-irrefutable-do-spine rest
   PArg _ first rest -> is-irrefutable-do-leaf first && is-irrefutable-do-spine rest
   PArgsEnd _ -> True
   _ -> False
 
 is-irrefutable-do-tuple: Pat -> Bool
 is-irrefutable-do-tuple pat = case pat of
+  PRecord _ _ ps -> is-irrefutable-do-spine ps
   PTuple _ ps -> is-irrefutable-do-spine ps
   _ -> False
 
@@ -1477,10 +1514,18 @@ parse-local fuel toks src fix =
         PBad -> parse-strict-local (fuel - 1) toks src fix)
       PBad -> parse-strict-local (fuel - 1) toks src fix)
 
+starts-record-binding: List LToken -> Bool
+starts-record-binding toks = case toks of
+  first : brace : _ | is-punct-t (lt-token brace) "{" -> (case lt-token first of TCon _ -> True; _ -> False)
+  _ -> False
+
 #[decreases(fuel)]
 parse-strict-local: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps LocalSyntax
 parse-strict-local fuel toks src fix =
   if fuel == 0 then PBad
+  else if starts-record-binding toks then case parse-tuple-binding (fuel - 1) toks src fix of
+    POk (pattern, value) rest -> POk (LocalStrict pattern value) rest
+    PBad -> PBad
   else case parse-value-name toks of
     POk name rest -> case rest of
       t : rest2 ->
@@ -1510,6 +1555,7 @@ parse-tuple-binding fuel toks src fix =
   if fuel == 0 then PBad
   else case parse-pat toks src of
     POk p rest -> case p of
+      PRecord _ _ _ | is-irrefutable-do-leaf p -> tuple-binding-rhs (fuel - 1) p rest src fix
       PTuple s args -> tuple-binding-rhs (fuel - 1) p rest src fix
       PWild s -> tuple-binding-rhs (fuel - 1) p rest src fix
       PVar s name -> tuple-binding-rhs (fuel - 1) p rest src fix

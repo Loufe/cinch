@@ -2065,6 +2065,16 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 }
             }
             self.uni.commit(outer);
+            if let Some(labels) = wanted_z.class.rsplit('.').next().and_then(|c| c.strip_prefix("View$")) {
+                if let Some((record, types)) = wanted_z.args.split_first() {
+                    let fields = labels.split('$').zip(types)
+                        .map(|(name, ty)| format!("{name}: {ty}")).collect::<Vec<_>>().join(", ");
+                    return Err(InternalSolveErr::plain(Error::at(
+                        span,
+                        format!("shape mismatch: {record} must expose {{ {fields} }}"),
+                    )));
+                }
+            }
             return Err(InternalSolveErr::plain(Error::at(
                 span,
                 crate::diagnostic!(

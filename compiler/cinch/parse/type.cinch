@@ -22,7 +22,7 @@ import algebra/semigroup
 
 export PBad, POk, Ps, bytes-to-string, is-colon-t, is-deriving-arg-start, is-proj-dot-t, is-punct-t
 export is-qual-slash-t, join-dots, op-name-of, parens-followed-by-darrow
-export parse-bounds, parse-enclosed-param, parse-params, parse-path, parse-scheme, parse-type
+export effect-row-items-f, parse-bounds, parse-enclosed-param, parse-params, parse-path, parse-scheme, parse-type
 export parse-type-app, parse-type-atom, parse-type-infix, sp-of, starts-type-atom
 
 data Ps a
@@ -155,6 +155,7 @@ parse-params-f: List LToken -> Bytes -> List TypeParam -> Nat -> Ps (List TypePa
 parse-params-f toks src acc fuel =
   if fuel == 0 then PBad
   else case toks of
+    l : dots : r : tail | is-punct-t (lt-token l) "{" && is-punct-t (lt-token dots) ".." && is-punct-t (lt-token r) "}" -> POk (reverse acc) toks
     t : rest -> case lt-token t of
       TVar s ->
         if s == "deriving" && is-deriving-arg-start rest then POk (reverse acc) toks
@@ -233,6 +234,10 @@ forall-rest-f sp toks src fuel =
   if fuel == 0 then PBad
   else case parse-params-f toks src [] (fuel - 1) of
     POk names rest -> case rest of
+      l : dots : r : d : rest2 | is-punct-t (lt-token l) "{" && is-punct-t (lt-token dots) ".." && is-punct-t (lt-token r) "}" && is-punct-t (lt-token d) "." ->
+        case parse-type-f rest2 src (fuel - 1) of
+          POk body rest3 -> POk (TForall sp (forall-param-spine sp (TypeParam sp ".." None True : names)) body) rest3
+          PBad -> PBad
       d : rest2 ->
         if is-punct-t (lt-token d) "." then case names of
           [] -> PBad
@@ -393,6 +398,7 @@ effect-row-items-f toks src acc tail fuel =
         (case rest of
           v : more -> case lt-token v of
             TVar name -> effect-row-items-f more src acc (Some name) (fuel - 1)
+            TCon name -> effect-row-items-f more src (TName (sp-of v) (string-concat ".." name) : acc) tail (fuel - 1)
             other -> PBad
           [] -> PBad)
       else if is-punct-t (lt-token t) "|" then PBad
@@ -912,6 +918,23 @@ is-pipe-tok: Token -> Bool
 is-pipe-tok k = is-punct-t k "|" || (case k of TOp op -> op == "|"; _ -> False)
 
 #[decreases(fuel)]
+shape-fields: Nat -> Span -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps TypeExpr
+shape-fields fuel sp toks src acc =
+  if fuel == 0 then PBad else case toks of
+    close : rest | is-punct-t (lt-token close) "}" -> POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) None) rest
+    comma : key : sep : rest | is-punct-t (lt-token comma) "," -> case lt-token key of
+      TVar label | is-colon-t (lt-token sep) -> case parse-type-f rest src (fuel - 1) of
+        POk ty tail -> shape-fields (fuel - 1) sp tail src ((label, ty) : acc)
+        PBad -> PBad
+      TPunct ".." -> case (lt-token sep, rest) of
+        (TVar row, close : tail) | is-punct-t (lt-token close) "}" ->
+          POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) (Some row)) tail
+        _ -> PBad
+      TPunct "}" -> POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) None) (sep : rest)
+      _ -> PBad
+    _ -> PBad
+
+#[decreases(fuel)]
 parse-brace-refinement-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
 parse-brace-refinement-f sp toks src fuel =
   if fuel == 0 then PBad
@@ -927,7 +950,7 @@ parse-brace-refinement-f sp toks src fuel =
                     POk (TRefined (span-join sp (sp-of close)) pred carrier) tail
                   _ -> PBad
                 PBad -> PBad
-            _ -> PBad
+            _ -> shape-fields (fuel - 1) sp rest2 src [(name, carrier)]
           PBad -> PBad
       _ -> PBad
     _ -> PBad

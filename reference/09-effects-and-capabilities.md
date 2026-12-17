@@ -11,6 +11,21 @@ Each stays independent: supplying a capability never removes an effect from a ro
 
 # Effect rows and computation types
 
+A module can name a closed row with `effects` and include it in another row
+with `..`. The alias expands at the signature, so `Full Int` in the
+example means `[IO, STM] Int`. The usual effect checks apply after expansion.
+Alias declarations can appear in either order. Cycles are rejected.
+
+<!-- cinch:run exit=42 -->
+```cinch
+effects Full = [..Base, STM]
+effects Base = [IO]
+identity: Int -> Full Int
+identity x = x
+main: Int
+main = 42
+```
+
 Every effectful result carries a prefix effect row `[...]` directly before its return type. Pure functions omit the brackets:
 
 | Syntax | Meaning |
@@ -21,7 +36,7 @@ Every effectful result carries a prefix effect row `[...]` directly before its r
 | `A -> [..e] B` | Open row consisting solely of row variable `e`. |
 | `A -> [Poke, ..e] B` | Open row containing `Poke` plus tail variable `e`. |
 
-Multiple labels inside brackets are comma-separated (for example `[Async r, IO r, Cancel r]`). The tail after `..` must be a row variable, never a concrete effect constructor.
+Multiple labels inside brackets are comma-separated (for example `[Async r, IO r, Cancel r]`). An open tail such as `..e` must be a row variable. A spread such as `..Base` expands a closed effect alias in place.
 
 Row variables have kind `Row`. Unconstrained row variables in a signature generalize automatically, or you can bind `(e: Row)` explicitly in `forall`. Annotating a row variable with another kind fails checking:
 

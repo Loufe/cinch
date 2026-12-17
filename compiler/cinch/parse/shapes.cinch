@@ -1,0 +1,322 @@
+-- Module-local shapes are compiled to ordinary constrained functions.
+-- No layout assumptions: the adapters project by label, and an open
+-- update rebuilds the caller's original record through its constructor.
+import cinch/ast
+import cinch/ast/codec (source-identity-type)
+import cinch/document (json-eq)
+import text/lex/token (Span)
+import text/show (nat-to-string)
+import text/scan (string-starts-with, string-drop, string-join, string-split-on)
+import algebra/semigroup
+import data/list
+import data/ordering (Ordering, LT, EQ, GT)
+
+export lower-shapes, carrier-name, imported-views
+
+data Headers = {
+  shapes: List (String, List (String, TypeExpr)),
+  rows: List (String, TypeExpr),
+}
+
+data View = {
+  site: Span,
+  index: Nat,
+  key: String,
+  fields: List (String, TypeExpr),
+  update: Bool,
+}
+
+headers: Headers -> Decl -> Headers
+headers hs d = case d of
+  DRecord sp name [] fields | string-starts-with "$shape$" name ->
+    Headers { ..hs, shapes = (string-drop 7 name, fields) : hs.shapes }
+  DSig sp name row | string-starts-with "$effects$" name ->
+    Headers { ..hs, rows = (string-drop 9 name, row) : hs.rows }
+  _ -> hs
+
+-- Expand spreads in the lexical module. Cycle detection uses a path,
+-- so two independent declarations can both include the same group.
+#[diverges]
+flatten-fields: Headers -> List String -> List (String, TypeExpr) -> List (String, TypeExpr)
+flatten-fields hs path fields = case fields of
+  [] -> []
+  ("..", TName sp name) : rest ->
+    let group = if elem name path then [("", TUnmodeled sp "cyclic shape")] else case lookup name hs.shapes of
+          None -> [("", TUnmodeled sp "unknown shape")]
+          Some fs -> flatten-fields hs (name : path) fs
+    in group <> flatten-fields hs path rest
+  item : rest -> item : flatten-fields hs path rest
+
+#[diverges]
+expand-label: Headers -> List String -> TypeExpr -> List TypeExpr
+expand-label hs path label = case label of
+  TName sp text | string-starts-with ".." text ->
+    let name = string-drop 2 text in
+    if elem name path then [TUnmodeled sp "cyclic effect alias"] else case lookup name hs.rows of
+      Some (TRow _ args None) -> concat-map (expand-label hs (name : path)) (type-args-of args)
+      _ -> [TUnmodeled sp "unknown effect alias"]
+  _ -> [label]
+
+expand-row: Headers -> TypeExpr -> TypeExpr
+expand-row hs row = case row of
+  TRow sp args tail -> TRow sp (type-arg-spine sp (concat-map (expand-label hs []) (type-args-of args))) tail
+  _ -> row
+
+#[diverges]
+effects: Headers -> TypeExpr -> TypeExpr
+effects hs ty = case ty of
+  TFun sp a b -> case b of
+    TApp at (TName _ name) (TArg _ result (TArgsEnd _)) -> case lookup name hs.rows of
+      Some row -> TFunEff sp (effects hs a) (expand-row hs row) (effects hs result)
+      None -> TFun sp (effects hs a) (effects hs b)
+    _ -> TFun sp (effects hs a) (effects hs b)
+  TFunEff sp a row b -> TFunEff sp (effects hs a) (expand-row hs row) (effects hs b)
+  TForall sp ps body -> TForall sp ps (effects hs body)
+  TUsing sp ctx body -> TUsing sp ctx (effects hs body)
+  TUsageArrow sp mult body -> TUsageArrow sp mult (effects hs body)
+  TApp sp (TName at name) (TArg _ result (TArgsEnd _)) -> case lookup name hs.rows of
+    Some row -> TApp sp (TName at "Thunk") (type-arg-spine sp [expand-row hs row, effects hs result])
+    None -> TApp sp (TName at name) (type-arg-spine sp [effects hs result])
+  TApp sp h args -> TApp sp h (effects hs args)
+  TArg sp a b -> TArg sp (effects hs a) (effects hs b)
+  TTuple sp args -> TTuple sp (effects hs args)
+  _ -> ty
+
+compare-label: String -> String -> Ordering
+compare-label a b =
+  let n = string-compare a b
+  in if n < 0 then LT else if n > 0 then GT else EQ
+
+field-order: (String, TypeExpr) -> (String, TypeExpr) -> Ordering
+field-order a b = case (a,b) of ((x,_),(y,_)) -> compare-label x y
+
+literal-labels: Expr -> List String
+literal-labels fields = case fields of
+  ERecordField _ label _ rest -> label : literal-labels rest
+  _ -> []
+
+carrier-name: Expr -> String
+carrier-name fields = "Shape$" <> string-join "$" (sort-by compare-label (literal-labels fields))
+
+shape-of: Headers -> TypeExpr -> Option (List (String, TypeExpr), Option String)
+shape-of hs ty = case ty of
+  TNamed _ "$shape" fields tail -> Some (sort-by field-order (type-bounds-of fields), tail)
+  TName _ name -> case lookup name hs.shapes of
+    None -> None
+    Some fs -> Some (sort-by field-order (flatten-fields hs [name] fs), None)
+  _ -> None
+
+apply-type: Span -> String -> List TypeExpr -> TypeExpr
+apply-type sp name args = case args of
+  [] -> TName sp name
+  _ -> TApp sp (TName sp name) (type-arg-spine sp args)
+
+row-name: Nat -> String
+row-name i = "source$" <> nat-to-string i
+
+view-bound: View -> (String, TypeExpr)
+view-bound v = ("", apply-type v.site ("View$" <> v.key) (TName v.site (row-name v.index) : map snd v.fields))
+
+#[diverges]
+domains: Headers -> Nat -> TypeExpr -> (TypeExpr, List View)
+domains hs i ty = case ty of
+  TFun s a b -> domain hs i (TFun s) a b
+  TFunEff s a row b -> domain hs i (\x -> TFunEff s x row) a b
+  _ -> (ty, [])
+
+#[diverges]
+domain: Headers -> Nat -> (TypeExpr -> TypeExpr -> TypeExpr) -> TypeExpr -> TypeExpr -> (TypeExpr, List View)
+domain hs i build a b = case shape-of hs a of
+  None -> case domains hs (i + 1) b of (body, vs) -> (build a body, vs)
+  Some (fields, tail) ->
+    let site = type-expr-span a
+        row = TName site (row-name i)
+        key = string-join "$" (map fst fields)
+    in case tail of
+      None -> case domains hs (i + 1) b of
+        (body, vs) -> (build row body, View site i key fields False : vs)
+      Some name -> case shape-of hs b of
+        Some (result, Some r) | name == r && json-eq (source-identity-type (type-bound-spine site fields)) (source-identity-type (type-bound-spine site result)) ->
+          (build row row, [View site i key fields True])
+        _ -> (TUnmodeled site "open shape must preserve its row", [])
+
+domain-error: TypeExpr -> Option (Span, String)
+domain-error ty = case ty of
+  TFun _ _ b -> domain-error b
+  TFunEff _ _ _ b -> domain-error b
+  TUnmodeled sp msg | msg == "open shape must preserve its row" -> Some (sp, msg)
+  _ -> None
+
+lower-type: Headers -> TypeExpr -> (TypeExpr, List View)
+lower-type hs ty =
+  let (written, body) = case ty of TForall _ ps inner -> (forall-params-of ps, inner); _ -> ([], ty)
+      sp = type-expr-span ty
+  in case domains hs 0 body of
+    (result, []) -> case domain-error result of
+      Some (at, msg) -> (TUnmodeled at msg, [])
+      None -> (ty, [])
+    (result, views) ->
+      let required = TUsing sp (type-bound-spine sp (map view-bound views)) result
+          extra = map (\v -> TypeParam v.site (row-name v.index) None True) views
+      in case written of
+        [] -> (required, views)
+        _ -> (TForall sp (forall-param-spine sp (extra <> written)) required, views)
+
+wrap: View -> (List Pat, Expr) -> (List Pat, Expr)
+wrap v clause = case clause of
+  (pats, body) -> case split-at v.index pats of
+    (prior, formal : rest) ->
+      let sp = v.site
+          raw = "record$" <> nat-to-string v.index
+          argument = EVar sp raw
+          read = EApp sp (EVar sp ("view$" <> v.key)) argument
+          value = if v.update then EApp sp (EApp sp (EVar sp ("change$" <> v.key)) (ELam sp [formal] body)) argument
+            else ECase sp read (EAlt sp formal body (EAltsEnd sp))
+      in (prior <> (PVar sp raw : rest), value)
+    _ -> clause
+
+wrap-decl: List (String, List View) -> Decl -> Decl
+wrap-decl functions d = case d of
+  DFun sp name clauses -> case lookup name functions of
+    Some views -> DFun sp name (map (\clause -> foldr wrap clause views) clauses)
+    None -> d
+  _ -> d
+
+-- All shapes with the same labels share a parameterized carrier. The
+-- instance head retains the actual types, including record parameters.
+projection: Span -> String -> String -> Expr
+projection sp source label = EProject sp (EVar sp source) label
+
+read-fields: Span -> List String -> Expr
+read-fields sp labels = foldr (\label rest -> ERecordField sp label (projection sp "raw" label) rest) (EArgsEnd sp) labels
+
+updated-fields: Span -> List String -> Expr
+updated-fields sp labels =
+  let changes = foldr (\label rest -> ERecordInit sp [label] (Some (projection sp "updated" label)) rest) (EArgsEnd sp) labels
+  in ERecordSpread sp (EVar sp "raw") changes
+
+data-type: Span -> String -> List TypeParam -> TypeExpr
+data-type sp name ps = apply-type sp name (map (\p -> TName sp p.name) ps)
+
+adapter: View -> Decl -> Option Decl
+adapter v d = case d of
+  DRecord sp name ps fields ->
+    let labels = map fst v.fields
+        types = filter-map (\label -> lookup label fields) labels
+        read = ERecord sp ("Shape$" <> v.key) (read-fields sp labels)
+        change = EApp sp (EVar sp "transform") read
+        update = ELet sp (EBinding sp "updated" change (EBindingsEnd sp)) (ERecord sp name (updated-fields sp labels))
+        reader = DFun sp ("view$" <> v.key) [([PVar sp "raw"], read)]
+        writer = DFun sp ("change$" <> v.key) [([PVar sp "transform", PVar sp "raw"], update)]
+        methods = if v.update then [reader,writer] else [reader]
+        target = apply-type sp ("View$" <> v.key) (data-type sp name ps : types)
+    in if list-length labels /= list-length types then None
+       else Some (DInstance sp True ("View$" <> v.key <> "$" <> name) ps target (decl-spine sp methods))
+  _ -> None
+
+derive-view: List Decl -> View -> List Decl
+derive-view ds v =
+  let sp = v.site
+      params = map (\(i, _) -> TypeParam sp ("value" <> nat-to-string i) None False) (indexed v.fields)
+      view = "Shape$" <> v.key
+      shape = data-type sp view params
+      fields = zip (map fst v.fields) (map (\p -> TName sp p.name) params)
+      record = DRecord sp view params fields
+      raw = TName sp "record"
+      reader = DSig sp ("view$" <> v.key) (TFun sp raw shape)
+      writer = DSig sp ("change$" <> v.key) (TFun sp (TFun sp shape shape) (TFun sp raw raw))
+      methods = if v.update then [reader,writer] else [reader]
+      cls = DClass sp ("View$" <> v.key) (TypeParam sp "record" None False : params) (decl-spine sp methods)
+  in record : cls : filter-map (adapter v) (record : ds)
+
+add-view: List View -> View -> List View
+add-view views v = case views of
+  [] -> [v]
+  prev : rest -> if prev.key == v.key then View { ..prev, update = prev.update || v.update } : rest
+                 else prev : add-view rest v
+
+validate-fields: Span -> List String -> List (String, TypeExpr) -> List Decl
+validate-fields sp seen fields = case fields of
+  [] -> []
+  ("", TUnmodeled at msg) : _ -> [DUnmodeled at msg]
+  (key, _) : rest -> if elem key seen then [DUnmodeled sp ("duplicate shape field " <> key)]
+    else validate-fields sp (key : seen) rest
+
+validate-row: Headers -> Span -> TypeExpr -> List Decl
+validate-row hs sp row = case expand-row hs row of
+  TRow _ labels None -> filter-map (\x -> case x of TUnmodeled at msg -> Some (DUnmodeled at msg); _ -> None) (type-args-of labels)
+  _ -> [DUnmodeled sp "effect alias must be closed"]
+
+duplicate-alias: String -> List (String, a) -> Bool
+duplicate-alias name entries = case filter (\pair -> fst pair == name) entries of
+  _ : _ : _ -> True
+  _ -> False
+
+prepare: Headers -> List (String, List View) -> Decl -> (List (String, List View), List Decl)
+prepare hs acc d = case d of
+  DSig sp name ty | string-starts-with "$effects$" name ->
+    if duplicate-alias (string-drop 9 name) hs.rows then (acc, [DUnmodeled sp "duplicate effect alias"])
+    else (acc, validate-row hs sp ty)
+  DSig sp name ty ->
+    let value = case hs.rows of [] -> ty; _ -> effects hs ty
+    in case lower-type hs value of
+      (TUnmodeled at msg, []) | msg == "open shape must preserve its row" -> (acc, [DUnmodeled at msg])
+      (new, []) -> (acc, [DSig sp name new])
+      (new, groups) -> ((name, groups) : acc, [DSig sp name new] <> concat-map (\v -> validate-fields sp [] v.fields) groups)
+  DRecord sp name params fields | string-starts-with "$shape$" name ->
+    if duplicate-alias (string-drop 7 name) hs.shapes then (acc, [DUnmodeled sp "duplicate shape"])
+    else (acc, validate-fields sp [] (flatten-fields hs [] fields))
+  DRecord sp name params fields | any (\pair -> fst pair == "..") fields ->
+    let full = flatten-fields hs [] fields
+    in (acc, DRecord sp name params full : validate-fields sp [] full)
+  _ -> (acc, [d])
+
+lower-shapes: List Decl -> List Decl
+lower-shapes ds =
+  let hs = foldl headers (Headers [] []) ds
+      (functions, groups) = map-accum (prepare hs) [] ds
+      views = foldl add-view [] (concat-map snd functions)
+      all-decls = concat groups
+  in case views of
+    [] -> all-decls
+    _ -> map (wrap-decl functions) all-decls <> concat-map (derive-view all-decls) views
+
+-- Imports of abstract constructors cannot manufacture record evidence.
+exports-record: String -> Decl -> Bool
+exports-record label d = case d of
+  DExport _ _ items -> any (\item -> case item of ExportFull _ [name] -> name == label; _ -> False) items
+  _ -> True
+
+selected-record: List Decl -> List (String, Option String) -> List String -> Decl -> Bool
+selected-record ds members hidden d = case d of
+  DRecord _ name _ _ ->
+    let selected = case members of [] -> True; _ -> case lookup name members of Some None -> True; _ -> False
+    in selected && not (elem name hidden) && not (string-starts-with "Shape$" name) && all (exports-record name) ds
+  _ -> False
+
+source-records: List Module -> Decl -> List Decl
+source-records modules d = case d of
+  DImport _ path _ None members hidden _ -> case find (\m -> m.name == path) modules of
+    Some source ->
+      let ds = module-decls source
+      in filter (selected-record ds members hidden) ds
+    None -> []
+  _ -> []
+
+imported-view: Decl -> Option View
+imported-view d = case d of
+  DClass sp name ps members | string-starts-with "View$" name ->
+    let key = string-drop 5 name
+        fields = map (\label -> (label, TNoKind sp)) (string-split-on "$" key)
+    in Some (View sp 0 key fields (list-length (decls-of members) > 1))
+  _ -> None
+
+imported-views: List Module -> Module -> Module
+imported-views modules m =
+  let ds = module-decls m
+  in case filter-map imported-view ds of
+    [] -> m
+    views ->
+      let records = concat-map (source-records modules) ds
+          added = concat-map (\v -> filter-map (adapter v) records) views
+      in Module { ..m, decls = decl-spine m.span (ds <> added) }

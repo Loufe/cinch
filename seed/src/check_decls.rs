@@ -7128,6 +7128,8 @@ fn rewrite_rec_captures(
 
 fn has_slot_header(d: &ast::Decl) -> bool {
     match d {
+        ast::Decl::Attributed { inner, .. } => has_slot_header(inner),
+        ast::Decl::ValueSig { ty, .. } => matches!(ty, ast::Type::Forall(ps, _, _) if ps.iter().any(|p| p.name.text == "..")),
         ast::Decl::Data(data) => data.params.first().is_some_and(|p| p.slot.is_some()),
         ast::Decl::TypeAlias(alias) => alias.params.first().is_some_and(|p| p.slot.is_some()),
         _ => false,
@@ -42071,6 +42073,9 @@ fn check_program_multi_full_prepared_core(
         let views = target_views(modules_buf.as_slice(), resolve_profile)?;
         modules_buf = ModuleSlice::Owned(views);
     }
+    if let Some(expanded) = crate::parser::shapes::imported_views(modules_buf.as_slice()) {
+        modules_buf = ModuleSlice::Owned(expanded);
+    }
     let already_isolated = IN_ISOLATED_CHECK.with(|flag| flag.get());
     let (compile_fail_cases, mutation_targets) = if !already_isolated {
         if crate::mutate::any_compile_fail_attr(modules_buf.as_slice()) {
@@ -42464,7 +42469,8 @@ fn check_program_multi_full_prepared_core(
                 .map_err(|e| in_named_module(&c.module_files, &mname, e))?;
         }
         for iface in scx.imported.values() { c.import_slot_contracts(iface)?; }
-        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some())) {
+        if c.interface_binders.values().any(|ps| ps.first().is_some_and(|p| p.slot.is_some()))
+            || states.iter().any(|s| s.flat.iter().any(|(_, d)| has_slot_header(d))) {
             for &idx in &post_surface_order {
                 let state = &mut states[idx];
                 c.check_slot_defaults(state)
