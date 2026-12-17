@@ -372,6 +372,7 @@ let
   };
 in
 {
+  cinch-clang = llvmPackages.clang;
   inherit cinch-bootstrap-tools cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable
     cinch-unicode-tools cinch-base32-bench cinch-llvm-daemon cinch-llvm-daemon-native
     stdTool seed-compiler provider-compiler pins ladder;
