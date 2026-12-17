@@ -17,6 +17,8 @@ import text/scan (string-contains, string-drop, string-ends-with, string-index-o
 import text/show (nat-to-string)
 import cinch/ast (Decl, DCorec, DForeign, DInlineHint, DModuleProfile, DPrim, DProof, DSpec, decl-name)
 import cinch/index (graph-finish-order, graph-neighbors, reverse-graph-edges)
+import cinch/document (Json, JArr, JNull, JObj, JStr)
+import cinch/nominal (interface-global)
 import cinch/proof (AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast, AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth, Proposition)
 import cinch/type/syntax (Store, UError, UType, add-error)
 import cinch/type (Scheme, mono, scheme-body)
@@ -26,7 +28,7 @@ import cinch/logical (check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/parallel (CompileTuning)
 import cinch/infer/termination/arith (MeasureExpr, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MVar, TermEnv, empty-term-env, with-hyp, bind-given, prove-omega, prove-unsat, arith-var, decode-global-name, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id, parse-decreases-measures, eval-measure-at, type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term, cond-branch-facts, has-diverge-effect)
 
-export check-termination-and-redundant-diverges, def-owner-mod, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
+export check-termination-and-redundant-diverges, def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
 data CallSite = {
   cs-callee: String,
@@ -1010,8 +1012,8 @@ out-edge-reaches-div self-name refs defs div-set = case refs of
 
 -- Note: For mutual SCCs, exclude calls within the same SCC or check reaches-div from the post-probe residual div set!
 -- Filter initial div-set to exclude defs that are proved-terminating AND have no outgoing div deps iteratively (not needed: exclude `proved-names` when all defs in SCC proved!).
-check-termination-and-redundant-diverges: CompileTuning -> String -> List Decl -> List CoreData -> List Decl -> List CoreDefinition -> Store -> (List (String, String), Store)
-check-termination-and-redundant-diverges tuning home ds _ specs all-defs st =
+check-termination-and-redundant-diverges: CompileTuning -> String -> List Decl -> List String -> List Decl -> List CoreDefinition -> Store -> (List (String, String), List (String, String), Store)
+check-termination-and-redundant-diverges tuning home ds imported specs all-defs st =
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
@@ -1020,9 +1022,51 @@ check-termination-and-redundant-diverges tuning home ds _ specs all-defs st =
   let sccs = extract-sccs bwd order hash-map-empty in
   let (cands, proved, st1) = process-sccs tuning home ds st fwd defs sccs in
   let init-div = collect-initial-div ds defs in
-  let residual-div = subtract-proved proved init-div in
+  let residual-div = subtract-proved proved init-div <> imported in
   let div-closure = propagate-div-closure (list-length defs + 2) defs residual-div in
-  emit-candidate-warnings ds div-closure defs cands (report-undeclared-diverges home ds init-div defs st1)
+  let reach = propagate-div-closure (list-length defs + 2) defs (init-div <> imported) in
+  let (warnings, st2) = emit-candidate-warnings ds div-closure defs cands (report-undeclared-diverges home ds init-div reach defs st1) in
+  (warnings, divergence-facts home reach defs, st2)
+
+-- ---------------------------------------------------------------------------
+-- Divergence across interfaces
+
+-- | A definition that says it may diverge, or reaches one that says so,
+-- records that in its interface as an assertion fact, spelled as the seed
+-- spells it, so an importer answers to it without the bodies. This checker
+-- tracks no cancellation scopes, so every such definition is uncancellable.
+diverges-fact: String
+diverges-fact = "diverges=uncancellable"
+
+divergence-facts: String -> List String -> List CoreDefinition -> List (String, String)
+divergence-facts home reach defs = filter-map (\d ->
+    if total-core-has (d.name) reach then Some (def-owner-mod home (d.name) <> "." <> short-global-name (d.name), diverges-fact)
+    else None) defs
+
+-- | The definitions the imported interfaces record as diverging, by the
+-- global names a body refers to them with.
+imported-diverging: List (String, Json) -> List String
+imported-diverging docs = concat-map (\(owner, doc) -> diverging-rows owner (json-field "assertions" doc)) docs
+
+diverging-rows: String -> Json -> List String
+diverging-rows owner rows = case rows of
+  JArr row rest ->
+    let more = diverging-rows owner rest in
+    (case json-field "name" row of
+      JStr local | states-divergence (json-field "facts" row) -> interface-global (owner <> "." <> local) : more
+      other -> more)
+  other -> []
+
+states-divergence: Json -> Bool
+states-divergence facts = case facts of
+  JArr (JStr stated) rest -> string-starts-with "diverges" stated || states-divergence rest
+  JArr _ rest -> states-divergence rest
+  other -> False
+
+json-field: String -> Json -> Json
+json-field wanted doc = case doc of
+  JObj key value rest -> if key == wanted then value else json-field wanted rest
+  other -> JNull
 
 -- ---------------------------------------------------------------------------
 -- The viral reading of `#[diverges]`
@@ -1042,11 +1086,9 @@ asks-for-declared-diverges decl = case decl of
 -- definition that reaches a `#[diverges]` one must carry the marker itself.
 -- Reachability starts from every marked definition, proved terminating or
 -- not: the marker is what a caller answers to.
-report-undeclared-diverges: String -> List Decl -> List String -> List CoreDefinition -> Store -> Store
-report-undeclared-diverges home ds marked defs st =
-  if not (any asks-for-declared-diverges ds) then st else
-  let reach = propagate-div-closure (list-length defs + 2) defs marked in
-  report-undeclared-in home ds marked reach defs st
+report-undeclared-diverges: String -> List Decl -> List String -> List String -> List CoreDefinition -> Store -> Store
+report-undeclared-diverges home ds marked reach defs st =
+  if any asks-for-declared-diverges ds then report-undeclared-in home ds marked reach defs st else st
 
 report-undeclared-in: String -> List Decl -> List String -> List String -> List CoreDefinition -> Store -> Store
 report-undeclared-in home ds marked reach defs st = case defs of

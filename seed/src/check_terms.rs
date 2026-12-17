@@ -4944,6 +4944,30 @@ impl Checker {
                     let gid = self.tuple_ctor(2, *span)?;
                     return Ok(app_spine(ECore::Ctor(gid, vec![(*dom).clone(), cod]), vec![c0, c1]));
                 }
+                // A component expected at a refinement is checked against
+                // it where it stands, with the facts in scope there: `(c, w)`
+                // at `(Char, { w: Nat | i + w <= bytes-len b })` asks that
+                // of `w`. Inferring the pair first would give `w` its plain
+                // type, and a pair has no refinement of its own to subsume.
+                if let Ty::Tuple(wanted) = self.uni.zonk(expected) {
+                    if wanted.len() == items.len()
+                        && wanted.iter().any(|t| matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. })))
+                    {
+                        let gid = self.tuple_ctor(items.len(), *span)?;
+                        let mut cores = Vec::with_capacity(items.len());
+                        let mut field_heads = Vec::new();
+                        for (i, (it, want)) in items.iter().zip(wanted.iter()).enumerate() {
+                            let c = self.check(env, it, want)?;
+                            if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
+                                field_heads.push((i, h));
+                            }
+                            cores.push(c);
+                        }
+                        self.recent_call_head = None;
+                        self.recent_field_call_heads = field_heads;
+                        return Ok(app_spine(ECore::Ctor(gid, wanted), cores));
+                    }
+                }
                 let (core, ty) = self.infer(env, term)?;
                 self.unify_arg(&ty, expected)
                     .map_err(|m| Error::at(term.span(), m))?;

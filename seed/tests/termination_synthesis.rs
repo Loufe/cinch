@@ -466,6 +466,76 @@ fn a_binary_search_that_keeps_its_midpoint_is_refused() {
 }
 
 #[test]
+fn a_machine_word_search_with_a_midpoint_that_cannot_wrap_is_total() {
+    // `low + (high - low) / 2` on `U32`: the subtraction is exact under
+    // `low < high`, and the sum stays below `high` because the quotient is at
+    // most the difference, so neither step wraps.
+    accepts(
+        "word-search",
+        "import data/machine\n\
+         \n\
+         look: U32 -> U32\n\
+         look i = bit-and-u32 i 255\n\
+         \n\
+         search: U32 -> U32 -> U32 -> U32\n\
+         search low high byte = if lt-u32 low high then\n\
+         \x20 let middle = wrapping-add-u32 low (wrapping-shr-u32 (wrapping-sub-u32 high low) 1) in\n\
+         \x20 if le-u32 byte (look middle) then search low middle byte\n\
+         \x20 else search (wrapping-add-u32 middle 1) high byte\n\
+         \x20 else low\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_machine_word_search_that_keeps_its_midpoint_is_refused() {
+    rejects(
+        "word-search-stuck",
+        "import data/machine\n\
+         \n\
+         look: U32 -> U32\n\
+         look i = bit-and-u32 i 255\n\
+         \n\
+         search: U32 -> U32 -> U32 -> U32\n\
+         search low high byte = if lt-u32 low high then\n\
+         \x20 let middle = wrapping-add-u32 low (wrapping-shr-u32 (wrapping-sub-u32 high low) 1) in\n\
+         \x20 if le-u32 byte (look middle) then search low middle byte\n\
+         \x20 else search middle high byte\n\
+         \x20 else low\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
+fn a_midpoint_whose_sum_may_wrap_is_no_midpoint() {
+    // `(low + high) / 2` on `U32` wraps for large bounds, and the wrapped
+    // value need not lie between them.
+    rejects(
+        "word-search-wrapping-sum",
+        "import data/machine\n\
+         \n\
+         look: U32 -> U32\n\
+         look i = bit-and-u32 i 255\n\
+         \n\
+         search: U32 -> U32 -> U32 -> U32\n\
+         search low high byte = if lt-u32 low high then\n\
+         \x20 let middle = wrapping-shr-u32 (wrapping-add-u32 low high) 1 in\n\
+         \x20 if le-u32 byte (look middle) then search low middle byte\n\
+         \x20 else search (wrapping-add-u32 middle 1) high byte\n\
+         \x20 else low\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        REFUSED,
+    );
+}
+
+#[test]
 fn a_refined_result_summarises_the_callee() {
     // `step`'s checked result type says the cursor moved; the loop needs
     // nothing else about it.
@@ -611,6 +681,62 @@ fn a_width_stated_in_the_wrong_branch_is_not_believed() {
          main: Int\n\
          main = 0\n",
         "(i + 1) <= (data/bytes.bytes-len b)",
+    );
+}
+
+#[test]
+fn a_computed_width_is_checked_where_the_pair_is_built() {
+    // The width is a variable, not a literal: the pair's second component
+    // is checked against its refinement with the branch facts around it.
+    accepts(
+        "cursor-computed-width",
+        "wide: Nat -> Nat\n\
+         wide x = if x < 128 then 1 else if x < 192 then 0 else 2\n\
+         \n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b i =\n\
+         \x20 if i >= bytes-len b then None\n\
+         \x20 else\n\
+         \x20   let x = bytes-get b i in\n\
+         \x20   let w = wide x in\n\
+         \x20   if w == 0 then None\n\
+         \x20   else if i + w > bytes-len b then None\n\
+         \x20   else Some (x, w)\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat\n\
+         walk buf pos acc = case step buf pos of\n\
+         \x20 None -> acc\n\
+         \x20 Some (c, width) -> walk buf (pos + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+    );
+}
+
+#[test]
+fn a_computed_width_with_no_bound_check_is_not_believed() {
+    rejects(
+        "cursor-computed-unbounded",
+        "wide: Nat -> Nat\n\
+         wide x = if x < 128 then 1 else if x < 192 then 0 else 2\n\
+         \n\
+         step: (b: Bytes) -> (i: Nat) -> Option (Nat, { w: Nat | 1 <= w && i + w <= bytes-len b })\n\
+         step b i =\n\
+         \x20 if i >= bytes-len b then None\n\
+         \x20 else\n\
+         \x20   let x = bytes-get b i in\n\
+         \x20   let w = wide x in\n\
+         \x20   if w == 0 then None\n\
+         \x20   else Some (x, w)\n\
+         \n\
+         walk: Bytes -> Nat -> Nat -> Nat\n\
+         walk buf pos acc = case step buf pos of\n\
+         \x20 None -> acc\n\
+         \x20 Some (c, width) -> walk buf (pos + width) (acc + c)\n\
+         \n\
+         main: Int\n\
+         main = 0\n",
+        "needs `Dec` evidence",
     );
 }
 

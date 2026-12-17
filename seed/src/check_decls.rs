@@ -17424,12 +17424,18 @@ impl Checker {
                 if rhs_vp.as_deref() == Some(bound_name) {
                     rhs_vp = Some(fresh.clone());
                 }
-                if !alias_sides.is_empty()
-                    && alias_sides
-                        .iter()
-                        .all(|s| omega_entails(&env.hyps, s, &env.sorts).is_some())
-                {
-                    alias_sides.clear();
+                // A side condition may speak of a quotient inside the value
+                // (`low + (high - low) / 2` does not wrap because the quotient
+                // is at most `high - low`), so the floor facts of the value's
+                // quotients are in force while its side conditions are proved.
+                if !alias_sides.is_empty() {
+                    let mut side_hyps = env.hyps.clone();
+                    if let Some(it) = &rhs_it {
+                        push_div_bounds_in_iterm(it, None, &mut side_hyps, &env.sorts);
+                    }
+                    if alias_sides.iter().all(|s| omega_entails(&side_hyps, s, &env.sorts).is_some()) {
+                        alias_sides.clear();
+                    }
                 }
                 if let Some(it) = rhs_it {
                     env.local_eqs.push((bound_name.to_string(), it.clone()));
