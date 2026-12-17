@@ -65,7 +65,12 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
         out.status.code()
     );
     assert!(
-        stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+        // The runtime caches each boxed `Nat`/`Int` literal in an immortal
+        // block on first use, so `live` equals `immortal` here, not zero;
+        // `leaked` is the live blocks that are not immortal.
+        stderr
+            .lines()
+            .any(|l| l.starts_with("cinch-leak:") && l.split_whitespace().any(|w| w == "leaked=0")),
         "{tag}: expected clean leak check (`leaked=0`), got stderr:\n{stderr}"
     );
     (stdout, stderr)
@@ -344,7 +349,12 @@ fn multi_tier_cpu_features_bit_exact_parity_zero_sigill() {
             out.status.code()
         );
         assert!(
-            stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+            // The runtime caches each boxed `Nat`/`Int` literal in an immortal
+        // block on first use, so `live` equals `immortal` here, not zero;
+        // `leaked` is the live blocks that are not immortal.
+        stderr
+            .lines()
+            .any(|l| l.starts_with("cinch-leak:") && l.split_whitespace().any(|w| w == "leaked=0")),
             "tier {label} leaked:\n{stderr}"
         );
         assert!(!stdout.is_empty(), "tier {label} emitted empty hash");

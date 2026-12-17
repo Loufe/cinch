@@ -51,6 +51,10 @@ fn fresh_dir(tag: &str) -> PathBuf {
 }
 
 fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (String, String) {
+    build_and_run_leak_checked_with_heap_limit(tag, src, expected_code, "1024M")
+}
+
+fn build_and_run_leak_checked_with_heap_limit(tag: &str, src: &str, expected_code: i32, heap_limit: &str) -> (String, String) {
     let dir = fresh_dir(tag);
     std::fs::write(dir.join("Main.cinch"), src).expect("write Main.cinch");
     let exe = dir.join(format!("lsm-engine-{tag}"));
@@ -72,7 +76,7 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
     let out = Command::new(&exe)
         .env("CINCH_RC_DEBUG", "1")
         .env("CINCH_LEAK_CHECK", "1")
-        .env("CINCH_HEAP_LIMIT", "1024M")
+        .env("CINCH_HEAP_LIMIT", heap_limit)
         .output()
         .expect("run built binary");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -157,7 +161,12 @@ fn store_lsm_5000_seed_crash_and_compaction_chaos() {
     let src = common::cinch_corpus::source("store_lsm_engine", "store_lsm_5000_seed_crash_and_compaction_chaos");
 
     let t0 = Instant::now();
-    let (stdout, _stderr) = build_and_run_leak_checked("chaos-5000-seeds", src, 0);
+    // `CINCH_RC_DEBUG=1` quarantines every freed block instead of recycling
+    // it, and quarantined bytes count against `CINCH_HEAP_LIMIT`. The 5,000
+    // seeds free 3,503,863,784 bytes in total (the live peak without
+    // `CINCH_RC_DEBUG` is 209,597 bytes), so this one run needs a cap above
+    // the shared 1024M; 3456M is the smallest 128M step that holds it.
+    let (stdout, _stderr) = build_and_run_leak_checked_with_heap_limit("chaos-5000-seeds", src, 0, "3456M");
     let elapsed = t0.elapsed();
     assert!(
         stdout.contains("CHAOS_SEEDS_PASSED=5000"),
