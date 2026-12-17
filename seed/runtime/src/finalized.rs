@@ -151,3 +151,53 @@ pub unsafe extern "C" fn cinch_finalized_into_raw(block_word: i64) -> i64 {
     unsafe { crate::rc::cinch_drop(block_word) };
     payload
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rc::{cinch_drop, cinch_dup, cinch_mark_mt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn published_finalizer_and_payload_survive_concurrent_last_drops() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn reclaim(closure: i64, _argc: i64, argv: *mut i64) -> i64 {
+            unsafe {
+                cinch_drop(*argv);
+                cinch_drop(closure);
+            }
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        for round in 1..=16 {
+            let resource = unsafe {
+                let stub = block::allocate_shaped(24, block::KIND_CLOSURE, block::shape_field(0, 0), false);
+                stub.cast::<[i64; 3]>().write([reclaim as *const () as usize as i64, 1, 0]);
+                let payload = block::allocate_ctor(8, block::shape_field(0, 0), true);
+                let word = cinch_finalized_new(stub as usize as i64, payload as usize as i64, 1);
+                cinch_mark_mt(word);
+                for ptr in [stub, payload, word as usize as *mut u8] {
+                    assert_eq!(block::rc(block::read_header(ptr)), -1);
+                }
+                for _ in 1..4 {
+                    cinch_dup(word);
+                }
+                word
+            };
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(move || unsafe {
+                        for _ in 0..256 {
+                            let borrowed = cinch_finalized_borrow(resource, 1);
+                            cinch_drop(borrowed);
+                        }
+                        cinch_drop(resource);
+                    });
+                }
+            });
+            assert_eq!(CALLS.load(Ordering::SeqCst), round);
+        }
+    }
+}
