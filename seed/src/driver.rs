@@ -10030,6 +10030,12 @@ fn driver_with_profile_opts_impl(
     if let Some(inst) = &mut instantiator {
         crate::specialize::plan_linked_families(&mut program, &inst.templates, &package_demands);
         inst.source.imported_families = program.imported_families.clone();
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
+            && proof_attachment.is_none() && foreign.is_empty()
+        {
+            inst.expose_callbacks(&mut program);
+        }
         crate::instantiate::bind_dictionary_slots(&mut program, &inst.templates);
     }
     // Core dumps (design/core-output.md section 2): the checked program

@@ -413,6 +413,10 @@ fn check_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, 
     {
         return;
     }
+    require_direct_comparisons(ir, drivers, expected);
+}
+
+fn require_direct_comparisons(ir: &str, drivers: &[&str], expected: &[(&str, u64, usize)]) {
     for &driver in drivers {
         let cycle = driver_cycle(ir, driver);
         for &(predicate, literal, count) in expected {
@@ -616,4 +620,26 @@ fn foldable_stops_at_the_decisive_element_across_storage_boundaries() {
     assert_eq!(exit, 0, "{output}");
     // Observe every visit, even a discarded result after Halt.
     assert_eq!(output, "x".repeat(2 + 1 + 2 + 2 + 66 + 1 + 97 + 2));
+}
+
+#[test]
+fn foldable_method_matches_the_handwritten_list_loop() {
+    let (exit, output, ir) = common::source_frontend::run_project_ir_at_scope(&[
+        ("Main.cinch", common::cinch_corpus::source("fold_loops", "listcost")),
+        ("fixture/numbers.cinch", common::cinch_corpus::source("fold_loops", "numbers")),
+    ], true).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "xxxx"));
+    check_loops(&ir, "list-until", &[1], Some(2));
+    let driver = if ir.contains("list$2duntil") { "list$2duntil" } else { "list-until" };
+    require_direct_comparisons(&ir, &[driver, ".manual"], &[("eq", 2, 1)]);
+}
+
+#[test]
+fn method_delegates_preserve_parameter_identity_and_order() {
+    let source = common::cinch_corpus::source("fold_loops", "delegates");
+    let (exit, output, _) = common::source_frontend::run_project_ir_at_scope(&[
+        ("Main.cinch", source),
+        ("fixture/choose.cinch", common::cinch_corpus::source("fold_loops", "choose")),
+    ], true).unwrap();
+    assert_eq!((exit, output.as_str()), (0, "aba"));
 }

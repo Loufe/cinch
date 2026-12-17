@@ -268,7 +268,7 @@ pub fn emit_project_source_ir_profile(source: &str, profile: &TargetProfile) -> 
 /// Build an import-resolving project and run its actual executable with bounded teardown.
 /// Explicit frontend selection is honored by the shared project builder, never bypassed.
 pub fn run_project_source_io(source: &str, input: &[u8], environment: &[(&str, &str)]) -> Result<(i32, String), String> {
-    run_project_build(&[("Main.cinch", source)], input, environment, |_| Ok(()))
+    run_project_build(&[("Main.cinch", source)], input, environment, false, |_| Ok(()))
         .map(|(exit, out, ())| (exit, out))
 }
 
@@ -279,7 +279,11 @@ pub fn run_project_with_ir(source: &str) -> Result<(i32, String, String), String
 }
 
 pub fn run_project_files_with_ir(files: &[(&str, &str)]) -> Result<(i32, String, String), String> {
-    run_project_build(files, b"", &[], |exe| {
+    run_project_ir_at_scope(files, false)
+}
+
+pub fn run_project_ir_at_scope(files: &[(&str, &str)], whole: bool) -> Result<(i32, String, String), String> {
+    run_project_build(files, b"", &[], whole, |exe| {
         let ir = exe.with_extension("ll");
         std::fs::read_to_string(&ir).map_err(|error| format!("{}: {error}", ir.display()))
     })
@@ -289,13 +293,22 @@ fn run_project_build<T>(
     files: &[(&str, &str)],
     input: &[u8],
     environment: &[(&str, &str)],
+    whole: bool,
     inspect: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<(i32, String, T), String> {
     importing_project(files, |dir, entry| {
         let executable = dir.join("program");
-        let code = super::build_executable_with_profile(
-            dir, entry, &executable, &TargetProfile::native(),
-        )?;
+        // Staged modular builds already pass --release at opt level 2.
+        let code = if whole && external_frontend::configured()?.is_none() {
+            let opts = driver::DriverOptions {
+                lowering_scope: Some(cinch::interface::LoweringScope::Whole),
+                ..Default::default()
+            };
+            super::drive_with_profile_opts(Mode::Build, StageMode::Refresh, dir, entry,
+                Some(executable.clone()), &TargetProfile::native(), &opts)?
+        } else {
+            super::build_executable_with_profile(dir, entry, &executable, &TargetProfile::native())?
+        };
         if code != 0 {
             return Err(format!("building source project returned {code}"));
         }

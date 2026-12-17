@@ -17075,8 +17075,69 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    // Compare the result of a three-way integer comparison with zero.
+    // Canonical boxes cannot equal an immediate. Every boxed Nat is
+    // above every immediate, while a boxed Int can have either sign.
+    fn immediate_comparison(&mut self, f: &Core, args: &[Core]) -> Result<Option<String>> {
+        use crate::core::{IntOp, NatOp};
+        use crate::simplify::{prim_machine_global_op, swap_cmp};
+        let (inner, reverse) = match args {
+            [Core::App(_, _), Core::Int(0)] => (&args[0], false),
+            [Core::Int(0), Core::App(_, _)] => (&args[1], true),
+            _ => return Ok(None),
+        };
+        let outer = match f {
+            Core::Prim(op) => Some(*op),
+            Core::Global(id, _) => prim_machine_global_op(&id.0),
+            _ => None,
+        };
+        let Some(PrimOp::Cmp { ty: Scalar::I64, mut op }) = outer else { return Ok(None) };
+        if reverse { op = swap_cmp(op); }
+        let Core::App(head, operands) = inner else { unreachable!() };
+        let Core::Prim(prim) = head.as_ref() else { return Ok(None) };
+        let nat = match prim {
+            PrimOp::Nat(NatOp::Cmp) => true,
+            PrimOp::Int(IntOp::Cmp) if matches!(op, CmpOp::Eq | CmpOp::Ne) => false,
+            _ => return Ok(None),
+        };
+        let (value, digits) = match operands.as_slice() {
+            [x, Core::ConstBig { nat: n, digits }] if *n == nat => (x, digits),
+            [Core::ConstBig { nat: n, digits }, x] if *n == nat => {
+                op = swap_cmp(op);
+                (x, digits)
+            }
+            _ => return Ok(None),
+        };
+        let Some(word) = immediate_word(self.b.pointer_bytes, nat, digits) else { return Ok(None) };
+        if self.reg.lends_counted(&prim.symbol()) { return Ok(None); }
+        let x = self.emit_expr(value)?;
+        let pred = match op {
+            CmpOp::Eq => "eq", CmpOp::Ne => "ne",
+            CmpOp::Lt => "ult", CmpOp::Le => "ule",
+            CmpOp::Gt => "ugt", CmpOp::Ge => "uge",
+        };
+        let mut flag = self.b.reg();
+        self.b.line(&format!("{flag} = icmp {pred} i64 {x}, {word}"));
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            let tag = self.b.reg();
+            self.b.line(&format!("{tag} = trunc i64 {x} to i1"));
+            let boxed = matches!(op, CmpOp::Gt | CmpOp::Ge);
+            let result = self.b.reg();
+            self.b.line(&format!("{result} = select i1 {tag}, i1 {flag}, i1 {boxed}"));
+            flag = result;
+        }
+        // Replace the owned comparison's release. Literals are immortal.
+        rc_op(self.b, self.reg.rc_debug, true, &x, Class::TObj);
+        let result = self.b.reg();
+        self.b.line(&format!("{result} = zext i1 {flag} to i64"));
+        Ok(Some(result))
+    }
+
     #[crate::grows_stack]
     fn emit_app(&mut self, f: &Core, args: &[Core]) -> Result<String> {
+        if let Some(result) = self.immediate_comparison(f, args)? {
+            return Ok(result);
+        }
         if let Core::Prim(PrimOp::Value(op)) = f {
             return self.emit_val_op(*op, args);
         }
@@ -21410,6 +21471,27 @@ int main(void) {{
             assert!(b.code.contains("urem i64"));
             assert!(b.code.contains("icmp ne i64 %p1, 1"));
             assert_eq!(b.code.contains("4294967295"), pointer_bytes == 4);
+        }
+    }
+
+    #[test]
+    fn immediate_comparisons_preserve_order_across_the_box_boundary() {
+        let small = "9223372036854775807";
+        let large = "9223372036854775808";
+        for (i, (x, y, op, reverse, expected)) in [
+            (small, small, CmpOp::Eq, false, 1),
+            (small, large, CmpOp::Eq, false, 0),
+            (large, small, CmpOp::Ne, false, 1),
+            (small, large, CmpOp::Lt, false, 1),
+            (large, small, CmpOp::Le, false, 0),
+            (large, small, CmpOp::Gt, false, 1),
+            (large, small, CmpOp::Ge, true, 0),
+            ("1", small, CmpOp::Lt, false, 1),
+        ].into_iter().enumerate() {
+            let order = app(p(PrimOp::Nat(NatOp::Cmp)), vec![cnat(x), cnat(y)]);
+            let args = if reverse { vec![n(0), order] } else { vec![order, n(0)] };
+            let body = app(p(cmp(op)), args);
+            assert_eq!(run(&format!("cmp_immediate_{i}"), &main_prog(vec![], body)), expected);
         }
     }
 

@@ -190,6 +190,40 @@ the resulting layout. A method that closes over strict dictionary
 values must also retain the ordered list of captured fields across
 serialization. Losing a captured field changes the call arity.
 
+## Removing a static method and callback
+
+The [list comparison](../seed/tests/cinch/fold_loops/listcost.cinch)
+uses a packaged instance and an input selected by IO in a second user
+module. Whole-program compilation can request a checked method body.
+Module compilation can still use the published dictionary entry.
+
+The self-hosted compiler indexes delegates from checked instances.
+It requires a closed unary instance with no context and only function
+fields. A strict value field could diverge during dictionary construction.
+The method must forward its parameters exactly once in order, and the
+instantiated target must have the method's type, including its effects.
+The seed instead exposes a bounded closure of checked templates to the
+ordinary simplifier and uses its existing dictionary reduction.
+
+For a saturated call with a fixed, closed callback, reconstruct the
+source frame by inserting that callback in the omitted slot. Substitution
+gives the same body on entry. A back edge passing that parameter unchanged
+reconstructs the same frame at the next entry. A changed argument must
+still call the general function. In typed curried Core the omitted arrow
+and all preceding arrows must be pure and a result arrow must remain.
+In lowered Core the worker has a fixed arity and must retain at least
+one argument. Removing the slot requires shifting the surviving
+parameter facts and the source projection along with the operands.
+
+The [representation lemmas](../seed/tests/cinch/fold_loops/simulation.cinch)
+prove injectivity and order preservation of the natural number tag and
+the ordering of a large natural against a small one. These are arithmetic
+facts over unbounded naturals. Code generation still relies on the target
+width check and canonical representation. A boxed integer can be negative,
+so the same ordering shortcut would be unsound for signed integers.
+Neither the delegation check nor the representation lemmas certify the
+complete LLVM emission path.
+
 ## Measure the residual code separately
 
 [Loop tests](../seed/tests/fold_loops.rs) compare reachable worker

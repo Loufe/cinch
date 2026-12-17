@@ -4,7 +4,7 @@
 -- to identical recursive calls the closed worker can omit it entirely.
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
 import cinch/core/syntax (CProved, CRefine, CForget, CCast, CDischarge, CArgument, CPrimitive, CRequire, CLet, CIf, CPVar, CPConstructor, CGuard, CorePattern, core-type, CAlternative, CAlternativesEnd, CApply, CApplyEff, CCase, CEGiven, CENonempty, CInt, CLocal, CQualifiedUse, CUse, CoreEvidence, CoreTerm)
-import cinch/partial-eval/env (pe-term-simple-for-inline)
+import cinch/partial-eval/env (pe-mentions-global, pe-term-simple-for-inline)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
 import cinch/partial-eval/domain (pe-discardable, pe-spine, pe-types-closed, pe-has-usage-arrow, pe-max-spec-nodes, pe-max-nat, pe-term-max-id, pe-term-nodes)
@@ -18,8 +18,9 @@ export same-actuals, select-arm, loop-candidate, close-loop, consume-callback, p
 
 loop-candidate: CoreDefinition -> Bool
 loop-candidate d = case (d.givens, d.private-types, d.clauses) of
-  ([_], [], [CoreClause _ pats body]) ->
-    list-length pats > 1 && list-length (scheme-params d.scheme) > 0
+  (givens, [], [CoreClause _ pats body]) | list-length givens <= 1 ->
+    (list-length givens == 1 || pe-mentions-global d.name body)
+      && list-length pats > 1 && list-length (scheme-params d.scheme) > 0
       && not (pe-has-usage-arrow (scheme-body d.scheme)) && pe-term-nodes body <= pe-max-spec-nodes
   _ -> False
 
@@ -40,12 +41,14 @@ same-actuals xs ys = case (xs, ys) of
 -- Refuse unsupported binding and evidence forms. In particular a
 -- polymorphically recursive edge cannot target the monomorphic worker.
 #[diverges]
-close-body: String -> String -> List UType -> String -> CoreTerm -> Option CoreTerm
+close-body: String -> Option String -> List UType -> String -> CoreTerm -> Option CoreTerm
 close-body original witness actuals target term =
   let go = close-body original witness actuals target in
   case term of
     CQualifiedUse sp ty name "value" args [CEGiven _ _ sym]
-      | name == original && sym == witness && same-actuals actuals args ->
+      | name == original && Some sym == witness && same-actuals actuals args ->
+        Some (CUse sp ty target "value" [])
+    CUse sp ty name "value" args | name == original && witness == None && same-actuals actuals args ->
         Some (CUse sp ty target "value" [])
     CApply sp ty f x -> case (go f, go x) of
       (Some h, Some a) -> Some (CApply sp ty h a)
@@ -68,14 +71,19 @@ close-body original witness actuals target term =
 close-loop: CoreDefinition -> String -> UType -> List UType -> List CoreEvidence -> Nat -> Option CoreDefinition
 close-loop d target ty actuals evidence arity =
   if not (pe-types-closed actuals) || pe-has-usage-arrow ty then None
-  else case (d.givens, evidence, d.clauses, substitution d.openings actuals) of
-    ([given], [CENonempty _ _], [CoreClause sp pats body], Some pairs) | list-length pats == arity ->
-      let subst = substitute-rigid-types pairs in
-      case close-body d.name given.symbol actuals target (map-term-types subst body) of
-        Some closed -> Some (CoreDefinition d.s target (mono ty) [] [] []
-          [CoreClause sp (map (map-pattern-types subst) pats) closed])
-        None -> None
-    _ -> None
+  else
+    let witness = case (d.givens, evidence) of
+          ([], []) -> Some None
+          ([given], [CENonempty _ _]) -> Some (Some given.symbol)
+          _ -> None
+    in case (witness, d.clauses, substitution d.openings actuals) of
+      (Some forwarded, [CoreClause sp pats body], Some pairs) | list-length pats == arity ->
+        let subst = substitute-rigid-types pairs in
+        case close-body d.name forwarded actuals target (map-term-types subst body) of
+          Some closed -> Some (CoreDefinition d.s target (mono ty) [] [] []
+            [CoreClause sp (map (map-pattern-types subst) pats) closed])
+          None -> None
+      _ -> None
 
 -- Match only flat constructor alternatives. The field lets keep computed
 -- arguments strict, in source order, even when the arm ignores a field.

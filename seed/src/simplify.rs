@@ -2278,7 +2278,7 @@ fn invert_cmp(op: CmpOp) -> CmpOp {
     }
 }
 
-fn swap_cmp(op: CmpOp) -> CmpOp {
+pub(crate) fn swap_cmp(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Eq => CmpOp::Eq,
         CmpOp::Ne => CmpOp::Ne,
@@ -3509,7 +3509,7 @@ fn parse_fixed_scalar_token(s: &str) -> Option<Scalar> {
 /// Map canonical pure total `Prim.Machine.<op>-<scalar>` globals to their
 /// equivalent `PrimOp`. Trapping (`raw-sdiv`, `raw-srem`, `raw-udiv`,
 /// `raw-urem`) and overflow-flag (`ov-*`) operations are deliberately excluded.
-fn prim_machine_global_op(name: &str) -> Option<PrimOp> {
+pub(crate) fn prim_machine_global_op(name: &str) -> Option<PrimOp> {
     let rest = name.strip_prefix("prim/machine.")?;
     if let Some((from_s, to_s)) = rest.split_once("-to-") {
         let (mode, clean_from) = if let Some(f) = from_s.strip_prefix("wrapping-") {
@@ -5899,22 +5899,71 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
     false
 }
 
+/// Replace parameter pi by k fresh slots, preserving facts only about
+/// surviving parameters. Shared by product unpacking and callback erasure.
+fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta {
+    let arity = f.params.len();
+    let map_idx = |old: usize| -> Option<usize> {
+        if old < pi {
+            Some(old)
+        } else if old > pi {
+            Some(old + k - 1)
+        } else {
+            None
+        }
+    };
+    crate::core::FnMeta {
+        linear: f.meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
+        unique_params: f.meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        immortal_params: f.meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        pure_arrows: f.meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
+        dicts: f.meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
+        pure: f.meta.pure,
+        prim_body: false,
+        ev_noinline: f.meta.ev_noinline,
+        ev_continuation: f.meta.ev_continuation,
+        no_evidence_yield: f.meta.no_evidence_yield,
+        contract: crate::core::FnContract {
+            params: {
+                let mut ps = Vec::with_capacity(arity - 1 + k);
+                for j in 0..arity {
+                    if j == pi {
+                        for _ in 0..k {
+                            ps.push(crate::core::ParamContract::default());
+                        }
+                    } else {
+                        ps.push(f.meta.contract.params.get(j).cloned().unwrap_or_default());
+                    }
+                }
+                ps
+            },
+            ..f.meta.contract.clone()
+        },
+        param_refinements: f
+            .meta
+            .param_refinements
+            .iter()
+            .filter_map(|(i, p)| map_idx(*i).map(|j| (j, p.clone())))
+            .collect(),
+    }
+}
+
 /// Redirect self-calls that pass parameter `position` through unchanged to
 /// the copy, with the copy's own free-part parameters.
 #[crate::grows_stack]
-fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, p: LocalId, copy: &GlobalId, free: &[Core]) {
+fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, p: LocalId, copy: &GlobalId, free: &[Core], erase: bool) {
     if let Core::App(head, args) = e {
         if args.len() == arity && matches!(&**head, Core::Global(g, _) if g.0 == unit) && matches!(args.get(position), Some(Core::Var(x)) if *x == p) {
             let Core::Global(_, classes) = &**head else { unreachable!() };
             let classes = classes.clone();
-            args[position] = Core::Unit;
+            if erase { args.remove(position); } else { args[position] = Core::Unit; }
             args.extend(free.iter().cloned());
             **head = Core::Global(copy.clone(), classes);
         }
-        redirect_self_calls(head, unit, arity, position, p, copy, free);
+        redirect_self_calls(head, unit, arity, position, p, copy, free, erase);
     }
     for child in child_slots(e) {
-        redirect_self_calls(child, unit, arity, position, p, copy, free);
+        redirect_self_calls(child, unit, arity, position, p, copy, free, erase);
     }
 }
 
@@ -6366,7 +6415,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 // Specializing the consumer can discharge the last yield
                 // guard before a producer unpacked by case becomes visible.
                 // Keep tracking its worker through that second clone.
-                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.0)) {
+                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.0) || matches!(shape.template, Core::Global(..))) {
                     specs.workers.insert(copy_id.0);
                     if let Core::Global(id, _) = &shape.template {
                         specs.callbacks.insert(id.0);
@@ -6377,7 +6426,12 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     let mut budget = 128;
                     closed_loop::rejoin_continuations(&mut body, &candidates, fresh, &mut continuations, &mut budget);
                 }
-                redirect_self_calls(&mut body, &callee, n, i, LocalId(i), &copy_id, &frees);
+                // Only saturated calls are redirected. A closed callback has
+                // no dynamic fields, and dropping it leaves evaluation of all
+                // remaining operands in order. Never turn a function into a CAF.
+                let erase = shape.kind == ShapeKind::Func && shape.free.is_empty()
+                    && n > 1 && i >= def.repr.dictionary_values.len();
+                redirect_self_calls(&mut body, &callee, n, i, LocalId(i), &copy_id, &frees, erase);
                 let bound = fresh.local();
                 subst(&mut body, LocalId(i), &Core::Var(bound));
                 let class = def.repr.params.get(i).copied().unwrap_or(Class::Obj);
@@ -6385,22 +6439,40 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 let mut copy = def.clone();
                 copy.id = copy_id.clone();
                 copy.body = body;
-                for j in 0..shape.free.len() { copy.params.push(format!("v{}", n + j)); }
-                copy.repr.params[i] = Class::Raw;
-                copy.repr.params.extend(shape.classes.iter().copied());
-                if let Some(c) = copy.meta.contract.params.get_mut(i) {
-                    *c = Default::default();
+                if erase {
+                    copy.params.remove(i);
+                    copy.repr.params.remove(i);
+                    if i < copy.repr.value_params.len() {
+                        copy.repr.value_params.remove(i);
+                    }
+                    copy.meta = replace_parameter_meta(def, i, 0);
+                    // The old slot is dead after substitution. Shift low to
+                    // high so a replacement is never substituted again.
+                    for j in i + 1..n {
+                        subst(&mut copy.body, LocalId(j), &Core::Var(LocalId(j - 1)));
+                    }
+                } else {
+                    for j in 0..shape.free.len() { copy.params.push(format!("v{}", n + j)); }
+                    copy.repr.params[i] = Class::Raw;
+                    copy.repr.params.extend(shape.classes.iter().copied());
+                    if let Some(c) = copy.meta.contract.params.get_mut(i) {
+                        *c = Default::default();
+                    }
+                    if copy.meta.contract.params.len() == n {
+                        copy.meta.contract.params.resize_with(copy.params.len(), Default::default);
+                    }
+                    copy.meta.linear.retain(|(k, _)| *k != i);
+                    copy.meta.unique_params.retain(|k| *k != i);
+                    copy.meta.immortal_params.retain(|k| *k != i);
+                    copy.meta.dicts.retain(|(k, _)| *k != i);
+                    copy.meta.pure_arrows.retain(|k| *k != i);
                 }
-                if copy.meta.contract.params.len() == n {
-                    copy.meta.contract.params.resize_with(copy.params.len(), Default::default);
-                }
-                copy.meta.linear.retain(|(k, _)| *k != i);
-                copy.meta.unique_params.retain(|k| *k != i);
-                copy.meta.immortal_params.retain(|k| *k != i);
-                copy.meta.dicts.retain(|(k, _)| *k != i);
-                copy.meta.pure_arrows.retain(|k| *k != i);
                 if let Some(projection) = fresh.projection.as_deref_mut() {
-                    for j in 0..n { if j != i { renames.insert(LocalId(j), LocalId(j)); } }
+                    for j in 0..n {
+                        if j != i {
+                            renames.insert(LocalId(j), LocalId(if erase && j > i { j - 1 } else { j }));
+                        }
+                    }
                     renames.insert(LocalId(i), bound);
                     projection.project_unit(&def.id, &copy.id, copy.params.len(), &renames);
                     for (id, locals) in continuations {
@@ -6428,8 +6500,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
         }
         redirects.push((ui, callee, i, shape.key, name));
     }
-    // Rewrite the sites: the specialised position takes `()`, and the free
-    // parts follow the original arguments.
+    // The target arity records whether a closed callback slot was erased.
     for (ui, callee, i, key, name) in redirects {
         let f = &mut program.fns[ui];
         let mut body = std::mem::replace(&mut f.body, Core::Unit);
@@ -6530,7 +6601,12 @@ fn rewrite_sites(
                         return;
                     }
                 } else {
-                    args[i] = Core::Unit;
+                    if tables.arity.get(name) == Some(&(args.len() - 1)) {
+                        debug_assert!(shape.free.is_empty());
+                        args.remove(i);
+                    } else {
+                        args[i] = Core::Unit;
+                    }
                     args.extend(shape.free);
                     **head = Core::Global(GlobalId(name.to_string().into()), classes);
                     t.fire(Rule::SpecialiseArgument);
@@ -9914,49 +9990,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             }
         }
 
-        let map_idx = |old: usize| -> Option<usize> {
-            if old < pi {
-                Some(old)
-            } else if old > pi {
-                Some(old + k - 1)
-            } else {
-                None
-            }
-        };
-        let mut ww_meta = crate::core::FnMeta {
-            linear: f.meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
-            unique_params: f.meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
-            immortal_params: f.meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
-            pure_arrows: f.meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
-            dicts: f.meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
-            pure: f.meta.pure,
-            prim_body: false,
-            ev_noinline: f.meta.ev_noinline,
-            ev_continuation: f.meta.ev_continuation,
-            no_evidence_yield: f.meta.no_evidence_yield,
-            contract: crate::core::FnContract {
-                params: {
-                    let mut ps = Vec::with_capacity(arity - 1 + k);
-                    for j in 0..arity {
-                        if j == pi {
-                            for _ in 0..k {
-                                ps.push(crate::core::ParamContract::default());
-                            }
-                        } else {
-                            ps.push(f.meta.contract.params.get(j).cloned().unwrap_or_default());
-                        }
-                    }
-                    ps
-                },
-                ..f.meta.contract.clone()
-            },
-            param_refinements: f
-                .meta
-                .param_refinements
-                .iter()
-                .filter_map(|(i, p)| map_idx(*i).map(|j| (j, p.clone())))
-                .collect(),
-        };
+        let mut ww_meta = replace_parameter_meta(f, pi, k);
         // Avoid stale narrow widths on the newly unpacked parameters.
         for pc in &mut ww_meta.contract.params {
             pc.narrow = None;

@@ -97,6 +97,48 @@ impl Instantiator {
         seen.into_iter().map(|name| by_id[name]).collect()
     }
 
+    /// Expose a bounded set of checked templates at whole-program scope.
+    /// The caller can then propagate known callbacks through a static
+    /// method just as it does through an ordinary polymorphic function.
+    pub fn expose_callbacks(&self, program: &mut Program) {
+        use crate::core::GlobalId;
+        use std::collections::HashMap;
+        #[crate::grows_stack]
+        fn visit(e: &Core, methods: &HashMap<GlobalId, &[GlobalId]>, roots: &mut BTreeSet<String>) {
+            if let Core::App(head, args) = e {
+                if args.iter().any(|a| matches!(a, Core::Global(..) | Core::Lam { .. })) {
+                    let target = match &**head {
+                        Core::Global(id, _) => Some(id),
+                        Core::DictProj(dict, slot, _, _) => match &**dict {
+                            Core::InstDict(id, sub, _) if sub.is_empty() =>
+                                methods.get(id).and_then(|fields| fields.get(*slot)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(id) = target { roots.insert(id.0.to_string()); }
+                }
+                visit(head, methods, roots);
+            }
+            for child in crate::core::child_slots_imm(e) { visit(child, methods, roots); }
+        }
+        let methods = program.instances.iter().map(|i| (i.id, i.methods.as_slice())).collect();
+        let mut roots = BTreeSet::new();
+        for f in &program.fns { visit(&f.body, &methods, &mut roots); }
+        let mut present: HashSet<_> = program.fns.iter().map(|f| f.id).collect();
+        let mut budget = 64;
+        for root in roots.iter().filter(|name| self.has_template(name)).take(32) {
+            let bodies = self.closure(root);
+            if bodies.len() > budget { continue; }
+            for f in bodies {
+                if present.insert(f.id) {
+                    program.fns.push(f.clone());
+                    budget -= 1;
+                }
+            }
+        }
+    }
+
     /// The content key of the instantiation object for `demand`.
     pub fn key(&self, demand: &Demand, profile: &crate::core::TargetProfile, opts: &DriverOptions) -> String {
         let mut h = Sha256::new();
