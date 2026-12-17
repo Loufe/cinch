@@ -2495,6 +2495,8 @@ mod tabled_dict_tests {
             base_id: GlobalId(format!("{module}.{name}").into()),
             base: false,
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
             params: params.into_iter().map(String::from).collect(),
             val_params: Vec::new(),
             prop_params: Vec::new(),
