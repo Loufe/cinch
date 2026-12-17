@@ -1047,10 +1047,104 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
+    // Lower before scoping so the pattern alias and its cold use share
+    // hygiene, including clauses that destructure the original argument.
+    fn expand_trace_attributes(decls: &mut Vec<Decl>) {
+        let mut traced = BTreeMap::new();
+        let mut redactions = Vec::new();
+        let mut import_at = None;
+        for decl in decls.iter() {
+            let Decl::Attributed { attrs, inner } = decl else { continue };
+            let redact = attrs.iter().any(|a| a.name() == "redact");
+            match &**inner {
+                Decl::ValueSig { name, .. } if attrs.iter().any(|a| a.name() == "trace") => {
+                    traced.insert(name.text.clone(), redact);
+                    if redact { import_at = Some(name.span); }
+                }
+                Decl::Data(data) if redact => {
+                    import_at = Some(data.span);
+                    redactions.push(Self::redacted_instance(data));
+                }
+                _ => {}
+            }
+        }
+        if !traced.is_empty() {
+            for decl in decls.iter_mut() {
+                let mut inner = decl;
+                while let Decl::Attributed { inner: next, .. } = inner { inner = next; }
+                let Decl::Equation { eq, .. } = inner else { continue };
+                let Some(&masked) = traced.get(&eq.name.text) else { continue };
+                if eq.pats.is_empty() { continue; }
+                let eq = std::sync::Arc::make_mut(eq);
+                let mut stmts = Vec::with_capacity(eq.pats.len() + 1);
+                for (i, pat) in eq.pats.iter_mut().enumerate() {
+                    let span = pat.span();
+                    let value = if masked {
+                        Term::Con(Self::trace_path("TraceMask", span))
+                    } else {
+                        let name = match pat {
+                            Pat::Var(name, _) | Pat::As(name, ..) => name.clone(),
+                            _ => {
+                                let alias = Name::new(format!("$trace{i}"), span);
+                                let inner = std::mem::replace(pat, Pat::Wild(span));
+                                *pat = Pat::As(alias.clone(), Box::new(inner), span);
+                                alias
+                            }
+                        };
+                        Term::Var(VarPath { quals: vec![], name })
+                    };
+                    stmts.push(Self::meta_statement(value, span));
+                }
+                let span = eq.body.span();
+                let body = std::mem::replace(&mut eq.body, Term::Unit(span));
+                stmts.push(DoStmt::Expr { term: body, span });
+                eq.body = Term::Do { provider: None, stmts, span };
+            }
+        }
+        if let Some(span) = import_at {
+            decls.push(Decl::Import(Import {
+                path: ModPath { segments: vec![Name::new("effect", span), Name::new("throw", span)] },
+                alias: Some(Name::new("$trace", span)), args: vec![], members: vec![], hidden: vec![], span,
+            }));
+            decls.extend(redactions);
+        }
+    }
+
+    fn trace_path(member: &str, span: Span) -> ConPath {
+        ConPath { segments: vec![Name::new("$trace", span), Name::new(member, span)] }
+    }
+
+    fn redacted_instance(data: &DataDecl) -> Decl {
+        let span = data.span;
+        let head = Type::Con(ConPath { segments: vec![data.name.clone()] }, span);
+        let ty = data.params.iter().fold(head, |t, p| {
+            Type::App(Box::new(t), Box::new(Type::Var(p.name.clone(), span)), span)
+        });
+        let class = Type::Con(Self::trace_path("Throwable", span), span);
+        Decl::Instance(InstDecl {
+            named: false, name: Some(Name::new(format!("Throwable_Redacted_{}", data.name.text), span)),
+            params: Vec::new(), forall_binders: data.params.clone(), ctx: vec![],
+            target: Type::App(Box::new(class), Box::new(ty), span),
+            methods: vec![Equation {
+                name: Name::new("throwable-attachment", span), pats: vec![Pat::Wild(span)], guard: None,
+                body: Term::Con(Self::trace_path("RedactedAttachment", span)),
+                locals: vec![], attrs: vec![], span,
+            }],
+            method_sigs: vec![], repr_builders: vec![], repr_justifies: vec![], repr_specializes: vec![],
+            resolve_ladder: None, resolve_rank: 0, span,
+        })
+    }
+
+    fn meta_statement(value: Term, span: Span) -> DoStmt {
+        let marker = Term::Var(VarPath { quals: Vec::new(), name: Name::new("$meta", span) });
+        DoStmt::Expr { term: Term::App(Box::new(marker), vec![value], span), span }
+    }
+
     fn finish_module_decls(&mut self, decls: Vec<Decl>) -> Result<(Vec<Import>, Vec<Decl>)> {
         let decls = Self::hoist_machine_props(decls);
         let decls = crate::ast::splice_sig_members(decls);
         let mut decls = Self::expand_axiom_decls(decls);
+        Self::expand_trace_attributes(&mut decls);
         let original_len = decls.len();
         for index in 0..original_len {
             if let Decl::Resolve(ladder) = &decls[index] {
@@ -6853,9 +6947,7 @@ impl<'a> Parser<'a> {
         }
         if self.at(&Tok::Meta) && !self.starts_slash_path() {
             self.bump();
-            let marker = Term::Var(VarPath { quals: Vec::new(), name: Name::new("$meta", span) });
-            let term = Term::App(Box::new(marker), vec![self.parse_term()?], span);
-            return Ok(DoStmt::Expr { term, span });
+            return Ok(Self::meta_statement(self.parse_term()?, span));
         }
         if self.at_splice_slot("stmts") {
             let (sspan, body) = self.parse_splice_slot("stmts")?;

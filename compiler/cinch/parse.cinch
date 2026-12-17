@@ -1653,9 +1653,65 @@ unwrap-derive-and-json d = case d of
       (classes, js, base) -> (parse-csv-nonempty csv <> classes, js, base)
   _ -> ([], [], d)
 
+-- Expand before renaming: pattern aliases must be scoped with their uses.
+-- The mask instance travels in the type owner's ordinary interface.
+trace-attrs: Bool -> Bool -> Decl -> (Bool, Bool, Decl)
+trace-attrs traced masked decl = case decl of
+  DGeneratedGroup _ "__cinch_meta_attr__" raw (DDecl _ d (DDeclsEnd _)) ->
+    let attr = string-strip raw in
+    trace-attrs (traced || attr == "trace") (masked || attr == "redact") d
+  _ -> (traced, masked, decl)
+
+trace-parameters: Bool -> Nat -> List Pat -> (List Pat, List Expr)
+trace-parameters masked index pats = case pats of
+  [] -> ([], [])
+  p : rest ->
+    let sp = pat-span p
+        (pat, value) = if masked then (p, derive-con-expr sp "#trace/TraceMask" []) else case p of
+          PVar _ name -> (p, EVar sp name)
+          PAs _ name _ -> (p, EVar sp name)
+          _ -> let alias = "#trace" <> nat-to-string index in (PAs sp alias p, EVar sp alias)
+        (ps, captures) = trace-parameters masked (index + 1) rest
+    in (pat : ps, EBind sp "#meta" value : captures)
+
+trace-clause: Bool -> (List Pat, Expr) -> (List Pat, Expr)
+trace-clause masked pair = case pair of
+  ([], body) -> pair
+  (pats, body) ->
+    let (params, captures) = trace-parameters masked 0 pats
+        sp = expr-span body
+    in (params, EDo sp (expr-spine sp (captures <> [body])))
+
+trace-function: List (String, Bool) -> Decl -> Decl
+trace-function traced decl = case decl of
+  DFun sp name clauses -> case find (\(n, _) -> name == n) traced of
+    Some (_, masked) -> DFun sp name (map (trace-clause masked) clauses)
+    None -> decl
+  _ -> decl
+
+redact-instance: Span -> String -> List TypeParam -> Decl
+redact-instance sp name params =
+  let ty = derive-ty-app sp (TName sp name) (derive-tvar-args sp (derive-forall-names params))
+      target = derive-ty-app sp (TName sp "#trace/Throwable") [ty]
+      method = DFun sp "throwable-attachment" [([PWild sp], derive-con-expr sp "#trace/RedactedAttachment" [])]
+  in DInstance sp True ("Throwable_Redacted_" <> name) params target (decl-spine sp [method])
+
+trace-declarations: List Decl -> List Decl -> List (String, Bool) -> List Decl -> Option Span -> List Decl
+trace-declarations original pending traced masks import-at = case pending of
+  [] ->
+    let expanded = case traced of [] -> original; _ -> map (trace-function traced) original in
+    case import-at of
+      None -> expanded
+      Some sp -> expanded <> [DImport sp "effect/throw" [] (Some "#trace") [] [] []] <> reverse masks
+  d : rest -> case trace-attrs False False d of
+    (True, masked, DSig sp name _) -> trace-declarations original rest ((name, masked) : traced) masks (if masked then Some sp else import-at)
+    (_, True, DData sp name params _) -> trace-declarations original rest traced ((redact-instance sp name params) : masks) (Some sp)
+    (_, True, DRecord sp name params _) -> trace-declarations original rest traced ((redact-instance sp name params) : masks) (Some sp)
+    _ -> trace-declarations original rest traced masks import-at
+
 expand-module-deriving: String -> List Decl -> List Decl
 expand-module-deriving mod-name ds =
-  expand-decls-deriving ds []
+  expand-decls-deriving (trace-declarations ds ds [] [] None) []
 
 expand-decls-deriving: List Decl -> List Decl -> List Decl
 expand-decls-deriving ds acc = case ds of
