@@ -29,6 +29,48 @@ fn run_leak_checked(tag: &str, source: &str) -> String {
 }
 
 #[test]
+fn abort_releases_unboxed_payloads_even_without_a_field_binder() {
+    run_leak_checked(
+        "csr-abort",
+        r#"import algebra/semigroup
+import data/string (String, string-length)
+import data/nat (nat-to-int)
+import effect/throw (Throw, throw, try-result)
+
+data Pair
+  | Pair: String -> String -> Pair
+
+result: String -> Result String Int
+result text = if text == "" then Ok 0 else Err (text <> "!")
+
+pair: String -> Pair
+pair text = Pair (text <> "a") (text <> "b")
+
+fail: Int -> String -> [Throw Int] Int
+fail which text =
+  if which == 0 then case result text of
+    Ok n -> n
+    _ -> throw 10
+  else if which == 1 then case result text of
+    Err msg -> throw (nat-to-int (string-length msg))
+    Ok n -> n
+  else if which == 2 then case pair text of
+    Pair a _ -> throw (nat-to-int (string-length a))
+  else case Pair (text <> "a") (text <> "b") of
+    Pair _ b -> throw (nat-to-int (string-length b))
+
+run: Int -> Int
+run which = case try-result (fail which "abc") of
+  Err n -> n
+  Ok _ -> 0
+
+main: Int
+main = if run 0 == 10 && run 1 == 4 && run 2 == 4 && run 3 == 4 then 42 else 0
+"#,
+    );
+}
+
+#[test]
 fn result_chains_with_counted_payloads_and_wildcards_are_leak_free() {
     run_leak_checked(
         "csr-result-chain",

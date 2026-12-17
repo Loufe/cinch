@@ -22,7 +22,7 @@ import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, 
 import cinch/runtime-ir/llvm (all-i64-llvms, any-arm-guarded, best-discriminating-pos, branch-direct-cmp, branch-select-i1, branch-unwrap-not, can-sink-reset-reuse, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, drop-unused-reset-fields, dup-used-reset-fields, emit-phi-join, fields-are-dead, flat-field-ids, fvals-as-borrowed, gep-i64-slot, group-strings-by-byte, group-strings-by-len, has-top-guard, load-reset-fields, load-word, local-function-value, nat-switch-entries, prepare-match, request-data, runtime-source-bindings, single-ctor-fields, static-word, store-fields, string-bytes, trivial-pure-arm, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (SwitchJoin, alternatives-llvm, borrowed-local-word, call-spine, clause-pattern-irrefutable, collect-string-arms, collect-tag-groups, deferred-constructor, drop-locals, erased-constructor-call, field-words, flat-field-types, free-reuse-token, fval-field-ids, inline-body-shape, is-bare-value-local, is-string-type, knot-local, knot-pointer, local-isa-scope, matching-reuse-ctor, request-layout, reset-partition-fields, stamp-reuse-header, store-reuse-words, switch-join, tag-group-switch-entries, term-fields, term-types, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-non-nullary-unique)
 import cinch/runtime-ir/array (all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots, cpr-agg-type, cpr-plan, function-is-multiversion, inline-admitted, inline-depth, parameter-locals, parameter-value, pop-inline, push-inline, release-terms, runtime-source-position, runtime-source-restore, wide-knot, ww-flatten-args, ww-param-llvms)
-import cinch/runtime-ir/foreign (CsrPlan, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type, csr-emit-extract-words, csr-plan, ev-fresh-id, fold-alternatives, fold-field-locals, inline-scrutinee, known-constructor-fields, poly-class-positions, select-positions, vector-index, with-writer-rigids, writer-rigids, zip-classes)
+import cinch/runtime-ir/foreign (CsrPlan, FoldCase, cpr-emit-extract, cpr-release-fields, csr-agg-type, csr-emit-extract-words, csr-plan, ev-fresh-id, fold-alternatives, fold-field-locals, inline-scrutinee, known-constructor-fields, poly-class-positions, select-positions, vector-index, with-writer-rigids, writer-rigids, zip-classes, fold-field-roots)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, bundled-let, concrete-ctor-descriptor, demand-worker, emit-memcmp-eq, match-fields-for, match-parameters-for, match-pattern-with-tag, request-demand, runtime-source-inline, specialize-local)
 
 export FieldMove (..), branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, emit-reset-reuse, evaluate-move, fold-known-case, inline-call, knot-expression, match-alternative, match-alternative-with-tag, match-clause, match-clause-info, move-field, poly-components, poly-project, tuple, worker-result
@@ -177,11 +177,26 @@ fold-known-application hooks definitions locals w ty name args alternatives = ca
 -- The runtime field count of a constructor whose declared representation
 -- the allocating path supports, so folding never admits a case the
 -- ordinary path refuses.
+-- The normal successor releases extracted fields after evaluating the
+-- branch. A yield skips that successor, so give the unwind walk the same
+-- owners, independently of any borrowed names in the pattern.
+folded-locals: List Local -> CorePattern -> List Nat -> List String -> List Local
+folded-locals locals fields classes words =
+  let outer = if ev-in-ev-function locals then fold-field-roots fields classes words <> locals else locals
+  in fold-field-locals fields words <> outer
+
+argument-roots: List CoreTerm -> List String -> List Local -> List Local
+argument-roots args words locals = case (args, words) of
+  (arg : more, word : rest) -> Discard (core-type arg) word : argument-roots more rest locals
+  _ -> locals
+
 fold-case-body: ExprHooks -> List CoreDefinition -> List Local -> Writer -> List CoreTerm -> CorePattern -> CoreTerm -> (Writer, String)
 fold-case-body hooks definitions locals w args fields body =
   case hooks.hook-exprs definitions locals w args of
-    (evaluated, words) -> case hooks.hook-expr definitions (fold-field-locals fields words <> locals) evaluated body of
-      (done, result) -> (release-terms (term-types args) words done, result)
+    (evaluated, words) ->
+      let outer = if ev-in-ev-function locals then argument-roots args words locals else locals
+      in case hooks.hook-expr definitions (fold-field-locals fields words <> outer) evaluated body of
+        (done, result) -> (release-terms (term-types args) words done, result)
 -- The binders of a folded alternative, in argument order, as borrowed
 -- reads of the evaluated arguments. Only reached after the field check
 -- admitted the spine, so the walk consumes every word that is there.
@@ -1081,7 +1096,7 @@ fold-cpr-case hooks definitions locals w value alternatives = case call-spine va
               (case hooks.hook-exprs definitions locals (request-demand demand w) call-args of
                 (evaluated, arg-words) -> case typed-call evaluated agg-ty cpr-sym (typed-values call-llvms arg-words) of
                   (called, agg) -> case cpr-emit-extract called agg-ty agg fllvms 0 of
-                    (extracted, fwords) -> case hooks.hook-expr definitions (fold-field-locals fields fwords <> locals) extracted body of
+                    (extracted, fwords) -> case hooks.hook-expr definitions (folded-locals locals fields fclasses fwords) extracted body of
                       (done, result) -> Some (cpr-release-fields fclasses fwords done, result))
             other -> None
           None -> (fold-csr-case hooks) definitions locals w name actuals args classes d alternatives
@@ -1117,11 +1132,11 @@ fold-csr-case hooks definitions locals w name actuals args classes d alternative
                 let (w7, ljoin) = fresh w6 "csrjoin." in
                 let branched = (line-label (insn6 (insn6 (insn-parts w7 ["  ", tagv, " = extractvalue ", agg-ty, " ", agg, ", 0"]) "  " is0 " = icmp eq i8 " tagv ", " (nat-to-string (arm0.csr-tag))) "  br i1 " is0 ", label %" l0 ", label %" l1) l0) in
                 case csr-emit-extract-words branched agg-ty agg (list-length (arm0.csr-classes)) 0 of
-                  (e0, w0s) -> case hooks.hook-expr definitions (fold-field-locals f0 w0s <> locals) e0 b0 of
+                  (e0, w0s) -> case hooks.hook-expr definitions (folded-locals locals f0 (arm0.csr-classes) w0s) e0 b0 of
                     (d0, r0) ->
                       let r0rel = (line-label (insn2 (line-label (insn2 (cpr-release-fields (arm0.csr-classes) w0s d0) "  br label %" l0out) l0out) "  br label %" ljoin) l1) in
                       case csr-emit-extract-words r0rel agg-ty agg (list-length (arm1.csr-classes)) 0 of
-                        (e1, w1s) -> case hooks.hook-expr definitions (fold-field-locals f1 w1s <> locals) e1 b1 of
+                        (e1, w1s) -> case hooks.hook-expr definitions (folded-locals locals f1 (arm1.csr-classes) w1s) e1 b1 of
                           (d1, r1) ->
                             let r1rel = (line-label (insn2 (line-label (insn2 (cpr-release-fields (arm1.csr-classes) w1s d1) "  br label %" l1out) l1out) "  br label %" ljoin) ljoin) in
                             let (done, outv) = fresh r1rel "%v" in

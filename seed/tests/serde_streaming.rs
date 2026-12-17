@@ -12,6 +12,8 @@ fn run_program(tag: &str, source: &str) -> i32 {
         .env("CINCH_RC_DEBUG", "1")
         .output()
         .expect("run streaming serde program");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("leaked=0"), "{tag}: {stderr}");
     out.status.code().expect("exit code")
 }
 
@@ -45,7 +47,7 @@ run = withLocal (0: I64) (\m ->
 main: Int
 main = run
 "#;
-    assert_eq!(run_program("serde-serialize-list", source), 99);
+    assert_eq!(run_program("serde-serialize-i64", source), 99);
 }
 
 #[test]
@@ -63,6 +65,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (0: I64),
   de-record-begin = \_ -> pure (0: I64),
   de-field = \_ -> pure False,
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -204,6 +208,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (0: I64),
   de-record-begin = \_ -> pure (1: I64),
   de-field = \name -> pure (name == "value"),
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -240,6 +246,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (0: I64),
   de-record-begin = \_ -> pure (1: I64),
   de-field = \name -> pure (name == "ok"),
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -276,6 +284,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (2: I64),
   de-record-begin = \_ -> pure (0: I64),
   de-field = \_ -> pure False,
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -333,30 +343,19 @@ main = run
 fn decode_mixed_pair_with_folded_trace_segment() {
     let source = r#"
 import data/serde
-import effect/throw (Throw, throw, TraceSegment, RepeatedFrames)
+import data/serde/binary
+import data/result (Result, Ok, Err)
+import effect/throw (TraceSegment, RepeatedFrames)
 
-make-source: forall (r: Region). Mut r I64 -> DeSource r Int
-make-source _m = DeSource {
-  de-unit = \_ -> pure (),
-  de-bool = \_ -> pure True,
-  de-i64 = \_ -> pure (6: I64),
-  de-string = \_ -> throw 91,
-  de-list-begin = \_ -> throw 92,
-  de-record-begin = \_ -> pure (2: I64),
-  de-field = \_ -> pure True,
-  de-record-end = \_ -> pure (),
-}
-
-decode: forall (r: Region). DeSource r Int -> [Mut r, Throw Int] (Bool, TraceSegment)
-decode src = deserialize-from src
+decode: Bytes -> Result String (Bool, TraceSegment)
+decode bytes = decode-binary bytes
 
 main: Int
-main = withLocal (0: I64) (\m ->
-  handle (do
-    pair <- decode (make-source m)
-    pure (case pair of (True, RepeatedFrames 6 6) -> 7; _ -> 0)) with (handler Throw Int
-    return x -> x
-    throw e -> e))
+main = case encode-binary (True, RepeatedFrames 6 6) of
+  Ok bytes -> case decode bytes of
+    Ok (True, RepeatedFrames 6 6) -> 7
+    _ -> 0
+  Err _ -> 1
 "#;
     assert_eq!(run_program("serde-repeated-frames", source), 7);
 }
@@ -377,6 +376,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (1: I64),
   de-record-begin = \_ -> pure (1: I64),
   de-field = \_ -> pure True,
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -413,6 +414,8 @@ make-source _m = DeSource {
   de-list-begin = \_ -> pure (1: I64),
   de-record-begin = \_ -> pure (1: I64),
   de-field = \_ -> pure True,
+  de-list-end = \_ -> pure (),
+  de-error = \_ -> throw 90,
   de-record-end = \_ -> pure (),
 }
 
@@ -431,4 +434,118 @@ main: Int
 main = run
 "#;
     assert_eq!(run_program("serde-deserialize-error-report", source), 1);
+}
+
+#[test]
+fn binary_round_trip_reconstructs_both_result_arms_and_the_unwind_order() {
+    let source = r#"
+import data/serde
+import data/serde/binary
+import data/core (List, Nil, Cons, Option, Some, None, Result, Ok, Err)
+import effect/throw
+
+round-trip: Caught (Result String (Option I64)) -> Result String (Caught (Result String (Option I64)))
+round-trip value = case encode-binary value of
+  Err msg -> Err msg
+  Ok bytes -> decode-binary bytes
+
+main: Int
+main =
+  let trace = MkTrace [MkTraceSegment "work" 1 4, RepeatedFrames 2 17, CleanupReceipt "release" 8 3]
+  in case round-trip (MkCaught (Ok (Some (42: I64))) trace) of
+    Ok (MkCaught (Ok (Some 42)) (MkTrace sites)) -> case sites of
+      Cons (MkTraceSegment name 1 4) (Cons (RepeatedFrames 2 17) (Cons (CleanupReceipt label 8 3) Nil)) ->
+        if name == "work" && label == "release" then case round-trip (MkCaught (Err "café") empty-trace) of
+          Ok (MkCaught (Err msg) (MkTrace Nil)) -> if msg == "café" then 7 else 1
+          _ -> 2
+        else 3
+      _ -> 4
+    _ -> 5
+"#;
+    assert_eq!(run_program("serde-binary-caught", source), 7);
+}
+
+#[test]
+fn binary_rejects_malformed_frames_and_trailing_data() {
+    let source = r#"
+import data/serde
+import data/serde/binary
+import data/bytes (bytes-from-u8s)
+import data/core (List, Result, Ok, Err)
+import effect/throw (TraceSegment)
+
+frames: List U8 -> Result String (List TraceSegment)
+frames input = decode-binary (bytes-from-u8s input)
+
+rejected: List U8 -> String -> Bool
+rejected input reason = case frames input of
+  Err msg -> msg == reason
+  Ok _ -> False
+
+main: Int
+main =
+  if not (rejected [5, 255, 255, 255, 255, 255, 255, 255, 255, 6] "negative list length") then 1
+  else if not (rejected [5, 0, 0] "truncated integer") then 2
+  else if not (rejected [5, 0, 0, 0, 0, 0, 0, 0, 0, 9] "unexpected binary token") then 3
+  else if not (rejected [5, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0] "trailing binary input") then 4
+  else if not (rejected [5, 1, 0, 0, 0, 0, 0, 0, 0, 7, 42, 0, 0, 0, 0, 0, 0, 0] "unknown trace segment tag") then 5
+  else 7
+"#;
+    assert_eq!(run_program("serde-binary-invalid", source), 7);
+}
+
+#[test]
+fn json_streams_escaped_frames_and_nested_list_boundaries() {
+    let source = r#"
+import data/serde
+import data/serde/json
+import data/core (List, Nil, Cons, Result, Ok, Err, Option, Some, None)
+import effect/throw
+
+decode: Bytes -> Result String (Caught (List (Option I64)))
+decode bytes = decode-json bytes
+
+main: Int
+main =
+  let value = MkCaught [Some (-9223372036854775808: I64), None] (MkTrace [CleanupReceipt "a\"b\n" 8 7])
+  in case encode-json value of
+    Err _ -> 1
+    Ok bytes -> case decode bytes of
+      Ok (MkCaught (Cons (Some x) (Cons None Nil)) (MkTrace (Cons (CleanupReceipt label 8 7) Nil))) ->
+        if label == "a\"b\n" && x == (-9223372036854775808: I64) then 7 else 2
+      _ -> 3
+"#;
+    assert_eq!(run_program("serde-json-caught", source), 7);
+}
+
+#[test]
+fn json_decodes_external_records_and_refuses_invalid_tags_fields_and_counts() {
+    let source = r#"
+import data/serde
+import data/serde/json
+import data/string (string-to-bytes)
+import data/core (List, Nil, Cons, Result, Ok, Err)
+import effect/throw
+
+decode: String -> Result String (List TraceSegment)
+decode s = decode-json (string-to-bytes s)
+
+invalid: String -> Bool
+invalid s = case decode s of
+  Ok _ -> False
+  Err _ -> True
+
+main: Int
+main = case decode " [1, {\"$tag\":2, \"period\":8, \"omitted\":9223372036854775807}] " of
+  Ok (Cons (RepeatedFrames 8 9223372036854775807) Nil) ->
+    if not (invalid "[1,{\"$tag\":2,\"period\":9,\"omitted\":1}]") then 1
+    else if not (invalid "[1,{\"$tag\":2,\"period\":1,\"omitted\":0}]") then 2
+    else if not (invalid "[1,{\"$tag\":2,\"period\":1,\"omitted\":9223372036854775808}]") then 3
+    else if not (invalid "[1,{\"$tag\":2,\"period\":1}]") then 4
+    else if not (invalid "[1,{\"$tag\":4}]") then 5
+    else if not (invalid "[0] null" && invalid "[0,1]" && invalid "[-1]" && invalid "[1]") then 6
+    else 7
+  _ -> 8
+"#;
+    assert_eq!(run_program("serde-json-external", source), 7);
 }
