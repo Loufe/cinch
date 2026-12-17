@@ -8207,6 +8207,7 @@ struct Checker {
     interface_binders: HashMap<(String, String), Vec<ast::TypeBinder>>,
     /// Portable contracts by declaring type, and source modules which need
     /// positional expansion again when encoding native declarations.
+    structural_aliases: HashMap<String, Vec<crate::interface::JsonValue>>,
     slot_contracts: HashMap<(String, String), crate::interface::JsonValue>,
     slot_sources: HashSet<String>,
     /// Captured while checking each source signature: the contract text
@@ -9493,6 +9494,7 @@ impl Checker {
             nested_children: HashMap::new(),
             param_inst_defs: HashMap::new(),
             module_fixities: Vec::new(),
+            structural_aliases: HashMap::new(),
             slot_contracts: HashMap::new(),
             slot_sources: HashSet::new(),
             interface_binders: HashMap::new(),

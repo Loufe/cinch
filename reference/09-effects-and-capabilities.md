@@ -28,7 +28,11 @@ main: Int
 main = 42
 ```
 
-Aliases are local to the defining module. Use a lowercase row variable
+Use `export Full` and an unqualified import such as `import Api (Full)`
+to share a closed row across a module or package boundary. Clients can
+use `Full Int` or include `..Full` in another row. The interface contains
+the expanded labels, including those from private aliases.
+Use a lowercase row variable
 such as `..e` in a polymorphic signature. A closed alias declaration
 cannot contain an open tail. Duplicate declarations and cycles are errors.
 An alias can also appear in a callback type such as

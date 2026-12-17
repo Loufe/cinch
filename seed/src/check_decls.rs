@@ -40475,6 +40475,9 @@ impl Checker {
         if !slots.is_empty() {
             iface.exports.extra.insert("type_slots".into(), JsonValue::Arr(slots.into_values().collect()));
         }
+        if let Some(rows) = self.structural_aliases.get(module) {
+            iface.exports.extra.insert("structural_aliases".into(), JsonValue::Arr(rows.clone()));
+        }
         if !exported_type_aliases.is_empty() {
             iface
                 .exports
@@ -42073,7 +42076,9 @@ fn check_program_multi_full_prepared_core(
         let views = target_views(modules_buf.as_slice(), resolve_profile)?;
         modules_buf = ModuleSlice::Owned(views);
     }
-    if let Some(expanded) = crate::parser::shapes::imported_views(modules_buf.as_slice()) {
+    let (expanded, structural_aliases) = crate::parser::shapes::prepare(modules_buf.as_slice(), &scx.imported)?;
+    if let Some(ready) = expanded { modules_buf = ModuleSlice::Owned(ready); }
+    if let Some(expanded) = crate::parser::shapes::imported_views(modules_buf.as_slice(), &scx.imported) {
         modules_buf = ModuleSlice::Owned(expanded);
     }
     let already_isolated = IN_ISOLATED_CHECK.with(|flag| flag.get());
@@ -42163,6 +42168,7 @@ fn check_program_multi_full_prepared_core(
     }
     let editor_enabled = reference_sink.is_some();
     let apply_program = |c: &mut Checker| -> Result<()> {
+        c.structural_aliases = structural_aliases.clone();
         c.entry_modules = scx.entry_modules.iter().cloned().collect();
         c.allow_world_root_scope = scx.is_root_target;
         c.jpl_user_modules = modules.iter().map(|m| m.name.text.clone()).collect();

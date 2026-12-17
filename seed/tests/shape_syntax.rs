@@ -20,6 +20,63 @@ fn refuse(name: &str) {
     }
 }
 
+// Inspect the executed entry point. Generic definitions can legitimately
+// remain in the module even when a concrete call is fully specialized.
+#[test]
+fn static_views() {
+    for case in ["inline", "local_partial", "open", "two_shapes"] {
+        let src = source("shape_syntax", case);
+        let ir = common::source_frontend::emit_optimized_ir(src).unwrap();
+        let body = ["main.main", "Main.main", "cinch.typed.main"]
+            .iter()
+            .find_map(|name| {
+                let start = format!("define i64 @\"{name}\"()");
+                ir.split_once(&start)?
+                    .1
+                    .split_once("\n}")
+                    .map(|(entry, _)| entry)
+            })
+            .unwrap_or_else(|| panic!("{case}: missing compiled main"));
+        if matches!(case, "inline" | "two_shapes") {
+            assert!(
+                !body.contains("alloc.") && !body.contains("cinch_alloc"),
+                "{case}: {body}"
+            );
+        }
+        for marker in [".dictionary\"", ".dict#h", "@__apply(", "lookup_field"] {
+            assert!(!body.contains(marker), "{case}: {marker}\n{body}");
+        }
+    }
+}
+
+#[test]
+fn direct_read() {
+    // An opaque caller prevents the optimizer from folding a known record
+    // literal into a constant before it has to implement the projection.
+    run("direct_read");
+    let ir =
+        common::source_frontend::emit_optimized_ir(source("shape_syntax", "direct_read")).unwrap();
+    let reader = ir
+        .split("\ndefine ")
+        .find(|definition| {
+            let header = definition.lines().next().unwrap_or("");
+            header.contains("read$2dconfig") || header.contains("read-config")
+        })
+        .expect("non-inlined reader");
+    let body = reader.split_once("\n}").unwrap().0;
+    for marker in [
+        ".dictionary\"",
+        ".dict#h",
+        "@__apply(",
+        "lookup_field",
+        "instance-method:",
+        "alloc.",
+        "cinch_alloc",
+    ] {
+        assert!(!body.contains(marker), "{marker} in reader: {body}");
+    }
+}
+
 #[test]
 fn projections() {
     run("slots");
@@ -59,6 +116,7 @@ fn width() {
 #[test]
 fn inline() {
     run("inline");
+    run("two_shapes");
 }
 
 #[test]
@@ -74,6 +132,22 @@ fn effects() {
 #[test]
 fn reject_slot_message() {
     refuse("slot_message");
+    let text = source("shape_syntax", "slot_many");
+    let error = check_sources(text, "Main.cinch").unwrap_err();
+    // The seed spells the prelude String with its defining module.
+    let diagnostic = error.replace("data/string.String", "String");
+    let mut remaining = diagnostic.as_str();
+    for piece in [
+        "Engine",
+        "slot input expected String, found Bool",
+        "slot log expected Bool, found String",
+        "2 other slots agree",
+    ] {
+        remaining = remaining
+            .split_once(piece)
+            .unwrap_or_else(|| panic!("{error}"))
+            .1;
+    }
 }
 
 #[test]
@@ -124,10 +198,36 @@ fn reject_no_exit() {
 #[test]
 fn modules() {
     run("modules");
+    run("contracts");
+    run("exported_function");
+    refuse("private_contract");
 }
+#[test]
+fn public_contracts() {
+    let producer = source("shape_syntax", "package");
+    let api = common::source_frontend::check_package_client(
+        producer,
+        "Api",
+        source("shape_syntax", "consumer"),
+    )
+    .unwrap();
+    let doc = api.to_json();
+    let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let rows = json["exports"]["structural_aliases"]
+        .as_array()
+        .expect("public aliases");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "Options");
+    assert_eq!(rows[0]["fields"][0]["name"], "port");
+    assert_eq!(rows[1]["name"], "App");
+    assert_eq!(rows[1]["effects"], "[IO, STM]");
+}
+
 #[test]
 fn partial() {
     run("partial");
+    run("local_partial");
+    run("top_partial");
 }
 #[test]
 fn reject_extra() {
@@ -224,6 +324,8 @@ fn manual_examples_match_the_shared_corpus() {
                 "sequencing",
                 "named",
                 "partial",
+                "local_partial",
+                "contracts",
                 "width",
                 "open",
             ][..],

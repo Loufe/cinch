@@ -84,6 +84,60 @@ pub fn check_source_interfaces(source: &str, name: &str) -> Result<Vec<Iface>, S
     }
 }
 
+/// Inspect the specialized program, including on the seed where emit_ir
+/// normally emits directly from checked Core.
+pub fn emit_optimized_ir(source: &str) -> Result<String, String> {
+    if external_frontend::configured()?.is_some() {
+        return emit_ir(source);
+    }
+    let program = driver::check_sources(source, "Main.cinch").map_err(|e| e.to_string())?;
+    let (optimized, _) = cinch::specialize::optimize(&program, &TargetProfile::native())
+        .map_err(|e| e.to_string())?;
+    cinch::codegen::emit(&optimized).map_err(|e| e.to_string())
+}
+
+/// Check a separate client using only a serialized module and the base
+/// library. The producer's Main must never be visible to the client.
+pub fn check_package_client(producer: &str, module: &str, client: &str) -> Result<Iface, String> {
+    use cinch_bootstrap::pack_interfaces::{pack, PackedInterfaces};
+    let missing = || format!("missing interface for {module}");
+    let Some(frontend) = external_frontend::configured()? else {
+        let api = check_source_interfaces(producer, "Main.cinch")?.into_iter()
+            .find(|i| i.module == module).ok_or_else(missing)?;
+        let restored = Iface::from_json(&api.to_json()).map_err(|e| e.to_string())?;
+        if restored.iface_hash() != api.iface_hash() {
+            return Err(format!("interface changed on round trip for {module}"));
+        }
+        let mut scx = cinch::check::StagingCx::default();
+        scx.imported.insert(module.into(), restored);
+        driver::check_sources_with(client, "Main.cinch", &mut scx).map_err(|e| e.to_string())?;
+        return Ok(api);
+    };
+    let (api, package) = source_project("Main.cinch", producer, |dir, entry| {
+        let api = super::check_interfaces(dir, entry)?.into_iter()
+            .find(|i| i.module == module).ok_or_else(missing)?;
+        let bytes = std::fs::read(dir.join("build/Main.cpk")).map_err(|e| e.to_string())?;
+        let mut rows = PackedInterfaces::parse(&bytes)?.documents()?;
+        rows.retain(|(name, _, _)| name == module);
+        let base = std::fs::read(&frontend.interfaces).map_err(|e| e.to_string())?;
+        rows.extend(PackedInterfaces::parse(&base)?.documents()?);
+        Ok((api, pack(&rows, None)?))
+    })?;
+    source_project("Main.cinch", client, |dir, entry| {
+        // The normal external fixture driver accepts only base interfaces.
+        std::fs::write(dir.join("api.cpk"), package).map_err(|e| e.to_string())?;
+        let check = Command::new(frontend.compiler.canonicalize().map_err(|e| e.to_string())?)
+            .current_dir(dir)
+            .args(["--check-types", "--interfaces", "api.cpk", entry, "client.ll"])
+            .output().map_err(|e| e.to_string())?;
+        if !check.status.success() {
+            let diagnostics = std::fs::read_to_string(dir.join("client.ll.diagnostics")).unwrap_or_default();
+            return Err(format!("{} {diagnostics}", String::from_utf8_lossy(&check.stderr)));
+        }
+        Ok(api)
+    })
+}
+
 /// Return the IR produced by the same frontend used to check and run fixtures.
 pub fn emit_ir(source: &str) -> Result<String, String> {
     match external_frontend::configured()? {

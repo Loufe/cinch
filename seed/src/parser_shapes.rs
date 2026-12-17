@@ -1,8 +1,9 @@
-//! Module-local shape and effect declarations. Expand before name resolution
+//! Structural shape and effect declarations. Expand before name resolution
 //! so generated code takes the same visibility, usage and effect checks as
 //! hand-written projections and updates.
 use super::*;
-use std::collections::BTreeMap;
+use crate::interface::{Iface, JsonValue as J};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 type Fields = Vec<(Name, Type)>;
 type Shapes = BTreeMap<String, Fields>;
@@ -439,7 +440,48 @@ fn adapters<'a>(
 
 // Use only selected, unqualified source imports. Resolve the resulting
 // projections as ordinary source in the caller's scope.
-pub(crate) fn imported_views(modules: &[Module]) -> Option<Vec<Module>> {
+// Only visible record constructors supply field evidence. The checked
+// interface carries labels and constructor field types separately.
+fn package_record(t: &crate::interface::TypeExport, import: &Import) -> Option<Decl> {
+    let sp = import.span;
+    if t.kind != "record"
+        || t.exposure != "full"
+        || t.name.starts_with("Shape$")
+        || selected(import, &t.name)? != t.name
+    {
+        return None;
+    }
+    let [ctor] = t.ctors.as_slice() else {
+        return None;
+    };
+    if ctor.private || ctor.erased.iter().any(|e| *e) || ctor.fields.len() != t.fields.len() {
+        return None;
+    }
+    let fields = t
+        .fields
+        .iter()
+        .zip(&ctor.fields)
+        .map(|(label, text)| Some(field(label, read_type(text, sp).ok()?, sp)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Decl::Data(DataDecl {
+        name: Name::new(&t.name, sp),
+        mult: None,
+        kind: None,
+        opaque: false,
+        params: t.params.iter().map(|name| binder(name, sp)).collect(),
+        body: DataBody::Record {
+            ctor: Some(Name::new(&ctor.name, sp)),
+            fields,
+        },
+        deriving: vec![],
+        span: sp,
+    }))
+}
+
+pub(crate) fn imported_views(
+    modules: &[Module],
+    packages: &HashMap<String, Iface>,
+) -> Option<Vec<Module>> {
     let mut expanded = None;
     for (i, m) in modules.iter().enumerate() {
         let mut added = vec![];
@@ -453,7 +495,25 @@ pub(crate) fn imported_views(modules: &[Module]) -> Option<Vec<Module>> {
                     continue;
                 }
                 let path = import.path.parts().join("/");
-                let Some(source) = modules.iter().find(|other| other.name.text == path) else {
+                let Some(source) = modules
+                    .iter()
+                    .find(|other| other.name.text == path && !packages.contains_key(&path))
+                else {
+                    if let Some(pkg) = packages.get(&path) {
+                        let records = pkg
+                            .exports
+                            .types
+                            .iter()
+                            .filter_map(|t| package_record(t, import))
+                            .collect::<Vec<_>>();
+                        adapters(
+                            key,
+                            sig.methods.len() > 1,
+                            sig.span,
+                            records.iter(),
+                            &mut added,
+                        );
+                    }
                     continue;
                 };
                 let selected = source.decls.iter().filter(|d| {
@@ -477,9 +537,234 @@ pub(crate) fn imported_views(modules: &[Module]) -> Option<Vec<Module>> {
     expanded
 }
 
-pub(super) fn lower(mut decls: Vec<Decl>) -> Result<Vec<Decl>> {
-    let mut shapes = Shapes::new();
-    let mut rows = Rows::new();
+// Named contracts are expanded after target selection, once both source
+// imports and packed interfaces are available. Keep anonymous local views
+// on the parser's fast path for consumers of standalone syntax.
+pub(super) fn lower(decls: Vec<Decl>) -> Result<Vec<Decl>> {
+    if decls
+        .iter()
+        .any(|d| matches!(d, Decl::Import(_)) || alias(d).is_some())
+    {
+        return Ok(decls);
+    }
+    expand(decls, Shapes::new(), Rows::new(), &mut vec![])
+}
+
+fn alias(d: &Decl) -> Option<(&str, Span)> {
+    match d {
+        Decl::Data(data) => Some((data.name.text.strip_prefix("$shape$")?, data.span)),
+        Decl::TypeAlias(a) => Some((a.name.text.strip_prefix("$effects$")?, a.span)),
+        _ => None,
+    }
+}
+
+fn selected<'a>(import: &'a Import, name: &'a str) -> Option<&'a str> {
+    if import.alias.is_some() || import.hidden.iter().any(|h| h.text == name) {
+        return None;
+    }
+    if import.members.is_empty() {
+        return Some(name);
+    }
+    let item = import.members.iter().find(|item| item.name.text == name)?;
+    Some(item.as_name.as_ref().map_or(name, |n| n.text.as_str()))
+}
+
+fn public(ds: &[Decl], name: &str) -> bool {
+    let mut implicit = true;
+    for d in ds {
+        if let Decl::Export(e) = d {
+            implicit = false;
+            if e.items.iter().any(|item| {
+                matches!(item, ExportItem::Name(n) if n.text == name)
+                    || matches!(item, ExportItem::Full(p) if p.parts() == [name])
+            }) {
+                return true;
+            }
+        }
+    }
+    implicit
+}
+
+fn read_type(text: &str, span: Span) -> Result<Type> {
+    crate::type_expr::read(text, &FixityTable::new(), span, &Default::default())
+}
+
+fn import_aliases(
+    import: &Import,
+    contracts: &[J],
+    shapes: &mut Shapes,
+    rows: &mut Rows,
+) -> Result<()> {
+    let sp = import.span;
+    let invalid = || Error::at(sp, "invalid structural alias contract");
+    for contract in contracts {
+        let J::Obj(entry) = contract else {
+            return Err(invalid());
+        };
+        let Some(J::Str(name)) = entry.get("name") else {
+            return Err(invalid());
+        };
+        let Some(local) = selected(import, name) else {
+            continue;
+        };
+        match (entry.get("fields"), entry.get("effects")) {
+            (Some(J::Arr(fields)), None) => {
+                let mut fs = vec![];
+                for f in fields {
+                    let J::Obj(item) = f else {
+                        return Err(invalid());
+                    };
+                    let (Some(J::Str(label)), Some(J::Str(ty))) =
+                        (item.get("name"), item.get("type"))
+                    else {
+                        return Err(invalid());
+                    };
+                    fs.push((Name::new(label, sp), read_type(ty, sp)?));
+                }
+                if shapes.insert(local.to_owned(), fs).is_some() {
+                    return Err(Error::at(sp, "ambiguous shape import"));
+                }
+            }
+            (None, Some(J::Str(row))) => {
+                let Type::Fun { res, .. } = read_type(&format!("Int -> {row} Int"), sp)? else {
+                    return Err(invalid());
+                };
+                let Type::Comp(effects, _, _) = *res else {
+                    return Err(invalid());
+                };
+                if rows.insert(local.to_owned(), effects).is_some() {
+                    return Err(Error::at(sp, "ambiguous effect import"));
+                }
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare(
+    modules: &[Module],
+    packages: &HashMap<String, Iface>,
+) -> Result<(Option<Vec<Module>>, HashMap<String, Vec<J>>)> {
+    let mut contracts = HashMap::new();
+    let mut expanded = None;
+    let mut pending = modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !packages.contains_key(&m.name.text)
+                && (!m.imports.is_empty() || m.decls.iter().any(|d| alias(d).is_some()))
+        })
+        .collect::<Vec<_>>();
+    let mut providers: HashSet<_> = pending
+        .iter()
+        .filter(|(_, m)| m.decls.iter().any(|d| alias(d).is_some()))
+        .map(|(_, m)| m.name.text.as_str())
+        .collect();
+    while !pending.is_empty() {
+        // Leave import-cycle diagnostics to the ordinary resolver.
+        let i = pending
+            .iter()
+            .position(|(_, m)| {
+                providers.is_empty()
+                    || !m
+                        .imports
+                        .iter()
+                        .any(|imp| providers.contains(imp.path.parts().join("/").as_str()))
+            })
+            .unwrap_or(0);
+        let (index, m) = pending.remove(i);
+        providers.remove(m.name.text.as_str());
+        let mut shapes = Shapes::new();
+        let mut rows = Rows::new();
+        for imp in &m.imports {
+            let home = imp.path.parts().join("/");
+            let imported = contracts.get(&home).or_else(|| {
+                match packages
+                    .get(&home)?
+                    .exports
+                    .extra
+                    .get("structural_aliases")?
+                {
+                    J::Arr(xs) => Some(xs),
+                    _ => None,
+                }
+            });
+            if let Some(xs) = imported {
+                import_aliases(imp, xs, &mut shapes, &mut rows)?;
+            }
+        }
+        let mut exported = vec![];
+        let ready = expand(m.decls.clone(), shapes, rows, &mut exported)?;
+        if !exported.is_empty() {
+            contracts.insert(m.name.text.clone(), exported);
+        }
+        expanded.get_or_insert_with(|| modules.to_vec())[index].decls = ready;
+    }
+    Ok((expanded, contracts))
+}
+
+// An unsigned top-level partial can inherit the remaining signature when
+// the consumed arguments have plain, closed types. The generated signature
+// is still checked against the equation in the ordinary way.
+fn partial_signatures(ds: &[Decl], shapes: &Shapes) -> Result<Vec<Decl>> {
+    let signatures = ds
+        .iter()
+        .filter_map(|d| match d {
+            Decl::ValueSig { name, ty, .. } => Some((name.text.as_str(), ty)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut inferred = vec![];
+    'decls: for d in ds {
+        let Decl::Equation { eq, .. } = d else {
+            continue;
+        };
+        if !eq.pats.is_empty()
+            || !eq.locals.is_empty()
+            || eq.guard.is_some()
+            || signatures.contains_key(eq.name.text.as_str())
+        {
+            continue;
+        }
+        let Term::App(f, args, _) = &eq.body else {
+            continue;
+        };
+        let Term::Var(v) = &**f else { continue };
+        if !v.quals.is_empty() {
+            continue;
+        }
+        let Some(mut ty) = signatures.get(v.name.text.as_str()).copied() else {
+            continue;
+        };
+        for _ in args {
+            let Type::Fun { arg, res, .. } = ty else {
+                continue 'decls;
+            };
+            if head(arg).is_none() {
+                continue 'decls;
+            }
+            ty = res;
+        }
+        let Type::Fun { arg, .. } = ty else { continue };
+        if shape(arg, shapes)?.is_some() {
+            inferred.push(Decl::ValueSig {
+                name: eq.name.clone(),
+                modifier: None,
+                ty: ty.clone(),
+                span: eq.span,
+            });
+        }
+    }
+    Ok(inferred)
+}
+
+fn expand(
+    mut decls: Vec<Decl>,
+    mut shapes: Shapes,
+    mut rows: Rows,
+    exported: &mut Vec<J>,
+) -> Result<Vec<Decl>> {
     for d in &decls {
         match d {
             Decl::Data(data) if data.name.text.starts_with("$shape$") => {
@@ -510,10 +795,7 @@ pub(super) fn lower(mut decls: Vec<Decl>) -> Result<Vec<Decl>> {
             _ => {}
         }
     }
-    decls.retain(|d| {
-        !matches!(d,Decl::Data(data) if data.name.text.starts_with("$shape$"))
-            && !matches!(d,Decl::TypeAlias(a) if a.name.text.starts_with("$effects$"))
-    });
+
     for row in rows.values() {
         if row.tail.is_some() {
             return Err(Error::at(row.span, "effect alias must be closed"));
@@ -524,6 +806,51 @@ pub(super) fn lower(mut decls: Vec<Decl>) -> Result<Vec<Decl>> {
         .iter()
         .map(|(k, fs)| Ok((k.clone(), expand_fields(fs, &shapes, &mut vec![])?)))
         .collect::<Result<Shapes>>()?;
+    let mut markers = vec![];
+    for d in &decls {
+        let Some((name, span)) = alias(d) else {
+            continue;
+        };
+        if !public(&decls, name) {
+            continue;
+        }
+        let render = |t: &Type| crate::type_expr::render(t, &mut Default::default());
+        let data = match d {
+            Decl::Data(_) => {
+                let fields = resolved[name]
+                    .iter()
+                    .map(|(n, t)| {
+                        Ok(J::obj([
+                            ("name", J::Str(n.text.clone())),
+                            ("type", J::Str(render(t)?)),
+                        ]))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                ("fields", J::Arr(fields))
+            }
+            _ => {
+                let row = expand_row(&rows[name], &rows, &mut vec![])?;
+                let text = crate::type_expr::render_row(&row, &mut Default::default())?;
+                ("effects", J::Str(text))
+            }
+        };
+        exported.push(J::obj([("name", J::Str(name.into())), data]));
+        // A constructorless name participates in normal import selection,
+        // hiding and duplicate checks without introducing a runtime value.
+        markers.push(Decl::Data(DataDecl {
+            name: Name::new(name, span),
+            mult: None,
+            kind: None,
+            opaque: false,
+            params: vec![],
+            body: DataBody::Ctors(vec![]),
+            deriving: vec![],
+            span,
+        }));
+    }
+    decls.retain(|d| alias(d).is_none());
+    decls.extend(markers);
+    decls.extend(partial_signatures(&decls, &resolved)?);
     let mut functions = BTreeMap::new();
     let mut views = BTreeMap::new();
     for d in &mut decls {

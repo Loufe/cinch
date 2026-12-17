@@ -1,9 +1,10 @@
--- Module-local shapes are compiled to ordinary constrained functions.
+-- Structural shapes are compiled to ordinary constrained functions.
 -- No layout assumptions: the adapters project by label, and an open
 -- update rebuilds the caller's original record through its constructor.
 import cinch/ast
 import cinch/ast/codec (source-identity-type)
-import cinch/document (json-eq)
+import cinch/document
+import cinch/ast/spelling (type-spelling)
 import text/lex/token (Span)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-drop, string-join, string-split-on)
@@ -11,7 +12,7 @@ import algebra/semigroup
 import data/list
 import data/ordering (Ordering, LT, EQ, GT)
 
-export lower-shapes, carrier-name, imported-views
+export lower-shapes, expand-shapes, carrier-name, imported-views
 
 data Headers = {
   shapes: List (String, List (String, TypeExpr)),
@@ -273,10 +274,74 @@ prepare hs acc d = case d of
 
 lower-shapes: List Decl -> List Decl
 lower-shapes ds =
-  let hs = foldl headers (Headers [] []) ds
-      (functions, groups) = map-accum (prepare hs) [] ds
+  if any (\d -> case d of
+    DImport _ _ _ _ _ _ _ -> True
+    DRecord _ name _ _ -> string-starts-with "$shape$" name
+    DSig _ name _ -> string-starts-with "$effects$" name
+    _ -> False) ds then ds else expand-shapes [] ds
+
+public-alias: List Decl -> String -> Bool
+public-alias ds name =
+  let exports = filter-map (\d -> case d of DExport _ _ items -> Some items; _ -> None) ds
+  in case exports of
+    [] -> True
+    _ -> any (\item -> case item of
+      ExportName _ [n] -> n == name
+      ExportFull _ [n] -> n == name
+      _ -> False) (concat exports)
+
+alias-contract: List Decl -> Headers -> Decl -> Option (Decl, Json)
+alias-contract ds hs d =
+  let spelling = type-spelling (\n -> n)
+      contract = \sp name key value -> if public-alias ds name then
+        Some (DData sp name [] [], JObj "name" (JStr name) (JObj key value JObjEnd))
+        else None
+  in case d of
+    DRecord sp name [] fs | string-starts-with "$shape$" name ->
+      let fields = foldr (\(label, ty) more ->
+            JArr (JObj "name" (JStr label) (JObj "type" (JStr (spelling ty)) JObjEnd)) more) JArrEnd (flatten-fields hs [] fs)
+      in contract sp (string-drop 7 name) "fields" fields
+    DSig sp name row | string-starts-with "$effects$" name ->
+      contract sp (string-drop 9 name) "effects" (JStr (spelling (expand-row hs row)))
+    _ -> None
+
+-- An unsigned top-level prefix inherits the remainder of a local signature.
+-- Only drop plain, pure arrows. A quantified or constrained prefix needs
+-- its own signature so no type dependency can silently be discarded.
+partial-type: List (String, TypeExpr) -> Expr -> Option TypeExpr
+partial-type signatures expr = case expr of
+  EVar _ name -> lookup name signatures
+  EApp _ fn _ -> case partial-type signatures fn of
+    Some (TFun _ (TName _ _) result) -> Some result
+    _ -> None
+  _ -> None
+
+partial-signature: Headers -> List (String, TypeExpr) -> Decl -> Option Decl
+partial-signature hs signatures d = case d of
+  DFun sp name [([], rhs)] -> case (rhs, lookup name signatures) of
+    (EApp _ _ _, None) -> case partial-type signatures rhs of
+      Some ty -> case ty of
+        TFun _ arg _ -> case shape-of hs arg of Some _ -> Some (DSig sp name ty); _ -> None
+        TFunEff _ arg _ _ -> case shape-of hs arg of Some _ -> Some (DSig sp name ty); _ -> None
+        _ -> None
+      None -> None
+    _ -> None
+  _ -> None
+
+-- Only publish the flattened contract. Its empty declaration makes import
+-- selection and hiding follow the same rules as other public type names.
+expand-shapes: List Decl -> List Decl -> List Decl
+expand-shapes imported ds =
+  let hs = foldl headers (foldl headers (Headers [] []) imported) ds
+      aliases = filter-map (alias-contract ds hs) ds
+      markers = case aliases of
+        [] -> []
+        (first, _) : _ -> DSource (decl-span first) "#structural" (foldr JArr JArrEnd (map snd aliases)) : map fst aliases
+      signatures = filter-map (\d -> case d of DSig _ name ty -> Some (name, ty); _ -> None) ds
+      inferred = filter-map (partial-signature hs signatures) ds
+      (functions, groups) = map-accum (prepare hs) [] (inferred <> ds)
       views = foldl add-view [] (concat-map snd functions)
-      all-decls = concat groups
+      all-decls = concat groups <> markers
   in case views of
     [] -> all-decls
     _ -> map (wrap-decl functions) all-decls <> concat-map (derive-view all-decls) views
@@ -311,12 +376,12 @@ imported-view d = case d of
     in Some (View sp 0 key fields (list-length (decls-of members) > 1))
   _ -> None
 
-imported-views: List Module -> Module -> Module
-imported-views modules m =
+imported-views: (Decl -> List Decl) -> List Module -> Module -> Module
+imported-views external modules m =
   let ds = module-decls m
   in case filter-map imported-view ds of
     [] -> m
     views ->
-      let records = concat-map (source-records modules) ds
+      let records = concat-map (source-records modules) ds <> concat-map external ds
           added = concat-map (\v -> filter-map (adapter v) records) views
       in Module { ..m, decls = decl-spine m.span (ds <> added) }

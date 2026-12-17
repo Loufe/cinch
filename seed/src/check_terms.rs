@@ -17482,10 +17482,12 @@ impl Checker {
                             form,
                             group.as_ref(),
                         )?;
+                        let eligible = is_syntactic_value(body)
+                            || self.shape_partial(body, &core, &ty, effects.as_ref());
                         if let Some(row) = effects {
                             strict_effects.push((out.len(), *span, row));
                         }
-                        (core, ty, is_syntactic_value(body))
+                        (core, ty, eligible)
                     } else {
                         // A local function is a lambda; `check_lam` enforces
                         // the per-arrow effect discipline.
@@ -17539,6 +17541,8 @@ impl Checker {
                 ast::LocalDecl::Bind { pat, body, span } => {
                     let (bc, bt, effects) =
                         self.elab_local_strict(env, body, *span, None, form, group.as_ref())?;
+                    let eligible = is_syntactic_value(body)
+                        || self.shape_partial(body, &bc, &bt, effects.as_ref());
                     if let Some(row) = effects {
                         strict_effects.push((out.len(), *span, row));
                     }
@@ -17568,7 +17572,7 @@ impl Checker {
                     }
                     match pat {
                         ast::Pat::Var(n, _) => {
-                            let def = is_syntactic_value(body).then_some(&bc);
+                            let def = eligible.then_some(&bc);
                             let scheme = self.generalize_local(env, l, &bt, def);
                             let equation = self.checked_nat_let_fact(env, &n.text, l, &bc, &bt);
                             self.note_value_alias(l, &bc);
@@ -18453,8 +18457,31 @@ impl Checker {
         Ok(())
     }
 
+    // A structural partial is a dictionary abstraction. Only copy a prefix
+    // of values, and only if a remaining argument determines the evidence.
+    fn shape_partial(&self, body: &ast::Term, core: &ECore, ty: &Ty, effects: Option<&EffRow>) -> bool {
+        if effects.is_some_and(|row| !self.uni.resolve_row(row).is_pure()) {
+            return false;
+        }
+        let ast::Term::App(head, args, _) = body else { return false };
+        if !matches!(&**head, ast::Term::Var(_))
+            || !args.iter().all(|a| is_syntactic_value(a) || matches!(a, ast::Term::Str(..)))
+        {
+            return false;
+        }
+        let Ty::Fun(domain, ..) = self.uni.zonk(ty) else { return false };
+        let Ty::Meta(id) = *domain else { return false };
+        let mut parts = CopyParts::default();
+        def_parts(core, &mut parts);
+        self.wants.iter().any(|w| {
+            parts.wants.contains(&w.id)
+                && w.class.class.rsplit('.').next().unwrap_or("").starts_with("View$")
+                && matches!(w.class.args.first().map(|t| self.uni.zonk(t)), Some(Ty::Meta(m)) if m == id)
+        })
+    }
+
     /// Generalize a local binding (let-polymorphism) under the value
-    /// restriction: only syntactic values generalize, so a memo cell or an
+    /// restriction: only values and eligible structural prefixes generalize, so a memo cell or an
     /// effectful computation is never shared polymorphically. `def` is the
     /// binding's definition when it is a syntactic value (`None`: it stays
     /// monomorphic). The quantified type metavariables of `l` and its
@@ -23185,7 +23212,14 @@ impl Checker {
             .map(|(p,(x,y))| format!("slot {} expected {y}, found {x}", p.name.text))
             .collect();
         if differences.is_empty() { return None; }
-        Some(format!("type mismatch: {}", differences.join(", ")))
+        let matches = slots.iter().zip(xs.iter().zip(&ys))
+            .filter(|(p, (x, y))| p.slot.is_some() && x == y).count();
+        let summary = match matches {
+            0 => String::new(),
+            1 => "\n  1 other slot agrees".into(),
+            n => format!("\n  {n} other slots agree"),
+        };
+        Some(format!("type mismatch: {a}\n  {}{summary}", differences.join("\n  ")))
     }
 
     #[crate::grows_stack]

@@ -284,6 +284,17 @@ main = answer (Change { old = 0, new = 42 })
   applications still follow declaration order, and a bare constructor
   retains its original kind. Named arguments add no runtime fields.
 
+When two applications of the same type disagree, the diagnostic names
+the type and lists the differing slots in declaration order. For example,
+a mismatch in two of four slots reads as follows.
+
+```text
+type mismatch: Engine
+  slot input expected String, found Bool
+  slot log expected Bool, found String
+  2 other slots agree
+```
+
 A named remainder also introduces projections throughout that signature.
 In the following example `e.input` has the type of the engine’s input slot.
 The order of the argument and the engine is immaterial. A projection must

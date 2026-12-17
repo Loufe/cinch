@@ -51,7 +51,7 @@ of a shape belong to that declaration.
 Checked interfaces provide symbol identities. For inferred types the
 documentation renderer can reconstruct a fully applied named type from
 its slot labels in declaration order. The source supplies the original
-projection names and module-local aliases. Neither presentation changes
+projection names and the original shape and effect aliases. Neither presentation changes
 the type stored in the interface.
 
 # Metadata tags, symbol links, and math

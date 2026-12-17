@@ -201,6 +201,13 @@ pub(crate) fn render(ty: &Type, handles: &mut Handles) -> Result<String> {
     Ok(out.text)
 }
 
+/// The canonical spelling of a standalone effect row in an interface.
+pub(crate) fn render_row(row: &ast::EffectRow, handles: &mut Handles) -> Result<String> {
+    let mut out = Writer { text: String::new(), handles };
+    write_row(row, &mut out)?;
+    Ok(out.text)
+}
+
 /// The syntax tree of canonical text. Every node carries `span` (the
 /// splice or sink row that asked for it), every identity-spelled
 /// reference is bound to its declaration, and every handle to the

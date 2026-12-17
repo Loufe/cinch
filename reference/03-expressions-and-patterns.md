@@ -291,8 +291,26 @@ main: Int
 main = let local = listen 10 in local (Config { retries = 2, port = 30, secret = False })
 ```
 
-To reuse a partial application with different record types, give it a shape
-signature. Ordinary local bindings retain Cinch’s value restriction.
+A local partial application can take a different record type at each call.
+Here the first call uses a nominal record with an extra field and the
+second uses a literal. The supplied prefix consists of values, so the
+compiler can abstract over the remaining shape without repeating a
+computation. Bind an expensive argument to a name first.
+
+<!-- cinch:run exit=42 -->
+```cinch
+data Config = { port: Int, extra: Bool }
+listen: Int -> { port: Int } -> Int
+listen host cfg = host + cfg.port
+main: Int
+main =
+  let local = listen 10
+  in local (Config { port = 20, extra = True }) + local { port = 2 }
+```
+
+A top-level partial can inherit the rest of a local function’s signature
+when the supplied arguments have plain named types and the next argument
+is a shape. An explicit signature also works and documents the public API.
 
 <!-- cinch:run exit=42 -->
 ```cinch
@@ -305,7 +323,7 @@ main: Int
 main = local (Config { port = 20, extra = True }) + local { port = 2 }
 ```
 
-The named declaration is local to the module. Spread a shape into another
+Spread a shape into another
 shape or a record declaration to reuse its fields. Spreads cannot form a
 cycle or introduce duplicate labels. An anonymous shape works in a
 signature too, including a polymorphic callback.
@@ -336,10 +354,46 @@ main =
   in if next.name == "B" then next.age else 0
 ```
 
+### Sharing shapes across modules
+
+Export a shape or a closed effect alias by name. Its checked interface
+contains the expanded fields or effects, so the importing module does
+not need access to the private aliases used to build it.
+
+<!-- cinch:run exit=42 -->
+```cinch
+module Api
+  export Options, App
+  shape Base = { port: Int }
+  shape Options = { ..Base, retry: Bool }
+  effects Basic = [IO]
+  effects App = [..Basic, STM]
+module main
+  import Api (Options, App)
+  data Config = { ..Options, extra: Int }
+  listen: Options -> Int
+  listen config = config.port
+  serve: Options -> App Int
+  serve config = config.port
+  main: Int
+  main = listen (Config { port = 42, retry = True, extra = 1 })
+```
+
 The compiler generates constrained functions and record adapters using
-ordinary projections and updates. The initial implementation covers local
-record declarations and unqualified source imports with exported constructors.
-It does not search for a nominal type by field name.
+ordinary projections and updates. A public record from a source module
+or a compiled package can supply an adapter through an unqualified
+import when its constructor is exported with `(..)`. Exporting just the
+type keeps the representation abstract.
+
+The module defining a shape-taking function builds its adapters from
+records it declares or imports. A new record declared only by the caller
+doesn't get an adapter for an imported function. For an API that callers
+extend with their own records, export the shape and define the function
+that reads those records in the caller, as in the example above.
+
+Labels are resolved at compile time. The bootstrapped compiler specializes
+small, pure calls with known record types. Larger or higher-order calls
+can still carry a dictionary or allocate a closure.
 
 ## Field names shared across records
 
