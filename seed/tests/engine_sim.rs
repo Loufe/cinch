@@ -86,22 +86,22 @@ fn engine_sim_registered_in_stdlib_package_manifest_and_documented() {
     let faults = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim.Faults")
+        .find(|m| m.name == "engine/sim/faults")
         .expect("Engine.Sim.Faults listed in packages/stdlib/package.toml modules");
-    assert_eq!(faults.path, "Engine/Sim/Faults.cinch");
+    assert_eq!(faults.path, "engine/sim/faults.cinch");
 
     let sim = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Engine.Sim")
+        .find(|m| m.name == "engine/sim")
         .expect("Engine.Sim listed in packages/stdlib/package.toml modules");
-    assert_eq!(sim.path, "Engine/Sim.cinch");
+    assert_eq!(sim.path, "engine/sim.cinch");
 
-    common::assert_documented("Engine.Sim.Faults", ENGINE_SIM_FAULTS);
+    common::assert_documented("engine/sim/faults", ENGINE_SIM_FAULTS);
     // Verify Engine.Sim module & declaration docs (`sim-disk-crash-power-loss!`
     // carries a trailing `!` which cinchdoc's regex scanner does not include in
     // signature names, so allow that single known declaration quirk).
-    let parsed = cinch::cinchdoc::parse_source(ENGINE_SIM, Some("Engine.Sim"), "Engine.Sim", None, false).unwrap();
+    let parsed = cinch::cinchdoc::parse_source(ENGINE_SIM, Some("engine/sim"), "engine/sim", None, false).unwrap();
     assert!(parsed.doc.is_some(), "Engine.Sim: missing module documentation");
     assert!(parsed.diagnostics.is_empty(), "Engine.Sim: {:?}", parsed.diagnostics);
     let mut decls = Vec::new();
@@ -148,11 +148,11 @@ fn engine_sim_faults_and_capability_dispatch() {
     let dir = project_with_engine_sim("engine-sim-ifaces", src);
     let ifaces = common::check_interfaces(&dir, "Main.cinch").expect("check_interfaces");
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim.Faults"),
+        ifaces.iter().any(|i| i.module == "engine/sim/faults"),
         "Engine.Sim.Faults interface emitted"
     );
     assert!(
-        ifaces.iter().any(|i| i.module == "Engine.Sim"),
+        ifaces.iter().any(|i| i.module == "engine/sim"),
         "Engine.Sim interface emitted"
     );
     common::cleanup(&dir);

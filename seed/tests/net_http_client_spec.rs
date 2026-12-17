@@ -115,9 +115,9 @@ fn formal_model_m16_http_client_machine_verifies_uncapped_zero_violations() {
     let entry = pkg
         .modules
         .iter()
-        .find(|m| m.name == "Net.Http.Client.Spec")
+        .find(|m| m.name == "net/http/client/spec")
         .expect("Net.Http.Client.Spec missing from packages/stdlib/package.toml modules");
-    assert_eq!(entry.path, "Net/Http/Client/Spec.cinch");
+    assert_eq!(entry.path, "net/http/client/spec.cinch");
 
     // 1. Check via `common::drive_with_profile_opts` with `model_fail_on_capped = true`
     let check_src = common::cinch_corpus::source("net_http_client_spec", "formal_model_m16_http_client_machine_verifies_uncapped_zero_violations");

@@ -100,9 +100,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn store_lsm_engine_manifest_docs_and_no_alloc_check() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, path) in [
-        ("Store.Lsm.MemTable", "Store/Lsm/MemTable.cinch"),
-        ("Store.Lsm.Compaction", "Store/Lsm/Compaction.cinch"),
-        ("Store.Lsm.Engine", "Store/Lsm/Engine.cinch"),
+        ("store/lsm/mem-table", "store/lsm/mem-table.cinch"),
+        ("store/lsm/compaction", "store/lsm/compaction.cinch"),
+        ("store/lsm/engine", "store/lsm/engine.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -112,9 +112,9 @@ fn store_lsm_engine_manifest_docs_and_no_alloc_check() {
         assert_eq!(entry.path, path);
     }
 
-    common::assert_documented("Store.Lsm.MemTable", STORE_LSM_MEMTABLE);
-    common::assert_documented("Store.Lsm.Compaction", STORE_LSM_COMPACTION);
-    common::assert_documented("Store.Lsm.Engine", STORE_LSM_ENGINE);
+    common::assert_documented("store/lsm/mem-table", STORE_LSM_MEMTABLE);
+    common::assert_documented("store/lsm/compaction", STORE_LSM_COMPACTION);
+    common::assert_documented("store/lsm/engine", STORE_LSM_ENGINE);
 
     let src = common::cinch_corpus::source("store_lsm_engine", "store_lsm_engine_manifest_docs_and_no_alloc_check");
 
