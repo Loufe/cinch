@@ -4213,6 +4213,12 @@ fn lower_ev(
         return lower_plain(e, cx);
     }
     let site_call = |op, span: &ast::Span| {
+        // Minimal programs without the prelude have no String representation
+        // or Trace consumer. They still need cooperative effect bubbling.
+        let (module, name) = crate::known::split(crate::known::STRING_BUFFER);
+        if !cx.ck.qualified.contains_key(&(module.into(), name.into())) {
+            return C::Int(0);
+        }
         let frame = C::ConstString {
             ctor: cx.ck.string_ctor_id(),
             bytes: cx.unit_name().into_bytes(),
@@ -4232,12 +4238,20 @@ fn lower_ev(
                     vec![C::Var(*resource)],
                 );
                 let receipt = site_call(EvOp::CleanupSite, span);
-                cleanup_bubble = C::Let(fresh(next_id), Class::Raw, Box::new(receipt), Box::new(cleanup_bubble));
+                // A captured continuation still owns its resources. Only an
+                // abort exits this scope. Hide it while Direct code executes,
+                // or an internal yield check can short-circuit the disposer.
+                let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                let finish = ev_prim_call(EvOp::EndCleanup, Class::Raw, vec![C::Int(0)]);
+                let completed = C::Let(fresh(next_id), Class::Raw, Box::new(finish), Box::new(receipt));
+                let cleanup = C::Let(unit_l, Class::Raw, Box::new(close_call), Box::new(completed));
+                let guarded = C::If(
+                    Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                    CBranch::new(cleanup),
+                    CBranch::new(C::Int(0)),
+                );
                 cleanup_bubble = C::Let(
-                    unit_l,
-                    Class::Raw,
-                    Box::new(close_call),
-                    Box::new(cleanup_bubble),
+                    fresh(next_id), Class::Raw, Box::new(guarded), Box::new(cleanup_bubble),
                 );
             }
             let _ = ret_ty;

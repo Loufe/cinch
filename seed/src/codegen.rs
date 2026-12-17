@@ -1068,6 +1068,7 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_restore_trace(i64)",
         "declare i64 @cinch_ev_trace_prompt()",
         "declare i64 @cinch_ev_begin_attachment()",
+        "declare i64 @cinch_ev_end_cleanup()",
         "declare i64 @cinch_ev_attach(i64)",
         "declare i64 @cinch_ev_enter_cause(i64)",
         "declare i64 @cinch_ev_leave_cause()",
@@ -11739,7 +11740,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | BeginAttachment | LeaveCause => {
+                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | BeginAttachment | EndCleanup | LeaveCause => {
                     let r = rt_call(b, ev_op.extern_name(), &[]);
                     ret(b, &r);
                 }

@@ -165,7 +165,7 @@ pub extern "C" fn cinch_ev_leave_cause() -> i64 {
     0
 }
 
-/// A pure metadata expression can still handle an internal throw. Suspend
+/// A metadata expression or Direct cleanup can handle an internal throw. Suspend
 /// the outer abort while evaluating it, leaving the evidence stack intact.
 struct PendingAbort {
     marker: u64,
@@ -197,9 +197,17 @@ pub extern "C" fn cinch_ev_begin_attachment() -> i64 {
 /// `segment` transfers one owned `Metadata` after a successful begin.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_ev_attach(segment: i64) -> i64 {
+    cinch_ev_end_cleanup();
+    TRACE.with_borrow_mut(|state| state.append_segment(Segment(segment)));
+    0
+}
+
+/// Restore the abort after the cold computation, before recording a receipt.
+#[unsafe(no_mangle)]
+pub extern "C" fn cinch_ev_end_cleanup() -> i64 {
     let mut effects = EFFECTS.get();
     TRACE.with_borrow_mut(|state| {
-        let pending = state.suspended.pop().expect("metadata outside an abort");
+        let pending = state.suspended.pop().expect("no suspended abort");
         effects.yielding = YIELD_ABORT;
         effects.yield_marker = pending.marker;
         effects.yield_slot = pending.slot;
@@ -207,7 +215,6 @@ pub unsafe extern "C" fn cinch_ev_attach(segment: i64) -> i64 {
         let stack = std::mem::take(&mut state.suspended);
         *state = pending.trace;
         state.suspended = stack;
-        state.append_segment(Segment(segment));
     });
     EFFECTS.set(effects);
     0
@@ -339,6 +346,21 @@ mod tests {
 
     fn site(line: i64) -> Frame {
         Frame::Site { name: SiteName(1), line, column: 1 }
+    }
+
+    #[test]
+    fn cleanup_suspends_only_aborts_and_restores_the_original_payload() {
+        use super::super::{cinch_ev_abort, cinch_ev_is_yielding, cinch_ev_take_yield_arg};
+        assert_eq!(cinch_ev_begin_attachment(), 0);
+        cinch_ev_abort(7, 0, 42);
+        assert_eq!(cinch_ev_begin_attachment(), 1);
+        assert_eq!(cinch_ev_is_yielding(), 0);
+        cinch_ev_abort(8, 0, 11);
+        assert_eq!(cinch_ev_take_yield_arg(), 11);
+        cinch_ev_end_cleanup();
+        assert_eq!(EFFECTS.get().yield_marker, 7);
+        assert_eq!(cinch_ev_take_yield_arg(), 42);
+        assert_eq!(cinch_ev_is_yielding(), 0);
     }
 
     #[test]

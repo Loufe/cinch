@@ -506,7 +506,7 @@ impl Analyzer {
             | EvOp::Abort
             | EvOp::Capture
             | EvOp::TraceSite | EvOp::CleanupSite
-            | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
+            | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::EndCleanup | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
             | EvOp::YieldRehandle => AbsVal::bottom(),
             EvOp::TakeTrace => AbsVal::top(),
             EvOp::IdClosure => AbsVal::lam(ClosureTarget {
@@ -1248,7 +1248,7 @@ impl Analyzer {
                                 | EvOp::YieldSlot
                                 | EvOp::IdClosure
                                 | EvOp::TraceSite | EvOp::CleanupSite
-                                | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
+                                | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::EndCleanup | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
                                 | EvOp::TakeTrace
                                 | EvOp::VtableSlot => {}
                                 EvOp::Push | EvOp::PushEx => {
@@ -9848,7 +9848,7 @@ impl<'a> SumAnalyzer<'a> {
                                 | EvOp::IsYielding
                                 | EvOp::IsCaught
                                 | EvOp::TraceSite | EvOp::CleanupSite
-                                | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
+                                | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::EndCleanup | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause
                                 | EvOp::YieldSlot => SumAbsVal::bottom(),
                                 EvOp::TakeTrace => SumAbsVal::top(),
                                 EvOp::Push

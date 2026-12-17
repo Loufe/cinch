@@ -255,3 +255,32 @@ main = attempt 0 + 2 * attempt 1 + 4 * attempt 2 + 8 * attempt 3
 "#;
     assert_eq!(run_program("bracket-exits", source), 15);
 }
+
+#[test]
+fn unwind_cleanup_can_handle_a_nested_throw_without_losing_the_original() {
+    let source = r#"
+import effect/throw
+import data/result
+import data/mutable
+import data/mutable/var
+
+main: Int
+main = run-mut (do
+  log <- var-new (0: Int)
+  result <- try-result (do
+    using x <- 1 with (\_ -> do
+      inner <- try-result (do
+        throw (3: Int)
+        0)
+      case inner of
+        Err n -> var-write log n
+        Ok _ -> var-write log 9)
+    throw (7: Int)
+    0)
+  seen <- var-read log
+  case result of
+    Ok _ -> 0
+    Err n -> n * 10 + seen)
+"#;
+    assert_eq!(run_program("using-nested-abort", source), 73);
+}

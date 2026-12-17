@@ -260,8 +260,18 @@ emit-bubble-walk locals w = case locals of
   TracePrompt : rest -> emit-bubble-walk rest (line w "  call i64 @cinch_ev_trace_prompt()")
   CauseScope : rest -> emit-bubble-walk rest (line w "  call i64 @cinch_ev_leave_cause()")
   (UsingCleanup res-ty res-word close-ty close-word site) : rest ->
-    let closed = emit-using-close res-ty res-word close-ty close-word w in
-    emit-bubble-walk rest (insn3 closed "  call i64 @cinch_ev_cleanup_index(" site ")")
+    -- Suspend only aborts. A captured continuation keeps the resource live.
+    let (w1, flag) = fresh w "%unwind"
+        (w2, aborting) = fresh w1 "%aborting"
+        (w3, close-l) = fresh w2 "dispose"
+        (w4, done-l) = fresh w3 "propagate"
+        begin = insn3 w4 "  " flag " = call i64 @cinch_ev_begin_attachment()"
+        test = insn5 begin "  " aborting " = icmp eq i64 " flag ", 1"
+        branch = insn-parts test ["  br i1 ", aborting, ", label %", close-l, ", label %", done-l]
+        closed = emit-using-close res-ty res-word close-ty close-word (line-label branch close-l)
+        restored = line closed "  call i64 @cinch_ev_end_cleanup()"
+        receipt = insn3 restored "  call i64 @cinch_ev_cleanup_index(" site ")"
+    in emit-bubble-walk rest (line-label (insn2 receipt "  br label %" done-l) done-l)
   (EvScope bubble-lbl) : rest -> insn2 w "  br label %" bubble-lbl
   (EvFunction ret-llvm fn-roots) : rest ->
     if ret-llvm == "void" then line (drop-ev-roots fn-roots w) "  ret void"
