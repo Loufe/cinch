@@ -1256,40 +1256,29 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         res
     }
 
-    fn ladder_context_possible(
+    fn ladder_context_possible<B>(
         &self,
+        scope: &[(B, ClassApp)],
         inst: &InstanceInfo,
         sub: &HashMap<String, Ty>,
         fresh_r: &HashMap<String, RowTail>,
         fresh_regs: &HashMap<String, String>,
     ) -> bool {
-        fn simple_match(pattern: &Ty, actual: &Ty) -> bool {
-            if pattern == actual { return true; }
-            match (pattern, actual) {
-                (Ty::Meta(_), _) => true,
-                (Ty::Adt(pn, pa), Ty::Adt(an, aa)) => {
-                    pn == an && pa.len() == aa.len()
-                        && pa.iter().zip(aa).all(|(p, a)| simple_match(p, a))
-                }
-                (Ty::Fun(pa, _, _, pr), Ty::Fun(aa, _, _, ar)) => simple_match(pa, aa) && simple_match(pr, ar),
-                _ => false,
-            }
-        }
         for item in &inst.ctx {
-            let class = match item { InstCtx::Dict(_, class) => class, _ => continue };
-            let subst = Checker::subst_full_class(class, sub, fresh_r, fresh_regs);
-            if self.uni.free_metas(&Ty::Adt(subst.class.clone().into(), subst.args.clone())).is_empty() {
-                let Some(idxs) = self.checker.resolution_class_indices(&subst.class) else {
-                    return false;
-                };
-                let any = idxs.iter().any(|&i| {
-                    let other = &self.checker.resolution_instances()[i];
-                    other.target.class == subst.class
-                        && other.target.args.len() == subst.args.len()
-                        && other.target.args.iter().zip(&subst.args).all(|(p, a)| simple_match(p, a))
-                });
-                if !any { return false; }
+            let InstCtx::Dict(_, class) = item else { continue };
+            let goal = self.uni.zonk_class(&Checker::subst_full_class(class, sub, fresh_r, fresh_regs));
+            if scope.iter().any(|(_, given)| given.class == goal.class
+                && !self.uni.with_ref(|u| u.class_apart(&u.zonk_class(given), &[], &goal))) {
+                continue;
             }
+            let possible = self.checker.resolution_class_indices(&goal.class).is_some_and(|indices| {
+                indices.iter().any(|&i| {
+                    let other = &self.checker.resolution_instances()[i];
+                    other.implicit && (!other.base || other.module == self.checker.current_module)
+                        && !self.uni.with_ref(|u| u.class_apart(&other.target, &other.params, &goal))
+                })
+            });
+            if !possible { return false; }
         }
         true
     }
@@ -1810,6 +1799,8 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let wanted_app = Ty::Adt(class.clone().into(), wanted_z.args.clone());
         let mut matches: Vec<MatchCand> = Vec::new();
         let mut open_rule = false;
+        let mut blocked_prefix = None;
+        let mut rigid_goal = None;
         // Candidate trials run inside `outer`. Every trial is rolled back
         // after its candidate is measured, so between trials the store only
         // gains the candidates' fresh instance parameters. The counters
@@ -1906,6 +1897,15 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                         .with_mut(|u| self.checker.lattice_match(&target.args, &wanted_z.args, u));
                 if !matched {
                     self.uni.rollback_to(trial);
+                    // A rigid `a` does not unify with Int, but an eventual
+                    // caller can instantiate it to Int. Direct overrides
+                    // precede every ladder clause.
+                    if *rigid_goal.get_or_insert_with(|| wanted_app.mentions_rigid_parameter())
+                        && !self.uni.with_ref(|u| u.class_apart(&inst.target, &inst.params, &wanted_z))
+                    {
+                        let priority = inst.resolve_ladder.as_ref().map_or(0, |_| inst.resolve_rank + 1);
+                        blocked_prefix = Some(priority.min(blocked_prefix.unwrap_or(priority)));
+                    }
                     continue;
                 }
                 // A candidate whose target leaves an instance parameter
@@ -1946,7 +1946,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     continue;
                 }
                 let plausible = inst.resolve_ladder.is_none()
-                    || self.ladder_context_possible(inst, &sub, &fresh_r, &fresh_regs);
+                    || self.ladder_context_possible(scope, inst, &sub, &fresh_r, &fresh_regs);
                 if !plausible {
                     self.uni.rollback_to(trial);
                     continue;
@@ -2144,6 +2144,13 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
             matches.retain(|m| self.checker.resolution_instances()[m.idx].resolve_ladder.is_none());
         } else {
             matches.sort_by_key(|m| self.checker.resolution_instances()[m.idx].resolve_rank);
+            let rank = self.checker.resolution_instances()[matches[0].idx].resolve_rank;
+            if blocked_prefix.is_some_and(|priority| priority <= rank) {
+                self.uni.rollback_to(outer);
+                return Err(Error::at(span, crate::diagnostic!(
+                    "resolve instance prefix is not apart for {}; require the dictionary as a constraint", wanted_z
+                )));
+            }
         }
         let pick = if ladder_mode {
             Some(0)

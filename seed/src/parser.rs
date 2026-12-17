@@ -2769,7 +2769,10 @@ impl<'a> Parser<'a> {
         let start = self.peek().span;
         self.expect(&Tok::Instance, "`instance` after `resolve`")?;
         let (name, params, forall_binders) = if named || self.resolve_has_name() {
-            let n = self.parse_value_name()?;
+            let n = match self.peek_tok() {
+                Tok::ConId(_) => self.parse_ctor_name("resolve instance name")?,
+                _ => self.parse_value_name()?,
+            };
             let ps = self.parse_params()?;
             self.expect_tight_colon("`:` after resolve instance name")?;
             if ps.iter().any(|b| b.ann.is_some() || b.is_inferred()) {

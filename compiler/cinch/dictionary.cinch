@@ -11,6 +11,7 @@ import prim/machine (wrapping-mul-u64, wrapping-add-u64, bit-xor-u64, bit-and-u6
 import cinch/type/subst (free-metas, normalized-free-metas, transform-type, same-shape, kind-equal, normalize, type-kind, unify, unify-kind, valid-app-arg-kind, valid-type)
 import cinch/type (Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, default-numbers-for, finish-numbers, kernel-marker-carrier, map-kind-types, map-requirements, mono, nonempty-marker-carrier, open-qualified, scheme-body, scheme-params, scheme-requirements, share-marker-carrier, substitute-bound)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence, CoreGiven, CoreTerm, core-type, evidence-type, map-evidence, term-children)
+import cinch/type (types-apart)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/instance (scheme-equivalent)
 import cinch/export-type (diagnostic-member-name, export-global)
@@ -920,23 +921,24 @@ resolve-type-ground ty = case ty of
   other -> False
 
 #[diverges]
-resolve-requirements-ok: Resolution -> Span -> List Requirement -> Store -> Bool
-resolve-requirements-ok context sp requirements st =
-  context.fuel > 0 && all (\req -> resolve-requirement-ok context sp req st) requirements
+resolve-requirements-ok: Resolution -> List CoreGiven -> Span -> List Requirement -> Store -> Bool
+resolve-requirements-ok context allowed sp requirements st =
+  context.fuel > 0 && all (\req -> resolve-requirement-ok context allowed sp req st) requirements
+
+head-possible: UType -> Store -> Scheme -> Bool
+head-possible wanted st sc = case open-qualified False sc st of
+  (head, _, _, opened) -> not (types-apart opened.type-families head wanted)
 
 #[diverges]
-resolve-requirement-ok: Resolution -> Span -> Requirement -> Store -> Bool
-resolve-requirement-ok context sp req st =
+resolve-requirement-ok: Resolution -> List CoreGiven -> Span -> Requirement -> Store -> Bool
+resolve-requirement-ok context allowed sp req st =
   let ty = normalize st req.ty in
   case class-root ty of
     Some (owner, _) ->
-      if not (resolve-type-ground ty) then True
-      else
-        let instances = resolution-instances context in
-        let candidates = class-candidates owner instances in
-        case candidates of
-          [] -> False
-          some -> case matching-heads (descend-resolution context) sp ty candidates st of [] -> False; more -> True
+      if any (\given -> clean (unify sp ty (given: CoreGiven).ty st)) allowed then True
+      else let candidates = class-candidates owner (resolution-instances context) in
+        if not (resolve-type-ground ty) then any (\(_, sc) -> head-possible ty st sc) candidates
+        else case matching-heads (descend-resolution context) allowed sp ty candidates st of [] -> False; _ -> True
     None -> True
 
 -- Only factories for the requested nominal signature can unify with it.
@@ -949,15 +951,15 @@ class-candidates owner instances = case instances of
       Some (name, kind) | name /= owner -> more
       other -> (symbol, sc) : more
 #[diverges]
-matching-heads: Resolution -> Span -> UType -> List (String, Scheme) -> Store -> List (String, Scheme)
-matching-heads context sp wanted instances st = case instances of
+matching-heads: Resolution -> List CoreGiven -> Span -> UType -> List (String, Scheme) -> Store -> List (String, Scheme)
+matching-heads context allowed sp wanted instances st = case instances of
   [] -> []
-  (name, sc) : rest -> let more = matching-heads context sp wanted rest st in
+  (name, sc) : rest -> let more = matching-heads context allowed sp wanted rest st in
     case open-qualified False sc st of
       (head, requirements, pairs, opened) -> let trial = unify sp wanted head opened in
         if clean trial && valid-goal (context.classes) (normalize trial head)
           && instance-parameters-scoped (instance-types pairs trial) wanted trial
-          && (if resolve-name-p name then resolve-requirements-ok context sp requirements trial else valid-instance-context (context.classes) requirements trial)
+          && (if resolve-name-p name then resolve-requirements-ok context allowed sp requirements trial else valid-instance-context (context.classes) requirements trial)
         then (name, sc) : more else more
 valid-instance-context: List (String, Kind) -> List Requirement -> Store -> Bool
 valid-instance-context classes requirements st = case requirements of
@@ -1074,9 +1076,18 @@ select-instance-head context allowed table sp wanted heads st = case heads of
     let ambiguous = fail-step sp wanted "ambiguous implicit dictionary instances" table st in
     case allowed of
       [] -> case improve context sp st [wanted] of
-        Some trial -> select-instance-head context allowed table sp wanted (matching-heads context sp wanted heads trial) trial
+        Some trial -> select-instance-head context allowed table sp wanted (matching-heads context allowed sp wanted heads trial) trial
         None -> ambiguous
       _ -> ambiguous
+-- A failed unification with a rigid parameter is not proof of disjointness.
+-- Test the prefix before committing to a fallback, including direct overrides.
+blocks-fallback: Nat -> Span -> UType -> Store -> (String, Scheme) -> Bool
+blocks-fallback rank sp wanted st (name, sc) =
+  if resolve-name-p name && resolve-rank-of-name name >= rank then False
+  else case open-qualified False sc st of
+    (head, _, _, opened) -> not (clean (unify sp wanted head opened))
+      && not (types-apart opened.type-families head wanted)
+
 #[diverges]
 choose-instance: Resolution -> List CoreGiven -> DictTable -> Span -> UType -> Store -> DictStep
 choose-instance context allowed table sp wanted st =
@@ -1088,12 +1099,17 @@ choose-instance context allowed table sp wanted st =
     let candidates = case class-root (normalize defaulted wanted) of
           Some (owner, kind) -> class-candidates owner (resolution-instances context)
           None -> resolution-instances context in
-    let heads = matching-heads context sp wanted candidates defaulted in
+    let heads = matching-heads context allowed sp wanted candidates defaulted in
     let (regular, resolved) = resolve-split-heads heads in
     case regular of
       first : second : rest -> let numeric = default-numbers-for wanted defaulted in
-        select-instance-head context allowed table sp wanted (matching-heads context sp wanted candidates numeric) numeric
-      [] -> select-instance-head context allowed table sp wanted (first-resolve-head resolved) defaulted
+        select-instance-head context allowed table sp wanted (matching-heads context allowed sp wanted candidates numeric) numeric
+      [] -> let winner = first-resolve-head resolved
+                goal = normalize defaulted wanted
+            in case winner of
+              [(name, _)] | not (resolve-type-ground goal) && any (blocks-fallback (resolve-rank-of-name name) sp goal defaulted) candidates ->
+                fail-step sp wanted ("resolve instance prefix is not apart for " <> diagnostic-dictionary goal <> "; require the dictionary as a constraint") table defaulted
+              _ -> select-instance-head context allowed table sp wanted winner defaulted
       only : _ -> select-instance-head context allowed table sp wanted [only] defaulted
 instance-actuals: Span -> List Quant -> List UType -> List (Nat, UType) -> Store -> (List (Nat, UType), Store)
 instance-actuals sp parameters actuals earlier st = case (parameters, actuals) of

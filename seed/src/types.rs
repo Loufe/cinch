@@ -7093,6 +7093,14 @@ impl Unifier {
         Ok(())
     }
 
+    /// Like a closed family equation, an earlier dictionary head only
+    /// stops blocking a later one when no future substitution can match.
+    pub(crate) fn class_apart(&self, head: &ClassApp, params: &[String], wanted: &ClassApp) -> bool {
+        head.class != wanted.class || head.args.len() != wanted.args.len()
+            || head.args.iter().zip(&wanted.args)
+                .any(|(pat, actual)| ty_apart(pat, actual, params, &self.type_families))
+    }
+
     pub fn is_type_family(&self, identity: &str) -> bool {
         self.type_families.contains_key(identity)
     }

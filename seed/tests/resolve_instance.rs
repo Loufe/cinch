@@ -178,6 +178,90 @@ main = 0
 }
 
 #[test]
+fn resolve_does_not_commit_a_polymorphic_fallback() {
+    for (tag, earlier) in [
+        ("prefix-equality", "resolve instance Codec a\n  | int: a ~ Int => tag _ = 9"),
+        ("prefix-direct", "instance DirectInt: Codec Int\n  tag _ = 9\nresolve instance Codec a"),
+    ] {
+        let source = format!(r#"
+signature Mark a
+  mark: a -> Int
+
+signature Codec a
+  tag: a -> Int
+
+{earlier}
+  | fallback: Mark a => tag _ = 1
+
+fragile: forall a. (Mark a) => a -> Int
+fragile x = tag x
+
+main: Int
+main = 0
+"#);
+        let dir = common::project(tag, &[("Main.cinch", &source)]);
+        let err = common::build(&dir, "Main.cinch", "prog").expect_err("a caller may choose Int");
+        assert!(err.contains("prefix is not apart"), "{tag}: {err}");
+    }
+}
+
+#[test]
+fn resolve_defers_to_the_callers_dictionary_and_accepts_disjoint_heads() {
+    let source = r#"
+signature Mark a
+  mark: a -> Int
+
+instance MarkUnit: Mark Unit
+  mark _ = 4
+
+signature Codec a
+  tag: a -> Int
+
+resolve instance Codec a
+  | int: a ~ Int => tag _ = 9
+  | fallback: Mark a => tag x = mark x
+
+via-codec: forall a. (Codec a) => a -> Int
+via-codec x = tag x
+
+via-list: forall a. (Mark (List a)) => List a -> Int
+via-list xs = tag xs
+
+main: Int
+main = via-codec (1: Int) * 10 + via-codec ()
+"#;
+    assert_eq!(run_program("resolve-apart", source), 94);
+}
+
+#[test]
+fn resolve_implicit_guards_ignore_named_evidence_unless_wired() {
+    let source = r#"
+signature Mark a
+  mark: a -> Int
+
+named instance OptIn: Mark Int
+  mark _ = 6
+
+signature Codec a
+  tag: a -> Int
+
+named resolve instance Alternate: Codec a
+  | preferred: a ~ Int => tag _ = 7
+
+resolve instance Codec a
+  | guarded: Mark a => tag x = mark x
+  | ordinary: a ~ Int => tag _ = 2
+
+wired: Int -> Int
+wired x = with (choice = OptIn) in tag x
+
+main: Int
+main = tag (1: Int) * 10 + wired 1
+"#;
+    assert_eq!(run_program("resolve-named-guard", source), 26);
+}
+
+#[test]
 fn resolve_ladder_cycle_is_rejected() {
     let source = r#"
 signature C policy a
