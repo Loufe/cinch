@@ -317,7 +317,7 @@ let
   # Only what the pins and their driver read.
   pinSourceFiles = bootstrapSourceFiles ++ [
     (src + "/compiler/pins/stage0.lock.json") (src + "/compiler/pins/library-provider.lock.json")
-    (src + "/compiler/pins/library-object-roots.json") (src + "/compiler/seed")
+    (src + "/compiler/pins/library-object-roots.json")
     (src + "/compiler/cinch/runtime-abi.cinch")
   ];
   pinSources = select pinSourceFiles;
