@@ -669,7 +669,7 @@ pub(super) fn lower(decls: Vec<Decl>) -> Result<Vec<Decl>> {
     expand(decls, Shapes::new(), Rows::new(), &mut vec![])
 }
 
-fn alias(d: &Decl) -> Option<(&str, Span)> {
+pub(crate) fn alias(d: &Decl) -> Option<(&str, Span)> {
     match d {
         Decl::Data(data) => Some((data.name.text.strip_prefix("$shape$")?, data.span)),
         Decl::TypeAlias(a) => Some((a.name.text.strip_prefix("$effects$")?, a.span)),

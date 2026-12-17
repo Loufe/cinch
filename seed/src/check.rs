@@ -18449,7 +18449,9 @@ impl Checker {
             .cloned()
             .ok_or_else(|| Error::at(span, format!("unknown constructor {name}")))?;
         if matches!(v.kind, ValueKind::Ctor { .. }) {
-            self.ctor_export_gate(&module, &name, span)?;
+            // Instantiation units forward constructors unchanged. Check the
+            // defining module's exports, since the unit has no export list.
+            self.ctor_export_gate(&v.module, &name, span)?;
         }
         v.name = name;
         Ok(v)
