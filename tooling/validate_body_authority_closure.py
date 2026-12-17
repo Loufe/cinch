@@ -37,7 +37,7 @@ def loader_sources() -> dict[str, bytes]:
         name = pending.pop()
         if name in files:
             continue
-        path = ROOT / 'compiler' / f'{name}.cinch' if name.startswith('cinch/') else ROOT / 'seed/prelude' / f'{name}.cinch'
+        path = ROOT / 'compiler' / f'{name}.cinch' if name.startswith('cinch/') else ROOT / 'packages/stdlib' / f'{name}.cinch'
         if not path.is_file():
             continue
         files[name] = path.read_bytes()

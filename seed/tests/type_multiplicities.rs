@@ -50,25 +50,13 @@ fn expect_run(name: &str, src: &str, expected: i32) {
 fn data_erased_zero_multiplicity_and_prop_runtime_mult_are_rejected() {
     expect_err(
         "data-mult-zero",
-        r#"
-data %0 Ghost
-  | MkGhost: Int -> Ghost
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "data_erased_zero_multiplicity_and_prop_runtime_mult_are_rejected"),
         &["%0", "erased", "prop"],
     );
 
     expect_err(
         "prop-data-runtime-mult",
-        r#"
-data %1 Witness: Prop
-  | MkWitness: Witness
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "data_erased_zero_multiplicity_and_prop_runtime_mult_are_rejected_2"),
         &["Prop", "erased", "multiplicity"],
     );
 }
@@ -78,99 +66,35 @@ fn linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup() {
     // Positive: consumed once on every path.
     expect_run(
         "linear-consumed-once",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-open-tx: Int -> Tx
-open-tx n = MkTx n
-
-commit-tx: Tx %1 -> Int
-commit-tx (MkTx n) = n + 10
-
-main: Int
-main =
-  let tx = open-tx 32 in
-  commit-tx tx
-"#,
+        common::cinch_corpus::source("type_multiplicities", "linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup"),
         42,
     );
 
     // Negative: dropped unused local.
     expect_err(
         "linear-dropped",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-main: Int
-main =
-  let tx = MkTx 1 in
-  0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup_2"),
         &["multiplicity %1", "exactly once"],
     );
 
     // Negative: dropped via wildcard in `do`.
     expect_err(
         "linear-wildcard-drop",
-        r#"
-effect Db
-  begin-tx: Unit -> [Db] Tx
-
-data %1 Tx
-  | MkTx: Int -> Tx
-
-bad: Unit -> [Db] Int
-bad _ = do
-  _ <- begin-tx ()
-  0
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup_3"),
         &["multiplicity %1", "exactly once"],
     );
 
     // Negative: asymmetric `if` branch consumption.
     expect_err(
         "linear-asymmetric-branch",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-close-tx: Tx %1 -> Int
-close-tx (MkTx _) = 1
-
-bad: Bool -> Int
-bad flag =
-  let tx = MkTx 9 in
-  if flag then close-tx tx else 0
-
-main: Int
-main = bad True
-"#,
+        common::cinch_corpus::source("type_multiplicities", "linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup_4"),
         &["multiplicity %1", "exactly once"],
     );
 
     // Negative: duplicated linear local.
     expect_err(
         "linear-duplicated",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-close-tx: Tx %1 -> Int
-close-tx (MkTx n) = n
-
-bad: Int
-bad =
-  let tx = MkTx 5 in
-  close-tx tx + close-tx tx
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "linear_data_enforces_exact_once_consumption_and_rejects_drop_or_dup_5"),
         &["multiplicity %1", "exactly once"],
     );
 }
@@ -179,39 +103,13 @@ main = 0
 fn affine_data_allows_drop_but_rejects_duplication() {
     expect_run(
         "affine-drop-and-move",
-        r#"
-data %aff Ticket
-  | MkTicket: Int -> Int -> Ticket
-
-redeem: Ticket -> Int
-redeem (MkTicket a b) = a + b
-
-main: Int
-main =
-  let unused = MkTicket 100 200
-      used = MkTicket 19 23
-  in redeem used
-"#,
+        common::cinch_corpus::source("type_multiplicities", "affine_data_allows_drop_but_rejects_duplication"),
         42,
     );
 
     expect_err(
         "affine-duplicated",
-        r#"
-data %aff Ticket
-  | MkTicket: Int -> Int -> Ticket
-
-redeem: Ticket -> Int
-redeem (MkTicket a b) = a + b
-
-bad: Int
-bad =
-  let t = MkTicket 1 2 in
-  redeem t + redeem t
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "affine_data_allows_drop_but_rejects_duplication_2"),
         &["multiplicity %aff", "at most once"],
     );
 }
@@ -222,109 +120,34 @@ fn structural_containment_through_option_result_tuples_and_records() {
     // while `None` introduces zero linear obligations.
     expect_run(
         "option-and-tuple-containment",
-        r#"
-import data/option
-
-data %1 Tx
-  | MkTx: Int -> Tx
-
-close-tx: Tx %1 -> Int
-close-tx (MkTx v) = v
-
-consume-opt: Option Tx %1 -> Int
-consume-opt opt = case opt of
-  Some tx -> close-tx tx
-  None -> 7
-
-main: Int
-main =
-  let pair = (Some (MkTx 35), 0) in
-  case pair of
-    (opt, _) -> consume-opt opt + consume-opt None
-"#,
+        common::cinch_corpus::source("type_multiplicities", "structural_containment_through_option_result_tuples_and_records"),
         42,
     );
 
     // Negative: dropping `Some (MkTx 1)` (`Option Tx` is `%1`) is rejected!
     expect_err(
         "drop-option-linear",
-        r#"
-import data/option
-
-data %1 Tx
-  | MkTx: Int -> Tx
-
-main: Int
-main =
-  let opt = Some (MkTx 1) in
-  0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "structural_containment_through_option_result_tuples_and_records_2"),
         &["multiplicity %1", "exactly once"],
     );
 
     // Negative: wildcard-dropping the `%1` payload inside `Some _ -> 0` is rejected!
     expect_err(
         "wildcard-drop-inside-some",
-        r#"
-import data/option
-
-data %1 Tx
-  | MkTx: Int -> Tx
-
-bad: Option Tx %1 -> Int
-bad opt = case opt of
-  Some _ -> 0
-  None -> 0
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "structural_containment_through_option_result_tuples_and_records_3"),
         &["multiplicity %1", "exactly once"],
     );
 
     // Positive: disjoint field projection on a `%1` record consumes it once.
     expect_run(
         "disjoint-linear-record-projection",
-        r#"
-data %1 Token
-  | MkToken: Int -> Token
-
-open-tok: Token %1 -> Int
-open-tok (MkToken n) = n
-
-data PairRec = {
-  tok: Token,
-  extra: Int
-}
-
-consume-rec: PairRec %1 -> Int
-consume-rec r = open-tok r.tok + r.extra
-
-main: Int
-main =
-  let r = PairRec { tok = MkToken 40, extra = 2 } in
-  consume-rec r
-"#,
+        common::cinch_corpus::source("type_multiplicities", "structural_containment_through_option_result_tuples_and_records_4"),
         42,
     );
     // Negative: projecting only the `%many` field of a `%1` record drops its `%1` field!
     expect_err(
         "partial-record-projection-dropping-linear-field",
-        r#"
-data %1 Token
-  | MkToken: Int -> Token
-
-data PairRec = {
-  tok: Token,
-  extra: Int
-}
-
-bad-rec: PairRec %1 -> Int
-bad-rec r = r.extra
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "structural_containment_through_option_result_tuples_and_records_5"),
         &["multiplicity %1", "exactly once"],
     );
 }
@@ -334,34 +157,14 @@ fn signature_honesty_requires_explicit_linear_arrow_annotation() {
     // Unannotated `Tx -> Int` signature must be rejected.
     expect_err(
         "unannotated-linear-param-sig",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-bad: Tx -> Int
-bad (MkTx _) = 0
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "signature_honesty_requires_explicit_linear_arrow_annotation"),
         &["%1", "annotated", "linear"],
     );
 
     // Passing `%1` value to unrestricted polymorphic `forall a. a -> Int` must be rejected.
     expect_err(
         "pass-linear-to-poly-many",
-        r#"
-data %1 Tx
-  | MkTx: Int -> Tx
-
-sink: forall a. a -> Int
-sink _ = 0
-
-main: Int
-main =
-  let tx = MkTx 1 in
-  sink tx
-"#,
+        common::cinch_corpus::source("type_multiplicities", "signature_honesty_requires_explicit_linear_arrow_annotation_2"),
         &["%1", "linear"],
     );
 }
@@ -371,33 +174,12 @@ fn opaque_data_hides_constructors_and_exports_mult_in_interface() {
     let dir = make_project_dir("opaque-data-mult");
     std::fs::write(
         dir.join("lib.cinch"),
-        r#"
-export Conn, Plain, conn-open, conn-close
-
-opaque data %1 Conn
-  | MkConn: Int -> Int -> Conn
-
-data Plain
-  | MkPlain: Int -> Plain
-
-conn-open: Int -> Conn
-conn-open x = MkConn x 10
-
-conn-close: Conn %1 -> Int
-conn-close (MkConn x y) = x + y
-"#,
+        common::cinch_corpus::source("type_multiplicities", "opaque_data_hides_constructors_and_exports_mult_in_interface"),
     )
     .unwrap();
     std::fs::write(
         dir.join("Main.cinch"),
-        r#"
-import lib
-
-main: Int
-main =
-  let c = conn-open 32 in
-  conn-close c
-"#,
+        common::cinch_corpus::source("type_multiplicities", "opaque_data_hides_constructors_and_exports_mult_in_interface_2"),
     )
     .unwrap();
 
@@ -430,25 +212,12 @@ main =
     let bad_dir = make_project_dir("opaque-data-private-ctor");
     std::fs::write(
         bad_dir.join("lib.cinch"),
-        r#"
-export Conn, conn-close
-
-opaque data %1 Conn
-  | MkConn: Int -> Conn
-
-conn-close: Conn %1 -> Int
-conn-close (MkConn x) = x
-"#,
+        common::cinch_corpus::source("type_multiplicities", "opaque_data_hides_constructors_and_exports_mult_in_interface_3"),
     )
     .unwrap();
     std::fs::write(
         bad_dir.join("Main.cinch"),
-        r#"
-import lib
-
-main: Int
-main = conn-close (MkConn 1)
-"#,
+        common::cinch_corpus::source("type_multiplicities", "opaque_data_hides_constructors_and_exports_mult_in_interface_4"),
     )
     .unwrap();
     let res = common::drive_with_profile(
@@ -478,61 +247,12 @@ fn copy_and_share_exclude_linear_and_affine_types_while_allowing_move_transfer()
     // while single-owner move transfer into one `spawn` task succeeds!
     expect_err(
         "affine-not-share-across-two-tasks",
-        r#"
-data %aff Lease
-  | MkLease: Int -> Int -> Lease
-
-read-lease: Lease -> Int
-read-lease (MkLease a b) = a + b
-
-#[diverges]
-bad: forall r. Lease -> [Async r, IO r, Cancel r] Result LoadError (Int, Int)
-bad l = withScope $ \s -> do
-  h1 <- spawn s (\() -> Ok (read-lease l))
-  h2 <- spawn s (\() -> Ok (read-lease l))
-  joinAllOrCancel s h1 h2
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("type_multiplicities", "copy_and_share_exclude_linear_and_affine_types_while_allowing_move_transfer"),
         &["at most once", "shareable", "Share", "used 2 time(s)"],
     );
 
     // Single-owner move transfer of `DeepUnique` `%1` resource into `spawn` and over `Channel` succeeds!
-    let transfer_src = r#"
-import data/machine
-import effect/channel
-
-data %1 Packet
-  | MkPacket: I64 -> I64 -> Packet
-
-unpack-pkt: Packet %1 -> I64
-unpack-pkt (MkPacket a b) = wrapping-add-i64 a b
-
-#[diverges]
-relay: forall r. Channel Packet -> Packet %1 -> Packet %1 -> [Async r, IO r, Cancel r, Channel] Result LoadError (I64, I64, I64)
-relay ch pkt pkt2 = withScope $ \s -> do
-  producer <- spawn s (\() -> case channel-send ch pkt of
-    Ok () -> Ok (0: I64)
-    Err (SendClosed p) -> Ok (unpack-pkt p)
-    Err (SendFull p) -> Ok (unpack-pkt p)
-    Err (SendCancelled p) -> Ok (unpack-pkt p))
-  consumer <- spawn s (\() -> case channel-recv ch of
-    Ok p -> Ok (unpack-pkt p)
-    Err _ -> Ok (0: I64))
-  direct <- spawn s (\() -> Ok (unpack-pkt pkt2))
-  joinAllOrCancel s producer consumer direct
-
-#[diverges]
-main: [Async r, IO r, Cancel r, Channel] Int
-main = do
-  ch <- (channel-new (2: U64): [Channel] Channel Packet)
-  res <- relay ch (MkPacket 19 13) (MkPacket 4 6)
-  pure (case res of
-    Ok (_, from_chan, from_direct) ->
-      if eq-i64 (wrapping-add-i64 from_chan from_direct) 42 then 42 else 2
-    Err _ -> 1)
-"#;
+    let transfer_src = common::cinch_corpus::source("type_multiplicities", "copy_and_share_exclude_linear_and_affine_types_while_allowing_move_transfer_2");
     expect_run("deep-unique-channel-and-spawn-transfer", transfer_src, 42);
     let ir = emit_project_source_ir_profile(transfer_src, &TargetProfile::native())
         .expect("emit_ir for DeepUnique transfer");
@@ -551,47 +271,12 @@ fn perceus_uniqueness_elides_rc_branches_and_unboxes_single_word_handles() {
     let dir = make_project_dir("perceus-bypass");
     std::fs::write(
         dir.join("handles.cinch"),
-        r#"
-import data/machine
-export Fd, fd-open, fd-num, Frame, frame-new, frame-bump, frame-sum
-
-data %1 Fd
-  | MkFd: I64 -> Fd
-
-fd-open: I64 -> Fd
-fd-open n = MkFd n
-
-fd-num: Fd %1 -> I64
-fd-num (MkFd n) = n
-
-data %1 Frame
-  | MkFrame: I64 -> I64 -> Frame
-
-frame-new: I64 -> I64 -> Frame
-frame-new a b = MkFrame a b
-
-frame-bump: Frame %1 -> Frame
-frame-bump (MkFrame a b) = MkFrame (wrapping-add-i64 a 1) (wrapping-add-i64 b 2)
-
-frame-sum: Frame %1 -> I64
-frame-sum (MkFrame a b) = wrapping-add-i64 a b
-"#,
+        common::cinch_corpus::source("type_multiplicities", "perceus_uniqueness_elides_rc_branches_and_unboxes_single_word_handles"),
     )
     .unwrap();
     std::fs::write(
         dir.join("Main.cinch"),
-        r#"
-import handles
-import data/machine
-
-main: Int
-main =
-  let fd = fd-open 10
-      f0 = frame-new 14 15
-      f1 = frame-bump f0
-      tot = wrapping-add-i64 (fd-num fd) (frame-sum f1)
-  in if eq-i64 tot 42 then 42 else 1
-"#,
+        common::cinch_corpus::source("type_multiplicities", "perceus_uniqueness_elides_rc_branches_and_unboxes_single_word_handles_2"),
     )
     .unwrap();
 

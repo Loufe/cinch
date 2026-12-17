@@ -23,19 +23,19 @@ use std::process::Command;
 const PRIM_SYS_IO_FILES: &[(&str, &str)] = &[
     (
         "prim/sys/io/darwin.cinch",
-        include_str!("../prelude/prim/sys/io/darwin.cinch"),
+        include_str!("../../packages/stdlib/prim/sys/io/darwin.cinch"),
     ),
     (
         "prim/sys/io/linux.cinch",
-        include_str!("../prelude/prim/sys/io/linux.cinch"),
+        include_str!("../../packages/stdlib/prim/sys/io/linux.cinch"),
     ),
     (
         "prim/sys/io/portable.cinch",
-        include_str!("../prelude/prim/sys/io/portable.cinch"),
+        include_str!("../../packages/stdlib/prim/sys/io/portable.cinch"),
     ),
     (
         "prim/sys/io.cinch",
-        include_str!("../prelude/prim/sys/io.cinch"),
+        include_str!("../../packages/stdlib/prim/sys/io.cinch"),
     ),
 ];
 
@@ -74,8 +74,8 @@ fn profile_for(triple: &str) -> TargetProfile {
 #[test]
 fn mem_contract_v2_audit_and_tcb_allowlist_pass_with_zero_violations() {
     let root = repo_root();
-    let linux_path = root.join("seed/prelude/prim/sys/io/linux.cinch");
-    let darwin_path = root.join("seed/prelude/prim/sys/io/darwin.cinch");
+    let linux_path = root.join("packages/stdlib/prim/sys/io/linux.cinch");
+    let darwin_path = root.join("packages/stdlib/prim/sys/io/darwin.cinch");
 
     let linux_rep = audit_file_contracts(&linux_path).expect("audit Prim.Sys.Io.Linux");
     assert!(
@@ -195,7 +195,7 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
     let mut files = PRIM_SYS_IO_FILES.to_vec();
     files.push((
         "Main.cinch",
-        "import prim/sys/io/darwin\nmain: Int\nmain = 0\n",
+        common::cinch_corpus::source("prim_sys_io", "verify_kernel_abi_structs_against_real_headers_and_linux_layouts"),
     ));
     let dir = common::project("prim-sys-io-darwin-abi", &files);
     let ifaces = common::check_interfaces_profile(&dir, "Main.cinch", &darwin_profile)
@@ -281,7 +281,7 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
         let mut lfiles = PRIM_SYS_IO_FILES.to_vec();
         lfiles.push((
             "Main.cinch",
-            "import prim/sys/io/linux\nmain: Int\nmain = 0\n",
+            common::cinch_corpus::source("prim_sys_io", "verify_kernel_abi_structs_against_real_headers_and_linux_layouts_2"),
         ));
         let ldir = common::project(&format!("prim-sys-io-linux-abi-{triple}"), &lfiles);
         let lifaces = common::check_interfaces_profile(&ldir, "Main.cinch", &lp)
@@ -346,45 +346,7 @@ fn verify_kernel_abi_structs_against_real_headers_and_linux_layouts() {
 
 #[test]
 fn cross_target_linux_and_portable_emit_ir_and_assemble() {
-    let linux_main = r#"
-import prim/sys/io
-
-main: [IO r] Int
-main = do
-  _a <- sys-io-uring-setup 32 0
-  _b <- sys-io-uring-enter 3 1 1 ioring-enter-getevents 0 0
-  _c <- sys-io-uring-register 3 ioring-register-buffers 0 0
-  _d <- sys-socket af-inet (bit-or-i64 sock-stream sock-nonblock) 0
-  _e <- sys-bind 3 0 16
-  _f <- sys-listen 3 128
-  _g <- sys-accept4 3 0 0 sock-nonblock
-  _h <- sys-setsockopt 3 sol-socket so-reuseport 0 4
-  _i <- sys-getsockopt 3 sol-socket so-reuseport 0 0
-  _j <- sys-fcntl 3 f-getfl 0
-  _k <- sys-sendto 3 0 0 0 0 0
-  _l <- sys-recvfrom 3 0 0 0 0 0
-  _m <- sys-sendmsg 3 0 0
-  _n <- sys-recvmsg 3 0 0
-  _o <- sys-read 3 0 0
-  _p <- sys-write 3 0 0
-  _q <- sys-pread 3 0 0 0
-  _r <- sys-pwrite 3 0 0 0
-  _s <- sys-mmap 0 4096 (bit-or-i64 prot-read prot-write) (bit-or-i64 map-private map-anon) -1 0
-  _t <- sys-munmap 0 4096
-  _u <- sys-madvise 0 4096 madv-willneed
-  _v <- sys-openat at-fdcwd 0 (bit-or-i64 o-rdwr o-direct) 420
-  _w <- sys-fallocate 3 0 0 4096
-  _x <- sys-fdatasync 3
-  _y <- sys-splice 3 0 4 0 4096 0
-  _z <- sys-sendfile 4 3 0 4096
-  _e1 <- sys-eventfd2 0 efd-nonblock
-  _e2 <- sys-clock-gettime clock-monotonic 0
-  _e3 <- sys-epoll-create1 epoll-cloexec
-  _e4 <- sys-epoll-ctl 3 epoll-ctl-add 4 0
-  _e5 <- sys-epoll-pwait 3 0 16 0 0 0
-  _e6 <- sys-close 3
-  0
-"#;
+    let linux_main = common::cinch_corpus::source("prim_sys_io", "cross_target_linux_and_portable_emit_ir_and_assemble");
 
     for (triple, expected_asm, expected_nr) in [
         ("x86_64-unknown-linux-gnu", "syscall", "mov rax, 425"),
@@ -420,12 +382,7 @@ main = do
     }
 
     // Verify wasm32 selects Prim.Sys.Io.Portable cleanly.
-    let wasm_main = r#"
-import prim/sys/io
-
-main: [IO r] Int
-main = if sys-socket af-inet sock-stream 0 == -38 then 0 else 1
-"#;
+    let wasm_main = common::cinch_corpus::source("prim_sys_io", "cross_target_linux_and_portable_emit_ir_and_assemble_2");
     let wp = profile_for("wasm32-unknown-unknown");
     let mut wfiles = PRIM_SYS_IO_FILES.to_vec();
     wfiles.push(("Main.cinch", wasm_main));
@@ -438,253 +395,7 @@ main = if sys-socket af-inet sock-stream 0 == -38 then 0 else 1
 #[cfg(target_os = "macos")]
 #[test]
 fn native_darwin_kqueue_tcp_reuseport_writev_udp_mmap_and_clock() {
-    let main_src = r#"
-import algebra/arithmetic
-import data/bytes
-import data/machine
-import data/nat
-import prim/sys/io
-
--- Write a 32-bit little-endian I32 value into a fresh 4-byte buffer.
-i32-buf: U32 -> Bytes
-i32-buf v =
-  let b = bytes-new 4 in
-  let _ = bytes-store-le32 b 0 v in
-  b
-
--- Build one 32-byte Darwin `struct kevent` buffer:
---   ident(0..8), filter(8..10), flags(10..12), fflags(12..16), data(16..24), udata(24..32)
-make-kevent-buf: U64 -> I64 -> I64 -> Bytes
-make-kevent-buf ident-v filter-v flags-v =
-  let b = bytes-new 32 in
-  let _0 = bytes-store-le64 b 0 ident-v in
-  let f16 = wrapping-i64-to-u16 filter-v in
-  let fl16 = wrapping-i64-to-u16 flags-v in
-  let _1 = bytes-set-u8 b 8 (wrapping-u16-to-u8 f16) in
-  let _2 = bytes-set-u8 b 9 (wrapping-u16-to-u8 (wrapping-shr-u16 f16 8)) in
-  let _3 = bytes-set-u8 b 10 (wrapping-u16-to-u8 fl16) in
-  let _4 = bytes-set-u8 b 11 (wrapping-u16-to-u8 (wrapping-shr-u16 fl16 8)) in
-  b
-
--- Build a 16-byte `struct timespec` buffer (`tv_sec`, `tv_nsec`).
-make-timespec: U64 -> U64 -> Bytes
-make-timespec sec nsec =
-  let b = bytes-new 16 in
-  let _0 = bytes-store-le64 b 0 sec in
-  let _1 = bytes-store-le64 b 8 nsec in
-  b
-
--- Build a 2-entry (32-byte) `struct iovec` array pointing to `a` and `b`.
-make-iovec2: Bytes -> Bytes -> Bytes
-make-iovec2 a b =
-  let iov = bytes-new 32 in
-  let _0 = bytes-store-le64 iov 0 (wrapping-i64-to-u64 (bytes-data a)) in
-  let _1 = bytes-store-le64 iov 8 (wrapping-i64-to-u64 (bytes-len-i64 a)) in
-  let _2 = bytes-store-le64 iov 16 (wrapping-i64-to-u64 (bytes-data b)) in
-  let _3 = bytes-store-le64 iov 24 (wrapping-i64-to-u64 (bytes-len-i64 b)) in
-  iov
-
--- Compare first `n` bytes of `got` with `expected`.
-bytes-prefix-eq: Bytes -> Bytes -> Nat -> Bool
-bytes-prefix-eq got expected n =
-  let slice = bytes-new n in
-  if n <= bytes-len got then
-    if n <= bytes-len expected then
-      let _ = bytes-copy-range slice got 0 0 n in
-      slice == expected
-    else False
-  else False
-
--- Busy-burn a tiny loop so monotonic clock advances measurably.
-burn: I64 -> I64 -> I64
-burn n acc =
-  if le-i64 n 0 then acc
-  else burn (wrapping-sub-i64 n 1) (wrapping-add-i64 acc n)
-
-read-timespec-ns: Bytes -> U64
-read-timespec-ns ts =
-  if 16 <= bytes-len ts then
-    let sec = bytes-load-le64 ts 0 in
-    let nsec = bytes-load-le64 ts 8 in
-    wrapping-add-u64 (wrapping-mul-u64 sec 1000000000) nsec
-  else 0
-
-test-clock: forall r. [IO r] I64
-test-clock = do
-  let ts1 = bytes-new 16
-  r1 <- sys-held ts1 (sys-clock-gettime clock-monotonic (bytes-data ts1))
-  if io-is-err r1 then 10
-    else do
-      let t1 = read-timespec-ns ts1
-      let _spin = burn 2000 0
-      let ts2 = bytes-new 16
-      r2 <- sys-held ts2 (sys-clock-gettime clock-monotonic (bytes-data ts2))
-      if io-is-err r2 then 11
-        else do
-          let t2 = read-timespec-ns ts2
-          if lt-u64 0 t1 && le-u64 t1 t2 then 0 else 12
-
-test-mmap: forall r. [IO r] I64
-test-mmap = do
-  addr <- sys-mmap 0 4096 (bit-or-i64 prot-read prot-write) (bit-or-i64 map-private map-anon) -1 0
-  if io-is-err addr then 20
-    else if eq-i64 addr 0 then 21
-    else do
-      rc <- sys-munmap addr 4096
-      if eq-i64 rc 0 then 0 else 22
-
-test-kqueue-tcp: forall r. [IO r] I64
-test-kqueue-tcp = do
-  kq <- sys-kqueue ()
-  if io-is-err kq then 30
-    else do
-      listener <- sys-socket af-inet sock-stream 0
-      if io-is-err listener then do
-          _ <- sys-close kq
-          31
-        else do
-          let one = i32-buf 1
-          r-ra <- sys-held one (sys-setsockopt listener sol-socket so-reuseaddr (bytes-data one) 4)
-          r-rp <- sys-held one (sys-setsockopt listener sol-socket so-reuseport (bytes-data one) 4)
-          r-nb <- sys-set-nonblocking listener
-          if io-is-err r-ra || io-is-err r-rp || io-is-err r-nb then do
-              _ <- sys-close listener
-              _ <- sys-close kq
-              32
-            else do
-              let bind-addr = sys-sockaddr-in-loopback 0
-              r-bind <- sys-held bind-addr (sys-bind listener (bytes-data bind-addr) 16)
-              if io-is-err r-bind then do
-                  _ <- sys-close listener
-                  _ <- sys-close kq
-                  33
-                else do
-                  let bound-addr = bytes-new 16
-                  let addr-len = i32-buf 16
-                  r-gsn <- sys-held bound-addr (sys-held addr-len (sys-getsockname listener (bytes-data bound-addr) (bytes-data addr-len)))
-                  let port = sys-sockaddr-in-port bound-addr
-                  r-lis <- sys-listen listener 16
-                  if io-is-err r-gsn || io-is-err r-lis || eq-u16 port 0 then do
-                      _ <- sys-close listener
-                      _ <- sys-close kq
-                      34
-                    else do
-                      -- Register listener for EVFILT_READ in kqueue
-                      let chg = make-kevent-buf (wrapping-i64-to-u64 listener) evfilt-read (bit-or-i64 ev-add ev-enable)
-                      r-reg <- sys-held chg (sys-kevent kq (bytes-data chg) 1 0 0 0)
-                      if io-is-err r-reg then do
-                          _ <- sys-close listener
-                          _ <- sys-close kq
-                          35
-                        else do
-                          -- Connect non-blocking client to 127.0.0.1:<port>
-                          client <- sys-socket af-inet sock-stream 0
-                          r-cnb <- sys-set-nonblocking client
-                          r-nd <- sys-held one (sys-setsockopt client ipproto-tcp tcp-nodelay (bytes-data one) 4)
-                          let dst = sys-sockaddr-in-loopback port
-                          r-conn <- sys-held dst (sys-connect client (bytes-data dst) 16)
-                          let conn-ok = eq-i64 r-conn 0 || io-is-in-progress r-conn
-                          if io-is-err client || io-is-err r-cnb || io-is-err r-nd || not conn-ok then do
-                              _ <- sys-close client
-                              _ <- sys-close listener
-                              _ <- sys-close kq
-                              36
-                            else do
-                              -- Wait for listener readiness via kevent
-                              let ev-out = bytes-new 32
-                              let timeout = make-timespec 1 0
-                              nev <- sys-held ev-out (sys-held timeout (sys-kevent kq 0 0 (bytes-data ev-out) 1 (bytes-data timeout)))
-                              let ready-ident = bytes-load-le64 ev-out 0
-                              if lt-i64 nev 1 || ne-u64 ready-ident (wrapping-i64-to-u64 listener) then do
-                                  _ <- sys-close client
-                                  _ <- sys-close listener
-                                  _ <- sys-close kq
-                                  37
-                                else do
-                                  let peer-addr = bytes-new 16
-                                  let peer-len = i32-buf 16
-                                  srv <- sys-held peer-addr (sys-held peer-len (sys-accept listener (bytes-data peer-addr) (bytes-data peer-len)))
-                                  if io-is-err srv then do
-                                      _ <- sys-close client
-                                      _ <- sys-close listener
-                                      _ <- sys-close kq
-                                      38
-                                    else do
-                                      _ <- sys-set-nonblocking srv
-                                      -- Register accepted server fd for EVFILT_READ
-                                      let srv-chg = make-kevent-buf (wrapping-i64-to-u64 srv) evfilt-read (bit-or-i64 ev-add ev-enable)
-                                      r-sreg <- sys-held srv-chg (sys-kevent kq (bytes-data srv-chg) 1 0 0 0)
-                                      -- Gather-write two buffers with writev
-                                      let p1 = string-to-bytes "hello "
-                                      let p2 = string-to-bytes "cinch-io!"
-                                      let iov = make-iovec2 p1 p2
-                                      nw <- sys-held p1 (sys-held p2 (sys-held iov (sys-writev client (bytes-data iov) 2)))
-                                      if io-is-err r-sreg || ne-i64 nw 15 then do
-                                          _ <- sys-close srv
-                                          _ <- sys-close client
-                                          _ <- sys-close listener
-                                          _ <- sys-close kq
-                                          39
-                                        else do
-                                          -- Wait for readability on srv via kevent, then read
-                                          let ev2 = bytes-new 32
-                                          nev2 <- sys-held ev2 (sys-held timeout (sys-kevent kq 0 0 (bytes-data ev2) 1 (bytes-data timeout)))
-                                          let rbuf = bytes-new 32
-                                          nr <- sys-held rbuf (sys-read srv (bytes-data rbuf) 32)
-                                          let want = string-to-bytes "hello cinch-io!"
-                                          let ok = le-i64 1 nev2 && eq-i64 nr 15 && bytes-prefix-eq rbuf want 15
-                                          _ <- sys-close srv
-                                          _ <- sys-close client
-                                          _ <- sys-close listener
-                                          _ <- sys-close kq
-                                          if ok then 0 else 40
-
-test-udp: forall r. [IO r] I64
-test-udp = do
-  rx <- sys-socket af-inet sock-dgram 0
-  tx <- sys-socket af-inet sock-dgram 0
-  if io-is-err rx || io-is-err tx then do
-      _ <- sys-close rx
-      _ <- sys-close tx
-      50
-    else do
-      let bind-addr = sys-sockaddr-in-loopback 0
-      r-bind <- sys-held bind-addr (sys-bind rx (bytes-data bind-addr) 16)
-      let bound-addr = bytes-new 16
-      let addr-len = i32-buf 16
-      r-gsn <- sys-held bound-addr (sys-held addr-len (sys-getsockname rx (bytes-data bound-addr) (bytes-data addr-len)))
-      let port = sys-sockaddr-in-port bound-addr
-      if io-is-err r-bind || io-is-err r-gsn || eq-u16 port 0 then do
-          _ <- sys-close rx
-          _ <- sys-close tx
-          51
-        else do
-          let dst = sys-sockaddr-in-loopback port
-          let msg = string-to-bytes "udp-ping"
-          ns <- sys-held msg (sys-held dst (sys-sendto tx (bytes-data msg) 8 0 (bytes-data dst) 16))
-          let rbuf = bytes-new 32
-          let src = bytes-new 16
-          let slen = i32-buf 16
-          nr <- sys-held rbuf (sys-held src (sys-held slen (sys-recvfrom rx (bytes-data rbuf) 32 0 (bytes-data src) (bytes-data slen))))
-          let ok = eq-i64 ns 8 && eq-i64 nr 8 && bytes-prefix-eq rbuf msg 8
-          _ <- sys-close rx
-          _ <- sys-close tx
-          if ok then 0 else 52
-
-main: [IO r] Int
-main = do
-  c1 <- test-clock
-  if ne-i64 c1 0 then int-from-i64 c1
-    else do
-      c2 <- test-mmap
-      if ne-i64 c2 0 then int-from-i64 c2
-        else do
-          c3 <- test-kqueue-tcp
-          if ne-i64 c3 0 then int-from-i64 c3
-            else do
-              c4 <- test-udp
-              int-from-i64 c4
-"#;
+    let main_src = common::cinch_corpus::source("prim_sys_io", "native_darwin_kqueue_tcp_reuseport_writev_udp_mmap_and_clock");
 
     let mut files = PRIM_SYS_IO_FILES.to_vec();
     files.push(("Main.cinch", main_src));

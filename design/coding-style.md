@@ -1,12 +1,12 @@
 # Cinch Coding Style Guide
 
-This guide defines the idiomatic style for writing Cinch code across `compiler/`, `seed/prelude/`, `packages/`, and `examples/`.
+This guide defines the idiomatic style for writing Cinch code across `compiler/`, `packages/stdlib/`, `packages/`, and `examples/`.
 
 ---
 
 ## 1. Reuse the standard library first
 
-Before writing any helper—especially for characters, UTF-8, byte scanning, string building, encoding, hashing, collections, or parsing—check `seed/prelude/` first. Do not reinvent stdlib primitives or write manual ASCII/UTF-8 byte-math ladders.
+Before writing any helper—especially for characters, UTF-8, byte scanning, string building, encoding, hashing, collections, or parsing—check `packages/stdlib/` first. Do not reinvent stdlib primitives or write manual ASCII/UTF-8 byte-math ladders.
 
 ### Commonly reinvented modules (check these before writing helpers)
 

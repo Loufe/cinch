@@ -21,49 +21,19 @@ mod common;
 use cinch::interface::Iface;
 use std::path::{Path, PathBuf};
 
-const LIB: &str = "export Token, Tok, describe\n\
-  data Token\n\
-  \x20 | Tok: I64 -> Token\n\
-  describe: Token -> I64\n\
-  describe t = case t of\n\
-  \x20 Tok n -> n\n\
-  ";
+fn lib_src() -> &'static str {
+    common::cinch_corpus::source("canonical_artifacts", "lib")
+}
 
-const MAIN: &str = "import Lib\n\
-  main: Int\n\
-  main = if lib/describe (lib/Tok 7) == 7 then 0 else 1\n\
-  ";
+fn main_src() -> &'static str {
+    common::cinch_corpus::source("canonical_artifacts", "main")
+}
 
 /// Reads each listed artifact and exits 0 when every one is canonical,
 /// else the 1-based index of the first that is not.
-const LAW: &str = r#"import text/json (parse-json, canonical-bytes)
-import text/parse (ParseOutcome, Parsed, Failed)
-import data/bytes
-import data/list
-import data/path
-import data/result
-import effect/fs
-
-artifacts: List String
-artifacts = __ARTIFACTS__
-
-is-canonical: forall r. String -> [IO r] Bool
-is-canonical p = case fs-read (path-from-string p) of
-  Err e -> False
-  Ok b -> case parse-json p b of
-    Failed x -> False
-    Parsed v soft -> canonical-bytes v == b
-
-first-mismatch: forall r. List String -> Int -> [IO r] Int
-first-mismatch ps i = case ps of
-  Nil -> 0
-  Cons p rest -> case is-canonical p of
-    True -> first-mismatch rest (i + 1)
-    False -> i
-
-main: [IO r] Int
-main = first-mismatch artifacts 1
-"#;
+fn law_src() -> &'static str {
+    common::cinch_corpus::source("canonical_artifacts", "law")
+}
 
 /// A path as a Cinch string literal.
 fn lit(p: &Path) -> String {
@@ -92,7 +62,7 @@ fn files_named(dir: &Path, name: &str, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn written_artifacts_are_canonical_json_for_the_cinch_printer() {
-    let dir = common::project("canonical-src", &[("Lib.cinch", LIB), ("Main.cinch", MAIN)]);
+    let dir = common::project("canonical-src", &[("Lib.cinch", lib_src()), ("Main.cinch", main_src())]);
     // The package store writes beside the build, not into the user's
     // cache. This binary holds one test, so the variable races nothing.
     let store = dir.join("store");
@@ -145,7 +115,7 @@ fn written_artifacts_are_canonical_json_for_the_cinch_printer() {
         .iter()
         .rev()
         .fold("Nil".to_string(), |acc, p| format!("(Cons {} {acc})", lit(p)));
-    let law_dir = common::project("canonical-law", &[("Main.cinch", &LAW.replace("__ARTIFACTS__", &list))]);
+    let law_dir = common::project("canonical-law", &[("Main.cinch", &law_src().replace("__ARTIFACTS__", &list))]);
     let code = common::run(&law_dir, "Main.cinch");
     assert_eq!(
         code as usize,

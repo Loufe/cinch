@@ -3489,7 +3489,7 @@ mod tests {
     fn bundle_materializes_sources_and_an_object() {
         let dir = std::env::temp_dir().join(format!("cinch-pkg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("project");
-        let source = b"value: Int\nvalue = 42\n";
+        let source = crate::cinch_corpus::source("src_pkg", "bundle_library_source").as_bytes();
         let notes = b"release notes\n";
         let files = json!({
             "library.cinch": base64_encode(source),
@@ -3552,7 +3552,7 @@ mod tests {
         assert!(lock.contains("acme/library"));
         std::fs::write(
             dir.join("main.cinch"),
-            "import library\nmain: Int\nmain = value + 1\n",
+            crate::cinch_corpus::source("src_pkg", "bundle_materializes_sources_and_an_object"),
         )
         .expect("project source");
         driver_opts(
@@ -3573,7 +3573,7 @@ mod tests {
         assert!(slsa.provenance_levels[0].contains("SLSA_BUILD_LEVEL_1"));
         std::fs::write(
             installed.source_dir.join("library.cinch"),
-            b"value: Int\nvalue = 99\n",
+            crate::cinch_corpus::source("src_pkg", "bundle_tampered_library_source").as_bytes(),
         )
         .expect("tamper source");
         assert!(
@@ -3644,7 +3644,7 @@ mod tests {
             package_manifest("acme/bytes", "0.1.0", "bytes", json!([])),
             &[(
                 "bytes.cinch",
-                "value: Int\nvalue = 7\n",
+                crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries"),
             )],
         );
         let text = root.path().join("libs/text");
@@ -3658,7 +3658,7 @@ mod tests {
             ),
             &[(
                 "text.cinch",
-                "import bytes\ndoubled: Int\ndoubled = value + value\n",
+                crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_2"),
             )],
         );
         write_project(
@@ -3694,7 +3694,7 @@ mod tests {
 
         std::fs::write(
             project.join("main.cinch"),
-            "import text\nmain: Int\nmain = doubled\n",
+            crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_3"),
         )
         .expect("main source");
         driver_opts(
@@ -3719,7 +3719,7 @@ mod tests {
         driver_opts(Mode::Build, &entry, Some(&app), &DriverOptions::default())
             .expect("build the transitive installed closure without sources");
         assert_eq!(Command::new(&app).status().unwrap().code(), Some(14));
-        std::fs::write(installed[0].source_dir.join("bytes.cinch"), "value: Int\nvalue = 7\n").unwrap();
+        std::fs::write(installed[0].source_dir.join("bytes.cinch"), crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_4")).unwrap();
         std::fs::remove_file(&installed[0].abi).unwrap();
         let refused = driver_opts(Mode::Check, &entry, None, &DriverOptions::default())
             .expect_err("a missing transitive interface must not fall back to a valid source");
@@ -3742,7 +3742,7 @@ mod tests {
             ),
             &[(
                 "a.cinch",
-                "import b\nvalue: Int\nvalue = other\n",
+                crate::cinch_corpus::source("src_pkg", "path_dependency_cycles_are_named"),
             )],
         );
         write_package(
@@ -3753,7 +3753,7 @@ mod tests {
                 "b",
                 json!([{"name": "acme/a", "source": "path", "path": "../a"}]),
             ),
-            &[("b.cinch", "other: Int\nother = 1\n")],
+            &[("b.cinch", crate::cinch_corpus::source("src_pkg", "path_dependency_cycles_are_named_2"))],
         );
         write_project(
             &project,
@@ -3781,7 +3781,7 @@ mod tests {
             package_manifest("acme/dup", "0.1.0", "first", json!([])),
             &[(
                 "first.cinch",
-                "value: Int\nvalue = 1\n",
+                crate::cinch_corpus::source("src_pkg", "one_package_name_cannot_resolve_to_two_contents"),
             )],
         );
         write_package(
@@ -3789,7 +3789,7 @@ mod tests {
             package_manifest("acme/dup", "0.1.0", "second", json!([])),
             &[(
                 "second.cinch",
-                "value: Int\nvalue = 2\n",
+                crate::cinch_corpus::source("src_pkg", "one_package_name_cannot_resolve_to_two_contents_2"),
             )],
         );
         write_project(
@@ -3832,7 +3832,7 @@ mod tests {
             package_manifest("acme/lib", "0.1.0", "lib", json!([])),
             &[(
                 "lib.cinch",
-                "value: Int\nvalue = 1\n",
+                crate::cinch_corpus::source("src_pkg", "missing_and_dirty_path_dependencies_are_named"),
             )],
         );
         write_project(
@@ -3843,7 +3843,7 @@ mod tests {
         install_project(&project, "http://127.0.0.1:9", false).expect("clean install");
         std::fs::write(
             library.join("lib.cinch"),
-            "value: Int\nvalue = 2\n",
+            crate::cinch_corpus::source("src_pkg", "missing_and_dirty_path_dependencies_are_named_2"),
         )
         .expect("edit path source");
 
@@ -3883,7 +3883,7 @@ mod tests {
             package_manifest("acme/gitlib", "0.3.0", "gitlib", json!([])),
             &[(
                 "gitlib.cinch",
-                "value: Int\nvalue = 9\n",
+                crate::cinch_corpus::source("src_pkg", "git_dependency_installs_from_a_local_repository"),
             )],
         );
         run_git(&repo, &["init", "--quiet"]);
@@ -4011,7 +4011,7 @@ mod tests {
             package_manifest("reg/util", "1.2.0", "util", json!([])),
             &[(
                 "util.cinch",
-                "base: Int\nbase = 3\n",
+                crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure"),
             )],
         )]));
         let root = temp_dir("cinch-pkg-mixed");
@@ -4027,7 +4027,7 @@ mod tests {
             ),
             &[(
                 "local.cinch",
-                "import util\ntotal: Int\ntotal = base + 1\n",
+                crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure_2"),
             )],
         );
         write_project(
@@ -4053,7 +4053,7 @@ mod tests {
 
         std::fs::write(
             project.join("main.cinch"),
-            "import local\nmain: Int\nmain = total\n",
+            crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure_3"),
         )
         .expect("main source");
         driver_opts(
@@ -4077,7 +4077,7 @@ mod tests {
             ),
             &[(
                 "bad.cinch",
-                "value: Int\nvalue = 1\n",
+                crate::cinch_corpus::source("src_pkg", "registry_releases_cannot_disclose_path_dependencies"),
             )],
         )]));
         let root = temp_dir("cinch-pkg-registry-path");
@@ -4124,16 +4124,16 @@ mod tests {
         let base = install(
             "acme/base",
             "base",
-            b"value: Int\nvalue = 7\n",
+            crate::cinch_corpus::source("src_pkg", "native_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
             "top",
-            b"import base\nanswer: Int\nanswer = value + 1\n",
+            crate::cinch_corpus::source("src_pkg", "native_top_source").as_bytes(),
         );
         std::fs::write(
             dir.join("main.cinch"),
-            "import top\nmain: Int\nmain = answer\n",
+            crate::cinch_corpus::source("src_pkg", "native_build_consumes_package_objects_and_dependencies"),
         )
         .expect("entry");
         let options = DriverOptions {
@@ -4197,16 +4197,16 @@ mod tests {
         let base = install(
             "acme/base",
             "base",
-            b"data Chain\n  | End: Chain\n  | Link: Int -> Chain -> Chain\ncount: Chain -> Int -> Int\ncount xs acc = case xs of\n  End -> acc\n  Link x rest -> count rest (acc + 1)\ntotal: Chain -> Int\ntotal xs = count xs 0 + count xs 0\n",
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
             "top",
-            b"import base\nanswer: Chain -> Int\nanswer xs = total xs + count xs 1\n",
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_top_source").as_bytes(),
         );
         std::fs::write(
             dir.join("main.cinch"),
-            "import base\nimport top\napply: (Chain -> Int) -> Chain -> Int\napply f xs = f xs\nmain: Int\nmain =\n  let xs = Link 1 (Link 2 (Link 3 End)) in\n  if answer xs + total xs + apply total xs == 22 then 0 else 1\n",
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_cross_package_objects"),
         )
         .expect("entry");
         let execution = read_package_execution(&base.object).expect("base execution interface");
@@ -4279,7 +4279,7 @@ mod tests {
             "version": "0.1.0",
             "modules": [{"name": "base", "path": "base.cinch"}],
         });
-        let base_src = b"data BoxVal\n  | OneVal: Int -> BoxVal\n  | TwoVal: Int -> Int -> BoxVal\n#[inline(never)]\nsum-box: BoxVal -> Int\nsum-box p = case p of\n  OneVal a -> a\n  TwoVal a b -> a + b\n";
+        let base_src = crate::cinch_corpus::source("src_pkg", "non_escape_base_source").as_bytes();
         let mut files = BTreeMap::new();
         files.insert("base.cinch".to_string(), base_src.to_vec());
         let id = package_identity(&base_manifest, &files).expect("identity");
@@ -4302,7 +4302,7 @@ mod tests {
 
         std::fs::write(
             dir.join("main.cinch"),
-            "import base\n#[inline(never)]\nuse-box: Int -> Int\nuse-box x =\n  let p = TwoVal x (x + 1) in\n  sum-box p + 1\nmain: Int\nmain = if use-box 20 == 42 then 0 else 1\n",
+            crate::cinch_corpus::source("src_pkg", "package_objects_share_non_escape_for_frame_alloc"),
         )
         .expect("main");
         let options = DriverOptions {
@@ -4366,7 +4366,7 @@ mod tests {
             "version": "0.1.0",
             "modules": [{"name": "base", "path": "base.cinch"}],
         });
-        let base_src = b"#[inline(never)]\ninc: Int -> Int\ninc x = x + 1\n#[inline(never)]\ndec: Int -> Int\ndec x = x - 1\n#[inline(never)]\npass-fn: (Int -> Int) -> (Int -> Int)\npass-fn f = f\n#[inline(never)]\nchoose-op: Bool -> (Int -> Int)\nchoose-op b = if b then inc else dec\n#[inline(never)]\nmake-adder: Int -> (Int -> Int)\nmake-adder n = \\x -> n + x\n";
+        let base_src = crate::cinch_corpus::source("src_pkg", "lss_summaries_base_source").as_bytes();
         let mut files = BTreeMap::new();
         files.insert("base.cinch".to_string(), base_src.to_vec());
         let id = package_identity(&base_manifest, &files).expect("identity");
@@ -4409,7 +4409,7 @@ mod tests {
 
         std::fs::write(
             dir.join("main.cinch"),
-            "import base\n#[inline(never)]\nuse-lss: Int -> Bool -> Int\nuse-lss x b =\n  let g = \\y -> y * 2 + x in\n  let a = (pass-fn g) 10 in\n  let c = (choose-op b) 41 in\n  let m = (make-adder x) 30 in\n  a + c + m\nmain: Int\nmain = if use-lss 5 True == 102 && use-lss 5 False == 100 then 0 else 1\n",
+            crate::cinch_corpus::source("src_pkg", "package_objects_share_lss_summaries"),
         )
         .expect("main");
         let options = DriverOptions {
@@ -4506,16 +4506,16 @@ mod tests {
         let base = install(
             "acme/base",
             "base",
-            b"import data/map\ncount: List Int -> Int -> Int\ncount xs acc = case xs of\n  Nil -> acc\n  Cons x rest -> count rest (acc + x)\nindex: List Int -> Map Int Int\nindex xs = case xs of\n  Nil -> map-empty\n  Cons x rest -> map-insert x (x * 10) (index rest)\n",
+            crate::cinch_corpus::source("src_pkg", "prelude_links_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
             "top",
-            b"import base\nimport data/map\nimport data/option\nanswer: List Int -> Int\nanswer xs = case map-lookup 2 (index xs) of\n  Some v -> count xs v\n  None -> 0\n",
+            crate::cinch_corpus::source("src_pkg", "prelude_links_top_source").as_bytes(),
         );
         std::fs::write(
             dir.join("main.cinch"),
-            "import base\nimport top\nimport data/list (map)\nmain: Int\nmain =\n  let xs = Cons 1 (Cons 2 (Cons 3 Nil)) in\n  if answer xs == 26 && count (map (\\x -> x + 1) xs) 0 == 9 then 0 else 1\n",
+            crate::cinch_corpus::source("src_pkg", "prelude_code_links_across_package_objects"),
         )
         .expect("entry");
         let execution = read_package_execution(&base.object).expect("base execution interface");
@@ -4593,8 +4593,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("data")).unwrap();
         std::fs::create_dir_all(temp.path().join("generated")).unwrap();
-        std::fs::write(temp.path().join("data/list.cinch"), b"id x = x\n").unwrap();
-        std::fs::write(temp.path().join("generated/prelude.cinch"), b"p = 1\n").unwrap();
+        std::fs::write(temp.path().join("data/list.cinch"), crate::cinch_corpus::source("src_pkg", "manifest_list_source").as_bytes()).unwrap();
+        std::fs::write(temp.path().join("generated/prelude.cinch"), crate::cinch_corpus::source("src_pkg", "generated_prelude_source").as_bytes()).unwrap();
         let files = manifest_files(temp.path(), &manifest).unwrap();
         assert!(files.contains_key("data/list.cinch"));
         assert!(files.contains_key("generated/prelude.cinch"));
@@ -4797,7 +4797,7 @@ mod tests {
             package_manifest("reg/util", "1.2.0", "util", json!([])),
             &[(
                 "util.cinch",
-                "base: Int\nbase = 3\n",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps"),
             )],
         )]));
         let root = temp_dir("cinch-pkg-toml-shorthand");
@@ -4810,7 +4810,7 @@ mod tests {
             package_manifest("acme/local", "0.1.0", "local", json!([])),
             &[(
                 "local.cinch",
-                "local-val: Int\nlocal-val = 5\n",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps_2"),
             )],
         );
 
@@ -4820,7 +4820,7 @@ mod tests {
             package_manifest("acme/gitlib", "0.3.0", "gitlib", json!([])),
             &[(
                 "gitlib.cinch",
-                "git-val: Int\ngit-val = 9\n",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps_3"),
             )],
         );
         run_git(&repo, &["init", "--quiet"]);
@@ -4878,7 +4878,7 @@ path = "app.cinch"
             package_manifest("acme/shared", "0.1.0", "shared", json!([])),
             &[(
                 "shared.cinch",
-                "shared-val: Int\nshared-val = 11\n",
+                crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info"),
             )],
         );
 
@@ -4915,7 +4915,7 @@ path = "b.cinch"
         .unwrap();
         std::fs::write(
             pkg_b.join("b.cinch"),
-            "import shared\nb-val: Int\nb-val = shared-val + 1\n",
+            crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info_2"),
         )
         .unwrap();
         std::fs::write(
@@ -4936,7 +4936,7 @@ path = "a.cinch"
         .unwrap();
         std::fs::write(
             pkg_a.join("a.cinch"),
-            "import b\na-val: Int\na-val = b-val + 1\n",
+            crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info_3"),
         )
         .unwrap();
 
@@ -4985,7 +4985,7 @@ name = "z/dep"
         let manifest_a = crate::manifest::parse_manifest_json(form_a).unwrap();
         let manifest_b = crate::manifest::parse_manifest_json(form_b).unwrap();
         let mut files = BTreeMap::new();
-        files.insert("core.cinch".to_string(), b"x: Int\nx = 1\n".to_vec());
+        files.insert("core.cinch".to_string(), crate::cinch_corpus::source("src_pkg", "package_id_core_source").as_bytes().to_vec());
         let id_a = package_identity(&manifest_a, &files).unwrap();
         let id_b = package_identity(&manifest_b, &files).unwrap();
         assert_eq!(id_a, id_b);

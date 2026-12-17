@@ -1,0 +1,33 @@
+
+import data/machine
+import effect/channel
+
+data %1 Packet
+  | MkPacket: I64 -> I64 -> Packet
+
+unpack-pkt: Packet %1 -> I64
+unpack-pkt (MkPacket a b) = wrapping-add-i64 a b
+
+#[diverges]
+relay: forall r. Channel Packet -> Packet %1 -> Packet %1 -> [Async r, IO r, Cancel r, Channel] Result LoadError (I64, I64, I64)
+relay ch pkt pkt2 = withScope $ \s -> do
+  producer <- spawn s (\() -> case channel-send ch pkt of
+    Ok () -> Ok (0: I64)
+    Err (SendClosed p) -> Ok (unpack-pkt p)
+    Err (SendFull p) -> Ok (unpack-pkt p)
+    Err (SendCancelled p) -> Ok (unpack-pkt p))
+  consumer <- spawn s (\() -> case channel-recv ch of
+    Ok p -> Ok (unpack-pkt p)
+    Err _ -> Ok (0: I64))
+  direct <- spawn s (\() -> Ok (unpack-pkt pkt2))
+  joinAllOrCancel s producer consumer direct
+
+#[diverges]
+main: [Async r, IO r, Cancel r, Channel] Int
+main = do
+  ch <- (channel-new (2: U64): [Channel] Channel Packet)
+  res <- relay ch (MkPacket 19 13) (MkPacket 4 6)
+  pure (case res of
+    Ok (_, from_chan, from_direct) ->
+      if eq-i64 (wrapping-add-i64 from_chan from_direct) 42 then 42 else 2
+    Err _ -> 1)

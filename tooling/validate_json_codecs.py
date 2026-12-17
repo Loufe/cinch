@@ -14,12 +14,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = {
-    "Data.Array": ROOT / "seed/prelude/data/array.cinch",
-    "Data.Bytes.Word": ROOT / "seed/prelude/data/bytes/word.cinch",
-    "Data.Unicode.Tables": ROOT / "seed/prelude/data/unicode/tables.cinch",
-    "Data.Unicode.Kernel": ROOT / "seed/prelude/data/unicode/kernel.cinch",
-    "Text.Json.Binary32": ROOT / "seed/prelude/text/json/binary32.cinch",
-    "Text.Json.Value": ROOT / "seed/prelude/text/json/value.cinch",
+    "Data.Array": ROOT / "packages/stdlib/data/array.cinch",
+    "Data.Bytes.Word": ROOT / "packages/stdlib/data/bytes/word.cinch",
+    "Data.Unicode.Tables": ROOT / "packages/stdlib/data/unicode/tables.cinch",
+    "Data.Unicode.Kernel": ROOT / "packages/stdlib/data/unicode/kernel.cinch",
+    "Text.Json.Binary32": ROOT / "packages/stdlib/text/json/binary32.cinch",
+    "Text.Json.Value": ROOT / "packages/stdlib/text/json/value.cinch",
 }
 
 
@@ -108,20 +108,20 @@ def main() -> None:
     compiler = args.compiler.resolve()
     modules = dict(MODULES)
     if any(suite in {"typed", "codec-control", "float", "float32", "float32-control", "raw-number", "raw-number-edge", "raw-number-control", "field", "integer", "binary", "binary-control", "map", "map-encode", "map-control", "dynamic", "dynamic-control"} for suite in args.suites):
-        modules["Text.Base64.Encoding"] = ROOT / "seed/prelude/text/base64/encoding.cinch"
-        modules["Text.Json.Codec"] = ROOT / "seed/prelude/text/json/codec.cinch"
+        modules["Text.Base64.Encoding"] = ROOT / "packages/stdlib/text/base64/encoding.cinch"
+        modules["Text.Json.Codec"] = ROOT / "packages/stdlib/text/json/codec.cinch"
     if any(suite in {"dynamic", "dynamic-edge", "dynamic-control", "addressability"} for suite in args.suites):
-        modules["Text.Base64.Encoding"] = ROOT / "seed/prelude/text/base64/encoding.cinch"
-        modules["Text.Json.Codec"] = ROOT / "seed/prelude/text/json/codec.cinch"
-        modules["Data.Bytes.Utf8"] = ROOT / "seed/prelude/data/bytes/utf8.cinch"
-        modules["Text.Json.Dynamic"] = ROOT / "seed/prelude/text/json/dynamic.cinch"
+        modules["Text.Base64.Encoding"] = ROOT / "packages/stdlib/text/base64/encoding.cinch"
+        modules["Text.Json.Codec"] = ROOT / "packages/stdlib/text/json/codec.cinch"
+        modules["Data.Bytes.Utf8"] = ROOT / "packages/stdlib/data/bytes/utf8.cinch"
+        modules["Text.Json.Dynamic"] = ROOT / "packages/stdlib/text/json/dynamic.cinch"
     if any(suite in {"method-categories", "method-owner-control", "method-protocol", "addressability", "error-bool", "error-pointer", "error-string", "error-integer", "error-owner-control"} for suite in args.suites):
-        modules["Text.Base64.Encoding"] = ROOT / "seed/prelude/text/base64/encoding.cinch"
-        modules["Text.Json.Codec"] = ROOT / "seed/prelude/text/json/codec.cinch"
+        modules["Text.Base64.Encoding"] = ROOT / "packages/stdlib/text/base64/encoding.cinch"
+        modules["Text.Json.Codec"] = ROOT / "packages/stdlib/text/json/codec.cinch"
     if "dynamic-control" in args.suites:
-        modules["Data.Json"] = ROOT / "seed/prelude/data/json.cinch"
-        modules["Text.Codec"] = ROOT / "seed/prelude/text/codec.cinch"
-        modules["Text.Json.Legacy"] = ROOT / "seed/prelude/text/json/legacy.cinch"
+        modules["Data.Json"] = ROOT / "packages/stdlib/data/json.cinch"
+        modules["Text.Codec"] = ROOT / "packages/stdlib/text/codec.cinch"
+        modules["Text.Json.Legacy"] = ROOT / "packages/stdlib/text/json/legacy.cinch"
     legacy_dependencies = embedded_legacy_dependencies(args.interfaces.resolve(), modules) if args.frontend == "native-raw" and "dynamic-control" in args.suites else None
     frozen_modules = {name: path.read_bytes() for name, path in modules.items()}
     frozen_consumers = {suite: (ROOT / f"seed/tests/fixtures/json-codec-{suite}.cinch").read_bytes() for suite in args.suites}

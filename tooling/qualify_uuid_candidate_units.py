@@ -36,7 +36,7 @@ def main() -> None:
     sources = {}
     for module in ('Data.Uuid', 'Effect.Uuid'):
         candidate = args.candidate_sources.resolve() / (module + '.cinch')
-        path = candidate if candidate.is_file() else ROOT / 'seed/prelude' / (module.replace('.', '/') + '.cinch')
+        path = candidate if candidate.is_file() else ROOT / 'packages/stdlib' / (module.replace('.', '/') + '.cinch')
         sources[module] = digest(path)
     vectors = json.loads(fixture.read_text())
     progress = ROOT / 'build' / (args.prefix + '-qualification-progress.json')

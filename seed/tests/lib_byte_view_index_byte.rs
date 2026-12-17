@@ -4,7 +4,7 @@ use cinch::driver::Mode;
 use serde_json::Value;
 
 /// The maintained public module owns its private backing and bounded packed traversal.
-const VIEW: &str = include_str!("../prelude/data/bytes/view.cinch");
+const VIEW: &str = include_str!("../../packages/stdlib/data/bytes/view.cinch");
 /// Shared input recipes are independent of the new query's implementation.
 const INPUTS: &str = include_str!("fixtures/byte-view-consumer.cinchpart");
 /// Every result is mixed in ordered complete-field fingerprints.
@@ -69,8 +69,8 @@ fn consumer(checks: &[String]) -> String {
         .find("  -- | Compare an optional relative byte offset")
         .unwrap()]
         .replace(
-            "  import data/string\n",
-            "  import data/string\n  import text/hex\n",
+            common::cinch_corpus::source("lib_byte_view_index_byte", "consumer"),
+            common::cinch_corpus::source("lib_byte_view_index_byte", "consumer_2"),
         );
     source.push_str(HELPERS);
     let mut batch_names = Vec::new();
@@ -79,7 +79,7 @@ fn consumer(checks: &[String]) -> String {
         let mut dispatch = "False".to_owned();
         for (offset, check) in chunk.iter().enumerate().rev() {
             let index = base + offset;
-            source.push_str(&format!("\n  -- | Observe one complete exact-byte owner group.\n  group{index}: Unit -> Bool\n  group{index} unit = {check}\n"));
+            source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_index_byte", "consumer_3"), &[("_n_index", &(index).to_string()), ("_n_check", &(check).to_string())]));
             dispatch = format!("if index == \"{index}\" then group{index} () else {dispatch}");
         }
         let batch_fn = format!("selected-batch{batch_idx}");
@@ -87,7 +87,7 @@ fn consumer(checks: &[String]) -> String {
         batch_names.push(format!("{batch_fn} index"));
     }
     let combined = batch_names.join(" || ");
-    source.push_str(&format!("\n  -- | Select one complete independent query group.\n  selected: String -> Bool\n  selected index = {combined}\n  -- | Observe complete byte-query and ownership results.\n  main: [IO r] Int\n  main = case process-args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_index_byte", "consumer_4"), &[("_n_combined", &(combined).to_string())]));
     source
 }
 
@@ -98,13 +98,13 @@ fn run(checks: Vec<String>, optimized: bool) {
         ("Data.Bytes.View", VIEW),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/data/bytes/utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), text).unwrap();
     }
@@ -199,8 +199,8 @@ fn byte_view_index_byte_preserves_owner_and_alias_semantics() {
 #[test]
 fn byte_view_index_byte_full_adapter_compiles_for_wasm_arm_and_big_endian() {
     let source = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         VIEW,
         PORTABLE,
     ]

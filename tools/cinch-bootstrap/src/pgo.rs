@@ -38,7 +38,7 @@ pub fn file_digest(path: &Path) -> Result<String, String> {
 pub fn workload_source(root: &Path) -> Result<Vec<u8>, String> {
     let mut out = String::from("# cinch-pgo-paths\n");
     for &name in TOOLKIT {
-        let p = root.join(format!("seed/prelude/{name}.cinch"));
+        let p = root.join(format!("packages/stdlib/{name}.cinch"));
         let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
         let digest = sha256::digest(&data);
         out.push_str(&format!("{}\t{}\n", p.display(), digest));

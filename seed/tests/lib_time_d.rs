@@ -53,15 +53,15 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WEEKDAY: &str = include_str!("../prelude/data/time/weekday.cinch");
-const DATE: &str = include_str!("../prelude/data/time/date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/data/time/time-of-day.cinch");
-const DATE_TIME: &str = include_str!("../prelude/data/time/date-time.cinch");
-const DURATION: &str = include_str!("../prelude/data/time/duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/data/time/timestamp.cinch");
-const UNIT: &str = include_str!("../prelude/data/time/unit.cinch");
-const SPAN: &str = include_str!("../prelude/data/time/span.cinch");
-const ARITHMETIC: &str = include_str!("../prelude/data/time/arithmetic.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const UNIT: &str = include_str!("../../packages/stdlib/data/time/unit.cinch");
+const SPAN: &str = include_str!("../../packages/stdlib/data/time/span.cinch");
+const ARITHMETIC: &str = include_str!("../../packages/stdlib/data/time/arithmetic.cinch");
 
 const FIX_UNIT_ROUND: &str = include_str!("fixtures/time/d/unit_round.cinch");
 const FIX_SPAN_CORE: &str = include_str!("fixtures/time/d/span_core.cinch");
@@ -175,21 +175,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // the same length but not the same span.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-import data/time/span
-
-check-a: Int
-check-a = 0
-
-check-b: Int
-check-b = 0
-
-check-c: Int
-check-c = if span-fieldwise-eq (span-of-hours 2) (span-of-minutes 120) then 0 else 4
-
-main: Int
-main = check-a + check-b + check-c
-"#,
+        common::cinch_corpus::source("lib_time_d", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

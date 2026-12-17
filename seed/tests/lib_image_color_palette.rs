@@ -136,7 +136,7 @@ impl Drop for FixedPaletteProject {
 #[test]
 fn fixed_palette_declarations_have_canonical_documentation() {
     let source =
-        include_str!("../prelude/image/color/palette.cinch");
+        include_str!("../../packages/stdlib/image/color/palette.cinch");
     let parsed = cinch::cinchdoc::parse_source(
         source,
         Some("Image.Color.Palette"),

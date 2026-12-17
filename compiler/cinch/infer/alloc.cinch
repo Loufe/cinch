@@ -65,9 +65,9 @@ import cinch/elaboration (primitive-type, same-type, scalar-intrinsic-scheme, sc
 import cinch/elaboration (source-class-default-clauses, source-class-default-symbol)
 import cinch/elaboration (source-method-symbol, starts-with-i-dot)
 import cinch/elaboration (zero)
-import cinch/infer/context (TypeContext, byte-length-binding, checked-class-type, context-aliases, context-kind, context-total-observation, ctor-has-type-universe-field, field, filter-quants-not-in-forall, inferred-data-parameters, inferred-forall-parameters, inferred-owner-parameters, literal-type, predicate-base-carrier, proof-context, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, region-names, region-parameters, root-name, runtime-constructors-complete)
+import cinch/infer/context (TypeContext, expect-type, byte-length-binding, checked-class-type, context-aliases, context-kind, context-total-observation, ctor-has-type-universe-field, field, filter-quants-not-in-forall, inferred-data-parameters, inferred-forall-parameters, inferred-owner-parameters, literal-type, predicate-base-carrier, proof-context, quant-locals, quant-names, quant-next, quantifiers-ok, read-import-scheme, region-names, region-parameters, root-name, runtime-constructors-complete)
 import cinch/infer/type-conv (desugar-elided-borrows-sig, domains, primitive-kinds, record-storage-name, result-type)
-import cinch/infer/promoted (constructor-scheme, imported-scheme, make-explicit-scheme, make-scheme, parameters, scheme-body-from)
+import cinch/infer/promoted (constructor-scheme, convert, imported-scheme, make-explicit-scheme, make-scheme, parameters, scheme-body-from)
 import cinch/infer/imports (bind-arrow-pattern, context-with-source-class, contract-text, declared-cited-law, duplicate-names, env-inventory, indexed, law-input-type, live-proof-env-after-writes, mapped-local, opened-locals, positive, proof-env-invalidatable, source-method)
 import cinch/infer/singleton (MatrixComplete, MatrixIncomplete, MixedFieldBinders, constructor-pattern, contains-meta, coverage-refusal, defaults, matrix-coverage, mixed-field-error, prepend-proof-facts, wildcard)
 import cinch/infer/usefulness (clauses-useful)
@@ -511,6 +511,20 @@ register-indexed vcfg all rows classes kinds ds env table st = case ds of
     (added, checked) -> case index-new-bindings added table of
       (more, updated) -> register-indexed vcfg all rows classes kinds rest more updated checked
 
+-- A default is checked even if every use explicitly overrides it.
+check-slot-defaults: TypeContext -> List TypeParam -> List TypeParam -> TypeExpr -> Store -> Store
+check-slot-defaults kinds earlier ps defaults st = case (ps, defaults) of
+  (p : more, TBound sp label ty rest) ->
+    let checked = case ty of
+          TNoKind _ -> st
+          _ -> (case p.kind of
+            Some (TName _ "Type") -> (case parameters False kinds [] earlier 0 [] st of
+              (qs, s1) -> case convert False kinds (quant-locals qs) ty s1 of
+                (value, s2) -> expect-type sp value s2)
+            _ -> add-error sp "only Type slots can have defaults" st)
+    in check-slot-defaults kinds (earlier <> [p]) more rest checked
+  _ -> st
+
 register-declaration: (Option TargetProfile, Nat, Bool, String, List SpecDef, List (String, String), Bool) -> DataGraph -> ImportedClasses -> List (String, Kind) -> TypeContext -> Decl -> List CheckedBinding -> Store -> (List CheckedBinding, Store)
 register-declaration vcfg all rows classes kinds d env st =
   let (target-profile, word-bits, is-jpl, verify-mode, spec-defs, proof-cache, replay-only) = vcfg in
@@ -579,6 +593,7 @@ register-declaration vcfg all rows classes kinds d env st =
   DExport s text items -> (env, st)
   DWrapperLayout s name repr label -> (env, st)
   DCapability s name -> ((MkCapabilityBinding name) : env, st)
+  DTypeSlots s name ps defaults -> (env, check-slot-defaults kinds [] ps defaults st)
   DDataMult s name mult -> (env, st)
   DOpaqueData s name ctors -> (env, st)
   DUnpackFields s name labels -> (env, st)

@@ -4,7 +4,7 @@ use cinch::driver::Mode;
 use serde_json::Value;
 
 /// The actual source module supplies concrete state transitions and cursor storage.
-const SPLIT: &str = include_str!("../prelude/data/bytes/split.cinch");
+const SPLIT: &str = include_str!("../../packages/stdlib/data/bytes/split.cinch");
 /// Independent fingerprints consume every returned byte and fragment boundary.
 const HELPERS: &str = include_str!("fixtures/byte-split-consumer.cinchpart");
 
@@ -19,7 +19,7 @@ fn consumer(checks: &[String], width: usize) -> String {
         let mut dispatch = "False".to_owned();
         for (offset, group) in chunk_slice.iter().enumerate().rev() {
             let index = base + offset;
-            source.push_str(&format!("\n  -- | Observe complete independent split group {index}.\n  group{index}: Unit -> Bool\n  group{index} unit = all [\n{}\n    ]\n", group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")));
+            source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_split", "consumer"), &[("_n_index", &(index).to_string()), ("_p0", &(group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")).to_string())]));
             dispatch = format!("if index == \"{index}\" then group{index} () else {dispatch}");
         }
         let batch_fn = format!("selected-batch{batch_idx}");
@@ -27,7 +27,7 @@ fn consumer(checks: &[String], width: usize) -> String {
         batch_names.push(format!("{batch_fn} index"));
     }
     let combined = batch_names.join(" || ");
-    source.push_str(&format!("\n  -- | Select a bounded complete output and lifecycle observation.\n  selected: String -> Bool\n  selected index = {combined}\n  -- | Run the selected independent split group with runtime deep-input sizes.\n  main: [IO r] Int\n  main = case process-args () of\n    Ok (Cons index (Cons size Nil)) -> if index == \"deep\" then (if deep-case (decimal size) then 0 else 1) else 2\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_split", "consumer_2"), &[("_n_combined", &(combined).to_string())]));
     source
 }
 
@@ -54,17 +54,17 @@ fn run_with_source(
         ("Data.Bytes.Split", split_source),
         (
             "Data.Bytes.View",
-            include_str!("../prelude/data/bytes/view.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/view.cinch"),
         ),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/data/bytes/utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.join(format!("{name}.cinch")), text).unwrap();
     }
@@ -361,9 +361,9 @@ fn split_call_path(ir: &str, start: &str, wanted: &str) -> Option<Vec<String>> {
 #[test]
 fn split_full_public_pipelines_compile_for_wasm_arm_and_big_endian() {
     let source = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/utf8.cinch"),
-        include_str!("../prelude/data/bytes/view.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/view.cinch"),
         SPLIT,
         include_str!("fixtures/byte-split-portable.cinch"),
     ]

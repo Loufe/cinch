@@ -50,10 +50,10 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WEEKDAY: &str = include_str!("../prelude/data/time/weekday.cinch");
-const DATE: &str = include_str!("../prelude/data/time/date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/data/time/time-of-day.cinch");
-const DATE_TIME: &str = include_str!("../prelude/data/time/date-time.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
 
 const FIX_WEEKDAY: &str = include_str!("fixtures/time/b/weekday.cinch");
 const FIX_DATE_CONSTRUCT: &str = include_str!("fixtures/time/b/date_construct.cinch");
@@ -136,21 +136,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // trips exits with 4 and nothing else. 1900 is not a leap year.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-import data/time/date as D
-
-check-a: Int
-check-a = 0
-
-check-b: Int
-check-b = 0
-
-check-c: Int
-check-c = if D/is-leap-year 1900 then 0 else 4
-
-main: Int
-main = check-a + check-b + check-c
-"#,
+        common::cinch_corpus::source("lib_time_b", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

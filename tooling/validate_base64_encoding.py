@@ -15,11 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "seed/tests/fixtures/base64-encoding-vectors.json"
 HELPERS = ROOT / "seed/tests/fixtures/base64-encoding-consumer.cinch"
 MODULES = {
-    "Text.Base64.Encoding": "seed/prelude/text/base64/encoding.cinch",
-    "Effect.Base64": "seed/prelude/effect/base64.cinch",
-    "Effect.Stream": "seed/prelude/effect/stream.cinch",
-    "Text.Hex": "seed/prelude/text/hex.cinch",
-    "Data.Bytes.Word": "seed/prelude/data/bytes/word.cinch",
+    "Text.Base64.Encoding": "packages/stdlib/text/base64/encoding.cinch",
+    "Effect.Base64": "packages/stdlib/effect/base64.cinch",
+    "Effect.Stream": "packages/stdlib/effect/stream.cinch",
+    "Text.Hex": "packages/stdlib/text/hex.cinch",
+    "Data.Bytes.Word": "packages/stdlib/data/bytes/word.cinch",
 }
 GROUPS = [*(f"valid-{i}" for i in range(9)), *(f"malformed-{i}" for i in range(9)), "strict", "buffers", "streams", "long-stream"]
 

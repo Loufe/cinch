@@ -44,7 +44,7 @@ fn consumer(checks: &[String], extra: &str) -> String {
     let mut source = format!("{HELPERS}\n{extra}\n");
     let mut names = Vec::new();
     for (index, batch) in checks.chunks(192).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent runtime fixture batch {index}.\n  checks{index}: Unit -> Bool\n  checks{index} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_path", "consumer"), &[("_n_index", &(index).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -55,7 +55,7 @@ fn consumer(checks: &[String], extra: &str) -> String {
         source.push_str("\n    ]\n");
         names.push(format!("checks{index} ()"));
     }
-    source.push_str(&format!("\n  -- | Observe the complete executable fixture result.\n  main: Int\n  main = if {} then 0 else 1\n", names.join(" && ")));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_path", "consumer_2"), &[("_p0", &(names.join(" && ")).to_string())]));
     source
 }
 
@@ -68,12 +68,12 @@ fn run_source(source: &str, optimized_rust: bool) {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("text/file-path.cinch"),
-        include_str!("../prelude/text/file-path.cinch"),
+        include_str!("../../packages/stdlib/text/file-path.cinch"),
     )
     .unwrap();
     std::fs::write(
         directory.path().join("text/path.cinch"),
-        include_str!("../prelude/text/path.cinch"),
+        include_str!("../../packages/stdlib/text/path.cinch"),
     )
     .unwrap();
     let input = directory.path().join("Main.cinch");
@@ -233,12 +233,12 @@ fn slash_path_scan_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
             project.join("text/path.cinch"),
-            include_str!("../prelude/text/path.cinch"),
+            include_str!("../../packages/stdlib/text/path.cinch"),
         )
         .unwrap();
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public slash-path scanning and glob paths for foreign targets.\nimport text/path\nimport data/bytes\nimport data/nat\nimport data/option\nimport data/result\nimport data/string\n\n-- | Exercise public 16-byte SIMD forward, backward and metacharacter scans across targets.\nmain: Int\nmain =\n  let raw = case string-from-bytes (bytes-new 32) of Some s -> s; None -> \"/a/b/c.txt\" in\n  let cleaned = path-clean raw in\n  let base = path-base cleaned in\n  let ext = path-ext base in\n  case path-match \"*.txt\" ext of\n    Ok matched -> if matched || bytes-len (string-to-bytes cleaned) == 32 then 0 else 1\n    Err err -> 1\n",
+            common::cinch_corpus::source("lib_path", "slash_path_scan_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");
@@ -287,7 +287,7 @@ fn slash_path_scan_kernels_compile_for_wasm_arm_and_big_endian_targets() {
 /// Every new declaration has canonical module-owned documentation without reference-language prose.
 #[test]
 fn slash_path_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/text/path.cinch");
+    let source = include_str!("../../packages/stdlib/text/path.cinch");
     let parsed =
         cinch::cinchdoc::parse_source(source, Some("Text.Path"), "Text.Path", None, false).unwrap();
     assert!(parsed.doc.is_some());

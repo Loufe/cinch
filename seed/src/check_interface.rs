@@ -816,6 +816,8 @@ impl Checker {
             if head != *name { return None }
             let argument = match arguments.as_slice() {
                 [] => None,
+                // `IO r` is the retired spelling of `IO`: the checked label has no region.
+                [_] if head.as_str() == "IO" => None,
                 [region] => Some(region.text.clone()),
                 _ => return None,
             };
@@ -906,7 +908,12 @@ impl Checker {
                 let [name] = parts.as_slice() else { return None };
                 if head != *name { return None }
                 match (*name, arguments.as_slice()) {
-                    ("IO" | "Fs" | "Net" | "Clock" | "Mut" | "Async" | "Cancel" | "Eval", [region])
+                    // `IO` takes no region; the retired `IO r` spelling means the same.
+                    ("IO", [] | [_]) => {
+                        declared_heads.push(head);
+                        labels.push((*name).to_string());
+                    }
+                    ("Fs" | "Net" | "Clock" | "Mut" | "Async" | "Cancel" | "Eval", [region])
                         if vars.contains(&region.text) && scheme.region_params.contains(&region.text) => {
                         declared_heads.push(head);
                         labels.push(format!("{name} {}", region.text));
@@ -1222,11 +1229,12 @@ impl Checker {
             // the actual checked kernel identity has this portable encoding.
             if self.effect_head(path, false).ok()?.as_str() != *name { return None }
             match (*name, arguments.as_slice()) {
-                ("IO" | "Fs" | "Net" | "Clock" | "Mut" | "Async" | "Cancel" | "Eval", [region])
+                ("Fs" | "Net" | "Clock" | "Mut" | "Async" | "Cancel" | "Eval", [region])
                     if vars.contains(&region.text) && scheme.region_params.contains(&region.text) => {
                     labels.push(format!("{name} {}", region.text));
                 }
-                ("Blocking", []) => labels.push((*name).to_string()),
+                // `IO` takes no region; the retired `IO r` spelling means the same.
+                ("IO", [] | [_]) | ("Blocking", []) => labels.push((*name).to_string()),
                 _ => return None,
             }
         }

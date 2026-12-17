@@ -208,6 +208,7 @@ fn is_borrow_head_con(ty: &ast::Type) -> Option<(bool, ast::Span)> {
 
 fn make_inferred_region_binder(name: String, span: ast::Span) -> ast::TypeBinder {
     ast::TypeBinder {
+        slot: None,
         name: ast::Name::new(name, span),
         ann: Some(ast::Type::Con(
             ast::ConPath {

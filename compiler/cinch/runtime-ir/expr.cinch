@@ -38,10 +38,12 @@ import cinch/runtime-ir/foreign (apply-values, class-vectors, dup-capture-pairs,
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, borrowed-operand, bundled-let, captures-from-patterns, closure, closure-with, decimal, demand-worker, emit-load-at, emit-memcmp-eq, eval-borrow-args, foreign-result-word, fresh-scoped, fuse-scoped-call, given-uses, inline-int-mul, inline-nat-mul, request-demand, self-context-uses, self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with, store-typed-slots, string-literal, symbol-literal)
 import cinch/runtime-ir/ev (emit-let, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape)
 import cinch/runtime-ir/prim (allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case, memo-scope, mvar-call, primitive, store-value-fields)
-import cinch/runtime-ir/match (branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, poly-components, poly-project, tuple)
+import cinch/runtime-ir/match (branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, late-case, poly-components, poly-project, tuple)
 
 export app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-lent-worker, external-worker, recursive-locals
 
+-- Building the callbacks is finite; invoking them re-enters the emitter
+-- through an indirect call, outside the structural termination analysis.
 #[diverges]
 expr-hooks: Unit -> ExprHooks
 expr-hooks _ = ExprHooks {
@@ -59,7 +61,7 @@ expression definitions locals w term = case w.globals.source-trace of
   Some actual -> case expression-inner definitions locals (runtime-source-push term w) term of
     (done, result) -> (runtime-source-pop done, result)
 expression-inner: List CoreDefinition -> List Local -> Writer -> CoreTerm -> (Writer, String)
-expression-inner definitions locals w term = case term of
+expression-inner definitions locals w input = let term = late-case locals w input in case term of
   CInt sp ty text -> if number ty then decimal w ty text else if raw-integer ty then (w, text)
     else if wide-scalar ty then (w, wide-literal ty text)
 
@@ -232,15 +234,19 @@ call-known-worker definitions locals w sp wname caps param-tys ret-ty args =
     (captured, cap-tys, cap-vals) -> case expressions definitions locals captured (take-terms arity args) of
       (ready, arg-vals) ->
         let call-args = typed-values (value-param-llvms (ready.context) (cap-tys <> param-tys)) (cap-vals <> arg-vals) in
-        case value-sret-info (ready.context) ret-ty of
-          Some (sret-attr, sz, al) ->
-            let (w1, retbuf) = fresh ready "%sret" in
-            let w2 = insn6 w1 "  " retbuf " = alloca [" (nat-to-string sz) " x i8], align " (nat-to-string al)
-                sret-arg = cat ["ptr sret([", nat-to-string sz, " x i8]) align ", nat-to-string al, " ", retbuf]
-                called = insn5 w2 "  call void " (symbol wname) "(" (join (sret-arg : (typed-arguments call-args))) ")"
-            in apply-terms-class definitions locals called retbuf rem-args over-ret-class
-          None -> case typed-call ready (value-llvm (ready.context) ret-ty) (symbol wname) call-args of
-            (called, result) -> apply-terms-class definitions locals called result rem-args over-ret-class
+        case call-with-result ready ret-ty (symbol wname) call-args of
+          (called, result) -> apply-terms-class definitions locals called result rem-args over-ret-class
+
+-- Object workers and local workers share the direct-call ABI. A large record
+-- lives in caller storage, never at an address returned by the callee.
+call-with-result: Writer -> UType -> String -> List (String, String) -> (Writer, String)
+call-with-result w ty target args = case value-sret-info (w.context) ty of
+  None -> typed-call w (value-llvm (w.context) ty) target args
+  Some (attr, size, align) ->
+    let (next, buf) = fresh w "%sret"
+        ready = insn6 next "  " buf " = alloca [" (nat-to-string size) " x i8], align " (nat-to-string align)
+        params = cat [attr, " ", buf] : typed-arguments args
+    in (insn5 ready "  call void " target "(" (join params) ")", buf)
 self-method-call: List CoreDefinition -> List Local -> Writer -> Span -> String -> String -> Nat -> List UType -> List CoreEvidence -> List CoreTerm -> Option (Writer, String)
 self-method-call definitions locals w sp name owner slot actuals evidence args = case evidence of
   (CEGiven at given-ty given-name) : extra -> case known-self given-name locals of
@@ -573,8 +579,16 @@ foreign-call definitions locals w sp name givens args = case program-foreign-bin
           let exited = if blocking then line called "  call i64 @cinch_sched_blocking_exit()" else called in
           if ty == "void" || result.class == "aggregate" then (exited, value) else foreign-result-word exited result value
 external-worker: RuntimeUnit -> Writer -> Writer
-external-worker unit w = global (global-parts w ["declare ", (case unit.result of Some code -> class-llvm code; None -> "i64"), " ", llvm-object-symbol (unit.symbol), "(", join (external-param-types (unit.params)), ")"])
-  (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
+external-worker unit w =
+  let params = external-param-types (unit.params)
+      target = llvm-object-symbol (unit.symbol)
+      code = case unit.result of Some c -> c; None -> 0
+      result = class-llvm code
+      decl = if result == "ptr" then
+        let out = cat ["ptr sret([", nat-to-string (val-class-size code), " x i8]) align ", nat-to-string (val-class-align code)] in
+        global-parts w ["declare void ", target, "(", join (out : params), ")"]
+        else global-parts w ["declare ", result, " ", target, "(", join params, ")"]
+  in global decl (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
 external-lent-worker: RuntimeUnit -> Writer -> Writer
 external-lent-worker unit w = case unit.lent of
   Some (LentContract modes entry width) ->
@@ -682,7 +696,7 @@ specialize-hashmap-call definitions locals w sp result-ty name actuals evidence 
                       let ready = request-demand (ExternalDemand unit) w
                           typed = value-llvms (w.context) (term-types args)
                       in Some (case expressions definitions locals ready args of
-                        (next, values) -> typed-call next (value-llvm (w.context) result-ty) (llvm-object-symbol (unit.symbol)) (typed-values typed values)))
+                        (next, values) -> call-with-result next result-ty (llvm-object-symbol (unit.symbol)) (typed-values typed values)))
                 else None
               None -> None
           other -> None
@@ -893,7 +907,7 @@ external-call-unit definitions locals w sp unit sc givens args =
                         other ->
                           let ready = request-demand (ExternalDemand eff-unit) w in
                           (case expressions definitions locals ready args of
-                            (next, values) -> typed-call next (value-llvm (w.context) result-type) (llvm-object-symbol (eff-unit.symbol)) (typed-values typed (givens <> values)))))
+                            (next, values) -> call-with-result next result-type (llvm-object-symbol (eff-unit.symbol)) (typed-values typed (givens <> values)))))
                 else if wide-code (result : expected) then unsupported w sp wide-refusal
                 else if list-length args < list-length params then
                   (let ready = request-demand (ExternalDemand eff-unit) w in
@@ -911,7 +925,7 @@ external-call-unit definitions locals w sp unit sc givens args =
                     other ->
                       let ready = request-demand (ExternalDemand eff-unit) w in
                       (case expressions definitions locals ready (take-terms (list-length params) args) of
-                        (next, values) -> case typed-call next (value-llvm (w.context) result-type) (llvm-object-symbol (unit.symbol)) (typed-values typed (givens <> values)) of
+                        (next, values) -> case call-with-result next result-type (llvm-object-symbol (unit.symbol)) (typed-values typed (givens <> values)) of
                           (called, value) -> apply-terms definitions locals called value (drop-terms (list-length params) args)))
               None -> unsupported w sp (cat ["external function lacks concrete checked word representations: ", unit.symbol, " with checked type ", type-text (scheme-body sc)])
             None -> unsupported w sp (cat ["external function lacks concrete checked word representations: ", unit.symbol, " with checked type ", type-text (scheme-body sc)])

@@ -29,7 +29,7 @@ data Transport (r: Region)
   | TlsTransport: TlsConn r -> Transport r
   | LoopbackTransport: (Bytes -> [Mut r] Result KafkaError Bytes) -> Transport r
 
-transport-connect-tcp: forall (r: Region). BrokerAddress -> [IO r] Result KafkaError (Transport r)
+transport-connect-tcp: forall (r: Region). BrokerAddress -> [IO] Result KafkaError (Transport r)
 transport-connect-tcp addr =
   let p = i32-to-i64 addr.port in
   if 0 <= p then
@@ -38,7 +38,7 @@ transport-connect-tcp addr =
       Ok sock -> Ok (TcpTransport sock)
   else Err (mk-kafka-error ConnectError "negative TCP port")
 
-transport-connect-tls: forall (r: Region). BrokerAddress -> TlsConfig -> [IO r] Result KafkaError (Transport r)
+transport-connect-tls: forall (r: Region). BrokerAddress -> TlsConfig -> [IO] Result KafkaError (Transport r)
 transport-connect-tls addr tls-cfg =
   let p = i32-to-i64 addr.port in
   if 0 <= p then
@@ -50,13 +50,13 @@ transport-connect-tls addr tls-cfg =
 transport-loopback: forall (r: Region). (Bytes -> [Mut r] Result KafkaError Bytes) -> Transport r
 transport-loopback loop-fn = LoopbackTransport loop-fn
 
-write-all-tcp: forall (r: Region). Socket -> Bytes -> [IO r] Result KafkaError Unit
+write-all-tcp: Socket -> Bytes -> [IO] Result KafkaError Unit
 write-all-tcp sock buf = write-all-tcp-from sock buf 0 (wrapping-i64-to-u64 (bytes-len-i64 buf))
 
 -- | Write the `rem` bytes of `buf` that start at `pos`. Every accepted write
 -- consumes at least one and at most `rem` of them, so `rem` shrinks.
 #[decreases(rem, 1)]
-write-all-tcp-from: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> [IO r] Result KafkaError Unit
+write-all-tcp-from: Socket -> Bytes -> U64 -> U64 -> [IO] Result KafkaError Unit
 write-all-tcp-from sock buf pos rem =
   if eq-u64 rem 0 then Ok ()
   else
@@ -80,19 +80,19 @@ write-all-tcp-from sock buf pos rem =
 
 -- | Account for a write of `n` bytes, then write the rest.
 #[decreases(rem, 0)]
-write-all-tcp-advance: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> U64 -> [IO r] Result KafkaError Unit
+write-all-tcp-advance: Socket -> Bytes -> U64 -> U64 -> U64 -> [IO] Result KafkaError Unit
 write-all-tcp-advance sock buf pos rem n =
   if eq-u64 n 0 then Err (mk-kafka-error NetworkError "TCP write returned 0 bytes")
   else if gt-u64 n rem then Err (mk-kafka-error NetworkError "TCP write reported more bytes than requested")
   else write-all-tcp-from sock buf (wrapping-add-u64 pos n) (wrapping-sub-u64 rem n)
 
-read-exact-tcp: forall (r: Region). Socket -> U64 -> [IO r] Result KafkaError Bytes
+read-exact-tcp: Socket -> U64 -> [IO] Result KafkaError Bytes
 read-exact-tcp sock need = read-exact-tcp-from sock need (bytes-new 0)
 
 -- | Append reads to `acc` until `rem` more bytes have arrived; every
 -- non-empty read short of `rem` shrinks it.
 #[decreases(rem, 1)]
-read-exact-tcp-from: forall (r: Region). Socket -> U64 -> Bytes -> [IO r] Result KafkaError Bytes
+read-exact-tcp-from: Socket -> U64 -> Bytes -> [IO] Result KafkaError Bytes
 read-exact-tcp-from sock rem acc =
   if eq-u64 rem 0 then Ok acc
   else
@@ -102,18 +102,18 @@ read-exact-tcp-from sock rem acc =
 
 -- | Account for a read of `n` bytes already appended to `acc`.
 #[decreases(rem, 0)]
-read-exact-tcp-append: forall (r: Region). Socket -> U64 -> Bytes -> U64 -> [IO r] Result KafkaError Bytes
+read-exact-tcp-append: Socket -> U64 -> Bytes -> U64 -> [IO] Result KafkaError Bytes
 read-exact-tcp-append sock rem acc n =
   if eq-u64 n 0 then Err (mk-kafka-error NetworkError "TCP unexpected EOF")
   else if ge-u64 n rem then Ok acc
   else read-exact-tcp-from sock (wrapping-sub-u64 rem n) acc
 
-read-exact-tls: forall (r: Region). TlsConn r -> U64 -> [IO r] Result KafkaError (Bytes, TlsConn r)
+read-exact-tls: forall (r: Region). TlsConn r -> U64 -> [IO] Result KafkaError (Bytes, TlsConn r)
 read-exact-tls conn need = read-exact-tls-from conn need (bytes-new 0)
 
 -- | `read-exact-tcp-from` over a TLS connection.
 #[decreases(rem, 1)]
-read-exact-tls-from: forall (r: Region). TlsConn r -> U64 -> Bytes -> [IO r] Result KafkaError (Bytes, TlsConn r)
+read-exact-tls-from: forall (r: Region). TlsConn r -> U64 -> Bytes -> [IO] Result KafkaError (Bytes, TlsConn r)
 read-exact-tls-from conn rem acc =
   if eq-u64 rem 0 then Ok (acc, conn)
   else
@@ -124,7 +124,7 @@ read-exact-tls-from conn rem acc =
 
 -- | `read-exact-tcp-append` over a TLS connection.
 #[decreases(rem, 0)]
-read-exact-tls-append: forall (r: Region). TlsConn r -> U64 -> Bytes -> U64 -> [IO r] Result KafkaError (Bytes, TlsConn r)
+read-exact-tls-append: forall (r: Region). TlsConn r -> U64 -> Bytes -> U64 -> [IO] Result KafkaError (Bytes, TlsConn r)
 read-exact-tls-append conn rem acc n =
   if eq-u64 n 0 then Err (mk-kafka-error NetworkError "TLS unexpected EOF")
   else if ge-u64 n rem then Ok (acc, conn)
@@ -132,7 +132,7 @@ read-exact-tls-append conn rem acc n =
 
 -- | Send a complete length-prefixed Kafka request frame and read back the
 -- response frame body (without its 4-byte length prefix).
-transport-roundtrip-frame: forall (r: Region). Transport r -> Bytes -> [IO r, Mut r] Result KafkaError (Bytes, Transport r)
+transport-roundtrip-frame: forall (r: Region). Transport r -> Bytes -> [IO, Mut r] Result KafkaError (Bytes, Transport r)
 transport-roundtrip-frame tr framed-req = case tr of
   LoopbackTransport loop-fn ->
     case loop-fn framed-req of
@@ -181,7 +181,7 @@ transport-roundtrip-frame tr framed-req = case tr of
                     Ok (payload, conn3) -> Ok (payload, TlsTransport conn3)
                 else Err (mk-kafka-error NetworkError "negative TLS frame length")
 
-transport-close: forall (r: Region). Transport r -> [IO r] Unit
+transport-close: forall (r: Region). Transport r -> [IO] Unit
 transport-close tr = case tr of
   TcpTransport sock -> ignore (net-close sock)
   TlsTransport conn -> ignore (tls-close conn)
@@ -224,7 +224,7 @@ bounded-tls-error fallback err =
 
 -- | Numeric TCP routing never invokes DNS. TLS identity is the original
 -- broker hostname, not the selected numeric endpoint (nor a stale config SNI).
-transport-connect-numeric: forall (r: Region). BrokerAddress -> BrokerAddress -> Option TlsConfig -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Transport r)
+transport-connect-numeric: forall (r: Region). BrokerAddress -> BrokerAddress -> Option TlsConfig -> I64 -> Bool -> [IO, Cancel r] Result KafkaError (Transport r)
 transport-connect-numeric original numeric tls-cfg deadline honor-cancel =
   let p = i32-to-i64 numeric.port in
   if 0 <= p then do
@@ -241,13 +241,13 @@ transport-connect-numeric original numeric tls-cfg deadline honor-cancel =
               Err (bounded-tls-error ConnectError e)
   else Err (mk-kafka-error ConnectError "negative TCP port")
 
-write-all-tcp-until: forall (r: Region). Socket -> Bytes -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError Unit
+write-all-tcp-until: forall (r: Region). Socket -> Bytes -> I64 -> Bool -> [IO, Cancel r] Result KafkaError Unit
 write-all-tcp-until sock buf deadline honor-cancel =
   write-all-tcp-until-from sock buf 0 (wrapping-i64-to-u64 (bytes-len-i64 buf)) deadline honor-cancel
 
 -- | `write-all-tcp-from` under a deadline.
 #[decreases(remaining, 1)]
-write-all-tcp-until-from: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError Unit
+write-all-tcp-until-from: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO, Cancel r] Result KafkaError Unit
 write-all-tcp-until-from sock buf pos remaining deadline honor-cancel =
   if eq-u64 remaining 0 then Ok ()
   else do
@@ -271,21 +271,21 @@ write-all-tcp-until-from sock buf pos remaining deadline honor-cancel =
 
 -- | `write-all-tcp-advance` under a deadline.
 #[decreases(remaining, 0)]
-write-all-tcp-until-advance: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError Unit
+write-all-tcp-until-advance: forall (r: Region). Socket -> Bytes -> U64 -> U64 -> U64 -> I64 -> Bool -> [IO, Cancel r] Result KafkaError Unit
 write-all-tcp-until-advance sock buf pos remaining n deadline honor-cancel =
   if eq-u64 n 0 then Err (mk-kafka-error NetworkError "TCP write returned 0 bytes")
   else if gt-u64 n remaining then Err (mk-kafka-error NetworkError "TCP write reported more bytes than requested")
   else write-all-tcp-until-from sock buf (wrapping-add-u64 pos n) (wrapping-sub-u64 remaining n) deadline honor-cancel
 
 -- | Fill one allocation instead of repeatedly concatenating partial frames.
-read-exact-until: forall (r: Region). Transport r -> Bytes -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Bytes, Transport r)
+read-exact-until: forall (r: Region). Transport r -> Bytes -> I64 -> Bool -> [IO, Cancel r] Result KafkaError (Bytes, Transport r)
 read-exact-until tr buffer deadline honor-cancel =
   read-exact-until-from tr buffer 0 (wrapping-i64-to-u64 (bytes-len-i64 buffer)) deadline honor-cancel
 
 -- | Fill the `rem` bytes of `buffer` that start at `pos`; every non-empty
 -- read is at most `rem` bytes, so `rem` shrinks.
 #[decreases(rem, 1)]
-read-exact-until-from: forall (r: Region). Transport r -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Bytes, Transport r)
+read-exact-until-from: forall (r: Region). Transport r -> Bytes -> U64 -> U64 -> I64 -> Bool -> [IO, Cancel r] Result KafkaError (Bytes, Transport r)
 read-exact-until-from tr buffer pos rem deadline honor-cancel =
   if eq-u64 rem 0 then Ok (buffer, tr)
   else do
@@ -307,7 +307,7 @@ read-exact-until-from tr buffer pos rem deadline honor-cancel =
 
 -- | Copy a read `chunk` of `got` bytes into `buffer` at `pos`, then fill the rest.
 #[decreases(rem, 0)]
-read-exact-until-copy: forall (r: Region). Transport r -> Bytes -> U64 -> U64 -> Bytes -> U64 -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Bytes, Transport r)
+read-exact-until-copy: forall (r: Region). Transport r -> Bytes -> U64 -> U64 -> Bytes -> U64 -> I64 -> Bool -> [IO, Cancel r] Result KafkaError (Bytes, Transport r)
 read-exact-until-copy tr buffer pos rem chunk got deadline honor-cancel =
   let n = bytes-len chunk in
   if eq-u64 got 0 then Err (mk-kafka-error NetworkError "unexpected EOF in response frame")
@@ -323,7 +323,7 @@ read-exact-until-copy tr buffer pos rem chunk got deadline honor-cancel =
       else Err (mk-kafka-error NetworkError "response read invalid offset")
     None -> Err (mk-kafka-error NetworkError "response read exceeded requested size")
 
-read-response-until: forall (r: Region). Transport r -> I64 -> Bool -> [IO r, Cancel r] Result KafkaError (Bytes, Transport r)
+read-response-until: forall (r: Region). Transport r -> I64 -> Bool -> [IO, Cancel r] Result KafkaError (Bytes, Transport r)
 read-response-until tr deadline honor-cancel =
   case read-exact-until tr (bytes-new 4) deadline honor-cancel of
     Err e -> Err e
@@ -341,7 +341,7 @@ read-response-until tr deadline honor-cancel =
 -- handshake fragments and protocol replies. Failed streams are never reused.
 -- Loopback remains the immediate user callback; arbitrary callback I/O cannot
 -- be preempted by a transport deadline.
-transport-roundtrip-until: forall (r: Region). Transport r -> Bytes -> I64 -> Bool -> [IO r, Mut r, Cancel r] Result KafkaError (Bytes, Transport r)
+transport-roundtrip-until: forall (r: Region). Transport r -> Bytes -> I64 -> Bool -> [IO, Mut r, Cancel r] Result KafkaError (Bytes, Transport r)
 transport-roundtrip-until tr frame deadline honor-cancel = do
   result <- case tr of
     LoopbackTransport _ -> transport-roundtrip-frame tr frame
@@ -361,7 +361,7 @@ transport-roundtrip-until tr frame deadline honor-cancel = do
 
 -- | Cleanup ignores task cancellation but retains the owner's finite deadline.
 -- TLS always hard-closes after its bounded close_notify attempt.
-transport-close-until: forall (r: Region). Transport r -> I64 -> [IO r, Cancel r] Result KafkaError Unit
+transport-close-until: forall (r: Region). Transport r -> I64 -> [IO, Cancel r] Result KafkaError Unit
 transport-close-until tr deadline = case tr of
   LoopbackTransport _ -> Ok ()
   TcpTransport sock -> case net-close sock of
@@ -372,7 +372,7 @@ transport-close-until tr deadline = case tr of
     Ok _ -> Ok ()
 
 -- | Immediate hard-close; no TLS record write or peer response is awaited.
-transport-abort: forall (r: Region). Transport r -> [IO r] Unit
+transport-abort: forall (r: Region). Transport r -> [IO] Unit
 transport-abort tr = case tr of
   LoopbackTransport _ -> ()
   TcpTransport sock -> ignore (net-close sock)

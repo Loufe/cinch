@@ -51,7 +51,7 @@ A synchronized empty-or-full single-value box backed by a native mutex and FIFO 
 - Element types crossing tasks must be `Share`; counted values are marked shared (`cinch_mark_mt`) before publication.
 
 ### Software transactional memory (`Effect.Stm`)
-An optimistic TL2 (Transactional Locking II) implementation with snapshot extension, written mostly in Cinch source (`seed/prelude/Effect/Stm.cinch`) over inline LLVM atomic `prim`s so uncontended transactions avoid C-ABI runtime calls:
+An optimistic TL2 (Transactional Locking II) implementation with snapshot extension, written mostly in Cinch source (`packages/stdlib/Effect/Stm.cinch`) over inline LLVM atomic `prim`s so uncontended transactions avoid C-ABI runtime calls:
 - **Runtime support (`seed/runtime/src/stm.rs`):** owns only `KIND_TVAR` mutable-slot blocks (`[lock/version, value, scan_code]`), the cache-line-padded global clock and sleeper count, `cinch_stm_publish`, and `park.rs`-backed sleep/wake.
 - **RC soundness on mutable slots:** (1) before committing to a shared `TVar`, staged values are marked shared (`cinch_stm_publish` to a fixed point); (2) readers set a reader-pin bit around loading and incrementing counted values while writers CAS only from unlocked, unpinned words, swapping old values out to release after locks drop.
 - **Purity & rollback safety:** `STM a` steps are pure functions (preventing I/O inside transactions by construction). `StmSequencing` uses `ContKind::Many` so `%1` linear values cannot cross `<-` inside a retryable transaction.

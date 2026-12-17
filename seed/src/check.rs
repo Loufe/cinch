@@ -8205,6 +8205,10 @@ struct Checker {
     /// Source binders retain declaration order and implicitness for
     /// interface kind metadata; the converted TypeKind supplies kinds.
     interface_binders: HashMap<(String, String), Vec<ast::TypeBinder>>,
+    /// Portable contracts by declaring type, and source modules which need
+    /// positional expansion again when encoding native declarations.
+    slot_contracts: HashMap<(String, String), crate::interface::JsonValue>,
+    slot_sources: HashSet<String>,
     /// Captured while checking each source signature: the contract text
     /// keeps the binders and references the source wrote, which the
     /// checked scheme alone does not carry.
@@ -9494,6 +9498,8 @@ impl Checker {
             nested_children: HashMap::new(),
             param_inst_defs: HashMap::new(),
             module_fixities: Vec::new(),
+            slot_contracts: HashMap::new(),
+            slot_sources: HashSet::new(),
             interface_binders: HashMap::new(),
             interface_source_schemes: HashMap::new(),
             interface_method_schemes: HashMap::new(),
@@ -18677,15 +18683,8 @@ impl Checker {
             }
         } else {
             match args.as_slice() {
-                [] => Ok(EffLabel { head: head.into(), arg: None, ty_arg: None }),
-                [ast::Type::Var(n, _)] => {
-                    self.check_declared_region_role(&n.text, n.span)?;
-                    Ok(EffLabel {
-                        head: head.into(),
-                        arg: Some(n.text.clone().into()),
-                        ty_arg: None,
-                    })
-                }
+                [] => Ok(EffLabel::plain(head)),
+                [ast::Type::Var(n, _)] => self.written_region_label(head, n),
                 [other] => Err(Error::at(
                     other.span(),
                     "effect label argument must be a region variable",
@@ -18760,6 +18759,20 @@ impl Checker {
     }
 
     /// Preserve an explicit declaration's namespace at existing runtime-identity sites.
+    /// The label for `head` written with the region variable `region`.
+    ///
+    /// `IO` takes no region. The retired `IO r` spelling is still read: it
+    /// means `IO`, and `r` stays a region variable of the signature, as it was
+    /// when the label carried it.
+    fn written_region_label(&self, head: impl Into<crate::intern::Interned>, region: &ast::Name) -> Result<EffLabel> {
+        self.check_declared_region_role(&region.text, region.span)?;
+        let label = EffLabel::written(head, Some(region.text.clone().into()));
+        if label.arg.is_none() {
+            self.note_kind(&region.text, ParamKind::Region);
+        }
+        Ok(label)
+    }
+
     fn check_declared_region_role(&self, name: &str, span: ast::Span) -> Result<()> {
         if self.declared_parameter_kind(name).is_some_and(|kind| kind != ParamKind::Region) {
             return Err(Error::at(span, "a Region argument cannot use an explicitly typed parameter"));
@@ -23005,20 +23018,16 @@ impl Checker {
                 let ty = self.conv_type(&ty_ast, vars)?;
                 labels.push(EffLabel::with_ty(head, ty));
             } else {
-                let arg = match args.as_slice() {
-                    [] => None,
-                    [n] => {
-                        self.check_declared_region_role(&n.text, n.span)?;
-                        Some(n.text.clone())
-                    }
+                labels.push(match args.as_slice() {
+                    [] => EffLabel::plain(head),
+                    [n] => self.written_region_label(head, n)?,
                     _ => {
                         return Err(Error::at(
                             path.span(),
                             "effect labels take at most one region argument in the bootstrap slice",
                         ));
                     }
-                };
-                labels.push(EffLabel { head: head.into(), arg: arg.map(|a| a.as_str().into()), ty_arg: None });
+                });
             }
         }
         let tail = match &e.tail {
@@ -23062,7 +23071,6 @@ impl Checker {
     ) -> Result<Ty> {
         enum Arg {
             Ty(ast::Type),
-            #[allow(dead_code)]
             Row(ast::EffectRow),
         }
         let mut args: Vec<Arg> = Vec::new();
@@ -23077,6 +23085,13 @@ impl Checker {
             }
         }
         args.reverse();
+        if matches!(cur, ast::Type::Con(p, _) if matches!(p.parts().as_slice(), ["Thunk"] | ["Lazy"])) {
+            if let Some(Arg::Ty(ast::Type::Comp(row, inner, _))) = args.first() {
+                if matches!(**inner, ast::Type::Unit(_)) {
+                    args[0] = Arg::Row(row.clone());
+                }
+            }
+        }
         let head_span = cur.span();
         // Propositions (`i < n`, `Eq x y`, `Not p`) are types in `Prop`
         // (the surface shares term syntax between kinds, types and
@@ -23684,6 +23699,7 @@ impl Checker {
         expect: Option<&ParamKind>,
     ) -> Result<Ty> {
         match ty {
+            ast::Type::Named(_, sp) => Err(Error::at(*sp, "unresolved named type application")),
             ast::Type::IndexOperand(value, _, _) => Ok(Ty::Idx(Box::new(self.uni.resolve_idx(value)))),
             ast::Type::IndexAnnotated(..) => Ok(Ty::Idx(Box::new(self.conv_idx_expected(ty, vars, None)?))),
             ast::Type::Elaborated(scheme, span) => {
@@ -25159,6 +25175,7 @@ impl Checker {
                         && !out.iter().any(|b| b.name.text == a.text)
                     {
                         out.push(ast::TypeBinder {
+                            slot: None,
                             name: a.clone(),
                             ann: None,
                             specificity: Specificity::Specified,
@@ -25174,6 +25191,7 @@ impl Checker {
                 && !out.iter().any(|b| b.name.text == tail.text)
             {
                 out.push(ast::TypeBinder {
+                    slot: None,
                     name: tail.clone(),
                     ann: None,
                     specificity: Specificity::Specified,
@@ -25203,6 +25221,7 @@ impl Checker {
                 }
                 if !out.iter().any(|b| b.name.text == n.text) {
                     out.push(ast::TypeBinder {
+                        slot: None,
                         name: n.clone(),
                         ann: None,
                         specificity: Specificity::Specified,
@@ -25415,7 +25434,7 @@ impl Checker {
                 self.scan_auto_binders_in_ty(root_ty, ann, top_dep, bound, false, out);
             }
             ast::Type::Con(..) | ast::Type::Num(..) | ast::Type::StrLit(..) | ast::Type::Unit(..)
-            | ast::Type::Elaborated(..) | ast::Type::IndexOperand(..)
+            | ast::Type::Named(..) | ast::Type::Elaborated(..) | ast::Type::IndexOperand(..)
             | ast::Type::SpliceConstraint(..) | ast::Type::Splice(..) => {}
         }
     }
@@ -25806,6 +25825,7 @@ impl Checker {
         let mut binders: Vec<ast::TypeBinder> = Vec::new();
         for p in &inst.params {
             binders.push(ast::TypeBinder {
+                slot: None,
                 name: p.clone(),
                 ann: None,
                 specificity: Specificity::Specified,
@@ -28236,6 +28256,8 @@ include!("check_pattern_fallback.rs");
 include!("check_code.rs");
 include!("check_dictionary.rs");
 include!("check_decls.rs");
+#[path = "check_slots.rs"]
+mod slots;
 include!("check_meta_rows.rs");
 include!("check_meta_rules.rs");
 include!("check_mutation.rs");

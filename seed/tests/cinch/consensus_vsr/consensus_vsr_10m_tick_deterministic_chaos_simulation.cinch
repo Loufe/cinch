@@ -1,0 +1,327 @@
+
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/string
+import effect/io
+import text/show
+import engine/sim/faults
+import engine/types
+import prim/atomic
+import consensus/vsr/protocol
+import consensus/vsr/replica
+
+-- Flat DMA in-flight network packet ring (64 slots x 8192 bytes = 512 KiB):
+--   +0  : active     :: U32  (0 = free, 1 = in-flight)
+--   +4  : src        :: U32
+--   +8  : dst        :: U32
+--   +12 : len        :: U32
+--   +16 : deliver-tk :: U64
+--   +24 : wire-bytes :: [U8; 8168]
+
+#[inline(always)]
+#[no-alloc]
+net-slot-addr: I64 -> U32 -> I64
+net-slot-addr base idx = wrapping-add-i64 base (wrapping-shl-i64 (u32-to-i64 idx) 13)
+
+#[no-alloc]
+net-clear: I64 -> U32 -> [MVar] Unit
+net-clear base i =
+  if ge-u32 i 64 then ()
+  else do
+    _ <- raw-store-u32 (net-slot-addr base i) 0
+    net-clear base (wrapping-add-u32 i 1)
+
+#[no-alloc]
+net-find-free: I64 -> U32 -> [MVar] U32
+net-find-free base i =
+  if ge-u32 i 64 then 64
+  else if eq-u32 (raw-load-u32 (net-slot-addr base i)) 0 then i
+  else net-find-free base (wrapping-add-u32 i 1)
+
+#[no-alloc]
+net-enqueue: I64 -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] Unit
+net-enqueue base src dst wire len deliver-tk =
+  if gt-u32 len 8168 then ()
+  else do
+    idx <- net-find-free base 0
+    case ge-u32 idx 64 of
+      True -> ()
+      False -> do
+        let s = net-slot-addr base idx
+        _ <- raw-store-u32 s 1
+        _ <- raw-store-u32 (wrapping-add-i64 s 4) src
+        _ <- raw-store-u32 (wrapping-add-i64 s 8) dst
+        _ <- raw-store-u32 (wrapping-add-i64 s 12) len
+        _ <- raw-store-u64 (wrapping-add-i64 s 16) deliver-tk
+        vsr-copy-dma (wrapping-add-i64 s 24) wire len
+
+-- Fast deterministic xorshift64* PRNG (zero-alloc)
+#[inline(always)]
+#[no-alloc]
+rng-next: U64 -> U64
+rng-next s0 =
+  let s1 = bit-xor-u64 s0 (wrapping-shr-u64 s0 12) in
+  let s2 = bit-xor-u64 s1 (wrapping-shl-u64 s1 25) in
+  let s3 = bit-xor-u64 s2 (wrapping-shr-u64 s2 27) in
+  wrapping-mul-u64 s3 0x2545F4914F6CDD1D
+
+-- Asymmetric partition link check for 3x3 bitmask (bit src*3 + dst)
+#[inline(always)]
+#[no-alloc]
+link-blocked: U32 -> U32 -> U32 -> Bool
+link-blocked pmask src dst =
+  let sh = wrapping-add-u32 (wrapping-mul-u32 src 3) dst in
+  ne-u32 (bit-and-u32 pmask (wrapping-shl-u32 1 sh)) 0
+
+-- Internal #[no-alloc] boolean combinators
+#[inline(always)]
+#[no-alloc]
+na-and: Bool -> Bool -> Bool
+na-and a b = if a then b else eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+na-or: Bool -> Bool -> Bool
+na-or a b = if a then eq-u32 0 0 else b
+
+-- Drain replica outbox into chaos network (applying partition, 15% drop, 15% reorder)
+#[no-alloc]
+drain-outbox-chaos: VsrReplica -> I64 -> I64 -> U32 -> U32 -> U32 -> U64 -> U64 -> U32 -> [MVar] U64
+drain-outbox-chaos rep net-base wire pmask crashed chaos-on tick rng lim =
+  if eq-u32 lim 0 then rng
+  else do
+    m <- vsr-replica-poll-outbox rep wire 8168
+    case eq-u8 m.out-ok 0 of
+      True -> rng
+      False -> do
+        src <- vsr-replica-id rep
+        let dst = m.out-dest
+        if eq-u32 src crashed then drain-outbox-chaos rep net-base wire pmask crashed chaos-on tick rng (wrapping-sub-u32 lim 1)
+          else if na-and (ne-u32 chaos-on 0) (link-blocked pmask src dst) then
+            drain-outbox-chaos rep net-base wire pmask crashed chaos-on tick rng (wrapping-sub-u32 lim 1)
+          else
+            let r1 = rng-next rng in
+            let roll = wrapping-u64-to-u32 (rem-u64 r1 100) in
+            -- 15% packet drop when chaos active
+            if na-and (ne-u32 chaos-on 0) (lt-u32 roll 15) then
+              drain-outbox-chaos rep net-base wire pmask crashed chaos-on tick r1 (wrapping-sub-u32 lim 1)
+            else do
+              -- 15% packet reorder (delay 2..6 ticks vs normal 1 tick)
+              let delay = (
+                if na-and (ne-u32 chaos-on 0) (lt-u32 roll 30) then
+                  wrapping-add-u64 2 (rem-u64 (wrapping-shr-u64 r1 16) 5)
+                else 1)
+              _ <- net-enqueue net-base src dst wire m.out-len (wrapping-add-u64 tick delay)
+              drain-outbox-chaos rep net-base wire pmask crashed chaos-on tick r1 (wrapping-sub-u32 lim 1)
+
+-- Deliver all due in-flight packets at `tick`
+#[no-alloc]
+deliver-due: I64 -> VsrReplica -> VsrReplica -> VsrReplica -> U32 -> U32 -> U64 -> U32 -> [MVar] Unit
+deliver-due net-base r0 r1 r2 pmask crashed tick i =
+  if ge-u32 i 64 then ()
+  else do
+    let s = net-slot-addr net-base i
+    act <- raw-load-u32 s
+    _ <- (
+      case eq-u32 act 1 of
+        False -> ()
+        True -> do
+          dtk <- raw-load-u64 (wrapping-add-i64 s 16)
+          case le-u64 dtk tick of
+            False -> ()
+            True -> do
+              _ <- raw-store-u32 s 0
+              src <- raw-load-u32 (wrapping-add-i64 s 4)
+              dst <- raw-load-u32 (wrapping-add-i64 s 8)
+              len <- raw-load-u32 (wrapping-add-i64 s 12)
+              let wptr = wrapping-add-i64 s 24
+              if eq-u32 dst crashed then ()
+                else if link-blocked pmask src dst then ()
+                else if eq-u32 dst 0 then do
+                  _ <- vsr-replica-on-msg r0 wptr len tick
+                  ()
+                else if eq-u32 dst 1 then do
+                  _ <- vsr-replica-on-msg r1 wptr len tick
+                  ()
+                else do
+                  _ <- vsr-replica-on-msg r2 wptr len tick
+                  ())
+    deliver-due net-base r0 r1 r2 pmask crashed tick (wrapping-add-u32 i 1)
+
+-- Check Agreement & Prefix Stability against per-seed committed-hash table `hist-base` (256 x U64)
+#[no-alloc]
+check-rep-commits: VsrReplica -> I64 -> U64 -> U64 -> [MVar] U32
+check-rep-commits rep hist-base op limit =
+  if gt-u64 op limit then 0
+  else if gt-u64 op 255 then 0
+  else do
+    h <- vsr-replica-log-entry-hash rep op
+    case eq-u64 h 0 of
+      True -> 11
+      False -> do
+        let hslot = wrapping-add-i64 hist-base (wrapping-shl-i64 (wrapping-u64-to-i64 op) 3)
+        prev <- raw-load-u64 hslot
+        case eq-u64 prev 0 of
+          True -> do
+            _ <- raw-store-u64 hslot h
+            check-rep-commits rep hist-base (wrapping-add-u64 op 1) limit
+          False ->
+            if ne-u64 prev h then 12
+            else check-rep-commits rep hist-base (wrapping-add-u64 op 1) limit
+
+-- Run 1,000 ticks for one deterministic seed!
+--   * Ticks 1..750 : Full chaos (asymmetric partitions, 15% drop, 15% reorder, primary crashes & periodic heals, continuous client proposals)
+--   * Ticks 751..1000: Heal window (0% drop, all links healed, all 3 replicas up -> verify 100% liveness commit recovery!)
+#[no-alloc]
+run-seed-ticks: VsrReplica -> VsrReplica -> VsrReplica -> I64 -> I64 -> I64
+  -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
+  -> U32 -> U32 -> U64 -> U64 -> [MVar] U32
+run-seed-ticks r0 r1 r2 net-base hist-base scratch seed tick rng pv0 pv1 pv2 pc0 pc1 pc2 pmask crashed next-tag heal-op =
+  if gt-u64 tick 1000 then do
+    -- End-of-seed liveness check: all 3 replicas must agree on view & commit >= heal-op!
+    c0 <- vsr-replica-commit-num r0
+    c1 <- vsr-replica-commit-num r1
+    c2 <- vsr-replica-commit-num r2
+    let ok-q = na-and (ge-u64 c0 heal-op) (na-and (ge-u64 c1 heal-op) (ge-u64 c2 heal-op))
+    if eq-u64 heal-op 0 then 30
+      else if ok-q then 0
+      else 31
+  else do
+    let in-chaos = le-u64 tick 750
+    let chaos-flag = if in-chaos then (1: U32) else (0: U32)
+    let r1-rng = rng-next rng
+    -- Update fault regime every 40 ticks during chaos; heal cleanly at tick 751
+    let next-pmask = (
+      if eq-u64 tick 751 then 0
+      else if na-and in-chaos (eq-u64 (rem-u64 tick 40) 0) then
+        let mode = rem-u64 r1-rng 5 in
+        if eq-u64 mode 0 then 0 -- Periodic full heal!
+        else if eq-u64 mode 1 then 0x066 -- Isolate node 0 asymmetrically/bidirectionally
+        else if eq-u64 mode 2 then 0x0AA -- Isolate node 1
+        else if eq-u64 mode 3 then 0x150 -- Isolate node 2
+        else wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 r1-rng 8) 0x1FF) -- Random asymmetric links
+      else pmask)
+    next-crashed <- (
+      if eq-u64 tick 751 then 3
+      else if na-and in-chaos (eq-u64 (rem-u64 tick 80) 20) then do
+        -- Crash current view's primary (or none): always leaves quorum of 2 up!
+        v0 <- vsr-replica-view r0
+        let p = vsr-primary-for-view v0 3
+        if eq-u64 (rem-u64 (wrapping-shr-u64 r1-rng 4) 3) 0 then 3 else p
+      else if na-and in-chaos (eq-u64 (rem-u64 tick 80) 60) then 3
+      else crashed)
+    -- 1. Deliver due in-flight network packets
+    _ <- deliver-due net-base r0 r1 r2 next-pmask next-crashed tick 0
+    -- 2. Advance replica timers (on all non-crashed replicas)
+    _ <- if ne-u32 next-crashed 0 then vsr-replica-on-tick r0 tick else vsr-step-ok
+    _ <- if ne-u32 next-crashed 1 then vsr-replica-on-tick r1 tick else vsr-step-ok
+    _ <- if ne-u32 next-crashed 2 then vsr-replica-on-tick r2 tick else vsr-step-ok
+    -- 3. Propose client ops periodically during chaos (up to 160 ops) and once after heal (ticks 840..940)
+    let want-prop = (
+      na-or
+        (na-and in-chaos (na-and (eq-u64 (rem-u64 tick 25) 5) (lt-u64 next-tag 160)))
+        (na-and (ge-u64 tick 840) (eq-u64 heal-op 0)))
+    prop-op <- (
+      case want-prop of
+        False -> 0
+        True -> do
+          let paddr = wrapping-add-i64 scratch 8192
+          _ <- raw-store-u64 paddr (bit-xor-u64 (wrapping-shl-u64 seed 16) next-tag)
+          opn0 <- vsr-replica-op-num r0
+          a0 <- if na-and (ne-u32 next-crashed 0) (lt-u64 opn0 180) then vsr-replica-on-client-op r0 paddr 8 else 0
+          case gt-u64 a0 0 of
+            True -> a0
+            False -> do
+              opn1 <- vsr-replica-op-num r1
+              a1 <- if na-and (ne-u32 next-crashed 1) (lt-u64 opn1 180) then vsr-replica-on-client-op r1 paddr 8 else 0
+              case gt-u64 a1 0 of
+                True -> a1
+                False -> do
+                  opn2 <- vsr-replica-op-num r2
+                  if na-and (ne-u32 next-crashed 2) (lt-u64 opn2 180) then vsr-replica-on-client-op r2 paddr 8 else 0)
+    let next-tag2 = if gt-u64 prop-op 0 then wrapping-add-u64 next-tag 1 else next-tag
+    let next-heal-op = if na-and (eq-u64 heal-op 0) (na-and (ge-u64 tick 840) (gt-u64 prop-op 0)) then prop-op else heal-op
+    -- 4. Drain all replica outboxes into the chaos network
+    r2-rng <- drain-outbox-chaos r0 net-base scratch next-pmask next-crashed chaos-flag tick r1-rng 32
+    r3-rng <- drain-outbox-chaos r1 net-base scratch next-pmask next-crashed chaos-flag tick r2-rng 32
+    r4-rng <- drain-outbox-chaos r2 net-base scratch next-pmask next-crashed chaos-flag tick r3-rng 32
+    -- 5. Verify EVERY invariant on EVERY tick!
+    --    (a) View Monotonicity: view never decreases on any replica
+    v0 <- vsr-replica-view r0
+    v1 <- vsr-replica-view r1
+    v2 <- vsr-replica-view r2
+    case na-or (lt-u64 v0 pv0) (na-or (lt-u64 v1 pv1) (lt-u64 v2 pv2)) of
+      True -> 20
+      False -> do
+        -- (b) Commit Prefix Monotonicity & commit <= op_num
+        c0 <- vsr-replica-commit-num r0
+        c1 <- vsr-replica-commit-num r1
+        c2 <- vsr-replica-commit-num r2
+        opn0 <- vsr-replica-op-num r0
+        opn1 <- vsr-replica-op-num r1
+        opn2 <- vsr-replica-op-num r2
+        if na-or (lt-u64 c0 pc0) (na-or (lt-u64 c1 pc1) (lt-u64 c2 pc2)) then 21
+          else if na-or (gt-u64 c0 opn0) (na-or (gt-u64 c1 opn1) (gt-u64 c2 opn2)) then 22
+          else do
+            -- (c) Agreement & Prefix Stability on newly committed entries!
+            e0 <- if gt-u64 c0 pc0 then check-rep-commits r0 hist-base (wrapping-add-u64 pc0 1) c0 else 0
+            e1 <- if na-and (eq-u32 e0 0) (gt-u64 c1 pc1) then check-rep-commits r1 hist-base (wrapping-add-u64 pc1 1) c1 else e0
+            e2 <- if na-and (eq-u32 e1 0) (gt-u64 c2 pc2) then check-rep-commits r2 hist-base (wrapping-add-u64 pc2 1) c2 else e1
+            if ne-u32 e2 0 then e2
+              else run-seed-ticks r0 r1 r2 net-base hist-base scratch seed (wrapping-add-u64 tick 1) r4-rng v0 v1 v2 c0 c1 c2 next-pmask next-crashed next-tag2 next-heal-op
+
+#[no-alloc]
+run-all-seeds: VsrReplica -> VsrReplica -> VsrReplica -> I64 -> I64 -> I64 -> U64 -> U64 -> U64 -> U64 -> [MVar] U64
+run-all-seeds r0 r1 r2 net-base hist-base scratch seed limit total-commits total-vcs =
+  if gt-u64 seed limit then
+    -- Pack `(total-commits << 32) | (total-vcs & 0xFFFFFFFF)` (0xFFFFFFFFFFFFFFFF on error)
+    bit-or-u64 (wrapping-shl-u64 total-commits 32) (bit-and-u64 total-vcs 0xFFFFFFFF)
+  else do
+    _ <- vsr-replica-reset r0
+    _ <- vsr-replica-reset r1
+    _ <- vsr-replica-reset r2
+    _ <- net-clear net-base 0
+    _ <- vsr-zero-dma hist-base 2048
+    let rng0 = sim-mix-u64 (bit-xor-u64 seed 0x56535231304D544B)
+    rc <- run-seed-ticks r0 r1 r2 net-base hist-base scratch seed 1 rng0 0 0 0 0 0 0 0 3 1 0
+    case ne-u32 rc 0 of
+      True -> wrapping-add-u64 0xFFFF000000000000 (u32-to-u64 rc)
+      False -> do
+        cm <- vsr-replica-commit-num r0
+        vc0 <- vsr-replica-vc-count r0
+        vc1 <- vsr-replica-vc-count r1
+        vc2 <- vsr-replica-vc-count r2
+        let vcs = wrapping-add-u64 vc0 (wrapping-add-u64 vc1 vc2)
+        run-all-seeds r0 r1 r2 net-base hist-base scratch (wrapping-add-u64 seed 1) limit (wrapping-add-u64 total-commits cm) (wrapping-add-u64 total-vcs vcs)
+
+main: forall (r: Region). [IO, IO r, MVar] Int
+main = do
+  -- 512 KiB net ring + 2 KiB committed history + 16 KiB scratch = 540 KiB
+  dma <- engine-dma-alloc 540672 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      let net-base = wrapping-u64-to-i64 dma
+      let hist-base = wrapping-add-i64 net-base 524288
+      let scratch = wrapping-add-i64 hist-base 2048
+      r0 <- vsr-replica-new 0 3 1 256
+      r1 <- vsr-replica-new 1 3 1 256
+      r2 <- vsr-replica-new 2 3 1 256
+      _ <- vsr-replica-set-timeouts r0 5 18 14
+      _ <- vsr-replica-set-timeouts r1 5 18 14
+      _ <- vsr-replica-set-timeouts r2 5 18 14
+      packed <- run-all-seeds r0 r1 r2 net-base hist-base scratch 1 10000 0 0
+      _ <- vsr-replica-destroy r0
+      _ <- vsr-replica-destroy r1
+      _ <- vsr-replica-destroy r2
+      _ <- engine-dma-free dma 540672
+      case ge-u64 packed 0xFFFF000000000000 of
+        True -> int-from-i64 (wrapping-u64-to-i64 (bit-and-u64 packed 0xFFFF))
+        False -> do
+          let commits = wrapping-shr-u64 packed 32
+          let vcs = bit-and-u64 packed 0xFFFFFFFF
+          let line = string-concat "VSR_10M_CHAOS_OK commits=" (string-concat (show (u32-to-nat (wrapping-u64-to-u32 commits))) (string-concat " view_changes=" (string-concat (show (u32-to-nat (wrapping-u64-to-u32 vcs))) "\n")))
+          _ <- ioWrite (string-to-bytes line)
+          if gt-u64 commits 10000 && gt-u64 vcs 1000 then 0 else 98

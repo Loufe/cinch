@@ -1,6 +1,6 @@
 //! Resident Unix-socket frontend daemon (`cinch --serve [--socket <path>]`).
 //!
-//! Keeps `seed/prelude` (base library) and decoded `.cpk` package interfaces hot in RAM
+//! Keeps `packages/stdlib` (base library) and decoded `.cpk` package interfaces hot in RAM
 //! inside one persistent process across repeated `cinch check` invocations, plus a
 //! content-addressed in-RAM check result cache so unchanged files verify in <0.1 ms.
 //!
@@ -328,7 +328,7 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&tmp);
         let src = tmp.join("ok.cinch");
-        std::fs::write(&src, "main: Int\nmain = 42\n").unwrap();
+        std::fs::write(&src, crate::cinch_corpus::source("src_serve_daemon", "serve_daemon_ping_check_cache_hit_and_shutdown")).unwrap();
         let sock = tmp.join("serve.sock");
         let sock_srv = sock.clone();
         let srv = std::thread::spawn(move || {

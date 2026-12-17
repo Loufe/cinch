@@ -68,7 +68,7 @@ let
   # the selfhosted compiler is being built. Never admit a partial input set.
   nativeSeedSourceFiles = [
     (src + "/seed/src")
-    (src + "/seed/prelude")
+    (src + "/packages/stdlib")
     (src + "/seed/Cargo.toml")
     (src + "/seed/Cargo.lock")
     (src + "/seed/.cargo/config.toml")
@@ -77,6 +77,10 @@ let
     (path: src + "/tooling/tree-sitter-cinch/${path}")
     [ "grammar.js" "tree-sitter.json" "src/scanner.c"
       "Cargo.toml" "bindings/rust/build.rs" "bindings/rust/lib.rs" ];
+  # The base library is `packages/stdlib`; a revision from before it moved
+  # there keeps it inside the seed directory.
+  hasSharedBase = tree: builtins.pathExists (tree + "/packages/stdlib/package.toml");
+
   seedUsesBootstrapLibrary = tree: seedDir:
     ((builtins.fromTOML (builtins.readFile (tree + "/${seedDir}/Cargo.toml"))).dependencies or {})
       ? cinch-bootstrap;
@@ -219,6 +223,7 @@ let
       tree = fetchPinned lock.revision;
       seedDir = if builtins.pathExists (tree + "/seed/Cargo.toml") then "seed" else "compiler";
       usesBootstrap = seedUsesBootstrapLibrary tree seedDir;
+      sharedBase = hasSharedBase tree;
     in
     pkgs.rustPlatform.buildRustPackage {
       pname = "cinch-${name}";
@@ -241,6 +246,10 @@ let
         ${lib.optionalString usesBootstrap ''
           mkdir -p $out/src/tools
           cp -r ../tools/cinch-bootstrap $out/src/tools/cinch-bootstrap
+        ''}
+        ${lib.optionalString sharedBase ''
+          mkdir -p $out/src/packages
+          cp -r ../packages/stdlib $out/src/packages/stdlib
         ''}
         # The vendoring configuration was written for the unpacked tree, and
         # Cargo looks for it upward from the directory it runs in.
@@ -277,6 +286,7 @@ let
     # files and directories, so archive each one whole.
     tar --hard-dereference --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner -cf $out \
       ${seedDir} ${lib.optionalString (seedUsesBootstrapLibrary tree seedDir) "tools/cinch-bootstrap"} \
+      ${lib.optionalString (hasSharedBase tree) "packages/stdlib"} \
       $(for f in grammar.js tree-sitter.json src/scanner.c Cargo.toml bindings/rust/build.rs bindings/rust/lib.rs; do
         [ -e tooling/tree-sitter-cinch/$f ] && echo tooling/tree-sitter-cinch/$f; done)
   '';

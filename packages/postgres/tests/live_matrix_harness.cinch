@@ -147,7 +147,7 @@ str-to-i64-or s fallback =
     Some v -> if v > 0 then v else fallback
     None -> fallback
 
-load-harness-env: forall (r: Region). Unit -> [IO r] HarnessEnv
+load-harness-env: Unit -> [IO] HarnessEnv
 load-harness-env _ = do
   p-res <- env-get-or "PG_LIVE_PRIMARY_PORT" "55419"
   r-res <- env-get-or "PG_LIVE_REPLICA_PORT" "55420"
@@ -174,7 +174,7 @@ rep-cfg env pw =
   let base = default-pg-config "cinch_app" pw "cinch_live" in
   PgConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" env.replica-port }
 
-log-line: forall (r: Region). HarnessEnv -> String -> [IO r] Unit
+log-line: HarnessEnv -> String -> [IO] Unit
 log-line env msg = do
   _ <- ignore (ioWrite (string-to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")))
   ()
@@ -344,7 +344,7 @@ probe-version-floor:
   forall (r: Region).
   HarnessEnv ->
   (floor: Nat) ->
-  [IO r, STM] Bool
+  [IO, STM] Bool
 probe-version-floor env floor =
   case connect-pg-rw floor (pri-cfg env live-pass) None of
     Ok (c, _) -> do
@@ -355,7 +355,7 @@ probe-version-floor env floor =
     Err _ -> False
 
 #[diverges]
-check-transports-and-version-matrix: forall (r: Region). HarnessEnv -> [IO r, STM] Int
+check-transports-and-version-matrix: HarnessEnv -> [IO, STM] Int
 check-transports-and-version-matrix env = do
   -- 1. Wrong SCRAM-SHA-256 password MUST fail with SQLSTATE 28P01 (`invalid_password`)
   bad-pw-ok <- case connect-pg-rw pg-v14 (pri-cfg env "wrong-scram-pass") None of
@@ -457,7 +457,7 @@ check-migrations-and-introspection:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   PgConn r ver PgReadOnly ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-migrations-and-introspection env primary ro-conn =
   let
     ddl1 =
@@ -512,7 +512,7 @@ check-binary-codecs-torture:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   OidRegistry ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-binary-codecs-torture env conn reg =
   let
     -- Scalar primitives + multi-byte UTF-8 + NUL-embedded bytea + UUID
@@ -619,7 +619,7 @@ check-custom-types-and-extensions:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   OidRegistry ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-custom-types-and-extensions env conn reg =
   let
     p-cents = PosCents { cents = 4999 }
@@ -686,7 +686,7 @@ check-relational-algebra-and-islands:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   OidRegistry ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-relational-algebra-and-islands env conn reg = do
   _ <- ignore (conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (1: I32), pg-param reg "ada", pg-opt-param reg "" (Some "founder")])
   _ <- ignore (conn-exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [pg-param reg (2: I32), pg-param reg "grace", pg-opt-param reg "" (None: Option String)])
@@ -754,7 +754,7 @@ check-pipeline-copy-notify-and-pool-lru:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   OidRegistry ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-pipeline-copy-notify-and-pool-lru env conn reg =
   let
     mk-op = \k txt ->
@@ -845,7 +845,7 @@ poll-until-pg-sleep-active:
   PgConn r ver PgReadWrite ->
   I32 ->
   Nat ->
-  [IO r, Cancel r, STM] Bool
+  [IO, Cancel r, STM] Bool
 poll-until-pg-sleep-active obs pid tries =
   let
     sql = "SELECT COUNT(*)::int4 FROM pg_stat_activity WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep%'"
@@ -863,7 +863,7 @@ cancel-sleeper-worker:
   forall (r: Region).
   HarnessEnv ->
   TVar (Option (I32, Bytes)) ->
-  [IO r, Cancel r, STM] Result LoadError Bool
+  [IO, Cancel r, STM] Result LoadError Bool
 cancel-sleeper-worker env pub-slot =
   case connect-pg-rw pg-v14 (pri-cfg env live-pass) None of
     Err _ -> Ok False
@@ -884,7 +884,7 @@ cancel-sender-worker:
   forall (r: Region).
   HarnessEnv ->
   TVar (Option (I32, Bytes)) ->
-  [IO r, Cancel r, STM] Result LoadError Bool
+  [IO, Cancel r, STM] Result LoadError Bool
 cancel-sender-worker env pub-slot =
   case wait-for-cancel-target pub-slot of
     None -> Ok False
@@ -915,7 +915,7 @@ ssi-skew-worker:
   I32 ->
   TVar Nat ->
   TVar Nat ->
-  [IO r, STM] Result LoadError Bool
+  [IO, STM] Result LoadError Bool
 ssi-skew-worker env read-bucket write-bucket entered attempts-tv = do
   pool <- open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 1 1 8
   res <- pg-with-serializable-retry pool 6 (\tx -> do
@@ -937,7 +937,7 @@ check-tx-savepoint-cancel-and-ssi:
   Runtime r =>
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
-  [Async r, IO r, Cancel r, STM] Int
+  [Async r, IO, Cancel r, STM] Int
 check-tx-savepoint-cancel-and-ssi env conn = do
   pool <- open-pg-pool-rw pg-v14 (pri-cfg env live-pass) 2 2 16
   -- 1. Rollback discards work; nested `pg-with-savepoint` recovers from real `23505` unique violation (`'E'` poisoned tx)!
@@ -988,7 +988,7 @@ conn-query-hi900:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
   PgConn r ver access ->
-  [IO r, STM] Result (BackendError PgServerError) (List I32)
+  [IO, STM] Result (BackendError PgServerError) (List I32)
 conn-query-hi900 c =
   conn-query c "SELECT k FROM copy_bench WHERE k >= 900 ORDER BY k ASC" Nil (decode-col 0: RowDecoder Postgres I32)
 
@@ -1003,7 +1003,7 @@ poll-replica-catchup:
   PgConn r ver PgReplica ->
   U64 ->
   Nat ->
-  [IO r, Cancel r, STM] Bool
+  [IO, Cancel r, STM] Bool
 poll-replica-catchup rep target-lsn tries =
   case conn-last-replay-lsn rep of
     Ok (Some rtok) ->
@@ -1019,7 +1019,7 @@ poll-replica-catchup rep target-lsn tries =
         poll-replica-catchup rep target-lsn (tries + 1)
 
 #[diverges]
-check-pg15-features: forall (r: Region) (ver: Nat). (150000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO r, STM] Int
+check-pg15-features: forall (r: Region) (ver: Nat). (150000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO, STM] Int
 check-pg15-features env c =
   let
     -- PG 15: `MERGE INTO` + `UNIQUE NULLS NOT DISTINCT`
@@ -1045,7 +1045,7 @@ check-pg15-features env c =
               0
 
 #[diverges]
-check-pg16-features: forall (r: Region) (ver: Nat). (160000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO r, STM] Int
+check-pg16-features: forall (r: Region) (ver: Nat). (160000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO, STM] Int
 check-pg16-features env c =
   -- PG 16: SQL/JSON `JSON_OBJECT`, `JSON_ARRAY`, and underscore numeric literals `1_000_000`
   let
@@ -1060,7 +1060,7 @@ check-pg16-features env c =
     Err _ -> 83
 
 #[diverges]
-check-pg17-features: forall (r: Region) (ver: Nat). (170000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO r, STM] Int
+check-pg17-features: forall (r: Region) (ver: Nat). (170000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO, STM] Int
 check-pg17-features env c =
   -- PG 17: `JSON_TABLE` + `MERGE ... RETURNING`
   let
@@ -1080,7 +1080,7 @@ check-pg17-features env c =
     _ -> 84
 
 #[diverges]
-check-pg18-features: forall (r: Region) (ver: Nat). (180000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO r, STM] Int
+check-pg18-features: forall (r: Region) (ver: Nat). (180000 <= ver) => HarnessEnv -> PgConn r ver PgReadWrite -> [IO, STM] Int
 check-pg18-features env c =
   -- PG 18: `conn-uuidv7`, `RETURNING WITH (OLD AS o, NEW AS n)`, `VIRTUAL` generated columns, and `WITHOUT OVERLAPS` temporal PK!
   case conn-uuidv7 c of
@@ -1124,7 +1124,7 @@ check-pg19-features:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   PgConn r ver PgReplica ->
-  [IO r, STM] Int
+  [IO, STM] Int
 check-pg19-features env pri rep =
   -- PG 19: `IGNORE NULLS` windowing (`compile-select-v19`), `CHECK (...) NOT ENFORCED`, and `WAIT FOR LSN` causal standby barrier!
   let
@@ -1173,7 +1173,7 @@ check-version-ladder-and-replication:
   HarnessEnv ->
   PgConn r ver PgReadWrite ->
   PgConn r ver PgReplica ->
-  [IO r, Cancel r, STM] Int
+  [IO, Cancel r, STM] Int
 check-version-ladder-and-replication env pri rep = do
   rc15 <- case require-pg-version pg-v15 pri of
     Some c15 -> check-pg15-features env c15
@@ -1225,7 +1225,7 @@ check-version-ladder-and-replication env pri rep = do
 -- =========================================================================
 
 #[diverges]
-main: [Async r, IO r, Cancel r, STM] Int
+main: [Async r, IO, Cancel r, STM] Int
 main = do
   env <- load-harness-env ()
   r12 <- check-transports-and-version-matrix env

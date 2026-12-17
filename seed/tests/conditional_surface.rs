@@ -94,17 +94,13 @@ fn iface_values(iface: &Iface) -> BTreeSet<String> {
 /// one use of a platform entry point, at the type the entry point has when
 /// the import holds.
 fn probe(import: &str, use_body: &str) -> String {
-    format!(
-        "\n{import}\n\nprobe: forall r. String -> [IO r] Result SysError I64\nprobe path = {use_body}\n\nmain: [IO r] Int\nmain = 0\n"
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "probe"), &[("_n_import", &(import).to_string()), ("_n_use_body", &(use_body).to_string())])
 }
 
 /// The same shape without the platform vocabulary in the signature, so
 /// the probe's first failure is the use of the entry point itself.
 fn bare_probe(import: &str, use_body: &str) -> String {
-    format!(
-        "\n{import}\n\nprobe: forall r. String -> [IO r] I64\nprobe path = {use_body}\n\nmain: [IO r] Int\nmain = 0\n"
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "bare_probe"), &[("_n_import", &(import).to_string()), ("_n_use_body", &(use_body).to_string())])
 }
 
 // ----------------------------------------------------------------
@@ -117,7 +113,7 @@ fn a_false_conditional_import_leaves_its_names_unknown() {
     // point it would have supplied is not in scope.
     expect_err(
         "false import",
-        &bare_probe("import prim/sys/linux when not (os darwin)", "sys-open-read path"),
+        &bare_probe(common::cinch_corpus::source("conditional_surface", "a_false_conditional_import_leaves_its_names_unknown"), "sys-open-read path"),
         DARWIN,
         &["sys-open-read"],
     );
@@ -129,7 +125,7 @@ fn the_complementary_condition_resolves_the_name() {
     // import holds and the name resolves.
     check_at(
         "true import",
-        &probe("import prim/sys/linux when os darwin", "sys-open-read path"),
+        &probe(common::cinch_corpus::source("conditional_surface", "the_complementary_condition_resolves_the_name"), "sys-open-read path"),
         DARWIN,
     )
     .expect("the selected import supplies the name");
@@ -137,7 +133,7 @@ fn the_complementary_condition_resolves_the_name() {
     // round: `not (os darwin)` holds on Linux.
     check_at(
         "true negated import",
-        &probe("import prim/sys/linux when not (os darwin)", "sys-open-read path"),
+        &probe(common::cinch_corpus::source("conditional_surface", "the_complementary_condition_resolves_the_name_2"), "sys-open-read path"),
         LINUX,
     )
     .expect("the negated condition holds on Linux");
@@ -149,7 +145,7 @@ fn two_clauses_on_one_import_are_a_conjunction() {
     check_at(
         "conjunction holds",
         &probe(
-            "import prim/sys/darwin when os darwin when arch aarch64",
+            common::cinch_corpus::source("conditional_surface", "two_clauses_on_one_import_are_a_conjunction"),
             "sys-open-read path",
         ),
         DARWIN,
@@ -159,7 +155,7 @@ fn two_clauses_on_one_import_are_a_conjunction() {
     expect_err(
         "conjunction fails",
         &bare_probe(
-            "import prim/sys/darwin when os darwin when arch aarch64",
+            common::cinch_corpus::source("conditional_surface", "two_clauses_on_one_import_are_a_conjunction_2"),
             "sys-open-read path",
         ),
         LINUX,
@@ -172,7 +168,7 @@ fn a_false_conditional_import_is_not_a_module_dependency() {
     // The module is not loaded for this target at all, so even a program
     // that only names it conditionally checks while the file it would
     // have needed is absent: the driver never asks for it.
-    let src = "\nimport data/list\n\nmain: [IO r] Int\nmain = 0\n";
+    let src = common::cinch_corpus::source("conditional_surface", "a_false_conditional_import_is_not_a_module_dependency");
     check_at("unselected import", src, DARWIN).expect("a false import is not a dependency");
 }
 
@@ -182,17 +178,7 @@ fn a_false_conditional_import_is_not_a_module_dependency() {
 
 #[test]
 fn a_false_conditional_declaration_is_absent_from_the_interface() {
-    let src = r#"
-
-when os linux platform-word: I64
-when os linux platform-word = 1
-
-when os darwin darwin-word: I64
-when os darwin darwin-word = 2
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "a_false_conditional_declaration_is_absent_from_the_interface");
     let ifaces = check_source_interfaces_profile(src, "<test>", &profile(DARWIN))
         .expect("the darwin view checks");
     let main = iface_of(&ifaces, "Main");
@@ -223,36 +209,14 @@ main = 0
 fn a_false_conditional_declaration_is_absent_from_code_generation() {
     // A false declaration is not a name at all, so a use of it does not
     // resolve: the body never reaches code generation.
-    let src = r#"
-
-when os linux platform-word: I64
-when os linux platform-word = 1
-
-probe: Unit -> I64
-probe u = platform-word
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "a_false_conditional_declaration_is_absent_from_code_generation");
     expect_err("absent declaration", src, DARWIN, &["platform-word"]);
     check_at("present declaration", src, LINUX).expect("the Linux view defines it");
 }
 
 #[test]
 fn two_definitions_with_disjoint_conditions_select_one() {
-    let src = r#"
-
-when os darwin word: I64
-when os darwin word = 1
-
-when os linux word: I64
-when os linux word = 2
-
-export word
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "two_definitions_with_disjoint_conditions_select_one");
     let ifaces = check_source_interfaces_profile(src, "<test>", &profile(DARWIN))
         .expect("the darwin view checks");
     let names = iface_values(iface_of(&ifaces, "Main"));
@@ -269,17 +233,7 @@ fn two_definitions_whose_conditions_overlap_are_refused() {
     // `os darwin` and `arch aarch64` can hold together, so this target
     // would have two definitions of `word`. The error names both
     // conditions and the atom they share.
-    let src = r#"
-
-when os darwin word: I64
-when os darwin word = 1
-
-when os darwin when arch aarch64 word: I64
-when os darwin when arch aarch64 word = 2
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "two_definitions_whose_conditions_overlap_are_refused");
     expect_err(
         "overlapping conditions",
         src,
@@ -298,16 +252,7 @@ fn a_multi_clause_definition_is_one_definition() {
     // The clauses of one name share a condition, so they are one
     // definition: comparing clause against clause refused every ordinary
     // multi-clause function, which is the regression this pins.
-    let src = r#"
-
-word: Bool -> I64
-word True = 1
-word False = 2
-word flag = 3
-
-main: [IO r] Int
-main = if eq-i64 (word False) 2 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "a_multi_clause_definition_is_one_definition");
     check_at("multi-clause definition", src, DARWIN).expect("the clauses are one definition");
 }
 
@@ -315,17 +260,7 @@ main = if eq-i64 (word False) 2 then 0 else 1
 fn a_conditional_definition_may_not_overlap_a_plain_one() {
     // The plain definition holds on every target, so no profile leaves
     // room for the conditional one.
-    let src = r#"
-
-word: I64
-word = 1
-
-when os darwin word: I64
-when os darwin word = 2
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "a_conditional_definition_may_not_overlap_a_plain_one");
     expect_err(
         "plain against conditional",
         src,
@@ -340,14 +275,7 @@ main = 0
 
 #[test]
 fn the_interface_records_only_the_selected_import() {
-    let src = r#"
-
-import prim/sys/darwin
-import prim/sys/linux
-
-main: [IO r] Int
-main = 0
-"#;
+    let src = common::cinch_corpus::source("conditional_surface", "the_interface_records_only_the_selected_import");
     let ifaces = check_source_interfaces_profile(src, "<test>", &profile(DARWIN))
         .expect("the darwin view checks");
     let imports = iface_imports(iface_of(&ifaces, "Main"));
@@ -379,7 +307,7 @@ main = 0
 
 #[test]
 fn the_facade_surface_is_the_selected_backends_surface() {
-    let src = "\nmain: [IO r] Int\nmain = 0\n";
+    let src = common::cinch_corpus::source("conditional_surface", "the_facade_surface_is_the_selected_backends_surface");
     let darwin = check_source_interfaces_profile(src, "<test>", &profile(DARWIN))
         .expect("the darwin view checks");
     let linux = check_source_interfaces_profile(src, "<test>", &profile(LINUX))
@@ -416,7 +344,7 @@ fn a_target_with_neither_backend_reaches_the_portable_floor() {
     // A Windows profile has no syscall backend, so the facade selects the
     // portable module: the same names, every entry point answering the
     // named error, and no dependency on Darwin or Linux.
-    let src = "\nmain: [IO r] Int\nmain = 0\n";
+    let src = common::cinch_corpus::source("conditional_surface", "a_target_with_neither_backend_reaches_the_portable_floor");
     // A profile, not a `--target` triple: Windows is not one of the four
     // cross targets, and the facade's floor is a profile question.
     let mut windows = cinch::core::TargetProfile::native();
@@ -450,7 +378,7 @@ fn a_target_with_neither_backend_reaches_the_portable_floor() {
 
 #[test]
 fn the_facade_interface_names_one_backend() {
-    let src = "\nmain: [IO r] Int\nmain = 0\n";
+    let src = common::cinch_corpus::source("conditional_surface", "the_facade_interface_names_one_backend");
     let darwin = check_source_interfaces_profile(src, "<test>", &profile(DARWIN))
         .expect("the darwin view checks");
     let imports = iface_imports(iface_of(&darwin, "Prim.Sys"));
@@ -480,7 +408,7 @@ fn the_facade_interface_names_one_backend() {
 fn the_filesystem_home_reaches_the_platform_layer_through_the_facade() {
     // `Effect.Fs` imports `Prim.Sys` and nothing platform specific: its
     // interface names the facade, and the facade names one backend.
-    let src = "\nmain: [IO r] Int\nmain = 0\n";
+    let src = common::cinch_corpus::source("conditional_surface", "the_filesystem_home_reaches_the_platform_layer_through_the_facade");
     for triple in [DARWIN, LINUX] {
         let ifaces = check_source_interfaces_profile(src, "<test>", &profile(triple))
             .unwrap_or_else(|e| panic!("the {triple} view checks: {e}"));
@@ -587,27 +515,14 @@ fn other_arch_triple() -> String {
 /// system, plus the entry source that imports it.
 fn host_gated_project(tag: &str, main: &str) -> std::path::PathBuf {
     let os = host().os;
-    let manifest = format!(
-        r#"schema = 2
-name = "acme/app"
-version = "0.1.0"
-
-[[modules]]
-name = "Main"
-path = "Main.cinch"
-
-[[select]]
-when = {{ os = ["{os}"] }}
-modules = [{{ name = "Host.Only", path = "host/Host.cinch" }}]
-"#
-    );
+    let manifest = common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "host_gated_project"), &[("os", &(os).to_string())]);
     project(
         tag,
         &[
             ("package.toml", manifest.as_str()),
             (
                 "host/Host.cinch",
-                "export host-flavour\n\nhost-flavour: Int\nhost-flavour = 3\n",
+                common::cinch_corpus::source("conditional_surface", "host_gated_project_2"),
             ),
             ("Main.cinch", main),
         ],
@@ -621,7 +536,7 @@ fn compile_time_code_that_reaches_a_host_only_module_is_refused_naming_both_prof
     // refusal has to name both profiles and both contexts, because the
     // fix differs (move the code out of the build-time path, or widen the
     // package's conditions).
-    let main = "import host/only\n\nstage flavour: Int\nstage flavour = host-flavour\n\nmain: Int\nmain = 0\n";
+    let main = common::cinch_corpus::source("conditional_surface", "compile_time_code_that_reaches_a_host_only_module_is_refused_naming_both_profiles");
     let dir = host_gated_project("compile-time", main);
     let triple = other_os_triple();
     let err = check_project(&dir, "Main.cinch", Some(&triple))
@@ -654,7 +569,7 @@ fn emitted_code_that_reaches_a_host_only_module_is_refused_as_unavailable_for_th
     // The same import from ordinary code is the target's question only:
     // no stage, so the refusal states that the module is unavailable for
     // the target and names the condition that would select it.
-    let main = "import host/only\n\nmain: Int\nmain = host-flavour\n";
+    let main = common::cinch_corpus::source("conditional_surface", "emitted_code_that_reaches_a_host_only_module_is_refused_as_unavailable_for_the_target");
     let dir = host_gated_project("emitted", main);
     let triple = other_os_triple();
     let err = check_project(&dir, "Main.cinch", Some(&triple))
@@ -679,7 +594,7 @@ fn emitted_code_that_reaches_a_host_only_module_is_refused_as_unavailable_for_th
 fn the_same_staged_source_builds_for_the_hosts_own_target() {
     // Nothing about the split changes the host-equals-target path: the
     // module resolves for both profiles, so the same source checks.
-    let main = "import host/only\n\nstage flavour: Int\nstage flavour = host-flavour\n\nmain: Int\nmain = 0\n";
+    let main = common::cinch_corpus::source("conditional_surface", "the_same_staged_source_builds_for_the_hosts_own_target");
     let dir = host_gated_project("native", main);
     let host_triple = host().triple;
     check_project(&dir, "Main.cinch", Some(&host_triple))
@@ -707,28 +622,15 @@ fn compile_time_code_that_reaches_a_target_only_module_names_the_host_context() 
     // not. Compile-time code runs on the host, so it cannot reach it, and
     // the refusal says so rather than reporting an unknown name.
     let other_arch = if host().arch == "aarch64" { "x86_64" } else { "aarch64" };
-    let manifest = format!(
-        r#"schema = 2
-name = "acme/app"
-version = "0.1.0"
-
-[[modules]]
-name = "Main"
-path = "Main.cinch"
-
-[[select]]
-when = {{ arch = ["{other_arch}"] }}
-modules = [{{ name = "Target.Only", path = "platform/Target.cinch" }}]
-"#
-    );
-    let main = "import target/only\n\nstage flavour: Int\nstage flavour = target-flavour\n\nmain: Int\nmain = 0\n";
+    let manifest = common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "compile_time_code_that_reaches_a_target_only_module_names_the_host_context"), &[("other_arch", &(other_arch).to_string())]);
+    let main = common::cinch_corpus::source("conditional_surface", "compile_time_code_that_reaches_a_target_only_module_names_the_host_context_2");
     let dir = project(
         "target-only",
         &[
             ("package.toml", manifest.as_str()),
             (
                 "platform/Target.cinch",
-                "export target-flavour\n\ntarget-flavour: Int\ntarget-flavour = 4\n",
+                common::cinch_corpus::source("conditional_surface", "compile_time_code_that_reaches_a_target_only_module_names_the_host_context_3"),
             ),
             ("Main.cinch", main),
         ],
@@ -757,38 +659,19 @@ fn one_build_selects_different_modules_for_the_host_and_the_target() {
     // target's selection only, because interfaces describe the artifact.
     let os = host().os;
     let other = if os == "darwin" { "linux" } else { "darwin" };
-    let manifest = format!(
-        r#"schema = 2
-name = "acme/frames"
-version = "0.1.0"
-
-[[modules]]
-name = "Main"
-path = "Main.cinch"
-
-[[select]]
-when = {{ os = ["{os}"] }}
-modules = [{{ name = "Frame.Host", path = "host/Frame.cinch" }}]
-
-[[select]]
-when = {{ os = ["{other}"] }}
-modules = [{{ name = "Frame.Cross", path = "cross/Frame.cinch" }}]
-"#
-    );
-    let main = format!(
-        "import frame/host\nimport frame/cross\n\nwhen os {os} main: Int\nwhen os {os} main = frame-name\n\nwhen os {other} main: Int\nwhen os {other} main = frame-name\n"
-    );
+    let manifest = common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "one_build_selects_different_modules_for_the_host_and_the_target"), &[("os", &(os).to_string()), ("other", &(other).to_string())]);
+    let main = common::cinch_corpus::fill(&common::cinch_corpus::source("conditional_surface", "one_build_selects_different_modules_for_the_host_and_the_target_2"), &[("_n_os", &(os).to_string()), ("_n_other", &(other).to_string())]);
     let dir = project(
         "split",
         &[
             ("package.toml", manifest.as_str()),
             (
                 "host/Frame.cinch",
-                "export frame-name\n\nframe-name: Int\nframe-name = 1\n",
+                common::cinch_corpus::source("conditional_surface", "one_build_selects_different_modules_for_the_host_and_the_target_3"),
             ),
             (
                 "cross/Frame.cinch",
-                "export frame-name\n\nframe-name: Int\nframe-name = 2\n",
+                common::cinch_corpus::source("conditional_surface", "one_build_selects_different_modules_for_the_host_and_the_target_4"),
             ),
             ("Main.cinch", main.as_str()),
         ],

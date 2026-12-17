@@ -51,28 +51,14 @@ fn library_abi_entries_describe_actual_workers_and_owned_closure_accessors() {
     } else {
         common::build_executable(&dir, "Main.cinch", "library-abi-emitter").expect("build actual Cinch ABI emitter")
     };
-    let source = r#"data Parcel a
-  | Parcel: a -> Parcel a
-identity: forall a. a -> a
-identity x = x
-wrap: Int -> Parcel Int
-wrap n = Parcel n
-unwrap: Parcel Int -> Int
-unwrap p = case p of Parcel n -> n
-partial: Int -> Int -> Int
-partial n = \x -> n + x
-deferred: (h: True) -> Int
-deferred h = 42
-indexed: forall (n: Nat). Nat -> Nat
-indexed x = x
-"#;
+    let source = common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors");
     let root = |name: &str, codes: &[u8], public: &str| Json::Arr(vec![Json::Str(global(name)), Json::Arr(codes.iter().map(|c| Json::Num(*c as f64)).collect()), Json::Str(public.into())]);
     let valid = Json::Arr(vec![root("identity", &[0], "Library.identity@R"), root("identity", &[1], "Library.identity@O"), root("identity", &[2], "Library.identity@T"), root("wrap", &[], "Library.wrap"), root("unwrap", &[], "Library.unwrap"), root("partial", &[], "Library.partial"), root("deferred", &[], "Library.deferred"), root("indexed", &[], "Library.indexed"), root("wrap", &[], "Library.wrap")]);
     let cases = [
         (valid, 0, ""),
-        (Json::Arr(vec![root("wrap", &[], "Library.same"), root("unwrap", &[], "Library.same")]), 5, "export symbols collide"),
-        (Json::Arr(vec![root("wrap", &[], "Library.one"), root("unwrap", &[], "Library.one.object-closure")]), 5, "export symbols collide"),
-        (Json::Arr(vec![root("wrap", &[], "")]), 5, "export symbol is empty"),
+        (Json::Arr(vec![root("wrap", &[], "Library.same"), root("unwrap", &[], "Library.same")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_2")),
+        (Json::Arr(vec![root("wrap", &[], "Library.one"), root("unwrap", &[], "Library.one.object-closure")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_3")),
+        (Json::Arr(vec![root("wrap", &[], "")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_4")),
         (Json::Arr(vec![root("wrap", &[], "cinch.typed.forged")]), 5, "collides with typed workers"),
         (Json::Arr(vec![root("identity", &[3], "Library.invalid")]), 5, "checked physical parameter/result shape"),
         (Json::Arr(vec![root("missing", &[], "Library.missing")]), 5, "no checked definition"),

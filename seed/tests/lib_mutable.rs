@@ -34,23 +34,23 @@ const MAIN: &str = include_str!("fixtures/mutable_containers.cinch");
 /// The modules a client copies beside its entry file (the non-embedded
 /// source closure: `Data.Mutable.*` and `Data.Array`).
 const MODULES: &[(&str, &str)] = &[
-    ("data/mutable/internal/vec.cinch", include_str!("../prelude/data/mutable/internal/vec.cinch")),
-    ("data/mutable/vec.cinch", include_str!("../prelude/data/mutable/vec.cinch")),
-    ("data/mutable/bytes.cinch", include_str!("../prelude/data/mutable/bytes.cinch")),
-    ("data/mutable/hash-table.cinch", include_str!("../prelude/data/mutable/hash-table.cinch")),
-    ("data/mutable/hash-set.cinch", include_str!("../prelude/data/mutable/hash-set.cinch")),
-    ("data/mutable/deque.cinch", include_str!("../prelude/data/mutable/deque.cinch")),
-    ("data/mutable/heap.cinch", include_str!("../prelude/data/mutable/heap.cinch")),
-    ("data/mutable/array.cinch", include_str!("../prelude/data/mutable/array.cinch")),
-    ("data/mutable/var.cinch", include_str!("../prelude/data/mutable/var.cinch")),
-    ("data/mutable/btree.cinch", include_str!("../prelude/data/mutable/btree.cinch")),
-    ("data/mutable/btree-set.cinch", include_str!("../prelude/data/mutable/btree-set.cinch")),
-    ("data/mutable/bit-set.cinch", include_str!("../prelude/data/mutable/bit-set.cinch")),
-    ("data/mutable/union-find.cinch", include_str!("../prelude/data/mutable/union-find.cinch")),
-    ("data/mutable/index-map.cinch", include_str!("../prelude/data/mutable/index-map.cinch")),
-    ("data/mutable/lru-cache.cinch", include_str!("../prelude/data/mutable/lru-cache.cinch")),
-    ("data/mutable.cinch", include_str!("../prelude/data/mutable.cinch")),
-    ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
+    ("data/mutable/internal/vec.cinch", include_str!("../../packages/stdlib/data/mutable/internal/vec.cinch")),
+    ("data/mutable/vec.cinch", include_str!("../../packages/stdlib/data/mutable/vec.cinch")),
+    ("data/mutable/bytes.cinch", include_str!("../../packages/stdlib/data/mutable/bytes.cinch")),
+    ("data/mutable/hash-table.cinch", include_str!("../../packages/stdlib/data/mutable/hash-table.cinch")),
+    ("data/mutable/hash-set.cinch", include_str!("../../packages/stdlib/data/mutable/hash-set.cinch")),
+    ("data/mutable/deque.cinch", include_str!("../../packages/stdlib/data/mutable/deque.cinch")),
+    ("data/mutable/heap.cinch", include_str!("../../packages/stdlib/data/mutable/heap.cinch")),
+    ("data/mutable/array.cinch", include_str!("../../packages/stdlib/data/mutable/array.cinch")),
+    ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
+    ("data/mutable/btree.cinch", include_str!("../../packages/stdlib/data/mutable/btree.cinch")),
+    ("data/mutable/btree-set.cinch", include_str!("../../packages/stdlib/data/mutable/btree-set.cinch")),
+    ("data/mutable/bit-set.cinch", include_str!("../../packages/stdlib/data/mutable/bit-set.cinch")),
+    ("data/mutable/union-find.cinch", include_str!("../../packages/stdlib/data/mutable/union-find.cinch")),
+    ("data/mutable/index-map.cinch", include_str!("../../packages/stdlib/data/mutable/index-map.cinch")),
+    ("data/mutable/lru-cache.cinch", include_str!("../../packages/stdlib/data/mutable/lru-cache.cinch")),
+    ("data/mutable.cinch", include_str!("../../packages/stdlib/data/mutable.cinch")),
+    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
 ];
 
 /// The checks, in the order `main` runs them (exit code k names check k).
@@ -101,14 +101,7 @@ fn every_container_check_passes() {
 
 #[test]
 fn a_later_use_fixes_one_monomorphic_hash_key() {
-    let source = r#"import data/mutable/hash-table
-main: [Mut r] Int
-main = do
-  t <- hash-table-new
-  before <- hash-table-member t 3
-  hash-table-insert t (3: Nat) True
-  if before then 1 else if hash-table-member t (3: Nat) then 0 else 2
-"#;
+    let source = common::cinch_corpus::source("lib_mutable", "a_later_use_fixes_one_monomorphic_hash_key");
     let dir = project("mutable_inferred_hash_key", source);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);
@@ -123,35 +116,7 @@ main = do
 #[test]
 fn the_facade_reexports_every_container() {
     // One import, `Data.Mutable`, reaches every container's vocabulary.
-    let main = r#"
-
-import data/option
-import data/mutable
-
-main: [Mut r] Int
-main = do
-  v <- vec-from-list (Cons (3: Nat) (Cons 1 (Cons 2 Nil)))
-  vec-sort v
-  t <- hash-table-new
-  hash-table-insert t "k" (1: Nat)
-  q <- deque-new
-  deque-push-front q (5: Nat)
-  h <- heap-from-list (Cons (4: Nat) (Cons 2 Nil))
-  c <- var-new (0: Nat)
-  var-write c 9
-  a <- mut-array-new 2 (7: Nat)
-  hs <- hash-set-from-list (Cons (1: Nat) (Cons 1 Nil))
-  bt <- btree-from-list (Cons ((2: Nat), "b") (Cons (1, "a") Nil))
-  im <- index-map-from-list (Cons ("z", (1: Nat)) Nil)
-  lru <- lru-new 4
-  _ <- lru-put lru (1: Nat) (2: Nat)
-  bits <- bitset-from-list (Cons 3 Nil)
-  uf <- union-find-new 3
-  bs <- btree-set-from-list (Cons (5: Nat) Nil)
-  if btree-size bt == 2 && index-map-size im == 1 && lru-size lru == 1 && bitset-count bits == 1
-     && union-find-set-count uf == 3 && btree-set-size bs == 1 && vec-length v == 3 && hash-table-size t == 1 && deque-length q == 1 && heap-length h == 2
-     && var-read c == 9 && mut-array-length a == 2 && hash-set-size hs == 1 then 0 else 1
-"#;
+    let main = common::cinch_corpus::source("lib_mutable", "the_facade_reexports_every_container");
     let dir = project("mutable_facade", main);
     let code = common::run(&dir, "Main.cinch");
     common::cleanup(&dir);
@@ -163,19 +128,7 @@ fn a_pure_function_cannot_touch_a_container() {
     // The `Mut r` row is the capability: a definition without it in its
     // row cannot call a container operation, so purity is kept by the
     // checker, not by convention.
-    let main = r#"
-
-import data/mutable/vec
-
-sneaky: U64 -> U64
-sneaky n = do
-  v <- vec-new
-  vec-push v n
-  vec-length v
-
-main: [Mut r] Int
-main = if sneaky 3 == 1 then 0 else 1
-"#;
+    let main = common::cinch_corpus::source("lib_mutable", "a_pure_function_cannot_touch_a_container");
     let dir = project("mutable_purity", main);
     let checked = common::check(&dir, "Main.cinch");
     common::cleanup(&dir);
@@ -191,7 +144,7 @@ fn the_trusted_core_never_leaves_its_modules() {
     for (name, source) in MODULES.iter().filter(|(n, _)| n.starts_with("Data.Mutable.")) {
         let imported: Vec<&str> = source
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("foreign import ccall \"cinch.runtime.slots"))
+            .filter_map(|l| l.trim().strip_prefix(common::cinch_corpus::source("lib_mutable", "the_trusted_core_never_leaves_its_modules")))
             .filter_map(|rest| rest.split('"').nth(1))
             .filter_map(|rest| rest.split_whitespace().next())
             .collect();
@@ -231,81 +184,38 @@ fn assert_mutable_exhausts_heap(tag: &str, main: &str) {
 
 #[test]
 fn oversized_mutable_capacities_exhaust_heap_cleanly() {
-    let noop = r#"import data/mutable/vec
-main: [Mut r] Int
-main = do
-  v <- vec-new
-  vec-reserve v 0
-  vec-push v (1: Int)
-  vec-reserve v 0
-  if vec-length v == 1 then 0 else 1
-"#;
+    let noop = common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly");
     let dir = project("mut-vec-reserve-zero", noop);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);
 
     assert_mutable_exhausts_heap(
         "mut-vec-reserve-empty-2p63",
-        r#"import data/mutable/vec
-main: [Mut r] Int
-main = do
-  v <- vec-new
-  vec-reserve v 9223372036854775808
-  vec-push v (0: Int)
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_2"),
     );
 
     assert_mutable_exhausts_heap(
         "mut-vec-reserve-nonempty-overflow",
-        r#"import data/mutable/vec
-main: [Mut r] Int
-main = do
-  v <- vec-from-list (Cons (1: Int) (Cons 2 Nil))
-  vec-reserve v 18446744073709551614
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_3"),
     );
 
     assert_mutable_exhausts_heap(
         "mut-deque-with-capacity-2p63",
-        r#"import data/mutable/deque
-main: [Mut r] Int
-main = do
-  q <- deque-with-capacity 9223372036854775808
-  deque-push-back q (0: Int)
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_4"),
     );
 
     assert_mutable_exhausts_heap(
         "mut-heap-with-capacity-2p63",
-        r#"import data/mutable/heap
-main: [Mut r] Int
-main = do
-  h <- heap-with-capacity 9223372036854775808
-  heap-push h (0: Int)
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_5"),
     );
 
     assert_mutable_exhausts_heap(
         "mut-array-new-2p63",
-        r#"import data/mutable/array
-main: [Mut r] Int
-main = do
-  _ <- mut-array-new 9223372036854775808 (0: Int)
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_6"),
     );
 
     assert_mutable_exhausts_heap(
         "mut-union-find-new-2p63",
-        r#"import data/mutable/union-find
-main: [Mut r] Int
-main = do
-  _ <- union-find-new 9223372036854775808
-  0
-"#,
+        common::cinch_corpus::source("lib_mutable", "oversized_mutable_capacities_exhaust_heap_cleanly_7"),
     );
 }

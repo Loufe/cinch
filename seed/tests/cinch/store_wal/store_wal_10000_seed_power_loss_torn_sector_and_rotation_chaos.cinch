@@ -1,0 +1,305 @@
+
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/option
+import data/result
+import data/mutable/var
+import engine/types
+import engine/sim/faults
+import engine/sim
+import prim/atomic
+import store/wal/format
+import store/wal/engine
+
+-- | Deterministic payload length for `(seed, lsn)` in `280 .. 680` bytes
+-- (strictly `> 256` bytes so every 512B half-sector tear slices directly
+-- through record payloads and triggers CRC32C rejection!).
+#[no-alloc]
+expected-payload-len: U64 -> U64 -> U32
+expected-payload-len seed lsn =
+  let h = sim-mix-u64 (bit-xor-u64 seed (wrapping-mul-u64 lsn 0x9E3779B97F4A7C15)) in
+  wrapping-add-u32 280 (wrapping-u64-to-u32 (rem-u64 h 401))
+
+-- | Deterministic byte at index `idx` for record `(seed, lsn)`.
+#[inline(always)]
+#[no-alloc]
+expected-byte: U64 -> U64 -> U32 -> U8
+expected-byte seed lsn idx =
+  let k = bit-xor-u64 (wrapping-add-u64 seed (wrapping-mul-u64 lsn 0x517CC1B727220A95)) (u32-to-u64 idx) in
+  wrapping-u64-to-u8 (sim-mix-u64 k)
+
+-- | Fill DMA scratch buffer `buf` with the exact deterministic payload for `(seed, lsn)`.
+#[no-alloc]
+fill-payload-dma: I64 -> U64 -> U64 -> U32 -> U32 -> [MVar] Unit
+fill-payload-dma buf seed lsn i len =
+  if ge-u32 i len then ()
+  else do
+    let b = expected-byte seed lsn i
+    _ <- raw-store-u8 (wrapping-add-i64 buf (u32-to-i64 i)) b
+    fill-payload-dma buf seed lsn (wrapping-add-u32 i 1) len
+
+-- | Verify every byte of a recovered record's payload matches `(seed, lsn)` byte-for-byte.
+#[no-alloc]
+verify-payload-dma: I64 -> U64 -> U64 -> U32 -> U32 -> [MVar] Bool
+verify-payload-dma buf seed lsn i len =
+  if ge-u32 i len then eq-u32 0 0
+  else do
+    got <- raw-load-u8 (wrapping-add-i64 buf (u32-to-i64 i))
+    let exp = expected-byte seed lsn i
+    if ne-u8 got exp then eq-u32 0 1
+      else verify-payload-dma buf seed lsn (wrapping-add-u32 i 1) len
+
+-- | Fault config with 100% 512B torn-sector injection on power-loss crashes.
+torn-faults: SimFaultConfig
+torn-faults = SimFaultConfig {
+  udp-drop-ppm = 0, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 0,
+  udp-min-delay-ns = 0, udp-max-delay-ns = 0,
+  tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
+  disk-write-delay-ns = 0, disk-torn-sector-ppm = 1000000, disk-bitflip-ppm = 0,
+  partition-mask = 0
+}
+
+-- | Fault config with 100% silent single-bit flip injection on disk writes.
+bitflip-faults: SimFaultConfig
+bitflip-faults = SimFaultConfig {
+  udp-drop-ppm = 0, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 0,
+  udp-min-delay-ns = 0, udp-max-delay-ns = 0,
+  tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
+  disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 1000000,
+  partition-mask = 0
+}
+
+-- | Stage `n` deterministic records for `seed` into `eng` using scratch buffer `scratch`.
+stage-n-records: WalEngine -> I64 -> U64 -> U32 -> [MVar] U64
+stage-n-records eng scratch seed n =
+  if eq-u32 n 0 then wal-staged-lsn eng
+  else do
+    cur-lsn <- wal-staged-lsn eng
+    let next-lsn = wrapping-add-u64 cur-lsn 1
+    let plen = expected-payload-len seed next-lsn
+    _f <- fill-payload-dma scratch seed next-lsn 0 plen
+    got-lsn <- wal-append-dma eng wal-flag-data scratch plen
+    if eq-u64 got-lsn 0 then wal-staged-lsn eng
+      else stage-n-records eng scratch seed (wrapping-sub-u32 n 1)
+
+-- | Recover `fd` and assert contiguous LSNs, byte-exact payloads, and durability bounds.
+recover-and-verify: forall (r: Region). WalDiskOps r -> WalEngine -> Fd -> U64 -> U64 -> U64 -> [IO, IO r, MVar, Mut r] I64
+recover-and-verify ops eng fd seed acked-lsn max-written-lsn = do
+  seen-lsn <- var-new (0: U64)
+  bad-flag <- var-new False
+  case wal-recover-with ops eng fd (\hdr paddr -> do
+    prev <- var-read seen-lsn
+    let exp-lsn = wrapping-add-u64 prev 1
+    let exp-len = expected-payload-len seed exp-lsn
+    if ne-u64 hdr.wal-lsn exp-lsn || ne-u32 hdr.wal-payload-len exp-len then
+      var-write bad-flag True
+      else if not (verify-payload-dma paddr seed exp-lsn 0 exp-len) then
+        var-write bad-flag True
+      else
+        var-write seen-lsn exp-lsn) of
+    Err _ -> -30
+    Ok rep -> do
+      seen <- var-read seen-lsn
+      dlsn <- wal-durable-lsn eng
+      if var-read bad-flag then -31
+        else if ne-u64 seen rep.rec-durable-lsn then -32
+        else if ne-u64 rep.rec-record-count rep.rec-durable-lsn then -33
+        else if lt-u64 rep.rec-durable-lsn acked-lsn then -34
+        else if gt-u64 rep.rec-durable-lsn max-written-lsn then -35
+        else if ne-u64 dlsn rep.rec-durable-lsn then -36
+        else wrapping-u64-to-i64 rep.rec-durable-lsn
+
+-- | Run `steps` randomized WAL + fault-injection operations for one `seed`.
+run-chaos-steps: forall (r: Region).
+     SimWorld r -> WalDiskOps r -> WalEngine -> Fd -> I64 -> U64 -> U64 -> U64 -> U64 -> U32 -> [IO, IO r, MVar, Mut r] U32
+run-chaos-steps w ops eng fd scratch seed rng-state acked-lsn max-written rem =
+  if eq-u32 rem 0 then do
+    -- Final crash + recovery check at end of every seed
+    _ <- sim-world-set-faults w faults-clean
+    _ <- sim-disk-crash-power-loss! w fd
+    rv <- recover-and-verify ops eng fd seed acked-lsn max-written
+    if lt-i64 rv 0 then wrapping-i64-to-u32 (wrapping-neg-i64 rv)
+      else 0
+  else do
+    let h = sim-mix-u64 (wrapping-add-u64 rng-state (u32-to-u64 rem))
+    let op = rem-u64 h 5
+    if eq-u64 op 0 then do
+        -- Stage 1..2 records
+        let cnt = wrapping-add-u32 1 (wrapping-u64-to-u32 (rem-u64 (wrapping-shr-u64 h 8) 2))
+        _s <- stage-n-records eng scratch seed cnt
+        run-chaos-steps w ops eng fd scratch seed h acked-lsn max-written (wrapping-sub-u32 rem 1)
+      else if eq-u64 op 1 then do
+        -- Stage a record if empty, then group-commit durably (clean disk)
+        _ <- sim-world-set-faults w faults-clean
+        bc <- wal-batch-count eng
+        _s <- if eq-u32 bc 0 then stage-n-records eng scratch seed 1
+          else wal-staged-lsn eng
+        -- Stay within the 32 KiB single-segment chaos disk (7 data blocks = 28 KiB)
+        woff <- wal-write-offset eng
+        case ge-u64 woff 24576 of
+          True -> do
+            _r <- wal-stage-reset eng
+            run-chaos-steps w ops eng fd scratch seed h acked-lsn max-written (wrapping-sub-u32 rem 1)
+          False ->
+            case wal-group-commit ops eng of
+              Err _ -> 10
+              Ok committed-lsn ->
+                let next-max = if gt-u64 committed-lsn max-written then committed-lsn else max-written in
+                run-chaos-steps w ops eng fd scratch seed h committed-lsn next-max (wrapping-sub-u32 rem 1)
+      else if eq-u64 op 2 then do
+        -- crash_clean: stage + write un-fsynced volatile cache -> drop cache -> recover
+        _ <- sim-world-set-faults w faults-clean
+        bc <- wal-batch-count eng
+        _s <- if eq-u32 bc 0 then stage-n-records eng scratch seed 1
+          else wal-staged-lsn eng
+        staged <- wal-staged-lsn eng
+        nw <- wal-flush-unfsynced ops eng
+        let next-max = if gt-u32 nw 0 && gt-u64 staged max-written then staged else max-written
+        _c <- sim-disk-crash-power-loss! w fd
+        rv <- recover-and-verify ops eng fd seed acked-lsn next-max
+        if lt-i64 rv 0 then wrapping-i64-to-u32 (wrapping-neg-i64 rv)
+          else
+            let rec-lsn = wrapping-i64-to-u64 rv in
+            if ne-u64 rec-lsn acked-lsn then 39
+              else run-chaos-steps w ops eng fd scratch seed h rec-lsn next-max (wrapping-sub-u32 rem 1)
+      else if eq-u64 op 3 then do
+        -- crash_torn_512b_sector: stage >= 1 record, flush un-fsynced, tear 512B sectors on crash!
+        _ <- sim-world-set-faults w torn-faults
+        bc <- wal-batch-count eng
+        _s <- if eq-u32 bc 0 then stage-n-records eng scratch seed 2
+          else wal-staged-lsn eng
+        staged <- wal-staged-lsn eng
+        nw <- wal-flush-unfsynced ops eng
+        let next-max = if gt-u32 nw 0 && gt-u64 staged max-written then staged else max-written
+        _c <- sim-disk-crash-power-loss! w fd
+        _ <- sim-world-set-faults w faults-clean
+        rv <- recover-and-verify ops eng fd seed acked-lsn next-max
+        if lt-i64 rv 0 then wrapping-i64-to-u32 (wrapping-neg-i64 rv)
+          else
+            let rec-lsn = wrapping-i64-to-u64 rv in
+            run-chaos-steps w ops eng fd scratch seed h rec-lsn next-max (wrapping-sub-u32 rem 1)
+      else do
+        -- bit_flip_tail: stage record, write with 100% bit-flip + fsync on tail block
+        _ <- sim-world-set-faults w bitflip-faults
+        bc <- wal-batch-count eng
+        _s <- if eq-u32 bc 0 then stage-n-records eng scratch seed 1
+          else wal-staged-lsn eng
+        staged <- wal-staged-lsn eng
+        nw <- wal-flush-unfsynced ops eng
+        let next-max = if gt-u32 nw 0 && gt-u64 staged max-written then staged else max-written
+        _fs <- if gt-u32 nw 0 then sim-disk-fsync w fd
+          else IoOk
+        _ <- sim-world-set-faults w faults-clean
+        rv <- recover-and-verify ops eng fd seed acked-lsn next-max
+        if lt-i64 rv 0 then wrapping-i64-to-u32 (wrapping-neg-i64 rv)
+          else
+            let rec-lsn = wrapping-i64-to-u64 rv in
+            if ne-u64 rec-lsn acked-lsn then 41
+              else run-chaos-steps w ops eng fd scratch seed h rec-lsn next-max (wrapping-sub-u32 rem 1)
+
+-- | Execute one complete chaos seed over a fresh 512B-sector `SimWorld` disk.
+run-one-seed: forall (r: Region). WalEngine -> I64 -> U64 -> [IO, IO r, MVar, Mut r] U32
+run-one-seed eng scratch seed = do
+  w <- sim-world-new seed faults-clean
+  -- 64 sectors * 512B = 32 KiB segment (Block 0 header + 7 x 4 KiB data blocks)
+  fd <- sim-disk-open w 512 64
+  ops <- wal-sim-disk-ops w 512 64
+  -- Reset engine metadata for this fresh segment without reallocating DMA slabs
+  let hdr = eng.wal-hdr-addr
+  _0 <- raw-store-u32 hdr (wrapping-i32-to-u32 fd.fd-raw)
+  _1 <- raw-store-u64 (wrapping-add-i64 hdr 8) 0
+  _2 <- raw-store-u64 (wrapping-add-i64 hdr 24) 4096
+  _3 <- raw-store-u64 (wrapping-add-i64 hdr 32) 0
+  _4 <- raw-store-u64 (wrapping-add-i64 hdr 40) 0
+  _5 <- raw-store-u32 (wrapping-add-i64 hdr 48) wal-initial-chain-seed
+  _6 <- raw-store-u32 (wrapping-add-i64 hdr 52) wal-initial-chain-seed
+  _7 <- raw-store-u32 (wrapping-add-i64 hdr 56) 0
+  _8 <- raw-store-u32 (wrapping-add-i64 hdr 60) 0
+  _9 <- raw-store-u64 (wrapping-add-i64 hdr 88) 1
+  init-err <- wal-init-segment ops eng
+  if not (io-error-is-ok init-err) then 50
+    else run-chaos-steps w ops eng fd scratch seed (sim-mix-u64 seed) 0 0 8
+
+-- | Run all seeds `i .. limit` (10,000 seeds!).
+run-all-seeds: forall (r: Region). WalEngine -> I64 -> U64 -> U64 -> [IO, IO r, MVar, Mut r] U32
+run-all-seeds eng scratch i limit =
+  if ge-u64 i limit then 0
+  else do
+    rc <- run-one-seed eng scratch (wrapping-add-u64 i 1)
+    if ne-u32 rc 0 then rc
+      else run-all-seeds eng scratch (wrapping-add-u64 i 1) limit
+
+-- | Verify multi-segment rotation + cross-segment recovery AND `wal-reactor-disk-ops`
+-- over `sim-reactor-ops`!
+test-rotation-and-reactor-ops: forall (r: Region). I64 -> [IO, IO r, MVar, Mut r] U32
+test-rotation-and-reactor-ops scratch = do
+  w <- sim-world-new 999999 faults-clean
+  fd0 <- sim-disk-open w 4096 3
+  -- 12 KiB segment (Block 0 header + only 2 x 4 KiB data blocks) forces rotation on commit #3!
+  case wal-engine-new fd0 12288 8192 7 of
+    None -> 60
+    Some eng -> do
+      seg1-ref <- var-new (-1: I32)
+      rx-ops <- sim-reactor-ops w
+      ops <- wal-reactor-disk-ops rx-ops (\_seg-id -> do
+        nf <- sim-disk-open w 4096 3
+        _ <- var-write seg1-ref nf.fd-raw
+        nf.fd-raw)
+      e0 <- wal-init-segment ops eng
+      case io-error-is-ok e0 of
+        False -> do
+          _ <- wal-engine-destroy eng
+          61
+        True -> do
+          -- Commit 1 (4 KiB at 4096) & Commit 2 (4 KiB at 8192) fill segment 0 (12 KiB)
+          _s1 <- stage-n-records eng scratch 777 2
+          r1 <- wal-group-commit ops eng
+          _s2 <- stage-n-records eng scratch 777 2
+          r2 <- wal-group-commit ops eng
+          -- Commit 3 triggers automatic segment rotation to segment 1!
+          _s3 <- stage-n-records eng scratch 777 2
+          r3 <- wal-group-commit ops eng
+          rots <- wal-rotation-count eng
+          sid <- wal-segment-id eng
+          dlsn <- wal-durable-lsn eng
+          seg1-raw <- var-read seg1-ref
+          let fd1 = fd-of seg1-raw
+          -- Recover segment 0 (LSNs 1..4) and segment 1 (LSNs 5..6)
+          rec0-ok <- case wal-recover ops eng fd0 of
+            Ok rep0 -> eq-u64 rep0.rec-durable-lsn 4 && eq-u64 rep0.rec-record-count 4
+            Err _ -> False
+          rec1-ok <- case wal-recover ops eng fd1 of
+            Ok rep1 -> eq-u64 rep1.rec-durable-lsn 6 && eq-u64 rep1.rec-record-count 2
+            Err _ -> False
+          _ <- wal-engine-destroy eng
+          case (r1, r2, r3) of
+            (Ok l1, Ok l2, Ok l3) ->
+              if ne-u64 l1 2 || ne-u64 l2 4 || ne-u64 l3 6 then 62
+                else if ne-u32 rots 1 || ne-u64 sid 1 || ne-u64 dlsn 6 then 63
+                else if not rec0-ok || not rec1-ok then 64
+                else 0
+            _ -> 65
+
+main: forall (r: Region). [IO, IO r, MVar, Mut r] Int
+main = do
+  scratch-u64 <- engine-dma-alloc 4096 4096
+  if eq-u64 scratch-u64 0 then 90
+    else do
+      let scratch = wrapping-u64-to-i64 scratch-u64
+      case wal-engine-new (fd-of 0) 32768 16384 1 of
+        None -> do
+          _ <- engine-dma-free scratch-u64 4096
+          91
+        Some eng -> do
+          rc1 <- run-all-seeds eng scratch 0 10000
+          _ <- wal-engine-destroy eng
+          case ne-u32 rc1 0 of
+            True -> do
+              _ <- engine-dma-free scratch-u64 4096
+              int-from-i64 (u32-to-i64 rc1)
+            False -> do
+              rc2 <- test-rotation-and-reactor-ops scratch
+              _ <- engine-dma-free scratch-u64 4096
+              int-from-i64 (u32-to-i64 rc2)

@@ -9,11 +9,11 @@ fn run(source: &str) {
     for (name, source) in [
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/data/bytes/utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -128,7 +128,7 @@ fn utf8_validation_and_first_error_agree_with_rust() {
 /// Every byte-layer declaration, constructor and arithmetic helper has canonical documentation.
 #[test]
 fn utf8_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/data/bytes/utf8.cinch");
+    let source = include_str!("../../packages/stdlib/data/bytes/utf8.cinch");
     let name = "data/bytes/utf8";
     let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
     assert!(parsed.doc.is_some());
@@ -151,31 +151,8 @@ fn utf8_declarations_have_canonical_documentation() {
 #[test]
 fn utf8_readonly_kernels_compile_for_foreign_targets() {
     let kernels = [
-        include_str!("../prelude/data/bytes/utf8.cinch"),
-        r#"-- | Root complete public UTF-8 validation, decoding, counting, encoding and repair kernels.
-import data/bool
-import data/bytes
-import data/bytes/utf8
-import data/machine
-import data/nat
-import data/option
-
--- | Exercise SIMD ASCII scanning, 4-byte multibyte decode, rune encoding and repair.
-main: Int
-main =
-  let raw = bytes-from-u8s [97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,240,159,166,128] in
-  let ok = utf8-valid raw in
-  let count = utf8-count raw in
-  let between = utf8-count-between raw 0 20 in
-  let step = utf8-decode-at raw 16 in
-  let last = utf8-last raw in
-  let full = utf8-full-rune raw in
-  let encoded = utf8-encode-rune 129408 in
-  let repaired = utf8-repair raw encoded in
-  let width-ok = utf8-step-width step == 4 && utf8-step-width last == 4 in
-  let between-ok = case between of Some n -> n == 17; None -> False in
-  if ok && count == 17 && between-ok && width-ok && full && bytes-len repaired == 20 then 0 else 1
-"#,
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
+        common::cinch_corpus::source("lib_utf8", "utf8_readonly_kernels_compile_for_foreign_targets"),
     ]
     .join("\n");
     let directory = tempfile::tempdir().unwrap();

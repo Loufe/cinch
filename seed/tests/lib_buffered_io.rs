@@ -7,59 +7,59 @@ use cinch::driver::Mode;
 const SOURCES: [(&str, &str); 14] = [
     (
         "Effect.Buffered",
-        include_str!("../prelude/effect/buffered.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered.cinch"),
     ),
     (
         "Effect.Buffered.Core",
-        include_str!("../prelude/effect/buffered/core.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/core.cinch"),
     ),
     (
         "Effect.Buffered.Internal.Cell",
-        include_str!("../prelude/effect/buffered/internal/cell.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/internal/cell.cinch"),
     ),
     (
         "Effect.Buffered.Internal.Scan",
-        include_str!("../prelude/effect/buffered/internal/scan.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/internal/scan.cinch"),
     ),
     (
         "Effect.Buffered.Reader",
-        include_str!("../prelude/effect/buffered/reader.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/reader.cinch"),
     ),
     (
         "Effect.Buffered.Writer",
-        include_str!("../prelude/effect/buffered/writer.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/writer.cinch"),
     ),
     (
         "Effect.Scanner",
-        include_str!("../prelude/effect/scanner.cinch"),
+        include_str!("../../packages/stdlib/effect/scanner.cinch"),
     ),
     (
         "Effect.Scanner.Split",
-        include_str!("../prelude/effect/scanner/split.cinch"),
+        include_str!("../../packages/stdlib/effect/scanner/split.cinch"),
     ),
     (
         "Effect.Stream",
-        include_str!("../prelude/effect/stream.cinch"),
+        include_str!("../../packages/stdlib/effect/stream.cinch"),
     ),
     (
         "Data.Bytes.Build",
-        include_str!("../prelude/data/bytes/build.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/build.cinch"),
     ),
     (
         "Data.Bytes.Utf8",
-        include_str!("../prelude/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
     ),
     (
         "Data.Bytes.Word",
-        include_str!("../prelude/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     ),
     (
         "Data.Unicode.Kernel",
-        include_str!("../prelude/data/unicode/kernel.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
     ),
     (
         "Data.Unicode.Tables",
-        include_str!("../prelude/data/unicode/tables.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
     ),
 ];
 
@@ -121,7 +121,7 @@ fn buffered_continuation_cells_require_io_and_hide_storage() {
     let accepted = project();
     std::fs::write(
         accepted.path().join("Main.cinch"),
-        "-- | Positive controls for effectful cell use.\nimport effect/buffered/internal/cell\nimport data/nat\n-- | Allocate with the required region effect.\ngood-new: forall r. Nat -> [IO r] IoCell r Nat\ngood-new value = cell-new value\n-- | Read with the required region effect.\ngood-read: forall r. IoCell r Nat -> [IO r] Nat\ngood-read cell = cell-read cell\n-- | Write with the required region effect.\ngood-write: forall r. IoCell r Nat -> [IO r] Unit\ngood-write cell = cell-write cell 0\n-- | Typecheck-only sentinel.\nmain: Int\nmain = 0\n",
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage"),
     )
     .unwrap();
     common::drive_with_profile(
@@ -134,15 +134,13 @@ fn buffered_continuation_cells_require_io_and_hide_storage() {
     )
     .unwrap();
     for declaration in [
-        "bad: forall r. Nat -> IoCell r Nat\n  bad value = cell-new value",
-        "bad: forall r. IoCell r Nat -> Nat\n  bad cell = cell-read cell",
-        "bad: forall r. IoCell r Nat -> Unit\n  bad cell = cell-write cell 0",
-        "bad: forall r. IoCell r Nat -> Array Nat\n  bad cell = case cell of StoredCell storage -> storage",
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_2"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_3"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_4"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_5"),
     ] {
         let directory = project();
-        let source = format!(
-            "-- | Deliberate rejection of a missing I/O effect.\nimport effect/buffered/internal/cell\nimport data/nat\n-- | This intentionally invalid definition omits its required I/O effect.\n{declaration}\n-- | Typecheck-only sentinel.\nmain: Int\nmain = 0\n"
-        );
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_6"), &[("_n_declaration", &(declaration).to_string())]);
         std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
         let result = common::drive_with_profile(
             Mode::Check,

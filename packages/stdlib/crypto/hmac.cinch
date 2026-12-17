@@ -1,0 +1,112 @@
+-- | RFC 2104 HMAC with SHA-256 and SHA-512. A prepared key owns its pads.
+-- Persistent states snapshot written chunks; finalization traverses the entire
+-- retained message. Whole-tag verification uses public-length constant-time equality.
+import algebra/bits
+import crypto/constant-time
+import data/bytes
+import data/bytes/build
+import data/bytes/word
+import data/list
+import data/machine
+import data/nat
+import text/sha256 (sha256-sum, sha256-sum-after-block, sha256-short-mac)
+import text/sha512 (sha512-sum)
+
+export HmacAlgorithm, HmacSha256, HmacSha512, HmacKey, hmac-key, hmac-tag, hmac-verify
+export HmacState, hmac-state, hmac-update, hmac-sum, hmac-append, hmac-reset
+export hmac-size, hmac-block-size
+export hmac-sha256-once
+
+-- | Hash algorithm used for both inner and outer digests.
+data HmacAlgorithm
+  | HmacSha256: HmacAlgorithm
+  | HmacSha512: HmacAlgorithm
+
+-- | An owned pair of block-sized inner and outer key pads.
+data HmacKey
+  | Key: HmacAlgorithm -> Bytes -> Bytes -> HmacKey
+
+-- | A prepared key and privately owned message fragments, newest first.
+data HmacState
+  | State: HmacKey -> List Bytes -> HmacState
+
+-- | Full authentication tag length in bytes.
+hmac-size: HmacAlgorithm -> Nat
+hmac-size algorithm = case algorithm of HmacSha256 -> 32; HmacSha512 -> 64
+
+-- | Digest compression block length in bytes.
+hmac-block-size: HmacAlgorithm -> Nat
+hmac-block-size algorithm = case algorithm of HmacSha256 -> 64; HmacSha512 -> 128
+
+digest: HmacAlgorithm -> Bytes -> Bytes
+digest algorithm input = case algorithm of
+  HmacSha256 -> sha256-sum input
+  HmacSha512 -> sha512-sum input
+
+-- | Normalize an arbitrary key and precompute its two pads. The caller
+-- can mutate the original key after preparation.
+hmac-key: HmacAlgorithm -> Bytes -> HmacKey
+hmac-key algorithm key = do
+  let
+    size = hmac-block-size algorithm
+    short = if bytes-len key > size then digest algorithm key else key
+    block = bytes-new size
+    inner = bytes-new size
+    outer = bytes-new size
+  if bytes-len short <= bytes-len block then bytes-copy-range block short 0 0 (bytes-len short) else ()
+  prepare-pads block inner outer 0
+  Key algorithm inner outer
+
+-- The zero-padded key block XORed with 0x36 and 0x5c, sixteen bytes at a time
+-- (block sizes are multiples of sixteen).
+#[decreases(bytes-len block - at)]
+prepare-pads: Bytes -> Bytes -> Bytes -> Nat -> Unit
+prepare-pads block inner outer at =
+  if at + 16 <= bytes-len block && at + 16 <= bytes-len inner && at + 16 <= bytes-len outer then do
+    let word = bytes-load-u128 block at
+    bytes-store-u128 inner at (word ^ 72059795347963439321655799220845033014)
+    bytes-store-u128 outer at (word ^ 122768540222456229955413583857735982172)
+    prepare-pads block inner outer (at + 16)
+  else ()
+
+-- | One-shot SHA-256 tag without preparing a reusable key for short inputs.
+hmac-sha256-once: Bytes -> Bytes -> Bytes
+hmac-sha256-once key message =
+  if bytes-len key <= 64 && bytes-len message <= 55 then sha256-short-mac key message
+  else hmac-tag (hmac-key HmacSha256 key) message
+-- | Compute an independent full-width tag with a reusable prepared key.
+hmac-tag: HmacKey -> Bytes -> Bytes
+hmac-tag key input = case key of
+  Key HmacSha256 inner outer -> sha256-sum-after-block outer (sha256-sum-after-block inner input)
+  _ -> tag-chunks key (Cons input Nil)
+
+tag-chunks: HmacKey -> List Bytes -> Bytes
+tag-chunks key pieces = case key of
+  Key algorithm inner outer ->
+    let inside = digest algorithm (bytes-concat (Cons inner pieces)) in
+    digest algorithm (bytes-concat [outer, inside])
+
+-- | Verify a full tag. Unequal lengths fail; equal-length comparisons visit every byte.
+hmac-verify: HmacKey -> Bytes -> Bytes -> Bool
+hmac-verify key input tag = constant-bytes-equal (hmac-tag key input) tag
+
+-- | Begin a persistent message under a prepared key.
+hmac-state: HmacKey -> HmacState
+hmac-state key = State key Nil
+
+-- | Append a snapshot of one message chunk without changing earlier states.
+hmac-update: HmacState -> Bytes -> HmacState
+hmac-update state input = if bytes-len input == 0 then state else case state of
+  State key pieces -> State key (Cons (bytes-clone input) pieces)
+
+-- | Return the full tag without consuming the state.
+hmac-sum: HmacState -> Bytes
+hmac-sum state = case state of State key pieces -> tag-chunks key (reverse pieces)
+
+-- | Append the tag to a copied prefix.
+hmac-append: Bytes -> HmacState -> Bytes
+hmac-append prefix state = bytes-concat [prefix, hmac-sum state]
+
+-- | Start a new empty message while retaining the prepared key.
+hmac-reset: HmacState -> HmacState
+hmac-reset state = case state of State key pieces -> State key Nil

@@ -59,7 +59,7 @@ To refresh `baselines.json` after intentional performance improvements (refuses 
 
 ### Automated Pure-Cinch LLVM IR & Native Binary Register-Spill Audit (`Engine.Audit`)
 
-`seed/prelude/Engine/Audit.cinch` provides a pure-Cinch, zero-external-tool auditor over `Data.Bytes`, `Data.MachO`, `Data.Elf`, and `Effect.Test` that verifies BOTH:
+`packages/stdlib/Engine/Audit.cinch` provides a pure-Cinch, zero-external-tool auditor over `Data.Bytes`, `Data.MachO`, `Data.Elf`, and `Effect.Test` that verifies BOTH:
 
 1. **LLVM IR Hot-Loop & Cold-Path Outlining Audit (`audit-llvm-ir-default`):** **0** `cinch_alloc*`/`cinch_bytes_new` calls, **0** atomic RC ops (`cmpxchg`/`atomicrmw`/`cinch_*_mt`), **0** indirect `cinch_apply`/`__apply` dispatches, and **0** `.shared` cold-path outlining stubs or calls across all 185 hot inner functions in 16 active engine/protocol/storage/consensus/HTTP-client modules (plus optional `Net.Http.Client*` targets), alongside all 4 native hardware/SIMD IR checks (`crc32cb/w/x`, NEON `tbl`/`pshufb`, 128-bit LLVM vector IR, and AES/CLMUL capability).
 2. **Native Mach-O/ELF Machine-Code Spill Audit (`audit-native-binary`):** parses the compiled `-O3` binary directly in Cinch and decodes ARM64 (AArch64) and x86_64 machine instructions to enforce **0** vector (`Q`/`D` or `XMM`/`YMM`/`ZMM`) stack spills and **0** `.shared` stubs across the SIMD, HTTP/1.1 response/request, and TLS 1.3 AES-128-GCM/GHASH hot loops.
@@ -111,7 +111,7 @@ Pass `--external` along with running server endpoints to invoke installed extern
 
 ## 4. Unified Formal-Verification Gate Sweep
 
-Run all registered Wave 1–7 formal models (`M1`–`M16` + `M6b`, 34 machines discovered automatically under `seed/prelude/{Engine,Net,Store,Stream,Consensus}/**/Spec.cinch`), 128-byte cache-line isolation audit (`Engine/Ring/Spsc.cinch`), JPL-strict LRAT primitive proof checks (`Prim/SimdExt.cinch`, `Prim/Wide.cinch`, `Text/Crc64.cinch`), implementation-attached proofs, `verify-codegen` translation validation, and unsafe boundary contract audits (`Prim/Atomic.cinch`, `Prim/Sys/Io/{Linux,Darwin}.cinch`) in a single command:
+Run all registered Wave 1–7 formal models (`M1`–`M16` + `M6b`, 34 machines discovered automatically under `packages/stdlib/{Engine,Net,Store,Stream,Consensus}/**/Spec.cinch`), 128-byte cache-line isolation audit (`Engine/Ring/Spsc.cinch`), JPL-strict LRAT primitive proof checks (`Prim/SimdExt.cinch`, `Prim/Wide.cinch`, `Text/Crc64.cinch`), implementation-attached proofs, `verify-codegen` translation validation, and unsafe boundary contract audits (`Prim/Atomic.cinch`, `Prim/Sys/Io/{Linux,Darwin}.cinch`) in a single command:
 
 ```bash
 ./tooling/verification/run-formal-gates.sh --wave-sweep

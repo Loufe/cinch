@@ -9,24 +9,24 @@ fn run(source: &str) {
     for (name, contents) in [
         (
             "Text.Json.Binary32",
-            include_str!("../prelude/text/json/binary32.cinch"),
+            include_str!("../../packages/stdlib/text/json/binary32.cinch"),
         ),
         (
             "Text.Json.Value",
-            include_str!("../prelude/text/json/value.cinch"),
+            include_str!("../../packages/stdlib/text/json/value.cinch"),
         ),
-        ("Data.Array", include_str!("../prelude/data/array.cinch")),
+        ("Data.Array", include_str!("../../packages/stdlib/data/array.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Unicode.Kernel",
-            include_str!("../prelude/data/unicode/kernel.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
         ),
         (
             "Data.Unicode.Tables",
-            include_str!("../prelude/data/unicode/tables.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
@@ -100,7 +100,7 @@ fn json_value_buffers_positions_and_chunk_boundaries_are_independent() {
 /// Every public/private declaration and constructor owns canonical standard-library documentation.
 #[test]
 fn json_value_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/text/json/value.cinch");
+    let source = include_str!("../../packages/stdlib/text/json/value.cinch");
     let parsed = cinch::cinchdoc::parse_source(
         source,
         Some("Text.Json.Value"),
@@ -150,31 +150,31 @@ fn rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         for (name, contents) in [
             (
                 "Text.Json.Binary32",
-                include_str!("../prelude/text/json/binary32.cinch"),
+                include_str!("../../packages/stdlib/text/json/binary32.cinch"),
             ),
             (
                 "Text.Json.Value",
-                include_str!("../prelude/text/json/value.cinch"),
+                include_str!("../../packages/stdlib/text/json/value.cinch"),
             ),
-            ("Data.Array", include_str!("../prelude/data/array.cinch")),
+            ("Data.Array", include_str!("../../packages/stdlib/data/array.cinch")),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/data/bytes/word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
             (
                 "Data.Unicode.Kernel",
-                include_str!("../prelude/data/unicode/kernel.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
             ),
             (
                 "Data.Unicode.Tables",
-                include_str!("../prelude/data/unicode/tables.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
             ),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), contents).unwrap();
         }
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public JSON value scanning and float conversion paths for foreign targets.\nimport text/json/value\nimport data/bytes\nimport data/machine\nimport data/nat\nimport data/result\n\n-- | Exercise public 16-byte SIMD classification and hex-float rounding paths across targets.\nmain: Int\nmain =\n  let input = bytes-new 32 in\n  let quoted = json-quote-bytes input True in\n  let parsed = json-number-float64-result (json-number-from-bytes input) in\n  case json-compact quoted of\n    Ok out -> if bytes-len out > 0 && is-finite-f64 (json-numeric-value parsed) then 0 else 1\n    Err err -> 1\n",
+            common::cinch_corpus::source("lib_json_value", "rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");

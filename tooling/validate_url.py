@@ -54,7 +54,7 @@ def consumer(suite: str) -> str:
     """Render compact exact rows and shallow batches of large public-pipeline checks."""
     fixture = json.loads((ROOT / "seed/tests/fixtures/url-vectors.json").read_text())
     if suite == "pairs":
-        module = (ROOT / "seed/prelude/text/url/codec.cinch").read_text()
+        module = (ROOT / "packages/stdlib/text/url/codec.cinch").read_text()
         start = module.index("  prim hex-pair ::")
         end = module.index("\n  -- |", start)
         return (ROOT / "seed/tests/fixtures/url-pair-kernel.cinch.in").read_text().replace("__KERNEL__", module[start:end]).replace("__HASH__", str(fixture["hex_pair_hash"]))
@@ -131,7 +131,7 @@ def source_closure(project: Path, main: Path) -> list[Path]:
         if name in found or name in embedded:
             continue
         found.add(name)
-        original = ROOT / "seed/prelude" / (name.replace(".", "/") + ".cinch")
+        original = ROOT / "packages/stdlib" / (name.replace(".", "/") + ".cinch")
         text = original.read_text()
         path = project / f"{name}.cinch"
         path.write_text(text)

@@ -117,7 +117,7 @@ def check(cinch: Path, modules: list[str]) -> tuple[int, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cinch", type=Path, default=ROOT / "seed/target/release/cinch")
-    parser.add_argument("--base", type=Path, default=ROOT / "seed/prelude")
+    parser.add_argument("--base", type=Path, default=ROOT / "packages/stdlib")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-rounds", type=int, default=64)
     args = parser.parse_args()

@@ -58,15 +58,42 @@ export pg-replica-read-after, pg-pool-repack
 
 -- | Pooled slot specialization for `Postgres` at dependent version `ver` and access mode `access`.
 type PgSlot (r: Region) (ver: Nat) access =
-  PooledSlot (PgConn r ver access) PgStmtKey PgPreparedStmt PgCancelToken
+  PooledSlot {
+    conn = PgConn r ver access,
+    stmt-key = PgStmtKey,
+    prepared = PgPreparedStmt,
+    cancel-token = PgCancelToken,
+  }
 
 -- | Verified STM connection pool indexed by dependent server version `ver: Nat` and access capability `access`.
 type PgPool (r: Region) (ver: Nat) access =
-  Pool Postgres r (PgConn r ver access) (PgConnectConfig r) PgStmtKey PgPreparedStmt PgExecMeta PgServerError PgTxConfig PgCancelToken
+  Pool {
+    dialect = Postgres,
+    region = r,
+    conn = PgConn r ver access,
+    cfg = PgConnectConfig r,
+    stmt-key = PgStmtKey,
+    prepared = PgPreparedStmt,
+    exec-meta = PgExecMeta,
+    server-error = PgServerError,
+    tx-opts = PgTxConfig,
+    cancel-token = PgCancelToken,
+  }
 
 -- | Active transaction handle on a `PgPool r ver access`.
 type PgTx (r: Region) (ver: Nat) access =
-  TxHandle Postgres r (PgConn r ver access) (PgConnectConfig r) PgStmtKey PgPreparedStmt PgExecMeta PgServerError PgTxConfig PgCancelToken
+  TxHandle {
+    dialect = Postgres,
+    region = r,
+    conn = PgConn r ver access,
+    cfg = PgConnectConfig r,
+    stmt-key = PgStmtKey,
+    prepared = PgPreparedStmt,
+    exec-meta = PgExecMeta,
+    server-error = PgServerError,
+    tx-opts = PgTxConfig,
+    cancel-token = PgCancelToken,
+  }
 
 -- | Narrowed read-only transaction handle whose connection is statically typed `PgConn r ver PgReadOnly`!
 data PgReadOnlyTx (r: Region) (ver: Nat) = {
@@ -83,7 +110,7 @@ close-pg-prepared-on-wire:
   forall (r: Region) (ver: Nat) access.
   PgConn r ver access ->
   PgPreparedStmt ->
-  [IO r, STM] Result (BackendError PgServerError) Unit
+  [IO, STM] Result (BackendError PgServerError) Unit
 close-pg-prepared-on-wire conn prep =
   let raw = conn-raw conn in
   if raw-conn-is-broken raw then Ok ()
@@ -103,7 +130,7 @@ close-pg-prepared-on-wire conn prep =
 
 -- | Read wire frames until `MsgReadyForQuery` restores `WireReady` via `step-wire`.
 #[diverges]
-drain-until-rfq-loop: forall (r: Region). PgRawConn r -> [IO r, STM] Result (BackendError PgServerError) Unit
+drain-until-rfq-loop: forall (r: Region). PgRawConn r -> [IO, STM] Result (BackendError PgServerError) Unit
 drain-until-rfq-loop raw = do
   buf <- tvar-read-io raw.rx-buf
   off <- tvar-read-io raw.rx-off
@@ -138,7 +165,7 @@ drain-until-rfq-loop raw = do
 
 -- | Reset dirty `LISTEN` channels and/or session GUCs strictly following `postgres/kernel.decide-pg-checkin`!
 #[diverges]
-reset-pg-session: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [IO r, STM] Result (BackendError PgServerError) Unit
+reset-pg-session: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [IO, STM] Result (BackendError PgServerError) Unit
 reset-pg-session conn = do
   let raw = conn-raw conn
   st <- tvar-read-io raw.kstate
@@ -167,8 +194,19 @@ reset-pg-session conn = do
 #[diverges]
 make-pg-backend-ops:
   forall (r: Region) (ver: Nat) access.
-  (PgConnectConfig r -> [IO r, STM] Result (BackendError PgServerError) (PgConn r ver access, PgCancelToken)) ->
-  BackendOps Postgres r (PgConn r ver access) (PgConnectConfig r) PgStmtKey PgPreparedStmt PgExecMeta PgServerError PgTxConfig PgCancelToken
+  (PgConnectConfig r -> [IO, STM] Result (BackendError PgServerError) (PgConn r ver access, PgCancelToken)) ->
+  BackendOps {
+    dialect = Postgres,
+    region = r,
+    conn = PgConn r ver access,
+    cfg = PgConnectConfig r,
+    stmt-key = PgStmtKey,
+    prepared = PgPreparedStmt,
+    exec-meta = PgExecMeta,
+    server-error = PgServerError,
+    tx-opts = PgTxConfig,
+    cancel-token = PgCancelToken,
+  }
 make-pg-backend-ops connect-fn = BackendOps {
   dialect = Postgres,
   connect = connect-fn,
@@ -232,7 +270,7 @@ open-pg-pool-replica min-ver cfg max-open max-idle stmt-cache-cap =
 
 -- | Close all idle and active slots in `pool`.
 #[diverges]
-close-pg-pool: forall (r: Region) (ver: Nat) access. PgPool r ver access -> [IO r, STM] Unit
+close-pg-pool: forall (r: Region) (ver: Nat) access. PgPool r ver access -> [IO, STM] Unit
 close-pg-pool pool = close-pool pool
 
 -- | Read consistent `PoolStats` metrics from `pool`.
@@ -246,7 +284,7 @@ prepare-in-slot:
   PgSlot r ver access ->
   String ->
   List PgParam ->
-  [IO r, STM] (String, Bool)
+  [IO, STM] (String, Bool)
 prepare-in-slot slot sql params = do
   let key = PgStmtKey { sql = sql, param-oids = array-from-list ((\p -> (p: PgParam).oid) <$> params) }
   cache0 <- tvar-read-io slot.stmt-cache
@@ -277,7 +315,7 @@ pg-pool-query:
   String ->
   List PgParam ->
   RowDecoder Postgres a ->
-  [IO r, STM] Result (BackendError PgServerError) (List a)
+  [IO, STM] Result (BackendError PgServerError) (List a)
 pg-pool-query pool sql params decoder =
   with-conn pool (\slot ->
     case prepare-in-slot slot sql params of
@@ -297,7 +335,7 @@ pg-pool-query-opt:
   String ->
   List PgParam ->
   RowDecoder Postgres a ->
-  [IO r, STM] Result (BackendError PgServerError) (Option a)
+  [IO, STM] Result (BackendError PgServerError) (Option a)
 pg-pool-query-opt pool sql params decoder =
   case pg-pool-query pool sql params decoder of
     Err e -> Err e
@@ -313,7 +351,7 @@ pg-pool-query-one:
   String ->
   List PgParam ->
   RowDecoder Postgres a ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  [IO, STM] Result (BackendError PgServerError) a
 pg-pool-query-one pool sql params decoder =
   case pg-pool-query pool sql params decoder of
     Err e -> Err e
@@ -331,7 +369,7 @@ pg-pool-query-versioned:
   String ->
   List PgParam ->
   RowDecoder Postgres a ->
-  [IO r, STM] Result (BackendError PgServerError) (List a)
+  [IO, STM] Result (BackendError PgServerError) (List a)
 pg-pool-query-versioned _ pool sql params decoder =
   pg-pool-query pool sql params decoder
 
@@ -343,7 +381,7 @@ pg-pool-exec:
   PgPool r ver access ->
   String ->
   List PgParam ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 pg-pool-exec pool sql params =
   with-conn pool (\slot ->
     case prepare-in-slot slot sql params of
@@ -359,7 +397,7 @@ pg-pool-exec-versioned:
   PgPool r ver access ->
   String ->
   List PgParam ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 pg-pool-exec-versioned _ pool sql params =
   pg-pool-exec pool sql params
 
@@ -370,8 +408,8 @@ pg-with-rw-tx:
   PgWritable access =>
   PgPool r ver access ->
   PgIsolation ->
-  (PgTx r ver access -> [IO r, STM] Result (BackendError PgServerError) a) ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  (PgTx r ver access -> [IO, STM] Result (BackendError PgServerError) a) ->
+  [IO, STM] Result (BackendError PgServerError) a
 pg-with-rw-tx pool iso body =
   let cfg = PgTxConfig { isolation = iso, read-only = False, deferrable = False } in
   with-tx pool cfg False body
@@ -385,8 +423,8 @@ pg-with-ro-tx:
   PgPool r ver access ->
   PgIsolation ->
   Bool ->
-  (PgReadOnlyTx r ver -> [IO r, STM] Result (BackendError PgServerError) a) ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  (PgReadOnlyTx r ver -> [IO, STM] Result (BackendError PgServerError) a) ->
+  [IO, STM] Result (BackendError PgServerError) a
 pg-with-ro-tx pool iso deferrable body =
   let cfg = PgTxConfig { isolation = iso, read-only = True, deferrable = deferrable } in
   with-tx pool cfg True (\txh ->
@@ -398,8 +436,8 @@ pg-with-ro-tx pool iso deferrable body =
 pg-with-savepoint:
   forall a (r: Region) (ver: Nat) access.
   PgTx r ver access ->
-  (PgTx r ver access -> [IO r, STM] Result (BackendError PgServerError) a) ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  (PgTx r ver access -> [IO, STM] Result (BackendError PgServerError) a) ->
+  [IO, STM] Result (BackendError PgServerError) a
 pg-with-savepoint txh body = with-savepoint txh body
 
 -- | Execute `body` in a `SERIALIZABLE READ WRITE` transaction (`PgWritable access =>`), retrying up to `max-attempts` times
@@ -410,8 +448,8 @@ pg-with-serializable-retry:
   PgWritable access =>
   PgPool r ver access ->
   Nat ->
-  (PgTx r ver access -> [IO r, STM] Result (BackendError PgServerError) a) ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  (PgTx r ver access -> [IO, STM] Result (BackendError PgServerError) a) ->
+  [IO, STM] Result (BackendError PgServerError) a
 pg-with-serializable-retry pool max-attempts body =
   case pg-with-rw-tx pool PgSerializable body of
     Ok v -> Ok v
@@ -432,8 +470,8 @@ pg-replica-read-after:
   (190000 <= ver) =>
   PgPool r ver access ->
   CausalToken Postgres ->
-  (PgConn r ver PgReadOnly -> [IO r, STM] Result (BackendError PgServerError) a) ->
-  [IO r, STM] Result (BackendError PgServerError) a
+  (PgConn r ver PgReadOnly -> [IO, STM] Result (BackendError PgServerError) a) ->
+  [IO, STM] Result (BackendError PgServerError) a
 pg-replica-read-after replica-pool causal-tok body =
   with-conn replica-pool (\slot ->
     case conn-wait-for-lsn slot.conn causal-tok of
@@ -449,6 +487,6 @@ pg-pool-repack:
   PgPool r ver access ->
   Option String ->
   Option String ->
-  [IO r, STM] Result (BackendError PgServerError) PgExecMeta
+  [IO, STM] Result (BackendError PgServerError) PgExecMeta
 pg-pool-repack pool tbl-opt idx-opt =
   with-conn pool (\slot -> conn-repack slot.conn tbl-opt idx-opt)

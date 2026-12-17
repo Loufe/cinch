@@ -79,14 +79,7 @@ fn source(index: usize, mode: &str) -> String {
         ),
         _ => "control-case ()".to_owned(),
     };
-    format!(
-        "{}\n\
-         \x20 -- | Return a failing status when any independently recorded observation differs.\n\
-         \x20 main: [Mut r] Int\n\
-         \x20 main = if {action} then 0 else 1\n\
-         ",
-        include_str!("fixtures/heap-view-consumer.cinch")
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("lib_heap_view", "source"), &[("_p0", &(include_str!("fixtures/heap-view-consumer.cinch")).to_string()), ("_n_action", &(action).to_string())])
 }
 
 /// Build the explicit frontend and separate ordinary reclamation from poisoned-free quarantine checks.
@@ -95,25 +88,25 @@ fn run(index: usize, mode: &str) {
     for (name, contents) in [
         (
             "Data.Mutable.Heap",
-            include_str!("../prelude/data/mutable/heap.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/heap.cinch"),
         ),
         (
             "Data.Mutable.HeapView",
-            include_str!("../prelude/data/mutable/heap-view.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/heap-view.cinch"),
         ),
         (
             "Data.Mutable.Vec",
-            include_str!("../prelude/data/mutable/vec.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/vec.cinch"),
         ),
         (
             "Data.Mutable.Var",
-            include_str!("../prelude/data/mutable/var.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/var.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
     }

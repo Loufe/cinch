@@ -59,15 +59,15 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/data/time/duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/data/time/timestamp.cinch");
-const WEEKDAY: &str = include_str!("../prelude/data/time/weekday.cinch");
-const DATE: &str = include_str!("../prelude/data/time/date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/data/time/time-of-day.cinch");
-const DATE_TIME: &str = include_str!("../prelude/data/time/date-time.cinch");
-const SCAN: &str = include_str!("../prelude/text/time/scan.cinch");
-const ISO: &str = include_str!("../prelude/text/time/iso.cinch");
-const STRTIME: &str = include_str!("../prelude/text/time/strtime.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/time/scan.cinch");
+const ISO: &str = include_str!("../../packages/stdlib/text/time/iso.cinch");
+const STRTIME: &str = include_str!("../../packages/stdlib/text/time/strtime.cinch");
 
 const FIX_ISO_DATE: &str = include_str!("fixtures/time/e/iso_date.cinch");
 const FIX_ISO_TIME: &str = include_str!("fixtures/time/e/iso_time.cinch");
@@ -180,27 +180,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // trips exits with 4 and nothing else. `2024-02-30` is not a date.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-import data/result
-import text/time/iso
-
-parses: String -> Bool
-parses s = case date-from-string s of
-  Err _ -> False
-  Ok _ -> True
-
-check-leap-day: Int
-check-leap-day = if parses "2024-02-29" then 0 else 1
-
-check-year-end: Int
-check-year-end = if parses "2024-12-31" then 0 else 2
-
-check-deliberately-wrong: Int
-check-deliberately-wrong = if parses "2024-02-30" then 0 else 4
-
-main: Int
-main = check-leap-day + check-year-end + check-deliberately-wrong
-"#,
+        common::cinch_corpus::source("lib_time_e", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

@@ -411,6 +411,16 @@ impl EffLabel {
         EffLabel { head: head.into(), arg: Some(arg.into()), ty_arg: None }
     }
 
+    /// A label as written in a row or read back from an interface, with the
+    /// region it names if it names one. `IO` takes no region: one written on
+    /// it (the retired `IO r` spelling) is dropped, so `IO r` and `IO` are one
+    /// effect.
+    pub fn written(head: impl Into<Interned>, region: Option<Interned>) -> EffLabel {
+        let head = head.into();
+        let arg = if head.as_str() == "IO" { None } else { region };
+        EffLabel { head, arg, ty_arg: None }
+    }
+
     pub fn with_ty(head: impl Into<Interned>, ty: Ty) -> EffLabel {
         EffLabel { head: head.into(), arg: None, ty_arg: Some(Box::new(ty)) }
     }

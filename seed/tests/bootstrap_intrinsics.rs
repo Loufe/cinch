@@ -1,81 +1,85 @@
 //! Foreign declarations supplied after the Cinch checker has been compiled.
 mod common;
 
+use cinch::core::PrimOp;
+use std::{fs, process::Command};
+
 #[test]
 fn runtime_intrinsics_check_their_contract_and_retain_canonical_symbols() {
-    let dir = common::project("source_intrinsics", &[
-        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
-        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
-        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
-        ("Main.cinch", include_str!("../../compiler/programs/Run.Intrinsics.cinch")),
-    ]);
-    let exe = common::build(&dir, "Main.cinch", "intrinsics").expect("build the Cinch intrinsic checker");
-    let contracts = [
-        ("cinch.runtime.textSha256", "Bytes -> Bytes", "probe input = native input"),
-        ("cinch.runtime.textSha512", "Bytes -> Bytes", "probe input = native input"),
-        ("cinch.runtime.textSha1", "Bytes -> Bytes", "probe input = native input"),
-        ("cinch.runtime.textMd5", "Bytes -> Bytes", "probe input = native input"),
-        ("cinch.runtime.textHmacSha256", "Bytes -> Bytes -> Bytes", "probe key input = native key input"),
-        ("cinch.runtime.textF64ToDecimal", "F64 -> Bytes", "probe input = native input"),
-        ("cinch.runtime.textF64FromDecimal", "Bytes -> F64", "probe input = native input"),
-    ];
-    let mut cases = Vec::new();
-    for (symbol, scheme, body) in contracts {
-        // These are the seed's actual runtime symbols, not source aliases.
-        let cinch::core::PrimOp::Text(op) = cinch::core::PrimOp::from_symbol(symbol).unwrap() else { panic!("not a text intrinsic") };
-        let external = op.extern_name();
-        cases.push((symbol.to_owned(), external.to_owned(), format!("foreign import ccall \"{symbol}\" native: {scheme}\n  probe: {scheme}\n  {body}"), None));
-    }
-    for identity in ["cinch.runtime.natAdd", "cinch.runtime.natMul"] {
-        let cinch::core::PrimOp::Nat(op) = cinch::core::PrimOp::from_symbol(identity).unwrap() else { panic!("not a Nat intrinsic") };
-        let scheme = "Nat -> Nat -> Nat";
-        cases.push((identity.into(), op.extern_name().into(), format!("foreign import ccall \"{identity}\" native: {scheme}\n  probe: {scheme}\n  probe = native"), None));
-    }
-    let symbol = "cinch.runtime.textSha256";
-    for (identity, scheme) in [
-        ("cinch.prim.eqI64", "I64 -> I64 -> Bool"),
-        ("cinch.prim.wrappingAddI64", "I64 -> I64 -> I64"),
-        ("cinch.prim.wrappingSubI64", "I64 -> I64 -> I64"),
-    ] {
-        assert_eq!(cinch::core::PrimOp::from_symbol(identity).unwrap().symbol(), identity);
-        cases.push((identity.into(), identity.into(), format!("foreign import ccall \"{identity}\" native: {scheme}\n  probe: {scheme}\n  probe = native"), None));
-    }
-    for (name, identity, scheme, message) in [
-        ("machine wrong carrier", "cinch.prim.eqI64", "Int -> Int -> Bool", "type mismatch"),
-        ("machine wrong result", "cinch.prim.wrappingAddI64", "I64 -> I64 -> Bool", "type mismatch"),
-        ("machine wrong arity", "cinch.prim.wrappingSubI64", "I64 -> I64", "type mismatch"),
-        ("machine polymorphic", "cinch.prim.eqI64", "forall a. a -> a -> Bool", "cannot be polymorphic"),
-        ("machine unknown operation", "cinch.prim.imaginaryI64", "I64 -> I64 -> I64", "is not a cinch intrinsic"),
-        ("Nat intrinsic wrong carrier", "cinch.runtime.natMul", "Int -> Int -> Int", "type mismatch"),
-    ] {
-        cases.push((identity.into(), identity.into(), format!("foreign import ccall \"{identity}\" native :: {scheme}"), Some((name, message))));
-    }
-    for (name, source, message) in [
-        ("first class", "foreign import ccall \"cinch.runtime.textSha256\" native: Bytes -> Bytes\n  probe: Bytes -> Bytes\n  probe = native", None),
-        ("named domain", "foreign import ccall \"cinch.runtime.textSha256\" native: (input: Bytes) -> Bytes\n  probe: Bytes -> Bytes\n  probe input = native input", None),
-        ("wrong input", "foreign import ccall \"cinch.runtime.textSha256\" native :: Int -> Bytes", Some("type mismatch")),
-        ("wrong output", "foreign import ccall \"cinch.runtime.textF64FromDecimal\" native :: Bytes -> Bytes", Some("type mismatch")),
-        ("wrong arity", "foreign import ccall \"cinch.runtime.textHmacSha256\" native :: Bytes -> Bytes", Some("type mismatch")),
-        ("polymorphic", "foreign import ccall \"cinch.runtime.textSha256\" native :: forall a. a -> a", Some("cannot be polymorphic")),
-        ("wrong effects", "foreign import ccall \"cinch.runtime.textSha256\" native: forall r. Bytes -> [IO r] Bytes", Some("cannot be polymorphic")),
-        ("unknown intrinsic", "foreign import ccall \"cinch.runtime.textImaginary\" native :: Bytes -> Bytes", Some("is not a cinch intrinsic")),
-        ("unknown C symbol", "foreign import ccall \"untrusted_hash\" native :: Bytes -> Bytes", Some("accounted result effects")),
-        ("wrong ABI", "foreign import component \"cinch.runtime.textSha256\" native :: Bytes -> Bytes", Some("requires foreign import ccall")),
-        ("export", "foreign export ccall \"cinch.runtime.textSha256\" native :: Bytes -> Bytes", Some("a foreign export wraps a defined function")),
-        ("duplicate", "foreign import ccall \\\"cinch.runtime.textSha256\\\" native :: Bytes -> Bytes\\n  foreign import ccall \\\"cinch.runtime.textMd5\\\" native :: Bytes -> Bytes", Some("duplicate intrinsic binding")),
-        ("source replacement", "foreign import ccall \\\"cinch.runtime.textSha256\\\" native :: Bytes -> Bytes\\n  native input = input", Some("cannot also have a source definition")),
-    ] {
-        cases.push((symbol.into(), "cinch_text_sha256".into(), source.into(), message.map(|m| (name, m))));
-    }
-    for (identity, external, body, refusal) in cases {
-        let source = format!("{body}\nmain: Int\nmain = 0\n");
-        std::fs::write(dir.join("source.cinch"), &source).unwrap();
-        std::fs::write(dir.join("identity.txt"), &identity).unwrap();
-        std::fs::write(dir.join("external.txt"), &external).unwrap();
-        let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
+    let dir = common::project(
+        "source_intrinsics",
+        &[("Main.cinch", include_str!("../../compiler/programs/Run.Intrinsics.cinch"))],
+    );
+    let exe = common::build_executable(&dir, "Main.cinch", "intrinsics")
+        .expect("build the Cinch intrinsic checker");
+    let run = |case: &str, status: i32| {
+        let source = common::cinch_corpus::source("bootstrap_intrinsics", case);
+        fs::write(dir.join("source.cinch"), source).unwrap();
+        let output = Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "intrinsic-report.txt");
-        assert_eq!(output.status.code(), Some(if refusal.is_some() {4} else {0}), "{identity} {refusal:?}; project {}\n{source}\n{report}\n{}", dir.display(), String::from_utf8_lossy(&output.stderr));
-        if let Some((name, message)) = refusal { assert!(report.contains(message), "{name}: {report}"); }
+        assert_eq!(
+            output.status.code(), Some(status),
+            "{case}; project {}\n{source}\n{report}\n{}",
+            dir.display(), String::from_utf8_lossy(&output.stderr),
+        );
+        report
+    };
+
+    for (case, identity) in [
+        ("sha256", "cinch.runtime.textSha256"),
+        ("first_class", "cinch.runtime.textSha256"),
+        ("named_domain", "cinch.runtime.textSha256"),
+        ("f64_to_decimal", "cinch.runtime.textF64ToDecimal"),
+        ("f64_from_decimal", "cinch.runtime.textF64FromDecimal"),
+        ("nat_add", "cinch.runtime.natAdd"),
+        ("nat_mul", "cinch.runtime.natMul"),
+        ("nat_word_count", "cinch.runtime.natWordCount"),
+        ("int_word_count", "cinch.runtime.intWordCount"),
+        ("nat_word_at", "cinch.runtime.natWordAt"),
+        ("int_word_at", "cinch.runtime.intWordAt"),
+        ("eq_i64", "cinch.prim.eqI64"),
+        ("wrapping_add_i64", "cinch.prim.wrappingAddI64"),
+        ("wrapping_sub_i64", "cinch.prim.wrappingSubI64"),
+    ] {
+        // Runtime calls have a separate ABI symbol. Machine operations lower directly.
+        let op = PrimOp::from_symbol(identity).unwrap();
+        assert_eq!(op.symbol(), identity);
+        let external = match op {
+            PrimOp::Text(text) => text.extern_name(),
+            PrimOp::Nat(nat) => nat.extern_name(),
+            PrimOp::Int(int) => int.extern_name(),
+            _ if identity.starts_with("cinch.prim.") => identity,
+            _ => panic!("unexpected runtime intrinsic {identity}"),
+        };
+        fs::write(dir.join("identity.txt"), identity).unwrap();
+        fs::write(dir.join("external.txt"), external).unwrap();
+        run(case, 0);
+    }
+
+    for (case, message) in [
+        ("machine_wrong_carrier", "type mismatch"),
+        ("machine_wrong_result", "type mismatch"),
+        ("machine_wrong_arity", "type mismatch"),
+        ("machine_polymorphic", "cannot be polymorphic"),
+        ("machine_unknown", "is not a cinch intrinsic"),
+        ("nat_wrong_carrier", "type mismatch"),
+        ("word_count_wrong_carrier", "type mismatch"),
+        ("word_wrong_index", "type mismatch"),
+        ("word_wrong_result", "type mismatch"),
+        ("wrong_input", "type mismatch"),
+        ("wrong_output", "type mismatch"),
+        ("wrong_arity", "type mismatch"),
+        ("polymorphic", "cannot be polymorphic"),
+        ("wrong_effects", "type mismatch"),
+        ("unknown_intrinsic", "is not a cinch intrinsic"),
+        ("unknown_c_symbol", "accounted result effects"),
+        ("wrong_abi", "requires foreign import ccall"),
+        ("export", "a foreign export wraps a defined function"),
+        ("duplicate", "duplicate intrinsic binding"),
+        ("source_replacement", "cannot also have a source definition"),
+    ] {
+        let report = run(case, 4);
+        assert!(report.contains(message), "{case}: expected {message:?} in {report}");
     }
     common::cleanup(&dir);
 }

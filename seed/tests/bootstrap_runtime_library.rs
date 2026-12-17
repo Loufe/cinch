@@ -20,33 +20,15 @@ fn checked_library_roots_emit_linkable_owned_and_specialized_workers() {
         ("Main.cinch", include_str!("../../compiler/programs/Run.RuntimeLibrary.cinch")),
     ]);
     let emitter = common::build_executable(&dir, "Main.cinch", "library-emitter").expect("build actual Cinch library emitter");
-    let source = r#"data Parcel a
-  | Parcel: a -> Parcel a
-identity: forall a. a -> a
-identity x = x
-wrap: Int -> Parcel Int
-wrap x = Parcel x
-unwrap: Parcel Int -> Int
-unwrap p = case p of Parcel x -> x
-helper: Int -> Int
-helper n = n + 1
-answer: Int
-answer = helper 41
-partial: Int -> Int -> Int
-partial n = \x -> n + x
-apply: (Int -> Int) -> Int -> Int
-apply f n = f n
-dead: Int
-dead = 99
-"#;
+    let source = common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers");
     let cases = [
         (source, r#"[["answer",[]],["identity",[0]],["identity",[1]],["identity",[2]],["wrap",[]],["unwrap",[]],["partial",[]],["apply",[]],["answer",[]]]"#, 0, ""),
-        ("other: Int\nother = 42\n", r#"[["other",[]]]"#, 0, ""),
+        (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_2"), r#"[["other",[]]]"#, 0, ""),
         (source, r#"[["missing",[]]]"#, 5, "demanded runtime definition is absent"),
         (source, r#"[["identity",[]]]"#, 5, "first-order runtime representation specialization"),
         (source, r#"[["identity",[3]]]"#, 5, "first-order runtime representation specialization"),
         (source, r#"[["answer",[0]]]"#, 5, "first-order runtime representation specialization"),
-        ("wrong: Int\nwrong = True\n", r#"[["wrong",[]]]"#, 4, ""),
+        (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_3"), r#"[["wrong",[]]]"#, 4, ""),
     ];
     for (index, (source, roots, _, _)) in cases.iter().enumerate() {
         std::fs::write(dir.join(format!("input-{index}.source")), source).unwrap();

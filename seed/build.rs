@@ -47,7 +47,7 @@ fn build_identity() {
     }
     // Base prelude modules are loaded from disk at runtime (via `package.toml`)
     // and hashed directly into `store::package_key_for`, so editing `.cinch` files
-    // under `prelude/` does not invalidate `CINCH_BUILD_ID` or trigger Rust rebuilds.
+    // under `packages/stdlib/` does not invalidate `CINCH_BUILD_ID` or trigger Rust rebuilds.
     files.sort();
     files.dedup();
     // FNV-1a 64: stable across toolchains, unlike `DefaultHasher`.

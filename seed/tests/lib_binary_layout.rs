@@ -38,29 +38,29 @@ fn run(checks: Vec<String>, contracts: bool, optimized: bool) {
     for (name, source) in [
         (
             "Text.Binary.Layout",
-            include_str!("../prelude/text/binary/layout.cinch"),
+            include_str!("../../packages/stdlib/text/binary/layout.cinch"),
         ),
         (
             "Effect.Binary",
-            include_str!("../prelude/effect/binary.cinch"),
+            include_str!("../../packages/stdlib/effect/binary.cinch"),
         ),
-        ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/effect/stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Float",
-            include_str!("../prelude/data/float.cinch"),
+            include_str!("../../packages/stdlib/data/float.cinch"),
         ),
         (
             "Data.Complex",
-            include_str!("../prelude/data/complex.cinch"),
+            include_str!("../../packages/stdlib/data/complex.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -71,7 +71,7 @@ fn run(checks: Vec<String>, contracts: bool, optimized: bool) {
     }
     let mut names = Vec::new();
     for (index, batch) in checks.chunks(96).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent runtime fixture batch {index}.\n  checks{index}: forall r. [IO r] Bool\n  checks{index} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_binary_layout", "run"), &[("_n_index", &(index).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -82,7 +82,7 @@ fn run(checks: Vec<String>, contracts: bool, optimized: bool) {
         source.push_str("\n    ]\n");
         names.push(format!("checks{index} ()"));
     }
-    source.push_str(&format!("\n  -- | Observe the complete public fixture result.\n  main: [IO r] Int\n  main = if {} then 0 else 1\n", names.join(" && ")));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_binary_layout", "run_2"), &[("_p0", &(names.join(" && ")).to_string())]));
     let input = directory.path().join("Main.cinch");
     std::fs::write(&input, source).unwrap();
     let exe = directory.path().join("consumer");
@@ -312,41 +312,12 @@ fn rust_binary_layout_optimized_ownership_contracts() {
 fn binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets() {
     let directory = tempfile::tempdir().unwrap();
     let kernels = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/text/binary.cinch"),
-        include_str!("../prelude/data/float.cinch"),
-        include_str!("../prelude/data/complex.cinch"),
-        include_str!("../prelude/text/binary/layout.cinch"),
-        r#"-- | Root complete packed integer-array, scalar, endian and float binary layouts in portable objects.
-import data/bool
-import data/bytes
-import data/list
-import data/machine
-import data/nat
-import data/result
-import text/binary/layout
-
--- | Exercise scalar reads/writes, float bitcasts, native endianness and 4-lane SIMD arrays.
-main: Int
-main =
-  let buf = bytes-new 16 in
-  let w32 = binary-put-u32 BinaryNativeEndian buf 0 0x12345678 in
-  let r16 = binary-read-u16 BinaryBigEndian buf 0 in
-  let r64 = binary-read-u64 BinaryLittleEndian buf 0 in
-  let f64-val = binary-f64-from-bits 0x3FF0000000000000 in
-  let f32-val = binary-f32-from-bits 0x3F800000 in
-  let enc-f64 = binary-encode binary-f64 BinaryBigEndian f64-val in
-  let enc-arr32 = binary-encode (binary-array 4 binary-u32) BinaryBigEndian [1, 2, 3, 4] in
-  let dec-arr32 = binary-decode (binary-array 4 binary-u32) BinaryNativeEndian buf in
-  let ok-w = case w32 of { Ok _ -> True; Err _ -> False } in
-  let ok16 = case r16 of { Ok v -> ne-u16 v 0; Err _ -> False } in
-  let ok64 = case r64 of { Ok v -> ne-u64 v 0; Err _ -> False } in
-  let ok-f = eq-u64 (binary-f64-bits f64-val) 0x3FF0000000000000 && eq-u32 (binary-f32-bits f32-val) 0x3F800000 in
-  let ok-enc = case enc-f64 of { Ok b -> bytes-len b == 8; Err _ -> False } in
-  let ok-arr = case enc-arr32 of { Ok b -> bytes-len b == 16; Err _ -> False } in
-  let ok-dec = case dec-arr32 of { Ok pair -> (case pair of { (xs, n) -> n == 16 }); Err _ -> False } in
-  if ok-w && ok16 && ok64 && ok-f && ok-enc && ok-arr && ok-dec then 0 else 1
-"#,
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/text/binary.cinch"),
+        include_str!("../../packages/stdlib/data/float.cinch"),
+        include_str!("../../packages/stdlib/data/complex.cinch"),
+        include_str!("../../packages/stdlib/text/binary/layout.cinch"),
+        common::cinch_corpus::source("lib_binary_layout", "binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets"),
     ]
     .join("\n");
     for (triple, arch, endian) in [
@@ -426,11 +397,11 @@ fn binary_layout_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Binary.Layout",
-            include_str!("../prelude/text/binary/layout.cinch"),
+            include_str!("../../packages/stdlib/text/binary/layout.cinch"),
         ),
         (
             "Effect.Binary",
-            include_str!("../prelude/effect/binary.cinch"),
+            include_str!("../../packages/stdlib/effect/binary.cinch"),
         ),
     ] {
         let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();

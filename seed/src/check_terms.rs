@@ -359,11 +359,7 @@ impl Checker {
                         "a #[multishot] effect cannot escape a `withScope` structured concurrency boundary",
                     ));
                 }
-                // Evidence-carrying `[IO r]` replaces `Io r` & `Diverge`.
-                self.perform(&EffRow {
-                    labels: vec![EffLabel::with_arg("IO", r.clone())],
-                    tail: RowTail::Closed,
-                })?;
+                self.perform(&EffRow::closed(vec![EffLabel::plain("IO")]))?;
                 self.perform(&e)?;
                 let operation = PrimOp::Conc(ConcOp::WithScope);
                 let call = app_spine(ECore::Prim(operation), vec![kcore]);
@@ -832,7 +828,7 @@ impl Checker {
                 let e = self.uni.fresh_row();
                 let a = self.uni.fresh();
                 let cancel_ty = Ty::Thunk {
-                    eff: EffRow::closed(vec![EffLabel::with_arg("IO", r.clone())]),
+                    eff: EffRow::closed(vec![EffLabel::plain("IO")]),
                     inner: Box::new(Ty::Unit),
                 };
                 // The wake-up hook runs zero or one times (only when the

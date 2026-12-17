@@ -1,0 +1,328 @@
+
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/option
+import data/result
+import data/string
+import engine/sim
+import engine/sim/faults
+import engine/types
+import prim/atomic
+import store/kv/engine
+import store/wal/engine
+
+copy-str-dma: String -> I64 -> [MVar] U32
+copy-str-dma s dst = do
+  let b = string-to-bytes s
+  let n = bytes-len b
+  _ <- copy-bytes-dma b 0 dst n
+  wrapping-i64-to-u32 (nat-to-i64 n)
+
+copy-bytes-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
+copy-bytes-dma b i dst n =
+  if i >= n then ()
+  else if i < bytes-len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (nat-to-i64 i)) (bytes-get-u8 b i)
+    copy-bytes-dma b (i + 1) dst n
+  else ()
+
+dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
+dma-eq-str addr len expected =
+  let b = string-to-bytes expected in
+  if u32-to-nat len /= bytes-len b then False
+  else dma-eq-bytes addr b 0 (bytes-len b)
+
+dma-eq-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
+dma-eq-bytes addr b i n =
+  if i >= n then True
+  else if i < bytes-len b then
+    if eq-u8 (raw-load-u8 (wrapping-add-i64 addr (nat-to-i64 i))) (bytes-get-u8 b i) then
+      dma-eq-bytes addr b (i + 1) n
+    else False
+  else False
+
+-- Format deterministic key "k:<idx>" into `buf`, returning byte length.
+make-key: I64 -> U32 -> [MVar] U32
+make-key buf idx = do
+  _0 <- raw-store-u8 buf 107 -- 'k'
+  _1 <- raw-store-u8 (wrapping-add-i64 buf 1) 58 -- ':'
+  n <- kv-format-i64-dma (wrapping-add-i64 buf 2) (u32-to-i64 idx)
+  wrapping-add-u32 2 n
+
+-- Format deterministic value "val-<tag>-<idx>" into `buf`, returning byte length.
+make-val: I64 -> U32 -> U32 -> [MVar] U32
+make-val buf tag idx = do
+  _0 <- raw-store-u8 buf 118 -- 'v'
+  _1 <- raw-store-u8 (wrapping-add-i64 buf 1) 45 -- '-'
+  n1 <- kv-format-i64-dma (wrapping-add-i64 buf 2) (u32-to-i64 tag)
+  let p1 = wrapping-add-u32 2 n1
+  _2 <- raw-store-u8 (wrapping-add-i64 buf (u32-to-i64 p1)) 45
+  let p2 = wrapping-add-u32 p1 1
+  n2 <- kv-format-i64-dma (wrapping-add-i64 buf (u32-to-i64 p2)) (u32-to-i64 idx)
+  wrapping-add-u32 p2 n2
+
+insert-range: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] Bool
+insert-range sh kbuf vbuf i end tag =
+  if ge-u32 i end then True
+  else do
+    kl <- make-key kbuf i
+    vl <- make-val vbuf tag i
+    st <- kv-shard-set sh kbuf kl vbuf vl
+    if ne-u8 st kv-ok then False
+      else insert-range sh kbuf vbuf (wrapping-add-u32 i 1) end tag
+
+delete-even: KvShard -> I64 -> U32 -> U32 -> [MVar] Bool
+delete-even sh kbuf i end =
+  if ge-u32 i end then True
+  else do
+    kl <- make-key kbuf i
+    d <- kv-shard-del sh kbuf kl
+    if ne-u8 d 1 then False
+      else delete-even sh kbuf (wrapping-add-u32 i 2) end
+
+verify-range: KvShard -> I64 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] Bool
+verify-range sh kbuf vbuf i end step tag =
+  if ge-u32 i end then True
+  else do
+    kl <- make-key kbuf i
+    vl <- make-val vbuf tag i
+    gr <- kv-shard-get sh kbuf kl
+    if eq-u8 gr.kv-found 0 || ne-u32 gr.kv-val-len vl then False
+      else if not (check-eq-dma gr.kv-val-addr vbuf 0 vl) then False
+      else verify-range sh kbuf vbuf (wrapping-add-u32 i step) end step tag
+
+check-eq-dma: I64 -> I64 -> U32 -> U32 -> [MVar] Bool
+check-eq-dma a b i n =
+  if ge-u32 i n then True
+  else if eq-u8 (raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i))) (raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i))) then
+    check-eq-dma a b (wrapping-add-u32 i 1) n
+  else False
+
+-- Part A: SwissTable 32-slot (2-group) insert, cross-group probe chains,
+-- delete creating tombstones, lookup across tombstones, update in place,
+-- and tombstone reuse!
+test-swisstable-and-tombstones: I64 -> I64 -> [IO, MVar] U32
+test-swisstable-and-tombstones kbuf vbuf =
+  case kv-shard-new (core-id 0) 32 16384 64 1000 of
+    None -> 10
+    Some sh -> do
+      -- Insert 26 keys into 32 slots (> 80% load, guarantees multi-group probe chains!)
+      ok1 <- insert-range sh kbuf vbuf 0 26 1
+      c1 <- kv-shard-live-count sh
+      -- Update all 26 keys in place with tag 2
+      ok2 <- insert-range sh kbuf vbuf 0 26 2
+      ok2v <- verify-range sh kbuf vbuf 0 26 1 2
+      -- Delete 13 even keys (creates tombstones in filled groups)
+      ok3 <- delete-even sh kbuf 0 26
+      c2 <- kv-shard-live-count sh
+      -- Odd keys must still all be found across tombstones!
+      ok4 <- verify-range sh kbuf vbuf 1 26 2 2
+      -- Re-insert 13 brand new keys (100..113) reusing tombstones + freed arena chunks!
+      arena-before <- kv-shard-arena-used sh
+      ok5 <- insert-range sh kbuf vbuf 100 113 3
+      arena-after <- kv-shard-arena-used sh
+      c3 <- kv-shard-live-count sh
+      ok6 <- verify-range sh kbuf vbuf 1 26 2 2 && verify-range sh kbuf vbuf 100 113 1 3
+      _d <- kv-shard-destroy sh
+      if not ok1 || ne-u32 c1 26 then 11
+        else if not ok2 || not ok2v then 12
+        else if not ok3 || ne-u32 c2 13 then 13
+        else if not ok4 then 14
+        else if not ok5 || ne-u32 c3 26 then 15
+        else if gt-u32 arena-after arena-before then 16
+        else if not ok6 then 17
+        else 0
+
+-- Part B: INCR/DECR edge cases + active (TimerWheel) & passive TTL expiry
+test-incr-and-ttl: I64 -> I64 -> [IO, MVar] U32
+test-incr-and-ttl kbuf vbuf =
+  case kv-shard-new (core-id 0) 64 32768 128 1000 of
+    None -> 20
+    Some sh -> do
+      -- 1. INCR/DECR on missing key, existing int, non-int, and I64::MAX overflow
+      kl-cnt <- copy-str-dma "counter" kbuf
+      r1 <- kv-shard-incr sh kbuf kl-cnt
+      r2 <- kv-shard-incr sh kbuf kl-cnt
+      r3 <- kv-shard-decr sh kbuf kl-cnt
+      gr-cnt <- kv-shard-get sh kbuf kl-cnt
+      ok-cnt <- (
+        eq-u8 r1.kv-int-status kv-ok && eq-i64 r1.kv-int-val 1
+          && eq-u8 r2.kv-int-status kv-ok && eq-i64 r2.kv-int-val 2
+          && eq-u8 r3.kv-int-status kv-ok && eq-i64 r3.kv-int-val 1
+          && eq-u8 gr-cnt.kv-found 1 && dma-eq-str gr-cnt.kv-val-addr gr-cnt.kv-val-len "1")
+
+      kl-str <- copy-str-dma "notnum" kbuf
+      vl-str <- copy-str-dma "hello" vbuf
+      _s1 <- kv-shard-set sh kbuf kl-str vbuf vl-str
+      r-bad <- kv-shard-incr sh kbuf kl-str
+
+      kl-max <- copy-str-dma "maxint" kbuf
+      vl-max <- copy-str-dma "9223372036854775807" vbuf
+      _s2 <- kv-shard-set sh kbuf kl-max vbuf vl-max
+      r-ov <- kv-shard-incr sh kbuf kl-max
+
+      -- 2. Active TimerWheel expiry (SET PX 50ms -> deadline 1050ms -> tick to 1060ms)
+      kl-act <- copy-str-dma "ttl:active" kbuf
+      vl-act <- copy-str-dma "soon-gone" vbuf
+      _sa <- kv-shard-set-px sh kbuf kl-act vbuf vl-act 50
+      pttl-before <- kv-shard-pttl sh kbuf kl-act
+      evicted <- kv-shard-tick sh 1060
+      gr-act <- kv-shard-get sh kbuf kl-act
+      ttl-act-after <- kv-shard-ttl sh kbuf kl-act
+
+      -- 3. Passive expiry on read (SET EX 2s at t=1060 -> deadline 3060;
+      --    advance shard clock to 3100 WITHOUT calling kv-shard-tick -> GET/EXISTS/TTL must NOT observe it!)
+      kl-pas <- copy-str-dma "ttl:passive" kbuf
+      vl-pas <- copy-str-dma "hidden" vbuf
+      _sp <- kv-shard-set-ex sh kbuf kl-pas vbuf vl-pas 2
+      ttl-pas-live <- kv-shard-ttl sh kbuf kl-pas
+      _clk <- kv-shard-set-now-ms sh 3100
+      gr-pas <- kv-shard-get sh kbuf kl-pas
+      ex-pas <- kv-shard-exists sh kbuf kl-pas
+
+      -- 4. Stale timer cancellation: SET PX 100ms, then overwrite with persistent SET,
+      --    then tick past 100ms -> persistent key MUST still be alive!
+      _t0 <- kv-shard-tick sh 3100
+      kl-keep <- copy-str-dma "ttl:overwritten" kbuf
+      vl-k1 <- copy-str-dma "temp" vbuf
+      _sk1 <- kv-shard-set-px sh kbuf kl-keep vbuf vl-k1 100
+      vl-k2 <- copy-str-dma "forever" vbuf
+      _sk2 <- kv-shard-set sh kbuf kl-keep vbuf vl-k2
+      _t1 <- kv-shard-tick sh 3500
+      gr-keep <- kv-shard-get sh kbuf kl-keep
+      ok-keep <- eq-u8 gr-keep.kv-found 1 && dma-eq-str gr-keep.kv-val-addr gr-keep.kv-val-len "forever"
+      ttl-keep <- kv-shard-ttl sh kbuf kl-keep
+
+      -- 5. EXPIRE on existing key & missing key
+      kl-exp <- copy-str-dma "exp:target" kbuf
+      vl-exp <- copy-str-dma "42" vbuf
+      _se <- kv-shard-set sh kbuf kl-exp vbuf vl-exp
+      e-ok <- kv-shard-expire sh kbuf kl-exp 5
+      r-inc-ttl <- kv-shard-incr sh kbuf kl-exp
+      ttl-preserved <- kv-shard-ttl sh kbuf kl-exp
+      _t2 <- kv-shard-tick sh 9000
+      gr-exp-gone <- kv-shard-get sh kbuf kl-exp
+
+      _d <- kv-shard-destroy sh
+      if not ok-cnt then 21
+        else if ne-u8 r-bad.kv-int-status kv-err-not-int || ne-u8 r-ov.kv-int-status kv-err-overflow then 22
+        else if ne-i64 pttl-before 50 || ne-u32 evicted 1 || ne-u8 gr-act.kv-found 0 || ne-i64 ttl-act-after (-2) then 23
+        else if ne-i64 ttl-pas-live 2 || ne-u8 gr-pas.kv-found 0 || ne-u8 ex-pas 0 then 24
+        else if not ok-keep || ne-i64 ttl-keep (-1) then 25
+        else if ne-u8 e-ok 1 || ne-i64 r-inc-ttl.kv-int-val 43 || ne-i64 ttl-preserved 5 || ne-u8 gr-exp-gone.kv-found 0 then 26
+        else 0
+
+-- Part C: Store.Wal AOF durability + power-loss crash recovery!
+test-wal-aof-recovery-full: forall (r: Region). I64 -> I64 -> [IO, IO r, MVar, Mut r] U32
+test-wal-aof-recovery-full kbuf vbuf = do
+  w <- sim-world-new 424242 faults-clean
+  fd <- sim-disk-open w 4096 16
+  ops <- wal-sim-disk-ops w 4096 16
+  case wal-engine-new fd 65536 16384 1 of
+    None -> 30
+    Some wal1 ->
+      case kv-shard-new (core-id 0) 64 32768 64 1000 of
+        None -> do
+          _dw <- wal-engine-destroy wal1
+          31
+        Some sh1 -> do
+          e0 <- wal-init-segment ops wal1
+          case io-error-is-ok e0 of
+            False -> do
+              _ds <- kv-shard-destroy sh1
+              _dw <- wal-engine-destroy wal1
+              32
+            True -> do
+              kl1 <- copy-str-dma "user:1" kbuf
+              vl1 <- copy-str-dma "alice" vbuf
+              _l1 <- kv-shard-set-wal sh1 wal1 kbuf kl1 vbuf vl1
+              kl2 <- copy-str-dma "user:2" kbuf
+              vl2 <- copy-str-dma "bob" vbuf
+              _l2 <- kv-shard-set-wal sh1 wal1 kbuf kl2 vbuf vl2
+              _d2 <- kv-shard-del-wal sh1 wal1 kbuf kl2
+              kl3 <- copy-str-dma "hits" kbuf
+              _i1 <- kv-shard-incr-wal sh1 wal1 kbuf kl3
+              _i2 <- kv-shard-incr-wal sh1 wal1 kbuf kl3
+              _i3 <- kv-shard-incr-wal sh1 wal1 kbuf kl3
+              kl4 <- copy-str-dma "session:old" kbuf
+              vl4 <- copy-str-dma "expired" vbuf
+              _l4 <- kv-shard-set-px-wal sh1 wal1 kbuf kl4 vbuf vl4 500
+              kl5 <- copy-str-dma "session:live" kbuf
+              vl5 <- copy-str-dma "active" vbuf
+              _l5 <- kv-shard-set-px-wal sh1 wal1 kbuf kl5 vbuf vl5 5000
+              case wal-group-commit ops wal1 of
+                Err _ -> do
+                  _ds <- kv-shard-destroy sh1
+                  _dw <- wal-engine-destroy wal1
+                  33
+                Ok committed-lsn -> do
+                  -- Stage an UN-FSYNCED write and simulate sudden power loss!
+                  kl-lost <- copy-str-dma "uncommitted" kbuf
+                  vl-lost <- copy-str-dma "phantom" vbuf
+                  _ll <- kv-shard-set-wal sh1 wal1 kbuf kl-lost vbuf vl-lost
+                  _uf <- wal-flush-unfsynced ops wal1
+                  _cr <- sim-disk-crash-power-loss! w fd
+                  _ds1 <- kv-shard-destroy sh1
+                  _dw1 <- wal-engine-destroy wal1
+                  -- Reopen fresh KvShard + WalEngine at t=2000ms and recover!
+                  case wal-engine-new fd 65536 16384 2 of
+                    None -> 34
+                    Some wal2 ->
+                      case kv-shard-new (core-id 0) 64 32768 64 2000 of
+                        None -> do
+                          _dw2 <- wal-engine-destroy wal2
+                          35
+                        Some sh2 ->
+                          case kv-shard-recover-wal ops wal2 fd sh2 2000 of
+                            Err _ -> do
+                              _ds2 <- kv-shard-destroy sh2
+                              _dw2 <- wal-engine-destroy wal2
+                              36
+                            Ok rep -> do
+                              ku1 <- copy-str-dma "user:1" kbuf
+                              gu1 <- kv-shard-get sh2 kbuf ku1
+                              ok-u1 <- eq-u8 gu1.kv-found 1 && dma-eq-str gu1.kv-val-addr gu1.kv-val-len "alice"
+                              ku2 <- copy-str-dma "user:2" kbuf
+                              gu2 <- kv-shard-get sh2 kbuf ku2
+                              kh <- copy-str-dma "hits" kbuf
+                              gh <- kv-shard-get sh2 kbuf kh
+                              ok-h <- eq-u8 gh.kv-found 1 && dma-eq-str gh.kv-val-addr gh.kv-val-len "3"
+                              kold <- copy-str-dma "session:old" kbuf
+                              gold <- kv-shard-get sh2 kbuf kold
+                              klive <- copy-str-dma "session:live" kbuf
+                              glive <- kv-shard-get sh2 kbuf klive
+                              ok-live <- eq-u8 glive.kv-found 1 && dma-eq-str glive.kv-val-addr glive.kv-val-len "active"
+                              pttl-live <- kv-shard-pttl sh2 kbuf klive
+                              klost <- copy-str-dma "uncommitted" kbuf
+                              glost <- kv-shard-get sh2 kbuf klost
+                              -- Tick recovered shard past 6000ms -> session:live expires via TimerWheel!
+                              ev <- kv-shard-tick sh2 6100
+                              glive-after <- kv-shard-get sh2 kbuf klive
+                              _ds2 <- kv-shard-destroy sh2
+                              _dw2 <- wal-engine-destroy wal2
+                              if ne-u64 rep.rec-durable-lsn committed-lsn then 37
+                                else if not ok-u1 then 38
+                                else if ne-u8 gu2.kv-found 0 then 39
+                                else if not ok-h then 40
+                                else if ne-u8 gold.kv-found 0 then 41
+                                else if not ok-live || ne-i64 pttl-live 4000 then 42
+                                else if ne-u8 glost.kv-found 0 then 43
+                                else if ne-u32 ev 1 || ne-u8 glive-after.kv-found 0 then 44
+                                else 0
+
+main: forall (r: Region). [IO, IO r, MVar, Mut r] Int
+main = do
+  dma <- engine-dma-alloc 4096 4096
+  if eq-u64 dma 0 then 99
+    else do
+      let kbuf = wrapping-u64-to-i64 dma
+      let vbuf = wrapping-add-i64 kbuf 512
+      r1 <- test-swisstable-and-tombstones kbuf vbuf
+      r2 <- if eq-u32 r1 0 then test-incr-and-ttl kbuf vbuf
+        else r1
+      r3 <- if eq-u32 r2 0 then test-wal-aof-recovery-full kbuf vbuf
+        else r2
+      _f <- engine-dma-free dma 4096
+      int-from-i64 (u32-to-i64 r3)

@@ -62,12 +62,12 @@ u64-to-nat-exact w = case checked-u64-to-i64 w of
     nat-add (nat-mul hi 4294967296) lo
 
 -- | Preserve actual source request widths in initialized private I/O storage.
-source: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> BufferSource r
+source: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> BufferSource
 source input at chunk together empties calls logging fast = let plain = buffer-source (\wanted -> source-read input at chunk together empties calls logging fast wanted) in
   if fast then buffer-source-with-transfer plain (\write -> source-transfer input at chunk together empties calls logging write) else plain
 
 -- | Advance the immutable transport cursor and distinguish transient emptiness from end-of-input.
-source-read: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> U64 -> [IO r] (ReadEvent, BufferSource r)
+source-read: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> Bool -> U64 -> [IO] (ReadEvent, BufferSource)
 source-read input at chunk together empties calls logging fast wanted =
   let wanted-nat = u64-to-nat-exact wanted in
   let logged = if logging then Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) else () in
@@ -82,7 +82,7 @@ source-read input at chunk together empties calls logging fast wanted =
   else (ReadEvent 0 (bytes-new 0) (Some BufferEnd), source input at chunk together 0 calls logging fast)
 
 -- | Expose a direct source transfer whose request log remains distinguishable from ordinary reads.
-source-transfer: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> (Bytes -> [IO r] WriteEvent) -> [IO r] (TransferEvent, BufferSource r)
+source-transfer: forall r. (io: Io r) => Bytes -> Nat -> Nat -> Bool -> Nat -> Cell/IoCell r (List Int) -> Bool -> (Bytes -> [IO] WriteEvent) -> [IO] (TransferEvent, BufferSource)
 source-transfer input at chunk together empties calls logging write =
   let logged = if logging then Cell/cell-write calls (Cons (-1) (Cell/cell-read calls)) else () in
   let remaining = if at <= bytes-len input then bytes-len input - at else 0 in
@@ -99,7 +99,7 @@ source-transfer input at chunk together empties calls logging write =
           None -> (TransferEvent 0 (Some (BufferInvalidWriteCount rem-u64 actual)), source input at chunk together empties calls logging True)
 
 -- | Produce an independently configured invalid source count without inventing initialized payload bytes.
-fault-source: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSource r
+fault-source: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSource
 fault-source fault calls = buffer-source (\wanted -> let wanted-nat = u64-to-nat-exact wanted in
   let logged = Cell/cell-write calls (Cons (nat-to-int wanted-nat) (Cell/cell-read calls)) in
   let actual = if fault < 0 then (-1) else
@@ -132,11 +132,11 @@ error-code status = case status of
   other -> 99
 
 -- | Construct a sink over explicit mutable transport state, so reset can reuse the same underlying transport.
-sink: forall r. (io: Io r) => Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> Cell/IoCell r Int -> Int -> BufferSink r
+sink: forall r. (io: Io r) => Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> Cell/IoCell r Int -> Int -> BufferSink
 sink output calls budget limit = buffer-sink (\input -> sink-write output calls budget limit input)
 
 -- | Accept a bounded prefix with an independently recorded callback width and optional simultaneous budget failure.
-sink-write: forall r. (io: Io r) => Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> Cell/IoCell r Int -> Int -> Bytes -> [IO r] (WriteEvent, BufferSink r)
+sink-write: forall r. (io: Io r) => Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> Cell/IoCell r Int -> Int -> Bytes -> [IO] (WriteEvent, BufferSink)
 sink-write output calls budget limit input =
   let logged = Cell/cell-write calls (Cons (nat-to-int (bytes-len input)) (Cell/cell-read calls)) in
   let remaining = Cell/cell-read budget in let size = bytes-len input in
@@ -149,7 +149,7 @@ sink-write output calls budget limit input =
   (WriteEvent (bytes-len-i64 saved-chunk) status, sink output calls budget limit)
 
 -- | Report a deliberately invalid signed count without mutating any output bytes.
-fault-sink: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSink r
+fault-sink: forall r. (io: Io r) => Int -> Cell/IoCell r (List Int) -> BufferSink
 fault-sink fault calls = buffer-sink (\input -> let logged = Cell/cell-write calls (Cons (nat-to-int (bytes-len input)) (Cell/cell-read calls)) in
   let size-i = bytes-len-i64 input in
   let actual = if fault < 0 then (-1) else if lt-i64 size-i 9223372036854775807 then wrapping-add-i64 size-i 1 else max-bound-i64 in
@@ -165,7 +165,7 @@ rune-code: Int -> I32
 rune-code argument = case checked-int-to-i64 argument of Some value -> wrapping-i64-to-i32 value; None -> (-1)
 
 -- | Run an available-buffer append with explicit reservation growth before ordinary checked commit.
-write-space: forall r. (io: Io r) => BufferedWriter r -> Bytes -> [IO r] (Observation, BufferedWriter r)
+write-space: forall r. (io: Io r) => BufferedWriter -> Bytes -> [IO] (Observation, BufferedWriter)
 write-space writer input = let initial = buffered-writer-space writer in let capacity = u64-to-nat-exact (buffer-space-capacity initial) in
   let space = buffer-space-reserve initial (wrapping-i64-to-u64 (bytes-len-i64 input)) in
   case buffer-space-append space input of
@@ -174,7 +174,7 @@ write-space writer input = let initial = buffered-writer-space writer in let cap
       (event, next) -> case write-observation event of Observed count error ignored -> (Observed count error capacity, next)
 
 -- | Invoke one public writer operation and preserve its authoritative advanced handle.
-action: forall r. (io: Io r) => BufferedWriter r -> Nat -> Int -> Bytes -> BufferSink r -> Cell/IoCell r (List Int) -> [IO r] (Observation, BufferedWriter r)
+action: forall r. (io: Io r) => BufferedWriter -> Nat -> Int -> Bytes -> BufferSink -> Cell/IoCell r (List Int) -> [IO] (Observation, BufferedWriter)
 action writer op argument input original calls = if op <= 2 then (Observed 0 0 0, writer)
   else if op == 3 then case buffered-write writer input of (event, next) -> (write-observation event, next)
   else if op == 4 then case buffered-write-text-bytes writer input of (event, next) -> (write-observation event, next)
@@ -194,7 +194,7 @@ action writer op argument input original calls = if op <= 2 then (Observed 0 0 0
   else (Observed 0 99 0, writer)
 
 -- | Compare each operation's progress, buffered suffix, output bytes and complete callback widths.
-checks: forall r. (io: Io r) => BufferedWriter r -> BufferSink r -> Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> List Check -> Nat -> [IO r] Int
+checks: forall r. (io: Io r) => BufferedWriter -> BufferSink -> Cell/IoCell r (List Bytes) -> Cell/IoCell r (List Int) -> List Check -> Nat -> [IO] Int
 checks writer original output calls rows index = case rows of
   Nil -> 0
   Cons row rest -> case row of
@@ -209,11 +209,11 @@ checks writer original output calls rows index = case rows of
           else nat-to-int index
 
 -- | Print the full observation index and normalize every failure to a nonzero process status without byte truncation.
-report-failure: forall r. (io: Io r) => Int -> [IO r] Int
+report-failure: forall r. (io: Io r) => Int -> [IO] Int
 report-failure index = let printed = ioWrite (string-to-bytes (string-concat (int-to-string index) "\n")) in 1
 
 -- | Independent full writer history 0 with its own transport budget and output.
-tracecase0: forall r. (io: Io r) => [IO r] Int
+tracecase0: forall r. (io: Io r) => [IO] Int
 tracecase0 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized (-1) original in
   if u64-to-nat-exact (buffered-writer-size writer) == 4096 then checks writer original output calls [
@@ -237,7 +237,7 @@ tracecase0 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 1 else 99
 
 -- | Independent full writer history 1 with its own transport budget and output.
-tracecase1: forall r. (io: Io r) => [IO r] Int
+tracecase1: forall r. (io: Io r) => [IO] Int
 tracecase1 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new (0: Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized (-1) original in
   if u64-to-nat-exact (buffered-writer-size writer) == 4096 then checks writer original output calls [
@@ -261,7 +261,7 @@ tracecase1 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 101 else 199
 
 -- | Independent full writer history 2 with its own transport budget and output.
-tracecase2: forall r. (io: Io r) => [IO r] Int
+tracecase2: forall r. (io: Io r) => [IO] Int
 tracecase2 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new (1: Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized (-1) original in
   if u64-to-nat-exact (buffered-writer-size writer) == 4096 then checks writer original output calls [
@@ -285,7 +285,7 @@ tracecase2 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 201 else 299
 
 -- | Independent full writer history 10 with its own transport budget and output.
-tracecase3: forall r. (io: Io r) => [IO r] Int
+tracecase3: forall r. (io: Io r) => [IO] Int
 tracecase3 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget 1 in let writer = buffered-writer-sized (-1) original in
   if u64-to-nat-exact (buffered-writer-size writer) == 4096 then checks writer original output calls [
@@ -309,7 +309,7 @@ tracecase3 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 301 else 399
 
 -- | Independent full writer history 40 with its own transport budget and output.
-tracecase4: forall r. (io: Io r) => [IO r] Int
+tracecase4: forall r. (io: Io r) => [IO] Int
 tracecase4 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 1 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 1 then checks writer original output calls [
@@ -333,7 +333,7 @@ tracecase4 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 401 else 499
 
 -- | Independent full writer history 60 with its own transport budget and output.
-tracecase5: forall r. (io: Io r) => [IO r] Int
+tracecase5: forall r. (io: Io r) => [IO] Int
 tracecase5 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 2 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 2 then checks writer original output calls [
@@ -357,7 +357,7 @@ tracecase5 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 501 else 599
 
 -- | Independent full writer history 80 with its own transport budget and output.
-tracecase6: forall r. (io: Io r) => [IO r] Int
+tracecase6: forall r. (io: Io r) => [IO] Int
 tracecase6 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 3 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 3 then checks writer original output calls [
@@ -381,7 +381,7 @@ tracecase6 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 601 else 699
 
 -- | Independent full writer history 100 with its own transport budget and output.
-tracecase7: forall r. (io: Io r) => [IO r] Int
+tracecase7: forall r. (io: Io r) => [IO] Int
 tracecase7 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 16 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 16 then checks writer original output calls [
@@ -405,7 +405,7 @@ tracecase7 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 701 else 799
 
 -- | Independent full writer history 120 with its own transport budget and output.
-tracecase8: forall r. (io: Io r) => [IO r] Int
+tracecase8: forall r. (io: Io r) => [IO] Int
 tracecase8 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 17 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 17 then checks writer original output calls [
@@ -429,7 +429,7 @@ tracecase8 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 801 else 899
 
 -- | Independent full writer history 140 with its own transport budget and output.
-tracecase9: forall r. (io: Io r) => [IO r] Int
+tracecase9: forall r. (io: Io r) => [IO] Int
 tracecase9 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Nil in let budget = Cell/cell-new ((-1): Int) in
   let original = sink output calls budget (-1) in let writer = buffered-writer-sized 32 original in
   if u64-to-nat-exact (buffered-writer-size writer) == 32 then checks writer original output calls [
@@ -453,7 +453,7 @@ tracecase9 unit = let output = Cell/cell-new Nil in let calls = Cell/cell-new Ni
   ] 901 else 999
 
 -- | Run independent observations 1 through 10 without a deep generated let spine.
-run-group0: forall r. (io: Io r) => [IO r] Int
+run-group0: forall r. (io: Io r) => [IO] Int
 run-group0 unit =
   let result0 = tracecase0 () in if not (result0 == 0) then result0
   else let result1 = tracecase1 () in if not (result1 == 0) then result1
@@ -468,7 +468,7 @@ run-group0 unit =
   else 0
 
 -- | Print the full first mismatch and normalize every failing process exit.
-main: [IO r] Int
+main: [IO] Int
 main unit = with (io = newIO ()) in
   let result0 = run-group0 () in if not (result0 == 0) then report-failure result0
   else 0

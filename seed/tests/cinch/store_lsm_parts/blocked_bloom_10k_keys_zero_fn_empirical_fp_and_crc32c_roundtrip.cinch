@@ -1,0 +1,110 @@
+
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/string
+import engine/types
+import prim/atomic
+import store/lsm/bloom
+import text/show
+
+foreign import ccall "write" c-write: I32 -> I64 -> I64 -> [IO] I64
+
+write-str: String -> [IO] Unit
+write-str s = do
+  let b = string-to-bytes s
+  _ <- c-write 1 (bytes-data b) (nat-to-i64 (bytes-len b))
+  let _ = bytes-len b
+  ()
+
+write-kv: String -> U32 -> [IO] Unit
+write-kv k v = do
+  _0 <- write-str k
+  _1 <- write-str (int-to-string (int-from-i64 (u32-to-i64 v)))
+  write-str "\n"
+
+-- Write a 12-byte key `<prefix4><u64_id>` into DMA scratch buffer `buf`.
+#[inline(always)]
+#[no-alloc]
+write-key: I64 -> U32 -> U64 -> [MVar] Unit
+write-key buf prefix id = do
+  _0 <- raw-store-u32 buf prefix
+  raw-store-u64 (wrapping-add-i64 buf 4) id
+
+#[no-alloc]
+insert-keys: BlockedBloom -> I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+insert-keys bf buf prefix i n =
+  if ge-u32 i n then ()
+  else do
+    _w <- write-key buf prefix (u32-to-u64 i)
+    _a <- bloom-add-raw bf buf 12
+    insert-keys bf buf prefix (wrapping-add-u32 i 1) n
+
+#[no-alloc]
+count-hits: BlockedBloom -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
+count-hits bf buf prefix i n acc =
+  if ge-u32 i n then acc
+  else do
+    _w <- write-key buf prefix (u32-to-u64 i)
+    hit <- bloom-may-contain-raw bf buf 12
+    let next-acc = if hit then wrapping-add-u32 acc 1 else acc
+    count-hits bf buf prefix (wrapping-add-u32 i 1) n next-acc
+
+main: [IO, MVar] Int
+main = do
+  bf <- bloom-create 10000 10
+  -- 10,000 * 10 = 100,000 bits -> ceil(100000 / 512) = 196 blocks (12,544B + 80B = 12,624B)
+  dma <- engine-dma-alloc 20480 4096
+  if not (bloom-is-valid bf) || not (bloom-is-cacheline-aligned bf) || eq-u64 dma 0 then 99
+    else do
+      let key-buf = wrapping-u64-to-i64 dma
+      let ser-buf = wrapping-add-i64 key-buf 4096
+      let expected-blocks = bloom-blocks-for-keys 10000 10
+      _ins <- insert-keys bf key-buf 0x50524553 0 10000
+      present-hits <- count-hits bf key-buf 0x50524553 0 10000 0
+      fp-count <- count-hits bf key-buf 0x4142534E 0 10000 0
+
+      -- Serialize to 4 KiB-aligned DMA buffer and attach zero-copy
+      ser-bytes <- bloom-serialize-raw bf ser-buf 16384
+      let expected-ser = bloom-serialized-size expected-blocks
+      att <- bloom-attach-raw ser-buf ser-bytes
+      let att-aligned = bloom-is-cacheline-aligned att
+      att-present <- count-hits att key-buf 0x50524553 0 10000 0
+      att-fp <- count-hits att key-buf 0x4142534E 0 10000 0
+
+      -- Tamper checks: flip 1 bit in header, payload, and CRC footer -> all MUST fail attach!
+      b-hdr <- raw-load-u8 (wrapping-add-i64 ser-buf 8)
+      _th1 <- raw-store-u8 (wrapping-add-i64 ser-buf 8) (bit-xor-u8 b-hdr 1)
+      bad-hdr <- bloom-attach-raw ser-buf ser-bytes
+      _th2 <- raw-store-u8 (wrapping-add-i64 ser-buf 8) b-hdr
+
+      b-pay <- raw-load-u8 (wrapping-add-i64 ser-buf 500)
+      _tp1 <- raw-store-u8 (wrapping-add-i64 ser-buf 500) (bit-xor-u8 b-pay 4)
+      bad-pay <- bloom-attach-raw ser-buf ser-bytes
+      _tp2 <- raw-store-u8 (wrapping-add-i64 ser-buf 500) b-pay
+
+      let crc-off = wrapping-sub-u32 ser-bytes 12
+      b-crc <- raw-load-u8 (wrapping-add-i64 ser-buf (u32-to-i64 crc-off))
+      _tc1 <- raw-store-u8 (wrapping-add-i64 ser-buf (u32-to-i64 crc-off)) (bit-xor-u8 b-crc 1)
+      bad-crc <- bloom-attach-raw ser-buf ser-bytes
+      _tc2 <- raw-store-u8 (wrapping-add-i64 ser-buf (u32-to-i64 crc-off)) b-crc
+
+      -- Unaligned attach must also be rejected
+      bad-align <- bloom-attach-raw (wrapping-add-i64 ser-buf 8) (wrapping-sub-u32 ser-bytes 8)
+
+      _p <- write-kv "BLOOM_FP=" fp-count
+      _d <- bloom-destroy bf
+      _f <- engine-dma-free dma 20480
+      if ne-u32 bf.bloom-num-blocks 196 then 1
+        else if ne-u32 present-hits 10000 then 2
+        else if ge-u32 fp-count 250 then 3
+        else if ne-u32 ser-bytes expected-ser then 4
+        else if not att-aligned then 5
+        else if ne-u32 att-present 10000 then 6
+        else if ne-u32 att-fp fp-count then 7
+        else if bloom-is-valid bad-hdr then 8
+        else if bloom-is-valid bad-pay then 9
+        else if bloom-is-valid bad-crc then 10
+        else if bloom-is-valid bad-align then 11
+        else 0

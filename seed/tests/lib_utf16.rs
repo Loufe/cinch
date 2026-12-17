@@ -22,12 +22,12 @@ fn units(values: &Value) -> String {
 fn execute(source: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Text.Utf16", include_str!("../prelude/text/utf16.cinch")),
-        ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Utf16", include_str!("../../packages/stdlib/text/utf16.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(dir.path().join(format!("{name}.cinch")), source).unwrap();
@@ -149,7 +149,7 @@ fn utf16_byte_codecs_match_text_and_reject_odd_lengths() {
 /// Every new declaration, including private SWAR helpers, has a canonical doc comment.
 #[test]
 fn utf16_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/text/utf16.cinch");
+    let source = include_str!("../../packages/stdlib/text/utf16.cinch");
     let parsed =
         cinch::cinchdoc::parse_source(source, Some("Text.Utf16"), "Text.Utf16", None, false)
             .unwrap();
@@ -194,18 +194,18 @@ fn utf16_swar_kernels_compile_for_arm_and_big_endian() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, source) in [
-            ("Text.Utf16", include_str!("../prelude/text/utf16.cinch")),
-            ("Text.Binary", include_str!("../prelude/text/binary.cinch")),
+            ("Text.Utf16", include_str!("../../packages/stdlib/text/utf16.cinch")),
+            ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/data/bytes/word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), source).unwrap();
         }
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public UTF-16 encode and decode paths for foreign targets.\nimport text/utf16\nimport text/binary\nimport data/bytes\nimport data/nat\nimport data/result\n\n-- | Exercise public SWAR widening, narrowing and byte-order swap paths across targets.\nmain: Int\nmain =\n  let raw = bytes-new 16 in\n  case utf16-decode-bytes BigEndian raw of\n    Err err -> 1\n    Ok text ->\n      let le = utf16-encode-bytes LittleEndian text in\n      let be = utf16-encode-bytes BigEndian text in\n      if bytes-len le == 16 && bytes-len be == 16 then 0 else 1\n",
+            common::cinch_corpus::source("lib_utf16", "utf16_swar_kernels_compile_for_arm_and_big_endian"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");
@@ -253,71 +253,15 @@ fn utf16_swar_kernels_compile_for_arm_and_big_endian() {
 
 /// Keep checks observable through compiled consumers while assigning a useful failure code.
 fn run_checks(checks: Vec<String>) -> String {
-    let mut source = HELPERS.to_string();
+    let mut source = helpers_src().to_string();
     for (index, check) in checks.iter().enumerate() {
-        source.push_str(&format!(
-            "\n  step{index}: Int\n  step{index} = if ({check}) then step{} else {}\n",
-            index + 1,
-            index % 250 + 1
-        ));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_utf16", "run_checks_2"), &[("_n_index", &(index).to_string()), ("_n_check", &(check).to_string()), ("_p0", &(index + 1).to_string()), ("_p1", &(index % 250 + 1).to_string())]));
     }
-    source.push_str(&format!(
-        "\n  step{}: Int\n  step{} = 0\n  main: Int\n  main = step0\n",
-        checks.len(),
-        checks.len()
-    ));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_utf16", "run_checks"), &[("_p0", &(checks.len()).to_string()), ("_p1", &(checks.len()).to_string())]));
     execute(&source)
 }
 
 /// Shared test consumers exercise explicit words, independent wire assembly and runtime boundaries.
-const HELPERS: &str = r#"import text/utf16
-import text/binary
-import text/hex
-import data/machine
-
--- | Compare lists without relying on a machine-word Eq dictionary.
-equal: List U16 -> List U16 -> Bool
-equal a b = case (a,b) of
-  (Nil,Nil) -> True
-  (Cons x xs, Cons y ys) -> eq-u16 x y && equal xs ys
-  other -> False
--- | Join two independent byte buffers.
-join: Bytes -> Bytes -> Bytes
-join a b = let n = bytes-len a in let out = bytes-new (n + bytes-len b) in
-  let first = bytes-copy-range out a 0 0 n in
-  let second = bytes-copy-range out b n 0 (bytes-len b) in out
--- | Assemble the reference units using the separately tested integer wire codec.
-wire: ByteOrder -> List U16 -> Bytes
-wire order values = case values of
-  Nil -> bytes-new 0
-  Cons value rest -> join (binary-u16 order value) (wire order rest)
--- | Observe decoded output as hex, reserving a sentinel for unexpected failures.
-decode-hex: ByteOrder -> Bytes -> String
-decode-hex order input = case utf16-decode-bytes order input of
-  Err error -> "failure"
-  Ok text -> hex-encode (string-to-bytes text)
--- | Round-trip valid text through the explicit-order byte codec.
-roundtrip: ByteOrder -> String -> Bool
-roundtrip order text = case utf16-decode-bytes order (utf16-encode-bytes order text) of
-  Err error -> False
-  Ok decoded -> decoded == text
--- | Cover both sides of four-byte/eight-byte SWAR boundaries and embedded NUL.
-ascii-lengths: Nat -> Bool
-ascii-lengths n = if n > 33 then True else
-  let text = string-concat (string-repeat n "a") "\u{0}z" in
-  roundtrip LittleEndian text && roundtrip BigEndian text &&
-  bytes-len (utf16-encode-bytes LittleEndian text) == (n + 2) * 2 && ascii-lengths (n + 1)
--- | Exhaust every single code unit, including every unpaired surrogate.
-all-units: Nat -> Bool
-all-units n = if n > 65535 then True else
-  let unit = wrapping-i64-to-u16 (nat-to-i64 n) in
-  case utf16-decode [unit] of
-    Cons c Nil -> char-code c == (if 55296 <= n && n < 57344 then 65533 else n) && all-units (n + 1)
-    other -> False
--- | Odd inputs fail before decoding, with the exact final-byte offset.
-odd-lengths: Nat -> Bool
-odd-lengths n = if n > 35 then True else
-  case utf16-decode-bytes LittleEndian (bytes-new n) of
-    Err (OddUtf16ByteCount offset) -> offset + 1 == n && odd-lengths (n + 2)
-    other -> False
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_utf16", "helpers")
+}

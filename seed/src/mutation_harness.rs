@@ -309,7 +309,7 @@ fn signature(text: &str, scheme: Scheme, span: Span) -> Decl {
         ty = Type::Constraint(obligations, Box::new(ty), span);
     }
     if !scheme.region_params.is_empty() {
-        ty = Type::Forall(scheme.region_params.iter().map(|region| TypeBinder { name: name(region, span), ann: Some(type_con("Region", span)), specificity: Specificity::Specified }).collect(), Box::new(ty), span);
+        ty = Type::Forall(scheme.region_params.iter().map(|region| TypeBinder { slot: None, name: name(region, span), ann: Some(type_con("Region", span)), specificity: Specificity::Specified }).collect(), Box::new(ty), span);
     }
     Decl::ValueSig { name: name(text, span), modifier: None, ty, span }
 }
@@ -321,7 +321,7 @@ fn adapter_effect(scheme: &Scheme, reporting: bool) -> EffRow {
     let renaming = scheme.region_params.iter().map(|r| (r.clone(), "mutation-r".to_string())).collect();
     let mut row = row.rename(&renaming);
     if reporting {
-        let io = EffLabel::with_arg("IO", "mutation-r");
+        let io = EffLabel::plain("IO");
         if !row.labels.contains(&io) { row.labels.push(io); }
     }
     row
@@ -337,8 +337,8 @@ fn exit_scheme(effect: EffRow, needs_io: bool) -> Scheme {
 fn check_scheme(list: bool) -> Scheme {
     let check = Ty::Adt("effect/test.Check".into(), Vec::new());
     let domain = if list { Ty::Adt(crate::known::LIST.into(), vec![check]) } else { check };
-    let mut scheme = exit_scheme(EffRow { labels: vec![EffLabel::with_arg("IO", "mutation-r")], tail: RowTail::Closed }, true);
-    scheme.ty = Ty::fun_mult(domain, Mult::Many, EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), Ty::Int);
+    let mut scheme = exit_scheme(EffRow { labels: vec![EffLabel::plain("IO")], tail: RowTail::Closed }, true);
+    scheme.ty = Ty::fun_mult(domain, Mult::Many, EffRow::closed(vec![EffLabel::plain("IO")]), Ty::Int);
     scheme
 }
 fn import(owner: &str, alias: &str, span: Span) -> Import { Import { path: ModPath { segments: path(owner, span).segments }, alias: Some(name(alias, span)), args: Vec::new(), members: Vec::new(), hidden: Vec::new(), span } }
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn real_tests_replace_main_as_cases_without_changing_source_bodies() {
-        let source = parsed("module Main\n  main: Unit -> Int\n  main () = 1\n  #[test]\n  passing: Unit -> Bool\n  passing () = True\n");
+        let source = parsed(crate::cinch_corpus::source("src_mutation_harness", "real_tests_replace_main_as_cases_without_changing_source_bodies"));
         let harness = prepare(&source, |_, test| {
             assert_eq!(test, "passing");
             Ok(Scheme::mono(Ty::fun(Ty::Unit, Ty::Bool)))
@@ -409,7 +409,7 @@ mod tests {
 
     #[test]
     fn main_is_only_a_fallback_and_test_only_declarations_are_helpers() {
-        let source = parsed("module Main\n  #[test_only]\n  helper: Bool\n  helper = True\n  #[cfg(test)]\n  other: Bool\n  other = True\n  main: Int\n  main = 0\n");
+        let source = parsed(crate::cinch_corpus::source("src_mutation_harness", "main_is_only_a_fallback_and_test_only_declarations_are_helpers"));
         let harness = prepare(&source, |_, test| {
             assert_eq!(test, "main");
             Ok(Scheme::mono(Ty::Int))
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn preserves_expected_failure_ignore_and_timeout_metadata() {
-        let source = parsed("module Main\n  #[test(ignore, timeout = 23)]\n  #[should_fail(\"needle, with comma\")]\n  expected: Unit -> Bool\n  expected () = False\n");
+        let source = parsed(crate::cinch_corpus::source("src_mutation_harness", "preserves_expected_failure_ignore_and_timeout_metadata"));
         let harness = prepare(&source, |_, _| Ok(Scheme::mono(Ty::fun(Ty::Unit, Ty::Bool)))).unwrap();
         let case = &harness.cases[0];
         assert!(case.ignored);
@@ -428,8 +428,8 @@ mod tests {
         assert_eq!(case.timeout_ms, Some(23));
         assert!(!case.serial);
 
-        for attribute in ["#[serial]", "#[test(serial)]"] {
-            let source = parsed(&format!("module Main\n  #[test]\n  {attribute}\n  serial-case: Unit -> Bool\n  serial-case () = True\n"));
+        for attribute in [crate::cinch_corpus::source("src_mutation_harness", "preserves_expected_failure_ignore_and_timeout_metadata_2"), crate::cinch_corpus::source("src_mutation_harness", "preserves_expected_failure_ignore_and_timeout_metadata_3")] {
+            let source = parsed(&crate::cinch_corpus::fill(&crate::cinch_corpus::source("src_mutation_harness", "preserves_expected_failure_ignore_and_timeout_metadata_4"), &[("_n_attribute", &(attribute).to_string())]));
             let harness = prepare(&source, |_, _| Ok(Scheme::mono(Ty::fun(Ty::Unit, Ty::Bool)))).unwrap();
             assert!(harness.cases[0].serial);
         }
@@ -437,7 +437,7 @@ mod tests {
 
     fn prelude_with_effect_test() -> (crate::driver::PreludeSources, Vec<Module>) {
         let prelude = crate::driver::parse_prelude(&[]).unwrap();
-        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../prelude/effect/test.cinch")).unwrap()).unwrap();
+        let toks = crate::layout::layout(crate::lexer::lex(include_str!("../../packages/stdlib/effect/test.cinch")).unwrap()).unwrap();
         let extra = crate::parser::parse_modules_with_root(&toks, "effect/test", &prelude.base, &prelude.exported_fixities).unwrap();
         let mut prelude_mods = prelude.modules.clone();
         prelude_mods.extend(extra.modules);
@@ -448,7 +448,7 @@ mod tests {
     fn generated_adapters_are_checked_with_the_original_test_effects() {
         let (prelude, prelude_mods) = prelude_with_effect_test();
         let source = crate::driver::parse_source(
-            "module main\n  import effect/test\n  import data/string\n  import data/result\n  main: Int\n  main = 9\n  #[test]\n  boolean: Unit -> Bool\n  boolean () = True\n  #[test]\n  integer: Int\n  integer = 0\n  #[test]\n  unit: Unit -> Unit\n  unit () = ()\n  #[test]\n  result: Unit -> Result String Int\n  result () = Err \"needle\"\n  #[test]\n  check: Unit -> Check\n  check () = Fail \"label\" \"needle\"\n  #[test]\n  checks: Unit -> List Check\n  checks () = [Pass \"first\", Fail \"second\" \"needle\"]\n  #[test]\n  output: Unit -> [IO r] Bool\n  output () = case ioWrite (string-to-bytes \"hello\") of _ -> True\n",
+            crate::cinch_corpus::source("src_mutation_harness", "generated_adapters_are_checked_with_the_original_test_effects"),
             "<mutation-harness-test>", &prelude.base, &HashMap::new(),
         ).unwrap().modules;
         let harness = prepare(&source, |_, test| {
@@ -456,8 +456,8 @@ mod tests {
             let result = match test {
                 "boolean" => Ty::Bool,
                 "output" => {
-                    let mut scheme = exit_scheme(EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), false);
-                    scheme.ty = Ty::fun_mult(Ty::Unit, Mult::Many, EffRow::closed(vec![EffLabel::with_arg("IO", "mutation-r")]), Ty::Bool);
+                    let mut scheme = exit_scheme(EffRow::closed(vec![EffLabel::plain("IO")]), false);
+                    scheme.ty = Ty::fun_mult(Ty::Unit, Mult::Many, EffRow::closed(vec![EffLabel::plain("IO")]), Ty::Bool);
                     return Ok(scheme);
                 }
                 "integer" => return Ok(Scheme::mono(Ty::Int)),
@@ -479,36 +479,7 @@ mod tests {
         use crate::mutation_runtime::{run_mutation_tests, MutationTestCase as ExecutionCase, MutationTestRun};
         use std::time::Duration;
         let (prelude, prelude_mods) = prelude_with_effect_test();
-        let modules = crate::driver::parse_source(r#"
-module main
-  import data/bytes
-  import effect/test
-  main: Int
-  main = 9
-  #[test]
-  positive: Unit -> Bool
-  positive _ = True
-  #[test]
-  #[should_fail("needle")]
-  expected-negative: Unit -> Check
-  expected-negative _ = Fail "label" "needle"
-  #[test]
-  #[should_fail("absent")]
-  wrong-negative: Unit -> Check
-  wrong-negative _ = Fail "label" "needle"
-  #[test]
-  actual-failure: Unit -> Bool
-  actual-failure _ = False
-  #[test(timeout = 25)]
-  #[diverges]
-  hangs: Unit -> Int
-  hangs _ = hangs ()
-  #[test(ignore)]
-  #[should_fail("needle")]
-  oversized-negative: Unit -> [IO r] Check
-  oversized-negative _ = case ioWrite (bytes-new 4194305) of
-    _ -> Fail "label" "needle"
-"#, "<native-harness-tests>", &prelude.base, &HashMap::new()).unwrap().modules;
+        let modules = crate::driver::parse_source(crate::cinch_corpus::source("src_mutation_harness", "generated_native_tests_run_in_isolated_processes_with_real_failure_semantics"), "<native-harness-tests>", &prelude.base, &HashMap::new()).unwrap().modules;
         let profile = crate::core::TargetProfile::native();
         let mut staging = crate::check::StagingCx::default();
         staging.entry_modules = vec!["main".into()];
@@ -554,7 +525,7 @@ module main
 
     #[test]
     fn unsupported_results_are_errors_even_for_ignored_tests() {
-        let source = parsed("module Main\n  #[test]\n  #[ignore]\n  unsupported: Unit -> Nat\n  unsupported () = 0\n");
+        let source = parsed(crate::cinch_corpus::source("src_mutation_harness", "unsupported_results_are_errors_even_for_ignored_tests"));
         let error = prepare(&source, |_, _| Ok(Scheme::mono(Ty::fun(Ty::Unit, Ty::Nat)))).err().unwrap();
         assert!(error.message.contains("must return"));
     }

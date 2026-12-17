@@ -10,18 +10,18 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("p256", &[
-        ("crypto/ecdsa.cinch", include_str!("../prelude/crypto/ecdsa.cinch")),
-        ("crypto/p256.cinch", include_str!("../prelude/crypto/p256.cinch")),
-        ("crypto/p384.cinch", include_str!("../prelude/crypto/p384.cinch")),
-        ("crypto/hmac.cinch", include_str!("../prelude/crypto/hmac.cinch")),
-        ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-        ("text/digest.cinch", include_str!("../prelude/text/digest.cinch")),
-        ("text/sha512.cinch", include_str!("../prelude/text/sha512.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
+        ("crypto/ecdsa.cinch", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+        ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+        ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+        ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+        ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_p256", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
     common::cleanup(&dir);
@@ -83,19 +83,19 @@ fn p256_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Crypto.Ecdsa", include_str!("../prelude/crypto/ecdsa.cinch")),
-            ("Crypto.P256", include_str!("../prelude/crypto/p256.cinch")),
-            ("Crypto.P384", include_str!("../prelude/crypto/p384.cinch")),
-            ("Crypto.Hmac", include_str!("../prelude/crypto/hmac.cinch")),
-            ("Crypto.ConstantTime", include_str!("../prelude/crypto/constant-time.cinch")),
-            ("Text.Digest", include_str!("../prelude/text/digest.cinch")),
-            ("Text.Sha512", include_str!("../prelude/text/sha512.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Crypto.Ecdsa", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+            ("Crypto.P256", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+            ("Crypto.P384", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+            ("Crypto.Hmac", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+            ("Crypto.ConstantTime", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+            ("Text.Digest", include_str!("../../packages/stdlib/text/digest.cinch")),
+            ("Text.Sha512", include_str!("../../packages/stdlib/text/sha512.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
-        std::fs::write(project.join("Main.cinch"), "import crypto/p256\nimport crypto/ecdsa\n-- | Reach the kernels.\nmain: Int\nmain = case p256-private-key (bytes-from-u8s [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7]) of\n  Ok k -> (case ecdsa-sign k (bytes-new 32) of Ok s -> (if ecdsa-verify (p256-public-key-of k) (bytes-new 32) s then 0 else 3); Err e -> 1)\n  Err e -> 2\n").unwrap();
+        std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_p256", "p256_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let entry = project.join("Main.cinch");
         let ir = std::thread::Builder::new()
@@ -123,56 +123,11 @@ fn p256_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn p256_declarations_have_canonical_documentation() {
-    common::assert_documented("Crypto.P256", include_str!("../prelude/crypto/p256.cinch"));
-    common::assert_documented("Crypto.Ecdsa", include_str!("../prelude/crypto/ecdsa.cinch"));
+    common::assert_documented("Crypto.P256", include_str!("../../packages/stdlib/crypto/p256.cinch"));
+    common::assert_documented("Crypto.Ecdsa", include_str!("../../packages/stdlib/crypto/ecdsa.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference P-256 consumers.
-import crypto/p256
-import crypto/ecdsa
-import text/hex
--- | Bytes from hex.
-b: String -> Bytes
-b text = case hex-decode text of Ok v -> v; Err e -> bytes-new 0
--- | A key row: the public key in both encodings, and parsing both back.
-key: String -> String -> String -> Bool
-key d public compressed = case p256-private-key (b d) of
-  Err e -> False
-  Ok k ->
-    let pub = p256-public-key-of k in
-    hex-encode (p256-public-key-bytes pub) == public && hex-encode (p256-public-key-compressed pub) == compressed
-      && (case p256-public-key (b compressed) of Ok q -> hex-encode (p256-public-key-bytes q) == public; Err e -> False)
-      && (case p256-public-key (b public) of Ok q -> hex-encode (p256-public-key-compressed q) == compressed; Err e -> False)
-      && hex-encode (p256-private-key-bytes k) == d
--- | A deterministic signature row.
-signs: String -> String -> String -> String -> Bool
-signs d digest rs der = case p256-private-key (b d) of
-  Err e -> False
-  Ok k ->
-    (case ecdsa-sign k (b digest) of Ok sig -> hex-encode sig == rs; Err e -> False)
-      && (case ecdsa-sign-der k (b digest) of Ok sig -> hex-encode sig == der; Err e -> False)
-      && ecdsa-verify-der (p256-public-key-of k) (b digest) (b der)
--- | An ECDH row.
-agrees: String -> String -> String -> Bool
-agrees d peer shared = case (p256-private-key (b d), p256-public-key (b peer)) of
-  (Ok k, Ok q) -> (case p256-ecdh k q of Ok sec -> hex-encode sec == shared; Err e -> False)
-  other -> False
--- | A verification row: the raw form (possibly with s replaced by n - s) and the original DER agree with the expectation.
-verifies: String -> String -> String -> String -> Bool -> Bool
-verifies public digest der rs valid = case p256-public-key (b public) of
-  Err e -> False
-  Ok q -> ecdsa-verify q (b digest) (b rs) == valid && ecdsa-verify-der q (b digest) (b der) == valid
--- | A malformed point is rejected.
-bad-point: String -> Bool
-bad-point p = case p256-public-key (b p) of Err P256InvalidPublicKey -> True; other -> False
--- | A malformed private key is rejected.
-bad-key: String -> Bool
-bad-key d = case p256-private-key (b d) of Err P256InvalidPrivateKey -> True; other -> False
--- | A malformed DER signature fails verification.
-bad-der: String -> String -> String -> Bool
-bad-der d digest der = case p256-private-key (b d) of Ok k -> not (ecdsa-verify-der (p256-public-key-of k) (b digest) (b der)); Err e -> False
--- | Index of the first failing row, or 200 when all pass.
-first: List Bool -> Int -> Int
-first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_p256", "helpers")
+}

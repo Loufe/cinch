@@ -9,15 +9,15 @@ fn run(source: &str) {
     for (name, source) in [
         (
             "Data.Unicode.Kernel",
-            include_str!("../prelude/data/unicode/kernel.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
         ),
         (
             "Data.Unicode.Tables",
-            include_str!("../prelude/data/unicode/tables.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -60,40 +60,7 @@ fn run(source: &str) {
 /// Supplementary case mappings, fold cycles and scalar-invalid numeric inputs stay distinct.
 #[test]
 fn unicode_kernel_scalar_and_custom_case_contracts() {
-    run(r#"-- | Unicode kernel scalar and custom-case integration.
-import data/unicode/kernel
-import data/char
-import data/list
-import data/machine
-import data/option
-import data/result
--- | Validate a private custom rule and its exact observation.
-custom: Unit -> Bool
-custom unit = case unicode-special-case [MkUnicodeCaseRange 65 65 0 0 0] of
-  Err problem -> False
-  Ok rules -> unicode-special-to-lower rules 'A' == 'A'
-    && unicode-special-to-lower rules 'B' == 'b'
-    && unicode-special-affects-ascii rules
-    && unicode-special-case-count rules == 1
--- | Invalid scalar mappings must be refused before owned table construction.
-refusal: Unit -> Bool
-refusal unit = case unicode-special-case [MkUnicodeCaseRange 55296 55296 0 0 0] of
-  Err problem -> True
-  Ok rules -> False
--- | Cover exact fold cycles, supplementary planes, invalid codes and preset overrides.
-main: Int
-main = if unicode-to-upper '\u{10428}' == '\u{10400}'
-  && unicode-to-lower '\u{1E900}' == '\u{1E922}'
-  && unicode-is-letter '\u{16EA0}' && unicode-is-space '\u{202F}'
-  && unicode-equal-fold 'K' '\u{212A}' && unicode-equal-fold '\u{3A3}' '\u{3C2}'
-  && not (unicode-equal-fold 'I' '\u{131}')
-  && not (unicode-is-scalar-code 55296) && not (unicode-is-scalar-code (-1))
-  && unicode-to-lower-code (-1) == (-1) && unicode-simple-fold-code 1114112 == 1114112
-  && unicode-to-code 3 65 == 65533 && unicode-equal-fold-code (-1) (-1)
-  && unicode-special-to-lower unicode-turkish-case 'I' == '\u{131}'
-  && unicode-special-to-upper unicode-azeri-case 'i' == '\u{130}'
-  && unicode-case-range-count == 336 && custom () && refusal () then 0 else 1
-"#);
+    run(common::cinch_corpus::source("lib_unicode_kernel", "unicode_kernel_scalar_and_custom_case_contracts"));
 }
 
 /// The source generator documents every numeric selector, constructor and implementation helper.
@@ -102,11 +69,11 @@ fn unicode_kernel_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Data.Unicode.Kernel",
-            include_str!("../prelude/data/unicode/kernel.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
         ),
         (
             "Data.Unicode.Tables",
-            include_str!("../prelude/data/unicode/tables.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
         ),
     ] {
         let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
@@ -157,22 +124,22 @@ fn unicode_table_kernels_compile_for_foreign_targets() {
         for (name, source) in [
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/data/bytes/word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
             (
                 "Data.Unicode.Tables",
-                include_str!("../prelude/data/unicode/tables.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
             ),
             (
                 "Data.Unicode.Kernel",
-                include_str!("../prelude/data/unicode/kernel.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
             ),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), source).unwrap();
         }
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public Unicode table and kernel paths for foreign targets.\nimport data/bytes\nimport data/bytes/word\nimport data/machine\nimport data/nat\nimport data/unicode/tables\nimport data/unicode/kernel\n\n-- | Exercise public table lookup and scalar casing/folding paths across targets.\nmain: Int\nmain =\n  let probe = bytes-new 4 in\n  if 4 <= bytes-len probe then\n    let cp = bytes-read-le32 probe 0 in\n    let cls = unicode-data-class cp in\n    let code = wrapping-u32-to-i32 cp in\n    let lowered = unicode-to-lower-code code in\n    let folded = unicode-simple-fold-code lowered in\n    if ne-u64 cls 0 || eq-i32 folded code then 0 else 1\n  else 1\n",
+            common::cinch_corpus::source("lib_unicode_kernel", "unicode_table_kernels_compile_for_foreign_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");

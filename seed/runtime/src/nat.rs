@@ -1093,21 +1093,6 @@ pub(crate) fn write_decimal(limbs: &[u32], negative: bool, buf: &mut [u8]) -> Re
     Ok(len)
 }
 
-/// Render into a fresh buffer, computing the decimal chunks once for sizing
-/// and writing. The word-sized base case and recursive radix split follow
-/// https://gmplib.org/manual/Binary-to-Radix.
-pub(crate) fn decimal_bytes(limbs: &[u32], negative: bool) -> Vec<u8> {
-    if let Ok(value) = magnitude_to_u64(limbs) {
-        let mut buf = vec![0; u64_decimal_len(value, negative)];
-        write_u64_decimal(value, negative, &mut buf).expect("exact decimal buffer");
-        return buf;
-    }
-    let chunks = decimal_chunks(limbs);
-    let mut buf = vec![0; decimal_chunks_len(&chunks) + usize::from(negative)];
-    write_decimal_chunks(&chunks, negative, &mut buf);
-    buf
-}
-
 /// The width of a nonempty, normalized sequence of base-10^19 chunks.
 fn decimal_chunks_len(chunks: &[u64]) -> usize {
     let (&top, rest) = chunks.split_last().expect("nonzero decimal magnitude");

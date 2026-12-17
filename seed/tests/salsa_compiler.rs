@@ -45,7 +45,7 @@ fn project(tag: &str, main_src: &str) -> PathBuf {
 
     let root = repo_root();
     let compiler_dir = root.join("compiler");
-    let prelude_text = root.join("seed/prelude/Text");
+    let prelude_text = root.join("packages/stdlib/Text");
 
     for m in ["Lex", "Scan", "Parse", "Json", "Builder", "StringBuilder"] {
         let src = prelude_text.join(format!("{m}.cinch"));
@@ -59,12 +59,12 @@ fn project(tag: &str, main_src: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("cinch")).expect("create cinch module directory");
     std::fs::write(
         dir.join("cinch/host.cinch"),
-        "export host-triple, host-os, host-arch, host-libc\nhost-triple: String\nhost-triple = \"x86_64-unknown-linux-gnu\"\nhost-os: String\nhost-os = \"linux\"\nhost-arch: String\nhost-arch = \"x86_64\"\nhost-libc: String\nhost-libc = \"glibc\"\n",
+        common::cinch_corpus::source("salsa_compiler", "n"),
     )
     .expect("write cinch/host.cinch");
     std::fs::write(
         dir.join("cinch/epoch.cinch"),
-        "export compiler-epoch\ncompiler-epoch: String\ncompiler-epoch = \"test-epoch\"\n",
+        common::cinch_corpus::source("salsa_compiler", "n_2"),
     )
     .expect("write cinch/epoch.cinch");
 
@@ -137,123 +137,7 @@ fn build_and_run(tag: &str, main_src: &str, threads: usize) -> Output {
 
 #[test]
 fn salsa_compiler_cross_module_early_cutoff_transparent_soundness_and_lowering_scope() {
-    let src = r#"import algebra/semigroup
-import cinch/lowering-scope (LoweringScope, LoweringLocal, LoweringWhole, lowering-scope-name)
-import cinch/query/types (DurLow, QueryOutcome, QueryHitFast, QueryHitGreen, QueryBackdated, QueryRecomputed)
-import cinch/query/compiler
-import data/option (Option, Some, None)
-import data/result (Result, Ok, Err)
-import effect/concurrent/atomic (Atomic, SeqCst, atomic-new, atomic-load, atomic-fetch-add)
-
-outcome-ok: forall a. QueryOutcome a -> Bool
-outcome-ok out = case out of
-  QueryHitFast _ -> True
-  QueryHitGreen _ -> True
-  QueryBackdated _ -> True
-  QueryRecomputed _ -> True
-  _ -> False
-
-#[diverges]
-main: [IO r, MVar] Int
-main = do
-  db <- compiler-db-new 64
-  checks-a <- atomic-new (0: U64)
-  checks-b <- atomic-new (0: U64)
-  emits-b-local <- atomic-new (0: U64)
-  emits-b-whole <- atomic-new (0: U64)
-
-  let src-a0 = "helper: Int -> Int\nhelper x = x + 1\nspec magic: Int\nspec magic = 7\n"
-  let src-b0 = "import A\nmain-b: Int\nmain-b = helper 10\n"
-
-  -- 1. Cold build of A and B
-  _ <- compiler-db-set-file db "A" src-a0 DurLow
-  _ <- compiler-db-set-file db "B" src-b0 DurLow
-  r-ca0 <- compiler-db-check-module db "A" [] (\s _ -> do
-    _ <- atomic-fetch-add checks-a (1: U64) SeqCst
-    Ok ("checked-a:" <> s))
-  r-cb0 <- compiler-db-check-module db "B" ["A"] (\s _ -> do
-    _ <- atomic-fetch-add checks-b (1: U64) SeqCst
-    Ok ("checked-b:" <> s))
-  r-eb0 <- compiler-db-emit-ir db "B" ["A"] LoweringLocal (\sc s -> do
-    _ <- atomic-fetch-add emits-b-local (1: U64) SeqCst
-    Ok (lowering-scope-name sc <> ":" <> s))
-  r-ew0 <- compiler-db-emit-ir db "B" ["A"] LoweringWhole (\sc s -> do
-    _ <- atomic-fetch-add emits-b-whole (1: U64) SeqCst
-    Ok (lowering-scope-name sc <> ":" <> s))
-  if not (outcome-ok r-ca0 && outcome-ok r-cb0 && outcome-ok r-eb0 && outcome-ok r-ew0) then 10
-    else if atomic-load checks-a SeqCst /= (1: U64) || atomic-load checks-b SeqCst /= (1: U64) then 11
-    else if atomic-load emits-b-local SeqCst /= (1: U64) || atomic-load emits-b-whole SeqCst /= (1: U64) then 12
-    else do
-      -- 2. Whitespace + comment-only edit in A -> ItemTree(A) AND BodyMap(A) cut off!
-      let src-a1 = "-- leading comment\\n\\n-- another comment\\nhelper: Int -> Int\\nhelper x = x + 1\\nspec magic: Int\\nspec magic = 7\\n"
-      _ <- compiler-db-set-file db "A" src-a1 DurLow
-      r-ca1 <- compiler-db-check-module db "A" [] (\s _ -> do
-        _ <- atomic-fetch-add checks-a (1: U64) SeqCst
-        Ok ("checked-a:" <> s))
-      r-cb1 <- compiler-db-check-module db "B" ["A"] (\s _ -> do
-        _ <- atomic-fetch-add checks-b (1: U64) SeqCst
-        Ok ("checked-b:" <> s))
-      r-eb1 <- compiler-db-emit-ir db "B" ["A"] LoweringLocal (\sc s -> do
-        _ <- atomic-fetch-add emits-b-local (1: U64) SeqCst
-        Ok (lowering-scope-name sc <> ":" <> s))
-      if not (outcome-ok r-ca1 && outcome-ok r-cb1 && outcome-ok r-eb1) then 20
-        else if atomic-load checks-a SeqCst /= (1: U64) then 21
-        else if atomic-load checks-b SeqCst /= (1: U64) then 22
-        else if atomic-load emits-b-local SeqCst /= (1: U64) then 23
-        else do
-          -- 3. Opaque body-only edit in A (`x + 1` -> `x + 99`):
-          --    A re-checks (checks-a == 2), while ItemTree(A) cuts off early so
-          --    B stays GREEN with ZERO re-checks (checks-b == 1) and ZERO re-emissions
-          --    under LoweringLocal (emits-b-local == 1), while LoweringWhole DOES re-emit (emits-b-whole == 2)!
-          let src-a2 = "helper: Int -> Int\nhelper x = x + 99\nspec magic: Int\nspec magic = 7\n\n"
-          _ <- compiler-db-set-file db "A" src-a2 DurLow
-          r-ca2 <- compiler-db-check-module db "A" [] (\s _ -> do
-            _ <- atomic-fetch-add checks-a (1: U64) SeqCst
-            Ok ("checked-a:" <> s))
-          r-cb2 <- compiler-db-check-module db "B" ["A"] (\s _ -> do
-            _ <- atomic-fetch-add checks-b (1: U64) SeqCst
-            Ok ("checked-b:" <> s))
-          r-eb2 <- compiler-db-emit-ir db "B" ["A"] LoweringLocal (\sc s -> do
-            _ <- atomic-fetch-add emits-b-local (1: U64) SeqCst
-            Ok (lowering-scope-name sc <> ":" <> s))
-          r-ew2 <- compiler-db-emit-ir db "B" ["A"] LoweringWhole (\sc s -> do
-            _ <- atomic-fetch-add emits-b-whole (1: U64) SeqCst
-            Ok (lowering-scope-name sc <> ":" <> s))
-          if not (outcome-ok r-ca2 && outcome-ok r-cb2 && outcome-ok r-eb2 && outcome-ok r-ew2) then 30
-            else if atomic-load checks-a SeqCst /= (2: U64) then 31
-            else if atomic-load checks-b SeqCst /= (1: U64) then 32
-            else if atomic-load emits-b-local SeqCst /= (1: U64) then 33
-            else if atomic-load emits-b-whole SeqCst /= (2: U64) then 34
-            else do
-              -- 4. VisTransparent edit in A (`spec magic = 7` -> `spec magic = 42`):
-              --    ItemTree(A) MUST change -> B MUST re-check (checks-b == 2) and re-emit (emits-b-local == 2)!
-              let src-a3 = "helper: Int -> Int\nhelper x = x + 99\nspec magic: Int\nspec magic = 42\n\n"
-              _ <- compiler-db-set-file db "A" src-a3 DurLow
-              r-cb3 <- compiler-db-check-module db "B" ["A"] (\s _ -> do
-                _ <- atomic-fetch-add checks-b (1: U64) SeqCst
-                Ok ("checked-b:" <> s))
-              r-eb3 <- compiler-db-emit-ir db "B" ["A"] LoweringLocal (\sc s -> do
-                _ <- atomic-fetch-add emits-b-local (1: U64) SeqCst
-                Ok (lowering-scope-name sc <> ":" <> s))
-              if not (outcome-ok r-cb3 && outcome-ok r-eb3) then 40
-                else if atomic-load checks-b SeqCst /= (2: U64) then 41
-                else if atomic-load emits-b-local SeqCst /= (2: U64) then 42
-                else do
-                  -- 5. Signature edit in A (`helper :: Int -> Int` -> `helper :: Nat -> Nat`):
-                  --    ItemTree(A) MUST change -> B MUST re-check (checks-b == 3) and re-emit (emits-b-local == 3)!
-                  let src-a4 = "helper: Nat -> Nat\nhelper x = x + 99\nspec magic: Int\nspec magic = 42\n\n"
-                  _ <- compiler-db-set-file db "A" src-a4 DurLow
-                  r-cb4 <- compiler-db-check-module db "B" ["A"] (\s _ -> do
-                    _ <- atomic-fetch-add checks-b (1: U64) SeqCst
-                    Ok ("checked-b:" <> s))
-                  r-eb4 <- compiler-db-emit-ir db "B" ["A"] LoweringLocal (\sc s -> do
-                    _ <- atomic-fetch-add emits-b-local (1: U64) SeqCst
-                    Ok (lowering-scope-name sc <> ":" <> s))
-                  if not (outcome-ok r-cb4 && outcome-ok r-eb4) then 50
-                    else if atomic-load checks-b SeqCst /= (3: U64) then 51
-                    else if atomic-load emits-b-local SeqCst /= (3: U64) then 52
-                    else 0
-"#;
+    let src = common::cinch_corpus::source("salsa_compiler", "salsa_compiler_cross_module_early_cutoff_transparent_soundness_and_lowering_scope");
     let out = build_and_run("salsa_e2e", src, 4);
     assert_eq!(
         out.status.code(),
@@ -269,54 +153,7 @@ main = do
 fn salsa_compiler_persists_query_db_across_separate_os_processes() {
     let dir = project(
         "salsa_persist",
-        r#"import algebra/semigroup
-import cinch/lowering-scope (LoweringLocal)
-import cinch/query/persist (query-cache-build-module)
-import data/result (Result, Ok, Err)
-import data/string (string-to-bytes)
-import effect/concurrent/atomic (SeqCst, atomic-new, atomic-load, atomic-fetch-add)
-import text/show (int-to-string)
-import data/int (int-from-i64)
-import data/machine (wrapping-u64-to-i64)
-
-u64-str: U64 -> String
-u64-str u = int-to-string (int-from-i64 (wrapping-u64-to-i64 u))
-
-#[diverges]
-run-build: forall r. [IO r, IO, MVar] Int
-run-build = do
-  let cache = "salsa.query-cache.json"
-  let file-a = "ModA.cinch"
-  let file-b = "ModB.cinch"
-  checks <- atomic-new (0: U64)
-  emits <- atomic-new (0: U64)
-  res <- query-cache-build-module
-           cache
-           file-b
-           [file-a]
-           LoweringLocal
-           (\s _ -> do
-             _ <- atomic-fetch-add checks (1: U64) SeqCst
-             Ok ("chk:" <> s))
-           (\_ s -> do
-             _ <- atomic-fetch-add emits (1: U64) SeqCst
-             Ok ("ir:" <> s))
-  case res of
-    Err msg -> do
-      _ <- ioWrite (string-to-bytes ("ERR:" <> msg <> "\n"))
-      1
-    Ok _ -> do
-      c-raw <- atomic-load checks SeqCst
-      e-raw <- atomic-load emits SeqCst
-      let c = u64-str c-raw
-      let e = u64-str e-raw
-      _ <- ioWrite (string-to-bytes ("checks=" <> c <> ",emits=" <> e <> "\n"))
-      0
-
-#[diverges]
-main: [IO r, IO, MVar] Int
-main = run-build
-"#,
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes"),
     );
     let exe = dir.join("prog_persist");
     let profile = TargetProfile {
@@ -361,12 +198,12 @@ main = run-build
     // Process 1: cold build populates on-disk query cache (schema 2, no raw source text)
     std::fs::write(
         &file_a,
-        "helper: Int -> Int\nhelper x = x + 1\nspec magic: Int\nspec magic = 7\n",
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes_2"),
     )
     .unwrap();
     std::fs::write(
         &file_b,
-        "import ModA\nentry: Int\nentry = helper 10\n",
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes_3"),
     )
     .unwrap();
     assert_eq!(run_proc("process1_cold"), "checks=1,emits=1");
@@ -404,7 +241,7 @@ main = run-build
     // Process 2 (fresh OS process): opaque body edit in ModA -> ModB stays 100% GREEN!
     std::fs::write(
         &file_a,
-        "helper: Int -> Int\nhelper x = x + 999\nspec magic: Int\nspec magic = 7\n",
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes_4"),
     )
     .unwrap();
     assert_eq!(run_proc("process2_opaque_body_cutoff"), "checks=0,emits=0");
@@ -412,7 +249,7 @@ main = run-build
     // Process 3 (fresh OS process): VisTransparent `spec` edit in ModA -> ModB MUST re-check & re-emit!
     std::fs::write(
         &file_a,
-        "helper: Int -> Int\nhelper x = x + 999\nspec magic: Int\nspec magic = 42\n",
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes_5"),
     )
     .unwrap();
     assert_eq!(run_proc("process3_transparent_invalidation"), "checks=1,emits=1");
@@ -426,104 +263,7 @@ main = run-build
 
 #[test]
 fn salsa_compiler_parallel_deps_singleflight_and_restored_body_hash() {
-    let src = r#"import algebra/semigroup
-import cinch/lowering-scope (LoweringLocal)
-import cinch/query/types (DurLow, QueryOutcome, QueryHitFast, QueryHitGreen, QueryBackdated, QueryRecomputed)
-import cinch/query/compiler
-import data/option (Option, Some, None)
-import data/result (Result, Ok, Err)
-import effect/concurrent (par-map-scope)
-import effect/concurrent/atomic (SeqCst, atomic-new, atomic-load, atomic-fetch-add)
-
-outcome-ok: forall a. QueryOutcome a -> Bool
-outcome-ok out = case out of
-  QueryHitFast _ -> True
-  QueryHitGreen _ -> True
-  QueryBackdated _ -> True
-  QueryRecomputed _ -> True
-  _ -> False
-
-burn: Nat -> Nat -> Nat
-burn n acc = if n == 0 then acc else burn (n - 1) (acc + n)
-
-#[diverges]
-run-all: forall r. [Async r, Cancel r, MVar] Int
-run-all = do
-  db <- compiler-db-new 256
-  let deps = ["D0", "D1", "D2", "D3", "D4", "D5", "D6", "D7"]
-  _ <- compiler-db-set-file db "D0" "fn0: Int -> Int\nfn0 x = x + 1\n\n" DurLow
-  _ <- compiler-db-set-file db "D1" "fn1: Int -> Int\nfn1 x = x + 1\n\n" DurLow
-  _ <- compiler-db-set-file db "D2" "fn2: Int -> Int\nfn2 x = x + 2\n\n" DurLow
-  _ <- compiler-db-set-file db "D3" "fn3: Int -> Int\nfn3 x = x + 3\n\n" DurLow
-  _ <- compiler-db-set-file db "D4" "fn4: Int -> Int\nfn4 x = x + 4\n\n" DurLow
-  _ <- compiler-db-set-file db "D5" "fn5: Int -> Int\nfn5 x = x + 5\n\n" DurLow
-  _ <- compiler-db-set-file db "D6" "fn6: Int -> Int\nfn6 x = x + 6\n\n" DurLow
-  _ <- compiler-db-set-file db "D7" "fn7: Int -> Int\nfn7 x = x + 7\n\n" DurLow
-  _ <- compiler-db-set-file db "Entry" "main-e: Int\nmain-e = 0\n\n" DurLow
-  _ <- compiler-db-set-file db "Shared" "sh: Int -> Int\nsh x = x + 1\n\n" DurLow
-
-  -- 1. Cold check with 8 parallel deps (exercises parMap dep parsing)
-  checks <- atomic-new (0: U64)
-  r0 <- compiler-db-check-module db "Entry" deps (\s _ -> do
-    _ <- atomic-fetch-add checks (1: U64) SeqCst
-    Ok ("ok:" <> s))
-  if not (outcome-ok r0) then 10
-    else do
-      st0 <- compiler-db-stats db
-      if atomic-load checks SeqCst /= (1: U64) then 11
-        else if st0.stats-reparse-count /= (9: U64) then 12
-        else do
-          -- 2. No-op set-file must NOT bump revision or dirty flag
-          _ <- compiler-db-clear-dirty db
-          rev-before <- compiler-db-revision db
-          noop <- compiler-db-set-file db "D0" "fn0: Int -> Int\nfn0 x = x + 1\n\n" DurLow
-          if noop || compiler-db-revision db /= rev-before || compiler-db-is-dirty db then 20
-            else do
-              -- 3. Opaque body edit in D0 ONLY -> ONLY D0 re-parses (+1), D1..D7 untouched, Entry stays GREEN!
-              _ <- compiler-db-set-file db "D0" "fn0: Int -> Int\nfn0 x = x + 999\n\n" DurLow
-              r1 <- compiler-db-check-module db "Entry" deps (\s _ -> do
-                _ <- atomic-fetch-add checks (1: U64) SeqCst
-                Ok ("ok:" <> s))
-              if not (outcome-ok r1) then 30
-                else do
-                  st1 <- compiler-db-stats db
-                  if atomic-load checks SeqCst /= (1: U64) then 31
-                    else if st1.stats-reparse-count /= (10: U64) then 32
-                    else do
-                      -- 4. 4-thread singleflight deduplication on cold module "Shared"
-                      sf-checks <- atomic-new (0: U64)
-                      let mk-task: [MVar, Diverge] Result String String
-                          mk-task _ =
-                            case compiler-db-check-module db "Shared" [] (\s _ -> do
-                                   let _ = burn 50000 0
-                                   _ <- atomic-fetch-add sf-checks (1: U64) SeqCst
-                                   Ok ("shared:" <> s)) of
-                              QueryRecomputed v -> Ok v
-                              QueryHitFast v -> Ok v
-                              QueryHitGreen v -> Ok v
-                              QueryBackdated v -> Ok v
-                              _ -> Err "unexpected" in
-                        let tasks: List ( [MVar, Diverge] Result String String)
-                            tasks = [mk-task, mk-task, mk-task, mk-task] in
-                        case par-map-scope tasks of
-                          Err _ -> 40
-                          Ok _ ->
-                            if atomic-load sf-checks SeqCst /= (1: U64) then 41
-                            else do
-                              -- 5. Snapshot + restore: projs starts empty, compiler-db-body-hash must re-project on demand!
-                              snap <- compiler-db-snapshot db
-                              db2 <- compiler-db-restore 256 snap
-                              _ <- compiler-db-set-file db2 "D0" "fn0: Int -> Int\nfn0 x = x + 999\n\n" DurLow
-                              if compiler-db-is-dirty db2 then 50
-                                else
-                                  case compiler-db-body-hash db2 "D0" "fn0" of
-                                    QueryHitFast (Some _) -> 0
-                                    _ -> 51
-
-#[diverges]
-main: [Async r, Cancel r, MVar] Int
-main = run-all
-"#;
+    let src = common::cinch_corpus::source("salsa_compiler", "salsa_compiler_parallel_deps_singleflight_and_restored_body_hash");
     let out = build_and_run("salsa_par_sf", src, 4);
     assert_eq!(
         out.status.code(),
@@ -555,7 +295,7 @@ fn cinch_build_default_query_cache_end_to_end() {
     let ir_file = dir.join("app.ll");
     let cache_file = dir.join("app.ll.query-cache.json");
 
-    let base_src = "main: Int\nmain = 42\n";
+    let base_src = common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end");
     fs::write(&main_file, base_src).unwrap();
 
     let opts = cinch::driver::DriverOptions::default();
@@ -616,7 +356,7 @@ fn cinch_build_default_query_cache_end_to_end() {
     assert_eq!(fs::metadata(&cache_file).unwrap().modified().unwrap(), cache_mtime_1);
 
     // 3. Comment + blank-line edit: span-free token stream unchanged -> cache hit!
-    let commented_src = "-- header comment\n\n-- inline comment\nmain: Int\nmain = 42\n\n";
+    let commented_src = common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end_2");
     fs::write(&main_file, commented_src).unwrap();
     let code = cinch::driver::driver_opts(
         cinch::driver::Mode::Build,
@@ -646,7 +386,7 @@ fn cinch_build_default_query_cache_end_to_end() {
     assert_eq!(run_exit(&exe_file), 42);
 
     // 5. Semantic edit -> cache miss, rebuilds binary with new behavior
-    fs::write(&main_file, "main: Int\nmain = 77\n").unwrap();
+    fs::write(&main_file, common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end_3")).unwrap();
     let code = cinch::driver::driver_opts(
         cinch::driver::Mode::Build,
         &main_file,
@@ -659,7 +399,7 @@ fn cinch_build_default_query_cache_end_to_end() {
 
     // 6. Type error fails cleanly and does NOT corrupt the persisted cache
     let cache_before_err = fs::read_to_string(&cache_file).unwrap();
-    fs::write(&main_file, "main: Int\nmain = \"bad\"\n").unwrap();
+    fs::write(&main_file, common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end_4")).unwrap();
     assert!(
         cinch::driver::driver_opts(
             cinch::driver::Mode::Build,
@@ -677,7 +417,7 @@ fn cinch_build_default_query_cache_end_to_end() {
     );
 
     // 7. Flag change (--opt-level 2) invalidates epoch cleanly
-    fs::write(&main_file, "main: Int\nmain = 77\n").unwrap();
+    fs::write(&main_file, common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end_5")).unwrap();
     let mut opt_opts = cinch::driver::DriverOptions::default();
     opt_opts.opt_level = Some(2);
     let code = cinch::driver::driver_opts(
@@ -714,7 +454,7 @@ fn cinch_build_default_query_cache_end_to_end() {
     );
     let emit_ir_mtime = fs::metadata(&emit_ir).unwrap().modified().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(&main_file, "-- comment\nmain: Int\nmain = 77\n").unwrap();
+    fs::write(&main_file, common::cinch_corpus::source("salsa_compiler", "cinch_build_default_query_cache_end_to_end_6")).unwrap();
     let code = cinch::driver::driver_opts(
         cinch::driver::Mode::EmitIr,
         &main_file,
@@ -737,74 +477,11 @@ fn salsa_persist_error_isolation_and_epoch_invalidation() {
     let cache_path = dir.join("Entry.ll.query-cache.json");
     fs::write(
         &entry_path,
-        "answer: Int\nanswer = 42\n",
+        common::cinch_corpus::source("salsa_compiler", "salsa_persist_error_isolation_and_epoch_invalidation"),
     )
     .unwrap();
 
-    let src = format!(
-        r#"import algebra/semigroup
-import cinch/lowering-scope (LoweringScope, LoweringModule)
-import cinch/query/persist (query-cache-build-module-for-epoch)
-import effect/concurrent/atomic (atomic-new, atomic-load, atomic-fetch-add, SeqCst)
-import data/path (path-from-string)
-import data/result (Result, Ok, Err)
-import data/string (string-to-bytes)
-import effect/fs (fs-write)
-
-#[diverges]
-run-test: forall r. [IO r, MVar] Int
-run-test = do
-  let entry = "{entry}"
-  let cache = "{cache}"
-  checks <- atomic-new (0: U64)
-  emits <- atomic-new (0: U64)
-  let ok-check: String -> List String -> [MVar, Diverge] Result String String
-      ok-check s _ = do
-        _ <- atomic-fetch-add checks (1: U64) SeqCst
-        Ok ("ok:" <> s) in
-    let ok-emit: LoweringScope -> String -> [MVar, Diverge] Result String String
-        ok-emit _ s = do
-          _ <- atomic-fetch-add emits (1: U64) SeqCst
-          Ok ("IR:" <> s) in
-    -- 1. Cold build under epoch "e1"
-    case query-cache-build-module-for-epoch "e1" cache entry [] LoweringModule ok-check ok-emit of
-      Err _ -> 10
-      Ok _ ->
-        if atomic-load checks SeqCst /= (1: U64) || atomic-load emits SeqCst /= (1: U64) then 11 else
-        -- 2. Edit source + failing check-fn must NOT call emit-fn and must NOT pollute cache
-        case fs-write (path-from-string entry) (string-to-bytes "answer: Int\nanswer = 999\n\n") of
-          Err _ -> 12
-          Ok _ ->
-            let bad-check: String -> List String -> [MVar, Diverge] Result String String
-                bad-check _ _ = do
-                  _ <- atomic-fetch-add checks (1: U64) SeqCst
-                  Err "type error boom" in
-            case query-cache-build-module-for-epoch "e1" cache entry [] LoweringModule bad-check ok-emit of
-              Ok _ -> 20
-              Err msg ->
-                if msg /= "type error boom" then 21 else
-                if atomic-load emits SeqCst /= (1: U64) then 22 else
-                -- 3. Revert source -> still hits clean persisted cache from step 1!
-                case fs-write (path-from-string entry) (string-to-bytes "answer: Int\nanswer = 42\n\n") of
-                  Err _ -> 23
-                  Ok _ ->
-                    case query-cache-build-module-for-epoch "e1" cache entry [] LoweringModule ok-check ok-emit of
-                      Err _ -> 30
-                      Ok _ ->
-                        if atomic-load checks SeqCst /= (2: U64) || atomic-load emits SeqCst /= (1: U64) then 31 else
-                        -- 4. Different epoch "e2" cleanly misses and recomputes!
-                        case query-cache-build-module-for-epoch "e2" cache entry [] LoweringModule ok-check ok-emit of
-                          Err _ -> 40
-                          Ok _ ->
-                            if atomic-load checks SeqCst /= (3: U64) || atomic-load emits SeqCst /= (2: U64) then 41 else 0
-
-#[diverges]
-main: [IO r, MVar] Int
-main = run-test
-"#,
-        entry = entry_path.display(),
-        cache = cache_path.display()
-    );
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("salsa_compiler", "salsa_persist_error_isolation_and_epoch_invalidation_2"), &[("_n_entry", &(entry_path.display()).to_string()), ("_n_cache", &(cache_path.display()).to_string())]);
     let out = build_and_run("salsa_persist_err_epoch", &src, 2);
     assert_eq!(
         out.status.code(),

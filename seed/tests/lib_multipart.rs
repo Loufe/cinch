@@ -1,5 +1,7 @@
 //! Canonical documentation and real public-CLI multipart runtime regressions.
 
+mod common;
+
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -488,13 +490,7 @@ fn mp_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<Stri
                 let name = corpus_runner::fixture_name(index);
                 verdict = format!("if {name} () then {verdict} else {}", index + 1);
             }
-            source.push_str(&format!(
-                "\n\
-                 \x20 -- | Check the actual foreign SIMD/scalar object and all public observations.\n\
-                 \x20 main: [IO r, Mut r] Int\n\
-                 \x20 main = if eq-i32 (raw-kernels 0) 0 then {verdict} else 250\n\
-                 "
-            ));
+            source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_multipart", "mp_generated_cases"), &[("_n_verdict", &(verdict).to_string())]));
             cases.insert(key, source);
         }
     }
@@ -523,21 +519,7 @@ fn build_mp_fixture_objects(
     std::fs::write(&mp_path, mp_src).unwrap();
     std::fs::write(
         probe.join("Main.cinch"),
-        r#"-- | Root pure-Cinch Text.Multipart SIMD kernel for foreign-object oracle verification.
-import data/bytes
-import data/machine
-import data/wide
-import text/multipart
--- | Non-inlinable wrapper around Text.Multipart.equal-sixteen-mask.
-#[noinline]
-probe-equal: U128 -> U8 -> I64 -> U32
-probe-equal v m k = if lt-i64 k 0 then probe-equal v m (wrapping-add-i64 k 1) else equal-sixteen-mask v m
--- | Keep pure-Cinch equal-sixteen-mask reachable in emitted LLVM IR.
-main: Int
-main =
-  let b = bytes-new 16 in
-  int-from-i64 (u32-to-i64 (probe-equal (bytes-load-u128-at b 0) (bytes-get-u8-at b 0) 0))
-"#,
+        common::cinch_corpus::source("lib_multipart", "build_mp_fixture_objects"),
     )
     .unwrap();
     let raw_ir = probe.join("probe.ll");
@@ -623,11 +605,11 @@ fn multipart_declarations_have_canonical_documentation() {
     for (module, source) in [
         (
             "Text.Multipart",
-            include_str!("../prelude/text/multipart.cinch"),
+            include_str!("../../packages/stdlib/text/multipart.cinch"),
         ),
         (
             "Effect.Multipart",
-            include_str!("../prelude/effect/multipart.cinch"),
+            include_str!("../../packages/stdlib/effect/multipart.cinch"),
         ),
     ] {
         let parsed =
@@ -791,13 +773,13 @@ fn multipart_call_path(ir: &str, wanted: &str) -> Option<Vec<String>> {
 #[test]
 fn multipart_public_paths_compile_for_wasm_arm_and_big_endian() {
     let source = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/data/unicode/tables.cinch"),
-        include_str!("../prelude/data/unicode/kernel.cinch"),
-        include_str!("../prelude/data/bytes/utf8.cinch"),
-        include_str!("../prelude/text/base64/encoding.cinch"),
-        include_str!("../prelude/text/mime.cinch"),
-        include_str!("../prelude/text/multipart.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
+        include_str!("../../packages/stdlib/text/mime.cinch"),
+        include_str!("../../packages/stdlib/text/multipart.cinch"),
         include_str!("fixtures/multipart-portable.cinch"),
     ]
     .join("\n");

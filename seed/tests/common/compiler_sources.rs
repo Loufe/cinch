@@ -47,12 +47,9 @@ fn host_source() -> String {
         "windows" => "windows-msvc",
         other => other,
     };
-    format!(
-        "-- The machine this compiler was built on. The staged builder renders\n\
-         -- this module from the build host before hashing the complete sources,\n\
-         -- because `--target` defaults to the host and a compiled program cannot\n\
-         -- ask Rust for its own triple. Nothing derives the target from it.\n\
-         module Cinch.Host where\n  export host-triple, host-os, host-arch, host-libc\n  host-triple :: String\n  host-triple = \"{arch}-{vendor}-{family}\"\n  host-os :: String\n  host-os = \"{os}\"\n  host-arch :: String\n  host-arch = \"{arch}\"\n  host-libc :: String\n  host-libc = \"{libc}\"\n"
+    crate::common::cinch_corpus::fill(
+        crate::common::cinch_corpus::source("compiler_sources", "host_source"),
+        &[("arch", arch), ("vendor", vendor), ("family", family), ("os", os), ("libc", libc)],
     )
 }
 
@@ -96,7 +93,7 @@ fn py_json_dumps_sorted(value: &Value) -> String {
 }
 
 fn resolve_stdlib_closure(root: &Path, mut files: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let manifest_text = std::fs::read_to_string(root.join("seed/prelude/package.toml"))
+    let manifest_text = std::fs::read_to_string(root.join("packages/stdlib/package.toml"))
         .expect("read package.toml");
     let manifest: Value = cinch::manifest::parse_manifest_json(&manifest_text)
         .expect("parse package.toml");
@@ -119,7 +116,7 @@ fn resolve_stdlib_closure(root: &Path, mut files: BTreeMap<String, String>) -> B
 
     let import_re =
         Regex::new(r"^\s*import\s+([A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)\b").unwrap();
-    let prelude = root.join("seed/prelude");
+    let prelude = root.join("packages/stdlib");
     let mut seen: HashSet<String> = files
         .keys()
         .filter_map(|name| name.strip_suffix(".cinch").map(str::to_owned))
@@ -173,14 +170,14 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
     files.insert("Cinch.RuntimeAbi.cinch".into(), runtime_abi_source(root, runtime_abi));
     files.insert("Cinch.Host.cinch".into(), host_source());
     for module in TOOLKIT {
-        let path = root.join(format!("seed/prelude/Text/{module}.cinch"));
+        let path = root.join(format!("packages/stdlib/Text/{module}.cinch"));
         files.insert(
             format!("Text.{module}.cinch"),
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
         );
     }
     for module in COMPILER_PRELUDE {
-        let path = root.join(format!("seed/prelude/{}.cinch", module.replace('.', "/")));
+        let path = root.join(format!("packages/stdlib/{}.cinch", module.replace('.', "/")));
         files.insert(
             format!("{module}.cinch"),
             std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
@@ -194,7 +191,7 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
 
     let mut files = resolve_stdlib_closure(root, files);
 
-    let header = "module Main where\n";
+    let header = crate::common::cinch_corpus::source("compiler_sources", "module_main_header");
     let main_src = files.get("Main.cinch").expect("Main.cinch");
     assert_eq!(
         main_src.matches(header).count(),
@@ -208,7 +205,10 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
         .collect();
     let mut imports = String::new();
     for (i, name) in modules.iter().enumerate() {
-        imports.push_str(&format!("  import {name} as CompilerSource{i}\n"));
+        imports.push_str(&crate::common::cinch_corpus::fill(
+            crate::common::cinch_corpus::source("compiler_sources", "compiler_source_import"),
+            &[("name", name), ("i", &i.to_string())],
+        ));
     }
     let updated_main = main_src.replacen(header, &format!("{header}{imports}"), 1);
     files.insert("Main.cinch".into(), updated_main);
@@ -217,7 +217,10 @@ pub fn compiler_sources(root: &Path) -> BTreeMap<String, String> {
     let epoch = format!("{:x}", Sha256::digest(epoch_input.as_bytes()));
     files.insert(
         "cinch/epoch.cinch".into(),
-        format!("export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = \"{epoch}\"\n"),
+        crate::common::cinch_corpus::fill(
+            crate::common::cinch_corpus::source("compiler_sources", "compiler_epoch"),
+            &[("epoch", &epoch)],
+        ),
     );
     files
 }

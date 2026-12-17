@@ -9,13 +9,13 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("draw", &[
-        ("image/draw.cinch", include_str!("../prelude/image/draw.cinch")),
-        ("image/raster.cinch", include_str!("../prelude/image/raster.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
+        ("image/draw.cinch", include_str!("../../packages/stdlib/image/draw.cinch")),
+        ("image/raster.cinch", include_str!("../../packages/stdlib/image/raster.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_draw", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
     common::cleanup(&dir);
@@ -67,14 +67,14 @@ fn draw_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Image.Draw", include_str!("../prelude/image/draw.cinch")),
-            ("Image.Raster", include_str!("../prelude/image/raster.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
+            ("Image.Draw", include_str!("../../packages/stdlib/image/draw.cinch")),
+            ("Image.Raster", include_str!("../../packages/stdlib/image/raster.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
-        std::fs::write(project.join("Main.cinch"), "import image/draw\nimport image/raster\n-- | Reach the kernels.\nmain: Int\nmain = let d = raster-new Rgba8 8 2 in if bytes-len (raster-pixels (draw (draw d (draw-rect 0 0 8 2) d (0, 0) DrawOver) (draw-rect 0 0 8 2) d (0, 0) DrawSrc)) == 64 then 0 else 1\n").unwrap();
+        std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_draw", "draw_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let entry = project.join("Main.cinch");
         let ir = std::thread::Builder::new()
@@ -102,42 +102,10 @@ fn draw_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn draw_declarations_have_canonical_documentation() {
-    common::assert_documented("Image.Draw", include_str!("../prelude/image/draw.cinch"));
+    common::assert_documented("Image.Draw", include_str!("../../packages/stdlib/image/draw.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference compositing consumers.
-import image/draw
-import image/raster
-import text/hex
--- | A raster description: kind, width, height, pixels and palette in hex.
-data Img
-  -- | Fields in the order listed above.
-  | Img: String -> Nat -> Nat -> String -> String -> Img
--- | Bytes from hex.
-b: String -> Bytes
-b text = case hex-decode text of Ok v -> v; Err e -> bytes-new 0
--- | The raster format for a reference image kind.
-format: String -> PixelFormat
-format k = if k == "nrgba" then Rgba8 else if k == "nrgba64" then Rgba16 else if k == "gray" then Gray8 else if k == "gray16" then Gray16 else Indexed
--- | The raster a description names.
-image: Img -> Raster
-image i = case i of Img k w h pix pal -> case raster (format k) w h (b pix) (b pal) of Some r -> r; None -> raster-new Gray8 0 0
--- | The operator for its name.
-op-of: String -> DrawOp
-op-of n = if n == "src" then DrawSrc else DrawOver
--- | One row: draw as the reference did and compare the destination pixels.
-row: Img -> Img -> Option Img -> Option (Nat, Nat, Nat, Nat) -> Int -> Int -> Int -> Int -> (Int, Int) -> (Int, Int) -> String -> Bool -> String -> Bool
-row dst src mask uniform x0 y0 x1 y1 sp mp op dither out =
-  let r = draw-rect x0 y0 x1 y1 in
-  let result = if dither then draw-floyd-steinberg (image dst) r (image src) sp else drawn (image dst) r (image src) mask uniform sp mp (op-of op) in
-  hex-encode (raster-pixels result) == out
--- | The non-dithering draws.
-drawn: Raster -> DrawRect -> Raster -> Option Img -> Option (Nat, Nat, Nat, Nat) -> (Int, Int) -> (Int, Int) -> DrawOp -> Raster
-drawn dst r src mask uniform sp mp op = case uniform of
-  Some c -> draw-uniform dst r c op
-  None -> case mask of Some m -> draw-mask dst r src sp (image m) mp op; None -> draw dst r src sp op
--- | Index of the first failing row, or 200 when all pass.
-first: List Bool -> Int -> Int
-first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_draw", "helpers")
+}

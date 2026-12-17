@@ -1367,7 +1367,7 @@ fn check_closure_for_gpu(
                     ),
                 });
             }
-            Core::Prim(PrimOp::Bytes(_) | PrimOp::Utf8(_) | PrimOp::Text(_) | PrimOp::Sym(_))
+            Core::Prim(PrimOp::Bytes(_) | PrimOp::Text(_) | PrimOp::Sym(_))
             | Core::ConstString { .. }
             | Core::ConstBytes(_)
             | Core::ConstSym(_) => {

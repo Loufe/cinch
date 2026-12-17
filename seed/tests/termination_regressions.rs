@@ -57,56 +57,7 @@ facade = true
         .expect("write fixture manifest");
         std::fs::write(
             p.join("prelude.cinch"),
-            "\
-infixl 6 +
-infixl 6 -
-infix 4 ==
-infix 4 <
-infix 4 <=
-infixl 3 &&
-export (+), (-), (==), (<), (<=), (&&), not, length, bytes-len, eq-u64, ne-u64, gt-u64, le-u64, lt-u64, saturating-sub-u64, wrapping-sub-u64, wrapping-add-u64, wrapping-shr-u64, raw-div-u64, lt-i64, gt-i64, le-i64, ne-i64, wrapping-add-i64, wrapping-sub-i64, lt-isize, wrapping-sub-isize
-(+): Nat -> Nat -> Nat
-(+) x _ = x
-(-): Nat -> Nat -> Nat
-(-) x _ = x
-(==): Int -> Int -> Bool
-(==) _ _ = True
-(<): Nat -> Nat -> Bool
-(<) _ _ = True
-(<=): Nat -> Nat -> Bool
-(<=) _ _ = True
-(&&): Bool -> Bool -> Bool
-(&&) x _ = x
-not: Bool -> Bool
-not x = x
--- The baked length measure over the builtin `Bytes` carrier.
-foreign import ccall \"cinch.runtime.bytesLen\" bytes-len: Bytes -> Nat
-length: Nat -> Nat
-length x = x
--- The machine comparisons and countdown steps the measure proofs read.
--- They live in the base: the reader gives a step its meaning only when the
--- name resolves to the base library's definition.
-foreign import ccall \"cinch.prim.eqU64\" eq-u64: U64 -> U64 -> Bool
-foreign import ccall \"cinch.prim.neU64\" ne-u64: U64 -> U64 -> Bool
-raw-div-u64: U64 -> U64 -> U64
-raw-div-u64 0 _ = 0
-raw-div-u64 x _ = x
-foreign import ccall \"cinch.prim.neI64\" ne-i64: I64 -> I64 -> Bool
-foreign import ccall \"cinch.prim.gtU64\" gt-u64: U64 -> U64 -> Bool
-foreign import ccall \"cinch.prim.leU64\" le-u64: U64 -> U64 -> Bool
-foreign import ccall \"cinch.prim.saturatingSubU64\" saturating-sub-u64: U64 -> U64 -> U64
-foreign import ccall \"cinch.prim.wrappingSubU64\" wrapping-sub-u64: U64 -> U64 -> U64
-foreign import ccall \"cinch.prim.wrappingAddU64\" wrapping-add-u64: U64 -> U64 -> U64
-foreign import ccall \"cinch.prim.ltU64\" lt-u64: U64 -> U64 -> Bool
-foreign import ccall \"cinch.prim.wrappingShrU64\" wrapping-shr-u64: U64 -> U32 -> U64
-foreign import ccall \"cinch.prim.ltI64\" lt-i64: I64 -> I64 -> Bool
-foreign import ccall \"cinch.prim.gtI64\" gt-i64: I64 -> I64 -> Bool
-foreign import ccall \"cinch.prim.leI64\" le-i64: I64 -> I64 -> Bool
-foreign import ccall \"cinch.prim.wrappingAddI64\" wrapping-add-i64: I64 -> I64 -> I64
-foreign import ccall \"cinch.prim.wrappingSubI64\" wrapping-sub-i64: I64 -> I64 -> I64
-foreign import ccall \"cinch.prim.ltIsize\" lt-isize: Isize -> Isize -> Bool
-foreign import ccall \"cinch.prim.wrappingSubIsize\" wrapping-sub-isize: Isize -> Isize -> Isize
-",
+            common::cinch_corpus::source("termination_regressions", "dir"),
         )
         .expect("write fixture prelude");
         p
@@ -178,15 +129,7 @@ fn a_linear_thunk_passed_to_spawn_is_used_once() {
     // read from the argument-shape probe.
     accepts(
         "spawn-linear-thunk",
-        "\n\
-         spec spawn: Unit -> ( [IO] Bytes) %1 -> [IO] Unit\n\
-         \n\
-         \n\
-         run: ( [IO] Bytes) %1 -> [IO] Unit\n\
-         run act = spawn () act\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_linear_thunk_passed_to_spawn_is_used_once"),
     );
 }
 
@@ -197,13 +140,7 @@ fn a_genuine_double_use_of_a_linear_thunk_is_rejected() {
     // refused; the probe fix must not have weakened this.
     rejects(
         "spawn-linear-double-use",
-        "spec spawn: Unit -> ( [IO] Bytes) %1 -> [IO] Unit\n\
-         \n\
-         twice: ( [IO] Bytes) %1 -> [IO] Unit\n\
-         twice act = spawn () act\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_genuine_double_use_of_a_linear_thunk_is_rejected"),
         "multiplicity",
     );
 }
@@ -217,22 +154,7 @@ fn a_structurally_total_task_is_admitted_without_a_checkpoint() {
     // cancellation rule does not apply to it (section 7.7).
     accepts(
         "total-task-spawn",
-        "data Peano\n\
-         \x20 | Pz\n\
-         \x20 | Ps Peano\n\
-         \n\
-         spec spawn: Unit -> ( [IO] Bytes) %1 -> [IO] Unit\n\
-         \n\
-         down: Peano -> [IO] Nat\n\
-         down p = case p of\n\
-         \x20 Pz -> 0\n\
-         \x20 Ps q -> down q\n\
-         \n\
-         run: Peano -> [IO] Unit\n\
-         run p = spawn () (down p)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_structurally_total_task_is_admitted_without_a_checkpoint"),
     );
 }
 
@@ -241,17 +163,7 @@ fn a_structurally_total_task_is_admitted_without_a_checkpoint() {
 fn a_diverging_task_needs_a_cancellation_checkpoint() {
     rejects(
         "diverging-task-spawn",
-        "spec spawn: Unit -> ( [IO] Bytes) %1 -> [IO] Unit\n\
-         \n\
-         #[diverges]\n\
-         spin: (ne: Nonempty Nat) => Nat -> [IO] Nat\n\
-         spin n = spin n\n\
-         \n\
-         run: Nat -> [IO] Unit\n\
-         run n = spawn () (spin n)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_diverging_task_needs_a_cancellation_checkpoint"),
         "Cancel r",
     );
 }
@@ -264,13 +176,7 @@ fn a_guarded_loop_is_total_without_annotation() {
     // so the checker synthesizes `bytes-len b - i` and proves it.
     accepts(
         "guarded-loop",
-        "walk: Bytes -> Nat -> Nat\n\
-         walk b i = case i < bytes-len b of\n\
-         \x20 False -> 0\n\
-         \x20 True -> walk b (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guarded_loop_is_total_without_annotation"),
     );
 }
 
@@ -278,11 +184,7 @@ fn a_guarded_loop_is_total_without_annotation() {
 fn an_unguarded_loop_is_refused() {
     rejects(
         "unguarded-loop",
-        "walk: Bytes -> Nat -> Nat\n\
-         walk b i = walk b (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_loop_is_refused"),
         "not proved terminating",
     );
 }
@@ -295,14 +197,7 @@ fn a_case_guard_supplies_the_measure_hypothesis() {
     // the explicit measure `n - i` needs to stay non-negative.
     accepts(
         "case-guard-measure",
-        "#[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = case i < n of\n\
-         \x20 False -> 0\n\
-         \x20 True -> walk n (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_case_guard_supplies_the_measure_hypothesis"),
     );
 }
 
@@ -310,26 +205,7 @@ fn a_case_guard_supplies_the_measure_hypothesis() {
 fn tuple_scrutinee_descent_passes_sct() {
     accepts(
         "tuple-scrutinee-sct",
-        "data Seq\n\
-         \x20 | Empty\n\
-         \x20 | Cell Int Seq\n\
-         \n\
-         same-pair-seqs: Seq -> Seq -> Bool\n\
-         same-pair-seqs xs ys = case (xs, ys) of\n\
-         \x20 (Empty, Empty) -> True\n\
-         \x20 (Cell a ra, Cell b rb) -> if a == b then same-pair-seqs ra rb else False\n\
-         \x20 _ -> False\n\
-         \n\
-         same-let-pair: Seq -> Seq -> Bool\n\
-         same-let-pair xs ys =\n\
-         \x20 let pair = (xs, ys) in\n\
-         \x20 case pair of\n\
-         \x20   (Empty, Empty) -> True\n\
-         \x20   (Cell a ra, Cell b rb) -> if a == b then same-let-pair ra rb else False\n\
-         \x20   _ -> False\n\
-         \n\
-         main: Int\n\
-         main = if same-pair-seqs (Cell 1 Empty) (Cell 1 Empty) && same-let-pair Empty Empty then 0 else 1\n",
+        common::cinch_corpus::source("termination_regressions", "tuple_scrutinee_descent_passes_sct"),
     );
 }
 
@@ -342,12 +218,7 @@ fn a_nat_measure_needs_no_non_negative_proof() {
     // `Nat` literal instance, so this runs against the real prelude, where
     // the surface `-` on `Nat` is the exact difference (the checker demands
     // `b <= a` at the use) and `n - 1` is a real descent.
-    let source = "#[decreases(n)]\n\
-         count: Nat -> Nat\n\
-         count n = if n == 0 then 0 else count (n - 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_nat_measure_needs_no_non_negative_proof");
     match crate::common::source_frontend::check_sources(source, "nat-measure-nonneg.cinch") {
         Ok(()) => {}
         Err(e) => panic!("nat-measure-nonneg: expected the module to check, got: {e}"),
@@ -363,12 +234,7 @@ fn a_signed_measure_keeps_the_non_negative_obligation() {
     // decrease; the point is that the measure is refused at all.
     rejects(
         "int-measure-nonneg",
-        "#[decreases(n)]\n\
-         count: Int -> Int\n\
-         count n = if n == 0 then 0 else count n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_signed_measure_keeps_the_non_negative_obligation"),
         "not provably non-negative",
     );
 }
@@ -380,12 +246,7 @@ fn a_guarded_saturating_countdown_proves() {
     // clamp never engages.
     accepts(
         "saturating-guarded",
-        "#[decreases(n)]\n\
-         count: U64 -> U64\n\
-         count n = if eq-u64 n 0 then 0 else count (saturating-sub-u64 n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guarded_saturating_countdown_proves"),
     );
 }
 
@@ -393,12 +254,7 @@ fn a_guarded_saturating_countdown_proves() {
 fn a_gt_guarded_saturating_countdown_proves() {
     accepts(
         "saturating-gt-guarded",
-        "#[decreases(n)]\n\
-         count: U64 -> U64\n\
-         count n = if gt-u64 n 0 then count (saturating-sub-u64 n 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_gt_guarded_saturating_countdown_proves"),
     );
 }
 
@@ -408,12 +264,7 @@ fn a_guarded_wrapping_countdown_proves() {
     // `eq-u64 n 0` else-branch supplies.
     accepts(
         "wrapping-guarded",
-        "#[decreases(n)]\n\
-         count: U64 -> U64\n\
-         count n = if eq-u64 n 0 then 0 else count (wrapping-sub-u64 n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guarded_wrapping_countdown_proves"),
     );
 }
 
@@ -424,12 +275,7 @@ fn an_unguarded_saturating_loop_is_refused() {
     // decrease `n - 0 < n` is false. Either way it must not prove.
     rejects(
         "saturating-unguarded-zero",
-        "#[decreases(n)]\n\
-         spin: U64 -> U64\n\
-         spin n = spin (saturating-sub-u64 n 0)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_saturating_loop_is_refused"),
         "did not strictly decrease",
     );
 }
@@ -441,12 +287,7 @@ fn an_unguarded_saturating_step_is_refused() {
     // guard would be unsound.
     rejects(
         "saturating-unguarded",
-        "#[decreases(n)]\n\
-         spin: U64 -> U64\n\
-         spin n = spin (saturating-sub-u64 n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_saturating_step_is_refused"),
         "exactness",
     );
 }
@@ -457,12 +298,7 @@ fn an_unguarded_wrapping_step_is_refused() {
     // at the wrap. Without the guard the step is not a descent.
     rejects(
         "wrapping-unguarded",
-        "#[decreases(n)]\n\
-         spin: U64 -> U64\n\
-         spin n = spin (wrapping-sub-u64 n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_wrapping_step_is_refused"),
         "exactness",
     );
 }
@@ -474,12 +310,7 @@ fn a_mutated_guard_is_refused() {
     // guard `2 <= n` does not follow, so the proof must fail.
     rejects(
         "saturating-mutated-guard",
-        "#[decreases(n)]\n\
-         spin: U64 -> U64\n\
-         spin n = if eq-u64 n 0 then 0 else spin (saturating-sub-u64 n 2)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_mutated_guard_is_refused"),
         "exactness",
     );
 }
@@ -489,14 +320,7 @@ fn a_let_alias_of_a_nat_step_proves() {
     // The step may be bound first (`let m = n - 1 in f m`), in either local
     // declaration shape. The alias carries the sort and the equation, so
     // the measure proof sees the step itself.
-    let source = "#[decreases(n)]\n\
-         count: Nat -> Nat\n\
-         count n =\n\
-         \x20 if n == 0 then 0\n\
-         \x20 else let m = n - 1 in count m\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_let_alias_of_a_nat_step_proves");
     match crate::common::source_frontend::check_sources(source, "let-alias-step.cinch") {
         Ok(()) => {}
         Err(e) => panic!("let-alias-step: expected the module to check, got: {e}"),
@@ -508,14 +332,7 @@ fn a_case_fallthrough_supplies_the_guard() {
     // `case n of 0 -> ...; k -> ...` is first-match, so the `k` arm knows
     // `n /= 0`, which is the guard `n - 1` needs. Without the fallthrough
     // fact the arm's step has no floor.
-    let source = "#[decreases(n)]\n\
-         count: Nat -> Nat\n\
-         count n = case n of\n\
-         \x20 0 -> 0\n\
-         \x20 k -> count (k - 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_case_fallthrough_supplies_the_guard");
     match crate::common::source_frontend::check_sources(source, "case-fallthrough.cinch") {
         Ok(()) => {}
         Err(e) => panic!("case-fallthrough-guard: expected the module to check, got: {e}"),
@@ -531,11 +348,7 @@ fn an_exit_guarded_ascending_loop_is_total_without_annotation() {
     // fact is `lo <= hi`, so the measure that stays non-negative and descends
     // is `hi + 1 - lo`. Both orientations of the gap are candidates now, and
     // the verifier keeps the one the branch facts justify.
-    let source = "up: Nat -> Nat -> List Nat\n\
-         up lo hi = if lo > hi then Nil else Cons lo (up (lo + 1) hi)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "an_exit_guarded_ascending_loop_is_total_without_annotation");
     match crate::common::source_frontend::check_sources(source, "exit-guarded-up.cinch") {
         Ok(()) => {}
         Err(e) => panic!("exit-guarded-up: expected the module to check, got: {e}"),
@@ -546,11 +359,7 @@ fn an_exit_guarded_ascending_loop_is_total_without_annotation() {
 fn an_entry_guarded_ascending_loop_is_total_without_annotation() {
     // The same loop with the bound written the other way round; here the
     // recursion sits under the guard itself and `hi + 1 - lo` again holds.
-    let source = "up: Nat -> Nat -> List Nat\n\
-         up lo hi = if hi < lo then Nil else Cons lo (up (lo + 1) hi)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "an_entry_guarded_ascending_loop_is_total_without_annotation");
     match crate::common::source_frontend::check_sources(source, "entry-guarded-up.cinch") {
         Ok(()) => {}
         Err(e) => panic!("entry-guarded-up: expected the module to check, got: {e}"),
@@ -562,11 +371,7 @@ fn a_counter_against_a_literal_is_its_own_measure() {
     // `if n < 1 then 0 else f (n - 1)` bounds a *counter*, not a gap: the
     // counter is the measure and the literal is its floor. Reading only the
     // gap (`1 - n`) gives nothing.
-    let source = "down: Nat -> Nat\n\
-         down n = if n < 1 then 0 else down (n - 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_counter_against_a_literal_is_its_own_measure");
     match crate::common::source_frontend::check_sources(source, "counter-literal.cinch") {
         Ok(()) => {}
         Err(e) => panic!("counter-literal: expected the module to check, got: {e}"),
@@ -576,11 +381,7 @@ fn a_counter_against_a_literal_is_its_own_measure() {
 #[test]
 fn an_unguarded_nat_loop_is_still_refused() {
     // The wider candidate set must not admit a loop with no bound at all.
-    let source = "spin: Nat -> Nat\n\
-         spin n = spin (n + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "an_unguarded_nat_loop_is_still_refused");
     match crate::common::source_frontend::check_sources(source, "unguarded-nat.cinch") {
         Ok(()) => panic!("unguarded-nat: expected the module to be refused"),
         Err(e) => assert!(
@@ -596,12 +397,7 @@ fn a_gap_measure_needs_its_orientation() {
     // while `lo <= hi`, where `lo - hi` is not non-negative, so the measure
     // has no floor at the recursing call. Its mirror image, `hi - lo`, is the
     // right one and proves.
-    let refused = "#[decreases(lo - hi)]\n\
-         up: Nat -> Nat -> List Nat\n\
-         up lo hi = if hi < lo then Nil else Cons lo (up (lo + 1) hi)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let refused = common::cinch_corpus::source("termination_regressions", "a_gap_measure_needs_its_orientation");
     match crate::common::source_frontend::check_sources(refused, "mutated-gap.cinch") {
         Ok(()) => panic!("mutated-gap: expected the measure to be refused"),
         Err(e) => assert!(
@@ -609,12 +405,7 @@ fn a_gap_measure_needs_its_orientation() {
             "mutated-gap: error {e:?} does not name the non-negativity obligation"
         ),
     }
-    let accepted = "#[decreases(hi - lo)]\n\
-         up: Nat -> Nat -> List Nat\n\
-         up lo hi = if hi < lo then Nil else Cons lo (up (lo + 1) hi)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let accepted = common::cinch_corpus::source("termination_regressions", "a_gap_measure_needs_its_orientation_2");
     match crate::common::source_frontend::check_sources(accepted, "right-gap.cinch") {
         Ok(()) => {}
         Err(e) => panic!("right-gap: expected the module to check, got: {e}"),
@@ -627,12 +418,7 @@ fn a_strided_signed_loop_proves() {
     // index stepping by 16 while `off < 1024` descends `1024 - off` past zero
     // on its last step, and the loop exits there, so the overshoot is not a
     // counterexample.
-    let source = "#[decreases(1024 - off)]\n\
-         stride: I64 -> Unit\n\
-         stride off = if off < 1024 then stride (wrapping-add-i64 off 16) else ()\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_strided_signed_loop_proves");
     match crate::common::source_frontend::check_sources(source, "strided-signed.cinch") {
         Ok(()) => {}
         Err(e) => panic!("strided-signed: expected the module to check, got: {e}"),
@@ -644,12 +430,7 @@ fn a_negated_counter_measure_is_refused() {
     // `0 - n` is `-n`. Reading it as non-negative because `n` is a `Nat`
     // would accept a measure that appears to descend while the loop runs
     // away, so a subtraction must earn non-negativity from the branch facts.
-    let source = "#[decreases(0 - n)]\n\
-         spin: Nat -> Nat\n\
-         spin n = spin (n + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_negated_counter_measure_is_refused");
     match crate::common::source_frontend::check_sources(source, "negated-counter.cinch") {
         Ok(()) => panic!("negated-counter: expected the measure to be refused"),
         Err(e) => assert!(
@@ -668,14 +449,7 @@ fn a_step_spelled_through_a_helper_is_read_as_arithmetic() {
     // sees `i + 1` rather than an opaque call.
     accepts(
         "helper-inc-step",
-        "inc: U64 -> U64\n\
-         inc w = wrapping-add-u64 w 1\n\
-         \n\
-         walk: U64 -> U64 -> U64\n\
-         walk i n = if lt-u64 i n then walk (inc i) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_step_spelled_through_a_helper_is_read_as_arithmetic"),
     );
 }
 
@@ -685,14 +459,7 @@ fn a_clamping_helper_step_needs_its_guard() {
     // the guard holds; under `gt-u64 n 0` it does, so the countdown proves.
     accepts(
         "helper-clamp-guarded",
-        "minus: U64 -> U64 -> U64\n\
-         minus a b = if le-u64 b a then wrapping-sub-u64 a b else 0\n\
-         \n\
-         down: U64 -> U64\n\
-         down n = if gt-u64 n 0 then down (minus n 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_clamping_helper_step_needs_its_guard"),
     );
 }
 
@@ -702,14 +469,7 @@ fn an_unguarded_clamping_helper_step_is_refused() {
     // loop sticks, so the helper's guard obligation fails.
     rejects(
         "helper-clamp-unguarded",
-        "minus: U64 -> U64 -> U64\n\
-         minus a b = if le-u64 b a then wrapping-sub-u64 a b else 0\n\
-         \n\
-         down: U64 -> U64\n\
-         down n = down (minus n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_clamping_helper_step_is_refused"),
         "not proved terminating",
     );
 }
@@ -721,15 +481,7 @@ fn a_multi_clause_helper_is_not_unfolded() {
     // readable descent.
     rejects(
         "helper-multi-clause",
-        "step: U64 -> U64\n\
-         step 0 = 0\n\
-         step k = wrapping-sub-u64 k 1\n\
-         \n\
-         down: U64 -> U64\n\
-         down n = if gt-u64 n 0 then down (step n) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_multi_clause_helper_is_not_unfolded"),
         "not proved terminating",
     );
 }
@@ -743,11 +495,7 @@ fn a_guarded_halving_loop_is_total_without_annotation() {
     // itself, and the quotient is non-negative because `k` is.
     accepts(
         "halving-guarded",
-        "halve: U64 -> U64\n\
-         halve k = if gt-u64 k 0 then halve (wrapping-shr-u64 k 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guarded_halving_loop_is_total_without_annotation"),
     );
 }
 
@@ -759,12 +507,7 @@ fn an_unguarded_halving_loop_is_refused() {
     // and the step is not a descent.
     rejects(
         "halving-unguarded",
-        "#[decreases(k)]\n\
-         halve: U64 -> U64\n\
-         halve k = halve (wrapping-shr-u64 k 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_halving_loop_is_refused"),
         "div k 2",
     );
 }
@@ -774,11 +517,7 @@ fn a_zero_shift_step_is_refused() {
     // `k >> 0` is `k`, so the guard does not make the step a descent.
     rejects(
         "halving-zero-shift",
-        "halve: U64 -> U64\n\
-         halve k = if gt-u64 k 0 then halve (wrapping-shr-u64 k 0) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_zero_shift_step_is_refused"),
         "not proved terminating",
     );
 }
@@ -786,12 +525,7 @@ fn a_zero_shift_step_is_refused() {
 #[test]
 fn a_division_by_one_step_is_refused() {
     // `nat-div n 1` is `n`; a divisor of one is not a descent.
-    let source = "#[decreases(n)]\n\
-         same: Nat -> Nat\n\
-         same n = if n > 0 then same (nat-div n 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_division_by_one_step_is_refused");
     match crate::common::source_frontend::check_sources(source, "div-by-one.cinch") {
         Ok(()) => panic!("div-by-one: expected the measure to be refused"),
         Err(e) => assert!(
@@ -809,16 +543,7 @@ fn a_local_alias_of_a_helper_step_is_read_through() {
     // call, so the measure sees the step the alias stands for.
     accepts(
         "let-alias-helper-step",
-        "dec: U64 -> U64\n\
-         dec w = wrapping-sub-u64 w 1\n\
-         \n\
-         down: U64 -> U64\n\
-         down i =\n\
-         \x20 if eq-u64 i 0 then 0\n\
-         \x20 else let j = dec i in down j\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_alias_of_a_helper_step_is_read_through"),
     );
 }
 
@@ -829,11 +554,7 @@ fn an_equality_guarded_counter_is_its_own_measure() {
     // an ordering does.
     accepts(
         "eq-guarded-counter",
-        "down: U64 -> U64\n\
-         down i = if eq-u64 i 0 then 0 else down (wrapping-sub-u64 i 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_equality_guarded_counter_is_its_own_measure"),
     );
 }
 
@@ -842,11 +563,7 @@ fn an_equality_guarded_counter_whose_step_does_not_descend_is_refused() {
     // The equality test alone is not a bound: `i + 1` never reaches `0`.
     rejects(
         "eq-guarded-runaway",
-        "up: U64 -> U64\n\
-         up i = if eq-u64 i 0 then 0 else up (wrapping-add-u64 i 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_equality_guarded_counter_whose_step_does_not_descend_is_refused"),
         "not proved terminating",
     );
 }
@@ -858,14 +575,7 @@ fn an_alias_carries_the_exactness_of_its_step() {
     // `eq-u64 i 0` else-branch, so the alias is a real descent.
     accepts(
         "alias-step-sides",
-        "#[decreases(i)]\n\
-         down: U64 -> U64\n\
-         down i =\n\
-         \x20 if eq-u64 i 0 then 0\n\
-         \x20 else let j = wrapping-sub-u64 i 1 in down j\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_alias_carries_the_exactness_of_its_step"),
     );
 }
 
@@ -874,12 +584,7 @@ fn an_alias_without_its_guard_is_refused() {
     // The same alias with no branch fact giving `1 <= i` is not a descent.
     rejects(
         "alias-step-unguarded",
-        "#[decreases(i)]\n\
-         spin: U64 -> U64\n\
-         spin i = let j = wrapping-sub-u64 i 1 in spin j\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_alias_without_its_guard_is_refused"),
         "exactness",
     );
 }
@@ -893,14 +598,7 @@ fn a_helper_step_does_not_capture_its_actuals() {
     // read `1 - 1`. `f 1 2` then steps to `f 0 2`, back to `f 1 2`, forever.
     rejects(
         "helper-formal-capture",
-        "minus: U64 -> U64 -> U64\n\
-         minus a b = if le-u64 b a then wrapping-sub-u64 a b else 0\n\
-         \n\
-         f: U64 -> U64 -> U64\n\
-         f a b = if gt-u64 a 0 then f (minus b 1) b else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_helper_step_does_not_capture_its_actuals"),
         "not proved terminating",
     );
 }
@@ -911,14 +609,7 @@ fn a_helper_step_does_not_capture_swapped_actuals() {
     // `1 - 1` after sequential substitution, so `f 1 2` oscillates.
     rejects(
         "helper-formal-capture-swapped",
-        "minus: U64 -> U64 -> U64\n\
-         minus a b = if le-u64 b a then wrapping-sub-u64 a b else 0\n\
-         \n\
-         f: U64 -> U64 -> U64\n\
-         f a b = if gt-u64 a 0 then f (minus b a) b else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_helper_step_does_not_capture_swapped_actuals"),
         "not proved terminating",
     );
 }
@@ -930,14 +621,7 @@ fn a_shadowed_helper_name_is_not_inlined() {
     // top-level definition would read the step as `i + 1` and accept it.
     rejects(
         "helper-shadowed-parameter",
-        "inc: U64 -> U64\n\
-         inc w = wrapping-add-u64 w 1\n\
-         \n\
-         walk: U64 -> U64 -> (U64 -> U64) -> U64\n\
-         walk i n inc = if lt-u64 i n then walk (inc i) n inc else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_shadowed_helper_name_is_not_inlined"),
         "not proved terminating",
     );
 }
@@ -948,16 +632,7 @@ fn a_let_bound_helper_name_is_not_inlined() {
     // the identity, so the loop never advances.
     rejects(
         "helper-shadowed-let",
-        "inc: U64 -> U64\n\
-         inc w = wrapping-add-u64 w 1\n\
-         \n\
-         walk: U64 -> U64 -> U64\n\
-         walk i n =\n\
-         \x20 let inc w = w in\n\
-         \x20 if lt-u64 i n then walk (inc i) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_let_bound_helper_name_is_not_inlined"),
         "not proved terminating",
     );
 }
@@ -970,14 +645,7 @@ fn an_alias_side_condition_is_renamed_with_its_alias() {
     // wraps at `f 1 5 5`.
     rejects(
         "alias-side-rename",
-        "f: U64 -> U64 -> U64 -> U64\n\
-         f a b c =\n\
-         \x20 if gt-u64 a 0 && gt-u64 b 0 then\n\
-         \x20   let b = wrapping-sub-u64 a b in f b c c\n\
-         \x20 else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_alias_side_condition_is_renamed_with_its_alias"),
         "not proved terminating",
     );
 }
@@ -990,12 +658,7 @@ fn a_wrapping_stride_past_the_range_is_refused() {
     // guard alone does not supply once the step is wider than one.
     rejects(
         "wrapping-stride",
-        "stride: U64 -> U64 -> Unit\n\
-         stride off limit =\n\
-         \x20 if lt-u64 off limit then stride (wrapping-add-u64 off 16) limit else ()\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_wrapping_stride_past_the_range_is_refused"),
         "not proved terminating",
     );
 }
@@ -1008,11 +671,7 @@ fn an_inclusive_guard_does_not_justify_a_wrapping_increment() {
     // not, and the proof must tell them apart.
     rejects(
         "wrapping-inclusive-guard",
-        "up: U64 -> U64 -> U64\n\
-         up lo hi = if gt-u64 lo hi then 0 else up (wrapping-add-u64 lo 1) hi\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_inclusive_guard_does_not_justify_a_wrapping_increment"),
         "not proved terminating",
     );
 }
@@ -1027,12 +686,7 @@ fn a_u128_parameter_gets_no_width_fact_it_cannot_satisfy() {
     // be refused.
     rejects(
         "u128-vacuous-width",
-        "#[decreases(n)]\n\
-         spin: U128 -> U128\n\
-         spin n = spin n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_u128_parameter_gets_no_width_fact_it_cannot_satisfy"),
         "did not strictly decrease",
     );
 }
@@ -1044,12 +698,7 @@ fn a_signed_wrapping_add_owes_its_lower_bound() {
     // word, where `a > -100` still holds and the loop runs forever.
     rejects(
         "signed-add-underflow",
-        "#[decreases(a + 100)]\n\
-         f: I64 -> I64 -> I64\n\
-         f a b = if gt-i64 a (-100) then (if lt-i64 b 0 then f (wrapping-add-i64 a b) b else 0) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_signed_wrapping_add_owes_its_lower_bound"),
         "exactness",
     );
 }
@@ -1062,12 +711,7 @@ fn a_signed_wrapping_sub_owes_its_lower_bound() {
     // step is no descent.
     rejects(
         "signed-sub-overflow",
-        "#[decreases(9223372036854775807 - a)]\n\
-         g: I64 -> I64 -> I64\n\
-         g a b = if lt-i64 b 0 then (if le-i64 b a then g (wrapping-sub-i64 a b) b else 0) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_signed_wrapping_sub_owes_its_lower_bound"),
         "exactness",
     );
 }
@@ -1080,18 +724,7 @@ fn a_helper_guard_may_not_mention_a_non_formal() {
     // helper returns `0` and `f 0 5 7` never advances.
     rejects(
         "helper-guard-free-variable",
-        "cap: U64\n\
-         cap = 0\n\
-         \n\
-         plus: U64 -> U64 -> U64\n\
-         plus a b = if le-u64 b cap then wrapping-add-u64 a b else 0\n\
-         \n\
-         #[decreases(n - a)]\n\
-         f: U64 -> U64 -> U64 -> U64\n\
-         f a n cap = if lt-u64 a n then (if le-u64 1 cap then f (plus a 1) n cap else a) else a\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_helper_guard_may_not_mention_a_non_formal"),
         "not a decidable arithmetic expression",
     );
 }
@@ -1104,17 +737,7 @@ fn a_pattern_bound_function_is_not_the_top_level_one() {
     // be any function, and `walk 0 5 (Pair id ())` never advances.
     rejects(
         "pattern-bound-function-not-inlined",
-        "data Pair a b\n\
-         \x20 | Pair a b\n\
-         \n\
-         inc: U64 -> U64\n\
-         inc w = wrapping-add-u64 w 1\n\
-         \n\
-         walk: U64 -> U64 -> Pair (U64 -> U64) Unit -> U64\n\
-         walk i n (Pair inc u) = if lt-u64 i n then walk (inc i) n (Pair inc u) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_pattern_bound_function_is_not_the_top_level_one"),
         "not proved terminating",
     );
 }
@@ -1127,20 +750,7 @@ fn a_chained_helper_head_may_not_be_a_helper_formal() {
     // ascends when `id` is passed and it never moves.
     rejects(
         "helper-chained-head-is-formal",
-        "step: U64 -> U64\n\
-         step k = wrapping-add-u64 k 1\n\
-         \n\
-         inc: U64 -> (U64 -> U64) -> U64\n\
-         inc w step = step w\n\
-         \n\
-         id: U64 -> U64\n\
-         id x = x\n\
-         \n\
-         walk: U64 -> U64 -> U64\n\
-         walk i n = if lt-u64 i n then walk (inc i id) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_chained_helper_head_may_not_be_a_helper_formal"),
         "not proved terminating",
     );
 }
@@ -1153,12 +763,7 @@ fn an_alias_equation_is_not_asserted_before_its_sides() {
     // maximum word and the loop ran forever.
     rejects(
         "alias-equation-discharges-own-side",
-        "#[decreases(i)]\n\
-         f: U64 -> U64\n\
-         f i = let j = wrapping-sub-u64 i 3 in if gt-u64 i 0 then f j else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_alias_equation_is_not_asserted_before_its_sides"),
         "exactness",
     );
 }
@@ -1170,12 +775,7 @@ fn a_guard_reading_a_wrapping_step_is_not_exact() {
     // `f (2^64 - 8) (2^64 - 1)` steps to `8`, which is still below `n`.
     rejects(
         "guard-wrapping-step",
-        "#[decreases(n - i)]\n\
-         f: U64 -> U64 -> U64\n\
-         f i n = if lt-u64 (wrapping-add-u64 i 16) n then f (wrapping-add-u64 i 16) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guard_reading_a_wrapping_step_is_not_exact"),
         "exactness",
     );
 }
@@ -1188,15 +788,7 @@ fn an_unknown_wrapping_width_is_not_read_as_exact() {
     // ignores its arguments.
     rejects(
         "unknown-wrap-width",
-        "wrapping-add-u24: U64 -> U64 -> U64\n\
-         wrapping-add-u24 x y = if eq-u64 x x then x else y\n\
-         \n\
-         #[decreases(n - i)]\n\
-         f: U64 -> U64 -> U64\n\
-         f i n = if lt-u64 i n then f (wrapping-add-u24 i 1) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_unknown_wrapping_width_is_not_read_as_exact"),
         "not a decidable arithmetic expression",
     );
 }
@@ -1210,11 +802,7 @@ fn a_parameter_named_for_a_division_step_is_not_read_as_one() {
     // proved `k / 2 < k`, but `halve 5 (\x y -> x)` sticks at `k = 5`.
     rejects(
         "shadowed-division-step",
-        "halve: U64 -> (U64 -> U64 -> U64) -> U64\n\
-         halve k div-u64 = if gt-u64 k 0 then halve (div-u64 k 2) div-u64 else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_a_division_step_is_not_read_as_one"),
         "not proved terminating",
     );
 }
@@ -1225,11 +813,7 @@ fn a_parameter_named_for_an_arithmetic_step_is_not_read_as_one() {
     // The identity leaves `i` where it is.
     rejects(
         "shadowed-add-step",
-        "walk: U64 -> U64 -> (U64 -> U64 -> U64) -> U64\n\
-         walk i n add = if lt-u64 i n then walk (add i 1) n add else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_an_arithmetic_step_is_not_read_as_one"),
         "not proved terminating",
     );
 }
@@ -1239,12 +823,7 @@ fn a_parameter_named_for_a_wrapping_step_is_not_read_as_one() {
     // The same shadowing with the full intrinsic spelling.
     rejects(
         "shadowed-wrapping-add-step",
-        "walk: U64 -> U64 -> (U64 -> U64 -> U64) -> U64\n\
-         walk i n wrapping-add-u64 =\n\
-         \x20 if lt-u64 i n then walk (wrapping-add-u64 i 1) n wrapping-add-u64 else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_a_wrapping_step_is_not_read_as_one"),
         "not proved terminating",
     );
 }
@@ -1256,11 +835,7 @@ fn a_parameter_named_for_a_comparison_states_no_guard_fact() {
     // the guard `i < 100` that the `i + 1` step needs.
     rejects(
         "shadowed-comparison-guard",
-        "f: U64 -> (U64 -> U64 -> Bool) -> U64\n\
-         f i lt-u64 = if lt-u64 i 100 then f (wrapping-add-u64 i 1) lt-u64 else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_a_comparison_states_no_guard_fact"),
         "not proved terminating",
     );
 }
@@ -1273,12 +848,7 @@ fn a_signed_truncating_step_on_an_unknown_width_is_unreadable() {
     // would claim a step for a form that can overflow.
     rejects(
         "unknown-width-signed-sub",
-        "#[decreases(n - i)]\n\
-         f: Isize -> Isize -> Isize\n\
-         f i n = if lt-isize i n then f (wrapping-sub-isize i 16) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_signed_truncating_step_on_an_unknown_width_is_unreadable"),
         "not a decidable arithmetic expression",
     );
 }
@@ -1293,15 +863,7 @@ fn a_parameter_named_for_a_refined_callee_keeps_its_own_meaning() {
     // about it. `down 5 (\x -> x)` never moves; only the unshadowed spelling
     // may rely on the refinement. The control below keeps this from passing
     // for the wrong reason.
-    let shadowed = "half: (n: { n: Nat | n > 0 }) -> { r: Nat | r < n }\n\
-         half n = n - 1\n\
-         \n\
-         #[decreases(i)]\n\
-         down: Nat -> (Nat -> Nat) -> Nat\n\
-         down i half = if i > 0 then (let j = half i in down j half) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let shadowed = common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_a_refined_callee_keeps_its_own_meaning");
     match crate::common::source_frontend::check_sources(shadowed, "shadowed-refined-callee.cinch") {
         Ok(()) => panic!("shadowed-refined-callee: expected the module to be refused"),
         Err(e) => assert!(
@@ -1309,15 +871,7 @@ fn a_parameter_named_for_a_refined_callee_keeps_its_own_meaning() {
             "shadowed-refined-callee: error {e:?} does not name a termination failure"
         ),
     }
-    let unshadowed = "half: (n: { n: Nat | n > 0 }) -> { r: Nat | r < n }\n\
-         half n = n - 1\n\
-         \n\
-         #[decreases(i)]\n\
-         down: Nat -> Nat\n\
-         down i = if i > 0 then (let j = half i in down j) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let unshadowed = common::cinch_corpus::source("termination_regressions", "a_parameter_named_for_a_refined_callee_keeps_its_own_meaning_2");
     match crate::common::source_frontend::check_sources(unshadowed, "unshadowed-refined-callee.cinch") {
         Ok(()) => {}
         Err(e) => panic!("unshadowed-refined-callee: expected the module to check, got: {e}"),
@@ -1331,16 +885,7 @@ fn a_memo_bound_function_is_not_the_top_level_one() {
     // definition made `walk` look like it ascends.
     rejects(
         "memo-bound-function",
-        "inc: U64 -> U64\n\
-         inc w = wrapping-add-u64 w 1\n\
-         \n\
-         walk: U64 -> U64 -> U64\n\
-         walk i n =\n\
-         \x20 let ~inc = \\x -> wrapping-sub-u64 x 3 in\n\
-         \x20 if lt-u64 i n then walk (inc i) n else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_memo_bound_function_is_not_the_top_level_one"),
         "not proved terminating",
     );
 }
@@ -1353,14 +898,7 @@ fn a_true_conjunction_states_each_conjunct() {
     // conjunction states both sides on their own, so the bound `i < n` holds
     // beside a conjunct the arithmetic cannot read, and the loop needs no
     // annotation.
-    let source = "keep: Nat -> Bool\n\
-         keep i = True\n\
-         \n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if i < n && keep i then walk n (i + 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_true_conjunction_states_each_conjunct");
     match crate::common::source_frontend::check_sources(source, "true-conjunction.cinch") {
         Ok(()) => {}
         Err(e) => panic!("true-conjunction: expected the module to check, got: {e}"),
@@ -1372,15 +910,7 @@ fn a_false_disjunction_states_each_negation() {
     // `A || B` is `if A then True else B`. A false disjunction is `not A` and
     // `not B`, each on its own, so the exit guard's first disjunct bounds the
     // measure whatever the second one reads.
-    let source = "stop: Nat -> Bool\n\
-         stop i = False\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if i >= n || stop i then i else walk n (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_false_disjunction_states_each_negation");
     match crate::common::source_frontend::check_sources(source, "false-disjunction.cinch") {
         Ok(()) => {}
         Err(e) => panic!("false-disjunction: expected the module to check, got: {e}"),
@@ -1392,17 +922,7 @@ fn a_partly_unreadable_conjunction_is_not_negated() {
     // The else branch of `A && B && C` knows only `not (A && B && C)`. Reading
     // the chain as its first two conjuncts and negating them claimed `n >= 1`
     // here, which admitted `f 0`, a loop: `minus 0 1` is `0`.
-    let source = "minus: Nat -> Nat -> Nat\n\
-         minus a b = if b <= a then a - b else 0\n\
-         \n\
-         stop: Nat -> Bool\n\
-         stop n = False\n\
-         \n\
-         f: Nat -> Nat\n\
-         f n = if n < 1 && n < 1 && stop n then 0 else f (minus n 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_partly_unreadable_conjunction_is_not_negated");
     match crate::common::source_frontend::check_sources(source, "partial-conjunction.cinch") {
         Ok(()) => panic!("partial-conjunction: expected the module to be refused"),
         Err(e) => assert!(
@@ -1416,15 +936,7 @@ fn a_partly_unreadable_conjunction_is_not_negated() {
 fn a_true_disjunction_states_no_single_disjunct() {
     // A true `A || B` is only the disjunction, and with `B` unreadable nothing
     // is known: this loop runs forever once `i` reaches `n`.
-    let source = "again: Nat -> Bool\n\
-         again i = True\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if i < n || again i then walk n (i + 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_true_disjunction_states_no_single_disjunct");
     match crate::common::source_frontend::check_sources(source, "true-disjunction.cinch") {
         Ok(()) => panic!("true-disjunction: expected the module to be refused"),
         Err(e) => assert!(
@@ -1442,15 +954,7 @@ fn a_dependent_result_refinement_is_a_fact_at_the_call() {
     // and its body proves. The refinement names a parameter, so its arrow is
     // dependent; the caller reads it with the actual arguments substituted,
     // and `j < n` with `i <= j` bounds the measure.
-    let source = "skip: (lim: Nat) -> (i: Nat) -> { r: Nat | i <= r }\n\
-         skip lim i = if i < lim then skip lim (i + 1) else i\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = let j = skip 10 i in if j < n then walk n (j + 1) else j\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_dependent_result_refinement_is_a_fact_at_the_call");
     match crate::common::source_frontend::check_sources(source, "dependent-result-refinement.cinch") {
         Ok(()) => {}
         Err(e) => panic!("dependent-result-refinement: expected the module to check, got: {e}"),
@@ -1462,15 +966,7 @@ fn a_rebound_argument_is_the_outer_value_in_a_result_refinement() {
     // `let i = up i` passes the outer `i`. Reading the argument as the new
     // binding states `i < i`, a contradiction that proves any measure, and
     // `walk 1` climbs forever.
-    let source = "up: (i: Nat) -> { r: Nat | i < r }\n\
-         up i = if i < 5 then i + 1 else i + 2\n\
-         \n\
-         #[decreases(i)]\n\
-         walk: Nat -> Nat\n\
-         walk i = if i > 0 then (let i = up i in walk i) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_rebound_argument_is_the_outer_value_in_a_result_refinement");
     match crate::common::source_frontend::check_sources(source, "rebound-refinement-argument.cinch") {
         Ok(()) => panic!("rebound-refinement-argument: expected the module to be refused"),
         Err(e) => assert!(
@@ -1485,15 +981,7 @@ fn a_let_bound_call_has_its_declared_result_sort() {
     // `width` returns a `Nat`, so the value `w` binds is non-negative and
     // `w /= 0` is `w >= 1`: the step `i + w` advances. The call is not
     // arithmetic the reader can state, so only its declared type says so.
-    let source = "width: Nat -> Nat\n\
-         width i = if i < 3 then 1 else 2\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if i < n then (let w = width i in if w == 0 then i else walk n (i + w)) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_let_bound_call_has_its_declared_result_sort");
     match crate::common::source_frontend::check_sources(source, "call-result-sort.cinch") {
         Ok(()) => {}
         Err(e) => panic!("call-result-sort: expected the module to check, got: {e}"),
@@ -1505,15 +993,7 @@ fn an_i64_byte_count_bounds_a_wrapping_index() {
     // `bytes-len-i64 b` is the byte count as an `I64`. Read as the length,
     // with the range its carrier gives it, it bounds the measure and keeps
     // the wrapping step `i + 1` below the maximum word.
-    let source = "import data/bytes\n\
-         import data/machine\n\
-         \n\
-         #[decreases(bytes-len b - i)]\n\
-         walk: Bytes -> I64 -> I64\n\
-         walk b i = if 0 <= i && i < bytes-len-i64 b then walk b (wrapping-add-i64 i 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "an_i64_byte_count_bounds_a_wrapping_index");
     match crate::common::source_frontend::check_sources(source, "i64-byte-count.cinch") {
         Ok(()) => {}
         Err(e) => panic!("i64-byte-count: expected the module to check, got: {e}"),
@@ -1530,15 +1010,7 @@ fn a_module_s_own_byte_count_carries_no_machine_bound() {
     // a contradiction that proved any recursion, and `walk 0 3` loops.
     rejects(
         "own-bytes-len-i64",
-        "bytes-len-i64: Nat -> Nat\n\
-         bytes-len-i64 x = 100000000000000000000\n\
-         \n\
-         #[decreases(n)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk x n = if 9223372036854775807 < bytes-len-i64 x then walk x n else n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_byte_count_carries_no_machine_bound"),
         "termination proof failed",
     );
 }
@@ -1550,15 +1022,7 @@ fn a_module_s_own_length_name_is_not_the_length_measure() {
     // guard `bytes-length x < 0` contradicted that sort.
     rejects(
         "own-bytes-length",
-        "bytes-length: Nat -> Nat\n\
-         bytes-length x = 5\n\
-         \n\
-         #[decreases(n)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk x n = if bytes-length x < 0 then walk x n else n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_length_name_is_not_the_length_measure"),
         "termination proof failed",
     );
 }
@@ -1570,15 +1034,7 @@ fn a_module_s_own_not_is_not_negation() {
     // that branch with `i >= n` and climbs forever.
     rejects(
         "own-not",
-        "not: Bool -> Bool\n\
-         not x = x\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if not (i < n) then i else walk n (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_not_is_not_negation"),
         "termination proof failed",
     );
 }
@@ -1590,15 +1046,7 @@ fn a_module_s_own_comparison_name_states_no_guard_fact() {
     // the bound `i < n` the step needs.
     rejects(
         "own-lt-prefix",
-        "lt-any: Nat -> Nat -> Bool\n\
-         lt-any a b = True\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n i = if lt-any i n then walk n (i + 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_comparison_name_states_no_guard_fact"),
         "termination proof failed",
     );
 }
@@ -1610,15 +1058,7 @@ fn a_module_s_own_conversion_name_is_not_the_identity() {
     // bounded it, but the guard is `0 < 5` at every `i`.
     rejects(
         "own-conversion",
-        "nat-to-int: Nat -> Nat\n\
-         nat-to-int x = 0\n\
-         \n\
-         #[decreases(5 - nat-to-int i)]\n\
-         walk: Nat -> Nat\n\
-         walk i = if nat-to-int i < 5 then walk (i + 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_conversion_name_is_not_the_identity"),
         "must be an integer arithmetic expression",
     );
 }
@@ -1630,16 +1070,7 @@ fn a_name_ending_in_sub_is_not_subtraction() {
     // argument, so `walk 1` never moves.
     rejects(
         "suffix-sub",
-        "keep-sub: Nat -> Nat -> Nat\n\
-         keep-sub 0 b = 0\n\
-         keep-sub a b = a\n\
-         \n\
-         #[decreases(n)]\n\
-         walk: Nat -> Nat\n\
-         walk n = if 0 < n then walk (keep-sub n 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_name_ending_in_sub_is_not_subtraction"),
         "not a decidable arithmetic expression",
     );
 }
@@ -1653,12 +1084,7 @@ fn a_mixed_sort_sum_keeps_its_non_negative_obligation() {
     // it is negative. The floor `i + j >= 0` is owed at every recursive call
     // and nothing here proves it. Taking the sort from `i` skipped it and
     // accepted `walk 0 0`, which counts `j` down forever.
-    let source = "#[decreases(i + j)]\n\
-         walk: Nat -> Int -> Int\n\
-         walk i j = if j < 1000 then walk i (j - 1) else j\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_mixed_sort_sum_keeps_its_non_negative_obligation");
     match crate::common::source_frontend::check_sources(source, "mixed-sort-sum.cinch") {
         Ok(()) => panic!("mixed-sort-sum: expected the module to be refused"),
         Err(e) => assert!(
@@ -1676,12 +1102,7 @@ fn a_difference_is_never_a_nat() {
     // reader drops the conversion and reads `i - 5`; taking the sort of its
     // first operand made `m` a `Nat`, which contradicted the guard `m < 0`
     // and proved `walk 0` terminating, though it never moves.
-    let source = "#[decreases(i)]\n\
-         walk: Nat -> Nat\n\
-         walk i = let m = nat-to-int i - 5 in if m < 0 then walk i else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_difference_is_never_a_nat");
     match crate::common::source_frontend::check_sources(source, "difference-sort.cinch") {
         Ok(()) => panic!("difference-sort: expected the module to be refused"),
         Err(e) => assert!(
@@ -1698,12 +1119,7 @@ fn a_declared_result_type_outranks_the_arithmetic_sort() {
     // 1) 1` binds `k = -2^63` and loops. The arithmetic reading is the value
     // only under its range side, so the declared result type gives `k` its
     // sort.
-    let source = "#[decreases(n)]\n\
-         walk: Nat -> Nat -> Nat\n\
-         walk n m = if n <= 9223372036854775807 && m <= 9223372036854775807 then (let k = wrapping-add-i64 (nat-to-i64 n) (nat-to-i64 m) in if lt-i64 k 0 then walk n m else n) else n\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_declared_result_type_outranks_the_arithmetic_sort");
     match crate::common::source_frontend::check_sources(source, "declared-result-sort.cinch") {
         Ok(()) => panic!("declared-result-sort: expected the module to be refused"),
         Err(e) => assert!(
@@ -1719,11 +1135,7 @@ fn a_signed_count_difference_is_not_a_nat() {
     // `skip (bytes-new 4) 10` then sticks at `i = 10`. Read as a `Nat`, the
     // alias contradicted the guard `k < 0` and this loop needed no
     // annotation to pass.
-    let source = "skip: Bytes -> I64 -> I64\n\
-         skip b i = if lt-i64 i 100 then (let k = wrapping-sub-i64 (bytes-len-i64 b) i in if lt-i64 k 0 then skip b i else skip b (wrapping-add-i64 i 1)) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_signed_count_difference_is_not_a_nat");
     match crate::common::source_frontend::check_sources(source, "signed-count-difference.cinch") {
         Ok(()) => panic!("signed-count-difference: expected the module to be refused"),
         Err(e) => assert!(
@@ -1742,15 +1154,7 @@ fn a_result_refinement_that_never_names_its_binder_states_nothing() {
     // `i < 5` was never checked, and reading it at the call as a fact about
     // the argument let `walk 0` climb forever under the measure `5 - i`. The
     // declaration is now refused outright, before any body is checked.
-    let source = "f: (i: Nat) -> { r: Nat | i < 5 }\n\
-         f i = 0\n\
-         \n\
-         #[decreases(5 - i)]\n\
-         walk: Nat -> Nat\n\
-         walk i = let j = f i in walk (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_result_refinement_that_never_names_its_binder_states_nothing");
     match crate::common::source_frontend::check_sources(source, "binder-free-refinement.cinch") {
         Ok(()) => panic!("binder-free-refinement: expected the module to be refused"),
         Err(e) => assert!(
@@ -1767,15 +1171,7 @@ fn a_result_refinement_binder_may_not_be_a_parameter() {
     // fallback made that same `n` the refined value. Substituting the
     // argument for both stated `i < 5` at the call, a bound the callee never
     // proved. The declaration is now refused outright.
-    let source = "f: (n: Nat) -> (m: { k: Nat | k <= n }) -> { r: Nat | n < 5 }\n\
-         f n m = 0\n\
-         \n\
-         #[decreases(5 - i)]\n\
-         walk: Nat -> Nat\n\
-         walk i = let j = f i 0 in walk (i + 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_result_refinement_binder_may_not_be_a_parameter");
     match crate::common::source_frontend::check_sources(source, "parameter-binder-refinement.cinch") {
         Ok(()) => panic!("parameter-binder-refinement: expected the module to be refused"),
         Err(e) => assert!(
@@ -1791,15 +1187,7 @@ fn a_trusted_foreign_contract_proves_no_termination() {
     // build manifest records (`#[trust-contract]`); nothing checked `i < r`.
     // The real `labs 5` is `5`, so `walk 10 5` never moves. A totality claim
     // must not rest on such a contract, so the measure has no step.
-    let source = "#[trust-contract(\"probe\")]\n\
-         foreign import ccall \"labs\" up: (i: I64) -> [IO] { r: I64 | i < r }\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: I64 -> I64 -> [IO] I64\n\
-         walk n i = if lt-i64 i n then (do { j <- up i; walk n j }) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_trusted_foreign_contract_proves_no_termination");
     match crate::common::source_frontend::check_sources(source, "trusted-foreign-contract.cinch") {
         Ok(()) => panic!("trusted-foreign-contract: expected the module to be refused"),
         Err(e) => assert!(
@@ -1819,20 +1207,7 @@ fn a_guarded_literal_arm_excludes_nothing() {
     // `f 0` never returns.
     rejects(
         "guarded-literal-arm",
-        "stop: Nat -> Bool\n\
-         stop n = False\n\
-         \n\
-         minus: Nat -> Nat -> Nat\n\
-         minus a b = if b <= a then a - b else 0\n\
-         \n\
-         #[decreases(n)]\n\
-         f: Nat -> Nat\n\
-         f n = case n of\n\
-         \x20 0 | stop n -> 0\n\
-         \x20 k -> f (minus k 1)\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_guarded_literal_arm_excludes_nothing"),
         "termination proof failed",
     );
 }
@@ -1847,14 +1222,7 @@ fn a_module_s_own_nat_sub_is_no_size_change() {
     // descent and `walk 1` passed, though it never moves.
     rejects(
         "own-nat-sub-sct",
-        "nat-sub: Nat -> Nat -> Nat\n\
-         nat-sub a b = a\n\
-         \n\
-         walk: Nat -> Nat\n\
-         walk n = if 0 < n then walk (nat-sub n 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_nat_sub_is_no_size_change"),
         "not proved terminating",
     );
 }
@@ -1865,14 +1233,7 @@ fn a_module_s_own_nat_div_is_no_size_change() {
     // halves `n`, but this one returns `n` unchanged.
     rejects(
         "own-nat-div-sct",
-        "nat-div: Nat -> Nat -> Nat\n\
-         nat-div a b = a\n\
-         \n\
-         walk: Nat -> Nat\n\
-         walk n = if 0 < n then walk (nat-div n 2) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_module_s_own_nat_div_is_no_size_change"),
         "not proved terminating",
     );
 }
@@ -1885,15 +1246,7 @@ fn a_user_instance_s_plus_is_not_arithmetic() {
     // give `U64` one, and its `+` ignores the step. The name `+` resolves to
     // the base method, but the call dispatches through this instance, so
     // `i + 1` is no step and `walk 10 0` never moves.
-    let source = "instance Add_U64: Add U64\n\
-         \x20 (+) a b = a\n\
-         \n\
-         #[decreases(n - i)]\n\
-         walk: U64 -> U64 -> U64\n\
-         walk n i = if lt-u64 i n then walk n (i + 1) else i\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_user_instance_s_plus_is_not_arithmetic");
     match crate::common::source_frontend::check_sources(source, "user-add-instance.cinch") {
         Ok(()) => panic!("user-add-instance: expected the module to be refused"),
         Err(e) => assert!(
@@ -1908,14 +1261,7 @@ fn a_user_instance_s_minus_is_no_size_change() {
     // The same through the size-change fallback: with no annotation, `n - 1`
     // read as the base subtraction was a strict descent, but this `Sub U64`
     // instance returns `n`.
-    let source = "instance Sub_U64: Sub U64\n\
-         \x20 (-) a b = a\n\
-         \n\
-         walk: U64 -> U64\n\
-         walk n = if gt-u64 n 0 then walk (n - 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_user_instance_s_minus_is_no_size_change");
     match crate::common::source_frontend::check_sources(source, "user-sub-instance.cinch") {
         Ok(()) => panic!("user-sub-instance: expected the module to be refused"),
         Err(e) => assert!(
@@ -1934,12 +1280,7 @@ fn a_with_supplied_wrapping_instance_reads_as_its_intrinsic() {
     // real countdown. This is the accepted half of the dictionary-selected
     // reading; the refused half is a module's own instance
     // (`a_user_instance_s_plus_is_not_arithmetic`).
-    let source = "#[decreases(n)]\n\
-         walk: I64 -> I64\n\
-         walk n = with (sub = WrappingSubI64) in if gt-i64 n 0 then walk (n - 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_with_supplied_wrapping_instance_reads_as_its_intrinsic");
     match crate::common::source_frontend::check_sources(source, "with-supplied-wrapping.cinch") {
         Ok(()) => {}
         Err(e) => panic!("with-supplied-wrapping: expected the module to check, got: {e}"),
@@ -1953,12 +1294,7 @@ fn a_with_supplied_wrapping_instance_still_needs_its_side_condition() {
     // exactness side is unproved and the increment has no reading. A
     // dictionary-supplied instance grants the intrinsic's meaning, never a
     // reading free of the intrinsic's side conditions.
-    let source = "#[decreases(n)]\n\
-         walk: I64 -> I64\n\
-         walk n = with (sub = WrappingSubI64) in if lt-i64 n 100 then walk (n + 1) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_with_supplied_wrapping_instance_still_needs_its_side_condition");
     match crate::common::source_frontend::check_sources(source, "with-supplied-wrapping-refused.cinch") {
         Ok(()) => panic!("with-supplied-wrapping-refused: expected the module to be refused"),
         Err(e) => assert!(
@@ -1978,14 +1314,7 @@ fn a_rebound_measure_variable_drops_its_stale_alias_equations() {
     // `walk 20 -> walk 21 -> ...` forever.
     rejects(
         "shadow-stale-alias-equation",
-        "#[decreases(n)]\n\
-         walk: U64 -> U64\n\
-         walk n =\n\
-         \x20 let m = wrapping-add-u64 n 1 in\n\
-         \x20 if gt-u64 m 10 then (let n = wrapping-sub-u64 m 10 in walk m) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_rebound_measure_variable_drops_its_stale_alias_equations"),
         "termination proof failed",
     );
 }
@@ -1998,14 +1327,7 @@ fn a_rebound_measure_variable_keeps_a_real_descent() {
     // the fix.
     accepts(
         "shadow-real-descent",
-        "#[decreases(n)]\n\
-         walk: U64 -> U64\n\
-         walk n =\n\
-         \x20 let m = n in\n\
-         \x20 if gt-u64 m 1 then (let k = wrapping-sub-u64 m 1 in walk k) else 0\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_rebound_measure_variable_keeps_a_real_descent"),
     );
 }
 
@@ -2020,13 +1342,7 @@ fn a_top_level_lambda_value_reads_the_lambdas_parameters() {
     // real call cycle it is and refused for the actual reason.
     rejects(
         "top-lambda-mutual-descent",
-        "va: Int -> Int\n\
-         va = \\n -> if n == 0 then 0 else vb n\n\
-         vb: Int -> Int\n\
-         vb = \\n -> if n == 0 then 1 else va n\n\
-         \n\
-         main: Int\n\
-         main = if va 4 == 0 then 0 else 1\n",
+        common::cinch_corpus::source("termination_regressions", "a_top_level_lambda_value_reads_the_lambdas_parameters"),
         "mutually recursive definitions",
     );
 }
@@ -2037,11 +1353,7 @@ fn a_top_level_lambda_value_that_descends_nowhere_is_refused() {
     // parameter is the definition's, so the self-loop is read and refused.
     rejects(
         "top-lambda-single-loop",
-        "va: Int -> Int\n\
-         va = \\n -> if n == 0 then 0 else va n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_top_level_lambda_value_that_descends_nowhere_is_refused"),
         "not proved terminating",
     );
 }
@@ -2052,11 +1364,7 @@ fn a_top_level_lambda_value_that_does_not_descend_is_refused() {
     // proof: this loop applies its own parameter unchanged at the same size.
     rejects(
         "top-lambda-self-loop",
-        "va: Nat -> Int\n\
-         va = \\n -> va n\n\
-         \n\
-         main: Int\n\
-         main = va 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_top_level_lambda_value_that_does_not_descend_is_refused"),
         "not proved terminating",
     );
 }
@@ -2070,11 +1378,7 @@ fn a_partial_application_of_a_top_level_lambda_value_is_refused() {
     // one-parameter call, so the refusal here is the type, not the arity.
     rejects(
         "top-lambda-partial-application",
-        "va: Nat -> Nat -> Int\n\
-         va = \\n m -> va n\n\
-         \n\
-         main: Int\n\
-         main = va 1 2\n",
+        common::cinch_corpus::source("termination_regressions", "a_partial_application_of_a_top_level_lambda_value_is_refused"),
         "type mismatch",
     );
 }
@@ -2088,11 +1392,7 @@ fn an_eager_self_referencing_value_is_named_as_an_eager_cycle() {
     // reporting a termination failure of a `spec`/`proof` definition.
     rejects(
         "eager-value-self",
-        "a: Nat\n\
-         a = a + 1\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "an_eager_self_referencing_value_is_named_as_an_eager_cycle"),
         "is part of an eager reference cycle",
     );
 }
@@ -2104,11 +1404,7 @@ fn a_runtime_spin_does_not_claim_to_be_a_spec_definition() {
     // definition, which it is not.
     rejects(
         "runtime-spin-wording",
-        "spin: Nat -> Int\n\
-         spin n = spin n\n\
-         \n\
-         main: Int\n\
-         main = spin 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_runtime_spin_does_not_claim_to_be_a_spec_definition"),
         "is not proved terminating",
     );
 }
@@ -2116,11 +1412,7 @@ fn a_runtime_spin_does_not_claim_to_be_a_spec_definition() {
 #[test]
 fn a_runtime_spin_is_never_described_as_a_spec() {
     // The same refusal must not mention the logical fragment's wording.
-    let source = "spin: Nat -> Int\n\
-         spin n = spin n\n\
-         \n\
-         main: Int\n\
-         main = spin 0\n";
+    let source = common::cinch_corpus::source("termination_regressions", "a_runtime_spin_is_never_described_as_a_spec");
     match check("runtime-spin-wording-absent", source) {
         Ok(()) => panic!("runtime-spin-wording-absent: expected the module to be refused"),
         Err(error) => assert!(
@@ -2135,11 +1427,7 @@ fn a_spec_still_says_it_is_a_spec_definition() {
     // The logical wording stays where it belongs.
     rejects(
         "spec-wording",
-        "spec s: Nat -> Int\n\
-         s n = s n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_spec_still_says_it_is_a_spec_definition"),
         "is a `spec`/`proof` definition and must terminate",
     );
 }
@@ -2153,17 +1441,7 @@ fn a_recursive_value_passed_as_an_argument_is_a_cycle() {
     // still reaches the definition, so the cycle must be refused.
     rejects(
         "non-call-peer-reference",
-        "apply: (Nat -> Int) -> Nat -> Int\n\
-         apply f x = f x\n\
-         \n\
-         fa: Nat -> Int\n\
-         fa n = apply fb n\n\
-         \n\
-         fb: Nat -> Int\n\
-         fb n = fa n\n\
-         \n\
-         main: Int\n\
-         main = fa 3\n",
+        common::cinch_corpus::source("termination_regressions", "a_recursive_value_passed_as_an_argument_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2174,16 +1452,7 @@ fn a_recursive_value_aliased_by_a_let_is_a_cycle() {
     // back. The alias must not hide the cycle.
     rejects(
         "let-alias-peer-reference",
-        "vb: Nat -> Int\n\
-         vb n = vb n\n\
-         \n\
-         use: Nat -> Int\n\
-         use n =\n\
-         \x20 let g = vb in\n\
-         \x20 g n\n\
-         \n\
-         main: Int\n\
-         main = use 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_recursive_value_aliased_by_a_let_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2194,14 +1463,7 @@ fn a_recursive_value_stored_in_a_tuple_field_is_a_cycle() {
     // still a cycle.
     rejects(
         "tuple-field-peer-reference",
-        "pair: (Nat -> Int, Nat)\n\
-         pair = (\\n -> fst pair n, 0)\n\
-         \n\
-         fst: (Nat -> Int, Nat) -> (Nat -> Int)\n\
-         fst p = case p of (f, _) -> f\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_recursive_value_stored_in_a_tuple_field_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2215,17 +1477,7 @@ fn a_user_classes_map_is_not_a_structural_combinator() {
     // gets smaller and must be refused.
     rejects(
         "user-class-map-not-structural",
-        "signature Mapper c\n\
-         \x20 map: (c -> Int) -> c -> Int\n\
-         \n\
-         instance Mapper_Nat: Mapper Nat\n\
-         \x20 map g x = g (x + 1)\n\
-         \n\
-         spec s: Nat -> Int\n\
-         s n = map s n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_user_classes_map_is_not_a_structural_combinator"),
         "is a `spec`/`proof` definition and must terminate",
     );
 }
@@ -2236,17 +1488,7 @@ fn a_user_classes_map_that_descends_nothing_is_refused_for_a_runtime_definition_
     // refused, and named as a runtime definition.
     rejects(
         "user-class-map-runtime",
-        "signature Mapper c\n\
-         \x20 map: (c -> Int) -> c -> Int\n\
-         \n\
-         instance Mapper_Nat: Mapper Nat\n\
-         \x20 map g x = g (x + 1)\n\
-         \n\
-         f: Nat -> Int\n\
-         f n = map f n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_user_classes_map_that_descends_nothing_is_refused_for_a_runtime_definition_too"),
         "not proved terminating",
     );
 }
@@ -2259,10 +1501,7 @@ fn a_local_letrec_self_loop_is_refused() {
     // invisible to the reader, which only walked the definition's body.
     rejects(
         "local-letrec-self-loop",
-        "main: Int\n\
-         main =\n\
-         \x20 letrec go: Nat -> Int; go = \\k -> go (k + 1) in\n\
-         \x20 go 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_self_loop_is_refused"),
         "not proved terminating",
     );
 }
@@ -2274,11 +1513,7 @@ fn a_local_letrec_self_loop_inside_a_spec_is_refused() {
     // checked there too.
     rejects(
         "local-letrec-spec-loop",
-        "spec s: Nat -> Int\n\
-         s n = letrec go: Nat -> Int; go = \\k -> go k in go n\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_self_loop_inside_a_spec_is_refused"),
         "not proved terminating",
     );
 }
@@ -2288,14 +1523,7 @@ fn a_local_letrec_member_descending_structurally_is_admitted() {
     // The positive half: a group member that really descends stays admitted.
     accepts(
         "local-letrec-structural",
-        "data Peano\n\
-         \x20 | Pz\n\
-         \x20 | Ps Peano\n\
-         \n\
-         main: Int\n\
-         main =\n\
-         \x20 letrec down: Peano -> Int; down = \\p -> case p of Pz -> 0; Ps q -> down q in\n\
-         \x20 down Pz\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_descending_structurally_is_admitted"),
     );
 }
 
@@ -2307,11 +1535,7 @@ fn a_local_letrec_member_reaching_the_enclosing_definition_is_refused() {
     // and descends nowhere.
     rejects(
         "local-letrec-into-enclosing",
-        "va: Nat -> Int\n\
-         va = \\n -> letrec go: Nat -> Int; go = \\k -> va k in go n\n\
-         \n\
-         main: Int\n\
-         main = va 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_reaching_the_enclosing_definition_is_refused"),
         "not proved terminating",
     );
 }
@@ -2323,11 +1547,7 @@ fn a_local_letrec_member_that_only_passes_the_value_is_still_checked() {
     // reference is not one.
     accepts(
         "local-letrec-stored-reference",
-        "va: Nat -> Int\n\
-         va = \\n -> letrec go: Nat -> Int -> Int; go = \\k m -> m in go n 0\n\
-         \n\
-         main: Int\n\
-         main = va 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_that_only_passes_the_value_is_still_checked"),
     );
 }
 
@@ -2340,20 +1560,7 @@ fn a_call_back_through_a_user_instance_is_a_cycle() {
     // instance's unit, so the back edge through it closes a real cycle.
     rejects(
         "instance-method-back-edge",
-        "signature Run a\n\
-         \x20 run: a -> Nat -> Int\n\
-         \n\
-         data T\n\
-         \x20 | T0: T\n\
-         \n\
-         instance Run_T: Run T\n\
-         \x20 run t n = helper t n\n\
-         \n\
-         helper: T -> Nat -> Int\n\
-         helper t n = run t n\n\
-         \n\
-         main: Int\n\
-         main = helper T0 3\n",
+        common::cinch_corpus::source("termination_regressions", "a_call_back_through_a_user_instance_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2365,18 +1572,7 @@ fn a_method_call_that_descends_is_still_admitted() {
     // read, and it descends.
     accepts(
         "instance-method-descends",
-        "data Peano\n\
-         \x20 | Pz\n\
-         \x20 | Ps Peano\n\
-         \n\
-         signature Down a\n\
-         \x20 down: a -> Int\n\
-         \n\
-         instance Down_Peano: Down Peano\n\
-         \x20 down p = case p of Pz -> 0; Ps q -> down q\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_method_call_that_descends_is_still_admitted"),
     );
 }
 
@@ -2391,14 +1587,7 @@ fn a_method_call_whose_instance_is_only_known_at_solve_time_is_a_cycle() {
     // uses, or the cycle is cut and the program is accepted.
     rejects(
         "dispatch-solve-time-key",
-        "signature Run a\n\
-         \x20 run: a -> Nat -> Int\n\
-         instance Run_Int: Run Int\n\
-         \x20 run x n = helper n\n\
-         helper: Nat -> Int\n\
-         helper n = run 0 n\n\
-         main: Int\n\
-         main = helper 3\n",
+        common::cinch_corpus::source("termination_regressions", "a_method_call_whose_instance_is_only_known_at_solve_time_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2412,18 +1601,7 @@ fn a_method_value_passed_as_an_argument_is_a_cycle() {
     // the method can apply it, and the cycle through `helper` must be refused.
     rejects(
         "dispatch-method-value",
-        "signature Run a\n\
-         \x20 run: a -> Nat -> Int\n\
-         data T\n\
-         \x20 | T0: T\n\
-         instance Run_T: Run T\n\
-         \x20 run t n = helper t n\n\
-         apply: (T -> Nat -> Int) -> T -> Nat -> Int\n\
-         apply f t n = f t n\n\
-         helper: T -> Nat -> Int\n\
-         helper t n = apply run t n\n\
-         main: Int\n\
-         main = helper T0 3\n",
+        common::cinch_corpus::source("termination_regressions", "a_method_value_passed_as_an_argument_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2436,14 +1614,7 @@ fn a_local_letrec_sibling_cycle_is_refused() {
     // definition, so only the group's own nodes carry the cycle.
     rejects(
         "letrec-sibling-cycle",
-        "main: Int\n\
-         main =\n\
-         \x20 letrec\n\
-         \x20   ping: Nat -> Int\n\
-         \x20   pong: Nat -> Int\n\
-         \x20   ping = \\k -> pong k\n\
-         \x20   pong = \\k -> ping k\n\
-         \x20 in ping 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_sibling_cycle_is_refused"),
         "not proved terminating",
     );
 }
@@ -2454,12 +1625,7 @@ fn a_local_letrec_member_passed_as_a_value_is_a_cycle() {
     // site, so the reference must still record an edge.
     rejects(
         "letrec-member-value",
-        "apply: (Nat -> Int) -> Nat -> Int\n\
-         apply f x = f x\n\
-         va: Nat -> Int\n\
-         va = \\n -> letrec go: Nat -> Int; go = \\k -> va k in apply go n\n\
-         main: Int\n\
-         main = va 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_passed_as_a_value_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2471,17 +1637,7 @@ fn a_local_letrec_member_that_captures_is_still_admitted() {
     // and the structural descent is read: the loop is total.
     accepts(
         "letrec-capture-admitted",
-        "data Peano\n\
-         \x20 | Pz\n\
-         \x20 | Ps Peano\n\
-         \n\
-         va: Int -> Peano -> Int\n\
-         va n p =\n\
-         \x20 letrec go: Peano -> Int; go = \\q -> case q of Pz -> n; Ps r -> go r in\n\
-         \x20 go p\n\
-         \n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_that_captures_is_still_admitted"),
     );
 }
 
@@ -2494,16 +1650,7 @@ fn a_method_call_through_a_propagated_dictionary_is_a_cycle() {
     // the instance's method, so the back edge is a cycle.
     rejects(
         "dispatch-propagated-dictionary",
-        "signature Run a\n\
-         \x20 run: a -> Nat -> Int\n\
-         data T\n\
-         \x20 | T0: T\n\
-         instance Run_T: Run T\n\
-         \x20 run t n = poly t n\n\
-         poly: Run a => a -> Nat -> Int\n\
-         poly x n = run x n\n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "a_method_call_through_a_propagated_dictionary_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2517,14 +1664,7 @@ fn an_unguarded_wrapping_i64_countdown_in_a_local_member_is_refused() {
     // written so it cannot bound the step.
     rejects(
         "letrec-wrapping-i64-countdown",
-        r#"
-recur: I64 -> Int
-recur n =
-  letrec f: I64 -> Int; f = \k -> if gt-i64 0 k then 0 else f (wrapping-sub-i64 k 1) in
-  f n
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "an_unguarded_wrapping_i64_countdown_in_a_local_member_is_refused"),
         "not proved terminating",
     );
 }
@@ -2534,16 +1674,7 @@ fn a_mutual_local_group_stepping_a_wrapping_i64_is_refused() {
     // The same divergence spread over two members.
     rejects(
         "letrec-wrapping-i64-mutual",
-        r#"
-main: Int
-main =
-  letrec
-    ev: I64 -> Int
-    od: I64 -> Int
-    ev = \k -> if gt-i64 0 k then 0 else od (wrapping-sub-i64 k 1)
-    od = \k -> if gt-i64 0 k then 1 else ev (wrapping-sub-i64 k 1)
-  in ev 3
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_mutual_local_group_stepping_a_wrapping_i64_is_refused"),
         "not proved terminating",
     );
 }
@@ -2558,19 +1689,7 @@ fn a_dictionary_forwarded_through_two_definitions_is_a_cycle() {
     // invisible.
     rejects(
         "dispatch-forwarded-chain",
-        r#"
-signature Run a
-  run: a -> Nat -> Int
-data T | T0: T
-instance Run_T: Run T
-  run t n = poly t n
-poly: Run a => a -> Nat -> Int
-poly x n = poly2 x n
-poly2: Run a => a -> Nat -> Int
-poly2 x n = run x n
-main: Int
-main = poly T0 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_dictionary_forwarded_through_two_definitions_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2581,17 +1700,7 @@ fn a_local_letrec_member_calling_out_to_a_mutual_helper_is_a_cycle() {
     // body's own `other q` must not hide the member's `other k`.
     rejects(
         "letrec-member-outside-mutual",
-        r#"
-data Peano | Pz | Ps Peano
-helper: Peano -> Int
-helper p = case p of
-  Ps q -> other q
-  Pz -> letrec go: Peano -> Int; go = \k -> other k in go p
-other: Peano -> Int
-other p = helper p
-main: Int
-main = helper Pz
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_local_letrec_member_calling_out_to_a_mutual_helper_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2607,22 +1716,7 @@ fn a_method_reached_through_an_instance_sub_dictionary_is_a_cycle() {
     // `Run_List` unit is emitted.
     rejects(
         "dispatch-sub-dictionary",
-        r#"
-data List a
-  | Nil
-  | Cons a (List a)
-signature Run a
-  run: a -> Nat -> Int
-data T | T0: T
-instance Run_T: Run T
-  run t n = poly t n
-poly: Run a => a -> Nat -> Int
-poly x n = run (Cons x Nil) n
-instance Run_List: Run a => Run (List a)
-  run xs n = case xs of Nil -> 0; Cons y _ -> run y n
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_method_reached_through_an_instance_sub_dictionary_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2636,18 +1730,7 @@ fn a_helper_that_rewraps_its_argument_before_dispatch_is_a_cycle() {
     // An identity relation assumed by position would wrongly accept this.
     rejects(
         "dispatch-rewrap-argument",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Int
-poly: Run a => a -> Peano -> Int
-poly x p = run x (Ps p)
-data T | T0: T
-instance Run_T: Run T
-  run t p = case p of Pz -> 0; Ps q -> poly t q
-main: Int
-main = run T0 (Ps Pz)
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_helper_that_rewraps_its_argument_before_dispatch_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2660,20 +1743,7 @@ fn a_dictionary_helper_that_swaps_descending_and_non_descending_args_is_a_cycle(
     // 2nd arg and falsely admit this diverging recursion.
     rejects(
         "dispatch-swap-args-cycle",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run2 a
-  run2: a -> Peano -> Peano -> Int
-swap-args: Run2 a => a -> Peano -> Peano -> Int
-swap-args x a b = run2 x b a
-data T | T0: T
-instance Run2_T: Run2 T
-  run2 t p n = case p of
-    Pz -> 0
-    Ps q -> swap-args t q (Ps p)
-main: Int
-main = run2 T0 (Ps Pz) Pz
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_dictionary_helper_that_swaps_descending_and_non_descending_args_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2685,20 +1755,7 @@ fn a_dictionary_helper_that_permutes_args_matching_callee_descent_is_admitted() 
     // giving strict descent on `p`.
     accepts(
         "dispatch-swap-args-admitted",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run2 a
-  run2: a -> Peano -> Peano -> Int
-swap-args: Run2 a => a -> Peano -> Peano -> Int
-swap-args x a b = run2 x b a
-data T | T0: T
-instance Run2_T: Run2 T
-  run2 t p n = case p of
-    Pz -> 0
-    Ps q -> swap-args t n q
-main: Int
-main = run2 T0 (Ps Pz) Pz
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_dictionary_helper_that_permutes_args_matching_callee_descent_is_admitted"),
     );
 }
 
@@ -2708,22 +1765,7 @@ fn a_forwarded_dictionary_wrapper_that_grows_or_swaps_args_is_a_cycle() {
     // argument on the way; composition must erase descent and refuse the cycle.
     rejects(
         "dispatch-forwarded-grow",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Int
-leaf: Run a => a -> Peano -> Int
-leaf x p = run x p
-forward-grow: Run a => a -> Peano -> Int
-forward-grow x p = leaf x (Ps p)
-data T | T0: T
-instance Run_T: Run T
-  run t p = case p of
-    Pz -> 0
-    Ps q -> forward-grow t q
-main: Int
-main = run T0 (Ps Pz)
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_forwarded_dictionary_wrapper_that_grows_or_swaps_args_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2734,25 +1776,7 @@ fn a_transitive_two_level_sub_dictionary_cycle_is_refused() {
     // which dispatches back to `Run_T.run` without descending.
     rejects(
         "dispatch-two-level-subdict-cycle",
-        r#"
-data List a | Nil | Cons a (List a)
-data Box a | MkBox a
-signature Run a
-  run: a -> Nat -> Int
-data T | T0: T
-instance Run_T: Run T
-  run t n = poly t n
-poly: Run a => a -> Nat -> Int
-poly x n = run (Cons (MkBox x) Nil) n
-instance Run_Box: Run a => Run (Box a)
-  run b n = case b of MkBox y -> run y n
-instance Run_List: Run a => Run (List a)
-  run xs n = case xs of
-    Nil -> 0
-    Cons y _ -> run y n
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_transitive_two_level_sub_dictionary_cycle_is_refused"),
         "not proved terminating",
     );
 }
@@ -2764,21 +1788,7 @@ fn repeated_class_constraints_dispatch_distinct_instances_and_catch_second_cycle
     // wants onto slot 0.
     rejects(
         "dispatch-repeated-class-second",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Nat
-both: (Run a, Run b) => a -> b -> Peano -> Nat
-both x y p = run x p + run y p
-data A | A0: A
-data B | B0: B
-instance Run_A: Run A
-  run _ _ = 1
-instance Run_B: Run B
-  run b p = both A0 b p
-main: Nat
-main = run B0 Pz
-"#,
+        common::cinch_corpus::source("termination_regressions", "repeated_class_constraints_dispatch_distinct_instances_and_catch_second_cycle"),
         "not proved terminating",
     );
 }
@@ -2790,20 +1800,7 @@ fn a_helper_with_one_descending_and_one_non_descending_call_to_same_slot_is_a_cy
     // the clean site and falsely admit the cycle.
     rejects(
         "dispatch-multi-site-same-slot",
-        r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Nat
-both-calls: Run a => a -> Peano -> Nat
-both-calls x p = run x p + run x (Ps p)
-data T | T0: T
-instance Run_T: Run T
-  run t p = case p of
-    Pz -> 0
-    Ps q -> both-calls t q
-main: Nat
-main = run T0 (Ps Pz)
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_helper_with_one_descending_and_one_non_descending_call_to_same_slot_is_a_cycle"),
         "not proved terminating",
     );
 }
@@ -2812,24 +1809,7 @@ main = run T0 (Ps Pz)
 fn a_parameterized_instance_descending_through_sub_dict_is_admitted() {
     accepts(
         "dispatch-param-inst-descending",
-        r#"
-data Peano | Pz | Ps Peano
-data List a | Nil | Cons a (List a)
-signature Run a
-  run: a -> Peano -> Int
-poly: Run a => a -> Peano -> Int
-poly x p = run (Cons x Nil) p
-instance Run_Peano: Run Peano
-  run t p = case p of
-    Pz -> 0
-    Ps q -> poly t q
-instance Run_List: Run a => Run (List a)
-  run xs n = case xs of
-    Nil -> 0
-    Cons y rest -> case run y n of _ -> run rest n
-main: Int
-main = run Pz (Ps Pz)
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_parameterized_instance_descending_through_sub_dict_is_admitted"),
     );
 }
 
@@ -2837,21 +1817,7 @@ main = run Pz (Ps Pz)
 fn a_computed_with_dictionary_in_a_cycle_fails_closed() {
     rejects(
         "with-computed-opaque-dict-cycle",
-        r#"
-signature Step a
-  step: a -> Nat -> Int
-data T | T0: T
-named instance Step_Loop: Step T
-  step t n = outer True t n
-named instance Step_Leaf: Step T
-  step _ _ = 0
-outer: Bool -> T -> Nat -> Int
-outer flag t n =
-  let d = if flag then Step_Loop else Step_Leaf
-  in with (dict = d) in step t n
-main: Int
-main = outer True T0 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "a_computed_with_dictionary_in_a_cycle_fails_closed"),
         "not proved terminating",
     );
 }
@@ -2860,22 +1826,7 @@ main = outer True T0 0
 fn calling_a_polymorphic_helper_twice_with_distinct_instances_catches_diverging_second() {
     rejects(
         "distinct-instances-same-callee",
-        r#"
-signature Run a
-  run: a -> Nat -> Nat
-call-run: Run a => a -> Nat -> Nat
-call-run x n = run x n
-data Leaf | L0: Leaf
-data Loop | Lo0: Loop
-instance Run_Leaf: Run Leaf
-  run _ _ = 0
-instance Run_Loop: Run Loop
-  run t n = caller t n
-caller: Loop -> Nat -> Nat
-caller t n = call-run L0 n + call-run t n
-main: Nat
-main = caller Lo0 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "calling_a_polymorphic_helper_twice_with_distinct_instances_catches_diverging_second"),
         "not proved terminating",
     );
 }
@@ -2894,32 +1845,24 @@ fn foldr_and_foldl_with_excess_cps_arguments_do_not_drop_callback_loops() {
     .expect("write manifest with data/list");
     std::fs::write(
         base_dir.join("data/list.cinch"),
-        "export List, Nil, Cons, foldr, foldl\n\
-         data List a | Nil | Cons a (List a)\n\
-         foldr: (a -> b -> b) -> b -> List a -> b\n\
-         foldr f z xs = case xs of Nil -> z; Cons x rest -> f x (foldr f z rest)\n\
-         foldl: (b -> a -> b) -> b -> List a -> b\n\
-         foldl f z xs = case xs of Nil -> z; Cons x rest -> foldl f (f z x) rest\n",
+        common::cinch_corpus::source("termination_regressions", "foldr_and_foldl_with_excess_cps_arguments_do_not_drop_callback_loops"),
     )
     .expect("write data/list");
 
     for (tag, body) in [
         (
             "foldr-cps-loop",
-            "bad: List Nat -> Nat -> Int\n\
-             bad xs k = foldr (\\x rec acc -> bad xs (acc + 1)) (\\acc -> acc) xs k\n",
+            common::cinch_corpus::source("termination_regressions", "foldr_and_foldl_with_excess_cps_arguments_do_not_drop_callback_loops_2"),
         ),
         (
             "foldl-cps-loop",
-            "bad: List Nat -> Nat -> Int\n\
-             bad xs k = foldl (\\rec x acc -> bad xs (acc + 1)) (\\acc -> acc) xs k\n",
+            common::cinch_corpus::source("termination_regressions", "foldr_and_foldl_with_excess_cps_arguments_do_not_drop_callback_loops_3"),
         ),
     ] {
         let entry = dir.join(format!("{tag}.cinch"));
         std::fs::write(
             &entry,
-            format!("import data/list (List, Nil, Cons, foldr, foldl)\n{body}main: Int
-main = 0\n"),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "foldr_and_foldl_with_excess_cps_arguments_do_not_drop_callback_loops_4"), &[("_n_body", &(body).to_string())]),
         )
         .expect("write entry");
         let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -2943,45 +1886,32 @@ fn non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused() {
     for (tag, source, needle) in [
         (
             "letrec-box-lam-loop",
-            "main: Int\n\
-             main = letrec f: Nat -> Int; f = let x = 0 in \\n -> f n in f 1\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused"),
             "not proved terminating",
         ),
         (
             "letrec-box-tuple-loop",
-            "main: Int\n\
-             main = letrec r: (Int, Unit -> Int); r = (0, \\() -> case r of (_, f) -> f ()) in case r of (_, f) -> f ()\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused_2"),
             "not proved terminating",
         ),
         (
             "letrec-box-ctor-case-loop",
-            "main: Int\n\
-             main = letrec f: Nat -> Int; f = let x = 0 in \\n -> case (0, f) of (_, g) -> g n in f 1\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused_3"),
             "not proved terminating",
         ),
         (
             "letrec-mkclos-alias-escape",
-            "foo: Nat -> Int\n\
-             foo n = letrec g: Nat -> Int; g x = g x in let h = g in h n\n\
-             main: Int\n\
-             main = 0\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused_4"),
             "not proved terminating",
         ),
         (
             "decreases-with-local-letrec-loop",
-            "#[decreases(n)]\n\
-             foo: Nat -> Nat\n\
-             foo n = letrec go: Nat -> Nat; go k = go k in if 0 < n then foo (n - 1) else go n\n\
-             main: Int\n\
-             main = 0\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused_5"),
             "not proved terminating",
         ),
         (
             "logical-lambda-value-loop",
-            "spec va: Nat -> Int\n\
-             va = \\n -> va (n + 1)\n\
-             main: Int\n\
-             main = 0\n",
+            common::cinch_corpus::source("termination_regressions", "non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused_6"),
             "is a `spec`/`proof` definition and must terminate",
         ),
     ] {
@@ -2993,15 +1923,7 @@ fn non_is_fun_letrec_value_knot_and_escaped_closure_loops_are_refused() {
 fn logical_lambda_value_descending_structurally_is_admitted() {
     accepts(
         "logical-lambda-value-descending",
-        r#"
-data Peano | Pz | Ps Peano
-spec vd: Peano -> Int
-vd = \p -> case p of
-  Pz -> 0
-  Ps q -> vd q
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "logical_lambda_value_descending_structurally_is_admitted"),
     );
 }
 
@@ -3010,36 +1932,17 @@ fn over_applied_calls_do_not_strip_leading_arguments_into_descent() {
     for (tag, source, needle) in [
         (
             "over-applied-unit-runtime",
-            "data Peano | Pz | Ps Peano\n\
-             loop-fn: Unit -> Peano -> (Peano -> Int)\n\
-             loop-fn _ p = \\k -> case p of Pz -> 0; Ps q -> loop-fn () (Ps p) q\n\
-             main: Int\n\
-             main = loop-fn () (Ps Pz) Pz\n",
+            common::cinch_corpus::source("termination_regressions", "over_applied_calls_do_not_strip_leading_arguments_into_descent"),
             "not proved terminating",
         ),
         (
             "over-applied-unit-spec",
-            "data Peano | Pz | Ps Peano\n\
-             spec loop-spec: Unit -> Peano -> (Peano -> Int)\n\
-             loop-spec _ p = \\k -> case p of Pz -> 0; Ps q -> loop-spec () (Ps p) q\n\
-             main: Int\n\
-             main = 0\n",
+            common::cinch_corpus::source("termination_regressions", "over_applied_calls_do_not_strip_leading_arguments_into_descent_2"),
             "is a `spec`/`proof` definition and must terminate",
         ),
         (
             "over-applied-dict-mutual",
-            r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Int
-poly: Run a => a -> Peano -> (Peano -> Int)
-poly x p = \_ -> run x p
-data T | T0: T
-instance Run_T: Run T
-  run t p = case p of Pz -> 0; Ps q -> poly t (Ps p) q
-main: Int
-main = run T0 (Ps Pz)
-"#,
+            common::cinch_corpus::source("termination_regressions", "over_applied_calls_do_not_strip_leading_arguments_into_descent_3"),
             "not proved terminating",
         ),
     ] {
@@ -3058,21 +1961,13 @@ main = run T0 (Ps Pz)
     .expect("write manifest with data/list");
     std::fs::write(
         base_dir.join("data/list.cinch"),
-        "export List, Nil, Cons, map\n\
-         data List a | Nil | Cons a (List a)\n\
-         map: (a -> b) -> List a -> List b\n\
-         map f xs = case xs of Nil -> Nil; Cons x rest -> Cons (f x) (map f rest)\n",
+        common::cinch_corpus::source("termination_regressions", "over_applied_calls_do_not_strip_leading_arguments_into_descent_4"),
     )
     .expect("write data/list");
     let entry = dir.join("Main.cinch");
     std::fs::write(
         &entry,
-        "import data/list (List, Nil, Cons, map)\n\
-         data Tree | Leaf | Node (List Tree)\n\
-         bad: Unit -> Tree -> (Tree -> Int)\n\
-         bad _ t = \\k -> case t of Leaf -> 0; Node ts -> case map (bad () (Node ts)) ts of _ -> 0\n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "over_applied_calls_do_not_strip_leading_arguments_into_descent_5"),
     )
     .expect("write entry");
     let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -3091,22 +1986,7 @@ main = run T0 (Ps Pz)
 fn method_with_own_constraint_still_receives_instance_sub_dictionary() {
     rejects(
         "method-own-constraint-and-subdict",
-        r#"
-data Box a | MkBox a
-data T | T0: T
-signature Show b
-  show-b: b -> Int
-instance Show_Int: Show Int
-  show-b x = x
-signature Run a
-  run: Show b => a -> b -> Int
-instance Run_Box: Run a => Run (Box a)
-  run (MkBox y) b = run y b
-instance Run_T: Run T
-  run t b = run (MkBox t) b
-main: Int
-main = run T0 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "method_with_own_constraint_still_receives_instance_sub_dictionary"),
         "not proved terminating",
     );
 }
@@ -3115,24 +1995,7 @@ main = run T0 0
 fn computed_with_dictionary_through_parameterized_instance_fails_closed() {
     rejects(
         "computed-with-param-inst-cycle",
-        r#"
-data Box a | MkBox a
-data T | T0: T
-signature Step a
-  step: a -> Nat -> Int
-named instance Step_Box: Step a => Step (Box a)
-  step (MkBox y) n = step y n
-named instance Step_Box2: Step a => Step (Box a)
-  step (MkBox y) n = step y n
-instance Step_T: Step T
-  step t n = outer True (MkBox t) n
-outer: Bool -> Box T -> Nat -> Int
-outer flag b n =
-  let d = if flag then Step_Box else Step_Box2
-  in with (dict = d) in step b n
-main: Int
-main = outer True (MkBox T0) 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "computed_with_dictionary_through_parameterized_instance_fails_closed"),
         "not proved terminating",
     );
 }
@@ -3144,18 +2007,7 @@ fn emit_ir_preserves_polymorphic_want_resolution() {
     let ok_file = dir.join("Ok.cinch");
     std::fs::write(
         &ok_file,
-        r#"
-data Peano | Pz | Ps Peano
-signature Run a
-  run: a -> Peano -> Int
-poly: Run a => a -> Peano -> Int
-poly x p = run x p
-data T | T0: T
-instance Run_T: Run T
-  run t p = case p of Pz -> 0; Ps q -> poly t q
-main: Int
-main = run T0 (Ps Pz)
-"#,
+        common::cinch_corpus::source("termination_regressions", "emit_ir_preserves_polymorphic_want_resolution"),
     )
     .expect("write Ok.cinch");
     let ok_ir = dir.join("Ok.ll");
@@ -3175,22 +2027,7 @@ main = run T0 (Ps Pz)
     let bad_file = dir.join("Bad.cinch");
     std::fs::write(
         &bad_file,
-        r#"
-signature Run a
-  run: a -> Nat -> Int
-call-run: Run a => a -> Nat -> Int
-call-run x n = run x n
-data Leaf | L0: Leaf
-data Loop | Lo0: Loop
-instance Run_Leaf: Run Leaf
-  run _ _ = 0
-instance Run_Loop: Run Loop
-  run t n = caller t n
-caller: Loop -> Nat -> Int
-caller t n = case call-run L0 n of _ -> call-run t n
-main: Int
-main = caller Lo0 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "emit_ir_preserves_polymorphic_want_resolution_2"),
     )
     .expect("write Bad.cinch");
     let bad_ir = dir.join("Bad.ll");
@@ -3213,27 +2050,11 @@ fn mixed_letrec_value_knot_lambda_return_taint_and_memo_knot_are_refused() {
     for (tag, source) in [
         (
             "mixed-is-fun-and-boxed-knot",
-            r#"
-main: Int
-main =
-  letrec
-    g: Unit -> Int
-    g u = case r of (_, f) -> f ()
-    r: (Int, Unit -> Int)
-    r = (0, \() -> g ())
-  in case r of (_, f) -> f ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "mixed_letrec_value_knot_lambda_return_taint_and_memo_knot_are_refused"),
         ),
         (
             "lam-returning-tainted-knot-fn",
-            r#"
-main: Int
-main =
-  letrec
-    r: (Int, Unit -> Int)
-    r = (0, \() -> ((\() -> case r of (_, f) -> f) ()) ())
-  in case r of (_, f) -> f ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "mixed_letrec_value_knot_lambda_return_taint_and_memo_knot_are_refused_2"),
         ),
     ] {
         rejects(tag, source, "not proved terminating");
@@ -3244,12 +2065,7 @@ main =
     let entry = dir.join("Main.cinch");
     std::fs::write(
         &entry,
-        "loop: forall r. [Eval r] Int\n\
-         loop =\n\
-           letrec ~ x: Unit -> [Eval r] Int; ~ x = \\() -> (demand x) ()\n\
-           in (demand x) ()\n\
-         main: Int\n\
-         main = 0\n",
+        common::cinch_corpus::source("termination_regressions", "mixed_letrec_value_knot_lambda_return_taint_and_memo_knot_are_refused_3"),
     )
     .expect("write memo knot");
     let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -3270,25 +2086,7 @@ main =
 fn mutual_cycle_mixing_cancellable_diverges_and_unannotated_helper_is_refused() {
     rejects(
         "mixed-cancellable-diverges-unannotated-jpl",
-        r#"
-#![profile "jpl"]
-export main
-
-#[diverges]
-#[recursion "tail"]
-#[stack "constant"]
-f: Nat -> Nat
-f n = g n
-
-g: Nat -> Nat
-g n = 1 + f n
-
-main: Nat -> Nat
-main x =
-  let _ = decide (x < 100)
-  in let _ = decide (0 < x)
-  in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "mutual_cycle_mixing_cancellable_diverges_and_unannotated_helper_is_refused"),
         "participates in a cycle with `#[diverges]`",
     );
 }
@@ -3298,89 +2096,37 @@ fn delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused() 
     for (tag, source, needle) in [
         (
             "delay-returning-tainted-knot-fn",
-            r#"
-main: Int
-main =
-  letrec
-    r: (Int, Unit -> Int)
-    r = (0, \() ->
-      let th = delay (\() -> case r of (_, f) -> f)
-      in (force th) ())
-  in case r of (_, f) -> f ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused"),
             "not proved terminating",
         ),
         (
             "erased-param-knot-fn",
-            r#"
-main: Int
-main =
-  letrec
-    r: (Int, Nat %0 -> Int)
-    r = (0, \_ -> case r of (_, f) -> f 0)
-  in case r of (_, f) -> f 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_2"),
             "region escape",
         ),
         (
             "erased-param-curried-knot-fn",
-            r#"
-main: Int
-main =
-  letrec
-    r: (Int, Nat %0 -> Unit -> Int)
-    r = (0, \_ -> \() -> case r of (_, f) -> (f 0) ())
-  in case r of (_, f) -> (f 0) ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_3"),
             "region escape",
         ),
         (
             "direct-thunk-knot-force",
-            r#"
-main: Int
-main =
-  letrec
-    th: [] Int
-    th = delay (\() -> force th)
-  in force th
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_4"),
             "multiplicity %aff",
         ),
         (
             "delay-let-force-tainted-knot-fn",
-            r#"
-main: Int
-main =
-  letrec
-    r: (Int, Unit -> Int)
-    r = (0, \() ->
-      let th = delay (\() -> case r of (_, f) -> f)
-      in let f = force th
-      in f ())
-  in case r of (_, f) -> f ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_5"),
             "not proved terminating",
         ),
         (
             "laterfix-unguarded-force-value",
-            r#"
-spin: Int
-spin = laterFix (\x -> force x)
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_6"),
             "clocked `Later k a`",
         ),
         (
             "laterfix-unguarded-force-closure",
-            r#"
-spinFn: Unit -> Int
-spinFn = laterFix (\f -> \() -> (force f) ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "delay_and_erased_param_local_knots_and_clocked_later_fix_force_are_refused_7"),
             "clocked `Later k a`",
         ),
     ] {
@@ -3393,138 +2139,27 @@ fn class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused() {
     for (tag, source) in [
         (
             "pure-diverges-class-cycle-jpl",
-            r#"
-#![profile "jpl"]
-export main
-
-signature Step a
-  step: a -> Nat -> Nat
-
-data T | T0: T
-
-#[diverges]
-#[recursion "tail"]
-#[stack "constant"]
-f: Nat -> Nat
-f n = step T0 n
-
-instance Step_T: Step T
-  #[diverges]
-  #[recursion "tail"]
-  #[stack "constant"]
-  step _ n = f n
-
-main: Nat -> Nat
-main x =
-  let _ = decide (x < 100)
-  in let _ = decide (0 < x)
-  in 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused"),
         ),
         (
             "pure-diverges-class-cycle-timeout",
-            r#"
-signature Step a
-  step: a -> Nat -> [IO r] Nat
-
-data T | T0: T
-
-#[diverges]
-f: Nat -> [IO r] Nat
-f n = step T0 n
-
-instance Step_T: Step T
-  #[diverges]
-  step _ n = f n
-
-main: [IO r] Int
-main = case timeout 100 (let _ = f 0 in 0) of
-  None -> 0
-  Some x -> x
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused_2"),
         ),
         (
             "decl-order-cancellable-calling-unannotated-helper-then-uncancellable",
-            r#"
-#[diverges]
-f: Runtime r => Nat -> [Cancel r] Nat
-f n = if poll-cancel () then 0 else u n
-
-u: Nat -> Nat
-u n = w n
-
-#[diverges]
-w: Nat -> Nat
-w n = w (n + 1)
-
-main: [IO r] Int
-main = with-background (do { _ <- f 0; () }) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused_3"),
         ),
         (
             "with-background-direct-instance-method-uncancellable-diverges",
-            r#"
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-main: [IO r] Int
-main = with-background (let _ = div-m T0 in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused_4"),
         ),
         (
             "timeout-polymorphic-helper-instance-method-uncancellable-diverges",
-            r#"
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-poly: Div a => a -> Unit
-poly x = div-m x
-
-main: [IO r] Int
-main = case timeout 100 (let _ = poly T0 in 0) of
-  None -> 0
-  Some x -> x
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused_5"),
         ),
         (
             "caller-polymorphic-with-background-wrapper-instance-method-diverges",
-            r#"
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-wrap-bg: (Div a, Share a, Runtime r) => a -> [Async r, Cancel r] Int
-wrap-bg x = with-background (let _ = div-m x in ()) 0
-
-main: [IO r] Int
-main = wrap-bg T0
-"#,
+            common::cinch_corpus::source("termination_regressions", "class_method_diverges_cycles_decl_order_and_spawn_dispatch_are_refused_6"),
         ),
     ] {
         let dir = scratch(tag);
@@ -3554,107 +2189,32 @@ fn round5_join_mkclos_knots_and_skolem_region_escape_are_refused() {
     for (tag, source, needle) in [
         (
             "join-jump-fallback-knot",
-            r#"
-data Wrap | Wrap (Unit -> Int)
-data Tag | A | B
-
-badJoin: Tag -> Int
-badJoin tag =
-  letrec
-    x: Wrap
-    x = case tag of
-      A -> Wrap (\() -> 0)
-      _ -> Wrap (\() -> case x of Wrap g -> g ())
-  in case x of Wrap g -> g ()
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused"),
             "not proved terminating",
         ),
         (
             "mkclos-env-capture-knot",
-            r#"
-data Wrap | Wrap (Unit -> Int)
-
-badMkClos: Int
-badMkClos =
-  letrec
-    t = Wrap (\() -> case x of Wrap g -> g ())
-    go u = case t of Wrap h -> h ()
-    x = Wrap (\() -> go ())
-  in case x of Wrap g -> g ()
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused_2"),
             "not proved terminating",
         ),
         (
             "laterfix-flex-clock-skolem-escape",
-            r#"
-badEscape: Unit -> Int
-badEscape u =
-  laterFix (\x ->
-    let p: (forall k. Later k (Unit -> Int)) = x
-    in \() -> forceClock p ()) u
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused_3"),
             "escape",
         ),
         (
             "laterfix-knot",
-            r#"
-data Wrap | Wrap (Unit -> Int)
-
-badLaterFixKnot: Int
-badLaterFixKnot =
-  letrec
-    t = Wrap (\() -> laterFix (\_ -> go ()))
-    go u = case t of Wrap h -> h ()
-  in go ()
-
-main: Int
-main = badLaterFixKnot
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused_4"),
             "not proved terminating",
         ),
         (
             "perform-handle-knot",
-            r#"
-data Wrap | Wrap (Unit -> Int)
-
-effect Yield
-  yield: Int -> [Yield] Int
-
-badPerformKnot: Int
-badPerformKnot =
-  letrec
-    t = Wrap (\() -> handle yield (go ()) with (handler Yield
-      return x -> x
-      yield x resume k -> k x))
-    go u = case t of Wrap h -> h ()
-  in go ()
-
-main: Int
-main = badPerformKnot
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused_5"),
             "not proved terminating",
         ),
         (
             "effrow-region-skolem-escape",
-            r#"
-run-eff: (forall (r: Region). (Unit -> [IO r] Unit) -> Unit) -> Unit
-run-eff _ = ()
-
-badEffSkolem: Unit -> Unit
-badEffSkolem _ = (\f -> run-eff (\g -> let _ = f g in ())) (\_ -> ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_join_mkclos_knots_and_skolem_region_escape_are_refused_6"),
             "would escape its",
         ),
     ] {
@@ -3667,157 +2227,42 @@ fn round5_diverges_local_letrec_cancellable_scopes_and_sct_guards() {
     for (tag, source, needle) in [
         (
             "diverges-unguarded-local-letrec-with-background",
-            r#"
-#[diverges]
-spin-local: Runtime r => Nat -> [Cancel r] Int
-spin-local n = do
-  _ <- poll-cancel ()
-  letrec go u = go u
-    in go ()
-
-main: [IO r] Int
-main = with-background (do { _ <- spin-local 0; () }) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards"),
             "diverges",
         ),
         (
             "diverges-unguarded-local-letrec-jpl",
-            r#"
-#![profile "jpl"]
-export main
-
-#[diverges]
-#[recursion "tail"]
-#[stack "constant"]
-spin-local: Runtime r => Nat -> [Cancel r] Int
-spin-local n = do
-  _ <- poll-cancel ()
-  letrec go u = go u
-    in go ()
-
-main: Nat -> Nat
-main x =
-  let _ = decide (x < 100)
-  in let _ = decide (0 < x)
-  in 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_2"),
             "diverges",
         ),
         (
             "let-bound-closure-into-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-main: [IO r] Int
-main =
-  let bg = \() -> spin ()
-  in with-background (bg ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_3"),
             "diverges",
         ),
         (
             "let-bound-closure-into-spawn",
-            r#"
-#[diverges]
-spin: Unit -> Int
-spin u = spin u
-
-bad: Runtime r => Unit -> [IO r, Async r, Cancel r] Result Int (Int, Int)
-bad _ = withScope (\sc -> do
-  let f = \() -> Ok (spin ())
-  t1 <- spawn sc f
-  t2 <- spawn sc (\() -> Ok 0)
-  joinAllOrCancel sc t1 t2)
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_4"),
             "diverg",
         ),
         (
             "cancellable-diverges-caller-with-background-poly",
-            r#"
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-poly: Div a => a -> Unit
-poly x = div-m x
-
-#[diverges]
-div-wrap: (Div a, Share a, Runtime r) => a -> [Async r, Cancel r] Int
-div-wrap x =
-  if poll-cancel ()
-  then 0
-  else with-background (let _ = poly x in ()) 0
-
-main: [IO r] Int
-main = div-wrap T0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_5"),
             "diverges",
         ),
         (
             "sct-record-proj-conflation",
-            r#"
-data Pair = {
-  fst: Nat,
-  snd: Nat,
-}
-
-loop-proj: Nat -> Pair -> Nat
-loop-proj n p =
-  if p.snd /= 0
-  then loop-proj (n - p.fst) p
-  else n
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_6"),
             "not proved terminating",
         ),
         (
             "sct-fake-eq-nat-with-override",
-            r#"
-named instance FakeEq: Eq Nat
-  (==) _ _ = False
-  (/=) _ _ = True
-
-loop-fake-eq: Nat -> Nat
-loop-fake-eq n =
-  if with (dict = FakeEq) in (n /= 0)
-  then loop-fake-eq (n / 2)
-  else 0
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_7"),
             "not proved terminating",
         ),
         (
             "sct-fake-sub-nat-with-override",
-            r#"
-named instance FakeSub: Sub Nat
-  (-) a _ = a
-
-loop-fake-sub: Nat -> Nat
-loop-fake-sub n =
-  if n == 0
-  then 0
-  else loop-fake-sub (with (dict = FakeSub) in (n - 1))
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_8"),
             "not proved terminating",
         ),
     ] {
@@ -3847,16 +2292,7 @@ main = 0
     let entry = dir.join("Main.cinch");
     std::fs::write(
         &entry,
-        r#"
-#[diverges]
-spin-local-ok: Runtime r => Nat -> [Cancel r] Int
-spin-local-ok n =
-  letrec go u = if poll-cancel () then 0 else go u
-  in go ()
-
-main: [IO r] Int
-main = with-background (do { _ <- spin-local-ok 0; () }) 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "round5_diverges_local_letrec_cancellable_scopes_and_sct_guards_9"),
     )
     .expect("write positive control");
     let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -3878,195 +2314,52 @@ fn round6_diverges_value_knot_case_hof_cancellable_and_canonical_not() {
     for (tag, source, needle) in [
         (
             "diverges-value-knot-with-background",
-            r#"
-data Wrap (r: Region) | Wrap (Unit -> [Cancel r] Int)
-
-#[diverges]
-spin-knot: Runtime r => Nat -> [Cancel r] Int
-spin-knot n = do
-  _ <- poll-cancel ()
-  letrec
-       x = Wrap (\() -> case x of Wrap g -> g ())
-     in case x of Wrap g -> g ()
-
-main: [IO r] Int
-main = with-background (do { _ <- spin-knot 0; () }) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not"),
             "diverges",
         ),
         (
             "diverges-value-knot-jpl",
-            r#"
-#![profile "jpl"]
-export main
-
-data Wrap (r: Region) | Wrap (Unit -> [Cancel r] Int)
-
-#[diverges]
-#[recursion "tail"]
-#[stack "constant"]
-spin-knot: Runtime r => Nat -> [Cancel r] Int
-spin-knot n = do
-  _ <- poll-cancel ()
-  letrec
-       x = Wrap (\() -> case x of Wrap g -> g ())
-     in case x of Wrap g -> g ()
-
-main: Nat -> Nat
-main x =
-  let _ = decide (x < 100)
-  in let _ = decide (0 < x)
-  in 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_2"),
             "diverges",
         ),
         (
             "case-bound-closure-into-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data Box | Box (Unit -> Unit)
-
-main: [IO r] Int
-main =
-  case Box (\() -> spin ()) of
-    Box f -> with-background (f ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_3"),
             "diverges",
         ),
         (
             "case-bound-closure-into-timeout",
-            r#"
-#[diverges]
-spin: Unit -> Int
-spin u = spin u
-
-data Box | Box (Unit -> Int)
-
-main: [IO r] Int
-main =
-  case Box (\() -> spin ()) of
-    Box f -> case timeout 100 (f ()) of
-      None -> 0
-      Some x -> x
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_4"),
             "diverges",
         ),
         (
             "case-int-closure-into-spawn",
-            r#"
-#[diverges]
-spin: Unit -> Int
-spin u = spin u
-
-data BoxI | BoxI Int
-
-bad: Runtime r => Unit -> [IO r, Async r, Cancel r] Result Int (Int, Int)
-bad _ = withScope (\sc ->
-  case BoxI 1 of
-    BoxI n -> do
-      let f = \() -> if n == 0 then Ok (spin ()) else Ok 0
-      t1 <- spawn sc f
-      t2 <- spawn sc (\() -> Ok 0)
-      joinAllOrCancel sc t1 t2)
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_5"),
             "diverg",
         ),
         (
             "let-lambda-beta-into-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-main: [IO r] Int
-main = with-background (
-  let run = \g -> let _ = g () in 0
-  in let _ = run (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_6"),
             "diverges",
         ),
         (
             "top-level-hof-into-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: forall r (e: Row). (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg (\() -> spin ())
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_7"),
             "diverges",
         ),
         (
             "top-level-hof-method-dispatch-concrete",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-run-bg: forall r (e: Row). (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg (\() -> div-m T0)
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_8"),
             "diverges",
         ),
         (
             "top-level-hof-method-dispatch-poly",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Div a
-  div-m: a -> Unit
-
-data T | T0: T
-
-instance Div_T: Div T
-  div-m _ = spin ()
-
-poly: (Div a, Runtime r) => a %1 -> [IO r, Async r, Cancel r] Int
-poly x = withScope (\s -> do { h <- spawn s (\() -> (Ok (div-m x): Result Int Unit)); case joinAllOrCancel s h of { Ok _ -> 0; Err _ -> 0 } })
-
-main: [IO r] Int
-main = poly T0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_9"),
             "diverges",
         ),
         (
             "sct-user-defined-not-identity",
-            r#"
-not: Bool -> Bool
-not x = x
-
-loop-bad-not: Nat -> Nat
-loop-bad-not n =
-  if not (n == 0)
-  then loop-bad-not (n / 2)
-  else 0
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_10"),
             "not proved terminating",
         ),
     ] {
@@ -4096,13 +2389,7 @@ main = 0
     let entry = dir.join("Main.cinch");
     std::fs::write(
         &entry,
-        r#"
-run-bg: forall r (e: Row). (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg (\() -> ())
-"#,
+        common::cinch_corpus::source("termination_regressions", "round6_diverges_value_knot_case_hof_cancellable_and_canonical_not_11"),
     )
     .expect("write positive control");
     let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -4124,209 +2411,62 @@ fn round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes() 
     for (tag, source, needle) in [
         (
             "method-hof-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-m: a -> (Unit -> Unit) -> Int
-
-instance Runner_Bool: Runner Bool
-  run-m _ g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let _ = run-m True (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes"),
             "diverges",
         ),
         (
             "hof-subdict-method-dispatch",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Inner a
-  inner-m: a -> Unit
-signature Outer a
-  outer-m: a -> Unit
-
-data Bad | Bad0: Bad
-data Wrap a | Wrap a
-
-instance Inner_Bad: Inner Bad
-  inner-m _ = spin ()
-instance Outer_Wrap: Inner a => Outer (Wrap a)
-  outer-m (Wrap x) = inner-m x
-
-run-bg: forall r (e: Row). (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg (\() -> outer-m (Wrap Bad0))
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_2"),
             "diverges",
         ),
         (
             "letrec-hof-member-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-main: [IO r] Int
-main = with-background (
-  letrec
-    f = \g -> let _ = g () in 0
-    h = \u -> f (\() -> spin ())
-  in let _ = h () in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_3"),
             "diverges",
         ),
         (
             "curried-local-lam-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-main: [IO r] Int
-main = with-background (let _ = (\_ -> \g -> let _ = g () in 0) () (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_4"),
             "diverges",
         ),
         (
             "let-before-lam-hof-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg-let: (Unit -> Unit) -> Int
-run-bg-let = let zero = 0 in \g -> let _ = g () in zero
-
-main: [IO r] Int
-main = with-background (let _ = run-bg-let (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_5"),
             "diverges",
         ),
         (
             "erased-param-hof-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg-erased: forall r (e: Row). (Runtime r, Concurrent e) => Int %0 -> (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg-erased _ g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg-erased 42 (\() -> spin ())
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_6"),
             "diverges",
         ),
         (
             "hof-as-arg-apply-to-spin",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-apply-to-spin: ((Unit -> Unit) -> Int) -> Int
-apply-to-spin h = h (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = apply-to-spin run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_7"),
             "diverges",
         ),
         (
             "record-field-hof-with-background",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data Wrap = {
-  f: (Unit -> Unit) -> Int,
-}
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let w = Wrap { f = run-bg } in let _ = w.f (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_8"),
             "diverges",
         ),
         (
             "sct-user-defined-tuple-ctor",
-            r#"
-data TupleFake | TupleFake Nat Nat
-
-loop-tuple-fake: Nat -> TupleFake -> Nat
-loop-tuple-fake n p = case p of
-  TupleFake a b ->
-    if n == 0 then 0 else loop-tuple-fake a (TupleFake (n + 1) b)
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_9"),
             "not proved terminating",
         ),
         (
             "idx-tyfamily-skolem-escape",
-            r#"
-type family Rank (a: Type): Nat {
-  Rank Int = 0;
-}
-
-data V (n: Nat) | V: V n
-
-run-idx: (forall a. V (Rank a) -> Unit) -> Unit
-run-idx _ = ()
-
-badIdxSkolem: Unit -> Unit
-badIdxSkolem _ = (\f -> run-idx (\g -> let _ = f g in ())) (\_ -> ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_10"),
             "would escape its",
         ),
         (
             "row-param-skolem-escape",
-            r#"
-run-row: (forall (e: Row). (Unit -> [..e] Unit) -> Unit) -> Unit
-run-row _ = ()
-
-badRowSkolem: Unit -> Unit
-badRowSkolem _ = (\f -> run-row (\g -> let _ = f g in ())) (\_ -> ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_11"),
             "would escape its",
         ),
         (
             "bind-row-region-skolem-escape",
-            r#"
-run-eff: (forall (r: Region). (Unit -> [IO r] Unit) -> Unit) -> Unit
-run-eff _ = ()
-
-keep-snd: forall a b. a -> b -> b
-keep-snd _ y = y
-
-badBindRowSkolem: Unit -> Unit
-badBindRowSkolem _ = (\f -> keep-snd (\h -> do { _ <- h (); f h }) (run-eff (\g -> let _ = f g in ()))) (\_ -> ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_12"),
             "would escape its",
         ),
     ] {
@@ -4354,26 +2494,11 @@ main = 0
     for (tag, source) in [
         (
             "method-hof-total-ok",
-            r#"
-signature Runner a
-  run-m: a -> (Unit -> Unit) -> Int
-
-instance Runner_Bool: Runner Bool
-  run-m _ g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let _ = run-m True (\() -> ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_13"),
         ),
         (
             "erased-param-hof-total-ok",
-            r#"
-run-bg-erased: forall r (e: Row). (Runtime r, Concurrent e) => Int %0 -> (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-run-bg-erased _ g = with-background (g ()) 0
-
-main: [IO r] Int
-main = run-bg-erased 42 (\() -> ())
-"#,
+            common::cinch_corpus::source("termination_regressions", "round7_method_hof_subdict_letrec_curried_erased_nonzero_and_skolem_escapes_14"),
         ),
     ] {
         let dir = scratch(tag);
@@ -4399,227 +2524,57 @@ fn round8_capture_letrec_hof_args_branching_and_idx_flex_skolems() {
     for (tag, source, needle) in [
         (
             "letrec-capture-hof-runner",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-caller-letrec: Int -> Int
-caller-letrec k =
-  letrec
-    f = \g -> let _ = k in let _ = g () in 0
-    h = \u -> f (\() -> spin ())
-  in h ()
-
-main: [IO r] Int
-main = with-background (let _ = caller-letrec 0 in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems"),
             "diverge",
         ),
         (
             "letrec-capture-partial-hof-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-apply-to-spin: ((Unit -> Unit) -> Int) -> Int
-apply-to-spin h = h (\() -> spin ())
-
-caller-letrec: Int -> Int
-caller-letrec k =
-  letrec
-    f = \u -> \g -> let _ = k in let _ = u in run-bg g
-    h = \x -> apply-to-spin (f x)
-  in h 1
-
-main: [IO r] Int
-main = with-background (let _ = caller-letrec 0 in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_2"),
             "diverges",
         ),
         (
             "partial-class-method-hof-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-item: a -> (Unit -> Unit) -> Int
-
-data BadRunner | BadRunner0: BadRunner
-
-instance Runner_Bad: Runner BadRunner
-  run-item _ g = let _ = g () in 0
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (run-item BadRunner0) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_3"),
             "diverges",
         ),
         (
             "opaque-class-method-hof-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-item: a -> (Unit -> Unit) -> Int
-
-data BadRunner | BadRunner0: BadRunner
-
-instance Runner_Bad: Runner BadRunner
-  run-item _ g = let _ = g () in 0
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-generic-hof-bad: forall a. Runner a => a -> Int
-generic-hof-bad c = apply-hof (run-item c) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = generic-hof-bad BadRunner0 in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_4"),
             "diverges",
         ),
         (
             "inline-lam-cancellable-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-to-spin: ((Unit -> Unit) -> Int) -> Int
-apply-to-spin h = h (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = apply-to-spin (\f -> let _ = f () in 0) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_5"),
             "diverges",
         ),
         (
             "partial-inline-lam-cancellable-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-to-spin: ((Unit -> Unit) -> Int) -> Int
-apply-to-spin h = h (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = apply-to-spin ((\_ f -> let _ = f () in 0) 1) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_6"),
             "diverges",
         ),
         (
             "inline-lam-wrapped-class-method",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-item: a -> (Unit -> Unit) -> Int
-
-data BadRunner | BadRunner0: BadRunner
-
-instance Runner_Bad: Runner BadRunner
-  run-item _ g = let _ = g () in 0
-
-apply-to-spin: ((Unit -> Unit) -> Int) -> Int
-apply-to-spin h = h (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = apply-to-spin (\f -> run-item BadRunner0 f) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_7"),
             "diverges",
         ),
         (
             "branching-curried-param-cancellable",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-dispatch-branch: Bool -> (Unit -> Unit) -> Int
-dispatch-branch b = if b then (\_ -> 0) else (\f -> let _ = f () in 0)
-
-main: [IO r] Int
-main = with-background (let _ = dispatch-branch False (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_8"),
             "diverges",
         ),
         (
             "branching-case-ctor-hof",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data BoxFn | BoxFn ((Unit -> Unit) -> Int)
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (
-  let b = (if True then BoxFn run-bg else BoxFn noop) in
-  let _ = case b of
-        BoxFn h -> h (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_9"),
             "diverges",
         ),
         (
             "idx-meta-skolem-escape",
-            r#"
-type family Rank (a: Type): Nat {
-  Rank Int = 0;
-}
-
-data V (n: Nat) | V: V n
-
-run-v: (forall a. V (Rank a) -> Unit) -> Unit
-run-v _ = ()
-
-badIdxMetaSkolem: Unit -> Unit
-badIdxMetaSkolem _ = (\p -> run-v (\g -> let _ = (if True then p else g) in ())) V
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_10"),
             "would escape its",
         ),
         (
             "flex-region-promoted-skolem-escape",
-            r#"
-id-ref: forall (r1: Region). Ref r1 Int -> Ref r1 Int
-id-ref x = x
-
-run-r: (forall (r: Region). Ref r Int -> Unit) -> Unit
-run-r _ = ()
-
-pair-same: forall a. a -> a -> Unit
-pair-same _ _ = ()
-
-badFlexRegionSkolem: Unit -> Unit
-badFlexRegionSkolem _ =
-  (\p -> run-r (\g -> let h = id-ref in let _ = p h in pair-same h (\x -> let _ = pair-same x g in x))) (\_ -> ())
-
-main: Int
-main = 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_11"),
             "would escape its",
         ),
     ] {
@@ -4646,13 +2601,7 @@ main = 0
 
     for (tag, source) in [(
         "apply-to-total-inline-lam-ok",
-        r#"
-apply-to-total: ((Unit -> Unit) -> Int) -> Int
-apply-to-total h = h (\() -> ())
-
-main: [IO r] Int
-main = with-background (let _ = apply-to-total (\f -> let _ = f () in 0) in ()) 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "round8_capture_letrec_hof_args_branching_and_idx_flex_skolems_12"),
     )] {
         let dir = scratch(tag);
         let entry = dir.join("Main.cinch");
@@ -4694,226 +2643,52 @@ fn round9_boxed_eta_hof_composition_return_flow_and_safe_controls() {
     for (tag, source, needle) in [
         (
             "boxed-inline-lam-cancellable",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data BoxFn | BoxFn ((Unit -> Unit) -> Int)
-
-main: [IO r] Int
-main = with-background (
-  let b = BoxFn (\g -> let _ = g () in 0) in
-  let _ = case b of
-        BoxFn h -> h (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch"),
             "diverges",
         ),
         (
             "inline-lam-poly-hof-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-item: a -> (Unit -> Unit) -> Int
-
-data BadRunner | BadRunner0: BadRunner
-
-instance Runner_Bad: Runner BadRunner
-  run-item _ g = let _ = g () in 0
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (\g -> run-item BadRunner0 g) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_2"),
             "diverges",
         ),
         (
             "eta-reduced-alias-cancellable",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner a
-  run-item: a -> (Unit -> Unit) -> Int
-
-data BadRunner | BadRunner0: BadRunner
-
-instance Runner_Bad: Runner BadRunner
-  run-item _ g = let _ = g () in 0
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-alias-bg: (Unit -> Unit) -> Int
-alias-bg = run-bg
-
-eta-wrapper: forall a. Runner a => a -> (Unit -> Unit) -> Int
-eta-wrapper c = run-item c
-
-main: [IO r] Int
-main = with-background (
-  let _ = apply-hof alias-bg (\() -> spin ()) in
-  let _ = apply-hof (eta-wrapper BadRunner0) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_3"),
             "diverges",
         ),
         (
             "let-returned-closure-cancellable",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-make-runner: Unit -> (Unit -> Unit) -> Int
-make-runner _ = let f = \g -> let _ = g () in 0 in f
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (make-runner ()) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_4"),
             "diverges",
         ),
         (
             "branching-global-fn-cancellable",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-pick-runner: Bool -> (Unit -> Unit) -> Int
-pick-runner b = if b then noop else run-bg
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (pick-runner False) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_5"),
             "diverges",
         ),
         (
             "partial-param-hof-offset",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-wrap-partial: (Int -> (Unit -> Unit) -> Int) -> Int
-wrap-partial h = apply-hof (h 0) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = wrap-partial (\_ g -> let _ = g () in 0) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_6"),
             "diverge",
         ),
         (
             "hof-to-hof-composition",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-apply2: forall a b c (e: Row). (a -> b -> [..e] c) -> a -> b -> [..e] c
-apply2 f g x = f g x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let _ = apply2 apply-hof run-bg (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_7"),
             "diverges",
         ),
         (
             "ignore-first-returns-second-bad",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-ignore-first: forall a b. a -> b -> b
-ignore-first _ b = b
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ignore-first noop run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_8"),
             "diverges",
         ),
         (
             "forward-declared-pick-second-bad",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (pick-second noop run-bg) (\() -> spin ()) in ()) 0
-
-pick-second: forall a b. a -> b -> b
-pick-second _ b = b
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_9"),
             "diverges",
         ),
         (
             "captured-param-inline-lam-bad",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-cap: ((Unit -> Unit) -> Int) -> Int
-wrap-cap h = apply-hof (\x -> h x) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = wrap-cap run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_10"),
             "diverges",
         ),
     ] {
@@ -4940,26 +2715,7 @@ main = with-background (let _ = wrap-cap run-bg in ()) 0
 
     for (tag, source) in [(
         "ignore-first-discarded-cancellable-ok",
-        r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-ignore-first: forall a b. a -> b -> b
-ignore-first _ b = b
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ignore-first run-bg noop) (\() -> spin ()) in ()) 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "scratch_11"),
     )] {
         let dir = scratch(tag);
         let entry = dir.join("Main.cinch");
@@ -5001,306 +2757,67 @@ fn round10_audit_repros_memo_partial_capture_letrec_class_return_and_two_sites()
     for (tag, source, needle) in [
         (
             "memo-app-calls-let-beta",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (
-  let g = \f -> apply-hof (f run-bg) (\() -> spin ()) in
-  let _ = g (\x -> x) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_12"),
             "diverges",
         ),
         (
             "memo-lams-let-beta",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (
-  let mk = \f -> apply-hof (\x -> f x) (\() -> spin ()) in
-  let _ = mk run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_13"),
             "diverges",
         ),
         (
             "memo-lams-letrec-pass",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data N | Z: N | S: N -> N
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-rec-memo: ((Unit -> Unit) -> Int) -> Int
-wrap-rec-memo h =
-  letrec go = \n -> case n of Z -> apply-hof (\x -> h x) (\() -> spin ()); S k -> go k in
-  go (S Z)
-
-main: [IO r] Int
-main = with-background (let _ = wrap-rec-memo run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_14"),
             "diverges",
         ),
         (
             "ret-picker-param-call",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-ret-picker: (((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)) -> ((Unit -> Unit) -> Int)
-ret-picker p = p noop run-bg
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ret-picker (\_ b -> b)) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_15"),
             "diverges",
         ),
         (
             "chained-id-pick-second",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-id-fn: forall a. a -> a
-id-fn x = x
-
-pick-second: forall a b. a -> b -> b
-pick-second _ b = b
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof ((id-fn pick-second) noop run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_16"),
             "diverges",
         ),
         (
             "partial-pick-first",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-partial-pick: Unit -> (Unit -> Unit) -> Int
-partial-pick = pick-first run-bg
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (partial-pick ()) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_17"),
             "diverges",
         ),
         (
             "partial-fn-lt-ret-offset",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-g: forall a. a -> (a -> Int) -> Int
-g x k = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg cb = let _ = cb () in 0
-
-f: ((Unit -> Unit) -> Int) -> Int
-f = g (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = f run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_18"),
             "diverges",
         ),
         (
             "partial-apply-hof-head-lt-ret",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-partial-apply: (Unit -> Unit) -> Int
-partial-apply = apply-hof run-bg
-
-main: [IO r] Int
-main = with-background (let _ = partial-apply (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_19"),
             "diverges",
         ),
         (
             "proj-applied-args-boxrec2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-data BoxRec2 = {
-  run2: Int -> (Unit -> Unit) -> Int,
-}
-
-make-rec2: Unit -> BoxRec2
-make-rec2 _ = BoxRec2 { run2 = \_ g -> let _ = g () in 0 }
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof ((make-rec2 ()).run2 0) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_20"),
             "diverges",
         ),
         (
             "wrap-outer-arg-captured-hof",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-outer-arg: (Unit -> Unit) -> Int
-wrap-outer-arg g = apply-hof (\k -> k g) run-bg
-
-main: [IO r] Int
-main = with-background (let _ = wrap-outer-arg (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_21"),
             "diverges",
         ),
         (
             "wrap-cap-returned-lam",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-id-fn: forall a. a -> a
-id-fn x = x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-cap: forall a b c (e: Row). ((a -> [..e] b) -> c) -> (a -> [..e] b) -> c
-wrap-cap f h = f (\x -> h x)
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (wrap-cap id-fn run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_22"),
             "diverges",
         ),
         (
             "wrap-rec-ret-captured",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data N | Z: N | S: N -> N
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-rec-ret: ((Unit -> Unit) -> Int) -> Int
-wrap-rec-ret h =
-  letrec go = \n -> case n of Z -> h; S k -> go k in
-  apply-hof (go (S Z)) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = wrap-rec-ret run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_23"),
             "diverges",
         ),
         (
             "class-method-select-fn-return",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-signature Selector a
-  select-fn: forall b. a -> b -> b -> b
-
-instance Select_Unit: Selector Unit
-  select-fn _ _ b = b
-
-ret-sel: forall a. Selector a => a -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)
-ret-sel x f1 f2 = select-fn x f1 f2
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ret-sel () noop run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "scratch_24"),
             "diverges",
         ),
     ] {
@@ -5327,28 +2844,7 @@ main = with-background (let _ = apply-hof (ret-sel () noop run-bg) (\() -> spin 
 
     for (tag, source) in [(
         "two-sites-pick-first-safe-ok",
-        r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-two-sites: (((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int) -> (Unit -> Unit) -> Int) -> (Unit -> Unit) -> Int
-two-sites k f =
-  let _ = k run-bg noop (\() -> ()) in
-  k noop run-bg f
-
-main: [IO r] Int
-main = with-background (let _ = two-sites pick-first (\() -> spin ()) in ()) 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "scratch_25"),
     )] {
         let dir = scratch(tag);
         let entry = dir.join("Main.cinch");
@@ -5373,406 +2869,71 @@ fn round11_abstract_interp_audit_repros_and_safe_controls() {
     for (tag, source) in [
         (
             "branch-partial-pick-first",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-f: Bool -> (Unit -> Unit) -> Int
-f c = (if c then pick-first run-bg else pick-first run-bg) noop
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (f True) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls"),
         ),
         (
             "partial-app-apply2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply2: forall a b c (e: Row). (a -> b -> [..e] c) -> a -> b -> [..e] c
-apply2 f x y = f x y
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let _ = apply2 (pick-first run-bg) () (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_2"),
         ),
         (
             "branch-partial-apply2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-main: [IO r] Int
-main = with-background (let _ = (if True then pick-first run-bg else pick-first run-bg) () (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_3"),
         ),
         (
             "cls-partial-select2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply2: forall a b c (e: Row). (a -> b -> [..e] c) -> a -> b -> [..e] c
-apply2 f x y = f x y
-
-signature Selector2 a
-  select2: forall x y. a -> x -> y -> x
-
-instance Selector2_Int: Selector2 Int
-  select2 _ x _ = x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-use-cls-partial: Int -> Int
-use-cls-partial x = apply2 (select2 x run-bg) noop (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = use-cls-partial (0: Int) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_4"),
         ),
         (
             "ret-picker1-param-call",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-ret-picker1: (((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)) -> ((Unit -> Unit) -> Int)
-ret-picker1 p = p noop
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ret-picker1 (pick-first run-bg)) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_5"),
         ),
         (
             "ret-picker2-lam-arg",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-ret-picker2: (((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)) -> ((Unit -> Unit) -> Int)
-ret-picker2 p = p noop noop
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ret-picker2 (\_ _ -> run-bg)) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_6"),
         ),
         (
             "wrap-cap-mid",
-            r#"
-id-fn: forall a. a -> a
-id-fn x = x
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-cap: forall a b c (e1: Row) (e2: Row). ((a -> [..e1] b) -> [..e2] c) -> (a -> [..e1] b) -> [..e2] c
-wrap-cap f h = f (\x -> h x)
-
-mid: (Unit -> Unit) -> Int
-mid = wrap-cap id-fn run-bg
-
-main: [IO r] Int
-main = with-background (let _ = mid (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_7"),
         ),
         (
             "two-sites-curried",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-two-sites-curried: (((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)) -> Int
-two-sites-curried k =
-  let _ = k noop noop (\() -> ()) in
-  apply-hof (k noop run-bg) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = two-sites-curried (\_ b -> b) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_8"),
         ),
         (
             "ret-id-sel-chain",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-id-fn: forall a. a -> a
-id-fn x = x
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-signature SelectorFn a
-  select-fn: forall x. a -> x -> x -> x
-
-instance SelectorFn_Int: SelectorFn Int
-  select-fn _ _ y = y
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-ret-id-sel: Int -> (Unit -> Unit) -> Int
-ret-id-sel x = (id-fn (select-fn x)) noop run-bg
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (ret-id-sel (0: Int)) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_9"),
         ),
         (
             "id-partial-pick-first",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-id-fn: forall a. a -> a
-id-fn x = x
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-pick-first: forall a b. a -> b -> a
-pick-first a _ = a
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-f: Unit -> (Unit -> Unit) -> Int
-f = id-fn (pick-first run-bg)
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (f ()) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_10"),
         ),
         (
             "branch-id-id-pick-second",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-id-fn: forall a. a -> a
-id-fn x = x
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-pick-second: forall a b. a -> b -> b
-pick-second _ b = b
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof ((if True then id-fn id-fn else id-fn id-fn) pick-second noop run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_11"),
         ),
         (
             "mixed-ecore-proj-rec2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-data BoxRec2 = {
-  run2: Int -> (Unit -> Unit) -> Int
-}
-
-make-rec2: Unit -> BoxRec2
-make-rec2 _ = BoxRec2 { run2 = \_ g -> let _ = g () in 0 }
-
-main: [IO r] Int
-main = with-background (
-  let r = if False then BoxRec2 { run2 = \_ _ -> 0 } else make-rec2 () in
-  let _ = apply-hof (r.run2 0) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_12"),
         ),
         (
             "wrap-outer-cap2",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-outer-cap2: (Unit -> Unit) -> Int
-wrap-outer-cap2 g = apply-hof (\k -> k (\m -> m g)) (\f -> f run-bg)
-
-main: [IO r] Int
-main = with-background (let _ = wrap-outer-cap2 (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_13"),
         ),
         (
             "wrap-rec-over2",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-rec-over2: ((Unit -> Unit) -> Int) -> Int
-wrap-rec-over2 h =
-  letrec go = \n -> case n of Z -> h; S k -> go k in
-  go (S Z) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = wrap-rec-over2 run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_14"),
         ),
         (
             "wrap-rec-let-captured",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-rec-let: ((Unit -> Unit) -> Int) -> Int
-wrap-rec-let h =
-  let h2 = h in
-  letrec go = \n -> case n of Z -> h2; S k -> go k in
-  go (S Z) (\() -> spin ())
-
-main: [IO r] Int
-main = with-background (let _ = wrap-rec-let run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_15"),
         ),
         (
             "wrap-rec-lam-captured",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-wrap-rec-lam: ((Unit -> Unit) -> Int) -> Int
-wrap-rec-lam h =
-  (\f -> letrec go = \n -> case n of Z -> f; S k -> go k in go (S Z) (\() -> spin ())) h
-
-main: [IO r] Int
-main = with-background (let _ = wrap-rec-lam run-bg in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_16"),
         ),
         (
             "loop-wrap-bad",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-loop-wrap: N -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)
-loop-wrap n h = case n of
-  Z -> h
-  S k -> loop-wrap k (\g -> h g)
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (loop-wrap (S (S Z)) run-bg) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_17"),
         ),
     ] {
         let dir = scratch(tag);
@@ -5799,58 +2960,11 @@ main = with-background (let _ = apply-hof (loop-wrap (S (S Z)) run-bg) (\() -> s
     for (tag, source) in [
         (
             "wrap-m-multisite-safe",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Sel a
-  sel: forall x. a -> x -> x -> x
-
-instance Sel_Bool: Sel Bool
-  sel _ x _ = x
-
-instance Sel_Int: Sel Int
-  sel _ _ y = y
-
-run-bg: (Unit -> Unit) -> Int
-run-bg g = let _ = g () in 0
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-wrap-m: forall a b (e: Row) s. Sel s => s -> a -> a -> (a -> [..e] b) -> [..e] b
-wrap-m u h1 h2 k = k (sel u h1 h2)
-
-main: [IO r] Int
-main = with-background (
-  let _ = wrap-m True run-bg noop (\f -> f (\() -> ())) in
-  let _ = wrap-m (0: Int) run-bg noop (\f -> f (\() -> spin ())) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_18"),
         ),
         (
             "loop-wrap-safe",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-apply-hof: forall a b (e: Row). (a -> [..e] b) -> a -> [..e] b
-apply-hof k x = k x
-
-noop: (Unit -> Unit) -> Int
-noop _ = 0
-
-loop-wrap: N -> ((Unit -> Unit) -> Int) -> ((Unit -> Unit) -> Int)
-loop-wrap n h = case n of
-  Z -> h
-  S k -> loop-wrap k (\g -> h g)
-
-main: [IO r] Int
-main = with-background (let _ = apply-hof (loop-wrap (S (S Z)) noop) (\() -> spin ()) in ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round11_abstract_interp_audit_repros_and_safe_controls_19"),
         ),
     ] {
         let dir = scratch(tag);
@@ -5876,184 +2990,35 @@ fn round12_effects_repr_mut_array_conc_opaque_and_param_mod() {
     for (tag, source) in [
         (
             "repr-unboxed-wrapper",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data FnBox
-  | FnBoxOf: (Unit -> Unit) -> FnBox
-
-#[repr(niche)]
-data OptFnBox
-  | YesFnBox: FnBox -> OptFnBox
-  | NoFnBox: OptFnBox
-
-#[repr(unboxed)]
-data Wrap
-  | WrapOf: OptFnBox -> Wrap
-
-unwrap-fn: Wrap -> (Unit -> Unit)
-unwrap-fn (WrapOf o) = case o of
-  NoFnBox -> (\() -> ())
-  YesFnBox (FnBoxOf f) -> f
-
-main: [IO r] Int
-main =
-  let w = WrapOf (YesFnBox (FnBoxOf (\() -> spin ()))) in
-  with-background ((unwrap-fn w) ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod"),
         ),
         (
             "repr-niche-opt",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data FnBox
-  | FnBoxOf: (Unit -> Unit) -> FnBox
-
-#[repr(niche)]
-data OptFn
-  | YesFn: FnBox -> OptFn
-  | NoFn: OptFn
-
-main: [IO r] Int
-main =
-  let o = YesFn (FnBoxOf (\() -> spin ())) in
-  case o of
-    NoFn -> 0
-    YesFn (FnBoxOf f) -> with-background (f ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_2"),
         ),
         (
             "unpack-record",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data Inner
-  | InnerOf: (Unit -> Unit) -> Int -> Inner
-
-data Outer = {
-  #[unpack] inner: Inner,
-}
-
-main: [IO r] Int
-main = with-background (
-  let o = Outer { inner = InnerOf (\() -> spin ()) 1 } in
-  case o.inner of
-    InnerOf f _ -> f ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_3"),
         ),
         (
             "mut-array-heap",
-            r#"
-import data/mutable (run-mut)
-import data/mutable/array
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-ok: Unit -> Unit
-ok _ = ()
-
-use-mut: forall r. [Mut r] Unit
-use-mut = do
-  a <- mut-array-new 2 ok
-  mut-array-set a 0 (\() -> spin ())
-  case mut-array-get a 0 of
-    Some f -> f ()
-    None -> ()
-
-main: [IO r] Int
-main = with-background (run-mut use-mut) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_4"),
         ),
         (
             "effect-tail-resumptive",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-effect GetFn
-  get-fn: Unit -> [GetFn] (Unit -> Unit)
-
-main: [IO r] Int
-main = with-background (handle (do { f <- get-fn (); f () }) with (handler GetFn
-  return x -> x
-  get-fn _ resume k -> k (\() -> spin ()))) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_5"),
         ),
         (
             "effect-capture-resume-conc",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-effect Ping
-  #[multishot]
-  ping: Unit -> [Ping] Unit
-
-run-body: [Ping] Int
-run-body = do
-  ping ()
-  let _ = spin ()
-  0
-
-main: [IO r] Int
-main = with-background (handle (do { _ <- run-body; () }) with (handler Ping
-  return x -> x
-  ping _ resume k -> k ())) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_6"),
         ),
         (
             "partial-race",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-main: [IO r] Int
-main = race 0 ((\f -> let _ = f () in 0) (\() -> spin ()))
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_7"),
         ),
         (
             "opaque-subclass",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-data Box a
-  | BoxOf: a -> Box a
-
-data Tok
-  | Tok0: Tok
-
-signature Inner a
-  inner-run: a -> Unit
-
-signature Outer a
-  outer-run: a -> Unit
-
-instance Inner_Tok: Inner Tok
-  inner-run _ = spin ()
-
-instance Outer_Box: Inner a => Outer (Box a)
-  outer-run (BoxOf x) = inner-run x
-
-invoke-outer: forall a (r: Region). (Outer a, Runtime r) => a %1 -> [IO r, Async r, Cancel r] Int
-invoke-outer x = withScope (\s -> do { h <- spawn s (\() -> (Ok (outer-run x): Result Int Unit)); case joinAllOrCancel s h of { Ok _ -> 0; Err _ -> 0 } })
-
-main: [IO r] Int
-main = invoke-outer (BoxOf Tok0)
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_8"),
         ),
     ] {
         let dir = scratch(tag);
@@ -6082,40 +3047,18 @@ main = invoke-outer (BoxOf Tok0)
         let dir = scratch("param-mod-neg");
         std::fs::write(
             dir.join("Api.cinch"),
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-signature Runner
-  go: Unit -> Unit
-
-named instance BadRunner: Runner
-  go _ = spin ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_9"),
         )
         .expect("write Api.cinch");
         std::fs::write(
             dir.join("Target.cinch"),
-            r#"
-module (R: Api/Runner)
-import Api
-
-run-target: Runtime r => Unit -> [Async r, Cancel r] Int
-run-target _ = with-background (Api/go ()) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_10"),
         )
         .expect("write Target.cinch");
         let entry = dir.join("Main.cinch");
         std::fs::write(
             &entry,
-            r#"
-import Api
-import Target (Api/BadRunner) as Bad
-
-main: [IO r] Int
-main = Bad/run-target ()
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_11"),
         )
         .expect("write Main.cinch");
         let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -6140,85 +3083,15 @@ main = Bad/run-target ()
     for (tag, source) in [
         (
             "widened-clos-safe-with-spin-present",
-            r#"
-data N | Z: N | S: N -> N
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-noop: Runtime r => (Unit -> Unit) -> [Async r, Cancel r] Int
-noop _ = 0
-
-ok: Unit -> Unit
-ok _ = ()
-
-loop-wrap: Runtime r => N -> ((Unit -> Unit) -> [Async r, Cancel r] Int) -> ((Unit -> Unit) -> [Async r, Cancel r] Int)
-loop-wrap n h = case n of
-  Z -> h
-  S k -> loop-wrap k (\g -> h g)
-
-nine: N
-nine = S (S (S (S (S (S (S (S (S Z))))))))
-
-unused-spin: Unit -> Unit
-unused-spin _ = spin ()
-
-main: [IO r] Int
-main = do
-  _ <- with-background (ok ()) 0
-  (loop-wrap nine noop) ok
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_12"),
         ),
         (
             "effect-safe",
-            r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-effect GetFn
-  get-fn: Unit -> [GetFn] (Unit -> Unit)
-
-ok: Unit -> Unit
-ok _ = ()
-
-unused: Unit -> Unit
-unused _ = spin ()
-
-main: [IO r] Int
-main = with-background (handle (do { f <- get-fn (); f () }) with (handler GetFn
-  return x -> x
-  get-fn _ resume k -> k ok)) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_13"),
         ),
         (
             "mut-array-safe",
-            r#"
-import data/mutable (run-mut)
-import data/mutable/array
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-ok: Unit -> Unit
-ok _ = ()
-
-unused: Unit -> Unit
-unused _ = spin ()
-
-use-mut-safe: forall r. [Mut r] Unit
-use-mut-safe = do
-  a <- mut-array-new 2 ok
-  mut-array-set a 1 ok
-  case mut-array-get a 1 of
-    Some f -> f ()
-    None -> ()
-
-main: [IO r] Int
-main = with-background (run-mut use-mut-safe) 0
-"#,
+            common::cinch_corpus::source("termination_regressions", "round12_effects_repr_mut_array_conc_opaque_and_param_mod_14"),
         ),
     ] {
         let dir = scratch(tag);
@@ -6241,198 +3114,50 @@ main = with-background (run-mut use-mut-safe) 0
 
 #[test]
 fn round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies() {
-    let common_preamble = r#"
-import data/mutable (run-mut)
-import data/result (Result, Ok, Err)
-import effect/allocator (with-bump-allocator)
-import effect/concurrent
+    let common_preamble = common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies");
 
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-ok: Unit -> Unit
-ok _ = ()
-
-unused: Unit -> Unit
-unused _ = spin ()
-
-effect Ask a
-  ask: Unit -> [Ask a] a
-
-effect GetFn
-  get-fn: Unit -> [GetFn] (Unit -> Unit)
-
-ask-poly: forall a. (a -> Int) -> [Ask a] Int
-ask-poly use = use (ask ())
-"#;
-
-    let rep_preamble = format!(
-        r#"{common_preamble}
-data FnWrap
-  | FW: (Unit -> Unit) -> FnWrap
-
-data FnCar
-  | FC: (Unit -> Unit) -> FnCar
-
-data FnStep
-  | StepFW: (Unit -> Unit) -> FnStep
-
-unwrap-step: FnCar -> FnStep
-unwrap-step (FC f) = StepFW f
-
-rewrap-step: FnCar -> FnCar
-rewrap-step x = case unwrap-step x of
-  StepFW f -> FC f
-
-signature FnLaws p
-  law fw-id: (f: Unit -> Unit) -> Eq (unwrap-step (FC f)) (StepFW f)
-  law recon-id: (x: FnCar) -> Eq (rewrap-step x) x
-
-named instance FnRep: Represent FnWrap FnCar
-  FW f = FC f
-  view x = case unwrap-step x of
-    StepFW f -> FW f
-  justify FW f = FnLaws/fw-id f
-  justify view x = FnLaws/recon-id x
-"#
-    );
+    let rep_preamble = common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_2"), &[("_n_common_preamble", &(common_preamble).to_string())]);
 
     let negatives: &[(&str, String)] = &[
         (
             "finding2-let-perform-before-shadowing-handle",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (handle (do {{ f <- get-fn (); handle (f ()) with (handler GetFn
-  return x -> x
-  get-fn _ resume k -> k ok) }}) with (handler GetFn
-  return x -> x
-  get-fn _ resume k -> k (\() -> spin ()))) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_3"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding3-represent-via-view-proxy",
-            format!(
-                r#"{rep_preamble}
-make-wrapped: (Unit -> Unit) -> FnWrap via FnRep
-make-wrapped f = with (FnWrap via FnRep) in FW f
-
-main: [IO r] Int
-main = with-background (
-  let w = make-wrapped (\() -> spin ()) in
-  with (FnWrap via FnRep) in case w of
-    FW f -> f ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_4"), &[("_n_rep_preamble", &(rep_preamble).to_string())]),
         ),
         (
             "finding4-ev-specialized-poly-ask",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (
-  let _ = handle (ask-poly (\f -> let _ = f () in 0)) with (handler Ask (Unit -> Unit)
-        return x -> x
-        ask _ resume k -> k (\() -> spin ())) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_5"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding5-ty-arg-distinct-ask-no-shadow",
-            format!(
-                r#"{common_preamble}
-ask-int: Unit -> [Ask Int] Int
-ask-int _ = ask ()
-
-ask-fn: Unit -> [Ask (Unit -> Unit)] (Unit -> Unit)
-ask-fn _ = ask ()
-
-main: [IO r] Int
-main = with-background (
-  let _ = handle (handle (do {{ _ <- ask-int (); f <- ask-fn (); (let _ = f () in 0) }}) with (handler Ask Int
-        return x -> x
-        ask _ resume k -> k 42)) with (handler Ask (Unit -> Unit)
-        return x -> x
-        ask _ resume k -> k (\() -> spin ())) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_6"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding6-inner-clause-reperforms-outer",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (
-  let _ = handle (handle (do {{ f <- get-fn (); (let _ = f () in 0) }}) with (handler GetFn
-        return x -> x
-        get-fn _ resume k -> do {{ g <- get-fn (); k g }})) with (handler GetFn
-        return x -> x
-        get-fn _ resume k -> k (\() -> spin ())) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_7"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding7-run-mut-closure-escape",
-            format!(
-                r#"{common_preamble}
-mut-spin: forall (r: Region). [Mut r] (Unit -> Unit)
-mut-spin = \() -> spin ()
-
-main: [IO r] Int
-main = with-background (
-  let f = run-mut mut-spin in
-  f ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_8"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding7-alloc-with-bump-closure-escape",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (
-  let f = with-bump-allocator (\_ -> \() -> spin ()) in
-  f ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_9"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding7-quote-eval-closure-escape",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (
-  let f = eval [| \() -> spin () |] in
-  f ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_10"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding8-join-all-or-cancel-handle-closure",
-            format!(
-                r#"{common_preamble}
-main: [IO r] Int
-main = with-background (withScope (\s -> do
-  h <- spawn s (\() -> Ok (\() -> spin ()))
-  case joinAllOrCancel s h of
-    Ok f -> f ()
-    Err _ -> ())) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_11"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "finding8-unapplied-with-scope",
-            format!(
-                r#"{common_preamble}
-apply-scope: (forall r. Runtime r => (Unit -> [IO r] Int) -> [IO r] Int) -> [IO s] Int
-apply-scope sc = sc (\() -> with-background (spin ()) 0)
-
-main: [IO r] Int
-main = apply-scope withScope
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_12"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
     ];
 
@@ -6461,60 +3186,11 @@ main = apply-scope withScope
     let positives: &[(&str, String)] = &[
         (
             "round13-safe-ty-arg-shadow-reversed",
-            format!(
-                r#"{common_preamble}
-ask-int: Unit -> [Ask Int] Int
-ask-int _ = ask ()
-
-ask-fn: Unit -> [Ask (Unit -> Unit)] (Unit -> Unit)
-ask-fn _ = ask ()
-
-main: [IO r] Int
-main = with-background (
-  let _ = handle (handle (do {{ _ <- ask-int (); f <- ask-fn (); f () }}) with (handler Ask Int
-        return x -> x
-        ask _ resume k -> k 42)) with (handler Ask (Unit -> Unit)
-        return x -> x
-        ask _ resume k -> k ok) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_13"), &[("_n_common_preamble", &(common_preamble).to_string())]),
         ),
         (
             "round13-safe-ev-run-mut-alloc-quote-join",
-            format!(
-                r#"{rep_preamble}
-make-safe-wrapped: FnWrap via FnRep
-make-safe-wrapped = with (FnWrap via FnRep) in FW ok
-
-mut-ok: forall (r: Region). [Mut r] (Unit -> Unit)
-mut-ok = ok
-
-run-safe-via: Unit -> Unit
-run-safe-via _ = with (FnWrap via FnRep) in case make-safe-wrapped of
-  FW f -> f ()
-
-run-safe-ask: Unit -> Int
-run-safe-ask _ = handle (ask-poly (\f -> let _ = f () in 0)) with (handler Ask (Unit -> Unit)
-  return x -> x
-  ask _ resume k -> k ok)
-
-main: [IO r] Int
-main = with-background (
-  let f1 = run-mut mut-ok in
-  let f2 = with-bump-allocator (\_ -> ok) in
-  let f3 = eval [| ok |] in
-  let _ = f1 () in
-  let _ = f2 () in
-  let _ = f3 () in
-  withScope (\s -> do
-    let _ = run-safe-via ()
-    let _ = run-safe-ask ()
-    h <- spawn s (\() -> Ok ok)
-    case joinAllOrCancel s h of
-      Ok g -> g ()
-      Err _ -> ())) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round13_audit_bypasses_effects_ev_poly_run_mut_alloc_quote_join_and_proxies_14"), &[("_n_rep_preamble", &(rep_preamble).to_string())]),
         ),
     ];
 
@@ -6539,78 +3215,24 @@ main = with-background (
 
 #[test]
 fn round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids() {
-    let common = r#"
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-ok: Unit -> Unit
-ok _ = ()
-
-unused: Unit -> Unit
-unused _ = spin ()
-
-effect GetFn
-  get-fn: Unit -> [GetFn] (Unit -> Unit)
-
-rec-get: Int -> [GetFn] Int
-rec-get n = do
-  f <- get-fn ()
-  let _ = f ()
-  if n <= 0 then 0 else rec-get (n - 1)
-"#;
+    let common = common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids");
 
     let negatives: &[(&str, String)] = &[
         (
             "finding1-quote-splice-eval",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let q = [| \() -> spin () |] in
-  (eval [| $(q) |]) ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids_2"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding1-quote-nested-splice-eval",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let q = [| \() -> spin () |] in
-  let r = [| let g = $(q) in g () |] in
-  eval r) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids_3"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding2-par-both-tuple-destructure",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let (h, _) = parBoth (\() -> \() -> spin ()) (\() -> ()) in
-  h ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids_4"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding4-widened-handlers-first-diverges-second-ok",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = do
-  _ <- with-background (
-    let _ = handle (rec-get 1) with (handler GetFn
-          return x -> x
-          get-fn _ resume k -> k (\() -> spin ())) in ()) 0
-  with-background (
-    let _ = handle (rec-get 1) with (handler GetFn
-          return x -> x
-          get-fn _ resume k -> k ok) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids_5"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -6639,19 +3261,7 @@ main = do
     let positives: &[(&str, String)] = &[
         (
             "round14-safe-quote-splice-par-both-widened",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let q = [| ok |] in
-  let _ = (eval [| $(q) |]) () in
-  let (h, _) = parBoth (\() -> ok) (\() -> ()) in
-  let _ = h () in
-  let _ = handle (rec-get 1) with (handler GetFn
-        return x -> x
-        get-fn _ resume k -> k ok) in ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round14_audit_bypasses_quote_splice_par_both_widened_handlers_and_join_ids_6"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -6676,158 +3286,48 @@ main = with-background (
 
 #[test]
 fn round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole() {
-    let common = r#"
-import data/result (Result, Ok, Err)
-import effect/concurrent
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-ok: Unit -> Unit
-ok _ = ()
-
-unused: Unit -> Unit
-unused _ = spin ()
-
-raw-block: Int -> [Blocking] Int
-raw-block x = x
-
-blocking-helper: forall (r: Region). Runtime r => Int -> [Async r] Int
-blocking-helper x = run-blocking (raw-block x)
-"#;
+    let common = common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole");
 
     let negatives: &[(&str, String)] = &[
         (
             "finding-a-indirect-run-blocking-timeout",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = case timeout 50 (blocking-helper 1) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_2"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-a-indirect-run-blocking-bg",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (do {{ _ <- blocking-helper 1; () }}) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_3"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-a-indirect-jpl-run-blocking",
-            format!(
-                r#"{common}
-#[profile "jpl"]
-jpl-indirect: forall (r: Region). Runtime r => Unit -> [Async r] Int
-jpl-indirect _ =
-  let rb = run-blocking in
-  rb (raw-block 1)
-
-main: [IO r] Int
-main = 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_4"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-a-indirect-jpl-run-blocking-or-abandon",
-            format!(
-                r#"{common}
-#[profile "jpl"]
-jpl-abandon: forall (r: Region). Runtime r => Unit -> [Async r, Cancel r] Option Int
-jpl-abandon _ =
-  let rba = run-blocking-or-abandon in
-  rba (raw-block 1)
-
-main: [IO r] Int
-main = 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_5"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-b-concurrent-poly-indirect-with-background",
-            format!(
-                r#"{common}
-bypass: forall r e. (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-bypass bg =
-  let wb = with-background in
-  wb (bg ()) 0
-
-main: [IO r] Int
-main = bypass (\() -> spin ())
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_6"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-b-concurrent-poly-indirect-timeout",
-            format!(
-                r#"{common}
-bypass-to: forall r e. (Runtime r, Concurrent e) => (Unit -> [..e] Int) -> [Async r, Cancel r, ..e] Option Int
-bypass-to work =
-  let to = timeout in
-  to 10 (work ())
-
-main: [IO r] Int
-main = case bypass-to (\() -> let _ = spin () in 1) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_7"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-b-concurrent-poly-indirect-race",
-            format!(
-                r#"{common}
-bypass-race: forall r e. (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Unit
-bypass-race branch =
-  let rc = race in
-  rc (ok ()) (branch ())
-
-main: [IO r] Int
-main =
-  let _ = bypass-race (\() -> spin ()) in
-  0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_8"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-b-if-with-background",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main =
-  let wb = if True then with-background else with-background in
-  wb (spin ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_9"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-c-quote-hoisted-lambda-splice",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let q = [| \() -> spin () |] in
-  let r = [| \() -> $(q) () |] in
-  (eval r) ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_10"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding-c-quote-mixed-direct-and-hoisted-splice",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main = with-background (
-  let q = [| \() -> spin () |] in
-  let r = [| let _ = $(q) in \() -> $(q) () |] in
-  (eval r) ()) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_11"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -6860,24 +3360,7 @@ main = with-background (
     let positives: &[(&str, String)] = &[
         (
             "round15-safe-run-blocking-before-conc-and-indirect-safe-controls",
-            format!(
-                r#"{common}
-safe-bypass: forall r e. (Runtime r, Concurrent e) => (Unit -> [..e] Unit) -> [Async r, Cancel r, ..e] Int
-safe-bypass bg = with-background (bg ()) 0
-
-main: [IO r] Int
-main = do
-  x <- blocking-helper 1
-  _ <- with-background (ok ()) x
-  _ <- safe-bypass ok
-  _ <- if True then with-background (ok ()) 0 else with-background (ok ()) 0
-  _ <- with-background (
-    let q = [| ok |] in
-    let r = [| \() -> $(q) () |] in
-    (eval r) ()) 0
-  x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round15_audit_bypasses_indirect_run_blocking_conc_dict_desync_and_hoisted_quote_hole_12"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -6902,124 +3385,32 @@ main = do
 
 #[test]
 fn round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont() {
-    let common = r#"
-import effect/concurrent
-
-#[diverges]
-spin: Unit -> Unit
-spin u = spin u
-
-choose-hook: Bool -> (Unit -> Unit) -> (Unit -> Unit) -> (Unit -> Unit)
-choose-hook b x y = if b then x else y
-
-raw-block: Int -> [Blocking] Int
-raw-block x = x
-
-effect Ping
-  ping: Unit -> [Ping] Unit
-"#;
+    let common = common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont");
 
     let negatives: &[(&str, String)] = &[
         (
             "finding1-rbwc-cancel-hook-diverges",
-            format!(
-                r#"{common}
-main: [IO r] Int
-main =
-  with-background (
-    let h = choose-hook True spin (\() -> ()) in
-    do {{ _ <- run-blocking-with-cancel (h ()) (raw-block 1); () }}) 0
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_2"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding2-bare-poll-cancel-top",
-            format!(
-                r#"{common}
-#[diverges]
-fake-cancel: Unit -> Int
-fake-cancel _ =
-  let _ = poll-cancel in
-  fake-cancel ()
-
-main: [IO r] Int
-main = case timeout 10 (fake-cancel ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_3"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding2-bare-poll-cancel-letrec",
-            format!(
-                r#"{common}
-#[diverges]
-local-fake: Unit -> Int
-local-fake _ =
-  letrec loop u = (let _ = poll-cancel in loop u)
-  in loop ()
-
-main: [IO r] Int
-main = case timeout 10 (local-fake ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_4"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding2-sleep-or-cancel-arg-order",
-            format!(
-                r#"{common}
-#[diverges]
-bad-arg: forall (r: Region). Unit -> [Cancel r] Nat
-bad-arg _ = do
-  _ <- sleep-or-cancel (bad-arg ())
-  0
-
-main: [IO r] Int
-main = case timeout 10 (do {{ _ <- bad-arg (); 1 }}) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_5"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding3-rbwc-blocking-discharge-self-rec",
-            format!(
-                r#"{common}
-#[diverges]
-bad-rbwc: forall (r: Region). Runtime r => Unit -> [IO r, Async r, Cancel r] Int
-bad-rbwc _ = run-blocking-with-cancel () (\() -> do {{ _ <- raw-block 1; bad-rbwc () }})
-
-main: [IO r] Int
-main = case timeout 10 (bad-rbwc ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_6"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding4-cps-bind-cont-cancel-leak",
-            format!(
-                r#"{common}
-#[diverges]
-cps-bad: forall (r: Region). Unit -> [Cancel r] Int
-cps-bad _ =
-  let h = (handler Ping
-             return x -> x
-             ping _ resume k -> k ()) in
-  handle (do
-    ping ()
-    _ <- cps-bad ()
-    if poll-cancel () then 0 else 1
-  ) with h
-
-main: [IO r] Int
-main = case timeout 10 (cps-bad ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_7"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -7048,37 +3439,7 @@ main = case timeout 10 (cps-bad ()) of
     let positives: &[(&str, String)] = &[
         (
             "round16-safe-rbwc-hook-and-applied-checkpoints",
-            format!(
-                r#"{common}
-#[diverges]
-safe-top: forall (r: Region). Unit -> [Cancel r] Int
-safe-top _ = if poll-cancel () then 0 else safe-top ()
-
-#[diverges]
-safe-local: forall (r: Region). Unit -> [Cancel r] Int
-safe-local _ =
-  letrec loop u = (if poll-cancel () then 0 else loop u)
-  in loop ()
-
-#[diverges]
-safe-rbwc-before-rec: forall (r: Region). Runtime r => Unit -> [IO r, Async r, Cancel r] Int
-safe-rbwc-before-rec _ = do
-  x <- run-blocking-with-cancel () (raw-block 1)
-  if x == 0 then 0 else safe-rbwc-before-rec ()
-
-safe-hook: Unit -> Unit
-safe-hook _ = ()
-
-main: [IO r] Int
-main = do
-  _ <- with-background (do {{ _ <- run-blocking-with-cancel (safe-hook ()) (raw-block 1); () }}) 0
-  _ <- timeout 10 (safe-top ())
-  _ <- timeout 10 (safe-local ())
-  case timeout 10 (safe-rbwc-before-rec ()) of
-    None -> 0
-    Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round16_audit_bypasses_rbwc_hook_bare_cancel_blocking_discharge_and_cps_cont_8"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -7103,187 +3464,40 @@ main = do
 
 #[test]
 fn round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly() {
-    let common = r#"
-import effect/concurrent
-import effect/sequencing
-
-effect Ping
-  ping: Unit -> [Ping] Unit
-
-effect PingPoly
-  ping-poly: Unit -> [PingPoly] (forall a. a -> a)
-
-effect Abort
-  abort: Unit -> [Abort] Int
-
-none-unit: Option Unit
-none-unit = None
-
-id-poly: forall a. a -> a
-id-poly x = x
-"#;
+    let common = common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly");
 
     let negatives: &[(&str, String)] = &[
         (
             "finding1-quote-template-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-quote: Unit -> Int
-bad-quote _ =
-  let _ = [| poll-cancel () |] in
-  bad-quote ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-quote ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_2"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding2-unused-handler-clause-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-handler-val: Unit -> Int
-bad-handler-val _ =
-  let _ = (handler Ping
-             return x -> x
-             ping _ resume k -> do {{ _ <- poll-cancel (); k () }}) in
-  bad-handler-val ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-handler-val ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_3"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding3-lazy-let-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-lazy: forall (r: Region). Unit -> [Cancel r] Int
-bad-lazy _ =
-  let ~unused = (do {{ _ <- poll-cancel (); 0 }}) in
-  bad-lazy ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-lazy ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_4"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding3-lazy-letrec-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-letrec-lazy: forall (r: Region). Unit -> [Cancel r] Int
-bad-letrec-lazy _ =
-  letrec ~unused = (do {{ _ <- poll-cancel (); 0 }}) in
-  bad-letrec-lazy ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-letrec-lazy ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_5"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding4-handle-abort-top-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-handle-abort: forall (r: Region). Unit -> [Cancel r] Int
-bad-handle-abort _ = do
-  _ <- handle (do
-    _ <- abort ()
-    _ <- poll-cancel ()
-    0
-  ) with (handler Abort
-            return x -> x
-            abort _ resume _ -> 0)
-  bad-handle-abort ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-handle-abort ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_6"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding4-handle-abort-letrec-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-letrec-handle-abort: forall (r: Region). Unit -> [Cancel r] Int
-bad-letrec-handle-abort _ =
-  letrec loop u = (do
-    _ <- handle (do
-      _ <- abort ()
-      _ <- poll-cancel ()
-      0
-    ) with (handler Abort
-              return x -> x
-              abort _ resume _ -> 0)
-    loop u)
-  in loop ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-letrec-handle-abort ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_7"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding5-ambient-do-short-circuit-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-ambient-do: forall (r: Region). (seq: OptionSequencing) => Unit -> [Cancel r] Int
-bad-ambient-do _ =
-  case (do
-    _ <- none-unit
-    if poll-cancel () then pure () else pure ()) of
-    _ -> bad-ambient-do ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-ambient-do ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_8"), &[("_n_common", &(common).to_string())]),
         ),
         (
             "finding6-cps-bind-poly-checkpoint-leak",
-            format!(
-                r#"{common}
-#[diverges]
-bad-cps-bind-poly: forall (r: Region). Unit -> [Cancel r] Int
-bad-cps-bind-poly _ =
-  let h = (handler PingPoly
-             return x -> x
-             ping-poly _ resume _ -> 0) in
-  do
-    _ <- handle (do
-      _ <- ((ping-poly ()) @Bool) (poll-cancel ())
-      0
-    ) with h
-    bad-cps-bind-poly ()
-
-main: [IO r] Int
-main = case timeout 10 (bad-cps-bind-poly ()) of
-  None -> 0
-  Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_9"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -7312,35 +3526,7 @@ main = case timeout 10 (bad-cps-bind-poly ()) of
     let positives: &[(&str, String)] = &[
         (
             "round17-safe-outer-and-in-body-checkpoints",
-            format!(
-                r#"{common}
-#[diverges]
-safe-outer-before-handle: forall (r: Region). Unit -> [Cancel r] Int
-safe-outer-before-handle _ = do
-  _ <- poll-cancel ()
-  let _ = handle (do {{ _ <- abort (); 0 }}) with (handler Abort
-                                                return x -> x
-                                                abort _ resume _ -> 0)
-  safe-outer-before-handle ()
-
-#[diverges]
-safe-outer-before-do: forall (r: Region). (seq: OptionSequencing) => Unit -> [Cancel r] Int
-safe-outer-before-do _ =
-  case poll-cancel () of
-    _ ->
-      let _ = (do
-        _ <- none-unit
-        pure ()) in
-      safe-outer-before-do ()
-
-main: [IO r] Int
-main = do
-  _ <- timeout 10 (safe-outer-before-handle ())
-  case timeout 10 (safe-outer-before-do ()) of
-    None -> 0
-    Some x -> x
-"#
-            ),
+            common::cinch_corpus::fill(&common::cinch_corpus::source("termination_regressions", "round17_audit_bypasses_quote_handler_lazy_handle_abort_do_and_cps_bind_poly_10"), &[("_n_common", &(common).to_string())]),
         ),
     ];
 
@@ -7434,132 +3620,52 @@ fn inequality_let_shift_div_and_branch_facts_are_sound() {
     // 1. Positive: `let q = wrapping-shr-u64 v 4 in if ne-u64 q 0 then recur q` (`write-u64-hex-back` shape).
     accepts(
         "ne-u64-let-shr-pos",
-        r#"
-export main
-hex-digits: U64 -> U64 -> U64
-hex-digits acc v =
-  let q = wrapping-shr-u64 v 4 in
-  if ne-u64 q 0 then hex-digits (wrapping-add-u64 acc 1) q else acc
-main: Int
-main = let _ = hex-digits 1 255 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound"),
     );
 
     // 2. Positive: inline `if ne-u64 (raw-div-u64 v 10) 0` without `let`.
     accepts(
         "ne-u64-inline-div-pos",
-        r#"
-export main
-dec-count: U64 -> U64 -> U64
-dec-count acc v =
-  if ne-u64 (raw-div-u64 v 10) 0 then dec-count (wrapping-add-u64 acc 1) (raw-div-u64 v 10) else acc
-main: Int
-main = let _ = dec-count 1 1234 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_2"),
     );
 
     // 3. Negative: `wrapping-shr-u64 v 0` does NOT decrease `v` even when `ne-u64 q 0`.
     rejects(
         "ne-u64-let-shr-zero-neg",
-        r#"
-export main
-bad-shr: U64 -> U64
-bad-shr v =
-  let q = wrapping-shr-u64 v 0 in
-  if ne-u64 q 0 then bad-shr q else 0
-main: Int
-main = let _ = bad-shr 5 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_3"),
         "not proved terminating",
     );
 
     // 4. Negative: `ne-u64 q 1` leaves `q = 0` reachable (`v = 0` loops forever!).
     rejects(
         "ne-u64-one-allows-zero-neg",
-        r#"
-export main
-bad-ne-one: U64 -> U64
-bad-ne-one v =
-  let q = wrapping-shr-u64 v 4 in
-  if ne-u64 q 1 then bad-ne-one q else 0
-main: Int
-main = let _ = bad-ne-one 0 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_4"),
         "not proved terminating",
     );
 
     // 5. Positive: `let step = if c then a else b` (`repeat-double` shape with `filled > 0` guard).
     accepts(
         "let-if-branch-facts-pos",
-        r#"
-export main
-#[decreases(total - filled)]
-rep-double: I64 -> I64 -> I64
-rep-double filled total =
-  if le-i64 filled 0 then 0
-  else if gt-i64 filled total then 0
-  else if le-i64 total filled then filled
-  else
-    let left = wrapping-sub-i64 total filled in
-    let step = if lt-i64 filled left then filled else left in
-    rep-double (wrapping-add-i64 filled step) total
-main: Int
-main = let _ = rep-double 8 100 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_5"),
     );
 
     // 6. Negative: `let step = if ...` without `filled > 0` guard (`filled = 0` loops forever!).
     rejects(
         "let-if-branch-facts-zero-neg",
-        r#"
-export main
-#[decreases(total - filled)]
-rep-double-bad: I64 -> I64 -> I64
-rep-double-bad filled total =
-  if gt-i64 filled total then 0
-  else if le-i64 total filled then filled
-  else
-    let left = wrapping-sub-i64 total filled in
-    let step = if lt-i64 filled left then filled else left in
-    rep-double-bad (wrapping-add-i64 filled step) total
-main: Int
-main = let _ = rep-double-bad 0 100 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_6"),
         "decreases",
     );
 
     // 7. Positive: parameter refinement + `case` pattern-bound field sort & refinement.
     accepts(
         "param-refine-and-case-field-sort-pos",
-        r#"
-data OptStep | NoStep | SomeStep { x: I64 | 1 <= x }
-export main
-step-down: I64 -> { s: I64 | 1 <= s } -> I64
-step-down n s =
-  if lt-i64 n s then 0 else step-down (wrapping-sub-i64 n s) s
-#[decreases(n)]
-step-opt: I64 -> OptStep -> I64
-step-opt n o = case o of
-  NoStep -> 0
-  SomeStep s ->
-    if lt-i64 n s then 0 else step-opt (wrapping-sub-i64 n s) o
-main: Int
-main = let _ = step-down 10 2 in let _ = step-opt 10 NoStep in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_7"),
     );
 
     // 8. Positive: `let lim = ...` guard bound synthesis (`bytes-len b - i` without `#[decreases]`).
     accepts(
         "let-bound-limit-guard-pos",
-        r#"
-export main
-scan-lim: Bytes -> Nat -> Nat
-scan-lim b i =
-  let lim = bytes-len b in
-  if i < lim then scan-lim b (i + 1) else i
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "inequality_let_shift_div_and_branch_facts_are_sound_8"),
     );
 }
 
@@ -7568,14 +3674,7 @@ fn redundant_diverges_warning_respects_allow_deny_and_scc_soundness() {
     // 1. Trivial non-recursive `#[diverges]` emits warning on stderr.
     let (ok, stderr) = check_fixture_output(
         "redundant-div-warn",
-        r#"
-export main
-#[diverges]
-id-div: Nat -> Nat
-id-div n = n
-main: Int
-main = let _ = id-div 3 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness"),
     );
     assert!(ok, "redundant-diverges must remain a non-fatal warning by default; stderr:\n{stderr}");
     assert!(
@@ -7586,16 +3685,7 @@ main = let _ = id-div 3 in 0
     // 2. Proved self-recursive `#[diverges]` (`guard_measure_candidates` + `ne-u64`) emits warning.
     let (ok, stderr) = check_fixture_output(
         "redundant-div-loop-warn",
-        r#"
-export main
-#[diverges]
-shr-loop: U64 -> U64
-shr-loop v =
-  let q = wrapping-shr-u64 v 4 in
-  if ne-u64 q 0 then shr-loop q else 0
-main: Int
-main = let _ = shr-loop 255 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_2"),
     );
     assert!(ok, "expected warning only; stderr:\n{stderr}");
     assert!(
@@ -7606,16 +3696,7 @@ main = let _ = shr-loop 255 in 0
     // 3. `#[allow(redundant-diverges)]` suppresses the warning (even under `#[deny-warnings]`).
     let (ok, stderr) = check_fixture_output(
         "redundant-div-allow",
-        r#"
-#![deny-warnings]
-export main
-#[allow(redundant-diverges)]
-#[diverges]
-id-div: Nat -> Nat
-id-div n = n
-main: Int
-main = let _ = id-div 3 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_3"),
     );
     assert!(ok, "#[allow(redundant-diverges)] must suppress warning even under #[deny-warnings]; stderr:\n{stderr}");
     assert!(
@@ -7626,15 +3707,7 @@ main = let _ = id-div 3 in 0
     // 4. `#[deny-warnings]` rejects redundant `#[diverges]`.
     let (ok, stderr) = check_fixture_output(
         "redundant-div-deny-warnings",
-        r#"
-#![deny-warnings]
-export main
-#[diverges]
-id-div: Nat -> Nat
-id-div n = n
-main: Int
-main = let _ = id-div 3 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_4"),
     );
     assert!(!ok, "#[deny-warnings] must reject redundant #[diverges]");
     assert!(
@@ -7645,15 +3718,7 @@ main = let _ = id-div 3 in 0
     // 5. `#[deny(redundant-diverges)]` rejects redundant `#[diverges]` without `#[deny-warnings]`.
     let (ok, stderr) = check_fixture_output(
         "redundant-div-deny-attr",
-        r#"
-export main
-#[deny(redundant-diverges)]
-#[diverges]
-id-div: Nat -> Nat
-id-div n = n
-main: Int
-main = let _ = id-div 3 in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_5"),
     );
     assert!(!ok, "#[deny(redundant-diverges)] must reject redundant #[diverges]");
     assert!(stderr.contains("redundant"), "expected redundant error; got:\n{stderr}");
@@ -7662,33 +3727,7 @@ main = let _ = id-div 3 in 0
     //    unproved mutual SCC, unproved local `letrec`) must NEVER warn.
     let (ok, stderr) = check_fixture_output(
         "redundant-div-needed-no-warn",
-        r#"
-export main
-#[diverges]
-spin: Nat -> Nat
-spin n = spin n
-
-#[diverges]
-wrapper: Nat -> Nat
-wrapper n = spin n
-
-#[diverges]
-ping: Nat -> Nat
-ping n = pong n
-
-#[diverges]
-pong: Nat -> Nat
-pong n = ping n
-
-#[diverges]
-local-spin: Nat -> Nat
-local-spin n =
-  letrec go k = go k
-  in go n
-
-main: Int
-main = 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_6"),
     );
     assert!(ok, "needed #[diverges] functions must compile; stderr:\n{stderr}");
     assert!(
@@ -7699,24 +3738,7 @@ main = 0
     // 7. Terminating mutual SCC marked `#[diverges]` DOES warn for both members!
     let (ok, stderr) = check_fixture_output(
         "redundant-div-mutual-scc-warn",
-        r#"
-data T | Z | S T
-export main
-#[diverges]
-even-t: T -> Bool
-even-t t = case t of
-  Z -> True
-  S p -> odd-t p
-
-#[diverges]
-odd-t: T -> Bool
-odd-t t = case t of
-  Z -> False
-  S p -> even-t p
-
-main: Int
-main = let _ = even-t (S Z) in 0
-"#,
+        common::cinch_corpus::source("termination_regressions", "redundant_diverges_warning_respects_allow_deny_and_scc_soundness_7"),
     );
     assert!(ok, "terminating mutual SCC with #[diverges] must compile with warning; stderr:\n{stderr}");
     assert!(

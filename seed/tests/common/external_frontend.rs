@@ -382,7 +382,7 @@ fn project_module_root(dir: &Path, entry: &Path, path: &Path) -> String {
         stripped
     };
     let stripped = stripped
-        .strip_prefix("seed/prelude/")
+        .strip_prefix("packages/stdlib/")
         .or_else(|| stripped.strip_prefix("prelude/"))
         .or_else(|| stripped.strip_prefix("src/"))
         .or_else(|| stripped.strip_prefix("compiler/"))
@@ -497,7 +497,7 @@ pub fn check_diagnostics(frontend: &Frontend, dir: &Path, entry: &str) -> Result
     drive_profile(frontend, Mode::Check, dir, entry, None, &request).map(|_| ())
 }
 
-/// Like [`check_diagnostics`], without automatic `seed/prelude` discovery.
+/// Like [`check_diagnostics`], without automatic `packages/stdlib` discovery.
 pub fn check_diagnostics_no_prelude_discovery(frontend: &Frontend, dir: &Path, entry: &str) -> Result<(), String> {
     let request = Request { diagnostics_only: true, no_prelude_discovery: true, ..Request::default() };
     drive_profile(frontend, Mode::Check, dir, entry, None, &request).map(|_| ())
@@ -574,9 +574,9 @@ fn resolve_prelude_sources(
     profile: &TargetProfile,
 ) -> Result<Vec<(String, String)>, String> {
     let prelude_root = std::env::var_os("CINCH_TEST_SOURCE_ROOT")
-        .map(|r| PathBuf::from(r).join("prelude"))
+        .map(|r| PathBuf::from(r).join("../packages/stdlib"))
         .filter(|p| p.is_dir())
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prelude"));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib"));
     if !prelude_root.is_dir() {
         return Ok(Vec::new());
     }

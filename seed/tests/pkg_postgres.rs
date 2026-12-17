@@ -53,7 +53,7 @@ fn package_copy(tag: &str) -> PathBuf {
 
 fn setup_env() {
     std::env::set_var("CINCH_MODEL_FAIL_ON_CAPPED", "1");
-    std::env::set_var("CINCH_BASE", Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude"));
+    std::env::set_var("CINCH_BASE", Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib"));
 }
 
 fn run_with_timeout(exe: &Path, cwd: &Path) -> Output {
@@ -180,7 +180,7 @@ fn protocol_models_check_uncapped() {
     let dir = package_copy("spec");
     std::fs::write(
         dir.join("tests/spec_check.cinch"),
-        "import postgres/spec\n\nmain: Int\nmain = 0\n",
+        common::cinch_corpus::source("pkg_postgres", "protocol_models_check_uncapped"),
     )
     .expect("write spec check entry");
     let res = common::drive_with_profile(

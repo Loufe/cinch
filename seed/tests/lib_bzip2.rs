@@ -9,13 +9,13 @@ use serde_json::Value;
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("bzip2", &[
-        ("text/bzip2.cinch", include_str!("../prelude/text/bzip2.cinch")),
-        ("text/sha256.cinch", include_str!("../prelude/text/sha256.cinch")),
-        ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-        ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-        ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-        ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
+        ("text/bzip2.cinch", include_str!("../../packages/stdlib/text/bzip2.cinch")),
+        ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_bzip2", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
     common::cleanup(&dir);
@@ -70,13 +70,13 @@ fn bzip2_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Text.Bzip2", include_str!("../prelude/text/bzip2.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/data/bytes/build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/data/bytes/word.cinch")),
+            ("Text.Bzip2", include_str!("../../packages/stdlib/text/bzip2.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
-        std::fs::write(project.join("Main.cinch"), "import text/bzip2\nimport data/bytes/build\n-- | Reach the kernels.\nmain: Int\nmain = case bzip2-decompress (bytes-from-u8s [66, 90, 104, 57, 23, 114, 69, 56, 80, 144, 0, 0, 0, 0]) of\n  Ok out -> if bytes-len out == 0 then 0 else 1\n  Err e -> 2\n").unwrap();
+        std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_bzip2", "bzip2_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let entry = project.join("Main.cinch");
         let ir = std::thread::Builder::new()
@@ -104,66 +104,10 @@ fn bzip2_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn bzip2_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Bzip2", include_str!("../prelude/text/bzip2.cinch"));
+    common::assert_documented("Text.Bzip2", include_str!("../../packages/stdlib/text/bzip2.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference bzip2 vector consumers.
-import text/bzip2
-import data/bytes/build
-import text/hex
-import text/sha256
--- | Parse independently recorded bytes.
-input: String -> Bytes
-input text = case hex-decode text of Ok b -> b; Err e -> bytes-new 0
--- | The expected output: one corpus, or for kind 6 the two-stream concatenation.
-expected: Nat -> Nat -> Bytes
-expected kind size = if kind == 6 then bytes-concat [corpus 2 700, corpus 4 900] else corpus kind size
--- | Rebuild a corpus with the generator's six shapes.
-corpus: Nat -> Nat -> Bytes
-corpus kind size = let out = bytes-new size in let filled = fill out kind 0 12345 in out
--- | Fill corpus bytes in order, advancing a 32-bit linear congruential state before each byte.
-fill: Bytes -> Nat -> Nat -> U32 -> Unit
-fill out kind i state =
-  if i < bytes-len out then
-    let next = wrapping-add-u32 (wrapping-mul-u32 state 1103515245) 12345 in
-    let value = value-of kind i next in
-    let written = if value < 256 then bytes-set out i value else () in
-    fill out kind (i + 1) next
-  else ()
--- | One corpus byte for the generator kind.
-value-of: Nat -> Nat -> U32 -> Nat
-value-of kind i s =
-  if kind == 0 then nat-rem (i * 37 + 11) 256
-  else if kind == 1 then 97 + nat-rem i 3
-  else if kind == 2 then u32-to-nat (bit-and-u32 (wrapping-shr-u32 s 16) 255)
-  else if kind == 3 then nat-rem (nat-div i 300) 7 * 40
-  else if kind == 4 then 65 + u32-to-nat (bit-and-u32 (wrapping-shr-u32 s 16) 3)
-  else u32-to-nat (trailing-zeros-u32 s)
--- | One row: the stream decodes to a corpus of the recorded digest and length.
-decodes: Nat -> Nat -> String -> String -> Bool
-decodes kind size packed digest = case bzip2-decompress (input packed) of
-  Ok out -> bytes-len out == bytes-len (expected kind size) && hex-encode (sha256-sum out) == digest && hex-encode (sha256-sum (expected kind size)) == digest
-  Err e -> False
--- | One malformed input yields its expected error.
-rejects: String -> String -> Bool
-rejects packed kind = case bzip2-decompress (input packed) of
-  Ok out -> False
-  Err e -> case e of
-    Bzip2BadHeader -> kind == "header"
-    Bzip2Truncated -> kind == "truncated"
-    Bzip2ChecksumMismatch -> kind == "checksum"
-    Bzip2BadBlock 112 -> kind == "block112"
-    Bzip2BadBlock 32 -> kind == "block32"
-    Bzip2BadBlock other -> False
--- | Error messages.
-messages: Unit -> Bool
-messages unit =
-  bzip2-error-message (Bzip2BadBlock 7) == "bzip2: invalid block at bit 7"
-    && bzip2-error-message Bzip2Truncated == "bzip2: truncated stream"
-    && bzip2-error-message Bzip2BadHeader == "bzip2: invalid stream header"
-    && bzip2-error-message Bzip2ChecksumMismatch == "bzip2: checksum mismatch"
--- | Index of the first failing row, or 200 when all pass.
-first: List Bool -> Int -> Int
-first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_bzip2", "helpers")
+}

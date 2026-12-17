@@ -1,0 +1,35 @@
+
+import data/bool
+import data/machine
+import engine/types
+import engine/mem/dma-pool
+import net/http/priority
+import net/http/v2/frame
+import net/http/v2/stream
+import net/http/v2/conn
+
+#[no-alloc]
+audit-h2-hot-path: H2Conn -> H2StreamTable -> DmaSlice -> I64 -> I64 -> [MVar] U32
+audit-h2-hot-path conn tbl sl rx-buf tx-buf = do
+  _ <- h2-preface-write-dma tx-buf 0 64
+  _ <- h2-preface-match-dma rx-buf 0 24
+  hdr <- h2-frame-read-header-dma rx-buf 0
+  let _vh = h2-frame-validate-header hdr h2-default-max-frame-size
+  _ <- h2-frame-write-header-dma tx-buf 0 64 hdr
+  _ <- h2-frame-write-headroom sl h2-frame-data h2-flag-end-stream 1 0
+  _ <- h2-frame-strip-padding-dma rx-buf 9 16 h2-flag-padded
+  slot <- h2-stream-open tbl 1 65535 65535
+  _ <- h2-stream-lookup tbl 1
+  _ <- h2-stream-add-send-window tbl slot 1024
+  _ <- h2-stream-consume-send-window tbl slot 16
+  _ <- h2-stream-consume-recv-window tbl slot 16
+  _ <- h2-stream-adjust-all-send-windows tbl (-100)
+  _ <- h2-stream-close tbl 1
+  fr <- h2-conn-feed conn rx-buf 0 64 tx-buf 0 256
+  wr <- h2-conn-send-response conn 1 200 rx-buf 0 tx-buf 0 256
+  fl <- h2-conn-flush-data conn 1024 tx-buf 0 256
+  _ <- h2-conn-frame-data-slice conn 1 sl 0 1
+  wrapping-add-u32 fr.fr-consumed (wrapping-add-u32 wr.wr-tx-pos fl.wr-bytes-sent)
+
+main: Int
+main = 0

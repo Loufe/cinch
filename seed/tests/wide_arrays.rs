@@ -12,10 +12,10 @@ use cinch::driver::{DriverOptions, Mode};
 #[test]
 fn wide_arrays_tensors_and_vector_copies_preserve_full_payloads() {
     let dir = common::project("wide_array_boundaries", &[
-        ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
-        ("data/tensor.cinch", include_str!("../prelude/data/tensor.cinch")),
-        ("data/columnar.cinch", include_str!("../prelude/data/columnar.cinch")),
-        ("data/mutable/vec.cinch", include_str!("../prelude/data/mutable/vec.cinch")),
+        ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+        ("data/tensor.cinch", include_str!("../../packages/stdlib/data/tensor.cinch")),
+        ("data/columnar.cinch", include_str!("../../packages/stdlib/data/columnar.cinch")),
+        ("data/mutable/vec.cinch", include_str!("../../packages/stdlib/data/mutable/vec.cinch")),
         ("Main.cinch", include_str!("fixtures/wide-array-boundaries.cinch")),
     ]);
     for level in [0, 2] {
@@ -51,18 +51,10 @@ fn columnar_zip_refuses_direct_wide_tuple_fields_by_name() {
             let wide = format!("columnar-column (array-replicate {count} max-bound-u128)");
             let ordinary = format!("columnar-column (array-replicate {count} True)");
             let (left, right) = if wide_left { (&wide, &ordinary) } else { (&ordinary, &wide) };
-            let source = format!(r#"import data/array
-import data/columnar
-import data/wide
--- | Keep both columns reachable so their actual row layout must be emitted.
-main: Int
-main = case columnar-zip ({left}) ({right}) of
-  None -> 1
-  Some table -> if columnar-rows table == {count} then 0 else 2
-"#);
+            let source = common::cinch_corpus::fill(&common::cinch_corpus::source("wide_arrays", "columnar_zip_refuses_direct_wide_tuple_fields_by_name"), &[("left", &(left).to_string()), ("right", &(right).to_string()), ("count", &(count).to_string())]);
             let dir = common::project("wide_columnar_refusal", &[
-                ("data/array.cinch", include_str!("../prelude/data/array.cinch")),
-                ("data/columnar.cinch", include_str!("../prelude/data/columnar.cinch")),
+                ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+                ("data/columnar.cinch", include_str!("../../packages/stdlib/data/columnar.cinch")),
                 ("Main.cinch", &source),
             ]);
             let result = common::drive(Mode::EmitIr, &dir, "Main.cinch", Some(dir.join("refused.ll")));

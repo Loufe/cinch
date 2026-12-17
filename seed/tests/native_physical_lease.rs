@@ -207,41 +207,7 @@ fn production_source(source: &str, checks: Vec<(&'static str, Expected, bool)>,
 #[test]
 fn actual_allocator_liveness_and_historical_scalar() {
     compiler_stack(|| {
-        let source = concat!(
-            "import data/bool\nimport data/machine\nimport engine/types\nimport prim/atomic\n",
-            "  roundtrip: U8 -> [IO, MVar] U32\n  roundtrip value = do\n",
-            "    base <- engine-dma-alloc 4096 4096\n",
-            "    if eq-u64 base 0 then 1 else do\n",
-            "      let address = wrapping-u64-to-i64 base\n",
-            "      written <- raw-store-u8 address value\n",
-            "      saved <- raw-load-u8 address\n",
-            "      freed <- engine-dma-free base 4096\n",
-            "      if eq-u8 saved value then 1 else 0\n",
-            "  stale: U8 -> [IO, MVar] U32\n  stale value = do\n",
-            "    base <- engine-dma-alloc 4096 4096\n",
-            "    if eq-u64 base 0 then 1 else do\n",
-            "      let address = wrapping-u64-to-i64 base\n",
-            "      freed <- engine-dma-free base 4096\n",
-            "      written <- raw-store-u8 address value\n      1\n",
-            "  forged: I64 -> [MVar] U32\n  forged address = do\n",
-            "    written <- raw-store-u8 address 7\n    1\n",
-            "  pointerProbe: Bool -> U8 -> [IO, MVar] U32\n  pointerProbe corrupt value = do\n",
-            "    destination <- engine-dma-alloc 4096 4096\n",
-            "    if eq-u64 destination 0 then 1 else do\n",
-            "      slot <- engine-dma-alloc 4096 4096\n",
-            "      if eq-u64 slot 0 then do\n",
-            "          freed <- engine-dma-free destination 4096\n          1\n",
-            "        else do\n",
-            "          let slot-address = wrapping-u64-to-i64 slot\n",
-            "          stored <- raw-store-u64 slot-address destination\n",
-            "          changed <- if corrupt then raw-store-u8 slot-address 255 else ()\n",
-            "          loaded <- raw-load-u64 slot-address\n",
-            "          written <- raw-store-u8 (wrapping-u64-to-i64 loaded) value\n",
-            "          freed-slot <- engine-dma-free slot 4096\n",
-            "          freed-target <- engine-dma-free destination 4096\n          1\n",
-            "  pointerSafe: U8 -> [IO, MVar] U32\n  pointerSafe value = pointerProbe False value\n",
-            "  pointerTamper: U8 -> [IO, MVar] U32\n  pointerTamper value = pointerProbe True value\n",
-        );
+        let source = common::cinch_corpus::source("native_physical_lease", "actual_allocator_liveness_and_historical_scalar");
         production_source(source, vec![
             ("Main.roundtrip", Expected::Verified, false),
             ("Main.stale", Expected::Disproved, false),
@@ -272,67 +238,21 @@ fn frozen_server_package() -> (tempfile::TempDir, PathBuf) {
     let extracted = Command::new("tar").arg("-xf").arg(&archive)
         .arg("-C").arg(directory.path()).status().unwrap();
     assert!(extracted.success());
-    let package = directory.path().join("seed/prelude");
+    let package = directory.path().join("packages/stdlib");
     assert!(package.join(".cinchpkg").is_file());
     (directory, package)
 }
 
 fn write_frozen_root(package: &Path) -> PathBuf {
     let root = package.join("NativePhysicalLease.cinch");
-    let source = concat!(
-        "import data/bool\nimport data/machine\nimport data/result\n",
-        "  import engine/types\n  import prim/atomic\n",
-        "  import net/http/router\n  import net/http/server\n  import net/http/types\n",
-        "  retiredAlias: [IO, MVar] U32\n  retiredAlias =\n",
-        "    case router-freeze (router-builder-new ()) of\n",
-        "      Err _ -> 1\n      Ok router -> do\n",
-        "        result <- (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "          Err _ -> 1\n          Ok owner -> do\n",
-        "            let alias = owner\n",
-        "            live-port <- http-server-port alias\n",
-        "            closed <- http-server-destroy owner\n",
-        "            work <- http-server-worker-tick alias 0 0\n",
-        "            port <- http-server-port alias\n",
-        "            again <- http-server-destroy alias\n",
-        "            if eq-u32 work 0 then if eq-u16 port 0 then 1 else 0 else 0)\n",
-        "        released <- router-destroy router\n        result\n",
-        "  dateHeader: [IO, MVar] U32\n  dateHeader = do\n",
-        "    output <- engine-dma-alloc 4096 4096\n",
-        "    if eq-u64 output 0 then 1 else\n",
-        "      case router-freeze (router-builder-new ()) of\n",
-        "        Err _ -> do\n          freed <- engine-dma-free output 4096\n          1\n",
-        "        Ok router -> do\n",
-        "          result <- (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "            Err _ -> 1\n            Ok owner -> do\n",
-        "              count <- http-server-write-date-header-dma owner (wrapping-u64-to-i64 output) 0 64\n",
-        "              closed <- http-server-destroy owner\n              1)\n",
-        "          released <- router-destroy router\n",
-        "          freed <- engine-dma-free output 4096\n          result\n",
-        "  nullOutput: [IO, MVar] U32\n  nullOutput =\n",
-        "    case router-freeze (router-builder-new ()) of\n",
-        "      Err _ -> 1\n      Ok router -> do\n",
-        "        result <- (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "          Err _ -> 1\n          Ok owner -> do\n",
-        "            count <- http-server-serialize-h1-dma owner 0 0 4096 (tier1-response-empty ()) True\n",
-        "            closed <- http-server-destroy owner\n            1)\n",
-        "        released <- router-destroy router\n        result\n",
-    );
+    let source = common::cinch_corpus::source("native_physical_lease", "write_frozen_root");
     std::fs::write(&root, source).unwrap();
     root
 }
 
 fn write_frozen(package: &Path, mut server: String) -> PathBuf {
     let root = write_frozen_root(package);
-    server.push_str(concat!(
-        "\n  native-physical-count-claim: U64 -> [MVar] U32\n",
-        "  native-physical-count-claim before = do\n",
-        "    life <- atomic-u64-new before\n",
-        "    acquired <- server-lease-acquire life\n",
-        "    after <- atomic-u64-load life Acquire\n",
-        "    if ne-u64 (bit-and-u64 before 0x8000000000000000) 0 || eq-u64 before 0x7fffffffffffffff then\n",
-        "        if acquired then 0 else if eq-u64 after before then 1 else 0\n",
-        "      else if acquired then if eq-u64 after (wrapping-add-u64 before 1) then 1 else 0 else 0\n",
-    ));
+    server.push_str(common::cinch_corpus::source("native_physical_lease", "write_frozen"));
     std::fs::write(package.join("Net/Http/Server.cinch"), server).unwrap();
     root
 }
@@ -391,70 +311,7 @@ fn actual_server_lifetime_source_and_release_mutant() {
 #[test]
 fn actual_native_task_producers_and_cleanup_acknowledgements() {
     compiler_stack(|| {
-        let source = r#"
-#[diverges]
-work: forall r. [Async r, Cancel r] Result LoadError U32
-work = withScope $ \scope -> do
-  task <- spawn scope (\() -> Ok 7)
-  joinAllOrCancel scope task
-#[diverges]
-concurrent: [Async r, Cancel r] U32
-concurrent = case work () of
-  Err _ -> 0
-  Ok value -> case value of
-    7 -> 1
-    _ -> 0
-#[diverges]
-workChoice: forall r. Bool -> [Async r, Cancel r] Result LoadError U32
-workChoice first = withScope $ \scope -> do
-  task <- spawn scope (if first then (\() -> Ok 7) else (\() -> Ok 9))
-  joinAllOrCancel scope task
-#[diverges]
-conditionalCallback: Bool -> [Async r, Cancel r] U32
-conditionalCallback first = case workChoice first of
-  Err _ -> 0
-  Ok value -> if first then (case value of
-    7 -> 1
-    _ -> 0) else (case value of
-    9 -> 1
-    _ -> 0)
-data Envelope
-  | EmptyEnvelope: Envelope
-  | Envelope: U32 -> Envelope -> Envelope
-#[diverges]
-workPair: forall r. [Async r, Cancel r] Result LoadError (Envelope, U32)
-workPair = withScope $ \scope -> do
-  first <- spawn scope (\() -> Ok (Envelope 7 EmptyEnvelope))
-  second <- spawn scope (\() -> Ok (11: U32))
-  joinAllOrCancel scope first second
-#[diverges]
-pairConsumer: [Async r, Cancel r] U32
-pairConsumer = case workPair () of
-  Err _ -> 0
-  Ok pair -> case pair of
-    (envelope, number) -> case envelope of
-      EmptyEnvelope -> 0
-      Envelope value rest -> case rest of
-        Envelope _ _ -> 0
-        EmptyEnvelope -> case value of
-          7 -> case number of
-            11 -> 1
-            _ -> 0
-          _ -> 0
-#[diverges]
-cancelWork: forall r. [Async r, Cancel r, IO r] Result LoadError (U32, U32)
-cancelWork = withScope $ \scope -> do
-  first <- spawn scope (\() -> Err (LoadError 2))
-  task <- spawn scope (\() -> case ioSleep 0 of
-    _ -> if pollCancel () then Ok (0: U32) else Ok (1: U32))
-  joinAllOrCancel scope first task
-#[diverges]
-cancellation: [Async r, Cancel r, IO r] U32
-cancellation = case cancelWork () of
-  Err error -> case error of
-    LoadError code -> if code == 2 then 1 else 0
-  Ok _ -> 0
-"#;
+        let source = common::cinch_corpus::source("native_physical_lease", "actual_native_task_producers_and_cleanup_acknowledgements");
         let artifact = production_source(source, vec![
             ("Main.concurrent", Expected::Verified, false),
             ("Main.conditionalCallback", Expected::Verified, false),
@@ -489,7 +346,7 @@ fn actual_original_null_output_ordinary_native_counterexample() {
         let (_directory, package) = frozen_server_package();
         let root = write_frozen_root(&package);
         let mut source = std::fs::read_to_string(&root).unwrap();
-        source.push_str("\n  main: [IO, MVar] Int\n  main = if eq-u32 (nullOutput ()) 1 then 0 else 1\n");
+        source.push_str(common::cinch_corpus::source("native_physical_lease", "actual_original_null_output_ordinary_native_counterexample"));
         // Change only the public caller's destination: the complete original
         // package and every Server method remain byte-identical. A valid
         // destination must return normally before a null signal is evidence.
@@ -537,8 +394,7 @@ fn actual_conditional_task_capture_admission() {
                 let (binding, callback) = if aliased {
                     (format!("let callback = ({choice}) in "), "callback".to_owned())
                 } else { (String::new(), format!("({choice})")) };
-                let source = format!(
-                    "#[diverges]\nwork: forall r. Bool -> Bytes -> [Async r, Cancel r] Result LoadError Nat\nwork flag bytes = {binding}withScope $ \\scope -> do\n  task <- spawn scope {callback}\n  joinAllOrCancel scope task\n");
+                let source = common::cinch_corpus::fill(&common::cinch_corpus::source("native_physical_lease", "actual_conditional_task_capture_admission"), &[("_n_binding", &(binding).to_string()), ("_n_callback", &(callback).to_string())]);
                 let error = common::source_frontend::check_sources(&source, "conditional-task.cinch")
                     .expect_err("one actual callback alternative captures unshareable Bytes");
                 assert!(error.contains("without shareable evidence"), "{error}");
@@ -547,7 +403,7 @@ fn actual_conditional_task_capture_admission() {
                     .unwrap_or_else(|error| panic!("shareable callback alternatives: {error}"));
             }
         }
-        let parent_only = "#[diverges]\nwork: forall r. Bytes -> [Async r, Cancel r] Result LoadError Nat\nwork bytes = let callback = if bytes-len bytes == 0 then (\\() -> Ok 7) else (\\() -> Ok 9) in withScope $ \\scope -> do\n  task <- spawn scope callback\n  joinAllOrCancel scope task\n";
+        let parent_only = common::cinch_corpus::source("native_physical_lease", "actual_conditional_task_capture_admission_2");
         common::source_frontend::check_sources(parent_only, "parent-discriminator.cinch")
             .expect("parent-only discriminator is not a transferred callback capture");
     });

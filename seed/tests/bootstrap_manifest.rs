@@ -3,7 +3,7 @@
 //! The rung is `compiler/Cinch.Manifest.cinch` driven by
 //! `compiler/programs/Run.Manifest.cinch`, a real program built and run
 //! through `cinch::driver`. The program reads a directory of interface
-//! artifacts plus `seed/prelude/package.toml`, prints one line per
+//! artifacts plus `packages/stdlib/package.toml`, prints one line per
 //! manifest, and exits 0 when every check holds; the test asserts the observed
 //! lines against values read from those files and the package facts
 //! hand-listed below.
@@ -40,36 +40,20 @@ use std::process::Command;
 
 const MANIFEST_SRC: &str = include_str!("../../compiler/cinch/manifest.cinch");
 const RUN_SRC: &str = include_str!("../../compiler/programs/Run.Manifest.cinch");
-const PACKAGE_SRC: &str = include_str!("../../seed/prelude/package.toml");
+const PACKAGE_SRC: &str = include_str!("../../packages/stdlib/package.toml");
 
 const ARTIFACT_DIR_PLACEHOLDER: &str = "__MANIFEST_ARTIFACT_DIR__";
 const PACKAGE_PATH_PLACEHOLDER: &str = "__MANIFEST_PACKAGE_PATH__";
 
 /// A module with a data type, an instance and a foreign import, so the
 /// artifacts carry more than an empty export table.
-const LIB_SRC: &str = "export Token, Tok, describe, peek\n\
-  data Token\n\
-  \x20 | Tok: I64 -> Token\n\
-  describe: Token -> I64\n\
-  describe t = case t of\n\
-  \x20 Tok n -> n\n\
-  peek: Token -> Token\n\
-  peek t = case t of\n\
-  \x20 Tok n -> Tok n\n\
-  foreign import ccall \"cinch.prim.eqI64\" primEqI64: I64 -> I64 -> Bool\n\
-  instance Eq_Token: Eq Token\n\
-  \x20 (==) a b = case a of\n\
-  \x20   Tok x -> case b of\n\
-  \x20     Tok y -> primEqI64 x y\n\
-  \x20 (/=) a b = case a of\n\
-  \x20   Tok x -> case b of\n\
-  \x20     Tok y -> not (primEqI64 x y)\n\
-  ";
+fn lib_src() -> &'static str {
+    common::cinch_corpus::source("bootstrap_manifest", "lib")
+}
 
-const APP_SRC: &str = "import Lib\n\
-  main: Int\n\
-  main = if lib/describe (lib/Tok 7) == 7 then 0 else 1\n\
-  ";
+fn main_src() -> &'static str {
+    common::cinch_corpus::source("bootstrap_manifest", "main")
+}
 
 /// A whitespace-delimited field of one report line (`key=value`).
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -160,7 +144,7 @@ fn expect_full_columns(line: &str, what: &str) {
 /// The package facts, answered from the real `package.toml` in one
 /// run's output, plus the program's own sample package.
 fn expect_package_facts(stdout: &str) {
-    let pkg = cinch::driver::Package::parse(PACKAGE_SRC).expect("parse seed/prelude/package.toml");
+    let pkg = cinch::driver::Package::parse(PACKAGE_SRC).expect("parse packages/stdlib/package.toml");
     let expected_modules = pkg.modules.len().to_string();
     let expected_facade_index = pkg.facade_index().to_string();
     let expected_facade = pkg.modules[pkg.facade_index()].name.as_str();
@@ -193,7 +177,7 @@ fn expect_package_facts(stdout: &str) {
 fn fixture(tag: &str) -> (Vec<(String, Vec<u8>)>, PathBuf, PathBuf, PathBuf, PathBuf) {
     let src_dir = common::project(
         &format!("manifest_src_{tag}"),
-        &[("Lib.cinch", LIB_SRC), ("Main.cinch", APP_SRC)],
+        &[("Lib.cinch", lib_src()), ("Main.cinch", main_src())],
     );
     common::check_library_fixture_native(&src_dir, "Main.cinch").expect("the manifest project must check");
     let artifacts = read_artifacts(&src_dir);

@@ -773,16 +773,16 @@ build-exports home all-sources declarations items visible views acc scopes = cas
 declared-name: String -> String -> Bool
 declared-name owner name = owner == name || short-name owner == name
 
--- Whether an interface row in this scope names `name` as a type. The row
--- is spelled by its global symbol, so its last segment is the name.
-#[diverges]
-imported-type-row: String -> List Decl -> Bool
-imported-type-row name declarations = case declarations of
+-- Imported symbols encode the whole identity. Splitting one on dots
+-- cannot recover the spelling of a type such as text/lex/token.Span.
+-- A type and its constructor can also share an overloaded binding.
+imported-type-row: String -> String -> List Decl -> Bool
+imported-type-row name symbol declarations = case declarations of
   [] -> False
-  (DExternal sp owner category declared-type metadata) : rest ->
-    if (category == "type" || category == "data") && short-name owner == name then True
-    else imported-type-row name rest
-  other : rest -> imported-type-row name rest
+  DExternal _ owner category _ metadata : rest ->
+    let matches = owner == symbol || (case json-field "name" metadata of JStr label -> label == name; _ -> False)
+    in ((category == "type" || category == "data") && matches) || imported-type-row name symbol rest
+  _ : rest -> imported-type-row name symbol rest
 
 -- Whether `name` names a type here: one this module declares, or one it
 -- imported from a module that exports it. `(..)` adds that type's
@@ -795,10 +795,10 @@ exported-type-name home name owner symbol declarations scopes =
   else case hash-map-lookup owner scopes of
     -- A module loaded from an interface has external rows for a body,
     -- so a type row answers as well as a source declaration.
-    Some (Scoped _ _ body _ _) -> type-declaration-name local body || imported-type-row local body
+    Some (Scoped _ _ body _ _) -> type-declaration-name local body || imported-type-row local symbol body
     -- A single-module build sees its imports as interface rows, so the
     -- declaring body is absent and the row itself answers for the name.
-    None -> imported-type-row local declarations
+    None -> imported-type-row local symbol declarations
 
 capitalized: String -> Bool
 capitalized name = case unpack name of
@@ -1083,8 +1083,15 @@ scope-diagnostic visible message = case visible of
   Visible (LexicalScope origin True order index aliases) homes caller scopes abstracts -> message <> " (not bound in captured source scope " <> origin <> ")"
   other -> message
 
+-- Field labels do not bind variables in the other arguments.
+rename-slot-fields: Visible -> List String -> TypeExpr -> TypeExpr
+rename-slot-fields visible locals fields = case fields of
+  TBound s label ty rest -> TBound s label (rename-type visible locals ty) (rename-slot-fields visible locals rest)
+  _ -> fields
+
 rename-type: Visible -> List String -> TypeExpr -> TypeExpr
 rename-type visible locals t = case t of
+  TNamed s name fields rest -> TNamed s (type-name visible locals name) (rename-slot-fields visible locals fields) rest
   TName s name -> if insertion-only-name visible locals name then TUnmodeled s (scope-diagnostic visible ("unknown type " <> name <> " does not resolve where this template was defined"))
     else TName s (type-name visible locals name)
   TIndex s digits -> t

@@ -1,11 +1,12 @@
 //! Bounded scalar packing and typed byte-list construction across explicit base-source epochs.
+mod common;
 use cinch::driver::Mode;
 use serde_json::Value;
 
 /// Every embedded implementation changed by this checkpoint is overridden and receipted independently.
 const SOURCES: [(&str, &str); 2] = [
-    ("Data.String", include_str!("../prelude/data/string.cinch")),
-    ("Data.Bytes", include_str!("../prelude/data/bytes.cinch")),
+    ("Data.String", include_str!("../../packages/stdlib/data/string.cinch")),
+    ("Data.Bytes", include_str!("../../packages/stdlib/data/bytes.cinch")),
 ];
 /// Shared consumers avoid reconstructing expected output with the constructor being tested.
 const HELPERS: &str = include_str!("fixtures/string-construction-consumer.cinchpart");
@@ -64,10 +65,10 @@ fn checks(group: &str, rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], opt_level: u8, overrides: bool) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
@@ -75,13 +76,13 @@ fn run(checks: &[String], opt_level: u8, overrides: bool) {
     let mut source = format!(
         "{}\n{EXTRA}\n",
         HELPERS.replace(
-            "  import data/string\n",
-            "  import data/string\n  import effect/process\n"
+            common::cinch_corpus::source("lib_buffer_construction", "run"),
+            common::cinch_corpus::source("lib_buffer_construction", "run_2")
         )
     );
     let mut names = Vec::new();
     for (i, batch) in checks.chunks(8).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent typed-constructor fixture batch {i}.\n  checks{i}: Unit -> Bool\n  checks{i} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffer_construction", "run_3"), &[("_n_i", &(i).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -96,7 +97,7 @@ fn run(checks: &[String], opt_level: u8, overrides: bool) {
     for (i, name) in names.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{i}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select one bounded poison-quarantine fixture batch.\n  selected: String -> Bool\n  selected batch = {dispatch}\n  -- | Observe one independent process batch.\n  main: [IO r] Int\n  main = case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffer_construction", "run_4"), &[("_n_dispatch", &(dispatch).to_string())]));
     let mut selected = Vec::new();
     for (name, text) in SOURCES {
         let chosen = if overrides {

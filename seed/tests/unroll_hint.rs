@@ -21,31 +21,18 @@ use common::source_frontend::{check_sources, emit_ir, run_source};
 /// `attr` is the hint as written, placed on the function declaration it
 /// annotates; an empty string is the unhinted program.
 fn tail(attr: &str) -> String {
-    format!(
-        "{attr}\n\
-sum: Nat -> Nat -> Nat\n\
-sum acc n = if n == 0 then acc else sum (acc + n) (n - 1)\n\
-\n\
-main: Int\n\
-main = case sum 0 100 of\n\
-\x20 total -> if total == 5050 then 0 else 1\n\
-"
+    common::cinch_corpus::fill(
+        common::cinch_corpus::source("unroll_hint", "tail"),
+        &[("attr", attr)],
     )
 }
 
 /// A definition with no self tail call: its body has no back edge, so the
 /// hint has nowhere to attach.
 fn straight(attr: &str) -> String {
-    format!(
-        "#[noinline]\n\
-{attr}\n\
-double: Nat -> Nat\n\
-double x = x + x\n\
-\n\
-main: Int\n\
-main = case double 21 of\n\
-\x20 total -> if total == 42 then 0 else 1\n\
-"
+    common::cinch_corpus::fill(
+        common::cinch_corpus::source("unroll_hint", "straight"),
+        &[("attr", attr)],
     )
 }
 
@@ -135,7 +122,7 @@ fn expect_err(name: &str, src: &str, needles: &[&str]) {
 
 #[test]
 fn unroll_count_reaches_the_loop_node() {
-    let ir = ir_of("unroll-count", &tail("#[unroll(4)]"));
+    let ir = ir_of("unroll-count", &tail(common::cinch_corpus::source("unroll_hint", "unroll_count_reaches_the_loop_node")));
     let (_, property) = loop_policy(&ir, "Main.sum");
     assert_eq!(property, "!{!\"llvm.loop.unroll.count\", i32 4}", "{ir}");
 }
@@ -145,8 +132,8 @@ fn unroll_count_reaches_the_loop_node() {
 #[test]
 fn unroll_disable_and_zero_both_disable() {
     for (name, attr) in [
-        ("unroll-disable", "#[unroll(disable)]"),
-        ("unroll-zero", "#[unroll(0)]"),
+        ("unroll-disable", common::cinch_corpus::source("unroll_hint", "unroll_disable_and_zero_both_disable")),
+        ("unroll-zero", common::cinch_corpus::source("unroll_hint", "unroll_disable_and_zero_both_disable_2")),
     ] {
         let ir = ir_of(name, &tail(attr));
         let (_, property) = loop_policy(&ir, "Main.sum");
@@ -161,7 +148,7 @@ fn unroll_disable_and_zero_both_disable() {
 
 #[test]
 fn unroll_without_a_loop_is_accepted_and_emits_nothing() {
-    let ir = ir_of("unroll-no-loop", &straight("#[unroll(4)]"));
+    let ir = ir_of("unroll-no-loop", &straight(common::cinch_corpus::source("unroll_hint", "unroll_without_a_loop_is_accepted_and_emits_nothing")));
     // Advisory, never an error: the definition is emitted as usual.
     assert!(!body_of(&ir, "Main.double").is_empty(), "{ir}");
     assert!(
@@ -176,7 +163,7 @@ fn unroll_without_a_loop_is_accepted_and_emits_nothing() {
 fn a_non_hint_argument_is_refused_naming_the_accepted_forms() {
     expect_err(
         "unroll-bad-arg",
-        &straight("#[unroll(abc)]"),
+        &straight(common::cinch_corpus::source("unroll_hint", "a_non_hint_argument_is_refused_naming_the_accepted_forms")),
         &[
             "`abc` is not an unroll hint",
             "natural number",
@@ -196,14 +183,7 @@ fn a_non_hint_argument_is_refused_naming_the_accepted_forms() {
     // duplicate.
     expect_err(
         "unroll-duplicate-across-declarations",
-        "#[unroll(2)]\n\
-sum: Nat -> Nat -> Nat\n\
-#[unroll(disable)]\n\
-sum acc n = if n == 0 then acc else sum (acc + n) (n - 1)\n\
-\n\
-main: Int\n\
-main = 0\n\
-",
+        common::cinch_corpus::source("unroll_hint", "the_hint_never_changes_the_result_2"),
         &["carries two unroll hints", "one hint family"],
     );
 }
@@ -213,7 +193,7 @@ main = 0\n\
 #[test]
 fn the_hint_never_changes_the_result() {
     let plain = run_source(&tail("")).unwrap_or_else(|e| panic!("unhinted: {e}"));
-    for attr in ["#[unroll(4)]", "#[unroll(disable)]"] {
+    for attr in [common::cinch_corpus::source("unroll_hint", "the_hint_never_changes_the_result"), common::cinch_corpus::source("unroll_hint", "the_hint_never_changes_the_result_3")] {
         let hinted = run_source(&tail(attr)).unwrap_or_else(|e| panic!("{attr}: {e}"));
         assert_eq!(hinted, plain, "{attr} changed the exit status");
     }
@@ -221,13 +201,6 @@ fn the_hint_never_changes_the_result() {
 
 #[test]
 fn hinted_tail_loop_transfers_shared_heap_arguments_before_dropping_the_frame() {
-    let src = r#"#[unroll(2)]
-rotate: Nat -> List Nat -> List Nat -> Nat
-rotate n xs ys = if n == 0 then
-  case ys of Cons value _ -> value; Nil -> 0
-  else rotate (n - 1) (Cons n ys) xs
-main: Int
-main = if rotate 4 (Cons 11 Nil) (Cons 22 Nil) == 2 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("unroll_hint", "hinted_tail_loop_transfers_shared_heap_arguments_before_dropping_the_frame");
     assert_eq!(run_source(src).expect("run a hinted loop with live heap arguments"), 0);
 }

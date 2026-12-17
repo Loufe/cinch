@@ -4,7 +4,7 @@ use cinch::driver::Mode;
 use serde_json::Value;
 
 /// Actual source modules are copied into isolated consumers rather than resolved from a repository cwd.
-const VIEW: &str = include_str!("../prelude/data/bytes/view.cinch");
+const VIEW: &str = include_str!("../../packages/stdlib/data/bytes/view.cinch");
 /// Concrete assertions use checked runtime recipes and independent query results.
 const HELPERS: &str = include_str!("fixtures/byte-view-consumer.cinchpart");
 
@@ -53,8 +53,8 @@ fn consumer(checks: &[String], width: usize) -> String {
         .any(|check| check.starts_with("endpoint-case "))
     {
         source = source.replace(
-            "  import data/string\n",
-            "  import data/string\n  import text/hex\n",
+            common::cinch_corpus::source("lib_byte_view", "consumer"),
+            common::cinch_corpus::source("lib_byte_view", "consumer_2"),
         );
         source.push_str(include_str!(
             "fixtures/byte-view-endpoint-consumer.cinchpart"
@@ -62,15 +62,14 @@ fn consumer(checks: &[String], width: usize) -> String {
     }
     let mut names = Vec::new();
     for (i, batch) in checks.chunks(width).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent byte-view fixture group {i}.\n  checks{i}: Unit -> Bool\n  checks{i} unit = all [\n{}\n    ]\n",
-            batch.iter().map(|check| format!("    ({check})")).collect::<Vec<_>>().join(",\n")));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view", "consumer_3"), &[("_n_i", &(i).to_string()), ("_p0", &(batch.iter().map(|check| format!("    ({check})")).collect::<Vec<_>>().join(",\n")).to_string())]));
         names.push(format!("checks{i} ()"));
     }
     let mut dispatch = "False".to_owned();
     for (i, name) in names.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{i}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select a bounded independent ownership group.\n  selected: String -> Bool\n  selected batch = {dispatch}\n  -- | Observe complete public byte queries.\n  main: [IO r] Int\n  main = case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view", "consumer_4"), &[("_n_dispatch", &(dispatch).to_string())]));
     source
 }
 
@@ -81,13 +80,13 @@ fn run(checks: Vec<String>, width: usize, opt_level: Option<u8>) {
         ("Data.Bytes.View", VIEW),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/data/bytes/utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/data/bytes/word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/text/hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), text).unwrap();
     }
@@ -230,42 +229,10 @@ fn rust_byte_views_o2_preserve_nested_alias_and_compiled_pattern_owners() {
 fn byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets() {
     let directory = tempfile::tempdir().unwrap();
     let kernels = [
-        include_str!("../prelude/data/bytes/word.cinch"),
-        include_str!("../prelude/data/bytes/utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         VIEW,
-        r#"-- | Root complete public byte-view search, count, equality and comparison kernels in portable objects.
-import data/bytes
-import data/bytes/view
-import data/bool
-import data/machine
-import data/option
-
--- | Observe an optional relative byte offset.
-is-at: Option U64 -> U64 -> Bool
-is-at found expected = case found of
-  None -> False
-  Some at -> eq-u64 at expected
-
--- | Exercise SIMD forward/backward search, endpoint filtering, count, equality and comparison.
-main: Int
-main =
-  let raw = bytes-from-u8s [97,97,97,97,97,97,97,97,97,98,97,97,97,97,97,97,97,0,1] in
-  let needle = bytes-from-u8s [97,98] in
-  let single = bytes-from-u8s [98] in
-  let view = bytes-view raw in
-  let pat = bytes-compile-pattern needle in
-  let one = bytes-compile-pattern single in
-  let first = byte-view-index-pattern view pat in
-  let last = byte-view-last-index-pattern view pat in
-  let last-one = byte-view-last-index-pattern view one in
-  let count = byte-view-count-pattern view pat in
-  let count-one = byte-view-count-pattern view one in
-  let found-byte = byte-view-index-byte view 98 in
-  let same = byte-view-equal view view in
-  let cmp = byte-view-compare view (bytes-view needle) in
-  if is-at first 8 && is-at last 8 && is-at last-one 9 && eq-u64 count 1 && eq-u64 count-one 1
-    && is-at found-byte 9 && same && eq-i64 cmp (-1) then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_view", "byte_view_kernels_compile_for_wasm_arm_and_big_endian_targets"),
     ]
     .join("\n");
     for (triple, arch, endian) in [

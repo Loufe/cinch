@@ -8,7 +8,7 @@ def read(p): return json.loads((ROOT/p).read_text())
 planpath = 'compiler/evidence/stdlib/stdlib-json-syntax-partial-affected1494-plan.json'
 plan = read(planpath)
 for module, expected in plan['sources'].items():
-    assert sha(ROOT/'seed/prelude'/(module.replace('.','/')+'.cinch')) == expected, module
+    assert sha(ROOT/'packages/stdlib'/(module.replace('.','/')+'.cinch')) == expected, module
 oracle = ROOT/plan['oracle']['path']
 assert sha(oracle) == plan['oracle']['sha256']
 assert {k:len(v) for k,v in json.loads(oracle.read_text()).items()} == {'method_errors':288,'tagged':1152,'updates':54}

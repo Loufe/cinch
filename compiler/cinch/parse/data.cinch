@@ -284,15 +284,59 @@ attach-data-sidecars sp name mult-opt kind-opt is-opaque primary =
 
 -- `data [%1 | %aff | %many] Name params [: Kind] [deriving (...)] = Ctor { fields }
 -- [deriving ...]`, `= { fields }`, `| C ...`, or empty.
+-- Declaration slots keep their kinds in the ordinary parameter list.
+-- The sidecar carries the named-application contract and defaults.
+nominal-params: List LToken -> Bytes -> Ps (List TypeParam, Option TypeExpr)
+nominal-params toks src = case toks of
+  at : brace : rest | is-punct-t (lt-token at) "@" && is-punct-t (lt-token brace) "{" ->
+    slot-params (list-length rest + 1) rest src [] []
+  _ -> case parse-params toks src [] of
+    POk ps tail -> POk (ps, None) tail
+    PBad -> PBad
+
+slot-default: List LToken -> Bytes -> Span -> Ps TypeExpr
+slot-default toks src sp = case toks of
+  eq : rest | is-punct-t (lt-token eq) "=" -> parse-type rest src
+  _ -> POk (TNoKind sp) toks
+
+#[decreases(fuel)]
+slot-params: Nat -> List LToken -> Bytes -> List TypeParam -> List (String, TypeExpr) -> Ps (List TypeParam, Option TypeExpr)
+slot-params fuel toks src ps values =
+  if fuel == 0 then PBad else case toks of
+    t : rest | is-punct-t (lt-token t) "}" -> case ps of
+      [] -> PBad
+      _ ->
+        let sp = sp-of t
+            defaults = foldl (\acc pair -> case pair of (key, ty) -> TBound (type-expr-span ty) key ty acc) (TBoundsEnd sp) values
+        in POk (reverse ps, Some defaults) rest
+    t : colon : rest | is-colon-t (lt-token colon) -> case lt-token t of
+      TVar key -> case parse-type rest src of
+        POk kind more -> case slot-default more src (sp-of t) of
+          POk value (sep : tail) ->
+            let next = TypeParam (sp-of t) key (Some kind) False : ps
+                entries = (key, value) : values
+            in if is-punct-t (lt-token sep) "," then slot-params (fuel - 1) tail src next entries
+               else if is-punct-t (lt-token sep) "}" then slot-params (fuel - 1) (sep : tail) src next entries
+               else PBad
+          _ -> PBad
+        PBad -> PBad
+      _ -> PBad
+    _ -> PBad
+
+attach-slots: Span -> String -> List TypeParam -> Option TypeExpr -> Decl -> Decl
+attach-slots sp name ps defaults decl = case defaults of
+  None -> decl
+  Some values -> decl-spine sp [decl, DTypeSlots sp name ps values]
+
 parse-data-decl-mode: Bool -> Span -> List LToken -> Bytes -> Ps Decl
 parse-data-decl-mode is-opaque sp toks src =
   let (mult-opt, toks0) = parse-optional-type-mult toks in
   case parse-ctor-name toks0 of
-    POk name rest1 -> case parse-params rest1 src [] of
-      POk params rest2 -> case parse-kind-annotation rest2 src of
+    POk name rest1 -> case nominal-params rest1 src of
+      POk (params, slots) rest2 -> case parse-kind-annotation rest2 src of
         POk kind-opt rest3 -> case parse-deriving-clauses rest3 [] of
           POk pre-derives rest4 -> case data-body sp name params pre-derives rest4 src of
-            POk primary tail -> POk (attach-data-sidecars sp name mult-opt kind-opt is-opaque primary) tail
+            POk primary tail -> POk (attach-slots sp name params slots (attach-data-sidecars sp name mult-opt kind-opt is-opaque primary)) tail
             PBad -> PBad
           PBad -> PBad
         PBad -> PBad
@@ -381,11 +425,11 @@ alias-params-lhs sp params = case params of
 
 parse-type-alias: Span -> List LToken -> Bytes -> Ps Decl
 parse-type-alias sp toks src = case parse-ctor-name toks of
-  POk name rest1 -> case parse-params rest1 src [] of
-    POk params rest2 -> case parse-kind-annotation rest2 src of
+  POk name rest1 -> case nominal-params rest1 src of
+    POk (params, slots) rest2 -> case parse-kind-annotation rest2 src of
       POk rk rest3 -> case rest3 of
         eq : rest4 | is-punct-t (lt-token eq) "=" -> case parse-type rest4 src of
-          POk rhs tail -> POk (DTypeFamily sp name params rk True [TypeFamilyEq sp name (alias-params-lhs sp params) rhs]) tail
+          POk rhs tail -> POk (attach-slots sp name params slots (DTypeFamily sp name params rk True [TypeFamilyEq sp name (alias-params-lhs sp params) rhs])) tail
           PBad -> PBad
         other -> PBad
       PBad -> PBad

@@ -27,49 +27,49 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The modules under test and their dependencies, written beside the entry.
 const HTTP_DEPS: &[(&str, &str)] = &[
-    ("data/bytes/build.cinch", include_str!("../prelude/data/bytes/build.cinch")),
-    ("data/bytes/utf8.cinch", include_str!("../prelude/data/bytes/utf8.cinch")),
-    ("data/bytes/word.cinch", include_str!("../prelude/data/bytes/word.cinch")),
-    ("data/unicode/tables.cinch", include_str!("../prelude/data/unicode/tables.cinch")),
-    ("data/unicode/kernel.cinch", include_str!("../prelude/data/unicode/kernel.cinch")),
-    ("data/ip-addr.cinch", include_str!("../prelude/data/ip-addr.cinch")),
-    ("data/net-ip.cinch", include_str!("../prelude/data/net-ip.cinch")),
-    ("effect/stream.cinch", include_str!("../prelude/effect/stream.cinch")),
-    ("effect/net.cinch", include_str!("../prelude/effect/net.cinch")),
-    ("effect/random.cinch", include_str!("../prelude/effect/random.cinch")),
-    ("text/asn1.cinch", include_str!("../prelude/text/asn1.cinch")),
-    ("text/base64.cinch", include_str!("../prelude/text/base64.cinch")),
-    ("text/base64/encoding.cinch", include_str!("../prelude/text/base64/encoding.cinch")),
-    ("text/binary.cinch", include_str!("../prelude/text/binary.cinch")),
-    ("text/digest.cinch", include_str!("../prelude/text/digest.cinch")),
-    ("text/hex.cinch", include_str!("../prelude/text/hex.cinch")),
-    ("text/md5.cinch", include_str!("../prelude/text/md5.cinch")),
-    ("text/pem.cinch", include_str!("../prelude/text/pem.cinch")),
-    ("text/sha1.cinch", include_str!("../prelude/text/sha1.cinch")),
-    ("text/sha256.cinch", include_str!("../prelude/text/sha256.cinch")),
-    ("text/sha512.cinch", include_str!("../prelude/text/sha512.cinch")),
-    ("text/sha3.cinch", include_str!("../prelude/text/sha3.cinch")),
-    ("text/uri.cinch", include_str!("../prelude/text/uri.cinch")),
-    ("crypto/constant-time.cinch", include_str!("../prelude/crypto/constant-time.cinch")),
-    ("crypto/hmac.cinch", include_str!("../prelude/crypto/hmac.cinch")),
-    ("crypto/kdf.cinch", include_str!("../prelude/crypto/kdf.cinch")),
-    ("crypto/cipher.cinch", include_str!("../prelude/crypto/cipher.cinch")),
-    ("crypto/aes.cinch", include_str!("../prelude/crypto/aes.cinch")),
-    ("crypto/chacha20-poly1305.cinch", include_str!("../prelude/crypto/chacha20-poly1305.cinch")),
-    ("crypto/p256.cinch", include_str!("../prelude/crypto/p256.cinch")),
-    ("crypto/p384.cinch", include_str!("../prelude/crypto/p384.cinch")),
-    ("crypto/ecdsa.cinch", include_str!("../prelude/crypto/ecdsa.cinch")),
-    ("crypto/field25519.cinch", include_str!("../prelude/crypto/field25519.cinch")),
-    ("crypto/ed25519.cinch", include_str!("../prelude/crypto/ed25519.cinch")),
-    ("crypto/x25519.cinch", include_str!("../prelude/crypto/x25519.cinch")),
-    ("crypto/ml-kem.cinch", include_str!("../prelude/crypto/ml-kem.cinch")),
-    ("crypto/ml-dsa.cinch", include_str!("../prelude/crypto/ml-dsa.cinch")),
-    ("crypto/rsa.cinch", include_str!("../prelude/crypto/rsa.cinch")),
-    ("crypto/pkix.cinch", include_str!("../prelude/crypto/pkix.cinch")),
-    ("crypto/x509.cinch", include_str!("../prelude/crypto/x509.cinch")),
-    ("crypto/tls.cinch", include_str!("../prelude/crypto/tls.cinch")),
-    ("effect/tls.cinch", include_str!("../prelude/effect/tls.cinch")),
-    ("effect/http.cinch", include_str!("../prelude/effect/http.cinch")),
+    ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+    ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+    ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+    ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+    ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+    ("data/ip-addr.cinch", include_str!("../../packages/stdlib/data/ip-addr.cinch")),
+    ("data/net-ip.cinch", include_str!("../../packages/stdlib/data/net-ip.cinch")),
+    ("effect/stream.cinch", include_str!("../../packages/stdlib/effect/stream.cinch")),
+    ("effect/net.cinch", include_str!("../../packages/stdlib/effect/net.cinch")),
+    ("effect/random.cinch", include_str!("../../packages/stdlib/effect/random.cinch")),
+    ("text/asn1.cinch", include_str!("../../packages/stdlib/text/asn1.cinch")),
+    ("text/base64.cinch", include_str!("../../packages/stdlib/text/base64.cinch")),
+    ("text/base64/encoding.cinch", include_str!("../../packages/stdlib/text/base64/encoding.cinch")),
+    ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+    ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+    ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+    ("text/md5.cinch", include_str!("../../packages/stdlib/text/md5.cinch")),
+    ("text/pem.cinch", include_str!("../../packages/stdlib/text/pem.cinch")),
+    ("text/sha1.cinch", include_str!("../../packages/stdlib/text/sha1.cinch")),
+    ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+    ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
+    ("text/sha3.cinch", include_str!("../../packages/stdlib/text/sha3.cinch")),
+    ("text/uri.cinch", include_str!("../../packages/stdlib/text/uri.cinch")),
+    ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+    ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+    ("crypto/kdf.cinch", include_str!("../../packages/stdlib/crypto/kdf.cinch")),
+    ("crypto/cipher.cinch", include_str!("../../packages/stdlib/crypto/cipher.cinch")),
+    ("crypto/aes.cinch", include_str!("../../packages/stdlib/crypto/aes.cinch")),
+    ("crypto/chacha20-poly1305.cinch", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch")),
+    ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+    ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+    ("crypto/ecdsa.cinch", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+    ("crypto/field25519.cinch", include_str!("../../packages/stdlib/crypto/field25519.cinch")),
+    ("crypto/ed25519.cinch", include_str!("../../packages/stdlib/crypto/ed25519.cinch")),
+    ("crypto/x25519.cinch", include_str!("../../packages/stdlib/crypto/x25519.cinch")),
+    ("crypto/ml-kem.cinch", include_str!("../../packages/stdlib/crypto/ml-kem.cinch")),
+    ("crypto/ml-dsa.cinch", include_str!("../../packages/stdlib/crypto/ml-dsa.cinch")),
+    ("crypto/rsa.cinch", include_str!("../../packages/stdlib/crypto/rsa.cinch")),
+    ("crypto/pkix.cinch", include_str!("../../packages/stdlib/crypto/pkix.cinch")),
+    ("crypto/x509.cinch", include_str!("../../packages/stdlib/crypto/x509.cinch")),
+    ("crypto/tls.cinch", include_str!("../../packages/stdlib/crypto/tls.cinch")),
+    ("effect/tls.cinch", include_str!("../../packages/stdlib/effect/tls.cinch")),
+    ("effect/http.cinch", include_str!("../../packages/stdlib/effect/http.cinch")),
 ];
 
 /// A fresh project directory: the HTTP/TLS modules plus the `Main`.
@@ -195,166 +195,7 @@ fn http_client_framing_headers_and_refusals() {
     // An origin for the `http-get` convenience.
     let pget = canned_peer(one(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nping"));
 
-    let src = r#"
-
-import data/bytes
-import data/list
-import data/nat
-import data/option
-import data/result
-import data/string
-import effect/http
-
--- Print `s` and a newline (the observation the Rust side asserts on).
-emit: forall r. String -> [IO r] Unit
-emit s = case ioWrite (string-to-bytes s) of
-  _ -> case ioWrite (string-to-bytes "\n") of
-    _ -> ()
-
-body-text: HttpResponse -> Option String
-body-text r = string-from-bytes (http-body r)
-
--- A 200 whose body the program prints back.
-check-ok: forall r. [IO r] Int
-check-ok = case http-request (MkHttpRequest "GET" "127.0.0.1" __P200__ "/" Nil None) of
-  Err e -> case emit "200:err" of
-    _ -> 1
-  Ok r -> case http-status r of
-    200 -> case body-text r of
-      Some t -> case emit (string-concat "200:" t) of
-        _ -> case t == "hello" of
-          True -> 0
-          False -> 2
-      None -> 3
-    _ -> 4
-
--- A 404 is a RESPONSE, not an error: the status is data.
-check-notfound: forall r. [IO r] Int
-check-notfound = case http-request (MkHttpRequest "GET" "127.0.0.1" __P404__ "/missing" Nil None) of
-  Err e -> case emit "404:err" of
-    _ -> 1
-  Ok r -> case http-status r of
-    404 -> case body-text r of
-      Some t -> case emit (string-concat "404:" t) of
-        _ -> case t == "no!" of
-          True -> 0
-          False -> 2
-      None -> 3
-    _ -> 4
-
--- A chunked body reassembled across several reads.
-check-chunked: forall r. [IO r] Int
-check-chunked = case http-request (MkHttpRequest "GET" "127.0.0.1" __PCHUNK__ "/" Nil None) of
-  Err e -> case emit "chunked:err" of
-    _ -> 1
-  Ok r -> case http-status r of
-    200 -> case body-text r of
-      Some t -> case emit (string-concat "chunked:" t) of
-        _ -> case t == "helloabc" of
-          True -> 0
-          False -> 2
-      None -> 3
-    _ -> 4
-
--- No framing: read to end of stream.
-check-eof: forall r. [IO r] Int
-check-eof = case http-request (MkHttpRequest "GET" "127.0.0.1" __PEOF__ "/" Nil None) of
-  Err e -> case emit "eof:err" of
-    _ -> 1
-  Ok r -> case body-text r of
-    Some t -> case emit (string-concat "eof:" t) of
-      _ -> case t == "rawbody" of
-        True -> 0
-        False -> 2
-    None -> 3
-
--- A header appearing twice: every value is kept, in arrival order.
-check-dup: forall r. [IO r] Int
-check-dup = case http-request (MkHttpRequest "GET" "127.0.0.1" __PDUP__ "/" Nil None) of
-  Err e -> case emit "dup:err" of
-    _ -> 1
-  Ok r -> case http-header-all r "x-dup" of
-    Cons a (Cons b Nil) -> case emit (string-concat "dup:" (string-concat a (string-concat "," b))) of
-      _ -> case a == "a" of
-        True -> case b == "b" of
-          True -> 0
-          False -> 2
-        False -> 3
-    _ -> 4
-
--- A header name matched case-insensitively (the reply's `Content-Type`
--- found through `content-type`).
-check-ci: forall r. [IO r] Int
-check-ci = case http-request (MkHttpRequest "GET" "127.0.0.1" __PCI__ "/" Nil None) of
-  Err e -> case emit "ci:err" of
-    _ -> 1
-  Ok r -> case http-header r "content-type" of
-    Some v -> case emit (string-concat "ci:" v) of
-      _ -> case v == "text/plain" of
-        True -> 0
-        False -> 2
-    None -> 3
-
--- A malformed status line is HttpBadStatusLine.
-check-bad: forall r. [IO r] Int
-check-bad = case http-request (MkHttpRequest "GET" "127.0.0.1" __PBAD__ "/" Nil None) of
-  Err e -> case e of
-    HttpBadStatusLine -> case emit "bad-status" of
-      _ -> 0
-    _ -> case emit "bad-status:wrong" of
-      _ -> 1
-  Ok r -> case emit "bad-status:ok" of
-    _ -> 2
-
--- A body past the explicit bound is HttpBodyTooLarge.
-check-big: forall r. [IO r] Int
-check-big = case http-request-max 32 (MkHttpRequest "GET" "127.0.0.1" __PBIG__ "/" Nil None) of
-  Err e -> case e of
-    HttpBodyTooLarge -> case emit "too-large" of
-      _ -> 0
-    _ -> case emit "too-large:wrong" of
-      _ -> 1
-  Ok r -> case emit "too-large:ok" of
-    _ -> 2
-
--- https is refused by name (no TLS, so no plaintext downgrade).
-check-tls: forall r. [IO r] Int
-check-tls = case http-get "https://example.com/" of
-  Err e -> case e of
-    HttpNoTls -> case emit "no-tls" of
-      _ -> 0
-    _ -> case emit "no-tls:wrong" of
-      _ -> 1
-  Ok r -> case emit "no-tls:ok" of
-    _ -> 2
-
--- The http-get convenience over a real origin (URL parsed by Text.Uri).
-check-get: forall r. [IO r] Int
-check-get = case http-get __URL__ of
-  Err e -> case emit "get:err" of
-    _ -> 1
-  Ok r -> case http-status r of
-    200 -> case body-text r of
-      Some t -> case emit (string-concat "get:" t) of
-        _ -> case t == "ping" of
-          True -> 0
-          False -> 2
-      None -> 3
-    _ -> 4
-
-main: [IO r] Int
-main = let c1 = check-ok in
-  let c2 = check-notfound in
-  let c3 = check-chunked in
-  let c4 = check-eof in
-  let c5 = check-dup in
-  let c6 = check-ci in
-  let c7 = check-bad in
-  let c8 = check-big in
-  let c9 = check-tls in
-  let c10 = check-get in
-  c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + c10
-"#
+    let src = common::cinch_corpus::source("lib_http", "http_client_framing_headers_and_refusals")
     .replace("__P200__", &p200.to_string())
     .replace("__P404__", &p404.to_string())
     .replace("__PCHUNK__", &pchunk.to_string())

@@ -31,7 +31,7 @@ def main() -> None:
     assert objects['target']=='x86_64-unknown-linux-gnu'
     modules=('Data.Bytes.Word','Text.Hex','Data.Uuid');paths=[]
     for module in modules:
-        path=directory/(module+'.cinch');path.write_bytes((ROOT/'seed/prelude'/(module.replace('.','/')+'.cinch')).read_bytes());paths.append(path)
+        path=directory/(module+'.cinch');path.write_bytes((ROOT/'packages/stdlib'/(module.replace('.','/')+'.cinch')).read_bytes());paths.append(path)
     if args.mode=='source':text='-- | Pure identifier source-only historical pair probe.\nmodule Main where\n  import Data.Uuid\n  -- | No IO or MVar operation is requested.\n  main :: Int\n  main = 0\n'
     elif args.mode=='control':text=(ROOT/'seed/tests/fixtures/uuid-control.cinch').read_text()
     else:text=source(args.mode,args.start,args.count)

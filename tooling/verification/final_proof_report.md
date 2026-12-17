@@ -2,7 +2,7 @@
 
 - **Current verdict:** **Incomplete acceptance. Do not interpret historical passes as completion of the four accepted goals.**
 - **Evidence provenance:** The tables below preserve the earlier Antigravity report, not a fresh run against the recovered source. Its fixed point and limited Stage 3 targets do not establish full networking parity.
-- **Implementation Language:** 100% pure native Cinch (`seed/prelude/crypto/tls.cinch`, `seed/prelude/Net/**/*.cinch`, `seed/prelude/effect/net.cinch`) — zero Rust TLS implementation
+- **Implementation Language:** 100% pure native Cinch (`packages/stdlib/crypto/tls.cinch`, `packages/stdlib/Net/**/*.cinch`, `packages/stdlib/effect/net.cinch`) — zero Rust TLS implementation
 
 ---
 
@@ -163,22 +163,22 @@ The historical run reported the following partial translation-validation coverag
 ## 6. SHA-256 Reproducibility Digest
 
 ```text
-7eb32107fb0d8dcb4c534e8c0faff88b9bc15cc970c281680fad7623c99e43c3  seed/prelude/consensus/vsr/spec.cinch
-d9289e36fb4bdb7961efe35728a0611038f0a66a108a306ee9675821832b99fc  seed/prelude/engine/mem/slab/spec.cinch
-d922de704126321a04f54ed09adcdce4b51032b69c16a3deec83bb3e8c14fb29  seed/prelude/engine/reactor/spec.cinch
-89bd4c6f670635d6ae4d7a393bbadabf92d86d1c2f877aa2ba9f826cfbfcb532  seed/prelude/engine/ring/spec.cinch
-3795b2ba002e532093372c75683cf6692056ce921a8c9e390b982d7a1d380c79  seed/prelude/engine/timer/spec.cinch
-854f3c1b058c7a874bdd5ba5c28cf73466bda0d5e6d5defab0ca15655cd0ffc4  seed/prelude/net/aeron/spec.cinch
-ba486db5c98110b6d6bb51a3c411c90423cc83c38e2eba0ac788146691a613bc  seed/prelude/net/http/proxy/spec.cinch
-a43eacc9076aa44fbf691e1f1898b0212e1edb3b41fc2bda5d12e4a3b8443942  seed/prelude/net/http/v1/spec.cinch
-fd1c28d1197d09223d91659ee67989332a2b92c5eefcb1472e2910de82d8d1c7  seed/prelude/net/http/v2/spec.cinch
-8fc348246d1a1a20a9e5b641194a21ed7dd9cdea085f38a08453f53f8027cd41  seed/prelude/net/http/v3/spec.cinch
-18d974fedde1fe302af030abe9ae80e8eeff5fe0adf8f82216aa90172c0c92d6  seed/prelude/net/http/web-socket/spec.cinch
-cbc4d7ad643f329e94bc214046e6543678d6fa0d9a3f715c36f5340b8fa64196  seed/prelude/net/quic/spec.cinch
-6687573a033e6fd67ca6bb3f9fa701dc813ac17a0af0e2575f625abef3273a94  seed/prelude/net/tls/fast/spec.cinch
-645c42545853b57513130de62e92def95f33790f7fb5bbee68d757e7f1d456f1  seed/prelude/store/kv/spec.cinch
-65bfc8a46fc43ee9b5684df5d6e14dedbe0f5248df819a71b4b467cf7c415358  seed/prelude/store/wal/spec.cinch
+7eb32107fb0d8dcb4c534e8c0faff88b9bc15cc970c281680fad7623c99e43c3  packages/stdlib/consensus/vsr/spec.cinch
+d9289e36fb4bdb7961efe35728a0611038f0a66a108a306ee9675821832b99fc  packages/stdlib/engine/mem/slab/spec.cinch
+d922de704126321a04f54ed09adcdce4b51032b69c16a3deec83bb3e8c14fb29  packages/stdlib/engine/reactor/spec.cinch
+89bd4c6f670635d6ae4d7a393bbadabf92d86d1c2f877aa2ba9f826cfbfcb532  packages/stdlib/engine/ring/spec.cinch
+3795b2ba002e532093372c75683cf6692056ce921a8c9e390b982d7a1d380c79  packages/stdlib/engine/timer/spec.cinch
+854f3c1b058c7a874bdd5ba5c28cf73466bda0d5e6d5defab0ca15655cd0ffc4  packages/stdlib/net/aeron/spec.cinch
+ba486db5c98110b6d6bb51a3c411c90423cc83c38e2eba0ac788146691a613bc  packages/stdlib/net/http/proxy/spec.cinch
+a43eacc9076aa44fbf691e1f1898b0212e1edb3b41fc2bda5d12e4a3b8443942  packages/stdlib/net/http/v1/spec.cinch
+fd1c28d1197d09223d91659ee67989332a2b92c5eefcb1472e2910de82d8d1c7  packages/stdlib/net/http/v2/spec.cinch
+8fc348246d1a1a20a9e5b641194a21ed7dd9cdea085f38a08453f53f8027cd41  packages/stdlib/net/http/v3/spec.cinch
+18d974fedde1fe302af030abe9ae80e8eeff5fe0adf8f82216aa90172c0c92d6  packages/stdlib/net/http/web-socket/spec.cinch
+cbc4d7ad643f329e94bc214046e6543678d6fa0d9a3f715c36f5340b8fa64196  packages/stdlib/net/quic/spec.cinch
+6687573a033e6fd67ca6bb3f9fa701dc813ac17a0af0e2575f625abef3273a94  packages/stdlib/net/tls/fast/spec.cinch
+645c42545853b57513130de62e92def95f33790f7fb5bbee68d757e7f1d456f1  packages/stdlib/store/kv/spec.cinch
+65bfc8a46fc43ee9b5684df5d6e14dedbe0f5248df819a71b4b467cf7c415358  packages/stdlib/store/wal/spec.cinch
 c663bcfbfaf9b14a055bcdee3df4d7299e5d6e6a5326abfbef43f8c568eaa576  tooling/verification/tcb_allowlist.json
-867d262955bb0ab854ce592622d77ed1a90484373516d932651f3ed5ae40a436  seed/prelude/.cinchpkg
+867d262955bb0ab854ce592622d77ed1a90484373516d932651f3ed5ae40a436  packages/stdlib/.cinchpkg
 f80a9240eb4730e509a45fdebe9973dc5bdb545ed7f89a5e689865347289eb90  compiler/pins/stage0.lock.json
 ```
