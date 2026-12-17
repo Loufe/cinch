@@ -44,7 +44,7 @@
   "Machine clause vocabulary (contextual).")
 
 (defconst cinch-contextual-words
-  '("unsafe" "when" "uses" "immarg" "family" "into" "llvm" "wasm" "asm"
+  '("shape" "effects" "unsafe" "when" "uses" "immarg" "family" "into" "llvm" "wasm" "asm"
     "clr" "jvm")
   "Contextual words (ordinary identifiers elsewhere).")
 

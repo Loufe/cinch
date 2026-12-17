@@ -11,6 +11,8 @@ Each stays independent: supplying a capability never removes an effect from a ro
 
 # Effect rows and computation types
 
+## Effect row aliases
+
 A module can name a closed row with `effects` and include it in another row
 with `..`. The alias expands at the signature, so `Full Int` in the
 example means `[IO, STM] Int`. The usual effect checks apply after expansion.
@@ -25,6 +27,15 @@ identity x = x
 main: Int
 main = 42
 ```
+
+Aliases are local to the defining module. Use a lowercase row variable
+such as `..e` in a polymorphic signature. A closed alias declaration
+cannot contain an open tail. Duplicate declarations and cycles are errors.
+An alias can also appear in a callback type such as
+`(Request -> Full Response) -> Full Unit`. At a module boundary the
+consumer checks the expanded row.
+
+## Writing a row directly
 
 Every effectful result carries a prefix effect row `[...]` directly before its return type. Pure functions omit the brackets:
 

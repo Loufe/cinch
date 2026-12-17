@@ -130,6 +130,7 @@ Common kind diagnostics:
 | Form | Meaning |
 | --- | --- |
 | `forall a. ...` | Implicit specified type variable (bound by positional `@T`). |
+| `forall b {..}. ...` | Choose `b` with `@T` and infer all remaining free variables. [Partially explicit quantification](#partially-explicit-quantification) |
 | `forall {a}. ...` | Implicit inferred variable (skipped by positional `@T`, set via `@{a = T}`). |
 | `forall (n: Nat). ...` | Implicit index variable usable in types and dependent binders. |
 | `forall (e: Row). ...` | Implicit effect-row variable. |

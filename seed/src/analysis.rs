@@ -222,6 +222,7 @@ struct ModuleState {
     /// Rendered signature text per declared name, the hover fallback
     /// when no checked interface exists.
     sig_text: HashMap<String, String>,
+    written: BTreeMap<(SymKind, String), String>,
     fixities: FixityTable,
 }
 
@@ -948,6 +949,9 @@ impl Analysis {
                 let file = self.module_file(m).unwrap_or_default();
                 let base = self.band_of(&file);
                 let mut st = index_module(&file, base, modu);
+                if let Some(text) = self.text_of(&file) {
+                    index_surface(&mut st, text);
+                }
                 st.fixities = visible_tables.get(m).cloned().unwrap_or_default();
                 self.modules.insert(m.clone(), st);
             }
@@ -1629,8 +1633,16 @@ impl Analysis {
             .and_then(|idx| idx.get(module))
     }
 
+    pub(crate) fn display_scheme(&self, module: &str, scheme: &str) -> String {
+        crate::surface::Slots::from_interfaces(module, self.ifaces.values()).display(scheme)
+    }
+
     /// The rendered scheme (or type) of a resolved name.
     pub fn scheme_of(&self, module: &str, name: &str, kind: SymKind) -> Option<String> {
+        if let Some(source) = self.modules.get(module)
+            .and_then(|st| st.written.get(&(kind, name.to_string()))) {
+            return Some(source.clone());
+        }
         if let Some(iface) = self.ifaces.get(module) {
             let text = match kind {
                 SymKind::Value | SymKind::Method | SymKind::EffectOp | SymKind::Law => {
@@ -1704,8 +1716,8 @@ impl Analysis {
                     .find(|c| c.name == name)
                     .map(|c| format!("{} contract ({})", c.kind, c.formula)),
             };
-            if text.is_some() {
-                return text;
+            if let Some(text) = text {
+                return Some(self.display_scheme(module, &text));
             }
         }
         // Fallback: the rendered signature text of the declaration.
@@ -1714,6 +1726,10 @@ impl Analysis {
             .get(module)
             .or_else(|| self.prelude_module_state(module))?;
         st.sig_text.get(name).cloned()
+    }
+
+    fn hover_signature(name: &str, text: &str) -> String {
+        format!("```cinch\n{}\n```", crate::surface::declaration(name, text))
     }
 
     /// Hover at a position: the name's scheme in a code block, or rich
@@ -1733,7 +1749,7 @@ impl Analysis {
                     }
                 }
                 let text = self.scheme_of(&module, name, *kind)?;
-                return Some(format!("```cinch\n{name}: {text}\n```"));
+                return Some(Self::hover_signature(&name, &text));
             }
             Site::Ref(kind, quals, name) => (*kind, quals.clone(), name.clone()),
             Site::BoundRef(kind, owner, name) => {
@@ -1744,7 +1760,7 @@ impl Analysis {
                     }
                 }
                 let text = self.scheme_of(owner, &target, symbol_kind)?;
-                return Some(format!("```cinch\n{name}: {text}\n```"));
+                return Some(Self::hover_signature(&name, &text));
             }
         };
         let (owner, kind, _) = self.resolve(&module, rkind, &quals, &name)?;
@@ -1759,7 +1775,7 @@ impl Analysis {
             }
         }
         let text = self.scheme_of(&owner, &name, kind)?;
-        Some(format!("```cinch\n{name}: {text}\n```"))
+        Some(Self::hover_signature(&name, &text))
     }
 
     fn contract_hover_markdown(&self, module: &str, name: &str) -> Option<String> {
@@ -1922,7 +1938,7 @@ impl Analysis {
         let fix = self.module_fixity(module);
         let tokens = lexer::lex(text)?;
         let tokens = crate::layout::layout(tokens)?;
-        let parsed = parser::parse_modules_with_root(&tokens, module, &fix, &HashMap::new())?;
+        let parsed = parser::repl_declarations(&tokens, module, &fix)?;
         let mut decls = Vec::new();
         for m in parsed.modules {
             decls.extend(m.decls);
@@ -1964,11 +1980,15 @@ impl Analysis {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for t in tokens {
+        for (i, t) in tokens.iter().enumerate() {
             if t.virtual_ {
                 continue;
             }
             let (kind, len) = match &t.tok {
+                Tok::VarId(name) if matches!(name.as_str(), "shape" | "effects")
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(Tok::ConId(_)))
+                    && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(Tok::Equals)) =>
+                    ("keyword", name.len() as u32),
                 Tok::VarId(name) => {
                     let k = if self
                         .modules
@@ -2182,12 +2202,19 @@ fn index_module(file: &str, base: u64, modu: &ast::Module) -> ModuleState {
         defs: Vec::new(),
         refs: Vec::new(),
         sig_text: HashMap::new(),
+        written: BTreeMap::new(),
         fixities: FixityTable::default(),
     };
     for imp in &modu.imports {
         st.imports.push(imp.path.parts().join("/"));
     }
     for d in &modu.decls {
+        match d {
+            Decl::Data(t) if crate::surface::generated(&t.name.text) => continue,
+            Decl::Signature(t) if crate::surface::generated(&t.name.text) => continue,
+            Decl::Instance(t) if t.name.as_ref().is_some_and(|n| crate::surface::generated(&n.text)) => continue,
+            _ => {}
+        }
         index_defs(d, &mut st.defs, &mut st.sig_text, &conv);
         let mut refs = Vec::new();
         ast::collect_decl_refs(d, &mut refs);
@@ -2204,6 +2231,36 @@ fn index_module(file: &str, base: u64, modu: &ast::Module) -> ModuleState {
         }
     }
     st
+}
+
+fn index_surface(st: &mut ModuleState, source: &str) {
+    let mut aliases = BTreeSet::new();
+    for item in crate::surface::items(source) {
+        let line = item.site.line();
+        let col = item.site.col();
+        let kind = if matches!(item.kind, "shape" | "effects") {
+            aliases.insert(item.name.clone());
+            st.defs.push(Def { name: item.name.clone(), line, col, kind: SymKind::Type, generated: false });
+            SymKind::Type
+        } else {
+            let Some(d) = st.defs.iter().find(|d| d.name == item.name && d.line == line && d.col == col &&
+                matches!(d.kind, SymKind::Type | SymKind::Value | SymKind::Method | SymKind::EffectOp))
+            else { continue };
+            d.kind
+        };
+        st.written.insert((kind, item.name), item.spelling);
+    }
+    // Local aliases have disappeared from the checked tree. Only recover
+    // references at actual identifier tokens, never in comments or strings.
+    if aliases.is_empty() { return; }
+    for token in lexer::lex(source).unwrap_or_default() {
+        let Tok::ConId(name) = token.tok else { continue };
+        if !aliases.contains(&name) { continue; }
+        let (line, col) = (token.span.line(), token.span.col());
+        if st.defs.iter().any(|d| d.line == line && d.col == col) { continue; }
+        st.refs.retain(|r| r.line != line || r.col != col);
+        st.refs.push(Ref { target: None, kind: RefKind::Type, quals: vec![], name, line, col });
+    }
 }
 
 fn workspace_position(base: u64, span: Span) -> (u32, u32) {

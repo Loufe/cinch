@@ -150,6 +150,15 @@ A few command boundaries to keep in mind:
 - `:browse` inspects loaded modules and session bindings; querying an unloaded module prints nothing.
 - `:history` lives in memory for the current process only.
 
+## Inspecting named slots
+
+Enter `shape` and `effects` declarations as separate entries. Later signatures in the same session can use those names. Use `:browse` to see signatures in a loaded source module. A declaration
+such as `start: e.input -> Engine { ..e } -> e.output` keeps its named
+remainder. Use `:type` on an expression to inspect the inferred type. Where
+the defining interface supplies all the labels, a fully applied type can
+show the selected arguments, including defaulted slots. See
+[named type parameters](04-types-and-kinds.md#named-type-parameters).
+
 # Loading and reloading projects
 
 `:load` checks an entry file together with every local module it imports and reports each module checked:

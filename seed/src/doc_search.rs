@@ -710,7 +710,7 @@ fn join_raw_tokens(parts: &[String]) -> String {
     for (idx, part) in parts.iter().enumerate() {
         if idx > 0 {
             let prev = &parts[idx - 1];
-            let no_space = prev == "(" || part == ")" || part == "," || part == ".";
+            let no_space = prev == "(" || part == ")" || part == "," || part == "." || part == ":";
             if !no_space {
                 out.push(' ');
             }
@@ -916,6 +916,12 @@ pub fn pretty_signature(raw: &str, shorten_qualifiers: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
+    }
+
+    if trimmed.contains("@{") || trimmed.contains("{..}") || trimmed.contains("..")
+        || trimmed.starts_with("shape ") || trimmed.starts_with("effects ")
+        || trimmed.split_once('{').is_some_and(|(_, fields)| fields.contains('=') && !fields.contains('|')) {
+        return trimmed.to_owned();
     }
 
     // Refinement / type alias declaration: `type Name ... = <rhs>`
@@ -1652,7 +1658,7 @@ fn score_name_match(query: &str, entry: &SearchEntry) -> Option<i32> {
 fn kind_matches(filter: &str, entry_kind: &str) -> bool {
     let k = entry_kind.to_ascii_lowercase();
     match filter {
-        "type" => matches!(k.as_str(), "type" | "data" | "record" | "codata" | "refine"),
+        "type" => matches!(k.as_str(), "type" | "data" | "record" | "codata" | "refine" | "shape" | "effects"),
         other => k == other,
     }
 }

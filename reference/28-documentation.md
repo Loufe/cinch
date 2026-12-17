@@ -39,6 +39,21 @@ main: Int
 main = area (Rect 3 4) - 12
 ```
 
+# Documenting slots, shapes and effect aliases
+
+Put `-- |` above a `shape` or `effects` declaration just as you would above
+`data`. The [editor example](27-language-server.md#reading-a-signature-in-the-editor)
+uses all three. The synopsis lists `Options` and `App` under **Types**.
+It shows the complete multiline header of `Engine`, including the default
+type, and keeps `Engine { ..e }` in the signature of `start`. The fields
+of a shape belong to that declaration.
+
+Checked interfaces provide symbol identities. For inferred types the
+documentation renderer can reconstruct a fully applied named type from
+its slot labels in declaration order. The source supplies the original
+projection names and module-local aliases. Neither presentation changes
+the type stored in the interface.
+
 # Metadata tags, symbol links, and math
 
 Tag lines starting with `@` turn parameter notes, return descriptions, and safety preconditions into structured fields instead of raw prose:

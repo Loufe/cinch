@@ -405,6 +405,9 @@ impl Repl {
             match d {
                 ast::Decl::ValueSig { name, .. } => sig_names.push(name.text.clone()),
                 ast::Decl::Equation { eq, .. } => eq_names.push(eq.name.text.clone()),
+                ast::Decl::Data(t) if t.name.text.starts_with("$shape$") => {
+                    other_names.push(t.name.text.trim_start_matches("$shape$").to_owned());
+                }
                 ast::Decl::Data(t) => {
                     other_names.push(t.name.text.clone());
                     for c in t.ctors() {
@@ -418,7 +421,7 @@ impl Repl {
                     other_names.push(r.name.text.clone());
                 }
                 ast::Decl::TypeAlias(a) => {
-                    other_names.push(a.name.text.clone());
+                    other_names.push(a.name.text.trim_start_matches("$effects$").to_owned());
                 }
                 ast::Decl::Signature(s) => {
                     other_names.push(s.name.text.clone());
@@ -943,7 +946,7 @@ impl Repl {
                     ));
                 }
                 match outcome.scheme {
-                    Some(s) => ReplOutcome::Output(s),
+                    Some(s) => ReplOutcome::Output(self.analysis.display_scheme(SESSION_MODULE, &s)),
                     None => ReplOutcome::Output("error: the expression does not elaborate".to_string()),
                 }
             }
@@ -971,7 +974,7 @@ impl Repl {
                 let mut out: Vec<String> = Vec::new();
                 for m in modules {
                     for (n, t) in self.analysis.browse(&m) {
-                        out.push(format!("{n}: {t}"));
+                        out.push(crate::surface::declaration(&n, &t));
                     }
                 }
                 ReplOutcome::Output(out.join("\n"))
@@ -1537,6 +1540,26 @@ mod tests {
         };
         repl.sync_session();
         repl
+    }
+
+    #[test]
+    fn shape_entries_survive_until_the_session_is_checked() {
+        let mut repl = Repl::new();
+        let text = crate::cinch_corpus::source("shape_syntax", "surface");
+        for line in text.lines().filter(|s| s.starts_with("shape ") || s.starts_with("effects ") || s.starts_with("read-port") || s.starts_with("serve")) {
+            let ReplOutcome::Output(result) = repl.eval_block(line) else { panic!("{line}") };
+            assert!(!result.contains("error:") && !result.contains('$'), "{line}: {result}");
+        }
+        let slots = crate::cinch_corpus::source("shape_syntax", "slots");
+        let ReplOutcome::Output(result) = repl.eval_block(slots) else { panic!() };
+        assert!(!result.contains("error:"), "{result}");
+        let ReplOutcome::Output(browse) = repl.eval(":browse") else { panic!() };
+        for needle in ["shape Options", "effects App", "read-port: Options -> Int", "serve: { port: Int } -> App Int", "Engine { ..e }"] {
+            assert!(browse.contains(needle), "{browse}");
+        }
+        assert!(!browse.contains('$') && !browse.contains("Engine: data"), "{browse}");
+        let ReplOutcome::Output(ty) = repl.eval(":type engine") else { panic!() };
+        assert!(ty.contains("input = Bool") && ty.contains("output = Int") && ty.contains("error = "), "{ty}");
     }
 
     #[test]

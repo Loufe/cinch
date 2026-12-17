@@ -18,6 +18,8 @@
   (kw_deriving)
   (kw_do)
   (kw_effect)
+  (kw_effects)
+  (kw_shape)
   (kw_else)
   (kw_erased)
   (kw_export)

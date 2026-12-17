@@ -121,7 +121,7 @@ pub struct ParsedModules {
 #[crate::grows_stack]
 pub fn parse_module(tokens: &[Token], imported: &FixityTable) -> Result<ParsedModule> {
     let mut p = Parser::new(tokens);
-    let mut module = p.parse_file_module()?;
+    let mut module = p.parse_file_module(true)?;
     p.expect_eof()?;
     if module.inner_attrs.is_empty()
         && module.params.is_empty()
@@ -360,8 +360,20 @@ pub fn fixity_headers_with_root_opts(
     default_root: &str,
     allow_multi_wrapper: bool,
 ) -> Result<Vec<(Module, FixityTable)>> {
+    file_headers(tokens, default_root, allow_multi_wrapper, true)
+}
+
+// A REPL entry is a fragment. Preserve aliases and spreads while deciding
+// which signatures to hold. The complete session goes through normal lowering.
+pub(crate) fn repl_declarations(tokens: &[Token], root: &str, fix: &FixityTable) -> Result<ParsedModules> {
+    resolve_fixity_headers(file_headers(tokens, root, true, false)?, fix, &std::collections::HashMap::new())
+}
+
+fn file_headers(tokens: &[Token], default_root: &str, allow_multi_wrapper: bool, lower_shapes: bool)
+    -> Result<Vec<(Module, FixityTable)>>
+{
     let mut p = Parser::new(tokens);
-    let mut root = p.parse_file_module()?;
+    let mut root = p.parse_file_module(lower_shapes)?;
     p.expect_eof()?;
     if allow_multi_wrapper
         && !root.explicit_name
@@ -1029,7 +1041,6 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_module_decls(&mut self, decls: Vec<Decl>) -> Result<(Vec<Import>, Vec<Decl>)> {
-        let decls = shapes::lower(decls)?;
         let decls = Self::hoist_machine_props(decls);
         let decls = crate::ast::splice_sig_members(decls);
         let decls = Self::expand_axiom_decls(decls);
@@ -1078,7 +1089,7 @@ impl<'a> Parser<'a> {
     }
 
     #[crate::grows_stack]
-    fn parse_file_module(&mut self) -> Result<Module> {
+    fn parse_file_module(&mut self, lower_shapes: bool) -> Result<Module> {
         let inner_attrs = self.parse_inner_attr_list()?;
         let start = self.peek().span;
         if self.at(&Tok::Eof) {
@@ -1140,7 +1151,8 @@ impl<'a> Parser<'a> {
         } else {
             self.bump();
         }
-        let (imports, decls) = self.finish_module_decls(raw_decls)?;
+        let decls = if lower_shapes { shapes::lower(raw_decls)? } else { raw_decls };
+        let (imports, decls) = self.finish_module_decls(decls)?;
         Ok(Module {
             inner_attrs,
             attrs: Vec::new(),
@@ -1212,7 +1224,7 @@ impl<'a> Parser<'a> {
         }
         self.own_fixities = saved_fixities;
         let mod_name = path.parts().join("/");
-        let (imports, decls) = self.finish_module_decls(raw_decls)?;
+        let (imports, decls) = self.finish_module_decls(shapes::lower(raw_decls)?)?;
         Ok(Module {
             inner_attrs,
             attrs,
