@@ -4,7 +4,7 @@ import cinch/runtime-ir/effect-loop (loop-path, effect-loop-safe, plain, split-l
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/partial-eval/closed-loop (remove-tail-alias)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CCase, CCast, CDischarge, CEArgumentsEnd, CEInstance, CForget, CGuard, CIf, CLet, CLocal, CPConstructor, CPTuple, CTuple, CPVar, CPWild, CProved, CQualifiedUse, CRefine, CRefineProof, CRequire, CUse, CWith, CoreData, CorePattern, CoreTerm, NicheNullary, NichePacked, UniformData, core-constructor-fields, core-data-constructors, core-data-layout, core-type)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CCase, CCast, CDischarge, CEArgumentsEnd, CEInstance, CForget, CGuard, CIf, CLet, CLocal, CPConstructor, CPTuple, CTuple, CPVar, CPWild, CProved, CQualifiedUse, CRefine, CRefineProof, CRequire, CUse, CWith, CoreData, CorePattern, CoreTerm, NicheNullary, NichePacked, UniformData, core-constructor-fields, core-data-constructors, core-data-layout, core-type, CoreGiven)
 import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types)
 import cinch/core/grind/simplex (core-alternative-covers, erased-pattern)
 import cinch/foreign
@@ -58,6 +58,20 @@ worker-clauses-arena definitions prefix roots offset arena-handle clauses w = ca
           case rest of
             [] | irref -> returned
             other -> worker-clauses-arena definitions prefix roots offset arena-handle rest (line-label returned failed)
+-- The ev specializer rewrites the body to the caller's actual types, so an
+-- opening that becomes a caller rigid must map that rigid to the parameter's
+-- representation class; concrete actuals keep the original rigid because
+-- they need no rigid binding.
+ev-adapt-opening: (UType -> UType) -> (Nat, UType) -> (Nat, UType)
+ev-adapt-opening subst opening = case opening of
+  (key, original) -> let next = subst original in case next of
+    URigid _ _ _ _ -> (key, next)
+    other -> (key, original)
+
+ev-adapt-given: (UType -> UType) -> CoreGiven -> CoreGiven
+ev-adapt-given subst given = case given of
+  CoreGiven sp name ty -> CoreGiven sp name (subst ty)
+
 ev-worker: List CoreDefinition -> String -> List Nat -> List UType -> Writer -> Writer
 ev-worker definitions name classes actuals w = case worker-definition name w of
   None -> refuse w (Span 0 0 1 1) "demanded polymorphic effect definition is absent"
@@ -65,7 +79,9 @@ ev-worker definitions name classes actuals w = case worker-definition name w of
     let bpairs = ev-bound-pairs (scheme-params (d.scheme)) actuals in
     let rpairs = ev-opening-rigid-pairs (scheme-params (d.scheme)) (d.openings) actuals in
     let subst ty = substitute-rigid-types rpairs (substitute-bound bpairs ty) in
-    let specialized = CoreDefinition (d.s) (d.name) (d.scheme) (d.openings) (d.givens) (d.private-types) (ev-subst-clauses subst (d.clauses)) in
+    let openings = map (ev-adapt-opening subst) (d.openings) in
+    let givens = map (ev-adapt-given subst) (d.givens) in
+    let specialized = CoreDefinition (d.s) (d.name) (d.scheme) openings givens (d.private-types) (ev-subst-clauses subst (d.clauses)) in
     worker-named definitions classes (Some (ev-specialized-name name classes actuals)) w specialized
 thin-borrow-owned-wrapper: CoreDefinition -> List Nat -> List UType -> List Bool -> Writer -> Writer
 thin-borrow-owned-wrapper d classes types mask w =
