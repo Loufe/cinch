@@ -13,7 +13,7 @@ import data/list (List, Nil, Cons)
 import data/option (Option, Some, None, option-to-list, list-to-option)
 import data/result (Result, result-to-option, either)
 import data/string
-import effect/throw (Throw, Trace, MkTrace, TraceSegment, MkTraceSegment, Caught, MkCaught, ErrorReport, MkErrorReport)
+import effect/throw (Throw, Trace, MkTrace, TraceSegment, MkTraceSegment, RepeatedFrames, Caught, MkCaught, ErrorReport, MkErrorReport)
 import relation/eq
 
 export SerSink (..), DeSource (..), Serialize, Deserialize
@@ -95,6 +95,13 @@ instance Serialize_TraceSegment: Serialize TraceSegment
       sink.ser-field "column"
       serialize-into sink column
       sink.ser-record-end ()
+    RepeatedFrames period omitted -> do
+      sink.ser-record-begin (2: I64)
+      sink.ser-field "period"
+      sink.ser-i64 period
+      sink.ser-field "omitted"
+      sink.ser-i64 omitted
+      sink.ser-record-end ()
 
 instance Serialize_Trace: Serialize Trace
   serialize-into sink tr = case tr of
@@ -128,15 +135,22 @@ instance Deserialize_ErrorReport: Deserialize repr => Deserialize (ErrorReport r
 
 instance Deserialize_TraceSegment: Deserialize TraceSegment
   deserialize-from src = do
-    _ <- src.de-record-begin ()
-    _ <- src.de-field "frame"
-    frame <- deserialize-from src
-    _ <- src.de-field "line"
-    line <- deserialize-from src
-    _ <- src.de-field "column"
-    column <- deserialize-from src
-    src.de-record-end ()
-    pure (MkTraceSegment frame line column)
+    tag <- src.de-record-begin ()
+    if tag == (2: I64) then (do
+      _ <- src.de-field "period"
+      period <- src.de-i64 ()
+      _ <- src.de-field "omitted"
+      omitted <- src.de-i64 ()
+      src.de-record-end ()
+      pure (RepeatedFrames period omitted)) else (do
+      _ <- src.de-field "frame"
+      frame <- src.de-string ()
+      _ <- src.de-field "line"
+      line <- src.de-i64 ()
+      _ <- src.de-field "column"
+      column <- src.de-i64 ()
+      src.de-record-end ()
+      pure (MkTraceSegment frame line column))
 
 instance Deserialize_Trace: Deserialize Trace
   deserialize-from src = do
@@ -165,6 +179,16 @@ instance Serialize_Tuple2: (Serialize a, Serialize b) => Serialize (a, b)
       sink.ser-field "right"
       serialize-into sink right
       sink.ser-record-end ()
+
+instance Deserialize_Tuple2: (Deserialize a, Deserialize b) => Deserialize (a, b)
+  deserialize-from src = do
+    _ <- src.de-record-begin ()
+    _ <- src.de-field "left"
+    left <- deserialize-from src
+    _ <- src.de-field "right"
+    right <- deserialize-from src
+    src.de-record-end ()
+    pure (left, right)
 
 instance Serialize_Option: Serialize a => Serialize (Option a)
   serialize-into sink opt = case option-to-list opt of
@@ -203,7 +227,7 @@ deserialize-value src = do
 instance Deserialize_Option: Deserialize a => Deserialize (Option a)
   deserialize-from src = do
     _ <- src.de-record-begin ()
-    present <- src.de-field "Some"
+    present <- src.de-field "value"
     if present then (do
       value <- deserialize-value src
       src.de-record-end ()
@@ -214,11 +238,12 @@ instance Deserialize_Option: Deserialize a => Deserialize (Option a)
 instance Deserialize_Result: (Deserialize e, Deserialize a) => Deserialize (Result e a)
   deserialize-from src = do
     _ <- src.de-record-begin ()
-    ok <- src.de-field "Ok"
+    ok <- src.de-field "ok"
     if ok then (do
       value <- deserialize-from src
       src.de-record-end ()
       pure (Ok value)) else (do
+      _ <- src.de-field "err"
       err <- deserialize-from src
       src.de-record-end ()
       pure (Err err))

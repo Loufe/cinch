@@ -6,18 +6,56 @@ use crate::block::{allocate_ctor, ctor_tag_of, shape_field};
 use crate::rc::cinch_drop;
 use std::cell::RefCell;
 
-#[derive(Clone, Copy)]
-struct Frame {
-    name: i64,
-    line: i64,
-    column: i64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Frame {
+    Site { name: i64, line: i64, column: i64 },
+    Repeat { period: usize, omitted: i64 },
 }
+
+const MAX_PERIOD: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct TraceState {
     frames: Vec<Frame>,
     forwarding: bool,
     skip_dispatch: bool,
+}
+
+impl TraceState {
+    fn push_site(&mut self, frame: Frame) {
+        self.frames.push(frame);
+        let len = self.frames.len();
+        for period in 1..=MAX_PERIOD.min(len / 2) {
+            let start = len - 2 * period;
+            let (prefix, pair) = self.frames.split_at(start);
+            if pair[0] != pair[period] || pair[..period] != pair[period..] {
+                continue;
+            }
+            if let Some(Frame::Repeat { period: p, omitted }) = prefix.last() {
+                if *p == period {
+                    self.frames[start - 1] = Frame::Repeat { period, omitted: omitted + 1 };
+                    self.frames.truncate(len - period);
+                    return;
+                }
+            }
+            // Observe at least a full window of matching offsets before
+            // committing: AAA inside the mutual cycle AAAB is not a run.
+            let cycles = 3.max(1 + MAX_PERIOD.div_ceil(period));
+            let Some(first) = len.checked_sub(cycles * period) else { continue };
+            let run = &self.frames[first..];
+            if run.iter().any(|f| matches!(f, Frame::Repeat { .. }))
+                || run[period..] != run[..run.len() - period]
+            {
+                continue;
+            }
+            // Leave the innermost and outermost cycles in unwind order.
+            let marker = first + period;
+            self.frames[marker] = Frame::Repeat { period, omitted: (cycles - 2) as i64 };
+            self.frames.copy_within(len - period..len, marker + 1);
+            self.frames.truncate(marker + 1 + period);
+            return;
+        }
+    }
 }
 
 thread_local! {
@@ -55,7 +93,7 @@ pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: 
         TRACE.with_borrow_mut(|state| {
             if !std::mem::take(&mut state.skip_dispatch) {
                 let meta = unsafe { &*table.add(site as usize) };
-                state.frames.push(Frame {
+                state.push_site(Frame::Site {
                     name: meta.name as usize as i64,
                     line: i64::from(meta.line),
                     column: i64::from(meta.column),
@@ -82,7 +120,10 @@ pub extern "C" fn cinch_ev_take_trace() -> i64 {
     TRACE.with_borrow_mut(|state| {
         let mut list = ctor(shape_field(0, 0), []);
         for frame in state.frames.drain(..).rev() {
-            let segment = ctor(shape_field(0, 1), [frame.name, frame.line, frame.column]);
+            let segment = match frame {
+                Frame::Site { name, line, column } => ctor(shape_field(0, 1), [name, line, column]),
+                Frame::Repeat { period, omitted } => ctor(shape_field(1, 0), [period as i64, omitted]),
+            };
             list = ctor(shape_field(1, 3), [segment, list]);
         }
         ctor(shape_field(0, 1), [list])
@@ -101,10 +142,10 @@ pub unsafe extern "C" fn cinch_ev_restore_trace(trace: i64) -> i64 {
         let mut list = *(trace as usize as *const i64) as usize as *const i64;
         while ctor_tag_of(list.cast()) == 1 {
             let fields = *list as usize as *const i64;
-            state.frames.push(Frame {
-                name: *fields,
-                line: *fields.add(1),
-                column: *fields.add(2),
+            state.frames.push(if ctor_tag_of(fields.cast()) == 0 {
+                Frame::Site { name: *fields, line: *fields.add(1), column: *fields.add(2) }
+            } else {
+                Frame::Repeat { period: *fields as usize, omitted: *fields.add(1) }
             });
             list = *list.add(1) as usize as *const i64;
         }
@@ -112,4 +153,51 @@ pub unsafe extern "C" fn cinch_ev_restore_trace(trace: i64) -> i64 {
     });
     unsafe { cinch_drop(trace) };
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn site(line: i64) -> Frame {
+        Frame::Site { name: 1, line, column: 1 }
+    }
+
+    #[test]
+    fn folds_each_period_without_losing_endpoints_or_partial_cycles() {
+        for period in 1..=MAX_PERIOD {
+            let mut state = TraceState::default();
+            let cycle: Vec<_> = (1..=period as i64).map(site).collect();
+            state.push_site(site(0));
+            for _ in 0..1000 {
+                for &frame in &cycle {
+                    state.push_site(frame);
+                    assert!(state.frames.len() <= 1 + 3 * MAX_PERIOD);
+                }
+            }
+            for &frame in &cycle[..period - 1] {
+                state.push_site(frame);
+            }
+            state.push_site(site(99));
+            let mut expected = vec![site(0)];
+            expected.extend_from_slice(&cycle);
+            expected.push(Frame::Repeat { period, omitted: 998 });
+            expected.extend_from_slice(&cycle);
+            expected.extend_from_slice(&cycle[..period - 1]);
+            expected.push(site(99));
+            assert_eq!(state.frames, expected);
+        }
+    }
+
+    #[test]
+    fn short_runs_inside_a_cycle_do_not_split_it() {
+        let mut state = TraceState::default();
+        for _ in 0..20 {
+            for n in [1, 1, 1, 2] {
+                state.push_site(site(n));
+            }
+        }
+        assert_eq!(state.frames[4], Frame::Repeat { period: 4, omitted: 18 });
+        assert_eq!(state.frames.len(), 9);
+    }
 }
