@@ -15,6 +15,7 @@ Architecture and design documents for the Cinch language, compilers (`seed/` and
 ## Architecture index
 
 ### Language & type system
+- [**Named type parameters and defaults**](named-type-parameters-proposal.md) — Proposed record syntax for type arguments, default types and polymorphic SQL signatures.
 - [**Type system & dependent core**](type-system.md) — Stratified universes, dependent functions/pairs, indexed families, mutual data groups and SCC positivity, refinement types and implication/linear solvers, IEEE float refinements, Rank-N polymorphism, codata/guardedness, and proof automation.
 - [**Ownership, reclamation & allocators**](ownership-and-reclamation.md) — Usage multiplicities (`%0`/`%1`/`%aff`/`%many`), regions and borrows (`Ref`/`Mut`), Perceus precise reference counting, self-describing block headers (ABI 10), stack allocation of non-escaping blocks, arenas, and proven allocation budgets.
 - [**Linear resources, borrow elision, Perceus bypass & structured exceptions**](linear-resources-and-exceptions-proposal.md) — Type-level multiplicities (`data %1`/`%aff`), `Managed a` / `Owned a` external reclamation, region-elided `Ref`/`Mut` borrows, Perceus RC & `cinch_mark_mt` elision, `using` cleanup over mockable `#[direct]` effects + `Throw`, paired `try ... catch` traces with format-agnostic `Serde`, coherent `resolve instance` ladders, relative `WrapFn` DAGs, and strict `let`/`where` purity.
