@@ -275,8 +275,8 @@ lookup-errors prev block =
 -- Only a full final vector needs an explicit truncation check. For a
 -- partial vector the first padding byte already rejects an unfinished
 -- sequence. Re-read the last full block and shuffle away the overlap.
-#[diverges]
-finish-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> U128 -> U128 -> Bool
+#[decreases(limit - at)]
+finish-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> U128 -> Bool
 finish-blocks b lim limit at prev errors =
   if 0 <= at && at <= limit then
     let block = bytes-load-u128-at b at in
@@ -303,11 +303,11 @@ prim earlier: (at: { x: I64 | 0 <= x }) -> (gap: { g: I64 | 0 <= g }) -> { r: I6
   } justify verify
 
 -- Validate four vectors in parallel and reject on the first bad group.
-#[diverges]
-validate-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> U128 -> Bool
+#[decreases(limit - at)]
+validate-blocks: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> U128 -> Bool
 validate-blocks b lim limit at prev =
   let last = wrapping-add-i64 at 48 in
-  if 48 <= last && last <= limit then
+  if 48 <= last && last <= limit && at <= limit then
     let
       v3 = bytes-load-u128-at b last
       v2 = bytes-load-u128-at b (earlier last 16)
@@ -336,11 +336,11 @@ max-four a b c d = max-lanes (max-lanes a b) (max-lanes c d)
 -- A long ASCII prefix needs only one sign-bit test per 256 bytes.
 -- Switch permanently to lookup4 at the first non-ASCII group: mixed
 -- text need not pay for an ASCII test at every step.
-#[diverges]
-skip-ascii: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim }) -> I64 -> Bool
+#[decreases(limit - at)]
+skip-ascii: (lim + 16 <= bytes-len b) => (b: Bytes) -> (lim: Nat) -> (limit: { l: I64 | l == lim && l <= 9223372036854775551 }) -> I64 -> Bool
 skip-ascii b lim limit at =
   let last = wrapping-add-i64 at 240 in
-  if 240 <= last && last <= limit then
+  if 240 <= last && last <= limit && at <= limit then
     let
       v15 = bytes-load-u128-at b last
       v14 = bytes-load-u128-at b (earlier last 16)
@@ -390,14 +390,12 @@ short-block b i =
       d = if i + 2 < n then u8-to-u64 (bytes-get-u8 b (i + 2)) else 0
     in simd-u64x2-pack (bit-or-u64 a (bit-or-u64 (wrapping-shl-u64 c 8) (wrapping-shl-u64 d 16))) 0
 
-#[diverges]
 validate-scalars: Bytes -> Nat -> Bool
 validate-scalars b i =
-  if i == bytes-len b then True
+  if i >= bytes-len b then i == bytes-len b
   else case utf8-at b i of
     None -> False
-    Some pair -> case pair of
-      (c, width) -> validate-scalars b (i + width)
+    Some (c, width) -> let next = if width == 0 then i + 1 else i + width in validate-scalars b next
 
 -- | Validate a suffix independently: a continuation at its start is
 -- malformed even if it would complete a lead before the starting offset.
@@ -408,9 +406,16 @@ utf8-valid-from b i =
   if i > n then False
   else if target-big-endian 0 || not (lookup-available 0) then validate-scalars b i
   else if 16 <= n then
-    let lim = n - 16 in
-    if lim < 240 then validate-blocks b lim (nat-to-i64 lim) (nat-to-i64 i) 0
-    else skip-ascii b lim (nat-to-i64 lim) (nat-to-i64 i)
+    let
+      lim = n - 16
+      limit = nat-to-i64 lim
+    in
+    -- The block loops step by up to 256, and their measure needs the step
+    -- to be exact. No buffer is this long; the test is once per call.
+    if limit <= 9223372036854775551 then
+      (if lim < 240 then validate-blocks b lim limit (nat-to-i64 i) 0
+       else skip-ascii b lim limit (nat-to-i64 i))
+    else validate-scalars b i
   else if i == n then True
   else no-errors (lookup-errors 0 (short-block b i))
 
@@ -1211,16 +1216,15 @@ unpack s = unpack-from (string-bytes-raw s) 0 Nil
 char-code: Char -> Nat
 char-code c = nat-from-i64 (u32-to-i64 (char-to-u32 c))
 
--- Advance by the decoded byte width so each scalar is decoded once.
---
--- The walk is bounded by `bytes-len b - i`, but the `i + width` step
--- needs `1 <= width`, a fact about `utf8-at`'s result the measure
--- prover does not see, so the bootstrap admits it with the marker.
-#[diverges]
+-- The width is never zero, and the step says so where the checker can
+-- read it: a width of zero would move one byte, so the walk is bounded by
+-- `bytes-len b - i`.
 unpack-from: Bytes -> Nat -> List Char -> List Char
-unpack-from b i acc = case utf8-at b i of
-  None -> reverse acc
-  Some (c, width) -> unpack-from b (i + width) (Cons c acc)
+unpack-from b i acc =
+  if i >= bytes-len b then reverse acc
+  else case utf8-at b i of
+    None -> reverse acc
+    Some (c, width) -> let next = if width == 0 then i + 1 else i + width in unpack-from b next (Cons c acc)
 
 -- Byte-wise comparison; UTF-8 preserves scalar value order under
 -- byte-wise lexicographic order, so this is also code point order.

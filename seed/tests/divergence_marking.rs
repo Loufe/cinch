@@ -107,3 +107,29 @@ fn nonempty_resolves_structurally() {
         "Nonempty",
     );
 }
+
+#[test]
+fn a_type_with_no_inhabited_constructor_is_uninhabited_too() {
+    // Emptiness is structural: a constructor that needs a value of an
+    // empty type builds nothing.
+    rejects(
+        "diverges-on-wrapped-empty",
+        common::cinch_corpus::source("divergence_marking", "a_type_with_no_inhabited_constructor_is_uninhabited_too"),
+        "inhabited",
+    );
+}
+
+#[test]
+fn a_polymorphic_diverging_return_states_nonempty() {
+    // An unconstrained `a` could be instantiated at an empty type, so the
+    // marker asks the signature to say `Nonempty a`.
+    rejects(
+        "diverges-at-any-type",
+        common::cinch_corpus::source("divergence_marking", "a_polymorphic_diverging_return_states_nonempty"),
+        "Nonempty",
+    );
+    accepts(
+        "diverges-at-nonempty-type",
+        common::cinch_corpus::source("divergence_marking", "a_polymorphic_diverging_return_states_nonempty_2"),
+    );
+}
