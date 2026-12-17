@@ -28557,6 +28557,8 @@ mod index_substitution_tests {
                 region_params: vec![],
                 ctx: vec![],
                 target: ClassApp { class: "Library.PairClass".into(), args: vec![carrier, other] },
+                resolve_ladder: None,
+                resolve_rank: 0,
                 base_id: fn_id("Library", name),
                 implicit: true,
                 base: false,
@@ -28578,6 +28580,7 @@ mod index_substitution_tests {
             val_params: vec![], prop_params: vec![], row_params: vec![], region_params: vec![],
             ctx: vec![], target: class.clone(),
             base_id: GlobalId("Library.MeasureInt".into()), implicit: true, base: false,
+            resolve_ladder: None, resolve_rank: 0,
             method_obligs: vec![], method_contracts: vec![],
         });
         fn request<'a>(checker: &'a Checker, class: &ClassApp) -> (IndexInference<'a>, ITerm) {

@@ -42373,8 +42373,9 @@ fn validate_imported_contract(checked: &crate::interface::Iface, package: &crate
     let instances: HashMap<&str, &crate::interface::InstanceExport> =
         checked.exports.instances.iter().map(|i| (i.id.as_str(), i)).collect();
     let header = |i: &crate::interface::InstanceExport| format!(
-        "{} {} given ({}) by [{}]{} : {}",
-        i.class, i.target, i.ctx.join(", "), i.methods.join(", "), if i.implicit { "" } else { " (explicit)" }, show(&i.resolved),
+        "{} {} given ({}) by [{}]{} : {} ladder {:?} rank {}",
+        i.class, i.target, i.ctx.join(", "), i.methods.join(", "), if i.implicit { "" } else { " (explicit)" },
+        show(&i.resolved), i.resolve_ladder, i.resolve_rank,
     );
     for instance in &package.exports.instances {
         let Some(mine) = instances.get(instance.id.as_str()) else {
@@ -42430,6 +42431,7 @@ mod imported_contract_tests {
             id: "text/util.Loud".into(), class: "text/util.Pretty".into(), target: "Int".into(), resolved: None,
             method_contracts: Vec::new(), method_bodies: Vec::new(), ctx: Vec::new(),
             methods: vec!["text/util.Loud.pretty".into()], implicit: false,
+            resolve_ladder: None, resolve_rank: 0,
         });
         iface
     }
@@ -42462,6 +42464,12 @@ mod imported_contract_tests {
         let mut implicit = package();
         implicit.exports.instances[0].implicit = true;
         assert!(validate_imported_contract(&implicit, &package()).unwrap_err().message.contains("instance text/util.Loud"));
+        let mut policy = package();
+        policy.exports.instances[0].resolve_ladder = Some("text/util.Printing".into());
+        assert!(validate_imported_contract(&policy, &package()).unwrap_err().message.contains("instance text/util.Loud"));
+        let mut reordered = policy.clone();
+        reordered.exports.instances[0].resolve_rank = 1;
+        assert!(validate_imported_contract(&reordered, &policy).unwrap_err().message.contains("instance text/util.Loud"));
     }
 
     #[test]
