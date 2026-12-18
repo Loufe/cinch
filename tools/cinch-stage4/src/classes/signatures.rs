@@ -70,6 +70,7 @@ impl Signatures {
 
 #[derive(Default)]
 struct Batch {
+    callbacks: Vec<(u32, usize, usize)>,
     rows: Vec<(u32, u32, u32, u64)>,
     params: Vec<u64>,
     facts: Facts,
@@ -79,6 +80,26 @@ struct Batch {
 pub(super) struct Facts {
     pub applications: HashMap<u64, (u64, usize)>,
     pub fields: HashMap<(u64, u32), u64>,
+}
+
+// A callback returning a constrained variable can supply evidence for
+// that constraint even when the value is only produced in a lifted body.
+fn constrained(ast: &AstSlab, tokens: &CpuTokenSlab, node: usize, var: u64) -> bool {
+    match ast.tag.get(node) {
+        Some(&AST_TY_FORALL) => constrained(ast, tokens, ast.data_b[node] as usize, var),
+        Some(&AST_TY_USING) => constrained(ast, tokens, ast.data_b[node] as usize, var),
+        Some(&AST_TY_TUPLE) => {
+            let start = ast.data_a[node] as usize;
+            ast.extra[start..start + ast.data_b[node] as usize].iter()
+                .any(|&item| constrained(ast, tokens, item as usize, var))
+        }
+        Some(&AST_TY_APP) => {
+            let arg = ast.data_b[node] as usize;
+            (ast.tag.get(arg) == Some(&AST_TY_VAR) && tokens.hash[ast.tok[arg] as usize] == var)
+                || constrained(ast, tokens, ast.data_a[node] as usize, var)
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, tokens: &CpuTokenSlab) {
@@ -94,7 +115,18 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
             let mut node = ast.value_type(sig.sig_node as usize);
             let start = batch.params.len();
             while ast.tag.get(node) == Some(&AST_TY_ARROW) {
-                let key = slab.signature_type(scope, ast, tokens, ast.data_a[node] as usize, &mut batch.facts);
+                let arg = ast.data_a[node] as usize;
+                let mut ret = arg;
+                let mut arity = 0;
+                while ast.tag.get(ret) == Some(&AST_TY_ARROW) {
+                    ret = ast.data_b[ret] as usize;
+                    arity += 1;
+                }
+                if arity > 0 && ast.tag.get(ret) == Some(&AST_TY_VAR)
+                    && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[ret] as usize]) {
+                    batch.callbacks.push((id, batch.params.len() - start, arity));
+                }
+                let key = slab.signature_type(scope, ast, tokens, arg, &mut batch.facts);
                 batch.params.push(key.unwrap_or(0));
                 node = ast.data_b[node] as usize;
             }
@@ -105,6 +137,9 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
     }).collect();
     slab.signatures.params.reserve(batches.iter().map(|b| b.params.len()).sum());
     for mut batch in batches {
+        for (id, slot, arity) in batch.callbacks.drain(..) {
+            slab.callback_params.entry(id).or_default().push((slot, arity));
+        }
         slab.applications.extend(batch.facts.applications.drain());
         slab.field_types.extend(batch.facts.fields.drain());
         slab.signatures.append(batch);

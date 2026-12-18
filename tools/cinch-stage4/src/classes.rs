@@ -505,6 +505,8 @@ pub struct ClassSlab {
     /// Nominal identities are erased by machine representations (Int and U8
     /// both lower to CT_I64). Keep the original argument names for dispatch.
     signatures: signatures::Signatures,
+    callback_params: HashMap<u32, Vec<(usize, usize)>>,
+    callback_results: HashMap<(u32, usize), (usize, u64)>,
     methods_by_def: Vec<u32>,
     argument_slots: Vec<MethodArgument>,
     applications: HashMap<u64, (u64, usize)>,
@@ -1639,6 +1641,8 @@ pub fn build_and_check_classes(
     let mut slab = ClassSlab {
         specialized_heads,
         signatures,
+        callback_params: HashMap::new(),
+        callback_results: HashMap::new(),
         methods_by_def,
         argument_slots,
         applications: HashMap::new(),
@@ -1740,6 +1744,7 @@ struct Site {
 // Keep nominal identity through local aliases and saturated calls. The
 // runtime representation alone cannot tell Int, Nat and U8 apart.
 struct CallIndex {
+    function: u32,
     module: usize,
     parents: HashMap<usize, Option<usize>>,
     branches: HashMap<usize, Option<u64>>,
@@ -1761,7 +1766,7 @@ impl CallIndex {
                 _ => {}
             }
         }
-        Self { module: f.mod_id as usize, parents, locals, branches: HashMap::new() }
+        Self { function: f.def_id, module: f.mod_id as usize, parents, locals, branches: HashMap::new() }
     }
 }
 
@@ -1863,6 +1868,11 @@ impl ClassSlab {
             }
             let a = *core.data_a.get(arg)? as usize;
             break match *core.tag.get(arg)? {
+                CORE_LOCAL if applied > 0 && self.callback_results.contains_key(&(index.function, a)) => {
+                    let &(arity, result) = self.callback_results.get(&(index.function, a))?;
+                    if arity != applied { return None; }
+                    result
+                }
                 CORE_LOCAL if a >= params.len() => {
                     let rhs = (*index.locals.get(&a)?)?;
                     followed += 1;

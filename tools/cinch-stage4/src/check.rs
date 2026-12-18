@@ -1105,6 +1105,13 @@ struct OuterCaptureCtx {
     captures: Vec<(u16, u16)>, // (outer_slot, inner_slot)
 }
 
+struct Extract {
+    dst: u16,
+    parent: u16,
+    index: u16,
+    record: Option<GlobalId>,
+}
+
 struct BodyChecker<'a> {
     src: &'a [u8],
     tokens: &'a CpuTokenSlab,
@@ -1269,7 +1276,7 @@ impl<'a> BodyChecker<'a> {
         expected_ty: u32,
         mult: u8,
         scrut_slot: u16,
-        extracts: &mut Vec<(u16, u16, u16)>,
+        extracts: &mut Vec<Extract>,
         depth: u32,
     ) {
         if pat_node == NO_NODE || (pat_node as usize) >= self.ast.tag.len() {
@@ -1298,6 +1305,16 @@ impl<'a> BodyChecker<'a> {
                 self.bind_pattern_extracts(a, expected_ty, mult, scrut_slot, extracts, depth + 1);
             }
             AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
+                // A constructor pattern identifies its record even when
+                // the enclosing lambda has no explicit parameter types.
+                let record = if tag == AST_PAT_CON {
+                    self.member(tok).and_then(|id| {
+                        let def = self.hdr.defs[id as usize];
+                        (def.decl_tag == AST_DECL_RECORD).then_some(GlobalId {
+                            module: def.mod_id, member: def.name_hash,
+                        })
+                    })
+                } else { None };
                 for k in 0..(b as usize) {
                     let sub = self.ast.extra[a as usize + k];
                     if sub == NO_NODE || (sub as usize) >= self.ast.tag.len() {
@@ -1321,7 +1338,7 @@ impl<'a> BodyChecker<'a> {
                     let sub_ty = self.projected_type(expected_ty, field_idx as usize)
                         .unwrap_or_else(|| self.cells.fresh_var());
                     let sub_slot = self.alloc_anon_slot();
-                    extracts.push((sub_slot, scrut_slot, field_idx));
+                    extracts.push(Extract { dst: sub_slot, parent: scrut_slot, index: field_idx, record });
                     self.bind_pattern_extracts(sub, sub_ty, MULT_MANY, sub_slot, extracts, depth + 1);
                 }
             }
@@ -1386,11 +1403,12 @@ impl<'a> BodyChecker<'a> {
         } else { Some(test) }
     }
 
-    fn wrap_extracts(&mut self, extracts: &[(u16, u16, u16)], mut body: u32, body_rep: u8) -> u32 {
-        for &(dst_slot, parent_slot, field_idx) in extracts.iter().rev() {
-            let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, parent_slot as u32, 0);
-            let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, p, field_idx as u32);
-            body = self.chunk.push(CORE_LET, body_rep, dst_slot, proj, body);
+    fn wrap_extracts(&mut self, extracts: &[Extract], mut body: u32, body_rep: u8) -> u32 {
+        for field in extracts.iter().rev() {
+            let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, field.parent as u32, 0);
+            if let Some(record) = field.record { self.chunk.nominals.push((p, record)); }
+            let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, p, field.index as u32);
+            body = self.chunk.push(CORE_LET, body_rep, field.dst, proj, body);
         }
         body
     }
@@ -2033,7 +2051,7 @@ impl<'a> BodyChecker<'a> {
             }
             AST_EXPR_LET => {
                 let mark = self.locals.len();
-                let mut bind_nodes: Vec<(u16, u32, Vec<(u16, u16, u16)>)> = Vec::new();
+                let mut bind_nodes: Vec<(u16, u32, Vec<Extract>)> = Vec::new();
                 if a != NO_NODE && (a as usize) < self.ast.tag.len() && self.ast.tag[a as usize] == AST_EXPR_DO {
                     let es = self.ast.data_a[a as usize] as usize;
                     let el = self.ast.data_b[a as usize] as usize;
@@ -2131,7 +2149,7 @@ impl<'a> BodyChecker<'a> {
                 let mark = self.locals.len();
                 let mut last_c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
                 let mut last_ty = TID_UNIT;
-                let mut binds: Vec<(u16, u32, Vec<(u16, u16, u16)>)> = Vec::new();
+                let mut binds: Vec<(u16, u32, Vec<Extract>)> = Vec::new();
                 for k in 0..(b as usize) {
                     let st = self.ast.extra[a as usize + k];
                     if (st as usize) < self.ast.tag.len() && self.ast.tag[st as usize] == AST_EXPR_DO_BIND {
@@ -2530,7 +2548,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 // Reserve parameter slots `0..el` strictly in order so `IR_PARAM(k)` == `slot k`,
                 // then extract any destructured constructor/tuple/record parameter patterns!
                 let mut expected_ret = checker.instantiate_scheme(info.scheme_ty);
-                let mut param_extracts: Vec<(u16, u16, u16)> = Vec::new();
+                let mut param_extracts: Vec<Extract> = Vec::new();
                 if (info.root_node as usize) < ast.tag.len()
                     && ast.tag[info.root_node as usize] == AST_DECL_VAL_DEF
                 {

@@ -6,6 +6,7 @@ use super::*;
 struct Template {
     function: CoreFnMeta,
     receivers: Vec<usize>,
+    callbacks: Vec<(usize, usize)>,
 }
 
 impl CallIndex {
@@ -20,6 +21,11 @@ impl CallIndex {
 }
 
 fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Template> {
+    if let Some(callbacks) = classes.callback_params.get(&f.def_id) {
+        if callbacks.iter().all(|&(slot, _)| slot < f.arity as usize) {
+            return Some(Template { function: f, receivers: Vec::new(), callbacks: callbacks.clone() });
+        }
+    }
     let start = f.node_start as usize;
     let end = start + f.node_count as usize;
     let params = classes.signatures.parameters(f.def_id);
@@ -44,7 +50,7 @@ fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Templ
     }
     receivers.sort_unstable();
     receivers.dedup();
-    (!receivers.is_empty()).then_some(Template { function: f, receivers })
+    (!receivers.is_empty()).then_some(Template { function: f, receivers, callbacks: Vec::new() })
 }
 
 fn copy_function(core: &mut CoreSlab, f: CoreFnMeta, id: u32) {
@@ -67,7 +73,7 @@ fn copy_function(core: &mut CoreSlab, f: CoreFnMeta, id: u32) {
             CLAY_B => b = relocate(b),
             CLAY_AB => (a, b) = (relocate(a), relocate(b)),
             CLAY_EXTRA if b != 0 => a = copy_args(a, b),
-            CLAY_CLOSURE => unreachable!("templates exclude nested closures"),
+            CLAY_CLOSURE if core.aux[n] != 0 => b = copy_args(b, core.aux[n] as u32),
             _ => {}
         }
         core.tag.push(tag);
@@ -88,6 +94,76 @@ fn copy_function(core: &mut CoreSlab, f: CoreFnMeta, id: u32) {
     });
 }
 
+struct Functions(Vec<usize>);
+
+impl Functions {
+    fn get(&self, core: &CoreSlab, id: u32) -> Option<CoreFnMeta> {
+        core.fns.get(*self.0.get(id as usize)?).copied()
+    }
+
+    fn callback(&self, classes: &ClassSlab, core: &CoreSlab, caller: u32,
+                arg: usize, arity: usize) -> Option<u64> {
+        match core.tag[arg] {
+            CORE_LOCAL => {
+                let &(n, result) = classes.callback_results.get(&(caller, core.data_a[arg] as usize))?;
+                (n == arity).then_some(result)
+            }
+            CORE_CLOSURE => {
+                let body = self.get(core, core.data_a[arg])?;
+                if body.arity as usize != arity + 1 { return None; }
+                let mut index = CallIndex::new(core, &body);
+                classes.argument_hash(core, &[], &mut index, body.root_core as usize)
+            }
+            _ => None,
+        }
+    }
+
+    // Only copy a lifted body when a capture carries new evidence. The
+    // closure still receives the actual callback in its original slot.
+    fn propagate(&self, classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab, f: CoreFnMeta) {
+        for node in f.node_start as usize..(f.node_start + f.node_count) as usize {
+            if core.tag[node] != CORE_CLOSURE || core.aux[node] == 0 { continue; }
+            let target = core.data_a[node];
+            let Some(child) = self.get(core, target) else { continue };
+            let mut captures = Vec::new();
+            let mut body = child.root_core as usize;
+            while core.tag[body] == CORE_LET {
+                let projection = core.data_a[body] as usize;
+                if core.tag[projection] != CORE_PROJ { break; }
+                let env = core.data_a[projection] as usize;
+                if core.tag[env] != CORE_LOCAL || core.data_a[env] != 0 { break; }
+                let Some(i) = core.data_b[projection].checked_sub(2) else { break };
+                if i >= core.aux[node] as u32 { break; }
+                let value = core.extra[(core.data_b[node] + i) as usize] as usize;
+                if core.tag[value] == CORE_LOCAL {
+                    let outer = core.data_a[value] as usize;
+                    if let Some(&key) = classes.callback_results.get(&(f.def_id, outer)) {
+                        captures.push((core.aux[body] as usize, key));
+                    }
+                }
+                body = core.data_b[body] as usize;
+            }
+            if captures.is_empty() { continue; }
+            let id = clone_definition(hdr, target, child.arity);
+            for (slot, key) in captures {
+                classes.callback_results.insert((id, slot), key);
+            }
+            copy_function(core, child, id);
+            core.data_a[node] = id;
+        }
+    }
+}
+
+fn clone_definition(hdr: &mut HeaderIndex, target: u32, arity: u16) -> u32 {
+    let id = hdr.defs.len() as u32;
+    let mut def = hdr.defs[target as usize];
+    def.def_id = id;
+    def.arity = arity;
+    def.name_hash = 0;
+    hdr.defs.push(def);
+    id
+}
+
 struct Request {
     node: usize,
     template: usize,
@@ -95,7 +171,7 @@ struct Request {
 }
 
 fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
-            by_def: &[u32], templates: &[Template]) -> Vec<Request> {
+            by_def: &[u32], templates: &[Template], functions: &Functions) -> Vec<Request> {
     let mut result = Vec::new();
     let mut calls = None;
     for n in f.node_start as usize..(f.node_start + f.node_count) as usize {
@@ -107,6 +183,8 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         if args.len() != t.function.arity as usize { continue; }
         let params = classes.signatures.parameters(f.def_id);
         let Some(keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
+            .chain(t.callbacks.iter().map(|&(slot, arity)|
+                functions.callback(classes, core, f.def_id, args[slot], arity)))
             .collect::<Option<Vec<_>>>() else { continue };
         result.push(Request { node: n, template: id as usize, keys });
     }
@@ -118,6 +196,8 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
         && hdr.defs[f.def_id as usize].decl_tag == AST_DECL_VAL_DEF)
         .filter_map(|&f| template(classes, core, f)).collect();
     if templates.is_empty() { return; }
+    let mut functions = Functions(vec![usize::MAX; hdr.defs.len()]);
+    for (i, f) in core.fns.iter().enumerate() { functions.0[f.def_id as usize] = i; }
     let mut by_def = vec![u32::MAX; hdr.defs.len()];
     for (i, t) in templates.iter().enumerate() {
         by_def[t.function.def_id as usize] = i as u32;
@@ -130,7 +210,7 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
     let mut next = 0;
     while next < core.fns.len() {
         let pending: Vec<_> = core.fns[next..].par_iter()
-            .flat_map_iter(|f| requests(classes, core, f, &by_def, &templates)).collect();
+            .flat_map_iter(|f| requests(classes, core, f, &by_def, &templates, &functions)).collect();
         next = core.fns.len();
         for request in pending {
             let t = &templates[request.template];
@@ -138,14 +218,17 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
             if core.data_a[request.node] != target { continue; }
             let entry = instances.entry((target, request.keys));
             let id = *entry.or_insert_with_key(|(_, keys)| {
-                let id = hdr.defs.len() as u32;
+                let id = clone_definition(hdr, target, t.function.arity);
                 let types = classes.signatures.specialize(target, id, t.function.arity as usize);
                 for (&slot, &key) in t.receivers.iter().zip(keys) { types[slot] = key; }
-                let mut def = hdr.defs[target as usize];
-                def.def_id = id;
-                def.name_hash = 0;
-                hdr.defs.push(def);
+                for (&(slot, arity), &key) in t.callbacks.iter().zip(&keys[t.receivers.len()..]) {
+                    classes.callback_results.insert((id, slot), (arity, key));
+                }
                 copy_function(core, t.function, id);
+                if !t.callbacks.is_empty() {
+                    let copy = *core.fns.last().unwrap();
+                    functions.propagate(classes, hdr, core, copy);
+                }
                 id
             });
             core.data_a[request.node] = id;
