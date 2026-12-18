@@ -205,6 +205,27 @@ machine-property fix site attr modifiers d declarations =
         _ -> bad
       _ -> bad)
 
+-- `#[recurrence(M, fair = [...])]` on a machine of this block states
+-- `recur (P)`. The same attribute naming a definition is the depth-bound
+-- form and is left to that reading. The hint carries the target, then the
+-- whole argument on a second line when clauses follow the target.
+recurrence-hint: List (String, Fix) -> Span -> String -> String -> List Decl -> Decl
+recurrence-hint fix site name value declarations =
+  let written = string-drop 11 value
+      (target, argument) = case string-index-of "\n" written of
+        Some cut -> (string-take cut written, string-drop (parse-decl-nat-to-u64 (parse-decl-u64-to-nat cut + 1)) written)
+        None -> (written, written)
+      names-machine = any (\item -> case item of DMachine _ declared _ -> declared == target; _ -> False) declarations
+      leads = any (\clause -> case clause of ContractLeadsTo _ _ _ _ -> True; _ -> False)
+      recur = map (\clause -> case clause of
+        ContractFormula at "eventually" body -> ContractFormula at "recur" body
+        other -> other)
+  in if not names-machine then DInlineHint site name (Ok ("recurrence:" <> target))
+  else case liveness-attribute site name argument fix of
+    Some (machine, clauses) | not (leads clauses) -> DContract site "recurrence" name machine (recur clauses)
+    Some _ -> DUnmodeled site "`#[recurrence(...)]` takes no `to` clause: its formula is `[]<> P` (P recurs on every fair run), not `P ~> Q` (use `#[liveness(M, to = Q)]` for leads-to)"
+    None -> DUnmodeled site "`#[recurrence(...)]` names its machine, then the clauses `assume`, `fair`, `strong_fair`, `fair_each` and `strong_fair_each`"
+
 machine-view: Span -> List Decl -> String -> String -> String -> Option Expr -> Decl
 machine-view site declarations state target name rank =
   let matches = filter-map (\item -> case item of
@@ -228,6 +249,8 @@ finish-declarations fix declarations =
               _ -> item : acc
             [d] -> attach [] d
             _ -> item : acc
+        DInlineHint site name (Ok value) | string-starts-with "recurrence:" value ->
+          recurrence-hint fix site name value declarations : acc
         DForeign site "import" abi symbol name written -> case written of
           TApp _ (TName _ "Thunk") (TArg _ row (TArg _ result (TArgsEnd _))) ->
             nullary-foreign-import site abi symbol name row result written <> acc

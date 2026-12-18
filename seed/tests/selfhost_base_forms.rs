@@ -84,3 +84,18 @@ fn a_stable_machine_property_is_checked() {
         .expect_err("a latch that drops is not stable");
     assert!(error.contains("temporal stability violation"), "the refusal names the violation: {error}");
 }
+
+/// `#[recurrence(M, fair = [...])]` on a machine states that the predicate
+/// holds again and again on every fair run: a counter that wraps to zero is
+/// accepted, one that sticks at its top is refused, and so is a `to` clause.
+#[test]
+fn a_machine_recurrence_property_is_checked() {
+    check_sources(case("a_machine_recurrence_property_is_checked"), "<test>")
+        .unwrap_or_else(|error| panic!("the wrapping counter does not recur at zero: {error}"));
+    let error = check_sources(case("a_machine_recurrence_property_is_checked_2"), "<test>")
+        .expect_err("a counter that sticks never returns to zero");
+    assert!(error.contains("fair cycle"), "the refusal shows the cycle: {error}");
+    let error = check_sources(case("a_machine_recurrence_property_is_checked_3"), "<test>")
+        .expect_err("recurrence takes no `to` clause");
+    assert!(error.contains("takes no `to` clause"), "the refusal names the clause: {error}");
+}
