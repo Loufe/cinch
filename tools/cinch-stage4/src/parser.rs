@@ -1554,6 +1554,56 @@ impl<'a> DeclParser<'a> {
         self.chunk.push_node(AST_EXPR_IF, 0, es, el, kw)
     }
 
+    // Bound a case arm or do statement at its enclosing layout. A semicolon
+    // inside a let RHS belongs to that expression until the matching "in".
+    fn layout_end(&self, column: u16) -> (usize, Option<usize>) {
+        let mut bind = None;
+        let rhs_start = self.pos;
+        let mut scan = rhs_start;
+        let mut depth = 0i32;
+        let mut if_depth = 0i32;
+        let mut let_depth = 0i32;
+        while scan < self.end {
+            let fl = unsafe { *self.flags.get_unchecked(scan) };
+            let h = unsafe { *self.hash.get_unchecked(scan) };
+            let k = unsafe { *self.kind.get_unchecked(scan) };
+            if depth == 0 {
+                if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || (h == H_SEMI && let_depth == 0)) {
+                    break;
+                }
+                if k == TOK_OP && h == H_LARROW && bind.is_none() {
+                    bind = Some(scan);
+                }
+                if k == TOK_WORD && h == H_IN && let_depth == 0 {
+                    break;
+                }
+                if (fl & FLAG_LINE_START) != 0 && scan > rhs_start && if_depth == 0 && let_depth == 0 {
+                    if unsafe { *self.col.get_unchecked(scan) } <= column {
+                        break;
+                    }
+                }
+                if k == TOK_WORD {
+                    if h == H_IF {
+                        if_depth += 1;
+                    } else if h == H_ELSE && if_depth > 0 {
+                        if_depth -= 1;
+                    } else if h == H_LET {
+                        let_depth += 1;
+                    } else if h == H_IN && let_depth > 0 {
+                        let_depth -= 1;
+                    }
+                }
+            }
+            if (fl & FLAG_OPEN_DELIM) != 0 {
+                depth += 1;
+            } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
+                depth -= 1;
+            }
+            scan += 1;
+        }
+        (scan, bind)
+    }
+
     fn parse_case_expr(&mut self) -> u32 {
         let kw = self.bump();
         let scrut = self.parse_expr(0);
@@ -1572,47 +1622,7 @@ impl<'a> DeclParser<'a> {
                 let atok = self.pos as u32;
                 let pat = self.parse_pat_full();
                 if self.eat_op(H_ARROW) {
-                    // Bound RHS to offside layout of this arm (stop at next line with col <= alt_col at depth 0!)
-                    let rhs_start = self.pos;
-                    let mut scan = rhs_start;
-                    let mut depth = 0i32;
-                    let mut if_depth = 0i32;
-                    let mut let_depth = 0i32;
-                    while scan < self.end {
-                        let fl = unsafe { *self.flags.get_unchecked(scan) };
-                        let h = unsafe { *self.hash.get_unchecked(scan) };
-                        let k = unsafe { *self.kind.get_unchecked(scan) };
-                        if depth == 0 {
-                            if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || h == H_SEMI) {
-                                break;
-                            }
-                            if k == TOK_WORD && h == H_IN && let_depth == 0 {
-                                break;
-                            }
-                            if (fl & FLAG_LINE_START) != 0 && scan > rhs_start && if_depth == 0 && let_depth == 0 {
-                                if unsafe { *self.col.get_unchecked(scan) } <= alt_col {
-                                    break;
-                                }
-                            }
-                            if k == TOK_WORD {
-                                if h == H_IF {
-                                    if_depth += 1;
-                                } else if h == H_ELSE && if_depth > 0 {
-                                    if_depth -= 1;
-                                } else if h == H_LET {
-                                    let_depth += 1;
-                                } else if h == H_IN && let_depth > 0 {
-                                    let_depth -= 1;
-                                }
-                            }
-                        }
-                        if (fl & FLAG_OPEN_DELIM) != 0 {
-                            depth += 1;
-                        } else if (fl & FLAG_CLOSE_DELIM) != 0 && depth > 0 {
-                            depth -= 1;
-                        }
-                        scan += 1;
-                    }
+                    let (scan, _) = self.layout_end(alt_col);
                     let saved_end = self.end;
                     self.end = scan;
                     let rhs = self.parse_expr(0);
@@ -1644,24 +1654,28 @@ impl<'a> DeclParser<'a> {
                     break;
                 }
                 let stok = self.pos as u32;
-                if self.is_word(H_LET) {
-                    self.pos += 1;
+                let is_let = self.eat_word(H_LET);
+                let (end, bind) = self.layout_end(stmt_col);
+                if self.pos >= end { break; }
+                let saved_end = self.end;
+                self.end = end;
+                let stmt = if is_let {
                     let pat = self.parse_pat_atom();
                     let rhs = if self.eat_op(H_EQ) { self.parse_expr(0) } else { NO_NODE };
-                    let b = self.chunk.push_node(AST_EXPR_DO_BIND, 1, pat, rhs, stok);
-                    self.scratch.push(b);
+                    self.chunk.push_node(AST_EXPR_DO_BIND, 1, pat, rhs, stok)
+                } else if let Some(arrow) = bind {
+                    self.end = arrow;
+                    let pat = self.parse_pat_full();
+                    self.end = end;
+                    self.pos = arrow + 1;
+                    let rhs = self.parse_expr(0);
+                    self.chunk.push_node(AST_EXPR_DO_BIND, 0, pat, rhs, stok)
                 } else {
-                    let lhs = self.parse_expr(0);
-                    if self.eat_op(H_LARROW) {
-                        let rhs = self.parse_expr(0);
-                        let b = self.chunk.push_node(AST_EXPR_DO_BIND, 0, lhs, rhs, stok);
-                        self.scratch.push(b);
-                    } else if lhs != NO_NODE {
-                        self.scratch.push(lhs);
-                    } else {
-                        break;
-                    }
-                }
+                    self.parse_expr(0)
+                };
+                self.end = saved_end;
+                self.pos = end;
+                if stmt != NO_NODE { self.scratch.push(stmt); }
                 let _ = self.eat_punct(H_SEMI);
             }
         }
