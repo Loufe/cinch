@@ -1055,6 +1055,38 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         });
         hdr.fn_def_ids.push(id);
     }
+    // A point-free definition can expose the remaining arguments of a
+    // resolved global directly. Establish the ABI before parallel checking
+    // so callers and definitions agree, independent of declaration order.
+    let mut expanded = Vec::new();
+    for &id in &hdr.fn_def_ids {
+        let def = &hdr.defs[id as usize];
+        if def.decl_tag != AST_DECL_VAL_DEF || def.arity != 0 || def.scheme_ty == TID_ANY { continue; }
+        let mut head = def.body_node as usize;
+        let mut supplied = 0usize;
+        while ast.tag.get(head) == Some(&AST_EXPR_APP) {
+            supplied += 1;
+            head = ast.data_a[head] as usize;
+        }
+        if supplied == 0 || ast.tag.get(head) != Some(&AST_EXPR_VAR) { continue; }
+        let name = tokens.hash[ast.tok[head] as usize];
+        let Some(target) = hdr.resolve_global(def.mod_id as usize, name) else { continue };
+        let arity = hdr.defs[target as usize].arity as usize;
+        if supplied >= arity { continue; }
+        let missing = (arity - supplied) as u16;
+        let mut ty = def.scheme_ty as usize;
+        let mut declared = 0;
+        while hdr.global_types.tag.get(ty) == Some(&TY_ARROW) {
+            declared += 1;
+            ty = hdr.global_types.data_b[ty] as usize;
+        }
+        if declared == missing as usize {
+            expanded.push((id, missing));
+        }
+    }
+    for (id, arity) in expanded {
+        hdr.defs[id as usize].arity = arity;
+    }
     hdr
 }
 
@@ -2403,7 +2435,22 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     }
                 }
 
-                let (mut root_core, body_ty) = checker.check_expr(info.body_node, 0);
+                let explicit = if info.decl_tag == AST_DECL_VAL_DEF {
+                    ast.decl_metas[info.decl_idx as usize].arity
+                } else {
+                    info.arity
+                };
+                if explicit < info.arity {
+                    checker.next_slot = info.arity;
+                }
+                let (mut root_core, mut body_ty) = checker.check_expr(info.body_node, 0);
+                for slot in explicit..info.arity {
+                    let (_, arg_ty, result) = checker.cells.inspect(&hdr.global_types, expected_ret);
+                    let rep = checker.cells.core_rep(&hdr.global_types, arg_ty);
+                    let arg = checker.chunk.push(CORE_LOCAL, rep, 0, slot as u32, 0);
+                    (root_core, body_ty) = checker.apply((root_core, body_ty), (arg, arg_ty));
+                    expected_ret = result;
+                }
                 checker.chunk.unifications += 1;
                 if !checker.cells.unify(&hdr.global_types, body_ty, expected_ret, 0) {
                     checker.chunk.type_warnings += 1;
