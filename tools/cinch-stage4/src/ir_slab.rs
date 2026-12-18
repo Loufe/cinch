@@ -22,6 +22,7 @@ pub const IR_MOV: u8 = 5;          // dst = vreg, src_a = src_vreg
 pub const IR_ADD: u8 = 6;          // dst = src_a + src_b
 pub const IR_SUB: u8 = 7;
 pub const IR_MUL: u8 = 8;
+pub const IR_UMULH: u8 = 55;
 pub const IR_DIV: u8 = 9;
 pub const IR_MOD: u8 = 10;
 pub const IR_NEG: u8 = 11;         // dst = -src_a
@@ -368,6 +369,7 @@ impl<'a> FnLowerer<'a> {
                     PRIM_ADD => IR_ADD,
                     PRIM_SUB => IR_SUB,
                     PRIM_MUL => IR_MUL,
+                    PRIM_UMULH => IR_UMULH,
                     PRIM_DIV => IR_DIV,
                     PRIM_MOD => IR_MOD,
                     PRIM_EQ => IR_CMP_EQ,
@@ -720,6 +722,7 @@ fn is_pure_op(op: u8) -> bool {
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_NEG
             | IR_CMP_EQ
             | IR_CMP_NE
@@ -754,6 +757,7 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV
@@ -799,6 +803,7 @@ fn op_uses_src_b_vreg(op: u8) -> bool {
         IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV
@@ -837,6 +842,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_ADD
             | IR_SUB
             | IR_MUL
+            | IR_UMULH
             | IR_DIV
             | IR_MOD
             | IR_UDIV

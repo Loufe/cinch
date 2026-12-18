@@ -670,7 +670,7 @@ fn emit_fn_aarch64(
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }
-            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
+            IR_ADD | IR_SUB | IR_MUL | IR_UMULH | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
             | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR => {
                 let ra = load_vreg(sa, X16, locs, spill_base_off, out);
                 let rb = load_vreg(sb, X12, locs, spill_base_off, out);
@@ -679,6 +679,7 @@ fn emit_fn_aarch64(
                     IR_ADD => out.push(enc_add_reg(rd, ra, rb)),
                     IR_SUB => out.push(enc_sub_reg(rd, ra, rb)),
                     IR_MUL => out.push(enc_mul(rd, ra, rb)),
+                    IR_UMULH => out.push(0x9bc0_7c00 | (rb << 16) | (ra << 5) | rd),
                     IR_DIV => out.push(enc_sdiv(rd, ra, rb)),
                     IR_MOD => {
                         out.push(enc_sdiv(X11, ra, rb));

@@ -34,6 +34,7 @@ impl<'a> Input<'a> {
             b"i16" => Some(16),
             b"i32" => Some(32),
             b"i64" => Some(64),
+            b"i128" => Some(128),
             _ => None,
         }
     }
@@ -69,6 +70,8 @@ struct Fragment<'a> {
 
 impl Fragment<'_> {
     fn operand(&mut self, c: &mut LocalCoreChunk, width: u32) -> Option<u32> {
+        // Wide intermediates never cross the one-word call ABI.
+        if width > 64 { return None; }
         let token = self.input.next()?;
         if token != b"%" {
             let negative = token == b"-";
@@ -90,6 +93,58 @@ impl Fragment<'_> {
         }
         let arg = c.push(CORE_LOCAL, CT_I64, 0, slot.into(), 0);
         Some(narrow(c, arg, width))
+    }
+
+    // A wide SSA value uses two word locals, with the anonymous high
+    // word immediately before the named low word. Neither needs a box.
+    fn pair(&mut self, low: u32, high: u32) -> (u32, u32) {
+        self.bindings.push((b"", 64, high));
+        (128, low)
+    }
+
+    fn wide_operand(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
+        self.input.expect(b"%")?;
+        let name = self.input.next()?;
+        let i = self.bindings.iter().position(|b| b.0 == name && b.1 == 128)?;
+        let slot = u32::from(self.arity) + i as u32;
+        let low = c.push(CORE_LOCAL, CT_I64, 0, slot, 0);
+        let high = c.push(CORE_LOCAL, CT_I64, 0, slot - 1, 0);
+        Some((low, high))
+    }
+
+    fn wide_instruction(&mut self, c: &mut LocalCoreChunk, op: &[u8]) -> Option<(u32, u32)> {
+        let (lo, hi) = self.wide_operand(c)?;
+        match op {
+            b"trunc" => {
+                self.input.expect(b"to")?;
+                let dest = self.input.width()?;
+                if dest > 64 { return None; }
+                Some((dest, narrow(c, lo, dest)))
+            }
+            b"lshr" => {
+                self.input.expect(b",")?;
+                self.input.expect(b"64")?;
+                Some(self.pair(hi, literal(c, 0)))
+            }
+            b"mul" => {
+                self.input.expect(b",")?;
+                let (rhs, upper) = self.wide_operand(c)?;
+                let low = c.push(CORE_PRIMOP, CT_I64, PRIM_MUL, lo, rhs);
+                let mut high = c.push(CORE_PRIMOP, CT_I64, PRIM_UMULH, lo, rhs);
+                // The high-high term vanishes modulo 2^128.
+                for (a, b) in [(hi, rhs), (upper, lo)] {
+                    let slot = c.data_a[a as usize] as usize - self.arity as usize;
+                    let binding = self.bindings[slot].2 as usize;
+                    if c.tag[binding] == CORE_LIT_INT && c.data_a[binding] == 0 && c.data_b[binding] == 0 {
+                        continue;
+                    }
+                    let cross = c.push(CORE_PRIMOP, CT_I64, PRIM_MUL, a, b);
+                    high = c.push(CORE_PRIMOP, CT_I64, PRIM_ADD, high, cross);
+                }
+                Some(self.pair(low, high))
+            }
+            _ => None,
+        }
     }
 
     fn instruction(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
@@ -124,12 +179,16 @@ impl Fragment<'_> {
         let cmp = op == b"icmp";
         let pred = if cmp { self.input.next()? } else { op };
         let width = self.input.width()?;
+        if width == 128 { return self.wide_instruction(c, op); }
         let mut a = self.operand(c, width)?;
         if matches!(op, b"trunc" | b"sext" | b"zext") {
             self.input.expect(b"to")?;
             let dest = self.input.width()?;
             if width == dest || (width > dest) != (op == b"trunc") {
                 return None;
+            }
+            if dest == 128 {
+                return (op == b"zext").then(|| self.pair(a, literal(c, 0)));
             }
             if op == b"sext" {
                 a = signed(c, a, width);

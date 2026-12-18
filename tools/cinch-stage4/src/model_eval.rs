@@ -161,6 +161,7 @@ fn eval_core_val_node(
                 PRIM_ADD => li.wrapping_add(ri),
                 PRIM_SUB => li.wrapping_sub(ri),
                 PRIM_MUL => li.wrapping_mul(ri),
+                PRIM_UMULH => ((li as u64 as u128 * ri as u64 as u128) >> 64) as i64,
                 PRIM_DIV => if ri != 0 { li.wrapping_div(ri) } else { 0 },
                 PRIM_MOD => if ri != 0 { li.wrapping_rem(ri) } else { 0 },
                 PRIM_EQ => i64::from(l == r),

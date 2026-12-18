@@ -77,6 +77,7 @@ pub const PRIM_UDIV: u16 = 26;
 pub const PRIM_UMOD: u16 = 27;
 pub const PRIM_NOT: u16 = 28;
 pub const PRIM_BNOT: u16 = 29;
+pub const PRIM_UMULH: u16 = 30;
 
 // ── Core node layout for parallel chunk rebasing ────────────────────────────
 pub const CLAY_NONE: u8 = 0;
