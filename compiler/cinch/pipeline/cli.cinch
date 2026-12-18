@@ -62,7 +62,7 @@ export ServeObject, ServeStream, StepFailure, StepSuccess, TypesOnly, admitted-b
 export after-check-artifacts-tuned, after-check-tuned, after-emit, after-object-client-hashed-tuned
 export after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned
 export arena-first-chunk, arena-leave, arena-new, build-manifest-path, capability-array, check-expanded-source
-export check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
+export prepare-object-client, check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
 export check-source-phase, check-source-phase-tuned, check-source-using, checked-admitted-source-tuned
 export checked-object-bytes, checked-overlay-source, checked-source
 export checked-source-tuned, checks-only, compile-manifest-profile-mode, compile-manifest-profile-mode-tuned
@@ -643,7 +643,7 @@ emit-object-client-tuned tuning inlining debug reclaim profile mode admitted pro
   let interfaces = admitted.interfaces-members
       headers = module-name-index (interface-fixity-headers interfaces)
   in emit-object-client-using-tuned tuning inlining debug reclaim profile mode interfaces provider
-    (\name src -> parse-for-tuning tuning name src headers) (\bytes program -> check-object-client-tuned tuning profile bytes program admitted) source ir
+    (\name src -> parse-for-tuning tuning name src headers) (prepare-object-client tuning profile admitted) source ir
 emit-object-client-using: forall r. Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> List LoadedInterface -> RuntimeObject -> (String -> Bytes -> ParseOutcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO r] Int
 emit-object-client-using inlining debug reclaim profile mode interfaces provider parse check source ir =
   emit-object-client-using-tuned default-tuning inlining debug reclaim profile mode interfaces provider parse check source ir
@@ -788,8 +788,10 @@ checked-source: TargetProfile -> Program -> List LoadedInterface -> Result (List
 checked-source profile program interfaces = checked-source-tuned default-tuning profile program interfaces
 checked-source-tuned: CompileTuning -> TargetProfile -> Program -> List LoadedInterface -> Result (List Diagnostic) CheckedProgram
 checked-source-tuned tuning profile program interfaces = check-source-phase-tuned tuning profile interfaces (\input -> resolve-program-with input interfaces) program
-checked-admitted-source-tuned: CompileTuning -> TargetProfile -> ValidatedInterfaces -> List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram
-checked-admitted-source-tuned tuning profile checked overlays program =
+-- Prepare the immutable interface context once. Every expansion still
+-- resolves its own overlays and establishes its own retention evidence.
+checked-admitted-source-tuned: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram)
+checked-admitted-source-tuned tuning profile checked =
   let ptuning = profile-tuning profile tuning in
   let interfaces = checked.interfaces-members in
   let admitted = canonical-interface-validation checked in
@@ -797,11 +799,12 @@ checked-admitted-source-tuned tuning profile checked overlays program =
   let check = case admitted of
         Ok canonical -> prepare-admitted-check-dynamic canonical ptuning
         Err message -> \retained -> check-and-retain-with-interfaces-tuned ptuning interfaces in
-  let stage-resolve = \input -> case resolve input overlays of
-        (resolved, errors, retained) -> (resolved, errors) in
-  check-expanded-source interfaces stage-resolve
-    (\expanded -> case resolve expanded overlays of
-      (resolved, errors, retained) -> retain-resolved-source profile (check retained) (resolved, errors)) program
+  \overlays program ->
+    let stage-resolve = \input -> case resolve input overlays of
+          (resolved, errors, retained) -> (resolved, errors) in
+    check-expanded-source interfaces stage-resolve
+      (\expanded -> case resolve expanded overlays of
+        (resolved, errors, retained) -> retain-resolved-source profile (check retained) (resolved, errors)) program
 
 -- Both closures were prepared from the same admitted package. Only the
 -- final resolution can attest to the documents the checker receives.
@@ -973,7 +976,11 @@ check-object-source profile interfaces check source program =
 
 check-object-client-tuned: CompileTuning -> TargetProfile -> Bytes -> Program -> ValidatedInterfaces -> Result String CheckedProgram
 check-object-client-tuned tuning profile source program checked =
-  check-object-client-using profile (checked.interfaces-members) (checked-admitted-source-tuned tuning profile checked) source program
+  prepare-object-client tuning profile checked source program
+prepare-object-client: CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram)
+prepare-object-client tuning profile checked =
+  let check = checked-admitted-source-tuned tuning profile checked in
+  \source program -> check-object-client-using profile (checked.interfaces-members) check source program
 check-object-client-using: TargetProfile -> List LoadedInterface -> (List LoadedInterface -> Program -> Result (List Diagnostic) CheckedProgram) -> Bytes -> Program -> Result String CheckedProgram
 check-object-client-using profile interfaces check source program = case object-source-conflict (program.modules) interfaces of
   Some name -> Err ("bootstrap.object: module " <> name <> " is already supplied by the library object; rebuild the library to change it")
