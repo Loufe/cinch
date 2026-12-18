@@ -62,6 +62,7 @@ pub const AST_EXPR_NEG: u8 = 54;
 pub const AST_EXPR_CASE_ALT: u8 = 55;
 pub const AST_EXPR_DO_BIND: u8 = 56;
 pub const AST_EXPR_FIELD_INIT: u8 = 57;
+pub const AST_EXPR_SPREAD: u8 = 59; // record update source
 pub const AST_EXPR_GUARDED: u8 = 58; // condition and arm body
 
 // ── Type tags (64..95) ──────────────────────────────────────────────────────
@@ -177,5 +178,18 @@ impl LocalAstChunk {
         let start = self.extra.len() as u32;
         self.extra.extend_from_slice(items);
         (start, items.len() as u32)
+    }
+}
+
+impl AstSlab {
+    /// Quantifiers and constraints do not occupy value argument slots.
+    pub(crate) fn value_type(&self, mut node: usize) -> usize {
+        loop {
+            node = match self.tag.get(node) {
+                Some(&AST_TY_FORALL) => self.data_b[node] as usize,
+                Some(&AST_TY_USING) => self.data_a[node] as usize,
+                _ => return node,
+            };
+        }
     }
 }

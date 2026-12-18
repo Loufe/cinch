@@ -315,6 +315,7 @@ impl ModuleScope {
 }
 
 pub struct HeaderIndex {
+    pub(crate) constructor_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     string_constructor: Option<u32>,
     // Indexed by resolved definition, never by a source-level alias.
     runtime_imports: std::collections::HashMap<u32, crate::runtime_abi::RuntimeImport>,
@@ -324,8 +325,8 @@ pub struct HeaderIndex {
     pub mod_tables: Vec<FlatHashMap>,
     /// Global fallback symbol index for cross-module prelude/re-export resolution.
     pub(crate) global_syms: FlatHashMap,
-    /// Record declaration and field spelling -> zero-based slot.
-    record_fields: std::collections::HashMap<(u32, u64), u32>,
+    /// Record declaration and field spelling -> (zero-based slot, AST type).
+    record_fields: std::collections::HashMap<(u32, u64), (u32, u32)>,
     // Anonymous records may share a slot only when all layouts agree.
     field_indices: FlatHashMap,
     /// Indices into `defs` of all checkable function/value definitions.
@@ -356,19 +357,12 @@ impl HeaderIndex {
 }
 
 /// Count arrow parameters in a parsed AST type (handles `forall ... => a -> b -> Ret`).
-fn count_ast_type_arrows(ast: &AstSlab, mut node: u32) -> u16 {
+fn count_ast_type_arrows(ast: &AstSlab, node: u32) -> u16 {
+    let mut node = ast.value_type(node as usize);
     let mut n: u16 = 0;
-    let mut hops = 0u32;
-    while node != NO_NODE && hops < 65_536 && (node as usize) < ast.tag.len() {
-        hops += 1;
-        match ast.tag[node as usize] {
-            AST_TY_FORALL | AST_TY_USING => node = ast.data_b[node as usize],
-            AST_TY_ARROW => {
-                n = n.saturating_add(1);
-                node = ast.data_b[node as usize];
-            }
-            _ => break,
-        }
+    while ast.tag.get(node) == Some(&AST_TY_ARROW) {
+        n = n.checked_add(1).expect("arrow arity exceeds Core slot range");
+        node = ast.value_type(ast.data_b[node] as usize);
     }
     n
 }
@@ -619,7 +613,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         scope: ModuleScope,
         table: FlatHashMap,
         defs: Vec<GlobalDefInfo>,
-        fields: Vec<(u32, u64, u32)>,
+        fields: Vec<(u32, u64, u32, u32)>,
         local_types: TypeSlab,
     }
 
@@ -712,7 +706,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                                     if (ftok as usize) < tokens.hash.len() {
                                         let fh = tokens.hash[ftok as usize];
                                         if fh != 0 {
-                                            fields.push((d_idx, fh, k as u32));
+                                            fields.push((d_idx, fh, k as u32, ast.data_b[fn_node]));
                                         }
                                     }
                                 }
@@ -955,8 +949,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         scopes.push(mh.scope);
         mod_tables.push(mh.table);
 
-        for (record, fh, fidx) in mh.fields {
-            record_fields.insert((record, fh), fidx);
+        for (record, fh, fidx, ty) in mh.fields {
+            record_fields.insert((record, fh), (fidx, ty));
             let slot = match field_indices.get(fh) {
                 Some(old) if old != fidx => u32::MAX,
                 _ => fidx,
@@ -1026,6 +1020,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             .then_some(ctor_id)
     });
     let mut hdr = HeaderIndex {
+        constructor_fields: crate::projections::collect(ast, tokens, &defs, &scopes),
         string_constructor,
         runtime_imports,
         scopes,
@@ -1230,6 +1225,42 @@ impl<'a> BodyChecker<'a> {
         });
     }
 
+    // Instantiate a constructor projection from the scrutinee's applied
+    // type. Type applications are left associated, so the final argument
+    // is the first one encountered while walking back to the head.
+    fn projected_type(&mut self, ty: u32, slot: usize) -> Option<u32> {
+        use crate::projections::Field;
+        let root = self.cells.resolve(ty);
+        let mut head = root;
+        let mut arity = 0usize;
+        loop {
+            let (tag, id, _) = self.cells.inspect(&self.hdr.global_types, head);
+            match tag {
+                TY_APP => {
+                    arity += 1;
+                    head = self.cells.resolve(id);
+                }
+                TY_CON => {
+                    let field = *self.hdr.constructor_fields.get(&id)?.get(slot)?;
+                    return match field {
+                        Field::Recursive => Some(root),
+                        Field::Named(id) => self.hdr.definition(id).map(|d| self.hdr.defs[d as usize].scheme_ty),
+                        Field::Parameter(i) if i < arity => {
+                            let mut node = root;
+                            for _ in 0..arity - i - 1 {
+                                let (_, parent, _) = self.cells.inspect(&self.hdr.global_types, node);
+                                node = self.cells.resolve(parent);
+                            }
+                            Some(self.cells.inspect(&self.hdr.global_types, node).2)
+                        }
+                        _ => None,
+                    };
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// Bind all variables in `pat_node` assuming the matched value is already in `scrut_slot`,
     /// recording `(dst_slot, parent_slot, field_idx)` projections in `extracts`.
     fn bind_pattern_extracts(
@@ -1287,7 +1318,8 @@ impl<'a> BodyChecker<'a> {
                     } else {
                         k as u16
                     };
-                    let sub_ty = self.cells.fresh_var();
+                    let sub_ty = self.projected_type(expected_ty, field_idx as usize)
+                        .unwrap_or_else(|| self.cells.fresh_var());
                     let sub_slot = self.alloc_anon_slot();
                     extracts.push((sub_slot, scrut_slot, field_idx));
                     self.bind_pattern_extracts(sub, sub_ty, MULT_MANY, sub_slot, extracts, depth + 1);
@@ -1306,7 +1338,7 @@ impl<'a> BodyChecker<'a> {
             AST_PAT_LIT if self.tokens.kind[tok as usize] == crate::slab::TOK_CHAR =>
                 (ALT_KIND_INT, self.decode_char_tok(tok)),
             AST_PAT_LIT => (ALT_KIND_INT, self.parse_i64_tok(tok) as u32),
-            AST_PAT_LIST if self.ast.data_b[i] == 0 => (ALT_KIND_CTOR, LIST_NIL_TAG),
+            AST_PAT_LIST => (ALT_KIND_CTOR, if self.ast.data_b[i] == 0 { LIST_NIL_TAG } else { LIST_CONS_TAG }),
             AST_PAT_CON => match self.tokens.hash[tok as usize] {
                 crate::parser::H_LIST_CONS | H_OP_CONS => (ALT_KIND_CTOR, LIST_CONS_TAG),
                 H_TRUE => (ALT_KIND_INT, 1),
@@ -1324,7 +1356,7 @@ impl<'a> BodyChecker<'a> {
     fn pattern_condition(&mut self, pat: u32, value: u32, mut tail: Option<u32>, outer: bool) -> Option<u32> {
         let i = pat as usize;
         let kind = *self.ast.tag.get(i)?;
-        if matches!(kind, AST_PAT_CON | AST_PAT_TUPLE) {
+        if matches!(kind, AST_PAT_CON | AST_PAT_TUPLE | AST_PAT_LIST) {
             let start = self.ast.data_a[i] as usize;
             for k in (0..self.ast.data_b[i]).rev() {
                 let sub = self.ast.extra[start + k as usize];
@@ -1453,14 +1485,26 @@ impl<'a> BodyChecker<'a> {
         (node, ty)
     }
 
+    fn named_type(&self, module: usize, node: u32) -> Option<GlobalId> {
+        crate::projections::named_type(&self.hdr.scopes[module], self.ast, self.tokens, node as usize)
+    }
+
     fn field_slot(&mut self, ty: u32, name: u64) -> Option<u32> {
+        self.field(ty, name).map(|(slot, _)| slot)
+    }
+
+    fn field(&mut self, ty: u32, name: u64) -> Option<(u32, Option<GlobalId>)> {
         let mut head = self.cells.resolve(ty);
         loop {
             let (tag, id, _) = self.cells.inspect(&self.hdr.global_types, head);
             match tag {
-                TY_CON if id != u32::MAX => return self.hdr.record_fields.get(&(id, name)).copied(),
+                TY_CON if id != u32::MAX => {
+                    let &(slot, node) = self.hdr.record_fields.get(&(id, name))?;
+                    let owner = self.ast.decl_metas[id as usize].mod_id;
+                    return Some((slot, self.named_type(owner as usize, node)));
+                }
                 TY_APP => head = self.cells.resolve(id),
-                _ => return self.hdr.field_indices.get(name).filter(|&slot| slot != u32::MAX),
+                _ => return self.hdr.field_indices.get(name).filter(|&slot| slot != u32::MAX).map(|slot| (slot, None)),
             }
         }
     }
@@ -1548,6 +1592,12 @@ impl<'a> BodyChecker<'a> {
             self.chunk.type_warnings += 1;
         }
         let rep = self.cells.core_rep(&self.hdr.global_types, ret_ty);
+        // A Cinch arrow consumes a closure with an environment argument.
+        // Native callback slots instead retain their raw code pointer.
+        let ca = if tag == TY_ARROW && matches!(self.chunk.tag[ca as usize], CORE_GLOBAL | CORE_CTOR)
+            && self.cells.inspect(global, param).0 == TY_ARROW {
+            self.close_application(ca)
+        } else { ca };
         let c = self.chunk.push(CORE_APP, rep, 0, cf, ca);
         (c, ret_ty)
     }
@@ -1593,10 +1643,7 @@ impl<'a> BodyChecker<'a> {
 
     // Only close a complete expression, never an intermediate application
     // in the spine of a direct call. Captures are evaluated once, in order.
-    fn close_partial(&mut self, root: u32) -> u32 {
-        // Bare references also serve as raw native callbacks. Only
-        // applications with bound arguments require a capture environment.
-        if self.chunk.tag[root as usize] != CORE_APP { return root; }
+    fn close_application(&mut self, root: u32) -> u32 {
         let mut head = root as usize;
         let mut supplied = 0;
         while self.chunk.tag[head] == CORE_APP {
@@ -1642,7 +1689,8 @@ impl<'a> BodyChecker<'a> {
 
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
         let (root, ty) = self.check_expr_as(node, depth, TID_ANY);
-        (self.close_partial(root), ty)
+        let root = if self.chunk.tag[root as usize] == CORE_APP { self.close_application(root) } else { root };
+        (root, ty)
     }
 
     fn check_expr_as(&mut self, node: u32, depth: u32, record_ty: u32) -> (u32, u32) {
@@ -2116,13 +2164,22 @@ impl<'a> BodyChecker<'a> {
             AST_EXPR_TUPLE | AST_EXPR_LIST | AST_EXPR_RECORD => {
                 let base = self.scratch.len();
                 let mut elem_ty = TID_ANY;
+                let mut spread = None;
                 if tag == AST_EXPR_RECORD && b > 0 {
                     // Place named record fields into their declared 0-based field slots!
                     let mut slots: Vec<u32> = Vec::new();
                     let mut has_named = false;
                     for k in 0..(b as usize) {
                         let elem = self.ast.extra[a as usize + k];
-                        if (elem as usize) < self.ast.tag.len()
+                        if self.ast.tag.get(elem as usize) == Some(&AST_EXPR_SPREAD) {
+                            let (source, _) = self.check_expr(self.ast.data_b[elem as usize], depth + 1);
+                            let slot = self.alloc_anon_slot();
+                            spread = Some((slot, source));
+                            let (kind, _, size) = self.cells.inspect(&self.hdr.global_types, record_ty);
+                            if kind == TY_CON && slots.len() < size as usize {
+                                slots.resize(size as usize, NO_CORE);
+                            }
+                        } else if (elem as usize) < self.ast.tag.len()
                             && self.ast.tag[elem as usize] == AST_EXPR_FIELD_INIT
                         {
                             has_named = true;
@@ -2145,11 +2202,15 @@ impl<'a> BodyChecker<'a> {
                             slots.push(ce);
                         }
                     }
-                    if has_named {
-                        for s in &mut slots {
-                            if *s == NO_CORE {
-                                *s = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
-                            }
+                    if has_named || spread.is_some() {
+                        for (index, field) in slots.iter_mut().enumerate() {
+                            if *field != NO_CORE { continue; }
+                            *field = if let Some((slot, _)) = spread {
+                                let base = self.chunk.push(CORE_LOCAL, CT_PTR, 0, slot as u32, 0);
+                                self.chunk.push(CORE_PROJ, CT_I64, 0, base, index as u32)
+                            } else {
+                                self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0)
+                            };
                         }
                     }
                     self.scratch.extend_from_slice(&slots);
@@ -2178,25 +2239,38 @@ impl<'a> BodyChecker<'a> {
                     TID_PTR
                 };
                 let rep = if b == 0 && tag == AST_EXPR_TUPLE { CT_UNIT } else { CT_PTR };
-                let c = self.chunk.push(core_tag, rep, 0, es, el);
+                let mut c = self.chunk.push(core_tag, rep, 0, es, el);
+                if let Some((slot, source)) = spread {
+                    c = self.chunk.push(CORE_LET, rep, slot, source, c);
+                }
                 (c, out_ty)
             }
             AST_EXPR_PROJ => {
                 let (cb, tb) = self.check_expr(a, depth + 1);
-                let fidx = if (tok as usize) < self.tokens.hash.len() {
-                    if self.tokens.kind[tok as usize] == crate::slab::TOK_INT {
-                        self.parse_i64_tok(tok).max(0) as u32
-                    } else {
-                        self.field_slot(tb, self.tokens.hash[tok as usize]).unwrap_or(0)
-                    }
+                let (slot, nominal) = if self.tokens.kind.get(tok as usize) == Some(&crate::slab::TOK_INT) {
+                    (self.parse_i64_tok(tok).max(0) as u32, None)
                 } else {
-                    0
+                    self.tokens.hash.get(tok as usize).and_then(|&name| self.field(tb, name)).unwrap_or((0, None))
                 };
-                let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, fidx);
-                (c, fv)
+                let c = self.chunk.push(CORE_PROJ, CT_I64, 0, cb, slot);
+                if let Some(id) = nominal {
+                    self.chunk.nominals.push((c, id));
+                    if let Some(def) = self.hdr.definition(id) {
+                        return (c, self.hdr.defs[def as usize].scheme_ty);
+                    }
+                }
+                (c, self.cells.fresh_var())
             }
-            AST_EXPR_ANN => self.check_expr(a, depth + 1),
+            AST_EXPR_ANN => {
+                let (inner, inferred) = self.check_expr(a, depth + 1);
+                if let Some(id) = self.named_type(self.mod_id, b) {
+                    self.chunk.nominals.push((inner, id));
+                    if let Some(def) = self.hdr.definition(id) {
+                        return (inner, self.hdr.defs[def as usize].scheme_ty);
+                    }
+                }
+                (inner, inferred)
+            }
             AST_EXPR_WHERE => {
                 let mark = self.locals.len();
                 if b != NO_NODE && (b as usize) < self.ast.tag.len() {
@@ -2694,7 +2768,10 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
     });
     let merge_ms = t_merge.elapsed().as_secs_f64() * 1000.0;
 
+    let nominals = chunks.iter().zip(node_bases).flat_map(|((chunk, _), base)|
+        chunk.nominals.iter().map(move |&(node, id)| (base + node, id))).collect();
     let core = CoreSlab {
+        nominals,
         tag,
         rep,
         aux,

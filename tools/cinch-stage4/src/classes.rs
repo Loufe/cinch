@@ -7,6 +7,8 @@
 //! flat arrays indexed by `u32` IDs and 64-bit FNV-1a hashes.
 
 mod family;
+mod specialize;
+use crate::projections;
 use family::{Patterns, family_equation};
 use crate::ast_slab::*;
 use crate::check::{FlatHashMap, GlobalId, HeaderIndex, ModuleScope};
@@ -506,6 +508,10 @@ pub struct ClassSlab {
     methods_by_def: HashMap<u32, usize>,
     argument_slots: Vec<MethodArgument>,
     applications: HashMap<u64, (u64, usize)>,
+    field_types: HashMap<(u64, u32), u64>,
+    constructor_fields: HashMap<u64, Vec<projections::Field>>,
+    list_types: Vec<Option<u64>>,
+    specialized_heads: std::collections::HashSet<(u32, u64)>,
     pub class_by_hash: FlatHashMap,
     pub method_by_hash: FlatHashMap,
     pub tf_reduce_map: FlatHashMap,
@@ -799,6 +805,10 @@ impl MethodInfo {
     }
 }
 
+fn shape_step(hash: u64, key: u64) -> u64 {
+    (hash ^ key).wrapping_mul(1099511628211)
+}
+
 // Alpha-equivalent unconstrained applications share a key. Keep arity
 // and the resolved type constructor, independent of binder spelling.
 fn generic_head(head: u64, arity: usize) -> u64 {
@@ -854,7 +864,7 @@ fn parse_head_arg(scope: &ModuleScope, tokens: &CpuTokenSlab, mut pos: usize, en
         while q < pos.saturating_sub(1) {
             let (hq, next) = scope.reference(tokens, q, pos - 1);
             q = next;
-            shape_hash = (shape_hash ^ hq).wrapping_mul(1099511628211);
+            shape_hash = shape_step(shape_hash, hq);
             tok_count += 1;
         }
         let shape_hash = if tokens.hash[start] == fnv1a(b"[") {
@@ -1001,6 +1011,7 @@ pub fn build_and_check_classes(
     let num_mods = ast.mod_decl_ranges.len();
 
     struct ModClassChunk {
+        specialized: Vec<(u64, u64)>,
         classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>, [u64; 16])>,
         instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>, u32)>,
         tf_eqs: Vec<TypeFamilyEq>,
@@ -1017,6 +1028,7 @@ pub fn build_and_check_classes(
             let mut coercions = Vec::new();
             let scope = &hdr.scopes[m_idx];
             let mut pending_unboxed = false;
+            let mut specialized = Vec::new();
 
             for d_idx in d0..d1 {
                 let m = ast.decl_metas[d_idx as usize];
@@ -1213,6 +1225,12 @@ pub fn build_and_check_classes(
                         let mut malformed = false;
                         while p < hend && (head_arity as usize) < 4 {
                             let (ah, is_v, np) = parse_head_arg(scope, tokens, p, hend);
+                            if tokens.hash[p] == fnv1a(b"(") && p + 1 < np && tokens.kind[p + 1] == TOK_CON {
+                                let (head, next) = scope.reference(tokens, p + 1, np);
+                                if next + 1 < np && ah != generic_head(head, np - 1 - next) {
+                                    specialized.push((class_hash, head));
+                                }
+                            }
                             if np == p || ah == 0 {
                                 malformed = true;
                                 break;
@@ -1356,6 +1374,7 @@ pub fn build_and_check_classes(
             }
 
             ModClassChunk {
+                specialized,
                 classes,
                 instances,
                 tf_eqs,
@@ -1617,12 +1636,21 @@ pub fn build_and_check_classes(
         }
     }
 
+    let specialized_heads = per_mod.iter().flat_map(|ch| &ch.specialized)
+        .filter_map(|&(class, head)| Some((class_by_hash.get(class)?, head))).collect();
     let mut slab = ClassSlab {
+        specialized_heads,
         parameter_types,
         return_types,
         methods_by_def,
         argument_slots,
         applications: HashMap::new(),
+        field_types: HashMap::new(),
+        constructor_fields: hdr.constructor_fields.iter().map(|(&decl, fields)| {
+            let parent = &ast.decl_metas[decl as usize];
+            (hdr.scopes[parent.mod_id as usize].key(parent.name_hash), fields.clone())
+        }).collect(),
+        list_types: Vec::with_capacity(hdr.scopes.len()),
         classes,
         methods,
         fundeps,
@@ -1647,11 +1675,40 @@ pub fn build_and_check_classes(
         build_ms: 0.0,
         elaborate_ms: 0.0,
     };
+    for scope in &hdr.scopes {
+        let list = scope.resolve(fnv1a(b"List")).map(|id| {
+            let head = id.class_key();
+            let key = generic_head(head, 1);
+            slab.applications.insert(key, (head, 1));
+            key
+        });
+        slab.list_types.push(list);
+    }
+    for (&key, fields) in &slab.constructor_fields {
+        for (slot, &field) in fields.iter().enumerate() {
+            if let projections::Field::Named(id) = field {
+                slab.field_types.insert((key, slot as u32), id.class_key());
+            }
+        }
+    }
+    for record in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_RECORD) {
+        let scope = &hdr.scopes[record.mod_id as usize];
+        let key = scope.key(record.name_hash);
+        let root = record.root_node as usize;
+        let start = ast.data_a[root] as usize;
+        for slot in 0..ast.data_b[root] {
+            let field = ast.extra[start + slot as usize] as usize;
+            if ast.tag.get(field) != Some(&AST_FIELD_DECL) { continue; }
+            if let Some(ty) = slab.signature_type(scope, ast, tokens, ast.data_b[field] as usize) {
+                slab.field_types.insert((key, slot), ty);
+            }
+        }
+    }
     for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
         let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) else { continue };
         let mut args = Vec::new();
         let scope = &hdr.scopes[sig.mod_id as usize];
-        let mut node = sig.sig_node as usize;
+        let mut node = ast.value_type(sig.sig_node as usize);
         while ast.tag.get(node) == Some(&AST_TY_ARROW) {
             args.push(slab.signature_type(scope, ast, tokens, ast.data_a[node] as usize).unwrap_or(0));
             node = ast.data_b[node] as usize;
@@ -1667,9 +1724,7 @@ pub fn build_and_check_classes(
 
 fn method_arguments(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize, params: &[u64],
                     slots: &mut Vec<MethodArgument>) {
-    while matches!(ast.tag.get(node), Some(&AST_TY_FORALL | &AST_TY_USING)) {
-        node = ast.data_b[node] as usize;
-    }
+    node = ast.value_type(node);
     let mut slot = 0;
     while ast.tag.get(node) == Some(&AST_TY_ARROW) {
         let mut arg = ast.data_a[node] as usize;
@@ -1698,12 +1753,16 @@ struct Site {
 // Keep nominal identity through local aliases and saturated calls. The
 // runtime representation alone cannot tell Int, Nat and U8 apart.
 struct CallIndex {
+    module: usize,
     parents: HashMap<usize, Option<usize>>,
+    branches: HashMap<usize, Option<u64>>,
     locals: HashMap<usize, Option<usize>>,
 }
 
 impl CallIndex {
-    fn new(core: &CoreSlab, start: usize, end: usize) -> Self {
+    fn new(core: &CoreSlab, f: &CoreFnMeta) -> Self {
+        let start = f.node_start as usize;
+        let end = start + f.node_count as usize;
         let mut parents = HashMap::new();
         let mut locals = HashMap::new();
         for n in start..end {
@@ -1715,7 +1774,7 @@ impl CallIndex {
                 _ => {}
             }
         }
-        Self { parents, locals }
+        Self { module: f.mod_id as usize, parents, locals, branches: HashMap::new() }
     }
 }
 
@@ -1726,34 +1785,105 @@ impl ClassSlab {
         }
         let mut args = Vec::new();
         while ast.tag.get(node) == Some(&AST_TY_APP) {
-            let arg = ast.data_b[node] as usize;
-            if ast.tag.get(arg) != Some(&AST_TY_CON) { return None; }
-            args.push(scope.key(tokens.hash[ast.tok[arg] as usize]));
+            args.push(ast.data_b[node] as usize);
             node = ast.data_a[node] as usize;
         }
         if args.is_empty() || ast.tag.get(node) != Some(&AST_TY_CON) { return None; }
         let name = tokens.hash[ast.tok[node] as usize];
         if self.tf_reduce_map.get(name).is_some() { return None; }
         let head = scope.key(name);
-        let shape = std::iter::once(head).chain(args.iter().rev().copied())
-            .fold(14695981039346656037u64, |h, key| (h ^ key).wrapping_mul(1099511628211));
+        if args.iter().all(|&a| ast.tag.get(a) == Some(&AST_TY_VAR)) {
+            let key = generic_head(head, args.len());
+            self.applications.insert(key, (head, args.len()));
+            return Some(key);
+        }
+        let mut shape = shape_step(14695981039346656037, head);
+        for &arg in args.iter().rev() {
+            match *ast.tag.get(arg)? {
+                AST_TY_CON => shape = shape_step(shape, scope.key(tokens.hash[ast.tok[arg] as usize])),
+                AST_TY_QUAL => {
+                    let id = scope.qualified(tokens.hash[ast.data_a[arg] as usize], tokens.hash[ast.data_b[arg] as usize])?;
+                    shape = shape_step(shape, id.class_key());
+                }
+                AST_TY_TUPLE => {
+                    // Preserve grouping and component identities just as in an
+                    // instance head. A variable component is not a closed type.
+                    let mut pos = ast.tok[arg] as usize;
+                    let mut depth = 0;
+                    loop {
+                        match *tokens.kind.get(pos)? {
+                            TOK_VAR => return None,
+                            TOK_PUNCT if tokens.hash[pos] == fnv1a(b"(") => depth += 1,
+                            TOK_PUNCT if tokens.hash[pos] == fnv1a(b")") => depth -= 1,
+                            _ => {}
+                        }
+                        let (key, next) = scope.reference(tokens, pos, tokens.hash.len());
+                        shape = shape_step(shape, key);
+                        pos = next;
+                        if depth <= 0 { break; }
+                    }
+                }
+                _ => return None,
+            }
+        }
         let exact = mix2(head, shape);
-        self.applications.insert(exact, (head, args.len()));
+        if self.applications.insert(exact, (head, args.len())).is_none() {
+            if let Some(fields) = self.constructor_fields.get(&head) {
+                for (slot, &field) in fields.iter().enumerate() {
+                    let ty = match field {
+                        projections::Field::Parameter(i) => {
+                            let Some(&arg) = args.iter().rev().nth(i) else { continue };
+                            if ast.tag[arg] != AST_TY_CON { continue; }
+                            scope.key(tokens.hash[ast.tok[arg] as usize])
+                        }
+                        projections::Field::Recursive => exact,
+                        projections::Field::Named(id) => id.class_key(),
+                        projections::Field::Unknown => continue,
+                    };
+                    self.field_types.insert((exact, slot as u32), ty);
+                }
+            }
+        }
         Some(exact)
     }
 
-    fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &CallIndex, mut arg: usize) -> Option<u64> {
+    // A polymorphic result retains its outer constructor. A second
+    // occurrence can refine it, never override an incompatible closed type.
+    fn common_type(&self, left: u64, right: u64) -> Option<u64> {
+        if left == 0 || left == right { return Some(right); }
+        let &(head, arity) = self.applications.get(&left)?;
+        if self.applications.get(&right) != Some(&(head, arity)) { return None; }
+        let generic = generic_head(head, arity);
+        if right == generic { Some(left) } else if left == generic { Some(right) } else { None }
+    }
+
+    fn argument_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex, mut arg: usize) -> Option<u64> {
         let mut applied = 0;
-        loop {
+        let mut projections = Vec::new();
+        // Pattern extraction lets are emitted after their body. Following
+        // their local references can move forward, unlike ordinary lets.
+        let mut followed = 0;
+        let mut ty = loop {
+            if applied == 0 {
+                if let Ok(i) = core.nominals.binary_search_by_key(&(arg as u32), |&(node, _)| node) {
+                    break core.nominals[i].1.class_key();
+                }
+            }
             let a = *core.data_a.get(arg)? as usize;
-            let hash = match *core.tag.get(arg)? {
+            break match *core.tag.get(arg)? {
                 CORE_LOCAL if a >= params.len() => {
                     let rhs = (*index.locals.get(&a)?)?;
-                    if rhs >= arg { return None; }
+                    followed += 1;
+                    if followed > index.locals.len() { return None; }
                     arg = rhs;
                     continue;
                 }
                 CORE_LOCAL if applied == 0 => *params.get(a)?,
+                CORE_PROJ if applied == 0 && a < arg => {
+                    projections.push(core.data_b[arg]);
+                    arg = a;
+                    continue;
+                }
                 CORE_APP if a < arg => { applied += 1; arg = a; continue; }
                 CORE_GLOBAL | CORE_CTOR => {
                     let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
@@ -1763,6 +1893,27 @@ impl ClassSlab {
                 }
                 _ if applied != 0 => return None,
                 CORE_LET if (core.data_b[arg] as usize) < arg => { arg = core.data_b[arg] as usize; continue; }
+                CORE_LIST => self.list_types[index.module]?,
+                CORE_PRIMOP if core.aux[arg] == PRIM_CONS => self.list_types[index.module]?,
+                CORE_IF | CORE_CASE => {
+                    if let Some(&known) = index.branches.get(&arg) { break known?; }
+                    // Mark the visit before following local aliases. Cycles
+                    // and disagreement both leave dispatch unresolved.
+                    index.branches.insert(arg, None);
+                    let end = a + core.data_b[arg] as usize;
+                    let mut common = None;
+                    for &child in core.extra.get(a + 1..end)? {
+                        let mut arm = child as usize;
+                        if core.tag[arg] == CORE_CASE {
+                            if !matches!(core.tag[arm], CORE_ALT | CORE_GUARDED_ALT) { return None; }
+                            arm = core.data_b[arm] as usize;
+                        }
+                        let ty = self.argument_hash(core, params, index, arm)?;
+                        common = Some(self.common_type(common.unwrap_or(0), ty)?);
+                    }
+                    index.branches.insert(arg, common);
+                    common?
+                }
                 CORE_LIT_INT if core.rep[arg] == crate::type_slab::CT_BOOL => fnv1a(b"Bool"),
                 CORE_LIT_INT => fnv1a(b"Int"),
                 CORE_LIT_FLOAT => fnv1a(b"Float"),
@@ -1771,11 +1922,14 @@ impl ClassSlab {
                 CORE_UNIT => fnv1a(b"Unit"),
                 _ => return None,
             };
-            return (hash != 0).then_some(hash);
+        };
+        for field in projections.into_iter().rev() {
+            ty = *self.field_types.get(&(ty, field))?;
         }
+        (ty != 0).then_some(ty)
     }
 
-    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize], index: &CallIndex) -> Option<DictGoalQuery> {
+    fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
         let params = self.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
@@ -1790,14 +1944,19 @@ impl ClassSlab {
                 if applied != arity { return None; }
                 head
             };
-            if query.arg_hashes[i] != 0 && query.arg_hashes[i] != h { return None; }
-            query.arg_hashes[i] = h;
+            query.arg_hashes[i] = self.common_type(query.arg_hashes[i], h)?;
         }
         if query.arg_hashes[..class.arity as usize].contains(&0) { return None; }
         if class.arity == 1 {
             let cid = method.class_id as usize;
             let hash = query.arg_hashes[0];
             if let Some(&(head, arity)) = self.applications.get(&hash) {
+                // An open result (e.g. f a -> List a) proves its outer
+                // constructor, but cannot select between element-specific instances.
+                if hash == generic_head(head, arity)
+                    && self.specialized_heads.contains(&(method.class_id, head)) {
+                    return None;
+                }
                 let range = self.class_inst_offsets[cid] as usize..self.class_inst_offsets[cid + 1] as usize;
                 if !self.csr_instances[range].iter().any(|inst| inst.head_hashes[0] == hash) {
                     query.arg_hashes[0] = generic_head(head, arity);
@@ -1829,12 +1988,17 @@ impl ClassSlab {
 /// Shared by the native compiler, JIT, and fast test runner. The profiling
 /// pipeline builds its own ClassSlab and retains it for diagnostics.
 pub fn check_for_codegen(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> (HeaderIndex, CoreSlab) {
-    let (hdr, mut core) = crate::check::check_and_lower_all(slab, tokens, ast);
+    let (mut hdr, mut core) = crate::check::check_and_lower_all(slab, tokens, ast);
     if ast.decl_metas.iter().any(|d| d.decl_tag == AST_DECL_SIGNATURE) {
         let mut classes = build_and_check_classes(tokens, ast, &hdr);
-        elaborate_classes_parallel(&mut classes, &hdr, &mut core);
+        elaborate_for_codegen(&mut classes, &mut hdr, &mut core);
     }
     (hdr, core)
+}
+
+pub fn elaborate_for_codegen(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab) {
+    specialize::specialize(classes, hdr, core);
+    elaborate_classes_parallel(classes, hdr, core);
 }
 
 /// Gather from immutable Core in function order, solve one flat batch, and
@@ -1867,14 +2031,9 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
             if let Some(&mid) = cslab.methods_by_def.get(&id) {
                 // Most functions have no methods. Build their reverse application
                 // index only when needed. A shared callee has no unique spine.
-                let calls = calls.get_or_insert_with(|| CallIndex::new(core, start, end));
+                let calls = calls.get_or_insert_with(|| CallIndex::new(core, f));
                 let method = cslab.methods[mid];
-                let mut node = n;
-                let mut args = Vec::new();
-                while let Some(&Some(app)) = calls.parents.get(&node) {
-                    args.push(core.data_b[app] as usize);
-                    node = app;
-                }
+                let args = calls.arguments(core, n);
                 let query = cslab.concrete_query(core, f, method, &args, calls);
                 sites.push(Site { node: n, method, query });
             } else if def.name_hash == H_COERCE {

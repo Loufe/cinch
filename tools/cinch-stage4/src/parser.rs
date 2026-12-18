@@ -154,6 +154,7 @@ pub const NODE_LAYOUT: [u8; 128] = {
     t[AST_EXPR_GUARDED as usize] = LAY_NODE_AB;
     t[AST_EXPR_DO_BIND as usize] = LAY_NODE_AB;
     t[AST_EXPR_FIELD_INIT as usize] = LAY_NODE_B;
+    t[AST_EXPR_SPREAD as usize] = LAY_NODE_B;
 
     // Types
     t[AST_TY_APP as usize] = LAY_NODE_AB;
@@ -1382,7 +1383,11 @@ impl<'a> DeclParser<'a> {
                     let base = self.scratch.len();
                     while !self.at_end() && !self.is_punct(H_RBRACE) {
                         let ftok = self.pos as u32;
-                        if matches!(self.peek_kind(), TOK_VAR | TOK_CON) && self.peek_hash_at(1) == H_EQ {
+                        if self.eat_op(H_DOTDOT) {
+                            let value = self.parse_expr(0);
+                            let spread = self.chunk.push_node(AST_EXPR_SPREAD, 0, NO_NODE, value, ftok);
+                            self.scratch.push(spread);
+                        } else if matches!(self.peek_kind(), TOK_VAR | TOK_CON) && self.peek_hash_at(1) == H_EQ {
                             self.pos += 2;
                             let val = self.parse_expr(0);
                             let finit = self.chunk.push_node(AST_EXPR_FIELD_INIT, 0, NO_NODE, val, ftok);
@@ -1512,6 +1517,7 @@ impl<'a> DeclParser<'a> {
     fn layout_end(&self, column: u16, stop_at_semi: bool) -> (usize, Option<usize>) {
         let mut bind = None;
         let mut pattern_prefix = true;
+        let mut nested_block = false;
         let rhs_start = self.pos;
         let mut scan = rhs_start;
         let mut depth = 0i32;
@@ -1522,7 +1528,7 @@ impl<'a> DeclParser<'a> {
             let h = unsafe { *self.hash.get_unchecked(scan) };
             let k = unsafe { *self.kind.get_unchecked(scan) };
             if depth == 0 {
-                if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || (stop_at_semi && h == H_SEMI && let_depth == 0)) {
+                if k == TOK_PUNCT && (h == H_RPAREN || h == H_RBRACK || h == H_RBRACE || (stop_at_semi && !nested_block && h == H_SEMI && let_depth == 0)) {
                     break;
                 }
                 if k == TOK_WORD && h == H_IN && let_depth == 0 {
@@ -1532,6 +1538,11 @@ impl<'a> DeclParser<'a> {
                     if unsafe { *self.col.get_unchecked(scan) } <= column {
                         break;
                     }
+                }
+                // An inline case or do owns its separators up to the
+                // enclosing layout boundary. Its parser splits the arms.
+                if k == TOK_WORD && let_depth == 0 && matches!(h, H_CASE | H_DO) {
+                    nested_block = true;
                 }
                 // Only a pattern prefix may introduce a bind. An arrow in
                 // a nested case arm or do block belongs to that expression.
@@ -1798,6 +1809,9 @@ impl<'a> DeclParser<'a> {
         if self.is_op(H_ARROW) || self.is_op(H_FAT_ARROW) {
             let atok = self.bump();
             let rhs = self.parse_type_arrow();
+            if self.hash[atok as usize] == H_FAT_ARROW {
+                return self.chunk.push_node(AST_TY_USING, 0, rhs, lhs, atok);
+            }
             return self.chunk.push_node(AST_TY_ARROW, 0, lhs, rhs, atok);
         }
         if self.is_word(H_USING) {
@@ -1833,6 +1847,15 @@ impl<'a> DeclParser<'a> {
         head
     }
 
+    // Each named domain (x: T) contributes its type, including every
+    // element of a tuple of constraints.
+    fn parse_domain(&mut self) -> u32 {
+        if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
+            self.pos += 2;
+        }
+        self.parse_type_arrow()
+    }
+
     fn parse_type_atom(&mut self) -> u32 {
         if self.at_end() {
             return NO_NODE;
@@ -1862,13 +1885,7 @@ impl<'a> DeclParser<'a> {
                     if self.eat_punct(H_RPAREN) {
                         return self.chunk.push_node(AST_TY_TUPLE, 0, 0, 0, lp);
                     }
-                    // A dependent domain (x: T) still occupies one T slot.
-                    // Consuming only x would leave the colon in front of the
-                    // closing parenthesis and hide every subsequent arrow.
-                    if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {
-                        self.pos += 2;
-                    }
-                    let first = self.parse_type_arrow();
+                    let first = self.parse_domain();
                     if !self.is_punct(H_COMMA) {
                         let _ = self.eat_punct(H_RPAREN);
                         return first;
@@ -1879,7 +1896,7 @@ impl<'a> DeclParser<'a> {
                         if self.is_punct(H_RPAREN) {
                             break;
                         }
-                        let elem = self.parse_type_arrow();
+                        let elem = self.parse_domain();
                         if elem != NO_NODE {
                             self.scratch.push(elem);
                         }
@@ -2036,9 +2053,15 @@ impl<'a> DeclParser<'a> {
                         let _ = self.eat_punct(H_COMMA);
                     }
                     let _ = self.eat_punct(H_RBRACK);
-                    let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
+                    // Match each cell before accessing its payload, including
+                    // the final Nil. Reuse the same projection path as cons.
+                    let mut tail = self.chunk.push_node(AST_PAT_LIST, 0, 0, 0, lb);
+                    for &head in self.scratch[base..].iter().rev() {
+                        let (es, el) = self.chunk.push_extra_slice(&[head, tail]);
+                        tail = self.chunk.push_node(AST_PAT_LIST, 0, es, el, lb);
+                    }
                     self.scratch.truncate(base);
-                    return self.chunk.push_node(AST_PAT_LIST, 0, es, el, lb);
+                    return tail;
                 }
                 if h == H_LBRACE {
                     let lb = self.bump();

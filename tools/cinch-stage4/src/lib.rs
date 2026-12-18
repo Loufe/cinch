@@ -4,6 +4,7 @@ pub mod ast_slab;
 pub mod bv_lower;
 pub mod check;
 mod inline_int;
+mod projections;
 pub mod classes;
 pub mod core_slab;
 pub mod cpu_lex;
@@ -2118,6 +2119,42 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let methods = stage4_fixture("methods");
         let client = stage4_fixture("applied_instance");
         let exe = build_modules("applied-instance", &[("methods", &methods), ("Main", &client)]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn constrained_calls_keep_distinct_receiver_instances_across_field_projections() {
+        let exe = build_fixture("constrained");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn typed_function_arguments_accept_named_functions_and_constructors() {
+        let exe = build_fixture("function_argument");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn exact_list_patterns_and_nested_inline_alternatives_preserve_fallthrough() {
+        let exe = build_fixture("list_pattern");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn record_updates_preserve_untouched_slots_through_constructor_patterns() {
+        let exe = build_fixture("record_spread");
         let status = std::process::Command::new(&exe).status().unwrap();
         std::fs::remove_file(exe).unwrap();
         assert_eq!(status.code(), Some(42));

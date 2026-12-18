@@ -1,7 +1,7 @@
 use cinch_stage4::aarch64::compile_aarch64_parallel;
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
-use cinch_stage4::classes::{build_and_check_classes, check_for_codegen, elaborate_classes_parallel};
+use cinch_stage4::classes::{build_and_check_classes, check_for_codegen, elaborate_for_codegen};
 use cinch_stage4::cpu_lex::lex_and_split_cpu;
 use cinch_stage4::effects::check_and_lower_effects;
 use cinch_stage4::elf_link::{build_elf64_aarch64_image, build_elf64_x86_64_image, write_elf_executable};
@@ -633,7 +633,7 @@ fn main() {
 
     // 3. Header-first resolver, HM + ownership/effect checker & flat CoreSlab
     let t_check = Instant::now();
-    let (hdr, mut core) = check_and_lower_all(&slab, &cpu, &ast);
+    let (mut hdr, mut core) = check_and_lower_all(&slab, &cpu, &ast);
     let check_total_ms = t_check.elapsed().as_secs_f64() * 1000.0;
 
     // 3B/3C/3D. Typeclasses/coherence/fundeps/Represent, Effect rows/handlers, Maranget match/spec!
@@ -642,7 +642,7 @@ fn main() {
         || build_and_check_classes(&cpu, &ast, &hdr),
         || analyze_matches_and_specialize(&cpu, &ast, &hdr, &core),
     );
-    elaborate_classes_parallel(&mut cslab, &hdr, &mut core);
+    elaborate_for_codegen(&mut cslab, &mut hdr, &mut core);
     let eslab = check_and_lower_effects(&cpu, &ast, &hdr, &mut core);
     let rwslab = extract_and_apply_rewrites(&cpu, &ast, &hdr, &mut core);
     let sem_total_ms = t_sem.elapsed().as_secs_f64() * 1000.0;

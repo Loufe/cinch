@@ -139,6 +139,9 @@ pub struct CoreSlab {
     pub data_b: Vec<u32>,
     pub extra: Vec<u32>,
     pub fns: Vec<CoreFnMeta>,
+    // Sparse type evidence for annotations and projections. A machine
+    // word alone cannot identify the instance required by a caller.
+    pub(crate) nominals: Vec<(u32, crate::check::GlobalId)>,
     pub total_resolved_refs: usize,
     pub total_unifications: usize,
     pub type_warnings: usize,
@@ -156,6 +159,9 @@ pub struct LocalCoreChunk {
     pub data_b: Vec<u32>,
     pub extra: Vec<u32>,
     pub fns: Vec<CoreFnMeta>,
+    // Sparse type evidence for annotations and projections. A machine
+    // word alone cannot identify the instance required by a caller.
+    pub(crate) nominals: Vec<(u32, crate::check::GlobalId)>,
     pub resolved_refs: usize,
     pub unifications: usize,
     pub type_warnings: usize,
@@ -172,6 +178,7 @@ impl LocalCoreChunk {
             data_b: Vec::with_capacity(nodes),
             extra: Vec::with_capacity(nodes / 4),
             fns: Vec::with_capacity(fns),
+            nominals: Vec::new(),
             resolved_refs: 0,
             unifications: 0,
             type_warnings: 0,
