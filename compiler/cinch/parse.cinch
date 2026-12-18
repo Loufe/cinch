@@ -23,12 +23,12 @@ import cinch/parse/type (PBad, POk, Ps, is-punct-t)
 import cinch/parse/type (parse-path)
 import cinch/parse/type (sp-of)
 import category/foldable (foldr)
-import cinch/parse/boundary (delimiter-depth, tok-flag-open, tok-flag-close)
+import cinch/parse/token-soa (TokenSlice, tslice-all, token-at, tokens-before, declaration-end, u64-to-nat-safe)
 import cinch/parse/boundary (skip-line-comment, skip-block-comment, scan-quoted)
-import cinch/parse/token-soa (token-flags, TokenTable, token-table-from-list, module-tokens, split-top-level-module-ranges-soa)
+import cinch/parse/token-soa (TokenTable, token-table-from-list, module-eof, module-tokens, split-top-level-module-ranges-soa)
 import cinch/parse/token (Fix, attach-module-hotpatch-name, recover-decl)
-import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-boundary-tok, is-word-t)
-import cinch/parse/token (module-fix-errors, profile-attribute, scan-fixities, scan-fixities-table, slice-src)
+import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-word-t)
+import cinch/parse/token (module-fix-errors, profile-attribute, scan-fixities-table, slice-src)
 import cinch/parse/shapes (lower-shapes)
 import cinch/parse/expr (parse-expr, parse-record-expr-fields)
 import cinch/parse/island (
@@ -36,8 +36,8 @@ import cinch/parse/island (
   extract-module-syntax-islands, extract-program-syntax-islands, mask-island-source
 )
 import cinch/parse/pragma (derive-marker-owner, json-marker-owner, parse-csv-nonempty, parse-fields-with-evidence)
-import cinch/parse/decl (DeriveExpandState, JsonDeriveOptions, decls-loop, derive-generic-alias, derive-json-generic-alias)
-import cinch/parse/decl (derive-json-types-alias, derive-string-alias, parse-block, parse-decl-recover, parse-json-attr-bool)
+import cinch/parse/decl (DeriveExpandState, JsonDeriveOptions, derive-generic-alias, derive-json-generic-alias)
+import cinch/parse/decl (derive-json-types-alias, derive-string-alias, parse-block, parse-json-attr-bool)
 import cinch/parse/decl (parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str)
 
 export derive-format-type-text, parse-program, parse-program-with, parse-program-with-index
@@ -91,13 +91,14 @@ parse-module-ranges: CompileTuning -> Bytes -> TokenTable -> HashMap String Modu
 parse-module-ranges tuning src table interfaces fix =
   case split-top-level-module-ranges-soa table of
     Some (first : second : rest) ->
-      let ranges = map module-tokens (first : second : rest)
+      let slices = first : second : rest
           count = 2 + list-length rest
           width = tuning-chunk-size tuning count
-      in case parse-range-chunk src hash-map-empty fix ranges [] of
+      in case parse-range-chunk src hash-map-empty fix (map (\slice -> header-tokens slice [module-eof slice]) slices) [] of
         None -> None
         Some headers ->
-          let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
+          let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces
+              ranges = map module-tokens slices in
           if count <= width then parse-range-chunk src indexed [] ranges []
           else case string-from-bytes src of
             Some text -> parse-ranges text indexed width count ranges
@@ -321,7 +322,9 @@ lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case se
     case lex-source-slice lex-src (parse-nat-to-u64 start-b) (parse-nat-to-u64 end-b) (parse-nat-to-u64 start-l) of
       LexedFail s k -> Err (Bundle prog-name src ([EFail s (lex-error-message k)]))
       LexedTokens toks ->
-        let hs = case parse-modules 0 (bytes-len src + 1) mname toks src hash-map-empty (("$bootstrap-header", Fix "header" 0) : (scan-fixities toks)) [] of
+        let table = token-table-from-list toks
+            fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
+            hs = case parse-modules 0 (bytes-len src + 1) mname (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
               POk headers _ -> headers
               PBad -> [] in
         lex-and-header-sections prog-name src lex-src rest ((mname, toks) : tok-acc) (hdr-acc <> hs)
@@ -363,7 +366,7 @@ parse-program-with-index-tuned tuning name raw-src interfaces =
               Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
         in case parse-module-ranges tuning src table interfaces fix of
           Some ms -> finish ms
-          None -> case parse-modules 0 (bytes-len src + 1) default-name toks src hash-map-empty fix [] of
+          None -> case parse-modules 0 (bytes-len src + 1) default-name (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
             POk headers rest ->
               let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
               case parse-modules 0 (bytes-len src + 1) default-name toks src indexed [] [] of
@@ -457,41 +460,17 @@ parse-module-rest start profiles toks src headers fix =
       [] -> PBad
     PBad -> PBad
 
--- The first pass supplies operator owners, fixities, imports and exports
--- to the second. An ordinary identifier's signature or equation cannot
--- contribute one of those facts. Skip its balanced tokens without building
--- the pattern, type and expression trees that the second pass will produce.
+-- Both passes use the same declaration grammar. Only the body pass
+-- has the complete module index and lowers shape declarations.
 parse-module-block: String -> List LToken -> Bytes -> HashMap String Module -> List (String, Fix) -> Ps (List Decl)
 parse-module-block name toks src headers fix =
-  case (fix, toks) of
-    ((marker, entry) : more, t : rest) | (marker == "$bootstrap-header") && is-punct-t (lt-token t) "{" ->
-      case header-decls 0 (bytes-len src + 1) rest src fix [] of
-        POk ds tail -> POk (expand-module-deriving name ds) tail
-        PBad -> PBad
-    other ->
-      case parse-block toks src (indexed-module-scope-fixes name headers fix) of
-        POk ds tail -> POk (expand-module-deriving name (lower-shapes ds)) tail
-        PBad -> PBad
-
-#[decreases(end - pos)]
-header-decls: Nat -> Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
-header-decls pos end input src fix acc =
-  let toks = skip-separators input in
-  case toks of
-    [] -> POk (reverse acc) []
-    t : rest -> case lt-token t of
-      TPunct "}" -> POk (reverse acc) rest
-      TEOF -> POk (reverse acc) toks
-      TAttr text -> decls-loop toks src fix acc
-      other ->
-        let next = after-start t in
-        if next <= pos || next > end then PBad
-        else case other of
-          TVar name | name /= "when" && not (is-operator-name name) && not (is-meta-head name) ->
-            header-decls next end (skip-header-body rest 0) src fix acc
-          _ -> case parse-decl-recover toks src fix of
-            POk d tail -> header-decls next end tail src fix (d : acc)
-            PBad -> POk (reverse acc) toks
+  let prescan = case fix of
+        ("$bootstrap-header", entry) : more -> True
+        _ -> False
+      scope = if prescan then fix else indexed-module-scope-fixes name headers fix
+  in case parse-block toks src scope of
+    POk ds tail -> POk (expand-module-deriving name (if prescan then ds else lower-shapes ds)) tail
+    PBad -> PBad
 
 -- The contextual heads whose declarations the prescan must build rather
 -- than skip: a meta form carries no fixity, but its body is a term the
@@ -501,14 +480,43 @@ is-meta-head name = name == "open" || name == "extend" || name == "use"
   || name == "snapshot" || name == "scoped" || name == "machine" || name == "refines"
   || name == "static" || name == "prop" || name == "unsafe" || name == "axiom"
 
-skip-header-body: List LToken -> Nat -> List LToken
-skip-header-body toks depth = case toks of
-  [] -> []
-  t : rest -> case lt-token t of
-    TPunct p -> if depth == 0 && is-boundary-tok (lt-token t) then toks else
-      skip-header-body rest (delimiter-depth (token-flags (lt-token t)) depth tok-flag-open tok-flag-close)
-    TEOF -> toks
-    other -> skip-header-body rest depth
+-- Keep contiguous runs of header syntax. The cursor jumps over balanced
+-- expressions in the flag column, so neither the skip nor the handoff to
+-- the grammar needs a list of the skipped tokens. An attribute binds the
+-- next declaration even across layout separators.
+header-tokens: TokenSlice -> List LToken -> List LToken
+header-tokens slice tail =
+  let lo = u64-to-nat-safe slice.pos
+      hi = u64-to-nat-safe slice.end
+  in copy-header-runs slice.table (header-runs slice.table lo hi lo False False []) tail
+
+copy-header-runs: TokenTable -> List (Nat, Nat) -> List LToken -> List LToken
+copy-header-runs table runs acc = case runs of
+  [] -> acc
+  (lo, hi) : rest -> copy-header-runs table rest (tokens-before table lo hi acc)
+
+#[decreases(end - i)]
+header-runs: TokenTable -> Nat -> Nat -> Nat -> Bool -> Bool -> List (Nat, Nat) -> List (Nat, Nat)
+header-runs table i end lo inside attached acc =
+  if i >= end then (lo, end) : acc
+  else case lt-token (token-at table i) of
+    TPunct "{" | not inside -> header-runs table (i + 1) end lo True False acc
+    TPunct "}" -> header-runs table (i + 1) end lo False False acc
+    TPunct ";" ->
+      let start = if lo == i then i + 1 else lo
+      in header-runs table (i + 1) end start inside attached acc
+    TAttr text -> header-runs table (i + 1) end lo inside inside acc
+    TEOF -> (lo, end) : acc
+    tok ->
+      if not inside then header-runs table (i + 1) end lo False False acc
+      else
+        let next = declaration-end table i end
+            skip = case tok of
+              TVar name -> not attached && name /= "when" && not (is-operator-name name) && not (is-meta-head name)
+              _ -> False
+        in if next <= i || next > end then (lo, end) : acc
+           else if skip then header-runs table next end next True False (if lo < i then (lo, i) : acc else acc)
+           else header-runs table next end lo True False acc
 
 -- `a.b.c` from segments collected in reverse order, flattened once.
 parse-tree-record-fields: List LToken -> Ps (List (String, TypeExpr))

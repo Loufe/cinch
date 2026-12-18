@@ -33,8 +33,9 @@ export tok-flag-virtual, tok-flag-boundary, tok-flag-term-stop, tok-flag-eof
 export TokenTable (..), token-table-empty, token-table-from-list, token-table-length
 export token-table-tag, token-table-flags, token-table-span, token-table-text, token-table-reconstruct
 export TokenSlice (..), tslice-all, tslice-len, tslice-is-empty, tslice-drop, tslice-sub
+export token-at, tokens-before, declaration-end, u64-to-nat-safe
 export tslice-start-span, tslice-end-span, tslice-to-list
-export token-flags, module-tokens, scan-fixities-soa, split-top-level-module-ranges-soa, take-bal-end-soa
+export token-flags, module-eof, module-tokens, scan-fixities-soa, split-top-level-module-ranges-soa, take-bal-end-soa
 
 -- ------------------------------------------------------------------
 -- Dense 1-byte token tags (0..19) & 1-byte classification flags
@@ -275,14 +276,14 @@ tslice-end-span s =
   if lt-u64 s.pos s.end then token-table-span s.table (TokenId (wrapping-sub-u64 s.end 1)) else zero-span
 
 #[decreases(hi)]
-tslice-to-list-loop: TokenTable -> Nat -> Nat -> List LToken -> List LToken
-tslice-to-list-loop tbl lo hi acc =
+tokens-before: TokenTable -> Nat -> Nat -> List LToken -> List LToken
+tokens-before tbl lo hi acc =
   if hi > 0 && lo < hi then
-    tslice-to-list-loop tbl lo (hi - 1) (token-table-reconstruct tbl (TokenId (nat-index (hi - 1))) : acc)
+    tokens-before tbl lo (hi - 1) (token-table-reconstruct tbl (TokenId (nat-index (hi - 1))) : acc)
   else acc
 
 tslice-to-list: TokenSlice -> List LToken
-tslice-to-list s = tslice-to-list-loop s.table (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end) []
+tslice-to-list s = tokens-before s.table (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end) []
 
 -- ------------------------------------------------------------------
 -- Flat column scans (touching only 1-byte tags/flags columns!)
@@ -361,8 +362,14 @@ scan-fixities-soa tbl = scan-fixities-loop tbl tbl.fixity-starts []
 -- the 1-byte `flags` column (zero cons allocation, zero list reversal).
 take-bal-end-soa: TokenSlice -> U64
 take-bal-end-soa s =
-  nat-index (scan-boundary s.table.flags (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end)
-    0 tok-flag-boundary tok-flag-open tok-flag-close)
+  nat-index (declaration-end s.table (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end))
+
+declaration-end: TokenTable -> Nat -> Nat -> Nat
+declaration-end tbl i end =
+  scan-boundary tbl.flags i end 0 tok-flag-boundary tok-flag-open tok-flag-close
+
+token-at: TokenTable -> Nat -> LToken
+token-at tbl i = token-table-reconstruct tbl (TokenId (nat-index i))
 
 -- The layout pass has already inserted implicit braces. Return token
 -- ranges, including the closing brace, without rescanning the source.
@@ -404,7 +411,9 @@ split-top-level-module-ranges-soa tbl = split-modules-loop-soa tbl 0 (bytes-len 
 
 -- A synthetic EOF keeps recovery bounded to this module and preserves
 -- the byte offset used by parse-module-rest for the module's end span.
+module-eof: TokenSlice -> LToken
+module-eof s = mk-ltoken (token-table-span s.table (TokenId s.end)) False TEOF
+
 module-tokens: TokenSlice -> List LToken
 module-tokens s =
-  let eof = mk-ltoken (token-table-span s.table (TokenId s.end)) False TEOF
-  in tslice-to-list-loop s.table (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end) [eof]
+  tokens-before s.table (u64-to-nat-safe s.pos) (u64-to-nat-safe s.end) [module-eof s]
