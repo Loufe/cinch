@@ -9899,8 +9899,21 @@ fn driver_with_profile_opts_impl(
                 || !crate::core::symbol_in_modules(unit.strip_suffix("#tail").unwrap_or(unit), &own)
         });
     }
-    let (mut program, foreign) = if let Some(package) = &opts.interface_optimisations {
+    let (mut program, mut foreign) = if let Some(package) = &opts.interface_optimisations {
         let table = crate::ifaceopt::load_package(package)?;
+        if !table.prims.is_empty() {
+            let mut present_prims: HashSet<String> = program
+                .prims
+                .iter()
+                .chain(&program.imported_prims)
+                .map(|p| p.unit.clone())
+                .collect();
+            for p in table.prims {
+                if present_prims.insert(p.unit.clone()) {
+                    program.imported_prims.push(p);
+                }
+            }
+        }
         if !table.templates.is_empty() {
             let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
             for tpl in table.templates {
@@ -9973,6 +9986,75 @@ fn driver_with_profile_opts_impl(
             }
         }
         program.external_modules = ext_list;
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && mode != Mode::EmitObject
+            && opts.interface_optimisations.is_none()
+        {
+            let mut present_fns: HashSet<String> = program
+                .fns
+                .iter()
+                .chain(&foreign)
+                .map(|f| f.id.0.to_string())
+                .collect();
+            let mut present_prims: HashSet<String> = program
+                .prims
+                .iter()
+                .chain(&program.imported_prims)
+                .map(|p| p.unit.clone())
+                .collect();
+            let mut all_pkg_bodies: Vec<crate::core::FnDef> = Vec::new();
+            for object in &opts.package_objects {
+                let cpk_path = package_execution_path(object);
+                if cpk_path.exists() {
+                    if let Ok(table) = crate::ifaceopt::load_package(&cpk_path) {
+                        for p in table.prims {
+                            if present_prims.insert(p.unit.clone()) {
+                                program.imported_prims.push(p);
+                            }
+                        }
+                        all_pkg_bodies.extend(table.bodies);
+                    }
+                }
+            }
+            // Admit typeclass dictionary methods and any package helper that
+            // transitively reaches a target-IR `prim` (`present_prims` or
+            // `prim/machine.*`), while keeping ordinary non-`prim` package
+            // functions opaque to `.o` ABI summaries unless
+            // `--interface-optimisations` was explicitly requested.
+            let dict_methods: HashSet<&str> = program
+                .imported_dictionaries
+                .values()
+                .flat_map(|d| d.methods.iter().map(|(m, _)| m.as_str()))
+                .collect();
+            let mut prim_reaching: HashSet<String> = present_prims.clone();
+            loop {
+                let mut grew = false;
+                for b in &all_pkg_bodies {
+                    if prim_reaching.contains(b.id.0.as_ref()) {
+                        continue;
+                    }
+                    let mut mentioned = Vec::new();
+                    crate::simplify::units_mentioned(&b.body, &mut mentioned);
+                    if mentioned.iter().any(|u| {
+                        prim_reaching.contains(u.as_str()) || u.starts_with("prim/machine.")
+                    }) {
+                        prim_reaching.insert(b.id.0.to_string());
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            for b in all_pkg_bodies {
+                let name = b.id.0.as_ref();
+                if (dict_methods.contains(name) || prim_reaching.contains(name))
+                    && present_fns.insert(b.id.0.to_string())
+                {
+                    foreign.push(b);
+                }
+            }
+        }
     }
     // The instantiations the linked package objects demand: copies of
     // another package's polymorphic units they call at a class vector no
@@ -10032,7 +10114,8 @@ fn driver_with_profile_opts_impl(
         inst.source.imported_families = program.imported_families.clone();
         if lowering_scope == crate::interface::LoweringScope::Whole
             && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
-            && proof_attachment.is_none() && foreign.is_empty()
+            && proof_attachment.is_none()
+            && (foreign.is_empty() || opts.interface_optimisations.is_none())
         {
             inst.expose_callbacks(&mut program);
         }
@@ -10220,7 +10303,7 @@ fn driver_with_profile_opts_impl(
             &opts.simplifier(),
         )?
         }
-    } else if !foreign.is_empty() {
+    } else if opts.interface_optimisations.is_some() && !foreign.is_empty() {
         if proof_attachment.is_some() {
             return Err(Error::plain("production proof provenance for interface-specialized units is unavailable"));
         }
