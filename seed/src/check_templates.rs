@@ -18,7 +18,14 @@ enum Type {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Row(Vec<Label>, Option<String>);
+struct Row(Vec<Label>, Option<RowNames>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum RowNames {
+    Single(String),
+    Multiple(Vec<String>),
+}
 
 #[derive(Serialize, Deserialize)]
 struct Label(String, Option<String>, Option<Box<Type>>);
@@ -40,14 +47,22 @@ impl Row {
     fn encode(row: &EffRow) -> WireResult<Self> {
         let tail = match &row.tail {
             RowTail::Closed => None,
-            RowTail::Rigid(name) => Some(name.to_string()),
+            RowTail::Rigid(name) => Some(RowNames::Single(name.to_string())),
+            RowTail::Join(parts) => Some(RowNames::Multiple(parts.iter().map(|t| match t {
+                RowTail::Rigid(name) => Ok(name.to_string()),
+                _ => Err("unresolved effect row".to_string()),
+            }).collect::<WireResult<_>>()?)),
             RowTail::Meta(_) => return Err("unresolved effect row".into()),
         };
         Ok(Self(row.labels.iter().map(Label::encode).collect::<WireResult<_>>()?, tail))
     }
     fn decode(self) -> EffRow {
         EffRow { labels: self.0.into_iter().map(Label::decode).collect(),
-            tail: self.1.map_or(RowTail::Closed, |s| RowTail::Rigid(s.into())) }
+            tail: match self.1 {
+                None => RowTail::Closed,
+                Some(RowNames::Single(name)) => RowTail::Rigid(name.into()),
+                Some(RowNames::Multiple(names)) => RowTail::join(names.into_iter().map(|s| RowTail::Rigid(s.into()))),
+            } }
     }
 }
 

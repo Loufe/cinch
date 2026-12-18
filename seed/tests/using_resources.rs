@@ -133,3 +133,18 @@ fn using_releases_before_cancelled_task_is_joined() {
     );
     assert_eq!(run_program("using-cancel", source), 7);
 }
+
+#[test]
+fn bracket_keeps_cleanup_effects_independent() {
+    let source = common::cinch_corpus::source("using_resources", "bracket_keeps_cleanup_effects_independent");
+    assert_eq!(run_program("bracket-independent", source), 42);
+}
+
+#[test]
+fn independent_row_tails_cannot_discard_the_second_effect() {
+    let source = common::cinch_corpus::source(
+        "using_resources",
+        "independent_row_tails_cannot_discard_the_second_effect",
+    );
+    expect_err("using-row-loss", source, &["effect rows do not match", "effect inclusion"]);
+}

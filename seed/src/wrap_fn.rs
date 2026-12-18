@@ -629,6 +629,8 @@ fn row_no_wider(wrapper: &EffRow, target: &EffRow) -> bool {
     }
     match (&wrapper.tail, &target.tail) {
         (RowTail::Closed, _) => true,
+        (RowTail::Join(parts), _) => parts.iter().all(|t| target.tail.parts().contains(t)),
+        (RowTail::Rigid(_), RowTail::Join(parts)) => parts.contains(&wrapper.tail),
         (RowTail::Rigid(a), RowTail::Rigid(b)) => a == b,
         (RowTail::Rigid(_), _) => false,
         (RowTail::Meta(_), RowTail::Closed) => false,

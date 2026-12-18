@@ -1194,14 +1194,24 @@ use-count interrupted id term = case interrupted of
     Some actual -> if place-prefix actual path then Some (1, 1) else Some (0, 0)
     None -> use-count-term interrupted id term)
   other -> use-count-term interrupted id term
+-- An interruption inside the protected prefix consumes the guarded
+-- resource by running its disposer. Only continuing paths reach the next
+-- use. Other live bindings still need the ordinary interruption check.
+use-count-after-prefix: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat) -> Option (Nat, Nat)
+use-count-after-prefix policy id first next =
+  let before = use-count policy id first in case first of
+    CPrimitive _ _ "using-unwind" (CArgument _ _ (CArgument _ (CLocal _ _ resource _ _) _)) | resource == id ->
+      use-count-sequence before next
+    _ -> use-count-after policy first before next
+
 #[diverges]
 use-count-term: UseInterruptions -> Nat -> CoreTerm -> Option (Nat, Nat)
 use-count-term interrupted id term = case term of
   CLocal sp ty key name actuals -> if id == key then Some (1, 1) else Some (0, 0)
   CLambda sp ty p body -> if task-id-present id (task-pattern-ids p) then Some (0, 0) else (case use-count interrupted id body of Some (0, 0) -> Some (0, 0); other -> None)
-  CLet sp ty key name sc rhs body -> use-count-after interrupted rhs (use-count interrupted id rhs) (if id == key then Some (0, 0) else use-count interrupted id body)
-  CIf sp ty condition yes no -> use-count-after interrupted condition (use-count interrupted id condition) (use-count-choice (use-count interrupted id yes) (use-count interrupted id no))
-  CCase sp ty value alts -> use-count-after interrupted value (use-count interrupted id value) (use-count-alternatives interrupted id alts)
+  CLet sp ty key name sc rhs body -> use-count-after-prefix interrupted id rhs (if id == key then Some (0, 0) else use-count interrupted id body)
+  CIf sp ty condition yes no -> use-count-after-prefix interrupted id condition (use-count-choice (use-count interrupted id yes) (use-count interrupted id no))
+  CCase sp ty value alts -> use-count-after-prefix interrupted id value (use-count-alternatives interrupted id alts)
   CScope sp ty region evidence callback -> use-count-once interrupted id callback
   CPrimitive sp ty op (CArgument at cell (CArgument bt callback (CArgumentsEnd end))) | (op == "memo-init") ->
     use-count-sequence (use-count interrupted id cell) (use-count-choice (Some (0, 0)) (use-count-once interrupted id callback))

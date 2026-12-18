@@ -683,6 +683,12 @@ impl<'a> CanonState<'a> {
         }
         out.push('|');
         match &rz.tail {
+            RowTail::Join(parts) => {
+                out.push('+');
+                for tail in parts {
+                    self.write_row(&EffRow { labels: vec![], tail: tail.clone() }, out);
+                }
+            }
             RowTail::Closed => out.push('.'),
             RowTail::Rigid(name) => {
                 out.push('R');
@@ -1689,7 +1695,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 if let Ty::Row(row) = r {
                     let rz = self.uni.zonk_row(row);
                     // Wait on unresolved meta tails unless already satisfied lexically in scope.
-                    if matches!(rz.tail, RowTail::Meta(_)) {
+                    if rz.tail.parts().iter().any(|t| matches!(t, RowTail::Meta(_))) {
                         return Ok(Ambiguous);
                     }
                     // Also wait on type metas inside label type arguments (`State ?a`).

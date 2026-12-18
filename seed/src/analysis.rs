@@ -2641,7 +2641,7 @@ pub(crate) fn render_effect_row(row: &ast::EffectRow) -> String {
             }
         })
         .collect();
-    if let Some(tail) = &row.tail {
+    for tail in &row.tails {
         parts.push(format!("..{}", tail.text));
     }
     parts.join(", ")

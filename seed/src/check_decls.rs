@@ -8778,7 +8778,7 @@ impl Checker {
                                     Vec::new(),
                                 )],
                                 label_tys: Vec::new(),
-                                tail: None,
+                                tails: vec![],
                                 span: st.span,
                             },
                             Box::new(ast::Type::App(
@@ -62446,7 +62446,7 @@ mod draft_03_m1_2c_tests {
                 vec![ast::Name::new("r", ast::Span::new(1, 1))],
             )],
             label_tys: vec![None],
-            tail: Some(ast::Name::new("e", ast::Span::new(1, 1))),
+            tails: vec![ast::Name::new("e", ast::Span::new(1, 1))],
             span: ast::Span::new(1, 1),
         };
         let rendered_analysis = crate::analysis::render_effect_row(&ast_row);

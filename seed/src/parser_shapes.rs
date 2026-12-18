@@ -100,7 +100,7 @@ fn expand_row(row: &EffectRow, rows: &Rows, stack: &mut Vec<String>) -> Result<E
     let mut out = EffectRow {
         labels: vec![],
         label_tys: vec![],
-        tail: row.tail.clone(),
+        tails: row.tails.clone(),
         span: row.span,
     };
     for (i, (p, args)) in row.labels.iter().enumerate() {
@@ -114,7 +114,7 @@ fn expand_row(row: &EffectRow, rows: &Rows, stack: &mut Vec<String>) -> Result<E
             stack.push(key.into());
             let item = expand_row(nested, rows, stack)?;
             stack.pop();
-            if item.tail.is_some() {
+            if !item.tails.is_empty() {
                 return Err(Error::at(p.span(), "effect alias must be closed"));
             }
             out.labels.extend(item.labels);
@@ -918,7 +918,7 @@ fn expand(
     }
 
     for row in rows.values() {
-        if row.tail.is_some() {
+        if !row.tails.is_empty() {
             return Err(Error::at(row.span, "effect alias must be closed"));
         }
         expand_row(row, &rows, &mut vec![])?;

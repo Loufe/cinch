@@ -151,12 +151,15 @@ impl Encoder<'_> {
             };
             labels.push(J::Arr(vec![reference, J::Arr(names), argument]));
         }
-        let tail = match &row.tail {
-            Some(n) => {
-                self.at(n.span);
-                J::from(local(&n.text)?)
-            }
-            None => J::Null,
+        let mut names = Vec::new();
+        for n in &row.tails {
+            self.at(n.span);
+            names.push(J::from(local(&n.text)?));
+        }
+        let tail = match names.len() {
+            0 => J::Null,
+            1 => names.pop().unwrap(),
+            _ => J::Arr(names),
         };
         let typed = row.label_tys.len() == row.labels.len();
         if !typed && !row.label_tys.is_empty() {
@@ -274,7 +277,11 @@ pub(super) fn row_syntax(value: &J) -> R<()> {
             type_syntax(argument)?;
         }
     }
-    if !matches!(tail, J::Null) { local(text(tail)?)?; }
+    match tail {
+        J::Null => (),
+        J::Arr(names) if names.len() >= 2 => for n in names { local(text(n)?)?; },
+        n => { local(text(n)?)?; }
+    }
     Ok(())
 }
 
@@ -432,9 +439,13 @@ impl<'a> Decoder<'a> {
             out_labels.push((path, names));
             label_tys.push(argument);
         }
-        let tail = match tail { J::Null => None, name => Some(self.name(name)?) };
+        let tails = match tail {
+            J::Null => vec![],
+            J::Arr(names) => names.iter().map(|n| self.name(n)).collect::<R<_>>()?,
+            name => vec![self.name(name)?],
+        };
         if !typed { label_tys.clear(); }
-        Ok(ast::EffectRow { labels: out_labels, label_tys, tail, span })
+        Ok(ast::EffectRow { labels: out_labels, label_tys, tails, span })
     }
 
     #[crate::grows_stack]

@@ -9529,7 +9529,7 @@ fn subst_row_exprs(
             ty_arg: l.ty_arg.as_ref().map(|t| Box::new(Checker::subst_namespaces_rows(t, types, rows, row_exprs, regions, evidence))),
         })
         .collect();
-    let tail = match &r.tail {
+    let tail = RowTail::join(r.tail.parts().iter().map(|part| match part {
         RowTail::Rigid(t) => {
             if let Some(rep) = row_exprs.get(t.as_str()) {
                 for l in &rep.labels {
@@ -9543,7 +9543,7 @@ fn subst_row_exprs(
             }
         }
         other => other.clone(),
-    };
+    }));
     EffRow { labels, tail }
 }
 
@@ -18249,6 +18249,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.direct_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Direct`")),
             RowTail::Rigid(tail_name) => {
@@ -18306,6 +18308,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.concurrent_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Concurrent`")),
             RowTail::Rigid(tail_name) => {
@@ -18355,6 +18359,8 @@ impl Checker {
             }
         }
         match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.par_safe_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
             RowTail::Closed => Ok(()),
             RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `ParSafe`")),
             RowTail::Rigid(tail_name) => {
@@ -23293,18 +23299,14 @@ impl Checker {
                 });
             }
         }
-        let tail = match &e.tail {
-            None => RowTail::Closed,
-            Some(n) => {
-                if !vars.contains(&n.text) {
-                    return Err(Error::at(
-                        n.span,
-                        format!("unknown row variable {}", n.text),
-                    ));
-                }
-                RowTail::Rigid(n.text.clone().into())
+        let mut tails = Vec::new();
+        for n in &e.tails {
+            if !vars.contains(&n.text) {
+                return Err(Error::at(n.span, format!("unknown row variable {}", n.text)));
             }
-        };
+            tails.push(RowTail::Rigid(n.text.clone().into()));
+        }
+        let tail = RowTail::join(tails);
         Ok(EffRow { labels, tail })
     }
 
@@ -25356,7 +25358,7 @@ impl Checker {
                     }
                 }
             }
-            if let Some(tail) = &row.tail {
+            for tail in &row.tails {
                 if tail.text == target {
                     count += 1;
                 }
@@ -25462,7 +25464,7 @@ impl Checker {
                 }
             }
         }
-        if let Some(tail) = &row.tail {
+        for tail in &row.tails {
             if tail.text.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                 && tail.text != "_"
                 && !bound.contains(&tail.text)
@@ -29148,7 +29150,7 @@ mod owned_effect_scope_tests {
         assert_eq!(checker.effect_head(&path, false).unwrap(), "Main.Event");
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
             res: Box::new(ast::Type::Comp(
-                ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tail: None, span },
+                ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tails: vec![], span },
                 Box::new(ast::Type::Unit(span)),
                 span,
             )),
@@ -29182,7 +29184,7 @@ mod owned_effect_qualified_scope_tests {
         assert!(checker.effect_head(&path, false).is_err());
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
             res: Box::new(ast::Type::Comp(
-                ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tail: None, span },
+                ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tails: vec![], span },
                 Box::new(ast::Type::Unit(span)),
                 span,
             )),

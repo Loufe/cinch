@@ -847,7 +847,7 @@ impl Checker {
         // A class projection may pass its own universally quantified row
         // through a continuation. Both the binder and its occurrence must
         // agree with the defining checked scheme.
-        if let Some(tail) = &source.tail {
+        if let [tail] = source.tails.as_slice() {
             return match &checked.tail {
                 crate::types::RowTail::Rigid(actual)
                     if source.labels.is_empty() && checked.labels.is_empty()
@@ -860,7 +860,7 @@ impl Checker {
         if !checked_cell_effect && !source_cell_effect {
             return self.resolved_kernel_effect_row(source, scheme, vars);
         }
-        if source.tail.is_some() || !matches!(checked.tail, crate::types::RowTail::Closed) {
+        if !source.tails.is_empty() || !matches!(checked.tail, crate::types::RowTail::Closed) {
             return None;
         }
         let mut other = source.clone();
@@ -910,14 +910,16 @@ impl Checker {
         if let Some(kernel) = self.resolved_checked_kernel_effect_row(source, checked, scheme, vars) {
             return Some(kernel);
         }
-        let tail_str = match (&source.tail, &checked.tail) {
-            (None, crate::types::RowTail::Closed) => None,
-            (Some(tail), crate::types::RowTail::Rigid(actual))
-                if actual.as_str() == tail.text && vars.contains(&tail.text) && scheme.row_params.contains(&tail.text) => {
-                Some(actual.to_string())
+        let mut tails = Vec::new();
+        for name in &source.tails {
+            if !vars.contains(&name.text) || !scheme.row_params.contains(&name.text) {
+                return None;
             }
-            _ => return None,
-        };
+            tails.push(crate::types::RowTail::Rigid(name.text.clone().into()));
+        }
+        if crate::types::RowTail::join(tails) != checked.tail { return None; }
+        let tail_str = (!source.tails.is_empty()).then(||
+            source.tails.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join(", .."));
         let mut labels = Vec::new();
         let mut declared_heads = Vec::new();
         let mut has_user_effect = false;
@@ -1277,7 +1279,7 @@ impl Checker {
     }
 
     fn resolved_kernel_effect_row(&self, row: &ast::EffectRow, scheme: &Scheme, vars: &[String]) -> Option<String> {
-        if row.tail.is_some() { return None }
+        if !row.tails.is_empty() { return None }
         let mut labels = Vec::new();
         for (path, arguments) in &row.labels {
             let parts = path.parts();
@@ -1681,7 +1683,7 @@ mod mvar_effect_contract_tests {
                 args.iter().map(|arg| ast::Name::new(*arg, span)).collect(),
             )).collect(),
             label_tys: Vec::new(),
-            tail: None,
+            tails: vec![],
             span,
         }
     }
@@ -1690,7 +1692,7 @@ mod mvar_effect_contract_tests {
     fn quantified_method_row_requires_the_same_bound_tail_and_no_fixed_labels() {
         let checker = Checker::new();
         let mut source = row(&[]);
-        source.tail = Some(ast::Name::new("e", source.span));
+        source.tails.push(ast::Name::new("e", source.span));
         let mut scheme = Scheme::mono(Ty::Unit);
         scheme.row_params.push("e".into());
         let vars = vec![String::from("e")];
@@ -1762,7 +1764,7 @@ mod mvar_effect_contract_tests {
         let scheme = Scheme::mono(Ty::Unit);
         let actual = EffRow::closed(vec![EffLabel::plain("MVar")]);
         let mut open = source.clone();
-        open.tail = Some(ast::Name::new("e", ast::Span::new(1, 1)));
+        open.tails.push(ast::Name::new("e", ast::Span::new(1, 1)));
         assert!(checker.resolved_checked_kernel_effect_row(&open, &actual, &scheme, &[]).is_none());
         let open_actual = EffRow { labels: actual.labels.clone(), tail: crate::types::RowTail::Rigid("e".into()) };
         assert!(checker.resolved_checked_kernel_effect_row(&source, &open_actual, &scheme, &[]).is_none());

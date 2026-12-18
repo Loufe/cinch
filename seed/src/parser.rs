@@ -7750,7 +7750,7 @@ impl<'a> Parser<'a> {
                     let site = self.bump().span;
                     let tail = if self.at(&Tok::RBrace) { None } else { Some(self.slot_name()?) };
                     self.expect(&Tok::RBrace, "closing effect row")?;
-                    let row = EffectRow { labels: vec![], label_tys: vec![], tail, span: site };
+                    let row = EffectRow { labels: vec![], label_tys: vec![], tails: tail.into_iter().collect(), span: site };
                     let arg = Type::Comp(row, Box::new(Type::Unit(site)), site);
                     atom = Type::App(Box::new(Type::Con(head, span)), Box::new(arg), span);
                 } else {
@@ -7977,29 +7977,14 @@ impl<'a> Parser<'a> {
         let span = self.expect(&Tok::LBracket, "`[` starting effect row")?.span;
         let mut labels = Vec::new();
         let mut label_tys = Vec::new();
-        let mut tail = None;
-        if self.at(&Tok::DotDot) && !matches!(self.peek_tok_at(1), Some(Tok::ConId(_))) {
-            self.bump();
-            let t_span = self.peek().span;
-            match self.peek_tok().clone() {
-                Tok::VarId(s) if s != "_" => {
-                    self.bump();
-                    tail = Some(Name::new(s, t_span));
-                }
-                t => {
-                    return Err(self.err(format!(
-                        "expected a row variable after `..`, found {}",
-                        describe(&t)
-                    )))
-                }
-            }
-        } else if matches!(self.peek_tok(), Tok::VarId(_))
+        let mut tails = Vec::new();
+        if matches!(self.peek_tok(), Tok::VarId(_))
             && matches!(self.peek_tok_at(1), Some(Tok::RBracket))
         {
             let t_span = self.peek().span;
             if let Tok::VarId(s) = self.peek_tok().clone() {
                 self.bump();
-                tail = Some(Name::new(s, t_span));
+                tails.push(Name::new(s, t_span));
             }
         } else if !self.at(&Tok::RBracket) {
             loop {
@@ -8019,7 +8004,8 @@ impl<'a> Parser<'a> {
                     match self.peek_tok().clone() {
                         Tok::VarId(s) if s != "_" => {
                             self.bump();
-                            tail = Some(Name::new(s, t_span));
+                            if tails.iter().any(|n: &Name| n.text == s) { return Err(self.err("duplicate effect row tail")); }
+                            tails.push(Name::new(s, t_span));
                         }
                         t => {
                             return Err(self.err(format!(
@@ -8027,6 +8013,10 @@ impl<'a> Parser<'a> {
                                 describe(&t)
                             )))
                         }
+                    }
+                    if self.at(&Tok::Comma) && matches!(self.peek_tok_at(1), Some(Tok::DotDot)) {
+                        self.bump();
+                        continue;
                     }
                     break;
                 }
@@ -8070,7 +8060,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&Tok::RBracket, "`]` closing the effect row")?;
-        Ok(EffectRow { labels, label_tys, tail, span })
+        Ok(EffectRow { labels, label_tys, tails, span })
     }
 
     #[crate::grows_stack]
@@ -9758,7 +9748,7 @@ mod tests {
                                 assert_eq!(eff.labels.len(), 1);
                                 assert_eq!(eff.labels[0].0.parts(), vec!["Eval"]);
                                 assert_eq!(eff.labels[0].1.len(), 1);
-                                assert_eq!(eff.tail.as_ref().unwrap().text, "e");
+                                assert_eq!(eff.tails[0].text, "e");
                             }
                             other => panic!("expected Comp type, got {other:?}"),
                         }
@@ -9829,7 +9819,7 @@ mod tests {
                 match res.as_ref() {
                     Type::Comp(eff, _, _) => {
                         assert_eq!(eff.labels[0].0.parts(), vec!["IO"]);
-                        assert_eq!(eff.tail.as_ref().unwrap().text, "e");
+                        assert_eq!(eff.tails[0].text, "e");
                     }
                     other => panic!("expected Comp return, got {other:?}"),
                 }

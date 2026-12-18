@@ -27009,7 +27009,7 @@ impl Checker {
                         let r = ast::EffectRow {
                             labels: Vec::new(),
                             label_tys: Vec::new(),
-                            tail: Some(n.clone()),
+                            tails: vec![n.clone()],
                             span: *vs,
                         };
                         Ok(Some(ExplicitQuantArg::Row(self.conv_explicit_row_expr(&r, span)?)))

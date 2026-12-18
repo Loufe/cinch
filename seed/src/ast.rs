@@ -340,7 +340,7 @@ pub struct EffectRow {
     pub labels: Vec<(ConPath, Vec<Name>)>,
     /// Optional structured type argument per label (parallel to `labels`, or empty).
     pub label_tys: Vec<Option<Type>>,
-    pub tail: Option<Name>,
+    pub tails: Vec<Name>,
     pub span: Span,
 }
 
@@ -3501,7 +3501,7 @@ fn hyg_effect_row(row: &EffectRow, cx: &mut HygCx, sc: &mut HygScope) -> Result<
             Ok((hlabel, hargs))
         })
         .collect::<Result<_>>()?;
-    let tail = row.tail.as_ref().map(|name| {
+    let tails = row.tails.iter().map(|name| {
         if name.local_binding().is_none()
             && name.scoped_reference().is_none()
             && name.resolved_binding().is_none()
@@ -3511,11 +3511,11 @@ fn hyg_effect_row(row: &EffectRow, cx: &mut HygCx, sc: &mut HygScope) -> Result<
             }
         }
         name.clone()
-    });
+    }).collect();
     Ok(EffectRow {
         labels,
         label_tys,
-        tail,
+        tails,
         span: row.span,
     })
 }

@@ -176,7 +176,7 @@ fn collect_ast_eff_names(row: &ast::EffectRow, out: &mut HashSet<String>) {
             out.insert(a.text.clone());
         }
     }
-    if let Some(tail) = &row.tail {
+    for tail in &row.tails {
         out.insert(tail.text.clone());
     }
 }

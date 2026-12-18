@@ -463,21 +463,16 @@ pub fn effect_label_hash(head: &str, ty_arg: Option<&Ty>) -> i64 {
                 canon_ty(t, out);
             }
         }
-        match &eff.tail {
-            RowTail::Closed => {}
-            RowTail::Meta(m) => {
-                if !eff.labels.is_empty() {
-                    out.push_str(", ");
+        for (i, part) in eff.tail.parts().iter().enumerate() {
+            if i > 0 || !eff.labels.is_empty() { out.push_str(", "); }
+            out.push_str("..");
+            match part {
+                RowTail::Meta(m) => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "?r{}", m.0);
                 }
-                use std::fmt::Write;
-                let _ = write!(out, "..?r{}", m.0);
-            }
-            RowTail::Rigid(r) => {
-                if !eff.labels.is_empty() {
-                    out.push_str(", ");
-                }
-                out.push_str("..");
-                out.push_str(r.as_str());
+                RowTail::Rigid(r) => out.push_str(r.as_str()),
+                _ => unreachable!(),
             }
         }
         out.push(']');
@@ -676,6 +671,40 @@ pub enum RowTail {
     Rigid(Interned),
     /// An inference variable.
     Meta(RowMetaId),
+    /// Set union of two or more independent open rows. Construct via join.
+    Join(Vec<RowTail>),
+}
+
+impl RowTail {
+    pub fn parts(&self) -> &[Self] {
+        match self {
+            Self::Join(parts) => parts,
+            Self::Closed => &[],
+            other => std::slice::from_ref(other),
+        }
+    }
+
+    pub fn join(tails: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts = Vec::new();
+        for tail in tails {
+            for part in tail.parts() {
+                if !parts.contains(part) { parts.push(part.clone()); }
+            }
+        }
+        match parts.len() {
+            0 => Self::Closed,
+            1 => parts.pop().unwrap(),
+            _ => {
+                parts.sort_by(|a, b| match (a, b) {
+                    (Self::Rigid(l), Self::Rigid(r)) => l.as_str().cmp(r.as_str()),
+                    (Self::Meta(l), Self::Meta(r)) => l.0.cmp(&r.0),
+                    (Self::Rigid(_), _) => std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Greater,
+                });
+                Self::Join(parts)
+            }
+        }
+    }
 }
 
 /// An effect row: a set of labels plus a tail.
@@ -721,12 +750,12 @@ impl EffRow {
                     ty_arg: l.ty_arg.clone(),
                 })
                 .collect(),
-            tail: match &self.tail {
+            tail: RowTail::join(self.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Rigid(t) => {
                     RowTail::Rigid(map.get(t.as_str()).cloned().unwrap_or_else(|| t.to_string()).into())
                 }
                 other => other.clone(),
-            },
+            })),
         }
     }
 }
@@ -740,19 +769,12 @@ impl fmt::Display for EffRow {
             }
             write!(f, "{l}")?;
         }
-        match &self.tail {
-            RowTail::Closed => {}
-            RowTail::Rigid(t) => {
-                if !self.labels.is_empty() {
-                    write!(f, ", ")?;
-                }
-                write!(f, "..{t}")?;
-            }
-            RowTail::Meta(RowMetaId(m)) => {
-                if !self.labels.is_empty() {
-                    write!(f, ", ")?;
-                }
-                write!(f, "..?r{m}")?;
+        for (i, part) in self.tail.parts().iter().enumerate() {
+            if i > 0 || !self.labels.is_empty() { write!(f, ", ")?; }
+            match part {
+                RowTail::Rigid(t) => write!(f, "..{t}")?,
+                RowTail::Meta(RowMetaId(m)) => write!(f, "..?r{m}")?,
+                _ => unreachable!(),
             }
         }
         write!(f, "]")
@@ -5081,8 +5103,8 @@ impl EffRow {
         for l in &self.labels {
             l.free_metas(out);
         }
-        if let RowTail::Meta(m) = self.tail {
-            out.push(EitherMeta::Row(m));
+        for part in self.tail.parts() {
+            if let RowTail::Meta(m) = part { out.push(EitherMeta::Row(*m)); }
         }
     }
 }
@@ -5418,10 +5440,10 @@ impl VarRenaming {
                 arg: l.arg.as_ref().map(|a| self.region(a)),
                 ty_arg: l.ty_arg.as_ref().map(|t| Box::new(t.rename_vars(self))),
             }).collect(),
-            tail: match &row.tail {
+            tail: RowTail::join(row.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Rigid(t) => RowTail::Rigid(self.rows.get(t.as_str()).cloned().unwrap_or_else(|| t.clone())),
                 other => other.clone(),
-            },
+            })),
         }
     }
 }
@@ -5493,7 +5515,7 @@ impl Ty {
     #[crate::grows_stack]
     pub fn mentions_skolem(&self, name: &str) -> bool {
         let row_mentions = |row: &EffRow| -> bool {
-            matches!(&row.tail, RowTail::Rigid(r) if r.as_str() == name)
+            row.tail.parts().iter().any(|t| matches!(t, RowTail::Rigid(r) if r.as_str() == name))
                 || row.labels.iter().any(|l| {
                     l.arg.as_ref().is_some_and(|r| r.as_str() == name)
                         || l.ty_arg.as_ref().is_some_and(|t| t.mentions_skolem(name))
@@ -5987,7 +6009,8 @@ pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<Strin
                 }
             }
         }
-        if let RowTail::Rigid(t) = &r.tail {
+        for part in r.tail.parts() {
+            let RowTail::Rigid(t) = part else { continue };
             if !rows.iter().any(|r| r.as_str() == t.as_str()) {
                 rows.push(t.clone().to_string());
             }
@@ -7766,6 +7789,18 @@ impl Unifier {
         }
         let mut tail = row.tail.clone();
         loop {
+            if let RowTail::Join(parts) = &tail {
+                let mut tails = Vec::new();
+                for part in parts {
+                    let sub = self.resolve_row(&EffRow { labels: vec![], tail: part.clone() });
+                    for label in sub.labels {
+                        if !labels.contains(&label) { labels.push(label); }
+                    }
+                    tails.push(sub.tail);
+                }
+                tail = RowTail::join(tails);
+                break;
+            }
             match tail {
                 RowTail::Meta(m) => match self.row_subst.get(m.0).and_then(|s| s.as_ref()) {
                     Some(r) => {
@@ -8210,13 +8245,13 @@ impl Unifier {
         let r = self.resolve_row(row);
         EffRow {
             labels: r.labels,
-            tail: match r.tail {
+            tail: RowTail::join(r.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Meta(m) => match names.get(&EitherMeta::Row(m)) {
                     Some(n) => RowTail::Rigid(n.clone().into()),
                     None => RowTail::Meta(m),
                 },
                 t => t,
-            },
+            })),
         }
     }
 
@@ -8256,10 +8291,7 @@ impl Unifier {
 
     fn row_occurs(&self, id: RowMetaId, row: &EffRow) -> bool {
         let r = self.resolve_row(row);
-        match r.tail {
-            RowTail::Meta(m) => m == id,
-            _ => false,
-        }
+        r.tail.parts().contains(&RowTail::Meta(id))
     }
 
     /// Bind a row metavariable to a row, enforcing lacks and skolem-escape constraints.
@@ -8301,8 +8333,9 @@ impl Unifier {
                     self.lacks[i].1
                 ));
             }
-            if let RowTail::Meta(other) = row.tail {
-                if other != m {
+            for part in row.tail.parts() {
+                let RowTail::Meta(other) = *part else { continue };
+                if m == id && other != m {
                     // Propagate the lacks constraint to the new tail.
                     let label = self.lacks[i].1.clone();
                     self.lacks.push((other, label));
@@ -8337,6 +8370,8 @@ impl Unifier {
                 }
                 Ok(())
             }
+            RowTail::Join(parts) => parts.into_iter().try_for_each(|tail|
+                self.require_lacks(&EffRow { labels: vec![], tail }, label.clone())),
             RowTail::Rigid(_) | RowTail::Closed => Ok(()),
         }
     }
@@ -8433,6 +8468,25 @@ impl Unifier {
         a_only.sort_by(|x, y| x.to_string().cmp(&y.to_string()));
         b_only.sort_by(|x, y| x.to_string().cmp(&y.to_string()));
         match (&ra.tail, &rb.tail) {
+            // Once all labels agree with a closed row, every residual
+            // inference variable has the empty row as its least solution.
+            // Never distribute missing labels arbitrarily among open tails.
+            (RowTail::Join(parts), RowTail::Closed) | (RowTail::Closed, RowTail::Join(parts))
+                if a_only.is_empty() && b_only.is_empty()
+                    && parts.iter().all(|t| matches!(t, RowTail::Meta(_))) => {
+                for part in parts {
+                    if let RowTail::Meta(m) = part { self.bind_row(*m, EffRow::pure())?; }
+                }
+                Ok(())
+            }
+            (RowTail::Join(_), RowTail::Meta(m)) if b_only.is_empty() =>
+                self.bind_row(*m, EffRow { labels: a_only, tail: ra.tail }),
+            (RowTail::Meta(m), RowTail::Join(_)) if a_only.is_empty() =>
+                self.bind_row(*m, EffRow { labels: b_only, tail: rb.tail }),
+            (RowTail::Join(_), _) | (_, RowTail::Join(_)) => {
+                if ra.tail == rb.tail && a_only.is_empty() && b_only.is_empty() { Ok(()) }
+                else { Err(format!("effect rows do not match: {ra} vs {rb}")) }
+            }
             (RowTail::Closed, RowTail::Closed) => {
                 if a_only.is_empty() && b_only.is_empty() {
                     Ok(())
@@ -9281,14 +9335,8 @@ impl Unifier {
             (RowTail::Closed, RowTail::Closed) => RowTail::Closed,
             (t @ RowTail::Rigid(_), RowTail::Closed)
             | (RowTail::Closed, t @ RowTail::Rigid(_)) => t.clone(),
-            (RowTail::Rigid(x), RowTail::Rigid(y)) => {
-                if x != y {
-                    return Err(format!(
-                        "cannot join distinct row variables {x} and {y}"
-                    ));
-                }
-                RowTail::Rigid(x.clone())
-            }
+            (RowTail::Rigid(_), RowTail::Rigid(_)) | (RowTail::Join(_), _) | (_, RowTail::Join(_)) =>
+                RowTail::join([ra.tail, rb.tail]),
             (RowTail::Meta(m), RowTail::Closed) | (RowTail::Closed, RowTail::Meta(m)) => {
                 RowTail::Meta(*m)
             }
@@ -9323,6 +9371,8 @@ impl Unifier {
         }
         match r.tail {
             RowTail::Closed => true,
+            RowTail::Join(parts) => parts.into_iter().all(|tail|
+                self.lacks_label(&EffRow { labels: vec![], tail }, label)),
             RowTail::Rigid(_) => false,
             RowTail::Meta(m) => self.lacks.contains(&(m, label.clone())),
         }
@@ -9769,6 +9819,36 @@ mod tests {
                 else { uni.unify_rows(&both, &one) }.is_err());
             assert!(uni.unify_regions("r", "s").is_err());
         }
+    }
+
+    #[test]
+    fn joined_row_tails_remain_independent_until_instantiated() {
+        let mut u = Unifier::new();
+        let left = u.fresh_row();
+        let right = u.fresh_row();
+        let both = EffRow { labels: vec![], tail: RowTail::join([left.tail.clone(), right.tail.clone()]) };
+        let read = EffRow::closed(vec![EffLabel::with_arg("Read", "r")]);
+        u.unify_rows(&left, &read).unwrap();
+        assert_eq!(u.resolve_row(&right), right);
+        u.unify_rows(&right, &io()).unwrap();
+        assert_eq!(u.resolve_row(&both), u.union_rows(&read, &io()).unwrap());
+        assert!(u.unify_rows(&both, &read).is_err());
+    }
+
+    #[test]
+    fn joined_rows_close_only_inferred_tails() {
+        let mut u = Unifier::new();
+        let left = u.fresh_row();
+        let right = u.fresh_row();
+        let both = EffRow { labels: vec![], tail: RowTail::join([left.tail.clone(), right.tail.clone()]) };
+        assert!(u.unify_rows(&left, &both).is_err());
+        u.unify_rows(&both, &EffRow::pure()).unwrap();
+        assert!(u.resolve_row(&left).is_pure() && u.resolve_row(&right).is_pure());
+        let rigid = |t: &str| EffRow { labels: vec![], tail: RowTail::Rigid(t.into()) };
+        let joined = u.union_rows(&rigid("e"), &rigid("clean")).unwrap();
+        assert_eq!(joined, u.union_rows(&rigid("clean"), &rigid("e")).unwrap());
+        assert!(u.unify_rows(&joined, &rigid("e")).is_err());
+        assert!(u.unify_rows(&joined, &EffRow::pure()).is_err());
     }
 
     #[test]
