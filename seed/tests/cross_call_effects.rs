@@ -234,7 +234,7 @@ fn check_handler_loops(ir: &str, expected: &[(&str, usize)]) {
         let mut loops = 0;
         for body in ir.split("\ndefine ").skip(1).filter_map(|s| s.split_once("\n}").map(|p| p.0)) {
             let header = body.lines().next().unwrap();
-            if !header.contains(&marker) || header.contains(".app") {
+            if !header.contains(&marker) || header.contains(".app") || header.contains(".tapp") {
                 continue;
             }
             let saves_payload = matches!(name, "ordered" | "saved" | "limited" | "proved") && !header.contains("$replay");

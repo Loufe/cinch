@@ -198,7 +198,11 @@ impl Checker {
         {
             return None;
         }
-        let ECore::EffCheck(call, _) = inner.as_ref() else {
+        let mut entry = inner.as_ref();
+        while let ECore::At(_, term) = entry {
+            entry = term;
+        }
+        let ECore::EffCheck(call, _) = entry else {
             return None;
         };
         let ECore::App(f, args) = call.as_ref() else {
@@ -359,13 +363,24 @@ impl Checker {
         let (mut performs, mut recursive) = (false, false);
         for _ in 0..128 {
             let Some(node) = work.pop() else { break };
+            // Only the speculative copy loses sites on operations and calls
+            // that the closed-loop proof must eliminate. If it fails, ordinary
+            // evidence lowering still sees every original trace location.
+            if let ECore::At(_, inner) = node {
+                if matches!(inner.as_ref(), ECore::Perform { .. } | ECore::EffCheck(..)) {
+                    *node = std::mem::replace(inner.as_mut(), ECore::Unit);
+                }
+            }
             performs |= matches!(node, ECore::Perform { .. });
             recursive |= matches!(node, ECore::Global(g, _) if g == id);
             push_ecore_children(node, &mut work);
         }
-        let wrapper = matches!(body, ECore::HandleEvidence { body: inner, .. }
+        if !work.is_empty() {
+            return;
+        }
+        let wrapper = matches!(&copy, ECore::HandleEvidence { body: inner, .. }
             if matches!(inner.as_ref(), ECore::EffCheck(call, _) if matches!(call.as_ref(), ECore::App(f, _) if matches!(f.as_ref(), ECore::Var(p) if params.contains(p)))));
-        if !work.is_empty() || !(wrapper || (units.is_empty() && performs && recursive)) {
+        if !(wrapper || (units.is_empty() && performs && recursive)) {
             return;
         }
         let mut ids: HashSet<_> = params.iter().copied().collect();
@@ -409,7 +424,7 @@ fn split_return(
         return None;
     };
     let mut call = rhs.as_ref();
-    while let ECore::EffCheck(inner, _) = call {
+    while let ECore::At(_, inner) | ECore::EffCheck(inner, _) = call {
         call = inner;
     }
     let ECore::App(fun, args) = call else {

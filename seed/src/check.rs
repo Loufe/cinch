@@ -4103,11 +4103,20 @@ fn ev_bind_yielding(
     // tail lowering, including its original status check. Capture still
     // uses the outlined copy. Only open a single call, never a sequence
     // of further yielding binds (which would duplicate their suffixes).
+    // A trace site on the abort edge still propagates immediately. Keep
+    // the whole guard in lb so later tail lowering can count these calls.
+    let propagates = |exit: &C| match exit {
+        C::Bubble => true,
+        C::Let(_, Class::Raw, site, rest) if matches!(rest.as_ref(), C::Bubble) =>
+            matches!(site.as_ref(), C::App(head, _)
+                if matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))),
+        _ => false,
+    };
     let call = match &lb {
         C::Let(result, _, rhs, guard)
             if matches!(guard.as_ref(), C::Let(_, Class::Raw, _, branch)
                 if matches!(branch.as_ref(), C::If(_, yes, no)
-                    if matches!(yes.body.as_ref(), C::Bubble)
+                    if propagates(&yes.body)
                         && matches!(no.body.as_ref(), C::Var(v) if v == result))) =>
         {
             rhs.as_ref()
