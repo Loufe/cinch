@@ -109,7 +109,7 @@ impl ProductionProofAttachment for ProductionProbe {
             }
             let (literal_caller, literal_site) = view.program().fns.iter().find_map(|caller| {
                 let original = view.original_unit(&caller.id).ok()?;
-                if !original.0.starts_with("Main.")
+                if !original.as_str().starts_with("Main.")
                     || view.source_header().checked_closure_type(original).is_err() {
                     return None;
                 }
@@ -128,7 +128,7 @@ impl ProductionProofAttachment for ProductionProbe {
                 literal_caller.id);
         }
         for (original, expected, protocol) in &self.checks {
-            let identity = GlobalId((*original).into());
+            let identity = GlobalId::from_interned((*original).into());
             let mut copies = Vec::new();
             for origin in view.origins().entries().iter().filter(|origin| origin.original() == &identity) {
                 copies.push(view.definition(origin.residual()).expect("actual retained assertion definition"));
@@ -136,18 +136,18 @@ impl ProductionProofAttachment for ProductionProbe {
             assert!(!copies.is_empty(), "actual collector omitted checked assertion {original}");
             for actual in copies {
                 let request = protocol.then(|| CorePhysicalProtocolRequest {
-                    owner_constructor: GlobalId("Net.Http.Server.ServerHandle".into()),
+                    owner_constructor: GlobalId::new("Net.Http.Server.ServerHandle"),
                 });
                 let obligation = build_core_physical_assertion_obligation_with_production(
                     &view, &actual.id, request.as_ref(), CoreActivationContract::ExplicitNormalSourceCalls)
-                    .unwrap_or_else(|error| panic!("{original} / {}: unsupported is not acceptance or a countermodel: {error}", actual.id.0));
+                    .unwrap_or_else(|error| panic!("{original} / {}: unsupported is not acceptance or a countermodel: {error}", actual.id.symbol()));
                 let cinch::prim_verify::sem::ObligationKind::Refinement { description } = &obligation.kind else {
                     panic!("actual production assertion must retain its conditional report");
                 };
                 assert!(description.contains("activation_contract=explicit_normal_source_calls"), "{description}");
                 assert!(description.contains("all original Source arguments retained"), "{description}");
                 eprintln!("actual conditional obligation {original} / {}: {}; {description}",
-                    actual.id.0, obligation.semantics_id);
+                    actual.id.symbol(), obligation.semantics_id);
                 let report = VerifierEngine::default_engine(Policy::jpl_strict()).verify(&obligation);
                 assert!(report.kind.contains("activation_contract=explicit_normal_source_calls"), "{}", report.kind);
                 assert_eq!(report.goal_hash, obligation.goal_hash);
@@ -155,13 +155,13 @@ impl ProductionProofAttachment for ProductionProbe {
                     assert_eq!(receipt.semantics_id, obligation.semantics_id);
                     assert_eq!(receipt.goal_hash, obligation.goal_hash);
                 }
-                eprintln!("actual conditional verdict {original} / {}: {:?}", actual.id.0, report.status);
+                eprintln!("actual conditional verdict {original} / {}: {:?}", actual.id.symbol(), report.status);
                 let status = report.status;
                 let correct = match expected {
                     Expected::Verified => matches!(status, VerificationStatus::Verified { .. }),
                     Expected::Disproved => matches!(status, VerificationStatus::Disproved { .. }),
                 };
-                assert!(correct, "{original} / {}: {status:?}", actual.id.0);
+                assert!(correct, "{original} / {}: {status:?}", actual.id.symbol());
             }
         }
         // Stop AFTER the real production count, not a second checker or a

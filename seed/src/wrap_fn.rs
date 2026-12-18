@@ -1514,7 +1514,7 @@ pub fn lower_package_wraps(
     // The unit lookup by identity, so a body is rewritten in place.
     let mut index: HashMap<String, usize> = HashMap::new();
     for (i, f) in program.fns.iter().enumerate() {
-        index.insert(f.id.0.to_string(), i);
+        index.insert(f.id.to_string(), i);
     }
 
     for (target, chain) in &by_target {
@@ -1529,12 +1529,12 @@ pub fn lower_package_wraps(
             outcome.world_rows.extend(chain.iter().cloned());
             continue;
         }
-        let inner_id = GlobalId(format!("{target}$inner").into());
+        let inner_id = GlobalId::new(format!("{target}$inner"));
         // Move the original body to `target$inner`, with self tail calls
         // retargeted so recursion stays O(1) and one span per invocation
         // (section 4 rule 2).
         let original = program.fns[tidx].clone();
-        let inner_body = retarget_self_calls(original.body.clone(), target, &inner_id.0);
+        let inner_body = retarget_self_calls(original.body.clone(), target, &inner_id.symbol());
         let inner_fn = FnDef {
             id: inner_id.clone(),
             params: original.params.clone(),
@@ -1568,7 +1568,7 @@ pub fn lower_package_wraps(
             if rev_idx + 1 == total_stages {
                 outer_body = stage_body;
             } else {
-                let stage_id = GlobalId(format!("{target}$wrap${rev_idx}").into());
+                let stage_id = GlobalId::new(format!("{target}$wrap${rev_idx}"));
                 stage_fns.push(FnDef {
                     id: stage_id.clone(),
                     params: original.params.clone(),
@@ -1588,7 +1588,7 @@ pub fn lower_package_wraps(
         // its metadata reflects the wrapper's purity/linearity: a wrapped
         // body is not pure in the optimizer's eyes unless every wrapper is.
         let wrapper = FnDef {
-            id: GlobalId(target.clone().into()),
+            id: GlobalId::from_interned(target.clone().into()),
             params: original.params.clone(),
             body: outer_body,
             prim: None,
@@ -1602,9 +1602,9 @@ pub fn lower_package_wraps(
         // after the target so the unit order stays deterministic (the target
         // keeps its slot; callers are unchanged).
         program.fns.push(inner_fn);
-        index.insert(inner_id.0.to_string(), program.fns.len() - 1);
+        index.insert(inner_id.to_string(), program.fns.len() - 1);
         for sf in stage_fns {
-            let sid = sf.id.0.to_string();
+            let sid = sf.id.to_string();
             program.fns.push(sf);
             index.insert(sid, program.fns.len() - 1);
         }
@@ -1715,8 +1715,8 @@ fn retarget_self_calls(body: Core, target: &str, inner: &str) -> Core {
 #[crate::grows_stack]
 fn retarget_in_place(e: &mut Core, target: &str, inner: &str) {
     match e {
-        Core::Global(g, _) if g.0.as_str() == target => {
-            *g = GlobalId(inner.to_string().into());
+        Core::Global(g, _) if g.as_str() == target => {
+            *g = GlobalId::from_interned(inner.to_string().into());
         }
         Core::App(head, args) => {
             retarget_in_place(head, target, inner);
@@ -1781,7 +1781,7 @@ fn retarget_in_place(e: &mut Core, target: &str, inner: &str) {
 /// * `MockReplace` *is* the body, with the target's exact scheme:
 ///   `wrapper args..`.
 fn compose_stage(row: &WrapRow, next: &Core, args: &[Core], next_local: crate::core::LocalId) -> Core {
-    let wrapper = Core::Global(GlobalId(row.wrapper.clone().into()), Vec::new());
+    let wrapper = Core::Global(GlobalId::from_interned(row.wrapper.clone().into()), Vec::new());
     let inner_call = Core::App(Box::new(next.clone()), args.to_vec());
     let meta_arg = || {
         row.meta_arg
@@ -1940,7 +1940,7 @@ pub fn call_graph(program: &Program) -> HashMap<String, Vec<String>> {
         crate::simplify::units_mentioned(&f.body, &mut callees);
         callees.sort();
         callees.dedup();
-        graph.insert(f.id.0.to_string(), callees);
+        graph.insert(f.id.to_string(), callees);
     }
     graph
 }
@@ -1957,7 +1957,7 @@ pub fn unit_classes(program: &Program, unit: &str) -> Option<Vec<Class>> {
     program
         .fns
         .iter()
-        .find(|f| f.id.0.as_str() == unit)
+        .find(|f| f.id.as_str() == unit)
         .map(|f| f.repr.params.clone())
 }
 

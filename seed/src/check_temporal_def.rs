@@ -198,7 +198,7 @@ impl Checker {
         let module = self.current_module.clone();
         let facts = collect_termination_facts(
             &module,
-            id.parts().map(|(_, n)| n).unwrap_or(&id.0),
+            id.parts().map(|(_, n)| n).unwrap_or(&id.symbol()),
             &eq_refs,
             &|head, site| self.termination_vocab(&module, head, Some(site)),
         );
@@ -339,7 +339,7 @@ impl Checker {
     ) {
         let assumptions: Vec<String> = Vec::new();
         self.contract_facts
-            .entry(id.0.to_string())
+            .entry(id.to_string())
             .or_default()
             .push(crate::interface::ContractFact {
                 name: claim.display.clone(),

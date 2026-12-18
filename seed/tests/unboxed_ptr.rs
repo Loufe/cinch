@@ -510,7 +510,7 @@ fn cross_module_cpk_polymorphic_val_specialization() {
         let pkg_cpk = dir.join("build").join("package.cpk");
         assert!(pkg_cpk.exists(), "expected package.cpk at {}", pkg_cpk.display());
         let table = cinch::ifaceopt::load_package(&pkg_cpk).expect("load Lib package.cpk");
-        let tpl_names: Vec<&str> = table.templates.iter().map(|t| t.id.0.as_str()).collect();
+        let tpl_names: Vec<&str> = table.templates.iter().map(|t| t.id.as_str()).collect();
         assert!(
             tpl_names.contains(&"Lib.polyId") && tpl_names.contains(&"Lib.MkWrap") && tpl_names.contains(&"Lib.unwrap"),
             "expected polymorphic templates in Lib package.cpk, got: {tpl_names:?}"
@@ -532,4 +532,15 @@ fn cross_module_cpk_polymorphic_val_specialization() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn niche_pod_storage() {
+    let src = common::cinch_corpus::source("unboxed_ptr", "niche_pod_storage");
+    let ifaces = check_source_interfaces(src, "Main.cinch").expect("check niche storage");
+    let sample = ifaces.iter().flat_map(|i| &i.layouts).find(|l| l.name == "Sample").unwrap();
+    assert_eq!((sample.size, sample.align), (8, 4));
+    let fields: Vec<_> = sample.fields.iter().map(|f| (f.offset, f.size)).collect();
+    assert_eq!(fields, [(0, 4), (4, 2), (6, 2)]);
+    assert_eq!(run_source(src).expect("round-trip both payloads and sentinels"), 0);
 }

@@ -261,6 +261,27 @@ main = double (fib 8)
         ("import models/origin (Item)\nsignature C a where\n  g : a -> Int\ninstance Second: C Item\n", false),
     ];
 
+    const RECORD_PACKAGE: [(&str, &str); 3] = [
+        ("models/decoy", "data Item = { number: Int, pad: Int }\ninfixl 5 <+>\n(<+>) x y = x - y\n"),
+        ("models/origin", "data Item = { pad: Int, number: Int }\ninfixl 5 <+>\n(<+>) x y = x + y\n"),
+        ("consumer", "import models/decoy as D\nimport models/origin as O\nimport models/origin ((<+>))\nleft: D/Item -> Int\nleft x = x.number\nright: O/Item -> Int\nright x = x.number\nmain = let l = D/Item { pad = 7, number = 20 } in let r = O/Item { number = 22, pad = 8 } in left l <+> right r\n"),
+    ];
+
+    #[test]
+    fn projections_and_operators_use_their_declaring_scope() {
+        let sources = slab::ingest_memory_modules(&RECORD_PACKAGE).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let (headers, core) = check::check_and_lower_all(&sources, &tokens, &ast);
+        let slots: Vec<_> = core.tag.iter().enumerate()
+            .filter(|&(_, tag)| *tag == core_slab::CORE_PROJ)
+            .map(|(i, _)| core.data_b[i]).collect();
+        assert_eq!(slots, [0, 1]);
+        let op = headers.mod_tables[1].get(parser::fnv1a(b"<+>")).unwrap();
+        assert!(core.tag.iter().enumerate().any(|(i, &tag)|
+            tag == core_slab::CORE_GLOBAL && core.data_a[i] == op));
+    }
+
     #[test]
     fn unqualified_lookup_respects_import_visibility_and_ambiguity() {
         let modules = [
@@ -279,6 +300,9 @@ main = double (fib 8)
         assert!(headers.mod_tables[0].get(pick).is_some());
         assert_eq!(headers.resolve_global(2, pick), None);
         assert_eq!(headers.resolve_global(3, secret), None);
+        let scope = &headers.scopes[3];
+        assert_eq!(scope.qualified(parser::fnv1a(b"machine"), secret), None);
+        assert_eq!(scope.qualified(parser::fnv1a(b"machine"), pick).unwrap().module, 0);
         assert_eq!(headers.resolve_global(3, pick), headers.mod_tables[0].get(pick));
         assert_eq!(headers.resolve_global(4, pick), None);
         assert_eq!(headers.resolve_global(4, secret), headers.mod_tables[0].get(secret));
@@ -315,7 +339,7 @@ main = double (fib 8)
         let modules = [
             ("models/decoy", "pick x = x + 1\n"),
             ("models/origin", "pick x = x + 2\n"),
-            ("consumer", "import models/decoy as D\nimport models/origin as O\nmain = let pick = 9 in D/pick 10 + O/pick 20 + pick\n"),
+            ("consumer", "import models/decoy as D\nimport models/origin as O\nu8-to-u64 x = x + 1\nmain = let pick = 8 in D/pick 10 + O/pick 20 + u8-to-u64 pick\n"),
         ];
         let sources = slab::ingest_memory_modules(&modules).unwrap();
         let tokens = cpu_lex::lex_and_split_cpu(&sources);
@@ -324,7 +348,7 @@ main = double (fib 8)
         let callees: Vec<_> = core.tag.iter().enumerate()
             .filter(|&(_, tag)| *tag == core_slab::CORE_GLOBAL)
             .map(|(i, _)| headers.defs[core.data_a[i] as usize].mod_id).collect();
-        assert_eq!(callees, [0, 1]);
+        assert_eq!(callees, [0, 1, 2]);
     }
 
     #[test]
@@ -1242,6 +1266,26 @@ main =
         let pre_cpk_bytes = std::fs::read(&prelude_cpk).expect("read prelude.cpk");
         assert!(pre_cpk_bytes.starts_with(b"CINCHPK1") && pre_cpk_bytes.len() > 100_000);
 
+        // A legacy package with one constructor must still import. Give
+        // the malformed variant a valid digest to exercise range checking.
+        #[cfg(target_os = "macos")]
+        for start in [0u32, 1] {
+            let mut legacy = b"CINCHPK1".to_vec();
+            for value in [1, 1, 0, 1, 0, 0, start, 1] {
+                legacy.extend_from_slice(&value.to_le_bytes());
+            }
+            legacy.extend_from_slice(&parser::fnv1a(b"Legacy").to_le_bytes());
+            legacy.extend_from_slice(&macho_link::sha256_hardware(&legacy));
+            let path = tmp_dir.join("legacy.cpk");
+            std::fs::write(&path, legacy).unwrap();
+            let output = std::process::Command::new(&s3_path)
+                .args(["build", "--check-only", "--import-cpk"]).arg(&path).arg(&prelude_dir)
+                .output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), start == 0, "{stderr}");
+            assert_eq!(stderr.contains("invalid or corrupted CINCHPK1"), start != 0);
+        }
+
         let user_src_path = tmp_dir.join("user_e2e.cinch");
         let user_exe_path = tmp_dir.join("user_e2e_bin");
         std::fs::write(&user_src_path, user_src).unwrap();
@@ -1502,17 +1546,66 @@ main =
             assert_eq!(output.status.success(), !duplicate, "{consumer} {errors}");
         }
 
+        for (name, source) in RECORD_PACKAGE {
+            std::fs::write(package.join(format!("{name}.cinch")), source).unwrap();
+        }
+        let executable = package.join("record-slots");
+        let records = package.join("records.cpk");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg("--emit-cpk").arg(&records).arg(&package)
+            .arg("-o").arg(&executable).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::process::Command::new(&executable).status().unwrap().code(), Some(42));
+
+        let bytes = std::fs::read(&records).unwrap();
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
+        let hash = |i: usize| u64::from_le_bytes(bytes[i..i+8].try_into().unwrap());
+        assert_eq!(word(8), 2);
+        let mut owners = Vec::new();
+        let mut signatures = 0;
+        for i in 0..word(16) as usize {
+            let pos = 32 + 24 * i;
+            let name = hash(pos + 8);
+            if name == parser::fnv1a(b"<+>") {
+                owners.push(hash(pos));
+            }
+            if name == parser::fnv1a(b"left") || name == parser::fnv1a(b"right") {
+                assert_ne!(word(pos + 20), u32::MAX);
+                signatures += 1;
+            }
+        }
+        assert_eq!(owners, [parser::fnv1a(b"models/decoy"), parser::fnv1a(b"models/origin")]);
+        assert_eq!(signatures, 2);
+
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nimport models/origin as O\nread-number x = x.number\nmain = read-number (O/Item { number = 42, pad = 8 })\n").unwrap();
+        let ambiguous = package.join("ambiguous");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg(&package).arg("-o").arg(&ambiguous).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("ambiguous record field"));
+        assert!(!ambiguous.exists());
+
         // A lexical binder and two modules all provide the same spelling.
         // Each qualified call must use the named module, regardless of order.
         std::fs::write(package.join("models/decoy.cinch"), "pick x = x + 1\n").unwrap();
         std::fs::write(package.join("models/origin.cinch"), "pick x = x + 2\n").unwrap();
         std::fs::write(package.join("consumer.cinch"),
-            "import models/decoy as D\nimport models/origin as O\nmain = let pick = 9 in D/pick 10 + O/pick 20 + pick\n").unwrap();
+            "import models/decoy as D\nimport models/origin as O\nu8-to-u64 x = x + 1\nmain = let pick = 8 in D/pick 10 + O/pick 20 + u8-to-u64 pick\n").unwrap();
         let executable = package.join("qualified");
         let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk).arg(&package)
             .arg("-o").arg(&executable).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         assert_eq!(std::process::Command::new(&executable).status().unwrap().code(), Some(42));
+
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nmain = D/missing 42\n").unwrap();
+        let missing = package.join("missing");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk)
+            .arg(&package).arg("-o").arg(&missing).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unresolved function target"));
+        assert!(!missing.exists());
 
         // Negative mutation tests: EVERY broken invariant MUST be rejected by S3!
         let neg_cases: &[(&str, &str)] = &[

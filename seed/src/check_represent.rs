@@ -384,7 +384,7 @@ impl Checker {
             }
             let view_ctor_short = format!("{inst_name}$View${cname}");
             let view_ctor_id = fn_id(module, &view_ctor_short);
-            let builder_id = GlobalId(format!("{inst_id}$ctor_{cname}").into());
+            let builder_id = GlobalId::new(format!("{inst_id}$ctor_{cname}"));
 
             let view_ctor_ty = Ty::funs(&carrier_fields, view_adt_ty.clone());
             let view_ctor_info = ValueInfo {
@@ -454,10 +454,10 @@ impl Checker {
             target_adt_args,
             carrier_ty,
             view_adt_name,
-            view_fn_id: GlobalId(format!("{inst_id}$view").into()),
-            proxy_step_id: GlobalId(format!("{inst_id}$proxy_step").into()),
-            inject_fn_id: GlobalId(format!("{inst_id}$inject").into()),
-            from_carrier_id: GlobalId(format!("{inst_id}$from_carrier").into()),
+            view_fn_id: GlobalId::new(format!("{inst_id}$view")),
+            proxy_step_id: GlobalId::new(format!("{inst_id}$proxy_step")),
+            inject_fn_id: GlobalId::new(format!("{inst_id}$inject")),
+            from_carrier_id: GlobalId::new(format!("{inst_id}$from_carrier")),
             ctors,
             specializations: HashMap::new(),
             span: inst.span,
@@ -902,7 +902,7 @@ impl Checker {
             let fast_ret = Self::repr_replace_ty(&z_ret, &info.target_key, &info.carrier_ty);
             let fast_fn_ty = Ty::funs(&fast_params, fast_ret.clone());
 
-            let spec_fn_id = GlobalId(format!("{}$spec_{}", info.id, spec.target.name.text).into());
+            let spec_fn_id = GlobalId::from_interned(format!("{}$spec_{}", info.id, spec.target.name.text).into());
             let spec_eq = ast::Equation {
                 attrs: Vec::new(),
                 name: spec.target.name.clone(),
@@ -955,9 +955,9 @@ impl Checker {
 
     fn register_internal_repr_fn(&mut self, module: &str, id: &GlobalId, ty: Ty) {
         let short = id
-            .0
+            .symbol()
             .strip_prefix(&format!("{module}."))
-            .unwrap_or(&id.0)
+            .unwrap_or(&id.symbol())
             .to_string();
         let vinfo = ValueInfo {
             module: module.to_string(),
@@ -2360,12 +2360,12 @@ impl Checker {
     ) {
         if self.represent_instances.is_empty()
             || tparams.is_empty()
-            || id.0.contains("$repr_")
-            || id.0.contains("$ctor_")
-            || id.0.contains("$view")
-            || id.0.contains("$proxy_step")
-            || id.0.contains("$inject")
-            || id.0.contains("$spec_")
+            || id.as_str().contains("$repr_")
+            || id.as_str().contains("$ctor_")
+            || id.as_str().contains("$view")
+            || id.as_str().contains("$proxy_step")
+            || id.as_str().contains("$inject")
+            || id.as_str().contains("$spec_")
         {
             return;
         }
@@ -2615,7 +2615,7 @@ impl Checker {
                 // Check static `represent-to` / `represent-from` on a known `Represent` dictionary!
                 if let ECore::DictProj(dict, slot, _, _) = head.as_ref() {
                     if let ECore::InstDict(inst_gid, _, _, _) = dict.as_ref() {
-                        if let Some(info) = self.represent_instances.get(inst_gid.0.as_str()).cloned() {
+                        if let Some(info) = self.represent_instances.get(inst_gid.as_str()).cloned() {
                             if *slot == 0 && args.len() == 1 {
                                 // `represent-to`: if argument is ALREADY represented by `info`, zero-cost identity!
                                 let arg_ty = self.ecore_ty_of(&args[0]);
@@ -2656,8 +2656,8 @@ impl Checker {
                         self.find_represent_specialization(&gid_c, &zargs, scope)
                     {
                         self.repr_sites.push(crate::core::OptSite {
-                            fn_id: enclosing.0.to_string(),
-                            kind: format!("represent:{inst_id}.{}", gid_c.0),
+                            fn_id: enclosing.to_string(),
+                            kind: format!("represent:{inst_id}.{}", gid_c.symbol()),
                             stop: None,
                         });
                         *head = Box::new(ECore::Global(spec_fn_id, Vec::new()));
@@ -2731,8 +2731,8 @@ impl Checker {
                     self.find_represent_specialization(&gid_c, &zargs, scope)
                 {
                     self.repr_sites.push(crate::core::OptSite {
-                        fn_id: enclosing.0.to_string(),
-                        kind: format!("represent:{inst_id}.{}", gid_c.0),
+                        fn_id: enclosing.to_string(),
+                        kind: format!("represent:{inst_id}.{}", gid_c.symbol()),
                         stop: None,
                     });
                     *e = ECore::Global(spec_fn_id, Vec::new());
@@ -2972,7 +2972,7 @@ impl Checker {
         // Create unique specialized unit id and memoize BEFORE recursing
         // (breaks recursion cycles for `take`, `foldl`, `map`, `filter`, etc.!).
         let spec_idx = self.repr_poly_specs.len();
-        let spec_id = GlobalId(format!("{}$repr_{spec_idx}", gid.0).into());
+        let spec_id = GlobalId::from_interned(format!("{}$repr_{spec_idx}", gid.symbol()).into());
         self.repr_poly_specs
             .insert((gid.clone(), key_str), spec_id.clone());
 

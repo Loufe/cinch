@@ -3,7 +3,7 @@ import cinch/runtime-ir/discovery
 import cinch/elaboration (checked-scheme)
 import cinch/body-contract (ForeignParameter)
 import cinch/object (object-string-layout, object-constructor-layout, llvm-data-bytes)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-layout, core-effects, core-type, map-recursive-functions, recursive-functions, recursive-member-use)
+import cinch/core/syntax (NicheData, CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CorePattern, CoreTerm, NicheCtor, NicheNanF64, NicheNullary, NichePacked, NichePayload, NichePtr, NicheShifted, PackedField, TransparentData, UnboxedData, ValueData, ValueField, core-data-layout, core-effects, core-type, map-recursive-functions, recursive-functions, recursive-member-use)
 import cinch/core/ops (CoreDefinition, map-term-types)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
@@ -930,9 +930,21 @@ read-slot ty pointer index w =
       let access = if wide then "i128" else "i64" in
       let (two, value) = fresh pointed "%v" in
       (insn-parts two ["  ", value, " = load ", access, ", ptr ", slot, ", align 8, !tbaa !12"], access, value, index + (if wide then 2 else 1))
+-- Reuse scalar truncation and signed/unsigned extension at the memory
+-- boundary. Register and standalone return representations stay intact.
+storage-type: Writer -> UType -> UType
+storage-type w ty = case ty of
+  UCon name KType -> (case data-declaration name (writer-program w) of
+    Some d -> (case core-data-layout d of
+      NicheData _ _ (Some (sz, signed)) ->
+        UCon ((if signed then "I" else "U") <> nat-to-string (sz * 8)) KType
+      other -> ty)
+    None -> ty)
+  other -> ty
+
 emit-store-at: Writer -> String -> Nat -> UType -> String -> Writer
 emit-store-at w base-ptr off raw-ty val =
-  let ty = base (reduce-types (w.context.info.type-families) (w.context.info.promoted-fns) raw-ty)
+  let ty = storage-type w (base (reduce-types (w.context.info.type-families) (w.context.info.promoted-fns) raw-ty))
       ptr-bytes = program-ptr-bytes (writer-program w)
   in case emit-gep-offset w base-ptr off of
     (w1, slot) ->
@@ -975,7 +987,7 @@ emit-store-at w base-ptr off raw-ty val =
           else insn5 w1 "  store i64 " val ", ptr " slot ", align 1"
 emit-load-at: Writer -> String -> Nat -> UType -> (Writer, String)
 emit-load-at w base-ptr off raw-ty =
-  let ty = base (reduce-types (w.context.info.type-families) (w.context.info.promoted-fns) raw-ty)
+  let ty = storage-type w (base (reduce-types (w.context.info.type-families) (w.context.info.promoted-fns) raw-ty))
       ptr-bytes = program-ptr-bytes (writer-program w)
   in case emit-gep-offset w base-ptr off of
     (w1, slot) ->

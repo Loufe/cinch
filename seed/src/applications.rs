@@ -26,7 +26,7 @@ impl Arities {
             program
                 .fns
                 .iter()
-                .map(|f| (f.id.0.to_string(), f.params.len())),
+                .map(|f| (f.id.to_string(), f.params.len())),
         );
         arities.extend(
             program
@@ -40,11 +40,11 @@ impl Arities {
     /// The first argument count at which this head may execute a body.
     fn stage(&self, head: &Core) -> usize {
         let arity = match head {
-            Core::Global(id, _) | Core::Ctor(id, _) => self.0.get(id.0.as_str()).copied(),
+            Core::Global(id, _) | Core::Ctor(id, _) => self.0.get(id.as_str()).copied(),
             Core::Foreign(name) => self.0.get(name).copied(),
             Core::Prim(op) => Some(op.arity()),
             Core::Lam { fn_id, env, .. } => {
-                self.0.get(fn_id.0.as_str()).and_then(|n| n.checked_sub(env.len()))
+                self.0.get(fn_id.as_str()).and_then(|n| n.checked_sub(env.len()))
             }
             _ => None,
         };
@@ -119,7 +119,7 @@ mod tests {
 
     /// Build a direct reference with no representation parameters.
     fn global(name: &str) -> Core {
-        Core::Global(GlobalId(name.into()), vec![])
+        Core::Global(GlobalId::from_interned(name.into()), vec![])
     }
 
     /// Known saturated and partial applications retain their direct path.
@@ -146,7 +146,7 @@ mod tests {
             panic!("producer stage")
         };
         assert_eq!(args.len(), 2);
-        assert!(matches!(&**head, Core::Global(id, _) if id.0 == "producer"));
+        assert!(matches!(&**head, Core::Global(id, _) if id.symbol() == "producer"));
         assert!(!arities.needed(&e));
     }
 
@@ -181,14 +181,14 @@ mod tests {
         let constructor = program
             .fns
             .iter()
-            .find(|f| f.ctor.is_some() && f.id.0 == "Main.Pair")
+            .find(|f| f.ctor.is_some() && f.id.symbol() == "Main.Pair")
             .expect("published constructor unit")
             .id
             .clone();
         let inline = program
             .fns
             .iter_mut()
-            .find(|f| f.id.0 == "Main.pack")
+            .find(|f| f.id.symbol() == "Main.pack")
             .expect("declared unit");
         inline.meta.prim_body = true;
         let arities = Arities::of(&program);
@@ -212,7 +212,7 @@ mod tests {
     fn captured_lambda_subtracts_environment_from_arity() {
         let arities = Arities(HashMap::from([("lambda".into(), 4)]));
         let head = Core::Lam {
-            fn_id: GlobalId("lambda".into()),
+            fn_id: GlobalId::new("lambda"),
             env: vec![Core::Unit; 2].into(),
             classes: Default::default(),
         };
@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn dictionary_and_nullary_results_keep_dynamic_boundaries() {
         let arities = Arities(HashMap::from([("producer".into(), 0)]));
-        let dictionary = Core::InstDict(GlobalId("dictionary".into()), Default::default(), Default::default());
+        let dictionary = Core::InstDict(GlobalId::new("dictionary"), Default::default(), Default::default());
         for head in [
             Core::DictProj(Box::new(dictionary), 0, None, Class::Obj),
             global("producer"),

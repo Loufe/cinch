@@ -717,10 +717,10 @@ fn emit_module_cow(
                 f.prim.is_none()
                     && f.ctor.is_none()
                     && !f.meta.prim_body
-                    && !reg.tail_width.contains_key(f.id.0.as_str())
-                    && emitted_symbol(&f.id.0, emit_modules)
+                    && !reg.tail_width.contains_key(f.id.as_str())
+                    && emitted_symbol(&f.id.symbol(), emit_modules)
             })
-            .map(|f| f.id.0.to_string())
+            .map(|f| f.id.to_string())
             .collect();
         if !profile.no_cpr {
             reg.products = product_ctors(program, &reg);
@@ -764,7 +764,7 @@ fn emit_module_cow(
         }
     };
     if let Some(ref main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+        let main_unit = &main_exit.symbol();
         let main_arity = reg.arity_of(main_unit)?;
         if main_arity != 0 {
             return err(format!(
@@ -1435,35 +1435,35 @@ fn emit_module_cow(
     let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if !emit_modules.is_empty() {
         for f in &program.fns {
-            if emitted_symbol(&f.id.0, emit_modules) || primitive_symbols.contains(f.id.0.as_str()) {
+            if emitted_symbol(&f.id.symbol(), emit_modules) || primitive_symbols.contains(f.id.as_str()) {
                 continue;
             }
-            if !declared.insert(f.id.0.to_string()) {
+            if !declared.insert(f.id.to_string()) {
                 continue;
             }
             // A unit another module defines is declared with the
             // boundary its definition has, narrowed or not.
-            if let Some(vsig) = reg.val_sigs.get(f.id.0.as_str()) {
-                let sig = reg.narrow_sigs.get(f.id.0.as_str());
-                out.push_str(&format!("{}\n", fn_declare_val(&f.id.0, f.arity(), sig, vsig)));
+            if let Some(vsig) = reg.val_sigs.get(f.id.as_str()) {
+                let sig = reg.narrow_sigs.get(f.id.as_str());
+                out.push_str(&format!("{}\n", fn_declare_val(&f.id.symbol(), f.arity(), sig, vsig)));
             } else {
-                let sig = reg.narrow_sigs.get(f.id.0.as_str());
+                let sig = reg.narrow_sigs.get(f.id.as_str());
                 let params = (0..f.arity())
                     .map(|i| sig.map_or(Cross::WORD, |s| s.param(i)).ty())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ret = sig.map_or(Cross::WORD, |s| s.ret).ty();
-                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.0)));
+                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.symbol())));
             }
             // Its worker, which this module's direct calls reach when the
             // unit is widened or lends parameters across the boundary.
-            if let Some(&width) = reg.tail_width.get(f.id.0.as_str()) {
+            if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                 let words = vec!["i64"; width].join(", ");
-                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.0))));
+                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.symbol()))));
             }
             out.push_str(&format!(
                 "declare i64 @{}()\n",
-                quote(&format!("{}.object-closure", f.id.0))
+                quote(&format!("{}.object-closure", f.id.symbol()))
             ));
         }
     }
@@ -1508,7 +1508,7 @@ fn emit_module_cow(
     }
     if !emit_modules.is_empty() {
         for inst in &program.instances {
-            let name = format!("{}.mk", inst.id.0);
+            let name = format!("{}.mk", inst.id.symbol());
             if emitted_symbol(&name, emit_modules) || !declared.insert(name.clone()) {
                 continue;
             }
@@ -1611,7 +1611,7 @@ fn emit_module_cow(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Prim(op),
                 )?);
@@ -1627,7 +1627,7 @@ fn emit_module_cow(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Ctor(fields),
                 )?);
@@ -1644,16 +1644,16 @@ fn emit_module_cow(
                     // arities runs its body in a worker of the group's
                     // width (`crate::core::tail_widths`); its own symbol
                     // stays the entry closures and exports call.
-                    if let Some(&width) = reg.tail_width.get(f.id.0.as_str()) {
+                    if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                         units.push(build_unit(
                             &cx,
                             &reg,
-                            &tail_worker(&f.id.0),
+                            &tail_worker(&f.id.symbol()),
                             width,
                             UnitBody::TailWorker(f),
                         )?);
                     }
-                    units.push(build_unit(&cx, &reg, &f.id.0, f.arity(), UnitBody::Fn(f))?);
+                    units.push(build_unit(&cx, &reg, &f.id.symbol(), f.arity(), UnitBody::Fn(f))?);
                 }
             }
         }
@@ -1682,9 +1682,9 @@ fn emit_module_cow(
     for inst in &program.instances {
         let info = reg
             .insts
-            .get(inst.id.0.as_str())
+            .get(inst.id.as_str())
             .expect("instance registered in Registry::build");
-        let name = format!("{}.mk", inst.id.0);
+        let name = format!("{}.mk", inst.id.symbol());
         units.push(build_unit(
             &cx,
             &reg,
@@ -1718,14 +1718,14 @@ fn emit_module_cow(
             .map(|unit| unit.name.as_str()).collect();
         Some(reachable_units(&units, &reg, program, None, &roots).into_iter().map(str::to_string).collect())
     } else if prune && !object && emit_modules.is_empty() {
-        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.0.as_str()), &[]).into_iter().map(str::to_string).collect())
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &[]).into_iter().map(str::to_string).collect())
     } else if !program.private_modules.is_empty() {
         let own: Vec<&str> = units
             .iter()
             .filter(|u| emitted_symbol(&u.name, &shipped_modules) && !private(&u.name))
             .map(|u| u.name.as_str())
             .collect();
-        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.0.as_str()), &own).into_iter().map(str::to_string).collect())
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &own).into_iter().map(str::to_string).collect())
     } else {
         None
     };
@@ -1892,7 +1892,7 @@ fn emit_module_cow(
     }
 
     if let Some(main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+        let main_unit = &main_exit.symbol();
         let alloc_init = match &program.global_allocator {
             crate::core::GlobalAllocatorPlan::Default => String::new(),
             crate::core::GlobalAllocatorPlan::System => {
@@ -2106,7 +2106,7 @@ fn canonical_instance_info<'a>(instance: &crate::core::InstanceDef,
             function.repr.result.unwrap_or(Class::Raw)
         } else { Class::Obj });
         values.push(function.repr.dictionary_values.clone());
-        methods.push((function.id.0.to_string(), arity));
+        methods.push((function.id.to_string(), arity));
     }
     Ok(InstInfo { subdict_count: instance.subdict_count, method_count: instance.method_count,
         methods, fields, values })
@@ -2117,7 +2117,7 @@ fn canonical_instance_info<'a>(instance: &crate::core::InstanceDef,
 /// the units the instance's header gives.
 fn imported_instance_info(instance: &crate::core::InstanceDef, row: &crate::core::ImportedDictionaryAbi) -> Result<InstInfo> {
     let names_agree = row.methods.len() == instance.methods.len()
-        && row.methods.iter().zip(&instance.methods).all(|((name, _), id)| name.as_str() == &*id.0);
+        && row.methods.iter().zip(&instance.methods).all(|((name, _), id)| name.as_str() == &*id.symbol());
     if !names_agree || row.context_arity != instance.subdict_count || instance.methods.len() != instance.method_count {
         return err(format!("instance {} does not match the dictionary its package object publishes", instance.id));
     }
@@ -2168,7 +2168,7 @@ pub(crate) fn native_dictionary_emission(program: &Program, caller: &FnDef, site
     let mut defined: HashSet<String> = modules.iter().cloned().collect();
     if !defined.is_empty() { defined.extend(program.private_modules.iter().cloned()); }
     let direct_static = info.static_storage() && emitted_symbol(&format!("{id}.mk"), &defined);
-    let storage = info.static_storage().then(|| static_dict_name(&id.0));
+    let storage = info.static_storage().then(|| static_dict_name(&id.symbol()));
     Ok(NativeDictionaryEmission { instance: id.clone(), info, direct_static, storage,
         pointer_bytes: (profile.word_size / 8) as usize })
 }
@@ -2453,7 +2453,7 @@ impl Registry {
         let mut results: HashMap<&str, Class> = p
             .fns
             .iter()
-            .filter_map(|f| f.repr.result.map(|result| (f.id.0.as_str(), result)))
+            .filter_map(|f| f.repr.result.map(|result| (f.id.as_str(), result)))
             .collect();
         for plan in &p.prims {
             results.insert(plan.unit.as_str(), inline_prim_class(&plan.res));
@@ -2619,12 +2619,12 @@ impl Registry {
         }
         let mut dictionaries = BTreeMap::new();
         for inst in &p.instances {
-            if !emitted_symbol(&inst.id.0, modules) {
+            if !emitted_symbol(&inst.id.symbol(), modules) {
                 continue;
             }
-            let info = &self.insts[inst.id.0.as_str()];
+            let info = &self.insts[inst.id.as_str()];
             dictionaries.insert(
-                inst.id.0.to_string(),
+                inst.id.to_string(),
                 J::obj([
                     ("class", inst.class.as_str().into()),
                     ("context_arity", (info.subdict_count as u64).into()),
@@ -2919,35 +2919,35 @@ impl Registry {
         reg.deep_unique_spawn_closures = p.deep_unique_spawn_closures.clone();
         let mut fn_definitions: HashMap<&str, &FnDef> = HashMap::new();
         for f in &p.fns {
-            if fn_definitions.insert(f.id.0.as_str(), f).is_some() {
+            if fn_definitions.insert(f.id.as_str(), f).is_some() {
                 return err(format!("duplicate function unit {}", f.id));
             }
-            reg.add_unit(&f.id.0, f.arity())?;
+            reg.add_unit(&f.id.symbol(), f.arity())?;
         }
         for inst in &p.instances {
-            if reg.insts.contains_key(inst.id.0.as_str()) {
+            if reg.insts.contains_key(inst.id.as_str()) {
                 return err(format!("duplicate instance {}", inst.id));
             }
             // An instance checked against its package's interface has no
             // method units here; its object published the dictionary.
-            let imported = p.imported_dictionaries.get(inst.id.0.as_str())
-                .filter(|_| inst.methods.iter().any(|method| !fn_definitions.contains_key(method.0.as_str())));
+            let imported = p.imported_dictionaries.get(inst.id.as_str())
+                .filter(|_| inst.methods.iter().any(|method| !fn_definitions.contains_key(method.as_str())));
             let info = match imported {
                 Some(row) => imported_instance_info(inst, row)?,
                 None => canonical_instance_info(inst, |method| {
-                    fn_definitions.get(method.0.as_str()).copied().ok_or_else(||
+                    fn_definitions.get(method.as_str()).copied().ok_or_else(||
                         crate::Error::plain(format!("instance {} method {} is not a defined function", inst.id, method)))
                 })?,
             };
-            let name = format!("{}.mk", inst.id.0);
+            let name = format!("{}.mk", inst.id.symbol());
             reg.add_unit(&name, inst.subdict_count)?;
-            reg.insts.insert(inst.id.0.to_string(), info);
+            reg.insts.insert(inst.id.to_string(), info);
         }
         // Only the primitives the program mentions get synthesized units.
         for f in &p.fns {
             collect_prims(&f.body, &mut reg.prims, &mut reg.has_view_proxies);
             if let Some(spec) = f.ctor {
-                reg.ctors.insert(f.id.0.to_string(), spec);
+                reg.ctors.insert(f.id.to_string(), spec);
             }
         }
         let used: Vec<(String, usize)> = reg
@@ -2994,7 +2994,7 @@ impl Registry {
                 None => f.meta.contract.result_range,
             };
             if let Some(r) = r {
-                reg.ranges.insert(f.id.0.to_string(), r);
+                reg.ranges.insert(f.id.to_string(), r);
             }
         }
         // The narrowed boundary signatures, from the same contract the
@@ -3020,7 +3020,7 @@ impl Registry {
         // widened: its calls are ordinary calls, and a self tail call is
         // still a loop.
         let is_wide_unit = |f: &FnDef| f.repr.result == Some(Class::Wide) || f.repr.params.contains(&Class::Wide);
-        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.0.as_str()).collect();
+        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.as_str()).collect();
         if !wide_units.is_empty() {
             for (group, _) in groups() {
                 if group.members.iter().any(|m| wide_units.contains(m.as_str())) {
@@ -3033,7 +3033,7 @@ impl Registry {
         for f in p.fns.iter().filter(|f| is_wide_unit(f)) {
             let base = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             let sig = base.with_wide(&f.repr.params, f.repr.result);
-            reg.narrow_sigs.insert(f.id.0.to_string(), sig);
+            reg.narrow_sigs.insert(f.id.to_string(), sig);
         }
         for (sym, u) in &p.imported_units {
             if !reg.narrow_sigs.contains_key(sym.as_str())
@@ -3106,10 +3106,10 @@ impl Registry {
                     })
                 });
             if params.iter().any(|v| v.is_some()) || ret.is_some() {
-                reg.val_sigs.insert(f.id.0.to_string(), ValueSig { params, ret });
-                reg.tail_width.remove(f.id.0.as_str());
-                reg.tailcc.remove(f.id.0.as_str());
-                reg.cpr.remove(f.id.0.as_str());
+                reg.val_sigs.insert(f.id.to_string(), ValueSig { params, ret });
+                reg.tail_width.remove(f.id.as_str());
+                reg.tailcc.remove(f.id.as_str());
+                reg.cpr.remove(f.id.as_str());
             }
         }
         for (sym, u) in &p.imported_units {
@@ -3207,8 +3207,8 @@ impl Registry {
                 }
             }
             for f in &p.fns {
-                if reg.owned_entry.contains(f.id.0.as_str()) && !matches!(p.lent_entries.get(f.id.0.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
-                    reg.tail_width.entry(f.id.0.to_string()).or_insert(f.arity());
+                if reg.owned_entry.contains(f.id.as_str()) && !matches!(p.lent_entries.get(f.id.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
+                    reg.tail_width.entry(f.id.to_string()).or_insert(f.arity());
                 }
             }
         }
@@ -3216,16 +3216,16 @@ impl Registry {
             if f.prim.is_some()
                 || f.ctor.is_some()
                 || f.meta.prim_body
-                || f.id.0.contains("$proxy_step")
-                || widened.contains(f.id.0.as_str())
+                || f.id.as_str().contains("$proxy_step")
+                || widened.contains(f.id.as_str())
                 || p.main.as_ref() == Some(&f.id)
-                || wide_units.contains(f.id.0.as_str())
+                || wide_units.contains(f.id.as_str())
             {
                 continue;
             }
             let sig = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             if !sig.is_word() {
-                reg.narrow_sigs.insert(f.id.0.to_string(), sig);
+                reg.narrow_sigs.insert(f.id.to_string(), sig);
             }
         }
         // A recursive group's tail calls are `musttail` (decision D104),
@@ -3379,13 +3379,13 @@ impl Registry {
             };
             // A constructor copied for a class vector (`Cons@T`) lays out
             // with its type at that vector.
-            let base = crate::repr::base_unit(&f.id.0);
-            let suffix = &f.id.0[base.len()..];
+            let base = crate::repr::base_unit(f.id.as_str());
+            let suffix = &f.id.symbol()[base.len()..];
             let key = match &f.repr.data {
                 Some(d) => format!("{d}{suffix}"),
-                None => f.id.0.to_string(),
+                None => f.id.to_string(),
             };
-            let map = match self.plan_of(&f.id.0) {
+            let map = match self.plan_of(&f.id.symbol()) {
                 Some(plan) => boundary_map(plan, &f.repr.fields),
                 // One class per payload word: a wide field is two raw
                 // words (design/wide-scalars.md section 2).
@@ -3394,23 +3394,23 @@ impl Registry {
                 // index family's): never counted.
                 None => vec![Class::Raw; fields],
             };
-            if !p.open_world_ctors.contains_key(f.id.0.as_str())
+            if !p.open_world_ctors.contains_key(f.id.as_str())
                 && types
                     .entry(key.clone())
                     .or_default()
-                    .insert(tag, (f.id.0.to_string(), map.clone()))
+                    .insert(tag, (f.id.to_string(), map.clone()))
                     .is_some()
             {
                 return err(format!(
                     "data type {key} has two constructor units of tag {tag}"
                 ));
             }
-            if let Some(ow) = p.open_world_ctors.get(f.id.0.as_str()) {
+            if let Some(ow) = p.open_world_ctors.get(f.id.as_str()) {
                 let desc = self
                     .descs
                     .borrow_mut()
                     .describe_open_external(ow.desc_sym.clone());
-                self.ctor_descs.insert(f.id.0.to_string(), desc);
+                self.ctor_descs.insert(f.id.to_string(), desc);
                 self.open_tag_syms_by_placeholder
                     .insert(tag, ow.tag_sym.clone());
                 self.open_tag_syms_by_placeholder
@@ -3820,7 +3820,7 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
             Some(op) if cs.len() != arity => prim_param_classes(op),
             _ => fit(cs, arity),
         };
-        out.insert(f.id.0.to_string(), classes);
+        out.insert(f.id.to_string(), classes);
     }
     for plan in &p.prims {
         out.insert(plan.unit.clone(), plan.args.iter().map(inline_prim_class).collect());
@@ -3835,7 +3835,7 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
     }
     for inst in &p.instances {
         out.insert(
-            format!("{}.mk", inst.id.0),
+            format!("{}.mk", inst.id.symbol()),
             vec![Class::Obj; inst.subdict_count],
         );
     }
@@ -3880,7 +3880,7 @@ fn builtin_constructor(f: &FnDef) -> Result<Option<(String, (String, usize, usiz
     let Some((tag, fields)) = f.ctor else {
         return Ok(None);
     };
-    let base = crate::repr::base_unit(&f.id.0);
+    let base = crate::repr::base_unit(f.id.as_str());
     let schema = BUILT_TYPES
         .iter()
         .find(|(data, _)| Some(*data) == f.repr.data.as_deref())
@@ -3968,7 +3968,7 @@ pub(crate) fn check_builtin_constructors(
         if inventory.get(&base) != Some(&actual) {
             return err(format!(
                 "prelude constructor {} differs from its original checked inventory: {actual:?}",
-                f.id.0
+                f.id.symbol()
             ));
         }
     }
@@ -5615,7 +5615,7 @@ fn has_stack_param_on_aarch64(f: &FnDef, reg: &Registry, arch: &str) -> bool {
     if arch != "aarch64" {
         return false;
     }
-    let sig = reg.call_sig(&f.id.0);
+    let sig = reg.call_sig(&f.id.symbol());
     let mut regs = 0usize;
     for i in 0..f.arity() {
         let is_wide = sig.is_some_and(|s| s.param(i).is_wide())
@@ -5660,7 +5660,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         .fns
         .iter()
         .filter(|f| has_stack_param_on_aarch64(f, reg, arch))
-        .map(|f| f.id.0.as_str())
+        .map(|f| f.id.as_str())
         .collect();
     fn result(reg: &Registry, unit: &str) -> (Option<String>, Option<(String, String)>, &'static str) {
         (
@@ -5676,14 +5676,14 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         match e {
             Core::App(head, args) => match &**head {
                 Core::Global(g, _) => {
-                    if g.0 != unit
-                        && !blocked.contains(g.0.as_str())
-                        && !reg.val_sigs.contains_key(g.0.as_str())
-                        && reg.arity.get(g.0.as_str()) == Some(&args.len())
-                        && reg.fn_units.contains(g.0.as_str())
-                        && result(reg, &g.0) == result(reg, unit)
+                    if g.symbol() != unit
+                        && !blocked.contains(g.as_str())
+                        && !reg.val_sigs.contains_key(g.as_str())
+                        && reg.arity.get(g.as_str()) == Some(&args.len())
+                        && reg.fn_units.contains(g.as_str())
+                        && result(reg, &g.symbol()) == result(reg, unit)
                     {
-                        known.push(g.0.to_string());
+                        known.push(g.to_string());
                     }
                 }
                 Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) => {}
@@ -5716,7 +5716,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     }
     let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for f in &p.fns {
-        if !reg.fn_units.contains(f.id.0.as_str()) || blocked.contains(f.id.0.as_str()) {
+        if !reg.fn_units.contains(f.id.as_str()) || blocked.contains(f.id.as_str()) {
             continue;
         }
         // A unit that passes or returns a value record keeps its own
@@ -5725,13 +5725,13 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         // nor a callee a member can reach by a guaranteed tail call. Counting
         // it as one emitted the unit twice: once with its value signature
         // and once as a wrapper around a `#cc` body that does not exist.
-        if reg.val_sigs.contains_key(f.id.0.as_str()) {
+        if reg.val_sigs.contains_key(f.id.as_str()) {
             continue;
         }
         let (mut known, mut unknown) = (Vec::new(), false);
-        walk(&f.body, &f.id.0, reg, &blocked, &mut known, &mut unknown);
+        walk(&f.body, &f.id.symbol(), reg, &blocked, &mut known, &mut unknown);
         if unknown || !known.is_empty() {
-            edges.insert(f.id.0.as_str(), (known, unknown));
+            edges.insert(f.id.as_str(), (known, unknown));
         }
     }
     let mut out: HashSet<String> = edges.keys().map(|u| u.to_string()).collect();
@@ -5762,7 +5762,7 @@ fn product_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
             if p.open_world_ctors.contains_key(ctor) {
                 return None;
             }
@@ -5819,20 +5819,20 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
                 // Returning a bare i128 would settle the reuse token (freeing
                 // the cell), then box it again for every boxed caller. Keep the
                 // owned update in place. Fresh products can still use CPR.
-                if reg.unit_params.get(ctor.0.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
+                if reg.unit_params.get(ctor.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
                     return false;
                 }
-                out.push(Leaf::Ctor(ctor.0.to_string()));
-                reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.to_string()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.to_string()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -5846,7 +5846,7 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
     let mut out: HashMap<String, Cpr> = HashMap::new();
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
+        let name = &f.id.symbol();
         if !reg.fn_units.contains(name.as_str()) || p.main.as_ref() == Some(&f.id) {
             continue;
         }
@@ -5943,12 +5943,12 @@ fn product_leaves(e: &Core, reg: &Registry) -> Option<Cpr> {
             Core::Join { body, rest, .. } => go(body, reg, found) && go(rest, reg, found),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
-                reg.products.get(ctor.0.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c))
+                reg.products.get(ctor.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c))
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => reg.products.get(id.0.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
+                Core::Ctor(id, _) => reg.products.get(id.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
                 Core::Global(g, _) => {
-                    reg.arity.get(g.0.as_str()) == Some(&args.len()) && reg.cpr.get(g.0.as_str()).is_some_and(|c| agree(c))
+                    reg.arity.get(g.as_str()) == Some(&args.len()) && reg.cpr.get(g.as_str()).is_some_and(|c| agree(c))
                 }
                 _ => false,
             },
@@ -6045,7 +6045,7 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
             if p.open_world_ctors.contains_key(ctor) {
                 return None;
             }
@@ -6078,22 +6078,22 @@ fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> Has
             Core::Case { alts, .. } => alts.iter().all(|a| leaves(&a.body, unit, reg, out)),
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(0) => {
-                out.push(Leaf::Ctor(id.0.to_string()));
+            Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(0) => {
+                out.push(Leaf::Ctor(id.to_string()));
                 true
             }
             Core::Reuse { ctor, args, .. } => {
-                out.push(Leaf::Ctor(ctor.0.to_string()));
-                reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.to_string()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.to_string()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -6124,7 +6124,7 @@ fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> Has
     }
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
+        let name = &f.id.symbol();
         let lent = emitted_symbol(name, emit_modules) && f.meta.contract.result_niche.is_some()
             && reg.owned_entry.contains(name.as_str())
             && reg.tail_width.get(name.as_str()) == Some(&f.arity())
@@ -6147,7 +6147,7 @@ fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> Has
         fn has_nontail_self_call(e: &Core, unit: &str, in_tail: bool) -> bool {
             match e {
                 Core::App(head, args) => {
-                    let is_self = matches!(&**head, Core::Global(g, _) if g.0 == unit);
+                    let is_self = matches!(&**head, Core::Global(g, _) if g.symbol() == unit);
                     if is_self && !in_tail {
                         return true;
                     }
@@ -6306,7 +6306,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
             Core::Case { alts, .. } => alts.iter().all(|a| go(&a.body, reg, ctors, csrs)),
             Core::Join { body, rest, .. } => go(body, reg, ctors, csrs) && go(rest, reg, ctors, csrs),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) => match reg.sum_ctors.get(id.0.as_str()) {
+            Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                 Some(c) if c.fields.is_empty() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -6315,7 +6315,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 }
                 _ => false,
             },
-            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(ctor.0.as_str()) {
+            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(ctor.as_str()) {
                 Some(c) if c.fields.len() == args.len() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -6325,7 +6325,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 _ => false,
             },
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => match reg.sum_ctors.get(id.0.as_str()) {
+                Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                     Some(c) if c.fields.len() == args.len() => {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
@@ -6334,11 +6334,11 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                     }
                     _ => false,
                 },
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if let Some(s) = reg.csr.get(g.0.as_str()) {
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if let Some(s) = reg.csr.get(g.as_str()) {
                         csrs.push(s);
                         true
-                    } else if let Some(c) = reg.cpr.get(g.0.as_str()).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
+                    } else if let Some(c) = reg.cpr.get(g.as_str()).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
                         }
@@ -6777,7 +6777,7 @@ fn build_unit(
     let cpr = if fn_body { reg.cpr.get(name) } else { None };
     let val_sig = reg.val_sigs.get(name);
     let csr = match body {
-        UnitBody::TailWorker(f) => reg.csr.get(f.id.0.as_str()),
+        UnitBody::TailWorker(f) => reg.csr.get(f.id.as_str()),
         UnitBody::Fn(_) if cpr.is_none() && val_sig.is_none() && !reg.tail_width.contains_key(name) => reg.csr.get(name),
         _ => None,
     };
@@ -7074,7 +7074,7 @@ fn fn_declare_val(
 fn has_self_tail_call(e: &Core, unit: &str, arity: usize) -> bool {
     match e {
         Core::App(head, args) => {
-            matches!(&**head, Core::Global(g, _) if g.0.as_str() == unit) && args.len() == arity
+            matches!(&**head, Core::Global(g, _) if g.as_str() == unit) && args.len() == arity
         }
         Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_self_tail_call(b, unit, arity),
         Core::Release(rel) => has_self_tail_call(&rel.body, unit, arity),
@@ -8379,7 +8379,7 @@ fn int_ty(s: Scalar) -> &'static str {
 /// constructor fields are later increments.
 fn refuse_unlowered_wide(program: &Program) -> Result<()> {
     for f in &program.fns {
-        let unit = crate::repr::base_unit(&f.id.0);
+        let unit = crate::repr::base_unit(f.id.as_str());
         let refuse = |what: &str| {
             err(format!(
                 "`{unit}` holds an `I128` or `U128` value in {what}, which code generation does not lower yet (design/wide-scalars.md, phase 1)"
@@ -8387,7 +8387,7 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
         };
         if f.ctor.is_some()
             && f.repr.fields.contains(&Class::Wide)
-            && (program.plans.contains_key(f.id.0.as_str()) || program.plans.contains_key(unit.as_ref()))
+            && (program.plans.contains_key(f.id.as_str()) || program.plans.contains_key(unit.as_ref()))
         {
             return refuse("a boundary-layout (`repr(C)`) field");
         }
@@ -14080,14 +14080,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
     // The registry's answer, never the contract's directly: a widened
     // unit's worker runs this same body under a word-typed header, and
     // the registry is what leaves it out.
-    let narrow = reg.call_sig(&f.id.0);
+    let narrow = reg.call_sig(&f.id.symbol());
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let vsig = reg.val_sigs.get(f.id.0.as_str()).cloned();
+    let vsig = reg.val_sigs.get(f.id.as_str()).cloned();
     let val_ret = vsig.as_ref().and_then(|s| s.ret);
     let mut e = CoreEmitter {
         b,
         reg,
-        unit: f.id.0.to_string(),
+        unit: f.id.to_string(),
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -14098,11 +14098,11 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         wide: wide_locals(f),
         raw: raw_locals(f),
         joins: HashMap::new(),
-        frame: reg.frame.get(f.id.0.as_str()),
+        frame: reg.frame.get(f.id.as_str()),
         frame_bases: HashMap::new(),
         pending: Vec::new(),
-        cpr: reg.cpr.get(f.id.0.as_str()).cloned(),
-        csr: reg.csr.get(f.id.0.as_str()).cloned(),
+        cpr: reg.cpr.get(f.id.as_str()).cloned(),
+        csr: reg.csr.get(f.id.as_str()).cloned(),
         virt: HashMap::new(),
         ptr_slots: HashMap::new(),
         ptr_vals: HashMap::new(),
@@ -14110,14 +14110,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         val_ret,
         has_local_alloca: val_ret.is_some(),
         virt_sum: HashMap::new(),
-        unique_releases: reg.unique_releases.get(f.id.0.as_str()),
+        unique_releases: reg.unique_releases.get(f.id.as_str()),
         unique_tokens: HashSet::new(),
         case_ctors: HashMap::new(),
         token_ctors: HashMap::new(),
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
         deep_unique_lam_locals: HashSet::new(),
         trmc: None,
-        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.0.as_str(), f.arity()),
+        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.as_str(), f.arity()),
         val_tail_dst: None,
     };
     for i in 0..f.arity() {
@@ -14156,7 +14156,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         if (ty == "i128") != cross(i).is_wide() {
             return err(format!(
                 "{}: parameter {i}'s class and its boundary disagree about width (design/wide-scalars.md)",
-                f.id.0
+                f.id.symbol()
             ));
         }
         if cross(i).is_ptr() {
@@ -14828,7 +14828,7 @@ impl CoreEmitter<'_, '_> {
         let (size, align) = sa;
         if self.val_self_loop && self.val_tail_dst.as_deref() == Some(dst) {
             if let Core::App(f, args) = e {
-                if matches!(&**f, Core::Global(g, _) if g.0.as_str() == self.unit) && args.len() == self.arity {
+                if matches!(&**f, Core::Global(g, _) if g.as_str() == self.unit) && args.len() == self.arity {
                     // The result of this call is the result of the unit:
                     // nothing of this turn is read again, so the call is a
                     // turn of the loop.
@@ -15758,7 +15758,7 @@ impl CoreEmitter<'_, '_> {
         self.b.line(&format!("store {ty} {v}, ptr {slot}"));
         match e {
             Core::Lam { fn_id, .. }
-                if self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str()) =>
+                if self.reg.deep_unique_spawn_closures.contains(fn_id.as_str()) =>
             {
                 self.deep_unique_lam_locals.insert(x);
             }
@@ -15886,7 +15886,7 @@ impl CoreEmitter<'_, '_> {
     fn known_unit(&self, f: &Core) -> Option<(String, usize)> {
         match f {
             Core::Global(id, _) | Core::Ctor(id, _) => {
-                self.reg.arity.get(id.0.as_str()).map(|a| (id.0.to_string(), *a))
+                self.reg.arity.get(id.as_str()).map(|a| (id.to_string(), *a))
             }
             Core::Prim(
                 PrimOp::ViewProxyNew { .. }
@@ -16020,7 +16020,7 @@ impl CoreEmitter<'_, '_> {
                 // The buffer's header kind is `KIND_BYTES_STATIC`: a
                 // mutation attempt takes the defined read-only fault
                 // instead of writing to constant data.
-                let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
+                let fields = self.reg.ctors.get(ctor.as_str()).map(|(_, f)| *f).ok_or_else(|| {
                     crate::Error::plain(format!("unknown constructor {ctor}"))
                 })?;
                 if fields != 1 {
@@ -16028,7 +16028,7 @@ impl CoreEmitter<'_, '_> {
                         "the string constant's constructor {ctor} takes {fields} fields, expected 1"
                     ));
                 }
-                let desc = self.reg.ctor_desc(&ctor.0)?;
+                let desc = self.reg.ctor_desc(&ctor.symbol())?;
                 let field = desc_field(desc);
                 let unit = self.unit.clone();
                 let name = self.b.dec_name(&unit);
@@ -16085,7 +16085,7 @@ impl CoreEmitter<'_, '_> {
                 self.b.line(&format!("{r} = load {ty}, ptr {slot}"));
                 Ok(r)
             }
-            Core::Global(id, _) => self.unit_value(&id.0),
+            Core::Global(id, _) => self.unit_value(&id.symbol()),
             // A zero-field constructor's value is its static block, which is
             // the whole body of its unit (`ptrtoint @"U.blk"`): emitting the
             // address is the same word without a call, a frame and a return.
@@ -16094,11 +16094,11 @@ impl CoreEmitter<'_, '_> {
             // and takes the closure path.
             Core::Ctor(id, _)
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(id.0.as_str()), Some((_, 0))) =>
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0))) =>
             {
-                self.ctor_block(&id.0)
+                self.ctor_block(&id.symbol())
             }
-            Core::Ctor(id, _) => self.unit_value(&id.0),
+            Core::Ctor(id, _) => self.unit_value(&id.symbol()),
             Core::Prim(op) => self.unit_value(&op.symbol()),
             Core::Foreign(n) => self.unit_value(n),
             // A projection hands out an owned reference to the loaded
@@ -16118,22 +16118,22 @@ impl CoreEmitter<'_, '_> {
                 let p = self.b.reg();
                 self.b.line(&format!("{p} = inttoptr i64 {cv} to ptr"));
                 let code = self.b.load_at(&p, 0);
-                let is_external = self.reg.external_units.contains(fn_id.0.as_str())
+                let is_external = self.reg.external_units.contains(fn_id.as_str())
                     || (!self.reg.emit_modules.is_empty()
-                        && !emitted_symbol(&fn_id.0, &self.reg.emit_modules)
-                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.0));
+                        && !emitted_symbol(&fn_id.symbol(), &self.reg.emit_modules)
+                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.symbol()));
                 let want = if is_external {
                     let ext_clo = self.b.reg();
                     self.b.line(&format!(
                         "{ext_clo} = call i64 @{}()",
-                        quote(&format!("{}.object-closure", fn_id.0))
+                        quote(&format!("{}.object-closure", fn_id.symbol()))
                     ));
                     let ep = self.b.reg();
                     self.b.line(&format!("{ep} = inttoptr i64 {ext_clo} to ptr"));
                     self.b.load_at(&ep, 0)
                 } else {
                     let r = self.b.reg();
-                    let app = quote(&format!("{}.app", fn_id.0));
+                    let app = quote(&format!("{}.app", fn_id.symbol()));
                     self.b.line(&format!("{r} = ptrtoint ptr @{app} to i64"));
                     r
                 };
@@ -16242,7 +16242,7 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::InstDict(id, subs, _) => {
-                let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+                let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
                 let info = self
                     .reg
                     .insts
@@ -16278,7 +16278,7 @@ impl CoreEmitter<'_, '_> {
             }
             Core::App(f, args) => self.emit_app(f, args),
             Core::Lam { fn_id, env, .. } => {
-                let arity = self.reg.arity_of(&fn_id.0)?;
+                let arity = self.reg.arity_of(&fn_id.symbol())?;
                 if env.len() > arity {
                     return err(format!(
                         "lambda over {} captures {} values, above its arity {arity}",
@@ -16287,10 +16287,10 @@ impl CoreEmitter<'_, '_> {
                     ));
                 }
                 if env.is_empty() && arity > 0 {
-                    return self.unit_value(&fn_id.0);
+                    return self.unit_value(&fn_id.symbol());
                 }
-                let vsig = self.reg.val_sigs.get(fn_id.0.as_str()).cloned();
-                let arity_words = closure_word_classes(self.reg, &fn_id.0, arity).len();
+                let vsig = self.reg.val_sigs.get(fn_id.as_str()).cloned();
+                let arity_words = closure_word_classes(self.reg, &fn_id.symbol(), arity).len();
                 enum CapVal {
                     Word(String),
                     ValBytes { ptr: String, size: u64, words: usize },
@@ -16310,7 +16310,7 @@ impl CoreEmitter<'_, '_> {
                 }
                 let bytes = (3 + env_words) * 8;
                 let c = self.b.reg();
-                self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.0)));
+                self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.symbol())));
                 let cw = self.b.reg();
                 self.b.line(&format!(
                     "{cw} = ptrtoint ptr @{app} to i64",
@@ -16495,7 +16495,7 @@ impl CoreEmitter<'_, '_> {
                 self.emit_expr(body)
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                self.emit_reuse(*token, &ctor.0, args, already_set)
+                self.emit_reuse(*token, &ctor.symbol(), args, already_set)
             }
             Core::Release(rel) => {
                 let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
@@ -16879,7 +16879,7 @@ impl CoreEmitter<'_, '_> {
     #[crate::grows_stack]
     fn emit_let(&mut self, x: LocalId, e: &Core) -> Result<String> {
         let is_immortal = match e {
-            Core::Ctor(g, _) => self.reg.ctors.get(g.0.as_str()).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(g, _) => self.reg.ctors.get(g.as_str()).is_some_and(|(_, fields)| *fields == 0),
             Core::Var(y) => self.immortal.contains(y),
             _ => false,
         };
@@ -16903,8 +16903,8 @@ impl CoreEmitter<'_, '_> {
     fn emit_frame_alloc(&mut self, site: &crate::stack::Site, e: &Core) -> Result<String> {
         use crate::stack::Shape;
         let (desc, kind) = match &site.shape {
-            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.0)?, block::KIND_CTOR),
-            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.0), block::KIND_CLOSURE),
+            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.symbol())?, block::KIND_CTOR),
+            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.symbol()), block::KIND_CLOSURE),
         };
         // The values first: an argument may allocate or release, and the
         // slot's header must describe a block nothing can reach yet.
@@ -16934,7 +16934,7 @@ impl CoreEmitter<'_, '_> {
         if let Shape::Closure { fn_id, env } = &site.shape {
             // `{ code; arity; nfilled; saved... }`: the same prefix the
             // heap closure has (`Core::Lam` above).
-            let arity = self.reg.arity_of(&fn_id.0)?;
+            let arity = self.reg.arity_of(&fn_id.symbol())?;
             let cw = self.b.reg();
             self.b.line(&format!(
                 "{cw} = ptrtoint ptr @{app} to i64",
@@ -17054,7 +17054,7 @@ impl CoreEmitter<'_, '_> {
                 let step_w = self.b.reg();
                 self.b.line(&format!(
                     "{step_w} = ptrtoint ptr @{} to i64",
-                    quote(&step_id.0)
+                    quote(&step_id.symbol())
                 ));
                 let desc = self.reg.shape_desc(&[carrier_class, Class::Obj, Class::Raw], VIEW_PROXY_TAG);
                 Ok(ctor_block_word(self.b, self.reg, desc, &[carrier_w, "0".to_string(), step_w]))
@@ -17094,7 +17094,7 @@ impl CoreEmitter<'_, '_> {
                 let sraw = self.b.reg();
                 self.b.line(&format!("{sraw} = load i64, ptr {sptr}, align 8"));
                 let exp = self.b.reg();
-                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.0)));
+                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.symbol())));
                 let matched = self.b.reg();
                 self.b.line(&format!("{matched} = icmp eq i64 {sraw}, {exp}"));
                 let res_i64 = self.b.reg();
@@ -17136,11 +17136,11 @@ impl CoreEmitter<'_, '_> {
             return self.emit_view_proxy_op(*op, args);
         }
         let is_spawn_op = matches!(f, Core::Prim(PrimOp::Conc(ConcOp::Spawn)))
-            || matches!(f, Core::Global(gid, _) if gid.0.as_str() == "cinch.runtime.spawn");
+            || matches!(f, Core::Global(gid, _) if gid.as_str() == "cinch.runtime.spawn");
         if is_spawn_op && args.len() == 2 {
             let is_deep_unique_clos = match &args[1] {
                 Core::Lam { fn_id, .. } => {
-                    self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str())
+                    self.reg.deep_unique_spawn_closures.contains(fn_id.as_str())
                 }
                 Core::Var(x) => self.deep_unique_lam_locals.contains(x),
                 _ => false,
@@ -17159,9 +17159,9 @@ impl CoreEmitter<'_, '_> {
         if args.is_empty() {
             if let Core::Ctor(id, _) = f {
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(id.0.as_str()), Some((_, 0)))
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0)))
                 {
-                    return self.ctor_block(&id.0);
+                    return self.ctor_block(&id.symbol());
                 }
             }
         }
@@ -17526,8 +17526,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&ctor.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17539,8 +17539,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&id.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 dest.settle_sum(self.b, arm.tag, &[]);
@@ -17600,8 +17600,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&id.0) else {
-                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()) else {
+                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 self.ret_sum(arm.tag, &[]);
@@ -17609,8 +17609,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&ctor.0) else {
-                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()) else {
+                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17623,8 +17623,8 @@ impl CoreEmitter<'_, '_> {
             // A product result's leaf never needs the cell: the fields are
             // the result, and the kept cell is freed with the other tokens.
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.cpr.is_some() => {
-                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.0) {
-                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.0));
+                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.symbol()) {
+                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.symbol()));
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17635,7 +17635,7 @@ impl CoreEmitter<'_, '_> {
                 Ok(())
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                let w = self.emit_reuse(*token, &ctor.0, args, already_set)?;
+                let w = self.emit_reuse(*token, &ctor.symbol(), args, already_set)?;
                 self.settle_tokens(dest.base());
                 if matches!(dest, Dest::Ret) {
                     self.finish_ret_word(&w);
@@ -18273,7 +18273,7 @@ impl CoreEmitter<'_, '_> {
             | Core::Global(..)
             | Core::ConstSym(_)
             | Core::ConstString { .. } => true,
-            Core::Ctor(id, _) => self.reg.ctors.get(id.0.as_str()).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(id, _) => self.reg.ctors.get(id.as_str()).is_some_and(|(_, fields)| *fields == 0),
             _ => false,
         }
     }
@@ -18404,13 +18404,13 @@ impl CoreEmitter<'_, '_> {
                 let Core::Ctor(cid, _) = &**cf else {
                     return None;
                 };
-                Some((None, cid.0.to_string(), cargs))
+                Some((None, cid.to_string(), cargs))
             }
             Core::Reuse { token, ctor, args: cargs, already_set } => {
                 if !self.bound.contains(token) {
                     return None;
                 }
-                Some((Some((*token, already_set)), ctor.0.to_string(), cargs))
+                Some((Some((*token, already_set)), ctor.to_string(), cargs))
             }
             _ => None,
         }
@@ -19211,7 +19211,7 @@ mod tests {
     }
 
     fn gid(s: &str) -> GlobalId {
-        GlobalId(s.into())
+        GlobalId::from_interned(s.into())
     }
 
     fn fndef(id: &str, ps: &[&str], body: Core) -> FnDef {
@@ -19353,7 +19353,7 @@ mod tests {
     fn builtin_inventory_distinguishes_pruning_from_incomplete_untrusted_core() {
         let mut checked = option_inventory();
         checked.certify_builtin_constructors().unwrap();
-        checked.fns.retain(|unit| unit.id.0 == "data/core.None");
+        checked.fns.retain(|unit| unit.id.symbol() == "data/core.None");
         Registry::build(&checked, 8, Some("x86_64"), &OnceCell::new()).unwrap();
         let dump = crate::coretext::print(
             &checked,
@@ -19376,7 +19376,7 @@ mod tests {
         let mut missing_zero_tag = option_inventory();
         missing_zero_tag
             .fns
-            .retain(|unit| unit.id.0 == "data/core.Some");
+            .retain(|unit| unit.id.symbol() == "data/core.Some");
         assert!(check_builtin_constructors(&missing_zero_tag).is_err());
     }
 
@@ -19397,7 +19397,7 @@ mod tests {
                 .contains("complete constructor inventory required"),
             "{error}"
         );
-        assert!(program.fns.iter().any(|unit| unit.id.0 == "data/core.Some"));
+        assert!(program.fns.iter().any(|unit| unit.id.symbol() == "data/core.Some"));
     }
 
     /// Valid declaration provenance never excuses a later counterfeit name,
@@ -19410,7 +19410,7 @@ mod tests {
             let mut changed = checked.clone();
             let some = &mut changed.fns[1];
             match variant {
-                0 => some.id.0 = "data/core.Impostor".into(),
+                0 => some.id = crate::core::GlobalId::from_parts("data/core", "Impostor"),
                 1 => some.repr.data = Some("Main.Impostor".into()),
                 2 => some.ctor = Some((0, 1)),
                 3 => *some = builtin_ctor("data/core.Some", crate::known::OPTION, 1, 2),
@@ -19423,7 +19423,7 @@ mod tests {
             );
         }
         let mut representation_copy = checked.clone();
-        representation_copy.fns[1].id.0 = crate::core::InternedStr::intern(&format!("{}@W", representation_copy.fns[1].id.0));
+        representation_copy.fns[1].id = crate::core::GlobalId::new(format!("{}@W", representation_copy.fns[1].id));
         representation_copy.fns[1].repr.fields = vec![Class::Wide];
         representation_copy.fns[1].repr.params = vec![Class::Wide];
         Registry::build(&representation_copy, 8, Some("x86_64"), &OnceCell::new()).unwrap();
@@ -19500,8 +19500,8 @@ mod tests {
             let (mut p, _) = crate::specialize::optimize(&checked, &profile).unwrap();
             // This fixture has no library dependencies: retain the actual
             // checked user units rather than shipping the embedded prelude.
-            p.fns.retain(|f| f.id.0.starts_with("Library.") || (f.id.0.starts_with("<builtin>.") && f.ctor.is_some()));
-            p.instances.retain(|i| i.id.0.starts_with("Library."));
+            p.fns.retain(|f| f.id.as_str().starts_with("Library.") || (f.id.as_str().starts_with("<builtin>.") && f.ctor.is_some()));
+            p.instances.retain(|i| i.id.as_str().starts_with("Library."));
             // The object holds the library's own units, so the foreign
             // contracts of the modules trimmed above go too, as the driver's
             // object path drops an unselected backend's (`driver.rs`): left
@@ -22162,7 +22162,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            let arity = reg.arity_of(&fn_id.0)?;
+            let arity = reg.arity_of(&fn_id.symbol())?;
             if env.len() > arity {
                 return err(format!(
                     "reified lambda {fn_id} captures {} values but its unit has arity {arity}",
@@ -22170,8 +22170,8 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::LAM);
-            out.words.push(QWord::Addr(quote(&format!("{}.app", fn_id.0))));
-            q_desc(out, reg, reg.closure_desc(&fn_id.0));
+            out.words.push(QWord::Addr(quote(&format!("{}.app", fn_id.symbol()))));
+            q_desc(out, reg, reg.closure_desc(&fn_id.symbol()));
             q_imm(out, arity as u64);
             q_imm(out, env.len() as u64);
             for a in env {
@@ -22230,7 +22230,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             q_imm(out, q_counted(f.class));
         }
         Core::InstDict(id, subs, _) => {
-            let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+            let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
             let info = reg
                 .insts
                 .get(base)
@@ -22285,12 +22285,12 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
         // specialisation (`crate::rc`), so the evaluator has no form for it.
         Core::Release(_) => return err("internal error: a quotation body holds a drop specialisation"),
         Core::Global(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Ctor(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Prim(op) => reify_unit_value(out, reg, &op.symbol(), op.arity()),
         Core::Foreign(n) => {
@@ -22311,7 +22311,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             // literal is the shared data-section constant instead).
             let fields = reg
                 .ctors
-                .get(ctor.0.as_str())
+                .get(ctor.as_str())
                 .map(|(_, f)| *f)
                 .ok_or_else(|| crate::Error::plain(format!("unknown constructor {ctor}")))?;
             if fields != 1 {
@@ -22320,7 +22320,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::CTOR);
-            q_desc(out, reg, reg.ctor_desc(&ctor.0)?);
+            q_desc(out, reg, reg.ctor_desc(&ctor.symbol())?);
             q_imm(out, 1);
             q_imm(out, quote_op::CONST_BYTES);
             q_imm(out, bytes.len() as u64);
@@ -22346,7 +22346,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
 /// foreign binding), or `None` for a computed expression.
 fn reify_unit_arity(e: &Core, reg: &Registry) -> Result<Option<usize>> {
     Ok(match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.0)?),
+        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.symbol())?),
         Core::Prim(op) => Some(op.arity()),
         Core::Foreign(n) => Some(
             reg.foreigns
@@ -23169,7 +23169,7 @@ fn prim_decl_units(
     let plan = program
         .prims
         .iter()
-        .find(|p| p.unit == f.id.0)
+        .find(|p| p.unit == f.id.symbol())
         .ok_or_else(|| {
             crate::Error::plain(format!("internal error: no prim plan for unit {}", f.id))
         })?;

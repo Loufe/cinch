@@ -80,7 +80,7 @@ unsafe extern "C" {
 #[path = "../../cinch-bootstrap/src/sha256/apple.rs"]
 mod apple;
 #[cfg(target_os = "macos")]
-use apple::digest_bytes as sha256_hardware;
+pub(crate) use apple::digest_bytes as sha256_hardware;
 
 #[cfg(not(target_os = "macos"))]
 fn sha256_hardware(_data: &[u8]) -> [u8; 32] {

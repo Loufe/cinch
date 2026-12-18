@@ -134,63 +134,63 @@ impl FloatPrec {
     }
 
     fn add_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.add-f32".into(),
             FloatPrec::F64 => "data/machine.add-f64".into(),
         })
     }
 
     fn sub_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.sub-f32".into(),
             FloatPrec::F64 => "data/machine.sub-f64".into(),
         })
     }
 
     fn mul_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.mul-f32".into(),
             FloatPrec::F64 => "data/machine.mul-f64".into(),
         })
     }
 
     fn div_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.div-f32".into(),
             FloatPrec::F64 => "data/machine.div-f64".into(),
         })
     }
 
     fn neg_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.neg-f32".into(),
             FloatPrec::F64 => "data/machine.neg-f64".into(),
         })
     }
 
     fn fge_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/machine.fge-f32".into(),
             FloatPrec::F64 => "data/machine.fge-f64".into(),
         })
     }
 
     fn sin_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/ad.sin-f32".into(),
             FloatPrec::F64 => "data/ad.sin-f64".into(),
         })
     }
 
     fn cos_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/ad.cos-f32".into(),
             FloatPrec::F64 => "data/ad.cos-f64".into(),
         })
     }
 
     fn exp_id(self) -> GlobalId {
-        GlobalId(match self {
+        GlobalId::from_interned(match self {
             FloatPrec::F32 => "data/ad.exp-f32".into(),
             FloatPrec::F64 => "data/ad.exp-f64".into(),
         })
@@ -384,7 +384,7 @@ pub(crate) fn lower_program_observed(program: &mut Program) -> Result<bool> {
         if expr_contains_ad(&f.body, &ad_stub_ids) {
             return Err(Error::plain(format!(
                 "automatic differentiation could not lower an AD call in `{}`: target function must be statically resolvable",
-                f.id.0
+                f.id.symbol()
             )));
         }
     }
@@ -727,14 +727,14 @@ impl AdContext {
     fn fresh_unit_id(&mut self, base: &str, suffix: &str) -> GlobalId {
         let n = self.fresh_unit_counter;
         self.fresh_unit_counter += 1;
-        GlobalId(format!("{base}${suffix}{n}").into())
+        GlobalId::new(format!("{base}${suffix}{n}"))
     }
 
     /// Ensure a specialized `Tuple.N@<classes>` constructor unit exists and return its `GlobalId`.
     fn ensure_tuple_ctor(&mut self, classes: &[Class]) -> GlobalId {
         let n = classes.len();
         debug_assert!(n >= 2);
-        let id = GlobalId((spec_name(&format!("Tuple.{n}"), classes)).into());
+        let id = GlobalId::from_interned((spec_name(&format!("Tuple.{n}"), classes)).into());
         if !self.fns.contains_key(&id) {
             self.add_fn(FnDef {
                 id: id.clone(),
@@ -759,7 +759,7 @@ impl AdContext {
     }
 
     fn ensure_option_ctors(&mut self, payload_cls: Class) -> (GlobalId, GlobalId) {
-        let none_id = GlobalId((spec_name("data/core.None", &[payload_cls])).into());
+        let none_id = GlobalId::from_interned((spec_name("data/core.None", &[payload_cls])).into());
         if !self.fns.contains_key(&none_id) {
             self.add_fn(FnDef {
                 id: none_id.clone(),
@@ -780,7 +780,7 @@ impl AdContext {
                 },
             });
         }
-        let some_id = GlobalId((spec_name("data/core.Some", &[payload_cls])).into());
+        let some_id = GlobalId::from_interned((spec_name("data/core.Some", &[payload_cls])).into());
         if !self.fns.contains_key(&some_id) {
             self.add_fn(FnDef {
                 id: some_id.clone(),
@@ -1319,14 +1319,14 @@ impl AdContext {
         let Some(target_fn) = self.fns.get(target_id).cloned() else {
             return Err(Error::plain(format!(
                 "AD target function `{}` not found in Core program",
-                target_id.0
+                target_id.symbol()
             )));
         };
         let n_env = captured_env.len();
         if target_fn.params.len() != n_env + 1 {
             return Err(Error::plain(format!(
                 "AD target `{}` expects {} argument(s) (with {} captured), expected {}",
-                target_id.0,
+                target_id.symbol(),
                 target_fn.params.len(),
                 n_env,
                 n_env + 1
@@ -1410,7 +1410,7 @@ impl AdContext {
                 .unwrap_or(AdType::NonDiff),
             Core::App(h, args) => match &**h {
                 Core::Global(g, _) => {
-                    if let Some(op) = classify_scalar_float_op(&g.0) {
+                    if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                         return match op {
                             ScalarFloatOp::Add(p)
                             | ScalarFloatOp::Sub(p)
@@ -1441,7 +1441,7 @@ impl AdContext {
                         }
                     }
                     // Named helper returning a float or array (e.g., `nd-tabulate-f32`, `array-from-f32s`)
-                    let base = g.0.split('@').next().unwrap_or(&g.0);
+                    let base = g.as_str().split('@').next().unwrap_or(g.as_str());
                     if base.ends_with("array-from-f32s") || base.ends_with("array-tabulate-f32") {
                         return AdType::ArrayF32;
                     }
@@ -1459,7 +1459,7 @@ impl AdContext {
                     }
                 }
                 Core::Ctor(c, _) => {
-                    let base = c.0.split('@').next().unwrap_or(&c.0);
+                    let base = c.as_str().split('@').next().unwrap_or(c.as_str());
                     let fclasses = self
                         .ctor_info
                         .get(c)
@@ -1664,7 +1664,7 @@ impl AdContext {
             }
             Core::App(head, args) => match &**head {
                 Core::Global(g, _) => {
-                    if let Some(op) = classify_scalar_float_op(&g.0) {
+                    if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                         return match op {
                             ScalarFloatOp::Add(p)
                             | ScalarFloatOp::Sub(p)
@@ -1755,7 +1755,7 @@ impl AdContext {
                     self.infer_array_compute_types(*op, args, locals, visiting, depth)
                 }
                 Core::Ctor(c, _) => {
-                    let base = c.0.split('@').next().unwrap_or(&c.0);
+                    let base = c.as_str().split('@').next().unwrap_or(c.as_str());
                     let fclasses = self
                         .ctor_info
                         .get(c)
@@ -1839,7 +1839,7 @@ impl AdContext {
         ] {
             for (id, (tag, fc)) in &self.ctor_info {
                 if *tag == 0
-                    && id.0.starts_with(prefix)
+                    && id.as_str().starts_with(prefix)
                     && fc.len() == arity
                     && fc.as_slice() == classes
                 {
@@ -1866,10 +1866,10 @@ impl AdContext {
             return Ok(hit.clone());
         }
         let orig = self.fns.get(fn_id).cloned().ok_or_else(|| {
-            Error::plain(format!("JVP: unknown function `{}`", fn_id.0))
+            Error::plain(format!("JVP: unknown function `{}`", fn_id.symbol()))
         })?;
         let (local_tys, ret_ty) = self.infer_fn_locals(fn_id, arg_tys, ret_hint);
-        let jvp_id = self.fresh_unit_id(&fn_id.0, "jvp");
+        let jvp_id = self.fresh_unit_id(&fn_id.symbol(), "jvp");
 
         // Pre-insert into cache BEFORE transforming the body so recursive calls
         // to `fn_id` resolve to `jvp_id`!
@@ -2374,7 +2374,7 @@ impl AdContext {
     ) -> Result<(Core, Core)> {
         // 1. Scalar float primitives (`Data.Machine.*-f32/f64`, `Data.AD.{sin,cos,exp,log}-*`).
         if let Core::Global(g, _) = head {
-            if let Some(op) = classify_scalar_float_op(&g.0) {
+            if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                 return self.jvp_scalar_op(op, head, args, env, binds, next_local);
             }
             if let Some(f) = self.fns.get(g).cloned() {
@@ -2578,7 +2578,7 @@ impl AdContext {
                 let (x, dx) = self.jvp_expr(&args[0], env, binds, next_local, &p.ad_ty())?;
                 let x = Self::emit_atom(x, Class::Raw, binds, next_local);
                 let dx = Self::emit_atom(dx, Class::Raw, binds, next_local);
-                let abs_id = GlobalId(match p {
+                let abs_id = GlobalId::from_interned(match p {
                     FloatPrec::F32 => "data/machine.abs-f32".into(),
                     FloatPrec::F64 => "data/machine.abs-f64".into(),
                 });
@@ -2596,7 +2596,7 @@ impl AdContext {
             }
             ScalarFloatOp::Sqrt(p) => {
                 let (x, dx) = self.jvp_expr(&args[0], env, binds, next_local, &p.ad_ty())?;
-                let sqrt_id = GlobalId(match p {
+                let sqrt_id = GlobalId::from_interned(match p {
                     FloatPrec::F32 => "data/machine.sqrt-f32".into(),
                     FloatPrec::F64 => "data/machine.sqrt-f64".into(),
                 });
@@ -2640,7 +2640,7 @@ impl AdContext {
             ScalarFloatOp::Log(p) => {
                 let (x, dx) = self.jvp_expr(&args[0], env, binds, next_local, &p.ad_ty())?;
                 let x = Self::emit_atom(x, Class::Raw, binds, next_local);
-                let log_id = GlobalId(match p {
+                let log_id = GlobalId::from_interned(match p {
                     FloatPrec::F32 => "data/ad.log-f32".into(),
                     FloatPrec::F64 => "data/ad.log-f64".into(),
                 });
@@ -2899,7 +2899,7 @@ impl AdContext {
                         .collect();
                     g_arg_tys.push(AdType::F32);
                     let (g_jvp_id, _) = self.gen_jvp_fn(&g_id, &g_arg_tys, &AdType::F32)?;
-                    let helper_id = self.fresh_unit_id(&g_id.0, "map_jvp");
+                    let helper_id = self.fresh_unit_id(&g_id.symbol(), "map_jvp");
                     let mut h_params = Vec::new();
                     let mut h_pclasses = Vec::new();
                     let mut h_call_args = Vec::new();
@@ -2984,7 +2984,7 @@ impl AdContext {
                     if g_arg_tys.iter().any(AdType::is_active) {
                         g_arg_tys.push(AdType::NonDiff);
                         let (g_jvp_id, _) = self.gen_jvp_fn(&g_id, &g_arg_tys, &AdType::F32)?;
-                        let helper_id = self.fresh_unit_id(&g_id.0, "tab_jvp");
+                        let helper_id = self.fresh_unit_id(&g_id.symbol(), "tab_jvp");
                         let mut h_params = Vec::new();
                         let mut h_pclasses = Vec::new();
                         let mut h_call_args = Vec::new();
@@ -3072,7 +3072,7 @@ impl AdContext {
             Core::Var(l) => env.local_tys.get(l).cloned().unwrap_or(AdType::NonDiff),
             Core::App(h, args) => match &**h {
                 Core::Global(g, _) => {
-                    if let Some(op) = classify_scalar_float_op(&g.0) {
+                    if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                         return match op {
                             ScalarFloatOp::Cmp(_) => AdType::NonDiff,
                             ScalarFloatOp::Add(p)
@@ -3105,7 +3105,7 @@ impl AdContext {
                 }
                 Core::Prim(PrimOp::ArrayCompute { op, .. }) => array_compute_ret_ad_type(*op),
                 Core::Ctor(c, _) => {
-                    let base = c.0.split('@').next().unwrap_or(&c.0);
+                    let base = c.as_str().split('@').next().unwrap_or(c.as_str());
                     let fields: Vec<AdType> = args
                         .iter()
                         .map(|a| self.expr_ad_type_quick(a, env))
@@ -3159,10 +3159,10 @@ impl AdContext {
             return Ok(hit.clone());
         }
         let orig = self.fns.get(fn_id).cloned().ok_or_else(|| {
-            Error::plain(format!("VJP: unknown function `{}`", fn_id.0))
+            Error::plain(format!("VJP: unknown function `{}`", fn_id.symbol()))
         })?;
         let (local_tys, ret_ty) = self.infer_fn_locals(fn_id, arg_tys, ret_hint);
-        let vjp_id = self.fresh_unit_id(&fn_id.0, "vjp");
+        let vjp_id = self.fresh_unit_id(&fn_id.symbol(), "vjp");
 
         // Pre-insert into cache BEFORE transforming the body so recursive functions
         // resolve their self-calls to `vjp_id`!
@@ -3200,7 +3200,7 @@ impl AdContext {
             &local_classes,
             &ret_ty,
             orig_ret_cls,
-            &vjp_id.0,
+            &vjp_id.symbol(),
             None,
             &mut next_local,
         )?;
@@ -3242,10 +3242,10 @@ impl AdContext {
             return Ok(hit.clone());
         }
         let orig = self.fns.get(fn_id).cloned().ok_or_else(|| {
-            Error::plain(format!("VJP direct: unknown function `{}`", fn_id.0))
+            Error::plain(format!("VJP direct: unknown function `{}`", fn_id.symbol()))
         })?;
         let (_local_tys, ret_ty) = self.infer_fn_locals(fn_id, arg_tys, ret_hint);
-        let vjp_direct_id = self.fresh_unit_id(&fn_id.0, "vjp_direct");
+        let vjp_direct_id = self.fresh_unit_id(&fn_id.symbol(), "vjp_direct");
         self.vjp_direct_cache.insert(key, (vjp_direct_id.clone(), ret_ty.clone()));
 
         let orig_ret_cls = orig.repr.result.unwrap_or_else(|| ret_ty.class(Class::Raw));
@@ -3309,7 +3309,7 @@ impl AdContext {
             &shifted_local_classes,
             &ret_ty,
             orig_ret_cls,
-            &vjp_direct_id.0,
+            &vjp_direct_id.symbol(),
             Some(dy_local),
             &mut next_local,
         )?;
@@ -3643,7 +3643,7 @@ impl AdContext {
                     .get(g)
                     .and_then(|f| f.repr.result)
                     .unwrap_or_else(|| {
-                        if classify_scalar_float_op(&g.0).is_some() {
+                        if classify_scalar_float_op(&g.symbol()).is_some() {
                             Class::Raw
                         } else {
                             Class::Obj
@@ -3715,7 +3715,7 @@ impl AdContext {
             }
             Core::App(h, args) => match &**h {
                 Core::Global(g, _) => {
-                    if let Some(op) = classify_scalar_float_op(&g.0) {
+                    if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                         return match op {
                             ScalarFloatOp::Cmp(_) => AdType::NonDiff,
                             ScalarFloatOp::Add(p)
@@ -3748,7 +3748,7 @@ impl AdContext {
                 }
                 Core::Prim(PrimOp::ArrayCompute { op, .. }) => array_compute_ret_ad_type(*op),
                 Core::Ctor(c, _) => {
-                    let base = c.0.split('@').next().unwrap_or(&c.0);
+                    let base = c.as_str().split('@').next().unwrap_or(c.as_str());
                     let fields: Vec<AdType> = args
                         .iter()
                         .map(|a| self.infer_single_expr_ty(a, local_tys))
@@ -4412,7 +4412,7 @@ impl AdContext {
     ) -> Result<()> {
         // 1. Scalar float operations
         if let Core::Global(g, _) = head {
-            if let Some(op) = classify_scalar_float_op(&g.0) {
+            if let Some(op) = classify_scalar_float_op(&g.symbol()) {
                 fwd_binds.push((out_var, out_cls, Core::App(Box::new(head.clone()), args.to_vec())));
                 if !matches!(op, ScalarFloatOp::Cmp(_)) {
                     rev_ops.push(RevOp::Scalar { out: out_var, op, args: args.to_vec() });
@@ -4574,7 +4574,7 @@ impl AdContext {
                     .collect();
                 g_arg_tys.push(AdType::F32);
                 let (g_vjp_id, _) = self.gen_vjp_fn(&g_id, &g_arg_tys, &AdType::F32)?;
-                let helper_id = self.fresh_unit_id(&g_id.0, "map_vjp");
+                let helper_id = self.fresh_unit_id(&g_id.symbol(), "map_vjp");
                 let mut h_params = Vec::new();
                 let mut h_pclasses = Vec::new();
                 let mut h_call_args = Vec::new();
@@ -6324,7 +6324,7 @@ fn beta_reduce_expr(
                 ) = (&s2, &alts[0].pat)
                 {
                     if let Core::Ctor(cid, _) = &**ch {
-                        if cid.0.starts_with("Tuple.") && cargs.len() == fields.len() {
+                        if cid.as_str().starts_with("Tuple.") && cargs.len() == fields.len() {
                             *changed = true;
                             let mut res = beta_reduce_expr(&alts[0].body, known_lams, changed);
                             for ((&fl, &fc), arg) in
@@ -6494,7 +6494,7 @@ fn specialize_ad_lams_in_expr(
                     }
                     spec_body = freshen_with_seed(&spec_body, &local_remap, &mut next_l, &mut next_j);
 
-                    let spec_id = GlobalId(format!("{}$adsp{}", fn_id.0, *counter).into());
+                    let spec_id = GlobalId::from_interned(format!("{}$adsp{}", fn_id.symbol(), *counter).into());
                     *counter += 1;
                     let mut spec_def = target_def.clone();
                     spec_def.id = spec_id.clone();
@@ -6762,7 +6762,7 @@ fn specialize_ho_calls_in_expr(
                                     &mut next_l,
                                     &mut next_j,
                                 );
-                                let spec_id = GlobalId(format!("{}$hosp{}", g.0, *counter).into());
+                                let spec_id = GlobalId::from_interned(format!("{}$hosp{}", g.symbol(), *counter).into());
                                 *counter += 1;
                                 let mut spec_def = target_def.clone();
                                 spec_def.id = spec_id.clone();
@@ -6875,7 +6875,7 @@ fn restore_referenced_prim_stubs(program: &mut Program) {
         if existing.contains(&g) || !added.insert(g.clone()) {
             continue;
         }
-        if let Some(plan) = program.prims.iter().find(|p| p.unit == g.0) {
+        if let Some(plan) = program.prims.iter().find(|p| p.unit == g.symbol()) {
             let mut meta = crate::core::FnMeta::default();
             meta.prim_body = true;
             meta.pure = plan.pure;
@@ -6906,8 +6906,8 @@ fn reachable_from_roots(program: &Program, ad_stubs: &HashSet<GlobalId>) -> Hash
         program.fns.iter().map(|f| (f.id.clone(), f)).collect();
     let mut work: Vec<GlobalId> = Vec::new();
     for f in &program.fns {
-        let is_entry = f.id.0 == "Main.main"
-            || (!f.id.0.starts_with("data/ad.") && !expr_contains_ad(&f.body, ad_stubs));
+        let is_entry = f.id.symbol() == "Main.main"
+            || (!f.id.as_str().starts_with("data/ad.") && !expr_contains_ad(&f.body, ad_stubs));
         if is_entry {
             work.push(f.id.clone());
         }

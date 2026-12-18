@@ -216,12 +216,12 @@ pod-scalar-layout ptr-bytes name =
   else None
 
 #[diverges]
-pod-field-layout: Nat -> List Request -> List CoreData -> List String -> UType -> Result String (Nat, Nat)
-pod-field-layout ptr-bytes layouts datas seen raw-ty =
+pod-field-layout: Nat -> List Request -> List String -> List UsageShape -> List CoreData -> List String -> UType -> Result String (Nat, Nat)
+pod-field-layout ptr-bytes layouts autos shapes datas seen raw-ty =
   let ty = case refinement-view raw-ty of URefine id name base pred -> base; other -> raw-ty in
   if foreign-pointer ty then Ok (ptr-bytes, ptr-bytes)
   else case fixed-array-parts ty of
-    Some (n, element) -> case pod-field-layout ptr-bytes layouts datas seen element of
+    Some (n, element) -> case pod-field-layout ptr-bytes layouts autos shapes datas seen element of
       Err msg -> Err msg
       Ok (esz, eal) -> let stride = align-up esz eal in Ok (n * stride, eal)
     None -> case ty of
@@ -230,20 +230,27 @@ pod-field-layout ptr-bytes layouts datas seen raw-ty =
         None -> case data-for name datas of
           Some nested -> (case core-data-layout nested of
             ValueData repr sz al fs -> Ok (sz, al)
+            NicheData _ _ (Some (sz, signed)) -> Ok (sz, sz)
             other -> case requested name layouts of
               Some (Request at owner repr labels row) | is-value-repr repr ->
-                (case compute-value-data ptr-bytes layouts datas seen repr labels nested of
+                (case compute-value-data ptr-bytes layouts autos shapes datas seen repr labels nested of
                   Err msg -> Err msg
                   Ok (ValueData r sz al fs) -> Ok (sz, al)
                   Ok other-l -> Err "repr(value) fields must be POD (non-refcounted)")
-              other-r -> Err ("repr(value) / FixedArray requires POD (non-refcounted) fields, not " <> name))
+              other-r -> if elem name autos || (case other-r of Some (Request _ _ "niche" _ _) -> True; _ -> False) then
+                (case niche-layout (ptr-bytes * 8) layouts autos datas shapes seen nested of
+                  Ok (word, ctors, domain) -> (case niche-storage word domain of
+                    Some (sz, signed) -> Ok (sz, sz)
+                    None -> Err ("non-scalar niche in POD storage: " <> name))
+                  Err msg -> Err msg)
+                else Err ("repr(value) / FixedArray requires POD (non-refcounted) fields, not " <> name))
           None -> Err ("repr(value) / FixedArray requires POD (non-refcounted) fields, not " <> name))
       other -> Err "repr(value) / FixedArray requires POD (non-refcounted) fields"
 
 pod-type-layout: Nat -> List CoreData -> UType -> Option (Nat, Nat)
 pod-type-layout word-bits datas ty =
   let ptr-bytes = if word-bits == 32 then 4 else 8 in
-  case pod-field-layout ptr-bytes [] datas [] ty of
+  case pod-field-layout ptr-bytes [] [] [] datas [] ty of
     Ok pair -> Some pair
     Err msg -> None
 
@@ -255,23 +262,23 @@ value-layout-of name datas = case data-for name datas of
   None -> None
 
 #[diverges]
-value-fields-loop: Nat -> List Request -> List CoreData -> List String -> Option Nat -> List String -> List UType -> Nat -> Nat -> Nat -> List ValueField -> Result String (Nat, Nat, List ValueField)
-value-fields-loop ptr-bytes layouts datas seen packed-opt labels field-tys ordinal offset natural acc = case field-tys of
+value-fields-loop: Nat -> List Request -> List String -> List UsageShape -> List CoreData -> List String -> Option Nat -> List String -> List UType -> Nat -> Nat -> Nat -> List ValueField -> Result String (Nat, Nat, List ValueField)
+value-fields-loop ptr-bytes layouts autos shapes datas seen packed-opt labels field-tys ordinal offset natural acc = case field-tys of
   [] -> Ok (offset, natural, reverse acc)
   ft : rest ->
     let (fname, rest-labels) = case labels of l : ls -> (l, ls); [] -> ("$f" <> nat-to-string ordinal, []) in
-    case pod-field-layout ptr-bytes layouts datas seen ft of
+    case pod-field-layout ptr-bytes layouts autos shapes datas seen ft of
       Err msg -> Err msg
       Ok (fsize, fnat) ->
         let eff-align = case packed-opt of Some cap -> min-nat fnat cap; None -> fnat in
         let aligned = align-up offset eff-align
             next-nat = max-nat natural eff-align
             vf = ValueField fname aligned fsize fnat ft
-        in value-fields-loop ptr-bytes layouts datas seen packed-opt rest-labels rest (ordinal + 1) (aligned + fsize) next-nat (vf : acc)
+        in value-fields-loop ptr-bytes layouts autos shapes datas seen packed-opt rest-labels rest (ordinal + 1) (aligned + fsize) next-nat (vf : acc)
 
 #[diverges]
-compute-value-data: Nat -> List Request -> List CoreData -> List String -> String -> List String -> CoreData -> Result String DataLayout
-compute-value-data ptr-bytes layouts datas seen repr labels d =
+compute-value-data: Nat -> List Request -> List String -> List UsageShape -> List CoreData -> List String -> String -> List String -> CoreData -> Result String DataLayout
+compute-value-data ptr-bytes layouts autos shapes datas seen repr labels d =
   let owner = core-data-name d in
   if elem owner seen then Err "repr(value) has a recursive layout"
   else case parse-value-repr-items (string-split-on "," repr) False None None of
@@ -279,7 +286,7 @@ compute-value-data ptr-bytes layouts datas seen repr labels d =
     Ok (is-c, align-opt, packed-opt) -> case core-data-constructors d of
       [ctor] ->
         let fts = core-constructor-fields ctor in
-        (case value-fields-loop ptr-bytes layouts datas (owner : seen) packed-opt labels fts 0 0 1 [] of
+        (case value-fields-loop ptr-bytes layouts autos shapes datas (owner : seen) packed-opt labels fts 0 0 1 [] of
           Err msg -> Err msg
           Ok (raw-size, natural, vfields) ->
             let checked-align = case align-opt of
@@ -493,7 +500,7 @@ compute-data-layout: Nat -> List Request -> List String -> List CoreData -> List
 compute-data-layout word-bits layouts autos datas shapes seen d repr labels published =
   let ptr-bytes = if word-bits == 32 then 4 else 8 in
   if is-value-repr repr then
-    compute-value-data ptr-bytes layouts datas seen repr labels d
+    compute-value-data ptr-bytes layouts autos shapes datas seen repr labels d
   else if repr == "transparent" then
     case transparent-layout ptr-bytes d shapes of
       Err msg -> Err msg
@@ -522,7 +529,7 @@ matches-published-layout row layout = case layout of
     && (case (field "size" row, field "align" row) of (JNum s, JNum a) -> s == nat-to-int size && a == nat-to-int align; other -> False)
   CStructData _ size align fields -> matches-published-fields (field "fields" row) fields
     && (case (field "size" row, field "align" row) of (JNum s, JNum a) -> s == nat-to-int size && a == nat-to-int align; other -> False)
-  NicheData _ _ -> matches-niche-published row
+  NicheData _ _ _ -> matches-niche-published row
   other -> True
 
 matches-niche-published: Json -> Bool
@@ -539,6 +546,19 @@ data NicheDomain
   | NicheNonZeroTObj: List Int -> NicheDomain
   | NicheF64Nan: List Int -> NicheDomain
 
+
+-- Only occupied scalar ranges can be narrowed in POD storage. Include
+-- the nullary sentinels. Leave standalone and object ABIs unchanged.
+niche-storage: Nat -> NicheDomain -> Option (Nat, Bool)
+niche-storage word domain =
+  if word /= 0 then None else case domain of
+    NicheUnsigned lo hi _ ->
+      Some ((if hi <= 255 then 1 else if hi <= 65535 then 2 else if hi <= 4294967295 then 4 else 8), False)
+    NicheSigned lo hi _ ->
+      Some ((if lo >= (0 - 128) && hi <= 127 then 1
+        else if lo >= (0 - 32768) && hi <= 32767 then 2
+        else if lo >= (0 - 2147483648) && hi <= 2147483647 then 4 else 8), True)
+    other -> None
 
 int-insert-sorted: Int -> List Int -> List Int
 int-insert-sorted x xs = case xs of
@@ -1478,7 +1498,7 @@ attach-layouts word-bits layouts autos all shapes todo st =
       None ->
         if elem (core-data-name d) autos then
           (case niche-layout word-bits layouts autos all shapes [] d of
-            Ok (word, ctors, dom) -> ((with-data-layout (NicheData word ctors) d) : more, checked)
+            Ok (word, ctors, dom) -> ((with-data-layout (NicheData word ctors (niche-storage word dom)) d) : more, checked)
             Err msg -> (case poly-niche-layout word-bits layouts autos all shapes d of
               Some (req, ctors) -> ((with-data-layout (PolyNicheData req ctors) d) : more, checked)
               None -> (d : more, checked)))
@@ -1493,9 +1513,9 @@ attach-layouts word-bits layouts autos all shapes todo st =
             Err message -> (d : more, add-error site message checked)
             Ok (word, ctors, dom) -> (case published of
               Some row | not (matches-niche-published row) -> (d : more, add-error site "niche ABI layout disagrees with its represented field" checked)
-              other -> ((with-data-layout (NicheData word ctors) d) : more, checked)))
+              other -> ((with-data-layout (NicheData word ctors (niche-storage word dom)) d) : more, checked)))
         else if is-value-repr repr then
-          (case compute-value-data ptr-bytes layouts all [] repr labels d of
+          (case compute-value-data ptr-bytes layouts autos shapes all [] repr labels d of
             Err message -> (d : more, add-error site message checked)
             Ok vlayout -> ((with-data-layout vlayout d) : more, checked))
         else

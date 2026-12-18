@@ -18,20 +18,17 @@ data VerifySlab = {
   vf-toks: TokSlab,
   vf-as: AstSlab,
   vf-oh: OpHashes,
-  vf-fn-decl: FlatMap,   -- fn_name_hash -> decl_idx in AstSlab
-  vf-field-idx: FlatMap, -- field_name_hash -> slot_idx
+  vf-imports: ImportSlab,
   vf-rcpt-h: Int,        -- U64Vec[nrcpts] item name hash
   vf-rcpt-k: Int,        -- U8Vec[nrcpts] receipt kind
   vf-rcpt-ok: Int,       -- U8Vec[nrcpts] 1=proved, 0=failed
   vf-stats: Int,         -- U64Vec[8]: 0=alloc_ok, 1=bv_ok, 2=mach_ok, 3=states, 4=trans, 5=errs, 6=tot_ok
 }
 
-verify-slab-new : TokSlab -> AstSlab -> OpHashes -> VerifySlab
-verify-slab-new toks aslab oh =
+verify-slab-new : TokSlab -> AstSlab -> OpHashes -> ImportSlab -> VerifySlab
+verify-slab-new toks aslab oh im =
   VerifySlab
-    toks aslab oh
-    (fm-new (sh-max (buf-len aslab.as-dkind) 128))
-    (fm-new 256)
+    toks aslab oh im
     (buf-new 256)
     (buf-new 64)
     (buf-new 64)
@@ -49,31 +46,6 @@ vf-fail vf msg =
   let
     _ = u64v-set vf.vf-stats 5 (u64v-get vf.vf-stats 5 + 1)
   in io-eprint-buf (str-to-buf msg)
-
-vf-index-rec-fields : VerifySlab -> Int -> Int -> Int -> Int
-vf-index-rec-fields vf es k cnt =
-  if k >= cnt then 0
-  else
-    let
-      ftok = u32v-get vf.vf-as.as-extra (es + k)
-      fh = u64v-get vf.vf-toks.ts-hash ftok
-      _ = fm-insert vf.vf-field-idx fh k
-    in vf-index-rec-fields vf es (k + 1) cnt
-
-vf-index-decls : VerifySlab -> Int -> Int -> Int
-vf-index-decls vf i n =
-  if i >= n then 0
-  else
-    let
-      dk = buf-get-u8 vf.vf-as.as-dkind i
-      dh = u64v-get vf.vf-as.as-dname i
-      _ = if dk == dk-val-def then
-        let _ = fm-insert vf.vf-fn-decl (u64v-get vf.vf-as.as-dkey i) i in
-        fm-insert vf.vf-fn-decl dh i
-          else if dk == dk-record then
-            vf-index-rec-fields vf (u32v-get vf.vf-as.as-droot i) 0 (u32v-get vf.vf-as.as-darity i)
-          else 0
-    in vf-index-decls vf (i + 1) n
 
 -- ── 1. `#[fip]` & `#[alloc(...)]` Static Path-Sensitive Perceus Reuse Verifier ─
 
@@ -234,7 +206,7 @@ vf-app-head-is toks aslab node fn-h =
     vf-app-head-is toks aslab (u32v-get aslab.as-a node) fn-h
   else
     buf-get-u8 aslab.as-tag node == n-var
-    && u64v-get toks.ts-hash (u32v-get aslab.as-tok node) == fn-h
+    && im-value-key aslab node == fn-h
 
 vf-has-self-call-unchanged : TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Bool
 vf-has-self-call-unchanged toks aslab fn-h param-es arity node =
@@ -269,7 +241,7 @@ vf-check-attrs-loop vf i n pending-attr =
   else
     let
       dk = buf-get-u8 vf.vf-as.as-dkind i
-      dh = u64v-get vf.vf-as.as-dname i
+      dh = u64v-get vf.vf-as.as-dkey i
     in if dk == dk-attr then
       let ak = vf-parse-attr-kind vf.vf-toks (u32v-get vf.vf-as.as-droot i) (u32v-get vf.vf-as.as-darity i)
       in vf-check-attrs-loop vf (i + 1) n ak
@@ -430,7 +402,7 @@ vf-eval-ast vf eh ev node depth =
         li = if a == 0 then vf-env-find eh ev (u64v-len eh - 1) h else -1
       in if li >= 0 then u64v-get ev li
       else
-        let di = fm-get vf.vf-fn-decl (im-value-key aslab node)
+        let di = fm-get vf.vf-imports.im-declared (im-value-key aslab node)
         in if di >= 0 && u32v-get aslab.as-darity di == 0 then
           let empty-v = buf-new 8
               r = vf-eval-call-decl vf di empty-v (depth + 1)
@@ -483,7 +455,7 @@ vf-eval-ast vf eh ev node depth =
       let
         obj = vf-eval-ast vf eh ev a (depth + 1)
         fh = u64v-get toks.ts-hash tok
-        fi = fm-get vf.vf-field-idx fh
+        fi = im-field-slot aslab (im-value-key aslab node) fh
       in if obj /= 0 && fi >= 0 then u64v-get obj fi else 0
     else if tg == n-app then
       let
@@ -512,7 +484,7 @@ vf-eval-ast vf eh ev node depth =
           else if hh == sh-hash-str "shr-u64" && argc == 2 then
             shr-u64 (u64v-get vals 0) (u64v-get vals 1)
           else
-            let di = fm-get vf.vf-fn-decl (im-value-key aslab head)
+            let di = fm-get vf.vf-imports.im-declared (im-value-key aslab head)
             in if di >= 0 then vf-eval-call-decl vf di vals (depth + 1) else 0
         else 0
         _ = buf-free rev-b
@@ -622,6 +594,20 @@ vf-check-one-proof vf pname s e =
 
 -- ── 4. Live Uncapped `machine` / `refines` BFS State-Space Model Checker ────
 
+vf-machine-ref : VerifySlab -> Int -> Int -> Int
+vf-machine-ref vf start e =
+  let
+    ts = vf.vf-toks
+    im = vf.vf-imports
+    pos = if buf-get-u8 ts.ts-kind start == tk-op then start + 1 else start
+  in if pos >= e then -1
+  else
+    let
+      owner = im-module im ts pos
+      key = im-reference im ts owner pos (im-qualifier im ts owner pos e)
+      decl = fm-get im.im-declared key
+    in if decl >= 0 && buf-get-u8 vf.vf-as.as-dkind decl == dk-val-def then decl else -1
+
 vf-collect-machine-refs : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int
 vf-collect-machine-refs vf p e init-slot acts invs =
   if p + 1 >= e then 0
@@ -629,22 +615,14 @@ vf-collect-machine-refs vf p e init-slot acts invs =
     let
       k = buf-get-u8 vf.vf-toks.ts-kind p
       h = u64v-get vf.vf-toks.ts-hash p
-      nxt-h = u64v-get vf.vf-toks.ts-hash (p + 1)
-      nxt2-h = if p + 2 < e then u64v-get vf.vf-toks.ts-hash (p + 2) else 0
       _ = if k == tk-word && h == sh-hash-str "init" then
-        let
-          cand = if buf-get-u8 vf.vf-toks.ts-kind (p + 1) == tk-op then nxt2-h else nxt-h
-          di = fm-get vf.vf-fn-decl cand
+        let di = vf-machine-ref vf (p + 1) e
         in if di >= 0 then u64v-set init-slot 0 di else 0
       else if k == tk-word && (h == sh-hash-str "action" || h == sh-hash-str "step") then
-        let
-          cand = if buf-get-u8 vf.vf-toks.ts-kind (p + 1) == tk-op then nxt2-h else nxt-h
-          di = fm-get vf.vf-fn-decl cand
+        let di = vf-machine-ref vf (p + 1) e
         in if di >= 0 then u32v-push acts di else 0
       else if k == tk-word && (h == sh-hash-str "invariant" || h == sh-hash-str "inv") then
-        let
-          cand = if buf-get-u8 vf.vf-toks.ts-kind (p + 1) == tk-op then nxt2-h else nxt-h
-          di = fm-get vf.vf-fn-decl cand
+        let di = vf-machine-ref vf (p + 1) e
         in if di >= 0 then u32v-push invs di else 0
       else 0
     in vf-collect-machine-refs vf (p + 1) e init-slot acts invs
@@ -735,7 +713,7 @@ vf-check-proofs-and-machines vf i n =
   else
     let
       dk = buf-get-u8 vf.vf-as.as-dkind i
-      dh = u64v-get vf.vf-as.as-dname i
+      dh = u64v-get vf.vf-as.as-dkey i
       s = u32v-get vf.vf-as.as-droot i
       e = u32v-get vf.vf-as.as-darity i
       _ = if dk == dk-proof || dk == dk-law then vf-check-one-proof vf dh s e
@@ -743,12 +721,11 @@ vf-check-proofs-and-machines vf i n =
           else 0
     in vf-check-proofs-and-machines vf (i + 1) n
 
-run-verify-pass : TokSlab -> AstSlab -> OpHashes -> VerifySlab
-run-verify-pass toks aslab oh =
+run-verify-pass : TokSlab -> AstSlab -> OpHashes -> ImportSlab -> VerifySlab
+run-verify-pass toks aslab oh im =
   let
     ndecls = buf-len aslab.as-dkind
-    vf = verify-slab-new toks aslab oh
-    _ = vf-index-decls vf 0 ndecls
+    vf = verify-slab-new toks aslab oh im
     _ = vf-check-attrs-loop vf 0 ndecls (-1)
     _ = vf-check-proofs-and-machines vf 0 ndecls
   in vf

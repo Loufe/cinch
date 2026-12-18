@@ -9,7 +9,7 @@
 fn family_layout_rank_n_refusal(id: &GlobalId, reason: &str) -> String {
     format!(
         "E-FAMILY-LAYOUT: `{}` {reason}, where the type parameters left open are those of a rank-n argument (a `forall` inside a type), which each call of the argument chooses anew, so no copy of its code can be specialized to one layout. Take the family's index as an ordinary type parameter of a function (one argument per instantiation, or a definition generic over the index), so each use fixes it",
-        id.0
+        id.symbol()
     )
 }
 
@@ -18,7 +18,7 @@ fn family_layout_rank_n_refusal(id: &GlobalId, reason: &str) -> String {
 fn family_layout_method_refusal(method: &GlobalId, instance: &GlobalId, reason: &str) -> String {
     format!(
         "E-FAMILY-LAYOUT: method `{}` of instance `{}` {reason}, where the type parameters left open are the method's own (or a rank-n argument's), which each call through the dictionary chooses anew, so no copy of the method can be specialized to one layout. Make the family's index a type parameter of the instance, so building the dictionary at a concrete instantiation fixes it",
-        method.0, instance.0
+        method.symbol(), instance.symbol()
     )
 }
 
@@ -72,13 +72,13 @@ impl Checker {
                 continue;
             }
             let Some(body) = self.family_method_defs.get(m) else { continue };
-            let why = format!("reaches its own instance's dictionary, whose method `{}` {reason}", method.0);
+            let why = format!("reaches its own instance's dictionary, whose method `{}` {reason}", method.symbol());
             for h in &body.hoisted {
                 self.family_layout_defs.insert(h.id.clone(), why.clone());
             }
             self.family_layout_defs.insert(m.clone(), why);
         }
-        self.family_layout_instances.insert(def.id.clone(), format!("method `{}` {reason}", method.0));
+        self.family_layout_instances.insert(def.id.clone(), format!("method `{}` {reason}", method.symbol()));
         Ok(())
     }
 
@@ -109,8 +109,8 @@ impl Checker {
         let key: String = zonked.iter().map(|t| format!("{t};")).collect();
         let tag = crate::types::effect_label_hash(&key, None) as u64;
         let suffix = format!("$fl_{tag:x}");
-        let spec = GlobalId(format!("{}{suffix}", inst.0).into());
-        self.record_body_dependency(&inst.0, None);
+        let spec = GlobalId::from_interned(format!("{}{suffix}", inst.symbol()).into());
+        self.record_body_dependency(&inst.symbol(), None);
         if self.family_instances_emitted.insert(spec.clone()) {
             let mut methods = Vec::with_capacity(def.methods.len());
             for m in &def.methods {
@@ -126,7 +126,7 @@ impl Checker {
                 let map: HashMap<String, Ty> = body.tparams.iter().take(def.tparams).cloned()
                     .zip(zonked.iter().cloned())
                     .collect();
-                let spec_method = GlobalId(format!("{}{suffix}", m.0).into());
+                let spec_method = GlobalId::from_interned(format!("{}{suffix}", m.symbol()).into());
                 if let Some(reason) = self.emit_specialized_copy(m, &spec_method, &body, &map, &suffix)? {
                     let at: Vec<String> = zonked.iter().map(|t| t.to_string()).collect();
                     let reason = format!("{reason} (at the instance's types `{}`)", at.join(", "));
@@ -242,7 +242,7 @@ impl Checker {
         let mut rename_units: HashMap<GlobalId, GlobalId> = HashMap::new();
         rename_units.insert(g.clone(), spec_id.clone());
         for h in &def.hoisted {
-            let renamed = GlobalId(format!("{}{suffix}", h.id.0).into());
+            let renamed = GlobalId::from_interned(format!("{}{suffix}", h.id.symbol()).into());
             if h.poly.is_some() {
                 rename_units.insert(crate::check::poly_instance_id(&h.id), crate::check::poly_instance_id(&renamed));
             }
@@ -326,7 +326,7 @@ impl Checker {
                     &ctor_lookup,
                     &zonk_ty,
                 );
-                unit_cfns.push((h.id.0.to_string(), u_cfn));
+                unit_cfns.push((h.id.to_string(), u_cfn));
             }
             (main_cfn, unit_cfns)
         };
@@ -349,11 +349,11 @@ impl Checker {
             for h in spec_hoisted {
                 let unit_tparams: Vec<String> = def.tparams.iter().chain(&h.extra).cloned().collect();
                 if h.poly.is_none() && h.params.len() == h.capture_prefix {
-                    spec_suspended.push(h.id.0.to_string());
+                    spec_suspended.push(h.id.to_string());
                 }
                 if let Some((k, captures)) = h.poly {
                     let poly_id = crate::check::poly_instance_id(&h.id);
-                    spec_poly_map.push((poly_id.0.to_string(), h.id.0.to_string()));
+                    spec_poly_map.push((poly_id.to_string(), h.id.to_string()));
                     polys.push(InstanceDef {
                         id: poly_id,
                         method_count: 1,
@@ -384,12 +384,12 @@ impl Checker {
         }
         let parent_span = self
             .cancel_spans
-            .get(g.0.as_str())
+            .get(g.as_str())
             .copied()
             .unwrap_or_else(|| ast::Span::new(0, 0));
-        self.cancel_fns.insert(spec_id.0.to_string(), spec_cfn);
-        self.cancel_spans.insert(spec_id.0.to_string(), parent_span);
-        self.cancel_owned_fns.insert(spec_id.0.to_string());
+        self.cancel_fns.insert(spec_id.to_string(), spec_cfn);
+        self.cancel_spans.insert(spec_id.to_string(), parent_span);
+        self.cancel_owned_fns.insert(spec_id.to_string());
         for (uid, u_cfn) in spec_unit_cfns {
             self.cancel_fns.insert(uid.clone(), u_cfn);
             self.cancel_spans.insert(uid.clone(), parent_span);

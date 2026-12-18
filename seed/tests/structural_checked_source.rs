@@ -35,7 +35,7 @@ fn actual_tuples_join_and_reassembly_retain_checked_source_authority() {
     let program = checked(source_src());
     let context = program.context();
     for name in ["pair", "project", "join", "reassemble", "rebuild", "triple", "bytes-reassembly"] {
-        let identity = GlobalId(format!("Main.{name}").into());
+        let identity = GlobalId::new(format!("Main.{name}"));
         let certificate = derive_checked_structural(&context, &identity)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         assert!(std::ptr::eq(certificate.context().program(), program.program()));
@@ -64,7 +64,7 @@ fn actual_tuples_join_and_reassembly_retain_checked_source_authority() {
 fn malformed_and_tampered_tuple_and_inductive_documents_are_rejected() {
     let program = checked(source_src());
     let context = program.context();
-    let identity = GlobalId("Main.rebuild".into());
+    let identity = GlobalId::new("Main.rebuild");
     let certificate = derive_checked_structural(&context, &identity).unwrap();
     let document = certificate.document();
     let mut mutants = vec![Value::Null, json!(["structural-function-v1"]), json!({"body": document})];
@@ -82,9 +82,9 @@ fn malformed_and_tampered_tuple_and_inductive_documents_are_rejected() {
     assert!(change_first(&mut pattern, "case-list", &mut |fields| { fields[3] = fields[4].clone(); })); mutants.push(pattern);
     let mut projection = document.clone();
     assert!(change_first(&mut projection, "local", &mut |fields| { *fields = vec![json!("project"), json!(-1), json!(["local", 0])]; })); mutants.push(projection);
-    let mut dependency = derive_checked_structural(&context, &GlobalId("Main.reassemble".into())).unwrap().document().clone();
+    let mut dependency = derive_checked_structural(&context, &GlobalId::new("Main.reassemble")).unwrap().document().clone();
     dependency[6] = json!([]);
-    assert!(check_checked_structural(&context, &GlobalId("Main.reassemble".into()), &dependency).is_err());
+    assert!(check_checked_structural(&context, &GlobalId::new("Main.reassemble"), &dependency).is_err());
     for (number, mutant) in mutants.iter().enumerate() {
         assert!(check_checked_structural(&context, &identity, mutant).is_err(), "accepted mutant {number}");
     }
@@ -94,14 +94,14 @@ fn malformed_and_tampered_tuple_and_inductive_documents_are_rejected() {
 fn changed_actual_body_dependency_carrier_and_tuple_arity_cannot_reuse_a_certificate() {
     let original = checked(source_src());
     let context = original.context();
-    let identity = GlobalId("Main.reassemble".into());
+    let identity = GlobalId::new("Main.reassemble");
     let document = derive_checked_structural(&context, &identity).unwrap().document().clone();
     for source in [source_src().replace("-> join left right", "-> join right left"),
         source_src().replace("[] -> right; first", "[] -> []; first")] {
         let changed = checked(&source);
         assert!(check_checked_structural(&changed.context(), &identity, &document).is_err());
     }
-    let triple_id = GlobalId("Main.triple".into());
+    let triple_id = GlobalId::new("Main.triple");
     let triple = derive_checked_structural(&context, &triple_id).unwrap().document().clone();
     for source in [source_src().replace("Nat -> Int -> Bytes -> (Nat, Int, Bytes)", "Int -> Int -> Bytes -> (Int, Int, Bytes)"),
         source_src().replace("Nat -> Int -> Bytes -> (Nat, Int, Bytes)", "Nat -> Int -> Bytes -> (Nat, Int)")
@@ -116,7 +116,7 @@ fn actual_non_descending_and_cross_component_recursive_calls_are_rejected() {
     for body in ["loop parts", "loop (right, rest)"] {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("structural_checked_source", "actual_non_descending_and_cross_component_recursive_calls_are_rejected"), &[("_n_body", &(body).to_string())]);
         let program = checked(&source);
-        assert!(derive_checked_structural(&program.context(), &GlobalId("Main.loop".into())).is_err());
+        assert!(derive_checked_structural(&program.context(), &GlobalId::new("Main.loop")).is_err());
     }
 }
 
@@ -126,7 +126,7 @@ fn mathematical_numbers_in_actual_tuple_bodies_keep_all_digits() {
     let source = common::cinch_corpus::fill(&common::cinch_corpus::source("structural_checked_source", "mathematical_numbers_in_actual_tuple_bodies_keep_all_digits"), &[("_n_digits", &(digits).to_string())]);
     let program = checked(&source);
     let context = program.context();
-    let identity = GlobalId("Main.huge".into());
+    let identity = GlobalId::new("Main.huge");
     let certificate = derive_checked_structural(&context, &identity).unwrap();
     let mut document = certificate.document().clone();
     assert!(change_first(&mut document, "number", &mut |fields| {

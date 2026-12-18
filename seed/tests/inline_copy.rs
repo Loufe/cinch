@@ -16,7 +16,7 @@ use cinch::core::{
 use cinch::simplify::{simplify, SimplifyOptions};
 
 fn gid(name: &str) -> GlobalId {
-    GlobalId(name.into())
+    GlobalId::from_interned(name.into())
 }
 
 fn unit(name: &str, params: Vec<Class>, body: Core) -> FnDef {

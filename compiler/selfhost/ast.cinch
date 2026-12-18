@@ -322,6 +322,8 @@ data AstSlab = {
   as-droot: Int,      -- ByteBuf (U32 per decl)
   as-darity: Int,     -- ByteBuf (U32 per decl)
   as-dstart: Int,      -- declaration start token, including generated methods
+  as-fields: FlatMap,   -- shared by verification and machine code emission
+  as-key: Int,         -- global identity by token, populated after merging
   as-dkey: Int,        -- resolved global key for each declaration
   as-dbody: Int,      -- ByteBuf (U32 per decl)
 }
@@ -345,7 +347,7 @@ ast-slab-new est-nodes =
     dr = buf-new 4096
     da = buf-new 4096
     db = buf-new 4096
-  in AstSlab tg aa bb tk ex dk dn dr da (buf-new 4096) (buf-new 8192) db
+  in AstSlab tg aa bb tk ex dk dn dr da (buf-new 4096) (fm-new 8) (buf-new 8) (buf-new 8192) db
 
 ast-push : AstSlab -> Int -> Int -> Int -> Int -> Int
 ast-push aslab tag a b tok =
@@ -862,8 +864,7 @@ parse-postfix-proj p lhs =
 parse-atom : Parser -> Int
 parse-atom p =
   let
-    -- Retain the qualifier token (+1 for presence). n-var's second
-    -- column receives a declaration index during import resolution.
+    -- Retain the qualifier token (+1 for presence) for lexical shadowing.
     qualifier = if ps-is-qual-prefix p then ps-pos p + 1 else 0
     _ = if qualifier /= 0 then
       let
@@ -1217,6 +1218,7 @@ parse-one-decl p s e =
     k = ps-kind p
     h = ps-hash p
     kw = p.ps-kw
+    operator = h == kw.kw-lparen && s + 2 < e && buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-op && u64v-get p.ps-ts.ts-hash (s + 2) == kw.kw-rparen
   in if k == tk-eof then 0
   else if k == tk-word && h == kw.kw-data then
     let
@@ -1285,13 +1287,15 @@ parse-one-decl p s e =
   else if k == tk-word && h == kw.kw-foreign then
     let nh = if s + 1 < e then u64v-get p.ps-ts.ts-hash (s + 1) else 0
     in ast-push-decl p.ps-as dk-foreign nh s e s
-  else if k == tk-word then
+  else if k == tk-word || operator then
     -- Check if type signature `name: ...` or `name : ...` vs value/function def `name p0 p1 = body [where ...]`
     if s + 1 < e && (buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-colon || (buf-get-u8 p.ps-ts.ts-kind (s + 1) == tk-op && u64v-get p.ps-ts.ts-hash (s + 1) == sh-hash-str ":")) then
       ast-push-decl p.ps-as dk-val-sig h s e s
     else
       let
+        _ = if operator then ps-bump p else 0
         ntok = ps-bump p
+        _ = if operator then ps-bump p else 0
         nh = u64v-get p.ps-ts.ts-hash ntok
         tmp = buf-new 32
         _ = parse-fn-params p tmp
@@ -1436,6 +1440,8 @@ merge-ast-slab-into dst src =
     _ = rebase-decls-loop dst src 0 ndecls nbase ebase
     _ = buf-push-buf dst.as-dstart src.as-dstart 0 (buf-len src.as-dstart)
     _ = buf-free src.as-dstart
+    _ = fm-free src.as-fields
+    _ = buf-free src.as-key
     _ = buf-free src.as-dkey
     _ = buf-free src.as-tag
     _ = buf-free src.as-a

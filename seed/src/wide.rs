@@ -103,9 +103,9 @@ pub fn insert_edges(program: &mut Program) {
         let mut cx = Cx { sigs: &sigs, wide: &mut wide, joins: HashMap::new(), next: &mut next, boxed: &mut boxed };
         f.body = cx.go(body, want);
     }
-    if boxed && !program.fns.iter().any(|f| f.id.0 == WIDE_BOX) {
+    if boxed && !program.fns.iter().any(|f| f.id.symbol() == WIDE_BOX) {
         program.fns.push(FnDef {
-            id: GlobalId(WIDE_BOX.into()),
+            id: GlobalId::from_interned(WIDE_BOX.into()),
             params: vec!["v".into()],
             body: Core::Unit,
             prim: None,
@@ -157,7 +157,7 @@ fn signatures(program: &Program) -> HashMap<String, Sig> {
     for f in &program.fns {
         let params = if f.ctor.is_some() { &f.repr.fields } else { &f.repr.params };
         out.insert(
-            f.id.0.to_string(),
+            f.id.to_string(),
             Sig { params: params.iter().map(|c| rep(*c)).collect(), ret: f.repr.result.map_or(Rep::Word, rep) },
         );
     }
@@ -245,7 +245,7 @@ impl Cx<'_> {
         match (have, want) {
             (Rep::Wide, Rep::Word) => {
                 *self.boxed = true;
-                Core::App(Box::new(Core::Ctor(GlobalId(WIDE_BOX.into()), Vec::new())), vec![e])
+                Core::App(Box::new(Core::Ctor(GlobalId::from_interned(WIDE_BOX.into()), Vec::new())), vec![e])
             }
             (Rep::Word, Rep::Wide) => {
                 let b = self.fresh();
@@ -259,7 +259,7 @@ impl Cx<'_> {
     /// The saturated boundary of a call head, if the head is a known unit.
     fn direct(&self, f: &Core, n: usize) -> Option<Sig> {
         let sig = match f {
-            Core::Global(id, _) | Core::Ctor(id, _) => self.sigs.get(id.0.as_str()).cloned()?,
+            Core::Global(id, _) | Core::Ctor(id, _) => self.sigs.get(id.as_str()).cloned()?,
             Core::Foreign(name) => self.sigs.get(name).cloned()?,
             Core::Prim(op) => match prim_sig(*op) {
                 Some(s) => s,

@@ -2713,7 +2713,7 @@ mod tabled_dict_tests {
         let Solved(DictExpr::Instance(_, args, _)) = result else { panic!("root did not resume") };
         assert_eq!(r.uni.zonk(&slot), Ty::Int);
         let ids: Vec<_> = args.iter().map(|arg| match arg {
-            DictExpr::Instance(id, _, _) => id.0.as_str(),
+            DictExpr::Instance(id, _, _) => id.as_str(),
             _ => panic!("missing evidence"),
         }).collect();
         assert_eq!(ids, ["M.ChooseInt", "M.ChooseInt", "M.DecideInt"]);

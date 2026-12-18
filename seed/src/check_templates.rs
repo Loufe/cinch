@@ -161,7 +161,7 @@ impl Slots {
     #[crate::grows_stack]
     fn expr(&mut self, e: &ECore) -> WireResult<Expr> {
         use ECore as E;
-        let global = |g: &GlobalId| g.0.to_string();
+        let global = |g: &GlobalId| g.to_string();
         Ok(match e {
             E::At(_, e) => return self.expr(e),
             E::Int(v) => Expr::Int(*v), E::Bool(v) => Expr::Bool(*v), E::Unit => Expr::Unit,
@@ -258,7 +258,7 @@ impl Template {
         let params = slots.params(&def.param_ids);
         let body = slots.expr(&def.body)?;
         let lifted = def.hoisted.iter().map(|h| Ok(Lifted {
-            id: h.id.0.to_string(), params: slots.params(&h.params), captures: h.capture_prefix,
+            id: h.id.to_string(), params: slots.params(&h.params), captures: h.capture_prefix,
             original: h.closure_original.map(|n| slots.slot(n)), body: slots.expr(&h.body)?,
             extra: h.extra.clone(), poly: h.poly, result: h.result.as_ref().map(|t| Type::encode(&uni.zonk(t))).transpose()?,
         })).collect::<WireResult<_>>()?;
@@ -305,15 +305,15 @@ impl Tables {
         });
         for (id, def) in c.ev_poly_defs.iter().chain(late_methods) {
             if c.source_captures.get(id).is_some_and(|s| s.is_proof_only()) { continue; }
-            let owner = c.unit_owner(&id.0).ok_or_else(|| Error::plain(format!("specialized unit {} has no defining module", id.0)))?;
+            let owner = c.unit_owner(id.as_str()).ok_or_else(|| Error::plain(format!("specialized unit {} has no defining module", id.as_str())))?;
             if c.imported_modules.contains(owner) { continue; }
             let table = modules.entry(owner.to_string()).or_default();
-            if c.family_layout_defs.contains_key(id) { table.dependent.insert(id.0.to_string()); }
+            if c.family_layout_defs.contains_key(id) { table.dependent.insert(id.to_string()); }
             let encoded = match Template::encode(def, &c.uni) {
                 Ok(template) => serde_json_to_iface_json(&serde_json::to_value(template).map_err(|e| Error::plain(e.to_string()))?),
                 Err(reason) => J::Str(reason),
             };
-            table.bodies.insert(id.0.to_string(), encoded);
+            table.bodies.insert(id.to_string(), encoded);
         }
         Ok(modules)
     }
@@ -360,7 +360,7 @@ impl Checker {
             if let J::Str(reason) = row { return Err(refuse(reason.clone())); }
             let template: Template = serde_json::from_value(iface_json_to_serde_json(row)).map_err(|e| refuse(e.to_string()))?;
             let def = Arc::new(template.decode(self).map_err(refuse)?);
-            if def.tparams.is_empty() || def.hoisted.iter().any(|h| self.unit_owner(&h.id.0) != Some(module)) {
+            if def.tparams.is_empty() || def.hoisted.iter().any(|h| self.unit_owner(&h.id.symbol()) != Some(module)) {
                 return Err(invalid());
             }
             let gid = GlobalId::new(id);

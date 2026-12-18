@@ -85,9 +85,9 @@ fn unchanged_poly1305_chacha_and_simd_roots_have_replayable_emitted_closures() {
         let receipt = certify_checked(&context, &root, &schema)
             .unwrap_or_else(|error| panic!("actual {name}: {error}"));
         verify_checked_certificate(&context, &root, &schema, &receipt).expect("independent replay");
-        assert_eq!(receipt.root, root.0.as_str());
+        assert_eq!(receipt.root, root.as_str());
         assert_eq!(receipt.root_abi.params.len(), arity);
-        assert!(receipt.llvm.derivations.iter().any(|facts| facts.context.function == root.0.as_str()));
+        assert!(receipt.llvm.derivations.iter().any(|facts| facts.context.function == root.as_str()));
         assert!(receipt.llvm.derivations.iter().any(|facts| facts.secret_return));
         assert!(receipt.llvm.derivations.len() > 1, "actual wrapper/callee closure is covered");
     }
@@ -131,7 +131,7 @@ fn unchanged_actual_chacha_quarter_round_records_use_checked_register_abi() {
 fn public_loop_with_secret_data_is_allowed_but_secret_loop_bound_is_not() {
     let source = common::cinch_corpus::fill(&common::cinch_corpus::source("crypto_emitted_constant_time", "public_loop_with_secret_data_is_allowed_but_secret_loop_bound_is_not"), &[("_n_HEADER", &(header_src()).to_string()), ("_p0", &(declaration(CHACHA, "bump", "")).to_string())]);
     let checked = checked(&source, &TargetProfile::native());
-    let root = GlobalId("Main.rounds".into());
+    let root = GlobalId::new("Main.rounds");
     let schema = policy(&checked, &[InputPolicy::Public, InputPolicy::Secret]);
     let receipt = certify_checked(&checked.context(), &root, &schema).expect("public loop trace");
     verify_checked_certificate(&checked.context(), &root, &schema, &receipt).unwrap();
@@ -149,7 +149,7 @@ fn actual_crypto_source_branch_address_and_unknown_callee_mutants_are_rejected()
     assert!(original.contains(expression));
     let branch = original.replace(expression, &format!("if eq-u128 rk 0 then 0 else {expression}"));
     let branch_checked = checked(&format!("{HEADER}{branch}", HEADER = header_src()), &TargetProfile::native());
-    let root = GlobalId("Main.clamp-r0".into());
+    let root = GlobalId::new("Main.clamp-r0");
     let schema = policy(&branch_checked, &[InputPolicy::Secret]);
     let error = certify_checked(&branch_checked.context(), &root, &schema).unwrap_err();
     assert!(error.contains("secret-dependent branch"), "{error}");
@@ -179,7 +179,7 @@ fn checked_receipt_rejects_stale_body_policy_target_abi_and_dependency_facts() {
     let source = format!("{HEADER}{}", declaration(CHACHA, "clamp-r0", ""), HEADER = header_src());
     let profile = TargetProfile::native();
     let original = checked(&source, &profile);
-    let root = GlobalId("Main.clamp-r0".into());
+    let root = GlobalId::new("Main.clamp-r0");
     let schema = policy(&original, &[InputPolicy::Secret]);
     let receipt = certify_checked(&original.context(), &root, &schema).expect("original emitted body");
     let changed = checked(&source.replace("1152921487695413247", "1152921487695413246"), &profile);
@@ -224,7 +224,7 @@ fn checked_receipt_rejects_stale_body_policy_target_abi_and_dependency_facts() {
 fn actual_intrinsic_requires_exact_explicit_abi_contract() {
     let source = format!("{HEADER}  rotate :: U128 -> U128\n  rotate x = rotate-left-u128 x 7\n", HEADER = header_src());
     let checked = checked(&source, &TargetProfile::native());
-    let root = GlobalId("Main.rotate".into());
+    let root = GlobalId::new("Main.rotate");
     let mut schema = policy(&checked, &[InputPolicy::Secret]);
     let error = certify_checked(&checked.context(), &root, &schema).unwrap_err();
     assert!(error.contains("no explicit intrinsic assumption"), "{error}");

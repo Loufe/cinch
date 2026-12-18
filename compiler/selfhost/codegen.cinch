@@ -19,7 +19,6 @@ data CgState = {
   cg-fn-off: Int,           -- U32Vec[def_id] = word_offset
   cg-ctor-tag: FlatMap,     -- ctor_name_hash -> ctor_tag
   cg-ctor-arity: FlatMap,   -- ctor_name_hash -> arity
-  cg-field-idx: FlatMap,    -- field_name_hash -> 0-based slot index
   cg-rt-map: FlatMap,       -- intrinsic_name_hash -> (rt_id << 8) | arity
   cg-prim-map: FlatMap,     -- prim_fn_hash -> (sp_op << 8) | arity
   cg-ext-map: FlatMap,      -- foreign_fn_hash -> (ext_idx << 8) | arity
@@ -31,7 +30,7 @@ data CgState = {
   cg-rodata: Int,           -- ByteBuf of .rodata string literals
   cg-loc-h: Int,            -- U64Vec of lexical local hashes
   cg-loc-v: Int,            -- U32Vec of lexical local vregs
-  cg-meta: Int,             -- U64Vec[8]: [2]=cur_def [3]=cur_arity [5]=h_true [6]=h_false [7]=next_def_id
+  cg-meta: Int,             -- U64Vec[8]: [0]=unresolved_call [1]=ambiguous_field [2]=cur_def [3]=cur_arity [5]=h_true [6]=h_false [7]=next_def_id
   cg-lam-node: Int,         -- U32Vec of pending lifted lambda AST nodes
   cg-lam-def: Int,          -- U32Vec of pending lifted lambda def_ids
   cg-lam-cap-s: Int,        -- U32Vec of capture hash slice starts
@@ -172,16 +171,6 @@ init-prim-map m =
 
 -- ── Wave 0: Header Indexing (Decls -> Functions, Constructors, Record Fields) ─
 
-index-record-fields : CgState -> Int -> Int -> Int -> Int
-index-record-fields cg es k cnt =
-  if k >= cnt then 0
-  else
-    let
-      ftok = u32v-get cg.cg-as.as-extra (es + k)
-      fh = u64v-get cg.cg-ts.ts-hash ftok
-      _ = fm-insert cg.cg-field-idx fh k
-    in index-record-fields cg es (k + 1) cnt
-
 index-data-ctors : CgState -> Int -> Int -> Int -> Int
 index-data-ctors cg es k cnt =
   if k >= cnt then 0
@@ -189,7 +178,7 @@ index-data-ctors cg es k cnt =
     let
       ctok = u32v-get cg.cg-as.as-extra (es + k * 2)
       arity = u32v-get cg.cg-as.as-extra (es + k * 2 + 1)
-      ch = u64v-get cg.cg-ts.ts-hash ctok
+      ch = u64v-get cg.cg-as.as-key ctok
       _ = fm-insert cg.cg-ctor-tag ch k
       _ = fm-insert cg.cg-ctor-arity ch arity
     in index-data-ctors cg es (k + 1) cnt
@@ -208,15 +197,14 @@ index-decls-loop cg i n =
           did = u64v-get cg.cg-meta 7
           _ = u64v-set cg.cg-meta 7 (did + 1)
           _ = fm-insert cg.cg-fn-map (u64v-get cg.cg-as.as-dkey i) did
-          _ = fm-insert cg.cg-fn-map dh did
           _ = u32v-push cg.cg-fn-arity da
           _ = u32v-push cg.cg-fn-off 0
         in 0
       else if dk == dk-record then
         let
-          _ = fm-insert cg.cg-ctor-tag dh 0
-          _ = fm-insert cg.cg-ctor-arity dh da
-        in index-record-fields cg dr 0 da
+          _ = fm-insert cg.cg-ctor-tag (u64v-get cg.cg-as.as-dkey i) 0
+          _ = fm-insert cg.cg-ctor-arity (u64v-get cg.cg-as.as-dkey i) da
+        in 0
       else if dk == dk-data then
         index-data-ctors cg dr 0 da
       else if dk == dk-foreign then
@@ -226,7 +214,7 @@ index-decls-loop cg i n =
           ftok = if colt > dr + 1 then colt - 1 else if ctok >= 0 && ctok + 1 < da then ctok + 1 else -1
         in if ftok >= 0 && ctok >= 0 then
           let
-            fh = u64v-get cg.cg-ts.ts-hash ftok
+            fh = u64v-get cg.cg-as.as-key ftok
             ar = if colt >= 0 then im-count-arrows cg.cg-ts (colt + 1) da (sh-hash-str "->") 0 0 else 0
             eidx = u32v-len cg.cg-ext-syms
             _ = u32v-push cg.cg-ext-syms ctok
@@ -454,19 +442,20 @@ emit-list-elems cg acc-v es k =
       _ = ir-push cg.cg-ir iop-store-field cons-v acc-v 1 0
     in emit-list-elems cg cons-v es (k - 1)
 
-emit-record-inits : CgState -> Int -> Int -> Int -> Int -> Int
-emit-record-inits cg obj-v es k npairs =
+emit-record-inits : CgState -> Int -> Int -> Int -> Int -> Int -> Int
+emit-record-inits cg rec-key obj-v es k npairs =
   if k >= npairs then 0
   else
     let
       ftok = u32v-get cg.cg-as.as-extra (es + k * 2)
       val-n = u32v-get cg.cg-as.as-extra (es + k * 2 + 1)
       fh = u64v-get cg.cg-ts.ts-hash ftok
-      fi = fm-get cg.cg-field-idx fh
+      fi = im-field-slot cg.cg-as rec-key fh
+      _ = if fi == (-2) then u64v-set cg.cg-meta 1 1 else 0
       slot-idx = if fi >= 0 then fi else k
       ev = cg-emit-expr cg val-n False
       _ = ir-push cg.cg-ir iop-store-field obj-v ev slot-idx 0
-    in emit-record-inits cg obj-v es (k + 1) npairs
+    in emit-record-inits cg rec-key obj-v es (k + 1) npairs
 
 emit-case-alts : CgState -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
 emit-case-alts cg scrut-v tag-v es k nalts-tail res-v l-join =
@@ -501,7 +490,7 @@ emit-case-alts cg scrut-v tag-v es k nalts-tail res-v l-join =
           in ir-push cg.cg-ir iop-cmp-ne-br l-next scrut-v cv 0
         else
           let
-            ct = fm-get cg.cg-ctor-tag ch
+            ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as pat)
             cv = cg-emit-const cg (if ct >= 0 then ct else 0)
           in ir-push cg.cg-ir iop-cmp-ne-br l-next tag-v cv 0
       else 0
@@ -564,15 +553,17 @@ cg-emit-expr cg node in-tail =
         lv = if a == 0 then cg-loc-find cg h else -1
       in if lv >= 0 then lv
       else
-        let rtv = fm-get cg.cg-rt-map h
+        let
+          binding = im-value-key cg.cg-as node
+          did = fm-get cg.cg-fn-map binding
+          rtv = if a == 0 && did < 0 && fm-get cg.cg-ext-map binding < 0 then fm-get cg.cg-rt-map h else -1
         in if rtv >= 0 && band-u64 rtv 255 == 0 then
           let
             v = ir-alloc-vreg cg.cg-ir
             _ = ir-push cg.cg-ir iop-call-rt v (shr-u64 rtv 8) 0 0
           in v
         else
-          let did = fm-get cg.cg-fn-map (im-value-key cg.cg-as node)
-          in if did >= 0 then
+          if did >= 0 then
             let v = ir-alloc-vreg cg.cg-ir
             in if u32v-get cg.cg-fn-arity did == 0 then
               let _ = ir-push cg.cg-ir iop-call-def v did 0 0
@@ -589,7 +580,7 @@ cg-emit-expr cg node in-tail =
       in if h == h-true then cg-emit-const cg 1
       else if h == h-false then cg-emit-const cg 0
       else
-        let ct = fm-get cg.cg-ctor-tag h
+        let ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as node)
         in cg-emit-const cg (if ct >= 0 then ct else 0)
     else if tag == n-proj then
       let
@@ -597,7 +588,11 @@ cg-emit-expr cg node in-tail =
         tk = buf-get-u8 cg.cg-ts.ts-kind tok
         fidx = if tk == tk-int then decode-int-tok cg.cg-ts tok
                else
-                 let fi = fm-get cg.cg-field-idx (u64v-get cg.cg-ts.ts-hash tok)
+                 let
+                   rec-key = im-value-key cg.cg-as node
+                   fh = u64v-get cg.cg-ts.ts-hash tok
+                   fi = im-field-slot cg.cg-as rec-key fh
+                   _ = if fi == (-2) then u64v-set cg.cg-meta 1 1 else 0
                  in if fi >= 0 then fi else 0
         v = ir-alloc-vreg cg.cg-ir
         _ = ir-push cg.cg-ir iop-load-field v vb fidx 0
@@ -606,7 +601,7 @@ cg-emit-expr cg node in-tail =
       let
         oh = cg.cg-oh
         h = u64v-get cg.cg-ts.ts-hash tok
-        user-op-did = fm-get cg.cg-fn-map h
+        user-op-did = fm-get cg.cg-fn-map (im-value-key cg.cg-as node)
       in if user-op-did >= 0 then
         -- General data-driven operator dispatch: call user/stdlib/instance operator function!
         let
@@ -738,7 +733,7 @@ cg-emit-expr cg node in-tail =
         npairs = shr-u64 b 1
         obj = ir-alloc-vreg cg.cg-ir
         _ = ir-push cg.cg-ir iop-alloc-obj obj 0 (sh-max npairs 1) 0
-        _ = emit-record-inits cg obj a 0 npairs
+        _ = emit-record-inits cg (if tok == 0 then 0 else im-value-key cg.cg-as node) obj a 0 npairs
       in obj
     else if tag == n-lam then
       let
@@ -767,7 +762,7 @@ cg-emit-expr cg node in-tail =
         res = if htag == n-con then
           let
             ch = u64v-get cg.cg-ts.ts-hash htok
-            ct = fm-get cg.cg-ctor-tag ch
+            ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as head)
             ctag = if ct >= 0 then ct else 0
             vbuf = buf-new 64
             _ = eval-args-to-vregs cg rev-buf vbuf 0 argc
@@ -779,8 +774,12 @@ cg-emit-expr cg node in-tail =
         else if htag == n-var && (u32v-get cg.cg-as.as-a head /= 0 || cg-loc-find cg (u64v-get cg.cg-ts.ts-hash htok) < 0) then
           let
             hh = u64v-get cg.cg-ts.ts-hash htok
-            pv = fm-get cg.cg-prim-map hh
-            rtv = fm-get cg.cg-rt-map hh
+            binding = im-value-key cg.cg-as head
+            did = fm-get cg.cg-fn-map binding
+            extv = fm-get cg.cg-ext-map binding
+            builtin = u32v-get cg.cg-as.as-a head == 0 && did < 0 && extv < 0
+            pv = if builtin then fm-get cg.cg-prim-map hh else -1
+            rtv = if builtin then fm-get cg.cg-rt-map hh else -1
           in if pv >= 0 && band-u64 pv 255 == argc then
             let sp = shr-u64 pv 8
             in if sp == sp-id then
@@ -807,9 +806,8 @@ cg-emit-expr cg node in-tail =
               _ = ir-push cg.cg-ir iop-call-rt v (shr-u64 rtv 8) argc 0
               _ = buf-free vbuf
             in v
-          else if fm-get cg.cg-ext-map hh >= 0 then
+          else if extv >= 0 then
             let
-              extv = fm-get cg.cg-ext-map hh
               vbuf = buf-new 32
               reg-argc = sh-min argc 8
               _ = eval-args-to-vregs cg rev-buf vbuf 0 reg-argc
@@ -820,7 +818,6 @@ cg-emit-expr cg node in-tail =
             in v
           else
             let
-              did = fm-get cg.cg-fn-map (im-value-key cg.cg-as head)
               cur-def = u64v-get cg.cg-meta 2
               cur-arity = u64v-get cg.cg-meta 3
               vbuf = buf-new 32
@@ -1029,22 +1026,21 @@ patch-user-bl cg i n =
       k = buf-get-u8 cg.cg-rel-k i
       w = u32v-get cg.cg-rel-w i
       t = u32v-get cg.cg-rel-t i
-      _ = if isa == 0 then
-        if k == rl-bl26-def && t >= 0 && t < u32v-len cg.cg-fn-off then
+      _ = if k /= rl-bl26-def && k /= rl-fn-adrp-add then 0
+      else if t < 0 || t >= u32v-len cg.cg-fn-off then u64v-set cg.cg-meta 0 1
+      else if isa == 0 then
+        if k == rl-bl26-def then
           let tgt-w = u32v-get cg.cg-fn-off t
           in u32v-set cg.cg-words w (a64-bl (tgt-w - w))
-        else if k == rl-fn-adrp-add && t >= 0 && t < u32v-len cg.cg-fn-off then
+        else
           let
             tgt-w = u32v-get cg.cg-fn-off t
             delta-bytes = shl-u64 (tgt-w - (w + 1)) 2
             rd = band-u64 (u32v-get cg.cg-words (w + 1)) 31
           in u32v-set cg.cg-words (w + 1) (a64-adr rd delta-bytes)
-        else 0
       else
-        if (k == rl-bl26-def || k == rl-fn-adrp-add) && t >= 0 && t < u32v-len cg.cg-fn-off then
-          let tgt-b = u32v-get cg.cg-fn-off t
-          in x64-patch-rel32 cg.cg-words w tgt-b
-        else 0
+        let tgt-b = u32v-get cg.cg-fn-off t
+        in x64-patch-rel32 cg.cg-words w tgt-b
     in patch-user-bl cg (i + 1) n
 
 -- ── Multi-Core `par-for` Parallel Function Codegen & Deterministic Merge ────
@@ -1095,7 +1091,7 @@ par-cg-worker task =
     _ = u64v-set mstate 7 ntop
     wcg = CgState base.cg-ts base.cg-as base.cg-oh
             base.cg-fn-map base.cg-fn-arity w-fn-off
-            base.cg-ctor-tag base.cg-ctor-arity base.cg-field-idx
+            base.cg-ctor-tag base.cg-ctor-arity
             base.cg-rt-map base.cg-prim-map base.cg-ext-map base.cg-ext-syms
             (buf-new 32768) (buf-new 4096) (buf-new 4096) (buf-new 1024)
             (buf-new 2048) (buf-new 1024) (buf-new 512) mstate
@@ -1132,7 +1128,7 @@ merge-cg-relocs dst src i n wbase robase lbase =
       t = u32v-get src.cg-rel-t i
       ntop = u64v-get dst.cg-meta 7
       nt = if k == rl-rodata-adrp-add then t + robase
-        else if (k == rl-bl26-def || k == rl-fn-adrp-add) && t >= ntop then lbase + (t - ntop)
+        else if (k == rl-bl26-def || k == rl-fn-adrp-add) && t /= 0xffffffff && t >= ntop then lbase + (t - ntop)
         else t
       _ = u32v-push dst.cg-rel-w w
       _ = u32v-push dst.cg-rel-t nt
@@ -1145,6 +1141,7 @@ merge-par-cg-loop dst workers tid nw ntop =
   else
     let
       wcg = u64v-get workers tid
+      _ = if u64v-get wcg.cg-meta 1 /= 0 then u64v-set dst.cg-meta 1 1 else 0
       d0 = (tid * ntop) / nw
       d1 = ((tid + 1) * ntop) / nw
       isa = u64v-get dst.cg-meta 4
@@ -1166,14 +1163,13 @@ merge-par-cg-loop dst workers tid nw ntop =
       _ = buf-free wcg.cg-meta
     in merge-par-cg-loop dst workers (tid + 1) nw ntop
 
-compile-ast-for-target : TokSlab -> AstSlab -> OpHashes -> Int -> CgState
-compile-ast-for-target ts aslab oh isa =
+compile-ast-for-target : TokSlab -> AstSlab -> OpHashes -> Int -> CpkLoaded -> CgState
+compile-ast-for-target ts aslab oh isa cpk =
   let
     ndecls = buf-len aslab.as-dkind
     fn-map = fm-new (sh-max ndecls 256)
-    ctor-tag = fm-new 256
+    ctor-tag = cpk.cpkl-ctor-tags
     ctor-arity = fm-new 256
-    field-idx = fm-new 512
     rt-map = fm-new 128
     prim-map = fm-new 128
     ext-map = fm-new 64
@@ -1187,7 +1183,7 @@ compile-ast-for-target ts aslab oh isa =
     ir-b = ir-buf-new 2048
     ra-s = ra-state-new 1024
     cg = CgState ts aslab oh fn-map (buf-new 4096) (buf-new 4096)
-           ctor-tag ctor-arity field-idx rt-map prim-map ext-map ext-syms
+           ctor-tag ctor-arity rt-map prim-map ext-map ext-syms
            (buf-new 131072) (buf-new 16384) (buf-new 16384) (buf-new 4096)
            (buf-new 8192) (buf-new 1024) (buf-new 512) mstate
            (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 1024)
@@ -1216,4 +1212,4 @@ compile-ast-for-target ts aslab oh isa =
   in cg
 
 compile-ast-to-arm64 : TokSlab -> AstSlab -> OpHashes -> CgState
-compile-ast-to-arm64 ts aslab oh = compile-ast-for-target ts aslab oh 0
+compile-ast-to-arm64 ts aslab oh = compile-ast-for-target ts aslab oh 0 (cpk-loaded-new 0)

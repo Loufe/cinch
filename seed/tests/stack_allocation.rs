@@ -555,7 +555,7 @@ use cinch::core::{
 };
 
 fn test_gid(name: &str) -> GlobalId {
-    GlobalId(name.into())
+    GlobalId::from_interned(name.into())
 }
 
 fn test_unit(name: &str, params: Vec<cinch::repr::Class>, body: Core) -> FnDef {
@@ -779,7 +779,7 @@ fn a_frame_block_passed_to_a_borrowed_or_unconsuming_parameter_stays_on_the_heap
     // even with the widening on.
     let mut p = consumed_argument(bind(call_first()));
     for f in p.fns.iter_mut() {
-        if f.id.0 == "Main.first" {
+        if f.id.symbol() == "Main.first" {
             f.body = Core::Var(LocalId(0));
         }
     }

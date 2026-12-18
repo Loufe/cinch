@@ -3,21 +3,21 @@
 --
 -- Binary Layout (little-endian, deterministic, SHA-256 content-addressed):
 --   [0..8)   Magic: "CINCHPK1"
---   [8..12)  Schema version: 1
+--   [8..12)  Schema version: 2 (also read v1 unqualified entries)
 --   [12..16) Module count
 --   [16..20) Exported definition count
 --   [20..24) ADT count
 --   [24..28) Sealed verification receipt count
 --   [28..32) Exported fixity count
---   [32..)   Def entries:    (name_hash: u64, arity: u32, sig_ty_id: u32)  [16 B each]
+--   [32..)   Def entries:    (owner: u64, member: u64, arity: u32, sig_ty_id: u32) [24 B each]
 --   [...]    ADT entries:    (ctor_start: u32, ctor_len: u32)              [ 8 B each]
---   [...]    Ctor hashes:    (ctor_name_hash: u64)                         [ 8 B each, count = sum(ctor_len)]
+--   [...]    Ctor hashes:    (owner: u64, member: u64)                     [16 B each, count = sum(ctor_len)]
 --   [...]    Sealed receipts:(item_hash: u64, kind: u8, ok: u8, pad: u16, flags: u32) [16 B each]
 --   [...]    Fixity entries: (op_hash: u64, assoc: u8, prec: u8, pad: u16, flags: u32) [16 B each]
 --   [end-32..end) FIPS 180-4 SHA-256 digest of bytes `[0 .. end-32)`
 
-cpk-push-defs : Int -> AstSlab -> TypeSlab -> Int -> Int -> Int
-cpk-push-defs out aslab tys i n =
+cpk-push-defs : Int -> TokSlab -> AstSlab -> TypeSlab -> Int -> Int -> Int
+cpk-push-defs out toks aslab tys i n =
   if i >= n then 0
   else
     let
@@ -26,13 +26,15 @@ cpk-push-defs out aslab tys i n =
         let
           dh = u64v-get aslab.as-dname i
           ar = u32v-get aslab.as-darity i
-          st = fm-get tys.ty-sig-map dh
+          owner = im-module tys.ty-imports toks (u32v-get aslab.as-dstart i)
+          st = fm-get tys.ty-sig-map (u64v-get aslab.as-dkey i)
           sty = if st >= 0 then st else 0xffffffff
+          _ = buf-push-u64 out owner
           _ = buf-push-u64 out dh
           _ = buf-push-u32 out ar
         in buf-push-u32 out sty
       else 0
-    in cpk-push-defs out aslab tys (i + 1) n
+    in cpk-push-defs out toks aslab tys (i + 1) n
 
 cpk-count-defs : AstSlab -> Int -> Int -> Int -> Int
 cpk-count-defs aslab i n acc =
@@ -50,15 +52,18 @@ cpk-push-adts out ms i n =
       _ = buf-push-u32 out (u32v-get ms.mg-adt-clen i)
     in cpk-push-adts out ms (i + 1) n
 
-cpk-push-ctors : Int -> TokSlab -> MatchSlab -> Int -> Int -> Int
-cpk-push-ctors out toks ms i n =
+cpk-push-ctors : Int -> TokSlab -> ImportSlab -> MatchSlab -> Int -> Int -> Int
+cpk-push-ctors out toks im ms i n =
   if i >= n then 0
   else
     let
       ctok = u32v-get ms.mg-ctor-tok i
-      ch = if ctok /= 0xffffffff then u64v-get toks.ts-hash ctok else u64v-get ms.mg-ctor-hash i
+      -- Imported ADTs precede local declarations in the match slab.
+      owner = if ctok /= 0xffffffff then im-module im toks ctok else u64v-get im.im-cpk.cpkl-ctor-owners i
+      ch = if ctok /= 0xffffffff then u64v-get toks.ts-hash ctok else u64v-get im.im-cpk.cpkl-ctor-names i
+      _ = buf-push-u64 out owner
       _ = buf-push-u64 out ch
-    in cpk-push-ctors out toks ms (i + 1) n
+    in cpk-push-ctors out toks im ms (i + 1) n
 
 cpk-push-rcpts : Int -> VerifySlab -> Int -> Int -> Int
 cpk-push-rcpts out vf i n =
@@ -97,19 +102,19 @@ build-cpk-interface n-mods toks aslab tys ms vf oh =
     nctors = u32v-len ms.mg-ctor-adt
     nrcpts = u64v-len vf.vf-rcpt-h
     nfix = u64v-len oh.oh-fix-h
-    est = 64 + shl-u64 ndefs 4 + shl-u64 nadts 3 + shl-u64 nctors 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4
+    est = 64 + ndefs * 24 + shl-u64 nadts 3 + shl-u64 nctors 4 + shl-u64 nrcpts 4 + shl-u64 nfix 4
     out = buf-new est
     -- Magic "CINCHPK1"
     _ = buf-push-str out "CINCHPK1"
-    _ = buf-push-u32 out 1
+    _ = buf-push-u32 out 2
     _ = buf-push-u32 out n-mods
     _ = buf-push-u32 out ndefs
     _ = buf-push-u32 out nadts
     _ = buf-push-u32 out nrcpts
     _ = buf-push-u32 out nfix
-    _ = cpk-push-defs out aslab tys 0 ndecls
+    _ = cpk-push-defs out toks aslab tys 0 ndecls
     _ = cpk-push-adts out ms 0 nadts
-    _ = cpk-push-ctors out toks ms 0 nctors
+    _ = cpk-push-ctors out toks tys.ty-imports ms 0 nctors
     _ = cpk-push-rcpts out vf 0 nrcpts
     _ = cpk-push-fixities out oh 0 nfix
     body-len = buf-len out
@@ -146,6 +151,9 @@ data CpkLoaded = {
   cpkl-adt-cstart: Int,       -- U32Vec[nadts]
   cpkl-adt-clen: Int,         -- U32Vec[nadts]
   cpkl-ctor-h: Int,           -- U64Vec[nctors]
+  cpkl-ctor-owners: Int,
+  cpkl-ctor-names: Int,
+  cpkl-ctor-tags: FlatMap,
   cpkl-stats: Int,            -- U64Vec[4]: [0]=mods [1]=defs [2]=adts [3]=rcpts
 }
 
@@ -158,6 +166,9 @@ cpk-loaded-new _ =
     (buf-new 256)
     (buf-new 256)
     (buf-new 1024)
+    (buf-new 1024)
+    (buf-new 1024)
+    (fm-new 256)
     (buf-resize-zero (buf-new 32) 32)
 
 cpk-read-defs-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
@@ -165,12 +176,14 @@ cpk-read-defs-loop ld buf off i n =
   if i >= n then off
   else
     let
-      dh = buf-get-u64 buf off
-      ar = buf-get-u32 buf (off + 8)
-      sty = buf-get-u32 buf (off + 12)
+      pos = if buf-get-u32 buf 8 == 1 then off else off + 8
+      member = buf-get-u64 buf pos
+      dh = if pos == off then member else im-key (GlobalId (buf-get-u64 buf off) member)
+      ar = buf-get-u32 buf (pos + 8)
+      sty = buf-get-u32 buf (pos + 12)
       _ = fm-insert ld.cpkl-def-arity dh ar
       _ = fm-insert ld.cpkl-def-sig dh sty
-    in cpk-read-defs-loop ld buf (off + 16) (i + 1) n
+    in cpk-read-defs-loop ld buf (pos + 16) (i + 1) n
 
 cpk-read-rcpts-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
 cpk-read-rcpts-loop ld buf off i n =
@@ -205,17 +218,37 @@ cpk-read-adts-loop ld buf off i n ctor-base =
       _ = u32v-push ld.cpkl-adt-clen cl
     in cpk-read-adts-loop ld buf (off + 8) (i + 1) n ctor-base
 
+-- Validate every range before installing tags or mutating the import tables.
 cpk-sum-adt-ctors : Int -> Int -> Int -> Int -> Int
-cpk-sum-adt-ctors buf off i n =
-  if i >= n then 0
-  else buf-get-u32 buf (off + 4) + cpk-sum-adt-ctors buf (off + 8) (i + 1) n
+cpk-sum-adt-ctors buf off remaining next =
+  if remaining == 0 then next
+  else if buf-get-u32 buf off /= next then -1
+  else cpk-sum-adt-ctors buf (off + 8) (remaining - 1) (next + buf-get-u32 buf (off + 4))
 
 cpk-read-ctors-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
 cpk-read-ctors-loop ld buf off i n =
   if i >= n then off
   else
-    let _ = u64v-push ld.cpkl-ctor-h (buf-get-u64 buf off)
-    in cpk-read-ctors-loop ld buf (off + 8) (i + 1) n
+    let
+      pos = if buf-get-u32 buf 8 == 1 then off else off + 8
+      owner = if pos == off then 0 else buf-get-u64 buf off
+      member = buf-get-u64 buf pos
+      key = if owner == 0 then member else im-key (GlobalId owner member)
+      _ = u64v-push ld.cpkl-ctor-owners owner
+      _ = u64v-push ld.cpkl-ctor-names member
+      _ = u64v-push ld.cpkl-ctor-h key
+    in cpk-read-ctors-loop ld buf (pos + 8) (i + 1) n
+
+cpk-index-tags : CpkLoaded -> Int -> Int -> Int -> Int
+cpk-index-tags ld i end tag =
+  if i >= end then 0
+  else if tag >= u32v-get ld.cpkl-adt-clen i then cpk-index-tags ld (i + 1) end 0
+  else
+    let
+      key = u64v-get ld.cpkl-ctor-h (u32v-get ld.cpkl-adt-cstart i + tag)
+      _ = fm-insert ld.cpkl-ctor-tags key tag
+    in cpk-index-tags ld i end (tag + 1)
+
 
 -- Verify and load a `CINCHPK1` binary buffer into `CpkLoaded` + `OpHashes` fixity table!
 -- Returns 0 on success, -1 on magic/schema/SHA-256 verification failure.
@@ -225,7 +258,7 @@ cpk-load-buf-into ld oh buf =
   else
     let
       ver = buf-get-u32 buf 8
-    in if ver /= 1 then -1
+    in if ver /= 1 && ver /= 2 then -1
     else
       let
         nmods = buf-get-u32 buf 12
@@ -233,19 +266,22 @@ cpk-load-buf-into ld oh buf =
         nadts = buf-get-u32 buf 20
         nrcpts = buf-get-u32 buf 24
         nfix = buf-get-u32 buf 28
-        base-need = 32 + shl-u64 ndefs 4 + shl-u64 nadts 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4 + 32
+        base-need = 32 + ndefs * (if ver == 1 then 16 else 24) + shl-u64 nadts 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4 + 32
       in if buf-len buf < base-need then -1
       else
         let
-          off1 = cpk-read-defs-loop ld buf 32 0 ndefs
-          nctors = cpk-sum-adt-ctors buf off1 0 nadts
-          need = base-need + shl-u64 nctors 3
-        in if buf-len buf < need then -1
+          off1 = 32 + ndefs * (if ver == 1 then 16 else 24)
+          nctors = cpk-sum-adt-ctors buf off1 nadts 0
+          need = base-need + nctors * (if ver == 1 then 8 else 16)
+        in if nctors < 0 || buf-len buf < need then -1
         else
           let
+            _ = cpk-read-defs-loop ld buf 32 0 ndefs
             cbase = u64v-len ld.cpkl-ctor-h
+            first-adt = u32v-len ld.cpkl-adt-cstart
             off2 = cpk-read-adts-loop ld buf off1 0 nadts cbase
             off2b = cpk-read-ctors-loop ld buf off2 0 nctors
+            _ = cpk-index-tags ld first-adt (first-adt + nadts) 0
             off3 = cpk-read-rcpts-loop ld buf off2b 0 nrcpts
             _ = cpk-read-fixities-loop oh buf off3 0 nfix
             _ = u64v-set ld.cpkl-stats 0 (u64v-get ld.cpkl-stats 0 + nmods)

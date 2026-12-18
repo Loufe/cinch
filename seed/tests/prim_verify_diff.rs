@@ -322,8 +322,8 @@ fn translation_validation_proves_simplify_and_codegen_with_lrat_and_catches_tamp
     let mut simplified = program.clone();
     let mut srep = cinch::core::SimplifyReport::default();
     cinch::simplify::simplify(&mut simplified, &cinch::simplify::SimplifyOptions::default(), &mut srep);
-    let f_before = program.fns.iter().find(|f| f.id.0 == "Main.mix").expect("Main.mix before");
-    let f_after = simplified.fns.iter().find(|f| f.id.0 == "Main.mix").expect("Main.mix after");
+    let f_before = program.fns.iter().find(|f| f.id.symbol() == "Main.mix").expect("Main.mix before");
+    let f_after = simplified.fns.iter().find(|f| f.id.symbol() == "Main.mix").expect("Main.mix after");
     let opt_ob = build_core_transform_obligation(f_before, f_after, &prim_bodies, "simplify")
         .expect("build Core->Core TV obligation");
     let mut engine = VerifierEngine::default_engine(Policy::jpl_strict());
@@ -685,9 +685,9 @@ fn verify_codegen_interproc_tail_loops_aggregates_and_perceus_rc() {
 
     // 2. Tamper with the tail-recursive loop latch (`wrapping-sub-u64` -> `wrapping-add-u64`):
     //    inductive loop-step bisimulation MUST DISPROVE it with a counterexample!
-    let sum_fn = program.fns.iter().find(|f| f.id.0 == "Main.sum-down").unwrap();
+    let sum_fn = program.fns.iter().find(|f| f.id.symbol() == "Main.sum-down").unwrap();
     let prim_bodies = collect_program_prim_bodies(&program);
-    let all_fns: HashMap<String, _> = program.fns.iter().map(|f| (f.id.0.to_string(), f)).collect();
+    let all_fns: HashMap<String, _> = program.fns.iter().map(|f| (f.id.to_string(), f)).collect();
     let sd_pos = ir.find("@\"Main.sum-down\"").expect("Main.sum-down in IR");
     let tampered_loop_ir = format!(
         "{}{}",

@@ -279,7 +279,7 @@ impl<B> DictExpr<B> {
     fn index_with(&self, uni: &Unifier, binder: &dyn Fn(&B) -> ITerm) -> ITerm {
         let (head, types, dictionaries) = match self {
             Self::Binder(binding) => return binder(binding),
-            Self::Instance(head, dictionaries, types) => (IndexHead::Dictionary(head.0.to_string()),
+            Self::Instance(head, dictionaries, types) => (IndexHead::Dictionary(head.to_string()),
                 types.iter().map(|ty| uni.zonk(ty)).collect(), dictionaries.iter().map(|dictionary| dictionary.index_with(uni, binder)).collect()),
             Self::Marker | Self::Getter(_) => (IndexHead::Marker, Vec::new(), Vec::new()),
             Self::Field(record, field, _) => (IndexHead::Dictionary(format!("HasField.{field}")),
@@ -850,9 +850,9 @@ pub(crate) fn poly_family_of(k: usize) -> String {
 /// (`Main.f.poly3` is built by `Main.f.inst3`). Neither name is a prefix of
 /// the other's artifacts, so symbol attribution stays exact.
 pub(crate) fn poly_instance_id(method: &GlobalId) -> GlobalId {
-    match method.0.rsplit_once(".poly") {
-        Some((base, n)) => GlobalId(format!("{base}.inst{n}").into()),
-        None => GlobalId(format!("{}.inst", method.0).into()),
+    match method.symbol().rsplit_once(".poly") {
+        Some((base, n)) => GlobalId::new(format!("{base}.inst{n}")),
+        None => GlobalId::from_interned(format!("{}.inst", method.symbol()).into()),
     }
 }
 
@@ -1019,7 +1019,7 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
             env.sort_by_key(|l| l.0);
             let mut fn_params = env.clone();
             fn_params.extend(params.iter().copied());
-            let id = GlobalId(format!("{hint}.lam{}", *counter).into());
+            let id = GlobalId::from_interned(format!("{hint}.lam{}", *counter).into());
             *counter += 1;
             fns.push(HoistedFn {
                 id: id.clone(),
@@ -1065,7 +1065,7 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
             fn_params.extend(lam_params.iter().copied());
             let n = *counter;
             *counter += 1;
-            let id = GlobalId(format!("{hint}.poly{n}").into());
+            let id = GlobalId::new(format!("{hint}.poly{n}"));
             fns.push(HoistedFn {
                 id: id.clone(),
                 params: fn_params,
@@ -1797,7 +1797,7 @@ fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
             if ctor == string_ctor {
                 return match fields.as_slice() {
                     [Value::Bytes(b)] => Some(ECore::ConstString {
-                        ctor: GlobalId(ctor.clone().into()),
+                        ctor: GlobalId::from_interned(ctor.clone().into()),
                         bytes: b.borrow().clone(),
                     }),
                     _ => None,
@@ -1805,7 +1805,7 @@ fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
             }
             // A compile-time value carries no types: its constructor's
             // instantiation is unrecorded.
-            let mut core = ECore::Ctor(GlobalId(ctor.clone().into()), Vec::new());
+            let mut core = ECore::Ctor(GlobalId::from_interned(ctor.clone().into()), Vec::new());
             for f in fields {
                 core = app_spine(core, vec![reify_value(f, string_ctor)?]);
             }
@@ -1986,7 +1986,7 @@ impl<'a> LowerCx<'a> {
     }
 
     fn unit_name(&self) -> String {
-        self.unit.as_ref().map_or_else(|| "a closed expression".to_string(), |u| u.0.to_string())
+        self.unit.as_ref().map_or_else(|| "a closed expression".to_string(), |u| u.to_string())
     }
 
     /// The class of a type at lowering. A metavariable still unbound here
@@ -2127,7 +2127,7 @@ impl<'a> LowerCx<'a> {
             ECore::Int(_) | ECore::Wide(_) | ECore::Bool(_) | ECore::Unit | ECore::ConstSym(_) | ECore::LazyInit(..)
             | ECore::RefSet(..) | ECore::BoxClear(..) => Some(Class::Raw),
             ECore::App(f, args) => match &**f {
-                ECore::Global(id, _) if id.0.starts_with("$poly_niche_scrut$") && args.len() == 1 => {
+                ECore::Global(id, _) if id.as_str().starts_with("$poly_niche_scrut$") && args.len() == 1 => {
                     self.expr_class(&args[0])
                 }
                 ECore::Ctor(id, tys) => {
@@ -2972,6 +2972,33 @@ pub(crate) struct NichePlan {
     pub(crate) occupied: NicheDomain,
 }
 
+impl NichePlan {
+    /// Storage in POD aggregates only. The standalone calling convention
+    /// stays a word. Include every sentinel in the occupied range.
+    fn pod_scalar(&self) -> Option<crate::core::ValueLayout> {
+        if self.carrier != Class::Raw { return None; }
+        let (size, signed) = match self.occupied {
+            NicheDomain::UnsignedRange { hi, .. } => {
+                let size = if hi <= 255 { 1 } else if hi <= 65535 { 2 }
+                    else if hi <= u32::MAX as u128 { 4 } else { 8 };
+                (size, false)
+            }
+            NicheDomain::SignedRange { lo, hi, .. } => {
+                let size = if i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok() { 1 }
+                    else if i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok() { 2 }
+                    else if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() { 4 }
+                    else { 8 };
+                (size, true)
+            }
+            _ => return None,
+        };
+        Some(crate::core::ValueLayout {
+            size, align: size,
+            kind: crate::core::ValueLayoutKind::Scalar { signed, is_ptr: false, is_float: false },
+        })
+    }
+}
+
 impl crate::repr::TypeReprs for Checker {
     fn ptr_bits(&self) -> u32 {
         self.usize_bits
@@ -3527,7 +3554,7 @@ fn finalize_fn(
         let def_sp = cx
             .ck
             .core_fn_def_spans
-            .get(id.0.as_str())
+            .get(id.as_str())
             .copied()
             .unwrap_or_else(|| ast::Span::new(1, 1));
         Some((def_sp, build_span_tree(&body, cx, def_sp)))
@@ -3549,7 +3576,7 @@ fn finalize_fn(
             }
         }
         if !tu.is_empty() {
-            cx.ck.type_unique_locals_acc.borrow_mut().insert(id.0.to_string(), tu);
+            cx.ck.type_unique_locals_acc.borrow_mut().insert(id.to_string(), tu);
         }
     }
     if let Some((def_sp, ref tree)) = span_tree {
@@ -3558,7 +3585,7 @@ fn finalize_fn(
         cx.ck
             .core_fn_spans
             .borrow_mut()
-            .insert(id.0.to_string(), per_eid);
+            .insert(id.to_string(), per_eid);
     }
     let mut hints = hints;
     if has_ev && hints.inline != Some(crate::core::InlineHint::Never) {
@@ -3936,8 +3963,8 @@ fn outline_ev_cont(
     param_classes.push(param_c);
     let idx = cx.ev_counter.get();
     cx.ev_counter.set(idx + 1);
-    let base = cx.unit.as_ref().map(|g| g.0.as_str()).unwrap_or("ev");
-    let cont_id = GlobalId(format!("{base}$evk{idx}").into());
+    let base = cx.unit.as_ref().map(|g| g.as_str()).unwrap_or("ev");
+    let cont_id = GlobalId::new(format!("{base}$evk{idx}"));
     let body_renum = renumber_core(&body, &all_params);
     let mut hints = crate::core::FnHints::default();
     hints.inline = Some(crate::core::InlineHint::Never);
@@ -4109,8 +4136,8 @@ fn hoist_ev_dispatch(
     }
     let idx = cx.ev_counter.get();
     cx.ev_counter.set(idx + 1);
-    let base = cx.unit.as_ref().map(|g| g.0.as_str()).unwrap_or("ev");
-    let dispatch_id = GlobalId(format!("{base}$evd{idx}").into());
+    let base = cx.unit.as_ref().map(|g| g.as_str()).unwrap_or("ev");
+    let dispatch_id = GlobalId::new(format!("{base}$evd{idx}"));
     let mut hints = crate::core::FnHints::default();
     hints.inline = Some(crate::core::InlineHint::Never);
     let def = FnDef {
@@ -4792,7 +4819,7 @@ fn lower_ev(
                     && tys.iter().enumerate().all(|(i, ty)| matches!(cx.ck.uni.zonk(ty), Ty::Param(ref n) if cx.tparams.get(i).is_some_and(|t| t.as_str() == n.as_str())))
                     && args.iter().enumerate().all(|(i, arg)| matches!(arg, ECore::Var(LocalId(j)) if *j == i) || matches!(arg, ECore::Unit))
             });
-            let symbol = if is_self { GlobalId(format!("{}#self", g.0).into()) } else { g.clone() };
+            let symbol = if is_self { GlobalId::from_interned(format!("{}#self", g.symbol()).into()) } else { g.clone() };
             let mut lifts = Vec::new();
             let mut arg_cores = Vec::with_capacity(args.len());
             for a in args {
@@ -4940,7 +4967,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         .is_some_and(|p| matches!(p, PrimOp::Channel { op: crate::sync_prim::ChannelOp::New, .. }));
                     if is_rt_chan_new {
                         let unit_name = format!("$channelNewUnique${:?}", v[0]);
-                        let uid = GlobalId(unit_name.into());
+                        let uid = GlobalId::from_interned(unit_name.into());
                         let mut extra = cx.extra_fns.borrow_mut();
                         if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
                             let prim = PrimOp::Channel {
@@ -4964,16 +4991,16 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         }
                         return C::Global(uid, Vec::new());
                     }
-                    if g.0.as_str() == "effect/channel.channel-new" {
+                    if g.as_str() == "effect/channel.channel-new" {
                         let unit_name = format!("$stdlibChannelNewUnique${:?}", v[0]);
-                        let uid = GlobalId(unit_name.into());
+                        let uid = GlobalId::from_interned(unit_name.into());
                         let mut extra = cx.extra_fns.borrow_mut();
                         if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
                             let prim = PrimOp::Channel {
                                 op: crate::sync_prim::ChannelOp::NewUnique,
                                 classes: [v[0], Class::Raw],
                             };
-                            let prim_uid = GlobalId(format!("$channelNewUniquePrim${:?}", v[0]).into());
+                            let prim_uid = GlobalId::from_interned(format!("$channelNewUniquePrim${:?}", v[0]).into());
                             extra.push(FnDef {
                                 id: prim_uid.clone(),
                                 params: vec!["cap".into()].into(),
@@ -4988,8 +5015,8 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                                     ..Default::default()
                                 },
                             });
-                            let to_i64 = GlobalId("effect/channel.u64-to-rt-i64".into());
-                            let mk_chan = GlobalId("effect/channel.MkChannel".into());
+                            let to_i64 = GlobalId::new("effect/channel.u64-to-rt-i64");
+                            let mk_chan = GlobalId::new("effect/channel.MkChannel");
                             let i64_cap = C::App(Box::new(C::Global(to_i64, Vec::new())), vec![C::Var(LocalId(0))]);
                             let cell = C::App(Box::new(C::Global(prim_uid, Vec::new())), vec![i64_cap]);
                             let body = C::App(Box::new(C::Ctor(mk_chan, vec![v[0]])), vec![C::Var(LocalId(0)), cell]);
@@ -5054,7 +5081,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                     && tys.iter().enumerate().all(|(i, ty)| matches!(cx.ck.uni.zonk(ty), Ty::Param(ref n) if cx.tparams.get(i).is_some_and(|t| t.as_str() == n.as_str())))
                     && args.iter().enumerate().all(|(i, arg)| matches!(arg, ECore::Var(LocalId(j)) if *j == i) || matches!(arg, ECore::Unit))
             });
-            let symbol = if is_self { GlobalId(format!("{}#self", g.0).into()) } else { g.clone() };
+            let symbol = if is_self { GlobalId::from_interned(format!("{}#self", g.symbol()).into()) } else { g.clone() };
             C::InstDict(symbol, args.iter().map(low).collect(), cx.classes(tys).into())
         }
         ECore::App(f, args) => {
@@ -6868,7 +6895,7 @@ fn core_one_shot_uses_in(core: &ECore, local: LocalId, out: &mut Vec<CoreParamUs
                 ECore::Global(id, _) => {
                     if let Some(index) = value_at {
                         out.push(CoreParamUse::Global {
-                            callee: id.0.to_string(),
+                            callee: id.to_string(),
                             index,
                             spine: flat.len(),
                         });
@@ -9170,7 +9197,7 @@ fn fn_id(module: &str, name: &str) -> GlobalId {
 fn value_index_id(value: &ValueInfo) -> String {
     match value.kind {
         ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => BYTE_LENGTH_INDEX.to_string(),
-        _ => fn_id(&value.module, &value.name).0.to_string(),
+        _ => fn_id(&value.module, &value.name).to_string(),
     }
 }
 
@@ -9195,7 +9222,7 @@ fn value_names_head(value: &ValueInfo, head: &str) -> bool {
 fn index_value_label(value: &ValueInfo) -> String {
     match value.kind {
         ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => "byte-length".into(),
-        _ => fn_id(&value.module, &value.name).0.to_string(),
+        _ => fn_id(&value.module, &value.name).to_string(),
     }
 }
 
@@ -9877,7 +9904,7 @@ impl Checker {
     fn letrec_unit_id(&mut self) -> GlobalId {
         let stem = format!("{}.letrec#", self.current_module);
         let index = self.next_name_index(&stem);
-        GlobalId(format!("{stem}{index}").into())
+        GlobalId::new(format!("{stem}{index}"))
     }
 
     /// The unit identity of a helper an optic in the current definition
@@ -9885,7 +9912,7 @@ impl Checker {
     pub(crate) fn optic_unit_id(&mut self, kind: &str) -> GlobalId {
         let stem = format!("{}$optic", self.cur_def_name);
         let index = self.next_name_index(&stem);
-        GlobalId(format!("{}$optic_{kind}_{index}", self.cur_def_name).into())
+        GlobalId::from_interned(format!("{}$optic_{kind}_{index}", self.cur_def_name).into())
     }
 
     /// The unit identity of a refinement test the module being checked
@@ -9893,7 +9920,7 @@ impl Checker {
     fn refinement_test_unit_id(&mut self, kind: &str) -> GlobalId {
         let stem = format!("<builtin>.refine-{kind}-{}#", self.current_module);
         let index = self.next_name_index(&stem);
-        GlobalId(format!("{stem}{index}").into())
+        GlobalId::new(format!("{stem}{index}"))
     }
 
     pub(crate) fn is_opaque_diverging_id(&self, id: &str) -> bool {
@@ -10391,7 +10418,7 @@ impl Checker {
     fn value_head_key(value: &ValueInfo) -> String {
         match value.kind {
             ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => BYTE_LENGTH_INDEX.to_string(),
-            _ => fn_id(&value.module, &value.name).0.to_string(),
+            _ => fn_id(&value.module, &value.name).to_string(),
         }
     }
 
@@ -10402,7 +10429,7 @@ impl Checker {
     }
 
     fn unindex_qualified_key(&mut self, key: &(String, String), value: &ValueInfo) {
-        let fid = fn_id(&value.module, &value.name).0;
+        let fid = fn_id(&value.module, &value.name).symbol();
         if let Some(keys) = self.qualified_by_fn_id.get_mut(fid.as_str()) {
             keys.retain(|k| k != key);
             if keys.is_empty() {
@@ -10432,7 +10459,7 @@ impl Checker {
             self.unindex_qualified_key(&key, prev);
         }
         let inserted = self.qualified.get(&key).expect("just inserted");
-        let fid = fn_id(&inserted.module, &inserted.name).0;
+        let fid = fn_id(&inserted.module, &inserted.name).symbol();
         Self::push_unique_key(self.qualified_by_fn_id.entry(fid.to_string()).or_default(), &key);
         let head = Self::value_head_key(inserted);
         Self::push_unique_key(self.qualified_by_head.entry(head).or_default(), &key);
@@ -11313,7 +11340,7 @@ impl Checker {
             NativeByteObservation::Deferred(_) if self.native_over_applied(head, visible) => true,
             NativeByteObservation::Deferred(callee) => {
                 if let Some(locations) = pending {
-                    let location = format!("{NATIVE_PENDING_BYTE_PREFIX}{}", callee.0);
+                    let location = format!("{NATIVE_PENDING_BYTE_PREFIX}{}", callee.symbol());
                     if !locations.contains(&location) { locations.push(location); }
                     false
                 } else { true }
@@ -11330,7 +11357,7 @@ impl Checker {
     /// unit. An unknown count is treated as over-application.
     fn native_over_applied(&self, head: &str, visible: usize) -> bool {
         if visible == 0 || self.native_known_leaf_observes_bytes(head).is_some() { return false; }
-        let id = GlobalId(head.to_owned().into());
+        let id = GlobalId::from_interned(head.to_owned().into());
         let declared = match self.native_unit_arity(&id) {
             Some(runtime) => self.native_visible_arity(&id, runtime),
             // Not yet checked: its equations' patterns are its visible
@@ -12581,7 +12608,7 @@ impl Checker {
         if let Some(&w) = writes_closure.get(callee) {
             return w;
         }
-        if let Some(observes) = self.native_known_leaf_observes_bytes(&callee.0) {
+        if let Some(observes) = self.native_known_leaf_observes_bytes(&callee.symbol()) {
             return observes;
         }
         if let Some((_, body)) = self.erasure_bodies.get(callee) {
@@ -12591,7 +12618,7 @@ impl Checker {
                 || missing;
         }
         if self.byte_free_units.contains_key(callee) {
-            if let Some(v) = self.lookup_qualified_by_head(&callee.0) {
+            if let Some(v) = self.lookup_qualified_by_head(&callee.symbol()) {
                 let mut regions = Vec::new();
                 borrow_regions(&v.scheme.ty, &mut regions);
                 if !regions.iter().any(|(_, is_mut)| *is_mut) {
@@ -12922,7 +12949,7 @@ impl Checker {
                                 }
                             }
                         }
-                        if self.native_known_leaf_observes_bytes(&g.0) != Some(false) {
+                        if self.native_known_leaf_observes_bytes(&g.symbol()) != Some(false) {
                             sc.insert(g.clone());
                             if !all_callees.contains(g) { all_callees.push(g.clone()); }
                         }
@@ -13719,7 +13746,7 @@ impl Checker {
     }
 
     fn captures_current_source(&self) -> bool {
-        self.retain_source_context || self.native_source_cohort.iter().any(|unit| unit.0 == self.cur_def_name)
+        self.retain_source_context || self.native_source_cohort.iter().any(|unit| unit.symbol() == self.cur_def_name)
     }
 
     fn captures_current_source_call(&self) -> bool {
@@ -15869,7 +15896,7 @@ impl Checker {
         // exceeds the fold's budget) computes at runtime, exactly as it
         // would without the fold.
         let v = self.eval_core(&mut cx, &core, &mut frame).ok()?;
-        let string_ctor = self.string_ctor_id().0;
+        let string_ctor = self.string_ctor_id().symbol();
         self.reify_constant(&v, ty, &string_ctor)
     }
 
@@ -15902,7 +15929,7 @@ impl Checker {
             _ => return None,
         };
         if fields.len() != field_types.len() { return None; }
-        let mut out = ECore::Ctor(GlobalId(ctor.clone().into()), args);
+        let mut out = ECore::Ctor(GlobalId::from_interned(ctor.clone().into()), args);
         for (field, ty) in fields.iter().zip(field_types) {
             out = app_spine(out, vec![self.reify_constant(field, &ty, string_ctor)?]);
         }
@@ -16080,7 +16107,7 @@ impl Checker {
             ITerm::Inst(call) => {
                 let dictionaries = call.dictionaries.iter().map(|term| self.reify_idx(term, names, nat, span)).collect::<Result<Vec<_>>>()?;
                 match &call.head {
-                    IndexHead::Dictionary(head) => ECore::InstDict(GlobalId(head.clone().into()), dictionaries, call.types.clone(), false),
+                    IndexHead::Dictionary(head) => ECore::InstDict(GlobalId::from_interned(head.clone().into()), dictionaries, call.types.clone(), false),
                     IndexHead::Marker => ECore::Unit,
                     IndexHead::DeclarationPending(_) => return Err(Error::at(span, "provisional declaration evidence cannot become runtime code")),
                     IndexHead::Function(head) => {
@@ -16096,7 +16123,7 @@ impl Checker {
                                 let function = ECore::DictProj(Box::new(dictionary), idx,
                                     self.runtime_method_site(&value.module, &value.scheme, &call.types)?, carrier);
                                 app_spine(function, arguments)
-                            } else { app_spine(ECore::Global(GlobalId(head.clone().into()), call.types.clone()), arguments) }
+                            } else { app_spine(ECore::Global(GlobalId::from_interned(head.clone().into()), call.types.clone()), arguments) }
                         } else { return Err(Error::at(span, "instantiated index function is no longer available")); }
                     }
                 }
@@ -16104,7 +16131,7 @@ impl Checker {
             ITerm::Fn(g) if g == BYTE_LENGTH_INDEX => ECore::Prim(PrimOp::Bytes(BytesOp::Len)),
             ITerm::Fn(g) => {
                 self.check_executable(&g, span)?;
-                ECore::Global(GlobalId(g.to_string().into()), Vec::new())
+                ECore::Global(GlobalId::from_interned(g.to_string().into()), Vec::new())
             }
             ITerm::App(f, args) => {
                 let mut cores = vec![self.reify_idx(&f, names, nat, span)?];
@@ -16751,7 +16778,7 @@ impl Checker {
 
     pub(crate) fn is_prim_unit(&self, unit: &str) -> bool {
         self.prims_by_unit.contains_key(unit)
-            || self.pending_prims.iter().any(|(m, p, _)| fn_id(m, &p.name.text).0 == unit)
+            || self.pending_prims.iter().any(|(m, p, _)| fn_id(m, &p.name.text).symbol() == unit)
     }
 
     pub(crate) fn const_nat_of_idx(&self, idx: &ITerm) -> Option<u64> {
@@ -16838,6 +16865,9 @@ impl Checker {
             }
             Ty::Adt(ref name, _) => {
                 let info = self.lookup_known_type(name).ok()?;
+                if let Some(plan) = self.niche_plan(&info) {
+                    return plan.pod_scalar();
+                }
                 if info.opaque {
                     let pb = self.ptr_bytes();
                     return Some(ValueLayout {
@@ -17523,7 +17553,7 @@ impl Checker {
                         let map: HashMap<String, Ty> = params.into_iter().zip(tys.iter().cloned()).collect();
                         for slot in &slots {
                             if let Some(app) = self.unfixed_family_in(&Checker::subst_ty(slot, &map), tparams) {
-                                let ctor = g.0.rsplit('.').next().unwrap_or(g.0.as_str());
+                                let ctor = g.as_str().rsplit('.').next().unwrap_or(g.as_str());
                                 reason = Some(format!(
                                     "builds `{ctor}` with a field of type `{}`, an application of the type family `{}` that its type parameters leave unreduced",
                                     show(&app),
@@ -17536,8 +17566,8 @@ impl Checker {
                     ESeen::Node(ECore::Global(g, tys)) if dependents.contains_key(g) && tys.iter().any(&mentions) => {
                         reason = Some(format!(
                             "uses `{}` at types its own type parameters leave open, and `{}` {}",
-                            g.0,
-                            g.0,
+                            g.symbol(),
+                            g.symbol(),
                             dependents[g]
                         ));
                     }
@@ -17549,7 +17579,7 @@ impl Checker {
                     {
                         reason = Some(format!(
                             "uses instance `{}` at types its own type parameters leave open, and the instance's {}",
-                            i.0,
+                            i.symbol(),
                             self.family_layout_instances[i]
                         ));
                     }
@@ -17595,12 +17625,12 @@ impl Checker {
             return Ok(());
         }
         let instance_methods: HashMap<&str, &InstanceDef> =
-            self.instance_defs.iter().map(|i| (i.id.0.as_ref(), i)).collect();
+            self.instance_defs.iter().map(|i| (i.id.as_str(), i)).collect();
         let used = |g: &GlobalId| -> Option<(&GlobalId, &String)> {
             if let Some(hit) = self.family_layout_defs.get_key_value(g) {
                 return Some(hit);
             }
-            let inst = instance_methods.get(g.0.strip_suffix("#self").unwrap_or(&g.0))?;
+            let inst = instance_methods.get(g.as_str().strip_suffix("#self").unwrap_or(&g.symbol()))?;
             inst.methods.iter().find_map(|m| self.family_layout_defs.get_key_value(m))
         };
         #[crate::grows_stack]
@@ -17628,7 +17658,7 @@ impl Checker {
             if let Some((g, reason)) = find(&f.body, &used) {
                 return Err(Error::plain(format!(
                     "E-FAMILY-LAYOUT: `{}` runs the generic form of `{}` (directly or through an instance dictionary), at types that leave the family's index open where no specialization can close them (a rank-n argument's or an existential's own type parameter, or an instance checked after its user in the same module), and `{}` {reason}; its generic code cannot know how such a value is laid out or counted. Make the index concrete at this use: annotate the value with a concrete instantiation, or move the use into a definition generic over the index, whose copies are specialized at each caller's types",
-                    f.id.0, g.0, g.0
+                    f.id.symbol(), g.symbol(), g.symbol()
                 )));
             }
         }
@@ -18463,7 +18493,7 @@ impl Checker {
         if n < 2 {
             return Err(Error::at(span, "a tuple needs at least two components"));
         }
-        self.word_block_ctor(GlobalId(format!("Tuple.{n}").into()), n, span)
+        self.word_block_ctor(GlobalId::new(format!("Tuple.{n}")), n, span)
     }
 
     fn word_block_ctor(&mut self, id: GlobalId, n: usize, span: ast::Span) -> Result<GlobalId> {
@@ -20415,7 +20445,7 @@ impl Checker {
             return Ok(Some(result));
         }
         let value_scheme = |value: ValueInfo| -> Result<(Scheme, Option<String>)> {
-            let head_id = fn_id(&value.module, &value.name).0;
+            let head_id = fn_id(&value.module, &value.name).symbol();
             if self.is_opaque_diverging_id(head_id.as_str()) {
                 return Err(Error::at(
                     ty.span(),
@@ -20635,7 +20665,7 @@ impl Checker {
                 };
                 &header
             };
-            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).0.as_str()) {
+            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).as_str()) {
                 return Err(Error::at(
                     span,
                     format!(
@@ -20664,7 +20694,7 @@ impl Checker {
                         ),
                     )
                 })?;
-            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).0.as_str()) {
+            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).as_str()) {
                 return Err(Error::at(
                     span,
                     format!(
@@ -20696,7 +20726,7 @@ impl Checker {
             let found = found.or_else(|e| self.lookup_index_header_scheme(name).ok_or(e));
             match found {
                 Ok(v) => {
-                    if self.is_opaque_diverging_id(fn_id(&v.module, &v.name).0.as_str()) {
+                    if self.is_opaque_diverging_id(fn_id(&v.module, &v.name).as_str()) {
                         return Err(Error::at(
                             span,
                             format!(
@@ -22388,7 +22418,7 @@ impl Checker {
                                     if let Some(sp) = cancel_span {
                                         self.cancellable_scope_callees.push((
                                             sp,
-                                            fn_id(owner, member).0.to_string(),
+                                            fn_id(owner, member).to_string(),
                                             "cancellable scope",
                                         ));
                                     }
@@ -22452,7 +22482,7 @@ impl Checker {
                                     if let Some(sp) = cancel_span {
                                         self.cancellable_scope_callees.push((
                                             sp,
-                                            fn_id(owner, member).0.to_string(),
+                                            fn_id(owner, member).to_string(),
                                             "cancellable scope",
                                         ));
                                     }
@@ -26890,8 +26920,8 @@ impl Checker {
                     def_parts(&self.pending_rec[i].1, &mut parts);
                 }
             }
-            if let Some(call) = self.stage_calls.borrow().get(global.0.as_str()).cloned() {
-                calls.insert(global.0.clone(), call);
+            if let Some(call) = self.stage_calls.borrow().get(global.as_str()).cloned() {
+                calls.insert(global.symbol().clone(), call);
             }
         }
         if let Some(calls) = &self.source_primitive_calls {
@@ -26945,7 +26975,7 @@ impl Checker {
         }
         let first_call = self.stage_calls.borrow().len();
         for (offset, original) in calls.keys().enumerate() {
-            ids.insert(GlobalId(original.clone()), GlobalId(format!("<checked-stage-call:{}>", first_call + offset).into()));
+            ids.insert(GlobalId::from_interned(original.clone()), GlobalId::from_interned(format!("<checked-stage-call:{}>", first_call + offset).into()));
         }
         let mut call_rows = HashMap::new();
         let mut call_regions = HashMap::new();
@@ -27029,7 +27059,7 @@ impl Checker {
                     evidence: call.arguments.evidence.iter().map(|(name, index)| (name.clone(), rename.index(index))).collect(),
                     rows: call_rows[original].clone(), regions: call_regions[original].clone(),
                 };
-                (ids[&GlobalId(original.as_str().into())].0.to_string(), StageCall { target: rename.unit(&call.target), arguments })
+                (ids[&GlobalId::from_interned(original.as_str().into())].to_string(), StageCall { target: rename.unit(&call.target), arguments })
             }).collect();
             let copies: Vec<_> = units.iter().map(|&i|
                 (ids[&self.pending_rec[i].0].clone(), remap_ecore(&self.pending_rec[i].1, &rename))).collect();
@@ -27978,7 +28008,7 @@ impl Checker {
         };
         let wanted = uni.zonk_class(wanted);
         let scope = match &container {
-            Some(g) => g.0.clone(),
+            Some(g) => g.symbol().clone(),
             None => format!("{}.{}", inst.module, inst.name).into(),
         };
         for arg in &wanted.args {
@@ -28357,7 +28387,7 @@ mod index_substitution_tests {
             module: "Library".into(), name: "MeasureInt".into(), params: vec![],
             val_params: vec![], prop_params: vec![], row_params: vec![], region_params: vec![],
             ctx: vec![], target: class.clone(),
-            base_id: GlobalId("Library.MeasureInt".into()), implicit: true, base: false,
+            base_id: GlobalId::new("Library.MeasureInt"), implicit: true, base: false,
             method_obligs: vec![], method_contracts: vec![],
         });
         fn request<'a>(checker: &'a Checker, class: &ClassApp) -> (IndexInference<'a>, ITerm) {
@@ -28410,9 +28440,9 @@ mod index_substitution_tests {
                 value_sorts: vec![(argument, IntSort::Nat), (outer, IntSort::Nat)], ..Evidence::default() },
             residual_fun: false, span,
         });
-        let stage_id = GlobalId("<checked-stage-call:0>".into());
-        checker.stage_calls.borrow_mut().insert(stage_id.0.to_string(), StageCall {
-            target: GlobalId("Library.helper".into()),
+        let stage_id = GlobalId::new("<checked-stage-call:0>");
+        checker.stage_calls.borrow_mut().insert(stage_id.to_string(), StageCall {
+            target: GlobalId::new("Library.helper"),
             arguments: StageTypeBindings {
                 types: HashMap::from([("a".into(), parameter.clone())]),
                 evidence: HashMap::from([(dictionary_parameter("provider"), witness.clone())]),
@@ -28453,7 +28483,7 @@ mod index_substitution_tests {
         assert_eq!(checker.prop_calls[1].want, *new_want);
         assert_eq!(checker.prop_calls[1].evidence.items[0].2, new_inner);
         assert_eq!(checker.prop_calls[1].evidence.value_sorts, vec![(params[0], IntSort::Nat), (outer, IntSort::Nat)]);
-        let call = checker.stage_calls.borrow()[new_stage.0.as_str()].clone();
+        let call = checker.stage_calls.borrow()[new_stage.as_str()].clone();
         assert_eq!(call.arguments.types["a"], caller_argument);
         checker.solve_wants().unwrap();
         let expected = Ty::Tuple(vec![checker.uni.zonk(&caller_argument), Ty::Idx(Box::new(ITerm::Evidence(IndexEvidence::Local(new_inner.0)))),
@@ -28480,13 +28510,13 @@ mod index_substitution_tests {
     #[test]
     fn checked_body_copy_instantiates_stage_call_rows_and_regions() {
         let mut checker = Checker::new();
-        let stage = GlobalId("<checked-stage-call:0>".into());
+        let stage = GlobalId::new("<checked-stage-call:0>");
         let row = EffRow { labels: vec![EffLabel::with_arg("Read", "region#rigid")], tail: RowTail::Rigid("row#rigid".into()) };
         let ty = Ty::fun_eff(Ty::Unit, row.clone(), Ty::Region("region#rigid".into()));
         let solved = checker.uni.fresh_row();
         checker.uni.unify_rows(&solved, &row).unwrap();
-        checker.stage_calls.borrow_mut().insert(stage.0.to_string(), StageCall {
-            target: GlobalId("Library.helper".into()),
+        checker.stage_calls.borrow_mut().insert(stage.to_string(), StageCall {
+            target: GlobalId::new("Library.helper"),
             arguments: StageTypeBindings {
                 types: HashMap::from([("a".into(), ty.clone())]),
                 rows: HashMap::from([("e".into(), solved.tail)]),
@@ -28502,12 +28532,12 @@ mod index_substitution_tests {
         let (_, copied) = checker.copy_checked_definition(&ECore::Global(stage.clone(), vec![ty]), &HashMap::new(), &scope, &Ty::Unit);
         let ECore::Global(copied, _) = copied else { panic!("lost stage call") };
         assert_ne!(copied, stage);
-        let call = checker.stage_calls.borrow()[copied.0.as_str()].clone();
+        let call = checker.stage_calls.borrow()[copied.as_str()].clone();
         let expected = EffRow::closed(vec![EffLabel::with_arg("Read", "caller-region")]);
         assert_eq!(checker.uni.resolve_row(&EffRow { labels: vec![], tail: call.arguments.rows["e"].clone() }), expected);
         assert_eq!(call.arguments.regions["r"], "caller-region");
         assert_eq!(call.arguments.types["a"], Ty::fun_eff(Ty::Unit, expected, Ty::Region("caller-region".into())));
-        assert_eq!(checker.stage_calls.borrow()[stage.0.as_str()].arguments.regions["r"], "region#rigid");
+        assert_eq!(checker.stage_calls.borrow()[stage.as_str()].arguments.regions["r"], "region#rigid");
     }
 
     #[test]

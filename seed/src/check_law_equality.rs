@@ -20,7 +20,7 @@ impl Checker {
                 let name = id.parts().unwrap().1;
                 self.check_equations(name, id, scheme, &equations.iter().collect::<Vec<_>>(), Vec::new())?;
             }
-            for function in &self.fns[before..] { cx.fns.insert(function.id.0.to_string(), function.clone()); }
+            for function in &self.fns[before..] { cx.fns.insert(function.id.to_string(), function.clone()); }
             Ok(Some(equality.core))
         })();
         self.fns.truncate(before);

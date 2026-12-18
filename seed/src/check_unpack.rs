@@ -245,7 +245,7 @@ impl UnpackedRecord {
     }
 
     fn storage_unit(id: &GlobalId) -> GlobalId {
-        GlobalId(format!("{}$unpacked", id.0).into())
+        GlobalId::from_interned(format!("{}$unpacked", id.symbol()).into())
     }
 
     fn units(&self, id: GlobalId, params: Vec<Class>, ck: &Checker) -> (FnDef, FnDef) {
@@ -299,7 +299,7 @@ impl UnpackedRecord {
             repr: crate::core::UnitRepr {
                 params: classes.clone(),
                 fields: classes,
-                data: Some(id.0.to_string()),
+                data: Some(id.to_string()),
                 result: Some(Class::Obj),
                 ..Default::default()
             },
