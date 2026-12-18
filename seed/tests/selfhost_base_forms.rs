@@ -74,6 +74,16 @@ fn a_nullary_effect_returns_an_unboxed_record() {
     assert_eq!(code, 0, "the record's second field did not come back as written");
 }
 
+/// A two-way switch whose second arm opens by reading a field of an unboxed
+/// record names its join once: the arm's own join gets a label of its own,
+/// so the emitted function passes the LLVM verifier and runs.
+#[test]
+fn a_switch_arm_reads_an_unboxed_record_field() {
+    let code = run_source(case("a_switch_arm_reads_an_unboxed_record_field"))
+        .unwrap_or_else(|error| panic!("the switch does not build: {error}"));
+    assert_eq!(code, 0, "the skipped frame's end offset is wrong");
+}
+
 /// `#[stable(M)]` is model-checked as `<>[] P`: a latch that stays set is
 /// accepted, one that ends dropped is refused, and one that drops once
 /// before holding for good is accepted.
