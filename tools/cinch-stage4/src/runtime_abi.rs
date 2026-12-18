@@ -224,7 +224,10 @@ pub const RT_COUNT: usize = 45;
 #[derive(Clone, Copy)]
 pub(crate) enum ImportBody {
     Runtime(u16),
+    IdentityWord,
     NonnegativeWord,
+    Compare { signed: bool },
+    NatDivision { remainder: bool },
     CopyRange,
     Load { op: u16, width: u32 },
     Store { op: u16, width: u32 },
@@ -240,7 +243,8 @@ pub(crate) struct RuntimeImport {
 pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     use crate::type_slab::{CT_BOOL, CT_I64, CT_PTR, CT_UNIT};
     use ImportBody::*;
-    let (body, params, result): (_, &[_], _) = match symbol.strip_prefix(b"cinch.runtime.")? {
+    let name = symbol.strip_prefix(b"cinch.runtime.")?;
+    let (body, params, result): (_, &[_], _) = match name {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
         b"bytesCopy" => (CopyRange, &[CT_PTR, CT_PTR, CT_I64, CT_I64, CT_I64], CT_UNIT),
@@ -249,6 +253,11 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
         b"bytesCompare" => (Runtime(RT_BUF_COMPARE), &[CT_PTR, CT_PTR], CT_I64),
         b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
+        b"intFromI64" | b"intToI64" => (IdentityWord, &[CT_I64], CT_I64),
+        b"natCmp" | b"intCmp" =>
+            (Compare { signed: name == b"intCmp" }, &[CT_I64, CT_I64], CT_I64),
+        b"natDiv" | b"natRem" =>
+            (NatDivision { remainder: name == b"natRem" }, &[CT_I64, CT_I64], CT_I64),
         b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
             (NonnegativeWord, &[CT_I64], CT_I64),
         b"bytesGet" | b"bytesGetU8" | b"bytesGetU8At" =>

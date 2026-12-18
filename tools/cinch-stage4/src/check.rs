@@ -2014,6 +2014,21 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::
             return chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
         }
         Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
+        IdentityWord => return first,
+        Compare { signed } => {
+            let second = chunk.extra[base as usize + 1];
+            let (lt, gt) = if signed { (PRIM_LT, PRIM_GT) } else { (PRIM_ULT, PRIM_UGT) };
+            let less = chunk.push(CORE_PRIMOP, CT_BOOL, lt, first, second);
+            let greater = chunk.push(CORE_PRIMOP, CT_BOOL, gt, first, second);
+            return chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, greater, less);
+        }
+        NatDivision { remainder } => {
+            let divisor = chunk.extra[base as usize + 1];
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, divisor, zero);
+            let op = if remainder { PRIM_UMOD } else { PRIM_UDIV };
+            (valid, chunk.push(CORE_PRIMOP, CT_I64, op, first, divisor))
+        }
         NonnegativeWord => {
             let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
             (chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, first, zero), first)
