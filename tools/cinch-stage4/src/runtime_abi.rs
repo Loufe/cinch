@@ -246,7 +246,8 @@ pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
     SystemCall { name: "__error", arity: 0, int_result: false },
 ];
 pub const RT_IO_WRITE: u16 = (SYSTEM_BASE + SYSTEM_CALLS.len()) as u16;
-pub const RT_COUNT: usize = RT_IO_WRITE as usize + 1;
+pub const RT_MAP_PACKAGE: u16 = RT_IO_WRITE + 1;
+pub const RT_COUNT: usize = RT_MAP_PACKAGE as usize + 1;
 
 pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
@@ -275,6 +276,7 @@ pub(crate) enum ImportBody {
     SlotsWrite,
     ArrayLen,
     ArrayGet { none: u32, some: u32 },
+    MapPackage { ok: u32, err: u32 },
     IdentityWord,
     NonnegativeWord,
     Compare { signed: bool },
@@ -315,7 +317,7 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
             (Compare { signed: name == b"intCmp" }, &[CT_I64, CT_I64], CT_I64),
         b"natDiv" | b"natRem" =>
             (NatDivision { remainder: name == b"natRem" }, &[CT_I64, CT_I64], CT_I64),
-        b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
+        b"packageOffset" | b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
             (NonnegativeWord, &[CT_I64], CT_I64),
         b"bytesGet" | b"bytesGetU8" | b"bytesGetU8At" =>
             (Load { op: RT_BUF_GET_U8, width: 1 }, &[CT_PTR, CT_I64], CT_I64),
@@ -641,6 +643,23 @@ pub unsafe extern "C" fn jit_buf_fnv1a(b: *const Stage4ByteBuf, off: u64, len: u
     fnv1a(s)
 }
 
+#[cfg(unix)]
+unsafe extern "C" fn jit_map_package(fd: i64, len: u64) -> i64 {
+    // The import checks the descriptor and size before entering the runtime.
+    let data = libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ,
+                           libc::MAP_PRIVATE, fd as i32, 0);
+    if data == libc::MAP_FAILED {
+        return -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+    }
+    let buf = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()).cast::<Stage4ByteBuf>();
+    if buf.is_null() {
+        libc::munmap(data, len as usize);
+        return -i64::from(libc::ENOMEM);
+    }
+    buf.write(Stage4ByteBuf { data: data.cast(), len, cap: 0 });
+    buf as i64
+}
+
 unsafe extern "C" fn jit_io_write(buf: *const Stage4ByteBuf) -> u64 {
     use std::io::Write;
     if (*buf).len > 0 {
@@ -670,6 +689,8 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_BUF_EQ => jit_buf_eq as *const () as u64,
         RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
+        #[cfg(unix)]
+        RT_MAP_PACKAGE => jit_map_package as *const () as u64,
         RT_IO_WRITE => jit_io_write as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_ARRAY_FROM_LIST => jit_array_from_list as *const () as u64,

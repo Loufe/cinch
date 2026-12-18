@@ -908,7 +908,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
     let mut runtime_imports = std::collections::HashMap::new();
-    let mut array_getters = Vec::new();
+    enum PendingImport { ArrayGet, MapPackage }
+    let mut pending = Vec::new();
 
     for mut mh in per_mod {
         let def_base = defs.len() as u32;
@@ -996,7 +997,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                         runtime_imports.insert(d.def_id, import);
                         fn_def_ids.push(d.def_id);
                     } else if raw == b"\"cinch.runtime.arrayGet\"" {
-                        array_getters.push(d.def_id);
+                        pending.push((d.def_id, PendingImport::ArrayGet));
+                    } else if raw == b"\"cinch.runtime.mapPackageBytes\"" {
+                        pending.push((d.def_id, PendingImport::MapPackage));
                     }
                 }
             }
@@ -1039,24 +1042,42 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         field_indices,
         fn_def_ids,
     };
-    // Resolve the Option family after every module table has been rebased.
-    // The tags, including the nullary one, follow declaration order.
-    for id in array_getters {
+    // Resolve each result family in the importing module's scope after
+    // rebasing. Constructors belong to that declaration, in either order.
+    for (id, kind) in pending {
+        use crate::runtime_abi::{ImportBody, RuntimeImport};
         let module = hdr.defs[id as usize].mod_id as usize;
-        let Some(option) = hdr.resolve_global(module, fnv1a(b"Option")) else { continue };
-        let ty = &hdr.defs[option as usize];
+        let family = match kind {
+            PendingImport::ArrayGet => fnv1a(b"Option"),
+            PendingImport::MapPackage => fnv1a(b"Result"),
+        };
+        let Some(family) = hdr.resolve_global(module, family) else { continue };
+        let ty = &hdr.defs[family as usize];
         let constructor = |name, arity| {
             let cid = hdr.mod_tables[ty.mod_id as usize].get(name)?;
             let info = &hdr.defs[cid as usize];
             (info.decl_idx == ty.decl_idx && info.is_ctor != 0 && info.arity == arity).then_some(cid)
         };
-        let Some(none) = constructor(fnv1a(b"None"), 0) else { continue };
-        let Some(some) = constructor(fnv1a(b"Some"), 1) else { continue };
-        hdr.defs[id as usize].arity = 2;
-        hdr.runtime_imports.insert(id, crate::runtime_abi::RuntimeImport {
-            body: crate::runtime_abi::ImportBody::ArrayGet { none, some },
-            params: &[CT_PTR, CT_I64], result: CT_PTR,
-        });
+        let import = match kind {
+            PendingImport::ArrayGet => {
+                let Some(none) = constructor(fnv1a(b"None"), 0) else { continue };
+                let Some(some) = constructor(fnv1a(b"Some"), 1) else { continue };
+                RuntimeImport {
+                    body: ImportBody::ArrayGet { none, some },
+                    params: &[CT_PTR, CT_I64], result: CT_PTR,
+                }
+            }
+            PendingImport::MapPackage => {
+                let Some(ok) = constructor(fnv1a(b"Ok"), 1) else { continue };
+                let Some(err) = constructor(fnv1a(b"Err"), 1) else { continue };
+                RuntimeImport {
+                    body: ImportBody::MapPackage { ok, err },
+                    params: &[CT_I64, CT_I64], result: CT_PTR,
+                }
+            }
+        };
+        hdr.defs[id as usize].arity = import.params.len() as u16;
+        hdr.runtime_imports.insert(id, import);
         hdr.fn_def_ids.push(id);
     }
     // D22 selects a provider lexically. Resolve both the provider and
@@ -2445,6 +2466,33 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
     let (valid, value) = match import.body {
         Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
         Runtime(RT_BUF_NEW) => return zeroed_buffer(chunk, first),
+        MapPackage { ok, err } => {
+            // Validate before the native ABI narrows the file descriptor.
+            let length = chunk.extra[base as usize + 1];
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let bias = chunk.push(CORE_LIT_INT, CT_I64, 0, 1 << 31, 0);
+            let max = chunk.push(CORE_LIT_INT, CT_I64, 0, u32::MAX, 0);
+            let fd = chunk.push(CORE_PRIMOP, CT_I64, PRIM_ADD, first, bias);
+            let fits_fd = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, fd, max);
+            let fits_len = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, length, max);
+            let nonempty = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, length, zero);
+            let sized = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits_len, nonempty);
+            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits_fd, sized);
+            let call = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_MAP_PACKAGE, base, argc);
+            let invalid = chunk.push(CORE_LIT_INT, CT_I64, 0, (-22i32) as u32, u32::MAX); // -EINVAL
+            let (start, count) = chunk.push_extra(&[valid, call, invalid]);
+            let raw = chunk.push(CORE_IF, CT_I64, 0, start, count);
+            let word = chunk.push(CORE_LOCAL, CT_I64, 0, argc, 0);
+            let failed = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_LT, word, zero);
+            let code = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, zero, word);
+            let error = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[err as usize].ctor_tag as u32, err);
+            let failure = chunk.push(CORE_APP, CT_PTR, 0, error, code);
+            let success = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[ok as usize].ctor_tag as u32, ok);
+            let mapped = chunk.push(CORE_APP, CT_PTR, 0, success, word);
+            let (start, count) = chunk.push_extra(&[failed, failure, mapped]);
+            let result = chunk.push(CORE_IF, CT_PTR, 0, start, count);
+            return chunk.push(CORE_LET, CT_PTR, argc as u16, raw, result);
+        }
         SlotsNew => slot_storage(chunk, first),
         SlotsEnsureUnique => {
             use crate::runtime_abi::RT_BUF_DATA;
@@ -2630,6 +2678,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         let root = lower_runtime_import(&mut chunk, &hdr, import);
                         let locals = match import.body {
                             crate::runtime_abi::ImportBody::SlotsEnsureUnique => 2,
+                            crate::runtime_abi::ImportBody::MapPackage { .. } => 1,
                             _ => u16::from(import.result == CT_UNIT),
                         };
                         Some((root, info.arity + locals, import.result, 0))

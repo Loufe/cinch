@@ -615,18 +615,45 @@ impl<'a> RtAsm<'a> {
         start
     }
 
-    fn emit_str_to_buf(&mut self) -> u32 {
-        // (x0 = rodata_str `[len: u64, bytes..., 0]`) -> zero-copy ByteBuf { data = s+8, len, cap = 0 }
-        let start = self.align16();
-        self.prologue(32, 1);
-        self.push(enc_mov_reg(X19, X0));
+    // Immutable views use zero capacity, as for constant byte strings.
+    fn byte_view(&mut self) {
         self.push(enc_movz(X0, 24, 0));
         self.bl_extern("malloc");
-        self.push(enc_add_imm(X9, X19, 8));
-        self.push(enc_ldr_uoff(X10, X19, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
-        self.push(enc_str_uoff(X10, X0, 8));
+        self.push(enc_str_uoff(X19, X0, 0));
+        self.push(enc_str_uoff(X20, X0, 8));
         self.push(enc_str_uoff(XZR, X0, 16));
+    }
+
+    fn emit_str_to_buf(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_add_imm(X19, X0, 8));
+        self.push(enc_ldr_uoff(X20, X0, 0));
+        self.byte_view();
+        self.epilogue(32, 1);
+        start
+    }
+
+    fn emit_map_package(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_mov_reg(X20, X1));
+        self.push(enc_mov_reg(X4, X0)); // fd
+        self.push(enc_movz(X0, 0, 0));
+        self.push(enc_movz(X2, 1, 0)); // PROT_READ
+        self.push(enc_movz(X3, 2, 0)); // MAP_PRIVATE
+        self.push(enc_movz(5, 0, 0)); // offset
+        self.bl_extern("mmap");
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_add_imm(X9, X0, 1)); // MAP_FAILED == -1
+        let failed = self.words.len();
+        self.push(enc_cbz(X9, 0));
+        self.byte_view();
+        self.epilogue(32, 1);
+        self.words[failed] = enc_cbz(X9, (self.words.len() - failed) as i32);
+        self.bl_extern("__error");
+        self.push(enc_ldr_w_uoff(X0, X0, 0));
+        self.push(enc_sub_reg(X0, XZR, X0));
         self.epilogue(32, 1);
         start
     }
@@ -1049,6 +1076,7 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(false);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(true);
+    rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
     rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);

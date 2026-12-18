@@ -2074,6 +2074,20 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn mapped_input_preserves_bytes_and_checks_native_argument_ranges() {
+        let exe = build_fixture("package_mapping");
+        let file = exe.with_extension("bytes");
+        std::fs::write(&file, [65, 0, 128, 255]).unwrap();
+        let status = std::process::Command::new(&exe)
+            .stdin(std::fs::File::open(&file).unwrap())
+            .status().unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn inline_loads_preserve_width_and_byte_offsets() {
         let exe = build_fixture("inline_loads");
         let status = std::process::Command::new(&exe).status().unwrap();

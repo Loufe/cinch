@@ -812,25 +812,44 @@ impl X86RtAsm {
         start
     }
 
-    /// `RT_STR_TO_BUF(rdi = rodata_str) -> rax = buf` (rodata layout: `[u64 len][bytes...]`)
-    fn emit_str_to_buf(&mut self) -> u32 {
-        let start = self.align16();
-        emit_push(&mut self.out, RBX);
-        emit_push(&mut self.out, R12);
-        emit_push(&mut self.out, R13);
-        emit_mov_rr(&mut self.out, RBX, RDI);
+    fn byte_view(&mut self) {
         emit_mov_ri64(&mut self.out, RDI, 24);
         self.call_local(self.alloc_raw_off);
-        emit_load_mem(&mut self.out, R8, RBX, 0); // len
-        emit_mov_rr(&mut self.out, R9, RBX);
-        self.emit_add_ri32(R9, 8);                // ptr = rodata + 8
-        emit_store_mem(&mut self.out, RAX, 0, R9);
-        emit_store_mem(&mut self.out, RAX, 8, R8);
-        emit_mov_ri64(&mut self.out, R10, 0);     // cap = 0 (immutable view; ensures alloc on push)
+        emit_store_mem(&mut self.out, RAX, 0, RBX);
+        emit_store_mem(&mut self.out, RAX, 8, R12);
+        emit_mov_ri64(&mut self.out, R10, 0);
         emit_store_mem(&mut self.out, RAX, 16, R10);
-        emit_pop(&mut self.out, R13);
-        emit_pop(&mut self.out, R12);
-        emit_pop(&mut self.out, RBX);
+    }
+
+    fn emit_str_to_buf(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13] { emit_push(&mut self.out, r); }
+        emit_load_mem(&mut self.out, R12, RDI, 0);
+        emit_mov_rr(&mut self.out, RBX, RDI);
+        self.emit_add_ri32(RBX, 8);
+        self.byte_view();
+        for r in [R13, R12, RBX] { emit_pop(&mut self.out, r); }
+        emit_ret(&mut self.out);
+        start
+    }
+
+    fn emit_map_package(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13] { emit_push(&mut self.out, r); }
+        emit_mov_rr(&mut self.out, R12, RSI);
+        emit_mov_rr(&mut self.out, R8, RDI);
+        emit_mov_ri64(&mut self.out, RDI, 0);
+        emit_mov_ri64(&mut self.out, RDX, 1); // PROT_READ
+        emit_mov_ri64(&mut self.out, R10, 2); // MAP_PRIVATE
+        emit_mov_ri64(&mut self.out, R9, 0);
+        emit_mov_ri64(&mut self.out, RAX, 9); // SYS_mmap
+        emit_syscall(&mut self.out);
+        self.emit_cmp_ri32(RAX, 0);
+        let failed = self.emit_jcc_rel32(0x8c); // Linux already returned -errno
+        emit_mov_rr(&mut self.out, RBX, RAX);
+        self.byte_view();
+        self.patch_rel32(failed, self.out.len());
+        for r in [R13, R12, RBX] { emit_pop(&mut self.out, r); }
         emit_ret(&mut self.out);
         start
     }
@@ -1747,6 +1766,7 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(0o644);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(0o755);
+    rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
     rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);
