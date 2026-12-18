@@ -302,12 +302,25 @@ erased-constructor-call term args = case term of
   CApplyEff sp ty row f x -> erased-constructor-call f (x : args)
   CErasedApply sp ty row f witness -> erased-constructor-call f args
   other -> None
+-- The apply ABI borrows argv only for the duration of the call.
+-- All operands have already been evaluated. Bracket only the scratch
+-- array, so a back edge cannot accumulate one alloca per invocation.
+-- In particular, never restore across a caller-owned result buffer.
+begin-argv: Writer -> (Writer, String)
+begin-argv w = case fresh w "%stack" of
+  (ready, mark) -> (insn3 ready "  " mark " = call ptr @llvm.stacksave.p0()", mark)
+
+end-argv: Writer -> String -> Writer
+end-argv w mark = insn3 w "  call void @llvm.stackrestore.p0(ptr " mark ")"
+
 apply-one: Writer -> String -> String -> (Writer, String)
 apply-one w function value =
-  let (one, argv) = fresh w "%ptr" in
-  let (two, result) = fresh one "%v" in
-  let stored = insn4 (insn3 two "  " argv " = alloca i64") "  store i64 " value ", ptr " argv in
-  (insn-parts stored ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 1, ptr ", argv, ")"], result)
+  let (opened, mark) = begin-argv w
+      (one, argv) = fresh opened "%ptr"
+      (two, result) = fresh one "%v"
+      stored = insn4 (insn3 two "  " argv " = alloca i64") "  store i64 " value ", ptr " argv
+      called = insn-parts stored ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 1, ptr ", argv, ")"]
+  in (end-argv called mark, result)
 -- A proof lambda is a delayed zero-argument closure. Its body starts only
 -- at the checked erased application, never when the closure is created.
 any-wide-term: RuntimeContext -> List CoreTerm -> Bool
@@ -318,11 +331,13 @@ apply-word-batch w function values = case values of
   [single] -> apply-one w function single
   other ->
     let count = list-length values in
-    let (w1, argv) = fresh w "%argv" in
+    let (opened, mark) = begin-argv w in
+    let (w1, argv) = fresh opened "%argv" in
     let w2 = insn5 w1 "  " argv " = alloca [" (nat-to-string count) " x i64], align 8" in
     let w3 = store-fields w2 argv 0 values in
     let (w4, result) = fresh w3 "%v" in
-    (insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string count, ", ptr ", argv, ")"], result)
+    let called = insn-parts w4 ["  ", result, " = call i64 @__apply(i64 ", function, ", i64 ", nat-to-string count, ", ptr ", argv, ")"] in
+    (end-argv called mark, result)
 is-plain-local: Nat -> List Local -> Bool
 is-plain-local id locals = any (\local -> case local of
     Local key _ _ -> key == id

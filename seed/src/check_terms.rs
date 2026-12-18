@@ -3968,7 +3968,10 @@ impl Checker {
                 let core = self.elab_do_with_mode(env, &mode, stmts, &shape, None, *span)?;
                 Ok((core, shape))
             }
-            ast::Term::Handle(e, h, _) => self.handle_expr(env, e, h, None),
+            ast::Term::Handle(e, h, span) => match Self::handler_choice(e, h, *span) {
+                Some(choice) => self.infer(env, &choice),
+                None => self.handle_expr(env, e, h, None),
+            },
             ast::Term::Handler(h) => self.handler_value(env, h),
             ast::Term::With { name, value, body, span } => {
                 let (vc, vty) = self.infer(env, value)?;
@@ -22917,7 +22920,10 @@ impl Checker {
                 };
                 self.elab_do_with_mode(env, &mode, stmts, &shape, Some(kv), *span)
             }
-            ast::Term::Handle(e, h, _) => {
+            ast::Term::Handle(e, h, span) => {
+                if let Some(choice) = Self::handler_choice(e, h, *span) {
+                    return self.cps(env, &choice, kv);
+                }
                 let (core, _) = self.handle_expr(env, e, h, Some(kv))?;
                 Ok(core)
             }
@@ -24903,6 +24909,7 @@ impl Checker {
         let mut all_evidence = true;
         let mut abort_mask: u64 = 0;
         let mut capture_mask: u64 = 0;
+        let mut driver_ready = true;
         let mut dispatch_slots: Vec<(usize, Vec<Ty>, Option<GlobalId>)> = Vec::new();
         let mut all_exact_once = true;
         let mut any_multishot = false;
@@ -25112,7 +25119,7 @@ impl Checker {
                     Some(kl) if ecore_is_tail_resumptive(&body, kl) => {
                         strip_tail_resumption(&body, kl)
                     }
-                    Some(_) => {
+                    Some(kl) => {
                         capture_mask |= 1u64 << slot;
                         let tup = if op_arg_tys.len() > 1 {
                             Some(self.tuple_ctor(op_arg_tys.len(), slot_clause.span)?)
@@ -25124,7 +25131,13 @@ impl Checker {
                             op_arg_tys.iter().map(|t| self.uni.zonk(t)).collect(),
                             tup,
                         ));
-                        body.clone()
+                        let mut marked = body.clone();
+                        if !escapes && mark_resume_transfers(&mut marked, kl, &output) {
+                            marked
+                        } else {
+                            driver_ready = false;
+                            body.clone()
+                        }
                     }
                 }
             };
@@ -25156,7 +25169,9 @@ impl Checker {
             Some(EvHandlerInfo {
                 ev_core,
                 abort_mask,
-                capture_mask,
+                // Operation slots begin at one. Bit zero opts into the
+                // runtime driver only when all capturing slots cooperate.
+                capture_mask: capture_mask | u64::from(driver_ready && capture_mask != 0),
                 dispatch_slots,
                 all_exact_once,
                 any_multishot,
@@ -25200,6 +25215,40 @@ impl Checker {
                 &EffRow { labels: rem_only, tail: rem_r.tail },
             )
             .map_err(|m| Error::at(span, m))
+    }
+
+    // Keep the choice outside the prompt and check both branches
+    // through ordinary conditional elaboration. A spine of atoms cannot
+    // contain another handle, bounding the amount of syntax duplicated.
+    fn handler_choice(body: &ast::Term, handler: &ast::Term, site: ast::Span) -> Option<ast::Term> {
+        use ast::Term;
+        let Term::If { cond, then, els, cond_attrs, then_attrs, else_attrs, span } = handler else {
+            return None;
+        };
+        let (Term::Handler(a), Term::Handler(b)) = (then.as_ref(), els.as_ref()) else {
+            return None;
+        };
+        if a.effect.parts() != b.effect.parts() || a.region.is_some() || b.region.is_some()
+            || a.type_arg.is_some() || b.type_arg.is_some() {
+            return None;
+        }
+        let mut head = body;
+        while let Term::App(f, args, _) = head {
+            if !args.iter().all(|arg| matches!(arg, Term::Var(_) | Term::Int(..))) {
+                return None;
+            }
+            head = f;
+        }
+        if !matches!(head, Term::Var(_)) { return None; }
+        Some(Term::If {
+            cond: cond.clone(),
+            then: Box::new(Term::Handle(Box::new(body.clone()), then.clone(), site)),
+            els: Box::new(Term::Handle(Box::new(body.clone()), els.clone(), site)),
+            cond_attrs: cond_attrs.clone(),
+            then_attrs: then_attrs.clone(),
+            else_attrs: else_attrs.clone(),
+            span: *span,
+        })
     }
 
     /// `handle e with h`: tail-resumptive and/or abortive inline handlers lower
@@ -28845,6 +28894,30 @@ fn ecore_mentions_local(e: &ECore, target: LocalId) -> bool {
         | ECore::SyntaxLit(..)
         | ECore::StrLit(_) => false,
     }
+}
+
+/// Keep the surface type unchanged. A direct resumption application can
+/// transfer to the runtime driver even when the visible row is empty.
+/// Reject bare occurrences, hidden calls and unsupported control contexts.
+fn mark_resume_transfers(body: &mut ECore, k: LocalId, output: &Ty) -> bool {
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        match node {
+            ECore::App(head, args) if matches!(head.as_ref(), ECore::Var(id) if *id == k) => {
+                if args.len() != 1 || ecore_mentions_local(&args[0], k) {
+                    return false;
+                }
+                let call = std::mem::replace(node, ECore::Unit);
+                *node = ECore::EffCheck(Box::new(call), output.clone());
+            }
+            ECore::App(..) | ECore::At(..) | ECore::Let(..) | ECore::Case { .. }
+            | ECore::If(..) | ECore::LitFold { .. } | ECore::WithRepr { .. }
+            | ECore::EffCheck(..) => push_ecore_children(node, &mut pending),
+            _ if ecore_mentions_local(node, k) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Returns `true` iff `k` appears in `e` in any position other than as the

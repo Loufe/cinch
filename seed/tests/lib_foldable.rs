@@ -241,3 +241,11 @@ fn worker_laws_by_structural_induction() {
         common::cinch_corpus::source("lib_foldable", "worker_laws"),
     );
 }
+
+#[test]
+fn branching_tree_preserves_value_and_consumes_one_step() {
+    // Check the equations against the exact interpreter used in the runtime test.
+    let tree = common::cinch_corpus::source("fold_loops", "branching_tree");
+    let laws = common::cinch_corpus::source("lib_foldable", "branching_tree_laws");
+    expect_ok("branching-tree-laws", &format!("{tree}\n{laws}"));
+}

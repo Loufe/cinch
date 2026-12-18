@@ -61,7 +61,7 @@ fn cycle_paths(body: &str, before_operation: bool) -> Option<Vec<&str>> {
             let lines = blocks.get_mut(label)?;
             if lines
                 .iter()
-                .any(|line| symbol(line) == Some("cinch.runtime.evLookup"))
+                .any(|line| matches!(symbol(line), Some("cinch.runtime.evLookup" | "cinch_ev_lookup")))
             {
                 lines.clear();
             } else {
@@ -975,23 +975,38 @@ fn product_inside_a_comparison() {
 fn product_under_a_handler() {
     let (exit, output, ir) = run_fixture("product_checked");
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_operation_cycles(&ir, &["$2ereduce"]);
     if common::external_frontend::configured().unwrap().is_some() {
-        require_direct_comparisons(
-            &ir,
-            &["$2ereduce"],
-            &[("eq", 0, 1), ("eq", 1, 1), ("eq", 9999, 1)],
-        );
+        check_resumable_cycle(&ir, "$2ereduce", &[("eq", 0, 1), ("eq", 1, 1), ("eq", 9999, 1)]);
     }
+}
+
+// A generic operation site has both a dispatch path and an ordinary
+// path back to the header. Check every non-operation path as before,
+// and independently check the full cycle for indirect callbacks.
+fn check_resumable_cycle(ir: &str, driver: &str, comparisons: &[(&str, u64, usize)]) {
+    let body = driver_body(ir, driver);
+    assert!(direct_callbacks(body), "indirect callback in {driver}");
+    let full = cycle_calls(&cycle_lines(body).unwrap());
+    assert!(full.contains(&"cinch_ev_lookup"));
+    for callee in full {
+        for forbidden in [driver, ".visit", ".checked", "alloc", "cinch_nat_cmp", "cinch_int_cmp",
+                          "instance-method", "cinch_ev_yield_extend"] {
+            assert!(!callee.contains(forbidden), "{driver}: {callee}");
+        }
+    }
+    let ordinary = cycle_paths(body, true).expect("missing operation-free back edge");
+    for callee in cycle_calls(&ordinary) {
+        assert!(!callee.contains("cinch_ev_"), "{driver}: {callee}");
+    }
+    require_cycle_comparisons(driver, &ordinary, comparisons);
 }
 
 #[test]
 fn conditional_operation_preserves_multiple_resumptions() {
     let (exit, output, ir) = run_fixture("operation_let");
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_operation_cycles(&ir, &[".walk"]);
     if common::external_frontend::configured().unwrap().is_some() {
-        require_direct_comparisons(&ir, &[".walk"], &[("eq", 0, 1), ("eq", 2, 1)]);
+        check_resumable_cycle(&ir, ".walk", &[("eq", 0, 1), ("eq", 2, 1)]);
     }
 }
 
@@ -1035,4 +1050,135 @@ fn guarded_constructor_under_separate_compilation() {
             assert!(!call.contains(forbidden), "{call} survived on the ordinary path");
         }
     }
+}
+
+fn branching_tree_executable(fixture: &str) -> std::path::PathBuf {
+    let source = common::cinch_corpus::source("fold_loops", fixture);
+    let dir = common::project(fixture, &[("Main.cinch", source)]);
+    let exe = dir.join("program");
+    let profile = cinch::core::TargetProfile::native();
+    assert_eq!(
+        common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
+        0
+    );
+    exe
+}
+
+fn check_tree_loops(ir: &str, workers: &[&str]) {
+    // The argument dispatcher reaches the workers through run and check.
+    let defs = definitions(ir);
+    let mut pending: Vec<_> = entry_calls(&defs).into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut loops = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        let Some(body) = defs.get(name) else { continue };
+        if !seen.insert(name) {
+            continue;
+        }
+        pending.extend(calls(body));
+        for &mode in workers {
+            if name.contains(mode) {
+                if let Some(cycle) = cycle_lines(body) {
+                    assert!(cycle_calls(&cycle).iter().all(|callee| {
+                        !callee.contains(mode) && !callee.contains("cinch_ev_yield_extend")
+                    }), "{name}");
+                    assert!(!cycle.iter().any(|line| line.contains(" = alloca ")), "{name}");
+                    loops.insert(mode);
+                }
+            }
+        }
+    }
+    assert_eq!(loops, workers.iter().copied().collect());
+}
+
+#[test]
+fn branching_tree_on_a_small_stack() {
+    let exe = branching_tree_executable("branching_tree");
+    let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+    check_tree_loops(&ir, &[".machine", ".manual"]);
+    assert!(std::process::Command::new(&exe).status().unwrap().success());
+    for shape in ["left", "right", "balanced"] {
+        let mut allocated = BTreeMap::new();
+        for mode in ["machine", "manual", "original"] {
+            if mode == "original" && shape != "balanced" {
+                continue;
+            }
+            let out = std::process::Command::new(&exe)
+                .args([mode, shape])
+                .env("CINCH_STACK_SIZE", "256K")
+                .env("CINCH_LEAK_CHECK", "1")
+                .env("CINCH_ALLOC_STATS", "1")
+                .output()
+                .unwrap();
+            let stats = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{mode} {shape} {stats}");
+            assert!(
+                out.status.success(),
+                "{mode} {shape} {:?}: {stats}",
+                out.status
+            );
+            let bytes = stats
+                .lines()
+                .find(|line| line.starts_with("cinch-alloc:"))
+                .and_then(|line| {
+                    line.split_whitespace()
+                        .find_map(|s| s.strip_prefix("bytes="))
+                })
+                .expect("runtime did not report allocation")
+                .parse::<u64>()
+                .unwrap();
+            allocated.insert(mode, bytes);
+        }
+        // Both totals include building exactly the same tree.
+        assert!(
+            allocated["machine"] <= allocated["manual"],
+            "{shape}: {allocated:?}"
+        );
+    }
+    common::cleanup(exe.parent().unwrap());
+}
+
+#[test]
+#[ignore = "paired native timing experiment"]
+fn branching_tree_timings() {
+    use std::{process::Command, time::Instant};
+    let exe = branching_tree_executable("branching_tree");
+    for shape in ["left", "right", "balanced"] {
+        let mut order = ["machine", "manual"];
+        for round in 0..=20 {
+            let mut row = BTreeMap::new();
+            for mode in order {
+                let start = Instant::now();
+                let status = Command::new(&exe)
+                    .args([mode, shape])
+                    .env("CINCH_STACK_SIZE", "256K")
+                    .status()
+                    .unwrap();
+                let micros = start.elapsed().as_micros();
+                assert!(status.success(), "{mode} {shape}: {status}");
+                row.insert(mode, micros);
+            }
+            if round > 0 {
+                println!("microseconds {shape} {row:?}");
+            }
+            order.reverse();
+        }
+    }
+    common::cleanup(exe.parent().unwrap());
+}
+
+#[test]
+fn branching_tree_effects_discard_or_replay_pending_frames() {
+    let exe = branching_tree_executable("branching_tree_effects");
+    let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+    let scalar = if ir.contains(".ask$2dmany") { ".ask$2dmany" } else { ".ask-many" };
+    check_tree_loops(&ir, &[".machine", scalar, ".counted$handled"]);
+    let out = std::process::Command::new(&exe)
+        .env("CINCH_STACK_SIZE", "256K")
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .unwrap();
+    common::cleanup(exe.parent().unwrap());
+    assert!(out.status.success(), "{out:?}");
 }

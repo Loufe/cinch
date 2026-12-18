@@ -3919,7 +3919,7 @@ fn ev_local_class(cx: &LowerCx, l: LocalId) -> Class {
 /// Hoist an outlined continuation `FnDef` for `body` taking `(fvs..., param_l)`.
 fn outline_ev_cont(
     cx: &LowerCx,
-    body: crate::core::Core,
+    body: &crate::core::Core,
     param_l: LocalId,
     param_c: Class,
     ret_class: Option<Class>,
@@ -3927,7 +3927,7 @@ fn outline_ev_cont(
     let mut bound = HashSet::new();
     bound.insert(param_l);
     let mut fvs = Vec::new();
-    free_locals_core(&body, &mut bound, &mut fvs);
+    free_locals_core(body, &mut bound, &mut fvs);
     fvs.sort_by_key(|l| l.0);
     fvs.dedup();
     let mut all_params = fvs.clone();
@@ -3938,7 +3938,7 @@ fn outline_ev_cont(
     cx.ev_counter.set(idx + 1);
     let base = cx.unit.as_ref().map(|g| g.0.as_str()).unwrap_or("ev");
     let cont_id = GlobalId(format!("{base}$evk{idx}").into());
-    let body_renum = renumber_core(&body, &all_params);
+    let body_renum = renumber_core(body, &all_params);
     let mut hints = crate::core::FnHints::default();
     hints.inline = Some(crate::core::InlineHint::Never);
     let def = FnDef {
@@ -3984,14 +3984,33 @@ fn ev_bind_yielding(
         *n += 1;
         id
     };
-    let (cont_id, fvs) = outline_ev_cont(cx, lb, l, c, ret_class);
+    let (cont_id, fvs) = outline_ev_cont(cx, &lb, l, c, ret_class);
     let identity = crate::repr::identity(cx.tparams.len());
-    let mut direct_args: Vec<C> = fvs.iter().map(|fv| C::Var(*fv)).collect();
-    direct_args.push(C::Var(l));
-    let direct_call = C::App(
-        Box::new(C::Global(cont_id.clone(), identity.clone())),
-        direct_args,
-    );
+    // On ordinary return the continuation is applied to precisely the
+    // locals already in scope. Keep a direct self edge visible to guarded
+    // tail lowering, including its original status check. Capture still
+    // uses the outlined copy. Only open a single call, never a sequence
+    // of further yielding binds (which would duplicate their suffixes).
+    let call = match &lb {
+        C::Let(result, _, rhs, guard)
+            if matches!(guard.as_ref(), C::Let(_, Class::Raw, _, branch)
+                if matches!(branch.as_ref(), C::If(_, yes, no)
+                    if matches!(yes.body.as_ref(), C::Bubble)
+                        && matches!(no.body.as_ref(), C::Var(v) if v == result))) =>
+        {
+            rhs.as_ref()
+        }
+        other => other,
+    };
+    let recursive = matches!(call, C::App(head, _)
+        if matches!(head.as_ref(), C::Global(id, _) if Some(id) == cx.unit.as_ref()));
+    let direct_call = if recursive {
+        lb
+    } else {
+        let mut args: Vec<C> = fvs.iter().map(|fv| C::Var(*fv)).collect();
+        args.push(C::Var(l));
+        C::App(Box::new(C::Global(cont_id.clone(), identity.clone())), args)
+    };
     let st_l = fresh(next_id);
     let k_clo_l = fresh(next_id);
     let ext_l = fresh(next_id);
@@ -8369,6 +8388,7 @@ struct Checker {
     type_param_effects: HashSet<String>,
     /// Saved polymorphic ECore definitions performing/handling a type-parameterized effect.
     ev_poly_defs: HashMap<GlobalId, Arc<EvPolyDef>>,
+    handler_loops: HashMap<GlobalId, Arc<HandlerLoopBody>>,
     /// Specialized `$ev_<hash>` units already emitted for `ev_poly_defs`.
     ev_poly_emitted: HashSet<GlobalId>,
     /// A closed-type copy belongs to the module which requested it, not
@@ -9554,6 +9574,7 @@ impl Checker {
             effects: HashMap::new(),
             type_param_effects: HashSet::new(),
             ev_poly_defs: HashMap::new(),
+            handler_loops: HashMap::new(),
             ev_poly_emitted: HashSet::new(),
             specialization_owners: HashMap::new(),
             family_layout_defs: HashMap::new(),
@@ -28281,6 +28302,7 @@ include!("check_code.rs");
 include!("check_dictionary.rs");
 #[path = "check_dictionary_answers.rs"]
 mod check_dictionary_answers;
+include!("check_handler_loop.rs");
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

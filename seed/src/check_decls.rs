@@ -23815,6 +23815,12 @@ impl Checker {
                     }
                 }
             }
+            if !erased && !self.compile_time && tparams.is_empty() && prim.is_none() && ctor.is_none() && !meta.prim_body {
+                self.remember_handler_loop(&id, &param_ids, &body, &hoisted);
+                if self.specialize_handler_entry(&id, &mut body, &mut hoisted).is_some() {
+                    own = hoisted.iter().map(|h| h.id.clone()).collect();
+                }
+            }
             // Only the opt-in original owner retains closure provenance. The
             // hoist's actual env ++ parameters and finalize_fn's actual rename
             // are the sole ABI authority; no lambda scheme is reconstructed.
@@ -42974,6 +42980,7 @@ fn check_program_multi_full_prepared_core(
     trace_checker_phase(phase_trace, "prepare", "interfaces.begin", None);
     if probe.is_none() {
         c.ev_poly_defs.clear();
+        c.handler_loops.clear();
         c.ev_poly_defs.shrink_to_fit();
         c.poly_repr_templates.clear();
         c.poly_repr_templates.shrink_to_fit();

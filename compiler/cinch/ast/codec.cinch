@@ -620,7 +620,7 @@ qualify-default-clauses globals syntax = case syntax of
   other -> syntax
 default-global-tag: String -> Bool
 default-global-tag tag =
-  tag == "EVar" || tag == "ECon" || tag == "PCon"
+  tag == "EVar" || tag == "ECon" || tag == "PCon" || tag == "EHandlerClause"
   || tag == "EFamilyCon" || tag == "PFamilyCon"
   || tag == "EBin" || tag == "TInfix"
   || tag == "ERecord" || tag == "PRecord" || tag == "TName"
@@ -937,8 +937,53 @@ default-decision-argument sp globals bound syntax = case syntax of
     other -> default-expression sp globals bound syntax)
   other -> default-expression sp globals bound syntax
 
+-- Reconstruct lexical binders before rechecking portable effect bodies.
+-- A do binder scopes over later statements only. A resumption is local
+-- to its own operation clause.
+portable-do: Span -> (String -> Option String) -> List String -> Json -> Option Expr
+portable-do sp globals bound syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> Some (EArgsEnd sp)
+  JArr (JStr "EArg") (JArr first (JArr more JArrEnd)) ->
+    (case first of
+      JArr (JStr "EBind") (JArr (JStr name) (JArr rhs JArrEnd)) | default-local name ->
+        (case (default-expression sp globals bound rhs, portable-do sp globals (name : bound) more) of
+          (Some x, Some rest) -> Some (EArg sp (EBind sp name x) rest)
+          _ -> None)
+      _ -> (case (default-expression sp globals bound first, portable-do sp globals bound more) of
+        (Some x, Some rest) -> Some (EArg sp x rest)
+        _ -> None))
+  _ -> None
+
+portable-handler: Span -> (String -> Option String) -> List String -> Json -> Option Expr
+portable-handler sp globals bound syntax = case syntax of
+  JArr (JStr "EHandlerEnd") JArrEnd -> Some (EHandlerEnd sp)
+  JArr (JStr "EHandlerClause") (JArr (JStr name) (JArr pats (JArr resume-name (JArr rhs (JArr more JArrEnd))))) ->
+    let operation = if name == "return" then Some name else globals name
+        binder = case resume-name of
+          JNull -> Some (None, [])
+          JStr k | name /= "return" && default-local k -> Some (Some k, [k])
+          _ -> None
+    in case (operation, binder, default-patterns sp globals pats) of
+      (Some op, Some (k, names), Some (ps, locals)) ->
+        (case (default-expression sp globals (names <> locals <> bound) rhs, portable-handler sp globals bound more) of
+          (Some x, Some rest) -> Some (EHandlerClause sp op ps k x rest)
+          _ -> None)
+      _ -> None
+  _ -> None
+
 default-expression: Span -> (String -> Option String) -> List String -> Json -> Option Expr
 default-expression sp globals bound syntax = case syntax of
+  JArr (JStr "EDo") (JArr rows JArrEnd) -> (case portable-do sp globals bound rows of
+    Some stmts -> Some (EDo sp stmts)
+    None -> None)
+  JArr (JStr "EHandle") (JArr expr (JArr handled-by JArrEnd)) ->
+    (case (default-expression sp globals bound expr, default-expression sp globals bound handled-by) of
+      (Some b, Some h) -> Some (EHandle sp b h)
+      _ -> None)
+  JArr (JStr "EHandler") (JArr ty (JArr rows JArrEnd)) ->
+    (case (default-type sp globals ty, portable-handler sp globals bound rows) of
+      (Some label, Some clauses) -> Some (EHandler sp label clauses)
+      _ -> None)
   JArr (JStr tag) JArrEnd -> case tag of
     "EUnit" -> Some (EUnit sp)
     "EArgsEnd" -> Some (EArgsEnd sp)
