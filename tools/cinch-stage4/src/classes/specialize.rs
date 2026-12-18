@@ -31,6 +31,15 @@ struct Template {
 }
 
 impl CallIndex {
+    fn closure(&self, core: &CoreSlab, mut node: usize) -> Option<usize> {
+        while core.tag[node] == CORE_LOCAL {
+            let rhs = (*self.locals.get(&(core.data_a[node] as usize))?)?;
+            if rhs >= node { return None; }
+            node = rhs;
+        }
+        (core.tag[node] == CORE_CLOSURE).then_some(node)
+    }
+
     pub(super) fn arguments(&self, core: &CoreSlab, mut node: usize) -> Vec<usize> {
         let mut args = Vec::new();
         while let Some(&Some(app)) = self.parents.get(&node) {
@@ -242,33 +251,59 @@ fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions)
         if !core.tag[start..end].contains(&CORE_CLOSURE) { return found; }
         let mut calls = None;
         for n in start..end {
-            if core.tag[n] == CORE_CLOSURE && core.aux[n] != 0 {
-                let Some(child) = functions.get(core, core.data_a[n]) else { continue };
-                let params = classes.signatures.parameters(f.def_id);
+            if !matches!(core.tag[n], CORE_CLOSURE | CORE_GLOBAL) { continue; }
+            let target = core.data_a[n];
+            let params = classes.signatures.parameters(f.def_id);
+            let mut direct = Vec::new();
+            let (inputs, args, index) = if core.tag[n] == CORE_CLOSURE {
+                if core.aux[n] == 0 { continue; }
+                let Some(child) = functions.get(core, target) else { continue };
                 let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
                 if !index.owns(n) { continue; }
-                // A captured local can be a projected field or a let alias,
-                // just like an ordinary specialization argument.
                 for (slot, value) in capture_slots(core, n, child.root_core) {
                     if let Some(ty) = classes.argument_hash(core, params, index, value).filter(|&ty| ty != 0) {
                         found.push((child.def_id, child.arity, slot, ty));
                     }
                 }
-                continue;
-            }
-            if core.tag[n] != CORE_GLOBAL { continue; }
-            let Some(inputs) = classes.signatures.inputs.get(&core.data_a[n]) else { continue };
-            let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
-            if !index.owns(n) { continue; }
-            let args = index.arguments(core, n);
+                // A partially applied function forwards captured arguments
+                // through projections of its environment. Recover their
+                // original expressions in the enclosing scope.
+                let mut head = child.root_core as usize;
+                while core.tag[head] == CORE_APP {
+                    let arg = core.data_b[head] as usize;
+                    head = core.data_a[head] as usize;
+                    if core.tag[arg] == CORE_LOCAL { continue; }
+                    if core.tag[arg] != CORE_PROJ { break; }
+                    let env = core.data_a[arg] as usize;
+                    if core.tag[env] != CORE_LOCAL || core.data_a[env] != 0 { break; }
+                    let Some(offset) = core.data_b[arg].checked_sub(2) else { break };
+                    if offset >= u32::from(core.aux[n]) { break; }
+                    direct.push(core.extra[(core.data_b[n] + offset) as usize] as usize);
+                }
+                if core.tag[head] != CORE_GLOBAL || direct.len() != core.aux[n] as usize { continue; }
+                let Some(inputs) = classes.signatures.inputs.get(&core.data_a[head]) else { continue };
+                direct.reverse();
+                (inputs, direct, index)
+            } else {
+                let Some(inputs) = classes.signatures.inputs.get(&target) else { continue };
+                let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+                if !index.owns(n) { continue; }
+                (inputs, index.arguments(core, n), index)
+            };
             for input in inputs {
-                let (Some(&closure), Some(&source)) = (args.get(input.callback), args.get(input.source.slot)) else { continue };
-                if core.tag[closure] != CORE_CLOSURE { continue; }
+                let Some(&value) = args.get(input.callback) else { continue };
+                let Some(closure) = index.closure(core, value) else { continue };
                 let Some(child) = functions.get(core, core.data_a[closure]) else { continue };
                 let slot = input.input + 1; // slot zero holds the environment
                 if slot >= child.arity as usize { continue; }
-                let params = classes.signatures.parameters(f.def_id);
-                let Some(ty) = classes.source_type(core, params, index, source, &input.source) else { continue };
+                let ty = match &input.source {
+                    signatures::InputType::Declared(ty) => *ty,
+                    signatures::InputType::Inferred(source) => {
+                        let Some(&arg) = args.get(source.slot) else { continue };
+                        let Some(ty) = classes.source_type(core, params, index, arg, source) else { continue };
+                        ty
+                    }
+                };
                 found.push((child.def_id, child.arity, slot, ty));
             }
         }

@@ -7,7 +7,12 @@ use super::*;
 pub(super) struct CallbackInput {
     pub callback: usize,
     pub input: usize,
-    pub source: Source,
+    pub source: InputType,
+}
+
+pub(super) enum InputType {
+    Declared(u64),
+    Inferred(Source),
 }
 
 pub(super) struct Source {
@@ -218,9 +223,13 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                 }
                 for (input, param) in domains(ast, arg) {
                     let callback = batch.params.len() - start;
-                    sources(scope, ast, tokens, signature, param, |source| {
-                        batch.inputs.push((id, CallbackInput { callback, input, source }));
-                    });
+                    if let Some(key) = slab.signature_type(scope, ast, tokens, param, &mut batch.facts) {
+                        batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Declared(key) }));
+                    } else {
+                        sources(scope, ast, tokens, signature, param, |source| {
+                            batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Inferred(source) }));
+                        });
+                    }
                 }
                 let mut ret = arg;
                 let mut arity = 0;
