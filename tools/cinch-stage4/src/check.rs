@@ -1391,6 +1391,26 @@ impl<'a> BodyChecker<'a> {
         self.chunk.push(CORE_LIT_STR, CT_PTR, 0, off, len)
     }
 
+    // Keep literal operands in rodata. A dynamic String either uses that
+    // same layout or wraps a Bytes value via the resolved constructor.
+    fn string_eq(&mut self, lhs: u32, rhs: u32, left_literal: bool, right_literal: bool) -> u32 {
+        use crate::runtime_abi::{RT_BUF_EQ, RT_BUF_LITERAL_EQ, RT_LITERAL_EQ};
+        self.is_leaf = false;
+        let (op, left, right) = if self.hdr.string_constructor.is_none() {
+            (RT_LITERAL_EQ, lhs, rhs)
+        } else {
+            match (left_literal, right_literal) {
+                (true, true) => (RT_LITERAL_EQ, lhs, rhs),
+                (true, false) => (RT_BUF_LITERAL_EQ, self.chunk.push(CORE_PROJ, CT_PTR, 0, rhs, 0), lhs),
+                (false, true) => (RT_BUF_LITERAL_EQ, self.chunk.push(CORE_PROJ, CT_PTR, 0, lhs, 0), rhs),
+                (false, false) => (RT_BUF_EQ, self.chunk.push(CORE_PROJ, CT_PTR, 0, lhs, 0),
+                                   self.chunk.push(CORE_PROJ, CT_PTR, 0, rhs, 0)),
+            }
+        };
+        let (start, count) = self.chunk.push_extra(&[left, right]);
+        self.chunk.push(CORE_INTRINSIC, CT_BOOL, op, start, count)
+    }
+
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
         self.check_expr_as(node, depth, TID_ANY)
     }
@@ -1579,16 +1599,33 @@ impl<'a> BodyChecker<'a> {
                 self.apply((cf, tf), (ca, ta))
             }
             AST_EXPR_BINOP => {
-                let (cl, tl) = self.check_expr(a, depth + 1);
-                let (cr, tr) = self.check_expr(b, depth + 1);
                 let oh = self.tokens.hash[tok as usize];
-                if let Some(id) = self.resolve_global(oh) {
+                let operator = self.resolve_global(oh).filter(|&id| {
                     let def = &self.hdr.defs[id as usize];
-                    if def.decl_tag == AST_DECL_VAL_DEF && def.arity == 2 {
-                        let f = self.lower_reference(Some(id), tok, false);
-                        let partial = self.apply(f, (cl, tl));
-                        return self.apply(partial, (cr, tr));
+                    def.decl_tag == AST_DECL_VAL_DEF && def.arity == 2
+                });
+                let equality = operator.is_none() && matches!(oh, H_OP_EQ | H_OP_NEQ);
+                let mut operand = |node: u32| {
+                    if equality && self.ast.tag.get(node as usize) == Some(&AST_EXPR_LIT_STR) {
+                        (self.string_literal(self.ast.tok[node as usize]), TID_STR, true)
+                    } else {
+                        let (c, ty) = self.check_expr(node, depth + 1);
+                        (c, ty, false)
                     }
+                };
+                let (cl, tl, left_literal) = operand(a);
+                let (cr, tr, right_literal) = operand(b);
+                if let Some(id) = operator {
+                    let f = self.lower_reference(Some(id), tok, false);
+                    let partial = self.apply(f, (cl, tl));
+                    return self.apply(partial, (cr, tr));
+                }
+                if equality && (self.cells.resolve(tl) == TID_STR || self.cells.resolve(tr) == TID_STR) {
+                    let eq = self.string_eq(cl, cr, left_literal, right_literal);
+                    let result = if oh == H_OP_NEQ {
+                        self.chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NOT, eq, NO_CORE)
+                    } else { eq };
+                    return (result, TID_BOOL);
                 }
                 let (prim_op, out_ty) = match oh {
                     H_OP_ADD => (PRIM_ADD, tl),
@@ -1808,18 +1845,8 @@ impl<'a> BodyChecker<'a> {
                                         0
                                     };
                                     if tk == crate::slab::TOK_STR {
-                                        use crate::runtime_abi::{RT_BUF_LITERAL_EQ, RT_LITERAL_EQ};
-                                        self.is_leaf = false;
                                         let literal = self.string_literal(ptok);
-                                        // Project the same single-field wrapper constructed by
-                                        // expression literals. Standalone modules use raw rodata.
-                                        let (op, value) = if self.hdr.string_constructor.is_some() {
-                                            (RT_BUF_LITERAL_EQ, self.chunk.push(CORE_PROJ, CT_PTR, 0, scrut_ref, 0))
-                                        } else {
-                                            (RT_LITERAL_EQ, scrut_ref)
-                                        };
-                                        let (start, count) = self.chunk.push_extra(&[value, literal]);
-                                        let guard = self.chunk.push(CORE_INTRINSIC, CT_BOOL, op, start, count);
+                                        let guard = self.string_eq(scrut_ref, literal, false, true);
                                         self.scratch.push(self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, guard, cr));
                                         continue;
                                     }

@@ -511,6 +511,10 @@ unsafe fn buf_ensure(b: *mut Stage4ByteBuf, extra: u64) {
     (*b).cap = new_cap;
 }
 
+unsafe extern "C" fn jit_buf_eq(a: *const Stage4ByteBuf, b: *const Stage4ByteBuf) -> u64 {
+    ((*a).len == (*b).len && jit_buf_compare(a, b) == 0) as u64
+}
+
 unsafe extern "C" fn jit_buf_compare(a: *const Stage4ByteBuf, b: *const Stage4ByteBuf) -> i64 {
     let len = (*a).len.min((*b).len);
     if len != 0 {
@@ -623,6 +627,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
         RT_BUF_LITERAL_EQ => jit_buf_literal_eq as *const () as u64,
         RT_LITERAL_EQ => jit_literal_eq as *const () as u64,
+        RT_BUF_EQ => jit_buf_eq as *const () as u64,
         RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
