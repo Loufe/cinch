@@ -12,7 +12,7 @@ import data/bytes (bytes-copy-range, bytes-data, bytes-get, bytes-len, bytes-new
 import data/nat (nat-div, nat-rem, nat-to-i64, checked-nat-from-i64)
 import data/machine (wrapping-add-i64, lt-i64)
 import data/char (char-from-code)
-import data/string (string-from-bytes, string-to-bytes)
+import data/string (string-byte-length, string-from-bytes, string-to-bytes)
 import text/scan (string-starts-with)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (elem)
@@ -497,20 +497,70 @@ global-stage-reified-type = "m.$23stage$2dquotation.ReifiedType"
 stage-private-owner: String -> Bool
 stage-private-owner name = string-starts-with "m.$23stage$2dquotation." name
 kernel-type-name: String -> Bool
-kernel-type-name name = array-type-name name || cell-type-name name || elem name ["Copy", "Kernel", "Boxed", "Share", "Nonempty", "Direct", "Concurrent", "ParSafe", "Runtime", "Int", "Nat", "Fin", "Bool", "Unit", "()", "(->)", "Bytes", "Symbol", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64", "Ref", "Mut", "Thunk", "Lazy", "Later", "RawPtr", "Borrowed", "MaybeNull", "FixedArray", "SizeOf", "AlignOf", "OffsetOf"]
+-- Literal patterns use the backend's string switch. Keep target-dependent
+-- types behind their ABI checks and avoid rebuilding a list on every lookup.
+kernel-type-name name = case name of
+  "Copy" -> True
+  "Kernel" -> True
+  "Boxed" -> True
+  "Share" -> True
+  "Nonempty" -> True
+  "Direct" -> True
+  "Concurrent" -> True
+  "ParSafe" -> True
+  "Runtime" -> True
+  "Int" -> True
+  "Nat" -> True
+  "Fin" -> True
+  "Bool" -> True
+  "Unit" -> True
+  "()" -> True
+  "(->)" -> True
+  "Bytes" -> True
+  "Symbol" -> True
+  "Char" -> True
+  "AtomicCell" -> True
+  "SelectCell" -> True
+  "I8" -> True
+  "I16" -> True
+  "I32" -> True
+  "I64" -> True
+  "Isize" -> True
+  "U8" -> True
+  "U16" -> True
+  "U32" -> True
+  "U64" -> True
+  "Usize" -> True
+  "I128" -> True
+  "U128" -> True
+  "F32" -> True
+  "F64" -> True
+  "Ref" -> True
+  "Mut" -> True
+  "Thunk" -> True
+  "Lazy" -> True
+  "Later" -> True
+  "RawPtr" -> True
+  "Borrowed" -> True
+  "MaybeNull" -> True
+  "FixedArray" -> True
+  "SizeOf" -> True
+  "AlignOf" -> True
+  "OffsetOf" -> True
+  _ -> array-type-name name || cell-type-name name
 nonempty: Json -> Bool
-nonempty doc = case doc of JStr value -> string-length value > 0; other -> False
+nonempty doc = case doc of JStr value -> string-byte-length value > 0; other -> False
 indexed-name: String -> HashMap String () -> Bool
 indexed-name name seen = case hash-map-lookup name seen of Some _ -> True; None -> False
 constructor-index: Json -> HashMap String () -> Nat -> Option (HashMap String (), Nat)
 constructor-index rows seen count = case rows of
-  JArr (JStr name) rest | string-length name > 0 && not (indexed-name name seen) ->
+  JArr (JStr name) rest | string-byte-length name > 0 && not (indexed-name name seen) ->
     constructor-index rest (hash-map-insert name () seen) (count + 1)
   JArrEnd -> Some (seen, count)
   other -> None
 valid-parameters: Json -> Json -> List String -> Bool
 valid-parameters rows names seen = case (rows, names) of
-  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && string-length name > 0 && not (elem name seen)
+  (JArr row rest, JArr (JStr name) more) -> name == text (field "name" row) && string-byte-length name > 0 && not (elem name seen)
     && nonempty (field "kind" row) && (case field "implicit" row of JBool value -> True; other -> False)
     && valid-parameters rest more (name : seen)
   (JArrEnd, JArrEnd) -> True
@@ -563,7 +613,7 @@ valid-nominal-body row = let kind = text (field "kind" row) in
   else not usage && (if kind == "refinement" then null-field "constructors" row && valid-refinement-row row
     else null-field "refinement" row && (kind == "opaque" || kind == "signature" || kind == "effect") && null-field "constructors" row)
 valid-nominal-entry: String -> Json -> Bool
-valid-nominal-entry identity row = string-length identity > 0
+valid-nominal-entry identity row = string-byte-length identity > 0
   && valid-parameters (field "parameters" row) (field "params" row) []
   && valid-nominal-body row
 valid-nominals: Json -> HashMap String () -> Bool
@@ -591,7 +641,7 @@ measure-nominals rows = case rows of JArr row rest -> append-rows (field "nomina
 valid-measures: Json -> List String -> Bool
 valid-measures rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
-    string-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
+    string-byte-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
     && valid-nominals (field "nominals" (field "resolved" row)) hash-map-empty
     && (case field "measures" (field "resolved" row) of JNull -> True; JArrEnd -> True; other -> False)
     && present "total_body" row && (case field "total_body" row of JNull -> False; other -> True)
@@ -658,7 +708,7 @@ qualify-kind refs locals ty = case ty of
   other -> qualify refs locals ty
 qualify-quantifiers: Json -> List String -> TypeExpr -> (TypeExpr, List Diagnostic)
 qualify-quantifiers refs locals qs = case qs of
-  TQuantifier s name only kind rest -> if string-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
+  TQuantifier s name only kind rest -> if string-byte-length name == 0 || elem name locals then fail s "invalid resolved quantifier kinds or scope"
     else case (qualify-kind refs locals kind, qualify-quantifiers refs (name : locals) rest) of
       ((annotation, errors), (more, others)) -> (TQuantifier s name only annotation more, errors <> others)
   TQuantifiersEnd s -> (qs, [])
