@@ -908,6 +908,7 @@ struct Config {
     clang: String,
     clang_toolchain: String,
     clang_flags: Vec<String>,
+    object_command: Vec<String>,
     object_key_flags: Option<Vec<String>>,
     flags_key: Option<String>,
     backend_key: Option<String>,
@@ -1783,11 +1784,15 @@ impl Drop for Pool {
     }
 }
 
+enum ObjectUnit {
+    Entry,
+    Shard(String, usize),
+}
+
 enum Event {
     Front(String, Result<Front, String>, mpsc::Sender<()>),
     Object(
-        String,
-        usize,
+        ObjectUnit,
         Result<(bool, Option<String>, u64, sys::ProcUsage), String>,
     ),
 }
@@ -2003,8 +2008,7 @@ impl Builder {
 
     fn object_done(
         &mut self,
-        module: String,
-        idx: usize,
+        unit: ObjectUnit,
         result: Result<(bool, Option<String>, u64, sys::ProcUsage), String>,
     ) -> Result<(), String> {
         self.objects_pending -= 1;
@@ -2016,21 +2020,26 @@ impl Builder {
         } else {
             self.objects_compiled += 1;
         }
-        if let (Some(slots), Some(name)) = (self.pending_entries.get_mut(&module), entry_name) {
-            if idx < slots.len() {
-                slots[idx] = Some(name);
+        if let (ObjectUnit::Shard(module, idx), Some(name)) = (unit, entry_name) {
+            if let Some(slot) = self.pending_entries.get_mut(&module).and_then(|v| v.get_mut(idx)) {
+                *slot = Some(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_objects(&mut self) -> Result<(), String> {
+        while self.objects_pending > 0 {
+            match self.rx.recv().map_err(|e| e.to_string())? {
+                Event::Object(unit, r) => self.object_done(unit, r)?,
+                Event::Front(..) => return Err("unexpected frontend completion".into()),
             }
         }
         Ok(())
     }
 
     fn finish_objects(&mut self) -> Result<(), String> {
-        while self.objects_pending > 0 {
-            match self.rx.recv().map_err(|e| e.to_string())? {
-                Event::Object(m, idx, r) => self.object_done(m, idx, r)?,
-                Event::Front(..) => return Err("unexpected frontend completion".into()),
-            }
-        }
+        self.drain_objects()?;
         let bk = self.config.backend_key.clone();
         let shared_root = self.config.shared_module_cache.clone();
         for (name, b) in &mut self.built {
@@ -2060,7 +2069,6 @@ impl Builder {
     }
 
     fn schedule_objects(&mut self, module: &str, b: &Built) {
-        static STORE: Mutex<()> = Mutex::new(());
         if b.shards.is_empty() {
             return;
         }
@@ -2070,63 +2078,86 @@ impl Builder {
                 .insert(module.to_string(), vec![None; b.shards.len()]);
         }
         for (idx, (shard, target)) in b.shards.iter().zip(&b.objects).enumerate() {
-            let (shard, target) = (shard.clone(), target.clone());
-            let cache = self.cache.clone();
-            let config = self.config.clone();
-            let tx = self.tx.clone();
-            let mod_name = module.to_string();
-            let shard_bytes = fs::metadata(&shard).map(|m| m.len()).unwrap_or(0);
-            self.objects_pending += 1;
-            self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || {
-                let result = (|| {
-                    let entry = config.object_key_flags.as_deref()
-                        .map(|flags| cache.shard_key(&shard, flags))
-                        .transpose()?;
-                    if let Some(ref entry_path) = entry {
-                        if entry_path.is_file() {
-                            remove(&target)?;
-                            if fs::hard_link(entry_path, &target).is_err() {
-                                io(fs::copy(entry_path, &target))?;
-                            }
-                            shared_cache::touch_mtime(entry_path);
-                            let entry_name = entry_path
-                                .file_name()
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned();
-                            return Ok((true, Some(entry_name), 0, sys::ProcUsage::default()));
-                        }
-                    }
-                    let mut argv = vec![config.clang.clone()];
-                    argv.extend(object_flags(config.opt, &config.clang_flags));
-                    argv.extend(["-c".into(), path_str(&shard), "-o".into(), path_str(&target)]);
-                    let (code, log, usage) = capture_measured(&argv, shard.parent().unwrap(), None)?;
-                    let pgo_warns = count_pgo_mismatch_warnings(&log);
-                    if code != 0 {
-                        return Err(format!(
-                            "clang refused {}:\n{}",
-                            shard.display(),
-                            tail(&log, 2000)
-                        ));
-                    }
-                    let entry_name = if let Some(ref entry_path) = entry {
-                        let _guard = STORE.lock().map_err(|e| e.to_string())?;
-                        cache.store(entry_path, &target)?;
-                        Some(
-                            entry_path
-                                .file_name()
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned(),
-                        )
-                    } else {
-                        None
-                    };
-                    Ok((false, entry_name, pgo_warns, usage))
-                })();
-                let _ = tx.send(Event::Object(mod_name, idx, result));
-            });
+            // Only a fresh, unsplit unit has a digest computed from these
+            // exact bytes in this pass. Rehash cached inputs and split shards.
+            let digest = (!b.reused && b.shards.len() == 1).then_some(b.ir_sha256.as_str());
+            self.schedule_object(ObjectUnit::Shard(module.to_owned(), idx), shard, target, digest);
         }
+    }
+
+    fn schedule_object(
+        &mut self,
+        unit: ObjectUnit,
+        shard: &Path,
+        target: &Path,
+        digest: Option<&str>,
+    ) {
+        static STORE: Mutex<()> = Mutex::new(());
+        let (shard, target) = (shard.to_owned(), target.to_owned());
+        let cache = self.cache.clone();
+        let config = self.config.clone();
+        let tx = self.tx.clone();
+        let digest = digest.map(str::to_owned);
+        let shard_bytes = fs::metadata(&shard).map(|m| m.len()).unwrap_or(0);
+        self.objects_pending += 1;
+        self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || {
+            let result = (|| {
+                let entry = config.object_key_flags.as_deref()
+                    .map(|flags| match &digest {
+                        Some(hash) => Ok(cache.key_for_digest(hash, flags)),
+                        None => cache.shard_key(&shard, flags),
+                    })
+                    .transpose()?;
+                // A previous hit can still be hardlinked to a cache entry.
+                remove(&target)?;
+                if let Some(ref entry_path) = entry {
+                    if entry_path.is_file() {
+                        if fs::hard_link(entry_path, &target).is_err() {
+                            io(fs::copy(entry_path, &target))?;
+                        }
+                        shared_cache::touch_mtime(entry_path);
+                        let entry_name = entry_path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned();
+                        return Ok((true, Some(entry_name), 0, sys::ProcUsage::default()));
+                    }
+                }
+                let mut argv = config.object_command.clone();
+                let cwd = shard.parent().unwrap();
+                // Preserve the entry's relative IR filename for Clang and PGO.
+                let arg = |p: &Path| match unit {
+                    ObjectUnit::Entry => path_str(p.strip_prefix(cwd).unwrap_or(p)),
+                    ObjectUnit::Shard(..) => path_str(p),
+                };
+                argv.extend(["-c".into(), arg(&shard), "-o".into(), arg(&target)]);
+                let (code, log, usage) = capture_measured(&argv, cwd, None)?;
+                let pgo_warns = count_pgo_mismatch_warnings(&log);
+                if code != 0 {
+                    return Err(format!(
+                        "clang refused {}:\n{}",
+                        shard.display(),
+                        tail(&log, 2000)
+                    ));
+                }
+                let entry_name = if let Some(ref entry_path) = entry {
+                    let _guard = STORE.lock().map_err(|e| e.to_string())?;
+                    cache.store(entry_path, &target)?;
+                    Some(
+                        entry_path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                } else {
+                    None
+                };
+                Ok((false, entry_name, pgo_warns, usage))
+            })();
+            let _ = tx.send(Event::Object(unit, result));
+        });
     }
 
     fn walk(&mut self) -> Result<Vec<(String, Json)>, String> {
@@ -2185,8 +2216,8 @@ impl Builder {
                 break;
             }
             match self.rx.recv().map_err(|e| e.to_string())? {
-                Event::Object(m, idx, r) => {
-                    if let Err(e) = self.object_done(m, idx, r) {
+                Event::Object(unit, r) => {
+                    if let Err(e) = self.object_done(unit, r) {
                         errors.push(e);
                     }
                 }
@@ -2492,8 +2523,38 @@ impl Builder {
                 }
                 io(fs::write(&front_stamp, &main_front_key))?;
             }
-            // Main consumes the completed rows and deltas, never the module
-            // object files. Only the link key and linker need those files.
+            let main_ll_sha = io(sha256::file_hash(&main_ll))?;
+            if let Some(ref exp_main) = c.compare_main_ir {
+                if exp_main != &main_ll_sha {
+                    return Err(
+                        "stage-2 and stage-3 LLVM IR differ in entry Main (detected before clang link)"
+                            .into(),
+                    );
+                }
+            }
+            let main_row = if c.publish_interfaces {
+                let bytes = io(fs::read(&main_cpk))?;
+                let docs = PackedInterfaces::parse(&bytes)?.documents()?;
+                let row = docs
+                    .into_iter()
+                    .find(|(m, _, _)| m == "Main")
+                    .ok_or("main.ll.cpk missing Main interface row")?;
+                Some(row)
+            } else {
+                None
+            };
+            let matching_main = c.prebuilt.as_ref()
+                .filter(|stage| stage.main_ir == main_ll_sha)
+                .map(|stage| stage.stage.join("modules/Main/main.o"))
+                .filter(|path| path.is_file());
+            let build_main = !skip_objects && entry.is_none() && matching_main.is_none();
+            // A fresh frontend has already invalidated the link stamp. Start
+            // its object now, while independent shards are still in flight.
+            // On a possible link hit, wait for the full key before submitting.
+            let queued_main = build_main && !link_stamp.is_file();
+            if queued_main {
+                self.schedule_object(ObjectUnit::Entry, &main_ll, &main_o, Some(&main_ll_sha));
+            }
             let pending = self.objects_pending;
             let wait_started = Instant::now();
             self.finish_objects()?;
@@ -2540,69 +2601,15 @@ impl Builder {
                 && (!c.publish_interfaces || main_cpk.is_file())
             {
                 println!("entry: reused");
-                let main_row = if c.publish_interfaces {
-                    let bytes = io(fs::read(&main_cpk))?;
-                    let docs = PackedInterfaces::parse(&bytes)?.documents()?;
-                    let row = docs
-                        .into_iter()
-                        .find(|(m, _, _)| m == "Main")
-                        .ok_or("main.ll.cpk missing Main interface row")?;
-                    Some(row)
-                } else {
-                    None
-                };
-                return Ok((io(sha256::file_hash(&main_ll))?, main_row));
+                return Ok((main_ll_sha, main_row));
             }
             remove(&link_stamp)?;
-            let main_ll_sha = io(sha256::file_hash(&main_ll))?;
-            if let Some(ref exp_main) = c.compare_main_ir {
-                if exp_main != &main_ll_sha {
-                    return Err(
-                        "stage-2 and stage-3 LLVM IR differ in entry Main (detected before clang link)"
-                            .into(),
-                    );
-                }
+            if build_main && !queued_main {
+                self.schedule_object(ObjectUnit::Entry, &main_ll, &main_o, Some(&main_ll_sha));
+                self.drain_objects()?;
             }
-            let main_row = if c.publish_interfaces {
-                let bytes = io(fs::read(&main_cpk))?;
-                let docs = PackedInterfaces::parse(&bytes)?.documents()?;
-                let row = docs
-                    .into_iter()
-                    .find(|(m, _, _)| m == "Main")
-                    .ok_or("main.ll.cpk missing Main interface row")?;
-                Some(row)
-            } else {
-                None
-            };
-            if !(c.skip_link && c.compare_main_ir.is_some()) {
-                let matching_main = c.prebuilt.as_ref()
-                    .filter(|stage| stage.main_ir == main_ll_sha)
-                    .map(|stage| stage.stage.join("modules/Main/main.o"))
-                    .filter(|path| path.is_file());
-                if entry.is_none() && matching_main.is_none() {
-                    let cached = c.object_key_flags.as_deref()
-                        .map(|flags| self.cache.key_for_digest(&main_ll_sha, flags));
-                    // A previous hit can be hardlinked to the cache. Never compile over it.
-                    remove(&main_o)?;
-                    if let Some(hit) = cached.as_ref().filter(|p| p.is_file()) {
-                        io(fs::copy(hit, &main_o))?;
-                        shared_cache::touch_mtime(hit);
-                    } else {
-                        let mut argv = vec![c.clang.clone()];
-                        argv.extend(object_flags(c.opt, &c.clang_flags));
-                        argv.extend(["-c".into(), "main.ll".into(), "-o".into(), "main.o".into()]);
-                        let (code, log, usage) = capture_measured(&argv, &directory, None)?;
-                        merge_usage(&mut self.clang_usage, &usage);
-                        self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&log);
-                        if code != 0 {
-                            return Err(format!("clang refused main.ll:\n{}", tail(&log, 3000)));
-                        }
-                        if let Some(path) = cached {
-                            self.cache.store(&path, &main_o)?;
-                        }
-                    }
-                }
-
+            let c = &self.config;
+            if !skip_objects {
                 let mut link_objs: Vec<PathBuf> = vec![matching_main.unwrap_or(main_o)];
                 for name in &modules {
                     link_objs.extend(self.built[name].objects.iter().cloned());
@@ -2726,7 +2733,10 @@ pub fn run_pass(
     sweep_orphaned_module_dirs(pass_out, graph);
 
     let compiler_id = io(sha256::file_hash(compiler))?;
-    let normalized = normalized_flags(&opts.clang_flags)?;
+    let (driver, extra) = shard_ir::ir_driver(&opts.clang, None, &opts.clang_flags);
+    let mut object_command = vec![driver];
+    object_command.extend(object_flags(opts.opt, &extra));
+    let normalized = normalized_flags(&extra)?;
     let flags_key = normalized.as_deref().map(flags_digest);
     let object_key_flags = normalized.as_deref().map(|flags| object_flags(opts.opt, flags));
     let backend_key = compute_backend_key(opts.opt, &cache.toolchain, flags_key.as_deref());
@@ -2760,6 +2770,7 @@ pub fn run_pass(
         clang: opts.clang.clone(),
         clang_toolchain: cache.toolchain.clone(),
         clang_flags: opts.clang_flags.clone(),
+        object_command,
         object_key_flags,
         flags_key,
         backend_key,
@@ -3008,6 +3019,7 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-19".into(),
             clang_flags: Vec::new(),
+            object_command: vec!["clang".into()],
             object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: compute_backend_key(1, "clang-19", Some("")),
@@ -3180,6 +3192,7 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-20".into(),
             clang_flags: Vec::new(),
+            object_command: vec!["clang".into()],
             object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: Some("bk".into()),
