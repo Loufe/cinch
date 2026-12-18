@@ -7,6 +7,7 @@ pub(super) struct Signatures {
     lengths: Vec<u32>,
     params: Vec<u64>,
     results: Vec<u64>,
+    pub(super) result_args: HashMap<(u32, u16), u64>,
 }
 
 impl Signatures {
@@ -16,6 +17,7 @@ impl Signatures {
             lengths: vec![0; count],
             params: Vec::with_capacity(count),
             results: vec![0; count],
+            result_args: HashMap::new(),
         }
     }
 
@@ -57,6 +59,7 @@ impl Signatures {
     }
 
     fn append(&mut self, batch: Batch) {
+        self.result_args.extend(batch.result_args);
         let base = self.params.len() as u32;
         self.params.extend_from_slice(&batch.params);
         for (id, offset, length, result) in batch.rows {
@@ -70,6 +73,7 @@ impl Signatures {
 
 #[derive(Default)]
 struct Batch {
+    result_args: Vec<((u32, u16), u64)>,
     callbacks: Vec<(u32, usize, usize)>,
     rows: Vec<(u32, u32, u32, u64)>,
     params: Vec<u64>,
@@ -131,6 +135,25 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                 node = ast.data_b[node] as usize;
             }
             let result = slab.signature_type(scope, ast, tokens, node, &mut batch.facts);
+            // A constructor can pick out a single type parameter even
+            // when the complete application is open or has nested arguments.
+            let mut head = node;
+            let mut count = 0u16;
+            while ast.tag.get(head) == Some(&AST_TY_APP) {
+                count += 1;
+                head = ast.data_a[head] as usize;
+            }
+            if count > 0 && ast.tag.get(head) == Some(&AST_TY_CON)
+                && slab.constructor_fields.contains_key(&scope.key(tokens.hash[ast.tok[head] as usize])) {
+                while count > 0 {
+                    let arg = ast.data_b[node] as usize;
+                    if let Some(ty) = slab.signature_type(scope, ast, tokens, arg, &mut batch.facts) {
+                        batch.result_args.push(((id, count), ty));
+                    }
+                    node = ast.data_a[node] as usize;
+                    count -= 1;
+                }
+            }
             batch.rows.push((id, start as u32, (batch.params.len() - start) as u32, result.unwrap_or(0)));
         }
         batch

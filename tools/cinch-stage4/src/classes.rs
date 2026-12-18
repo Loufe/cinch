@@ -1911,13 +1911,21 @@ impl ClassSlab {
                 }
                 CORE_LOCAL if applied == 0 => *params.get(a)?,
                 CORE_PROJ if applied == 0 && a < arg => {
-                    projections.push(core.data_b[arg]);
+                    projections.push((core.data_b[arg], core.aux[arg]));
                     arg = a;
                     continue;
                 }
                 CORE_APP if a < arg => { applied += 1; arg = a; continue; }
                 CORE_GLOBAL | CORE_CTOR => {
                     let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
+                    if let Some(&(_, param)) = projections.last() {
+                        if param != 0 && self.signatures.parameters(id).len() == applied {
+                            if let Some(&ty) = self.signatures.result_args.get(&(id, param)) {
+                                projections.pop();
+                                break ty;
+                            }
+                        }
+                    }
                     self.signatures.result(id, applied)?
                 }
                 _ if applied != 0 => return None,
@@ -1952,7 +1960,7 @@ impl ClassSlab {
                 _ => return None,
             };
         };
-        for field in projections.into_iter().rev() {
+        for (field, _) in projections.into_iter().rev() {
             ty = *self.field_types.get(&(ty, field))?;
         }
         (ty != 0).then_some(ty)

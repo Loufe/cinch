@@ -23,7 +23,7 @@ pub const CORE_ALT: u8 = 14;      // data_a = pat_tag, data_b = rhs_node
 pub const CORE_TUPLE: u8 = 15;    // data_a = extra_start, data_b = len
 pub const CORE_LIST: u8 = 16;     // data_a = extra_start, data_b = len
 pub const CORE_RECORD: u8 = 17;   // data_a = extra_start, data_b = len
-pub const CORE_PROJ: u8 = 18;     // data_a = base_node, data_b = field_idx
+pub const CORE_PROJ: u8 = 18;     // data_a = base_node, data_b = field_idx, aux = known result type parameter + 1 (0 if unknown)
 pub const CORE_NEG: u8 = 19;      // data_a = inner_node, data_b = 0
 pub const CORE_UNIT: u8 = 20;     // unit literal `()`
 pub const CORE_DICT_ALLOC: u8 = 21; // data_a = inst_id, data_b = extra_start (dict slots), aux = method_count

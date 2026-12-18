@@ -315,6 +315,7 @@ impl ModuleScope {
 }
 
 pub struct HeaderIndex {
+    variant_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     pub(crate) constructor_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     string_constructor: Option<u32>,
     // Indexed by resolved definition, never by a source-level alias.
@@ -1019,8 +1020,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         (ast.tag[field] == AST_TY_CON && *tokens.hash.get(ast.tok[field] as usize)? == fnv1a(b"Bytes"))
             .then_some(ctor_id)
     });
+    let (constructor_fields, variant_fields) = crate::projections::collect(ast, tokens, &defs, &scopes);
     let mut hdr = HeaderIndex {
-        constructor_fields: crate::projections::collect(ast, tokens, &defs, &scopes),
+        constructor_fields, variant_fields,
         string_constructor,
         runtime_imports,
         scopes,
@@ -1111,7 +1113,7 @@ struct Extract {
     parent: u16,
     index: u16,
     record: Option<GlobalId>,
-    projected: Option<GlobalId>,
+    projected: crate::projections::Field,
 }
 
 struct BodyChecker<'a> {
@@ -1311,26 +1313,17 @@ impl<'a> BodyChecker<'a> {
             AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
                 // The pattern proves the particular variant. Field 0 of
                 // another variant may have a completely different type.
-                let mut record = None;
-                let mut signature = NO_NODE;
-                let mut owner = self.mod_id;
-                if tag == AST_PAT_CON {
-                    if let Some(id) = self.member(tok) {
-                        let def = self.hdr.defs[id as usize];
-                        owner = def.mod_id as usize;
-                        if def.decl_tag == AST_DECL_RECORD {
-                            record = Some(GlobalId { module: def.mod_id, member: def.name_hash });
-                        } else if def.decl_tag == AST_DATA_CTOR && self.ast.data_b[def.root_node as usize] == 1 {
-                            signature = self.ast.extra[self.ast.data_a[def.root_node as usize] as usize];
-                        }
-                    }
-                }
+                let ctor = if tag == AST_PAT_CON { self.member(tok) } else { None };
+                let record = ctor.and_then(|id| {
+                    let def = self.hdr.defs[id as usize];
+                    (def.decl_tag == AST_DECL_RECORD).then_some(GlobalId {
+                        module: def.mod_id, member: def.name_hash,
+                    })
+                });
+                let variant = ctor.and_then(|id| self.hdr.variant_fields.get(&id));
                 for k in 0..(b as usize) {
-                    let projected = if self.ast.tag.get(signature as usize) == Some(&AST_TY_ARROW) {
-                        let arg = self.ast.data_a[signature as usize];
-                        signature = self.ast.data_b[signature as usize];
-                        self.named_type(owner, arg)
-                    } else { None };
+                    let projected = variant.and_then(|fields| fields.get(k)).copied()
+                        .unwrap_or(crate::projections::Field::Unknown);
                     let sub = self.ast.extra[a as usize + k];
                     if sub == NO_NODE || (sub as usize) >= self.ast.tag.len() {
                         continue;
@@ -1422,8 +1415,14 @@ impl<'a> BodyChecker<'a> {
         for field in extracts.iter().rev() {
             let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, field.parent as u32, 0);
             if let Some(record) = field.record { self.chunk.nominals.push((p, record)); }
-            let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, p, field.index as u32);
-            if let Some(id) = field.projected { self.chunk.nominals.push((proj, id)); }
+            let param = match field.projected {
+                crate::projections::Field::Parameter(i) => u16::try_from(i + 1).unwrap_or(0),
+                _ => 0,
+            };
+            let proj = self.chunk.push(CORE_PROJ, CT_I64, param, p, field.index as u32);
+            if let crate::projections::Field::Named(id) = field.projected {
+                self.chunk.nominals.push((proj, id));
+            }
             body = self.chunk.push(CORE_LET, body_rep, field.dst, proj, body);
         }
         body

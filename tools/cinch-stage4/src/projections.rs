@@ -1,5 +1,5 @@
-//! Reconstruct only fields whose type is unambiguous across constructors.
-//! Core projections carry a slot, so a conflicting variant must remain unknown.
+//! Keep the exact field mapping for each constructor pattern and the
+//! intersection of those mappings for projections of unknown variants.
 use crate::{ast_slab::*, check::{GlobalDefInfo, GlobalId, ModuleScope}, cpu_lex::CpuTokenSlab};
 use std::collections::HashMap;
 
@@ -34,7 +34,8 @@ fn application(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize) -> Option<
     Some((tokens.hash[ast.tok[node] as usize], args))
 }
 
-pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInfo], scopes: &[ModuleScope]) -> HashMap<u32, Vec<Field>> {
+pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInfo], scopes: &[ModuleScope]) -> (HashMap<u32, Vec<Field>>, HashMap<u32, Vec<Field>>) {
+    let mut variants = HashMap::new();
     let mut fields = HashMap::<u32, Vec<Field>>::new();
     for def in defs {
         if def.decl_tag != AST_DATA_CTOR || def.arity == 0 { continue; }
@@ -52,6 +53,7 @@ pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInf
             }
             result = application(ast, tokens, ty).filter(|(head, _)| *head == parent.name_hash);
         }
+        let mut variant = Vec::with_capacity(def.arity as usize);
         for i in 0..def.arity as usize {
             let mut field = Field::Unknown;
             if let (Some((_, params)), Some(&arg)) = (&result, inputs.get(i)) {
@@ -66,9 +68,11 @@ pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInf
                     field = Field::Named(id);
                 }
             }
+            variant.push(field);
             if i == slots.len() { slots.push(field); }
             else if slots[i] != field { slots[i] = Field::Unknown; }
         }
+        variants.insert(def.def_id, variant);
     }
-    fields
+    (fields, variants)
 }
