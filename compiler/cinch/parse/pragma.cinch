@@ -32,6 +32,7 @@ export parse-effect, parse-emitted-value, parse-field-declaration, parse-fields,
 export parse-foreign, parse-machine, parse-marked-decl, parse-named-sig-or-eq, parse-opaque, parse-prop-decl
 export parse-record, parse-refines, parse-repr-justify, parse-rewrite, parse-sig-or-eq, parse-static
 export parse-type-or-family, parse-upgrade, parse-when-atoms, split-specialize-clause, when-attribute, wrap-derive-decl
+export liveness-attribute
 
 parse-static: Span -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-static sp toks src fix = case toks of
@@ -1043,6 +1044,59 @@ parse-leads-to-rhs sp name lhs toks src fix = case toks of
             POk _ closed -> POk (ContractLeadsTo sp name lhs rhs) closed
     else PBad
   Nil -> PBad
+
+-- The machine and clauses of `#[liveness(M, to = (Q), assume = (A), fair = [a])]`
+-- over the property `name`: `name ~> Q` when `to` is given, `eventually name`
+-- otherwise. A clause the attribute does not understand is `None`, so a
+-- misspelled `asssume = ...` cannot verify a weaker contract.
+liveness-attribute: Span -> String -> String -> List (String, Fix) -> Option (String, List ContractClause)
+liveness-attribute site name argument fix = case string-split-on "," argument of
+  [] -> None
+  [machine] -> Some (string-strip machine, [liveness-formula site name None])
+  machine : pieces ->
+    let source = string-to-bytes (string-join pieces ",") in
+    case lex-source source of
+      LexedTokens tokens -> case attribute-clauses (list-length tokens + 1) (when-strip-root tokens) source fix [] of
+        POk clauses rest | when-at-end rest -> case liveness-clauses site name clauses None [] of
+          Some body -> Some (string-strip machine, body)
+          None -> None
+        _ -> None
+      _ -> None
+
+liveness-formula: Span -> String -> Option Expr -> ContractClause
+liveness-formula site name target = case target of
+  Some goal -> ContractLeadsTo site "leads_to" (EVar site name) goal
+  None -> ContractFormula site "eventually" (EVar site name)
+
+-- The formula first, then the assumptions in the order written.
+liveness-clauses: Span -> String -> List ContractClause -> Option Expr -> List ContractClause -> Option (List ContractClause)
+liveness-clauses site name clauses target assumptions = case clauses of
+  [] -> Some (liveness-formula site name target : reverse assumptions)
+  clause : rest -> case (clause, target) of
+    (ContractFormula _ "to" goal, None) -> liveness-clauses site name rest (Some goal) assumptions
+    (ContractFormula _ _ _, _) -> None
+    (ContractAssume _ body, _) -> liveness-clauses site name rest target (ContractAssume site body : assumptions)
+    (ContractAssumeFair _ strong actions, _) -> liveness-clauses site name rest target (ContractAssumeFair site strong actions : assumptions)
+    _ -> None
+
+-- `<clause>, <clause>, ...` as written between an attribute's parentheses.
+#[decreases(fuel)]
+attribute-clauses: Nat -> List LToken -> Bytes -> List (String, Fix) -> List ContractClause -> Ps (List ContractClause)
+attribute-clauses fuel toks src fix acc =
+  if fuel == 0 then PBad
+  else case attribute-clause toks src fix of
+    PBad -> PBad
+    POk clause rest -> case rest of
+      comma : more | is-punct-t (lt-token comma) "," -> attribute-clauses (fuel - 1) more src fix (clause : acc)
+      _ -> POk (reverse (clause : acc)) rest
+
+-- `to` lexes as a word, so `to = (Q)` is read here rather than as a named clause.
+attribute-clause: List LToken -> Bytes -> List (String, Fix) -> Ps ContractClause
+attribute-clause toks src fix = case toks of
+  head : rest | is-leads-to-arrow (lt-token head) -> case expect-punct-t rest "=" of
+    POk _ value -> parse-contract-clause-term (sp-of head) "to" value src fix
+    PBad -> PBad
+  _ -> parse-contract-clause toks src fix
 
 is-leads-to-arrow: Token -> Bool
 is-leads-to-arrow tok = case tok of

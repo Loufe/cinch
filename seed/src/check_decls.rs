@@ -31432,6 +31432,11 @@ pub(crate) struct SelfCallRec {
     #[allow(dead_code)]
     pub tail: bool,
     pub closure: bool,
+    /// Under a closure that outlives or escapes the frame (a lambda, a
+    /// thunk, a handler clause, a local function). A later statement of a
+    /// `do` block is a continuation of this frame: it runs with the frame's
+    /// own arguments, so its descent is as static as the first statement's.
+    pub hoisted: bool,
     pub args: Vec<ArgShape>,
     /// Size-change edges `(src_col, dst_col, rel, requires_nat)` extracted
     /// from the call arguments.
@@ -31607,6 +31612,8 @@ struct FactWalk<'a> {
     pos_vars: Vec<String>,
     /// Under a hoisted closure.
     closure: bool,
+    /// How many closures that are not `do` continuations enclose the walk.
+    hoisted: u32,
     /// In tail position (the D104 walk).
     tail: bool,
     /// The current occurrence is a validating check (a `decide`
@@ -31765,6 +31772,7 @@ impl<'a> FactWalk<'a> {
                     span,
                     tail: self.tail,
                     closure: self.closure,
+                    hoisted: self.hoisted > 0,
                     args: shapes,
                     sct_edges,
                     eq: self.eq,
@@ -32121,11 +32129,13 @@ impl<'a> FactWalk<'a> {
                 let saved = self.closure;
                 let depth = self.frames.len();
                 self.closure = true;
+                self.hoisted += 1;
                 for p in pats {
                     self.bind_pat(p, None);
                 }
                 self.walk_term(body);
                 self.closure = saved;
+                self.hoisted -= 1;
                 self.frames.truncate(depth);
             }
             ast::Term::Let(decls, body, _) | ast::Term::Letrec(decls, body, _) => {
@@ -32355,6 +32365,7 @@ impl<'a> FactWalk<'a> {
                 let saved = self.closure;
                 let depth = self.frames.len();
                 self.closure = true;
+                self.hoisted += 1;
                 if let Some((ret_pat, ret_body)) = &h.ret_clause {
                     self.bind_pat(ret_pat, None);
                     self.walk_term(ret_body);
@@ -32371,6 +32382,7 @@ impl<'a> FactWalk<'a> {
                     self.frames.truncate(clause_depth);
                 }
                 self.closure = saved;
+                self.hoisted -= 1;
                 self.frames.truncate(depth);
             }
             ast::Term::With { name, value, body, .. } => {
@@ -32496,8 +32508,10 @@ impl<'a> FactWalk<'a> {
                     });
                     let saved = self.closure;
                     self.closure = true;
+                    self.hoisted += 1;
                     self.walk_child(body);
                     self.closure = saved;
+                    self.hoisted -= 1;
                     self.bind_pat(pat, None);
                 }
                 ast::LocalDecl::Eq { name, pats, body, span } => {
@@ -32516,12 +32530,16 @@ impl<'a> FactWalk<'a> {
                     let saved = self.closure;
                     if !pats.is_empty() {
                         self.closure = true;
+                        self.hoisted += 1;
                     }
                     for p in pats {
                         self.bind_pat(p, None);
                     }
                     self.walk_term(body);
                     self.closure = saved;
+                    if !pats.is_empty() {
+                        self.hoisted -= 1;
+                    }
                     if !recursive {
                         self.bind(&name.text);
                     }
@@ -32644,6 +32662,7 @@ fn collect_body_facts_inner(
             frames: Vec::new(),
             pos_vars: Vec::new(),
             closure: false,
+            hoisted: 0,
             tail: true,
             validating: false,
             eq: i,
@@ -35246,7 +35265,7 @@ fn structural_proof_for(
     if facts.self_calls.is_empty() {
         return None;
     }
-    if facts.self_calls.iter().any(|c| c.closure) {
+    if facts.self_calls.iter().any(|c| c.hoisted) {
         // A call runs in a hoisted closure: no static descent reaches it.
         return None;
     }
@@ -35313,7 +35332,7 @@ fn sct_termination_proof_for(
     if facts.self_calls.is_empty() {
         return Err("the definition does not recurse".to_string());
     }
-    if facts.self_calls.iter().any(|c| c.closure) {
+    if facts.self_calls.iter().any(|c| c.hoisted) {
         return Err("a recursive call in a hoisted closure has no static descent".to_string());
     }
     let Some(first_eq) = eqs.first() else {
