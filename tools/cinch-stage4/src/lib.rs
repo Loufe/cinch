@@ -2131,6 +2131,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn nested_closures_forward_grandparent_captures() {
+        let exe = build_fixture("nested_capture");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn point_free_definitions_forward_missing_arguments() {
         let exe = build_fixture("partial");
         let status = std::process::Command::new(&exe).status().unwrap();

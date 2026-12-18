@@ -1120,8 +1120,33 @@ struct LocalBind {
 const LIFTED_DEF_BIT: u32 = 0x8000_0000;
 
 struct OuterCaptureCtx {
+    parent: Option<Box<OuterCaptureCtx>>,
+    outer_next_slot: u16,
     outer_locals: Vec<LocalBind>,
     captures: Vec<(u16, u16)>, // (outer_slot, inner_slot)
+}
+
+impl OuterCaptureCtx {
+    // A reference to a grandparent must pass through each intervening
+    // environment, even if the intermediate lambda never reads it itself.
+    fn capture(&mut self, name: u64, locals: &mut Vec<LocalBind>, next: &mut u16) -> Option<LocalBind> {
+        let outer = if let Some(binding) = self.outer_locals.iter().rev().find(|l| l.name_hash == name) {
+            *binding
+        } else {
+            self.parent.as_mut()?.capture(name, &mut self.outer_locals, &mut self.outer_next_slot)?
+        };
+        let slot = if let Some(&(_, slot)) = self.captures.iter().find(|&&(src, _)| src == outer.slot) {
+            slot
+        } else {
+            let slot = *next;
+            *next = next.checked_add(1).expect("closure capture exceeds Core slot range");
+            self.captures.push((outer.slot, slot));
+            slot
+        };
+        let binding = LocalBind { slot, mult: MULT_MANY, uses: 1, ..outer };
+        locals.push(binding);
+        Some(binding)
+    }
 }
 
 struct Extract {
@@ -1245,21 +1270,6 @@ impl<'a> BodyChecker<'a> {
     fn alloc_anon_slot(&mut self) -> u16 {
         let slot = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1);
-        slot
-    }
-
-    #[inline(always)]
-    fn bind_local(&mut self, name_hash: u64, ty: u32, mult: u8) -> u16 {
-        let slot = self.next_slot;
-        self.next_slot = self.next_slot.saturating_add(1);
-        self.locals.push(LocalBind {
-            name_hash,
-            slot,
-            ty,
-            mult,
-            uses: 0,
-            closure: None,
-        });
         slot
     }
 
@@ -1465,52 +1475,15 @@ impl<'a> BodyChecker<'a> {
         body
     }
 
-    fn bind_pattern(&mut self, pat_node: u32, expected_ty: u32, mult: u8, depth: u32) {
-        if pat_node == NO_NODE || (pat_node as usize) >= self.ast.tag.len() {
-            return;
-        }
-        assert!(
-            depth <= 65_536,
-            "stage4 check: pattern binding recursion exceeded 65,536 frames (cycle at AST node {pat_node})"
-        );
-        let idx = pat_node as usize;
-        let tag = self.ast.tag[idx];
-        let a = self.ast.data_a[idx];
-        let b = self.ast.data_b[idx];
-        let tok = self.ast.tok[idx];
-        match tag {
-            AST_PAT_VAR => {
-                let h = self.tokens.hash[tok as usize];
-                self.bind_local(h, expected_ty, mult);
-            }
-            AST_PAT_AS => {
-                let h = self.tokens.hash[tok as usize];
-                self.bind_local(h, expected_ty, mult);
-                self.bind_pattern(b, expected_ty, mult, depth + 1);
-            }
-            AST_PAT_ANN => {
-                self.bind_pattern(a, expected_ty, mult, depth + 1);
-            }
-            AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
-                for k in 0..(b as usize) {
-                    let sub = self.ast.extra[a as usize + k];
-                    let sub_ty = self.cells.fresh_var();
-                    self.bind_pattern(sub, sub_ty, MULT_MANY, depth + 1);
-                }
-            }
-            _ => {}
-        }
-    }
-
     #[inline]
     fn is_local_bound(&self, h: u64) -> bool {
         if self.locals.iter().any(|l| l.name_hash == h) {
             return true;
         }
-        if let Some(ref ctx) = self.capture_ctx {
-            if ctx.outer_locals.iter().any(|l| l.name_hash == h) {
-                return true;
-            }
+        let mut scope = self.capture_ctx.as_deref();
+        while let Some(ctx) = scope {
+            if ctx.outer_locals.iter().any(|l| l.name_hash == h) { return true; }
+            scope = ctx.parent.as_deref();
         }
         false
     }
@@ -1860,27 +1833,9 @@ impl<'a> BodyChecker<'a> {
                 }
                 // Free-variable capture inside a lifted lambda!
                 if let Some(ref mut ctx) = self.capture_ctx {
-                    if let Some(pos) = ctx.outer_locals.iter().rposition(|l| l.name_hash == h) {
-                        let outer_slot = ctx.outer_locals[pos].slot;
-                        let ty = ctx.outer_locals[pos].ty;
-                        let inner_slot = if let Some(&(_, islot)) =
-                            ctx.captures.iter().find(|&&(os, _)| os == outer_slot)
-                        {
-                            islot
-                        } else {
-                            let islot = self.next_slot;
-                            self.next_slot = self.next_slot.saturating_add(1);
-                            ctx.captures.push((outer_slot, islot));
-                            self.locals.push(LocalBind {
-                                name_hash: h,
-                                slot: islot,
-                                ty,
-                                mult: MULT_MANY,
-                                uses: 1,
-                                closure: ctx.outer_locals[pos].closure,
-                            });
-                            islot
-                        };
+                    if let Some(binding) = ctx.capture(h, &mut self.locals, &mut self.next_slot) {
+                        let inner_slot = binding.slot;
+                        let ty = binding.ty;
                         let rep = self.cells.core_rep(&self.hdr.global_types, ty);
                         self.chunk.resolved_refs += 1;
                         let c = self.chunk.push(CORE_LOCAL, rep, 0, inner_slot as u32, 0);
@@ -2067,84 +2022,74 @@ impl<'a> BodyChecker<'a> {
                 (c, ti)
             }
             AST_EXPR_LAM => {
-                // Only lift real closures inside top-level functions (avoid nested capture context chains).
-                if self.capture_ctx.is_none() {
-                    let params = self.scratch.len();
-                    let mut cur_body = node;
-                    while (cur_body as usize) < self.ast.tag.len()
-                        && self.ast.tag[cur_body as usize] == AST_EXPR_LAM
-                    {
-                        self.scratch.push(self.ast.data_a[cur_body as usize]);
-                        cur_body = self.ast.data_b[cur_body as usize];
-                    }
-                    let nparams = self.scratch.len() - params;
-                    let arity = u16::try_from(nparams + 1).expect("closure arity exceeds Core slot range");
-                    let saved_locals = std::mem::take(&mut self.locals);
-                    let saved_next_slot = self.next_slot;
-                    let saved_is_leaf = self.is_leaf;
-
-                    self.capture_ctx = Some(Box::new(OuterCaptureCtx {
-                        outer_locals: saved_locals,
-                        captures: Vec::new(),
-                    }));
-                    self.is_leaf = true;
-
-                    // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
-                    self.next_slot = arity;
-                    let mut extracts = Vec::new();
-                    for k in 0..nparams {
-                        let pty = self.cells.fresh_var();
-                        let pat = std::mem::replace(&mut self.scratch[params + k], pty);
-                        self.bind_pattern_extracts(pat, pty, MULT_MANY, (k + 1) as u16, &mut extracts, 0);
-                    }
-
-                    let lam_node_start = self.chunk.tag.len() as u32;
-                    let (mut lam_body, tb) = self.check_expr(cur_body, depth + 1);
-                    let lam_rep = self.cells.core_rep(&self.hdr.global_types, tb);
-                    lam_body = self.wrap_extracts(&extracts, lam_body, lam_rep);
-
-                    let ctx = self.capture_ctx.take().unwrap();
-                    // Prepend `CORE_LET(inner_slot, CORE_PROJ(CORE_LOCAL(0), 2 + i), lam_body)` for each capture!
-                    for (ci, &(_outer_slot, inner_slot)) in ctx.captures.iter().enumerate().rev() {
-                        let env_ref = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
-                        let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, env_ref, (2 + ci) as u32);
-                        lam_body = self.chunk.push(CORE_LET, lam_rep, inner_slot, proj, lam_body);
-                    }
-
-                    let lifted_id = self.lift_body(tok, lam_body, lam_node_start, arity,
-                        self.next_slot, lam_rep, self.is_leaf);
-
-                    // Restore enclosing function context & emit `CORE_CLOSURE(lifted_id, [captures...])`
-                    self.locals = ctx.outer_locals;
-                    self.next_slot = saved_next_slot;
-                    self.is_leaf = saved_is_leaf;
-
-                    let base = self.scratch.len();
-                    for &(outer_slot, _) in &ctx.captures {
-                        let cap_node = self.chunk.push(CORE_LOCAL, CT_I64, 0, outer_slot as u32, 0);
-                        self.scratch.push(cap_node);
-                    }
-                    let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
-                    self.scratch.truncate(base);
-
-                    let mut fn_ty = tb;
-                    for &pty in self.scratch[params..].iter().rev() {
-                        fn_ty = self.cells.mk_arrow(pty, fn_ty);
-                    }
-                    self.scratch.truncate(params);
-                    let c = self.chunk.push(CORE_CLOSURE, CT_CLOSURE, el as u16, lifted_id, es);
-                    (c, fn_ty)
-                } else {
-                    let mark = self.locals.len();
-                    let param_ty = self.cells.fresh_var();
-                    let slot_before = self.next_slot;
-                    self.bind_pattern(a, param_ty, MULT_MANY, 0);
-                    let (cb, tb) = self.check_expr(b, depth + 1);
-                    self.exit_scope(mark);
-                    let fn_ty = self.cells.mk_arrow(param_ty, tb);
-                    let c = self.chunk.push(CORE_LAM, CT_CLOSURE, 0, slot_before as u32, cb);
-                    (c, fn_ty)
+                let params = self.scratch.len();
+                let mut cur_body = node;
+                while (cur_body as usize) < self.ast.tag.len()
+                    && self.ast.tag[cur_body as usize] == AST_EXPR_LAM
+                {
+                    self.scratch.push(self.ast.data_a[cur_body as usize]);
+                    cur_body = self.ast.data_b[cur_body as usize];
                 }
+                let nparams = self.scratch.len() - params;
+                let arity = u16::try_from(nparams + 1).expect("closure arity exceeds Core slot range");
+                let saved_locals = std::mem::take(&mut self.locals);
+                let saved_next_slot = self.next_slot;
+                let saved_is_leaf = self.is_leaf;
+
+                self.capture_ctx = Some(Box::new(OuterCaptureCtx {
+                    parent: self.capture_ctx.take(),
+                    outer_next_slot: saved_next_slot,
+                    outer_locals: saved_locals,
+                    captures: Vec::new(),
+                }));
+                self.is_leaf = true;
+
+                // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
+                self.next_slot = arity;
+                let mut extracts = Vec::new();
+                for k in 0..nparams {
+                    let pty = self.cells.fresh_var();
+                    let pat = std::mem::replace(&mut self.scratch[params + k], pty);
+                    self.bind_pattern_extracts(pat, pty, MULT_MANY, (k + 1) as u16, &mut extracts, 0);
+                }
+
+                let lam_node_start = self.chunk.tag.len() as u32;
+                let (mut lam_body, tb) = self.check_expr(cur_body, depth + 1);
+                let lam_rep = self.cells.core_rep(&self.hdr.global_types, tb);
+                lam_body = self.wrap_extracts(&extracts, lam_body, lam_rep);
+
+                let ctx = self.capture_ctx.take().unwrap();
+                // Prepend `CORE_LET(inner_slot, CORE_PROJ(CORE_LOCAL(0), 2 + i), lam_body)` for each capture!
+                for (ci, &(_outer_slot, inner_slot)) in ctx.captures.iter().enumerate().rev() {
+                    let env_ref = self.chunk.push(CORE_LOCAL, CT_PTR, 0, 0, 0);
+                    let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, env_ref, (2 + ci) as u32);
+                    lam_body = self.chunk.push(CORE_LET, lam_rep, inner_slot, proj, lam_body);
+                }
+
+                let lifted_id = self.lift_body(tok, lam_body, lam_node_start, arity,
+                    self.next_slot, lam_rep, self.is_leaf);
+
+                // Restore enclosing function context & emit `CORE_CLOSURE(lifted_id, [captures...])`
+                self.locals = ctx.outer_locals;
+                self.next_slot = ctx.outer_next_slot;
+                self.capture_ctx = ctx.parent;
+                self.is_leaf = saved_is_leaf;
+
+                let base = self.scratch.len();
+                for &(outer_slot, _) in &ctx.captures {
+                    let cap_node = self.chunk.push(CORE_LOCAL, CT_I64, 0, outer_slot as u32, 0);
+                    self.scratch.push(cap_node);
+                }
+                let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
+                self.scratch.truncate(base);
+
+                let mut fn_ty = tb;
+                for &pty in self.scratch[params..].iter().rev() {
+                    fn_ty = self.cells.mk_arrow(pty, fn_ty);
+                }
+                self.scratch.truncate(params);
+                let c = self.chunk.push(CORE_CLOSURE, CT_CLOSURE, el as u16, lifted_id, es);
+                (c, fn_ty)
             }
             AST_EXPR_LET => {
                 let mark = self.locals.len();
