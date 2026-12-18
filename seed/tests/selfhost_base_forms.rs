@@ -205,6 +205,18 @@ fn a_partial_call_alias_is_read_in_a_proof_statement() {
     assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
 }
 
+/// An adder whose operand is rotated pairs bits sixteen places apart. The
+/// self-hosted prover orders its variables in step with the rotation, so
+/// the proof stays small, and a wrong rotation is still refused.
+#[test]
+fn a_rotated_operand_is_proved_in_step_with_its_sum() {
+    check_sources(case("a_rotated_operand_is_proved_in_step_with_its_sum"), "<test>")
+        .unwrap_or_else(|error| panic!("the inverse is not proved: {error}"));
+    let error = check_sources(case("a_rotated_operand_is_proved_in_step_with_its_sum_2"), "<test>")
+        .expect_err("the rotations differ");
+    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+}
+
 /// The same alias in front of a value record's constructor: the record is
 /// built by the one saturated call, with no closure of the constructor.
 #[test]

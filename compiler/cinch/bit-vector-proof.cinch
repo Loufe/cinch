@@ -211,15 +211,93 @@ maximum-width: List (String, Nat) -> Nat
 maximum-width variables = case variables of
   [] -> 0
   (key, width) : rest -> let more = maximum-width rest in if width > more then width else more
-order-round: Nat -> Nat -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
-order-round fuel bit variables reversed = case variables of
+-- Bit alignment. A diagram stays small when the bits an adder combines
+-- sit next to each other in the variable order. A rotation or a shift by
+-- a literal moves them apart, so each variable gets an offset: bit `k` of
+-- a variable placed at `p` is ordered at position `k + p`. Operands of one
+-- operation are aligned innermost first; a later, conflicting use of two
+-- variables already aligned is ignored. The offsets only choose an order:
+-- the proof is the diagram built in that order, replayed the same way.
+data Alignment
+  | AlignmentState: HashMap String (Option (String, Int)) -> List (String, Nat, Int) -> Alignment
+
+place-of: String -> List (String, Nat, Int) -> Option (Nat, Int)
+place-of key places = case places of
+  [] -> None
+  (other, group, offset) : rest -> if key == other then Some (group, offset) else place-of key rest
+regroup: Nat -> Nat -> Int -> List (String, Nat, Int) -> List (String, Nat, Int)
+regroup from to shift places = case places of
+  [] -> []
+  (key, group, offset) : rest -> (if group == from then (key, to, offset + shift) else (key, group, offset)) : regroup from to shift rest
+-- An anchor `(v, d)` says bit `i` of the expression sits at `i + p(v) + d`.
+join-anchors: Option (String, Int) -> Option (String, Int) -> List (String, Nat, Int) -> (Option (String, Int), List (String, Nat, Int))
+join-anchors left right places = case (left, right) of
+  (Some (first, a), Some (second, b)) -> case (place-of first places, place-of second places) of
+    (Some (group, p), Some (other, q)) -> (left, if group == other then places else regroup other group (p + a - q - b) places)
+    unplaced -> (left, places)
+  (None, other) -> (right, places)
+  (other, None) -> (left, places)
+shift-anchor: BvShiftOp -> Int -> Option (String, Int) -> Option (String, Int)
+shift-anchor operation amount anchor = case anchor of
+  None -> None
+  Some (key, offset) -> case operation of
+    BvShl -> Some (key, offset - amount)
+    BvRol -> Some (key, offset - amount)
+    other -> Some (key, offset + amount)
+align: BvExpr -> Alignment -> (Option (String, Int), Alignment)
+align expression state = case expression of
+  BvVariable width key -> case state of
+    AlignmentState memo places -> (Some (key, 0), case place-of key places of
+      Some found -> state
+      None -> AlignmentState memo ((key, size places, 0) : places))
+  BvConstant width bits -> (None, state)
+  BvPoison width -> (None, state)
+  BvNot width value -> align value state
+  BvBinary width operation left right -> align-pair left right state
+  BvShift width operation value amount -> case align value state of
+    (anchor, next) -> case amount of
+      BvLiteral literal -> (shift-anchor operation (nat-to-int literal) anchor, next)
+      BvLimited mask-bits (BvConstant unused bits) -> (if bits >= 0 && bits < nat-to-int width then shift-anchor operation bits anchor else anchor, next)
+      BvLimited mask-bits source -> case align source next of (unused, last) -> (anchor, last)
+  BvComparison operation left right -> align-pair left right state
+  BvResize width signed value -> align value state
+  BvSelect width condition yes no -> case align condition state of (unused, next) -> align-pair yes no next
+  BvPack width lane values -> (None, align-each values state)
+  BvShared key inner cost value -> case state of
+    AlignmentState memo places -> case hash-map-lookup key memo of
+      Some anchor -> (anchor, state)
+      None -> case align value state of
+        (anchor, AlignmentState after found) -> (anchor, AlignmentState (hash-map-insert key anchor after) found)
+align-pair: BvExpr -> BvExpr -> Alignment -> (Option (String, Int), Alignment)
+align-pair left right state = case align left state of
+  (first, next) -> case align right next of
+    (second, AlignmentState memo places) -> case join-anchors first second places of
+      (anchor, joined) -> (anchor, AlignmentState memo joined)
+align-each: List BvExpr -> Alignment -> Alignment
+align-each values state = case values of
+  [] -> state
+  first : rest -> case align first state of (unused, next) -> align-each rest next
+aligned: List (String, Nat, Int) -> Bool
+aligned places = case places of
+  [] -> False
+  (key, group, offset) : rest -> offset /= 0 || aligned rest
+-- The bit of a variable ordered at `position`: `position` itself when the
+-- variable has no offset, so an unaligned goal keeps the plain order.
+aligned-bit: Nat -> Nat -> String -> List (String, Nat, Int) -> Nat
+aligned-bit position width key places = case place-of key places of
+  None -> position
+  Some (group, offset) -> let span = nat-to-int width in
+    if span <= 0 then position else let reduced = int-rem (int-rem (nat-to-int position - offset) span + span) span in
+      if reduced < 0 then position else nat-from-int reduced
+order-round: Nat -> Nat -> List (String, Nat, Int) -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
+order-round fuel bit places variables reversed = case variables of
   [] -> Some (reversed, fuel)
   (key, width) : rest -> if fuel == 0 then None else
-    order-round (saturating-sub fuel 1) bit rest (if bit < width then BvBit width key bit : reversed else reversed)
-order-rounds: Nat -> Nat -> Nat -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
-order-rounds fuel bit limit variables reversed = if bit >= limit then Some (reverse reversed, fuel) else
-  case order-round fuel bit variables reversed of
-    Some (more, remaining) -> order-rounds remaining (bit + 1) limit variables more
+    order-round (saturating-sub fuel 1) bit places rest (if bit < width then BvBit width key (aligned-bit bit width key places) : reversed else reversed)
+order-rounds: Nat -> Nat -> Nat -> List (String, Nat, Int) -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
+order-rounds fuel bit limit places variables reversed = if bit >= limit then Some (reverse reversed, fuel) else
+  case order-round fuel bit places variables reversed of
+    Some (more, remaining) -> order-rounds remaining (bit + 1) limit places variables more
     None -> None
 variable-map: Nat -> List BvVariableBit -> HashMap String Nat -> HashMap String Nat
 variable-map rank variables acc = case variables of
@@ -547,17 +625,24 @@ derive-sized budget fuel left right = case collect budget [] left of
     None -> None
     Some (actual, variables, spare) -> if actual /= width then None else
       let more = least spare fuel in
-      case order-rounds more 0 (maximum-width variables) variables [] of
+      case align-pair left right (AlignmentState hash-map-empty []) of
+        (unused, AlignmentState memo places) -> case derive-ordered places more width variables left right of
+          Some certificate -> Some certificate
+          None -> if aligned places then derive-ordered [] more width variables left right else None
+-- One attempt in one variable order. The aligned order is tried first and
+-- the plain one after it, the same way in the proof and in its replay.
+derive-ordered: List (String, Nat, Int) -> Nat -> Nat -> List (String, Nat) -> BvExpr -> BvExpr -> Option BvCertificate
+derive-ordered places fuel width variables left right = case order-rounds fuel 0 (maximum-width variables) places variables [] of
+  None -> None
+  Some (mapping, last) ->
+    let ranks = variable-map 0 mapping hash-map-empty
+        initial = DiagramState last 2 (size mapping) hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
+    in case compile ranks left initial of
+      Some (first-roots, a) -> case compile ranks right a of
+        Some (second-roots, DiagramState unused next count nodes unique memo compiled rows) ->
+          Some (BvCertificateData width mapping (reverse rows) first-roots second-roots)
         None -> None
-        Some (mapping, last) ->
-          let ranks = variable-map 0 mapping hash-map-empty
-              initial = DiagramState last 2 (size mapping) hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
-          in case compile ranks left initial of
-            Some (first-roots, a) -> case compile ranks right a of
-              Some (second-roots, DiagramState unused next count nodes unique memo compiled rows) ->
-                Some (BvCertificateData width mapping (reverse rows) first-roots second-roots)
-              None -> None
-            None -> None
+      None -> None
 
 -- Explicit structural validation precedes replay. References point strictly
 -- backwards in construction order and strictly forwards in variable rank,
