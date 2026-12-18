@@ -2101,6 +2101,36 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn sequencing_providers_unwrap_success_and_short_circuit_failure() {
+        let src = stage4_fixture("sequencing");
+        let exe = build_modules("sequencing", &[
+            ("data/core", include_str!("../../../packages/stdlib/data/core.cinch")),
+            ("effect/sequencing", include_str!("../../../packages/stdlib/effect/sequencing.cinch")),
+            ("Main", &src),
+        ]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[test]
+    fn indented_module_uses_first_token_column_across_slices() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../seed/tests/cinch/cinch_stage4/indented.cinch");
+        let s = slab::ingest_source_slab_with_slice_size(&[("Main".into(), path)], 32).unwrap();
+        assert!(s.slices.len() > 1);
+        let cpu = cpu_lex::lex_and_split_cpu(&s);
+        assert_eq!(cpu.decls.len(), 5);
+        #[cfg(target_os = "macos")]
+        {
+            let engine = metal_gpu::MetalFrontendEngine::new().unwrap();
+            let gpu = engine.lex_and_split_batch(&s).unwrap();
+            assert_eq!(&cpu.decls[..], &gpu.decls[..]);
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn point_free_definitions_forward_missing_arguments() {
         let exe = build_fixture("partial");
         let status = std::process::Command::new(&exe).status().unwrap();

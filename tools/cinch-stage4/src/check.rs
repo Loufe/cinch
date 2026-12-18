@@ -317,6 +317,7 @@ impl ModuleScope {
 pub struct HeaderIndex {
     variant_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     pub(crate) constructor_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
+    sequence_success: std::collections::HashMap<u32, u32>,
     string_constructor: Option<u32>,
     // Indexed by resolved definition, never by a source-level alias.
     runtime_imports: std::collections::HashMap<u32, crate::runtime_abi::RuntimeImport>,
@@ -1024,6 +1025,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut hdr = HeaderIndex {
         constructor_fields, variant_fields,
         string_constructor,
+        sequence_success: Default::default(),
         runtime_imports,
         scopes,
         global_types,
@@ -1053,6 +1055,20 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             params: &[CT_PTR, CT_I64], result: CT_PTR,
         });
         hdr.fn_def_ids.push(id);
+    }
+    // D22 selects a provider lexically. Resolve both the provider and
+    // its success constructor by global identity, including re-exports.
+    if let (Some(provider), Some(core)) = (mod_name_map.get(fnv1a(b"effect/sequencing")),
+                                          mod_name_map.get(fnv1a(b"data/core"))) {
+        for sig in &ast.decl_metas {
+            if sig.decl_tag != AST_DECL_VAL_SIG { continue; }
+            let scope = &hdr.scopes[sig.mod_id as usize];
+            let Some(name) = sequence_constructor(scope, ast, tokens, sig.sig_node as usize, provider) else { continue };
+            let Some(ctor) = hdr.definition(GlobalId { module: core, member: name }) else { continue };
+            if let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) {
+                hdr.sequence_success.insert(id, hdr.defs[ctor as usize].ctor_tag as u32);
+            }
+        }
     }
     // A point-free definition can expose the remaining arguments of a
     // resolved global directly. Establish the ABI before parallel checking
@@ -1116,7 +1132,28 @@ struct Extract {
     projected: crate::projections::Field,
 }
 
+fn sequence_constructor(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
+                        node: usize, provider: u32) -> Option<u64> {
+    let next = |i| sequence_constructor(scope, ast, tokens, i, provider);
+    match *ast.tag.get(node)? {
+        AST_TY_FORALL | AST_TY_USING => next(ast.data_b[node] as usize),
+        AST_TY_TUPLE => {
+            let start = ast.data_a[node] as usize;
+            ast.extra[start..start + ast.data_b[node] as usize].iter().find_map(|&n| next(n as usize))
+        }
+        AST_TY_APP => next(ast.data_a[node] as usize),
+        _ => {
+            let id = crate::projections::named_type(scope, ast, tokens, node)?;
+            if id.module != provider { return None; }
+            if id.member == fnv1a(b"ResultSequencing") { Some(fnv1a(b"Ok")) }
+            else if id.member == fnv1a(b"OptionSequencing") { Some(fnv1a(b"Some")) }
+            else { None }
+        }
+    }
+}
+
 struct BodyChecker<'a> {
+    sequence_success: Option<u32>,
     src: &'a [u8],
     tokens: &'a CpuTokenSlab,
     ast: &'a AstSlab,
@@ -2216,7 +2253,7 @@ impl<'a> BodyChecker<'a> {
                 let mark = self.locals.len();
                 let mut last_c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
                 let mut last_ty = TID_UNIT;
-                let mut binds: Vec<(u16, u32, Vec<Extract>)> = Vec::new();
+                let mut binds: Vec<(u16, u32, Vec<Extract>, Option<u32>)> = Vec::new();
                 for k in 0..(b as usize) {
                     let st = self.ast.extra[a as usize + k];
                     if (st as usize) < self.ast.tag.len() && self.ast.tag[st as usize] == AST_EXPR_DO_BIND {
@@ -2226,12 +2263,14 @@ impl<'a> BodyChecker<'a> {
                         let scrut_slot = self.alloc_anon_slot();
                         let mut extracts = Vec::new();
                         self.bind_pattern_extracts(pat, tr, MULT_MANY, scrut_slot, &mut extracts, 0);
-                        binds.push((scrut_slot, cr, extracts));
+                        // A do-let is pure even inside a sequencing block.
+                        let success = self.sequence_success.filter(|_| self.ast.flags[st as usize] == 0);
+                        binds.push((scrut_slot, cr, extracts, success));
                     } else {
                         let (ce, te) = self.check_expr(st, depth + 1);
                         if k + 1 < b as usize {
                             let ign_slot = self.alloc_anon_slot();
-                            binds.push((ign_slot, ce, Vec::new()));
+                            binds.push((ign_slot, ce, Vec::new(), self.sequence_success));
                         } else {
                             last_c = ce;
                             last_ty = te;
@@ -2240,9 +2279,23 @@ impl<'a> BodyChecker<'a> {
                 }
                 self.exit_scope(mark);
                 let rep = self.cells.core_rep(&self.hdr.global_types, last_ty);
-                for (slot, vc, extracts) in binds.into_iter().rev() {
+                for (slot, vc, extracts, success) in binds.into_iter().rev() {
                     last_c = self.wrap_extracts(&extracts, last_c, rep);
-                    last_c = self.chunk.push(CORE_LET, rep, slot, vc, last_c);
+                    if let Some(tag) = success {
+                        // Evaluate once. Only the successful alternative projects
+                        // the payload. On failure return the untouched container.
+                        let raw = self.alloc_anon_slot();
+                        let value = self.chunk.push(CORE_LOCAL, CT_PTR, 0, raw as u32, 0);
+                        let payload = self.chunk.push(CORE_PROJ, CT_I64, 0, value, 0);
+                        let body = self.chunk.push(CORE_LET, rep, slot, payload, last_c);
+                        let ok = self.chunk.push(CORE_ALT, rep, ALT_KIND_CTOR, tag, body);
+                        let fail = self.chunk.push(CORE_ALT, rep, ALT_KIND_WILDCARD, 0, value);
+                        let (start, len) = self.chunk.push_extra(&[value, ok, fail]);
+                        let branch = self.chunk.push(CORE_CASE, rep, 0, start, len);
+                        last_c = self.chunk.push(CORE_LET, rep, raw, vc, branch);
+                    } else {
+                        last_c = self.chunk.push(CORE_LET, rep, slot, vc, last_c);
+                    }
                 }
                 (last_c, last_ty)
             }
@@ -2651,6 +2704,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 }
 
                 let mut checker = BodyChecker {
+                    sequence_success: hdr.sequence_success.get(&info.def_id).copied(),
                     src: src_bytes,
                     tokens,
                     ast,

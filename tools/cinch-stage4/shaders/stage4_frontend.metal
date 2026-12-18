@@ -85,7 +85,7 @@ inline uint scan_slice_impl(
     device ushort* out_len,
     device uint* out_off,
     device ulong* out_hash,
-    thread int& net_delim_delta
+    thread int& net_delim_delta, thread uint& first_col
 ) {
     uint pos = start;
     bool midline = (slice_flags & SLICE_FLAG_MIDLINE) != 0;
@@ -143,6 +143,7 @@ inline uint scan_slice_impl(
 
         uint tok_start = pos;
         uint tok_col = col;
+        if (count == 0) first_col = min(col, 65535u);
         uchar flags = 0;
         if (line_start) {
             flags |= FLAG_LINE_START;
@@ -367,6 +368,8 @@ kernel void lex_count_slices(
     device int* slice_deltas                [[buffer(3)]],
     device const OutlierSliceInfo* outliers [[buffer(4)]],
     constant uint& num_slices               [[buffer(5)]],
+    device const OutlierToken* out_toks     [[buffer(6)]],
+    device uint* first_cols                 [[buffer(7)]],
     uint gid                                [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -374,15 +377,18 @@ kernel void lex_count_slices(
     if ((s.flags & SLICE_FLAG_CPU_OUTLIER) != 0) {
         uint oi = s.flags & 0x3fffffffu;
         slice_counts[gid] = outliers[oi].tok_count;
+        first_cols[gid] = outliers[oi].tok_count ? out_toks[outliers[oi].tok_offset].col : 0;
         slice_deltas[gid] = outliers[oi].net_delta;
         return;
     }
     int delta = 0;
+    uint first_col = 0;
     slice_counts[gid] = scan_slice_impl<false>(
         src, s.start_off, s.end_off, s.flags, 0,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        delta
+        delta, first_col
     );
+    first_cols[gid] = first_col;
     slice_deltas[gid] = delta;
 }
 
@@ -455,12 +461,13 @@ kernel void prefix_sum_add(
 // Pass 3A: Compute per-slice initial paren depth + per-module token end (524 threads, max ~400 ints/thread = <0.01ms!).
 kernel void compute_slice_depths(
     device const ModuleSpan* mods       [[buffer(0)]],
-    device const int* slice_deltas      [[buffer(1)]],
+    device int* slice_deltas      [[buffer(1)]],
     device const uint* slice_offsets    [[buffer(2)]],
     device const uint* slice_counts     [[buffer(3)]],
     device int* slice_init_depth        [[buffer(4)]],
     device uint* mod_tok_end            [[buffer(5)]],
     constant uint& num_mods             [[buffer(6)]],
+    device const uint* first_cols      [[buffer(7)]],
     uint gid                            [[thread_position_in_grid]]
 ) {
     if (gid >= num_mods) return;
@@ -469,11 +476,20 @@ kernel void compute_slice_depths(
         mod_tok_end[gid] = 0;
         return;
     }
+    // A module's first token determines its declaration column. Leading
+    // comment-only slices do not participate. Reuse deltas after the scan.
+    int layout = 0;
+    bool started = false;
     int d = 0;
     for (uint k = 0; k < m.slice_count; k++) {
         uint s = m.slice_start + k;
         slice_init_depth[s] = d;
         d += slice_deltas[s];
+        if (!started && slice_counts[s]) {
+            layout = int(first_cols[s]);
+            started = true;
+        }
+        slice_deltas[s] = layout;
         if (d < 0) d = 0;
     }
     uint last = m.slice_start + m.slice_count - 1;
@@ -496,6 +512,7 @@ kernel void lex_emit_and_count_decls(
     device const OutlierSliceInfo* outliers [[buffer(11)]],
     device const OutlierToken* out_toks     [[buffer(12)]],
     constant uint& num_slices               [[buffer(13)]],
+    device const int* layout_cols           [[buffer(14)]],
     uint gid                                [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -517,17 +534,18 @@ kernel void lex_emit_and_count_decls(
         }
     } else {
         int dummy_delta = 0;
+        uint dummy_col = 0;
         n = scan_slice_impl<true>(
             src, s.start_off, s.end_off, s.flags, base,
             out_kind, out_flags, out_col, out_len, out_off, out_hash,
-            dummy_delta
+            dummy_delta, dummy_col
         );
     }
     int depth = slice_init_depth[gid];
     uint dcount = 0;
     for (uint i = 0; i < n; i++) {
         uchar fl = out_flags[base + i];
-        if ((fl & FLAG_COL0) != 0 && depth == 0) dcount++;
+        if ((fl & FLAG_LINE_START) != 0 && depth == 0 && out_col[base + i] == layout_cols[gid]) dcount++;
         if ((fl & FLAG_OPEN_DELIM) != 0) depth++;
         if ((fl & FLAG_CLOSE_DELIM) != 0 && depth > 0) depth--;
     }
@@ -545,6 +563,8 @@ kernel void decl_emit_starts(
     device uint* decl_tok_start         [[buffer(6)]],
     device uint* decl_mod_id            [[buffer(7)]],
     constant uint& num_slices           [[buffer(8)]],
+    device const int* layout_cols      [[buffer(9)]],
+    device const ushort* tok_col       [[buffer(10)]],
     uint gid                            [[thread_position_in_grid]]
 ) {
     if (gid >= num_slices) return;
@@ -556,7 +576,7 @@ kernel void decl_emit_starts(
 
     for (uint i = 0; i < n; i++) {
         uchar fl = tok_flags[base + i];
-        if ((fl & FLAG_COL0) != 0 && depth == 0) {
+        if ((fl & FLAG_LINE_START) != 0 && depth == 0 && tok_col[base + i] == layout_cols[gid]) {
             decl_tok_start[out_idx] = base + i;
             decl_mod_id[out_idx] = mid;
             out_idx++;

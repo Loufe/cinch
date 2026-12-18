@@ -696,6 +696,8 @@ mod macos {
                 msg_set_buffer(a, enc, buf_slice_deltas, 0, 3);
                 msg_set_buffer(a, enc, buf_outliers, 0, 4);
                 msg_set_bytes(a, enc, &num_slices as *const u32 as *const c_void, 4, 5);
+                msg_set_buffer(a, enc, buf_outlier_toks, 0, 6);
+                msg_set_buffer(a, enc, buf_slice_dcounts, 0, 7);
                 msg_dispatch_threads(a, enc, MTLSize { width: num_slices as u64, height: 1, depth: 1 }, tg256);
                 msg1_u64_void(a, enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
 
@@ -731,6 +733,7 @@ mod macos {
                 msg_set_buffer(a, enc, buf_slice_init_depth, 0, 4);
                 msg_set_buffer(a, enc, buf_mod_tok_end, 0, 5);
                 msg_set_bytes(a, enc, &num_mods as *const u32 as *const c_void, 4, 6);
+                msg_set_buffer(a, enc, buf_slice_dcounts, 0, 7);
                 msg_dispatch_threads(a, enc, MTLSize { width: num_mods as u64, height: 1, depth: 1 }, tg256);
                 msg1_u64_void(a, enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
 
@@ -750,6 +753,7 @@ mod macos {
                 msg_set_buffer(a, enc, buf_outliers, 0, 11);
                 msg_set_buffer(a, enc, buf_outlier_toks, 0, 12);
                 msg_set_bytes(a, enc, &num_slices as *const u32 as *const c_void, 4, 13);
+                msg_set_buffer(a, enc, buf_slice_deltas, 0, 14);
                 msg_dispatch_threads(a, enc, MTLSize { width: num_slices as u64, height: 1, depth: 1 }, tg256);
                 msg1_u64_void(a, enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
 
@@ -787,6 +791,8 @@ mod macos {
                 msg_set_buffer(a, enc, buf_decl_tok_start, 0, 6);
                 msg_set_buffer(a, enc, buf_decl_mod_id, 0, 7);
                 msg_set_bytes(a, enc, &num_slices as *const u32 as *const c_void, 4, 8);
+                msg_set_buffer(a, enc, buf_slice_deltas, 0, 9);
+                msg_set_buffer(a, enc, buf_col, 0, 10);
                 msg_dispatch_threads(a, enc, MTLSize { width: num_slices as u64, height: 1, depth: 1 }, tg256);
                 msg1_u64_void(a, enc, sel_barrier, MTL_BARRIER_SCOPE_BUFFERS);
 

@@ -579,10 +579,11 @@ pub fn lex_and_split_cpu(slab: &SourceSlab) -> CpuTokenSlab {
                 let base = slice_offsets[s_idx] as usize;
                 let n = slice_counts[s_idx] as usize;
                 let mid = slab.slices[s_idx].mod_id;
+                let layout = col.get(mod_tok_ranges[mid as usize].0 as usize).copied().unwrap_or(0);
                 let mut depth = slice_init_depth[s_idx];
                 for i in 0..n {
                     let fl = unsafe { *flags.get_unchecked(base + i) };
-                    if (fl & FLAG_COL0) != 0 && depth == 0 {
+                    if (fl & FLAG_LINE_START) != 0 && depth == 0 && col[base + i] == layout {
                         out.push((mid, (base + i) as u32));
                     }
                     if (fl & FLAG_OPEN_DELIM) != 0 {
