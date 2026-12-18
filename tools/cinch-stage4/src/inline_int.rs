@@ -61,6 +61,22 @@ fn signed(c: &mut LocalCoreChunk, value: u32, width: u32) -> u32 {
     c.push(CORE_PRIMOP, CT_I64, PRIM_SUB, biased, sign)
 }
 
+fn comparison(pred: &[u8]) -> Option<u16> {
+    Some(match pred {
+        b"eq" => PRIM_EQ,
+        b"ne" => PRIM_NEQ,
+        b"ult" => PRIM_ULT,
+        b"ule" => PRIM_ULE,
+        b"ugt" => PRIM_UGT,
+        b"uge" => PRIM_UGE,
+        b"slt" => PRIM_LT,
+        b"sle" => PRIM_LE,
+        b"sgt" => PRIM_GT,
+        b"sge" => PRIM_GE,
+        _ => return None,
+    })
+}
+
 struct Fragment<'a> {
     input: Input<'a>,
     arity: u16,
@@ -105,7 +121,14 @@ impl Fragment<'_> {
     }
 
     fn wide_operand(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
-        self.input.expect(b"%")?;
+        let token = self.input.next()?;
+        if token != b"%" {
+            let negative = token == b"-";
+            let digits = if negative { self.input.next()? } else { token };
+            let n = std::str::from_utf8(digits).ok()?.parse::<u128>().ok()?;
+            let bits = if negative { n.wrapping_neg() } else { n };
+            return Some((literal(c, bits as u64), literal(c, (bits >> 64) as u64)));
+        }
         let name = self.input.next()?;
         if let Some(slot) = std::str::from_utf8(name)
             .ok()?
@@ -128,9 +151,50 @@ impl Fragment<'_> {
         Some((low, high))
     }
 
-    fn wide_instruction(&mut self, c: &mut LocalCoreChunk, op: &[u8]) -> Option<(u32, u32)> {
+    fn wide_instruction(&mut self, c: &mut LocalCoreChunk, op: &[u8], pred: &[u8]) -> Option<(u32, u32)> {
         let (lo, hi) = self.wide_operand(c)?;
         match op {
+            b"icmp" => {
+                self.input.expect(b",")?;
+                let (rhs, upper) = self.wide_operand(c)?;
+                let code = comparison(pred)?;
+                let same = c.push(CORE_PRIMOP, CT_BOOL, PRIM_EQ, hi, upper);
+                // Only the high word carries the sign. On ties, compare
+                // the low words unsigned even for signed predicates.
+                let low_code = match code {
+                    PRIM_LT => PRIM_ULT,
+                    PRIM_LE => PRIM_ULE,
+                    PRIM_GT => PRIM_UGT,
+                    PRIM_GE => PRIM_UGE,
+                    _ => code,
+                };
+                let low = c.push(CORE_PRIMOP, CT_BOOL, low_code, lo, rhs);
+                let result = match code {
+                    PRIM_EQ => c.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, same, low),
+                    PRIM_NEQ => {
+                        let different = c.push(CORE_PRIMOP, CT_BOOL, PRIM_NOT, same, NO_CORE);
+                        c.push(CORE_PRIMOP, CT_BOOL, PRIM_OR, different, low)
+                    }
+                    _ => {
+                        let high = c.push(CORE_PRIMOP, CT_BOOL, code, hi, upper);
+                        let (start, count) = c.push_extra(&[same, low, high]);
+                        c.push(CORE_IF, CT_BOOL, 0, start, count)
+                    }
+                };
+                Some((1, result))
+            }
+            b"and" | b"or" | b"xor" => {
+                self.input.expect(b",")?;
+                let (rhs, upper) = self.wide_operand(c)?;
+                let code = match op {
+                    b"and" => PRIM_BIT_AND,
+                    b"or" => PRIM_BIT_OR,
+                    _ => PRIM_BIT_XOR,
+                };
+                let low = c.push(CORE_PRIMOP, CT_I64, code, lo, rhs);
+                let high = c.push(CORE_PRIMOP, CT_I64, code, hi, upper);
+                Some(self.pair(low, high))
+            }
             b"trunc" => {
                 self.input.expect(b"to")?;
                 let dest = self.input.width()?;
@@ -298,7 +362,7 @@ impl Fragment<'_> {
         let pred = if cmp { self.input.next()? } else { op };
         let width = self.input.width()?;
         if width == 128 {
-            return self.wide_instruction(c, op);
+            return self.wide_instruction(c, op, pred);
         }
         let mut a = self.operand(c, width)?;
         if matches!(op, b"trunc" | b"sext" | b"zext") {
@@ -318,19 +382,7 @@ impl Fragment<'_> {
         self.input.expect(b",")?;
         let mut b = self.operand(c, width)?;
         if cmp {
-            let code = match pred {
-                b"eq" => PRIM_EQ,
-                b"ne" => PRIM_NEQ,
-                b"ult" => PRIM_ULT,
-                b"ule" => PRIM_ULE,
-                b"ugt" => PRIM_UGT,
-                b"uge" => PRIM_UGE,
-                b"slt" => PRIM_LT,
-                b"sle" => PRIM_LE,
-                b"sgt" => PRIM_GT,
-                b"sge" => PRIM_GE,
-                _ => return None,
-            };
+            let code = comparison(pred)?;
             if pred.starts_with(b"s") {
                 a = signed(c, a, width);
                 b = signed(c, b, width);

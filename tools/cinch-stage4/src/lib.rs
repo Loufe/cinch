@@ -2503,6 +2503,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn wide_comparisons_use_both_words_and_only_sign_the_high_word() {
+        let exe = build_fixture("wide_compare");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn wide_reads_capture_both_words_and_check_the_full_range() {
         use std::os::unix::process::ExitStatusExt;
         let (_, ir) = fixture_ir(&[("Main", &stage4_fixture("wide"))]);
