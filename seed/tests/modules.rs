@@ -232,7 +232,10 @@ fn multi_module_file_links_and_runs() {
 
 #[test]
 fn a_module_can_import_a_signature_declared_later_in_the_same_file() {
-    let dir = write_project(&[(common::cinch_corpus::source("modules", "a_module_can_import_a_signature_declared_later_in_the_same_file"), common::cinch_corpus::source("modules", "a_module_can_import_a_signature_declared_later_in_the_same_file_2"))]);
+    let dir = write_project(&[(
+        "Main.cinch",
+        common::cinch_corpus::source("modules", "a_module_can_import_a_signature_declared_later_in_the_same_file"),
+    )]);
     assert_eq!(run_entry(&dir, "Main.cinch").expect("dependency before its importer"), 213);
     let main = common::project_interface(&dir, "Main.cinch", "Main");
     assert!(main.imports.iter().any(|dependency| dependency.module == "LocalSignature"));

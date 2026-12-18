@@ -16,14 +16,14 @@ import data/string
 import text/show (nat-to-string)
 import algebra/semigroup
 import function/combinators (fst)
-import cinch/parse/type (is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
+import cinch/parse/type (token-budget, is-colon-t, is-qual-slash-t, PBad, POk, Ps, is-punct-t, op-name-of)
 import cinch/parse/type (effect-row-items-f, parse-bounds, parse-params, parse-path, parse-type, parens-followed-by-darrow)
 import cinch/parse/type (parse-type-infix, sp-of)
 import cinch/parse/token (Fix, PTBench, PTBenchOnly, PTErr, PTOGroup, PTOIgnore, PTOMeasurement, PTORetries, PTOSamples)
 import cinch/parse/token (PTOSerial, PTOShouldFail, PTOTag, PTOThroughputBytes, PTOThroughputElements, PTOTimeout, PTOWarmup)
-import cinch/parse/token (PTOpt, PTTest, PTTestOnly, ParsedTestItem, ParsedTestOpt, compile-fail-attribute, drop-toks)
+import cinch/parse/token (PTOpt, PTTest, PTTestOnly, ParsedTestItem, ParsedTestOpt, compile-fail-attribute, recover-decl)
 import cinch/parse/token (field-attribute-tail, hotpatch-attribute, is-word-t, list-start-span, run-span, slice-src, str-nat)
-import cinch/parse/token (take-bal, test-attribute)
+import cinch/parse/token (is-boundary-tok, take-region, test-attribute)
 import cinch/parse/pattern (expect-colon-t, attach-bad-target-hints, attach-compile-fail-attrs, attach-hints-for-decl, attach-mutate-attrs)
 import cinch/parse/pattern (expect-punct-t, expect-word-t, inline-attribute, inline-subject, mutate-attribute, parse-pats)
 import cinch/parse/pattern (parse-value-name, stage-word-t)
@@ -44,11 +44,11 @@ export DeriveExpandState (..), JsonDeriveOptions (..), decls-loop, derive-generi
 export derive-json-types-alias, derive-string-alias, meta-attr-marker-owner, parse-block, parse-decl-recover
 export parse-json-attr-bool, parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str
 
-decl-fuel: List LToken -> Nat
-decl-fuel toks = (list-length toks) * 16 + 128
+decl-fuel: List LToken -> Bytes -> Nat
+decl-fuel toks src = token-budget toks src * 16 + 128
 
 parse-block: List LToken -> Bytes -> List (String, Fix) -> Ps (List Decl)
-parse-block toks src fix = parse-block-f (decl-fuel toks) toks src fix
+parse-block toks src fix = parse-block-f (decl-fuel toks src) toks src fix
 
 #[decreases(fuel)]
 parse-block-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (List Decl)
@@ -61,7 +61,7 @@ parse-block-f fuel toks src fix =
     [] -> PBad
 
 decls-loop: List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
-decls-loop toks src fix acc = decls-loop-f (decl-fuel toks) toks src fix acc
+decls-loop toks src fix acc = decls-loop-f (decl-fuel toks src) toks src fix acc
 
 #[decreases(fuel)]
 decls-loop-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
@@ -718,7 +718,7 @@ decl-step fuel toks src fix acc =
         PBad -> POk (reverse acc) toks
 
 parse-decl-recover: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
-parse-decl-recover toks src fix = parse-decl-recover-f (decl-fuel toks) toks src fix
+parse-decl-recover toks src fix = parse-decl-recover-f (decl-fuel toks src) toks src fix
 
 #[decreases(fuel)]
 parse-decl-recover-f: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
@@ -727,11 +727,12 @@ parse-decl-recover-f fuel toks src fix =
   else case refuse-retired toks of
     Some refusal ->
       let sp = retired-span refusal in
-      POk (DUnmodeled sp (retired-message refusal)) (drop-toks toks (list-length (take-bal toks 0 [])))
+      case recover-decl toks of
+        (_, tail) -> POk (DUnmodeled sp (retired-message refusal)) tail
     None -> case parse-decl (fuel - 1) toks src fix of
       POk d rest -> POk d rest
-      PBad -> case take-bal toks 0 [] of
-        consumed -> POk (DUnmodeled (run-span toks consumed) (slice-src src (run-span toks consumed))) (drop-toks toks (list-length consumed))
+      PBad -> case recover-decl toks of
+        (sp, tail) -> POk (DUnmodeled sp (slice-src src sp)) tail
 
 -- ------------------------------------------------------------------
 -- Declarations.
@@ -1065,14 +1066,14 @@ hiding-open toks = case toks of
 -- accepts; the accumulator reverses at the closing parenthesis.
 parse-export: List LToken -> Bytes -> Ps Decl
 parse-export toks src = case toks of
-  t : rest -> case export-sub-list (take-bal rest 0 []) of
+  t : rest -> let (body, boundary) = take-region is-boundary-tok rest in case export-sub-list body of
     -- A sub-list that is not `(..)` belongs to the export item, so it is
     -- refused by name instead of being read as a plain export of the
     -- name before the parenthesis.
-    Some (site, message) -> POk (DUnmodeled site message) (drop-toks toks (list-length (take-bal toks 0 [])))
-    None -> case export-items (list-length rest + 1) rest [] of
+    Some (site, message) -> POk (DUnmodeled site message) boundary
+    None -> case export-items (list-length body + 1) rest [] of
       POk items rest1 -> if at-boundary rest1 then
-        POk (DExport (sp-of t) (slice-src src (run-span toks (take-bal rest 0 []))) items) rest1
+        POk (DExport (sp-of t) (slice-src src (run-span toks body)) items) rest1
         else PBad
       PBad -> PBad
   [] -> PBad
@@ -1109,21 +1110,21 @@ same-source-line first second = span-line first == span-line second
 export-items: Nat -> List LToken -> List ExportItem -> Ps (List ExportItem)
 export-items fuel toks acc =
   if fuel == 0 then PBad
-  else case export-item toks of
+  else case export-item fuel toks of
     POk item rest -> case rest of
       t : rest1 -> if is-punct-t (lt-token t) "," then export-items (fuel - 1) rest1 (item : acc)
         else POk (reverse (item : acc)) rest
       [] -> POk (reverse (item : acc)) []
     PBad -> PBad
 
-export-item: List LToken -> Ps ExportItem
-export-item toks = case toks of
+export-item: Nat -> List LToken -> Ps ExportItem
+export-item fuel toks = case toks of
   t : rest ->
     if is-word-t (lt-token t) "module" then
       case parse-path rest of
         POk path rest1 -> POk (ExportModule (sp-of t) path) rest1
         PBad -> PBad
-    else case export-name-parts (list-length toks + 1) toks [] of
+    else case export-name-parts fuel toks [] of
       POk parts rest1 -> case rest1 of
         -- `T (..)` exports the type with everything that names it: its
         -- constructors, and for a record its field access. The plain
@@ -1224,7 +1225,7 @@ parse-law: List LToken -> Bytes -> List (String, Fix) -> Ps Decl
 parse-law toks src fix = case expect-word-t toks "law" of
   POk sp rest -> case parse-value-name rest of
     POk name tail -> case expect-colon-t tail of
-      POk separator body -> case law-syntax (list-length body + 1) body src fix of
+      POk separator body -> case law-syntax (token-budget body src + 1) body src fix of
         POk syntax more -> POk (DLaw sp name syntax) more
         PBad -> PBad
       PBad -> PBad

@@ -1,33 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Exact 1-byte token tags aligned with `compiler/cinch/parse/token-soa.cinch`.
-constant uchar TOK_VAR        = 0;
-constant uchar TOK_CON        = 1;
-constant uchar TOK_OP         = 2;
-constant uchar TOK_INT        = 3;
-constant uchar TOK_FLOAT      = 4;
-constant uchar TOK_STR        = 5;
-constant uchar TOK_CHAR       = 6;
-constant uchar TOK_WORD       = 7;
-constant uchar TOK_PUNCT      = 8;
-constant uchar TOK_ATTR       = 9;
-constant uchar TOK_INNER_ATTR = 10;
-constant uchar TOK_COLON      = 11;
-constant uchar TOK_QUAL_SLASH = 12;
-constant uchar TOK_PROJ_DOT   = 13;
-constant uchar TOK_OPTIC_DOT  = 14;
-constant uchar TOK_LARROW_OPT = 15;
-constant uchar TOK_PRIM_FRAG  = 16;
-constant uchar TOK_TICK_NAME  = 17;
-constant uchar TOK_TICK_TYPE  = 18;
-constant uchar TOK_EOF        = 19;
-
-// Token flags
-constant uchar FLAG_LINE_START  = 1;
-constant uchar FLAG_COL0        = 2;
-constant uchar FLAG_OPEN_DELIM  = 4;
-constant uchar FLAG_CLOSE_DELIM = 8;
+// TOKEN_TAGS_FROM_CINCH
 
 struct SliceDesc {
     uint start_off;

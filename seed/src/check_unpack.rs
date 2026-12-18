@@ -110,7 +110,7 @@ impl Checker {
 
     fn compute_unpack_plans(&mut self) -> Result<()> {
         for (record, requested) in self.unpack_requests.clone() {
-            let (module, name) = record.0.rsplit_once('.').expect("qualified constructor");
+            let (module, name) = record.parts().expect("qualified constructor");
             let info = &self.qualified[&(module.to_string(), name.to_string())];
             let ValueKind::Ctor { field_binders, field_tys, field_erased, .. } = &info.kind else { unreachable!() };
             let mut fields = Vec::new();

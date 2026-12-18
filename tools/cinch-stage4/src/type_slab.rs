@@ -13,7 +13,7 @@ pub const TY_PRIM_BOOL: u8 = 3;
 pub const TY_PRIM_CHAR: u8 = 4;
 pub const TY_PRIM_STR: u8 = 5;
 pub const TY_PRIM_PTR: u8 = 6;
-pub const TY_CON: u8 = 7;      // data_a = def_id (or hash low), data_b = arity
+pub const TY_CON: u8 = 7;      // data_a = declaration index or NO_NODE, data_b = arity
 pub const TY_APP: u8 = 8;      // data_a = fn TypeId, data_b = arg TypeId
 pub const TY_ARROW: u8 = 9;    // data_a = param TypeId, data_b = ret TypeId, flags = mult|eff
 pub const TY_FORALL: u8 = 10;  // data_a = binder count, data_b = body TypeId
@@ -258,6 +258,7 @@ impl LocalCellStore {
                 self.unify(global, a1, b1, depth + 1) && self.unify(global, a2, b2, depth + 1)
             }
             TY_LIST => self.unify(global, a1, b1, depth + 1),
+            TY_CON => a1 == b1 || a1 == u32::MAX || b1 == u32::MAX,
             _ => true,
         }
     }

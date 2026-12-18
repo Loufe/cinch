@@ -1979,10 +1979,10 @@ impl ObjectCache {
         })
     }
 
-    pub fn key(&self, shard: &Path, flags: &[String]) -> Result<PathBuf, String> {
-        let mut parts = Vec::with_capacity(2 + flags.len());
-        parts.push(self.toolchain.clone());
-        parts.push(sha256::file_hash(shard).map_err(|e| format!("hash {}: {e}", shard.display()))?);
+    // Snapshot the profile identity once per compilation batch. Clang still
+    // receives the original path. Never retain this across build passes.
+    pub(crate) fn normalized_flags(flags: &[String]) -> Result<Vec<String>, String> {
+        let mut parts = Vec::with_capacity(flags.len());
         for flag in flags {
             if let Some(path) = Self::profile_use_path(flag) {
                 let digest = sha256::file_hash(path)
@@ -1992,10 +1992,25 @@ impl ObjectCache {
                 parts.push(flag.clone());
             }
         }
-        let identity = parts.join("\0");
-        Ok(self
-            .directory
-            .join(format!("{}.o", sha256::digest(identity.as_bytes()))))
+        Ok(parts)
+    }
+
+    pub fn key(&self, shard: &Path, flags: &[String]) -> Result<PathBuf, String> {
+        self.shard_key(shard, &Self::normalized_flags(flags)?)
+    }
+
+    pub(crate) fn shard_key(&self, shard: &Path, normalized: &[String]) -> Result<PathBuf, String> {
+        let hash = sha256::file_hash(shard).map_err(|e| format!("hash {}: {e}", shard.display()))?;
+        Ok(self.key_for_digest(&hash, normalized))
+    }
+
+    pub(crate) fn key_for_digest(&self, hash: &str, normalized: &[String]) -> PathBuf {
+        let mut identity = format!("{}\0{hash}", self.toolchain);
+        for flag in normalized {
+            identity.push('\0');
+            identity.push_str(flag);
+        }
+        self.directory.join(format!("{}.o", sha256::digest(identity.as_bytes())))
     }
 
     pub fn fetch(&mut self, entry: &Path, obj: &Path) -> bool {
@@ -2076,12 +2091,13 @@ pub fn compile_shards_measured(
     flags.extend(extra.iter().cloned());
 
     let mut entries: Vec<Option<PathBuf>> = Vec::with_capacity(shards.len());
-    for shard in shards {
-        if let Some(ref c) = cache {
-            entries.push(Some(c.key(shard, &flags)?));
-        } else {
-            entries.push(None);
+    if let Some(ref c) = cache {
+        let normalized = ObjectCache::normalized_flags(&flags)?;
+        for shard in shards {
+            entries.push(Some(c.shard_key(shard, &normalized)?));
         }
+    } else {
+        entries.resize(shards.len(), None);
     }
 
     let mut pending = Vec::new();

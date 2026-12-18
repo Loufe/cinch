@@ -40,7 +40,7 @@ import cinch/runtime-ir/ev (emit-let, ev-external-allocator, ev-external-arena-a
 import cinch/runtime-ir/prim (allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case, memo-scope, mvar-call, primitive, store-value-fields)
 import cinch/runtime-ir/match (branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, late-case, poly-components, poly-project, tuple)
 
-export app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-lent-worker, external-worker, recursive-locals
+export app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-word-worker, external-worker, recursive-locals
 
 -- Building the callbacks is finite; invoking them re-enters the emitter
 -- through an indirect call, outside the structural termination analysis.
@@ -589,11 +589,10 @@ external-worker unit w =
         global-parts w ["declare void ", target, "(", join (out : params), ")"]
         else global-parts w ["declare ", result, " ", target, "(", join params, ")"]
   in global decl (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
-external-lent-worker: RuntimeUnit -> Writer -> Writer
-external-lent-worker unit w = case unit.lent of
-  Some (LentContract modes entry width) ->
-    global-parts w ["declare i64 ", llvm-object-symbol entry, "(", join (repeat-word-types width), ")"]
-  None -> external-worker unit w
+-- Both lent and packed result workers publish a word-only entry.
+external-word-worker: String -> Nat -> Writer -> Writer
+external-word-worker entry width w =
+  global-parts w ["declare i64 ", llvm-object-symbol entry, "(", join (repeat-word-types width), ")"]
 external-dict-worker: RuntimeUnit -> Writer -> Writer
 external-dict-worker unit w = global (global-parts w ["declare ", (case unit.result of Some code -> class-llvm code; None -> "i64"), " ", llvm-object-symbol (unit.symbol), "(", join (external-param-types (unit.params)), ") nounwind willreturn memory(none)"])
   (cat ["declare i64 ", llvm-object-symbol (unit.closure), "() nounwind willreturn memory(none)"])
@@ -688,7 +687,7 @@ specialize-hashmap-call definitions locals w sp result-ty name actuals evidence 
                 if same-classes arg-codes (unit.params) && (case unit.result of Some rc -> rc == res-code; None -> False) then
                   (case (wide-code (res-code : arg-codes), unit.lent) of
                     (False, Some (LentContract modes entry width)) | list-length modes == list-length args ->
-                      let ready = request-demand (ExternalLentDemand unit) w in
+                      let ready = request-demand (ExternalWordDemand entry width) w in
                       Some (case (eval-borrow-args (expr-hooks ())) definitions locals ready args modes of
                         (next, values, post-drops) -> case call next (llvm-object-symbol entry) (pad-word-args width values) of
                           (called, value) -> (drop-locals post-drops called, value))
@@ -880,10 +879,10 @@ external-call-unit definitions locals w sp unit sc givens args =
                 let eff-unit = if ext-isa == 0 then unit else (case local-isa-scope locals of
                   Some (cm, True) | isa-mask-covers cm ext-isa ->
                     let sym = cat [unit.symbol, "$isa_", nat-to-hex ext-isa] in
-                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape)
+                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape) None
                   Some (cm, False) ->
                     let sym = cat [unit.symbol, "$base"] in
-                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape)
+                    RuntimeUnit sym (cat [sym, ".object-closure"]) (unit.params) (unit.result) None (unit.non-escape) None
                   other -> unit) in
                 let is-isa-probe = ext-isa /= 0 && (unit.symbol == "prim/wide.cpu-has-aes" || unit.symbol == "prim/wide.cpu-has-clmul" || unit.symbol == "prim/wide.cpu-has-sha2" || unit.symbol == "prim/wide.cpu-has-sha3" || unit.symbol == "prim/wide.cpu-has-sha512" || unit.symbol == "prim/wide.cpu-has-sve" || unit.symbol == "prim/wide.cpu-has-sve2" || unit.symbol == "prim/wide.cpu-has-sme" || unit.symbol == "prim/wide.cpu-has-sme2" || unit.symbol == "prim/wide.cpu-has-sme-fa64" || unit.symbol == "prim/wide.cpu-has-avx2" || unit.symbol == "prim/wide.cpu-has-avx512" || unit.symbol == "prim/wide.cpu-has-vaes" || unit.symbol == "prim/wide.cpu-has-vpclmul" || unit.symbol == "prim/wide.cpu-has-shani") in
                 let probe-const = if not is-isa-probe then None else (case local-isa-scope locals of
@@ -898,7 +897,7 @@ external-call-unit definitions locals w sp unit sc givens args =
                     None ->
                       (case (wide-code (result : expected), eff-unit.lent) of
                         (False, Some (LentContract modes entry width)) | list-length modes == native-count ->
-                          let ready = request-demand (ExternalLentDemand eff-unit) w
+                          let ready = request-demand (ExternalWordDemand entry width) w
                               ev-drops = given-borrow-drops givens ev-types (take-bools evidence-count modes)
                               arg-mask = drop-bools evidence-count modes
                           in (case (eval-borrow-args (expr-hooks ())) definitions locals ready args arg-mask of
@@ -916,7 +915,7 @@ external-call-unit definitions locals w sp unit sc givens args =
                 else
                   (case eff-unit.lent of
                     Some (LentContract modes entry width) | list-length modes == native-count ->
-                      let ready = request-demand (ExternalLentDemand eff-unit) w
+                      let ready = request-demand (ExternalWordDemand entry width) w
                           ev-drops = given-borrow-drops givens ev-types (take-bools evidence-count modes)
                           arg-mask = drop-bools evidence-count modes
                       in (case (eval-borrow-args (expr-hooks ())) definitions locals ready (take-terms (list-length params) args) arg-mask of

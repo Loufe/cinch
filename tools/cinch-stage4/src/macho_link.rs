@@ -71,21 +71,16 @@ const CS_EXECSEG_MAIN_BINARY: u64 = 0x1;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
     fn pthread_jit_write_protect_np(enabled: libc::c_int);
     fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
     fn clonefile(src: *const libc::c_char, dst: *const libc::c_char, flags: u32) -> libc::c_int;
 }
 
 #[cfg(target_os = "macos")]
-#[inline]
-fn sha256_hardware(data: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    unsafe {
-        CC_SHA256(data.as_ptr(), data.len() as u32, out.as_mut_ptr());
-    }
-    out
-}
+#[path = "../../cinch-bootstrap/src/sha256/apple.rs"]
+mod apple;
+#[cfg(target_os = "macos")]
+use apple::digest_bytes as sha256_hardware;
 
 #[cfg(not(target_os = "macos"))]
 fn sha256_hardware(_data: &[u8]) -> [u8; 32] {

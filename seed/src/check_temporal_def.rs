@@ -198,7 +198,7 @@ impl Checker {
         let module = self.current_module.clone();
         let facts = collect_termination_facts(
             &module,
-            id.0.rsplit_once('.').map(|(_, n)| n).unwrap_or(&id.0),
+            id.parts().map(|(_, n)| n).unwrap_or(&id.0),
             &eq_refs,
             &|head, site| self.termination_vocab(&module, head, Some(site)),
         );

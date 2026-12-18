@@ -637,7 +637,7 @@ fn emit_module_cow(
     // units are roots. No callee is replaced by an opaque external declaration.
     if kind == EmissionKind::LibraryIr && !shipped_modules.is_empty() {
         for function in &program.fns {
-            if let Some((module, _)) = function.id.0.rsplit_once('.') {
+            if let Some((module, _)) = function.id.parts() {
                 defined.insert(module.to_string());
             }
         }
@@ -726,7 +726,7 @@ fn emit_module_cow(
             reg.products = product_ctors(program, &reg);
             reg.cpr = cpr_units(program, &reg);
             reg.sum_ctors = uniform_sum_ctors(program, &reg);
-            reg.csr = csr_units(program, &reg);
+            reg.csr = csr_units(program, &reg, emit_modules);
         }
         reg.tailcc = tail_units(program, &reg, &profile.arch);
     }
@@ -1496,6 +1496,14 @@ fn emit_module_cow(
                 "declare i64 @{}()\n",
                 quote(&format!("{sym}.object-closure"))
             ));
+        }
+    }
+    for sym in &declared {
+        if reg.csr.contains_key(sym) {
+            let arity = reg.arity[sym];
+            let entry = tailcc_body(&reg.tail_sig(sym, arity).0);
+            let words = vec!["i64"; arity].join(", ");
+            out.push_str(&format!("declare i64 @{}({words})\n", quote(&entry)));
         }
     }
     if !emit_modules.is_empty() {
@@ -2511,6 +2519,19 @@ impl Registry {
                 ("params", classes(params)?),
                 ("result", result.map(class).transpose()?.unwrap_or(J::Null)),
             ];
+            // Offer the same word worker only when a consumer can call it
+            // with the published word parameters and C calling convention.
+            if let Some(csr) = self.csr.get(name.as_str()).filter(|_| {
+                !self.tailcc.contains(name.as_str()) && !self.narrow_sigs.contains_key(name.as_str())
+                    && params.iter().all(|c| matches!(c, Class::Raw | Class::Obj | Class::TObj))
+            }) {
+                if let Some((tag, sentinel)) = csr.niche {
+                    row.push(("result_niche", J::Arr(vec![
+                        csr.arms[tag].ctor.clone().into(), csr.arms[1 - tag].ctor.clone().into(),
+                        (tag as u64).into(), (sentinel < 0).into(), sentinel.unsigned_abs().into(),
+                    ])));
+                }
+            }
             // The lent convention a separately compiled caller may use
             // instead of the owned symbol: which parameters the worker only
             // borrows, and the worker's symbol and width.
@@ -5508,9 +5529,11 @@ impl Cpr {
 
 /// Small-sum constructed result: two uniform constructors with distinct tags
 /// (`0..=255`) and `0..=2` non-wide fields each, returned unboxed in registers
-/// as `{ i8, i64 }` or `{ i8, i64, i64 }`.
+/// as one niche word or a tag followed by one or two payload words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Csr {
+    /// Nullary constructor tag and its reserved payload word.
+    niche: Option<(usize, i64)>,
     arms: [Cpr; 2],
     words: usize,
 }
@@ -5527,15 +5550,37 @@ impl Csr {
         if !(1..=2).contains(&words) {
             return None;
         }
-        Some(Csr { arms: [a, b], words })
+        Some(Csr { niche: None, arms: [a, b], words })
     }
 
     fn ty(&self) -> &'static str {
-        if self.words == 1 {
+        if self.niche.is_some() {
+            "i64"
+        } else if self.words == 1 {
             "{ i8, i64 }"
         } else {
             "{ i8, i64, i64 }"
         }
+    }
+
+    // Keep ownership, matching and boxing common to both result layouts.
+    fn unpack(&self, b: &mut Builder, r: &str) -> (String, Vec<String>) {
+        let tag = b.reg();
+        if let Some((empty, sentinel)) = self.niche {
+            let high_tag = b.reg();
+            let cmp = if empty == 0 { "ne" } else { "eq" };
+            b.line(&format!("{high_tag} = icmp {cmp} i64 {r}, {sentinel}"));
+            b.line(&format!("{tag} = zext i1 {high_tag} to i8"));
+            return (tag, vec![r.to_string()]);
+        }
+        let ty = self.ty();
+        b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+        let vals = (1..=self.words).map(|i| {
+            let word = b.reg();
+            b.line(&format!("{word} = extractvalue {ty} {r}, {i}"));
+            word
+        }).collect();
+        (tag, vals)
     }
 
     fn arm(&self, ctor: &str) -> Option<&Cpr> {
@@ -6019,7 +6064,7 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
 /// Units whose every tail leaf builds one of two uniform constructors (with
 /// distinct tags and 0..=2 non-wide fields, at least one having >=1 field),
 /// returned unboxed in registers as `{ i8, i64 }` or `{ i8, i64, i64 }`.
-fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
+fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> HashMap<String, Csr> {
     enum Leaf {
         Ctor(String),
         Call(String),
@@ -6060,10 +6105,33 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     let mut calls: HashMap<String, Vec<String>> = HashMap::new();
     let mut single_ctor: HashMap<String, String> = HashMap::new();
     let mut out: HashMap<String, Csr> = HashMap::new();
+    // Import only explicitly advertised workers. The boxed closure entry is
+    // still used for partial applications and objects without this contract.
+    for (name, abi) in &p.imported_units {
+        let Some((empty, payload, tag, sentinel)) = &abi.result_niche else { continue };
+        if *tag < 2 && (reg.external_units.contains(name) || !emitted_symbol(name, emit_modules))
+            && reg.arity.get(empty) == Some(&0) && reg.arity.get(payload) == Some(&1)
+            && !reg.narrow_sigs.contains_key(name)
+            && reg.tail_width.get(name).is_none_or(|&w| w == abi.params.len())
+        {
+            let a = Cpr { ctor: empty.clone(), tag: *tag, fields: vec![] };
+            let b = Cpr { ctor: payload.clone(), tag: 1 - tag, fields: vec![Class::Raw] };
+            if let Some(mut csr) = Csr::from_pair(a, b) {
+                csr.niche = Some((*tag, *sentinel));
+                out.insert(name.clone(), csr);
+            }
+        }
+    }
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
         let name = &f.id.0;
-        if !reg.fn_units.contains(name.as_str())
+        let lent = emitted_symbol(name, emit_modules) && f.meta.contract.result_niche.is_some()
+            && reg.owned_entry.contains(name.as_str())
+            && reg.tail_width.get(name.as_str()) == Some(&f.arity())
+            && !reg.narrow_sigs.contains_key(name.as_str())
+            && !reg.val_sigs.contains_key(name.as_str())
+            && !matches!(p.lent_entries.get(name.as_str()), Some(crate::core::LentEntry::Imported { .. }));
+        if (!reg.fn_units.contains(name.as_str()) && !lent)
             || reg.cpr.contains_key(name.as_str())
             || p.main.as_ref() == Some(&f.id)
         {
@@ -6165,9 +6233,13 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
                 let (Some(ca), Some(cb)) = (reg.sum_ctors.get(*a), reg.sum_ctors.get(*b)) else {
                     continue;
                 };
-                let Some(csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
+                let Some(mut csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
                     continue;
                 };
+                csr.niche = f.meta.contract.result_niche.filter(|&(tag, _)| {
+                    tag < 2 && csr.arms[0].tag == 0 && csr.arms[1].tag == 1
+                        && csr.arms[tag].fields.is_empty() && csr.arms[1 - tag].fields == [Class::Raw]
+                });
                 out.insert(name.to_string(), csr);
             }
             [a] if !called.is_empty() => {
@@ -6206,7 +6278,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     loop {
         let bad: Vec<String> = out
             .iter()
-            .filter(|(u, csr)| calls[*u].iter().any(|g| out.get(g) != Some(csr)))
+            .filter(|(u, csr)| calls.get(*u).is_some_and(|gs| gs.iter().any(|g| out.get(g) != Some(csr))))
             .map(|(u, _)| u.clone())
             .collect();
         if bad.is_empty() {
@@ -6376,9 +6448,7 @@ fn sum_uses_only_take_apart(body: &Core, x: LocalId, csr: &Csr) -> bool {
 
 /// Box a small-sum aggregate `{ i8, i64 }` / `{ i8, i64, i64 }` into its heap/static block.
 fn box_sum(b: &mut Builder, csr: &Csr, r: &str) -> String {
-    let ty = csr.ty();
-    let tag = b.reg();
-    b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+    let (tag, vals) = csr.unpack(b, r);
     let is0 = b.reg();
     b.line(&format!("{is0} = icmp eq i8 {tag}, {}", csr.arms[0].tag));
     let l0 = b.label();
@@ -6387,12 +6457,7 @@ fn box_sum(b: &mut Builder, csr: &Csr, r: &str) -> String {
     b.line(&format!("br i1 {is0}, label %{l0}, label %{l1}"));
     let emit_arm = |b: &mut Builder, arm: &Cpr, lbl: &str| -> String {
         b.start(lbl);
-        let mut words = Vec::with_capacity(arm.fields.len());
-        for i in 0..arm.fields.len() {
-            let w = b.reg();
-            b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-            words.push(format!("i64 {w}"));
-        }
+        let words: Vec<_> = vals.iter().take(arm.fields.len()).map(|w| format!("i64 {w}")).collect();
         let blk = b.reg();
         b.line(&format!("{blk} = call i64 @{}({})", quote(&arm.ctor), words.join(", ")));
         b.line(&format!("br label %{lj}"));
@@ -6711,7 +6776,11 @@ fn build_unit(
     let tailcc = fn_body && reg.tailcc.contains(name);
     let cpr = if fn_body { reg.cpr.get(name) } else { None };
     let val_sig = reg.val_sigs.get(name);
-    let csr = if fn_body && cpr.is_none() && val_sig.is_none() { reg.csr.get(name) } else { None };
+    let csr = match body {
+        UnitBody::TailWorker(f) => reg.csr.get(f.id.0.as_str()),
+        UnitBody::Fn(_) if cpr.is_none() && val_sig.is_none() && !reg.tail_width.contains_key(name) => reg.csr.get(name),
+        _ => None,
+    };
     let cc = if tailcc { "tailcc " } else { "" };
     let header = if let Some(vsig) = val_sig {
         fn_header_val(name, arity, &noundef_params, narrow, vsig)
@@ -6760,28 +6829,11 @@ fn build_unit(
     } else if let Some(csr) = csr {
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
         let ty = csr.ty();
-        let mut text = format!(
-            "{} {{\nentry:\n  %r = call {cc}{ty} @{}({})\n  %tag = extractvalue {ty} %r, 0\n  %is0 = icmp eq i8 %tag, {}\n  br i1 %is0, label %a0, label %a1\n",
-            fn_header(name, arity, None, &noundef_params, narrow),
-            quote(&tailcc_body(name)),
-            args.join(", "),
-            csr.arms[0].tag
-        );
-        for (idx, arm) in csr.arms.iter().enumerate() {
-            text.push_str(&format!("a{idx}:\n"));
-            let mut words = Vec::with_capacity(arm.fields.len());
-            for i in 0..arm.fields.len() {
-                text.push_str(&format!("  %f{idx}_{i} = extractvalue {ty} %r, {}\n", i + 1));
-                words.push(format!("i64 %f{idx}_{i}"));
-            }
-            text.push_str(&format!(
-                "  %b{idx} = call i64 @{}({})\n  ret i64 %b{idx}\n",
-                quote(&arm.ctor),
-                words.join(", ")
-            ));
-        }
-        text.push_str("}\n\n");
-        text
+        let mut wrapper = Builder::new();
+        wrapper.line(&format!("%r = call {cc}{ty} @{}({})", quote(&tailcc_body(name)), args.join(", ")));
+        let boxed = box_sum(&mut wrapper, csr, "%r");
+        wrapper.line(&format!("ret i64 {boxed}"));
+        format!("{} {{\nentry:\n{}}}\n\n", fn_header(name, arity, None, &noundef_params, narrow), wrapper.code)
     } else if tailcc {
         let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
@@ -7426,7 +7478,7 @@ fn call_unit(b: &mut Builder, reg: &Registry, name: &str, args: &[String]) -> St
         drop_lent(b, reg, name, args);
         return box_product(b, cpr, &r);
     }
-    if let Some(csr) = reg.csr.get(name) {
+    if let Some(csr) = reg.csr.get(name).filter(|_| !reg.owned_entry.contains(name)) {
         let cc = if reg.tailcc.contains(name) { "tailcc " } else { "" };
         let r = b.reg();
         b.line(&format!("{r} = call {cc}{} @{}({})", csr.ty(), quote(&tailcc_body(name)), typed.join(", ")));
@@ -17512,15 +17564,7 @@ impl CoreEmitter<'_, '_> {
                     }
                     Some((unit, _)) if self.reg.csr.get(&unit) == Some(csr) => {
                         let r = self.call_sum(&unit, args)?;
-                        let ty = csr.ty();
-                        let tag = self.b.reg();
-                        self.b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
-                        let mut vals = Vec::with_capacity(csr.words);
-                        for i in 0..csr.words {
-                            let w = self.b.reg();
-                            self.b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-                            vals.push(w);
-                        }
+                        let (tag, vals) = csr.unpack(self.b, &r);
                         self.settle_tokens(dest.base());
                         if let Dest::Sum { tag_slot, slots, label, .. } = dest {
                             self.b.line(&format!("store i8 {tag}, ptr {tag_slot}"));
@@ -18574,6 +18618,11 @@ impl CoreEmitter<'_, '_> {
     /// Return `(tag, vals)` as this small-sum result's aggregate.
     fn ret_sum(&mut self, tag: usize, vals: &[String]) {
         let Some(csr) = self.csr.clone() else { return };
+        if let Some((empty, sentinel)) = csr.niche {
+            let word = if tag == empty { sentinel.to_string() } else { vals[0].clone() };
+            self.b.line(&format!("ret i64 {word}"));
+            return;
+        }
         let ty = csr.ty();
         let mut agg = self.b.reg();
         self.b.line(&format!("{agg} = insertvalue {ty} poison, i8 {tag}, 0"));
@@ -18603,7 +18652,7 @@ impl CoreEmitter<'_, '_> {
         let ty = self.reg.csr[unit].ty();
         let cc = if self.reg.tailcc.contains(unit) { "tailcc " } else { "" };
         let r = self.b.reg();
-        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(unit)), typed.join(", ")));
+        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(&self.reg.tail_sig(unit, args.len()).0)), typed.join(", ")));
         Ok(r)
     }
 

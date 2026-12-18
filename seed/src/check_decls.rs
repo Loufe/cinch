@@ -14289,7 +14289,7 @@ impl Checker {
             .enumerate()
             .filter(|(_, f)| {
                 !self.cancel_fns.contains_key(f.id.0.as_str())
-                    && !f.id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                    && !f.id.parts().is_some_and(|(m, n)| {
                         self.logical.contains(&(m.to_string(), n.to_string()))
                     })
             })
@@ -14764,7 +14764,7 @@ impl Checker {
                 self.erasure_bodies.remove(&gid);
                 self.erasure_type_params.remove(&gid);
             }
-            if let Some((owner, name)) = gid.0.rsplit_once('.') {
+            if let Some((owner, name)) = gid.parts() {
                 let key = (owner.to_string(), name.to_string());
                 for f in facts {
                     if let Some(pos) = f
@@ -19992,6 +19992,7 @@ impl Checker {
             let mut sig_tys: Vec<Ty> = doms_safety.iter().map(|t| self.uni.zonk(t)).collect();
             sig_tys.push(self.uni.zonk(&rest));
             if erased_suffix.is_none() {
+                meta.contract.result_niche = sig_tys.last().and_then(|ty| self.specialized_result_niche(ty, eqs[0].span));
                 meta.contract.result_range = sig_tys.last().and_then(|t| t.value_range());
                 meta.contract.result_narrow = sig_tys.last().and_then(|t| crossing(t, self));
             }
@@ -20088,7 +20089,7 @@ impl Checker {
                         .get(id.0.as_str())
                         .is_some_and(|a| a.diverges.is_some())
                 {
-                    if let Some((owner, member)) = id.0.rsplit_once('.') {
+                    if let Some((owner, member)) = id.parts() {
                         let (term_params, term_body) = if param_ids.is_empty() {
                             peel_ecore_lams(&body)
                         } else {
@@ -20201,7 +20202,7 @@ impl Checker {
                     } else {
                         match self.check_termination_with_group(id, &term_params, term_body, eqs[0].span, name, false, &local_rec_members) {
                             Ok(calls) => {
-                                if let Some((owner, member)) = id.0.rsplit_once('.') {
+                                if let Some((owner, member)) = id.parts() {
                                     self.runtime_call_sites.insert(
                                         (owner.to_owned(), member.to_owned()),
                                         (term_params.len(), calls.clone()),
@@ -20312,7 +20313,7 @@ impl Checker {
         }
         // Instance/default source spellings are not their checked unit ids.
         // The tuple is storage for the exact id, not a lexical module lookup.
-        let (owner, member) = id.0.rsplit_once('.').ok_or_else(|| {
+        let (owner, member) = id.parts().ok_or_else(|| {
             Error::plain("checked proof dependency caller has no defining global identity")
         })?;
         // Merge: a method-dispatch edge for this definition was recorded while
@@ -20449,12 +20450,12 @@ impl Checker {
         let (_, calls) = self.termination_sites_in_group(
             id, params, rewritten_body, id, &group, 0, &mut ignored_bad,
         )?;
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         let peer_calls: Vec<LogicalCallSite> = calls
             .into_iter()
             .filter(|site| self_key.as_ref().is_none_or(|sk| site.callee != *sk))
             .collect();
-        if let Some((owner, member)) = id.0.rsplit_once('.') {
+        if let Some((owner, member)) = id.parts() {
             self.runtime_call_sites.insert(
                 (owner.to_owned(), member.to_owned()),
                 (params.len(), peer_calls.clone()),
@@ -20850,7 +20851,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -20923,7 +20924,7 @@ impl Checker {
     /// this definition. A site with no argument descent fails closed when it
     /// closes a cycle and costs nothing otherwise.
     fn note_param_dictionaries(&mut self, id: &GlobalId, dicts: &[(LocalId, String)]) {
-        let Some((module, name)) = id.0.rsplit_once('.') else { return };
+        let Some((module, name)) = id.parts() else { return };
         self.param_dictionary_order
             .insert((module.to_string(), name.to_string()), dicts.to_vec());
     }
@@ -21901,7 +21902,7 @@ impl Checker {
         // arrive here rather than as a walk self-graph. Convert each into the
         // self-graph the single-function check reads; an empty-argument one
         // descends nowhere and contributes an all-`None` graph, which fails.
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         if let Some(self_key) = &self_key {
             for site in &calls {
                 if site.callee != *self_key {
@@ -21966,7 +21967,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -22548,7 +22549,7 @@ impl Checker {
             positive_vars: &PositiveVars,
             depth: usize,
         ) -> Vec<(usize, SizeRel)> {
-            let Some((module, cname)) = gid.0.rsplit_once('.') else {
+            let Some((module, cname)) = gid.parts() else {
                 return Vec::new();
             };
             let Some(val) = checker.qualified.get(&(module.to_string(), cname.to_string())) else {
@@ -22619,7 +22620,7 @@ impl Checker {
                                 .filter(|a| !is_erased_prefix_arg(a))
                                 .collect();
                             (Some(0), args)
-                        } else if let Some((module, cname)) = gid.0.rsplit_once('.') {
+                        } else if let Some((module, cname)) = gid.parts() {
                             let val = checker.qualified.get(&(module.to_string(), cname.to_string()))?;
                             let ValueKind::Ctor { tag, runtime_arity, .. } = &val.kind else {
                                 return None;
@@ -22903,7 +22904,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive use with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = g.parts() {
                         // A reference that is not the head of a direct
                         // application (`apply vb n`, `let g = vb`, a tuple or
                         // record field, `list/map vb`) still reaches the unit
@@ -23022,7 +23023,7 @@ impl Checker {
                                                 walk(checker, xs_arg, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                                                 return;
                                             }
-                                        } else if let Some((m, n)) = callee_gid.0.rsplit_once('.') {
+                                        } else if let Some((m, n)) = callee_gid.parts() {
                                             let key = (m.to_string(), n.to_string());
                                             if checker.logical.contains(&key) {
                                                 let mut recorded: Vec<(bool, Vec<(usize, SizeRel)>)> = f_args
@@ -23081,7 +23082,7 @@ impl Checker {
                             for argument in arguments {
                                 walk(checker, argument, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                             }
-                        } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                        } else if let Some((m, n)) = g.parts() {
                             // A direct application of any unit is a call into
                             // it, with this call's own arguments: a group
                             // member, a top-level definition, and a
@@ -23156,7 +23157,7 @@ impl Checker {
                             if let ECore::Hole(want_id) = &**dict {
                                 checker.walk_resolved_wants.borrow_mut().insert(*want_id);
                             }
-                            if let Some((m, n)) = unit.0.rsplit_once('.') {
+                            if let Some((m, n)) = unit.parts() {
                                 let mut dict_actuals = sub_dict_actuals(checker, dict);
                                 let sub_count = dict_actuals.len();
                                 let mut dict_wants = Vec::new();
@@ -23200,7 +23201,7 @@ impl Checker {
                 // that turns on one is refused.
                 ECore::DictProj(dict, slot, _, _) => {
                     if let Some(unit) = selected_method_unit(checker, dict, *slot) {
-                        if let Some((m, n)) = unit.0.rsplit_once('.') {
+                        if let Some((m, n)) = unit.parts() {
                             peer_calls.push(LogicalCallSite {
                                 callee: (m.to_string(), n.to_string()),
                                 args: Vec::new(), dict_actuals: Vec::new(), dict_wants: Vec::new(), span: None, in_cancellable_scope: in_cancel_scope });
@@ -23236,7 +23237,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive closure value with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = fn_id.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = fn_id.parts() {
                         let key = (m.to_string(), n.to_string());
                         if group.iter().any(|(mid, _, _)| mid == fn_id)
                             || checker.logical.contains(&key)
@@ -23856,7 +23857,7 @@ impl Checker {
                 let is_local_gen = self.ev_poly_emitted.contains(&id)
                     || self.specialization_owners.contains_key(&id);
                 let is_imported = !is_local_gen
-                    && id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                    && id.parts().is_some_and(|(m, n)| {
                         self.is_imported_unit(&(m.to_string(), n.to_string()))
                     });
                 if !is_imported || !self.cancel_fns.contains_key(id.0.as_str()) {
@@ -37280,7 +37281,7 @@ impl Checker {
             return None;
         }
         stack.push(key.clone());
-        let computed = self.compute_niche_plan(module, name, span, stack);
+        let computed = self.compute_niche_plan(module, name, span, stack, None);
         stack.pop();
         match computed {
             Ok(plan) => {
@@ -37408,7 +37409,7 @@ impl Checker {
             if recipe.record {
                 return Err(err("repr(niche) applies only to data declarations".into()));
             }
-            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack)?;
+            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack, None)?;
             let carrier = plan.carrier;
             for (_, cname, cplan) in &plan.by_tag {
                 self.niche_ctors.insert(fn_id(&recipe.module, cname), (carrier, cplan.clone()));
@@ -38074,6 +38075,41 @@ impl Checker {
         }
     }
 
+    /// Re-run the layout recipe at the applied type, before its arguments
+    /// lose their domains to representation classes. Never install this
+    /// result in the declaration-wide table: another use may have no niche.
+    fn specialized_result_niche(&mut self, ty: &Ty, span: ast::Span) -> Option<(usize, i64)> {
+        let Ty::Adt(owner, args) = ty else { return None };
+        let kind = self.known_type(owner)?;
+        if kind.arity != args.len() || args.is_empty() || kind.ctors.len() != 2
+            || kind.opaque || self.open_data_families.contains(owner.as_str())
+        {
+            return None;
+        }
+        // A single reserved word can only replace the tag for a
+        // nullary/unary pair. Skip lists, results and indexed families
+        // before substituting or computing any nested layouts.
+        if !kind.param_kinds.iter().all(|k| matches!(k, ParamKind::Type)) {
+            return None;
+        }
+        let mut arities = [0; 2];
+        for (i, (name, _)) in kind.ctors.iter().enumerate() {
+            let ctor = self.qualified.get(&(kind.module.clone(), name.clone()))?;
+            let ValueKind::Ctor { runtime_arity, .. } = &ctor.kind else { return None };
+            arities[i] = *runtime_arity;
+        }
+        if !matches!(arities, [0, 1] | [1, 0]) {
+            return None;
+        }
+        let key = (kind.module.clone(), kind.name.clone());
+        let plan = self.compute_niche_plan(&key.0, &key.1, span, &mut vec![key.clone()], Some(args)).ok()?;
+        match plan.by_tag.as_slice() {
+            [(tag, _, NicheCtorPlan::Nullary { sentinel }), (_, _, NicheCtorPlan::Payload { range: None, .. })]
+                if plan.carrier == Class::Raw => Some((*tag, *sentinel)),
+            _ => None,
+        }
+    }
+
     #[crate::grows_stack]
     fn compute_niche_plan(
         &mut self,
@@ -38081,6 +38117,7 @@ impl Checker {
         name: &str,
         span: ast::Span,
         stack: &mut Vec<(String, String)>,
+        actuals: Option<&[Ty]>,
     ) -> Result<NichePlan> {
         let err = |m: String| Error::at(span, m);
         let kind = self
@@ -38104,12 +38141,18 @@ impl Checker {
                 .get(&(module.to_string(), cname.clone()))
                 .ok_or_else(|| err(format!("constructor {cname} not found")))?;
             let runtime_fields: Vec<Ty> = match &v.kind {
-                ValueKind::Ctor { field_tys, field_erased, .. } => field_tys
-                    .iter()
-                    .zip(field_erased.iter())
-                    .filter(|(_, e)| !**e)
-                    .map(|(t, _)| t.clone())
-                    .collect(),
+                ValueKind::Ctor { field_tys, field_erased, ty_params, .. } => {
+                    let subst = actuals.map(|args| ty_params.iter().cloned().zip(args.iter().cloned()).collect());
+                    field_tys
+                        .iter()
+                        .zip(field_erased.iter())
+                        .filter(|(_, e)| !**e)
+                        .map(|(t, _)| match &subst {
+                            Some(env) => Self::subst_ty(t, env),
+                            None => t.clone(),
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             if runtime_fields.is_empty() {
@@ -40550,7 +40593,7 @@ impl Checker {
             if let Some(definition) = definition {
                 let mod_prefix = format!("{module}.");
                 for method_gid in &definition.methods {
-                    let Some((owner, method_name)) = method_gid.0.rsplit_once('.') else { continue };
+                    let Some((owner, method_name)) = method_gid.parts() else { continue };
                     let unit_key = (owner.to_string(), method_name.to_string());
                     let export_name = method_gid
                         .0
@@ -41064,10 +41107,6 @@ fn interface_module_order<'a>(
     }
     let mut ordered_sccs = Vec::new();
     let plan_names: Vec<String> = plans.iter().map(|p| p.module.name.text.clone()).collect();
-    let plan_owners: Vec<&str> = plan_names
-        .iter()
-        .map(|n| module_owners.get(n).map(String::as_str).unwrap_or("__root__"))
-        .collect();
     let mut plan_slots: Vec<Option<InterfacePlan<'a>>> = plans.into_iter().map(Some).collect();
     for mut component in crate::core::strongly_connected(&edges) {
         if component.len() > 1 {
@@ -41076,8 +41115,11 @@ fn interface_module_order<'a>(
             let same_family = component.iter().all(|&idx| {
                 family_root_of(&parent_of, plan_names[idx].as_str()) == root0
             });
-            let owner0 = plan_owners[component[0]];
-            let same_pkg = component.iter().all(|&idx| plan_owners[idx] == owner0);
+            // Only a known common package can admit a cross-family cycle.
+            // Two loose files have no package identity to compare.
+            let same_pkg = module_owners.get(first_name).is_some_and(|owner| {
+                component.iter().all(|&idx| module_owners.get(&plan_names[idx]) == Some(owner))
+            });
             if !same_family && !same_pkg {
                 return Err(Error::plain(format!(
                     "interface import cycle through {}",
@@ -47468,7 +47510,7 @@ impl Checker {
                         .map(|(_, last)| last.starts_with("lam"))
                         .unwrap_or(false)
                     {
-                        body_id.0.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default()
+                        body_id.parts().map(|(p, _)| p.to_string()).unwrap_or_default()
                     } else {
                         body_id.0.to_string()
                     };
@@ -59986,7 +60028,7 @@ impl Checker {
         if self.step3_demand.any_core() {
             let mut fns_by_sym = HashMap::new();
             for f in &self.fns {
-                let fn_mod = f.id.0.rsplit_once('.').map(|(m, _)| m).unwrap_or("");
+                let fn_mod = f.id.parts().map(|(m, _)| m).unwrap_or("");
                 if fn_mod != "<builtin>" && !self.embedded_modules.contains(fn_mod) {
                     fns_by_sym.insert(f.id.0.to_string(), f.clone());
                 }

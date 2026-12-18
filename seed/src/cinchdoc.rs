@@ -1409,6 +1409,12 @@ pub fn parse_source(
 
     let mut diagnostics = Vec::new();
     let mut module_doc: Option<Doc> = None;
+    // Path-named modules can start with imports instead of a module header.
+    // A doc before the first declaration still belongs to that declaration.
+    let doc_anchor = module_line.or_else(|| {
+        next_significant(&lines, &comments, 0)
+            .filter(|&i| lines[i].trim_start().starts_with("import "))
+    });
 
     for block in scan_blocks(&lines, legacy) {
         let doc = match parse_doc(&block.text, block.start + 1, block.kind == "legacy")? {
@@ -1417,7 +1423,7 @@ pub fn parse_source(
         };
         if block.kind == "leading" || block.kind == "legacy" {
             let target = next_significant(&lines, &comments, block.end + 1);
-            if target == module_line {
+            if target.is_some() && target == doc_anchor {
                 if module_doc.is_none()
                     || (!doc.legacy && module_doc.as_ref().is_some_and(|existing| existing.legacy))
                 {
@@ -1471,7 +1477,7 @@ pub fn parse_source(
         };
         if block.kind == "leading" || block.kind == "legacy" {
             let target = next_significant(&lines, &comments, block.end + 1);
-            if target != module_line && target.and_then(|line| by_line.get(&line)).is_none() {
+            if target != doc_anchor && target.and_then(|line| by_line.get(&line)).is_none() {
                 if block.kind == "leading" {
                     orphans.push(json!({"kind": "leading", "line": doc.line, "text": doc.summary}));
                 }

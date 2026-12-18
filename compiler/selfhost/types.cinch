@@ -47,6 +47,7 @@ mult-many = 3
 -- ── Flat SoA `TypeSlab` ─────────────────────────────────────────────────────
 
 data TypeSlab = {
+  ty-imports: ImportSlab,
   ty-tag: Int,      -- U8Vec[n]
   ty-a: Int,        -- U32Vec[n] (dom / con_id / base_ty / extra_start)
   ty-b: Int,        -- U32Vec[n] (cod / arg_ty / pred_tok_start / count)
@@ -60,11 +61,11 @@ data TypeSlab = {
   ty-stats: Int,    -- U64Vec[8]: 0=unifs, 1=errs, 2=sigs, 3=refines, 4=pis, 5=lin_errs
 }
 
-type-slab-new : Int -> TypeSlab
-type-slab-new cap =
+type-slab-new : ImportSlab -> Int -> TypeSlab
+type-slab-new im cap =
   let
     c = sh-max cap 256
-    t = TypeSlab
+    t = TypeSlab im
           (buf-new c)
           (buf-new (shl-u64 c 2))
           (buf-new (shl-u64 c 2))
@@ -212,47 +213,24 @@ ty-unify ts a0 b0 =
 
 -- ── Surface Type Signature Parser (`Int -> Bool`, `{ x: Int | ... }`, Pi) ───
 
-tc-find-matching-close : TokSlab -> Int -> Int -> Int -> Int
-tc-find-matching-close toks pos end depth =
-  if pos >= end then end
-  else
-    let
-      fl = buf-get-u8 toks.ts-flags pos
-      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
-      d2 = if band-u64 fl fl-close-delim /= 0 then d1 - 1 else d1
-    in if d2 <= 0 then pos
-    else tc-find-matching-close toks (pos + 1) end d2
+tc-find-matching-close : TokSlab -> Int -> Int -> Int
+tc-find-matching-close toks pos end =
+  scan-boundary toks.ts-flags (pos + 1) end 0 tok-flag-close tok-flag-open tok-flag-close
 
-tc-find-top-arrow : TokSlab -> Int -> Int -> Int -> Int -> Int
-tc-find-top-arrow toks pos end depth h-arrow =
-  if pos >= end then -1
-  else
-    let
-      fl = buf-get-u8 toks.ts-flags pos
-      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
-      d2 = if band-u64 fl fl-close-delim /= 0 && d1 > 0 then d1 - 1 else d1
-    in if depth == 0 && buf-get-u8 toks.ts-kind pos == tk-op && u64v-get toks.ts-hash pos == h-arrow then
-      pos
-    else tc-find-top-arrow toks (pos + 1) end d2 h-arrow
-
-tc-find-top-pipe : TokSlab -> Int -> Int -> Int -> Int -> Int
-tc-find-top-pipe toks pos end depth h-pipe =
-  if pos >= end then -1
-  else
-    let
-      fl = buf-get-u8 toks.ts-flags pos
-      d1 = if band-u64 fl fl-open-delim /= 0 then depth + 1 else depth
-      d2 = if band-u64 fl fl-close-delim /= 0 && d1 > 0 then d1 - 1 else d1
-    in if depth == 0 && buf-get-u8 toks.ts-kind pos == tk-op && u64v-get toks.ts-hash pos == h-pipe then
-      pos
-    else tc-find-top-pipe toks (pos + 1) end d2 h-pipe
+-- Arrow, constraint, equality and refinement separators share one walk.
+tc-find-top-operator : TokSlab -> Int -> Int -> Int -> Int
+tc-find-top-operator toks pos end operator-hash =
+  let at = scan-boundary toks.ts-flags pos end 0 fl-operator tok-flag-open tok-flag-close
+  in if at >= end then -1
+     else if u64v-get toks.ts-hash at == operator-hash then at
+     else tc-find-top-operator toks (at + 1) end operator-hash
 
 tc-skip-qual-prefix : TokSlab -> Int -> Int -> Int -> Int
 tc-skip-qual-prefix toks s e h-fat =
   if s >= e then s
   else
     let
-      pos = tc-find-top-arrow toks s e 0 h-fat
+      pos = tc-find-top-operator toks s e h-fat
     in if pos >= 0 then pos + 1 else s
 
 tc-parse-type-atom : TypeSlab -> TokSlab -> Int -> Int -> Int
@@ -265,15 +243,15 @@ tc-parse-type-atom tys toks s e =
     in if k == tk-punct && h == sh-hash-str "{" then
       -- Refinement type `{ x : Base | pred }`
       let
-        cl = tc-find-matching-close toks s e 0
-        pipe-p = tc-find-top-pipe toks (s + 1) cl 0 (sh-hash-str "|")
+        cl = tc-find-matching-close toks s e
+        pipe-p = tc-find-top-operator toks (s + 1) cl (sh-hash-str "|")
         base-s = if s + 2 < cl && buf-get-u8 toks.ts-kind (s + 2) == tk-colon then s + 3 else s + 1
         base-e = if pipe-p >= 0 then pipe-p else cl
         base-ty = tc-parse-type-span tys toks base-s base-e
         _ = u64v-set tys.ty-stats 3 (u64v-get tys.ty-stats 3 + 1)
       in ty-push tys ty-refine base-ty (if pipe-p >= 0 then pipe-p + 1 else cl) 0
     else if k == tk-punct && h == sh-hash-str "(" then
-      let cl = tc-find-matching-close toks s e 0
+      let cl = tc-find-matching-close toks s e
       in if cl == s + 1 then tid-unit
       else if s + 2 < cl && buf-get-u8 toks.ts-kind (s + 2) == tk-colon then
         -- Dependent binder `(n : Int)` -> parse its domain type
@@ -287,8 +265,12 @@ tc-parse-type-atom tys toks s e =
       else if h == sh-hash-str "String" then tid-str
       else if h == sh-hash-str "Unit" then tid-unit
       else
-        let al = fm-get tys.ty-alias-map h
-        in if al >= 0 then al else ty-push tys ty-con 0 0 h
+        let
+          owner = im-module tys.ty-imports toks s
+          alias = im-qualifier tys.ty-imports toks owner s e
+          key = im-reference tys.ty-imports toks owner s alias
+          al = fm-get tys.ty-alias-map key
+        in if al >= 0 then al else ty-push tys ty-con 0 0 key
     else if k == tk-word then
       ty-fresh tys
     else
@@ -301,7 +283,7 @@ tc-parse-type-span tys toks s0 e =
   in if s >= e then ty-fresh tys
   else
     let
-      arr = tc-find-top-arrow toks s e 0 (sh-hash-str "->")
+      arr = tc-find-top-operator toks s e (sh-hash-str "->")
     in if arr >= 0 then
       let
         is-pi = buf-get-u8 toks.ts-kind s == tk-punct
@@ -343,24 +325,24 @@ tc-index-decls tys toks aslab i n =
       da = u32v-get aslab.as-darity i
       _ = if dk == dk-type-alias then
         let
-          eq-p = tc-find-top-arrow toks dr da 0 (sh-hash-str "=")
+          eq-p = tc-find-top-operator toks dr da (sh-hash-str "=")
         in if eq-p >= 0 then
           let rhs-ty = tc-parse-type-span tys toks (eq-p + 1) da
-          in fm-insert tys.ty-alias-map dh rhs-ty
+          in fm-insert tys.ty-alias-map (u64v-get aslab.as-dkey i) rhs-ty
         else 0
       else if dk == dk-data then
         let
-          adt-ty = ty-push tys ty-con 0 0 dh
+          adt-ty = ty-push tys ty-con 0 0 (u64v-get aslab.as-dkey i)
         in tc-index-ctors tys toks aslab adt-ty dr 0 da
       else if dk == dk-record then
         let
-          rec-ty = ty-push tys ty-con 0 0 dh
+          rec-ty = ty-push tys ty-con 0 0 (u64v-get aslab.as-dkey i)
         in fm-insert tys.ty-ctor-ty dh rec-ty
       else if dk == dk-val-sig then
         let
           sig-ty = tc-parse-type-span tys toks (dr + 2) da
           _ = u64v-set tys.ty-stats 2 (u64v-get tys.ty-stats 2 + 1)
-        in fm-insert tys.ty-sig-map dh sig-ty
+        in fm-insert tys.ty-sig-map (u64v-get aslab.as-dkey i) sig-ty
       else 0
     in tc-index-decls tys toks aslab (i + 1) n
 
@@ -482,12 +464,12 @@ tc-infer-expr te node =
     else if tg == n-var then
       let
         h = u64v-get te.te-toks.ts-hash tok
-        li = te-find-loc te (u64v-len te.te-loc-h - 1) h
+        li = if a == 0 then te-find-loc te (u64v-len te.te-loc-h - 1) h else -1
       in if li >= 0 then
         let _ = u32v-set te.te-loc-u li (u32v-get te.te-loc-u li + 1)
         in u32v-get te.te-loc-ty li
       else
-        let sg = fm-get te.te-tys.ty-sig-map h
+        let sg = fm-get te.te-tys.ty-sig-map (im-value-key te.te-as node)
         in if sg >= 0 then sg else ty-fresh te.te-tys
     else if tg == n-neg then
       let
@@ -584,7 +566,7 @@ tc-check-decls-loop te i n =
           es = u32v-get te.te-as.as-droot i
           arity = u32v-get te.te-as.as-darity i
           body = u32v-get te.te-as.as-dbody i
-          sig-ty = fm-get te.te-tys.ty-sig-map dh
+          sig-ty = fm-get te.te-tys.ty-sig-map (u64v-get te.te-as.as-dkey i)
           start-ty = if sig-ty >= 0 then sig-ty else ty-fresh te.te-tys
           mark = u64v-len te.te-loc-h
           ret-expected = tc-bind-fn-params te es 0 arity start-ty
@@ -596,11 +578,11 @@ tc-check-decls-loop te i n =
       else 0
     in tc-check-decls-loop te (i + 1) n
 
-run-typecheck-pass : TokSlab -> AstSlab -> OpHashes -> TypeSlab
-run-typecheck-pass toks aslab oh =
+run-typecheck-pass : TokSlab -> AstSlab -> OpHashes -> ImportSlab -> TypeSlab
+run-typecheck-pass toks aslab oh im =
   let
     ndecls = buf-len aslab.as-dkind
-    tys = type-slab-new (sh-max ndecls 256)
+    tys = type-slab-new im (sh-max ndecls 256)
     _ = tc-index-decls tys toks aslab 0 ndecls
     te = TcEnv tys toks aslab oh (buf-new 256) (buf-new 128) (buf-new 64) (buf-new 128)
     _ = tc-check-decls-loop te 0 ndecls

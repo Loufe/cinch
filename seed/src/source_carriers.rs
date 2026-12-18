@@ -1020,7 +1020,7 @@ impl<'a> CheckedCoreAssertionContext<'a> {
     }
 
     fn missing_source_definition(&self, identity: &GlobalId) -> String {
-        let declaration = identity.0.rsplit_once('.').and_then(|(module, name)|
+        let declaration = identity.parts().and_then(|(module, name)|
             self.source.declarations.declarations()
                 .find(|value| value.module() == module && value.name() == name));
         let category = declaration.map(|value| {

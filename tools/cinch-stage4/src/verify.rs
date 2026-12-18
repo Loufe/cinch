@@ -3496,9 +3496,7 @@ fn verify_program_impl(
             let mut max_states = 256usize;
 
             let resolve_fn = |h: u64| -> Option<u32> {
-                hdr.mod_tables[mid as usize]
-                    .get(h)
-                    .or_else(|| hdr.global_syms.get(h))
+                hdr.resolve_global(mid as usize, h)
             };
 
             if s < e && e <= tokens.hash.len() {

@@ -261,7 +261,7 @@ impl Checker {
     }
 
     fn mutation_global_source(&self, id: &GlobalId, span: ast::Span) -> Result<ast::Term> {
-        let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
+        let (module, name) = id.parts().ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
         let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "mutation global has no source-level binding"))?;
         let name = ast::Name::new(&value.name, span);
         name.record_binding(ast::RefKind::Value, &value.module, &value.name);
@@ -432,7 +432,7 @@ impl Checker {
         let originals = arena.globals.clone();
         for (operator, ty, _) in originals {
             let mut replacement = None;
-            if let Some((module, name)) = operator.0.rsplit_once('.') {
+            if let Some((module, name)) = operator.parts() {
                 if let Some(ValueInfo { kind: ValueKind::Prim(op), .. }) = self.qualified.get(&(module.into(), name.into())) {
                     let opposite = match *op {
                         PrimOp::EqBool => Some(PrimOp::NeBool), PrimOp::NeBool => Some(PrimOp::EqBool),
@@ -533,7 +533,7 @@ impl Checker {
             if let Some((_, _, source)) = arena.globals.iter().find(|(known, actual, _)| known == &id && *actual == ty) {
                 return Ok((source.clone(), ty));
             }
-            let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
+            let (module, name) = id.parts().ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             if self.uni.zonk(&value.scheme.ty) != ty || !value.scheme.ctx.is_empty() || !value.scheme.params.is_empty() {
                 return Err(Error::at(span, "plugin global has a different checked telescope"));

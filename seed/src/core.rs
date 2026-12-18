@@ -249,7 +249,37 @@ impl serde::Serialize for InternedStr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlobalId(pub InternedStr);
 
+/// Borrowed view of a definition-site name. Modules can contain separators,
+/// so only the final dot separates the member. Builtins and entry points
+/// without a module have no qualified view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QualifiedName<'a> {
+    pub module: &'a str,
+    pub member: &'a str,
+}
+
+impl<'a> QualifiedName<'a> {
+    pub fn parse(symbol: &'a str) -> Option<Self> {
+        let (module, member) = symbol.rsplit_once('.')?;
+        (!module.is_empty() && !member.is_empty()).then_some(Self { module, member })
+    }
+}
+
 impl GlobalId {
+    pub fn from_parts(module: &str, member: &str) -> Self {
+        Self::new(format!("{module}.{member}"))
+    }
+
+    #[inline]
+    pub fn qualified(self) -> Option<QualifiedName<'static>> {
+        QualifiedName::parse(self.0.as_str())
+    }
+
+    #[inline]
+    pub fn parts(self) -> Option<(&'static str, &'static str)> {
+        self.qualified().map(|name| (name.module, name.member))
+    }
+
     #[inline]
     #[crate::grows_stack]
     pub fn new(s: impl AsRef<str>) -> Self {
@@ -4470,6 +4500,9 @@ pub enum Crossing {
 #[derive(Clone, Debug, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct FnContract {
+    /// Checked before representation specialization erases the payload to Raw.
+    #[serde(default)]
+    pub result_niche: Option<(usize, i64)>,
     /// The result value's range `[lo, hi)` as canonical words when the
     /// result type is bounded (`U8` and friends, `Bool`, `Fin n`):
     /// `!range` metadata on calls and the `range` attribute on the
@@ -5324,6 +5357,8 @@ pub struct ImportedLssSummary {
 /// Physical unit ABI signature published per unit row in `.cpk` metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportedUnitAbi {
+    /// Optional direct-call companion. None for objects built before this ABI.
+    pub result_niche: Option<(String, String, usize, i64)>,
     pub params: Vec<Class>,
     pub result: Option<Class>,
 }
@@ -12404,6 +12439,16 @@ mod word_folding_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_global_preserves_the_full_owner_and_member() {
+        let id = GlobalId::from_parts("unicode/λ.sub", "read-value");
+        assert_eq!(id.parts(), Some(("unicode/λ.sub", "read-value")));
+        assert_ne!(id, GlobalId::from_parts("other", "read-value"));
+        for bare in ["main", ".member", "module."] {
+            assert_eq!(GlobalId::new(bare).qualified(), None);
+        }
+    }
 
     #[test]
     fn symbol_ownership_matches_at_module_boundaries() {

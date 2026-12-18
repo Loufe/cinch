@@ -273,26 +273,30 @@ fn hash(value: &Json) -> String {
 /// cache key component. Returns `None` if the flags are non-cacheable (e.g.
 /// `-fprofile-generate`).
 pub fn flags_cache_key(clang_flags: &[String]) -> Result<Option<String>, String> {
-    if clang_flags.is_empty() {
-        return Ok(Some(String::new()));
+    Ok(normalized_flags(clang_flags)?.as_deref().map(flags_digest))
+}
+
+fn normalized_flags(flags: &[String]) -> Result<Option<Vec<String>>, String> {
+    ObjectCache::admits(flags)
+        .then(|| ObjectCache::normalized_flags(flags))
+        .transpose()
+}
+
+fn flags_digest(flags: &[String]) -> String {
+    if flags.is_empty() {
+        String::new()
+    } else {
+        sha256::digest(flags.join("\0").as_bytes())
     }
-    if !ObjectCache::admits(clang_flags) {
-        return Ok(None);
+}
+
+fn object_flags(opt: usize, extra: &[String]) -> Vec<String> {
+    let mut flags = vec![format!("-O{opt}"), "-Wno-override-module".into()];
+    if sys::host_system() == "Linux" {
+        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
     }
-    let mut parts = Vec::with_capacity(clang_flags.len());
-    for flag in clang_flags {
-        if let Some(p) = flag
-            .strip_prefix("-fprofile-use=")
-            .or_else(|| flag.strip_prefix("-fprofile-instr-use="))
-        {
-            let h = sha256::file_hash(Path::new(p))
-                .map_err(|e| format!("hash profile {p}: {e}"))?;
-            parts.push(format!("-fprofile-use-sha256={h}"));
-        } else {
-            parts.push(flag.clone());
-        }
-    }
-    Ok(Some(sha256::digest(parts.join("\0").as_bytes())))
+    flags.extend_from_slice(extra);
+    flags
 }
 
 /// Short backend identifier keyed on `(opt, clang_toolchain, flags_key)`.
@@ -832,6 +836,7 @@ struct Config {
     clang: String,
     clang_toolchain: String,
     clang_flags: Vec<String>,
+    object_key_flags: Option<Vec<String>>,
     flags_key: Option<String>,
     backend_key: Option<String>,
     opt: usize,
@@ -2011,16 +2016,9 @@ impl Builder {
             self.objects_pending += 1;
             self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || {
                 let result = (|| {
-                    let mut flags = vec![format!("-O{}", config.opt), "-Wno-override-module".into()];
-                    if sys::host_system() == "Linux" {
-                        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
-                    }
-                    flags.extend(config.clang_flags.iter().cloned());
-                    let entry = if cacheable && ObjectCache::admits(&flags) {
-                        Some(cache.key(&shard, &flags)?)
-                    } else {
-                        None
-                    };
+                    let entry = config.object_key_flags.as_deref()
+                        .map(|flags| cache.shard_key(&shard, flags))
+                        .transpose()?;
                     if let Some(ref entry_path) = entry {
                         if entry_path.is_file() {
                             remove(&target)?;
@@ -2037,7 +2035,7 @@ impl Builder {
                         }
                     }
                     let mut argv = vec![config.clang.clone()];
-                    argv.extend(flags);
+                    argv.extend(object_flags(config.opt, &config.clang_flags));
                     argv.extend(["-c".into(), path_str(&shard), "-o".into(), path_str(&target)]);
                     let (code, log, usage) = capture_measured(&argv, shard.parent().unwrap(), None)?;
                     let pgo_warns = count_pgo_mismatch_warnings(&log);
@@ -2486,12 +2484,8 @@ impl Builder {
                     .map(|stage| stage.stage.join("modules/Main/main.o"))
                     .filter(|path| path.is_file());
                 if entry.is_none() && matching_main.is_none() {
-                    let mut flags = vec![format!("-O{}", c.opt), "-Wno-override-module".into()];
-                    if sys::host_system() == "Linux" {
-                        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
-                    }
-                    flags.extend(c.clang_flags.iter().cloned());
-                    let cached = if cacheable { Some(self.cache.key(&main_ll, &flags)?) } else { None };
+                    let cached = c.object_key_flags.as_deref()
+                        .map(|flags| self.cache.key_for_digest(&main_ll_sha, flags));
                     // A previous hit can be hardlinked to the cache. Never compile over it.
                     remove(&main_o)?;
                     if let Some(hit) = cached.as_ref().filter(|p| p.is_file()) {
@@ -2499,7 +2493,7 @@ impl Builder {
                         shared_cache::touch_mtime(hit);
                     } else {
                         let mut argv = vec![c.clang.clone()];
-                        argv.extend(flags);
+                        argv.extend(object_flags(c.opt, &c.clang_flags));
                         argv.extend(["-c".into(), "main.ll".into(), "-o".into(), "main.o".into()]);
                         let (code, log, usage) = capture_measured(&argv, &directory, None)?;
                         merge_usage(&mut self.clang_usage, &usage);
@@ -2635,7 +2629,9 @@ pub fn run_pass(
     sweep_orphaned_module_dirs(pass_out, graph);
 
     let compiler_id = io(sha256::file_hash(compiler))?;
-    let flags_key = flags_cache_key(&opts.clang_flags)?;
+    let normalized = normalized_flags(&opts.clang_flags)?;
+    let flags_key = normalized.as_deref().map(flags_digest);
+    let object_key_flags = normalized.as_deref().map(|flags| object_flags(opts.opt, flags));
     let backend_key = compute_backend_key(opts.opt, &cache.toolchain, flags_key.as_deref());
     let shared_module_cache = shared_cache.map(|c| c.join("module-cache"));
     let shared_roots_path = shared_cache.map(|c| c.join("module-roots.json"));
@@ -2659,6 +2655,7 @@ pub fn run_pass(
         clang: opts.clang.clone(),
         clang_toolchain: cache.toolchain.clone(),
         clang_flags: opts.clang_flags.clone(),
+        object_key_flags,
         flags_key,
         backend_key,
         opt: opts.opt,
@@ -2845,6 +2842,41 @@ mod tests {
     }
 
     #[test]
+    fn prepared_object_keys_preserve_flag_order_and_refresh_between_passes() {
+        let tmp = sys::TempDir::new("cinch-object-flags-").unwrap();
+        let profile = tmp.path().join("p.profdata");
+        fs::write(&profile, b"first").unwrap();
+        let flags = vec![
+            "-g".into(),
+            format!("-fprofile-instr-use={}", profile.display()),
+            "-g0".into(),
+        ];
+        let cache = ObjectCache {
+            directory: tmp.path().to_owned(),
+            toolchain: "clang".into(),
+            hits: 0,
+            misses: 0,
+        };
+        let prepared = normalized_flags(&flags).unwrap().unwrap();
+        let ir = sha256::digest(b"unit");
+        let key = |extra: &[String]| cache.key_for_digest(&ir, &object_flags(2, extra));
+
+        // Original on-disk format: toolchain, IR digest, then each clang flag.
+        let mut parts = vec![cache.toolchain.clone(), ir.clone()];
+        parts.extend(object_flags(2, &[]));
+        parts.push("-g".into());
+        parts.push(format!("-fprofile-use-sha256={}", sha256::digest(b"first")));
+        parts.push("-g0".into());
+        let expected = sha256::digest(parts.join("\0").as_bytes());
+        fs::remove_file(&profile).unwrap();
+        assert_eq!(key(&prepared), tmp.path().join(format!("{expected}.o")));
+        assert!(normalized_flags(&flags).unwrap().is_none());
+
+        fs::write(&profile, b"second").unwrap();
+        assert_ne!(key(&prepared), key(&normalized_flags(&flags).unwrap().unwrap()));
+    }
+
+    #[test]
     fn frontend_key_is_independent_of_opt_clang_and_pgo_flags() {
         let graph = module_graph(BTreeMap::from([
             ("A.cinch".into(), b"\n".to_vec()),
@@ -2872,6 +2904,7 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-19".into(),
             clang_flags: Vec::new(),
+            object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: compute_backend_key(1, "clang-19", Some("")),
             opt: 1,
@@ -3043,6 +3076,7 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-20".into(),
             clang_flags: Vec::new(),
+            object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: Some("bk".into()),
             opt: 1,

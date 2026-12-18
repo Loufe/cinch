@@ -1490,11 +1490,8 @@ fn check_non_reentrancy(row: &WrapRow, env: &WrapEnv) -> Option<WrapDiagnostic> 
 /// stores qualified symbols, and a bare name must be refused rather than
 /// resolved by guessing.
 fn split_qualified(sym: &str) -> Option<(String, String)> {
-    let (module, name) = sym.rsplit_once('.')?;
-    if module.is_empty() || name.is_empty() {
-        return None;
-    }
-    Some((module.to_string(), name.to_string()))
+    let name = crate::core::QualifiedName::parse(sym)?;
+    Some((name.module.to_owned(), name.member.to_owned()))
 }
 
 /// The package-scope lowering of section 6 Case A: rewrite each target's

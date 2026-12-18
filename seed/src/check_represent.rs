@@ -2786,7 +2786,7 @@ impl Checker {
         targs: &[Ty],
         scope: &HashMap<String, String>,
     ) -> Option<GlobalId> {
-        let (mod_name, ctor_short) = ctor_id.0.rsplit_once('.')?;
+        let (mod_name, ctor_short) = ctor_id.parts()?;
         let vinfo = self
             .qualified
             .get(&(mod_name.to_string(), ctor_short.to_string()))?;
@@ -2811,7 +2811,7 @@ impl Checker {
             ECore::Var(l) => self.local_tys.get(l).map(|t| self.uni.zonk(t)),
             ECore::WithRepr { result_ty, .. } => Some(self.uni.zonk(result_ty)),
             ECore::Ctor(cid, targs) => {
-                let (m, n) = cid.0.rsplit_once('.')?;
+                let (m, n) = cid.parts()?;
                 let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
                 if !matches!(&v.kind, ValueKind::Ctor { .. }) {
                     return None;
@@ -2826,7 +2826,7 @@ impl Checker {
                 ))
             }
             ECore::Global(gid, targs) => {
-                let (m, n) = gid.0.rsplit_once('.')?;
+                let (m, n) = gid.parts()?;
                 let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
                 if targs.is_empty() {
                     Some(self.uni.zonk(&v.scheme.ty))
@@ -2866,7 +2866,7 @@ impl Checker {
         targs: &[Ty],
         scope: &HashMap<String, String>,
     ) -> Option<(String, GlobalId)> {
-        let (m, n) = gid.0.rsplit_once('.')?;
+        let (m, n) = gid.parts()?;
         let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
         let sub: HashMap<String, Ty> = v
             .scheme
@@ -3024,7 +3024,7 @@ impl Checker {
         args: &mut [ECore],
         scope: &HashMap<String, String>,
     ) -> Option<ECore> {
-        let (m, n) = gid.0.rsplit_once('.')?;
+        let (m, n) = gid.parts()?;
         let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
         if v.scheme.params.is_empty() {
             return None;

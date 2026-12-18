@@ -461,7 +461,8 @@ impl<'a> DeclParser<'a> {
         while !self.at_end() {
             let k = self.peek_kind();
             let h = self.peek_hash();
-            if k == TOK_CON || k == TOK_VAR {
+            // Keywords may be path components in an import.
+            if matches!(k, TOK_CON | TOK_VAR | TOK_WORD) {
                 mod_hash = (mod_hash ^ h).wrapping_mul(1099511628211);
                 self.pos += 1;
                 if self.peek_kind() == TOK_PROJ_DOT || self.peek_kind() == TOK_QUAL_SLASH {

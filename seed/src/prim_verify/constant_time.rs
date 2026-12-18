@@ -236,7 +236,7 @@ fn emit_checked(
     // wrappers and selected primitive bodies. Unlike executable emission it
     // retains an uncalled library root and emits its real dependency closure.
     // Never clone/change Program roots, substitute a spec, or decode a body.
-    let module = root.0.rsplit_once('.').ok_or("source root has no module")?.0;
+    let module = root.parts().ok_or("source root has no module")?.0;
     let ir = crate::codegen::emit_library_ir_for_modules(
         profile, context.program(), &[module.to_owned()],
     ).map_err(|error| error.to_string())?;

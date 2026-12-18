@@ -9,7 +9,7 @@
 mod family;
 use family::{Patterns, family_equation};
 use crate::ast_slab::*;
-use crate::check::{FlatHashMap, HeaderIndex};
+use crate::check::{FlatHashMap, GlobalId, HeaderIndex, ModuleScope};
 use crate::core_slab::*;
 use crate::cpu_lex::CpuTokenSlab;
 use crate::parser::fnv1a;
@@ -761,10 +761,33 @@ impl RepresentationGraph {
     }
 }
 
+impl GlobalId {
+    // Pack only at the class slab boundary, where SIMD lanes hold one word.
+    fn class_key(self) -> u64 {
+        mix2(self.module as u64, self.member)
+    }
+}
+
+impl ModuleScope {
+    fn key(&self, name: u64) -> u64 {
+        self.resolve(name).map_or(name, GlobalId::class_key)
+    }
+
+    fn reference(&self, tokens: &CpuTokenSlab, pos: usize, end: usize) -> (u64, usize) {
+        let name = tokens.hash[pos];
+        if pos + 2 < end && tokens.kind[pos + 1] == TOK_QUAL_SLASH {
+            if let Some(id) = self.qualified(name, tokens.hash[pos + 2]) {
+                return (id.class_key(), pos + 3);
+            }
+        }
+        (self.key(name), pos + 1)
+    }
+}
+
 /// Extract the primary type-head hash for an argument starting at `pos` inside `[pos..end)`.
 /// Handles `(t -> u)` (function shape), `(t, u)` (tuple shape), `[t]` (list shape),
 /// concrete constructors (`Int`, `Option`, `Fe`), and polymorphic type variables (`a`).
-fn parse_head_arg(tokens: &CpuTokenSlab, mut pos: usize, end: usize) -> (u64, bool, usize) {
+fn parse_head_arg(scope: &ModuleScope, tokens: &CpuTokenSlab, mut pos: usize, end: usize) -> (u64, bool, usize) {
     if pos >= end {
         return (0, true, pos);
     }
@@ -792,15 +815,17 @@ fn parse_head_arg(tokens: &CpuTokenSlab, mut pos: usize, end: usize) -> (u64, bo
                 } else if tokens.hash[pos] == H_COMMA {
                     has_comma = true;
                 } else if first_con == 0 && tokens.kind[pos] == TOK_CON {
-                    first_con = tokens.hash[pos];
+                    first_con = scope.reference(tokens, pos, end).0;
                 }
             }
             pos += 1;
         }
         let mut shape_hash = 14695981039346656037u64;
         let mut tok_count = 0usize;
-        for q in (start + 1)..pos.saturating_sub(1) {
-            let hq = tokens.hash[q];
+        let mut q = start + 1;
+        while q < pos.saturating_sub(1) {
+            let (hq, next) = scope.reference(tokens, q, pos - 1);
+            q = next;
             shape_hash = (shape_hash ^ hq).wrapping_mul(1099511628211);
             tok_count += 1;
         }
@@ -822,7 +847,8 @@ fn parse_head_arg(tokens: &CpuTokenSlab, mut pos: usize, end: usize) -> (u64, bo
         return (shape_hash, false, pos);
     }
     if k == TOK_CON {
-        return (tokens.hash[pos], false, pos + 1);
+        let (key, next) = scope.reference(tokens, pos, end);
+        return (key, false, next);
     }
     if k == TOK_VAR {
         return (tokens.hash[pos], true, pos + 1);
@@ -961,6 +987,7 @@ pub fn build_and_check_classes(
             let mut instances = Vec::new();
             let mut tf_eqs = Vec::new();
             let mut coercions = Vec::new();
+            let scope = &hdr.scopes[m_idx];
             let mut pending_unboxed = false;
 
             for d_idx in d0..d1 {
@@ -1149,8 +1176,7 @@ pub fn build_and_check_classes(
                         }
                         let mut class_hash = 0u64;
                         if p < hend && (tokens.kind[p] == TOK_CON || tokens.kind[p] == TOK_VAR) {
-                            class_hash = tokens.hash[p];
-                            p += 1;
+                            (class_hash, p) = scope.reference(tokens, p, hend);
                         }
                         let mut head_hashes = [0u64; 4];
                         let mut head_var_names = [0u64; 4];
@@ -1158,7 +1184,7 @@ pub fn build_and_check_classes(
                         let mut var_mask = 0u8;
                         let mut malformed = false;
                         while p < hend && (head_arity as usize) < 4 {
-                            let (ah, is_v, np) = parse_head_arg(tokens, p, hend);
+                            let (ah, is_v, np) = parse_head_arg(scope, tokens, p, hend);
                             if np == p || ah == 0 {
                                 malformed = true;
                                 break;
@@ -1199,14 +1225,14 @@ pub fn build_and_check_classes(
                                     q += 2;
                                 }
                                 if q < seg_end && (tokens.kind[q] == TOK_CON || tokens.kind[q] == TOK_VAR) {
-                                    let c_hash = tokens.hash[q];
-                                    q += 1;
+                                    let (c_hash, next) = scope.reference(tokens, q, seg_end);
+                                    q = next;
                                     let mut c_args = [0u64; 4];
                                     let mut c_arity = 0u8;
                                     let mut c_vmask = 0u8;
                                     let mut c_vslot = [0xFFu8; 4];
                                     while q < seg_end && (c_arity as usize) < 4 {
-                                        let (ah, is_v, nq) = parse_head_arg(tokens, q, seg_end);
+                                        let (ah, is_v, nq) = parse_head_arg(scope, tokens, q, seg_end);
                                         if nq == q || ah == 0 { malformed = true; break; }
                                         if is_v {
                                             c_vmask |= 1u8 << c_arity;
@@ -1243,7 +1269,7 @@ pub fn build_and_check_classes(
                             }));
                         if unsupported { continue; }
                         let ctx_count = parsed_ctxs.len() as u8;
-                        let is_rep = if class_hash == H_REPRESENT && head_arity == 2 && var_mask == 0 && ctx_count == 0 {
+                        let is_rep = if class_hash == scope.key(H_REPRESENT) && head_arity == 2 && var_mask == 0 && ctx_count == 0 {
                             coercions.push((head_hashes[0], head_hashes[1], 0));
                             1
                         } else {
@@ -1335,11 +1361,11 @@ pub fn build_and_check_classes(
             // Do not collapse distinct instantiations of a polymorphic constructor.
             if tokens.kind.get(after_name) != Some(&TOK_VAR)
                 && tokens.flags.get(after_name).is_some_and(|f| f & FLAG_OPEN_DELIM == 0) {
-                return_types.insert(def.def_id, (def.arity as usize, parent.name_hash));
+                return_types.insert(def.def_id, (def.arity as usize, hdr.scopes[def.mod_id as usize].key(parent.name_hash)));
             }
         }
     }
-    let mut class_by_hash = FlatHashMap::with_expected(512);
+    let mut class_by_hash = FlatHashMap::with_expected(2 * per_mod.iter().map(|m| m.classes.len()).sum::<usize>());
     let mut method_by_hash = FlatHashMap::with_expected(1024);
     let mut tf_reduce_map = FlatHashMap::with_expected(per_mod.iter().map(|m| m.tf_eqs.len()).sum());
     let mut coherence_errors = Vec::new();
@@ -1353,6 +1379,7 @@ pub fn build_and_check_classes(
             cinfo.fundep_start = fundeps.len() as u32;
             cinfo.fundep_len = fds.len() as u16;
             class_by_hash.insert(cinfo.name_hash, cid);
+            class_by_hash.insert(hdr.scopes[cinfo.mod_id as usize].key(cinfo.name_hash), cid);
             for (slot, &mh) in ms.iter().enumerate() {
                 let mid = methods.len() as u32;
                 let mut argument_slots = [u8::MAX; 4];
@@ -1596,13 +1623,14 @@ pub fn build_and_check_classes(
     for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
         let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) else { continue };
         let mut args = Vec::new();
+        let scope = &hdr.scopes[sig.mod_id as usize];
         let mut node = sig.sig_node as usize;
         while ast.tag.get(node) == Some(&AST_TY_ARROW) {
-            args.push(slab.nominal_type(ast, tokens, ast.data_a[node] as usize).unwrap_or(0));
+            args.push(slab.nominal_type(ast, tokens, ast.data_a[node] as usize).map(|name| scope.key(name)).unwrap_or(0));
             node = ast.data_b[node] as usize;
         }
         if let Some(result) = slab.nominal_type(ast, tokens, node) {
-            slab.return_types.insert(id, (args.len(), result));
+            slab.return_types.insert(id, (args.len(), scope.key(result)));
         }
         if !args.is_empty() { slab.parameter_types.insert(id, args); }
     }
@@ -1715,12 +1743,7 @@ impl ClassSlab {
         if let Some(id) = imp.body_def { return Some(id); }
         if imp.rhs_def_hash == 0 { return None; }
         let module = inst.mod_id as usize;
-        let target = hdr.mod_tables[module].get(imp.rhs_def_hash).or_else(|| {
-            let mut candidates = hdr.mod_imports[module].iter()
-                .filter_map(|&m| hdr.mod_tables[m as usize].get(imp.rhs_def_hash));
-            let first = candidates.next()?;
-            candidates.all(|id| id == first).then_some(first)
-        })?;
+        let target = hdr.resolve_global(module, imp.rhs_def_hash)?;
         let def = hdr.defs.get(target as usize)?;
         (def.decl_tag == AST_DECL_VAL_DEF).then_some(target)
     }

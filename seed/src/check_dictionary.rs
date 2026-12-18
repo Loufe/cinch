@@ -2416,7 +2416,7 @@ mod tabled_dict_tests {
         InstanceInfo {
             module: module.to_string(),
             name: name.to_string(),
-            base_id: GlobalId(format!("{module}.{name}").into()),
+            base_id: GlobalId::from_parts(module, name),
             base: false,
             implicit: true,
             params: params.into_iter().map(String::from).collect(),

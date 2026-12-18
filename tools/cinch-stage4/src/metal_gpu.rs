@@ -32,7 +32,7 @@ use std::time::Instant;
 static METALLIB_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stage4_frontend.metallib"));
 
 #[cfg(target_os = "macos")]
-static METAL_SOURCE: &str = include_str!("../shaders/stage4_frontend.metal");
+static METAL_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/stage4_frontend.metal"));
 
 #[cfg(target_os = "macos")]
 mod macos {

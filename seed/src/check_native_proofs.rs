@@ -797,7 +797,7 @@ impl Checker {
         }
         while let Some(id) = work.pop() {
             if !self.native_source_cohort.insert(id) { continue; }
-            let Some((module, name)) = id.0.rsplit_once('.') else { continue };
+            let Some((module, name)) = id.parts() else { continue };
             if self.imported_modules.contains(module) {
                 if self.top_equation_indices(module, name).is_empty() {
                     let iface = self.fold_scx.as_ref().and_then(|cx| cx.imported.get(module))

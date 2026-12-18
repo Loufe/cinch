@@ -7,8 +7,26 @@
 --   * `foreign import [c] "c_sym" cinch-name : T1 -> T2 -> Ret`
 --   * `CINCHPK1` `.cpk` prebuilt interface lookup (exported defs + sealed receipts)
 
+-- Paths are relative to the package root, without the .cinch suffix.
+data SourceFiles = {
+  file-starts: Int,
+  file-ends: Int,
+  file-names: Int,
+}
+
 data ImportSlab = {
-  im-alias-mod: FlatMap,    -- alias_hash -> module_path_hash
+  im-files: SourceFiles,
+  im-ast: AstSlab,
+  im-cache: FlatMap,
+  im-as: Int,
+  im-hiding: Int,
+  im-values: FlatMap,       -- unqualified member -> declaration or ambiguous
+  im-declared: FlatMap,     -- (module path, name) -> declaration index
+  im-first: FlatMap,        -- module path -> first import declaration
+  im-next: FlatMap,         -- import declaration -> next import declaration
+  im-selection-start: FlatMap, -- import declaration -> selection token
+  im-target: FlatMap,       -- import declaration -> module path
+  im-alias-mod: FlatMap,    -- (importing module path, alias) -> module path
   im-exported: FlatMap,     -- exported_sym_hash -> 1
   im-foreign-sym: FlatMap,  -- cinch_fn_hash -> c_sym_tok_idx
   im-foreign-ar: FlatMap,   -- cinch_fn_hash -> arity
@@ -17,9 +35,15 @@ data ImportSlab = {
   im-stats: Int,            -- U64Vec[5]: [0]=imports [1]=exports [2]=aliases [3]=foreigns [4]=cpk_defs
 }
 
-im-slab-new : CpkLoaded -> ImportSlab
-im-slab-new cpk =
-  ImportSlab
+im-slab-new : CpkLoaded -> SourceFiles -> AstSlab -> ImportSlab
+im-slab-new cpk files aslab =
+  ImportSlab files aslab (fm-new 512) (sh-hash-str "as") (sh-hash-str "hiding")
+    (fm-new 512)
+    (fm-new 512)
+    (fm-new 512)
+    (fm-new 512)
+    (fm-new 512)
+    (fm-new 512)
     (fm-new 64)
     (fm-new 256)
     (fm-new 64)
@@ -28,13 +52,94 @@ im-slab-new cpk =
     cpk
     (buf-resize-zero (buf-new 40) 40)
 
-im-scan-alias : TokSlab -> Int -> Int -> Int -> Int -> Int
-im-scan-alias ts pos e h-as mod-h =
-  if pos + 1 >= e then 0
-  else if buf-get-u8 ts.ts-kind pos == tk-word && u64v-get ts.ts-hash pos == h-as then
-    u64v-get ts.ts-hash (pos + 1)
+-- Offsets select a source file only. Name keys use the defining path.
+im-file-index : Int -> Int -> Int -> Int -> Int
+im-file-index starts off lo hi =
+  if hi <= lo + 1 then lo
   else
-    im-scan-alias ts (pos + 1) e h-as mod-h
+    let mid = shr-u64 (lo + hi) 1 in
+    if u32v-get starts mid <= off then im-file-index starts off mid hi
+    else im-file-index starts off lo mid
+
+im-module : ImportSlab -> TokSlab -> Int -> Int
+im-module im ts pos =
+  let
+    files = im.im-files
+    starts = files.file-starts
+    idx = im-file-index starts (u32v-get ts.ts-off pos) 0 (u32v-len starts)
+  in u64v-get files.file-names idx
+
+im-path-end : TokSlab -> Int -> Int -> Int
+im-path-end ts pos e =
+  if pos + 2 < e && u64v-get ts.ts-hash (pos + 1) == sh-hash-str "/" then im-path-end ts (pos + 2) e
+  else pos
+
+-- Keep a declaration's two components available until the flat-map
+-- boundary. Alias spelling belongs to the lookup, never to the target.
+data GlobalId = {
+  global-owner: Int,
+  global-member: Int,
+}
+
+im-key : GlobalId -> Int
+im-key id = sh-mix-key id.global-owner id.global-member
+
+im-selection : ImportSlab -> TokSlab -> Int -> Int -> Int -> Int
+im-selection im ts p e name =
+  if p >= e then 0
+  else if p + 2 < e && u64v-get ts.ts-hash (p + 1) == im.im-as then
+    if u64v-get ts.ts-hash (p + 2) == name then u64v-get ts.ts-hash p
+    else im-selection im ts (p + 3) e name
+  else if u64v-get ts.ts-hash p == name then name
+  else im-selection im ts (p + 1) e name
+
+-- Accumulate a unique declaration independent of import order.
+im-imported : ImportSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int
+im-imported im ts slab i name found =
+  if i < 0 then if found == 0 then name else found
+  else
+    let
+      target = fm-get im.im-target (i + 1)
+      e = u32v-get slab.as-darity i
+      after = fm-get im.im-selection-start (i + 1)
+      mode = if after >= e then 0 else u64v-get ts.ts-hash after
+      original = if after >= e then name
+        else if mode == im.im-as then 0
+        else if mode == im.im-hiding then
+          if im-selection im ts (after + 1) e name == 0 then name else 0
+        else im-selection im ts after e name
+      key = im-key (GlobalId target original)
+      candidate = if original == 0 then 0
+        else if fm-get im.im-declared key >= 0 then key
+        else 0
+    in if candidate /= 0 && found /= 0 && candidate /= found then 0
+       else im-imported im ts slab (fm-get im.im-next (i + 1)) name (if candidate == 0 then found else candidate)
+
+im-resolve : ImportSlab -> TokSlab -> Int -> Int -> Int
+im-resolve im ts owner name =
+  let
+    key = im-key (GlobalId owner name)
+    cached = fm-get im.im-cache key
+  in if cached /= (-1) then cached
+  else if fm-get im.im-declared key >= 0 then key
+  else
+    let
+      resolved = im-imported im ts im.im-ast (fm-get im.im-first owner) name 0
+      _ = fm-insert im.im-cache key resolved
+    in resolved
+
+-- Shared by signature types and instance heads. Resolve an alias in
+-- its importing module before looking up the member in its definition.
+im-qualifier : ImportSlab -> TokSlab -> Int -> Int -> Int -> Int
+im-qualifier im ts owner pos end =
+  if pos + 2 < end && u64v-get ts.ts-hash (pos + 1) == sh-hash-str "/" then
+    fm-get im.im-alias-mod (sh-mix-key owner (u64v-get ts.ts-hash pos))
+  else -1
+
+im-reference : ImportSlab -> TokSlab -> Int -> Int -> Int -> Int
+im-reference im ts owner pos qualifier =
+  if qualifier /= (-1) then im-key (GlobalId qualifier (u64v-get ts.ts-hash (pos + 2)))
+  else im-resolve im ts owner (u64v-get ts.ts-hash pos)
 
 im-collect-exports-loop : ImportSlab -> TokSlab -> Int -> Int -> Int
 im-collect-exports-loop im ts pos e =
@@ -56,9 +161,7 @@ im-count-arrows ts pos e h-arrow depth acc =
   else
     let
       fl = buf-get-u8 ts.ts-flags pos
-      nd = if band-u64 fl fl-open-delim /= 0 then depth + 1
-           else if band-u64 fl fl-close-delim /= 0 && depth > 0 then depth - 1
-           else depth
+      nd = delimiter-depth fl depth tok-flag-open tok-flag-close
       k = buf-get-u8 ts.ts-kind pos
       h = u64v-get ts.ts-hash pos
       na = if depth == 0 && k == tk-op && h == h-arrow then acc + 1 else acc
@@ -84,17 +187,35 @@ im-collect-decls im ts aslab i n h-as h-arrow =
       dk = buf-get-u8 aslab.as-dkind i
       s = u32v-get aslab.as-droot i
       e = u32v-get aslab.as-darity i
-      _ = if dk == dk-import then
+      owner = im-module im ts (u32v-get aslab.as-dstart i)
+      name = u64v-get aslab.as-dname i
+      key = im-key (GlobalId owner name)
+      _ = u64v-push aslab.as-dkey key
+      _ = if dk == dk-val-def then
+        let
+          previous = fm-get im.im-values name
+          _ = fm-insert im.im-values name (if previous == (-1) then i else -2)
+        in fm-insert im.im-declared key i
+      else if dk == dk-data || dk == dk-record || dk == dk-signature || dk == dk-type-alias then
+        fm-insert im.im-declared key i
+      else if dk == dk-import && s + 1 < e then
         let
           _ = u64v-set im.im-stats 0 (u64v-get im.im-stats 0 + 1)
-          mod-h = u64v-get aslab.as-dname i
-          al-h = im-scan-alias ts (s + 1) e h-as mod-h
+          last = im-path-end ts (s + 1) e
+          start = u32v-get ts.ts-off (s + 1)
+          mod-h = buf-fnv1a ts.ts-src start (u32v-get ts.ts-off last + u32v-get ts.ts-len last - start)
+          _ = fm-insert im.im-target (i + 1) mod-h
+          _ = fm-insert im.im-next (i + 1) (fm-get im.im-first owner)
+          _ = fm-insert im.im-first owner i
+          _ = fm-insert im.im-selection-start (i + 1) (last + 1)
+          al-h = if last + 2 < e && u64v-get ts.ts-hash (last + 1) == h-as then u64v-get ts.ts-hash (last + 2) else 0
           _ = if al-h /= 0 then
             let
-              _ = fm-insert im.im-alias-mod al-h mod-h
+              _ = fm-insert im.im-alias-mod (sh-mix-key owner al-h) mod-h
               _ = u64v-set im.im-stats 2 (u64v-get im.im-stats 2 + 1)
             in 0
-          else 0
+          else
+            fm-insert im.im-alias-mod (sh-mix-key owner (u64v-get ts.ts-hash last)) mod-h
         in 0
       else if dk == dk-export then
         im-collect-exports-loop im ts (s + 1) e
@@ -117,13 +238,43 @@ im-collect-decls im ts aslab i n h-as h-arrow =
       else 0
     in im-collect-decls im ts aslab (i + 1) n h-as h-arrow
 
-run-imports-pass : TokSlab -> AstSlab -> CpkLoaded -> ImportSlab
-run-imports-pass ts aslab cpk =
+-- Resolve candidates after every module has been indexed. Unqualified
+-- uses still try their lexical binders first. Flat groups of source files
+-- without imports can share a unique definition, never an arbitrary tie.
+im-index-values : ImportSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+im-index-values im ts slab node end =
+  if node >= end then 0
+  else
+    let
+      _ = if buf-get-u8 slab.as-tag node == n-var then
+        let
+          tok = u32v-get slab.as-tok node
+          name = u64v-get ts.ts-hash tok
+          qualifier = u32v-get slab.as-a node
+          owner = im-module im ts tok
+          key = if qualifier == 0 then im-resolve im ts owner name
+            else
+              let target = fm-get im.im-alias-mod (sh-mix-key owner (u64v-get ts.ts-hash (qualifier - 1))) in
+              im-key (GlobalId target name)
+          decl = fm-get im.im-declared key
+          fallback = if decl < 0 && qualifier == 0 && fm-get im.im-first owner < 0 then fm-get im.im-values name else decl
+        in if fallback >= 0 then u32v-set slab.as-b node (fallback + 1) else 0
+      else 0
+    in im-index-values im ts slab (node + 1) end
+
+im-value-key : AstSlab -> Int -> Int
+im-value-key slab node =
+  let target = u32v-get slab.as-b node in
+  if target == 0 then 0 else u64v-get slab.as-dkey (target - 1)
+
+run-imports-pass : TokSlab -> AstSlab -> CpkLoaded -> SourceFiles -> ImportSlab
+run-imports-pass ts aslab cpk files =
   let
-    im = im-slab-new cpk
+    im = im-slab-new cpk files aslab
     ndecls = buf-len aslab.as-dkind
     h-as = sh-hash-str "as"
     h-arrow = sh-hash-str "->"
     _ = im-collect-decls im ts aslab 0 ndecls h-as h-arrow
+    _ = im-index-values im ts aslab 1 (buf-len aslab.as-tag)
     _ = u64v-set im.im-stats 4 (u64v-get cpk.cpkl-stats 1)
   in im

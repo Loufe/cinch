@@ -204,7 +204,7 @@ impl Checker {
     ) -> Result<()> {
         let unsupported = || Error::at(span, format!(
             "an erased proof let must terminate: {} has no checked termination argument", id.0));
-        if let Some((module, name)) = id.0.rsplit_once('.') {
+        if let Some((module, name)) = id.parts() {
             if self.corec.contains(&(module.to_string(), name.to_string())) {
                 // Productive `corec` definitions construct one codata layer in finite steps.
                 return Ok(());

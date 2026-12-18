@@ -8545,7 +8545,19 @@ fn package_lss_and_units(
                         Error::plain(format!("{}: malformed result class for {symbol}", object.display()))
                     })?),
                 };
-                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result });
+                let result_niche = unit.get("result_niche").and_then(|row| {
+                    let [empty, payload, tag, negative, magnitude] = row.as_array()?.as_slice() else { return None };
+                    let tag = tag.as_u64()?;
+                    if tag > 1 || result != Some(crate::repr::Class::Obj)
+                        || !params.iter().all(|c| matches!(c, crate::repr::Class::Raw | crate::repr::Class::Obj | crate::repr::Class::TObj))
+                    {
+                        return None;
+                    }
+                    let n = i128::from(magnitude.as_u64()?);
+                    let word = i64::try_from(if negative.as_bool()? { -n } else { n }).ok()?;
+                    Some((empty.as_str()?.to_owned(), payload.as_str()?.to_owned(), tag as usize, word))
+                });
+                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result, result_niche });
             }
             let Some(lss) = unit.get("lss").and_then(serde_json::Value::as_object) else {
                 continue;
@@ -9794,9 +9806,11 @@ fn driver_with_profile_opts_impl(
             (iface.module.clone(), hash.clone(), body)
         })
         .collect();
-    let (ifaces, hashes, early_iface_assumptions) = {
-        let contract_hashes: std::collections::BTreeMap<&str, String> =
-            ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes.iter().cloned()).collect();
+    // Key by the module names retained for lowering. Executable builds
+    // release their interfaces before the manifest is written.
+    let contract_hashes: std::collections::BTreeMap<&str, String> =
+        lowered_against.iter().map(|(name, _, _)| name.as_str()).zip(hashes).collect();
+    let (ifaces, early_iface_assumptions) = {
         crate::interface::verify_chain_with(&ifaces, &contract_hashes)
             .map_err(|e| Error::plain(e.to_string()))?;
         crate::interface::check_coherence(&ifaces)
@@ -9823,17 +9837,13 @@ fn driver_with_profile_opts_impl(
                 foreign.extend(i.assumptions.foreign.iter().cloned());
                 declared.extend(i.assumptions.declared.iter().cloned());
             }
-            drop(contract_hashes);
             drop(ifaces);
             trim_allocator();
-            (Vec::new(), Vec::new(), Some((prims, foreign, declared)))
+            (Vec::new(), Some((prims, foreign, declared)))
         } else {
-            drop(contract_hashes);
-            (ifaces, hashes, None)
+            (ifaces, None)
         }
     };
-    let contract_hashes: std::collections::BTreeMap<&str, String> =
-        ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes).collect();
     trace_driver_phase(phase_trace, "contracts.end");
     trace_driver_phase(phase_trace, "interface_bodies.begin");
     // Interface optimisations (design/inline-unfolding-policy.md section

@@ -22,7 +22,7 @@ import data/list (any, find-map, foldl, reverse)
 import data/machine (checked-u64-to-i64)
 import data/nat (nat-from-i64)
 import algebra/semigroup
-import cinch/resolve/scope (Binding, BindingRows, CallerScope, LexicalScope, NoCaller, PreparedDeclarations, Scoped, Visible)
+import cinch/resolve/scope (QualifiedName, qualified-name, interface-id, GlobalId, binding-symbol, binding-owner, Binding, BindingRows, CallerScope, LexicalScope, NoCaller, PreparedDeclarations, Scoped, Visible)
 import cinch/resolve/scope (annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former)
 import cinch/resolve/scope (abstract-surface, abstract-symbols, build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros, exported-full, imported-abstracts)
 import cinch/resolve/scope (defining-symbol, duplicate-group-sites, export-items, exports-identity, fail, find-home, global-name)
@@ -72,7 +72,7 @@ external-macro-headers sources headers = case headers of
 external-names: String -> List Decl -> List Binding
 external-names home declarations = case declarations of
   [] -> []
-  (DExternal site name role declared-type metadata) : rest -> (Binding name home name) : (external-names home rest)
+  (DExternal site name role declared-type metadata) : rest -> (Binding name home (GlobalId home name name)) : (external-names home rest)
   other : rest -> external-names home rest
 macro-header: Module -> Module
 macro-header m = Module (m.span) (m.name) (decl-spine (m.span) (map macro-declaration (module-decls m)))
@@ -95,7 +95,7 @@ macro-scope-order all-sources ordered done scopes = case ordered of
     macro-scope-order all-sources rest (hash-map-insert home (Scoped home surface [] visible hash-map-empty) done) (hash-map-insert home visible scopes)
 lookup-macro: MacroNamespaces -> String -> String -> Option (String, String)
 lookup-macro names owner spelling = case macro-site-binding names owner spelling of
-  Some binding | macro-binding binding -> Some (binding.owner, string-drop 7 (binding.symbol))
+  Some binding | macro-binding binding -> Some ((binding-owner binding), string-drop 7 (binding-symbol binding))
   other -> None
 stage-operation-available: MacroNamespaces -> String -> String -> Bool
 stage-operation-available names owner spelling = case macro-site-binding names owner spelling of
@@ -270,9 +270,9 @@ rename-branch-value visible locals syntax = case syntax of
   EApp sp (ECon at name (EArgsEnd end)) input | branch-predicate-former visible name ->
     rename-branch-value visible locals (ECon sp name (EArg at input (EArgsEnd end)))
   EApp sp (EVar at name) input -> (case visible-lookup name visible of
-    Some binding | not (has-name name locals) && binding.symbol == global-data-bool-not ->
+    Some binding | not (has-name name locals) && (binding-symbol binding) == global-data-bool-not ->
       (case rename-branch-value visible locals input of
-        (value, errors) -> (EApp sp (EVar at (binding.symbol)) value, errors))
+        (value, errors) -> (EApp sp (EVar at (binding-symbol binding)) value, errors))
     other -> rename-expr visible locals syntax)
   other -> rename-expr visible locals syntax
 -- Predicate operators denote logical operations here. Ordinary applications
@@ -342,7 +342,7 @@ rename-syntax-island visible locals sp fn-name tag-var parts-list holes =
     (renamed-holes, hole-errs) ->
       case visible-lookup fn-name visible of
         Some binding | not (macro-binding binding) ->
-          (resolve-app-fold (EVar sp (binding.symbol)) renamed-holes, hole-errs)
+          (resolve-app-fold (EVar sp (binding-symbol binding)) renamed-holes, hole-errs)
         _ ->
           case rename-expr visible locals tag-var of
             (renamed-tag, tag-errs) ->
@@ -361,19 +361,19 @@ resolve-quote-ref sp visible sym =
   in case split-symbol-slash sym of
     None -> case visible-lookup sym visible of
       Some b ->
-        if is-con-member-name sym then (ECon sp (b.symbol) (EArgsEnd sp), [])
-        else (EVar sp (b.symbol), [])
+        if is-con-member-name sym then (ECon sp (binding-symbol b) (EArgsEnd sp), [])
+        else (EVar sp (binding-symbol b), [])
       None ->
         (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not in scope in `", origin, "`"]))
     Some (target-mod, member) ->
       let is-con = is-con-member-name member in
       if target-mod == origin then
         case visible-lookup member visible of
-          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          Some b -> (if is-con then ECon sp (binding-symbol b) (EArgsEnd sp) else EVar sp (binding-symbol b), [])
           None -> (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not defined in `", target-mod, "`"]))
       else case hash-map-lookup target-mod scopes of
         Some (Scoped _ surface _ _ _) -> case lookup-binding member surface of
-          Some b -> (if is-con then ECon sp (b.symbol) (EArgsEnd sp) else EVar sp (b.symbol), [])
+          Some b -> (if is-con then ECon sp (binding-symbol b) (EArgsEnd sp) else EVar sp (binding-symbol b), [])
           None ->
             (EVar sp sym, fail sp (cat ["generated code refers to `'", sym, "`, which is not exported from `", target-mod, "` and so is not visible in `", origin, "`"]))
         None ->
@@ -455,7 +455,7 @@ rename-expr visible locals e = case e of
       (right, more) ->
         let rewritten = case visible-lookup op visible of
               None -> EBin s op left right
-              Some binding -> EApp s (EApp s (EVar s (binding.symbol)) left) right in
+              Some binding -> EApp s (EApp s (EVar s (binding-symbol binding)) left) right in
         (rewritten, errors <> more)
   ENeg s x -> case rename-expr visible locals x of
     (renamed, errors) -> (ENeg s renamed, errors)
@@ -526,7 +526,7 @@ rename-expr visible locals e = case e of
   ESyntaxNamed s home spelling fields -> (e, fail s "unexpanded syntax constructor")
   EDefinitionName s home spelling -> (case visible of
     Visible lexical homes (CallerScope previous names parent) scopes abstracts -> (case visible-lookup spelling visible of
-      Some binding | not (macro-binding binding) -> (EVar s (binding.symbol), [])
+      Some binding | not (macro-binding binding) -> (EVar s (binding-symbol binding), [])
       other -> (e, fail s (cat ["name `", spelling, "` is not bound in captured source scope ", home])))
     other -> (e, fail s "macro definition reference outside its expansion"))
   ETemplateScope s home body -> (case visible of
@@ -793,10 +793,10 @@ rename-decl home visible declarations methods d = case d of
       c-err <> a-err <> view-errs <> measure-errs)
   DUpgrade s (MkUpgradeSyntax old-name new-name mig-opt rb-opt rel-opt strat-opt) ->
     let (old-r, old-errs) = (case visible-lookup old-name visible of
-      Some b -> (b.symbol, Nil)
+      Some b -> ((binding-symbol b), Nil)
       None -> (old-name, fail s (cat ["unknown upgrade source type `", old-name, "`"]))) in
     let (new-r, new-errs) = (case visible-lookup new-name visible of
-      Some b -> (b.symbol, Nil)
+      Some b -> ((binding-symbol b), Nil)
       None -> (new-name, fail s (cat ["unknown upgrade target type `", new-name, "`"]))) in
     let (mig-r, mig-errs) = (case mig-opt of
       None -> (None, Nil)
@@ -904,7 +904,7 @@ rename-visible-names sp visible role names = case names of
   Nil -> (Nil, Nil)
   Cons name rest -> case rename-visible-names sp visible role rest of
     (more, errors) -> case visible-lookup name visible of
-      Some binding -> (Cons (binding.symbol) more, errors)
+      Some binding -> (Cons (binding-symbol binding) more, errors)
       None -> (Cons name more, fail sp (cat ["unknown ", role, " `", name, "`"]) <> errors)
 
 -- The scope a contract's formulas read: the target definition's
@@ -987,7 +987,7 @@ rewrite-citation visible expression = case rewrite-application expression [] of
     Some ordinary -> None
     None -> let qualifier = name-qualifier name in
       (case visible-lookup qualifier visible of
-        Some owner -> if string-length qualifier > 0 then Some (sp, owner.symbol, short-name name, args) else None
+        Some owner -> if string-length qualifier > 0 then Some (sp, (binding-symbol owner), short-name name, args) else None
         None -> None)
   None -> None
 rename-rewrite-evidence: Visible -> List String -> RewriteJustification -> (RewriteJustification, List Diagnostic)
@@ -1102,7 +1102,7 @@ interface-abstracts i = foldl abstract-row hash-map-empty (i.exports)
   where
     abstract-row acc entry = case entry of
       (name, kind, identity) ->
-        let owner = identity-owner (reverse (unpack identity))
+        let owner = (qualified-name identity).qualifier
         in if kind == "type" && owner == i.name && exports-abstractly i identity
           then hash-map-insert (interface-global identity) (owner, name) acc
           else acc
@@ -1120,7 +1120,7 @@ export-references scopes = case scopes of
 binding-references: List Binding -> List String
 binding-references bindings = case bindings of
   [] -> []
-  b : rest -> (b.symbol) : (binding-references rest)
+  b : rest -> (binding-symbol b) : (binding-references rest)
 
 resolve-program-with: Program -> List LoadedInterface -> (Program, List Diagnostic)
 resolve-program-with p interfaces = resolve-signature-overlays p interfaces []
@@ -1198,15 +1198,10 @@ overlay-base-bindings facade exports dependencies found = case exports of
   [] -> reverse found
   (name, kind, identity) : rest ->
     let symbol = interface-global identity in
-    case overlay-defining-interface (identity-owner (reverse (unpack identity))) kind identity dependencies of
+    case overlay-defining-interface ((qualified-name identity).qualifier) kind identity dependencies of
       Some owner -> overlay-base-bindings facade rest dependencies
-        (if symbol == public-global facade name then (Binding name owner symbol) : found else found)
+        (if symbol == public-global facade name then (Binding name owner (interface-id owner name identity)) : found else found)
       None -> overlay-base-bindings facade rest dependencies found
-
-identity-owner: List Char -> String
-identity-owner reversed = case reversed of
-  [] -> ""
-  first : rest -> if first == '.' then pack (reverse rest) else identity-owner rest
 
 overlay-defining-interface: String -> String -> String -> List LoadedInterface -> Option String
 overlay-defining-interface owner kind identity dependencies = case dependencies of
@@ -1504,7 +1499,7 @@ visible-record-symbols visible records = case records of
 visible-record-index: HashMap String Bool -> List Binding -> HashMap String Bool -> HashMap String Bool
 visible-record-index records bindings found = case bindings of
   [] -> found
-  binding : rest -> let symbol = binding.symbol in
+  binding : rest -> let symbol = (binding-symbol binding) in
     visible-record-index records rest
       (if referenced symbol records then hash-map-insert symbol True found else found)
 record-source-context: Option Module -> HashMap String Scoped -> (List String, HashMap String Bool) -> List Binding -> Json -> Json
@@ -1566,7 +1561,7 @@ module-imports name declarations prelude base surface body = declared-imports de
 consumed-base-imports: List Binding -> List String -> List String -> List String
 consumed-base-imports bindings references found = case bindings of
   [] -> found
-  (Binding name owner symbol) : rest -> consumed-base-imports rest references
+  (Binding name owner (GlobalId _ _ symbol)) : rest -> consumed-base-imports rest references
     (if has-name symbol references && not (has-name owner found) then owner : found else found)
 strings-json: List String -> Json
 strings-json values = foldr (\value rest -> JArr (JStr value) rest) JArrEnd values
@@ -1581,7 +1576,7 @@ fixity-json facts = case facts of
 surface-json: List Binding -> Json
 surface-json bindings = case bindings of
   [] -> JArrEnd
-  (Binding name origin symbol) : rest -> JArr
+  (Binding name origin (GlobalId _ _ symbol)) : rest -> JArr
     (JObj "name" (JStr name) (JObj "origin" (JStr origin) (JObj "symbol" (JStr symbol) JObjEnd))) (surface-json rest)
 -- The export rows add the form each name was exported with, which the
 -- interface writer records per type. A name the list does not narrow
@@ -1589,7 +1584,7 @@ surface-json bindings = case bindings of
 export-surface-json: HashMap String Bool -> List Binding -> Json
 export-surface-json exposure bindings = case bindings of
   [] -> JArrEnd
-  (Binding name origin symbol) : rest -> JArr
+  (Binding name origin (GlobalId _ _ symbol)) : rest -> JArr
     (JObj "name" (JStr name) (JObj "origin" (JStr origin)
       (JObj "symbol" (JStr symbol) (JObj "exposure" (JStr (if exported-full name exposure then "full" else "abstract")) JObjEnd)))) (export-surface-json exposure rest)
 exported-full: String -> HashMap String Bool -> Bool

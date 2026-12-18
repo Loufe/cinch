@@ -241,6 +241,107 @@ main = double (fib 8)
         );
     }
 
+    // Both front ends check these same packages. A global first-match lookup
+    // always finds the decoy, even when the import names the second module.
+    fn nominal_package(consumer: &'static str) -> [(&'static str, &'static str); 3] {
+        [
+            ("models/decoy", "data Item = { other: Int }\n"),
+            ("models/origin", "signature C a where\n  f : a -> Int\ndata Item = { number: Int }\ninstance First: C Item\n"),
+            ("consumer", consumer),
+        ]
+    }
+
+    const NOMINAL_CASES: &[(&str, bool)] = &[
+        ("import models/origin (C, Item as Renamed)\ninstance Second: C Renamed\n", true),
+        ("import models/origin (C)\ndata Item = { local: Int }\ninstance Second: C Item\n", false),
+        ("import models/origin (C)\nimport models/decoy (Item)\ninstance Second: C Item\n", false),
+        ("import models/origin (C, Item)\ninstance Second: C Item\n", true),
+        ("import models/origin (C)\nimport models/origin as X\ninstance Second: C X/Item\n", true),
+        ("import models/origin (C)\nimport models/decoy as X\ninstance Second: C X/Item\n", false),
+        ("import models/origin (Item)\nsignature C a where\n  g : a -> Int\ninstance Second: C Item\n", false),
+    ];
+
+    #[test]
+    fn unqualified_lookup_respects_import_visibility_and_ambiguity() {
+        let modules = [
+            ("data/machine", "pick x = x\nsecret x = x\n"),
+            ("second", "pick x = x + 1\n"),
+            ("ambiguous", "import data/machine\nimport second\n"),
+            ("filtered", "import data/machine hiding (secret)\nimport second as S\n"),
+            ("implicit", "other = 1\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let headers = check::build_header_index(&sources, &tokens, &ast);
+        let pick = parser::fnv1a(b"pick");
+        let secret = parser::fnv1a(b"secret");
+        assert!(headers.mod_tables[0].get(pick).is_some());
+        assert_eq!(headers.resolve_global(2, pick), None);
+        assert_eq!(headers.resolve_global(3, secret), None);
+        assert_eq!(headers.resolve_global(3, pick), headers.mod_tables[0].get(pick));
+        assert_eq!(headers.resolve_global(4, pick), None);
+        assert_eq!(headers.resolve_global(4, secret), headers.mod_tables[0].get(secret));
+    }
+
+    #[test]
+    fn nominal_unification_tracks_declarations_through_aliases() {
+        let modules = [
+            ("models/decoy", "data Item = { other: Int }\n"),
+            ("models/origin", "data Item = { number: Int }\n"),
+            ("consumer", "import models/decoy as D\nimport models/origin as O\nimport models/origin (Item as Renamed)\nf: D/Item -> O/Item\nf x = x\ng: Renamed -> O/Item\ng x = x\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let headers = check::build_header_index(&sources, &tokens, &ast);
+        let types = &headers.global_types;
+        for (name, same) in [(b"f", false), (b"g", true)] {
+            let def = headers.mod_tables[2].get(parser::fnv1a(name)).unwrap();
+            let id = headers.defs[def as usize].scheme_ty as usize;
+            assert_eq!(types.tag[id], type_slab::TY_ARROW);
+            let (arg, ret) = (types.data_a[id], types.data_b[id]);
+            for ty in [arg, ret] {
+                assert_eq!(types.tag[ty as usize], type_slab::TY_CON);
+                assert_ne!(types.data_a[ty as usize], u32::MAX);
+            }
+            let mut cells = type_slab::LocalCellStore::new();
+            assert_eq!(cells.unify(types, arg, ret, 0), same);
+        }
+    }
+
+    #[test]
+    fn qualified_references_preserve_definitions_and_shadowing() {
+        let modules = [
+            ("models/decoy", "pick x = x + 1\n"),
+            ("models/origin", "pick x = x + 2\n"),
+            ("consumer", "import models/decoy as D\nimport models/origin as O\nmain = let pick = 9 in D/pick 10 + O/pick 20 + pick\n"),
+        ];
+        let sources = slab::ingest_memory_modules(&modules).unwrap();
+        let tokens = cpu_lex::lex_and_split_cpu(&sources);
+        let ast = parser::parse_all_decls_parallel(&tokens);
+        let (headers, core) = check::check_and_lower_all(&sources, &tokens, &ast);
+        let callees: Vec<_> = core.tag.iter().enumerate()
+            .filter(|&(_, tag)| *tag == core_slab::CORE_GLOBAL)
+            .map(|(i, _)| headers.defs[core.data_a[i] as usize].mod_id).collect();
+        assert_eq!(callees, [0, 1]);
+    }
+
+    #[test]
+    fn coherence_uses_nominal_owners_across_modules() {
+        for &(consumer, duplicate) in NOMINAL_CASES {
+            let modules = nominal_package(consumer);
+            let sources = slab::ingest_memory_modules(&modules).unwrap();
+            let tokens = cpu_lex::lex_and_split_cpu(&sources);
+            let ast = parser::parse_all_decls_parallel(&tokens);
+            let (headers, _) = check::check_and_lower_all(&sources, &tokens, &ast);
+            let classes = classes::build_and_check_classes(&tokens, &ast, &headers);
+            assert_eq!(classes.instances.len(), 2, "{consumer}");
+            assert_eq!(classes.coherence_errors.iter()
+                .any(|e| e.kind == classes::CoherenceErrorKind::OverlappingInstance), duplicate, "{consumer}");
+        }
+    }
+
     #[test]
     fn stage4_typeclasses_fundeps_assoc_types_represent_and_coherence_negative() {
         let src = "\
@@ -1385,11 +1486,43 @@ main =
         // 10 + 42 + 11 + 17 + 20 + 21 = 121
         assert_eq!(run_m2.code(), Some(121), "M2 E2E exit code mismatch");
 
+        let package = tmp_dir.join("nominal");
+        std::fs::create_dir_all(package.join("models")).unwrap();
+        for &(consumer, duplicate) in NOMINAL_CASES {
+            let mut manifest = String::from("modules = [\n");
+            for (name, source) in nominal_package(consumer) {
+                std::fs::write(package.join(format!("{name}.cinch")), source).unwrap();
+                manifest.push_str(&format!("  {{ path = \"{name}.cinch\" }},\n"));
+            }
+            std::fs::write(package.join("package.toml"), manifest + "]\n").unwrap();
+            let output = std::process::Command::new(&s3_path)
+                .args(["build", "--check-only"]).arg(&package).output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(errors.contains("error[coherence]"), duplicate, "{consumer} {errors}");
+            assert_eq!(output.status.success(), !duplicate, "{consumer} {errors}");
+        }
+
+        // A lexical binder and two modules all provide the same spelling.
+        // Each qualified call must use the named module, regardless of order.
+        std::fs::write(package.join("models/decoy.cinch"), "pick x = x + 1\n").unwrap();
+        std::fs::write(package.join("models/origin.cinch"), "pick x = x + 2\n").unwrap();
+        std::fs::write(package.join("consumer.cinch"),
+            "import models/decoy as D\nimport models/origin as O\nmain = let pick = 9 in D/pick 10 + O/pick 20 + pick\n").unwrap();
+        let executable = package.join("qualified");
+        let output = std::process::Command::new(&s3_path).args(["build", "--import-cpk"]).arg(&prelude_cpk).arg(&package)
+            .arg("-o").arg(&executable).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(std::process::Command::new(&executable).status().unwrap().code(), Some(42));
+
         // Negative mutation tests: EVERY broken invariant MUST be rejected by S3!
         let neg_cases: &[(&str, &str)] = &[
             (
                 "neg_coherence",
                 "signature S a where\n  f : a -> Int\ninstance S Int where\n  f x = x\ninstance S Int where\n  f x = x + 1\nmain : Int\nmain = 0\n",
+            ),
+            (
+                "neg_named_coherence",
+                "signature S a where\n  f : a -> Int\ninstance A: S Int where\n  f x = x\ninstance B: S Int where\n  f x = x + 1\nmain : Int\nmain = 0\n",
             ),
             (
                 "neg_fundep",

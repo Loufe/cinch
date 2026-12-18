@@ -2165,7 +2165,7 @@ impl<'a> LowerCx<'a> {
                     }
                     // Fallback for forward / mutually-recursive functions not yet in `self.ck.fns`:
                     // inspect the declared value scheme's return type after peeling `args.len()` arrows.
-                    if let Some((mod_name, val_name)) = id.0.rsplit_once('.') {
+                    if let Some((mod_name, val_name)) = id.parts() {
                         if let Some(vs) = self.ck.values.get(val_name) {
                             if let Some(v) = vs.iter().find(|v| v.module == mod_name) {
                                 let mut t = v.scheme.ty.clone();
@@ -5682,7 +5682,7 @@ pub struct CheckedValueDeclaration<'a> {
 
 impl<'a> CheckedValueDeclaration<'a> {
     pub fn identity(&self) -> GlobalId {
-        GlobalId(format!("{}.{}", self.value.module, self.value.name).into())
+        GlobalId::from_parts(&self.value.module, &self.value.name)
     }
     pub fn module(&self) -> &'a str { &self.value.module }
     pub fn name(&self) -> &'a str { &self.value.name }
@@ -5781,7 +5781,7 @@ impl SourceDeclarations {
     }
 
     pub(crate) fn is_exported(&self, identity: &GlobalId) -> Result<bool> {
-        let (module, name) = identity.0.rsplit_once('.')
+        let (module, name) = identity.parts()
             .ok_or_else(|| Error::plain("source visibility requires a declaration-qualified identity"))?;
         if !self.values.contains_key(&(module.to_owned(), name.to_owned()))
             && !self.types.contains_key(&(module.to_owned(), name.to_owned())) {
@@ -5850,7 +5850,7 @@ impl SourceDeclarations {
 
     pub(crate) fn constructor_definition<'a>(&'a self, identity: &GlobalId,
         definition: &'a FnDef) -> Result<CheckedConstructor<'a>> {
-        let (module, name) = identity.0.rsplit_once('.')
+        let (module, name) = identity.parts()
             .ok_or_else(|| Error::plain("constructor identity is not declaration-qualified"))?;
         let value = self.values.get(&(module.to_owned(), name.to_owned()))
             .filter(|value| value.module == module && value.name == name)
@@ -9162,7 +9162,7 @@ pub struct StageInput {
 }
 
 fn fn_id(module: &str, name: &str) -> GlobalId {
-    GlobalId(format!("{module}.{name}").into())
+    GlobalId::from_parts(module, name)
 }
 
 /// Two checked declarations of the same primitive denote the same index
@@ -13013,7 +13013,7 @@ impl Checker {
             | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Bool(_) | ECore::Lit(_)
             | ECore::Unit | ECore::StrLit(_) | ECore::Prim(_) => false,
             ECore::Lam { .. } => true,
-            ECore::Global(g, _) | ECore::Ctor(g, _) => g.0.rsplit_once('.').and_then(|(m, n)| {
+            ECore::Global(g, _) | ECore::Ctor(g, _) => g.parts().and_then(|(m, n)| {
                 self.qualified.get(&(m.to_string(), n.to_string()))
             }).is_none_or(|v| self.ty_may_hold_closure(&self.uni.zonk(&v.scheme.ty))),
             ECore::App(head, args) => {
@@ -13021,7 +13021,7 @@ impl Checker {
                 while let ECore::At(_, next) | ECore::EffCheck(next, _) = h { h = next; }
                 match h {
                     ECore::Ctor(..) => args.iter().any(|a| self.core_may_hold_closure(a)),
-                    ECore::Global(g, _) => g.0.rsplit_once('.').and_then(|(m, n)| {
+                    ECore::Global(g, _) => g.parts().and_then(|(m, n)| {
                         self.qualified.get(&(m.to_string(), n.to_string()))
                     }).is_none_or(|v| {
                         let mut ty = &v.scheme.ty;
@@ -17652,7 +17652,7 @@ impl Checker {
         if !self.uni.has_type_families() || self.has_constructor_body(g) || self.poly_niche_ctors.contains_key(g) {
             return None;
         }
-        let (module, cname) = g.0.rsplit_once('.')?;
+        let (module, cname) = g.parts()?;
         let v = self.qualified.get(&(module.to_string(), cname.to_string()))?;
         let mut result = &v.scheme.ty;
         while let Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } = result {

@@ -129,18 +129,109 @@ pub struct GlobalDefInfo {
     pub is_ctor: u8,
 }
 
+/// A definition-site identity. A scope maps visible spellings to these,
+/// so a selection rename changes neither the module nor the member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct GlobalId {
+    pub module: u32,
+    pub member: u64,
+}
+
+pub(crate) struct ModuleScope {
+    owner: u32,
+    has_imports: bool,
+    visible: FlatHashMap,
+    targets: Vec<GlobalId>,
+    aliases: FlatHashMap,
+}
+
+impl ModuleScope {
+    fn bind(&mut self, spelling: u64, target: GlobalId) {
+        if let Some(index) = self.visible.get(spelling) {
+            if let Some(old) = self.targets.get(index as usize) {
+                if old.module != self.owner && *old != target {
+                    self.visible.insert(spelling, u32::MAX);
+                }
+            }
+        } else {
+            self.visible.insert(spelling, self.targets.len() as u32);
+            self.targets.push(target);
+        }
+    }
+
+    pub fn resolve(&self, spelling: u64) -> Option<GlobalId> {
+        self.visible.get(spelling).and_then(|id| self.targets.get(id as usize).copied())
+    }
+
+    pub fn qualified(&self, alias: u64, member: u64) -> Option<GlobalId> {
+        self.aliases.get(alias).map(|module| GlobalId { module, member })
+    }
+
+    fn import(&mut self, module: u32, names: &[u64], tokens: &CpuTokenSlab, mut pos: usize, end: usize) {
+        use crate::parser::{H_AS, H_HIDING};
+        use crate::slab::{TOK_QUAL_SLASH, TOK_PROJ_DOT};
+        while pos + 1 < end && matches!(tokens.kind[pos], TOK_QUAL_SLASH | TOK_PROJ_DOT) {
+            pos += 2;
+        }
+        if pos + 1 < end && tokens.hash[pos] == H_AS {
+            self.aliases.insert(tokens.hash[pos + 1], module);
+            return;
+        }
+        if pos > 0 && pos <= end {
+            self.aliases.insert(tokens.hash[pos - 1], module);
+        }
+        let hiding = pos < end && tokens.hash[pos] == H_HIDING;
+        for &member in names {
+            let selected = (pos..end).find(|&i| tokens.hash[i] == member
+                && (i == pos || tokens.hash[i - 1] != H_AS));
+            if pos < end && selected.is_some() == hiding { continue; }
+            let spelling = match selected {
+                Some(i) if i + 2 < end && tokens.hash[i + 1] == H_AS => tokens.hash[i + 2],
+                _ => member,
+            };
+            self.bind(spelling, GlobalId { module, member });
+        }
+    }
+}
+
 pub struct HeaderIndex {
+    pub(crate) scopes: Vec<ModuleScope>,
     pub global_types: TypeSlab,
     pub defs: Vec<GlobalDefInfo>,
     pub mod_tables: Vec<FlatHashMap>,
-    pub mod_imports: Vec<Vec<u32>>,
-    pub prelude_mod_id: u32,
+    prelude_mod_id: Option<u32>,
     /// Global fallback symbol index for cross-module prelude/re-export resolution.
-    pub global_syms: FlatHashMap,
+    pub(crate) global_syms: FlatHashMap,
     /// Global record field name hash -> 0-based field slot index.
     pub field_indices: FlatHashMap,
     /// Indices into `defs` of all checkable function/value definitions.
     pub fn_def_ids: Vec<u32>,
+}
+
+impl HeaderIndex {
+    #[inline]
+    fn definition(&self, id: GlobalId) -> Option<u32> {
+        self.mod_tables[id.module as usize].get(id.member)
+    }
+
+    pub(crate) fn resolve_global(&self, module: usize, h: u64) -> Option<u32> {
+        if let Some(id) = self.mod_tables[module].get(h) {
+            return Some(id);
+        }
+        let scope = &self.scopes[module];
+        if scope.visible.get(h).is_some() {
+            return self.definition(scope.resolve(h)?);
+        }
+        if let Some(id) = self.prelude_mod_id.and_then(|m| self.mod_tables[m as usize].get(h)) {
+            return Some(id);
+        }
+        // Import-free sources can form a single implicit package. Never
+        // choose a definition by file order or bypass an import filter.
+        if !scope.has_imports {
+            return self.global_syms.get(h).filter(|&id| id != u32::MAX);
+        }
+        None
+    }
 }
 
 /// Count arrow parameters in a parsed AST type (handles `forall ... => a -> b -> Ret`).
@@ -177,8 +268,22 @@ fn prim_type_from_hash(h: u64) -> Option<u32> {
     }
 }
 
+/// Resolved constructors use the declaration index across the entire slab.
+/// This keeps full nominal identity in a single type lane.
+struct TypeNames<'a> {
+    scope: &'a ModuleScope,
+    declarations: &'a [FlatHashMap],
+}
+
+impl TypeNames<'_> {
+    fn declaration(&self, id: Option<GlobalId>) -> u32 {
+        id.and_then(|id| self.declarations[id.module as usize].get(id.member)).unwrap_or(NO_NODE)
+    }
+}
+
 /// Lower a parsed AST type subtree into the flat `TypeSlab`.
 fn lower_ast_type(
+    names: &TypeNames,
     ast: &AstSlab,
     tokens: &CpuTokenSlab,
     tslab: &mut TypeSlab,
@@ -205,38 +310,39 @@ fn lower_ast_type(
                 return p;
             }
             let flags = if h == H_TY_IO { EFF_IO } else { 0 };
-            tslab.push(TY_CON, flags, h as u32, 0)
+            tslab.push(TY_CON, flags, names.declaration(names.scope.resolve(h)), 0)
         }
         AST_TY_QUAL => {
             let h = if (b as usize) < tokens.hash.len() { tokens.hash[b as usize] } else { 0 };
             if let Some(p) = prim_type_from_hash(h) {
                 return p;
             }
-            tslab.push(TY_CON, 0, h as u32, 0)
+            let id = names.scope.qualified(tokens.hash[a as usize], h);
+            tslab.push(TY_CON, 0, names.declaration(id), 0)
         }
         AST_TY_VAR => {
             let h = if (tok as usize) < tokens.hash.len() { tokens.hash[tok as usize] } else { 0 };
             tslab.push(TY_RIGID, 0, h as u32, 0)
         }
         AST_TY_APP => {
-            let f = lower_ast_type(ast, tokens, tslab, a, depth + 1);
-            let arg = lower_ast_type(ast, tokens, tslab, b, depth + 1);
+            let f = lower_ast_type(names, ast, tokens, tslab, a, depth + 1);
+            let arg = lower_ast_type(names, ast, tokens, tslab, b, depth + 1);
             let fflags = if (f as usize) < tslab.flags.len() { tslab.flags[f as usize] } else { 0 };
             tslab.push(TY_APP, fflags, f, arg)
         }
         AST_TY_ARROW => {
-            let param = lower_ast_type(ast, tokens, tslab, a, depth + 1);
-            let ret = lower_ast_type(ast, tokens, tslab, b, depth + 1);
+            let param = lower_ast_type(names, ast, tokens, tslab, a, depth + 1);
+            let ret = lower_ast_type(names, ast, tokens, tslab, b, depth + 1);
             let rflags = if (ret as usize) < tslab.flags.len() { tslab.flags[ret as usize] } else { 0 };
             tslab.push(TY_ARROW, rflags, param, ret)
         }
         AST_TY_FORALL => {
-            let body = lower_ast_type(ast, tokens, tslab, b, depth + 1);
+            let body = lower_ast_type(names, ast, tokens, tslab, b, depth + 1);
             tslab.push(TY_FORALL, 0, 1, body)
         }
-        AST_TY_USING => lower_ast_type(ast, tokens, tslab, a, depth + 1),
+        AST_TY_USING => lower_ast_type(names, ast, tokens, tslab, a, depth + 1),
         AST_TY_LIST => {
-            let elem = lower_ast_type(ast, tokens, tslab, a, depth + 1);
+            let elem = lower_ast_type(names, ast, tokens, tslab, a, depth + 1);
             tslab.push(TY_LIST, 0, elem, 0)
         }
         AST_TY_TUPLE => {
@@ -247,13 +353,13 @@ fn lower_ast_type(
             let mut elems = Vec::with_capacity(b as usize);
             for k in 0..(b as usize) {
                 let child = ast.extra[a as usize + k];
-                elems.push(lower_ast_type(ast, tokens, tslab, child, depth + 1));
+                elems.push(lower_ast_type(names, ast, tokens, tslab, child, depth + 1));
             }
             tslab.extra.extend_from_slice(&elems);
             tslab.push(TY_TUPLE, 0, es, b)
         }
         AST_TY_MULT => {
-            let inner = lower_ast_type(ast, tokens, tslab, a, depth + 1);
+            let inner = lower_ast_type(names, ast, tokens, tslab, a, depth + 1);
             let mut mult = MULT_LINEAR;
             if (tok as usize + 1) < tokens.hash.len() {
                 let mh = tokens.hash[tok as usize + 1];
@@ -282,32 +388,48 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let num_mods = slab.files.len();
 
     // Map normalized module name hashes -> mod_id
-    let mut mod_name_map = FlatHashMap::with_expected(num_mods * 2);
-    let mut prelude_mod_id = 0u32;
+    let mut mod_name_map = FlatHashMap::with_expected(num_mods * 3);
+    let mut prelude_mod_id = None;
     for f in &slab.files {
         if f.mod_name == "prelude" {
-            prelude_mod_id = f.mod_id;
+            prelude_mod_id = Some(f.mod_id);
         }
         // Hash both path style (`data/list`) and PascalCase dot segments (`Data.List`)
         mod_name_map.insert(fnv1a(f.mod_name.as_bytes()), f.mod_id);
         let mut seg_hash = 14695981039346656037u64;
+        let mut path_hash = seg_hash;
         for part in f.mod_name.split('/') {
-            let mut buf = [0u8; 64];
             let bytes = part.as_bytes();
-            let n = bytes.len().min(64);
-            buf[..n].copy_from_slice(&bytes[..n]);
-            if n > 0 && buf[0].is_ascii_lowercase() {
-                buf[0] = buf[0].to_ascii_uppercase();
+            path_hash = (path_hash ^ fnv1a(bytes)).wrapping_mul(1099511628211);
+            let mut capitalized = bytes.to_vec();
+            if let Some(first) = capitalized.first_mut() {
+                first.make_ascii_uppercase();
             }
-            seg_hash = (seg_hash ^ fnv1a(&buf[..n])).wrapping_mul(1099511628211);
+            seg_hash = (seg_hash ^ fnv1a(&capitalized)).wrapping_mul(1099511628211);
         }
+        mod_name_map.insert(path_hash, f.mod_id);
         mod_name_map.insert(seg_hash, f.mod_id);
     }
 
     // Parallel per-module pass: collect local defs, sigs, imports, constructors, record fields!
+    let names: Vec<Vec<u64>> = ast.mod_decl_ranges.iter().map(|&(start, end)| {
+        ast.decl_metas[start as usize..end as usize].iter()
+            .filter(|m| matches!(m.decl_tag, AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA | AST_DECL_SIGNATURE | AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_FOREIGN))
+            .map(|m| m.name_hash).collect()
+    }).collect();
+    let types: Vec<_> = ast.mod_decl_ranges.iter().map(|&(start, end)| {
+        let mut table = FlatHashMap::with_expected((end - start) as usize);
+        for id in start..end {
+            let decl = ast.decl_metas[id as usize];
+            if matches!(decl.decl_tag, AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA) {
+                table.insert(decl.name_hash, id);
+            }
+        }
+        table
+    }).collect();
     struct ModHeaderData {
+        scope: ModuleScope,
         table: FlatHashMap,
-        imports: Vec<u32>,
         defs: Vec<GlobalDefInfo>,
         fields: Vec<(u64, u32)>,
         local_types: TypeSlab,
@@ -320,7 +442,30 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             let count = (d1 - d0) as usize;
             let mut table = FlatHashMap::with_expected(count + 8);
             let mut sig_map = FlatHashMap::with_expected(count / 2 + 8);
-            let mut imports = Vec::with_capacity(16);
+            let imported_count: usize = ast.decl_metas[d0 as usize..d1 as usize].iter()
+                .filter(|m| m.decl_tag == AST_DECL_IMPORT)
+                .filter_map(|m| mod_name_map.get(m.name_hash))
+                .map(|mid| names[mid as usize].len()).sum();
+            let mut scope = ModuleScope {
+                owner: m_idx as u32,
+                has_imports: false,
+                visible: FlatHashMap::with_expected(names[m_idx].len() + imported_count),
+                targets: Vec::with_capacity(names[m_idx].len() + imported_count),
+                aliases: FlatHashMap::with_expected(count),
+            };
+            for &name in &names[m_idx] {
+                scope.bind(name, GlobalId { module: m_idx as u32, member: name });
+            }
+            for m in &ast.decl_metas[d0 as usize..d1 as usize] {
+                if m.decl_tag != AST_DECL_IMPORT { continue; }
+                scope.has_imports = true;
+                let Some(imported) = mod_name_map.get(m.name_hash) else { continue };
+                if imported == m_idx as u32 { continue; }
+                let span = tokens.decls[m.decl_idx as usize];
+                let end = (span.tok_start + span.tok_len) as usize;
+                scope.import(imported, &names[imported as usize], tokens, m.name_tok as usize + 1, end);
+            }
+            let type_names = TypeNames { scope: &scope, declarations: &types };
             let mut defs = Vec::with_capacity(count);
             let mut fields = Vec::with_capacity(16);
             let mut local_types = TypeSlab::with_primitives(count * 4 + 16);
@@ -329,15 +474,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             for d_idx in d0..d1 {
                 let m = ast.decl_metas[d_idx as usize];
                 match m.decl_tag {
-                    AST_DECL_IMPORT => {
-                        if let Some(imp_mid) = mod_name_map.get(m.name_hash) {
-                            if imp_mid != m_idx as u32 {
-                                imports.push(imp_mid);
-                            }
-                        }
-                    }
                     AST_DECL_VAL_SIG | AST_DECL_FOREIGN => {
-                        let ty = lower_ast_type(ast, tokens, &mut local_types, m.sig_node, 0);
+                        let ty = lower_ast_type(&type_names, ast, tokens, &mut local_types, m.sig_node, 0);
                         sig_map.insert(m.name_hash, ty);
                         if m.decl_tag == AST_DECL_FOREIGN {
                             let local_id = defs.len() as u32;
@@ -359,7 +497,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                         }
                     }
                     AST_DECL_DATA | AST_DECL_RECORD | AST_DECL_CODATA => {
-                        let ty_id = local_types.push(TY_CON, 0, m.name_hash as u32, m.arity as u32);
+                        let ty_id = local_types.push(TY_CON, 0, d_idx, m.arity as u32);
                         let local_id = defs.len() as u32;
                         let is_rec = m.decl_tag == AST_DECL_RECORD;
                         table.insert(m.name_hash, local_id);
@@ -534,7 +672,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                     | AST_DECL_COREC => {
                         let scheme_ty = sig_map.get(m.name_hash).unwrap_or_else(|| {
                             if m.sig_node != NO_NODE {
-                                lower_ast_type(ast, tokens, &mut local_types, m.sig_node, 0)
+                                lower_ast_type(&type_names, ast, tokens, &mut local_types, m.sig_node, 0)
                             } else {
                                 TID_ANY
                             }
@@ -563,8 +701,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             }
 
             ModHeaderData {
+                scope,
                 table,
-                imports,
                 defs,
                 fields,
                 local_types,
@@ -578,8 +716,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let total_types: usize = per_mod.iter().map(|m| m.local_types.tag.len().saturating_sub(8)).sum();
     let mut global_types = TypeSlab::with_primitives(total_types + 32);
     let mut defs = Vec::with_capacity(total_defs);
+    let mut scopes = Vec::with_capacity(num_mods);
     let mut mod_tables = Vec::with_capacity(num_mods);
-    let mut mod_imports = Vec::with_capacity(num_mods);
     let mut global_syms = FlatHashMap::with_expected(total_defs);
     let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
@@ -623,8 +761,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                 *v += def_base;
             }
         }
+        scopes.push(mh.scope);
         mod_tables.push(mh.table);
-        mod_imports.push(mh.imports);
 
         for (fh, fidx) in mh.fields {
             field_indices.insert(fh, fidx);
@@ -635,8 +773,12 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             if d.scheme_ty >= 8 && d.scheme_ty != NO_TYPE {
                 d.scheme_ty += ty_base;
             }
-            if d.decl_tag != AST_DECL_INSTANCE && global_syms.get(d.name_hash).is_none() {
-                global_syms.insert(d.name_hash, d.def_id);
+            if d.decl_tag != AST_DECL_INSTANCE {
+                let id = match global_syms.get(d.name_hash) {
+                    None => d.def_id,
+                    Some(_) => u32::MAX,
+                };
+                global_syms.insert(d.name_hash, id);
             }
             if matches!(d.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_INSTANCE) {
                 fn_def_ids.push(d.def_id);
@@ -646,10 +788,10 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     }
 
     HeaderIndex {
+        scopes,
         global_types,
         defs,
         mod_tables,
-        mod_imports,
         prelude_mod_id,
         global_syms,
         field_indices,
@@ -760,18 +902,7 @@ impl<'a> BodyChecker<'a> {
 
     #[inline(always)]
     fn resolve_global(&self, h: u64) -> Option<u32> {
-        if let Some(id) = self.hdr.mod_tables[self.mod_id].get(h) {
-            return Some(id);
-        }
-        for &imp_mid in &self.hdr.mod_imports[self.mod_id] {
-            if let Some(id) = self.hdr.mod_tables[imp_mid as usize].get(h) {
-                return Some(id);
-            }
-        }
-        if let Some(id) = self.hdr.mod_tables[self.hdr.prelude_mod_id as usize].get(h) {
-            return Some(id);
-        }
-        self.hdr.global_syms.get(h)
+        self.hdr.resolve_global(self.mod_id, h)
     }
 
     #[inline(always)]
@@ -950,6 +1081,30 @@ impl<'a> BodyChecker<'a> {
         self.locals.truncate(mark);
     }
 
+    fn lower_reference(&mut self, target: Option<u32>, tok: u32, constructor: bool) -> (u32, u32) {
+        let Some(def_id) = target else {
+            let node = if constructor {
+                let name = self.tokens.hash.get(tok as usize).copied().unwrap_or(0);
+                self.chunk.push(CORE_CTOR, CT_PTR, 0, name as u32, NO_NODE)
+            } else {
+                self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, tok)
+            };
+            return (node, self.cells.fresh_var());
+        };
+        let info = self.hdr.defs[def_id as usize];
+        let ty = self.instantiate_scheme(info.scheme_ty);
+        let rep = self.cells.core_rep(&self.hdr.global_types, ty);
+        self.chunk.resolved_refs += 1;
+        let node = if constructor {
+            self.chunk.push(CORE_CTOR, rep, info.arity, info.ctor_tag as u32, def_id)
+        } else {
+            self.is_leaf = false;
+            let thunk = info.arity == 0 && matches!(info.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM);
+            self.chunk.push(CORE_GLOBAL, rep, u16::from(thunk), def_id, 0)
+        };
+        (node, ty)
+    }
+
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
         if node == NO_NODE || (node as usize) >= self.ast.tag.len() {
             let c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
@@ -1043,25 +1198,7 @@ impl<'a> BodyChecker<'a> {
                     let c = self.chunk.push(CORE_INTRINSIC, CT_I64, rt_id, 0, 0);
                     return (c, TID_INT);
                 }
-                if let Some(def_id) = self.resolve_global(h) {
-                    let info = self.hdr.defs[def_id as usize];
-                    let ty = self.instantiate_scheme(info.scheme_ty);
-                    let rep = self.cells.core_rep(&self.hdr.global_types, ty);
-                    self.chunk.resolved_refs += 1;
-                    self.is_leaf = false;
-                    let is_thunk = if info.arity == 0
-                        && matches!(info.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM)
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    let c = self.chunk.push(CORE_GLOBAL, rep, is_thunk, def_id, 0);
-                    return (c, ty);
-                }
-                let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, tok);
-                (c, fv)
+                self.lower_reference(self.resolve_global(h), tok, false)
             }
             AST_EXPR_CON => {
                 let h = self.tokens.hash[tok as usize];
@@ -1069,32 +1206,15 @@ impl<'a> BodyChecker<'a> {
                     let c = self.chunk.push(CORE_LIT_INT, CT_BOOL, 0, if h == H_TRUE { 1 } else { 0 }, 0);
                     return (c, TID_BOOL);
                 }
-                if let Some(def_id) = self.resolve_global(h) {
-                    let info = self.hdr.defs[def_id as usize];
-                    let ty = self.instantiate_scheme(info.scheme_ty);
-                    let rep = self.cells.core_rep(&self.hdr.global_types, ty);
-                    self.chunk.resolved_refs += 1;
-                    let c = self.chunk.push(CORE_CTOR, rep, info.arity, info.ctor_tag as u32, def_id);
-                    return (c, ty);
-                }
-                let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_CTOR, CT_PTR, 0, h as u32, NO_NODE);
-                (c, fv)
+                self.lower_reference(self.resolve_global(h), tok, true)
             }
             AST_EXPR_QUAL => {
-                let mh = if (b as usize) < self.tokens.hash.len() { self.tokens.hash[b as usize] } else { 0 };
-                if let Some(def_id) = self.resolve_global(mh) {
-                    let info = self.hdr.defs[def_id as usize];
-                    let ty = self.instantiate_scheme(info.scheme_ty);
-                    let rep = self.cells.core_rep(&self.hdr.global_types, ty);
-                    self.chunk.resolved_refs += 1;
-                    self.is_leaf = false;
-                    let c = self.chunk.push(CORE_GLOBAL, rep, 0, def_id, 0);
-                    return (c, ty);
-                }
-                let fv = self.cells.fresh_var();
-                let c = self.chunk.push(CORE_GLOBAL, CT_I64, 0, u32::MAX, tok);
-                (c, fv)
+                let qualifier = self.tokens.hash[a as usize];
+                let member = self.tokens.hash.get(b as usize).copied().unwrap_or(0);
+                let target = self.hdr.scopes[self.mod_id].qualified(qualifier, member)
+                    .and_then(|id| self.hdr.definition(id));
+                let constructor = self.tokens.kind.get(b as usize) == Some(&crate::slab::TOK_CON);
+                self.lower_reference(target, b, constructor)
             }
             AST_EXPR_APP => {
                 // Fast-path: named record construction `Foo { b = ..., a = ... }`

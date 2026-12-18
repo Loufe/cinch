@@ -469,7 +469,7 @@ pub fn collect_external_machine_attrs(
                         }
                     }
                     if let (Some(rm), Some(mf)) = (pending_refines_machine.take(), pending_measure_fn.take()) {
-                        if let Some(did) = hdr.mod_tables[m_idx].get(mf).or_else(|| hdr.global_syms.get(mf)) {
+                        if let Some(did) = hdr.resolve_global(m_idx, mf) {
                             extra_measures.insert(rm, did);
                         }
                     } else {
