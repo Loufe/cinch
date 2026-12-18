@@ -1061,31 +1061,7 @@ impl X86RtAsm {
         let j_err = self.emit_jcc_rel32(0x8c);
         emit_mov_rr(&mut self.out, RBX, RAX); // fd
 
-        emit_load_mem(&mut self.out, R13, R12, 0); // ptr
-        emit_load_mem(&mut self.out, R14, R12, 8); // total_len
-        emit_mov_ri64(&mut self.out, R8, 0);
-        emit_store_mem(&mut self.out, RSP, 4096, R8);
-        let wlp = self.out.len();
-        emit_load_mem(&mut self.out, R8, RSP, 4096);
-        emit_cmp_rr(&mut self.out, R8, R14);
-        let j_wdone = self.emit_jcc_rel32(0x83);
-        emit_mov_rr(&mut self.out, RDI, RBX);
-        emit_mov_rr(&mut self.out, RSI, R13);
-        emit_add_rr(&mut self.out, RSI, R8);
-        emit_mov_rr(&mut self.out, RDX, R14);
-        emit_sub_rr(&mut self.out, RDX, R8);
-        emit_mov_ri64(&mut self.out, RAX, 1); // SYS_write
-        emit_syscall(&mut self.out);
-        self.emit_cmp_ri32(RAX, 0);
-        let j_werr = self.emit_jcc_rel32(0x8e);
-        emit_load_mem(&mut self.out, R8, RSP, 4096);
-        emit_add_rr(&mut self.out, R8, RAX);
-        emit_store_mem(&mut self.out, RSP, 4096, R8);
-        let wjb = emit_jmp_rel32(&mut self.out);
-        self.patch_rel32(wjb, wlp);
-
-        let wdone_pos = self.out.len();
-        self.patch_rel32(j_wdone, wdone_pos);
+        let j_werr = self.write_all(4096);
         emit_mov_rr(&mut self.out, RDI, RBX);
         emit_mov_ri64(&mut self.out, RAX, 3); // SYS_close
         emit_syscall(&mut self.out);
@@ -1116,6 +1092,56 @@ impl X86RtAsm {
         emit_pop(&mut self.out, RBX);
         emit_pop(&mut self.out, RBP);
         emit_ret(&mut self.out);
+        start
+    }
+
+    // R12 holds the buffer and RBX the descriptor. Return the failure jump.
+    fn write_all(&mut self, sent_slot: i32) -> usize {
+        emit_load_mem(&mut self.out, R13, R12, 0); // ptr
+        emit_load_mem(&mut self.out, R14, R12, 8); // total_len
+        emit_mov_ri64(&mut self.out, R8, 0);
+        emit_store_mem(&mut self.out, RSP, sent_slot, R8);
+        let wlp = self.out.len();
+        emit_load_mem(&mut self.out, R8, RSP, sent_slot);
+        emit_cmp_rr(&mut self.out, R8, R14);
+        let j_wdone = self.emit_jcc_rel32(0x83);
+        emit_mov_rr(&mut self.out, RDI, RBX);
+        emit_mov_rr(&mut self.out, RSI, R13);
+        emit_add_rr(&mut self.out, RSI, R8);
+        emit_mov_rr(&mut self.out, RDX, R14);
+        emit_sub_rr(&mut self.out, RDX, R8);
+        emit_mov_ri64(&mut self.out, RAX, 1); // SYS_write
+        emit_syscall(&mut self.out);
+        self.emit_cmp_ri32(RAX, 0);
+        let j_werr = self.emit_jcc_rel32(0x8e);
+        emit_load_mem(&mut self.out, R8, RSP, sent_slot);
+        emit_add_rr(&mut self.out, R8, RAX);
+        emit_store_mem(&mut self.out, RSP, sent_slot, R8);
+        let wjb = emit_jmp_rel32(&mut self.out);
+        self.patch_rel32(wjb, wlp);
+
+        let wdone_pos = self.out.len();
+        self.patch_rel32(j_wdone, wdone_pos);
+        j_werr
+    }
+
+    fn emit_io_write(&mut self) -> u32 {
+        let start = self.align16();
+        for r in [RBX, R12, R13, R14] {
+            emit_push(&mut self.out, r);
+        }
+        emit_sub_rsp_imm32(&mut self.out, 8);
+        emit_mov_rr(&mut self.out, R12, RDI);
+        emit_mov_ri64(&mut self.out, RBX, 1);
+        let failed = self.write_all(0);
+        emit_add_rsp_imm32(&mut self.out, 8);
+        for r in [R14, R13, R12, RBX] {
+            emit_pop(&mut self.out, r);
+        }
+        emit_mov_ri64(&mut self.out, RAX, 0);
+        emit_ret(&mut self.out);
+        self.patch_rel32(failed, self.out.len());
+        self.out.extend_from_slice(&[0x0f, 0x0b]); // ud2
         start
     }
 
@@ -1721,6 +1747,7 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(0o644);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(0o755);
+    rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);
     rt_offsets[RT_IO_PRINT_INT as usize] = asm.emit_io_print_int();

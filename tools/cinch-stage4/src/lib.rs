@@ -2074,6 +2074,17 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn io_write_emits_all_bytes_in_order_and_continues() {
+        let exe = build_fixture("io_write");
+        let output = std::process::Command::new(&exe).output().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(output.stdout, "ready\ncafé\n".as_bytes());
+        assert!(output.stderr.is_empty());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn suspended_bool_selectors_only_force_the_selected_arm() {
         let exe = build_fixture("short_circuit");
         let status = std::process::Command::new(&exe).status().unwrap();

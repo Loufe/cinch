@@ -245,7 +245,8 @@ pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
     SystemCall { name: "getpid", arity: 0, int_result: true },
     SystemCall { name: "__error", arity: 0, int_result: false },
 ];
-pub const RT_COUNT: usize = SYSTEM_BASE + SYSTEM_CALLS.len();
+pub const RT_IO_WRITE: u16 = (SYSTEM_BASE + SYSTEM_CALLS.len()) as u16;
+pub const RT_COUNT: usize = RT_IO_WRITE as usize + 1;
 
 pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
@@ -368,6 +369,7 @@ pub fn lookup_rt_intrinsic(h: u64) -> Option<(u16, u8)> {
     const H_FS_READ_FILE: u64 = fnv1a(b"fs-read-file");
     const H_FS_WRITE_FILE: u64 = fnv1a(b"fs-write-file");
     const H_FS_WRITE_EXEC: u64 = fnv1a(b"fs-write-exec");
+    const H_IO_WRITE: u64 = fnv1a(b"ioWrite");
     const H_IO_PRINT_BUF: u64 = fnv1a(b"io-print-buf");
     const H_IO_EPRINT_BUF: u64 = fnv1a(b"io-eprint-buf");
     const H_IO_PRINT_INT: u64 = fnv1a(b"io-print-int");
@@ -408,6 +410,7 @@ pub fn lookup_rt_intrinsic(h: u64) -> Option<(u16, u8)> {
         H_FS_READ_FILE => Some((RT_FS_READ_FILE, 1)),
         H_FS_WRITE_FILE => Some((RT_FS_WRITE_FILE, 2)),
         H_FS_WRITE_EXEC => Some((RT_FS_WRITE_EXEC, 2)),
+        H_IO_WRITE => Some((RT_IO_WRITE, 1)),
         H_IO_PRINT_BUF => Some((RT_IO_PRINT_BUF, 1)),
         H_IO_EPRINT_BUF => Some((RT_IO_EPRINT_BUF, 1)),
         H_IO_PRINT_INT => Some((RT_IO_PRINT_INT, 1)),
@@ -638,6 +641,18 @@ pub unsafe extern "C" fn jit_buf_fnv1a(b: *const Stage4ByteBuf, off: u64, len: u
     fnv1a(s)
 }
 
+unsafe extern "C" fn jit_io_write(buf: *const Stage4ByteBuf) -> u64 {
+    use std::io::Write;
+    if (*buf).len > 0 {
+        let bytes = std::slice::from_raw_parts((*buf).data, (*buf).len as usize);
+        let mut out = std::io::stdout().lock();
+        if out.write_all(bytes).and_then(|_| out.flush()).is_err() {
+            std::process::abort();
+        }
+    }
+    0
+}
+
 /// Resolve a built-in `RT_*` helper ID to an in-process function pointer (for `MAP_JIT` mode).
 pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
     #[cfg(target_os = "macos")]
@@ -655,6 +670,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_BUF_EQ => jit_buf_eq as *const () as u64,
         RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
+        RT_IO_WRITE => jit_io_write as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_ARRAY_FROM_LIST => jit_array_from_list as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,

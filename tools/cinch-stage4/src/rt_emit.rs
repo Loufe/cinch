@@ -791,26 +791,7 @@ impl<'a> RtAsm<'a> {
         let br_err = self.words.len();
         self.push(enc_b_cond(COND_LT, 0));
 
-        // Write loop
-        self.push(enc_ldr_uoff(X21, X19, 0)); // data ptr
-        self.push(enc_ldr_uoff(X22, X19, 8)); // total len
-        self.push(enc_movz(X23, 0, 0));       // sent = 0
-        let lp = self.words.len() as i64;
-        self.push(enc_cmp_reg(X23, X22));
-        let br_done_wr = self.words.len();
-        self.push(enc_b_cond(COND_HS, 0));
-        self.push(enc_mov_reg(X0, X20));
-        self.push(enc_add_reg(X1, X21, X23));
-        self.push(enc_sub_reg(X2, X22, X23));
-        self.bl_extern("write");
-        self.push(enc_cmp_imm(X0, 0));
-        let br_wr_err = self.words.len();
-        self.push(enc_b_cond(COND_LE, 0));
-        self.push(enc_add_reg(X23, X23, X0));
-        self.push(enc_b((lp - self.words.len() as i64) as i32));
-
-        let done_wr = self.words.len();
-        self.words[br_done_wr] = enc_b_cond(COND_HS, (done_wr as i64 - br_done_wr as i64) as i32);
+        let br_wr_err = self.write_all();
         self.push(enc_mov_reg(X0, X20));
         self.bl_extern("close");
         if make_exec {
@@ -833,6 +814,45 @@ impl<'a> RtAsm<'a> {
         self.words[br_err] = enc_b_cond(COND_LT, (err_pos as i64 - br_err as i64) as i32);
         emit_imm64(&mut self.words, X0, -1);
         self.epilogue(frame, 3);
+        start
+    }
+
+    // X19 holds the buffer, X20 the descriptor. Return the failure branch
+    // so the caller can clean up an owned file or trap on a failed ioWrite.
+    fn write_all(&mut self) -> usize {
+        // Write loop
+        self.push(enc_ldr_uoff(X21, X19, 0)); // data ptr
+        self.push(enc_ldr_uoff(X22, X19, 8)); // total len
+        self.push(enc_movz(X23, 0, 0));       // sent = 0
+        let lp = self.words.len() as i64;
+        self.push(enc_cmp_reg(X23, X22));
+        let br_done_wr = self.words.len();
+        self.push(enc_b_cond(COND_HS, 0));
+        self.push(enc_mov_reg(X0, X20));
+        self.push(enc_add_reg(X1, X21, X23));
+        self.push(enc_sub_reg(X2, X22, X23));
+        self.bl_extern("write");
+        self.push(enc_cmp_imm(X0, 0));
+        let br_wr_err = self.words.len();
+        self.push(enc_b_cond(COND_LE, 0));
+        self.push(enc_add_reg(X23, X23, X0));
+        self.push(enc_b((lp - self.words.len() as i64) as i32));
+
+        let done_wr = self.words.len();
+        self.words[br_done_wr] = enc_b_cond(COND_HS, (done_wr as i64 - br_done_wr as i64) as i32);
+        br_wr_err
+    }
+
+    fn emit_io_write(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(64, 3);
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_movz(X20, 1, 0));
+        let failed = self.write_all();
+        self.push(enc_movz(X0, 0, 0));
+        self.epilogue(64, 3);
+        self.words[failed] = enc_b_cond(COND_LE, (self.words.len() - failed) as i32);
+        self.push(0xd420_0000); // brk #0
         start
     }
 
@@ -1029,6 +1049,7 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(false);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(true);
+    rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);
     rt_offsets[RT_IO_PRINT_INT as usize] = asm.emit_io_print_int();

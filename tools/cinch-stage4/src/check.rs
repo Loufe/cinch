@@ -1927,8 +1927,13 @@ impl<'a> BodyChecker<'a> {
                                     }
                                     let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
                                     self.scratch.truncate(base);
-                                    let c = self.chunk.push(CORE_INTRINSIC, CT_I64, rt_id, es, el);
-                                    return (c, TID_INT);
+                                    let (rep, ty) = if rt_id == crate::runtime_abi::RT_IO_WRITE {
+                                        (CT_UNIT, TID_UNIT)
+                                    } else {
+                                        (CT_I64, TID_INT)
+                                    };
+                                    let c = self.chunk.push(CORE_INTRINSIC, rep, rt_id, es, el);
+                                    return (c, ty);
                                 }
                             }
                         }
