@@ -214,7 +214,8 @@ pub const RT_SYS_EXIT: u16 = 39;       // (code) -> noreturn
 pub const RT_BUF_SET_LEN: u16 = 40;    // (buf, new_len) -> buf
 pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
 pub const RT_TRAP: u16 = 42; // emitted inline on both targets
-pub const RT_COUNT: usize = 43;
+pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
+pub const RT_COUNT: usize = 44;
 
 /// The source ABI and the fast runtime ABI need not have identical
 /// arguments. For instance processArgCount takes Unit, not an empty tuple
@@ -223,6 +224,7 @@ pub const RT_COUNT: usize = 43;
 pub(crate) enum ImportBody {
     Runtime(u16),
     NonnegativeWord,
+    CopyRange,
     Load { op: u16, width: u32 },
     Store { op: u16, width: u32 },
 }
@@ -240,6 +242,7 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     let (body, params, result): (_, &[_], _) = match symbol.strip_prefix(b"cinch.runtime.")? {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
+        b"bytesCopy" => (CopyRange, &[CT_PTR, CT_PTR, CT_I64, CT_I64, CT_I64], CT_UNIT),
         b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
         b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),
         b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
@@ -529,6 +532,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
         RT_RC_DUP => stage4_rc_dup as *const () as u64,
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,
         RT_BUF_LEN => jit_buf_len as *const () as u64,
         RT_BUF_DATA => jit_buf_data as *const () as u64,

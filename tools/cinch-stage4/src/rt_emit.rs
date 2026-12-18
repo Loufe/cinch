@@ -393,6 +393,14 @@ impl<'a> RtAsm<'a> {
         start
     }
 
+    fn emit_memmove(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(16, 0);
+        self.bl_extern("memmove");
+        self.epilogue(16, 0);
+        start
+    }
+
     fn emit_buf_push_buf(&mut self) -> u32 {
         // (x0 = dst, x1 = src, x2 = off, x3 = len) -> dst
         let start = self.align16();
@@ -954,6 +962,7 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_BUF_PUSH_U32_BE as usize] = asm.emit_buf_push_scalar(4, true);
     rt_offsets[RT_BUF_PUSH_U64_BE as usize] = asm.emit_buf_push_scalar(8, true);
     rt_offsets[RT_BUF_PUSH_ZEROS as usize] = asm.emit_buf_push_zeros();
+    rt_offsets[RT_MEMMOVE as usize] = asm.emit_memmove();
     rt_offsets[RT_BUF_PUSH_BUF as usize] = asm.emit_buf_push_buf();
     rt_offsets[RT_BUF_PUSH_STR as usize] = asm.emit_buf_push_str();
     rt_offsets[RT_BUF_SET_LEN as usize] = asm.emit_buf_set_len();

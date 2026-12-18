@@ -1954,6 +1954,14 @@ impl<'a> BodyChecker<'a> {
     }
 }
 
+fn range_fits(chunk: &mut LocalCoreChunk, index: u32, size: u32, len: u32) -> u32 {
+    // Checking size separately makes the subtraction safe even when index + size wraps.
+    let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, size, len);
+    let limit = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, len, size);
+    let inside = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, index, limit);
+    chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits, inside)
+}
+
 // Give supported imports ordinary definition slots. Calls, aliases and
 // function values then use the same relocations as source definitions.
 fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::RuntimeImport) -> u32 {
@@ -1978,6 +1986,30 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::
             let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
             (chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, first, zero), first)
         }
+        CopyRange => {
+            use crate::runtime_abi::{RT_BUF_DATA, RT_MEMMOVE};
+            let size = chunk.extra[base as usize + 4];
+            let mut args = [0, 0, size];
+            let mut checks = [0; 2];
+            for i in 0..2 {
+                let index = chunk.extra[base as usize + 2 + i];
+                let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base + i as u32, 1);
+                checks[i] = range_fits(chunk, index, size, len);
+                let ptr = chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_DATA, base + i as u32, 1);
+                args[i] = chunk.push(CORE_PRIMOP, CT_PTR, PRIM_ADD, ptr, index);
+            }
+            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, checks[0], checks[1]);
+            let (start, count) = chunk.push_extra(&args);
+            let copy = chunk.push(CORE_INTRINSIC, CT_PTR, RT_MEMMOVE, start, count);
+            let unit = chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
+            let value = chunk.push(CORE_LET, CT_UNIT, argc as u16, copy, unit);
+            // The runtime treats a zero-length copy as a no-op, even with no backing storage.
+            let trap = chunk.push(CORE_INTRINSIC, CT_UNIT, RT_TRAP, 0, 0);
+            let (start, count) = chunk.push_extra(&[valid, value, trap]);
+            let checked = chunk.push(CORE_IF, CT_UNIT, 0, start, count);
+            let (start, count) = chunk.push_extra(&[size, checked, unit]);
+            return chunk.push(CORE_IF, CT_UNIT, 0, start, count);
+        }
         Load { op, width } | Store { op, width } => {
             let index = chunk.extra[base as usize + 1];
             let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
@@ -1986,10 +2018,7 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::
                 chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULT, index, len)
             } else {
                 let size = chunk.push(CORE_LIT_INT, CT_I64, 0, width, 0);
-                let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, size, len);
-                let limit = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, len, size);
-                let inside = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, index, limit);
-                chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, fits, inside)
+                range_fits(chunk, index, size, len)
             };
             let call = chunk.push(CORE_INTRINSIC, import.result, op, base, argc);
             let value = if matches!(import.body, Store { .. }) {
@@ -2051,7 +2080,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     AST_DECL_FOREIGN => {
                         let import = hdr.runtime_imports[&def_id];
                         let root = lower_runtime_import(&mut chunk, import);
-                        let store = matches!(import.body, crate::runtime_abi::ImportBody::Store { .. });
+                        let store = import.result == CT_UNIT;
                         Some((root, info.arity + u16::from(store), import.result, 0))
                     }
                     AST_DECL_PRIM => {

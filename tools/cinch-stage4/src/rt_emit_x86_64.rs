@@ -613,6 +613,28 @@ impl X86RtAsm {
     }
 
     /// `RT_BUF_PUSH_BUF(rdi = dst, rsi = src, rdx = off, rcx = len) -> rax = dst`
+    fn emit_memmove(&mut self) -> u32 {
+        let start = self.align16();
+        // Preserve the destination return value and restore the SysV
+        // direction flag before returning, including for overlapping copies.
+        emit_mov_rr(&mut self.out, RAX, RDI);
+        emit_mov_rr(&mut self.out, RCX, RDX);
+        emit_cmp_rr(&mut self.out, RDI, RSI);
+        let forward = self.emit_jcc_rel32(0x86); // jbe
+        for reg in [RDI, RSI] {
+            emit_add_rr(&mut self.out, reg, RDX);
+            self.emit_add_ri32(reg, -1);
+        }
+        self.out.push(0xfd); // std
+        self.out.extend_from_slice(&[0xf3, 0xa4]); // rep movsb backwards
+        self.out.push(0xfc); // cld
+        emit_ret(&mut self.out);
+        self.patch_rel32(forward, self.out.len());
+        self.emit_rep_movsb();
+        emit_ret(&mut self.out);
+        start
+    }
+
     fn emit_buf_push_buf(&mut self) -> u32 {
         let start = self.align16();
         emit_push(&mut self.out, RBX);
@@ -1660,6 +1682,7 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_BUF_PUSH_U32_BE as usize] = asm.emit_buf_push_int(4, true);
     rt_offsets[RT_BUF_PUSH_U64_BE as usize] = asm.emit_buf_push_int(8, true);
     rt_offsets[RT_BUF_PUSH_ZEROS as usize] = asm.emit_buf_push_zeros();
+    rt_offsets[RT_MEMMOVE as usize] = asm.emit_memmove();
     rt_offsets[RT_BUF_PUSH_BUF as usize] = asm.emit_buf_push_buf();
     rt_offsets[RT_BUF_FREE as usize] = noop;
     rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
