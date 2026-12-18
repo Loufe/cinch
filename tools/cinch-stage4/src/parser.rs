@@ -1443,15 +1443,18 @@ impl<'a> DeclParser<'a> {
             }
         }
         let _ = self.eat_op(H_ARROW);
-        let pat = if self.scratch.len() == base + 1 {
-            self.scratch.pop().unwrap()
-        } else {
-            let (es, el) = self.chunk.push_extra_slice(&self.scratch[base..]);
-            self.scratch.truncate(base);
-            self.chunk.push_node(AST_PAT_TUPLE, 0, es, el, bs)
-        };
-        let body = self.parse_expr(0);
-        self.chunk.push_node(AST_EXPR_LAM, 0, pat, body, bs)
+        // A sequence of parameters is curried. Only an explicit tuple
+        // pattern destructures one argument.
+        if self.scratch.len() == base {
+            let unit = self.chunk.push_node(AST_PAT_TUPLE, 0, 0, 0, bs);
+            self.scratch.push(unit);
+        }
+        let mut body = self.parse_expr(0);
+        while self.scratch.len() > base {
+            let pat = self.scratch.pop().unwrap();
+            body = self.chunk.push_node(AST_EXPR_LAM, 0, pat, body, bs);
+        }
+        body
     }
 
     fn parse_let_expr(&mut self) -> u32 {

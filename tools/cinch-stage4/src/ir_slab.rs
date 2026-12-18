@@ -51,7 +51,7 @@ pub const IR_CALL_EXTERN: u8 = 34; // dst = vreg, src_a = extern_sym_id, src_b =
 pub const IR_PERFORM: u8 = 35;     // dst = vreg, src_a = eff_op_id, src_b = arg_vreg
 pub const IR_PUSH_HANDLER: u8 = 36;// dst = prompt_id, src_a = eff_id, src_b = handler_fn
 pub const IR_POP_HANDLER: u8 = 37; // dst = NO_VREG, src_a = prompt_id
-pub const IR_ARG: u8 = 38;         // dst = arg_idx (0..7), src_a = val_vreg, src_b = NO_VREG
+pub const IR_ARG: u8 = 38;         // dst = arg_idx, src_a = val_vreg, src_b = NO_VREG
 pub const IR_BIT_AND: u8 = 39;     // dst = src_a & src_b
 pub const IR_BIT_OR: u8 = 40;      // dst = src_a | src_b
 pub const IR_BIT_XOR: u8 = 41;     // dst = src_a ^ src_b
@@ -232,6 +232,14 @@ impl<'a> FnLowerer<'a> {
         cell
     }
 
+    // Evaluate every operand before assigning call locations. Nested calls
+    // reuse the same scratch vector and may overwrite outgoing arguments.
+    fn emit_args(&mut self, base: usize, first: u32) {
+        for (i, &v) in self.scratch_u32[base..].iter().enumerate() {
+            self.chunk.emit(IR_ARG, CT_I64, first + i as u32, v, NO_VREG);
+        }
+    }
+
     fn lower_node(&mut self, node: u32, depth: u32, in_tail: bool) -> u32 {
         if node == NO_CORE || (node as usize) >= self.core.tag.len() {
             let v = self.alloc_vreg();
@@ -392,17 +400,16 @@ impl<'a> FnLowerer<'a> {
             CORE_INTRINSIC => {
                 self.is_leaf = false;
                 let argc = b as usize;
-                let mut arg_vregs = [NO_VREG; 8];
-                let n = argc.min(8);
-                for k in 0..n {
+                let base = self.scratch_u32.len();
+                for k in 0..argc {
                     let arg_node = self.core.extra[a as usize + k];
-                    arg_vregs[k] = self.lower_node(arg_node, depth + 1, false);
+                    let av = self.lower_node(arg_node, depth + 1, false);
+                    self.scratch_u32.push(av);
                 }
-                for k in 0..n {
-                    self.chunk.emit(IR_ARG, CT_I64, k as u32, arg_vregs[k], NO_VREG);
-                }
+                self.emit_args(base, 0);
+                self.scratch_u32.truncate(base);
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_CALL_RT, rep, v, aux as u32, n as u32);
+                self.chunk.emit(IR_CALL_RT, rep, v, aux as u32, argc as u32);
                 v
             }
             CORE_APP => {
@@ -484,23 +491,18 @@ impl<'a> FnLowerer<'a> {
                         self.scratch_u32.truncate(rev_base);
                         return v;
                     }
-                    let reg_argc = argc.min(8);
-                    for k in 0..reg_argc {
-                        let av = self.scratch_u32[vbase + k];
-                        self.chunk.emit(IR_ARG, CT_I64, k as u32, av, NO_VREG);
-                    }
+                    self.emit_args(vbase, 0);
                     self.scratch_u32.truncate(rev_base);
                     let v = self.alloc_vreg();
-                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, reg_argc as u32);
+                    self.chunk.emit(IR_CALL_DIRECT_N, rep, v, target, argc as u32);
                     return v;
                 }
 
                 // Case 3: Indirect closure call `clos a0 a1 ... a_{k-1}`!
                 self.is_leaf = false;
                 let vclos = self.lower_node(head, depth + 1, false);
-                let max_a = argc.min(7);
                 let vbase = self.scratch_u32.len();
-                for k in 0..max_a {
+                for k in 0..argc {
                     let arg_node = self.scratch_u32[rev_base + argc - 1 - k];
                     let av = self.lower_node(arg_node, depth + 1, false);
                     self.scratch_u32.push(av);
@@ -508,13 +510,10 @@ impl<'a> FnLowerer<'a> {
                 let vfn = self.alloc_vreg();
                 self.chunk.emit(IR_LOAD_FIELD, CT_PTR, vfn, vclos, 0);
                 self.chunk.emit(IR_ARG, CT_PTR, 0, vclos, NO_VREG);
-                for k in 0..max_a {
-                    let av = self.scratch_u32[vbase + k];
-                    self.chunk.emit(IR_ARG, CT_I64, (1 + k) as u32, av, NO_VREG);
-                }
+                self.emit_args(vbase, 1);
                 self.scratch_u32.truncate(rev_base);
                 let v = self.alloc_vreg();
-                self.chunk.emit(IR_CALL_INDIRECT_N, rep, v, vfn, (1 + max_a) as u32);
+                self.chunk.emit(IR_CALL_INDIRECT_N, rep, v, vfn, (1 + argc) as u32);
                 v
             }
             CORE_LET => {
@@ -1070,7 +1069,7 @@ pub fn lower_and_analyze_ir_with_src(core: &CoreSlab, src: &[u8]) -> IrSlab {
                 slot_to_vreg.clear();
                 scratch_u32.clear();
                 let_saved.clear();
-                let arity = fm.arity.min(16) as usize;
+                let arity = fm.arity as usize;
                 slot_to_vreg.resize(arity, NO_VREG);
 
                 let mut low = FnLowerer {

@@ -1590,21 +1590,18 @@ impl<'a> BodyChecker<'a> {
                 (c, ti)
             }
             AST_EXPR_LAM => {
-                // Collect curried lambda parameters (`\a b -> body`) up to 7 args (x0 = env_ptr!)
-                let mut params = [NO_NODE; 7];
-                let mut nparams = 0usize;
-                let mut cur_body = node;
-                while nparams < 7
-                    && (cur_body as usize) < self.ast.tag.len()
-                    && self.ast.tag[cur_body as usize] == AST_EXPR_LAM
-                {
-                    params[nparams] = self.ast.data_a[cur_body as usize];
-                    cur_body = self.ast.data_b[cur_body as usize];
-                    nparams += 1;
-                }
-
                 // Only lift real closures inside top-level functions (avoid nested capture context chains).
                 if self.capture_ctx.is_none() {
+                    let params = self.scratch.len();
+                    let mut cur_body = node;
+                    while (cur_body as usize) < self.ast.tag.len()
+                        && self.ast.tag[cur_body as usize] == AST_EXPR_LAM
+                    {
+                        self.scratch.push(self.ast.data_a[cur_body as usize]);
+                        cur_body = self.ast.data_b[cur_body as usize];
+                    }
+                    let nparams = self.scratch.len() - params;
+                    let arity = u16::try_from(nparams + 1).expect("closure arity exceeds Core slot range");
                     let saved_locals = std::mem::take(&mut self.locals);
                     let saved_next_slot = self.next_slot;
                     let saved_is_leaf = self.is_leaf;
@@ -1613,21 +1610,15 @@ impl<'a> BodyChecker<'a> {
                         outer_locals: saved_locals,
                         captures: Vec::new(),
                     }));
-                    self.next_slot = 0;
                     self.is_leaf = true;
 
                     // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
-                    let _env_slot = self.alloc_anon_slot();
-                    let mut param_slots = [0u16; 7];
-                    for k in 0..nparams {
-                        param_slots[k] = self.alloc_anon_slot();
-                    }
+                    self.next_slot = arity;
                     let mut extracts = Vec::new();
-                    let mut param_tys = [TID_ANY; 7];
                     for k in 0..nparams {
                         let pty = self.cells.fresh_var();
-                        param_tys[k] = pty;
-                        self.bind_pattern_extracts(params[k], pty, MULT_MANY, param_slots[k], &mut extracts, 0);
+                        let pat = std::mem::replace(&mut self.scratch[params + k], pty);
+                        self.bind_pattern_extracts(pat, pty, MULT_MANY, (k + 1) as u16, &mut extracts, 0);
                     }
 
                     let lam_node_start = self.chunk.tag.len() as u32;
@@ -1657,7 +1648,7 @@ impl<'a> BodyChecker<'a> {
                         root_core: lam_body,
                         node_start: lam_node_start,
                         node_count: lam_node_count,
-                        arity: (1 + nparams) as u16,
+                        arity,
                         local_count: lam_local_count,
                         ret_rep: lam_rep,
                         effect_mask: self.effect_mask,
@@ -1679,9 +1670,10 @@ impl<'a> BodyChecker<'a> {
                     self.scratch.truncate(base);
 
                     let mut fn_ty = tb;
-                    for k in (0..nparams).rev() {
-                        fn_ty = self.cells.mk_arrow(param_tys[k], fn_ty);
+                    for &pty in self.scratch[params..].iter().rev() {
+                        fn_ty = self.cells.mk_arrow(pty, fn_ty);
                     }
+                    self.scratch.truncate(params);
                     let c = self.chunk.push(CORE_CLOSURE, CT_CLOSURE, el as u16, lifted_id, es);
                     (c, fn_ty)
                 } else {

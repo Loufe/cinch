@@ -475,6 +475,15 @@ fn emit_fn_aarch64(
     let locs = &ra_scratch.locs;
     let save_pairs = ra_scratch.used_callee_pair_count;
     let spill_slots = ra_scratch.num_spill_slots as usize;
+    // AAPCS64 passes integer words after x7 at the caller's SP. Reserve
+    // the largest outgoing area once, below the frame record and spills.
+    let outgoing = if is_leaf { 0 } else {
+        let words = (inst_start..inst_end)
+            .filter(|&i| matches!(ir.op[i], IR_CALL_DIRECT_N | IR_CALL_INDIRECT_N | IR_CALL_RT))
+            .map(|i| ir.src_b[i].saturating_sub(8) as u64)
+            .max().unwrap_or(0);
+        (words * 8 + 15) & !15
+    };
     let need_frame = !is_leaf || save_pairs > 0 || spill_slots > 0;
     let spill_base_off: u64 = 16 + (save_pairs as u64) * 16;
     let frame_bytes: i64 = if need_frame {
@@ -506,6 +515,14 @@ fn emit_fn_aarch64(
             out.push(enc_str_uoff(r2, SP, off + 8));
         }
     }
+
+    if outgoing > 4080 {
+        emit_imm64(out, X16, outgoing as i64);
+        out.push(enc_sub_sp_reg(X16));
+    } else if outgoing != 0 {
+        out.push(enc_sub_imm(SP, SP, outgoing as u32));
+    }
+    let spill_base_off = spill_base_off + outgoing;
 
     // Arbitrary-offset stack load/store (zero 32 KiB cutoff!).
     #[inline(always)]
@@ -627,18 +644,20 @@ fn emit_fn_aarch64(
             IR_PARAM => {
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let rd = dst_reg(dst, locs);
-                    let preg = sa.min(7); // ARM64 AAPCS64 integer args in x0..x7
-                    if rd != preg {
-                        out.push(enc_mov_reg(rd, preg));
+                    if sa >= 8 {
+                        emit_ldr_sp(rd, outgoing + frame_bytes as u64 + (sa - 8) as u64 * 8, out);
+                    } else if rd != sa {
+                        out.push(enc_mov_reg(rd, sa));
                     }
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }
             IR_ARG => {
-                let arg_reg = dst.min(7);
-                let rs = load_vreg(sa, arg_reg, locs, spill_base_off, out);
-                if rs != arg_reg {
-                    out.push(enc_mov_reg(arg_reg, rs));
+                let rs = load_vreg(sa, if dst < 8 { dst } else { X16 }, locs, spill_base_off, out);
+                if dst >= 8 {
+                    emit_str_sp(rs, (dst - 8) as u64 * 8, out);
+                } else if rs != dst {
+                    out.push(enc_mov_reg(dst, rs));
                 }
             }
             IR_MOV => {
@@ -996,6 +1015,12 @@ fn emit_fn_aarch64(
                     }
                 } else {
                     out.push(enc_movz(X0, 0, 0));
+                }
+                if outgoing > 4080 {
+                    emit_imm64(out, X16, outgoing as i64);
+                    out.push(enc_add_sp_reg(X16));
+                } else if outgoing != 0 {
+                    out.push(enc_add_imm(SP, SP, outgoing as u32));
                 }
                 if need_frame {
                     for p in 0..save_pairs {
