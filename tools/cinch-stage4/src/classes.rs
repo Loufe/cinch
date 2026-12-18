@@ -1785,6 +1785,26 @@ impl ClassSlab {
 
     fn signature_type(&self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
                       mut node: usize, facts: &mut signatures::Facts) -> Option<u64> {
+        if ast.tag.get(node) == Some(&AST_TY_TUPLE) {
+            // A structural product has no defining module. Its fields do,
+            // so compose their resolved keys in declaration order.
+            let start = ast.data_a[node] as usize;
+            let count = ast.data_b[node] as usize;
+            let mut key = mix2(fnv1a(b"tuple-type"), count as u64);
+            let mut fields = Vec::with_capacity(count);
+            for &field in &ast.extra[start..][..count] {
+                let ty = self.signature_type(scope, ast, tokens, field as usize, facts)?;
+                key = shape_step(key, ty);
+                fields.push(ty);
+            }
+            for (slot, ty) in fields.into_iter().enumerate() {
+                facts.fields.insert((key, slot as u32), ty);
+            }
+            return Some(key);
+        }
+        if ast.tag.get(node) == Some(&AST_TY_QUAL) {
+            return projections::named_type(scope, ast, tokens, node).map(GlobalId::class_key);
+        }
         if let Some(name) = self.nominal_type(ast, tokens, node) {
             return Some(scope.key(name));
         }
