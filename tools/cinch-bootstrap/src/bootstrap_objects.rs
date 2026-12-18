@@ -831,13 +831,11 @@ fn admit_artifact(
     {
         return refuse("artifact root source differs from its checked interface");
     }
-    let roots_authority = if selected.is_some() {
-        directory.join("roots.json")
+    let roots_sha256 = if selected.is_some() {
+        sha256::file_hash(&directory.join("roots.json")).map_err(|e| e.to_string())?
     } else {
-        ctx.root.join("compiler/pins/library-object-roots.json")
+        sha256::digest(&current_library_roots(&ctx.root)?)
     };
-    let roots_sha256 = sha256::file_hash(&roots_authority)
-        .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
     if artifacts["roots.json"].as_str() != Some(&roots_sha256) {
         return refuse("requested object roots differ from this compiler");
     }
@@ -936,6 +934,23 @@ fn admit_artifact(
         identity,
         interface_package: packed,
     })
+}
+
+/// A new library API may have slots absent from the pinned producer.
+/// Only the current source artifact can implement those extra requests.
+/// Commit the exact merged bytes to its receipt and verify them on admission.
+pub fn current_library_roots(root: &Path) -> Result<Vec<u8>, String> {
+    let pins = root.join("compiler/pins");
+    let base = fs::read(pins.join("library-object-roots.json")).map_err(|e| e.to_string())?;
+    let additions = match fs::read_to_string(pins.join("current-library-object-roots.json")) {
+        Ok(text) => json::parse_unique(&text).map_err(|e| e.0)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base),
+        Err(e) => return Err(e.to_string()),
+    };
+    let roots = json::parse_unique(std::str::from_utf8(&base).map_err(|e| e.to_string())?)
+        .map_err(|e| e.0)?;
+    let (merged, _) = crate::roots_merge::union_roots_json(&roots, &additions)?;
+    Ok(format!("{}\n", merged.to_pretty()).into_bytes())
 }
 
 pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {

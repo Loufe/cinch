@@ -68,6 +68,8 @@ pub struct BodyExport {
 pub struct TemplateExport {
     pub unit: String,
     pub tparams: usize,
+    /// Strict fields captured before the method's ordinary arguments.
+    pub dictionary_values: Vec<usize>,
     pub arity: usize,
     pub params: Vec<Class>,
     pub result: Option<Class>,
@@ -145,6 +147,10 @@ impl Optimisation {
                 fields.insert("arity".into(), (tpl.arity as u64).into());
                 fields.insert("params".into(), letters(&tpl.params).into());
                 fields.insert("body".into(), encoded);
+                if !tpl.dictionary_values.is_empty() {
+                    fields.insert("dictionary_values".into(), JsonValue::Arr(
+                        tpl.dictionary_values.iter().map(|&i| (i as u64).into()).collect()));
+                }
                 if let Some(res) = tpl.result {
                     fields.insert("result".into(), class_str(res).into());
                 }
@@ -304,7 +310,20 @@ impl Optimisation {
                         "optimisation template {unit} reads a local outside its parameters"
                     )));
                 }
+                let mut dictionary_values = Vec::new();
+                if let Some(values) = r.get("dictionary_values") {
+                    for index in values.as_array()? {
+                        let slot = usize::try_from(index.as_num()?).map_err(|_| ParseError::from(
+                            format!("dictionary slot overflow in {unit}")))?;
+                        if ctor.is_some() || dictionary_values.len() >= arity
+                            || dictionary_values.last().is_some_and(|&prev| prev >= slot) {
+                            return Err(ParseError::from(format!("invalid dictionary captures in {unit}")));
+                        }
+                        dictionary_values.push(slot);
+                    }
+                }
                 templates.push(TemplateExport {
+                    dictionary_values,
                     unit,
                     tparams,
                     arity,
@@ -470,6 +489,7 @@ fn template_export(f: &FnDef, defined: &HashSet<&str>) -> Result<Option<Template
         return Ok(Some(TemplateExport {
             unit: f.id.0.to_string(),
             tparams: f.repr.tparams,
+            dictionary_values: Vec::new(),
             arity: f.params.len(),
             params: f.repr.params.clone(),
             result: f.repr.result,
@@ -504,6 +524,7 @@ fn template_export(f: &FnDef, defined: &HashSet<&str>) -> Result<Option<Template
     Ok(Some(TemplateExport {
         unit: f.id.0.to_string(),
         tparams: f.repr.tparams,
+        dictionary_values: f.repr.dictionary_values.clone(),
         arity: f.params.len(),
         params: f.repr.params.clone(),
         result: f.repr.result,
@@ -1372,7 +1393,7 @@ fn template_def(tpl: TemplateExport) -> FnDef {
         repr: crate::core::UnitRepr {
             tparams: tpl.tparams,
             result: tpl.result,
-            dictionary_values: Vec::new(),
+            dictionary_values: tpl.dictionary_values,
             params: tpl.params,
             fields: tpl.fields,
             data: tpl.data,

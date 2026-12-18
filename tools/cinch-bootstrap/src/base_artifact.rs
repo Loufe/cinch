@@ -49,7 +49,8 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
         sources.insert(name.to_owned(), json::obj([("path", Json::Str(relative)), ("sha256", hash(&destination)?)]));
     }
     copy(&package_path, &output.join("base/package.toml"))?;
-    let roots = output.join("roots.json"); copy(&ctx.root.join("compiler/pins/library-object-roots.json"), &roots)?;
+    let roots = output.join("roots.json");
+    fs::write(&roots, bootstrap_objects::current_library_roots(&ctx.root)?).map_err(|e| e.to_string())?;
     let roots_doc = json::parse_unique(&fs::read_to_string(&roots).map_err(|e| e.to_string())?).map_err(|e| e.0)?;
     let base_mods: BTreeSet<String> = sources.keys().cloned().collect();
     let mut compiler_sources = BTreeMap::new();

@@ -62,3 +62,18 @@ pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
         .iter()
         .fold(text.to_owned(), |text, (name, value)| text.replace(&format!("{{{{{name}}}}}"), value))
 }
+
+/// A run case can mount sibling corpus files at their actual module paths.
+/// The entry names every dependency, including transitive ones.
+pub fn project_files<'a>(suite: &str, entry: &'a str) -> Vec<(&'a str, &'a str)> {
+    let mut files = vec![("Main.cinch", entry)];
+    for line in entry.lines().filter_map(|l| l.trim().strip_prefix("-- modules: ")) {
+        for name in line.split_whitespace() {
+            assert!(name.split('/').all(|part| !part.is_empty() && part != "." && part != ".."));
+            assert!(!files.iter().any(|(path, _)| *path == name), "duplicate module {name}");
+            let stem = name.rsplit('/').next().unwrap().strip_suffix(".cinch").expect("module file");
+            files.push((name, source(suite, stem)));
+        }
+    }
+    files
+}

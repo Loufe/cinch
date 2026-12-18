@@ -40,7 +40,7 @@ import cinch/runtime-ir/ev (emit-let, ev-external-allocator, ev-external-arena-a
 import cinch/runtime-ir/prim (allocate-constructor-fields, array-call, builtin-call, flatten-unpacked-terms, fuse-array-case, memo-scope, mvar-call, primitive, store-value-fields)
 import cinch/runtime-ir/match (branch, case-value-mode, case-value-mode-u, decision-constructor, decision-expression, fold-known-case, inline-call, knot-expression, late-case, poly-components, poly-project, tuple)
 
-export app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-lent-worker, external-worker, recursive-locals
+export checked-binary, app-stub, apply-terms, apply-terms-class, dictionary-worker, evidences, expr-hooks, expression, expressions, external-dict-worker, external-lent-worker, external-worker, recursive-locals
 
 -- Building the callbacks is finite; invoking them re-enters the emitter
 -- through an indirect call, outside the structural termination analysis.
@@ -299,9 +299,16 @@ application definitions locals w sp term f x = case head term of
       (case static-instance-method-call w name owner slot actuals evidence of
         Some (codes, own-codes, d, subdicts, extra) ->
           let noted = note-version owner slot own-codes w in
-          (case evidence-values definitions locals noted subdicts of
-            (with-subs, sub-vals) -> case evidences definitions locals with-subs extra of
-              (ready, extra-vals) -> function-call definitions locals ready sp d [] codes (sub-vals <> extra-vals) args)
+          -- Rechecking an imported body can also expose its dictionary.
+          -- A closed method still has the provider's checked total body.
+          let direct = case checked-method-body w (head term) (list-length args) of
+                Some body -> inline-checked-total definitions locals noted body args
+                None -> None
+          in case direct of
+            Some result -> result
+            None -> case evidence-values definitions locals noted subdicts of
+              (with-subs, sub-vals) -> case evidences definitions locals with-subs extra of
+                (ready, extra-vals) -> function-call definitions locals ready sp d [] codes (sub-vals <> extra-vals) args
         None -> case self-method-call definitions locals w sp name owner slot actuals evidence args of
           Some lowered -> lowered
           None -> case evidence of
@@ -653,19 +660,54 @@ inline-total definitions locals w found unit sc givens args = case givens of
   [] -> if list-length args /= list-length (unit.params) || not (inline-abi-agrees w unit sc) then None else
     (case found of
       None -> inline-known-unit definitions locals w (unit.symbol) args
-      Some function ->
-        let parameters = total-parameters function
-            count = list-length parameters
-        in if count /= list-length args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then
-          inline-known-unit definitions locals w (unit.symbol) args
-        else (case total-term function of
-          Some body -> (case plan-imported-operations body [] of
-            Some (plan, slots) | inline-linear slots count -> (case borrowed-operands definitions locals w args of
-              (ready, values) -> case inline-term ready (array-from-list values) plan of
-                (done, result, _) -> Some (done, result))
-            other -> inline-known-unit definitions locals w (unit.symbol) args)
-          None -> inline-known-unit definitions locals w (unit.symbol) args))
+      Some function -> case inline-checked-total definitions locals w function args of
+        Some lowered -> Some lowered
+        None -> inline-known-unit definitions locals w (unit.symbol) args)
   other -> None
+
+-- Only the checked operation tree justifies inlining a dictionary method.
+checked-method-body: Writer -> CoreTerm -> Nat -> Option TotalFunction
+checked-method-body w method count = case method of
+  CMethod _ function name owner slot actuals evidence -> case evidence of
+    [CEInstance _ _ factory ts (CEArgumentsEnd _)] | string-starts-with "i." factory ->
+      (case imported-method-unit w name owner slot actuals factory ts of
+        Some (unit, _, sc) | list-length (scheme-requirements sc) == 0 ->
+          (case imported-native-body unit.symbol (writer-program w) of
+            Some body ->
+              let method-sc = qualified [] [] function in
+              if count == list-length (unit.params)
+                && external-call-compatible w unit method-sc && inline-abi-agrees w unit method-sc then
+                Some body
+              else None
+            None -> None)
+        _ -> None)
+    _ -> None
+  _ -> None
+
+-- Only a checked binary primitive with its original operand order can
+-- supply the algebra used by the accumulator conversion.
+checked-binary: Writer -> CoreTerm -> Option String
+checked-binary w method = case checked-method-body w method 2 of
+  Some f -> (case total-term f of
+    Some term -> (case plan-imported-operations term [] of
+      Some (ImportedBinary op (ImportedLocal 0) (ImportedLocal 1), _) -> Some op
+      _ -> None)
+    None -> None)
+  None -> None
+
+inline-checked-total: List CoreDefinition -> List Local -> Writer -> TotalFunction -> List CoreTerm -> Option (Writer, String)
+inline-checked-total definitions locals w function args =
+  let parameters = total-parameters function
+      count = list-length parameters
+  in if count /= list-length args || not (inline-sort (total-result function)) || not (inline-sorts parameters) then None
+  else case total-term function of
+    Some body -> (case plan-imported-operations body [] of
+      Some (plan, slots) | inline-linear slots count -> (case borrowed-operands definitions locals w args of
+        (ready, values) -> case inline-term ready (array-from-list values) plan of
+          (done, result, _) -> Some (done, result))
+      _ -> None)
+    None -> None
+
 -- Borrow `#closure-env` on a live borrowed/local closure without dup/drop.
 borrowed-operands: List CoreDefinition -> List Local -> Writer -> List CoreTerm -> (Writer, List (String, Bool))
 borrowed-operands definitions locals w terms = case terms of

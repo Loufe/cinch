@@ -414,13 +414,13 @@ vector-get v i =
               HasBuf t -> Some (slots-read t (wrapping-sub-u64 i tend))
               NoBuf -> None
           else
-            Some (node-get root shift (vec-tree-index hlen i))
+            node-get root shift (vec-tree-index hlen i)
       else None
 
 #[diverges]
-node-get: forall a. (Nonempty a) => Node a -> U64 -> U64 -> a
+node-get: forall a. Node a -> U64 -> U64 -> Option a
 node-get node shift idx = case node of
-  Leaf elems _ -> slots-read elems idx
+  Leaf elems _ -> Some (slots-read elems idx)
   DenseBranch children _ ->
     let slot = vec-dense-slot shift idx in
     let sub = vec-dense-sub-index shift idx in
@@ -437,7 +437,7 @@ vector-first v = case v of
   SmallLeaf elems _ -> Some (slots-read elems 0)
   Tree _ shift head hlen root _ _ -> case head of
     HasBuf h -> Some (slots-read h (vec-head-first-slot hlen))
-    NoBuf -> Some (node-get root shift 0)
+    NoBuf -> node-get root shift 0
 
 vector-last: forall a. Vector a -> Option a
 vector-last v = case v of
@@ -445,7 +445,7 @@ vector-last v = case v of
   SmallLeaf elems len -> Some (slots-read elems (dec len))
   Tree len shift _ hlen root tail tlen -> case tail of
     HasBuf t -> Some (slots-read t (dec tlen))
-    NoBuf -> Some (node-get root shift (dec (vec-tree-mid-len len hlen 0)))
+    NoBuf -> node-get root shift (dec (vec-tree-mid-len len hlen 0))
 
 -- ------------------------------------------------------------------
 -- Copy-on-write point update (`vector-set` & nested `vector-update-at`)
@@ -1424,7 +1424,7 @@ vector-foldl f acc v = case v of
       NoBuf -> acc2
       HasBuf t -> leaf-foldl f acc2 t 0 tlen
 
-leaf-foldl: forall a b. (Nonempty b) => (b -> a -> b) -> b -> Array a -> U64 -> U64 -> b
+leaf-foldl: forall a b. (b -> a -> b) -> b -> Array a -> U64 -> U64 -> b
 leaf-foldl f acc elems i end =
   if lt-u64 i end then leaf-foldl f (f acc (slots-read elems i)) elems (inc i) end
   else acc
@@ -1436,7 +1436,7 @@ node-foldl f acc node = case node of
   RelaxedBranch _ ch count -> children-foldl f acc ch 0 count
 
 #[diverges]
-children-foldl: forall a b. (Nonempty b) => (b -> a -> b) -> b -> Array (Node a) -> U64 -> U64 -> b
+children-foldl: forall a b. (b -> a -> b) -> b -> Array (Node a) -> U64 -> U64 -> b
 children-foldl f acc ch i count =
   if lt-u64 i count then children-foldl f (node-foldl f acc (slots-read ch i)) ch (inc i) count
   else acc
@@ -1454,7 +1454,7 @@ vector-foldr f acc v = case v of
       NoBuf -> acc2
       HasBuf h -> leaf-foldr f acc2 h (vec-head-first-slot hlen) vec-branch
 
-leaf-foldr: forall a b. (Nonempty b) => (a -> b -> b) -> b -> Array a -> U64 -> U64 -> b
+leaf-foldr: forall a b. (a -> b -> b) -> b -> Array a -> U64 -> U64 -> b
 leaf-foldr f acc elems lo hi =
   if le-u64 hi lo then acc
   else
@@ -1468,7 +1468,7 @@ node-foldr f acc node = case node of
   RelaxedBranch _ ch count -> children-foldr f acc ch count
 
 #[diverges]
-children-foldr: forall a b. (Nonempty b) => (a -> b -> b) -> b -> Array (Node a) -> U64 -> b
+children-foldr: forall a b. (a -> b -> b) -> b -> Array (Node a) -> U64 -> b
 children-foldr f acc ch n =
   if eq-u64 n 0 then acc
   else
@@ -1689,9 +1689,48 @@ instance Functor_Vector: Functor Vector
   map f xs = vector-map f xs
   (<$>) f xs = vector-map f xs
 
+-- Keep the stop bit until the outermost boundary. A completed leaf
+-- and a halted leaf have different obligations to the next sibling.
+leaf-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Array a -> U64 -> U64 -> [..ef] FoldStep b
+leaf-until f acc elems i end =
+  if lt-u64 i end then case f acc (slots-read elems i) of
+    Halt result -> Halt result
+    More next -> leaf-until f next elems (inc i) end
+  else More acc
+
+node-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Node a -> [..ef] FoldStep b
+node-until f acc node = case node of
+  Leaf elems n -> leaf-until f acc elems 0 n
+  DenseBranch ch count -> children-until f acc ch 0 count
+  RelaxedBranch _ ch count -> children-until f acc ch 0 count
+
+#[diverges]
+children-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Array (Node a) -> U64 -> U64 -> [..ef] FoldStep b
+children-until f acc ch i count =
+  if lt-u64 i count then case node-until f acc (slots-read ch i) of
+    Halt result -> Halt result
+    More next -> children-until f next ch (inc i) count
+  else More acc
+
+vector-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Vector a -> [..ef] b
+vector-until f acc v = case v of
+  Empty -> acc
+  SmallLeaf elems len -> finish-fold (leaf-until f acc elems 0 len)
+  Tree _ _ head hlen root tail tlen ->
+    case (case head of
+          NoBuf -> More acc
+          HasBuf h -> leaf-until f acc h (vec-head-first-slot hlen) vec-branch) of
+      Halt result -> result
+      More first -> case node-until f first root of
+        Halt result -> result
+        More last -> case tail of
+          NoBuf -> last
+          HasBuf t -> finish-fold (leaf-until f last t 0 tlen)
+
 instance Foldable_Vector: Foldable Vector
   foldr f z xs = vector-foldr f z xs
   foldl f z xs = vector-foldl f z xs
   to-list xs = vector-to-list xs
   null xs = vector-is-empty xs
   length xs = nat-to-int (to-nat (vector-length xs))
+  fold-until f acc v = vector-until f acc v

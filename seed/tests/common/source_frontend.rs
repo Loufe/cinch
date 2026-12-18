@@ -231,7 +231,14 @@ fn importing_project_source<T>(
     source: &str,
     run: impl FnOnce(&Path, &str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let dir = super::project("importing-source", &[("Main.cinch", source)]);
+    importing_project(&[("Main.cinch", source)], run)
+}
+
+fn importing_project<T>(
+    files: &[(&str, &str)],
+    run: impl FnOnce(&Path, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = super::project("importing-source", files);
     let result = run(&dir, "Main.cinch");
     if result.is_ok() {
         cleanup(&dir);
@@ -261,14 +268,51 @@ pub fn emit_project_source_ir_profile(source: &str, profile: &TargetProfile) -> 
 /// Build an import-resolving project and run its actual executable with bounded teardown.
 /// Explicit frontend selection is honored by the shared project builder, never bypassed.
 pub fn run_project_source_io(source: &str, input: &[u8], environment: &[(&str, &str)]) -> Result<(i32, String), String> {
-    importing_project_source(source, |dir, entry| {
+    run_project_build(&[("Main.cinch", source)], input, environment, false, |_| Ok(()))
+        .map(|(exit, out, ())| (exit, out))
+}
+
+/// Inspect the exact entry IR retained by the native build that we execute.
+/// An independent EmitIr request can see different module boundaries.
+pub fn run_project_with_ir(source: &str) -> Result<(i32, String, String), String> {
+    run_project_files_with_ir(&[("Main.cinch", source)])
+}
+
+pub fn run_project_files_with_ir(files: &[(&str, &str)]) -> Result<(i32, String, String), String> {
+    run_project_ir_at_scope(files, false)
+}
+
+pub fn run_project_ir_at_scope(files: &[(&str, &str)], whole: bool) -> Result<(i32, String, String), String> {
+    run_project_build(files, b"", &[], whole, |exe| {
+        let ir = exe.with_extension("ll");
+        std::fs::read_to_string(&ir).map_err(|error| format!("{}: {error}", ir.display()))
+    })
+}
+
+fn run_project_build<T>(
+    files: &[(&str, &str)],
+    input: &[u8],
+    environment: &[(&str, &str)],
+    whole: bool,
+    inspect: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<(i32, String, T), String> {
+    importing_project(files, |dir, entry| {
         let executable = dir.join("program");
-        let code = super::build_executable_with_profile(
-            dir, entry, &executable, &TargetProfile::native(),
-        )?;
+        // Staged modular builds already pass --release at opt level 2.
+        let code = if whole && external_frontend::configured()?.is_none() {
+            let opts = driver::DriverOptions {
+                lowering_scope: Some(cinch::interface::LoweringScope::Whole),
+                ..Default::default()
+            };
+            super::drive_with_profile_opts(Mode::Build, StageMode::Refresh, dir, entry,
+                Some(executable.clone()), &TargetProfile::native(), &opts)?
+        } else {
+            super::build_executable_with_profile(dir, entry, &executable, &TargetProfile::native())?
+        };
         if code != 0 {
             return Err(format!("building source project returned {code}"));
         }
+        let artifact = inspect(&executable)?;
         let mut command = Command::new(&executable);
         command.env("CINCH_HEAP_LIMIT", "32M")
             .env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1");
@@ -281,7 +325,7 @@ pub fn run_project_source_io(source: &str, input: &[u8], environment: &[(&str, &
             .map_err(|error| error.to_string())?;
         let code = output.status.code().ok_or("source project terminated without an exit code")?;
         let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-        Ok((code, stdout))
+        Ok((code, stdout, artifact))
     })
 }
 

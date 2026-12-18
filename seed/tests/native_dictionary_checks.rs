@@ -130,6 +130,11 @@ int main(void) {
         link.arg(&llvm).arg(dir.join("probe.c"));
         if staged {
             link.arg(std::env::var_os("CINCH_TEST_LIBRARY_OBJECT").expect("selected dictionary probe needs its library object"));
+        } else if !std::env::var("CINCH_BASE_ARTIFACT").is_ok_and(|value|
+            matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false")) {
+            // EmitIr leaves references to the selected base object just
+            // as Build does. The C probe supplies its own link step.
+            link.arg(cinch::base_artifact::ensure(&profile).expect("native probe base").object);
         }
         let linked = link.arg(common::host_runtime_archive()).args(["-lpthread", "-ldl", "-lm", "-o"])
             .arg(dir.join("probe")).output().unwrap();

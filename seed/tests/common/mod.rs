@@ -180,20 +180,31 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         write_source(&dir, name, src);
     }
 
-    // Compiler fixtures select the source modules they exercise. Supply the
-    // transitive imports of those modules (both compiler modules and any
-    // non-base stdlib modules from `packages/stdlib/`) from this checkout,
-    // preserving every explicitly supplied source (including custom fixture versions).
-    let base_modules: HashSet<String> = cinch::driver::base_package()
-        .modules
-        .iter()
-        .map(|m| m.name.clone())
-        .chain(std::iter::once("prelude/generated".to_string()))
-        .collect();
+    // Only compiler projects need automatic source dependencies.
+    let compiler_fixture = |name: &str, source: &str| name.starts_with("cinch/") || source.contains("cinch/");
+    if !files.iter().any(|(name, source)| compiler_fixture(name, source)) {
+        return dir;
+    }
+    // Use the selected provider's inventory for implicit dependencies.
+    // Explicit project files above, including overrides, always stay put.
+    let base_modules: HashSet<String> = match external_frontend::configured()
+        .expect("selected fixture frontend")
+    {
+        Some(frontend) => external_frontend::validate_interfaces(&frontend.interfaces)
+            .expect("selected fixture interfaces")
+            .into_iter()
+            .collect(),
+        None => cinch::driver::base_package()
+            .modules
+            .iter()
+            .map(|m| m.name.clone())
+            .chain(std::iter::once("prelude/generated".to_string()))
+            .collect(),
+    };
     let mut provided = HashSet::new();
     let mut pending = Vec::new();
     for (name, source) in files {
-        let is_compiler_fixture = name.starts_with("cinch/") || source.contains("cinch/");
+        let is_compiler_fixture = compiler_fixture(name, source);
         if let Ok(header) = cinch::driver::scan_file(source, name) {
             for (module, imports) in header.modules {
                 pending.extend(imports.into_iter().map(|(dependency, _)| dependency).filter(|dep| {

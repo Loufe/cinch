@@ -1,34 +1,9 @@
--- Category.Foldable: the fold class over containers.
+-- A lawful fold-until visits the same prefix as a left fold over
+-- to-list. Each callback runs once in order. Halt prevents any later
+-- visit, including effects. Always returning More recovers foldl.
+-- Instances traverse their native storage directly.
 --
--- Class shape: `Foldable (t :: Type -> Type)` with `foldr`, `foldl`,
--- `to-list`, `null` and `length` at the applied container `t a`. The
--- defunctionalized two-parameter scaffolding (`Foldable t a`) that
--- this module carried is gone: higher-kinded parameters landed and the
--- class is the mathematical one now. The methods have exactly their
--- mathematical meanings at every instance.
---
--- `to-list`/`null`/`length` agree with the fold at every lawful
--- instance (`foldr Cons Nil (to-list xs) == to-list xs`, `length` is
--- the `to-list` length, `null` is the empty check); the semantics
--- tests in seed/tests/lib_foldable.rs carry them over sample
--- values for List, Option and NonEmpty.
---
--- Instance homes. The ownership rule is "instances live with their
--- type" (design/base-library.md). The List and Option instances got
--- theirs at the prelude split (Data.List/Data.Option). NonEmpty's
--- instance lives with its type in Data/NonEmpty.cinch.
---
--- The free combinators below the class are the folds `base` spells as
--- methods or helpers. The class has no default methods, so each one is
--- a free function stating its constraints (the `sum-list`/`enum-from-to`
--- scheme), and each reaches a container only through the class methods,
--- so one definition serves every instance. The partial ones
--- (`fold-right1`, `fold-left1`, `maximum`, `minimum`, `maximum-by`,
--- `minimum-by`) report an empty container as `None` (the prelude's
--- partiality convention). They are reached with an explicit `import
--- Category.Foldable`: the facade re-exports no class home, and
--- `Data.List` deliberately carries no concrete twin of them (reported
--- to the lead with this slice).
+-- NonEmpty is a refinement. Use unrefine to expose its List carrier.
 
 import data/core
 import data/ordering
@@ -38,12 +13,25 @@ import algebra/semigroup
 import algebra/monoid
 import algebra/semiring
 
+-- Visit left to right. More passes the new accumulator to the next
+-- element. Halt returns immediately, including from nested subtrees.
+-- On exhaustion return the latest accumulator, or the seed if empty.
+data FoldStep b
+  | More: b -> FoldStep b
+  | Halt: b -> FoldStep b
+
+finish-fold: forall b. FoldStep b -> b
+finish-fold step = case step of
+  More acc -> acc
+  Halt result -> result
+
 signature Foldable (t: Type -> Type)
   foldr: forall a b. (a -> b -> b) -> b -> t a -> b
   foldl: forall a b. (b -> a -> b) -> b -> t a -> b
   to-list: forall a. t a -> List a
   null: forall a. t a -> Bool
   length: forall a. t a -> Int
+  fold-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> t a -> [..ef] b
 
 -- ------------------------------------------------------------------
 -- The free combinators. Each states its constraints and walks the
@@ -85,33 +73,12 @@ fold-right1-into f seed rest = case rest of
   Nil -> seed
   Cons y ys -> f seed (fold-right1-into f y ys)
 
--- `any`/`all`: a predicate decided over the container. The names
--- collide with nothing: `Data.Bool`'s `and`/`or` are the binary
--- operations `Bool -> Bool -> Bool`, these take a predicate and a
--- container. The class `foldr` is strict in its recursive position, so
--- the walk goes through `to-list` (the identity at `List`) and stops
--- at the first deciding element, as `find` does.
+-- Each search stops the container traversal at its first decision.
 any: forall t a. (fold: Foldable t) => (a -> Bool) -> t a -> Bool
-any p xs = any-list p (to-list xs)
+any p xs = fold-until (\_ x -> if p x then Halt True else More False) False xs
 
 all: forall t a. (fold: Foldable t) => (a -> Bool) -> t a -> Bool
-all p xs = all-list p (to-list xs)
-
--- Private: the list-level walks the container searches materialize
--- into.
-any-list: forall a. (a -> Bool) -> List a -> Bool
-any-list p xs = case xs of
-  Nil -> False
-  Cons y ys -> case p y of
-    True -> True
-    False -> any-list p ys
-
-all-list: forall a. (a -> Bool) -> List a -> Bool
-all-list p xs = case xs of
-  Nil -> True
-  Cons y ys -> case p y of
-    True -> all-list p ys
-    False -> False
+all p xs = fold-until (\_ x -> if p x then More True else Halt False) True xs
 
 -- `elem`: membership under `Eq`, in `base`'s argument order (the
 -- element, then the container).
@@ -125,14 +92,7 @@ not-elem x xs = if elem x xs then False else True
 -- predicate does the deciding, so no `Eq` constraint is stated (the
 -- same reason `base`'s `find` takes a predicate).
 find: forall t a. (fold: Foldable t) => (a -> Bool) -> t a -> Option a
-find p xs = find-list p (to-list xs)
-
--- Private: the list-level search the container search materializes
--- into.
-find-list: forall a. (a -> Bool) -> List a -> Option a
-find-list p xs = case xs of
-  Nil -> None
-  Cons y ys -> if p y then Some y else find-list p ys
+find p xs = fold-until (\_ x -> if p x then Halt (Some x) else More None) None xs
 
 -- `sum`/`product`: the container's additive or multiplicative
 -- combination. The constraint is `Semiring`, not `Add`: an empty

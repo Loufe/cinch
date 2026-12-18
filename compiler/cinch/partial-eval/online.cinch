@@ -34,7 +34,7 @@ import cinch/partial-eval/env (pe-fold-divrem-machine-op, pe-fold-prim, pe-gvn-a
 import cinch/partial-eval/env (pe-invert-cmp-op, pe-is-cinch-prim-unsigned, pe-is-from-list-list, pe-is-wild-marker, pe-max-vals-id)
 import cinch/partial-eval/env (pe-mk-cinch-prim2, pe-shift-term, pe-term-is-keepalive, pe-unwrap-not, pe-wild-marker)
 
-export pe-pat-fields-list, pe-term, pe-wrap-lets
+export pe-static-view, pe-restore-call, pe-pat-fields-list, pe-term, pe-wrap-lets
 
 pe-branch-gvn-call: Span -> HashMap Nat CoreTerm -> CoreTerm -> List CoreTerm -> HashMap String CoreTerm -> HashMap String CoreTerm -> (HashMap String CoreTerm, HashMap String CoreTerm)
 pe-branch-gvn-call sp env head args y0 n0 = case args of
@@ -1168,6 +1168,22 @@ pe-app tables env fuel sp ty row-opt f x =
               in case pe-static-view sp off d [] [ev] [raw] of
                 Some unfolded -> pe-term tables env (fuel - 8) unfolded
                 None -> rebuilt
+            None -> rebuilt
+        -- Checked unary class, no factory parameters or subdictionaries.
+        -- Require the instantiated helper to have the exact method type,
+        -- including its effect row. Reuse the original argument spine.
+        (CMethod _ method-ty _ _ idx (_carrier : remaining) [CEInstance _ _ factory [] (CEArgumentsEnd _)], args) | fuel > 8 && pe-types-closed remaining ->
+          case hash-map-lookup (dictionary-method-symbol factory idx) tables.delegates of
+            Some d -> (case (d.clauses, view-substitution d.openings remaining) of
+              ([CoreClause _ pats body], Some pairs) | list-length pats == list-length args ->
+                let (callee, _) = pe-spine body []
+                    target = map-term-types (substitute-rigid-types pairs) callee
+                in if same-shape (core-type target) method-ty then
+                  (case pe-rebuild-spine sp target args of
+                    Some unfolded -> pe-term tables env (fuel - 8) unfolded
+                    None -> rebuilt)
+                  else rebuilt
+              _ -> rebuilt)
             None -> rebuilt
         (CQualifiedUse _ _ name "value" actuals evidence, args) | fuel > 8 ->
           case hash-map-lookup name tables.views of

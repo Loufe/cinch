@@ -1,0 +1,148 @@
+import data/nat
+import data/int
+
+-- The two constructor fields can have either physical order. These
+-- equations describe their roles after the matcher identifies them.
+data Spine
+  | Empty: Spine
+  | Node: Nat -> Spine -> Spine
+
+-- Inputs represent computations as data. The continuation can describe
+-- a whole tree of operations and resumptions after the choice.
+choose: forall a. Bool -> a -> a -> a
+choose b l r = case b of
+  True -> l
+  False -> r
+
+proof distribute-continuation: forall a b. (test: Bool) -> (k: a -> b) -> (l: a) -> (r: a) ->
+  Eq (k (choose test l r)) (choose test (k l) (k r))
+distribute-continuation test k l r = case test of
+  True -> refl
+  False -> refl
+
+-- Use the checked arithmetic primitives so the proof checker can unfold
+-- the defining equations without selecting a dictionary method.
+original-prefix-sum: Spine -> Nat -> Nat
+original-prefix-sum xs z = case xs of
+  Empty -> z
+  Node x rest -> nat-add x (original-prefix-sum rest z)
+
+loop-prefix-sum: Spine -> Nat -> Nat -> Nat
+loop-prefix-sum xs acc z = case xs of
+  Empty -> nat-add acc z
+  Node x rest -> loop-prefix-sum rest (nat-add acc x) z
+
+proof invariant-prefix-sum: (xs: Spine) -> (acc: Nat) -> (z: Nat) ->
+  Eq (loop-prefix-sum xs acc z) (acc + original-prefix-sum xs z)
+invariant-prefix-sum xs acc z = case xs of
+  Empty -> by simp
+  Node x rest -> by simp [invariant-prefix-sum rest (acc + x) z] |> ring
+
+proof entry-prefix-sum: (xs: Spine) -> (z: Nat) -> Eq (loop-prefix-sum xs 0 z) (original-prefix-sum xs z)
+entry-prefix-sum xs z = by simp [invariant-prefix-sum xs 0 z] |> ring
+
+original-suffix-sum: Spine -> Nat -> Nat
+original-suffix-sum xs z = case xs of
+  Empty -> z
+  Node x rest -> nat-add (original-suffix-sum rest z) x
+
+loop-suffix-sum: Spine -> Nat -> Nat -> Nat
+loop-suffix-sum xs acc z = case xs of
+  Empty -> nat-add z acc
+  Node x rest -> loop-suffix-sum rest (nat-add x acc) z
+
+proof invariant-suffix-sum: (xs: Spine) -> (acc: Nat) -> (z: Nat) ->
+  Eq (loop-suffix-sum xs acc z) (original-suffix-sum xs z + acc)
+invariant-suffix-sum xs acc z = case xs of
+  Empty -> by simp
+  Node x rest -> by simp [invariant-suffix-sum rest (x + acc) z] |> ring
+
+proof entry-suffix-sum: (xs: Spine) -> (z: Nat) -> Eq (loop-suffix-sum xs 0 z) (original-suffix-sum xs z)
+entry-suffix-sum xs z = by simp [invariant-suffix-sum xs 0 z] |> ring
+
+original-prefix-product: Spine -> Nat -> Nat
+original-prefix-product xs z = case xs of
+  Empty -> z
+  Node x rest -> nat-mul x (original-prefix-product rest z)
+
+loop-prefix-product: Spine -> Nat -> Nat -> Nat
+loop-prefix-product xs acc z = case xs of
+  Empty -> nat-mul acc z
+  Node x rest -> loop-prefix-product rest (nat-mul acc x) z
+
+proof invariant-prefix-product: (xs: Spine) -> (acc: Nat) -> (z: Nat) ->
+  Eq (loop-prefix-product xs acc z) (acc * original-prefix-product xs z)
+invariant-prefix-product xs acc z = case xs of
+  Empty -> by simp
+  Node x rest -> by simp [invariant-prefix-product rest (acc * x) z] |> ring
+
+proof entry-prefix-product: (xs: Spine) -> (z: Nat) -> Eq (loop-prefix-product xs 1 z) (original-prefix-product xs z)
+entry-prefix-product xs z = by simp [invariant-prefix-product xs 1 z] |> ring
+
+original-suffix-product: Spine -> Nat -> Nat
+original-suffix-product xs z = case xs of
+  Empty -> z
+  Node x rest -> nat-mul (original-suffix-product rest z) x
+
+loop-suffix-product: Spine -> Nat -> Nat -> Nat
+loop-suffix-product xs acc z = case xs of
+  Empty -> nat-mul z acc
+  Node x rest -> loop-suffix-product rest (nat-mul x acc) z
+
+proof invariant-suffix-product: (xs: Spine) -> (acc: Nat) -> (z: Nat) ->
+  Eq (loop-suffix-product xs acc z) (original-suffix-product xs z * acc)
+invariant-suffix-product xs acc z = case xs of
+  Empty -> by simp
+  Node x rest -> by simp [invariant-suffix-product rest (x * acc) z] |> ring
+
+proof entry-suffix-product: (xs: Spine) -> (z: Nat) -> Eq (loop-suffix-product xs 1 z) (original-suffix-product xs z)
+entry-suffix-product xs z = by simp [invariant-suffix-product xs 1 z] |> ring
+
+-- Keep this definition local so the checker can verify its termination.
+chain: forall a. List a -> List a -> List a
+chain xs ys = case xs of
+  Nil -> ys
+  Cons x rest -> Cons x (chain rest ys)
+
+proof chain-associative: forall a. (xs: List a) -> (ys: List a) -> (zs: List a) ->
+  Eq (chain (chain xs ys) zs) (chain xs (chain ys zs))
+chain-associative xs ys zs = case xs of
+  Nil -> refl
+  Cons x rest -> by simp [chain-associative rest ys zs]
+
+-- Lists of tokens model operand order, including a nonempty terminal.
+-- A commutative arithmetic model alone could miss a reversed step.
+right-word: forall a. List (List a) -> List a -> List a
+right-word chunks z = case chunks of
+  Nil -> z
+  Cons x rest -> chain x (right-word rest z)
+
+left-word: forall a. List (List a) -> List a -> List a
+left-word chunks z = case chunks of
+  Nil -> z
+  Cons x rest -> chain (left-word rest z) x
+
+prefix-word: forall a. List (List a) -> List a -> List a -> List a
+prefix-word chunks acc z = case chunks of
+  Nil -> chain acc z
+  Cons x rest -> prefix-word rest (chain acc x) z
+
+suffix-word: forall a. List (List a) -> List a -> List a -> List a
+suffix-word chunks acc z = case chunks of
+  Nil -> chain z acc
+  Cons x rest -> suffix-word rest (chain x acc) z
+
+proof prefix-order: forall a. (xs: List (List a)) -> (acc: List a) -> (z: List a) ->
+  Eq (prefix-word xs acc z) (chain acc (right-word xs z))
+prefix-order xs acc z = case xs of
+  Nil -> by simp
+  Cons x rest -> by simp [prefix-order rest (chain acc x) z, chain-associative acc x (right-word rest z)]
+
+proof suffix-order: forall a. (xs: List (List a)) -> (acc: List a) -> (z: List a) ->
+  Eq (suffix-word xs acc z) (chain (left-word xs z) acc)
+suffix-order xs acc z = case xs of
+  Nil -> by simp
+  Cons x rest -> by simp [suffix-order rest (chain x acc) z, chain-associative (left-word rest z) x acc]
+
+main: Int
+main = 0

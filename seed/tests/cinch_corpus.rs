@@ -91,7 +91,7 @@ fn cases(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn judge(expect: &Expect, text: &str) -> Result<(), String> {
+fn judge(expect: &Expect, text: &str, suite: &str) -> Result<(), String> {
     match expect {
         Expect::Check => check_sources(text, "Main.cinch")
             .map_err(|e| format!("expected to check: {e}")),
@@ -102,12 +102,20 @@ fn judge(expect: &Expect, text: &str) -> Result<(), String> {
                 None => Ok(()),
             },
         },
-        Expect::Run(code) => match run_source(text) {
+        Expect::Run(code) => match run_case(suite, text) {
             Ok(got) if got == *code => Ok(()),
             Ok(got) => Err(format!("exit {got}, expected {code}")),
             Err(e) => Err(format!("expected to run: {e}")),
         },
     }
+}
+
+fn run_case(suite: &str, text: &str) -> Result<i32, String> {
+    let files = common::cinch_corpus::project_files(suite, text);
+    if files.len() == 1 {
+        return run_source(text);
+    }
+    common::source_frontend::run_project_ir_at_scope(&files, true).map(|(exit, _, _)| exit)
 }
 
 /// Run one case in a child process and describe its outcome, `None` on success.
@@ -187,7 +195,8 @@ fn one_corpus_case() {
     let expect = parse_expect(&text)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .expect("selected case has a directive");
-    if let Err(e) = judge(&expect, &text) {
+    let suite = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    if let Err(e) = judge(&expect, &text, suite) {
         panic!("{e}");
     }
 }
