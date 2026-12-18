@@ -111,30 +111,37 @@ present: forall a. String -> HashMap String a -> Bool
 present name index = case hash-map-lookup name index of Some _ -> True; None -> False
 
 data NativePool = {
-  declarations: List Decl,
+  declarations: HashMap String (List Decl),
   contracts: HashMap String Json,
   unsupported: HashMap String Bool,
   types: HashMap String Json,
   headers: HashMap String Json,
 }
 native-pool: List Decl -> Result (List Diagnostic) NativePool
-native-pool declarations = native-pool-from declarations [] hash-map-empty hash-map-empty hash-map-empty hash-map-empty
+native-pool declarations = native-pool-from declarations hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty
 portable-native-declarations: List Decl -> List Decl
 portable-native-declarations declarations = case declarations of
   [] -> []
   DPrim sp name syntax (Some specification) bodies : rest -> portable-native-declarations rest
   declaration : rest -> declaration : portable-native-declarations rest
-native-pool-from: List Decl -> List Decl -> HashMap String Json -> HashMap String Bool -> HashMap String Json -> HashMap String Json -> Result (List Diagnostic) NativePool
+native-pool-from: List Decl -> HashMap String (List Decl) -> HashMap String Json -> HashMap String Bool -> HashMap String Json -> HashMap String Json -> Result (List Diagnostic) NativePool
 native-pool-from declarations bodies contracts unsupported types headers = case declarations of
   [] -> Ok (NativePool bodies contracts unsupported types headers)
   DInterface sp name hash doc : rest -> case native-source-closure sp doc of
     Err message -> Err [Diagnostic "bootstrap.mutate" sp message]
     Ok raw-source ->
-      let source = portable-native-declarations raw-source in
-      native-pool-from rest (bodies <> source)
-      (instance-contracts source (field "instances" (field "exports" doc)) (primitive-contracts name source (field "values" (field "exports" doc)) (binding-contracts (native-source-bindings doc) contracts)))
-      (bool-index (native-source-unsupported doc) unsupported) (native-type-authority source (field "types" (field "exports" doc)) types)
-      (native-header-contracts name source (field "exports" doc) headers)
+      -- Index each module in source order. The accumulator is already the
+      -- exact declaration index required by demand and claim checking.
+      let source = portable-native-declarations raw-source
+          exports = field "exports" doc
+          values = contract-index (value-identity name) (field "values" exports) hash-map-empty
+          instances = contract-index (field "id") (field "instances" exports) hash-map-empty
+          bound = binding-contracts (native-source-bindings doc) contracts
+          primitives = primitive-contracts source values bound
+      in native-pool-from rest (declaration-index source bodies)
+        (instance-contracts source instances primitives)
+        (bool-index (native-source-unsupported doc) unsupported) (native-type-authority source (field "types" exports) types)
+        (native-header-contracts source values instances headers)
   other : rest -> native-pool-from rest bodies contracts unsupported types headers
 binding-contracts: Json -> HashMap String Json -> HashMap String Json
 binding-contracts rows index = case rows of
@@ -142,23 +149,30 @@ binding-contracts rows index = case rows of
     JStr identity -> binding-contracts rest (hash-map-insert (interface-global identity) row index)
     other -> binding-contracts rest index
   other -> index
+-- Preserve the first matching row, including when a facade re-exports
+-- a different module's spelling before the defining module's own row.
+contract-index: (Json -> Json) -> Json -> HashMap String Json -> HashMap String Json
+contract-index key rows indexed = case rows of
+  JArr row rest -> case key row of
+    JStr identity -> if present identity indexed then contract-index key rest indexed
+      else contract-index key rest (hash-map-insert identity row indexed)
+    other -> contract-index key rest indexed
+  other -> indexed
+value-identity: String -> Json -> Json
+value-identity home row = case (field "name" row, field "symbol" row) of
+  (JStr name, JStr symbol) -> if home <> "." <> name == symbol then JStr symbol else JNull
+  other -> JNull
+
 -- A primitive is absent from native_module.bindings. Its actual body must
 -- be paired with the full value contract from that same defining interface.
-primitive-contracts: String -> List Decl -> Json -> HashMap String Json -> HashMap String Json
-primitive-contracts home declarations values contracts = case declarations of
+primitive-contracts: List Decl -> HashMap String Json -> HashMap String Json -> HashMap String Json
+primitive-contracts declarations values contracts = case declarations of
   [] -> contracts
   DPrim sp name syntax specification bodies : rest ->
-    (case primitive-value-contract home (canonical name) values of
-      Some declared -> primitive-contracts home rest values (hash-map-insert name declared contracts)
-      None -> primitive-contracts home rest values contracts)
-  other : rest -> primitive-contracts home rest values contracts
-primitive-value-contract: String -> String -> Json -> Option Json
-primitive-value-contract home identity values = case values of
-  JArr row rest -> (case (field "name" row, field "symbol" row) of
-    (JStr name, JStr symbol) -> if home <> "." <> name == identity && symbol == identity then Some row
-      else primitive-value-contract home identity rest
-    other -> primitive-value-contract home identity rest)
-  other -> None
+    (case hash-map-lookup (canonical name) values of
+      Some declared -> primitive-contracts rest values (hash-map-insert name declared contracts)
+      None -> primitive-contracts rest values contracts)
+  other : rest -> primitive-contracts rest values contracts
 -- The complete declaration and nominal contract come from the same
 -- admitted native_module. A type spelling alone grants no registration.
 native-data-document: Decl -> Option Json
@@ -186,11 +200,21 @@ native-type-claims pool declarations = case declarations of
     Some admitted -> DSource sp "#mutation-native-type" (JObj "identity" (JStr name) (JObj "contract" admitted JObjEnd)) : native-type-claims pool rest
     None -> native-type-claims pool rest
   other : rest -> native-type-claims pool rest
+-- Type-only checks still validate each portable table, but never need
+-- function bodies, value headers, instance dictionaries or demand indexes.
+native-type-table: List Decl -> HashMap String Json -> Result String (HashMap String Json)
+native-type-table declarations types = case declarations of
+  [] -> Ok types
+  DInterface sp name hash doc : rest -> case native-source-closure sp doc of
+    Err _ -> Err "native materialized type has an invalid admitted native module"
+    Ok source -> native-type-table rest (native-type-authority source (field "types" (field "exports" doc)) types)
+  other : rest -> native-type-table rest types
+
 native-materialized-type-contracts: List Decl -> Result String (HashMap String Json)
 native-materialized-type-contracts declarations =
-  if not (has-native-type-claims declarations) then Ok hash-map-empty else case native-pool declarations of
-    Err errors -> Err "native materialized type has an invalid admitted native module"
-    Ok pool -> case checked-native-type-claims declarations (pool.types) hash-map-empty [] of
+  if not (has-native-type-claims declarations) then Ok hash-map-empty else case native-type-table declarations hash-map-empty of
+    Err message -> Err message
+    Ok types -> case checked-native-type-claims declarations types hash-map-empty [] of
       Err message -> Err message
       Ok (claims, names) -> case check-native-data declarations claims hash-map-empty of
         Err message -> Err message
@@ -223,16 +247,10 @@ check-native-data declarations claims seen = case declarations of
   other : rest -> check-native-data rest claims seen
 all-native-types-present: List String -> HashMap String Bool -> Bool
 all-native-types-present names seen = all (\name -> present name seen) names
-instance-value-contract: String -> Json -> Option Json
-instance-value-contract identity rows = case rows of
-  JArr row rest -> (case field "id" row of
-    JStr actual -> if actual == identity then Some row else instance-value-contract identity rest
-    other -> instance-value-contract identity rest)
-  other -> None
-instance-contracts: List Decl -> Json -> HashMap String Json -> HashMap String Json
+instance-contracts: List Decl -> HashMap String Json -> HashMap String Json -> HashMap String Json
 instance-contracts declarations rows contracts = case declarations of
   [] -> contracts
-  DInstance sp enabled name params class-syntax members : rest -> (case instance-value-contract (canonical name) rows of
+  DInstance sp enabled name params class-syntax members : rest -> (case hash-map-lookup (canonical name) rows of
     Some declared -> instance-contracts rest rows (hash-map-insert name declared contracts)
     None -> instance-contracts rest rows contracts)
   other : rest -> instance-contracts rest rows contracts
@@ -242,15 +260,14 @@ native-value-kind declaration = case declaration of
   DPrim sp name syntax specification bodies -> Some (name, "primitive")
   DInstance sp enabled name params class-syntax members -> Some (name, "instance")
   other -> None
-native-header-contracts: String -> List Decl -> Json -> HashMap String Json -> HashMap String Json
-native-header-contracts home declarations exports headers = case declarations of
+native-header-contracts: List Decl -> HashMap String Json -> HashMap String Json -> HashMap String Json -> HashMap String Json
+native-header-contracts declarations values instances headers = case declarations of
   [] -> headers
   declaration : rest -> case native-value-kind declaration of
-    None -> native-header-contracts home rest exports headers
-    Some (name, category) -> case (if category == "instance" then instance-value-contract (canonical name) (field "instances" exports)
-      else primitive-value-contract home (canonical name) (field "values" exports)) of
-        Some header -> native-header-contracts home rest exports (hash-map-insert name header headers)
-        None -> native-header-contracts home rest exports headers
+    None -> native-header-contracts rest values instances headers
+    Some (name, category) -> case hash-map-lookup (canonical name) (if category == "instance" then instances else values) of
+      Some header -> native-header-contracts rest values instances (hash-map-insert name header headers)
+      None -> native-header-contracts rest values instances headers
 native-value-entry: NativePool -> Decl -> Option Json
 native-value-entry pool declaration = case native-value-kind declaration of
   None -> None
@@ -278,7 +295,7 @@ native-materialized-value-contracts: List Decl -> Result String (HashMap String 
 native-materialized-value-contracts declarations =
   if not (has-native-value-claims declarations) then Ok hash-map-empty else case native-pool declarations of
     Err errors -> Err "native materialized value has an invalid defining native module"
-    Ok pool -> let source = declaration-index (pool.declarations) hash-map-empty in
+    Ok pool -> let source = pool.declarations in
       case checked-native-value-claims declarations pool source hash-map-empty [] of
         Err message -> Err message
         Ok (claims, names) -> case checked-native-value-bodies declarations claims hash-map-empty hash-map-empty of
@@ -579,7 +596,7 @@ native-expansion-partition source-view used references declarations explicit =
     other -> case native-pool viewed of
       Err errors -> Err errors
       Ok pool -> let source = declaration-index viewed hash-map-empty in
-        let portable = declaration-index (pool.declarations) hash-map-empty in
+        let portable = pool.declarations in
         case demand-native references viewed declarations pool source portable roots hash-map-empty [] [] of
           Err errors -> Err errors
           Ok (added, dependencies) ->
@@ -605,7 +622,7 @@ native-proof-expansion-partition source-view used references declarations explic
     other -> case native-pool viewed of
       Err errors -> Err errors
       Ok pool -> let source = declaration-index viewed hash-map-empty in
-        let portable = declaration-index (pool.declarations) hash-map-empty
+        let portable = pool.declarations
             roots = native-proof-roots-supported references viewed declarations pool source portable explicit
         in case roots of
           [] -> Ok ([], declarations, [], [], False)
