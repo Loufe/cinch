@@ -1858,8 +1858,8 @@ impl ClassSlab {
                     let ty = match field {
                         projections::Field::Parameter(i) => {
                             let Some(&arg) = args.iter().rev().nth(i) else { continue };
-                            if ast.tag[arg] != AST_TY_CON { continue; }
-                            scope.key(tokens.hash[ast.tok[arg] as usize])
+                            let Some(key) = self.signature_type(scope, ast, tokens, arg, facts) else { continue };
+                            key
                         }
                         projections::Field::Recursive => exact,
                         projections::Field::Named(id) => id.class_key(),
