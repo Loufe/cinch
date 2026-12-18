@@ -477,6 +477,12 @@ pub fn project_interfaces(dir: &Path, entry: &str) -> Result<Vec<cinch::interfac
     let name = Path::new(entry).file_stem().expect("fixture entry name");
     let mut path = dir.join("build").join(name);
     path.as_mut_os_string().push(".cpk");
+    // A selected compiler that only checked wrote no package: ask it for one.
+    if !path.is_file() {
+        if let Some(frontend) = external_frontend::configured()? {
+            external_frontend::publish_interfaces(&frontend, dir, entry)?;
+        }
+    }
     cinch::interface::read_package(&path)
         .map(|rows| rows.into_iter().map(|(iface, _)| iface).collect())
         .map_err(|error| error.to_string())

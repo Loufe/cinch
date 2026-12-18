@@ -227,6 +227,7 @@ where
         if matches!(
             mode,
             "--emit-ir-with-interfaces" | "--check" | "--check-types" | "--emit-core"
+                | "--emit-interfaces"
         ) {
             let mut cmd = vec![compiler.to_string()];
             cmd.extend(profile);

@@ -3,12 +3,14 @@
 -- This module cannot manufacture source or ABI authority from a printed name.
 import cinch/document (Json, JStr, JNum, JArr, JArrEnd, canonical-json)
 import data/bool (not)
+import data/bytes (sha256-bytes)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (int-div, int-rem)
 import data/list (all, list-length, reverse, zip)
 import data/machine (lt-i64)
 import data/nat (nat-from-int, nat-to-int, saturating-sub)
-import data/string (string-compare, string-concat-all, string-length)
+import data/string (string-compare, string-concat-all, string-length, string-to-bytes)
+import text/json (digest-hex)
 import text/show (nat-to-string)
 import algebra/semigroup
 
@@ -20,7 +22,7 @@ export BvCertificate, BvCertificateData, BvVariableBit, BvBit, BvDiagramNode, Bv
 export prove-equality, check-equality, certificate-to-json, read-certificate, constant-value
 export BvCompare, BvEqual, BvUnsignedLess, BvSignedLess, BvComparison, BvResize, BvSelect, expression-width
 export expression-key, find-falsifying-assignment
-export BvPack, BvPoison
+export BvPack, BvPoison, share-expression, prove-goal, check-goal
 
 data BvExpr
   | BvVariable: Nat -> String -> BvExpr
@@ -33,6 +35,10 @@ data BvExpr
   | BvPack: Nat -> Nat -> List BvExpr -> BvExpr
   | BvPoison: Nat -> BvExpr
   | BvSelect: Nat -> BvExpr -> BvExpr -> BvExpr -> BvExpr
+  -- A value used more than once, named by the digest of its own key and
+  -- carrying its variables, so a traversal reads it once instead of once
+  -- per use. Built only by `share-expression`.
+  | BvShared: String -> List (String, Nat) -> Nat -> BvExpr -> BvExpr
 data BvCompare
   | BvEqual: BvCompare
   | BvUnsignedLess: BvCompare
@@ -93,6 +99,7 @@ expression-width expression = case expression of
   BvSelect width condition yes no -> width
   BvPack width lane values -> width
   BvPoison width -> width
+  BvShared key inner cost value -> expression-width value
 binary-name: BvBinaryOp -> String
 binary-name operation = case operation of BvAnd -> "and"; BvOr -> "or"; BvXor -> "xor"; BvAdd -> "add"; BvSub -> "sub"; BvMul -> "mul"
 shift-name: BvShiftOp -> String
@@ -111,6 +118,7 @@ expression-json expression = case expression of
   BvSelect width condition yes no -> JArr (JStr "select") (JArr (natural-json width) (JArr (expression-json condition) (JArr (expression-json yes) (JArr (expression-json no) JArrEnd))))
   BvPack width lane values -> JArr (JStr "pack") (JArr (natural-json width) (JArr (natural-json lane) (JArr (expressions-json values) JArrEnd)))
   BvPoison width -> JArr (JStr "poison") (JArr (natural-json width) JArrEnd)
+  BvShared key inner cost value -> JArr (JStr "shared") (JArr (JStr key) JArrEnd)
 amount-json: BvAmount -> Json
 amount-json amount = case amount of
   BvLiteral literal -> JArr (JStr "literal") (JArr (natural-json literal) JArrEnd)
@@ -173,6 +181,25 @@ collect fuel variables expression = if fuel == 0 then None else
     BvPack width lane values -> if width == 0 || lane == 0 || width > fuel then None else
       case collect-pack remaining variables lane values of Some (actual, found, more) -> if actual == width then Some (width, found, more) else None; None -> None
     BvPoison width -> None
+    BvShared key inner cost value -> if cost >= fuel then None else case merge-variables inner variables of
+      Some found -> Some (expression-width value, found, remaining)
+      None -> None
+merge-variables: List (String, Nat) -> List (String, Nat) -> Option (List (String, Nat))
+merge-variables inner variables = case inner of
+  [] -> Some variables
+  (key, width) : rest -> case insert-variable key width variables of Some found -> merge-variables rest found; None -> None
+-- Name a value by its content. A value that fails validation is left as
+-- it is, so the refusal is the one the proof would have given anyway.
+share-expression: BvExpr -> BvExpr
+share-expression expression = case expression of
+  BvVariable width key -> expression
+  BvConstant width bits -> expression
+  BvPack width lane values -> expression
+  BvPoison width -> expression
+  BvShared key inner cost value -> expression
+  other -> case collect shared-size-budget [] expression of
+    Some (width, variables, remaining) -> BvShared (digest-hex (sha256-bytes (string-to-bytes (expression-key expression)))) variables (least 1099511627776 (saturating-sub shared-size-budget remaining)) expression
+    None -> expression
 collect-pack: Nat -> List (String, Nat) -> Nat -> List BvExpr -> Option (Nat, List (String, Nat), Nat)
 collect-pack fuel variables lane values = case values of
   [] -> Some (0, variables, fuel)
@@ -478,6 +505,7 @@ compile-fresh variables expression state = case spend state of
       other -> None
     BvPack width lane values -> compile-pack variables values next
     BvPoison width -> None
+    BvShared key inner cost value -> compile variables value next
 compile-pack: HashMap String Nat -> List BvExpr -> Diagram -> Option (List Nat, Diagram)
 compile-pack variables values state = case values of
   [] -> Some ([], state)
@@ -503,11 +531,22 @@ same-certificate (BvCertificateData width variables nodes left right) (BvCertifi
   width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
 
 derive-diagram: Nat -> BvExpr -> BvExpr -> Option BvCertificate
-derive-diagram fuel left right = case collect fuel [] left of
+derive-diagram fuel left right = derive-sized fuel fuel left right
+-- The size a goal may have when its shared values are counted once. A
+-- shared value still charges the size it would have written out in full,
+-- so only a caller that asks for this budget sees past the duplication.
+least: Nat -> Nat -> Nat
+least a b = if a < b then a else b
+shared-size-budget: Nat
+shared-size-budget = 4611686018427387904
+-- `budget` bounds the expressions as written; `fuel` bounds the diagram.
+derive-sized: Nat -> Nat -> BvExpr -> BvExpr -> Option BvCertificate
+derive-sized budget fuel left right = case collect budget [] left of
   None -> None
   Some (width, first, remaining) -> case collect remaining first right of
     None -> None
-    Some (actual, variables, more) -> if actual /= width then None else
+    Some (actual, variables, spare) -> if actual /= width then None else
+      let more = least spare fuel in
       case order-rounds more 0 (maximum-width variables) variables [] of
         None -> None
         Some (mapping, last) ->
@@ -564,6 +603,14 @@ prove-equality fuel left right = case derive-diagram fuel left right of
 -- not from certificate nodes or claimed roots. Exact deterministic comparison
 -- binds every serialized node (even intermediate ones) and the full mapping.
 -- Resource failure is rejection, never a proof or an assertion marker.
+-- A goal's proof and replay: its shared values are counted once.
+prove-goal: Nat -> BvExpr -> Option BvCertificate
+prove-goal fuel goal = case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of
+  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+  None -> None
+check-goal: Nat -> BvExpr -> BvCertificate -> Bool
+check-goal fuel goal certificate = if not (valid-certificate fuel certificate) then False else
+  case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of Some actual -> same-certificate certificate actual; None -> False
 check-equality: Nat -> BvExpr -> BvExpr -> BvCertificate -> Bool
 check-equality fuel left right certificate = if not (valid-certificate fuel certificate) then False else
   case derive-diagram fuel left right of Some actual -> same-certificate certificate actual; None -> False
@@ -783,16 +830,16 @@ bv-resize-bool width signed bits =
     bits <> bv-repeat-bool (saturating-sub width (size bits)) fill
 
 #[diverges]
-eval-bv-expr: List (String, Nat, List Bool) -> BvExpr -> Option (List Bool)
-eval-bv-expr env expr = case expr of
+eval-bv-expr: HashMap String (List Bool) -> List (String, Nat, List Bool) -> BvExpr -> Option (List Bool)
+eval-bv-expr shared env expr = case expr of
   BvVariable width key -> case lookup-var-bits key env of
     Some bs -> Some (bv-resize-bool width False bs)
     None -> Some (bv-zeros-bool width)
   BvConstant width bits -> Some (bv-const-bool width bits)
-  BvNot _ inner -> case eval-bv-expr env inner of
+  BvNot _ inner -> case eval-bv-expr shared env inner of
     Some bs -> Some (bv-map-not bs)
     None -> None
-  BvBinary width op l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+  BvBinary width op l r -> case (eval-bv-expr shared env l, eval-bv-expr shared env r) of
     (Some a, Some b) -> Some (case op of
       BvAnd -> bv-zip-bool (\x y -> x && y) a b
       BvOr -> bv-zip-bool (\x y -> x || y) a b
@@ -801,14 +848,14 @@ eval-bv-expr env expr = case expr of
       BvSub -> bv-add-bool True a (bv-map-not b)
       BvMul -> bv-mul-step a b (bv-zeros-bool width))
     _ -> None
-  BvShift width op v amt -> case eval-bv-expr env v of
+  BvShift width op v amt -> case eval-bv-expr shared env v of
     None -> None
     Some vbits -> case amt of
       BvLiteral n -> Some (bv-apply-shift op width n vbits)
-      BvLimited mask src -> case eval-bv-expr env src of
+      BvLimited mask src -> case eval-bv-expr shared env src of
         Some abits -> Some (bv-apply-shift op width (bv-bits-to-nat (bv-take-bool mask abits) 1 0) vbits)
         None -> None
-  BvComparison cmp l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+  BvComparison cmp l r -> case (eval-bv-expr shared env l, eval-bv-expr shared env r) of
     (Some a, Some b) -> Some [case cmp of
       BvEqual -> bv-eq-bool a b
       BvUnsignedLess -> bv-ult-bool a b False
@@ -817,29 +864,52 @@ eval-bv-expr env expr = case expr of
             sb = bv-last-bool b False
         in if sa /= sb then sa else bv-ult-bool a b False]
     _ -> None
-  BvResize width signed v -> case eval-bv-expr env v of
+  BvResize width signed v -> case eval-bv-expr shared env v of
     Some bs -> Some (bv-resize-bool width signed bs)
     None -> None
-  BvSelect _ c y n -> case eval-bv-expr env c of
-    Some [True] -> eval-bv-expr env y
-    Some [False] -> eval-bv-expr env n
+  BvSelect _ c y n -> case eval-bv-expr shared env c of
+    Some [True] -> eval-bv-expr shared env y
+    Some [False] -> eval-bv-expr shared env n
     _ -> None
-  BvPack _ _ xs -> eval-bv-pack env xs
+  BvPack _ _ xs -> eval-bv-pack shared env xs
   BvPoison _ -> None
+  BvShared key _ _ value -> case hash-map-lookup key shared of
+    Some bits -> Some bits
+    None -> eval-bv-expr shared env value
+
+-- Every shared value under an expression, evaluated once and innermost
+-- first, so the evaluation above finds each by its key.
+#[diverges]
+shared-values: List (String, Nat, List Bool) -> List BvExpr -> HashMap String (List Bool) -> HashMap String (List Bool)
+shared-values env pending shared = case pending of
+  [] -> shared
+  first : rest -> shared-values env rest (case first of
+    BvNot _ value -> shared-values env [value] shared
+    BvBinary _ _ left right -> shared-values env [left, right] shared
+    BvShift _ _ value amount -> shared-values env (case amount of BvLimited _ source -> [value, source]; BvLiteral _ -> [value]) shared
+    BvComparison _ left right -> shared-values env [left, right] shared
+    BvResize _ _ value -> shared-values env [value] shared
+    BvSelect _ condition yes no -> shared-values env [condition, yes, no] shared
+    BvPack _ _ values -> shared-values env values shared
+    BvShared key _ _ value -> case hash-map-lookup key shared of
+      Some bits -> shared
+      None -> let inner = shared-values env [value] shared in
+        (case eval-bv-expr inner env value of Some bits -> hash-map-insert key bits inner; None -> inner)
+    other -> shared)
 
 bv-map-not: List Bool -> List Bool
 bv-map-not bs = case bs of [] -> []; b : r -> not b : bv-map-not r
 
 #[diverges]
-eval-bv-pack: List (String, Nat, List Bool) -> List BvExpr -> Option (List Bool)
-eval-bv-pack env xs = case xs of
+eval-bv-pack: HashMap String (List Bool) -> List (String, Nat, List Bool) -> List BvExpr -> Option (List Bool)
+eval-bv-pack shared env xs = case xs of
   [] -> Some []
-  h : t -> case (eval-bv-expr env h, eval-bv-pack env t) of
+  h : t -> case (eval-bv-expr shared env h, eval-bv-pack shared env t) of
     (Some hb, Some tb) -> Some (hb <> tb)
     _ -> None
 
 find-falsifying-assignment: Nat -> BvExpr -> Option (List (String, Nat, List Bool))
-find-falsifying-assignment fuel goal = case derive-diagram fuel goal (BvConstant 1 1) of
+find-falsifying-assignment fuel goal = case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of
   None -> None
   Some (BvCertificateData width variables nodes left _) -> case left of
     [root] ->
@@ -852,7 +922,7 @@ find-falsifying-assignment fuel goal = case derive-diagram fuel goal (BvConstant
             let bit-map = build-bit-assign-map 0 variables pairs hash-map-empty
                 uniq = collect-unique-var-widths variables hash-map-empty []
                 out-list = build-var-bit-values uniq bit-map []
-            in case eval-bv-expr out-list goal of
+            in case eval-bv-expr (shared-values out-list [goal] hash-map-empty) out-list goal of
               Some [False] -> Some out-list
               _ -> None
     _ -> None

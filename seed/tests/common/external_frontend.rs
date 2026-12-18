@@ -21,6 +21,9 @@ pub struct Request {
     pub discard_interfaces: bool,
     pub no_prelude_discovery: bool,
     pub emit_core: bool,
+    /// With `Mode::Check`: write the checked package beside the project
+    /// (`build/<stem>.cpk`) instead of only checking.
+    pub publish_interfaces: bool,
     pub flags: Vec<String>,
     pub program_args: Vec<String>,
     source_profile: Option<TargetProfile>,
@@ -519,6 +522,13 @@ pub fn emit_core(frontend: &Frontend, dir: &Path, entry: &str) -> Result<String,
     Ok(text)
 }
 
+/// Write the checked package of `entry` to `build/<stem>.cpk`.
+#[allow(dead_code)]
+pub fn publish_interfaces(frontend: &Frontend, dir: &Path, entry: &str) -> Result<(), String> {
+    let request = Request { publish_interfaces: true, ..Request::default() };
+    drive_request_captured(frontend, Mode::Check, dir, entry, None, None, &request).map(|_| ())
+}
+
 pub fn drive(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>) -> Result<i32, String> {
     drive_profile(frontend, mode, dir, entry, out, &Request::default())
 }
@@ -685,6 +695,8 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
     let flag = match mode { Mode::Check => "--check", Mode::EmitIr => "--emit-ir", Mode::EmitObject => "--emit-object", Mode::Build | Mode::Run => "--compile-only" };
     let flag = if request.emit_core {
         "--emit-core"
+    } else if mode == Mode::Check && request.publish_interfaces {
+        "--emit-interfaces"
     } else if mode == Mode::Check && request.diagnostics_only && std::env::var_os("CINCH_TEST_CHECK_TYPES").as_deref() == Some(std::ffi::OsStr::new("1")) {
         "--check-types"
     } else if request.link.is_some() {
@@ -715,7 +727,13 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
         std::fs::write(&path, roots.to_text()).map_err(|e| e.to_string())?;
         args.extend(["--object-roots".to_owned(), path.display().to_string()]);
     }
-    args.extend([source.display().to_string(), ir.display().to_string()]);
+    let published = dir.join("build").join(entry.file_stem().ok_or("external test entry needs a stem")?);
+    if mode == Mode::Check && request.publish_interfaces {
+        std::fs::create_dir_all(dir.join("build")).map_err(|e| e.to_string())?;
+        args.extend([source.display().to_string(), published.display().to_string()]);
+    } else {
+        args.extend([source.display().to_string(), ir.display().to_string()]);
+    }
     match mode {
         Mode::EmitObject => args.extend([exe.display().to_string(), exe.with_extension("cpk").display().to_string()]),
         Mode::Build | Mode::Run if request.link.is_some() => {}
