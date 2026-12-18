@@ -1687,7 +1687,7 @@ impl<'a> BodyChecker<'a> {
         // Native callback slots instead retain their raw code pointer.
         let ca = if tag == TY_ARROW && matches!(self.chunk.tag[ca as usize], CORE_GLOBAL | CORE_CTOR)
             && self.cells.inspect(global, param).0 == TY_ARROW {
-            self.close_application(ca)
+            self.close_application(ca, ta)
         } else { ca };
         let c = self.chunk.push(CORE_APP, rep, 0, cf, ca);
         (c, ret_ty)
@@ -1734,7 +1734,7 @@ impl<'a> BodyChecker<'a> {
 
     // Only close a complete expression, never an intermediate application
     // in the spine of a direct call. Captures are evaluated once, in order.
-    fn close_application(&mut self, root: u32) -> u32 {
+    fn close_application(&mut self, root: u32, result_ty: u32) -> u32 {
         let mut head = root as usize;
         let mut supplied = 0;
         while self.chunk.tag[head] == CORE_APP {
@@ -1754,7 +1754,7 @@ impl<'a> BodyChecker<'a> {
             } else {
                 // A function parameter has no lifted body in this scope.
                 // Its declared arrows still specify the indirect call ABI.
-                let mut ty = binding.ty;
+                let mut ty = self.cells.resolve(binding.ty);
                 let mut arity = 0;
                 while let (TY_ARROW, _, result) = self.cells.inspect(&self.hdr.global_types, ty) {
                     arity += 1;
@@ -1770,6 +1770,42 @@ impl<'a> BodyChecker<'a> {
             };
             let Some(info) = self.hdr.defs.get(target as usize) else { return root };
             (info.arity as usize, info.name_tok)
+        };
+        // The native entry consumes only its declared arguments. When
+        // it returns a closure, apply the rest to that value, retaining
+        // any arguments still missing from the closure's signature.
+        let (head, supplied, total, local) = if supplied > total && tag == CORE_GLOBAL
+            && total > 0 && self.hdr.defs[a as usize].decl_tag == AST_DECL_VAL_DEF {
+            let extra = supplied - total;
+            let mut call = root as usize;
+            for _ in 0..extra { call = self.chunk.data_a[call] as usize; }
+            if self.chunk.rep[call] != CT_CLOSURE { return root; }
+            let mut ty = self.cells.resolve(result_ty);
+            let mut remaining = 0;
+            while let (TY_ARROW, _, next) = self.cells.inspect(&self.hdr.global_types, ty) {
+                remaining += 1;
+                ty = next;
+            }
+            if remaining == 0 {
+                // A let separates the two application spines for IR lowering.
+                let slot = self.alloc_anon_slot();
+                let mut body = self.chunk.push(CORE_LOCAL, CT_CLOSURE, 0, slot.into(), 0);
+                let base = self.scratch.len();
+                let mut at = root as usize;
+                while at != call {
+                    self.scratch.push(at as u32);
+                    at = self.chunk.data_a[at] as usize;
+                }
+                for &node in self.scratch[base..].iter().rev() {
+                    let i = node as usize;
+                    body = self.chunk.push(CORE_APP, self.chunk.rep[i], 0, body, self.chunk.data_b[i]);
+                }
+                self.scratch.truncate(base);
+                return self.chunk.push(CORE_LET, self.chunk.rep[root as usize], slot, call as u32, body);
+            }
+            (call, extra, extra + remaining, true)
+        } else {
+            (head, supplied, total, local)
         };
         if supplied >= total { return root; }
         let base = self.scratch.len();
@@ -1808,12 +1844,16 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn check_expr(&mut self, node: u32, depth: u32) -> (u32, u32) {
-        let (root, ty) = self.check_expr_as(node, depth, TID_ANY);
-        let root = if self.chunk.tag[root as usize] == CORE_APP { self.close_application(root) } else { root };
+        self.check_value_as(node, depth, TID_ANY)
+    }
+
+    fn check_value_as(&mut self, node: u32, depth: u32, expected_ty: u32) -> (u32, u32) {
+        let (root, ty) = self.check_expr_as(node, depth, expected_ty);
+        let root = if self.chunk.tag[root as usize] == CORE_APP { self.close_application(root, ty) } else { root };
         (root, ty)
     }
 
-    fn check_expr_as(&mut self, node: u32, depth: u32, record_ty: u32) -> (u32, u32) {
+    fn check_expr_as(&mut self, node: u32, depth: u32, expected_ty: u32) -> (u32, u32) {
         if node == NO_NODE || (node as usize) >= self.ast.tag.len() {
             let c = self.chunk.push(CORE_UNIT, CT_UNIT, 0, 0, 0);
             return (c, TID_UNIT);
@@ -1831,7 +1871,7 @@ impl<'a> BodyChecker<'a> {
         match tag {
             AST_EXPR_LIT_INT => {
                 let val = self.integer_bits(tok);
-                if record_ty == TID_WIDE {
+                if expected_ty == TID_WIDE {
                     let lo = self.chunk.push(CORE_LIT_INT, CT_I64, 0, val as u32, (val >> 32) as u32);
                     let hi = self.chunk.push(CORE_LIT_INT, CT_I64, 0, (val >> 64) as u32, (val >> 96) as u32);
                     let (start, count) = self.chunk.push_extra(&[lo, hi]);
@@ -2126,14 +2166,25 @@ impl<'a> BodyChecker<'a> {
                 // Slot 0 = env_ptr (closure struct pointer); slots 1..=nparams = lambda args!
                 self.next_slot = arity;
                 let mut extracts = Vec::new();
+                // A returned lambda consumes the remaining arrows of the
+                // enclosing signature. Keep parameter types when lifting it.
+                let mut result = expected_ty;
                 for k in 0..nparams {
-                    let pty = self.cells.fresh_var();
+                    let arrow = self.cells.resolve(result);
+                    let (tag, param, next) = self.cells.inspect(&self.hdr.global_types, arrow);
+                    let pty = if tag == TY_ARROW {
+                        result = next;
+                        param
+                    } else {
+                        result = TID_ANY;
+                        self.cells.fresh_var()
+                    };
                     let pat = std::mem::replace(&mut self.scratch[params + k], pty);
                     self.bind_pattern_extracts(pat, pty, MULT_MANY, (k + 1) as u16, &mut extracts, 0);
                 }
 
                 let lam_node_start = self.chunk.tag.len() as u32;
-                let (mut lam_body, tb) = self.check_expr(cur_body, depth + 1);
+                let (mut lam_body, tb) = self.check_value_as(cur_body, depth + 1, result);
                 let lam_rep = self.cells.core_rep(&self.hdr.global_types, tb);
                 lam_body = self.wrap_extracts(&extracts, lam_body, lam_rep);
 
@@ -2196,7 +2247,7 @@ impl<'a> BodyChecker<'a> {
                         }
                     }
                 }
-                let (mut body_c, body_ty) = self.check_expr(b, depth);
+                let (mut body_c, body_ty) = self.check_value_as(b, depth, expected_ty);
                 self.exit_scope(mark);
                 let rep = self.cells.core_rep(&self.hdr.global_types, body_ty);
                 for (slot, val_c, extracts) in bind_nodes.into_iter().rev() {
@@ -2213,8 +2264,8 @@ impl<'a> BodyChecker<'a> {
                     let (cc, tc) = self.check_expr(cond_ast, depth + 1);
                     self.chunk.unifications += 1;
                     let _ = self.cells.unify(&self.hdr.global_types, tc, TID_BOOL, 0);
-                    let (ct, tt) = self.check_expr(then_ast, depth + 1);
-                    let (ce, te) = self.check_expr(else_ast, depth + 1);
+                    let (ct, tt) = self.check_value_as(then_ast, depth + 1, expected_ty);
+                    let (ce, te) = self.check_value_as(else_ast, depth + 1, expected_ty);
                     self.chunk.unifications += 1;
                     let _ = self.cells.unify(&self.hdr.global_types, tt, te, 0);
                     let rep = self.cells.core_rep(&self.hdr.global_types, tt);
@@ -2248,7 +2299,7 @@ impl<'a> BodyChecker<'a> {
                             self.cells.unify(&self.hdr.global_types, ty, TID_BOOL, 0);
                             (self.ast.data_b[rhs as usize], Some(self.wrap_extracts(&extracts, test, CT_BOOL)))
                         } else { (rhs, None) };
-                        let (mut cr, tr) = self.check_expr(rhs, depth + 1);
+                        let (mut cr, tr) = self.check_value_as(rhs, depth + 1, expected_ty);
                         self.exit_scope(mark);
                         self.chunk.unifications += 1;
                         let _ = self.cells.unify(&self.hdr.global_types, res_ty, tr, 0);
@@ -2337,7 +2388,7 @@ impl<'a> BodyChecker<'a> {
                             let (source, _) = self.check_expr(self.ast.data_b[elem as usize], depth + 1);
                             let slot = self.alloc_anon_slot();
                             spread = Some((slot, source));
-                            let (kind, _, size) = self.cells.inspect(&self.hdr.global_types, record_ty);
+                            let (kind, _, size) = self.cells.inspect(&self.hdr.global_types, expected_ty);
                             if kind == TY_CON && slots.len() < size as usize {
                                 slots.resize(size as usize, NO_CORE);
                             }
@@ -2347,7 +2398,7 @@ impl<'a> BodyChecker<'a> {
                             has_named = true;
                             let ftok = self.ast.tok[elem as usize];
                             let fidx = if (ftok as usize) < self.tokens.hash.len() {
-                                self.field_slot(record_ty, self.tokens.hash[ftok as usize])
+                                self.field_slot(expected_ty, self.tokens.hash[ftok as usize])
                                     .unwrap_or(k as u32) as usize
                             } else {
                                 k
@@ -2393,8 +2444,8 @@ impl<'a> BodyChecker<'a> {
                 };
                 let out_ty = if tag == AST_EXPR_LIST {
                     self.cells.mk_list(elem_ty)
-                } else if tag == AST_EXPR_RECORD && record_ty != TID_ANY {
-                    record_ty
+                } else if tag == AST_EXPR_RECORD && expected_ty != TID_ANY {
+                    expected_ty
                 } else if b == 0 {
                     TID_UNIT
                 } else {
@@ -2948,9 +2999,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                     checker.next_slot = info.arity;
                 }
                 let (mut root_core, mut body_ty) = if explicit < info.arity {
-                    checker.check_expr_as(info.body_node, 0, TID_ANY)
+                    checker.check_expr_as(info.body_node, 0, expected_ret)
                 } else {
-                    checker.check_expr(info.body_node, 0)
+                    checker.check_value_as(info.body_node, 0, expected_ret)
                 };
                 for slot in explicit..info.arity {
                     let (_, arg_ty, result) = checker.cells.inspect(&hdr.global_types, expected_ret);

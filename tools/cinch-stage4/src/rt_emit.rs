@@ -5,6 +5,7 @@
 //! `argc`/`argv`, Apple Silicon hardware `CC_SHA256`, monotonic nanosecond timers, and
 //! multi-threaded `pthread` parallel execution — linking ONLY `/usr/lib/libSystem.B.dylib`!
 
+mod arena;
 use crate::aarch64::*;
 use crate::runtime_abi::*;
 
@@ -31,6 +32,7 @@ const XZR: u32 = 31;
 /// Offsets of `__DATA` runtime globals.
 pub const DATA_OFF_ARGC: u32 = 0;
 pub const DATA_OFF_ARGV: u32 = 8;
+pub const DATA_OFF_ARENA_KEY: u32 = 16;
 
 /// Built-in runtime image ready to append to `__text`.
 pub struct EmittedRuntime {
@@ -45,6 +47,7 @@ struct RtAsm<'a> {
     relocs: Vec<CodeReloc>,
     imports: &'a mut DynamicImportTable,
     // Internal helper word offsets
+    scoped_alloc: Option<u32>,
     ensure_off: u32,
     cstr_copy_off: u32,
 }
@@ -55,6 +58,7 @@ impl<'a> RtAsm<'a> {
             words: Vec::with_capacity(2048),
             relocs: Vec::with_capacity(128),
             imports,
+            scoped_alloc: None,
             ensure_off: 0,
             cstr_copy_off: 0,
         }
@@ -232,12 +236,8 @@ impl<'a> RtAsm<'a> {
         self.push(enc_and_reg(X19, X19, X9)); // x19 = payload_bytes
         self.push(enc_mov_reg(X20, X1));      // x20 = tag
         self.push(enc_mov_reg(X21, X2));      // x21 = ptr_mask
-        self.push(enc_movz(X0, 1, 0));
         self.push(enc_add_imm(X1, X19, 16));
-        self.bl_extern("calloc");
-        // [raw + 0] = 1 (rc)
-        self.push(enc_movz(X9, 1, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
+        self.allocate_block();
         // meta = (1 << 56) | ((payload_bytes >> 3) << 48) | ((ptr_mask & 0xffffff) << 24) | (tag & 0xffffff)
         self.push(enc_and_mask24(X9, X20));
         self.push(enc_and_mask24(X10, X21));
@@ -269,10 +269,7 @@ impl<'a> RtAsm<'a> {
         self.push(enc_movz(X9, 3, 0));
         self.push(enc_lslv(X1, X21, X9)); // payload_bytes
         self.push(enc_add_imm(X1, X1, 16));
-        self.push(enc_movz(X0, 1, 0));
-        self.bl_extern("calloc");
-        self.push(enc_movz(X9, 1, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
+        self.allocate_block();
         self.push(enc_movz(X9, 2, 0));
         self.push(enc_movz(X10, 56, 0));
         self.push(enc_lslv(X9, X9, X10));
@@ -303,6 +300,8 @@ impl<'a> RtAsm<'a> {
         self.push(enc_b_cond(COND_HS, 2));
         self.push(enc_ret());
         self.push(enc_ldur(X9, X0, -16));
+        self.push(enc_cbnz(X9, 2)); // zero RC belongs to the enclosing arena
+        self.push(enc_ret());
         self.push(enc_cmp_imm(X9, 1));
         self.push(enc_b_cond(COND_GT, 2));
         self.push(enc_b(4));
@@ -1054,12 +1053,18 @@ impl<'a> RtAsm<'a> {
 
 /// Emit the complete self-contained AArch64 runtime library into a contiguous word slab,
 /// registering all required `/usr/lib/libSystem.B.dylib` symbols in `imports`.
-pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime {
+pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable, arenas: bool) -> EmittedRuntime {
     let mut asm = RtAsm::new(imports);
     asm.ensure_off = asm.emit_buf_ensure();
     asm.cstr_copy_off = asm.emit_copy_cstr();
 
     let mut rt_offsets = [u32::MAX; RT_COUNT];
+    if arenas {
+        asm.scoped_alloc = Some(asm.emit_scoped_alloc());
+        rt_offsets[RT_ARENA_NEW as usize] = asm.emit_enter_arena(false);
+        rt_offsets[RT_ARENA_PHASE as usize] = asm.emit_enter_arena(true);
+        rt_offsets[RT_ARENA_LEAVE as usize] = asm.emit_leave_arena();
+    }
     rt_offsets[RT_ALLOC_CTOR as usize] = asm.emit_alloc_ctor();
     rt_offsets[RT_ALLOC_CLOSURE as usize] = asm.emit_alloc_closure();
     rt_offsets[RT_RC_DUP as usize] = asm.emit_rc_dup();

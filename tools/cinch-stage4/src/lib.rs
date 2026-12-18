@@ -2138,6 +2138,19 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn nested_arenas_grow_restore_parents_and_enforce_exit_order() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("arenas");
+        let mut cmd = std::process::Command::new(&exe);
+        assert_eq!(cmd.env_remove("CINCH_ARENA").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "1").arg("nested").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "0").arg("off").status().unwrap().code(), Some(42));
+        assert_eq!(cmd.env("CINCH_ARENA", "1").arg("bad").status().unwrap().signal(), Some(5));
+        std::fs::remove_file(exe).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn stdin_preserves_partial_reads_and_reports_eof() {
         run_with_file(build_fixture("io_read"), &[255, 0, 65]);
     }
@@ -2458,6 +2471,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let absent = run();
         std::fs::remove_file(exe).unwrap();
         assert_eq!((present, absent), (Some(42), Some(13)));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn returned_lambdas_keep_parameter_types_and_receive_extra_arguments() {
+        let exe = build_fixture("returned_lambda");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

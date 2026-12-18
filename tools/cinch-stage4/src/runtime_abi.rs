@@ -248,7 +248,10 @@ pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
 pub const RT_IO_WRITE: u16 = (SYSTEM_BASE + SYSTEM_CALLS.len()) as u16;
 pub const RT_MAP_PACKAGE: u16 = RT_IO_WRITE + 1;
 pub const RT_IO_READ: u16 = RT_MAP_PACKAGE + 1;
-pub const RT_COUNT: usize = RT_IO_READ as usize + 1;
+pub const RT_ARENA_NEW: u16 = RT_IO_READ + 1;
+pub const RT_ARENA_PHASE: u16 = RT_ARENA_NEW + 1;
+pub const RT_ARENA_LEAVE: u16 = RT_ARENA_PHASE + 1;
+pub const RT_COUNT: usize = RT_ARENA_LEAVE as usize + 1;
 
 pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
@@ -303,6 +306,12 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     use crate::core_slab::{PRIM_ADD, PRIM_SUB, PRIM_MUL};
     let name = symbol.strip_prefix(b"cinch.runtime.")?;
     let (body, params, result): (_, &[_], _) = match name {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaNew" => (Runtime(RT_ARENA_NEW), &[CT_I64], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaEnterPhase" => (Runtime(RT_ARENA_PHASE), &[CT_I64], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"arenaLeave" | b"arenaExitPhase" => (Runtime(RT_ARENA_LEAVE), &[CT_I64], CT_I64),
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
         b"arrayFromList" => (Runtime(RT_ARRAY_FROM_LIST), &[CT_PTR], CT_PTR),

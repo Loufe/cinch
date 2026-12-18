@@ -8,7 +8,7 @@
 #[cfg(target_os = "macos")]
 use crate::aarch64::{emit_imm64, enc_mov_reg};
 use crate::aarch64::{
-    enc_add_imm, enc_adrp, enc_bl, enc_br, enc_ldr_uoff, enc_movz, enc_nop, enc_ret,
+    enc_add_imm, enc_adrp, enc_bl, enc_br, enc_cbz, enc_ldr_uoff, enc_movz, enc_nop, enc_ret,
     enc_str_uoff, enc_svc, CodeReloc, CodeSlab, RELOC_BL26_EXTERN, RELOC_BL26_RT,
     RELOC_DATA_ADRP_ADD, RELOC_FN_ADRP_ADD, RELOC_RODATA_ADRP_ADD,
 };
@@ -1027,7 +1027,9 @@ pub fn build_standalone_macho_arm64_with_dylibs(
     }
     imports.rodata = rodata.to_vec();
     let exit_sym = imports.add_import("exit", 1);
-    let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports);
+    let arenas = code.relocs.iter().any(|r| r.kind == RELOC_BL26_RT &&
+        (crate::runtime_abi::RT_ARENA_NEW as u32..=crate::runtime_abi::RT_ARENA_LEAVE as u32).contains(&r.target_id));
+    let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports, arenas);
     // Word-ABI imports can branch straight to the same dylib stubs used
     // by the runtime. No extra copy of the I/O implementation is needed.
     let mut system_stubs = [u32::MAX; RT_COUNT];
@@ -1064,6 +1066,28 @@ pub fn build_standalone_macho_arm64_with_dylibs(
     });
     text_words.push(enc_str_uoff(0, 9, 0));
     text_words.push(enc_str_uoff(1, 9, 8));
+    if arenas {
+        // Initialize TLS once before the program can create workers.
+        text_words.push(enc_add_imm(0, 9, crate::rt_emit::DATA_OFF_ARENA_KEY));
+        text_words.push(enc_movz(1, 0, 0));
+        extra_relocs.push(CodeReloc {
+            word_idx: text_words.len() as u32,
+            target_id: imports.add_import("pthread_key_create", 1),
+            kind: RELOC_BL26_EXTERN,
+        });
+        text_words.push(enc_bl(0));
+        text_words.push(enc_cbz(0, 2));
+        text_words.push(0xd420_0000); // brk
+        extra_relocs.push(CodeReloc {
+            word_idx: text_words.len() as u32,
+            target_id: crate::rt_emit::DATA_OFF_ARGC,
+            kind: RELOC_DATA_ADRP_ADD,
+        });
+        text_words.push(enc_adrp(9, 0));
+        text_words.push(enc_add_imm(9, 9, 0));
+        text_words.push(enc_ldr_uoff(0, 9, 0));
+        text_words.push(enc_ldr_uoff(1, 9, 8));
+    }
     let call_main_w = text_words.len();
     let main_delta = ((user_base as i64 + entry_fn_word_offset as i64) - call_main_w as i64) as i32;
     text_words.push(enc_bl(main_delta));
@@ -1075,6 +1099,7 @@ pub fn build_standalone_macho_arm64_with_dylibs(
         kind: RELOC_BL26_EXTERN,
     });
     text_words.push(enc_ret());
+    assert!(text_words.len() <= START_WORDS);
     while text_words.len() < START_WORDS {
         text_words.push(enc_nop());
     }
