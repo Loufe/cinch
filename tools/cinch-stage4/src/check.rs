@@ -2618,12 +2618,60 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             let greater = chunk.push(CORE_PRIMOP, CT_BOOL, gt, first, second);
             return chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, greater, less);
         }
-        NatDivision { remainder } => {
+        IntArithmetic(op) => {
+            // The fast ABI represents Int in one signed word. Refuse an
+            // unrepresentable result instead of silently wrapping it.
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let (a, b) = if argc == 1 { (zero, first) } else { (first, chunk.extra[base as usize + 1]) };
+            let value = chunk.push(CORE_PRIMOP, CT_I64, op, a, b);
+            let valid = if op == PRIM_MUL {
+                // Correct the unsigned high product for each negative input.
+                // A fitting product has a sign-extended upper half.
+                let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 63, 0);
+                let mut high = chunk.push(CORE_PRIMOP, CT_I64, PRIM_UMULH, a, b);
+                for (x, y) in [(a, b), (b, a)] {
+                    let sign = chunk.push(CORE_PRIMOP, CT_I64, PRIM_ASHR, x, shift);
+                    let correction = chunk.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, sign, y);
+                    high = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SUB, high, correction);
+                }
+                let expected = chunk.push(CORE_PRIMOP, CT_I64, PRIM_ASHR, value, shift);
+                chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_EQ, high, expected)
+            } else {
+                // Addition overflows when both inputs differ in sign from
+                // the result. For subtraction compare b with a instead.
+                let x = chunk.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, a, value);
+                let y = chunk.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, b, if op == PRIM_ADD { value } else { a });
+                let flags = chunk.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, x, y);
+                chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, flags, zero)
+            };
+            (valid, value)
+        }
+        Division { signed, remainder } => {
             let divisor = chunk.extra[base as usize + 1];
             let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
-            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, divisor, zero);
-            let op = if remainder { PRIM_UMOD } else { PRIM_UDIV };
-            (valid, chunk.push(CORE_PRIMOP, CT_I64, op, first, divisor))
+            let mut valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, divisor, zero);
+            let op = match (signed, remainder) {
+                (true, false) => PRIM_DIV,
+                (true, true) => PRIM_MOD,
+                (false, false) => PRIM_UDIV,
+                (false, true) => PRIM_UMOD,
+            };
+            let mut value = chunk.push(CORE_PRIMOP, CT_I64, op, first, divisor);
+            if signed {
+                // MIN / -1 overflows and x86 idiv also traps on MIN % -1.
+                let min = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 1 << 31);
+                let neg_one = chunk.push(CORE_LIT_INT, CT_I64, 0, u32::MAX, u32::MAX);
+                let a = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, first, min);
+                let b = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_NEQ, divisor, neg_one);
+                let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_OR, a, b);
+                if remainder {
+                    let (start, count) = chunk.push_extra(&[fits, value, zero]);
+                    value = chunk.push(CORE_IF, CT_I64, 0, start, count);
+                } else {
+                    valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_AND, valid, fits);
+                }
+            }
+            (valid, value)
         }
         NonnegativeWord => {
             let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);

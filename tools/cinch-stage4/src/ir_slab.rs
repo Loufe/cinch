@@ -857,7 +857,7 @@ fn is_pure_op(op: u8) -> bool {
 }
 
 #[inline(always)]
-fn op_uses_src_a_vreg(op: u8) -> bool {
+pub(crate) fn op_uses_src_a_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_MOV
@@ -906,7 +906,7 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
 }
 
 #[inline(always)]
-fn op_uses_src_b_vreg(op: u8) -> bool {
+pub(crate) fn op_uses_src_b_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_ADD
@@ -936,12 +936,13 @@ fn op_uses_src_b_vreg(op: u8) -> bool {
             | IR_SHR
             | IR_ASHR
             | IR_CALL_DIRECT
+            | IR_CALL_EXTERN
             | IR_CALL_INDIRECT
     )
 }
 
 #[inline(always)]
-fn op_defines_dst_vreg(op: u8) -> bool {
+pub(crate) fn op_defines_dst_vreg(op: u8) -> bool {
     matches!(
         op,
         IR_CONST_I64
@@ -979,6 +980,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_SHR
             | IR_ASHR
             | IR_CALL_DIRECT
+            | IR_CALL_EXTERN
             | IR_CALL_DIRECT_N
             | IR_CALL_INDIRECT
             | IR_CALL_INDIRECT_N

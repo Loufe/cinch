@@ -281,7 +281,8 @@ pub(crate) enum ImportBody {
     IdentityWord,
     NonnegativeWord,
     Compare { signed: bool },
-    NatDivision { remainder: bool },
+    IntArithmetic(u16),
+    Division { signed: bool, remainder: bool },
     CopyRange,
     Load { op: u16, width: u32 },
     Store { op: u16, width: u32 },
@@ -297,6 +298,7 @@ pub(crate) struct RuntimeImport {
 pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     use crate::type_slab::{CT_BOOL, CT_I64, CT_PTR, CT_UNIT};
     use ImportBody::*;
+    use crate::core_slab::{PRIM_ADD, PRIM_SUB, PRIM_MUL};
     let name = symbol.strip_prefix(b"cinch.runtime.")?;
     let (body, params, result): (_, &[_], _) = match name {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
@@ -316,8 +318,13 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"intFromI64" | b"intToI64" => (IdentityWord, &[CT_I64], CT_I64),
         b"natCmp" | b"intCmp" =>
             (Compare { signed: name == b"intCmp" }, &[CT_I64, CT_I64], CT_I64),
-        b"natDiv" | b"natRem" =>
-            (NatDivision { remainder: name == b"natRem" }, &[CT_I64, CT_I64], CT_I64),
+        b"intNeg" => (IntArithmetic(PRIM_SUB), &[CT_I64], CT_I64),
+        b"intAdd" => (IntArithmetic(PRIM_ADD), &[CT_I64, CT_I64], CT_I64),
+        b"intSub" => (IntArithmetic(PRIM_SUB), &[CT_I64, CT_I64], CT_I64),
+        b"intMul" => (IntArithmetic(PRIM_MUL), &[CT_I64, CT_I64], CT_I64),
+        b"natDiv" | b"natRem" | b"intDiv" | b"intRem" =>
+            (Division { signed: name.starts_with(b"int"), remainder: name.ends_with(b"Rem") },
+             &[CT_I64, CT_I64], CT_I64),
         b"packageOffset" | b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
             (NonnegativeWord, &[CT_I64], CT_I64),
         b"bytesGet" | b"bytesGetU8" | b"bytesGetU8At" =>

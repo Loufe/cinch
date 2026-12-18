@@ -2500,6 +2500,19 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn signed_word_imports_check_overflow_and_division() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("signed_words");
+        let mut cmd = std::process::Command::new(&exe);
+        assert_eq!(cmd.status().unwrap().code(), Some(42));
+        for n in 1..=6 {
+            assert_eq!(cmd.arg("x").status().unwrap().signal(), Some(5), "case {n}");
+        }
+        std::fs::remove_file(exe).unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn word_comparison_and_natural_division_check_the_divisor() {
         use std::os::unix::process::ExitStatusExt;
         let exe = build_fixture("naturals");

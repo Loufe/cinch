@@ -373,6 +373,11 @@ pub fn allocate_greedy_with_pool_in_place(
             sc.call_positions.push(pos);
         }
 
+        // Share operand roles with liveness and DCE. Missing even one
+        // destination lets a later temporary overwrite a live result.
+        if op_uses_src_a_vreg(op) { record_use(&mut sc.ivs, sa, pos); }
+        if op_uses_src_b_vreg(op) { record_use(&mut sc.ivs, sb, pos); }
+        if op_defines_dst_vreg(op) { record_def(&mut sc.ivs, dst, pos); }
         match op {
             IR_LABEL => {
                 let lid = dst as usize;
@@ -388,14 +393,12 @@ pub fn allocate_greedy_with_pool_in_place(
                 }
             }
             IR_BR_IF_ZERO => {
-                record_use(&mut sc.ivs, sa, pos);
                 let lid = dst as usize;
                 if lid < sc.label_pos.len() && sc.label_pos[lid] != u32::MAX && sc.label_pos[lid] < pos {
                     sc.back_edges.push((sc.label_pos[lid], pos));
                 }
             }
             IR_CONST_I64 => {
-                record_def(&mut sc.ivs, dst, pos);
                 if (dst as usize) < n_vregs {
                     let val = ((sb as u64) << 32 | (sa as u64)) as i64;
                     if is_small_remat_imm(val) {
@@ -403,15 +406,7 @@ pub fn allocate_greedy_with_pool_in_place(
                     }
                 }
             }
-            IR_CONST_F64 | IR_CONST_STR | IR_PARAM | IR_GLOBAL_ADDR | IR_ALLOC_OBJ => {
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_ARG => {
-                record_use(&mut sc.ivs, sa, pos);
-            }
             IR_MOV => {
-                record_use(&mut sc.ivs, sa, pos);
-                record_def(&mut sc.ivs, dst, pos);
                 if (dst as usize) < n_vregs && sa != NO_VREG && (sa as usize) < n_vregs {
                     if sc.ivs[dst as usize].hint_vreg == NO_VREG {
                         sc.ivs[dst as usize].hint_vreg = sa;
@@ -421,44 +416,7 @@ pub fn allocate_greedy_with_pool_in_place(
                     }
                 }
             }
-            IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
-            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR | IR_ASHR | IR_CMP_EQ | IR_CMP_NE
-            | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE | IR_CMP_ULT | IR_CMP_ULE
-            | IR_CMP_UGT | IR_CMP_UGE => {
-                record_use(&mut sc.ivs, sa, pos);
-                record_use(&mut sc.ivs, sb, pos);
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_NEG | IR_NOT | IR_BNOT | IR_LOAD_TAG | IR_LOAD_FIELD | IR_LOAD_RAW | IR_ALLOC_CLOSURE => {
-                record_use(&mut sc.ivs, sa, pos);
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_STORE_FIELD => {
-                record_use(&mut sc.ivs, dst, pos);
-                record_use(&mut sc.ivs, sa, pos);
-            }
-            IR_RC_DUP | IR_RC_DROP => {
-                record_use(&mut sc.ivs, sa, pos);
-            }
-            IR_CALL_DIRECT => {
-                record_use(&mut sc.ivs, sb, pos);
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_CALL_DIRECT_N | IR_CALL_RT | IR_CALL_EXTERN => {
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_CALL_INDIRECT => {
-                record_use(&mut sc.ivs, sa, pos);
-                record_use(&mut sc.ivs, sb, pos);
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_CALL_INDIRECT_N => {
-                record_use(&mut sc.ivs, sa, pos);
-                record_def(&mut sc.ivs, dst, pos);
-            }
-            IR_RET => {
-                record_use(&mut sc.ivs, sa, pos);
-            }
+            IR_STORE_FIELD => record_use(&mut sc.ivs, dst, pos),
             _ => {}
         }
     }
