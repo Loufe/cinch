@@ -65,6 +65,18 @@ pub struct TypeSlab {
 }
 
 impl TypeSlab {
+    /// Quantifiers introduce no runtime arguments. The slab stores a
+    /// scheme after its body, so each step follows an earlier node.
+    #[inline]
+    pub(crate) fn scheme_body(&self, mut ty: u32) -> u32 {
+        while self.tag.get(ty as usize) == Some(&TY_FORALL) {
+            let body = self.data_b[ty as usize];
+            debug_assert!(body < ty);
+            ty = body;
+        }
+        ty
+    }
+
     pub fn with_primitives(cap: usize) -> Self {
         let mut s = Self {
             tag: Vec::with_capacity(cap.max(16)),

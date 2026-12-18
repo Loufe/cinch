@@ -12,7 +12,7 @@ import cinch/index
 import cinch/total (total-identity, total-source-projection)
 import cinch/structural (structural-identity)
 import data/list (any, elem, foldl, reverse, lookup, map-accum)
-import category/traversable (sequence)
+import data/nat (checked-nat-to-i64)
 import data/string
 import text/scan (string-starts-with, string-drop)
 import text/show (nat-to-string, int-to-string)
@@ -23,10 +23,27 @@ export constructor-field-erasure
 export export-resolved-value-scheme, export-equation-display
 export diagnostic-member-name
 
+-- Check for the first export error while sizing the output. Keep the
+-- original parts for the copy pass instead of allocating a List String.
+join-size: List (Result String String) -> Nat -> Result String Nat
+join-size parts size = case parts of
+  [] -> Ok size
+  (Err error) : rest -> Err error
+  (Ok value) : rest -> join-size rest (size + string-byte-length value)
+
+join-copy: List (Result String String) -> StringBuilder %1 -> String
+join-copy parts out = case parts of
+  [] -> sb-finish out
+  (Ok value) : rest -> join-copy rest (sb-push-str out value)
+  (Err error) : rest -> sb-finish out
+
 join: List (Result String String) -> Result String String
-join parts = case sequence parts of
+join parts = case join-size parts 0 of
   Err error -> Err error
-  Ok strs -> Ok (string-concat-all strs)
+  Ok size -> case checked-nat-to-i64 size of
+    Some capacity -> Ok (join-copy parts (sb-with-capacity capacity))
+    None -> Err "exported type exceeds the maximum string size"
+
 #[diverges]
 export-global: String -> Result String String
 -- Resolve reserves the unencoded runtime entry spelling for Main.main.

@@ -69,6 +69,12 @@ fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Templ
             return Some(Template { function: f, receivers, callbacks });
         }
     }
+    if let Some(slots) = classes.signatures.applied_receivers.get(&f.def_id) {
+        let receivers: Vec<_> = slots.iter().copied().filter(|&s| s < f.arity as usize).collect();
+        if !receivers.is_empty() {
+            return Some(Template { function: f, receivers, callbacks: Vec::new() });
+        }
+    }
     let start = f.node_start as usize;
     let end = start + f.node_count as usize;
     let params = classes.signatures.parameters(f.def_id);
@@ -196,18 +202,36 @@ fn clone_definition(hdr: &mut HeaderIndex, target: u32, arity: u16) -> u32 {
 }
 
 struct Request {
+    premise: Option<(DictGoalQuery, u32)>,
     node: usize,
     template: usize,
     keys: Vec<u64>,
 }
 
 fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
-            by_def: &[u32], templates: &[Template], functions: &Functions) -> Vec<Request> {
+            methods: &HashMap<(u32, u64, u64), (u32, u32)>, by_def: &[u32], templates: &[Template], functions: &Functions) -> Vec<Request> {
     let mut result = Vec::new();
     let mut calls = None;
     for n in f.node_start as usize..(f.node_start + f.node_count) as usize {
         if core.tag[n] != CORE_GLOBAL { continue; }
-        let Some(&id) = by_def.get(core.data_a[n] as usize) else { continue };
+        let callee = core.data_a[n];
+        let Some(&direct) = by_def.get(callee as usize) else { continue };
+        let mut premise = None;
+        let id = if direct != u32::MAX { direct } else {
+            let Some(&method) = classes.method(callee) else { continue };
+            if methods.is_empty() || classes.classes[method.class_id as usize].arity != 1 { continue; }
+            let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+            if !index.owns(n) { continue; }
+            let args = index.arguments(core, n);
+            let Some(q) = classes.infer_method_arguments(core, classes.signatures.parameters(f.def_id),
+                n, method, &args, index) else { continue };
+            let Some(&(head, count)) = classes.applications.get(&q.arg_hashes[0]) else { continue };
+            let key = generic_head(head, count);
+            if key == q.arg_hashes[0] { continue; }
+            let Some(&(target, inst)) = methods.get(&(method.class_id, method.name_hash, key)) else { continue };
+            premise = Some((q, inst));
+            by_def[target as usize]
+        };
         let Some(t) = templates.get(id as usize) else { continue };
         let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
         let args = index.arguments(core, n);
@@ -218,6 +242,12 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         // sharing the binder, such as a collection of those values.
         let mut receiver = |slot: usize| {
             if let Some(key) = classes.argument_hash(core, params, index, args[slot]) {
+                // An open application cannot supply new element evidence.
+                // Keep the original edge for a later concrete clone.
+                if classes.applications.get(&key).is_some_and(|&(head, count)| key == generic_head(head, count))
+                    && classes.signatures.parameters(t.function.def_id).get(slot) == Some(&key) {
+                    return None;
+                }
                 return Some(key);
             }
             let mut key = 0;
@@ -240,7 +270,7 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
             keys.push(key);
         }
         if keys.len() != t.receivers.len() + t.callbacks.len() { continue; }
-        result.push(Request { node: n, template: id as usize, keys });
+        result.push(Request { premise, node: n, template: id as usize, keys });
     }
     result
 }
@@ -338,12 +368,27 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
     infer_inputs(classes, core, &functions);
     resolve_fields(classes, hdr, core);
     let templates: Vec<_> = core.fns.par_iter().filter(|f| f.arity > 0
-        && hdr.defs[f.def_id as usize].decl_tag == AST_DECL_VAL_DEF)
+        && (hdr.defs[f.def_id as usize].decl_tag == AST_DECL_VAL_DEF
+            || classes.signatures.applied_receivers.contains_key(&f.def_id)))
         .filter_map(|&f| template(classes, core, f)).collect();
     if templates.is_empty() { return; }
     let mut by_def = vec![u32::MAX; hdr.defs.len()];
     for (i, t) in templates.iter().enumerate() {
         by_def[t.function.def_id as usize] = i as u32;
+    }
+
+    // Only materialize method bodies that have a proven dictionary and
+    // are actually called. Multiple call sites share the same clone.
+    let mut methods = HashMap::new();
+    for row in &classes.instances {
+        if !classes.projected_premises.contains_key(&row.inst_id) { continue; }
+        let start = row.impl_start as usize;
+        for imp in &classes.inst_impls[start..][..row.impl_len as usize] {
+            if let Some(id) = imp.body_def {
+                if !functions.get(core, id).is_some_and(|f| standalone_body(core, &f)) { continue; }
+                methods.insert((row.class_id, imp.method_hash, row.head_hashes[0]), (id, row.inst_id));
+            }
+        }
     }
 
     // Gather the immutable call sites in parallel. Scatter in function
@@ -353,12 +398,17 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
     let mut next = 0;
     while next < core.fns.len() {
         let pending: Vec<_> = core.fns[next..].par_iter()
-            .flat_map_iter(|f| requests(classes, core, f, &by_def, &templates, &functions)).collect();
+            .flat_map_iter(|f| requests(classes, core, f, &methods, &by_def, &templates, &functions)).collect();
         next = core.fns.len();
+        classes.close_instance_premises(pending.iter().filter_map(|r| r.premise.map(|(q, _)| q.arg_hashes[0])));
+        let mut table = SoaDictTable::with_capacity(32);
         for request in pending {
+            if let Some((query, inst)) = request.premise {
+                if classes.resolve_goal_tabled(query, &mut table) != DictResolveResult::Solved(inst) { continue; }
+            }
             let t = &templates[request.template];
             let target = t.function.def_id;
-            if core.data_a[request.node] != target { continue; }
+            if core.data_a[request.node] != target && classes.method(core.data_a[request.node]).is_none() { continue; }
             let entry = instances.entry((target, request.keys));
             let id = *entry.or_insert_with_key(|(_, keys)| {
                 let id = clone_definition(hdr, target, t.function.arity);

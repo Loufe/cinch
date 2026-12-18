@@ -23,6 +23,7 @@ pub(super) struct Source {
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Argument(u64, u32),
+    FromEnd(u32),
     Tuple(u32),
 }
 
@@ -198,10 +199,16 @@ fn sources(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, signature:
                     count += 1;
                     head = ast.data_a[head] as usize;
                 }
-                let Some(id) = projections::named_type(scope, ast, tokens, head) else { return };
+                let id = projections::named_type(scope, ast, tokens, head);
+                if id.is_none() && ast.tag.get(head) != Some(&AST_TY_VAR) { return; }
+                let arity = count;
                 while node != head {
                     count -= 1;
-                    path.push(Projection::Argument(id.class_key(), count));
+                    // In t a, t may already bind leading arguments (Result e).
+                    path.push(match id {
+                        Some(name) => Projection::Argument(name.class_key(), count),
+                        None => Projection::FromEnd(arity - count),
+                    });
                     visit(scope, ast, tokens, var, slot, ast.data_b[node] as usize, path, emit);
                     path.pop();
                     node = ast.data_a[node] as usize;
@@ -216,12 +223,45 @@ fn sources(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, signature:
     }
 }
 
+fn callback_inputs(slab: &ClassSlab, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
+                   batch: &mut Batch, id: u32, signature: usize, callback: usize, arg: usize) {
+    for (input, param) in domains(ast, arg) {
+        if let Some(key) = slab.signature_type(scope, ast, tokens, param, &mut batch.facts) {
+            batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Declared(key) }));
+        } else {
+            sources(scope, ast, tokens, signature, param, |source| {
+                batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Inferred(source) }));
+            });
+        }
+    }
+}
+
 pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, tokens: &CpuTokenSlab) {
     // All family equations and module scopes have already been merged.
     // Workers only read them, publishing new facts in declaration order.
     let batches: Vec<_> = ast.mod_decl_ranges.par_iter().map(|&(start, end)| {
         let mut batch = Batch::default();
         for sig in &ast.decl_metas[start as usize..end as usize] {
+            // Methods expose the same callback evidence as free functions.
+            // Collect it before dictionary selection, while calls still
+            // reference the signature member.
+            if sig.decl_tag == AST_DECL_SIGNATURE && sig.root_node != NO_NODE {
+                let module = sig.mod_id as usize;
+                let root = sig.root_node as usize;
+                let base = ast.data_a[root] as usize;
+                for &child in &ast.extra[base..][..ast.data_b[root] as usize] {
+                    let child = child as usize;
+                    if ast.tag.get(child) != Some(&AST_DECL_VAL_SIG) { continue; }
+                    let name = tokens.hash[ast.tok[child] as usize];
+                    let Some(id) = hdr.mod_tables[module].get(name) else { continue };
+                    if hdr.defs[id as usize].decl_idx != sig.decl_idx { continue; }
+                    let signature = ast.value_type(ast.data_b[child] as usize);
+                    for (callback, arg) in domains(ast, signature) {
+                        callback_inputs(slab, &hdr.scopes[module], ast, tokens, &mut batch,
+                                        id, signature, callback, arg);
+                    }
+                }
+            }
             // Inline and foreign declarations carry their own signature.
             // Their results supply the same receiver evidence as a value
             // signature, even when the primitive lowers to a single word.
@@ -262,16 +302,31 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                     && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[head] as usize]) {
                     batch.applied_receivers.push((id, batch.params.len() - start));
                 }
-                for (input, param) in domains(ast, arg) {
-                    let callback = batch.params.len() - start;
-                    if let Some(key) = slab.signature_type(scope, ast, tokens, param, &mut batch.facts) {
-                        batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Declared(key) }));
-                    } else {
-                        sources(scope, ast, tokens, signature, param, |source| {
-                            batch.inputs.push((id, CallbackInput { callback, input, source: InputType::Inferred(source) }));
-                        });
+                // A constraint on a type argument (Eq a => List a) also
+                // needs specialization when the method consumes a field.
+                if head != arg && ast.tag.get(head) == Some(&AST_TY_CON) {
+                    let mut part = arg;
+                    while part != head {
+                        let item = ast.data_b[part] as usize;
+                        if ast.tag.get(item) == Some(&AST_TY_VAR)
+                            && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[item] as usize])
+                            && !domains(ast, signature).any(|(_, mut other)| {
+                                // A direct argument or callback result supplies
+                                // the binder without a closed container type.
+                                while ast.tag.get(other) == Some(&AST_TY_ARROW) {
+                                    other = ast.data_b[other] as usize;
+                                }
+                                ast.tag.get(other) == Some(&AST_TY_VAR)
+                                    && tokens.hash[ast.tok[other] as usize] == tokens.hash[ast.tok[item] as usize]
+                            }) {
+                            batch.applied_receivers.push((id, batch.params.len() - start));
+                            break;
+                        }
+                        part = ast.data_a[part] as usize;
                     }
                 }
+                let callback = batch.params.len() - start;
+                callback_inputs(slab, scope, ast, tokens, &mut batch, id, signature, callback, arg);
                 let mut ret = arg;
                 let mut arity = 0;
                 while ast.tag.get(ret) == Some(&AST_TY_ARROW) {

@@ -120,7 +120,9 @@ def main():
         # Exercise library compilation too. Identical IR can still hide
         # lost method families in the packed interface used by dependents.
         layers = {}
-        for name in ("cinch/epoch", "cinch/host"):
+        modules = ("cinch/epoch", "cinch/host", "cinch/body-scope", "cinch/parse/boundary",
+                   "cinch/total-rules", "cinch/property-laws", "cinch/source-forward-fixtures")
+        for name in modules:
             module = stage / "modules" / name.replace("/", "__")
             ir = work / (module.name + ".ll")
             abi = ir.with_suffix(".cpk")
@@ -154,7 +156,7 @@ def main():
                     raise RuntimeError(f"{compiler} differs from Stage 3 for {original}")
             reference = emitted
             print(f"{compiler.name} recovered from invalid input and compiled both clients")
-        print("worker LLVM IR and both compiler module interfaces match byte for byte")
+        print(f"worker LLVM IR and {len(modules)} compiler module interfaces match byte for byte")
 
 
 if __name__ == "__main__":

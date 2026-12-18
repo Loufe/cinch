@@ -514,6 +514,9 @@ pub struct ClassSlab {
     applications: HashMap<u64, (u64, usize)>,
     record_decls: HashMap<u64, u32>,
     field_types: HashMap<(u64, u32), u64>,
+    projected_premises: HashMap<u32, Vec<(usize, usize, u32)>>,
+    composite_types: HashMap<u32, u64>,
+    field_results: HashMap<(u64, u32, usize), u64>,
     constructor_fields: HashMap<u64, Vec<projections::Field>>,
     list_types: Vec<Option<u64>>,
     specialized_heads: std::collections::HashSet<(u32, u64)>,
@@ -775,11 +778,13 @@ impl RepresentationGraph {
     }
 }
 
-impl projections::TypeName {
-    fn class_key(self) -> u64 {
-        match self {
-            Self::Declared(id) => id.class_key(),
-            Self::Primitive(name) => name,
+impl ClassSlab {
+    fn projected_type(&self, name: projections::TypeName) -> Option<u64> {
+        use projections::TypeName;
+        match name {
+            TypeName::Declared(id) => Some(id.class_key()),
+            TypeName::Primitive(name) => Some(name),
+            TypeName::Composite(node) => self.composite_types.get(&node).copied(),
         }
     }
 }
@@ -1072,7 +1077,7 @@ pub fn build_and_check_classes(
     struct ModClassChunk {
         specialized: Vec<(u64, u64)>,
         classes: Vec<(ClassInfo, Vec<u64>, Vec<FundepInfo>, [u64; 16])>,
-        instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>, u32)>,
+        instances: Vec<(InstanceInfo, Vec<(u64, u64)>, Vec<InstanceCtx>, u32, Vec<(usize, usize, u32)>)>,
         tf_eqs: Vec<TypeFamilyEq>,
         coercions: Vec<(u64, u64, u8)>,
     }
@@ -1279,6 +1284,8 @@ pub fn build_and_check_classes(
                         }
                         let mut head_hashes = [0u64; 4];
                         let mut head_var_names = [0u64; 4];
+                        let mut parameters = &tokens.hash[0..0];
+                        let mut projections = Vec::new();
                         let mut head_arity = 0u8;
                         let mut var_mask = 0u8;
                         let mut malformed = false;
@@ -1288,6 +1295,8 @@ pub fn build_and_check_classes(
                                 let (head, next) = scope.reference(tokens, p + 1, np);
                                 if next + 1 < np && ah != generic_head(head, np - 1 - next) {
                                     specialized.push((class_hash, head));
+                                } else if head_arity == 0 && next + 1 < np {
+                                    parameters = &tokens.hash[next..np - 1];
                                 }
                             }
                             if np == p || ah == 0 {
@@ -1343,6 +1352,12 @@ pub fn build_and_check_classes(
                                             c_vmask |= 1u8 << c_arity;
                                             if let Some(slot) = head_var_names[..head_arity as usize].iter().position(|&hv| hv == ah) {
                                                 c_vslot[c_arity as usize] = slot as u8;
+                                            } else if head_arity == 1 {
+                                                if let Some(field) = parameters.iter().position(|&name| name == ah) {
+                                                    projections.push((parsed_ctxs.len(), c_arity as usize, field as u32));
+                                                    // Filled from a closed application before CSR publication.
+                                                    c_vmask &= !(1 << c_arity);
+                                                }
                                             }
                                             c_args[c_arity as usize] = 0;
                                         } else {
@@ -1407,6 +1422,7 @@ pub fn build_and_check_classes(
                                 impls,
                                 parsed_ctxs,
                                 d_idx,
+                                projections,
                             ));
                         }
                     }
@@ -1518,10 +1534,12 @@ pub fn build_and_check_classes(
         }
     }
 
+    let mut projected = HashMap::new();
     for ch in &per_mod {
-        for (mut inst, impls, ctxs, decl) in &ch.instances {
+        for (mut inst, impls, ctxs, decl, projections) in &ch.instances {
             let iid = instances.len() as u32;
             inst.inst_id = iid;
+            if !projections.is_empty() { projected.insert(iid, projections.clone()); }
             inst.class_id = class_by_hash.get(inst.class_hash).unwrap_or(u32::MAX);
             inst.impl_start = inst_impls.len() as u32;
             inst.impl_len = impls.len() as u16;
@@ -1541,11 +1559,15 @@ pub fn build_and_check_classes(
                     let start = class.method_start as usize;
                     let group = &methods[start..start + class.method_len as usize];
                     if let Some(method) = group.iter().find(|m| m.name_hash == mh) {
-                        let params = signatures.allocate(id, hdr.defs[id as usize].arity as usize, 0);
+                        let count = hdr.defs[id as usize].arity as usize;
+                        signatures.allocate(id, count, 0);
                         for &MethodArgument { slot, parameter: i, applied } in method.slots(&argument_slots) {
                             if applied != 0 { continue; }
+                            if !projections.is_empty() && slot < count {
+                                signatures.applied_receivers.entry(id).or_default().push(slot);
+                            }
                             if inst.var_mask & (1 << i) == 0 {
-                                if let Some(param) = params.get_mut(slot) {
+                                if let Some(param) = signatures.parameters_mut(id).get_mut(slot) {
                                     *param = inst.head_hashes[i];
                                 }
                             }
@@ -1601,7 +1623,7 @@ pub fn build_and_check_classes(
     // Group instances by class_id for O(sum(k_c^2)) fast verification (k_c avg ~4, max ~60!)
     let mut by_class: Vec<Vec<usize>> = vec![Vec::new(); classes.len()];
     for (idx, inst) in instances.iter().enumerate() {
-        if (inst.class_id as usize) < by_class.len() {
+        if (inst.class_id as usize) < by_class.len() && !projected.contains_key(&inst.inst_id) {
             by_class[inst.class_id as usize].push(idx);
         }
     }
@@ -1706,6 +1728,9 @@ pub fn build_and_check_classes(
         applications: HashMap::new(),
         record_decls: HashMap::new(),
         field_types: HashMap::new(),
+        projected_premises: projected,
+        composite_types: HashMap::new(),
+        field_results: HashMap::new(),
         constructor_fields: hdr.constructor_fields.iter().map(|(&decl, fields)| {
             let parent = &ast.decl_metas[decl as usize];
             (hdr.scopes[parent.mod_id as usize].key(parent.name_hash), fields.clone())
@@ -1744,14 +1769,27 @@ pub fn build_and_check_classes(
         });
         slab.list_types.push(list);
     }
-    for (&key, fields) in &slab.constructor_fields {
-        for (slot, &field) in fields.iter().enumerate() {
-            if let projections::Field::Named(id) = field {
-                slab.field_types.insert((key, slot as u32), id.class_key());
+    let mut records = signatures::Facts::default();
+    for def in &hdr.defs {
+        if def.decl_tag != AST_DATA_CTOR { continue; }
+        let Some(fields) = hdr.variant_fields.get(&def.def_id) else { continue };
+        let scope = &hdr.scopes[def.mod_id as usize];
+        for &field in fields {
+            let projections::Field::Named(projections::TypeName::Composite(node)) = field else { continue };
+            if let Some(ty) = slab.signature_type(scope, ast, tokens, node as usize, &mut records) {
+                slab.composite_types.insert(node, ty);
             }
         }
     }
-    let mut records = signatures::Facts::default();
+    for (&key, fields) in &slab.constructor_fields {
+        for (slot, &field) in fields.iter().enumerate() {
+            if let projections::Field::Named(id) = field {
+                if let Some(ty) = slab.projected_type(id) {
+                    slab.field_types.insert((key, slot as u32), ty);
+                }
+            }
+        }
+    }
     for (decl, record) in ast.decl_metas.iter().enumerate().filter(|(_, d)| d.decl_tag == AST_DECL_RECORD) {
         slab.record_decls.insert(GlobalId { module: record.mod_id, member: record.name_hash }.class_key(), decl as u32);
         let scope = &hdr.scopes[record.mod_id as usize];
@@ -1761,8 +1799,18 @@ pub fn build_and_check_classes(
         for slot in 0..ast.data_b[root] {
             let field = ast.extra[start + slot as usize] as usize;
             if ast.tag.get(field) != Some(&AST_FIELD_DECL) { continue; }
-            if let Some(ty) = slab.signature_type(scope, ast, tokens, ast.data_b[field] as usize, &mut records) {
-                slab.field_types.insert((key, slot), ty);
+            let mut result = ast.value_type(ast.data_b[field] as usize);
+            let mut arity = 0;
+            while ast.tag.get(result) == Some(&AST_TY_ARROW) {
+                result = ast.value_type(ast.data_b[result] as usize);
+                arity += 1;
+            }
+            if let Some(ty) = slab.signature_type(scope, ast, tokens, result, &mut records) {
+                if arity == 0 {
+                    slab.field_types.insert((key, slot), ty);
+                } else {
+                    slab.field_results.insert((key, slot, arity), ty);
+                }
             }
         }
     }
@@ -1849,7 +1897,7 @@ struct CallIndex {
     function: u32,
     module: usize,
     parents: HashMap<usize, Option<usize>>,
-    branches: HashMap<(usize, Vec<(u32, u16)>), Option<u64>>,
+    branches: HashMap<(usize, Vec<(u32, u16, usize)>), Option<u64>>,
     visiting: std::collections::HashSet<usize>,
     results: HashMap<usize, Option<u64>>,
     projected: HashMap<(usize, u16), Option<u64>>,
@@ -1919,6 +1967,67 @@ impl ClassSlab {
         self.methods.get(*self.methods_by_def.get(def as usize)? as usize)
     }
 
+    // Instantiate premises such as Eq a in Eq (List a) using the same
+    // resolved application arguments as signature inference. Only publish
+    // closed rows to the shared SIMD/Metal solver. Preserve explicit
+    // instances and let the solver check every substituted premise.
+    fn close_instance_premises(&mut self, keys: impl Iterator<Item = u64>) {
+        if self.projected_premises.is_empty() { return; }
+        // Only expand shapes reached from a call, including nested
+        // prerequisites. Most declared types never need an instance.
+        let mut pending: Vec<_> = keys.collect();
+        if pending.is_empty() { return; }
+        let mut seen = std::collections::HashSet::new();
+        let mut shapes: HashMap<u64, Vec<u64>> = HashMap::new();
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) { continue; }
+            let Some(&(head, count)) = self.applications.get(&key) else { continue };
+            let generic = generic_head(head, count);
+            if key == generic { continue; }
+            shapes.entry(generic).or_default().push(key);
+            for slot in 0..count {
+                if let Some(&ty) = self.signatures.arguments.get(&(key, slot as u32)) {
+                    pending.push(ty);
+                }
+            }
+        }
+        let mut added = Vec::new();
+        for inst in &self.instances {
+            let Some(fields) = self.projected_premises.get(&inst.inst_id) else { continue };
+            let Some(keys) = shapes.get(&inst.head_hashes[0]) else { continue };
+            let cid = inst.class_id as usize;
+            if cid >= self.classes.len() { continue; }
+            let group = &self.csr_instances[self.class_inst_offsets[cid] as usize..self.class_inst_offsets[cid+1] as usize];
+            'shape: for &key in keys {
+                if group.iter().any(|other| other.head_hashes[0] == key) { continue; }
+                let mut row = *inst;
+                row.head_hashes[0] = key;
+                let first = inst.ctx_start as usize;
+                let base = self.inst_ctxs.len();
+                self.inst_ctxs.extend_from_within(first..first + inst.ctx_count as usize);
+                row.ctx_start = base as u32;
+                for &(premise, argument, field) in fields {
+                    let Some(&ty) = self.signatures.arguments.get(&(key, field)) else {
+                        self.inst_ctxs.truncate(base);
+                        continue 'shape;
+                    };
+                    self.inst_ctxs[base + premise].arg_hashes[argument] = ty;
+                }
+                added.push(row);
+            }
+        }
+        if added.is_empty() { return; }
+        self.csr_instances.extend(added);
+        self.csr_instances.sort_by_key(|row| row.class_id);
+        let mut start = 0;
+        for (cid, end) in self.class_inst_offsets.iter_mut().skip(1).enumerate() {
+            while start < self.csr_instances.len() && self.csr_instances[start].class_id as usize == cid {
+                start += 1;
+            }
+            *end = start as u32;
+        }
+    }
+
     fn signature_type(&self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
                       mut node: usize, facts: &mut signatures::Facts) -> Option<u64> {
         node = ast.value_type(node);
@@ -1954,15 +2063,17 @@ impl ClassSlab {
         let name = tokens.hash[ast.tok[node] as usize];
         if self.tf_reduce_map.get(name).is_some() { return None; }
         let head = scope.key(name);
-        if args.iter().all(|&a| ast.tag.get(a) == Some(&AST_TY_VAR)) {
+        let seed = shape_step(14695981039346656037, head);
+        let Some(shape) = args.iter().rev().try_fold(seed, |shape, &arg| {
+            closed_argument_shape(scope, ast, tokens, arg, shape, 2)
+        }) else {
+            // A nested open argument, e.g. List (Nat, a), still proves
+            // the outer constructor. Never publish partial field evidence
+            // under this shared key or select an element-specific instance.
             let key = generic_head(head, args.len());
             facts.applications.insert(key, (head, args.len()));
             return Some(key);
-        }
-        let mut shape = shape_step(14695981039346656037, head);
-        for &arg in args.iter().rev() {
-            shape = closed_argument_shape(scope, ast, tokens, arg, shape, 2)?;
-        }
+        };
         let exact = mix2(head, shape);
         if facts.applications.insert(exact, (head, args.len())).is_none() {
             for (slot, &arg) in args.iter().rev().enumerate() {
@@ -1978,7 +2089,7 @@ impl ClassSlab {
                             key
                         }
                         projections::Field::Recursive => exact,
-                        projections::Field::Named(id) => id.class_key(),
+                        projections::Field::Named(id) => match self.projected_type(id) { Some(ty) => ty, None => continue },
                         projections::Field::Unknown => continue,
                     };
                     facts.fields.insert((exact, slot as u32), ty);
@@ -2007,6 +2118,11 @@ impl ClassSlab {
                     if self.applications.get(&ty)?.0 != head { return None; }
                     *self.signatures.arguments.get(&(ty, field))?
                 }
+                signatures::Projection::FromEnd(offset) => {
+                    let (_, count) = *self.applications.get(&ty)?;
+                    let field = (count as u32).checked_sub(offset)?;
+                    *self.signatures.arguments.get(&(ty, field))?
+                }
                 signatures::Projection::Tuple(field) => *self.field_types.get(&(ty, field))?,
             };
         }
@@ -2018,7 +2134,7 @@ impl ClassSlab {
     }
 
     fn projected_hash(&self, core: &CoreSlab, params: &[u64], index: &mut CallIndex,
-                      mut arg: usize, mut projections: Vec<(u32, u16)>) -> Option<u64> {
+                      mut arg: usize, mut projections: Vec<(u32, u16, usize)>) -> Option<u64> {
         let mut applied = 0;
         // Pattern extraction lets are emitted after their body. Following
         // their local references can move forward, unlike ordinary lets.
@@ -2026,7 +2142,7 @@ impl ClassSlab {
         let mut ty = loop {
             if applied == 0 {
                 if let Ok(i) = core.nominals.binary_search_by_key(&(arg as u32), |&(node, _)| node) {
-                    break core.nominals[i].1.class_key();
+                    break self.projected_type(core.nominals[i].1)?;
                 }
             }
             let a = *core.data_a.get(arg)? as usize;
@@ -2044,15 +2160,19 @@ impl ClassSlab {
                     continue;
                 }
                 CORE_LOCAL if applied == 0 => *params.get(a)?,
-                CORE_PROJ if applied == 0 && a < arg => {
-                    projections.push((core.data_b[arg], core.aux[arg]));
+                CORE_PROJ if a < arg => {
+                    // A callable field only supplies its result after the
+                    // declared number of arguments. Keep that count with
+                    // the projection while following the record expression.
+                    projections.push((core.data_b[arg], core.aux[arg], applied));
+                    applied = 0;
                     arg = a;
                     continue;
                 }
                 CORE_APP if a < arg => { applied += 1; arg = a; continue; }
                 CORE_GLOBAL | CORE_CTOR => {
                     let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
-                    if let Some(&(_, param)) = projections.last() {
+                    if let Some(&(_, param, 0)) = projections.last() {
                         if param != 0 && self.signatures.parameters(id).len() == applied {
                             let original = self.signatures.origins.get(&id).copied().unwrap_or(id);
                             let key = (original, param);
@@ -2098,7 +2218,8 @@ impl ClassSlab {
                 CORE_LIST => self.list_types[index.module]?,
                 CORE_PRIMOP if core.aux[arg] == PRIM_CONS => self.list_types[index.module]?,
                 CORE_TUPLE if !projections.is_empty() => {
-                    let (slot, _) = projections.pop()?;
+                    let (slot, _, count) = projections.pop()?;
+                    applied = count;
                     if slot >= core.data_b[arg] { return None; }
                     arg = *core.extra.get(a + slot as usize)? as usize;
                     continue;
@@ -2132,10 +2253,12 @@ impl ClassSlab {
                 _ => return None,
             };
         };
-        for (field, param) in projections.into_iter().rev() {
+        for (field, param, count) in projections.into_iter().rev() {
             // A matched variant identifies the type argument even when
             // another variant stores a different argument at this offset.
-            ty = if param != 0 {
+            ty = if count != 0 {
+                *self.field_results.get(&(ty, field, count))?
+            } else if param != 0 {
                 *self.signatures.arguments.get(&(ty, u32::from(param - 1)))?
             } else {
                 *self.field_types.get(&(ty, field))?
@@ -2262,6 +2385,18 @@ fn resolve_fields(classes: &ClassSlab, hdr: &HeaderIndex, core: &mut CoreSlab) {
     }
 }
 
+// A reference to a lexical dictionary or an unknown constructor cannot
+// be satisfied by a direct call to a standalone Core function.
+fn standalone_body(core: &CoreSlab, f: &CoreFnMeta) -> bool {
+    let start = f.node_start as usize;
+    let end = (start + f.node_count as usize).min(core.tag.len());
+    (start..end).all(|n| match core.tag[n] {
+        CORE_GLOBAL => core.data_a[n] != u32::MAX,
+        CORE_CTOR => core.data_b[n] != u32::MAX,
+        _ => true,
+    })
+}
+
 pub fn elaborate_for_codegen(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &mut CoreSlab) {
     specialize::specialize(classes, hdr, core);
     elaborate_classes_parallel(classes, hdr, core);
@@ -2271,17 +2406,9 @@ pub fn elaborate_for_codegen(classes: &mut ClassSlab, hdr: &mut HeaderIndex, cor
 /// scatter by site index. A missing premise leaves the dictionary projection.
 pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core: &mut CoreSlab) {
     let t0 = Instant::now();
-    // A reference to a lexical dictionary or an unknown constructor cannot
-    // be satisfied by a direct call to a standalone Core function.
     let available: std::collections::HashSet<_> = core.fns.iter().filter(|f| {
-        if !hdr.defs.get(f.def_id as usize).is_some_and(|d| d.decl_tag == AST_DECL_INSTANCE) { return false; }
-        let start = f.node_start as usize;
-        let end = (start + f.node_count as usize).min(core.tag.len());
-        (start..end).all(|n| match core.tag[n] {
-            CORE_GLOBAL => core.data_a[n] != u32::MAX,
-            CORE_CTOR => core.data_b[n] != u32::MAX,
-            _ => true,
-        })
+        hdr.defs.get(f.def_id as usize).is_some_and(|d| d.decl_tag == AST_DECL_INSTANCE)
+            && standalone_body(core, f)
     }).map(|f| f.def_id).collect();
     let chunks: Vec<_> = core.fns.par_iter().map(|f| {
         let mut sites = Vec::new();

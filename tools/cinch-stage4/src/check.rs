@@ -317,7 +317,7 @@ impl ModuleScope {
 }
 
 pub struct HeaderIndex {
-    variant_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
+    pub(crate) variant_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     pub(crate) constructor_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     sequence_success: std::collections::HashMap<u32, u32>,
     string_constructor: Option<u32>,
@@ -533,6 +533,14 @@ fn system_word_arity(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32) -> Opt
         node = ast.data_b[node as usize];
     }
     word(node).then_some(arity)
+}
+
+// Consecutive equations share one entry point and one signature. Keep
+// their patterns and bodies in the declaration slab in source order.
+fn same_equation_group(a: &ParsedDeclMeta, b: &ParsedDeclMeta) -> bool {
+    a.decl_tag == AST_DECL_VAL_DEF && b.decl_tag == AST_DECL_VAL_DEF
+        && a.mod_id == b.mod_id && a.name_hash == b.name_hash && a.arity != 0
+        && a.arity == b.arity && a.body_node != NO_NODE && b.body_node != NO_NODE
 }
 
 /// Build the immutable global header and type indices before body checking.
@@ -863,6 +871,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             // Pass B: register all `VAL_DEF`, `PROOF`, `SPEC`, `PRIM`, `COREC` pairing with their `DSig`!
             for d_idx in d0..d1 {
                 let m = ast.decl_metas[d_idx as usize];
+                if d_idx > d0 && same_equation_group(&ast.decl_metas[d_idx as usize - 1], &m) {
+                    continue;
+                }
                 match m.decl_tag {
                     AST_DECL_VAL_DEF
                     | AST_DECL_PROOF
@@ -1130,7 +1141,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         if (supplied == 0 && def.arity != 0) || ast.tag.get(head) != Some(&AST_EXPR_VAR) { continue; }
         let name = tokens.hash[ast.tok[head] as usize];
         let Some(target) = hdr.resolve_global(def.mod_id as usize, name) else { continue };
-        let mut ty = def.scheme_ty as usize;
+        let mut ty = hdr.global_types.scheme_body(def.scheme_ty) as usize;
         let mut declared = 0usize;
         while hdr.global_types.tag.get(ty) == Some(&TY_ARROW) {
             declared += 1;
@@ -1530,6 +1541,47 @@ impl<'a> BodyChecker<'a> {
         } else { Some(test) }
     }
 
+    fn check_arm(&mut self, patterns: &[u32], inputs: &[(u16, u32, u8, u32)],
+                 rhs: u32, depth: u32, expected_ty: u32, res_ty: u32) {
+        let mark = self.locals.len();
+        let mut extracts = Vec::new();
+        for (&pat, &(slot, ty, mult, _)) in patterns.iter().zip(inputs) {
+            self.bind_pattern_extracts(pat, ty, mult, slot, &mut extracts, 0);
+        }
+        let (rhs, guard) = if self.ast.tag.get(rhs as usize) == Some(&AST_EXPR_GUARDED) {
+            let (test, ty) = self.check_expr(self.ast.data_a[rhs as usize], depth + 1);
+            self.cells.unify(&self.hdr.global_types, ty, TID_BOOL, 0);
+            (self.ast.data_b[rhs as usize], Some(self.wrap_extracts(&extracts, test, CT_BOOL)))
+        } else { (rhs, None) };
+        let (mut cr, tr) = self.check_value_as(rhs, depth + 1, expected_ty);
+        self.exit_scope(mark);
+        self.chunk.unifications += 1;
+        let _ = self.cells.unify(&self.hdr.global_types, res_ty, tr, 0);
+        let alt_rep = self.cells.core_rep(&self.hdr.global_types, tr);
+        cr = self.wrap_extracts(&extracts, cr, alt_rep);
+
+        // Dispatch on the first input, guarding any remaining patterns
+        // left to right before evaluating projections in the body.
+        let mut condition = guard;
+        for i in (0..patterns.len()).rev() {
+            condition = self.pattern_condition(patterns[i], inputs[i].3, condition, i == 0);
+        }
+        let alt_c = if let Some(test) = condition {
+            self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, test, cr)
+        } else {
+            let (kind, tag) = self.pattern_head(patterns[0]);
+            self.chunk.push(CORE_ALT, CT_I64, kind, tag, cr)
+        };
+        self.scratch.push(alt_c);
+    }
+
+    fn finish_case(&mut self, base: usize, res_ty: u32) -> u32 {
+        let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
+        self.scratch.truncate(base);
+        let rep = self.cells.core_rep(&self.hdr.global_types, res_ty);
+        self.chunk.push(CORE_CASE, rep, 0, es, el)
+    }
+
     fn wrap_extracts(&mut self, extracts: &[Extract], mut body: u32, body_rep: u8) -> u32 {
         for field in extracts.iter().rev() {
             body = self.chunk.push(CORE_LET, body_rep, field.dst, field.projection, body);
@@ -1576,7 +1628,7 @@ impl<'a> BodyChecker<'a> {
             return (node, self.cells.fresh_var());
         };
         let info = self.hdr.defs[def_id as usize];
-        let ty = self.instantiate_scheme(info.scheme_ty);
+        let ty = self.hdr.global_types.scheme_body(info.scheme_ty);
         let rep = self.cells.core_rep(&self.hdr.global_types, ty);
         self.chunk.resolved_refs += 1;
         let node = if constructor {
@@ -2340,35 +2392,12 @@ impl<'a> BodyChecker<'a> {
                     if (alt_ast as usize) < self.ast.tag.len() && self.ast.tag[alt_ast as usize] == AST_EXPR_CASE_ALT {
                         let pat = self.ast.data_a[alt_ast as usize];
                         let rhs = self.ast.data_b[alt_ast as usize];
-                        let mark = self.locals.len();
-                        let mut extracts = Vec::new();
-                        self.bind_pattern_extracts(pat, ts, MULT_MANY, scrut_slot, &mut extracts, 0);
-                        let (rhs, guard) = if self.ast.tag.get(rhs as usize) == Some(&AST_EXPR_GUARDED) {
-                            let (test, ty) = self.check_expr(self.ast.data_a[rhs as usize], depth + 1);
-                            self.cells.unify(&self.hdr.global_types, ty, TID_BOOL, 0);
-                            (self.ast.data_b[rhs as usize], Some(self.wrap_extracts(&extracts, test, CT_BOOL)))
-                        } else { (rhs, None) };
-                        let (mut cr, tr) = self.check_value_as(rhs, depth + 1, expected_ty);
-                        self.exit_scope(mark);
-                        self.chunk.unifications += 1;
-                        let _ = self.cells.unify(&self.hdr.global_types, res_ty, tr, 0);
-                        let alt_rep = self.cells.core_rep(&self.hdr.global_types, tr);
-                        cr = self.wrap_extracts(&extracts, cr, alt_rep);
-
-                        let condition = self.pattern_condition(pat, scrut_ref, guard, true);
-                        let alt_c = if let Some(test) = condition {
-                            self.chunk.push(CORE_GUARDED_ALT, CT_I64, 0, test, cr)
-                        } else {
-                            let (kind, tag) = self.pattern_head(pat);
-                            self.chunk.push(CORE_ALT, CT_I64, kind, tag, cr)
-                        };
-                        self.scratch.push(alt_c);
+                        self.check_arm(&[pat], &[(scrut_slot, ts, MULT_MANY, scrut_ref)],
+                            rhs, depth, expected_ty, res_ty);
                     }
                 }
-                let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
-                self.scratch.truncate(base);
+                let case_c = self.finish_case(base, res_ty);
                 let rep = self.cells.core_rep(&self.hdr.global_types, res_ty);
-                let case_c = self.chunk.push(CORE_CASE, rep, 0, es, el);
                 let wrapped = self.chunk.push(CORE_LET, rep, scrut_slot, cs, case_c);
                 (wrapped, res_ty)
             }
@@ -2549,19 +2578,6 @@ impl<'a> BodyChecker<'a> {
         }
     }
 
-    #[inline]
-    fn instantiate_scheme(&mut self, mut tid: u32) -> u32 {
-        let mut hops = 0u32;
-        while hops < 65_536 && (tid as usize) < self.hdr.global_types.tag.len() {
-            if self.hdr.global_types.tag[tid as usize] == TY_FORALL {
-                tid = self.hdr.global_types.data_b[tid as usize];
-                hops += 1;
-            } else {
-                break;
-            }
-        }
-        tid
-    }
 }
 
 fn range_fits(chunk: &mut LocalCoreChunk, index: u32, size: u32, len: u32) -> u32 {
@@ -3014,8 +3030,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
 
                 // Reserve parameter slots `0..el` strictly in order so `IR_PARAM(k)` == `slot k`,
                 // then extract any destructured constructor/tuple/record parameter patterns!
-                let mut expected_ret = checker.instantiate_scheme(info.scheme_ty);
+                let mut expected_ret = hdr.global_types.scheme_body(info.scheme_ty);
                 let mut param_extracts: Vec<Extract> = Vec::new();
+                let mut equations = None;
                 if (info.root_node as usize) < ast.tag.len()
                     && ast.tag[info.root_node as usize] == AST_DECL_VAL_DEF
                 {
@@ -3044,9 +3061,33 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                             ptys.push(param_ty);
                             pmults.push(mult);
                         }
-                        for k in 0..el {
-                            let p = ast.extra[es + k];
-                            checker.bind_pattern_extracts(p, ptys[k], pmults[k], pslots[k], &mut param_extracts, 0);
+                        let start = info.decl_idx as usize;
+                        let mut end = start + 1;
+                        while end < ast.decl_metas.len()
+                            && same_equation_group(&ast.decl_metas[start], &ast.decl_metas[end]) {
+                            end += 1;
+                        }
+                        if end == start + 1 {
+                            for k in 0..el {
+                                let p = ast.extra[es + k];
+                                checker.bind_pattern_extracts(p, ptys[k], pmults[k], pslots[k], &mut param_extracts, 0);
+                            }
+                        } else {
+                            let inputs: Vec<_> = (0..el).map(|k| {
+                                let rep = checker.cells.core_rep(&hdr.global_types, ptys[k]);
+                                let value = checker.chunk.push(CORE_LOCAL, rep, 0, pslots[k] as u32, 0);
+                                (pslots[k], ptys[k], pmults[k], value)
+                            }).collect();
+                            let base = checker.scratch.len();
+                            checker.scratch.push(inputs[0].3);
+                            let result = checker.cells.fresh_var();
+                            for clause in &ast.decl_metas[start..end] {
+                                let pats = ast.data_a[clause.root_node as usize] as usize;
+                                let offset = ast.data_a[pats] as usize;
+                                checker.check_arm(&ast.extra[offset..][..el], &inputs,
+                                    clause.body_node, 0, expected_ret, result);
+                            }
+                            equations = Some((checker.finish_case(base, result), result));
                         }
                     }
                 }
@@ -3059,7 +3100,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 if explicit < info.arity {
                     checker.next_slot = info.arity;
                 }
-                let (mut root_core, mut body_ty) = if explicit < info.arity {
+                let (mut root_core, mut body_ty) = if let Some(case) = equations {
+                    case
+                } else if explicit < info.arity {
                     checker.check_expr_as(info.body_node, 0, expected_ret)
                 } else {
                     checker.check_value_as(info.body_node, 0, expected_ret)

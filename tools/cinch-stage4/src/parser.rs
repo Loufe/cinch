@@ -586,7 +586,12 @@ impl<'a> DeclParser<'a> {
             }
         }
 
-        // Cinch record syntax `data Foo = { f1: T1, f2: T2 }`
+        // Both `data Foo = Foo { ... }` and `data Foo = { ... }`
+        // introduce the same record and constructor.
+        if self.peek_kind() == TOK_CON && self.peek_hash() == name_hash
+            && self.pos + 1 < self.end && self.hash[self.pos + 1] == H_LBRACE {
+            self.pos += 1;
+        }
         if self.eat_punct(H_LBRACE) {
             let base_scratch = self.scratch.len();
             while !self.at_end() {
@@ -1468,7 +1473,11 @@ impl<'a> DeclParser<'a> {
             let unit = self.chunk.push_node(AST_PAT_TUPLE, 0, 0, 0, bs);
             self.scratch.push(unit);
         }
-        let mut body = self.parse_expr(0);
+        let body = self.parse_expr(0);
+        self.curry_parameters(base, body, bs)
+    }
+
+    fn curry_parameters(&mut self, base: usize, mut body: u32, bs: u32) -> u32 {
         while self.scratch.len() > base {
             let pat = self.scratch.pop().unwrap();
             body = self.chunk.push_node(AST_EXPR_LAM, 0, pat, body, bs);
@@ -1486,6 +1495,17 @@ impl<'a> DeclParser<'a> {
         while !self.at_end() && !self.is_word(H_IN) {
             let btok = self.pos as u32;
             let pat = self.parse_pat_atom();
+            // A named local function binds the name to a lambda. The
+            // parameters belong to that lambda, not the surrounding let.
+            let params = self.scratch.len();
+            if self.chunk.tag.get(pat as usize) == Some(&AST_PAT_VAR) {
+                while self.starts_pat_atom() && !self.is_word(H_IN)
+                    && (self.peek_flags() & FLAG_LINE_START == 0 || self.peek_col() > block_col) {
+                    let arg = self.parse_pat_atom();
+                    if arg == NO_NODE { break; }
+                    self.scratch.push(arg);
+                }
+            }
             if self.peek_kind() == TOK_COLON {
                 self.pos += 1;
                 let _ = self.parse_type_until_op(H_EQ);
@@ -1495,12 +1515,14 @@ impl<'a> DeclParser<'a> {
                 let saved_end = self.end;
                 self.end = scan;
                 let rhs = self.parse_expr(0);
+                let rhs = self.curry_parameters(params, rhs, btok);
                 // Nested cases consume their own semicolons. Leave a
                 // separator between bindings for the enclosing loop.
                 self.end = saved_end;
                 let bind = self.chunk.push_node(AST_EXPR_DO_BIND, u8::from(in_do), pat, rhs, btok);
                 self.scratch.push(bind);
             } else if pat != NO_NODE {
+                self.scratch.truncate(params);
                 self.scratch.push(pat);
             } else {
                 self.pos += 1;

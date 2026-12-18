@@ -7,6 +7,8 @@ use std::collections::HashMap;
 pub(crate) enum TypeName {
     Declared(GlobalId),
     Primitive(u64),
+    // Resolve composite fields with the signature pass in their defining scope.
+    Composite(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -70,6 +72,8 @@ pub(crate) fn collect(ast: &AstSlab, tokens: &CpuTokenSlab, defs: &[GlobalDefInf
                     }
                 } else if application(ast, tokens, arg) == result {
                     field = Field::Recursive;
+                } else if matches!(ast.tag.get(arg), Some(&AST_TY_APP) | Some(&AST_TY_TUPLE)) {
+                    field = Field::Named(TypeName::Composite(arg as u32));
                 } else if let Some(id) = named_type(scope, ast, tokens, arg) {
                     field = Field::Named(TypeName::Declared(id));
                 } else if ast.tag.get(arg) == Some(&AST_TY_CON) {
