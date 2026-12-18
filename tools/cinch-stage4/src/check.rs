@@ -1341,10 +1341,20 @@ impl<'a> BodyChecker<'a> {
 
     fn apply(&mut self, (cf, tf): (u32, u32), (ca, ta): (u32, u32)) -> (u32, u32) {
         self.is_leaf = false;
-        let ret_ty = self.cells.fresh_var();
-        let arrow_ty = self.cells.mk_arrow(ta, ret_ty);
+        let global = &self.hdr.global_types;
+        let head = self.cells.resolve(tf);
+        let (tag, param, result) = self.cells.inspect(global, head);
+        // A known arrow already has a result. Keep it even if the argument
+        // produces a warning and avoid two local type nodes per application.
+        let (ret_ty, valid) = if tag == TY_ARROW {
+            (result, self.cells.unify(global, param, ta, 0))
+        } else {
+            let result = self.cells.fresh_var();
+            let arrow = self.cells.mk_arrow(ta, result);
+            (result, self.cells.unify(global, head, arrow, 0))
+        };
         self.chunk.unifications += 1;
-        if !self.cells.unify(&self.hdr.global_types, tf, arrow_ty, 0) {
+        if !valid {
             self.chunk.type_warnings += 1;
         }
         let rep = self.cells.core_rep(&self.hdr.global_types, ret_ty);
