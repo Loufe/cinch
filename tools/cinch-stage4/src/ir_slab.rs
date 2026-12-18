@@ -23,6 +23,7 @@ pub const IR_ADD: u8 = 6;          // dst = src_a + src_b
 pub const IR_SUB: u8 = 7;
 pub const IR_MUL: u8 = 8;
 pub const IR_UMULH: u8 = 55;
+pub const IR_ASHR: u8 = 56;        // dst = (i64)src_a >> src_b
 pub const IR_DIV: u8 = 9;
 pub const IR_MOD: u8 = 10;
 pub const IR_NEG: u8 = 11;         // dst = -src_a
@@ -473,6 +474,7 @@ impl<'a> FnLowerer<'a> {
                     PRIM_BIT_XOR => IR_BIT_XOR,
                     PRIM_SHL => IR_SHL,
                     PRIM_SHR => IR_SHR,
+                    PRIM_ASHR => IR_ASHR,
                     PRIM_ULT => IR_CMP_ULT,
                     PRIM_ULE => IR_CMP_ULE,
                     PRIM_UGT => IR_CMP_UGT,
@@ -834,6 +836,7 @@ fn is_pure_op(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CMP_ULT
             | IR_CMP_ULE
             | IR_CMP_UGT
@@ -879,6 +882,7 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_INDIRECT
             | IR_CALL_INDIRECT_N
             | IR_LOAD_FIELD
@@ -922,6 +926,7 @@ fn op_uses_src_b_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_DIRECT
             | IR_CALL_INDIRECT
     )
@@ -964,6 +969,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_BIT_XOR
             | IR_SHL
             | IR_SHR
+            | IR_ASHR
             | IR_CALL_DIRECT
             | IR_CALL_DIRECT_N
             | IR_CALL_INDIRECT

@@ -124,6 +124,11 @@ pub const fn enc_lslv(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline(always)]
+pub const fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x9ac0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline(always)]
 pub const fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9ac0_2400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
@@ -671,7 +676,7 @@ fn emit_fn_aarch64(
                 }
             }
             IR_ADD | IR_SUB | IR_MUL | IR_UMULH | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
-            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR => {
+            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR | IR_ASHR => {
                 let ra = load_vreg(sa, X16, locs, spill_base_off, out);
                 let rb = load_vreg(sb, X12, locs, spill_base_off, out);
                 let rd = dst_reg(dst, locs);
@@ -695,6 +700,7 @@ fn emit_fn_aarch64(
                     IR_BIT_XOR => out.push(enc_eor_reg(rd, ra, rb)),
                     IR_SHL => out.push(enc_lslv(rd, ra, rb)),
                     IR_SHR => out.push(enc_lsrv(rd, ra, rb)),
+                    IR_ASHR => out.push(enc_asrv(rd, ra, rb)),
                     _ => {}
                 }
                 store_dst(dst, rd, locs, spill_base_off, out);

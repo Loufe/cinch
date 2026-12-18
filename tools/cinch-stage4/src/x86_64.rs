@@ -275,6 +275,13 @@ pub fn emit_shl_cl(out: &mut Vec<u8>, dst: u8) {
 }
 
 #[inline(always)]
+pub fn emit_sar_cl(out: &mut Vec<u8>, dst: u8) {
+    out.push(rex(true, 0, 0, dst));
+    out.push(0xd3);
+    out.push(modrm(3, 7, dst));
+}
+
+#[inline(always)]
 pub fn emit_shr_cl(out: &mut Vec<u8>, dst: u8) {
     out.push(rex(true, 0, 0, dst));
     out.push(0xd3);
@@ -856,13 +863,15 @@ fn emit_fn_x86_64(
                 emit_mov_rr(out, rd, tmp);
                 store_dst(dst, rd, locs, saved_bytes, out);
             }
-            IR_SHL | IR_SHR => {
+            IR_SHL | IR_SHR | IR_ASHR => {
                 let ra = load_vreg(sa, RAX, locs, saved_bytes, out);
                 let rb = load_vreg(sb, RCX, locs, saved_bytes, out);
                 emit_mov_rr(out, RAX, ra);
                 emit_mov_rr(out, RCX, rb);
                 if op == IR_SHL {
                     emit_shl_cl(out, RAX);
+                } else if op == IR_ASHR {
+                    emit_sar_cl(out, RAX);
                 } else {
                     emit_shr_cl(out, RAX);
                 }

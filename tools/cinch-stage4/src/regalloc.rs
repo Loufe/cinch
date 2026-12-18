@@ -422,7 +422,7 @@ pub fn allocate_greedy_with_pool_in_place(
                 }
             }
             IR_ADD | IR_SUB | IR_MUL | IR_DIV | IR_MOD | IR_UDIV | IR_UMOD | IR_AND | IR_OR
-            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR | IR_CMP_EQ | IR_CMP_NE
+            | IR_BIT_AND | IR_BIT_OR | IR_BIT_XOR | IR_SHL | IR_SHR | IR_ASHR | IR_CMP_EQ | IR_CMP_NE
             | IR_CMP_LT | IR_CMP_LE | IR_CMP_GT | IR_CMP_GE | IR_CMP_ULT | IR_CMP_ULE
             | IR_CMP_UGT | IR_CMP_UGE => {
                 record_use(&mut sc.ivs, sa, pos);

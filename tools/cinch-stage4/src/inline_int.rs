@@ -172,6 +172,22 @@ impl Fragment<'_> {
 
     fn instruction(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
         let op = self.input.next()?;
+        if op == b"select" {
+            self.input.expect(b"i1")?;
+            let condition = self.operand(c, 1)?;
+            self.input.expect(b",")?;
+            let width = self.input.width()?;
+            let yes = self.operand(c, width)?;
+            self.input.expect(b",")?;
+            if self.input.width()? != width {
+                return None;
+            }
+            let no = self.operand(c, width)?;
+            // Both operands are already bound SSA values or constants.
+            let (start, count) = c.push_extra(&[condition, yes, no]);
+            let rep = if width == 1 { CT_BOOL } else { CT_I64 };
+            return Some((width, c.push(CORE_IF, rep, 0, start, count)));
+        }
         if op == b"call" {
             let width = self.input.width()?;
             for token in [b"@".as_slice(), b"llvm", b".", b"ctpop", b"."] {
@@ -255,6 +271,10 @@ impl Fragment<'_> {
             b"xor" => PRIM_BIT_XOR,
             b"shl" => PRIM_SHL,
             b"lshr" => PRIM_SHR,
+            b"ashr" => {
+                a = signed(c, a, width);
+                PRIM_ASHR
+            }
             _ => return None,
         };
         let value = c.push(CORE_PRIMOP, CT_I64, code, a, b);
@@ -318,6 +338,7 @@ pub(crate) fn lower(
     while input.next()? != b"llvm" {}
     input.expect(b"{")?;
     let start = c.tag.len();
+    let extra_start = c.extra.len();
     let result = Fragment {
         input,
         arity,
@@ -326,6 +347,7 @@ pub(crate) fn lower(
     .lower(c);
     // Unsupported fragments must not leave a partial instruction stream.
     if result.is_none() {
+        c.extra.truncate(extra_start);
         c.tag.truncate(start);
         c.rep.truncate(start);
         c.aux.truncate(start);
