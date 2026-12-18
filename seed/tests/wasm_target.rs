@@ -384,6 +384,11 @@ fn cases() -> Vec<Case> {
     Case { name: "noinline", source: noinline_src(), expect: Expect::Exit(0) },
     Case { name: "wrong_answer", source: wrong_answer_src(), expect: Expect::Exit(1) },
     Case {
+        name: "trace_metadata",
+        source: common::cinch_corpus::source("try_catch", "metadata_is_cold_and_keeps_the_original_abort"),
+        expect: Expect::Exit(14),
+    },
+    Case {
         name: "usize_too_wide",
         source: usize_too_wide_src(),
         expect: Expect::Refused("out of range for Usize"),
