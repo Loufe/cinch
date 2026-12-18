@@ -1363,12 +1363,33 @@ source-contexts available all-scopes scopes prelude records base = case scopes o
 -- export list is full: a module with no `export` declaration exports
 -- everything. Full wins over abstract, so repeating a name in two export
 -- lists cannot narrow it.
+-- Only a type has an abstract form: a constructor named on its own
+-- (`export MkFoo`) is exported as that constructor, so it is full.
 export-exposure: List Decl -> HashMap String Bool
-export-exposure declarations = case declarations of
+export-exposure declarations = foldl full-constructor (written-exposure declarations) (lone-constructors declarations)
+written-exposure: List Decl -> HashMap String Bool
+written-exposure declarations = case declarations of
   [] -> hash-map-empty
   declaration : rest -> case declaration of
-    DExport sp text items -> foldl record-exposure (export-exposure rest) items
-    other -> export-exposure rest
+    DExport sp text items -> foldl record-exposure (written-exposure rest) items
+    other -> written-exposure rest
+full-constructor: HashMap String Bool -> String -> HashMap String Bool
+full-constructor index name = case hash-map-lookup name index of
+  Some written -> hash-map-insert name True index
+  None -> index
+-- The constructors that do not share their type's name. One that does is
+-- named by the type's own export item and keeps that item's form.
+lone-constructors: List Decl -> List String
+lone-constructors declarations = case declarations of
+  [] -> []
+  declaration : rest -> case declaration of
+    DData sp name params constructors -> other-names name constructors <> lone-constructors rest
+    DDataInstance sp name head constructors -> other-names name constructors <> lone-constructors rest
+    other -> lone-constructors rest
+other-names: String -> List (String, TypeExpr) -> List String
+other-names owner constructors = case constructors of
+  [] -> []
+  (name, declared) : rest -> if name == owner then other-names owner rest else name : other-names owner rest
 record-exposure: HashMap String Bool -> ExportItem -> HashMap String Bool
 record-exposure index item = case item of
   ExportName s parts -> record-exposure-name False index parts

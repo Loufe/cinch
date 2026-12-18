@@ -23,35 +23,14 @@ use cinch::core::TargetProfile;
 use cinch::driver::{Mode, Package};
 use std::process::Command;
 
-const ENGINE_TYPES: &str = include_str!("../../packages/stdlib/engine/types.cinch");
 const ENGINE_SIM_FAULTS: &str = include_str!("../../packages/stdlib/engine/sim/faults.cinch");
 const ENGINE_SIM: &str = include_str!("../../packages/stdlib/engine/sim.cinch");
 const STDLIB_PKG: &str = include_str!("../../packages/stdlib/package.toml");
 
-/// Non-base stdlib source closure needed by `Engine.Sim` & `Engine.Sim.Faults`.
-const SIM_MODULES: &[(&str, &str)] = &[
-    ("data/hash.cinch", include_str!("../../packages/stdlib/data/hash.cinch")),
-    ("data/wide.cinch", include_str!("../../packages/stdlib/data/wide.cinch")),
-    ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
-    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
-    ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
-    ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
-    ("data/chacha8.cinch", include_str!("../../packages/stdlib/data/chacha8.cinch")),
-    ("data/rand.cinch", include_str!("../../packages/stdlib/data/rand.cinch")),
-    ("data/mutable/deque.cinch", include_str!("../../packages/stdlib/data/mutable/deque.cinch")),
-    ("data/mutable/hash-table.cinch", include_str!("../../packages/stdlib/data/mutable/hash-table.cinch")),
-    ("data/mutable/heap.cinch", include_str!("../../packages/stdlib/data/mutable/heap.cinch")),
-    ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
-    ("data/mutable/vec.cinch", include_str!("../../packages/stdlib/data/mutable/vec.cinch")),
-    ("engine/types.cinch", ENGINE_TYPES),
-    ("engine/sim/faults.cinch", ENGINE_SIM_FAULTS),
-    ("engine/sim.cinch", ENGINE_SIM),
-];
-
+/// `engine/sim` and its closure are base library modules: the program
+/// imports them, and the project holds only the program.
 fn project_with_engine_sim(tag: &str, main_src: &str) -> std::path::PathBuf {
-    let mut files: Vec<(&str, &str)> = SIM_MODULES.to_vec();
-    files.push(("Main.cinch", main_src));
-    common::project(tag, &files)
+    common::project(tag, &[("Main.cinch", main_src)])
 }
 
 fn run_leak_checked(tag: &str, src: &str, expected: i32) {
