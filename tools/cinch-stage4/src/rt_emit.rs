@@ -6,6 +6,7 @@
 //! multi-threaded `pthread` parallel execution — linking ONLY `/usr/lib/libSystem.B.dylib`!
 
 mod arena;
+mod platform;
 use crate::aarch64::*;
 use crate::runtime_abi::*;
 
@@ -1100,6 +1101,9 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable, arenas: bool) -> E
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(true);
     rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
     rt_offsets[RT_IO_READ as usize] = asm.emit_io_read();
+    rt_offsets[RT_RANDOM_BYTES as usize] = asm.emit_random_bytes(rt_offsets[RT_BUF_NEW as usize]);
+    rt_offsets[RT_FS_MKDIR as usize] = asm.emit_path_operation(true);
+    rt_offsets[RT_FS_REMOVE as usize] = asm.emit_path_operation(false);
     rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);

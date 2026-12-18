@@ -2151,6 +2151,27 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn platform_paths_preserve_symlink_targets_and_report_errors() {
+        let exe = build_fixture("platform_paths");
+        let work = exe.with_extension("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(work.join("target")).unwrap();
+        std::fs::write(work.join("target/keep"), b"keep").unwrap();
+        std::os::unix::fs::symlink("target", work.join("link")).unwrap();
+        let out = std::process::Command::new(&exe)
+            .current_dir(&work).arg("link").output().unwrap();
+        let kept = work.join("target/keep").is_file();
+        let removed = !work.join("tree").exists() && !work.join("link").is_symlink();
+        std::fs::remove_dir_all(work).unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+        assert!(kept && removed);
+        assert_eq!(out.stdout.len(), 64);
+        assert_ne!(out.stdout[..32], out.stdout[32..]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn stdin_preserves_partial_reads_and_reports_eof() {
         run_with_file(build_fixture("io_read"), &[255, 0, 65]);
     }

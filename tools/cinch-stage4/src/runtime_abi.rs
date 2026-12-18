@@ -251,7 +251,10 @@ pub const RT_IO_READ: u16 = RT_MAP_PACKAGE + 1;
 pub const RT_ARENA_NEW: u16 = RT_IO_READ + 1;
 pub const RT_ARENA_PHASE: u16 = RT_ARENA_NEW + 1;
 pub const RT_ARENA_LEAVE: u16 = RT_ARENA_PHASE + 1;
-pub const RT_COUNT: usize = RT_ARENA_LEAVE as usize + 1;
+pub const RT_RANDOM_BYTES: u16 = RT_ARENA_LEAVE + 1;
+pub const RT_FS_MKDIR: u16 = RT_RANDOM_BYTES + 1;
+pub const RT_FS_REMOVE: u16 = RT_FS_MKDIR + 1;
+pub const RT_COUNT: usize = RT_FS_REMOVE as usize + 1;
 
 pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
     SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
@@ -306,6 +309,12 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     use crate::core_slab::{PRIM_ADD, PRIM_SUB, PRIM_MUL};
     let name = symbol.strip_prefix(b"cinch.runtime.")?;
     let (body, params, result): (_, &[_], _) = match name {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"randomBytes" => (Runtime(RT_RANDOM_BYTES), &[CT_I64], CT_PTR),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"fsMkdir" => (Runtime(RT_FS_MKDIR), &[CT_PTR, CT_BOOL], CT_I64),
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        b"fsRemove" => (Runtime(RT_FS_REMOVE), &[CT_PTR, CT_BOOL], CT_I64),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         b"arenaNew" => (Runtime(RT_ARENA_NEW), &[CT_I64], CT_I64),
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
