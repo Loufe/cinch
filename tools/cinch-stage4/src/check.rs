@@ -1126,7 +1126,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
             supplied += 1;
             head = ast.data_a[head] as usize;
         }
-        if supplied == 0 || ast.tag.get(head) != Some(&AST_EXPR_VAR) { continue; }
+        if (supplied == 0 && def.arity != 0) || ast.tag.get(head) != Some(&AST_EXPR_VAR) { continue; }
         let name = tokens.hash[ast.tok[head] as usize];
         let Some(target) = hdr.resolve_global(def.mod_id as usize, name) else { continue };
         let arity = hdr.defs[target as usize].arity as usize;

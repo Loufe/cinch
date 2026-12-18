@@ -16,6 +16,7 @@ pub(super) struct Source {
 }
 
 pub(super) struct Signatures {
+    pub applied_receivers: HashMap<u32, Vec<usize>>,
     pub origins: HashMap<u32, u32>,
     pub receivers: HashMap<(u32, usize), Vec<Source>>,
     pub outputs: HashMap<(u32, u16), Vec<Source>>,
@@ -31,6 +32,7 @@ pub(super) struct Signatures {
 impl Signatures {
     pub(super) fn new(count: usize) -> Self {
         Self {
+            applied_receivers: HashMap::new(),
             origins: HashMap::new(),
             receivers: HashMap::new(),
             outputs: HashMap::new(),
@@ -110,6 +112,7 @@ struct Batch {
     outputs: Vec<((u32, u16), Source)>,
     inputs: Vec<(u32, CallbackInput)>,
     result_args: Vec<((u32, u16), u64)>,
+    applied_receivers: Vec<(u32, usize)>,
     callbacks: Vec<(u32, usize, usize)>,
     rows: Vec<(u32, u32, u32, u64)>,
     params: Vec<u64>,
@@ -203,6 +206,16 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
                         if source.slot != receiver { batch.receivers.push(((id, receiver), source)); }
                     });
                 }
+                // A constrained type constructor (t a) can be forwarded
+                // alongside a closure capturing a separate constraint on a.
+                let mut head = arg;
+                while ast.tag.get(head) == Some(&AST_TY_APP) {
+                    head = ast.data_a[head] as usize;
+                }
+                if head != arg && ast.tag.get(head) == Some(&AST_TY_VAR)
+                    && constrained(ast, tokens, sig.sig_node as usize, tokens.hash[ast.tok[head] as usize]) {
+                    batch.applied_receivers.push((id, batch.params.len() - start));
+                }
                 for (input, param) in domains(ast, arg) {
                     let callback = batch.params.len() - start;
                     sources(scope, ast, tokens, signature, param, |source| {
@@ -250,6 +263,9 @@ pub(super) fn collect(slab: &mut ClassSlab, hdr: &HeaderIndex, ast: &AstSlab, to
     }).collect();
     slab.signatures.params.reserve(batches.iter().map(|b| b.params.len()).sum());
     for mut batch in batches {
+        for (id, slot) in batch.applied_receivers.drain(..) {
+            slab.signatures.applied_receivers.entry(id).or_default().push(slot);
+        }
         for (id, slot, arity) in batch.callbacks.drain(..) {
             slab.callback_params.entry(id).or_default().push((slot, arity));
         }

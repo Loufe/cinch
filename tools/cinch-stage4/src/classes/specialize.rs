@@ -54,7 +54,11 @@ fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Templ
                     })
             })
         }).collect();
-        if !callbacks.is_empty() { return Some(Template { function: f, receivers: Vec::new(), callbacks }); }
+        if !callbacks.is_empty() {
+            let mut receivers = classes.signatures.applied_receivers.get(&f.def_id).cloned().unwrap_or_default();
+            receivers.retain(|&slot| slot < f.arity as usize);
+            return Some(Template { function: f, receivers, callbacks });
+        }
     }
     let start = f.node_start as usize;
     let end = start + f.node_count as usize;
