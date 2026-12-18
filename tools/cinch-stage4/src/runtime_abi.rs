@@ -218,6 +218,8 @@ pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
 pub const RT_BUF_COMPARE: u16 = 44; // lexicographic unsigned bytes -> -1, 0, 1
 pub const RT_BUF_LITERAL_EQ: u16 = 45;
 pub const RT_LITERAL_EQ: u16 = 46;
+pub const RT_ARRAY_FROM_LIST: u16 = 47;
+
 // Darwin's stdlib binds these libc entry points as machine words. The
 // native return convention is part of the ABI: int errors must widen
 // from w0 with their sign, while ssize_t, off_t and pointers use x0.
@@ -227,7 +229,7 @@ pub(crate) struct SystemCall {
     pub int_result: bool,
 }
 
-pub(crate) const SYSTEM_BASE: usize = 47;
+pub(crate) const SYSTEM_BASE: usize = 48;
 pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
     SystemCall { name: "open", arity: 2, int_result: true },
     SystemCall { name: "creat", arity: 2, int_result: true },
@@ -266,6 +268,8 @@ pub(crate) fn system_import(name: &[u8], arity: usize) -> Option<RuntimeImport> 
 #[derive(Clone, Copy)]
 pub(crate) enum ImportBody {
     Runtime(u16),
+    ArrayLen,
+    ArrayGet { none: u32, some: u32 },
     IdentityWord,
     NonnegativeWord,
     Compare { signed: bool },
@@ -289,6 +293,8 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
     let (body, params, result): (_, &[_], _) = match name {
         b"processArgCount" => (Runtime(RT_CLI_ARGC), &[CT_UNIT], CT_I64),
         b"processArg" => (Runtime(RT_CLI_ARGV), &[CT_I64], CT_PTR),
+        b"arrayFromList" => (Runtime(RT_ARRAY_FROM_LIST), &[CT_PTR], CT_PTR),
+        b"arrayLen" => (ArrayLen, &[CT_PTR], CT_I64),
         b"bytesCopy" => (CopyRange, &[CT_PTR, CT_PTR, CT_I64, CT_I64, CT_I64], CT_UNIT),
         b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
         b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),
@@ -546,6 +552,15 @@ unsafe extern "C" fn jit_str_to_buf(s: *const u8) -> *mut Stage4ByteBuf {
     b
 }
 
+unsafe extern "C" fn jit_array_from_list(mut list: *const u64) -> *mut Stage4ByteBuf {
+    let buf = jit_buf_new(0);
+    while !list.is_null() {
+        jit_buf_push_u64(buf, *list);
+        list = *list.add(1) as *const u64;
+    }
+    buf
+}
+
 pub unsafe extern "C" fn jit_buf_new(cap: u64) -> *mut Stage4ByteBuf {
     let c = cap.max(64);
     let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
@@ -631,6 +646,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
+        RT_ARRAY_FROM_LIST => jit_array_from_list as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,
         RT_BUF_LEN => jit_buf_len as *const () as u64,
         RT_BUF_DATA => jit_buf_data as *const () as u64,

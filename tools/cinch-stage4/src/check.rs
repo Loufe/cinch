@@ -909,6 +909,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let mut field_indices = FlatHashMap::with_expected(total_fields + 32);
     let mut fn_def_ids = Vec::with_capacity(total_defs);
     let mut runtime_imports = std::collections::HashMap::new();
+    let mut array_getters = Vec::new();
 
     for mut mh in per_mod {
         let def_base = defs.len() as u32;
@@ -995,6 +996,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                         d.arity = import.params.len() as u16;
                         runtime_imports.insert(d.def_id, import);
                         fn_def_ids.push(d.def_id);
+                    } else if raw == b"\"cinch.runtime.arrayGet\"" {
+                        array_getters.push(d.def_id);
                     }
                 }
             }
@@ -1020,7 +1023,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         (ast.tag[field] == AST_TY_CON && *tokens.hash.get(ast.tok[field] as usize)? == fnv1a(b"Bytes"))
             .then_some(ctor_id)
     });
-    HeaderIndex {
+    let mut hdr = HeaderIndex {
         string_constructor,
         runtime_imports,
         scopes,
@@ -1031,7 +1034,28 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         record_fields,
         field_indices,
         fn_def_ids,
+    };
+    // Resolve the Option family after every module table has been rebased.
+    // The tags, including the nullary one, follow declaration order.
+    for id in array_getters {
+        let module = hdr.defs[id as usize].mod_id as usize;
+        let Some(option) = hdr.resolve_global(module, fnv1a(b"Option")) else { continue };
+        let ty = &hdr.defs[option as usize];
+        let constructor = |name, arity| {
+            let cid = hdr.mod_tables[ty.mod_id as usize].get(name)?;
+            let info = &hdr.defs[cid as usize];
+            (info.decl_idx == ty.decl_idx && info.is_ctor != 0 && info.arity == arity).then_some(cid)
+        };
+        let Some(none) = constructor(fnv1a(b"None"), 0) else { continue };
+        let Some(some) = constructor(fnv1a(b"Some"), 1) else { continue };
+        hdr.defs[id as usize].arity = 2;
+        hdr.runtime_imports.insert(id, crate::runtime_abi::RuntimeImport {
+            body: crate::runtime_abi::ImportBody::ArrayGet { none, some },
+            params: &[CT_PTR, CT_I64], result: CT_PTR,
+        });
+        hdr.fn_def_ids.push(id);
     }
+    hdr
 }
 
 // ── Wave 1: Per-body pure HM + Ownership + Effect Checker -> CoreSlab ───────
@@ -2068,7 +2092,7 @@ fn range_fits(chunk: &mut LocalCoreChunk, index: u32, size: u32, len: u32) -> u3
 
 // Give supported imports ordinary definition slots. Calls, aliases and
 // function values then use the same relocations as source definitions.
-fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::RuntimeImport) -> u32 {
+fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: crate::runtime_abi::RuntimeImport) -> u32 {
     use crate::runtime_abi::{ImportBody::*, RT_BUF_LEN, RT_BUF_NEW, RT_BUF_RESIZE_ZERO, RT_CLI_ARGC, RT_TRAP};
     let base = chunk.extra.len() as u32;
     for (i, &rep) in import.params.iter().enumerate() {
@@ -2089,6 +2113,24 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::
             return chunk.push(CORE_INTRINSIC, CT_PTR, RT_BUF_RESIZE_ZERO, start, count);
         }
         Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
+        ArrayLen | ArrayGet { .. } => {
+            // Arrays share the contiguous byte buffer, with one machine
+            // word per element. Check the index before shifting to bytes.
+            let bytes = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
+            let shift = chunk.push(CORE_LIT_INT, CT_I64, 0, 3, 0);
+            let length = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHR, bytes, shift);
+            let ArrayGet { none, some } = import.body else { return length };
+            let index = chunk.extra[base as usize + 1];
+            let valid = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULT, index, length);
+            let offset = chunk.push(CORE_PRIMOP, CT_I64, PRIM_SHL, index, shift);
+            let (start, count) = chunk.push_extra(&[first, offset]);
+            let item = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_BUF_GET_U64, start, count);
+            let yes = chunk.push(CORE_CTOR, CT_PTR, 1, hdr.defs[some as usize].ctor_tag as u32, some);
+            let found = chunk.push(CORE_APP, CT_PTR, 0, yes, item);
+            let missing = chunk.push(CORE_CTOR, CT_PTR, 0, hdr.defs[none as usize].ctor_tag as u32, none);
+            let (start, count) = chunk.push_extra(&[valid, found, missing]);
+            return chunk.push(CORE_IF, CT_PTR, 0, start, count);
+        }
         IdentityWord => return first,
         Compare { signed } => {
             let second = chunk.extra[base as usize + 1];
@@ -2201,7 +2243,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 let synthetic = match info.decl_tag {
                     AST_DECL_FOREIGN => {
                         let import = hdr.runtime_imports[&def_id];
-                        let root = lower_runtime_import(&mut chunk, import);
+                        let root = lower_runtime_import(&mut chunk, &hdr, import);
                         let store = import.result == CT_UNIT;
                         Some((root, info.arity + u16::from(store), import.result, 0))
                     }

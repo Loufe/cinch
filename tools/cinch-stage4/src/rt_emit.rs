@@ -337,6 +337,26 @@ impl<'a> RtAsm<'a> {
         start
     }
 
+    // List cells are [head, tail]. Append one word per cell, retaining
+    // order without a separate length traversal or temporary list.
+    fn emit_array_from_list(&mut self, new: u32, push_word: u32) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_movz(X0, 0, 0));
+        self.bl_local(new);
+        let empty = self.words.len();
+        self.push(enc_cbz(X19, 0));
+        let next = self.words.len();
+        self.push(enc_ldr_uoff(X1, X19, 0));
+        self.push(enc_ldr_uoff(X19, X19, 8));
+        self.bl_local(push_word);
+        self.push(enc_cbnz(X19, next as i32 - self.words.len() as i32));
+        self.words[empty] = enc_cbz(X19, (self.words.len() - empty) as i32);
+        self.epilogue(32, 1);
+        start
+    }
+
     fn emit_buf_push_scalar(&mut self, bytes: u32, big_endian: bool) -> u32 {
         let start = self.align16();
         self.prologue(32, 1);
@@ -985,6 +1005,9 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_BUF_PUSH_U16 as usize] = asm.emit_buf_push_scalar(2, false);
     rt_offsets[RT_BUF_PUSH_U32 as usize] = asm.emit_buf_push_scalar(4, false);
     rt_offsets[RT_BUF_PUSH_U64 as usize] = asm.emit_buf_push_scalar(8, false);
+    rt_offsets[RT_ARRAY_FROM_LIST as usize] = asm.emit_array_from_list(
+        rt_offsets[RT_BUF_NEW as usize], rt_offsets[RT_BUF_PUSH_U64 as usize],
+    );
     rt_offsets[RT_BUF_PUSH_U32_BE as usize] = asm.emit_buf_push_scalar(4, true);
     rt_offsets[RT_BUF_PUSH_U64_BE as usize] = asm.emit_buf_push_scalar(8, true);
     rt_offsets[RT_BUF_PUSH_ZEROS as usize] = asm.emit_buf_push_zeros();
