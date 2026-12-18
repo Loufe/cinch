@@ -871,7 +871,9 @@ fn emit_fn_aarch64(
                             target_id: sa,
                             kind: RELOC_BL26_RT,
                         });
-                        if !dst_dead && rd != X0 {
+                        if !dst_dead && crate::runtime_abi::system_call(sa as usize).is_some_and(|c| c.int_result) {
+                            out.push(0x9340_7c00 | rd); // sxtw rd, w0
+                        } else if !dst_dead && rd != X0 {
                             out.push(enc_mov_reg(rd, X0));
                         }
                     }

@@ -218,7 +218,47 @@ pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
 pub const RT_BUF_COMPARE: u16 = 44; // lexicographic unsigned bytes -> -1, 0, 1
 pub const RT_BUF_LITERAL_EQ: u16 = 45;
 pub const RT_LITERAL_EQ: u16 = 46;
-pub const RT_COUNT: usize = 47;
+// Darwin's stdlib binds these libc entry points as machine words. The
+// native return convention is part of the ABI: int errors must widen
+// from w0 with their sign, while ssize_t, off_t and pointers use x0.
+pub(crate) struct SystemCall {
+    pub name: &'static str,
+    pub arity: usize,
+    pub int_result: bool,
+}
+
+pub(crate) const SYSTEM_BASE: usize = 47;
+pub(crate) const SYSTEM_CALLS: &[SystemCall] = &[
+    SystemCall { name: "open", arity: 2, int_result: true },
+    SystemCall { name: "creat", arity: 2, int_result: true },
+    SystemCall { name: "close", arity: 1, int_result: true },
+    SystemCall { name: "read", arity: 3, int_result: false },
+    SystemCall { name: "write", arity: 3, int_result: false },
+    SystemCall { name: "lseek", arity: 3, int_result: false },
+    SystemCall { name: "rename", arity: 2, int_result: true },
+    SystemCall { name: "mkdir", arity: 2, int_result: true },
+    SystemCall { name: "unlink", arity: 1, int_result: true },
+    SystemCall { name: "fsync", arity: 1, int_result: true },
+    SystemCall { name: "fstat", arity: 2, int_result: true },
+    SystemCall { name: "getpid", arity: 0, int_result: true },
+    SystemCall { name: "__error", arity: 0, int_result: false },
+];
+pub const RT_COUNT: usize = SYSTEM_BASE + SYSTEM_CALLS.len();
+
+pub(crate) fn system_call(id: usize) -> Option<&'static SystemCall> {
+    SYSTEM_CALLS.get(id.checked_sub(SYSTEM_BASE)?)
+}
+
+pub(crate) fn system_import(name: &[u8], arity: usize) -> Option<RuntimeImport> {
+    use crate::type_slab::CT_I64;
+    let index = SYSTEM_CALLS.iter().position(|c| c.name.as_bytes() == name && c.arity == arity)?;
+    const WORDS: &[u8] = &[CT_I64; 3];
+    Some(RuntimeImport {
+        body: ImportBody::Runtime((SYSTEM_BASE + index) as u16),
+        params: &WORDS[..arity],
+        result: CT_I64,
+    })
+}
 
 /// The source ABI and the fast runtime ABI need not have identical
 /// arguments. For instance processArgCount takes Unit, not an empty tuple
@@ -571,6 +611,11 @@ pub unsafe extern "C" fn jit_buf_fnv1a(b: *const Stage4ByteBuf, off: u64, len: u
 
 /// Resolve a built-in `RT_*` helper ID to an in-process function pointer (for `MAP_JIT` mode).
 pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
+    #[cfg(target_os = "macos")]
+    if let Some(call) = system_call(rt_id as usize) {
+        let name = std::ffi::CString::new(call.name).unwrap();
+        return unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as u64 };
+    }
     match rt_id {
         RT_ALLOC_CTOR => stage4_alloc_ctor as *const () as u64,
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,

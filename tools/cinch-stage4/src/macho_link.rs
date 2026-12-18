@@ -1028,6 +1028,19 @@ pub fn build_standalone_macho_arm64_with_dylibs(
     imports.rodata = rodata.to_vec();
     let exit_sym = imports.add_import("exit", 1);
     let rt = crate::rt_emit::emit_aarch64_runtime(&mut imports);
+    // Word-ABI imports can branch straight to the same dylib stubs used
+    // by the runtime. No extra copy of the I/O implementation is needed.
+    let mut system_stubs = [u32::MAX; RT_COUNT];
+    for r in &code.relocs {
+        if r.kind == RELOC_BL26_RT {
+            let id = r.target_id as usize;
+            if let Some(call) = crate::runtime_abi::system_call(id) {
+                if system_stubs[id] == u32::MAX {
+                    system_stubs[id] = imports.add_import(call.name, 1);
+                }
+            }
+        }
+    }
 
     // ── Assemble combined `__text`: [_start (16 words)] + [user code] + [runtime] ──
     const START_WORDS: usize = 16;
@@ -1150,7 +1163,11 @@ pub fn build_standalone_macho_arm64_with_dylibs(
             RELOC_BL26_RT => {
                 if (r.target_id as usize) < RT_COUNT {
                     let roff = rt.rt_offsets[r.target_id as usize];
-                    if roff != u32::MAX {
+                    let stub = system_stubs[r.target_id as usize];
+                    if stub != u32::MAX {
+                        let tgt = stubs_word_from_text + stub as usize * 3;
+                        text_words[w] = enc_bl((tgt as i64 - w as i64) as i32);
+                    } else if roff != u32::MAX {
                         let tgt = (rt_base + roff as usize) as i64;
                         let delta = (tgt - w as i64) as i32;
                         text_words[w] = enc_bl(delta);

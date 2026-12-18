@@ -2078,6 +2078,20 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn darwin_word_imports_preserve_file_offsets_and_negative_errors() {
+        let exe = build_fixture("native_file");
+        let input = exe.with_extension("data");
+        std::fs::write(&input, [3, 42]).unwrap();
+        let run = || std::process::Command::new(&exe).arg(&input).status().unwrap().code();
+        let present = run();
+        std::fs::remove_file(input.as_path()).unwrap();
+        let absent = run();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!((present, absent), (Some(42), Some(13)));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn application_keeps_the_declared_result_record_for_projection() {
         let exe = build_fixture("record_result");
         let status = std::process::Command::new(&exe).status().unwrap();

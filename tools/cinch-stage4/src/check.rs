@@ -504,7 +504,26 @@ fn lower_ast_type(
     }
 }
 
-/// Wave 0: Build the immutable global `HeaderIndex` + `GlobalTypeSlab` across all 524 modules!
+fn system_word_arity(ast: &AstSlab, tokens: &CpuTokenSlab, mut node: u32) -> Option<usize> {
+    use crate::target::TargetKind;
+    if ast.target != TargetKind::MacosArm64 { return None; }
+    let word = |n: u32| ast.tag.get(n as usize) == Some(&AST_TY_CON)
+        && tokens.hash[ast.tok[n as usize] as usize] == fnv1a(b"I64");
+    let mut arity = 0;
+    while ast.tag.get(node as usize) == Some(&AST_TY_ARROW) {
+        if !word(ast.data_a[node as usize]) { return None; }
+        node = ast.data_b[node as usize];
+        arity += 1;
+    }
+    // Effect annotations are represented as a bracket prefix on the result.
+    if ast.tag.get(node as usize) == Some(&AST_TY_APP)
+        && ast.tag.get(ast.data_a[node as usize] as usize) == Some(&AST_TY_LIST) {
+        node = ast.data_b[node as usize];
+    }
+    word(node).then_some(arity)
+}
+
+/// Build the immutable global header and type indices before body checking.
 pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSlab) -> HeaderIndex {
     let num_mods = slab.files.len();
 
@@ -968,7 +987,10 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                     let raw = &slab.bytes.as_slice()[start..end];
                     if let Some(import) = raw.strip_prefix(b"\"")
                         .and_then(|s| s.strip_suffix(b"\""))
-                        .and_then(crate::runtime_abi::runtime_import)
+                        .and_then(|name| crate::runtime_abi::runtime_import(name).or_else(|| {
+                            let arity = system_word_arity(ast, tokens, ast.data_b[d.root_node as usize])?;
+                            crate::runtime_abi::system_import(name, arity)
+                        }))
                     {
                         d.arity = import.params.len() as u16;
                         runtime_imports.insert(d.def_id, import);
@@ -1310,7 +1332,8 @@ impl<'a> BodyChecker<'a> {
             self.chunk.push(CORE_CTOR, rep, info.arity, info.ctor_tag as u32, def_id)
         } else {
             self.is_leaf = false;
-            let thunk = info.arity == 0 && matches!(info.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM);
+            let thunk = info.arity == 0 && (matches!(info.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM)
+                || self.hdr.runtime_imports.contains_key(&def_id));
             self.chunk.push(CORE_GLOBAL, rep, u16::from(thunk), def_id, 0)
         };
         (node, ty)
@@ -2026,6 +2049,9 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, import: crate::runtime_abi::
         chunk.extra.push(arg);
     }
     let argc = import.params.len() as u32;
+    if let Runtime(op) = import.body {
+        if argc == 0 { return chunk.push(CORE_INTRINSIC, import.result, op, 0, 0); }
+    }
     let first = chunk.extra[base as usize];
     let (valid, value) = match import.body {
         Runtime(RT_CLI_ARGC) => return chunk.push(CORE_INTRINSIC, CT_I64, RT_CLI_ARGC, 0, 0),
@@ -2171,7 +2197,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         arity: info.arity,
                         local_count,
                         ret_rep,
-                        effect_mask: EFF_PURE,
+                        effect_mask: if info.decl_tag == AST_DECL_FOREIGN { EFF_IO } else { EFF_PURE },
                         is_leaf,
                         ownership_ok: 1,
                     });
