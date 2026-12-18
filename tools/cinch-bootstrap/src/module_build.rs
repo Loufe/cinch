@@ -638,17 +638,7 @@ impl ServeWorker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for (k, v) in &config.env {
-            cmd.env(k, v);
-        }
-        // Prevent `N x N` nested thread-pool oversubscription and `cinch_mark_mt`
-        // atomic marking overhead across parallel `module_build` workers unless
-        // `CINCH_THREADS` was explicitly requested.
-        if std::env::var_os("CINCH_THREADS").is_none()
-            && !config.env.contains_key("CINCH_THREADS")
-        {
-            cmd.env("CINCH_THREADS", "1");
-        }
+        cmd.envs(&config.env);
         let started = Instant::now();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -1555,13 +1545,7 @@ fn build_one(
             "-".into(),
             "layer.cpk".into(),
         ]);
-        let mut sub_env = config.env.clone();
-        if std::env::var_os("CINCH_THREADS").is_none()
-            && !sub_env.contains_key("CINCH_THREADS")
-        {
-            sub_env.insert("CINCH_THREADS".into(), "1".into());
-        }
-        let (code, log, usage) = capture_measured(&argv, &directory, Some(&sub_env))?;
+        let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
         if code != 0 && code != ROOTS_REQUESTED {
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))
@@ -2675,6 +2659,14 @@ pub fn run_pass(
     // Drop roots for modules no longer in the graph.
     roots.retain(|name, _| graph.sources.contains_key(name));
 
+    // The build pool already parallelizes modules. Use the same budget for
+    // resident workers, one-shot frontends and the entry point. Even a small
+    // entry can capture the entire interface graph in a parallel closure.
+    let mut frontend_env = environment.clone();
+    if std::env::var_os("CINCH_THREADS").is_none() {
+        frontend_env.entry("CINCH_THREADS".into()).or_insert_with(|| "1".into());
+    }
+
     let config = Arc::new(Config {
         out: pass_out.to_path_buf(),
         compiler: compiler.to_path_buf(),
@@ -2688,7 +2680,7 @@ pub fn run_pass(
         opt: opts.opt,
         keep: opts.keep,
         publish_interfaces: opts.publish_interfaces,
-        env: environment.clone(),
+        env: frontend_env,
         base: base.clone(),
         graph: graph.clone(),
         shared_module_cache,
