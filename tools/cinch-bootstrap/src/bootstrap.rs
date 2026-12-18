@@ -1876,6 +1876,16 @@ impl BootstrapContext {
             "frontend_mode".into(),
             Json::Str("per-module-objects".into()),
         );
+        // A whole-stage hit bypasses the per-module root keys. Include
+        // the pinned requests here too, invalidating receipts produced
+        // before fresh and resumed passes used the same unit order.
+        let root_pin = self.root.join("compiler/pins/module-object-roots.json");
+        let roots_hash = if root_pin.is_file() {
+            Json::Str(sha256::file_hash(&root_pin).map_err(|e| format!("hash module roots: {e}"))?)
+        } else {
+            Json::Null
+        };
+        input_map.insert("module_object_roots_sha256".into(), roots_hash);
         input_map.insert(
             "interface_package_sha256".into(),
             Json::Str(package_hash.clone()),

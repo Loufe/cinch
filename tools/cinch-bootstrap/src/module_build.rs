@@ -2282,17 +2282,10 @@ impl Builder {
 
     fn add_roots(&mut self, requested: Vec<(String, Json)>) -> Result<(), String> {
         for (module, unit) in requested {
-            let units = self.roots.entry(module).or_default();
-            if !units.contains(&unit) {
-                units.push(unit);
-            }
+            self.roots.entry(module).or_default().push(unit);
         }
         for units in self.roots.values_mut() {
-            units.sort_by(|a, b| {
-                a.get_str("symbol")
-                    .cmp(&b.get_str("symbol"))
-                    .then(a.get_str("classes").cmp(&b.get_str("classes")))
-            });
+            roots_merge::normalize_module_units(units);
         }
         self.save_roots()
     }
@@ -2611,14 +2604,15 @@ pub fn load_roots_files(files: &[PathBuf]) -> Result<BTreeMap<String, Vec<Json>>
         if file.is_file() {
             let doc = read_json_strict(file)?;
             for (name, units) in map(field(&doc, "modules")?)? {
-                for unit in list(units)? {
-                    let entry = roots.entry(name.clone()).or_default();
-                    if !entry.contains(unit) {
-                        entry.push(unit.clone());
-                    }
+                let units = list(units)?;
+                if !units.is_empty() {
+                    roots.entry(name.clone()).or_default().extend_from_slice(units);
                 }
             }
         }
+    }
+    for units in roots.values_mut() {
+        roots_merge::normalize_module_units(units);
     }
     Ok(roots)
 }
@@ -3204,6 +3198,26 @@ mod tests {
         let (main, back) = read_modules_manifest(&path).unwrap();
         assert_eq!(main, "main-sha");
         assert_eq!(back, digests);
+    }
+
+    #[test]
+    fn resumed_roots_match_fresh_discovery_order() {
+        let tmp = sys::TempDir::new("cinch-resumed-roots-").unwrap();
+        let pinned = tmp.path().join("pinned.json");
+        let discovered = tmp.path().join("discovered.json");
+        let unit = |name: &str, classes: &str| json::obj([("symbol", s(name)), ("classes", s(classes))]);
+        let save = |path: &Path, units| {
+            let modules = json::obj([("M", Json::Array(units))]);
+            write_json_atomic(path, &json::obj([("modules", modules)])).unwrap();
+        };
+        let first = unit("M.a", "RO");
+        let second = unit("M.a", "RR");
+        let last = unit("M.z", "R");
+        save(&pinned, vec![last.clone(), second.clone()]);
+        save(&discovered, vec![first.clone(), second.clone(), last.clone()]);
+        let resumed = load_roots_files(&[pinned.clone(), discovered.clone()]).unwrap();
+        assert_eq!(resumed, load_roots_files(&[discovered, pinned]).unwrap());
+        assert_eq!(resumed["M"], vec![first, second, last]);
     }
 
     #[test]
