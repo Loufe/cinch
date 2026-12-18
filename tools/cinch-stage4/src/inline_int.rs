@@ -71,7 +71,9 @@ struct Fragment<'a> {
 impl Fragment<'_> {
     fn operand(&mut self, c: &mut LocalCoreChunk, width: u32) -> Option<u32> {
         // Wide intermediates never cross the one-word call ABI.
-        if width > 64 { return None; }
+        if width > 64 {
+            return None;
+        }
         let token = self.input.next()?;
         if token != b"%" {
             let negative = token == b"-";
@@ -105,7 +107,21 @@ impl Fragment<'_> {
     fn wide_operand(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
         self.input.expect(b"%")?;
         let name = self.input.next()?;
-        let i = self.bindings.iter().position(|b| b.0 == name && b.1 == 128)?;
+        if let Some(slot) = std::str::from_utf8(name)
+            .ok()?
+            .parse::<u16>()
+            .ok()
+            .filter(|&s| s < self.arity)
+        {
+            let arg = c.push(CORE_LOCAL, crate::type_slab::CT_PTR, 0, slot.into(), 0);
+            let low = c.push(CORE_PROJ, CT_I64, 0, arg, 0);
+            let high = c.push(CORE_PROJ, CT_I64, 0, arg, 1);
+            return Some((low, high));
+        }
+        let i = self
+            .bindings
+            .iter()
+            .position(|b| b.0 == name && b.1 == 128)?;
         let slot = u32::from(self.arity) + i as u32;
         let low = c.push(CORE_LOCAL, CT_I64, 0, slot, 0);
         let high = c.push(CORE_LOCAL, CT_I64, 0, slot - 1, 0);
@@ -118,7 +134,9 @@ impl Fragment<'_> {
             b"trunc" => {
                 self.input.expect(b"to")?;
                 let dest = self.input.width()?;
-                if dest > 64 { return None; }
+                if dest > 64 {
+                    return None;
+                }
                 Some((dest, narrow(c, lo, dest)))
             }
             b"lshr" => {
@@ -133,10 +151,15 @@ impl Fragment<'_> {
                 let mut high = c.push(CORE_PRIMOP, CT_I64, PRIM_UMULH, lo, rhs);
                 // The high-high term vanishes modulo 2^128.
                 for (a, b) in [(hi, rhs), (upper, lo)] {
-                    let slot = c.data_a[a as usize] as usize - self.arity as usize;
-                    let binding = self.bindings[slot].2 as usize;
-                    if c.tag[binding] == CORE_LIT_INT && c.data_a[binding] == 0 && c.data_b[binding] == 0 {
-                        continue;
+                    if c.tag[a as usize] == CORE_LOCAL {
+                        let slot = c.data_a[a as usize] as usize - self.arity as usize;
+                        let binding = self.bindings[slot].2 as usize;
+                        if c.tag[binding] == CORE_LIT_INT
+                            && c.data_a[binding] == 0
+                            && c.data_b[binding] == 0
+                        {
+                            continue;
+                        }
                     }
                     let cross = c.push(CORE_PRIMOP, CT_I64, PRIM_MUL, a, b);
                     high = c.push(CORE_PRIMOP, CT_I64, PRIM_ADD, high, cross);
@@ -154,9 +177,13 @@ impl Fragment<'_> {
             for token in [b"@".as_slice(), b"llvm", b".", b"ctpop", b"."] {
                 self.input.expect(token)?;
             }
-            if self.input.width()? != width { return None; }
+            if self.input.width()? != width {
+                return None;
+            }
             self.input.expect(b"(")?;
-            if self.input.width()? != width { return None; }
+            if self.input.width()? != width {
+                return None;
+            }
             let mut value = self.operand(c, width)?;
             self.input.expect(b")")?;
             // Sum adjacent groups of bits in parallel, doubling their
@@ -179,7 +206,9 @@ impl Fragment<'_> {
         let cmp = op == b"icmp";
         let pred = if cmp { self.input.next()? } else { op };
         let width = self.input.width()?;
-        if width == 128 { return self.wide_instruction(c, op); }
+        if width == 128 {
+            return self.wide_instruction(c, op);
+        }
         let mut a = self.operand(c, width)?;
         if matches!(op, b"trunc" | b"sext" | b"zext") {
             self.input.expect(b"to")?;
@@ -239,6 +268,19 @@ impl Fragment<'_> {
                     let width = self.input.width()?;
                     let mut root = self.operand(c, width)?;
                     self.input.expect(b"}")?;
+                    // Pure aliases of a word projection can be returned
+                    // directly. Keep the projection visible to the caller.
+                    let mut source = root;
+                    while c.tag[source as usize] == CORE_LOCAL {
+                        let slot = c.data_a[source as usize] as usize;
+                        if slot < self.arity as usize {
+                            break;
+                        }
+                        source = self.bindings[slot - self.arity as usize].2;
+                    }
+                    if c.tag[source as usize] == CORE_PROJ {
+                        return Some((source, self.arity));
+                    }
                     let locals = self
                         .arity
                         .checked_add(u16::try_from(self.bindings.len()).ok()?)?;

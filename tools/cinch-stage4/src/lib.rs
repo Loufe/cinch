@@ -2060,13 +2060,19 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn build_modules(name: &str, modules: &[(&str, &str)]) -> std::path::PathBuf {
+    fn fixture_ir(modules: &[(&str, &str)]) -> (check::HeaderIndex, ir_slab::IrSlab) {
         let s = slab::ingest_memory_modules(modules).unwrap();
         let t = cpu_lex::lex_and_split_cpu(&s);
         let a = parser::parse_all_decls_parallel(&t);
         assert_eq!(a.error_count, 0);
         let (h, c) = classes::check_for_codegen(&s, &t, &a);
         let ir = ir_slab::lower_and_analyze_ir_with_src(&c, s.bytes.as_slice());
+        (h, ir)
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn build_modules(name: &str, modules: &[(&str, &str)]) -> std::path::PathBuf {
+        let (h, ir) = fixture_ir(modules);
         let code = aarch64::compile_aarch64_parallel(&ir, h.defs.len());
         let main = code.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"main")).unwrap();
         let (img, st) = macho_link::build_standalone_macho_arm64(
@@ -2291,6 +2297,25 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         std::fs::remove_file(exe).unwrap();
         assert_eq!(valid.code(), Some(42));
         assert_eq!(zero.signal(), Some(5));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn wide_reads_capture_both_words_and_check_the_full_range() {
+        use std::os::unix::process::ExitStatusExt;
+        let (_, ir) = fixture_ir(&[("Main", &stage4_fixture("wide"))]);
+        let main = ir.fns.iter().find(|f| f.name_hash == parser::fnv1a(b"main")).unwrap();
+        let ops = &ir.op[main.inst_start as usize..][..main.inst_len as usize];
+        assert!(!ops.contains(&ir_slab::IR_ALLOC_OBJ));
+        let exe = build_fixture("wide");
+        let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
+        let valid = run("a");
+        let overrun = run("ab");
+        let negative = run("abc");
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(valid.code(), Some(42));
+        assert_eq!(overrun.signal(), Some(5));
+        assert_eq!(negative.signal(), Some(5));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

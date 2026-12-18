@@ -2438,7 +2438,18 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
                 let size = chunk.push(CORE_LIT_INT, CT_I64, 0, width, 0);
                 range_fits(chunk, index, size, len)
             };
-            let call = chunk.push(CORE_INTRINSIC, import.result, op, base, argc);
+            let call = if width == 16 {
+                // Both lanes are protected by the same full-width check.
+                let eight = chunk.push(CORE_LIT_INT, CT_I64, 0, 8, 0);
+                let next = chunk.push(CORE_PRIMOP, CT_I64, PRIM_ADD, index, eight);
+                let (upper, count) = chunk.push_extra(&[first, next]);
+                let lo = chunk.push(CORE_INTRINSIC, CT_I64, op, base, argc);
+                let hi = chunk.push(CORE_INTRINSIC, CT_I64, op, upper, count);
+                let (pair, count) = chunk.push_extra(&[lo, hi]);
+                chunk.push(CORE_TUPLE, CT_PTR, 0, pair, count)
+            } else {
+                chunk.push(CORE_INTRINSIC, import.result, op, base, argc)
+            };
             let value = if matches!(import.body, Store { .. }) {
                 if width == 1 {
                     let byte = chunk.extra[base as usize + 2];

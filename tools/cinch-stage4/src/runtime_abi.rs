@@ -312,6 +312,8 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
             (Load { op: RT_BUF_GET_U8, width: 1 }, &[CT_PTR, CT_I64], CT_I64),
         b"bytesLoadLe32" | b"bytesLoadLe32At" =>
             (Load { op: RT_BUF_GET_U32, width: 4 }, &[CT_PTR, CT_I64], CT_I64),
+        b"bytesLoadU128" | b"bytesLoadU128At" =>
+            (Load { op: RT_BUF_GET_U64, width: 16 }, &[CT_PTR, CT_I64], CT_PTR),
         b"bytesLoadLe64" | b"bytesLoadLe64At" =>
             (Load { op: RT_BUF_GET_U64, width: 8 }, &[CT_PTR, CT_I64], CT_I64),
         b"bytesSet" | b"bytesSetU8" | b"bytesSetU8At" =>
