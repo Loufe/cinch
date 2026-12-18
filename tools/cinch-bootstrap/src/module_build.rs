@@ -713,9 +713,17 @@ impl ServeWorker {
         Ok(status)
     }
 
-    fn shutdown(mut self) -> sys::ProcUsage {
+    fn request_shutdown(&mut self) {
         let _ = self.stdin.write_all(b"quit\n");
         let _ = self.stdin.flush();
+    }
+
+    fn shutdown(mut self) -> sys::ProcUsage {
+        self.request_shutdown();
+        self.reap()
+    }
+
+    fn reap(self) -> sys::ProcUsage {
         drop(self.stdin);
         drop(self.stdout);
         sys::wait_child_measured(self.child, self.started).unwrap_or_default()
@@ -809,7 +817,7 @@ impl ServeObjectPool {
     }
 
     fn shutdown(&self) -> sys::ProcUsage {
-        let (workers, mut usage) = match self.state.lock() {
+        let (mut workers, mut usage) = match self.state.lock() {
             Ok(mut st) => {
                 let ws = std::mem::take(&mut st.idle);
                 let u = std::mem::take(&mut st.reaped_usage);
@@ -817,8 +825,13 @@ impl ServeObjectPool {
             }
             Err(_) => return sys::ProcUsage::default(),
         };
+        // Release all resident interface caches concurrently. Waiting for one
+        // process before telling the next to quit serializes their teardown.
+        for w in &mut workers {
+            w.request_shutdown();
+        }
         for w in workers {
-            let u = w.shutdown();
+            let u = w.reap();
             merge_usage(&mut usage, &u);
         }
         usage
@@ -2315,7 +2328,6 @@ impl Builder {
 
     fn link(&mut self, output: &Path) -> Result<(String, Option<Row>), String> {
         for _ in 0..64 {
-            self.finish_objects()?;
             let c = &self.config;
             let cacheable = c.backend_key.is_some();
             let modules: Vec<_> = c
@@ -2359,36 +2371,6 @@ impl Builder {
                     && sha256::file_hash(&dir.join("main.ll")).ok().as_ref() == Some(&stage.main_ir))
                     .then_some(dir)
             });
-            let link_key = hash(&array([
-                s(io(sha256::file_hash(&c.base.runtime))?),
-                array(c.link_flags.iter().map(s)),
-                s(c.prebuilt.as_ref().map(|stage| path_str(&stage.stage)).unwrap_or_default()),
-                s(&main_front_key),
-                n(c.opt),
-                s(&c.clang_toolchain),
-                s(c.flags_key.as_deref().unwrap_or("__uncached__")),
-                if skip_objects {
-                    array([])
-                } else {
-                    array(
-                        modules
-                            .iter()
-                            .map(|name| {
-                                let b = &self.built[name];
-                                Ok(array([
-                                    s(name),
-                                    array(
-                                        b.objects
-                                            .iter()
-                                            .map(|p| io(sha256::file_hash(p)).map(s))
-                                            .collect::<Result<Vec<_>, String>>()?,
-                                    ),
-                                ]))
-                            })
-                            .collect::<Result<Vec<_>, String>>()?,
-                    )
-                },
-            ]));
             let directory = c.out.join("modules/Main");
             io(fs::create_dir_all(&directory))?;
             let front_stamp = directory.join("front.key");
@@ -2398,34 +2380,13 @@ impl Builder {
             let main_o = inputs.join("main.o");
             let main_cpk = inputs.join("main.ll.cpk");
             let link_objects_path = c.out.join("link-objects.json");
-            if cacheable
-                && fs::read_to_string(&link_stamp).ok().as_deref() == Some(&link_key)
-                && (c.skip_link || output.is_file())
-                && main_ll.is_file()
-                && (skip_objects || ((main_o.is_file() || c.prebuilt.is_some()) && link_objects_path.is_file()))
-                && (!c.publish_interfaces || main_cpk.is_file())
-            {
-                println!("entry: reused");
-                let main_row = if c.publish_interfaces {
-                    let bytes = io(fs::read(&main_cpk))?;
-                    let docs = PackedInterfaces::parse(&bytes)?.documents()?;
-                    let row = docs
-                        .into_iter()
-                        .find(|(m, _, _)| m == "Main")
-                        .ok_or("main.ll.cpk missing Main interface row")?;
-                    Some(row)
-                } else {
-                    None
-                };
-                return Ok((io(sha256::file_hash(&main_ll))?, main_row));
-            }
-            remove(&link_stamp)?;
             let started = Instant::now();
             let need_frontend = fs::read_to_string(&front_stamp).ok().as_deref()
                 != Some(&main_front_key)
                 || !main_ll.is_file()
                 || (c.publish_interfaces && !main_cpk.is_file());
             if entry.is_none() && need_frontend {
+                remove(&link_stamp)?;
                 remove(&front_stamp)?;
                 io(fs::write(directory.join("Main.cinch"), main_source))?;
                 provider(c, &directory, &modules, &self.built)?;
@@ -2468,6 +2429,62 @@ impl Builder {
                 }
                 io(fs::write(&front_stamp, &main_front_key))?;
             }
+            // Main consumes the completed rows and deltas, never the module
+            // object files. Only the link key and linker need those files.
+            self.finish_objects()?;
+            let c = &self.config;
+            let link_key = hash(&array([
+                s(io(sha256::file_hash(&c.base.runtime))?),
+                array(c.link_flags.iter().map(s)),
+                s(c.prebuilt.as_ref().map(|stage| path_str(&stage.stage)).unwrap_or_default()),
+                s(&main_front_key),
+                n(c.opt),
+                s(&c.clang_toolchain),
+                s(c.flags_key.as_deref().unwrap_or("__uncached__")),
+                if skip_objects {
+                    array([])
+                } else {
+                    array(
+                        modules
+                            .iter()
+                            .map(|name| {
+                                let b = &self.built[name];
+                                Ok(array([
+                                    s(name),
+                                    array(
+                                        b.objects
+                                            .iter()
+                                            .map(|p| io(sha256::file_hash(p)).map(s))
+                                            .collect::<Result<Vec<_>, String>>()?,
+                                    ),
+                                ]))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?,
+                    )
+                },
+            ]));
+            if cacheable
+                && fs::read_to_string(&link_stamp).ok().as_deref() == Some(&link_key)
+                && (c.skip_link || output.is_file())
+                && main_ll.is_file()
+                && (skip_objects || ((main_o.is_file() || c.prebuilt.is_some()) && link_objects_path.is_file()))
+                && (!c.publish_interfaces || main_cpk.is_file())
+            {
+                println!("entry: reused");
+                let main_row = if c.publish_interfaces {
+                    let bytes = io(fs::read(&main_cpk))?;
+                    let docs = PackedInterfaces::parse(&bytes)?.documents()?;
+                    let row = docs
+                        .into_iter()
+                        .find(|(m, _, _)| m == "Main")
+                        .ok_or("main.ll.cpk missing Main interface row")?;
+                    Some(row)
+                } else {
+                    None
+                };
+                return Ok((io(sha256::file_hash(&main_ll))?, main_row));
+            }
+            remove(&link_stamp)?;
             let main_ll_sha = io(sha256::file_hash(&main_ll))?;
             if let Some(ref exp_main) = c.compare_main_ir {
                 if exp_main != &main_ll_sha {
