@@ -319,6 +319,7 @@ pub struct HeaderIndex {
     pub(crate) constructor_fields: std::collections::HashMap<u32, Vec<crate::projections::Field>>,
     sequence_success: std::collections::HashMap<u32, u32>,
     string_constructor: Option<u32>,
+    list_map: Option<u32>,
     // Indexed by resolved definition, never by a source-level alias.
     runtime_imports: std::collections::HashMap<u32, crate::runtime_abi::RuntimeImport>,
     pub(crate) scopes: Vec<ModuleScope>,
@@ -1024,6 +1025,8 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     let (constructor_fields, variant_fields) = crate::projections::collect(ast, tokens, &defs, &scopes);
     let mut hdr = HeaderIndex {
         constructor_fields, variant_fields,
+        list_map: mod_name_map.get(fnv1a(b"data/list"))
+            .and_then(|module| mod_tables[module as usize].get(fnv1a(b"map"))),
         string_constructor,
         sequence_success: Default::default(),
         runtime_imports,
@@ -1843,7 +1846,11 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
                 // 0-arity built-in runtime intrinsics (`cli-argc`, `time-now-ns`)
-                let target = self.resolve_global(h);
+                // Surface parMap takes a list. A single worker can use the
+                // standard ordered map directly, without array conversions.
+                let target = self.resolve_global(h).or_else(|| {
+                    if h == fnv1a(b"parMap") { self.hdr.list_map } else { None }
+                });
                 if let (None, Some((rt_id, 0))) = (target, lookup_rt_intrinsic(h)) {
                     self.is_leaf = false;
                     let c = self.chunk.push(CORE_INTRINSIC, CT_I64, rt_id, 0, 0);

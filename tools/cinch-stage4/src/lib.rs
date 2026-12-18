@@ -2101,6 +2101,20 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
+    fn single_worker_par_map_preserves_list_order() {
+        let src = stage4_fixture("par_map");
+        let exe = build_modules("par_map", &[
+            ("data/core", include_str!("../../../packages/stdlib/data/core.cinch")),
+            ("data/list", include_str!("../../../packages/stdlib/data/list.cinch")),
+            ("Main", &src),
+        ]);
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
     fn sequencing_providers_unwrap_success_and_short_circuit_failure() {
         let src = stage4_fixture("sequencing");
         let exe = build_modules("sequencing", &[
@@ -2133,6 +2147,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     #[test]
     fn nested_closures_forward_grandparent_captures() {
         let exe = build_fixture("nested_capture");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn sigils_distinguish_functions_with_the_same_prefix() {
+        let exe = build_fixture("sigils");
         let status = std::process::Command::new(&exe).status().unwrap();
         std::fs::remove_file(exe).unwrap();
         assert_eq!(status.code(), Some(42));

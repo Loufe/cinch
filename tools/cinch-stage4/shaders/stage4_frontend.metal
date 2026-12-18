@@ -154,34 +154,18 @@ inline uint scan_slice_impl(
         uchar kind = TOK_PUNCT;
         ulong h = FNV_OFFSET;
 
-        if (is_alpha_lower(c)) {
-            kind = TOK_VAR;
+        if (is_alpha_lower(c) || is_alpha_upper(c)) {
+            kind = is_alpha_lower(c) ? TOK_VAR : TOK_CON;
             while (pos < end) {
                 uchar ch = src[pos];
-                if (is_ident_cont(ch)) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else if (ch == '-' && pos + 1 < end && (is_alpha_lower(src[pos + 1]) || is_digit(src[pos + 1]))) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else {
-                    break;
+                if (!is_ident_cont(ch)) {
+                    uchar next = pos + 1 < end ? src[pos + 1] : 0;
+                    bool bang = ch == '!' && next != '(' && next != '[' && next != '{';
+                    bool glue = ch == '-' && ((is_ident_cont(next) && !is_digit(next)) || next == '!' || next == '?');
+                    if (ch != '?' && !bang && !glue) break;
                 }
-            }
-            if (EMIT) {
-                uint tlen = pos - tok_start;
-                if (is_keyword_bytes(src, tok_start, tlen)) kind = TOK_WORD;
-            }
-        } else if (is_alpha_upper(c)) {
-            kind = TOK_CON;
-            while (pos < end) {
-                uchar ch = src[pos];
-                if (is_ident_cont(ch)) {
-                    if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
-                    pos++;
-                } else {
-                    break;
-                }
+                if (EMIT) h = (h ^ (ulong)ch) * FNV_PRIME;
+                pos++;
             }
             if (EMIT && is_keyword_bytes(src, tok_start, pos - tok_start)) kind = TOK_WORD;
         } else if (is_digit(c)) {

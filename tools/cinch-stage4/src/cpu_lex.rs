@@ -151,42 +151,28 @@ pub fn scan_slice_cpu(
         let mut kind;
         let mut h = FNV_OFFSET;
 
-        if (cc & CC_LOWER) != 0 {
-            kind = TOK_VAR;
+        if (cc & (CC_LOWER | CC_UPPER)) != 0 {
+            kind = if cc & CC_LOWER != 0 { TOK_VAR } else { TOK_CON };
+            // text/lex.scan-ident: a sigil continues a word, except for
+            // a macro bang. A dash glues to a non-digit continuation.
             while pos < end {
-                let ch = unsafe { *src.get_unchecked(pos) };
-                if (CHAR_CLASS[ch as usize] & CC_IDENT_CONT) != 0 {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else if ch == b'-'
-                    && pos + 1 < end
-                    && (CHAR_CLASS[unsafe { *src.get_unchecked(pos + 1) } as usize]
-                        & (CC_LOWER | CC_DIGIT))
-                        != 0
-                {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else {
-                    break;
+                let ch = src[pos];
+                if CHAR_CLASS[ch as usize] & CC_IDENT_CONT == 0 {
+                    match ch {
+                        b'?' => {}
+                        b'!' if pos + 1 == end || !matches!(src[pos + 1], b'(' | b'[' | b'{') => {}
+                        b'-' if pos + 1 < end => {
+                            let next = src[pos + 1];
+                            if !matches!(next, b'?' | b'!') &&
+                                CHAR_CLASS[next as usize] & (CC_IDENT_CONT | CC_DIGIT) != CC_IDENT_CONT { break; }
+                        }
+                        _ => break,
+                    }
                 }
+                h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
+                pos += 1;
             }
-            if is_keyword(&src[tok_start..pos]) {
-                kind = TOK_WORD;
-            }
-        } else if (cc & CC_UPPER) != 0 {
-            kind = TOK_CON;
-            while pos < end {
-                let ch = unsafe { *src.get_unchecked(pos) };
-                if (CHAR_CLASS[ch as usize] & CC_IDENT_CONT) != 0 {
-                    h = (h ^ (ch as u64)).wrapping_mul(FNV_PRIME);
-                    pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if is_keyword(&src[tok_start..pos]) {
-                kind = TOK_WORD;
-            }
+            if is_keyword(&src[tok_start..pos]) { kind = TOK_WORD; }
         } else if (cc & CC_DIGIT) != 0 {
             kind = TOK_INT;
             if c == b'0'

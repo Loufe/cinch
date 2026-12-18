@@ -1,0 +1,85 @@
+"""Time fresh fast builds of a rendered Stage 3 compiler on Apple Silicon.
+
+Run with the stage3 directory produced by tooling/bootstrap.sh check. The
+timed interval includes launching the release builder and linking the image.
+Source preparation, bootstrap and the changed-source smoke run separately.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+BUILDER = ROOT / "tools/cinch-stage4/target/release/cinch-stage4"
+
+
+def materialize(stage, corpus):
+    modules = json.loads((stage / "modules.json").read_text())["modules"]
+    names = sorted(set(modules) - {"Main"}) + ["Main"]
+    manifest = []
+    for name in names:
+        path = name + ".cinch"
+        source = stage / "modules" / name.replace("/", "__") / path
+        (corpus / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, corpus / path)
+        manifest.append(f'[[module]]\npath = "{path}"\n')
+    (corpus / "package.toml").write_text("".join(manifest))
+    return len(names)
+
+
+def smoke(work, compiler, archive):
+    # Reuse the same input and output names to catch stale compilation.
+    for source, expected in [("salsa_compiler/cinch_build_default_query_cache_end_to_end", 42),
+                             ("arrays/array_test_interfaces", 0)]:
+        shutil.copyfile(ROOT / "seed/tests/cinch" / (source + ".cinch"), work / "probe.cinch")
+        (work / "probe.ll").unlink(missing_ok=True)
+        subprocess.run([compiler, "--emit-ir-only", "probe.cinch", "probe.ll"],
+                       cwd=work, check=True, timeout=15)
+        subprocess.run(["clang", "-Wl,-dead_strip", "probe.ll", archive, "-o", "probe"],
+                       cwd=work, check=True)
+        result = subprocess.run([work / "probe"], cwd=work, timeout=5)
+        if result.returncode != expected:
+            raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage3", type=Path)
+    parser.add_argument("--builder", type=Path, default=BUILDER)
+    parser.add_argument("--runs", type=int, default=5)
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    stage = args.stage3.resolve()
+    archive = json.loads((stage / "base-objects.json").read_text())["runtime_archive"]
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        corpus = work / "compiler"
+        count = materialize(stage, corpus)
+        times = []
+        hashes = set()
+        for i in range(args.runs):
+            folder = work / str(i)
+            folder.mkdir()
+            image = folder / "fast"
+            cmd = [args.builder.resolve(), "build", ROOT / "packages/stdlib", corpus, "-o", image]
+            start = time.perf_counter()
+            subprocess.run(cmd, check=True, cwd=folder)
+            times.append((time.perf_counter() - start) * 1000)
+            hashes.add(hashlib.sha256(image.read_bytes()).digest())
+        if len(hashes) != 1:
+            raise RuntimeError("fresh builds produced different images")
+        print(f"{count} compiler sources plus stdlib, median wall {statistics.median(times):.2f} ms",
+              flush=True)
+        for compiler in (stage / "cinch", image):
+            smoke(work, compiler, archive)
+            print(f"{compiler.name} passed both executable probes")
+
+
+if __name__ == "__main__":
+    main()
