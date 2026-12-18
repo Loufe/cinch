@@ -38,6 +38,7 @@ pub const IR_OR: u8 = 19;
 pub const IR_CALL_DIRECT: u8 = 20; // dst = vreg, src_a = target_def_id, src_b = arg_vreg (or NO_VREG)
 pub const IR_CALL_INDIRECT: u8 = 21; // dst = vreg, src_a = fn_vreg, src_b = arg_vreg
 pub const IR_ALLOC_OBJ: u8 = 22;   // dst = vreg, src_a = tag, src_b = nfields
+pub const IR_LOAD_RAW: u8 = 57;    // src_a = address, src_b = width in bits
 pub const IR_LOAD_FIELD: u8 = 23;  // dst = vreg, src_a = obj_vreg, src_b = field_idx
 pub const IR_STORE_FIELD: u8 = 24; // dst = obj_vreg, src_a = val_vreg, src_b = field_idx
 pub const IR_RC_DUP: u8 = 25;      // dst = NO_VREG, src_a = ptr_vreg
@@ -449,6 +450,11 @@ impl<'a> FnLowerer<'a> {
                     return res;
                 }
                 let vl = self.lower_node(a, depth + 1, false);
+                if (PRIM_LOAD_U8..=PRIM_LOAD_U64).contains(&aux) {
+                    let v = self.alloc_vreg();
+                    self.chunk.emit(IR_LOAD_RAW, rep, v, vl, 8 << (aux - PRIM_LOAD_U8));
+                    return v;
+                }
                 let vr = self.lower_node(b, depth + 1, false);
                 if aux == PRIM_CONS {
                     return self.cons_cell(vl, vr);
@@ -844,6 +850,7 @@ fn is_pure_op(op: u8) -> bool {
             | IR_NOT
             | IR_BNOT
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_GLOBAL_ADDR
     )
@@ -886,6 +893,7 @@ fn op_uses_src_a_vreg(op: u8) -> bool {
             | IR_CALL_INDIRECT
             | IR_CALL_INDIRECT_N
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_ALLOC_CLOSURE
             | IR_STORE_FIELD
@@ -978,6 +986,7 @@ fn op_defines_dst_vreg(op: u8) -> bool {
             | IR_ALLOC_OBJ
             | IR_ALLOC_CLOSURE
             | IR_LOAD_FIELD
+            | IR_LOAD_RAW
             | IR_LOAD_TAG
             | IR_GLOBAL_ADDR
     )

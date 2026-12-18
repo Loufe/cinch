@@ -47,6 +47,17 @@ def smoke(work, compiler, archive):
             raise RuntimeError(f"{compiler} compiled {source} to exit {result.returncode}")
 
 
+def worker_refusal(work, compiler, config):
+    # Exercise the real CLI, including errno loads and diagnostic output.
+    result = subprocess.run(
+        [compiler, "--serve-object", "--interfaces", "missing.cpk", "--objects", config],
+        input=b"quit\n", cwd=work, capture_output=True, timeout=10,
+    )
+    if result.returncode != 7 or b"SysNotFound" not in result.stdout:
+        raise RuntimeError(f"{compiler} failed the missing package probe: {result!r}")
+    return result.stdout, result.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage3", type=Path)
@@ -79,6 +90,11 @@ def main():
         for compiler in (stage / "cinch", image):
             smoke(work, compiler, archive)
             print(f"{compiler.name} passed both executable probes")
+        normal, fast = (worker_refusal(work, exe, stage / "base-objects.json")
+                        for exe in (stage / "cinch", image))
+        if normal != fast:
+            raise RuntimeError(f"worker refusal differs: {normal!r} vs {fast!r}")
+        print("worker missing package diagnostics match")
 
 
 if __name__ == "__main__":

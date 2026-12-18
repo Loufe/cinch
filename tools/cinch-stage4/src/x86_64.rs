@@ -180,8 +180,17 @@ pub fn emit_store_rbp(out: &mut Vec<u8>, disp: i32, src: u8) {
 /// `mov dst, [base + disp]` (for non-RSP/RBP base regs; handles R12/R13 safely)
 #[inline(always)]
 pub fn emit_load_mem(out: &mut Vec<u8>, dst: u8, base: u8, disp: i32) {
-    out.push(rex(true, dst, 0, base));
-    out.push(0x8b);
+    emit_load_width(out, dst, base, disp, 64);
+}
+
+fn emit_load_width(out: &mut Vec<u8>, dst: u8, base: u8, disp: i32, width: u32) {
+    out.push(rex(width == 64, dst, 0, base));
+    match width {
+        8 => out.extend_from_slice(&[0x0f, 0xb6]), // movzx
+        16 => out.extend_from_slice(&[0x0f, 0xb7]),
+        32 | 64 => out.push(0x8b),
+        _ => unreachable!("invalid load width"),
+    }
     let need_sib = (base & 7) == 4;
     if disp == 0 && (base & 7) != 5 {
         out.push(modrm(0, dst, base));
@@ -1067,10 +1076,14 @@ fn emit_fn_x86_64(
                 }
                 store_dst(dst, rd, locs, saved_bytes, out);
             }
-            IR_LOAD_FIELD => {
+            IR_LOAD_FIELD | IR_LOAD_RAW => {
                 let ro = load_vreg(sa, RAX, locs, saved_bytes, out);
                 let rd = dst_reg(dst, locs);
-                emit_load_mem(out, rd, ro, (sb as i32).wrapping_mul(8));
+                if op == IR_LOAD_RAW {
+                    emit_load_width(out, rd, ro, 0, sb);
+                } else {
+                    emit_load_mem(out, rd, ro, (sb as i32).wrapping_mul(8));
+                }
                 store_dst(dst, rd, locs, saved_bytes, out);
             }
             IR_STORE_FIELD => {

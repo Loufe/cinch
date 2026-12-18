@@ -429,7 +429,7 @@ pub fn allocate_greedy_with_pool_in_place(
                 record_use(&mut sc.ivs, sb, pos);
                 record_def(&mut sc.ivs, dst, pos);
             }
-            IR_NEG | IR_NOT | IR_BNOT | IR_LOAD_TAG | IR_LOAD_FIELD | IR_ALLOC_CLOSURE => {
+            IR_NEG | IR_NOT | IR_BNOT | IR_LOAD_TAG | IR_LOAD_FIELD | IR_LOAD_RAW | IR_ALLOC_CLOSURE => {
                 record_use(&mut sc.ivs, sa, pos);
                 record_def(&mut sc.ivs, dst, pos);
             }

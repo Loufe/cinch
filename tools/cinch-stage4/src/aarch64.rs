@@ -971,11 +971,21 @@ fn emit_fn_aarch64(
                     kind: RELOC_BL26_RT,
                 });
             }
-            IR_LOAD_FIELD => {
+            IR_LOAD_FIELD | IR_LOAD_RAW => {
                 if !matches!(locs.get(dst as usize).copied(), None | Some(VRegLoc::Dead)) {
                     let ro = load_vreg(sa, X16, locs, spill_base_off, out);
                     let rd = dst_reg(dst, locs);
-                    emit_ldr_field(rd, ro, (sb as u64) * 8, out);
+                    if op == IR_LOAD_RAW {
+                        out.push(match sb {
+                            8 => enc_ldrb_uoff(rd, ro, 0),
+                            16 => 0x7940_0000 | (ro << 5) | rd, // ldrh
+                            32 => enc_ldr_w_uoff(rd, ro, 0),
+                            64 => enc_ldr_uoff(rd, ro, 0),
+                            _ => unreachable!("invalid load width"),
+                        });
+                    } else {
+                        emit_ldr_field(rd, ro, (sb as u64) * 8, out);
+                    }
                     store_dst(dst, rd, locs, spill_base_off, out);
                 }
             }

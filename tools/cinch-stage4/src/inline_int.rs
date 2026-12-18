@@ -170,8 +170,53 @@ impl Fragment<'_> {
         }
     }
 
+    // Pointer bindings use width zero, distinct from all integer widths.
+    // Only consume pointers introduced by inttoptr or byte addressing.
+    fn pointer(&mut self, c: &mut LocalCoreChunk) -> Option<u32> {
+        self.input.expect(b"ptr")?;
+        self.input.expect(b"%")?;
+        let name = self.input.next()?;
+        let i = self.bindings.iter().position(|b| b.0 == name && b.1 == 0)?;
+        Some(c.push(CORE_LOCAL, CT_I64, 0, u32::from(self.arity) + i as u32, 0))
+    }
+
     fn instruction(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
         let op = self.input.next()?;
+        if op == b"inttoptr" {
+            self.input.expect(b"i64")?;
+            let address = self.operand(c, 64)?;
+            self.input.expect(b"to")?;
+            self.input.expect(b"ptr")?;
+            return Some((0, address));
+        }
+        if op == b"getelementptr" {
+            self.input.expect(b"i8")?;
+            self.input.expect(b",")?;
+            let base = self.pointer(c)?;
+            self.input.expect(b",")?;
+            self.input.expect(b"i64")?;
+            let offset = self.operand(c, 64)?;
+            return Some((0, c.push(CORE_PRIMOP, CT_I64, PRIM_ADD, base, offset)));
+        }
+        if op == b"load" {
+            let width = self.input.width()?;
+            let load = match width {
+                8 => PRIM_LOAD_U8,
+                16 => PRIM_LOAD_U16,
+                32 => PRIM_LOAD_U32,
+                64 => PRIM_LOAD_U64,
+                _ => return None,
+            };
+            self.input.expect(b",")?;
+            let ptr = self.pointer(c)?;
+            self.input.expect(b",")?;
+            self.input.expect(b"align")?;
+            let align = std::str::from_utf8(self.input.next()?).ok()?.parse::<u32>().ok()?;
+            if !align.is_power_of_two() {
+                return None;
+            }
+            return Some((width, c.push(CORE_PRIMOP, CT_I64, load, ptr, NO_CORE)));
+        }
         if op == b"select" {
             self.input.expect(b"i1")?;
             let condition = self.operand(c, 1)?;
