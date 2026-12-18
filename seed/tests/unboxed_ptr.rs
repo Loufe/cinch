@@ -42,6 +42,14 @@ fn matches_unit_define(line: &str, unit: &str) -> bool {
     if !line.starts_with("define ") {
         return false;
     }
+    // The in-memory seed uses the implicit module "main". The staged
+    // frontend compiles the fixture from a file called Main.cinch.
+    let seed_unit = unit.strip_prefix("Main.").map(|name| format!("main.{name}"));
+    if let Some(name) = seed_unit {
+        if line.contains(&format!("@\"{name}\"(")) || line.contains(&format!("@\"{name}.llvm\"(")) {
+            return true;
+        }
+    }
     let candidates = [
         format!("@\"{unit}\"("),
         format!("@\"cinch.typed.m.{unit}\"("),

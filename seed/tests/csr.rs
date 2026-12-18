@@ -99,6 +99,11 @@ fn specialized_niche() {
         assert!(worker.contains(&format!("ret i64 {sentinel}\n")), "{worker}");
         assert!(!worker.contains("alloc.ctor"), "{worker}");
     }
+    let reader = ir.split("\ndefine ").find(|body| {
+        body.lines().next().unwrap_or_default().contains("read-char\"")
+    }).expect("non-inlined consumer");
+    assert!(reader.contains("choose-char#cc\"") || reader.contains("choose-char#csr\""),
+        "an immediate let-bound match should consume the packed worker: {reader}");
     assert!(ir.lines().any(|line| {
         line.starts_with("define ") && line.contains("{ i8, i64 }")
             && (line.contains("choose-word#cc\"") || line.contains("choose-word#csr\""))

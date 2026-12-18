@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge, CEArgumentsEnd, CEGiven, CEInstance)
 import cinch/core/syntax (CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal)
 import cinch/core/syntax (CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple)
@@ -476,8 +477,8 @@ lss-is-pure-spine term = case term of
 
 lss-is-indirect-head: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Nat -> Bool
 lss-is-indirect-head ctors defs-info head nargs = case head of
-  CUse _ _ cname "constructor" _ -> False
-  CUse _ _ gname "value" _ ->
+  CUse _ _ _ "constructor" _ -> False
+  CUse _ _ (GlobalSymbol gname) "value" _ ->
     if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then False
     else case hash-map-lookup gname defs-info of
       Some info -> nargs > info.arity
@@ -931,7 +932,7 @@ lss-eval ctx env gdicts st sid term = case term of
   CChar _ _ _ -> (st, sid, lss-bot)
   CSymbol _ _ _ -> (st, sid, lss-bot)
   CUnit _ _ -> (st, sid, lss-bot)
-  CUse _ _ gname "value" [] ->
+  CUse _ _ (GlobalSymbol gname) "value" [] ->
     case hash-map-lookup gname (ctx.defs-info) of
       Some info ->
         if info.is-external then
@@ -951,7 +952,7 @@ lss-eval ctx env gdicts st sid term = case term of
       None ->
         if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then (st, sid, lss-bot)
         else (st, sid, lss-top)
-  CUse _ ty cname "constructor" actuals ->
+  CUse _ ty (GlobalSymbol cname) "constructor" actuals ->
     case hash-map-lookup cname (ctx.ctors) of
       Some 0 ->
         if lss-ty-has-arrow ty || any lss-ty-has-arrow actuals then
@@ -959,7 +960,7 @@ lss-eval ctx env gdicts st sid term = case term of
           (st1, sid + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid]) (LssDictKnown []))
         else (st, sid, lss-bot)
       other -> (st, sid, lss-top)
-  CUse _ _ dname "dictionary" [] -> (st, sid, lss-eval-dict-use ctx gdicts dname)
+  CUse _ _ (GlobalSymbol dname) "dictionary" [] -> (st, sid, lss-eval-dict-use ctx gdicts dname)
   CUse _ _ _ _ _ -> (st, sid, lss-top)
   CMethod _ _ _ _ slot _ [ev] -> (st, sid, lss-eval-method ctx gdicts slot ev)
   CLambda _ _ p body ->
@@ -1076,7 +1077,7 @@ lss-eval ctx env gdicts st sid term = case term of
 
 lss-eval-app: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> CoreTerm -> (LssState, Nat, LssVal)
 lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
-  (CUse _ _ cname "constructor" _, args) ->
+  (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
     case lss-eval-list ctx env gdicts st sid args of
       (st1, sid1, avals) ->
         (case hash-map-lookup cname (ctx.ctors) of
@@ -1090,7 +1091,7 @@ lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
                 let st2 = lss-record-ctor sid1 cname avals st1 in
                 (st2, sid1 + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid1]) (LssDictKnown []))
           other -> (lss-escape-list ctx avals st1, sid1, lss-top))
-  (CUse _ _ gname "value" gactuals, args) ->
+  (CUse _ _ (GlobalSymbol gname) "value" gactuals, args) ->
     case lss-eval-list ctx env gdicts st sid args of
       (st1, sid1, avals) ->
         if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
@@ -1282,7 +1283,7 @@ lss-build-target-call ctx known-envs sp clo-var arg-vars lam =
       (case env-opt of
         None -> None
         Some env-args ->
-          let head-use = CUse sp (info.def-ty) (lam.fn-name) "value" [] in
+          let head-use = CUse sp (info.def-ty) (GlobalSymbol (lam.fn-name)) "value" [] in
           lss-rebuild-curried-call sp head-use (info.arity) (env-args <> arg-vars))
 
 lss-targets-distinct-names: List LssLam -> List String -> Bool
@@ -1306,14 +1307,14 @@ lss-build-cascade ctx known-envs sp res-ty clo-var arg-vars targets exhaustive d
     if exhaustive then lss-build-target-call ctx known-envs sp clo-var arg-vars last-t
     else case (hash-map-lookup (last-t.fn-name) (ctx.defs-info), lss-build-target-call ctx known-envs sp clo-var arg-vars last-t, pe-rebuild-spine sp clo-var arg-vars) of
       (Some info, Some yes-call, Some fallback) ->
-        let fn-use = CUse sp (info.def-ty) (last-t.fn-name) "value" []
+        let fn-use = CUse sp (info.def-ty) (GlobalSymbol (last-t.fn-name)) "value" []
             cond = lss-build-closure-cond sp clo-var fn-use last-t distinct-names
         in Some (CIf sp res-ty cond yes-call fallback)
       other -> None
   first : rest ->
     case (hash-map-lookup (first.fn-name) (ctx.defs-info), lss-build-target-call ctx known-envs sp clo-var arg-vars first, lss-build-cascade ctx known-envs sp res-ty clo-var arg-vars rest exhaustive distinct-names) of
       (Some info, Some yes-call, Some no-call) ->
-        let fn-use = CUse sp (info.def-ty) (first.fn-name) "value" []
+        let fn-use = CUse sp (info.def-ty) (GlobalSymbol (first.fn-name)) "value" []
             cond = lss-build-closure-cond sp clo-var fn-use first distinct-names
         in Some (CIf sp res-ty cond yes-call no-call)
       other -> None
@@ -1324,13 +1325,13 @@ lss-is-trivial-arg term = case term of
   CInt _ _ _ -> True
   CChar _ _ _ -> True
   CUnit _ _ -> True
-  CUse _ ty name _ _ -> pe-named ty "Bool" && (name == "True" || name == "False")
+  CUse _ ty (GlobalSymbol name) _ _ -> pe-named ty "Bool" && (name == "True" || name == "False")
   other -> False
 
 
 lss-extract-trivial-partial: LssCtx -> CoreTerm -> Option (String, List CoreTerm)
 lss-extract-trivial-partial ctx term = case pe-spine term [] of
-  (CUse _ _ gname "value" [], args) ->
+  (CUse _ _ (GlobalSymbol gname) "value" [], args) ->
     (case hash-map-lookup gname (ctx.defs-info) of
       Some info | info.eligible-target ->
         let n = list-length args in
@@ -1383,7 +1384,7 @@ lss-closure-env-info term = case term of
 
 lss-closure-is-info: CoreTerm -> Option (Nat, String, Option Nat)
 lss-closure-is-info cond = case cond of
-  CPrimitive _ _ op (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CUse _ _ fname "value" []) rest)) ->
+  CPrimitive _ _ op (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CUse _ _ (GlobalSymbol fname) "value" []) rest)) ->
     if op == "#closure-is-fn" then Some (cid, fname, None)
     else if op == "#closure-is" then case rest of
       CArgument _ (CInt _ _ env-text) (CArgumentsEnd _) ->

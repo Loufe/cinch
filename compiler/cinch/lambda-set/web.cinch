@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtorKnown, LssCtorSet, LssCtorTop, LssCtx, LssDictKnown, LssDictSet, LssDictTop, LssLam, LssLamKnown, LssLamOpen, LssLamSet, LssLamTop)
 import cinch/lambda-set/analysis (LssState, LssVal, lss-bind-pat, lss-bind-pat-list, lss-bot, lss-closure-env-info, lss-closure-is-info, lss-env-set, lss-eval-method, lss-fun-chain, lss-is-pure-spine, lss-is-trivial-arg)
 import cinch/lambda-set/analysis (lss-join-matching-sites, lss-parse-slot-idx, lss-rec-env, lss-targets-valid, lss-tkey, lss-top)
@@ -101,7 +102,7 @@ lss-same-const-term a b = case (a, b) of
   (CSymbol _ _ s1, CSymbol _ _ s2) -> s1 == s2
   (CChar _ _ s1, CChar _ _ s2) -> s1 == s2
   (CUnit _ _, CUnit _ _) -> True
-  (CUse _ _ n1 "constructor" [], CUse _ _ n2 "constructor" []) -> n1 == n2
+  (CUse _ _ (GlobalSymbol n1) "constructor" [], CUse _ _ (GlobalSymbol n2) "constructor" []) -> n1 == n2
   other -> False
 
 lss-same-capture-arg: CoreTerm -> CoreTerm -> Bool
@@ -116,7 +117,7 @@ lss-classify-slot ctx arg = case arg of
   CSymbol _ _ _ -> LssSlotConst arg
   CChar _ _ _ -> LssSlotConst arg
   CUnit _ _ -> LssSlotConst arg
-  CUse _ _ cname "constructor" [] ->
+  CUse _ _ (GlobalSymbol cname) "constructor" [] ->
     if pe-is-true arg || pe-is-false arg || pe-in-string-set cname (ctx.nullary-ctors) then
       LssSlotConst arg
     else LssSlotNonConst True
@@ -343,7 +344,7 @@ lss-recover-else-lam ctx cid scrut-lams seen else-term =
   case lss-remaining-lams scrut-lams seen of
     [single] -> Some single
     other -> case pe-spine else-term [] of
-      (CUse _ _ gname "value" _, args) ->
+      (CUse _ _ (GlobalSymbol gname) "value" _, args) ->
         (case hash-map-lookup gname (ctx.defs-info) of
           Some info ->
             let n-env = lss-count-leading-clo-envs cid args in
@@ -520,7 +521,7 @@ lss-scan-web-term ctx st caller env gdicts in-tail skip-env term wg =
     CApply _ _ _ _ -> lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg1
     CApplyEff _ _ _ _ _ -> lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg1
     CLambda _ _ _ b -> lss-wg-taint-val st val (lss-scan-web-term ctx st caller env gdicts False skip-env b wg1)
-    CUse _ _ gname "value" gactuals ->
+    CUse _ _ (GlobalSymbol gname) "value" gactuals ->
       (case hash-map-lookup gname (ctx.defs-info) of
         Some info | info.arity > 0 ->
           let lam = LssLam gname 0
@@ -630,7 +631,7 @@ lss-wg-consume-lams lams wg = foldl (\acc lam -> case lss-wg-intern lam acc of (
 lss-scan-web-app: LssCtx -> LssState -> String -> HashMap Nat LssVal -> HashMap String LssDictSet -> Bool -> Option Nat -> CoreTerm -> LssWebGraph -> LssWebGraph
 lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spine term [] of
   (head, args) -> case head of
-    CUse _ _ cname "constructor" _ ->
+    CUse _ _ (GlobalSymbol cname) "constructor" _ ->
       let val = lss-eval-ro ctx st env gdicts term in
       let w1 = if lss-is-ctor-unsafe (val.ctors) then lss-taint-args-list ctx st env gdicts args wg
             else case val.ctors of
@@ -640,7 +641,7 @@ lss-scan-web-app ctx st caller env gdicts in-tail skip-env term wg = case pe-spi
                   None -> wg)
               other -> wg in
       lss-scan-web-list ctx st caller env gdicts skip-env args w1
-    CUse _ _ gname "value" gactuals ->
+    CUse _ _ (GlobalSymbol gname) "value" gactuals ->
       let w1 = (if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then wg
             else case hash-map-lookup gname (ctx.defs-info) of
               None -> lss-taint-args-list ctx st env gdicts args wg
@@ -850,7 +851,7 @@ lss-const-slot-allowed ctx lit fty =
       CUnit _ _ -> pe-named fty "Unit"
       CString _ _ _ -> pe-named fty "String" || pe-named fty "data/string.String"
       CSymbol _ _ _ -> True
-      CUse _ _ cname "constructor" [] -> pe-is-true lit || pe-is-false lit || pe-in-string-set cname (ctx.nullary-ctors)
+      CUse _ _ (GlobalSymbol cname) "constructor" [] -> pe-is-true lit || pe-is-false lit || pe-in-string-set cname (ctx.nullary-ctors)
       other -> False)
 
 lss-dead-slot-allowed: LssCtx -> HashMap String CoreData -> UType -> Bool
@@ -930,7 +931,7 @@ lss-build-flat-params splans pats ptys nid = case splans of
                   let next-lets = case p of
                         CPVar lsp lty lid lname ->
                           let cty = lss-fun-chain sub-tys lty
-                              cuse = CUse lsp cty sctor "constructor" []
+                              cuse = CUse lsp cty (GlobalSymbol sctor) "constructor" []
                           in (case pe-rebuild-spine lsp cuse sub-vars of
                             Some ctor-term -> (lid, lname, lty, ctor-term) : more-lets
                             None -> more-lets)

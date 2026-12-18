@@ -1,3 +1,4 @@
+import cinch/nominal (GlobalSymbol)
 import cinch/layout (specialized-niche)
 
 import cinch/runtime-ir/cache
@@ -138,7 +139,7 @@ subst-given-ev-args sym replacement args = case args of
   other -> other
 static-with-instance: Writer -> CoreTerm -> Option (Span, UType, String, List UType)
 static-with-instance w value = case value of
-  CUse sp vty factory role actuals | role == "instance" || role == "implicit-instance" ->
+  CUse sp vty (GlobalSymbol factory) role actuals | role == "instance" || role == "implicit-instance" ->
     (case instance-named factory ((writer-program w).instances) of
       Some inst -> if list-null (scheme-requirements (inst.scheme)) && not (has-strict-values w inst (inst.fields)) then Some (sp, vty, factory, actuals) else None
       None -> case instance-binding factory (writer-program w) of
@@ -206,7 +207,7 @@ handler-apply sp fun values = case values of
     other -> None
 handler-dispatch: HandlerLowering -> Span -> UType -> CoreTerm -> (CoreTerm -> Nat -> Result String (CoreTerm, Nat)) -> Nat -> Result String (CoreTerm, Nat)
 handler-dispatch context sp response term next cursor = case (context, head term) of
-  (HandlerLowering label output row frame operations, CUse at operation name role actuals) ->
+  (HandlerLowering label output row frame operations, CUse at operation (GlobalSymbol name) role actuals) ->
     if role /= "operation" then Err "handled effect escaped its lexical operation call" else
     (case handler-operation-slot name operations of
       None -> Err "handled operation has no checked dispatch slot"
@@ -312,7 +313,7 @@ frame-rhs-shape w rhs = case rhs of
         if description-escaped desc then None else Some (planned, desc, actual)
     None -> None)
   other -> case head rhs of
-    CUse at cty name role actuals | (role == "constructor") ->
+    CUse at cty (GlobalSymbol name) role actuals | (role == "constructor") ->
       let args = arguments rhs []
           n = list-length args
       in if n == 0 || n > 8 then None
@@ -442,13 +443,13 @@ ev-operation-closure sp orig-ty cur-ty name actuals next-id acc = case cur-ty of
     if ev-is-op-arrow result then
       CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-operation-closure sp orig-ty result name actuals (next-id + 1) (acc <> [arg]))
     else
-      CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-build-op-spine sp (CUse sp orig-ty name "operation" actuals) (acc <> [arg]))
+      CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-build-op-spine sp (CUse sp orig-ty (GlobalSymbol name) "operation" actuals) (acc <> [arg]))
   UPi id pname domain row result ->
     let arg = CLocal sp domain next-id "#op-arg" [] in
     if ev-is-op-arrow result then
       CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-operation-closure sp orig-ty result name actuals (next-id + 1) (acc <> [arg]))
     else
-      CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-build-op-spine sp (CUse sp orig-ty name "operation" actuals) (acc <> [arg]))
+      CLambda sp cur-ty (CPVar sp domain next-id "#op-arg") (ev-build-op-spine sp (CUse sp orig-ty (GlobalSymbol name) "operation" actuals) (acc <> [arg]))
   UProofFun predicate row result ->
     CLambda sp cur-ty (CPProof sp predicate next-id "#op-proof") (ev-operation-closure sp orig-ty result name actuals (next-id + 1) acc)
   other -> CPrimitive sp cur-ty "#unhandled-operation" (CArgumentsEnd sp)
@@ -1036,7 +1037,7 @@ csr-term-leaves fuel scoped self-name term = case term of
   other -> case erased-constructor-call term [] of
     Some (name, actuals, args) -> Some ([(name, args)], [])
     None -> case term of
-      CUse sp ty name role actuals | role == "constructor" -> Some ([(name, [])], [])
+      CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" -> Some ([(name, [])], [])
       other2 -> if fuel == 0 then None else (case call-spine term [] of
         -- A saturated monomorphic self edge inherits the plan determined
         -- by the terminating branches. It contributes no new constructors.
@@ -1188,8 +1189,8 @@ csr-match-arm plan cname = case plan of
 
 global-tail-call: List CoreDefinition -> Nat -> Writer -> CoreTerm -> Option (String, List Nat, List CoreEvidence, List CoreTerm)
 global-tail-call definitions group w term = case head term of
-  CUse sp ty name role actuals | role /= "foreign" -> global-tail-target definitions group w name actuals [] (arguments term [])
-  CQualifiedUse sp ty name role actuals evidence -> global-tail-target definitions group w name actuals evidence (arguments term [])
+  CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" -> global-tail-target definitions group w name actuals [] (arguments term [])
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> global-tail-target definitions group w name actuals evidence (arguments term [])
   other -> None
 
 -- | Admit a source tail edge only when both its evidence and ordinary arguments
@@ -1250,7 +1251,7 @@ splice-at-str idx replacement xs = case xs of
 
 unboxed-self-call: String -> List Nat -> Nat -> Nat -> String -> Nat -> Writer -> CoreTerm -> Option (List CoreTerm)
 unboxed-self-call self-name self-classes orig-arity pi cname k w term = case head term of
-  CUse sp ty name role actuals | role /= "foreign" && role /= "constructor" && name == self-name ->
+  CUse sp ty (GlobalSymbol name) role actuals | role /= "foreign" && role /= "constructor" && name == self-name ->
     let args = arguments term [] in
     if list-length args == orig-arity then
       (case worker-definition name w of

@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
 import cinch/type/syntax (IntrinsicOrigin, KType, Kind, Store, UApp, UArg, UCon, UForall, UFun, UFunEff, UIndex, UPi, UProofFun, URefine, URequire, USigma, UTuple, UType, UUsageArrow, add-error, store-error-count, type-text)
@@ -388,7 +389,7 @@ check-value-term def-sp word-bits no-alloc no-raw-ptr datas term st =
           None -> add-error sp "FixedArray requires a POD (non-refcounted) element type" s0)
         None -> s0) in
       check-value-term sp word-bits no-alloc no-raw-ptr datas args s1
-    CQualifiedUse sp ty name role actuals evidence ->
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
       check-boxed-evidences datas evidence s0
     CMethod sp ty name owner slot actuals evidence ->
       check-boxed-evidences datas evidence s0
@@ -504,8 +505,8 @@ cow-call-target-local: CoreTerm -> Option (Span, String, Nat, String)
 cow-call-target-local term =
   let (head, args) = unwrap-core-app term [] in
   let callee-info = (case head of
-    CUse hsp _ callee role _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
-    CQualifiedUse hsp _ callee role _ _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
+    CUse hsp _ (GlobalSymbol callee) role _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
+    CQualifiedUse hsp _ (GlobalSymbol callee) role _ _ -> if role /= "constructor" && core-cow-inplace-callee callee then Some (hsp, callee) else None
     other -> None) in
   case (callee-info, args) of
     (Some (hsp, callee), first : _) -> (case first of
@@ -591,7 +592,7 @@ eval-bounded-term def-name cap ds datas term st = case term of
   CRecursiveFunctions sp ty binds body ->
     let (nb, s1) = eval-bounded-term def-name cap ds datas body st in
     (nb + 1, s1)
-  CUse sp ty name role actuals ->
+  CUse sp ty (GlobalSymbol name) role actuals ->
     if name == def-name then
       (0, add-error sp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") st)
     else (0, st)
@@ -603,20 +604,20 @@ eval-bounded-app sp def-name cap ds datas term st =
   let (head, args) = unwrap-core-app term [] in
   let (na, s1) = eval-bounded-terms def-name cap ds datas args st in
   case head of
-    CUse hsp hty cname "constructor" actuals ->
+    CUse hsp hty (GlobalSymbol cname) "constructor" actuals ->
       let cost = if list-length args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1 in
       (na + cost, s1)
-    CQualifiedUse hsp hty cname "constructor" actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol cname) "constructor" actuals evs ->
       let cost = if list-length args == 0 || is-elided-ctor-in-datas datas cname then 0 else 1 in
       (na + cost, s1)
-    CUse hsp hty callee role actuals ->
+    CUse hsp hty (GlobalSymbol callee) role actuals ->
       if callee == def-name then
         (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") s1)
       else case decl-callee-alloc-bound callee ds of
         Some k -> (na + k, s1)
         None -> if core-zero-alloc-callee callee then (na, s1)
           else (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: callee `" <> callee <> "` has no verified allocation bound") s1)
-    CQualifiedUse hsp hty callee role actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol callee) role actuals evs ->
       if callee == def-name then
         (na, add-error hsp ("`#[alloc \"bounded(" <> int-to-string (nat-to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: unbounded recursion is forbidden") s1)
       else case decl-callee-alloc-bound callee ds of
@@ -756,7 +757,7 @@ check-in-place-app: Span -> String -> List Decl -> List CoreData -> CoreTerm -> 
 check-in-place-app sp def-name ds datas term credits st =
   let (head, args) = unwrap-core-app term [] in
   case head of
-    CUse hsp hty callee role actuals ->
+    CUse hsp hty (GlobalSymbol callee) role actuals ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         check-in-place-cow-args def-name ds datas (core-cow-callback-index callee) 0 args credits st
       else
@@ -769,7 +770,7 @@ check-in-place-app sp def-name ds datas term credits st =
             None -> (c1, add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: constructor `" <> callee <> "` requires a matching in-place reuse credit") s1)
         else if callee == def-name || core-zero-alloc-callee callee || decl-is-in-place-or-no-alloc callee ds then (c1, s1)
         else (c1, add-error hsp ("`#[alloc(\"in-place\")]` on " <> def-name <> " asserts in-place execution: callee `" <> callee <> "` is not verified `#[no-alloc]` or `#[alloc(\"in-place\")]`") s1)
-    CQualifiedUse hsp hty callee role actuals evs ->
+    CQualifiedUse hsp hty (GlobalSymbol callee) role actuals evs ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         check-in-place-cow-args def-name ds datas (core-cow-callback-index callee) 0 args credits st
       else

@@ -1,3 +1,4 @@
+import cinch/nominal (GlobalSymbol)
 import cinch/index
 import cinch/type/syntax (BufferLength, KProp, KType, Kind, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UPi, UProofFun, UPropAnd, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, URefine, URequire, URigid, URow, UTuple, UType, UUsageArrow, UsageZero, WordToNat, index-measure-name, index-of-type, integer-carrier, integer-literal-valid, normalize-index, promoted-ctor-name, type-text, value-kind)
 import cinch/type/pretty (apply-app-spine, empty-store, unwrap-app-spine)
@@ -131,7 +132,7 @@ decision-operand gamma facts term = case term of
     else if operation == "copy-out" then
       (case local-borrow-index gamma ty first of Some reading -> True; None -> False)
     else operation == "negate" && same-number-sort ty (core-type first) && not (nat-type ty) && decision-operand gamma facts first
-  CApply sp ty (CUse at function symbol role []) input ->
+  CApply sp ty (CUse at function (GlobalSymbol symbol) role []) input ->
     if byte-length-function ty function symbol role then
       proof-term gamma facts input && (case ordinary-index gamma facts term of
         Some (UIndexByteLength value) -> True
@@ -330,7 +331,7 @@ ordinary-arithmetic gamma facts term = case term of
     Some value -> Some value
     None -> if contract-equal (core-effects term) (URow UEnd) && discharged gamma facts ty certificates body
       then refinement-equality-reading gamma ty else None
-  CApply s ty (CUse at function symbol role []) input ->
+  CApply s ty (CUse at function (GlobalSymbol symbol) role []) input ->
     if byte-length-function ty function symbol role then
       (case actual-index gamma facts input of Some value -> byte-observation-reading gamma value; None -> None)
     else if string-length-function ty function symbol role then
@@ -442,7 +443,7 @@ scoped-core-condition gamma facts term = if not (bool-type (core-type term)) the
       None -> case negated-condition-input gamma term of
         Some argument -> (case scoped-core-condition gamma facts argument of Some predicate -> Some (PNegate predicate); None -> None)
         None -> None)
-  CUse s ty name role [] -> if role == "constructor" then
+  CUse s ty (GlobalSymbol name) role [] -> if role == "constructor" then
     (if name == "True" then Some PTruth else if name == "False" then Some PFalsehood else None) else None
   CIf s ty condition yes no -> case scoped-core-condition gamma facts condition of
     Some p -> case scoped-core-condition gamma (p : facts) yes of
@@ -544,7 +545,7 @@ ordering-key-reading gamma facts sp result key input = case key of
   other -> core-arithmetic gamma facts (CApply sp result key input)
 ordering-operands: ProofScope -> List Proposition -> CoreTerm -> Option (Arithmetic, Arithmetic)
 ordering-operands gamma facts term = case term of
-  CApply sp result (CApply at next (CApply ap rest (CQualifiedUse source function name role [input, key] [CEInstance evidence factory dictionary [] (CEArgumentsEnd end)]) project) first) second ->
+  CApply sp result (CApply at next (CApply ap rest (CQualifiedUse source function (GlobalSymbol name) role [input, key] [CEInstance evidence factory dictionary [] (CEArgumentsEnd end)]) project) first) second ->
     case body-binding name (scope-bodies gamma) of
       Some binding -> (case keyed-ordering-slots (binding-function binding) of
         Some (less, greater) ->
@@ -1005,8 +1006,8 @@ proof-refined-term gamma facts term = if not (is-refinement (core-type term) && 
   -- Global references inherit the checked source/interface scheme, just
   -- as ordinary globals do. This is still the partial scope/certificate
   -- checker, not an independent validator of the global environment.
-  CUse s ty name role actuals -> role /= "local" && closed-types actuals
-  CQualifiedUse s ty name role actuals evidence -> role /= "local" && closed-types actuals && evidences-closed evidence
+  CUse s ty _ role actuals -> role /= "local" && closed-types actuals
+  CQualifiedUse s ty _ role actuals evidence -> role /= "local" && closed-types actuals && evidences-closed evidence
   CMethod s ty name owner slot actuals evidence -> closed-types actuals && evidences-closed evidence && (case evidence of first : rest -> True; [] -> False)
   CRefine s ty evidence body -> certified-refinement gamma facts ty evidence body
   CRefineProof s ty witness body -> scoped-refinement-proof gamma facts ty witness body
@@ -1893,7 +1894,7 @@ core-proof-actual-argument-total gamma facts term =
   else core-proof-runtime-total gamma facts term
 core-proof-actual-reference-total: ProofScope -> List Proposition -> CoreTerm -> Bool
 core-proof-actual-reference-total gamma facts term = case core-proof-spine term [] of
-  (CUse sp ty name role actuals, arguments) ->
+  (CUse sp ty (GlobalSymbol name) role actuals, arguments) ->
     role == "value" && core-application-chain gamma facts term &&
       (case core-reduction-definition gamma name of
         Some definition -> core-proof-actual-arguments-total gamma facts arguments
@@ -1915,7 +1916,7 @@ core-proof-actual-inputs-total gamma facts term = case term of
       core-proof-actual-argument-total gamma facts argument
   CPolyElim sp ty value actuals -> core-proof-actual-inputs-total gamma facts value
   CDischarge sp ty evidence dictionary-free body -> core-proof-actual-inputs-total gamma facts body
-  CUse sp ty name role actuals -> role == "value"
+  CUse sp ty _ role actuals -> role == "value"
   other -> False
 #[diverges]
 scoped-erased-witness-lemmas: List PromotedFn -> List (String, Bool, Scheme) -> ProofScope -> List Proposition -> UType -> CoreTerm -> Bool
@@ -2128,9 +2129,9 @@ scoped-constructor-index gamma facts term = case constructor-app-parts term of
     None -> None)
 scoped-list-index: ProofScope -> List Proposition -> CoreTerm -> Option UType
 scoped-list-index gamma facts term = case term of
-  CUse sp ty name role actuals | (name == global-data-core-nil) && role == "constructor" ->
+  CUse sp ty (GlobalSymbol name) role actuals | (name == global-data-core-nil) && role == "constructor" ->
     checked-list-index gamma facts term UEnd
-  CApply sp ty (CApply at partial (CUse origin constructor name role actuals) first) rest
+  CApply sp ty (CApply at partial (CUse origin constructor (GlobalSymbol name) role actuals) first) rest
       | (name == global-data-core-cons) && role == "constructor" ->
     (case actual-index gamma facts first of
       Some head -> case actual-index gamma facts rest of Some tail -> checked-list-index gamma facts term (UArg head tail); None -> None
@@ -2144,7 +2145,7 @@ checked-list-index gamma facts term fields = case core-list-element (core-type t
 ordinary-index: ProofScope -> List Proposition -> CoreTerm -> Option UType
 ordinary-index gamma facts term = case term of
   CDischarge sp ty certificates _ body -> scoped-guarded-call-index gamma facts term
-  CApply s ty (CUse at function symbol role []) input ->
+  CApply s ty (CUse at function (GlobalSymbol symbol) role []) input ->
     if byte-length-function ty function symbol role then
       (case actual-index gamma facts input of Some value -> (case byte-observation-reading gamma value of Some reading -> Some (UIndexByteLength value); None -> None); None -> None)
     else if string-length-function ty function symbol role then
@@ -2165,7 +2166,7 @@ ordinary-index gamma facts term = case term of
   CForget s ty body -> if forgotten gamma facts ty body then (case body of
     CRefine at refined evidence actual -> actual-index gamma facts actual
     CRefineProof at refined witness actual -> actual-index gamma facts actual
-    CApply at result (CUse source function symbol role []) input -> if byte-length-function result function symbol role then actual-index gamma facts body
+    CApply at result (CUse source function (GlobalSymbol symbol) role []) input -> if byte-length-function result function symbol role then actual-index gamma facts body
       else projected-index gamma facts ty body
     other -> projected-index gamma facts ty body) else None
   CPrimitive s ty op (CArgument a first (CArgument b second (CArgumentsEnd end))) ->
@@ -2197,7 +2198,7 @@ actual-bisim-index-in gamma facts lams term = case term of
     Some bound-u -> Some bound-u
     None -> actual-index gamma facts term
   CInt _ ty text -> case decimal-value text of Some n -> Some (UIndex ty (IInteger n)); None -> None
-  CUse _ ty symbol role _ ->
+  CUse _ ty (GlobalSymbol symbol) role _ ->
     if role == "constructor" || role == "function" || role == "value" || role == "external" then
       Some (UIndex ty (IGlobal symbol))
     else None
@@ -2267,8 +2268,8 @@ arrow-result gamma facts fun argument = if erased-value-arrow fun then None else
 required-call: ProofScope -> List Proposition -> CoreTerm -> Bool
 required-call gamma facts term = case core-type term of
   URequire predicates result -> case term of
-    CUse s ty name role actuals -> role /= "local" && closed-types actuals
-    CQualifiedUse s ty name role actuals evidence -> role /= "local" && closed-types actuals && evidences-closed evidence
+    CUse s ty _ role actuals -> role /= "local" && closed-types actuals
+    CQualifiedUse s ty _ role actuals evidence -> role /= "local" && closed-types actuals && evidences-closed evidence
     CMethod s ty name owner slot actuals evidence -> closed-types actuals && evidences-closed evidence && (case evidence of first : rest -> True; [] -> False)
     CApply s ty f x -> checked-proof-application gamma facts ty (URow UEnd) f x
     CApplyEff s ty row f x -> checked-proof-application gamma facts ty row f x
@@ -2438,7 +2439,7 @@ structural-core-call-value gamma facts domain result input rest = if not (body-t
 scoped-structural-call-index: ProofScope -> List Proposition -> CoreTerm -> Option UType
 scoped-structural-call-index gamma facts term = if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term) then None else
   case structural-core-spine (structural-core-undischarged term) [] of
-    (CUse sp function name role actuals, inputs) -> if role /= "value" then None else case structural-binding name (gamma.bodies) of
+    (CUse sp function (GlobalSymbol name) role actuals, inputs) -> if role /= "value" then None else case structural-binding name (gamma.bodies) of
       Some (sc, graph) -> case structural-core-actual-pairs (scheme-params sc) actuals of
         Some pairs -> let opened = substitute-bound pairs (scheme-body sc) in
           if not (body-types-equal opened function) then None else case structural-core-call-values gamma facts opened inputs of
@@ -2502,7 +2503,7 @@ core-strict-functional-alternatives fuel gamma visiting alternatives = case alte
 #[diverges]
 core-strict-functional-term: Nat -> ProofScope -> List String -> CoreTerm -> Bool
 core-strict-functional-term fuel gamma visiting term = if fuel == 0 || not (core-strict-functional-type (core-type term) && contract-equal (core-effects term) (URow UEnd)) then False else case term of
-  CUse sp function name role [] -> core-strict-functional-head (fuel - 1) gamma visiting function name role
+  CUse sp function (GlobalSymbol name) role [] -> core-strict-functional-head (fuel - 1) gamma visiting function name role
   CLocal sp ty id name [] -> core-strict-functional-value ty
   CInt sp ty text -> valid-number-literal ty text
   CUnit sp ty -> body-types-equal ty (UCon "Unit" KType)
@@ -2527,7 +2528,7 @@ core-strict-functional-term fuel gamma visiting term = if fuel == 0 || not (core
 scoped-opaque-call-reading: ProofScope -> List Proposition -> CoreTerm -> Option Arithmetic
 scoped-opaque-call-reading gamma facts term = if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term && integer-index-carrier (numeric-carrier-view (core-type term))) then None else
   case structural-core-spine (structural-core-undischarged term) [] of
-    (CUse sp function name role [], inputs) -> if not (core-strict-functional-head 512 gamma [] function name role) then None else case inputs of
+    (CUse sp function (GlobalSymbol name) role [], inputs) -> if not (core-strict-functional-head 512 gamma [] function name role) then None else case inputs of
       [] -> None
       other -> case structural-core-opaque-arguments gamma facts inputs of
         Some arguments -> case export-global name of
@@ -2543,7 +2544,7 @@ scoped-opaque-call-index: ProofScope -> List Proposition -> CoreTerm -> Option U
 scoped-opaque-call-index gamma facts term =
   if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term) then None else
     case (gamma.core-sources, structural-core-spine (structural-core-undischarged term) []) of
-      (Some sources, (CUse sp function name "value" [], inputs)) -> case core-reduction-definition gamma name of
+      (Some sources, (CUse sp function (GlobalSymbol name) "value" [], inputs)) -> case core-reduction-definition gamma name of
         Some definition -> case (scheme-params (definition.scheme), scheme-requirements (definition.scheme), export-global name) of
           ([], [], Ok native) -> if not (body-schemes-equal (mono function) (definition.scheme)) then None else
             case core-reduction-native sources native of
@@ -2944,12 +2945,12 @@ core-application-chain gamma facts term = case term of
   CApplyEff sp ty row function argument -> contract-equal row (URow UEnd) && core-application-chain gamma facts function && checked-proof-application gamma facts ty row function argument
   CErasedApply sp ty row function argument -> contract-equal row (URow UEnd) && core-application-chain gamma facts function && erased-application gamma facts ty row function argument
   CDischarge sp ty evidence scope body -> discharged gamma facts ty evidence body && core-application-chain gamma facts body
-  CUse sp ty name role actuals -> closed-types actuals
+  CUse sp ty _ role actuals -> closed-types actuals
   other -> False
 scoped-theorem-application: ProofScope -> List Proposition -> UType -> CoreTerm -> Bool
 scoped-theorem-application gamma facts expected term = if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && scoped-contract-equal-in gamma facts expected (core-type term)) then False else
   case (gamma.core-sources, core-proof-spine term []) of
-    (Some sources, (CUse sp function name role actuals, arguments)) -> role == "value" && (case core-reduction-definition gamma name of
+    (Some sources, (CUse sp function (GlobalSymbol name) role actuals, arguments)) -> role == "value" && (case core-reduction-definition gamma name of
       Some definition -> scheme-concludes-prop (definition.scheme)
         && core-definition-checked-contracts-closed-with-sources [] [] (gamma.bodies) (gamma.guarded-bodies) (gamma.proof-effects) sources definition
         && (case scheme-requirements (definition.scheme) of
@@ -3024,7 +3025,7 @@ core-reduction-term fuel gamma facts sources bindings term = if fuel == 0 || not
     Some value -> core-reduction-alternatives (fuel - 1) gamma facts sources bindings scrutinee value alternatives
     None -> None
   CApply sp ty function argument -> case structural-core-spine term [] of
-    (CUse at function name role [], arguments) -> if role /= "value" then None else case core-reduction-definition gamma name of
+    (CUse at function (GlobalSymbol name) role [], arguments) -> if role /= "value" then None else case core-reduction-definition gamma name of
       Some definition -> if not (body-schemes-equal (mono function) (definition.scheme)) then None else
         case core-reduction-arguments (fuel - 1) gamma facts sources bindings arguments of
           Some values -> case core-reduction-call (fuel - 1) gamma sources definition values of
@@ -3166,7 +3167,7 @@ core-proof-observation-free-term: Nat -> ProofScope -> List String -> CoreTerm -
 core-proof-observation-free-term fuel gamma visiting term =
   if fuel == 0 || not (core-proof-observation-free-type (core-type term)) then False else
     case term of
-      CUse sp ty name role actuals ->
+      CUse sp ty (GlobalSymbol name) role actuals ->
         core-proof-observation-free-types actuals &&
           (if role /= "value" && role /= "external" then True else case core-reduction-definition gamma name of
             Some definition -> core-proof-observation-free-type (scheme-body (definition.scheme)) &&
@@ -3206,7 +3207,7 @@ core-proof-universal-let-scope gamma facts id scheme rhs =
 core-proof-runtime-value-created: ProofScope -> CoreTerm -> Bool
 core-proof-runtime-value-created gamma term = case term of
   CLocal sp carrier id name [] -> (case proof-local id gamma of Some actual -> body-types-equal carrier actual; None -> False)
-  CUse sp function name role actuals -> (case core-bytes-reference-arity gamma term of Some count -> count > 0 || role == "constructor"; None -> False)
+  CUse sp function _ role actuals -> (case core-bytes-reference-arity gamma term of Some count -> count > 0 || role == "constructor"; None -> False)
   CMethod sp function name owner slot actuals evidence -> (case core-bytes-reference-arity gamma term of Some count -> count > 0; None -> False)
   other -> False
 -- The graph certifies the callee, not execution of its arguments. The
@@ -3220,7 +3221,7 @@ core-proof-certified-call-total formal gamma facts term =
       (not formal || core-proof-observation-free-type (core-type head)) &&
         (case core-bytes-reference-arity query head of
           Some arity -> arity > 0 && list-length arguments == arity &&
-            ((case head of CUse sp function name "constructor" actuals -> True; other -> False) ||
+            ((case head of CUse sp function (GlobalSymbol name) "constructor" actuals -> True; other -> False) ||
               (case scoped-structural-call-index query facts term of Some value -> True; None -> False) ||
               (case checked-total-index query facts term of Some value -> True; None -> False)) &&
             core-proof-runtime-arguments-total formal gamma facts arguments
@@ -3262,7 +3263,7 @@ core-proof-term-total-expr gamma facts callees self-idx arity origins ctors term
   if kind-equal (type-kind (core-type term)) KType && not (scheme-concludes-prop (mono (core-type term))) then
     (if core-proof-universal-runtime-total gamma facts term then Some [] else None)
   else case term of
-  CUse sp ty name role actuals ->
+  CUse sp ty (GlobalSymbol name) role actuals ->
     if not (scheme-concludes-prop (mono ty) || core-proof-universal-runtime-total gamma facts term) then None
     else case callees name of Some (dst-idx, dst-arity) -> if dst-arity == 0 then Some [SizeGraph self-idx dst-idx arity 0 []] else None; None -> Some []
   CApply sp ty function argument -> core-proof-call-total gamma facts callees self-idx arity origins ctors term
@@ -3295,7 +3296,7 @@ core-proof-call-total: ProofScope -> List Proposition -> (String -> Option (Nat,
 core-proof-call-total gamma facts callees self-idx arity origins ctors term =
   if not (scheme-concludes-prop (mono (core-type term))) then (if core-proof-universal-runtime-total gamma facts term then Some [] else None)
   else case structural-core-spine term [] of
-    (CUse sp ty name role actuals, arguments) ->
+    (CUse sp ty (GlobalSymbol name) role actuals, arguments) ->
       (case core-proof-terms-total gamma facts callees self-idx arity origins ctors arguments of
         None -> None
         Some arg-graphs -> case callees name of
@@ -3357,7 +3358,7 @@ core-definition-checked-contracts-closed-with-sources fams proms checked guards 
 core-primitive-call: ProofScope -> List Proposition -> CoreTerm -> Option (PrimitiveImplementation, List CoreTerm)
 core-primitive-call gamma facts term = if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term) then None else
   case (gamma.core-sources, structural-core-spine (structural-core-undischarged term) []) of
-    (Some sources, (CUse sp function name role [], arguments)) -> if role /= "intrinsic" && role /= "foreign" then None else
+    (Some sources, (CUse sp function (GlobalSymbol name) role [], arguments)) -> if role /= "intrinsic" && role /= "foreign" then None else
       case hash-map-lookup name (sources.primitives) of
         Some (views, implementation) -> if core-primitive-view function views && core-primitive-source-matches name role (mono function) implementation && kind-equal (type-kind (core-type term)) KType
           && not (case arrow-shape (core-type term) of UFun a b -> True; UFunEff a row b -> True; UPi id display a row b -> True; other -> False)
@@ -3369,7 +3370,7 @@ core-wrapper-expand: Nat -> List String -> ProofScope -> List Proposition -> Cor
 core-wrapper-expand fuel visiting gamma facts term = if fuel == 0 then None else case core-primitive-call gamma facts term of
   Some primitive -> Some term
   None -> case (gamma.core-sources, structural-core-spine (structural-core-undischarged term) []) of
-    (Some sources, (CUse sp function name "value" [], arguments)) -> if total-core-has name visiting then None else case core-reduction-definition gamma name of
+    (Some sources, (CUse sp function (GlobalSymbol name) "value" [], arguments)) -> if total-core-has name visiting then None else case core-reduction-definition gamma name of
       Some definition -> if not (body-schemes-equal (mono function) (definition.scheme) && core-application-chain gamma facts term && proof-term gamma facts term) then None else
         (case definition.clauses of
           [CoreClause at patterns body] -> case core-wrapper-bindings patterns arguments of
@@ -3382,7 +3383,7 @@ core-wrapper-expand fuel visiting gamma facts term = if fuel == 0 then None else
     other -> None
 scoped-core-wrapper-call: ProofScope -> List Proposition -> CoreTerm -> Option CoreTerm
 scoped-core-wrapper-call gamma facts term = case structural-core-spine (structural-core-undischarged term) [] of
-  (CUse sp function name "value" actuals, arguments) -> core-wrapper-expand 32 [] gamma facts term
+  (CUse sp function (GlobalSymbol name) "value" actuals, arguments) -> core-wrapper-expand 32 [] gamma facts term
   other -> None
 
 normalize-core-type-facts: ProofScope -> List Proposition -> UType -> UType
@@ -3577,7 +3578,7 @@ core-bytes-index fuel gamma facts value world = if fuel == 0 || not (valid-type 
       other -> None
     None -> None
   UIndexConstructor name function UEnd -> if bool-type function then
-    core-bytes-call (fuel - 1) gamma facts (CUse (Span 0 0 1 1) function name "constructor" []) function [] world
+    core-bytes-call (fuel - 1) gamma facts (CUse (Span 0 0 1 1) function (GlobalSymbol name) "constructor" []) function [] world
     else None
   UIndex carrier (IInteger number) -> case core-bv-literal carrier number of Some result -> Some (result, world); None -> None
   UIndex carrier (IGlobal name) -> if bool-type carrier && (name == "True" || name == "False") then Some (CBBoolean (BvConstant 1 (if name == "True" then 1 else 0)), world) else None
@@ -3734,7 +3735,7 @@ core-bv-scalar-terms fuel gamma visiting terms = case terms of [] -> True; first
 core-bv-scalar-term: Nat -> ProofScope -> List String -> CoreTerm -> Bool
 core-bv-scalar-term fuel gamma visiting term = if fuel == 0 || not (core-bv-scalar-type (core-type term) && contract-equal (core-effects term) (URow UEnd)) then False else
   (case term of
-    CUse sp function name role [] -> if role == "constructor" then (name == "True" || name == "False") && bool-type function else case gamma.core-sources of
+    CUse sp function (GlobalSymbol name) role [] -> if role == "constructor" then (name == "True" || name == "False") && bool-type function else case gamma.core-sources of
       Some sources -> if role == "value" then (case core-reduction-definition gamma name of Some definition -> body-schemes-equal (mono function) (definition.scheme) && core-bv-scalar-definition (fuel - 1) gamma visiting definition; None -> False)
         else if role == "intrinsic" || role == "foreign" then (case hash-map-lookup name (sources.primitives) of
           Some (views, implementation) -> core-primitive-view function views && core-bv-scalar-primitive gamma function implementation
@@ -3871,12 +3872,12 @@ core-bytes-write gamma facts destination event world = case world of
 core-bytes-condition: ProofScope -> List Proposition -> CoreBytesValue -> Option Bool
 core-bytes-condition gamma facts value = case value of
   CBCondition proposition -> if core-bytes-prove facts proposition then Some True else if core-bytes-prove facts (PNegate proposition) then Some False else None
-  CBConstruct ty name [] -> case scoped-core-condition gamma facts (CUse (Span 0 0 1 1) ty name "constructor" []) of Some proposition -> core-bytes-condition gamma facts (CBCondition proposition); None -> None
+  CBConstruct ty name [] -> case scoped-core-condition gamma facts (CUse (Span 0 0 1 1) ty (GlobalSymbol name) "constructor" []) of Some proposition -> core-bytes-condition gamma facts (CBCondition proposition); None -> None
   other -> core-bv-condition gamma facts value
 #[diverges]
 core-bytes-reference-arity: ProofScope -> CoreTerm -> Option Nat
 core-bytes-reference-arity gamma head = case (gamma.core-sources, head) of
-  (Some sources, CUse sp function name role actuals) ->
+  (Some sources, CUse sp function (GlobalSymbol name) role actuals) ->
     if role == "constructor" then (if core-bv-constructor-authorized sources name function actuals then Some (core-bytes-arity function) else None)
     else if role == "intrinsic" || role == "foreign" then (case actuals of
       [] -> case hash-map-lookup name (sources.primitives) of
@@ -3894,14 +3895,14 @@ core-bytes-reference-arity gamma head = case (gamma.core-sources, head) of
           None -> None
         other -> None
   (Some sources, CMethod sp function name owner slot actuals evidence) -> case checked-core-method-body gamma head of
-    Some binding -> core-bytes-reference-arity gamma (CUse sp (scheme-body (binding-scheme binding)) (binding-name binding) (binding-role binding) [])
+    Some binding -> core-bytes-reference-arity gamma (CUse sp (scheme-body (binding-scheme binding)) (GlobalSymbol (binding-name binding)) (binding-role binding) [])
     None -> None
   other -> None
 core-bytes-reference: Nat -> ProofScope -> List Proposition -> CoreTerm -> CoreBytesWorld -> Option (CoreBytesValue, CoreBytesWorld)
 core-bytes-reference fuel gamma facts head world = case core-bytes-reference-arity gamma head of
   Some 0 -> case head of
     CMethod sp function name owner slot actuals evidence -> case checked-core-method-body gamma head of
-      Some binding -> core-bytes-call fuel gamma facts (CUse sp (scheme-body (binding-scheme binding)) (binding-name binding) (binding-role binding) []) (core-type head) [] world
+      Some binding -> core-bytes-call fuel gamma facts (CUse sp (scheme-body (binding-scheme binding)) (GlobalSymbol (binding-name binding)) (binding-role binding) []) (core-type head) [] world
       None -> None
     other -> core-bytes-call fuel gamma facts head (core-type head) [] world
   Some count -> Some (CBCallable head [], world)
@@ -3915,7 +3916,7 @@ core-bytes-apply-callable fuel gamma facts head result reversed world = case cor
 #[diverges]
 core-bytes-call: Nat -> ProofScope -> List Proposition -> CoreTerm -> UType -> List CoreBytesValue -> CoreBytesWorld -> Option (CoreBytesValue, CoreBytesWorld)
 core-bytes-call fuel gamma facts head result arguments world = if fuel == 0 then None else case (gamma.core-sources, head) of
-  (Some sources, CUse sp function name role actuals) -> if not (core-bv-call-types function arguments result) then None else
+  (Some sources, CUse sp function (GlobalSymbol name) role actuals) -> if not (core-bv-call-types function arguments result) then None else
     if role == "constructor" then (if core-bv-constructor-authorized sources name function actuals then Some (CBConstruct result name arguments, world) else None)
     else if role == "intrinsic" || role == "foreign" then (case hash-map-lookup name (sources.primitives) of
       Some (views, implementation) -> if core-primitive-view function views then core-bytes-primitive gamma facts result implementation arguments world else None
@@ -3934,7 +3935,7 @@ core-bytes-call fuel gamma facts head result arguments world = if fuel == 0 then
   (Some sources, CMethod sp function name owner slot actuals evidence) -> case arguments of
     [first, second] -> case selected-method-function gamma head (core-bytes-value-type first) (core-bytes-value-type second) of
       Some selected -> case body-function selected (scope-bodies gamma) of
-        Some binding -> core-bytes-call (fuel - 1) gamma facts (CUse sp (scheme-body (binding-scheme binding)) (binding-name binding) (binding-role binding) []) result arguments world
+        Some binding -> core-bytes-call (fuel - 1) gamma facts (CUse sp (scheme-body (binding-scheme binding)) (GlobalSymbol (binding-name binding)) (binding-role binding) []) result arguments world
         None -> None
       None -> None
     other -> None
@@ -3962,7 +3963,7 @@ core-bytes-eval fuel gamma facts locals term world = if fuel == 0 || not (contra
   CPrimitive sp ty operation arguments -> case core-bytes-tuple fuel gamma facts locals arguments world of
     Some (values, after) -> core-bytes-builtin gamma facts ty operation values after
     None -> None
-  CUse sp ty name role actuals -> core-bytes-reference (fuel - 1) gamma facts term world
+  CUse sp ty _ role actuals -> core-bytes-reference (fuel - 1) gamma facts term world
   CMethod sp ty name owner slot actuals evidence -> core-bytes-reference (fuel - 1) gamma facts term world
   -- Keep the actual checked lambda and its lexical values/proof context.
   -- Closure execution never installs a global body or index authority.

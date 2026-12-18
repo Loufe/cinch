@@ -1266,18 +1266,19 @@ main =
         let pre_cpk_bytes = std::fs::read(&prelude_cpk).expect("read prelude.cpk");
         assert!(pre_cpk_bytes.starts_with(b"CINCHPK1") && pre_cpk_bytes.len() > 100_000);
 
-        // A legacy package with one constructor must still import. Give
+        // Check the range of a single qualified constructor. Give
         // the malformed variant a valid digest to exercise range checking.
         #[cfg(target_os = "macos")]
         for start in [0u32, 1] {
-            let mut legacy = b"CINCHPK1".to_vec();
-            for value in [1, 1, 0, 1, 0, 0, start, 1] {
-                legacy.extend_from_slice(&value.to_le_bytes());
+            let mut fixture = b"CINCHPK1".to_vec();
+            for value in [2, 1, 0, 1, 0, 0, start, 1] {
+                fixture.extend_from_slice(&value.to_le_bytes());
             }
-            legacy.extend_from_slice(&parser::fnv1a(b"Legacy").to_le_bytes());
-            legacy.extend_from_slice(&macho_link::sha256_hardware(&legacy));
-            let path = tmp_dir.join("legacy.cpk");
-            std::fs::write(&path, legacy).unwrap();
+            fixture.extend_from_slice(&parser::fnv1a(b"example").to_le_bytes());
+            fixture.extend_from_slice(&parser::fnv1a(b"Item").to_le_bytes());
+            fixture.extend_from_slice(&macho_link::sha256_hardware(&fixture));
+            let path = tmp_dir.join("fixture.cpk");
+            std::fs::write(&path, fixture).unwrap();
             let output = std::process::Command::new(&s3_path)
                 .args(["build", "--check-only", "--import-cpk"]).arg(&path).arg(&prelude_dir)
                 .output().unwrap();

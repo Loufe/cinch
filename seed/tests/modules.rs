@@ -40,12 +40,15 @@ fn assert_manifest(dir: &Path, entry: &str, modules: &[&str]) {
         Some(u64::from(cinch::interface::RUNTIME_ABI_VERSION))
     );
     let dependencies = manifest["modules"].as_array().expect("manifest module identities");
+    // The manifest identifies the producer's wire contract. Re-encoding
+    // an older package in the seed's current schema changes its digest.
+    let package = cinch::interface::read_package(&build.join(format!("{entry}.cpk"))).unwrap();
     for module in modules {
-        let iface = common::project_interface(dir, entry, module);
+        let (_, wire_hash) = package.iter().find(|(iface, _)| iface.module == *module).unwrap();
         let hashes: Vec<_> = dependencies.iter().filter(|row| row["module"] == *module)
             .map(|row| row["iface_hash"].as_str().expect("manifest interface hash"))
             .collect();
-        assert_eq!(hashes, [iface.iface_hash()], "{module}");
+        assert_eq!(hashes, [wire_hash.as_str()], "{module}");
     }
 }
 

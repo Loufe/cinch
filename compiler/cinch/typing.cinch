@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KFun, KProp, KRegion, KType, Kind, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, arrow-usage-text, cell, escapes, quants-length, quants-list, type-text, uquals-length)
 import cinch/type/pretty (display-type-text)
 import cinch/type/subst (borrow-type-parts, kind-equal, refinement-view, type-kind, union-effects)
@@ -101,9 +102,9 @@ alternatives-typed-with context scope gamma facts scrutinee expected priors alte
 #[diverges]
 checked-term: TypingContext -> TypeScope -> ProofScope -> List Proposition -> CoreTerm -> Bool
 checked-term context scope gamma facts term = checked-term-carrier (core-type term) && wf context scope (core-type term) && (case term of
-  CUse sp ty name role actuals -> actual-types context scope actuals
+  CUse sp ty _ role actuals -> actual-types context scope actuals
   CLocal sp ty id name actuals -> actual-types context scope actuals
-  CQualifiedUse sp ty name role actuals evidence -> actual-types context scope actuals && evidences-types context scope evidence
+  CQualifiedUse sp ty _ role actuals evidence -> actual-types context scope actuals && evidences-types context scope evidence
   CMethod sp ty name owner slot actuals evidence -> actual-types context scope actuals && evidences-types context scope evidence
   CInt sp ty value -> number-literal-carrier ty
   CString sp ty value -> string-type ty
@@ -600,7 +601,7 @@ task-hidden-regions ty regions = case regions of [] -> []; region : rest -> if t
 #[diverges]
 task-free-evidence: List String -> CoreTerm -> List UType
 task-free-evidence bound term = case term of
-  CQualifiedUse sp ty name role actuals evidence -> task-free-evidences bound evidence
+  CQualifiedUse sp ty _ role actuals evidence -> task-free-evidences bound evidence
   CMethod sp ty name owner slot actuals evidence -> task-free-evidences bound evidence
   CScope sp ty region evidence callback -> task-evidence-types bound evidence <> task-free-evidence bound callback
   CWith sp ty given value body -> task-free-evidence bound value <> task-free-evidence ((given.symbol) : bound) body
@@ -626,8 +627,8 @@ task-active-regions scopes regions = filter (\region -> task-region-present regi
 -- a saturated call in the same compilation. It cannot escape as a value.
 task-reference-forwarder: TypingContext -> CoreTerm -> Bool
 task-reference-forwarder context term = case term of
-  CUse sp ty name role actuals -> context-task-forwarder context name
-  CQualifiedUse sp ty name role actuals [] -> context-task-forwarder context name
+  CUse sp ty (GlobalSymbol name) role actuals -> context-task-forwarder context name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals [] -> context-task-forwarder context name
   other -> False
 task-forwarded-scope: TypingContext -> CoreTerm -> Option CoreTerm
 task-forwarded-scope context partial = case partial of
@@ -671,8 +672,8 @@ arena-escape-error-for context sp name actuals =
   else None
 arena-escape-error: TypingContext -> Span -> CoreTerm -> Option (Span, String)
 arena-escape-error context sp term = case term of
-  CUse at ty name role actuals -> arena-escape-error-for context sp name actuals
-  CQualifiedUse at ty name role actuals evidence -> arena-escape-error-for context sp name actuals
+  CUse at ty (GlobalSymbol name) role actuals -> arena-escape-error-for context sp name actuals
+  CQualifiedUse at ty (GlobalSymbol name) role actuals evidence -> arena-escape-error-for context sp name actuals
   other -> None
 #[diverges]
 task-global-trace: TypingContext -> List TaskLocal -> List UType -> Span -> UType -> CoreTerm -> List CoreEvidence -> TaskTrace
@@ -885,8 +886,8 @@ task-trace context env scopes consuming term =
     CCase sp ty value alts -> let input = task-trace context env scopes False value in
       let result = task-alternatives-trace context env scopes consuming input alts in
       TaskTrace (first-task-error (input.trace-error) (result.trace-error)) (result.trace-regions) (result.trace-shared)
-    CUse sp ty name role actuals -> task-global-trace context env scopes sp ty term []
-    CQualifiedUse sp ty name role actuals evidence -> task-global-trace context env scopes sp ty term evidence
+    CUse sp ty _ role actuals -> task-global-trace context env scopes sp ty term []
+    CQualifiedUse sp ty _ role actuals evidence -> task-global-trace context env scopes sp ty term evidence
     CMethod sp ty name owner slot actuals evidence -> task-result-trace context ty (task-traces-merge (TaskTrace None (concat-map task-evidence-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
     CWith sp ty given value body -> let supplied = task-trace context env scopes False value in
       let result = task-trace (with-copy-givens context [given]) env scopes consuming body
@@ -998,8 +999,8 @@ task-call-trace context env scopes sp result f x = case task-forwarded-scope con
       (function.trace-shared && input.trace-shared && task-shareable context [] 64 (core-type x)))
 task-constructor-call: CoreTerm -> Bool
 task-constructor-call term = case term of
-  CUse sp ty name role actuals -> role == "constructor"
-  CQualifiedUse sp ty name role actuals evidence -> role == "constructor"
+  CUse sp ty _ role actuals -> role == "constructor"
+  CQualifiedUse sp ty _ role actuals evidence -> role == "constructor"
   CApply sp ty f x -> task-constructor-call f
   CApplyEff sp ty row f x -> task-constructor-call f
   CErasedApply sp ty row f x -> task-constructor-call f
@@ -1045,8 +1046,8 @@ task-code-present context term =
   CSpawn sp ty token callback -> True
   CJoin sp ty token handles -> True
   CPrimitive sp ty op args -> has op ["copy-out", "thunk-force", "thunk-delay"] || task-code-present context args
-  CUse sp ty name role actuals -> arena-escape-primitive name || task-reference-forwarder context term || task-code-list context (term-children term)
-  CQualifiedUse sp ty name role actuals evidence -> arena-escape-primitive name || task-reference-forwarder context term || task-code-list context (term-children term)
+  CUse sp ty (GlobalSymbol name) role actuals -> arena-escape-primitive name || task-reference-forwarder context term || task-code-list context (term-children term)
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> arena-escape-primitive name || task-reference-forwarder context term || task-code-list context (term-children term)
   other -> task-code-list context (term-children term))
 #[diverges]
 task-code-list: TypingContext -> List CoreTerm -> Bool

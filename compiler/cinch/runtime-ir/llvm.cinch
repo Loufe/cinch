@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (CheckedBinding, checked-scheme, checked-method-matches, checked-conditional-target)
@@ -453,8 +454,8 @@ local-function-value value = case value of
   CRecursiveFunctions sp ty members (CLocal at member key name actuals) -> local-in-recursive-functions key members
   CLambda sp ty pattern body -> True
   CLocal sp ty id name actuals -> True
-  CUse sp ty name role actuals -> True
-  CQualifiedUse sp ty name role actuals evidence -> True
+  CUse sp ty _ role actuals -> True
+  CQualifiedUse sp ty _ role actuals evidence -> True
   CMethod sp ty name owner slot actuals evidence -> True
   other -> False
 
@@ -475,7 +476,7 @@ scoped-partial-name: CoreTerm -> Option String
 scoped-partial-name term = case term of
   CLet sp ty id name sc rhs body -> if scoped-function-alias name && list-null (scheme-params sc) then
     (case head rhs of
-      CUse at function symbol role [] -> if role == "constructor" || not (ordinary-call-type function) then None else Some symbol
+      CUse at function (GlobalSymbol symbol) role [] -> if role == "constructor" || not (ordinary-call-type function) then None else Some symbol
       other -> None)
     else None
   other -> None
@@ -609,8 +610,8 @@ inline-external-arity name =
 
 inline-external-term-arity: CoreTerm -> Option Nat
 inline-external-term-arity term = case head term of
-  CUse at function symbol role actuals -> inline-external-arity symbol
-  CQualifiedUse at function symbol role actuals evidence -> inline-external-arity symbol
+  CUse at function (GlobalSymbol symbol) role actuals -> inline-external-arity symbol
+  CQualifiedUse at function (GlobalSymbol symbol) role actuals evidence -> inline-external-arity symbol
   other -> None
 
 external-binding-arity: Writer -> RuntimeObject -> String -> List UType -> Nat -> Option Nat
@@ -635,10 +636,10 @@ external-unit-arity: Writer -> CoreTerm -> Option Nat
 external-unit-arity w rhs = case (writer-program w).object of
   None -> None
   Some provider -> case head rhs of
-    CUse at function symbol role actuals ->
+    CUse at function (GlobalSymbol symbol) role actuals ->
       if role == "constructor" || role == "operation" || role == "dictionary" then None
       else external-binding-arity w provider symbol actuals 0
-    CQualifiedUse at function symbol role actuals evidence ->
+    CQualifiedUse at function (GlobalSymbol symbol) role actuals evidence ->
       if role == "constructor" || role == "operation" then None
       else external-binding-arity w provider symbol actuals (list-length evidence)
     other -> None
@@ -675,7 +676,7 @@ foreign-call-type ty = case base ty of
 
 foreign-term-arity: Writer -> CoreTerm -> Option Nat
 foreign-term-arity w rhs = case head rhs of
-  CUse at function symbol role [] ->
+  CUse at function (GlobalSymbol symbol) role [] ->
     if role == "foreign" && foreign-call-type function && (case core-effects rhs of URow UEnd -> True; other -> False) then
       (case program-foreign-binding symbol (writer-program w) of
         Some plan ->
@@ -1483,7 +1484,7 @@ static-word locals w term = case term of
   CInt sp ty text -> if number ty then (case immediate-literal (named ty "Nat") text of
     Some word -> if static-carrier (w.context) ty word then Some word else None
     None -> None) else if raw-integer ty then (if static-carrier (w.context) ty text then Some text else None) else None
-  CUse sp ty name role actuals -> if named ty "Bool" && name == "True" then (if static-carrier (w.context) ty "1" then Some "1" else None)
+  CUse sp ty (GlobalSymbol name) role actuals -> if named ty "Bool" && name == "True" then (if static-carrier (w.context) ty "1" then Some "1" else None)
     else if named ty "Bool" && name == "False" then (if static-carrier (w.context) ty "0" then Some "0" else None)
     else if name == "Refl" then (if static-carrier (w.context) ty "0" then Some "0" else None) else None
   CLocal sp ty id name [] -> case local id locals of
@@ -1508,7 +1509,7 @@ trivial-pure-arm info context term fuel =
     CUnit sp ty -> True
     CChar sp ty text -> True
     CInt sp ty text -> True
-    CUse sp ty name role actuals -> name == "True" || name == "False" || name == "Refl"
+    CUse sp ty (GlobalSymbol name) role actuals -> name == "True" || name == "False" || name == "Refl"
     CLocal sp ty id name [] -> True
     CApply sp ty f x -> trivial-pure-call info context term (fuel - 1)
     other -> False
@@ -1527,7 +1528,7 @@ speculative-prim-plan plan =
           other -> False)
 trivial-pure-call: ProgramInfo -> RuntimeContext -> CoreTerm -> Nat -> Bool
 trivial-pure-call info context term fuel = case collect-apply-args term [] of
-  (CUse sp ty name role actuals, args) ->
+  (CUse sp ty (GlobalSymbol name) role actuals, args) ->
     (case program-foreign-binding name info of
       Some plan -> speculative-prim-plan plan
         && list-length args == list-length ((plan.boundary).parameters)
@@ -1565,7 +1566,7 @@ branch-cmp-pred op = case op of
 branch-unwrap-not: CoreTerm -> Option CoreTerm
 branch-unwrap-not term = case term of
   CPrimitive _ _ "cinch.prim.notBool" (CArgument _ inner (CArgumentsEnd _)) -> Some inner
-  CApply _ _ (CUse _ _ op _ []) inner ->
+  CApply _ _ (CUse _ _ (GlobalSymbol op) _ []) inner ->
     if op == "i.data$2fbool$2enot" || op == "i.data$2fbool$2eprim$2dnot$2dbool" || op == "data/bool.not" then Some inner else None
   other -> None
 branch-direct-cmp: CoreTerm -> Option (String, CoreTerm, CoreTerm)
@@ -1574,7 +1575,7 @@ branch-direct-cmp term = case term of
     (case branch-cmp-pred op of
       Some pred -> Some (pred, a, b)
       None -> None)
-  CApply _ _ (CApply _ _ (CUse _ _ op _ []) a) b ->
+  CApply _ _ (CApply _ _ (CUse _ _ (GlobalSymbol op) _ []) a) b ->
     (case branch-cmp-pred op of
       Some pred -> Some (pred, a, b)
       None -> None)

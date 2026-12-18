@@ -3,7 +3,7 @@
 --
 -- Binary Layout (little-endian, deterministic, SHA-256 content-addressed):
 --   [0..8)   Magic: "CINCHPK1"
---   [8..12)  Schema version: 2 (also read v1 unqualified entries)
+--   [8..12)  Schema version: 2
 --   [12..16) Module count
 --   [16..20) Exported definition count
 --   [20..24) ADT count
@@ -176,14 +176,13 @@ cpk-read-defs-loop ld buf off i n =
   if i >= n then off
   else
     let
-      pos = if buf-get-u32 buf 8 == 1 then off else off + 8
-      member = buf-get-u64 buf pos
-      dh = if pos == off then member else im-key (GlobalId (buf-get-u64 buf off) member)
-      ar = buf-get-u32 buf (pos + 8)
-      sty = buf-get-u32 buf (pos + 12)
+      member = buf-get-u64 buf (off + 8)
+      dh = im-key (GlobalId (buf-get-u64 buf off) member)
+      ar = buf-get-u32 buf (off + 16)
+      sty = buf-get-u32 buf (off + 20)
       _ = fm-insert ld.cpkl-def-arity dh ar
       _ = fm-insert ld.cpkl-def-sig dh sty
-    in cpk-read-defs-loop ld buf (pos + 16) (i + 1) n
+    in cpk-read-defs-loop ld buf (off + 24) (i + 1) n
 
 cpk-read-rcpts-loop : CpkLoaded -> Int -> Int -> Int -> Int -> Int
 cpk-read-rcpts-loop ld buf off i n =
@@ -230,14 +229,13 @@ cpk-read-ctors-loop ld buf off i n =
   if i >= n then off
   else
     let
-      pos = if buf-get-u32 buf 8 == 1 then off else off + 8
-      owner = if pos == off then 0 else buf-get-u64 buf off
-      member = buf-get-u64 buf pos
-      key = if owner == 0 then member else im-key (GlobalId owner member)
+      owner = buf-get-u64 buf off
+      member = buf-get-u64 buf (off + 8)
+      key = im-key (GlobalId owner member)
       _ = u64v-push ld.cpkl-ctor-owners owner
       _ = u64v-push ld.cpkl-ctor-names member
       _ = u64v-push ld.cpkl-ctor-h key
-    in cpk-read-ctors-loop ld buf (pos + 8) (i + 1) n
+    in cpk-read-ctors-loop ld buf (off + 16) (i + 1) n
 
 cpk-index-tags : CpkLoaded -> Int -> Int -> Int -> Int
 cpk-index-tags ld i end tag =
@@ -258,7 +256,7 @@ cpk-load-buf-into ld oh buf =
   else
     let
       ver = buf-get-u32 buf 8
-    in if ver /= 1 && ver /= 2 then -1
+    in if ver /= 2 then -1
     else
       let
         nmods = buf-get-u32 buf 12
@@ -266,14 +264,14 @@ cpk-load-buf-into ld oh buf =
         nadts = buf-get-u32 buf 20
         nrcpts = buf-get-u32 buf 24
         nfix = buf-get-u32 buf 28
-        base-need = 32 + ndefs * (if ver == 1 then 16 else 24) + shl-u64 nadts 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4 + 32
+        base-need = 32 + ndefs * 24 + shl-u64 nadts 3 + shl-u64 nrcpts 4 + shl-u64 nfix 4 + 32
       in if buf-len buf < base-need then -1
       else
         let
-          off1 = 32 + ndefs * (if ver == 1 then 16 else 24)
+          off1 = 32 + ndefs * 24
           nctors = cpk-sum-adt-ctors buf off1 nadts 0
-          need = base-need + nctors * (if ver == 1 then 8 else 16)
-        in if nctors < 0 || buf-len buf < need then -1
+          need = base-need + nctors * 16
+        in if nctors < 0 || buf-len buf /= need then -1
         else
           let
             _ = cpk-read-defs-loop ld buf 32 0 ndefs

@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CError, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CPAs, CPConstructor, CPDone, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPrimitive, CProofComb, CProofRef, CProved, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRefine, CRequire, CTuple, CUnit, CUse, CoreData, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-type, recursive-function-ids, recursive-functions, term-children)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types, map-term-types-with-origin)
 import cinch/source-emission (SourceEmissionRequest, SourceInstantiation, source-emission-transform, source-emission-inline, source-emission-open-scope, source-emission-close-scope, source-instantiation, source-instantiation-type-node, source-instantiation-alpha-node, source-instantiation-child, source-instantiation-preserve, source-instantiation-rename)
@@ -149,20 +150,20 @@ pats-to-cpfields: Span -> List CorePattern -> CorePattern
 pats-to-cpfields sp ps = foldr (\h acc -> CPField sp h acc) (CPDone sp) ps
 
 mk-none: Span -> UType -> CoreTerm
-mk-none sp elem = CUse sp (ty-option elem) global-data-core-none "constructor" [elem]
+mk-none sp elem = CUse sp (ty-option elem) (GlobalSymbol global-data-core-none) "constructor" [elem]
 
 mk-some: Span -> UType -> CoreTerm -> CoreTerm
 mk-some sp elem v =
   let opt-ty = ty-option elem in
-  CApply sp opt-ty (CUse sp (UFun elem opt-ty) global-data-core-some "constructor" [elem]) v
+  CApply sp opt-ty (CUse sp (UFun elem opt-ty) (GlobalSymbol global-data-core-some) "constructor" [elem]) v
 
 mk-prim-call: Span -> String -> List UType -> UType -> List CoreTerm -> CoreTerm
 mk-prim-call sp sym arg-tys res-ty args =
-  apply-args sp (CUse sp (fun-type-of arg-tys res-ty) sym "foreign" []) args
+  apply-args sp (CUse sp (fun-type-of arg-tys res-ty) (GlobalSymbol sym) "foreign" []) args
 
 mk-arr-call: Span -> String -> List UType -> List UType -> UType -> List CoreTerm -> CoreTerm
 mk-arr-call sp sym actuals arg-tys res-ty args =
-  apply-args sp (CUse sp (fun-type-of arg-tys res-ty) sym "intrinsic" actuals) args
+  apply-args sp (CUse sp (fun-type-of arg-tys res-ty) (GlobalSymbol sym) "intrinsic" actuals) args
 
 -- Float precision helpers
 data FPrec
@@ -455,8 +456,8 @@ unwrap-core-app term acc = case strip-wrappers term of
 
 head-use-info: CoreTerm -> Option (String, String, List UType)
 head-use-info term = case strip-wrappers term of
-  CUse _ _ name role actuals -> Some (name, role, actuals)
-  CQualifiedUse _ _ name role actuals _ -> Some (name, role, actuals)
+  CUse _ _ (GlobalSymbol name) role actuals -> Some (name, role, actuals)
+  CQualifiedUse _ _ (GlobalSymbol name) role actuals _ -> Some (name, role, actuals)
   other -> None
 
 is-jvp2-name: String -> Bool
@@ -482,8 +483,8 @@ is-ad-wrapper-name name =
 #[diverges]
 term-mentions-ad: CoreTerm -> Bool
 term-mentions-ad term = case term of
-  CUse _ _ name _ _ -> is-jvp2-name name || is-vjp2-name name || is-ad-wrapper-name name
-  CQualifiedUse _ _ name _ _ _ -> is-jvp2-name name || is-vjp2-name name || is-ad-wrapper-name name
+  CUse _ _ (GlobalSymbol name) _ _ -> is-jvp2-name name || is-vjp2-name name || is-ad-wrapper-name name
+  CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> is-jvp2-name name || is-vjp2-name name || is-ad-wrapper-name name
   other -> terms-mention-ad (term-children term)
 
 #[diverges]
@@ -760,8 +761,8 @@ clauses-call-name nm cs = any (\(CoreClause _ _ body) -> term-calls-name nm body
 #[diverges]
 term-calls-name: String -> CoreTerm -> Bool
 term-calls-name nm term = case term of
-  CUse _ _ name _ _ -> name == nm
-  CQualifiedUse _ _ name _ _ _ -> name == nm
+  CUse _ _ (GlobalSymbol name) _ _ -> name == nm
+  CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> name == nm
   other -> terms-call-name nm (term-children term)
 
 #[diverges]
@@ -865,11 +866,11 @@ ad-zero sp adty uty primal st = case adty of
         case fresh-field-vars sp ftys "zp" st of
           (fpats, fvars, s1) -> case ad-zero-list sp (ad-list-to-list fs) ftys (map Some fvars) s1 of
             (zterms, s2) ->
-              let rebuilt = apply-args sp (CUse sp cty cname "constructor" actuals) zterms
+              let rebuilt = apply-args sp (CUse sp cty (GlobalSymbol cname) "constructor" actuals) zterms
                   pat = CPConstructor sp uty cname actuals cty (pats-to-cpfields sp fpats)
               in (CCase sp uty p (CAlternative sp pat rebuilt (CAlternativesEnd sp)), s2)
       None -> case ad-zero-list sp (ad-list-to-list fs) ftys (map (\_ -> (None: Option CoreTerm)) ftys) st of
-        (zterms, s1) -> (apply-args sp (CUse sp cty cname "constructor" actuals) zterms, s1)
+        (zterms, s1) -> (apply-args sp (CUse sp cty (GlobalSymbol cname) "constructor" actuals) zterms, s1)
   AdOption elem inner -> case primal of
     Some p -> case fresh-ad-id st of
       (vid, s1) -> case ad-zero sp inner elem (Some (CLocal sp elem vid "$zv" [])) s1 of
@@ -920,7 +921,7 @@ ad-add ctx sp adty uty a b st = case adty of
       (pa, va, s1) -> case fresh-field-vars sp ftys "pb" s1 of
         (pb, vb, s2) -> case ad-add-list ctx sp (ad-list-to-list fs) ftys va vb s2 of
           (sums, s3) ->
-            let rebuilt = apply-args sp (CUse sp cty cname "constructor" actuals) sums
+            let rebuilt = apply-args sp (CUse sp cty (GlobalSymbol cname) "constructor" actuals) sums
                 pat-a = CPConstructor sp uty cname actuals cty (pats-to-cpfields sp pa)
                 pat-b = CPConstructor sp uty cname actuals cty (pats-to-cpfields sp pb)
                 inner = CCase sp uty b (CAlternative sp pat-b rebuilt (CAlternativesEnd sp))

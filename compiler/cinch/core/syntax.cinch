@@ -1,5 +1,7 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/index
+import cinch/builtin/names (state-effect-name)
 import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, cell, index-of-type, number-literal-valid, quants-list, type-all-ids, value-carrier, value-kind)
 import cinch/type/pretty (empty-store)
 import cinch/type/subst (borrow-type-parts, index-runtime-admissible, kind-equal, normalize, store-errors, type-kind, typed-index-admissible, unify, union-effects, valid-kind, valid-type)
@@ -351,14 +353,14 @@ map-evidences: (UType -> UType) -> List CoreEvidence -> List CoreEvidence
 map-evidences f evidences = map (map-evidence f) evidences
 
 data CoreTerm
-  | CUse: Span -> UType -> String -> String -> List UType -> CoreTerm
+  | CUse: Span -> UType -> GlobalSymbol -> String -> List UType -> CoreTerm
   | CLocal: Span -> UType -> Nat -> String -> List UType -> CoreTerm
   | CProofRef: Span -> UType -> Nat -> String -> CoreTerm
   | CProofRefl: Span -> UType -> CoreTerm
   | CProofSearch: Span -> UType -> Bool -> Proof -> CoreTerm
   | CProofComb: Span -> UType -> String -> CoreTerm -> CoreTerm
   | CProofTodo: Span -> UType -> String -> CoreTerm
-  | CQualifiedUse: Span -> UType -> String -> String -> List UType -> List CoreEvidence -> CoreTerm
+  | CQualifiedUse: Span -> UType -> GlobalSymbol -> String -> List UType -> List CoreEvidence -> CoreTerm
   | CMethod: Span -> UType -> String -> String -> Nat -> List UType -> List CoreEvidence -> CoreTerm
   | CInt: Span -> UType -> String -> CoreTerm
   | CString: Span -> UType -> String -> CoreTerm
@@ -478,8 +480,8 @@ recursive-function-ids members = case members of
 recursive-member-use: Nat -> CoreTerm -> Bool
 recursive-member-use id term = case term of
   CLocal sp ty key name actuals -> id == key || recursive-index-use id actuals
-  CUse sp ty name role actuals -> recursive-index-use id actuals
-  CQualifiedUse sp ty name role actuals evidence -> recursive-index-use id actuals
+  CUse sp ty _ role actuals -> recursive-index-use id actuals
+  CQualifiedUse sp ty _ role actuals evidence -> recursive-index-use id actuals
   CMethod sp ty name owner slot actuals evidence -> recursive-index-use id actuals
   other -> recursive-child-use id (runtime-term-children term)
 recursive-index-use: Nat -> List UType -> Bool
@@ -664,7 +666,7 @@ handler-label-present label labels = case labels of
   other -> False
 handler-direct-operation: List String -> CoreTerm -> Bool
 handler-direct-operation names term = case term of
-  CUse sp ty name role actuals -> role == "operation" && elem name names
+  CUse sp ty (GlobalSymbol name) role actuals -> role == "operation" && elem name names
   CApply sp ty f x -> handler-direct-operation names f
   CApplyEff sp ty row f x -> handler-direct-operation names f
   CDischarge sp ty evidence _ f -> handler-direct-operation names f
@@ -1047,8 +1049,8 @@ implicit-value-terms: Span -> List UType -> List CoreTerm
 implicit-value-terms sp actuals = case actuals of [] -> []; first : rest -> index-value-terms sp first <> implicit-value-terms sp rest
 term-children: CoreTerm -> List CoreTerm
 term-children term = case term of
-  CUse sp ty name role actuals -> if role == "constructor" then [] else implicit-value-terms sp actuals
-  CQualifiedUse sp ty name role actuals evidence -> if role == "constructor" then [] else implicit-value-terms sp actuals
+  CUse sp ty _ role actuals -> if role == "constructor" then [] else implicit-value-terms sp actuals
+  CQualifiedUse sp ty _ role actuals evidence -> if role == "constructor" then [] else implicit-value-terms sp actuals
   CMethod sp ty name owner slot actuals evidence -> implicit-value-terms sp actuals
   CApply sp ty f x -> [f, x]
   CApplyEff sp ty row f x -> [f, x]
@@ -1108,7 +1110,7 @@ memo-residual region row = case row of
   URowJoin first second -> union-effects (memo-residual region first) (memo-residual region second)
   other -> (case handler-residual (memo-label region) row of Some residual -> residual; None -> UError)
 state-label: UType -> UType
-state-label region = UApp (UCon "State" (KFun KRegion KEffect)) region
+state-label region = UApp (UCon state-effect-name (KFun KRegion KEffect)) region
 state-residual: UType -> UType -> UType
 state-residual region row = case row of
   UMeta id KRow -> row
@@ -1148,14 +1150,14 @@ task-join-effects token handles = case scope-parameters (core-type token) of
   None -> UError
 core-type: CoreTerm -> UType
 core-type term = case term of
-  CUse s ty name role actuals -> ty
+  CUse s ty _ role actuals -> ty
   CLocal s ty id name actuals -> ty
   CProofRef s ty id name -> ty
   CProofRefl s predicate -> predicate
   CProofSearch s predicate assumption evidence -> predicate
   CProofComb s predicate rule args -> predicate
   CProofTodo s predicate reason -> predicate
-  CQualifiedUse s ty name role actuals evidence -> ty
+  CQualifiedUse s ty _ role actuals evidence -> ty
   CMethod s ty name owner slot actuals evidence -> ty
   CInt s ty text -> ty
   CString s ty text -> ty

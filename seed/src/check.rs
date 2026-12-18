@@ -2221,7 +2221,7 @@ impl<'a> LowerCx<'a> {
 
 /// Whether an effect row can perform a user algebraic effect (which may abort
 /// and cooperatively bubble up the call stack). Pure rows (`[]`) and rows
-/// containing only non-handler builtin effects (`IO`, `Fs`, `Net`, `Clock`, `Mut`,
+/// containing only non-handler builtin effects (`IO`, `Fs`, `Net`, `Clock`, `Mut`, `State`,
 /// `Async`, `Cancel`, `Eval`, `Blocking`, `STM`, `MVar`, `Foreign`) never yield and pay
 /// zero cooperative-bubbling overhead.
 pub(crate) fn row_can_yield(row: &EffRow) -> bool {
@@ -2231,7 +2231,7 @@ pub(crate) fn row_can_yield(row: &EffRow) -> bool {
     row.labels.iter().any(|l| {
         !matches!(
             l.head.as_str(),
-            "IO" | "Fs" | "Net" | "Clock" | "Mut" | "Async" | "Cancel" | "Eval" | "Blocking" | "STM" | "MVar" | "Channel" | "Foreign" | "Global" | "ThreadAffine" | "Fail" | "Reentrant"
+            "IO" | "Fs" | "Net" | "Clock" | "Mut" | "State" | "Async" | "Cancel" | "Eval" | "Blocking" | "STM" | "MVar" | "Channel" | "Foreign" | "Global" | "ThreadAffine" | "Fail" | "Reentrant"
         )
     })
 }
