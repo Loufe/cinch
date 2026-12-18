@@ -18,7 +18,7 @@ fn capture_slots(core: &CoreSlab, node: usize, root: u32) -> impl Iterator<Item 
             let value = core.extra[(core.data_b[node] + i) as usize] as usize;
             let slot = core.aux[body] as usize;
             body = core.data_b[body] as usize;
-            if core.tag[value] == CORE_LOCAL { return Some((slot, core.data_a[value] as usize)); }
+            if core.tag[value] == CORE_LOCAL { return Some((slot, value)); }
         }
         None
     })
@@ -156,7 +156,10 @@ impl Functions {
             let target = core.data_a[node];
             let Some(child) = self.get(core, target) else { continue };
             let captures: Vec<_> = capture_slots(core, node, child.root_core)
-                .filter_map(|(slot, outer)| Some((slot, *classes.callback_results.get(&(f.def_id, outer))?)))
+                .filter_map(|(slot, value)| {
+                    let outer = core.data_a[value] as usize;
+                    Some((slot, *classes.callback_results.get(&(f.def_id, outer))?))
+                })
                 .collect();
             if captures.is_empty() { continue; }
             let id = clone_definition(hdr, target, child.arity);
@@ -238,9 +241,12 @@ fn infer_inputs(classes: &mut ClassSlab, core: &CoreSlab, functions: &Functions)
             if core.tag[n] == CORE_CLOSURE && core.aux[n] != 0 {
                 let Some(child) = functions.get(core, core.data_a[n]) else { continue };
                 let params = classes.signatures.parameters(f.def_id);
-                if params.is_empty() || !calls.get_or_insert_with(|| CallIndex::new(core, f)).owns(n) { continue; }
-                for (slot, outer) in capture_slots(core, n, child.root_core) {
-                    if let Some(&ty) = params.get(outer).filter(|&&ty| ty != 0) {
+                let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
+                if !index.owns(n) { continue; }
+                // A captured local can be a projected field or a let alias,
+                // just like an ordinary specialization argument.
+                for (slot, value) in capture_slots(core, n, child.root_core) {
+                    if let Some(ty) = classes.argument_hash(core, params, index, value).filter(|&ty| ty != 0) {
                         found.push((child.def_id, child.arity, slot, ty));
                     }
                 }

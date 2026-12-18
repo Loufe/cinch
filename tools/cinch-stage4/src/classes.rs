@@ -829,6 +829,51 @@ fn generic_head(head: u64, arity: usize) -> u64 {
     mix2(mix2(fnv1a(b"type-application"), head), arity as u64)
 }
 
+// Match the grouped shape of an instance head. A nested application is
+// one argument, so (F (G A) B) must stay distinct from (F G A B).
+fn closed_argument_shape(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
+                         arg: usize, mut shape: u64, context: u8) -> Option<u64> {
+    let tag = *ast.tag.get(arg)?;
+    // Application associates left, arrows associate right.
+    let precedence = match tag { AST_TY_ARROW => 0, AST_TY_APP => 1, _ => 2 };
+    let grouped = precedence < context;
+    if grouped { shape = shape_step(shape, scope.key(fnv1a(b"("))); }
+    match tag {
+        AST_TY_APP | AST_TY_ARROW => {
+            shape = closed_argument_shape(scope, ast, tokens, ast.data_a[arg] as usize, shape, 1)?;
+            if tag == AST_TY_ARROW { shape = shape_step(shape, scope.key(H_ARROW)); }
+            let right = if tag == AST_TY_ARROW { 0 } else { 2 };
+            shape = closed_argument_shape(scope, ast, tokens, ast.data_b[arg] as usize, shape, right)?;
+        }
+        AST_TY_CON => shape = shape_step(shape, scope.key(tokens.hash[ast.tok[arg] as usize])),
+        AST_TY_QUAL => {
+            let id = scope.qualified(tokens.hash[ast.data_a[arg] as usize], tokens.hash[ast.data_b[arg] as usize])?;
+            shape = shape_step(shape, id.class_key());
+        }
+        AST_TY_TUPLE => {
+            // Preserve grouping and component identities just as in an
+            // instance head. A variable component is not a closed type.
+            let mut pos = ast.tok[arg] as usize;
+            let mut depth = 0;
+            loop {
+                match *tokens.kind.get(pos)? {
+                    TOK_VAR => return None,
+                    TOK_PUNCT if tokens.hash[pos] == fnv1a(b"(") => depth += 1,
+                    TOK_PUNCT if tokens.hash[pos] == fnv1a(b")") => depth -= 1,
+                    _ => {}
+                }
+                let (key, next) = scope.reference(tokens, pos, tokens.hash.len());
+                shape = shape_step(shape, key);
+                pos = next;
+                if depth <= 0 { break; }
+            }
+        }
+        _ => return None,
+    }
+    if grouped { shape = shape_step(shape, scope.key(fnv1a(b")"))); }
+    Some(shape)
+}
+
 /// Extract the primary type-head hash for an argument starting at `pos` inside `[pos..end)`.
 /// Handles `(t -> u)` (function shape), `(t, u)` (tuple shape), `[t]` (list shape),
 /// concrete constructors (`Int`, `Option`, `Fe`), and polymorphic type variables (`a`).
@@ -1881,32 +1926,7 @@ impl ClassSlab {
         }
         let mut shape = shape_step(14695981039346656037, head);
         for &arg in args.iter().rev() {
-            match *ast.tag.get(arg)? {
-                AST_TY_CON => shape = shape_step(shape, scope.key(tokens.hash[ast.tok[arg] as usize])),
-                AST_TY_QUAL => {
-                    let id = scope.qualified(tokens.hash[ast.data_a[arg] as usize], tokens.hash[ast.data_b[arg] as usize])?;
-                    shape = shape_step(shape, id.class_key());
-                }
-                AST_TY_TUPLE => {
-                    // Preserve grouping and component identities just as in an
-                    // instance head. A variable component is not a closed type.
-                    let mut pos = ast.tok[arg] as usize;
-                    let mut depth = 0;
-                    loop {
-                        match *tokens.kind.get(pos)? {
-                            TOK_VAR => return None,
-                            TOK_PUNCT if tokens.hash[pos] == fnv1a(b"(") => depth += 1,
-                            TOK_PUNCT if tokens.hash[pos] == fnv1a(b")") => depth -= 1,
-                            _ => {}
-                        }
-                        let (key, next) = scope.reference(tokens, pos, tokens.hash.len());
-                        shape = shape_step(shape, key);
-                        pos = next;
-                        if depth <= 0 { break; }
-                    }
-                }
-                _ => return None,
-            }
+            shape = closed_argument_shape(scope, ast, tokens, arg, shape, 2)?;
         }
         let exact = mix2(head, shape);
         if facts.applications.insert(exact, (head, args.len())).is_none() {
