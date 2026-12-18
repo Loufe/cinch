@@ -1117,6 +1117,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
     // resolved global directly. Establish the ABI before parallel checking
     // so callers and definitions agree, independent of declaration order.
     let mut expanded = Vec::new();
+    let mut waiting = std::collections::HashMap::<u32, Vec<(u32, u16, usize)>>::new();
     for &id in &hdr.fn_def_ids {
         let def = &hdr.defs[id as usize];
         if def.decl_tag != AST_DECL_VAL_DEF || def.scheme_ty == TID_ANY { continue; }
@@ -1129,21 +1130,32 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         if (supplied == 0 && def.arity != 0) || ast.tag.get(head) != Some(&AST_EXPR_VAR) { continue; }
         let name = tokens.hash[ast.tok[head] as usize];
         let Some(target) = hdr.resolve_global(def.mod_id as usize, name) else { continue };
-        let arity = hdr.defs[target as usize].arity as usize;
-        if supplied >= arity { continue; }
-        let missing = (arity - supplied) as u16;
         let mut ty = def.scheme_ty as usize;
-        let mut declared = 0;
+        let mut declared = 0usize;
         while hdr.global_types.tag.get(ty) == Some(&TY_ARROW) {
             declared += 1;
             ty = hdr.global_types.data_b[ty] as usize;
         }
-        if declared == def.arity as usize + missing as usize {
+        let Some(missing) = declared.checked_sub(def.arity as usize) else { continue };
+        if missing == 0 { continue; }
+        let required = supplied + missing;
+        let arity = hdr.defs[target as usize].arity as usize;
+        if required == arity {
             expanded.push((id, declared as u16));
+        } else if required > arity && hdr.defs[target as usize].decl_tag == AST_DECL_VAL_DEF {
+            waiting.entry(target).or_default().push((id, declared as u16, required));
         }
     }
-    for (id, arity) in expanded {
+    // A chain of aliases becomes callable when its final target does.
+    // Visit only dependents of newly expanded definitions. A cycle with
+    // no concrete entry point cannot seed the worklist.
+    while let Some((id, arity)) = expanded.pop() {
         hdr.defs[id as usize].arity = arity;
+        if let Some(dependents) = waiting.remove(&id) {
+            for (alias, declared, required) in dependents {
+                if required == usize::from(arity) { expanded.push((alias, declared)); }
+            }
+        }
     }
     hdr
 }
@@ -1847,7 +1859,10 @@ impl<'a> BodyChecker<'a> {
 
     fn check_value_as(&mut self, node: u32, depth: u32, expected_ty: u32) -> (u32, u32) {
         let (root, ty) = self.check_expr_as(node, depth, expected_ty);
-        let root = if self.chunk.tag[root as usize] == CORE_APP { self.close_application(root, ty) } else { root };
+        let root = match self.chunk.tag[root as usize] {
+            CORE_APP | CORE_GLOBAL | CORE_CTOR => self.close_application(root, ty),
+            _ => root,
+        };
         (root, ty)
     }
 
@@ -2022,7 +2037,13 @@ impl<'a> BodyChecker<'a> {
                                     self.is_leaf = false;
                                     let base = self.scratch.len();
                                     for i in (0..argc).rev() {
-                                        let (ca, _) = self.check_expr(args_rev[i], depth + 1);
+                                        // The parallel runtime passes this entry directly
+                                        // to pthread_create, which has no closure argument.
+                                        let (ca, _) = if rt_id == crate::runtime_abi::RT_PAR_FOR && i == 1 {
+                                            self.check_expr_as(args_rev[i], depth + 1, TID_ANY)
+                                        } else {
+                                            self.check_expr(args_rev[i], depth + 1)
+                                        };
                                         self.scratch.push(ca);
                                     }
                                     let (es, el) = self.chunk.push_extra(&self.scratch[base..]);
@@ -2070,6 +2091,32 @@ impl<'a> BodyChecker<'a> {
                     let f = self.lower_reference(Some(id), tok, false);
                     let partial = self.apply(f, (cl, tl));
                     return self.apply(partial, (cr, tr));
+                }
+                // Compare an out-of-word bound before its high bits are
+                // discarded. Both signed and unsigned scalar words are
+                // smaller than every positive literal wider than u64.
+                if matches!(oh, H_OP_LT | H_OP_LE | H_OP_GT | H_OP_GE | H_OP_EQ | H_OP_NEQ)
+                    && self.cells.resolve(tl) != TID_WIDE && self.cells.resolve(tr) != TID_WIDE {
+                    let literal = |node: u32| {
+                        let i = node as usize;
+                        (self.ast.tag.get(i) == Some(&AST_EXPR_LIT_INT))
+                            .then(|| self.integer_bits(self.ast.tok[i]))
+                    };
+                    let (l, r) = (literal(a), literal(b));
+                    if l.max(r).is_some_and(|x| x > u64::MAX as u128) {
+                        let order = l.cmp(&r);
+                        let yes = match oh {
+                            H_OP_LT => order.is_lt(), H_OP_LE => order.is_le(),
+                            H_OP_GT => order.is_gt(), H_OP_GE => order.is_ge(),
+                            H_OP_EQ => order.is_eq(), _ => order.is_ne(),
+                        };
+                        let value = self.chunk.push(CORE_LIT_INT, CT_BOOL, 0, u32::from(yes), 0);
+                        // Preserve evaluation and traps of a nonliteral operand.
+                        if l.is_some() && r.is_some() { return (value, TID_BOOL); }
+                        let slot = self.alloc_anon_slot();
+                        let expr = if l.is_none() { cl } else { cr };
+                        return (self.chunk.push(CORE_LET, CT_BOOL, slot, expr, value), TID_BOOL);
+                    }
                 }
                 if equality && (self.cells.resolve(tl) == TID_STR || self.cells.resolve(tr) == TID_STR) {
                     let eq = self.string_eq(cl, cr, left_literal, right_literal);
@@ -2684,7 +2731,7 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             (valid, chunk.push(CORE_LET, CT_PTR, argc as u16, storage, result))
         }
         Runtime(op) => return chunk.push(CORE_INTRINSIC, import.result, op, base, argc),
-        ArrayLen | ArrayGet { .. } | SlotsRead | SlotsWrite => {
+        ArrayLen | ArrayGet { .. } | SlotsRead | SlotsTake | SlotsWrite => {
             // Arrays share the contiguous byte buffer, with one machine
             // word per element. Check the index before shifting to bytes.
             let bytes = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
@@ -2706,7 +2753,18 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
                 if let ArrayGet { none, some } = import.body {
                     return option_when(chunk, hdr, (none, some), valid, item);
                 }
-                (valid, item)
+                if matches!(import.body, SlotsTake) {
+                    // Move the word out before clearing its slot. Both
+                    // operations are covered by the same bounds check.
+                    let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+                    let (start, count) = chunk.push_extra(&[first, offset, zero]);
+                    let clear = chunk.push(CORE_INTRINSIC, CT_UNIT, crate::runtime_abi::RT_BUF_SET_U64, start, count);
+                    let saved = chunk.push(CORE_LOCAL, CT_I64, 0, argc, 0);
+                    let body = chunk.push(CORE_LET, CT_I64, argc as u16 + 1, clear, saved);
+                    (valid, chunk.push(CORE_LET, CT_I64, argc as u16, item, body))
+                } else {
+                    (valid, item)
+                }
             }
         }
         IdentityWord => return first,
@@ -2896,6 +2954,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         let import = hdr.runtime_imports[&def_id];
                         let root = lower_runtime_import(&mut chunk, &hdr, import);
                         let locals = match import.body {
+                            crate::runtime_abi::ImportBody::SlotsTake |
                             crate::runtime_abi::ImportBody::SlotsEnsureUnique |
                             crate::runtime_abi::ImportBody::Sha256 |
                             crate::runtime_abi::ImportBody::PackageText { .. } => 2,

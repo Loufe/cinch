@@ -2646,6 +2646,8 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let write_overrun = run("ab");
         let read_overrun = run("abc");
         let overflow = run("abcd");
+        let take_overrun = run("abcde");
+        assert_eq!(take_overrun.signal(), Some(5));
         std::fs::remove_file(exe).unwrap();
         assert_eq!(overflow.signal(), Some(5));
         assert_eq!(valid.code(), Some(42));
