@@ -55,6 +55,10 @@ const H_OP_OR: u64 = fnv1a(b"||");
 const H_OP_CONS: u64 = fnv1a(b"::");
 const H_OP_APPEND: u64 = fnv1a(b"++");
 
+const H_YES: u64 = fnv1a(b"Yes");
+const H_NO: u64 = fnv1a(b"No");
+const H_DECIDE: u64 = fnv1a(b"decide");
+const H_NONZERO: u64 = fnv1a(b"NonZero");
 const H_TRUE: u64 = fnv1a(b"True");
 const H_FALSE: u64 = fnv1a(b"False");
 
@@ -1432,6 +1436,7 @@ impl<'a> BodyChecker<'a> {
             AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
                 // The pattern proves the particular variant. Field 0 of
                 // another variant may have a completely different type.
+                if tag == AST_PAT_CON && self.decision_tag(tok).is_some() { return; }
                 let ctor = if tag == AST_PAT_CON { self.member(tok) } else { None };
                 let record = ctor.and_then(|id| {
                     let def = self.hdr.defs[id as usize];
@@ -1485,6 +1490,42 @@ impl<'a> BodyChecker<'a> {
     }
 
     #[inline]
+    fn decision_tag(&self, tok: u32) -> Option<u32> {
+        // Dec carries an erased proof. Its runtime tags follow the
+        // builtin declaration order. Local constructors take precedence.
+        let tag = match self.tokens.hash[tok as usize] {
+            H_YES => 0,
+            H_NO => 1,
+            _ => return None,
+        };
+        self.member(tok).is_none().then_some(tag)
+    }
+
+    fn decide_word(&mut self, predicate: u32, depth: u32) -> Option<(u32, u32)> {
+        let p = predicate as usize;
+        if self.ast.tag.get(p) != Some(&AST_EXPR_APP) { return None; }
+        let head = self.ast.data_a[p] as usize;
+        if self.ast.tag.get(head) != Some(&AST_EXPR_CON) { return None; }
+        let tok = self.ast.tok[head];
+        if self.tokens.hash[tok as usize] != H_NONZERO || self.member(tok).is_some() { return None; }
+        let operand = self.ast.data_b[p] as usize;
+        match self.ast.tag.get(operand)? {
+            &AST_EXPR_VAR => {
+                let name = self.tokens.hash[self.ast.tok[operand] as usize];
+                let binding = self.locals.iter().rev().find(|l| l.name_hash == name)?;
+                if self.cells.resolve(binding.ty) != TID_INT { return None; }
+            }
+            &AST_EXPR_LIT_INT if self.integer_bits(self.ast.tok[operand]) <= u64::MAX as u128 => {}
+            _ => return None,
+        }
+        let (word, _) = self.check_expr(operand as u32, depth + 1);
+        let zero = self.chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+        // A zero operand selects No (1), a nonzero operand Yes (0).
+        let tag = self.chunk.push(CORE_PRIMOP, CT_I64, PRIM_EQ, word, zero);
+        Some((tag, TID_INT))
+    }
+
+    #[inline]
     fn pattern_head(&self, pat: u32) -> (u16, u32) {
         let i = pat as usize;
         let Some(&kind) = self.ast.tag.get(i) else { return (ALT_KIND_WILDCARD, 0) };
@@ -1494,13 +1535,15 @@ impl<'a> BodyChecker<'a> {
                 (ALT_KIND_INT, self.decode_char_tok(tok)),
             AST_PAT_LIT => (ALT_KIND_INT, self.parse_i64_tok(tok) as u32),
             AST_PAT_LIST => (ALT_KIND_CTOR, if self.ast.data_b[i] == 0 { LIST_NIL_TAG } else { LIST_CONS_TAG }),
-            AST_PAT_CON => match self.tokens.hash[tok as usize] {
+            AST_PAT_CON => if let Some(tag) = self.decision_tag(tok) {
+                (ALT_KIND_INT, tag)
+            } else { match self.tokens.hash[tok as usize] {
                 crate::parser::H_LIST_CONS | H_OP_CONS => (ALT_KIND_CTOR, LIST_CONS_TAG),
                 H_TRUE => (ALT_KIND_INT, 1),
                 H_FALSE => (ALT_KIND_INT, 0),
                 hash => (ALT_KIND_CTOR, self.member(tok).map_or(hash as u32,
                     |id| self.hdr.defs[id as usize].ctor_tag as u32)),
-            },
+            } },
             _ => (ALT_KIND_WILDCARD, 0),
         }
     }
@@ -2060,6 +2103,11 @@ impl<'a> BodyChecker<'a> {
                         let htok = self.ast.tok[head as usize];
                         let hh = self.tokens.hash[htok as usize];
                         if !self.is_local_bound(hh) && self.resolve_global(hh).is_none() {
+                            if hh == H_DECIDE && argc == 1 {
+                                if let Some(decision) = self.decide_word(args_rev[0], depth) {
+                                    return decision;
+                                }
+                            }
                             if argc == 1 && is_identity_cast_fn(hh) {
                                 return self.check_expr(args_rev[0], depth + 1);
                             }
