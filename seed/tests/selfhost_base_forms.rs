@@ -217,6 +217,18 @@ fn a_rotated_operand_is_proved_in_step_with_its_sum() {
     assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
 }
 
+/// `flag == True` in a proof statement is an equality between Booleans, not
+/// a numeric comparison: it is read as `Eq flag True`, proved, and a false
+/// one refused.
+#[test]
+fn a_boolean_statement_is_an_equality() {
+    check_sources(case("a_boolean_statement_is_an_equality"), "<test>")
+        .unwrap_or_else(|error| panic!("the statement is not read: {error}"));
+    let error = check_sources(case("a_boolean_statement_is_an_equality_2"), "<test>")
+        .expect_err("one is neither zero nor two");
+    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+}
+
 /// The same alias in front of a value record's constructor: the record is
 /// built by the one saturated call, with no closure of the constructor.
 #[test]
