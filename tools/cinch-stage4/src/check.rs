@@ -2695,6 +2695,21 @@ fn lower_runtime_import(chunk: &mut LocalCoreChunk, hdr: &HeaderIndex, import: c
             let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
             (chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_GE, first, zero), first)
         }
+        Sha256 => {
+            // Reuse the standalone backend digest operation. CC_SHA256
+            // takes a 32-bit byte count, so reject truncation before calling.
+            let len = chunk.push(CORE_INTRINSIC, CT_I64, RT_BUF_LEN, base, 1);
+            let max = chunk.push(CORE_LIT_INT, CT_I64, 0, u32::MAX, 0);
+            let fits = chunk.push(CORE_PRIMOP, CT_BOOL, PRIM_ULE, len, max);
+            let zero = chunk.push(CORE_LIT_INT, CT_I64, 0, 0, 0);
+            let size = chunk.push(CORE_LIT_INT, CT_I64, 0, 32, 0);
+            let storage = zeroed_buffer(chunk, size);
+            let out = chunk.push(CORE_LOCAL, CT_PTR, 0, argc, 0);
+            let (start, count) = chunk.push_extra(&[first, zero, len, out, zero]);
+            let call = chunk.push(CORE_INTRINSIC, CT_I64, crate::runtime_abi::RT_SHA256_PAGE, start, count);
+            let done = chunk.push(CORE_LET, CT_PTR, argc as u16 + 1, call, out);
+            (fits, chunk.push(CORE_LET, CT_PTR, argc as u16, storage, done))
+        }
         CopyRange => {
             use crate::runtime_abi::RT_BUF_DATA;
             let size = chunk.extra[base as usize + 4];
@@ -2800,7 +2815,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         let import = hdr.runtime_imports[&def_id];
                         let root = lower_runtime_import(&mut chunk, &hdr, import);
                         let locals = match import.body {
-                            crate::runtime_abi::ImportBody::SlotsEnsureUnique | crate::runtime_abi::ImportBody::PackageText { .. } => 2,
+                            crate::runtime_abi::ImportBody::SlotsEnsureUnique |
+                            crate::runtime_abi::ImportBody::Sha256 |
+                            crate::runtime_abi::ImportBody::PackageText { .. } => 2,
                             crate::runtime_abi::ImportBody::MapPackage { .. } => 1,
                             _ => u16::from(import.result == CT_UNIT),
                         };
