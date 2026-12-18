@@ -3,6 +3,74 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
+// Keep the normal lexer's length buckets as the single source of
+// reserved spellings. Reject changes to the grammar of a bucket instead
+// of silently generating a partial keyword table.
+fn emit_keywords(out: &std::path::Path) -> String {
+    const SOURCE: &str = "../../packages/stdlib/text/lex.cinch";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let source = std::fs::read_to_string(SOURCE).expect("read Cinch keyword table");
+    let mut rust =
+        String::from("#[inline(always)] fn is_keyword(s: &[u8]) -> bool { match s.len() {\n");
+    let mut metal = String::from("inline bool is_keyword_bytes(device const uchar* src, uint start, uint len) { switch (len) {\n");
+    let mut seen = std::collections::BTreeSet::new();
+    let dispatch = source
+        .split_once("keyword-of-length n w =")
+        .unwrap()
+        .1
+        .split_once("else False")
+        .unwrap()
+        .0;
+    for line in dispatch.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let clause = line
+            .trim_start_matches("else ")
+            .strip_prefix("if eq-i64 n ")
+            .unwrap();
+        let (length, bucket) = clause.split_once(" then ").unwrap();
+        let length = length.parse::<usize>().unwrap();
+        let marker = format!("\n{bucket} =");
+        let body = source
+            .split_once(&marker)
+            .unwrap()
+            .1
+            .split_once("\n\n")
+            .unwrap()
+            .0;
+        let mut patterns = Vec::new();
+        let mut tests = Vec::new();
+        for term in body.split("||") {
+            let word = term
+                .trim()
+                .strip_prefix("is-spelled w \"")
+                .unwrap()
+                .strip_suffix('"')
+                .unwrap();
+            assert!(
+                word.bytes().all(|b| b.is_ascii_alphabetic())
+                    && word.len() == length
+                    && seen.insert(word)
+            );
+            patterns.push(format!("b{word:?}"));
+            let bytes: Vec<_> = word
+                .chars()
+                .enumerate()
+                .map(|(i, ch)| format!("src[start + {i}] == '{ch}'"))
+                .collect();
+            tests.push(format!("({})", bytes.join(" && ")));
+        }
+        rust.push_str(&format!(
+            "{length} => matches!(s, {}),\n",
+            patterns.join(" | ")
+        ));
+        metal.push_str(&format!("case {length}: return {};\n", tests.join(" || ")));
+    }
+    assert!(!seen.is_empty());
+    rust.push_str("_ => false, } }\n");
+    metal.push_str("default: return false; } }\n");
+    std::fs::write(out.join("keywords.rs"), rust).expect("write keyword matcher");
+    metal
+}
+
 // Generate both consumers from the full parser's literal U8 definitions.
 // The fallback runtime Metal compiler must see exactly the offline source.
 fn emit_token_tags(out: &std::path::Path) -> PathBuf {
@@ -59,8 +127,13 @@ fn emit_token_tags(out: &std::path::Path) -> PathBuf {
     std::fs::write(out.join("token_tags.rs"), rust).expect("write Rust token tags");
     let shader = include_str!("shaders/stage4_frontend.metal");
     let path = out.join("stage4_frontend.metal");
-    std::fs::write(&path, shader.replace("// TOKEN_TAGS_FROM_CINCH", &metal))
-        .expect("write Metal frontend");
+    std::fs::write(
+        &path,
+        shader
+            .replace("// TOKEN_TAGS_FROM_CINCH", &metal)
+            .replace("// KEYWORDS_FROM_CINCH", &emit_keywords(out)),
+    )
+    .expect("write Metal frontend");
     path
 }
 

@@ -55,55 +55,7 @@ const CHAR_CLASS: [u8; 256] = {
     t
 };
 
-#[inline(always)]
-fn is_keyword(s: &[u8]) -> bool {
-    match s.len() {
-        2 => matches!(s, b"if" | b"in" | b"of" | b"do" | b"as"),
-        3 => matches!(s, b"let" | b"law" | b"via"),
-        4 => matches!(
-            s,
-            b"data"
-                | b"case"
-                | b"then"
-                | b"else"
-                | b"with"
-                | b"type"
-                | b"spec"
-                | b"prim"
-                | b"prop"
-                | b"meta"
-                | b"rule"
-                | b"emit"
-        ),
-        5 => matches!(
-            s,
-            b"where" | b"proof" | b"corec" | b"stage" | b"macro" | b"infix" | b"using"
-        ),
-        6 => matches!(
-            s,
-            b"import"
-                | b"export"
-                | b"forall"
-                | b"exists"
-                | b"effect"
-                | b"handle"
-                | b"record"
-                | b"codata"
-                | b"family"
-                | b"refine"
-                | b"opaque"
-                | b"static"
-                | b"module"
-                | b"hiding"
-                | b"infixl"
-                | b"infixr"
-        ),
-        7 => matches!(s, b"foreign" | b"rewrite" | b"machine" | b"refines"),
-        8 => matches!(s, b"instance" | b"contract" | b"generate"),
-        9 => s == b"signature",
-        _ => false,
-    }
-}
+include!(concat!(env!("OUT_DIR"), "/keywords.rs"));
 
 pub struct CpuTokenSlab {
     pub kind: Vec<u8>,
@@ -231,6 +183,9 @@ pub fn scan_slice_cpu(
                 } else {
                     break;
                 }
+            }
+            if is_keyword(&src[tok_start..pos]) {
+                kind = TOK_WORD;
             }
         } else if (cc & CC_DIGIT) != 0 {
             kind = TOK_INT;

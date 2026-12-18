@@ -50,84 +50,7 @@ inline bool is_punct_char(uchar c) {
         || c == ',' || c == ';' || c == '\\';
 }
 
-inline bool is_keyword_bytes(device const uchar* src, uint start, uint len) {
-    if (len < 2 || len > 9) return false;
-    uchar c0 = src[start];
-    uchar c1 = src[start + 1];
-    if (len == 2) {
-        return (c0 == 'i' && (c1 == 'f' || c1 == 'n'))
-            || (c0 == 'o' && c1 == 'f')
-            || (c0 == 'd' && c1 == 'o')
-            || (c0 == 'a' && c1 == 's');
-    }
-    if (len == 3) {
-        uchar c2 = src[start + 2];
-        return (c0 == 'l' && c1 == 'e' && c2 == 't')
-            || (c0 == 'l' && c1 == 'a' && c2 == 'w')
-            || (c0 == 'v' && c1 == 'i' && c2 == 'a');
-    }
-    if (len == 4) {
-        uchar c2 = src[start + 2], c3 = src[start + 3];
-        return (c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a')
-            || (c0 == 'c' && c1 == 'a' && c2 == 's' && c3 == 'e')
-            || (c0 == 't' && c1 == 'h' && c2 == 'e' && c3 == 'n')
-            || (c0 == 'e' && c1 == 'l' && c2 == 's' && c3 == 'e')
-            || (c0 == 'w' && c1 == 'i' && c2 == 't' && c3 == 'h')
-            || (c0 == 't' && c1 == 'y' && c2 == 'p' && c3 == 'e')
-            || (c0 == 's' && c1 == 'p' && c2 == 'e' && c3 == 'c')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'i' && c3 == 'm')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'o' && c3 == 'p')
-            || (c0 == 'm' && c1 == 'e' && c2 == 't' && c3 == 'a')
-            || (c0 == 'r' && c1 == 'u' && c2 == 'l' && c3 == 'e')
-            || (c0 == 'e' && c1 == 'm' && c2 == 'i' && c3 == 't');
-    }
-    if (len == 5) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4];
-        return (c0 == 'w' && c1 == 'h' && c2 == 'e' && c3 == 'r' && c4 == 'e')
-            || (c0 == 'p' && c1 == 'r' && c2 == 'o' && c3 == 'o' && c4 == 'f')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'r' && c3 == 'e' && c4 == 'c')
-            || (c0 == 's' && c1 == 't' && c2 == 'a' && c3 == 'g' && c4 == 'e')
-            || (c0 == 'm' && c1 == 'a' && c2 == 'c' && c3 == 'r' && c4 == 'o')
-            || (c0 == 'i' && c1 == 'n' && c2 == 'f' && c3 == 'i' && c4 == 'x')
-            || (c0 == 'u' && c1 == 's' && c2 == 'i' && c3 == 'n' && c4 == 'g');
-    }
-    if (len == 6) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5];
-        return (c0 == 'i' && c1 == 'm' && c2 == 'p' && c3 == 'o' && c4 == 'r' && c5 == 't')
-            || (c0 == 'e' && c1 == 'x' && c2 == 'p' && c3 == 'o' && c4 == 'r' && c5 == 't')
-            || (c0 == 'f' && c1 == 'o' && c2 == 'r' && c3 == 'a' && c4 == 'l' && c5 == 'l')
-            || (c0 == 'e' && c1 == 'x' && c2 == 'i' && c3 == 's' && c4 == 't' && c5 == 's')
-            || (c0 == 'e' && c1 == 'f' && c2 == 'f' && c3 == 'e' && c4 == 'c' && c5 == 't')
-            || (c0 == 'h' && c1 == 'a' && c2 == 'n' && c3 == 'd' && c4 == 'l' && c5 == 'e')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'c' && c3 == 'o' && c4 == 'r' && c5 == 'd')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'd' && c3 == 'a' && c4 == 't' && c5 == 'a')
-            || (c0 == 'f' && c1 == 'a' && c2 == 'm' && c3 == 'i' && c4 == 'l' && c5 == 'y')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'f' && c3 == 'i' && c4 == 'n' && c5 == 'e')
-            || (c0 == 'o' && c1 == 'p' && c2 == 'a' && c3 == 'q' && c4 == 'u' && c5 == 'e')
-            || (c0 == 's' && c1 == 't' && c2 == 'a' && c3 == 't' && c4 == 'i' && c5 == 'c')
-            || (c0 == 'm' && c1 == 'o' && c2 == 'd' && c3 == 'u' && c4 == 'l' && c5 == 'e')
-            || (c0 == 'h' && c1 == 'i' && c2 == 'd' && c3 == 'i' && c4 == 'n' && c5 == 'g')
-            || (c0 == 'i' && c1 == 'n' && c2 == 'f' && c3 == 'i' && c4 == 'x' && (c5 == 'l' || c5 == 'r'));
-    }
-    if (len == 7) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6];
-        return (c0 == 'f' && c1 == 'o' && c2 == 'r' && c3 == 'e' && c4 == 'i' && c5 == 'g' && c6 == 'n')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'w' && c3 == 'r' && c4 == 'i' && c5 == 't' && c6 == 'e')
-            || (c0 == 'm' && c1 == 'a' && c2 == 'c' && c3 == 'h' && c4 == 'i' && c5 == 'n' && c6 == 'e')
-            || (c0 == 'r' && c1 == 'e' && c2 == 'f' && c3 == 'i' && c4 == 'n' && c5 == 'e' && c6 == 's');
-    }
-    if (len == 8) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6], c7 = src[start + 7];
-        return (c0 == 'i' && c1 == 'n' && c2 == 's' && c3 == 't' && c4 == 'a' && c5 == 'n' && c6 == 'c' && c7 == 'e')
-            || (c0 == 'c' && c1 == 'o' && c2 == 'n' && c3 == 't' && c4 == 'r' && c5 == 'a' && c6 == 'c' && c7 == 't')
-            || (c0 == 'g' && c1 == 'e' && c2 == 'n' && c3 == 'e' && c4 == 'r' && c5 == 'a' && c6 == 't' && c7 == 'e');
-    }
-    if (len == 9) {
-        uchar c2 = src[start + 2], c3 = src[start + 3], c4 = src[start + 4], c5 = src[start + 5], c6 = src[start + 6], c7 = src[start + 7], c8 = src[start + 8];
-        return (c0 == 's' && c1 == 'i' && c2 == 'g' && c3 == 'n' && c4 == 'a' && c5 == 't' && c6 == 'u' && c7 == 'r' && c8 == 'e');
-    }
-    return false;
-}
+// KEYWORDS_FROM_CINCH
 
 constant uint SLICE_FLAG_MIDLINE     = 0x80000000u;
 constant uint SLICE_FLAG_CPU_OUTLIER = 0x40000000u;
@@ -259,6 +182,7 @@ inline uint scan_slice_impl(
                     break;
                 }
             }
+            if (EMIT && is_keyword_bytes(src, tok_start, pos - tok_start)) kind = TOK_WORD;
         } else if (is_digit(c)) {
             kind = TOK_INT;
             if (c == '0' && pos + 1 < end && (src[pos + 1] == 'x' || src[pos + 1] == 'X' || src[pos + 1] == 'b' || src[pos + 1] == 'B')) {

@@ -305,7 +305,7 @@ impl<'a> DeclParser<'a> {
 
     #[inline(always)]
     fn is_word(&self, h: u64) -> bool {
-        self.peek_kind() == TOK_WORD && self.peek_hash() == h
+        matches!(self.peek_kind(), TOK_WORD | TOK_VAR) && self.peek_hash() == h
     }
 
     #[inline(always)]
@@ -422,7 +422,8 @@ impl<'a> DeclParser<'a> {
         }
 
         // Keyword-headed declarations
-        if k0 == TOK_WORD {
+        // Contextual declaration heads remain identifiers in bodies.
+        if k0 == TOK_WORD || (k0 == TOK_VAR && !matches!(self.peek_kind_at(1), TOK_COLON | TOK_OP)) {
             match h0 {
                 H_IMPORT => return self.parse_import_decl(mod_id, decl_idx),
                 H_EXPORT => return self.parse_export_decl(mod_id, decl_idx),
@@ -823,13 +824,14 @@ impl<'a> DeclParser<'a> {
         }
         // Keep the link name separate from the local binding. Token indices
         // are already global, so only the signature is rebased (LAY_NODE_B).
-        let symbol = if imported && self.peek_kind() == TOK_VAR && self.peek_hash() == fnv1a(b"ccall")
+        let symbol = if imported && self.is_word(fnv1a(b"ccall"))
             && self.peek_kind_at(1) == TOK_STR
         {
             self.pos as u32 + 1
         } else {
             NO_NODE
         };
+        self.eat_word(fnv1a(b"ccall"));
         // Optional ABI/calling convention / symbol string
         while !self.at_end() && (self.peek_kind() == TOK_STR || self.peek_kind() == TOK_VAR) {
             if self.peek_kind() == TOK_VAR && self.peek_kind_at(1) == TOK_COLON {

@@ -41,20 +41,9 @@ mod tests {
 
     #[test]
     fn stage4_e2e_cinch_recursive_fib_and_let_jit_and_native_exec() {
-        let src = "\
-add3 : Int -> Int
-add3 x = let y = x + 1 in y + 2
-
-fact : Int -> Int
-fact n = if n <= 1 then 1 else n * fact (n - 1)
-
-fib : Int -> Int
-fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
-
-main : Int
-main = add3 (fib 9) + fact 4
-";
-        // fib 9 = 34 -> add3 34 = 37; fact 4 = 24; 37 + 24 = 61
+        let source = stage4_fixture("recursive_fib");
+        let src = source.as_str();
+        // fib 9 = 34 -> add3 34 = 37; factorial 4 = 24; 37 + 24 = 61
         let c_src = CString::new(src).unwrap();
         let c_entry = CString::new("main").unwrap();
         let mut out = 0i64;
@@ -2206,6 +2195,15 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     #[test]
     fn tuple_result_fields_keep_separate_receiver_instances() {
         let exe = build_fixture("tuple_receiver");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn contextual_words_remain_ordinary_pattern_variables() {
+        let exe = build_fixture("contextual");
         let status = std::process::Command::new(&exe).status().unwrap();
         std::fs::remove_file(exe).unwrap();
         assert_eq!(status.code(), Some(42));
