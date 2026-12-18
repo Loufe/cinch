@@ -19847,7 +19847,7 @@ int main(void) {
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_explicit_roots_and_method_families_link")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
             let opts = crate::driver::DriverOptions { object_roots: roots.clone(), ..Default::default() };
             let out = dir.join("library.o");
@@ -19861,12 +19861,12 @@ int main(void) {
             assert_eq!(choose, ["Library.choose@R", "Library.choose@T"]);
             let family = m["method_families"].as_array().unwrap().iter().find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly").unwrap().as_object().unwrap();
             assert_eq!(family["declared_methods"].as_num().unwrap(), 1);
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"O\",\"physical\":1},{\"logical\":0,\"own\":\"T\",\"physical\":2}]");
             let dictionaries = m["dictionaries"].as_object().unwrap();
             for name in ["Library.PolyInt", "Library.PolyBool"] {
                 let d = dictionaries[name].as_object().unwrap();
                 assert_eq!(d["class"].as_str().unwrap(), "Library.Poly");
-                assert_eq!(d["methods"].as_array().unwrap().len(), 2);
+                assert_eq!(d["methods"].as_array().unwrap().len(), 3);
             }
             // Blocks describe themselves: the consumer registers no table.
             let mut consumer = "declare void @cinch_reclaim_enable()\n".to_string();
@@ -19908,7 +19908,7 @@ int main(void) {{
   cinch_drop(big);
   return cinch_exit_check(0);
 }}
-"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+1)).unwrap();
+"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+2)).unwrap();
             let clang = std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into());
             let link = Command::new(&clang).arg(dir.join("consumer.ll")).arg(dir.join("main.c")).arg(&out).arg(runtime_lib()).arg("-o").arg(dir.join("program")).output().unwrap();
             assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
@@ -19942,7 +19942,7 @@ int main(void) {{
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "method_root_publishes_its_family_without_a_rooted_dictionary")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"RO"}]}"#).unwrap();
             let profile = crate::core::TargetProfile::native();
             let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
             let out = dir.join("library.o");
@@ -19951,7 +19951,14 @@ int main(void) {{
             let family = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
                 .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly")
                 .expect("a rooted method publishes its class's family").as_object().unwrap();
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            let slots = family["slots"].as_array().unwrap();
+            let layouts = slots.iter().enumerate().map(|(index, slot)| {
+                let slot = slot.as_object().unwrap();
+                assert_eq!(slot["logical"].as_num().unwrap(), 0);
+                assert_eq!(slot["physical"].as_num().unwrap() as usize, index);
+                slot["own"].as_str().unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(layouts, ["RR", "RO", "RT", "OR", "OO", "OT", "TR", "TO", "TT"]);
             let _ = std::fs::remove_dir_all(&dir);
         }).unwrap().join().unwrap();
     }

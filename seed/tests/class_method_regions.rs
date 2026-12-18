@@ -32,3 +32,37 @@ fn recursive_generic_class_method_constructs_tuple_through_region_quantifier() {
         0
     );
 }
+
+#[test]
+fn downstream_method_layouts_are_independent_of_local_calls() {
+    let lib = common::cinch_corpus::source(
+        "class_method_regions",
+        "downstream_method_layouts_are_independent_of_local_calls",
+    );
+    let main = common::cinch_corpus::source(
+        "class_method_regions",
+        "downstream_method_layouts_are_independent_of_local_calls_2",
+    );
+    assert_eq!(
+        run_program(
+            "downstream-method-layouts",
+            &[("ProbeLib.cinch", lib), ("Main.cinch", main)]
+        ),
+        7
+    );
+    let facade = common::cinch_corpus::source(
+        "class_method_regions",
+        "downstream_method_layouts_are_independent_of_local_calls_3",
+    );
+    assert_eq!(
+        run_program(
+            "transitive-method-layouts",
+            &[
+                ("SelectImpl.cinch", lib),
+                ("ProbeLib.cinch", facade),
+                ("Main.cinch", main),
+            ]
+        ),
+        7
+    );
+}

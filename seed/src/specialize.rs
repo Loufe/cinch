@@ -1191,6 +1191,39 @@ pub(crate) fn optimize_object_with_foreign_and_origins(
     Ok((program, report, families, origins))
 }
 
+// A library cannot infer its dictionary ABI from local projections. Seed every
+// word representation before collecting bodies so each newly reached instance
+// gets the same slots. Explicit demands (including aggregate layouts) still
+// participate, and an imported family retains its provider's physical offsets.
+fn library_method_roots(program: &Program, roots: &[ObjectRoot]) -> crate::Result<Vec<ObjectRoot>> {
+    let mut result = roots.to_vec();
+    let mut seen = HashSet::new();
+    for inst in &program.instances {
+        let class = &inst.class;
+        if class.starts_with("#poly.") || program.imported_families.contains_key(class)
+            || !seen.insert(class) {
+            continue;
+        }
+        let mut slots = 0;
+        for (slot, &arity) in inst.own.iter().enumerate() {
+            let count = 3usize.saturating_pow(arity as u32);
+            slots = count.saturating_add(slots);
+            if slots >= u16::MAX as usize {
+                return Err(crate::Error::plain(format!("too many dictionary slots for {class}")));
+            }
+            for mut index in 0..count {
+                let mut own = vec![Class::Raw; arity];
+                for code in own.iter_mut().rev() {
+                    *code = [Class::Raw, Class::Obj, Class::TObj][index % 3];
+                    index /= 3;
+                }
+                result.push(ObjectRoot::Method { class: class.clone(), slot, own });
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn optimize_object_with_foreign_impl(
     program: &Program,
     profile: &crate::core::TargetProfile,
@@ -1203,7 +1236,8 @@ fn optimize_object_with_foreign_impl(
     let (residual, mut report) = crate::core::optimize_with_projection(program, profile, origins.as_deref_mut().map(|o| &mut o.projection))?;
     validate_object_roots(&residual, roots)?;
     let mut families = Vec::new();
-    let mut out = specialize_with_roots(&residual, &mut report, roots, Some(&mut families), origins.as_deref_mut());
+    let roots = library_method_roots(&residual, roots)?;
+    let mut out = specialize_with_roots(&residual, &mut report, &roots, Some(&mut families), origins.as_deref_mut());
     crate::multiversion::apply_with_projection(&mut out, profile, origins.as_deref_mut().map(|o| &mut o.projection));
     crate::simplify::simplify_with_foreign_and_projection(&mut out, foreign, simplifier, &mut report.simplify, origins.as_deref_mut().map(|o| &mut o.projection));
     if report.unrecorded != 0 {
