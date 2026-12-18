@@ -1,0 +1,206 @@
+//! Lower straight-line integer LLVM fragments to ordinary Core operations.
+//! Keep narrow values as low bits in a word. Signed instructions explicitly
+//! sign-extend their operands. The fragment, including its widths, is the ABI.
+use crate::core_slab::*;
+use crate::cpu_lex::CpuTokenSlab;
+use crate::type_slab::{CT_BOOL, CT_I64};
+
+struct Input<'a> {
+    tokens: &'a CpuTokenSlab,
+    bytes: &'a [u8],
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> Input<'a> {
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.pos >= self.end {
+            return None;
+        }
+        let i = self.pos;
+        self.pos += 1;
+        let start = self.tokens.off[i] as usize;
+        self.bytes.get(start..start + self.tokens.len[i] as usize)
+    }
+
+    fn expect(&mut self, token: &[u8]) -> Option<()> {
+        (self.next()? == token).then_some(())
+    }
+
+    fn width(&mut self) -> Option<u32> {
+        match self.next()? {
+            b"i1" => Some(1),
+            b"i8" => Some(8),
+            b"i16" => Some(16),
+            b"i32" => Some(32),
+            b"i64" => Some(64),
+            _ => None,
+        }
+    }
+}
+
+fn literal(c: &mut LocalCoreChunk, value: u64) -> u32 {
+    c.push(CORE_LIT_INT, CT_I64, 0, value as u32, (value >> 32) as u32)
+}
+
+fn narrow(c: &mut LocalCoreChunk, value: u32, width: u32) -> u32 {
+    if width == 64 {
+        return value;
+    }
+    let mask = literal(c, (1u64 << width) - 1);
+    c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_AND, value, mask)
+}
+
+fn signed(c: &mut LocalCoreChunk, value: u32, width: u32) -> u32 {
+    if width == 64 {
+        return value;
+    }
+    let sign = literal(c, 1u64 << (width - 1));
+    let biased = c.push(CORE_PRIMOP, CT_I64, PRIM_BIT_XOR, value, sign);
+    c.push(CORE_PRIMOP, CT_I64, PRIM_SUB, biased, sign)
+}
+
+struct Fragment<'a> {
+    input: Input<'a>,
+    arity: u16,
+    // LLVM names map to the corresponding local slot, width and binding.
+    bindings: Vec<(&'a [u8], u32, u32)>,
+}
+
+impl Fragment<'_> {
+    fn operand(&mut self, c: &mut LocalCoreChunk, width: u32) -> Option<u32> {
+        let token = self.input.next()?;
+        if token != b"%" {
+            let n = std::str::from_utf8(token).ok()?.parse::<u64>().ok()?;
+            let value = literal(c, n);
+            return Some(narrow(c, value, width));
+        }
+        let name = self.input.next()?;
+        if let Some(i) = self.bindings.iter().position(|b| b.0 == name) {
+            if self.bindings[i].1 != width {
+                return None;
+            }
+            return Some(c.push(CORE_LOCAL, CT_I64, 0, u32::from(self.arity) + i as u32, 0));
+        }
+        let slot = std::str::from_utf8(name).ok()?.parse::<u16>().ok()?;
+        if slot >= self.arity {
+            return None;
+        }
+        let arg = c.push(CORE_LOCAL, CT_I64, 0, slot.into(), 0);
+        Some(narrow(c, arg, width))
+    }
+
+    fn instruction(&mut self, c: &mut LocalCoreChunk) -> Option<(u32, u32)> {
+        let op = self.input.next()?;
+        let cmp = op == b"icmp";
+        let pred = if cmp { self.input.next()? } else { op };
+        let width = self.input.width()?;
+        let mut a = self.operand(c, width)?;
+        if matches!(op, b"trunc" | b"sext" | b"zext") {
+            self.input.expect(b"to")?;
+            let dest = self.input.width()?;
+            if width == dest || (width > dest) != (op == b"trunc") {
+                return None;
+            }
+            if op == b"sext" {
+                a = signed(c, a, width);
+            }
+            return Some((dest, narrow(c, a, dest)));
+        }
+        self.input.expect(b",")?;
+        let mut b = self.operand(c, width)?;
+        if cmp {
+            let code = match pred {
+                b"eq" => PRIM_EQ,
+                b"ne" => PRIM_NEQ,
+                b"ult" => PRIM_ULT,
+                b"ule" => PRIM_ULE,
+                b"ugt" => PRIM_UGT,
+                b"uge" => PRIM_UGE,
+                b"slt" => PRIM_LT,
+                b"sle" => PRIM_LE,
+                b"sgt" => PRIM_GT,
+                b"sge" => PRIM_GE,
+                _ => return None,
+            };
+            if pred.starts_with(b"s") {
+                a = signed(c, a, width);
+                b = signed(c, b, width);
+            }
+            return Some((1, c.push(CORE_PRIMOP, CT_BOOL, code, a, b)));
+        }
+        let code = match op {
+            b"add" => PRIM_ADD,
+            b"sub" => PRIM_SUB,
+            b"mul" => PRIM_MUL,
+            b"and" => PRIM_BIT_AND,
+            b"or" => PRIM_BIT_OR,
+            b"xor" => PRIM_BIT_XOR,
+            b"shl" => PRIM_SHL,
+            b"lshr" => PRIM_SHR,
+            _ => return None,
+        };
+        let value = c.push(CORE_PRIMOP, CT_I64, code, a, b);
+        Some((width, narrow(c, value, width)))
+    }
+
+    fn lower(mut self, c: &mut LocalCoreChunk) -> Option<(u32, u16)> {
+        loop {
+            match self.input.next()? {
+                b"ret" => {
+                    let width = self.input.width()?;
+                    let mut root = self.operand(c, width)?;
+                    self.input.expect(b"}")?;
+                    let locals = self
+                        .arity
+                        .checked_add(u16::try_from(self.bindings.len()).ok()?)?;
+                    for (i, (_, _, rhs)) in self.bindings.into_iter().enumerate().rev() {
+                        root = c.push(CORE_LET, CT_I64, self.arity + i as u16, rhs, root);
+                    }
+                    return Some((root, locals));
+                }
+                b"%" => {
+                    let name = self.input.next()?;
+                    self.input.expect(b"=")?;
+                    let (width, rhs) = self.instruction(c)?;
+                    self.bindings.push((name, width, rhs));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+pub(crate) fn lower(
+    c: &mut LocalCoreChunk,
+    tokens: &CpuTokenSlab,
+    bytes: &[u8],
+    decl: usize,
+    arity: u16,
+) -> Option<(u32, u16)> {
+    let span = tokens.decls[decl];
+    let mut input = Input {
+        tokens,
+        bytes,
+        pos: span.tok_start as usize,
+        end: (span.tok_start + span.tok_len) as usize,
+    };
+    while input.next()? != b"llvm" {}
+    input.expect(b"{")?;
+    let start = c.tag.len();
+    let result = Fragment {
+        input,
+        arity,
+        bindings: Vec::new(),
+    }
+    .lower(c);
+    // Unsupported fragments must not leave a partial instruction stream.
+    if result.is_none() {
+        c.tag.truncate(start);
+        c.rep.truncate(start);
+        c.aux.truncate(start);
+        c.data_a.truncate(start);
+        c.data_b.truncate(start);
+    }
+    result
+}

@@ -2,6 +2,7 @@ pub mod aarch64;
 pub mod ast_slab;
 pub mod bv_lower;
 pub mod check;
+mod inline_int;
 pub mod classes;
 pub mod core_slab;
 pub mod cpu_lex;
@@ -2051,10 +2052,8 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn runtime_imports_use_link_symbols_and_check_the_entire_access() {
-        use std::os::unix::process::ExitStatusExt;
-        let src = stage4_fixture("runtime");
+    fn build_fixture(name: &str) -> std::path::PathBuf {
+        let src = stage4_fixture(name);
         let s = slab::ingest_memory_modules(&[("Main", &src)]).unwrap();
         let t = cpu_lex::lex_and_split_cpu(&s);
         let a = parser::parse_all_decls_parallel(&t);
@@ -2066,8 +2065,25 @@ inv-grid s = s.x >= 0 && s.x <= 19 && s.y >= 0 && s.y <= 19 && s.z >= 0 && s.z <
         let (img, st) = macho_link::build_standalone_macho_arm64(
             &code, &ir.rodata, main.word_offset, "cinch.runtime.test",
         );
-        let exe = std::env::temp_dir().join(format!("cinch-runtime-{}", std::process::id()));
+        let exe = std::env::temp_dir().join(format!("cinch-{name}-{}", std::process::id()));
         macho_link::write_macho_image(&img, st, &exe).unwrap();
+        exe
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn inline_integer_fragments_observe_operand_width_and_signedness() {
+        let exe = build_fixture("integers");
+        let status = std::process::Command::new(&exe).status().unwrap();
+        std::fs::remove_file(exe).unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn runtime_imports_use_link_symbols_and_check_the_entire_access() {
+        use std::os::unix::process::ExitStatusExt;
+        let exe = build_fixture("runtime");
         let run = |arg| std::process::Command::new(&exe).arg(arg).status().unwrap();
         let valid = run("a");
         let overrun = run("ab");

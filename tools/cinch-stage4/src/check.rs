@@ -954,6 +954,9 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
                 };
                 global_syms.insert(d.name_hash, id);
             }
+            if d.decl_tag == AST_DECL_PRIM {
+                d.arity = count_ast_type_arrows(ast, ast.decl_metas[d.decl_idx as usize].sig_node);
+            }
             if matches!(d.decl_tag, AST_DECL_VAL_DEF | AST_DECL_COREC | AST_DECL_PRIM | AST_DECL_INSTANCE) {
                 fn_def_ids.push(d.def_id);
             } else if d.decl_tag == AST_DECL_FOREIGN {
@@ -2044,9 +2047,21 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 scratch.clear();
                 let node_start = chunk.tag.len() as u32;
 
-                if info.decl_tag == AST_DECL_FOREIGN {
-                    let import = hdr.runtime_imports[&def_id];
-                    let root_core = lower_runtime_import(&mut chunk, import);
+                let synthetic = match info.decl_tag {
+                    AST_DECL_FOREIGN => {
+                        let import = hdr.runtime_imports[&def_id];
+                        let root = lower_runtime_import(&mut chunk, import);
+                        let store = matches!(import.body, crate::runtime_abi::ImportBody::Store { .. });
+                        Some((root, info.arity + u16::from(store), import.result, 0))
+                    }
+                    AST_DECL_PRIM => {
+                        let decl = ast.decl_metas[info.decl_idx as usize].decl_idx as usize;
+                        crate::inline_int::lower(&mut chunk, tokens, src_bytes, decl, info.arity)
+                            .map(|(root, locals)| (root, locals, CT_I64, 1))
+                    }
+                    _ => None,
+                };
+                if let Some((root_core, local_count, ret_rep, is_leaf)) = synthetic {
                     chunk.fns.push(CoreFnMeta {
                         def_id,
                         mod_id: info.mod_id,
@@ -2056,10 +2071,10 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                         node_start,
                         node_count: chunk.tag.len() as u32 - node_start,
                         arity: info.arity,
-                        local_count: info.arity + u16::from(matches!(import.body, crate::runtime_abi::ImportBody::Store { .. })),
-                        ret_rep: import.result,
+                        local_count,
+                        ret_rep,
                         effect_mask: EFF_PURE,
-                        is_leaf: 0,
+                        is_leaf,
                         ownership_ok: 1,
                     });
                     continue;
