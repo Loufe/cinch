@@ -194,7 +194,62 @@ fn metadata_is_cold_and_keeps_the_original_abort() {
         }
     }
     assert_ne!(calls, 0, "expected the non-inlined metadata builder");
+    assert_no_metadata_work_on_success(&dir);
     common::cleanup(&dir);
+}
+
+// The successful arm returns a literal. After promotion of stack slots,
+// only the input predicate, branch and return should execute. Checking the
+// guard around recipe alone would miss eager dictionary or closure setup.
+fn assert_no_metadata_work_on_success(dir: &std::path::Path) {
+    let output = Command::new(std::env::var_os("CINCH_CLANG").unwrap_or_else(|| "clang".into()))
+        .args(["-O2", "-S", "-emit-llvm"])
+        .arg(dir.join("prog.ll"))
+        .args(["-o", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let optimized = String::from_utf8(output.stdout).unwrap();
+    let mut checked = false;
+    for unit in optimized.split("\ndefine ").skip(1) {
+        let Some((header, body)) = unit.split_once('\n') else {
+            continue;
+        };
+        if !header.contains("operation") || !body.split("\n}").next().unwrap().contains("recipe") {
+            continue;
+        }
+        let body = body.split("\n}").next().unwrap();
+        let entry = body
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        let mut tests = 0;
+        for line in &entry {
+            if line.contains(" = icmp ") {
+                tests += 1;
+            } else {
+                assert!(
+                    line.contains(" = alloca ") || line.trim().starts_with("br i1 "),
+                    "unexpected work before the success branch: {line}"
+                );
+            }
+        }
+        assert_eq!(tests, 1, "expected just the input test: {entry:?}");
+        let direct_return = entry.last().unwrap().split("label %").skip(1).any(|target| {
+            let label = format!("{}:", target.split(',').next().unwrap());
+            let mut arm = body.lines().skip_while(|line| !line.starts_with(&label)).skip(1);
+            arm.find(|line| !line.contains(" = phi "))
+                .is_some_and(|line| line.trim().starts_with("ret "))
+        });
+        assert!(direct_return, "success must return without running metadata code");
+        checked = true;
+    }
+    assert!(checked, "missing optimized operation worker");
 }
 
 #[test]

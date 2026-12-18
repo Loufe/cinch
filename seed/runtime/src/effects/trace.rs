@@ -247,7 +247,9 @@ pub struct CallSiteMeta {
 pub unsafe extern "C" fn cinch_ev_trace_index(table: *const CallSiteMeta, site: u32) -> i64 {
     if EFFECTS.get().yielding == YIELD_ABORT {
         TRACE.with_borrow_mut(|state| {
-            if !std::mem::take(&mut state.skip_dispatch) {
+            // The matching prompt delimits the user's call chain. Forcing
+            // its thunk can bubble once more through the handler adapter.
+            if !state.observed && !std::mem::take(&mut state.skip_dispatch) {
                 let meta = unsafe { &*table.add(site as usize) };
                 state.push_site(Frame::Site {
                     name: SiteName(meta.name as usize as i64),
@@ -426,6 +428,8 @@ mod tests {
             cinch_ev_attach(meta);
             cinch_ev_leave_cause();
             cinch_ev_trace_prompt();
+            let adapter = CallSiteMeta { name: std::ptr::null(), line: 42, column: 1 };
+            cinch_ev_trace_index(&adapter, 0);
             assert_eq!(cinch_ev_take_yield_arg(), 42);
             let trace = cinch_ev_take_trace();
             let first = *(trace as *const *const i64);
