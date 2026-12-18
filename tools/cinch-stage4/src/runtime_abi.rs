@@ -215,7 +215,8 @@ pub const RT_BUF_SET_LEN: u16 = 40;    // (buf, new_len) -> buf
 pub const RT_BUF_RESIZE_ZERO: u16 = 41;// (buf, new_len) -> buf
 pub const RT_TRAP: u16 = 42; // emitted inline on both targets
 pub const RT_MEMMOVE: u16 = 43; // (dst_ptr, src_ptr, len) -> dst_ptr
-pub const RT_COUNT: usize = 44;
+pub const RT_BUF_COMPARE: u16 = 44; // lexicographic unsigned bytes -> -1, 0, 1
+pub const RT_COUNT: usize = 45;
 
 /// The source ABI and the fast runtime ABI need not have identical
 /// arguments. For instance processArgCount takes Unit, not an empty tuple
@@ -246,6 +247,7 @@ pub(crate) fn runtime_import(symbol: &[u8]) -> Option<RuntimeImport> {
         b"bytesNew" => (Runtime(RT_BUF_NEW), &[CT_I64], CT_PTR),
         b"bytesLen" | b"bytesLenI64" => (Runtime(RT_BUF_LEN), &[CT_PTR], CT_I64),
         b"bytesData" => (Runtime(RT_BUF_DATA), &[CT_PTR], CT_I64),
+        b"bytesCompare" => (Runtime(RT_BUF_COMPARE), &[CT_PTR, CT_PTR], CT_I64),
         b"bytesEq" => (Runtime(RT_BUF_EQ), &[CT_PTR, CT_PTR], CT_BOOL),
         b"natFromI64" | b"natToI64" | b"intFromNat" | b"intToNat" =>
             (NonnegativeWord, &[CT_I64], CT_I64),
@@ -458,6 +460,15 @@ unsafe fn buf_ensure(b: *mut Stage4ByteBuf, extra: u64) {
     (*b).cap = new_cap;
 }
 
+unsafe extern "C" fn jit_buf_compare(a: *const Stage4ByteBuf, b: *const Stage4ByteBuf) -> i64 {
+    let len = (*a).len.min((*b).len);
+    if len != 0 {
+        let cmp = libc::memcmp((*a).data.cast(), (*b).data.cast(), len as usize);
+        if cmp != 0 { return cmp.signum().into(); }
+    }
+    (*a).len.cmp(&(*b).len) as i64
+}
+
 unsafe extern "C" fn jit_str_to_buf(s: *const u8) -> *mut Stage4ByteBuf {
     let b = libc::malloc(std::mem::size_of::<Stage4ByteBuf>()) as *mut Stage4ByteBuf;
     (*b).data = s.add(8).cast_mut();
@@ -540,6 +551,7 @@ pub fn jit_rt_fn_addr(rt_id: u16) -> u64 {
         RT_ALLOC_CLOSURE => stage4_alloc_closure as *const () as u64,
         RT_RC_DUP => stage4_rc_dup as *const () as u64,
         RT_RC_DROP => stage4_rc_drop as *const () as u64,
+        RT_BUF_COMPARE => jit_buf_compare as *const () as u64,
         RT_STR_TO_BUF => jit_str_to_buf as *const () as u64,
         RT_MEMMOVE => libc::memmove as *const () as u64,
         RT_BUF_NEW => jit_buf_new as *const () as u64,

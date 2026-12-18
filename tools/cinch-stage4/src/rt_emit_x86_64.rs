@@ -613,6 +613,31 @@ impl X86RtAsm {
     }
 
     /// `RT_BUF_PUSH_BUF(rdi = dst, rsi = src, rdx = off, rcx = len) -> rax = dst`
+    fn emit_buf_compare(&mut self) -> u32 {
+        let start = self.align16();
+        emit_load_mem(&mut self.out, R8, RDI, 8);
+        emit_load_mem(&mut self.out, R9, RSI, 8);
+        emit_mov_rr(&mut self.out, RCX, R8);
+        emit_cmp_rr(&mut self.out, R8, R9);
+        let shorter = self.emit_jcc_rel32(0x86); // jbe
+        emit_mov_rr(&mut self.out, RCX, R9);
+        self.patch_rel32(shorter, self.out.len());
+        // cmpsb subtracts [rdi] from [rsi]. Put the left buffer in rsi.
+        emit_load_mem(&mut self.out, RAX, RDI, 0);
+        emit_load_mem(&mut self.out, RDI, RSI, 0);
+        emit_mov_rr(&mut self.out, RSI, RAX);
+        emit_cmp_rr(&mut self.out, RCX, RCX); // ZF=1 for zero length
+        self.out.extend_from_slice(&[0xfc, 0xf3, 0xa6]); // cld; repe cmpsb
+        let different = self.emit_jcc_rel32(0x85);
+        emit_cmp_rr(&mut self.out, R8, R9);
+        self.patch_rel32(different, self.out.len());
+        emit_setcc_zx(&mut self.out, RDX, CC_B);
+        emit_setcc_zx(&mut self.out, RAX, CC_A);
+        emit_sub_rr(&mut self.out, RAX, RDX);
+        emit_ret(&mut self.out);
+        start
+    }
+
     fn emit_memmove(&mut self) -> u32 {
         let start = self.align16();
         // Preserve the destination return value and restore the SysV
@@ -1685,6 +1710,7 @@ pub fn emit_standalone_x86_64_runtime() -> EmittedX86Runtime {
     rt_offsets[RT_MEMMOVE as usize] = asm.emit_memmove();
     rt_offsets[RT_BUF_PUSH_BUF as usize] = asm.emit_buf_push_buf();
     rt_offsets[RT_BUF_FREE as usize] = noop;
+    rt_offsets[RT_BUF_COMPARE as usize] = asm.emit_buf_compare();
     rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
     rt_offsets[RT_BUF_SLICE_EQ as usize] = asm.emit_buf_slice_eq();
     rt_offsets[RT_BUF_FNV1A as usize] = asm.emit_buf_fnv1a();

@@ -393,6 +393,32 @@ impl<'a> RtAsm<'a> {
         start
     }
 
+    fn emit_buf_compare(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_ldr_uoff(X19, X0, 8));
+        self.push(enc_ldr_uoff(X20, X1, 8));
+        self.push(enc_mov_reg(X2, X19));
+        self.push(enc_cmp_reg(X19, X20));
+        self.push(enc_b_cond(COND_LO, 2));
+        self.push(enc_mov_reg(X2, X20));
+        let empty = self.words.len();
+        self.push(enc_cbz(X2, 0));
+        self.push(enc_ldr_uoff(X0, X0, 0));
+        self.push(enc_ldr_uoff(X1, X1, 0));
+        self.bl_extern("memcmp");
+        // memcmp returns a signed C int. Compare W0, ignoring the upper word.
+        self.push(enc_cmp_imm(X0, 0) & !(1 << 31));
+        self.push(enc_b_cond(COND_NE, 2));
+        self.words[empty] = enc_cbz(X2, (self.words.len() - empty) as i32);
+        self.push(enc_cmp_reg(X19, X20));
+        self.push(enc_cset(X0, COND_GT));
+        self.push(enc_cset(X9, COND_LT));
+        self.push(enc_sub_reg(X0, X0, X9));
+        self.epilogue(32, 1);
+        start
+    }
+
     fn emit_memmove(&mut self) -> u32 {
         let start = self.align16();
         self.prologue(16, 0);
@@ -968,6 +994,7 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_BUF_SET_LEN as usize] = asm.emit_buf_set_len();
     rt_offsets[RT_BUF_RESIZE_ZERO as usize] = asm.emit_buf_resize_zero();
     rt_offsets[RT_BUF_FREE as usize] = asm.emit_buf_free();
+    rt_offsets[RT_BUF_COMPARE as usize] = asm.emit_buf_compare();
     rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
     rt_offsets[RT_BUF_SLICE_EQ as usize] = asm.emit_buf_slice_eq();
     rt_offsets[RT_BUF_FNV1A as usize] = asm.emit_buf_fnv1a();
