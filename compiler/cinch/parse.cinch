@@ -161,14 +161,20 @@ default-module-name name =
       string-take (parse-nat-to-u64 (n - 6)) name
     else name
 
-partition-submodules: List Decl -> List Decl -> List (Span, String, List Decl) -> (List Decl, List (Span, String, List Decl))
-partition-submodules ds kept nested = case ds of
-  [] -> (reverse kept, reverse nested)
-  d : rest -> case d of
-    DGeneratedGroup sp owner child-name body | owner == submodule-marker-owner ->
-      partition-submodules rest kept ((sp, child-name, decls-of body) : nested)
-    _ ->
-      partition-submodules rest (d : kept) nested
+-- Most files have no nested modules. Walk the declaration spine directly
+-- so those files retain the parser's original spine and source spans.
+has-submodules: Decl -> Bool
+has-submodules body = case body of
+  DDecl _ (DGeneratedGroup _ owner _ _) rest | owner == submodule-marker-owner -> True
+  DDecl _ _ rest -> has-submodules rest
+  _ -> False
+
+partition-submodules: Decl -> List Decl -> List (Span, String, List Decl) -> (List Decl, List (Span, String, List Decl))
+partition-submodules body kept nested = case body of
+  DDecl _ (DGeneratedGroup sp owner child-name ds) rest | owner == submodule-marker-owner ->
+    partition-submodules rest kept ((sp, child-name, decls-of ds) : nested)
+  DDecl _ d rest -> partition-submodules rest (d : kept) nested
+  _ -> (reverse kept, reverse nested)
 
 #[diverges]
 flatten-submodule-list: String -> List (Span, String, List Decl) -> List Module
@@ -178,28 +184,23 @@ flatten-submodule-list parent nested = case nested of
     let full-name = if parent == "" || parent == "Main" then child-name else parent <> "/" <> child-name
         expanded = expand-module-deriving full-name (lower-shapes ds)
         with-parent = if parent == "" || parent == "Main" then expanded else (DSource sp "#nested-parent" (JStr parent)) : expanded
-        flattened = flatten-module-submodules (Module sp full-name (decl-spine sp with-parent))
+        flattened = flatten-module-submodules False (Module sp full-name (decl-spine sp with-parent))
     in flattened <> flatten-submodule-list parent rest
 
 #[diverges]
-flatten-module-submodules: Module -> List Module
-flatten-module-submodules m = case m of
+flatten-module-submodules: Bool -> Module -> List Module
+flatten-module-submodules file-root m = case m of
   Module sp name body ->
-    let (kept, nested) = partition-submodules (decls-of body) [] [] in
-    let expanded-children = flatten-submodule-list name nested in
-    (Module sp name (decl-spine sp kept)) : expanded-children
+    if not (has-submodules body) then [m]
+    else case partition-submodules body [] [] of
+      -- A layout block containing only module declarations has no identity
+      -- of its own. This applies only at the file root.
+      ([], first : rest) | file-root -> flatten-submodule-list "" (first : rest)
+      (kept, nested) -> (Module sp name (decl-spine sp kept)) : flatten-submodule-list name nested
 
 #[diverges]
 flatten-modules-submodules: List Module -> List Module
-flatten-modules-submodules = foldr (\m acc -> flatten-file-module m <> acc) []
-
--- Layout wraps every file in a block. When it contains only module
--- declarations, that block has no identity of its own. Only apply this
--- rule to the file root, never to a declared module with nested children.
-flatten-file-module: Module -> List Module
-flatten-file-module m = case partition-submodules (module-decls m) [] [] of
-  ([], first : rest) -> flatten-submodule-list "" (first : rest)
-  other -> flatten-module-submodules m
+flatten-modules-submodules = foldr (\m acc -> flatten-module-submodules True m <> acc) []
 
 strip-prefix-if: String -> String -> String
 strip-prefix-if pref s =
@@ -317,7 +318,7 @@ lex-and-header-sections:
   List Module ->
   Result ParseErrorBundle (List (String, List LToken), List Module)
 lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case sections of
-  [] -> Ok (reverse tok-acc, flatten-modules-submodules hdr-acc)
+  [] -> Ok (reverse tok-acc, flatten-modules-submodules (reverse hdr-acc))
   (mname, start-b, end-b, start-l) : rest ->
     case lex-source-slice lex-src (parse-nat-to-u64 start-b) (parse-nat-to-u64 end-b) (parse-nat-to-u64 start-l) of
       LexedFail s k -> Err (Bundle prog-name src ([EFail s (lex-error-message k)]))
@@ -327,7 +328,7 @@ lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case se
             hs = case parse-modules 0 (bytes-len src + 1) mname (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
               POk headers _ -> headers
               PBad -> [] in
-        lex-and-header-sections prog-name src lex-src rest ((mname, toks) : tok-acc) (hdr-acc <> hs)
+        lex-and-header-sections prog-name src lex-src rest ((mname, toks) : tok-acc) (foldl (\acc m -> m : acc) hdr-acc hs)
 
 parse-body-sections:
   Bytes ->
@@ -336,12 +337,12 @@ parse-body-sections:
   List Module ->
   List Module
 parse-body-sections src indexed section-toks acc = case section-toks of
-  [] -> flatten-modules-submodules acc
+  [] -> flatten-modules-submodules (reverse acc)
   (mname, toks) : rest ->
     let ms = case parse-modules 0 (bytes-len src + 1) mname toks src indexed [] [] of
           POk parsed _ -> parsed
           PBad -> [] in
-    parse-body-sections src indexed rest (acc <> ms)
+    parse-body-sections src indexed rest (foldl (\so-far m -> m : so-far) acc ms)
 
 parse-program-with-index-tuned: CompileTuning -> String -> Bytes -> HashMap String Module -> ParseOutcome Program
 parse-program-with-index-tuned tuning name raw-src interfaces =
@@ -437,7 +438,8 @@ parse-module-attrs default-name toks src headers fix profiles =
         let start = sp-of t in
         case parse-module-block default-name toks src headers fix of
           POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> parse-nat-to-u64 (bytes-len src) in
-            POk (Module (Span (span-start start) finish (span-line start) (span-col start)) default-name (decl-spine start ((attach-module-hotpatch-name default-name (reverse profiles)) <> ds))) rest4
+            let sp = Span (span-start start) finish (span-line start) (span-col start) in
+            POk (Module sp default-name (decl-spine sp ((attach-module-hotpatch-name default-name (reverse profiles)) <> ds))) rest4
           PBad -> PBad
       TEOF ->
         let start = sp-of t in
@@ -455,7 +457,8 @@ parse-module-rest start profiles toks src headers fix =
         let body-toks = if is-word-t (lt-token w) "where" then rest3 else rest1 in
         case parse-module-block name body-toks src headers fix of
           POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> parse-nat-to-u64 (bytes-len src) in
-            POk (Module (Span (span-start start) finish (span-line start) (span-col start)) name (decl-spine start ((attach-module-hotpatch-name name profiles) <> ds))) rest4
+            let sp = Span (span-start start) finish (span-line start) (span-col start) in
+            POk (Module sp name (decl-spine sp ((attach-module-hotpatch-name name profiles) <> ds))) rest4
           PBad -> PBad
       [] -> PBad
     PBad -> PBad

@@ -400,6 +400,14 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
     });
     assert!(positions[0] < positions[1] && positions[1] < positions[2], "{report}");
 
+    let sections = common::cinch_corpus::source("bootstrap_parse", "source_section_order");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("SECTIONS", "sections", sections)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    let declarations: Vec<_> = report.lines()
+        .filter_map(|s| s.strip_prefix("D SECTIONS "))
+        .collect();
+    assert_eq!(declarations, ["start", "start", "outer", "outer", "nested", "nested", "finish", "finish"], "{report}");
+
     let recovery = common::cinch_corpus::source("bootstrap_parse", "nested_recovery");
     let (code, stderr, report) = run_one(&dir, &exe, Some(("REC", "recovery", recovery)));
     assert_eq!(code, Some(0), "{stderr}\n{report}");
