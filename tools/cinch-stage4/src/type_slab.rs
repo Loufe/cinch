@@ -215,7 +215,7 @@ impl LocalCellStore {
             }
             let c = self.find_cell(self.local_a[idx]);
             let p = self.parent[c as usize];
-            if (p & LINK_RESOLVED_BIT) != 0 {
+            if p != u32::MAX && (p & LINK_RESOLVED_BIT) != 0 {
                 tid = p & !LINK_RESOLVED_BIT;
                 hops += 1;
             } else {
@@ -319,4 +319,18 @@ impl LocalCellStore {
         }
         global.to_core_rep(r)
     }
+}
+
+#[test]
+fn fresh_cells_can_be_linked_then_resolved_to_a_function() {
+    let global = TypeSlab::with_primitives(16);
+    let mut cells = LocalCellStore::new();
+    let first = cells.fresh_var();
+    let second = cells.fresh_var();
+    assert_eq!(cells.resolve(first), first);
+    assert!(cells.unify(&global, first, second, 0));
+    let arrow = cells.mk_arrow(TID_BOOL, TID_INT);
+    assert!(cells.unify(&global, second, arrow, 0));
+    assert_eq!(cells.resolve(first), arrow);
+    assert_eq!(cells.core_rep(&global, first), CT_CLOSURE);
 }
