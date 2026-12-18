@@ -1110,6 +1110,7 @@ struct Extract {
     parent: u16,
     index: u16,
     record: Option<GlobalId>,
+    projected: Option<GlobalId>,
 }
 
 struct BodyChecker<'a> {
@@ -1305,17 +1306,28 @@ impl<'a> BodyChecker<'a> {
                 self.bind_pattern_extracts(a, expected_ty, mult, scrut_slot, extracts, depth + 1);
             }
             AST_PAT_TUPLE | AST_PAT_LIST | AST_PAT_CON | AST_PAT_RECORD => {
-                // A constructor pattern identifies its record even when
-                // the enclosing lambda has no explicit parameter types.
-                let record = if tag == AST_PAT_CON {
-                    self.member(tok).and_then(|id| {
+                // The pattern proves the particular variant. Field 0 of
+                // another variant may have a completely different type.
+                let mut record = None;
+                let mut signature = NO_NODE;
+                let mut owner = self.mod_id;
+                if tag == AST_PAT_CON {
+                    if let Some(id) = self.member(tok) {
                         let def = self.hdr.defs[id as usize];
-                        (def.decl_tag == AST_DECL_RECORD).then_some(GlobalId {
-                            module: def.mod_id, member: def.name_hash,
-                        })
-                    })
-                } else { None };
+                        owner = def.mod_id as usize;
+                        if def.decl_tag == AST_DECL_RECORD {
+                            record = Some(GlobalId { module: def.mod_id, member: def.name_hash });
+                        } else if def.decl_tag == AST_DATA_CTOR && self.ast.data_b[def.root_node as usize] == 1 {
+                            signature = self.ast.extra[self.ast.data_a[def.root_node as usize] as usize];
+                        }
+                    }
+                }
                 for k in 0..(b as usize) {
+                    let projected = if self.ast.tag.get(signature as usize) == Some(&AST_TY_ARROW) {
+                        let arg = self.ast.data_a[signature as usize];
+                        signature = self.ast.data_b[signature as usize];
+                        self.named_type(owner, arg)
+                    } else { None };
                     let sub = self.ast.extra[a as usize + k];
                     if sub == NO_NODE || (sub as usize) >= self.ast.tag.len() {
                         continue;
@@ -1338,7 +1350,7 @@ impl<'a> BodyChecker<'a> {
                     let sub_ty = self.projected_type(expected_ty, field_idx as usize)
                         .unwrap_or_else(|| self.cells.fresh_var());
                     let sub_slot = self.alloc_anon_slot();
-                    extracts.push(Extract { dst: sub_slot, parent: scrut_slot, index: field_idx, record });
+                    extracts.push(Extract { dst: sub_slot, parent: scrut_slot, index: field_idx, record, projected });
                     self.bind_pattern_extracts(sub, sub_ty, MULT_MANY, sub_slot, extracts, depth + 1);
                 }
             }
@@ -1408,6 +1420,7 @@ impl<'a> BodyChecker<'a> {
             let p = self.chunk.push(CORE_LOCAL, CT_PTR, 0, field.parent as u32, 0);
             if let Some(record) = field.record { self.chunk.nominals.push((p, record)); }
             let proj = self.chunk.push(CORE_PROJ, CT_I64, 0, p, field.index as u32);
+            if let Some(id) = field.projected { self.chunk.nominals.push((proj, id)); }
             body = self.chunk.push(CORE_LET, body_rep, field.dst, proj, body);
         }
         body
