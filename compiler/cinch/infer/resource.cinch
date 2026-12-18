@@ -1,6 +1,6 @@
 -- Scoped cleanup, causal context and typed catch dispatch.
 import cinch/ast
-import cinch/type/syntax (Kind, Store, UType, UMeta, KRow, add-error, URow, UEnd)
+import cinch/type/syntax (Kind, Store, UType, UMeta, KRow, add-error, URow, URowJoin, UEnd)
 import cinch/type/pretty (fresh-id)
 import cinch/type/subst (normalize, unify)
 import cinch/type (mono)
@@ -57,6 +57,15 @@ protect-live-prefix site id resource close term =
       CCase sp ty (protect value) (if using-body-consumes id value then arms else protect arms)
     _ -> term
 
+-- A handler in the cleanup can leave an unconstrained residual row.
+-- Close only inference variables, preserving explicit labels and rigid
+-- row parameters for the Direct check.
+close-cleanup-row: Span -> UType -> Store -> Store
+close-cleanup-row sp row st = case row of
+  UMeta _ KRow -> unify sp row (URow UEnd) st
+  URowJoin a b -> close-cleanup-row sp b (close-cleanup-row sp a st)
+  _ -> st
+
 check-using-bind: DecisionHooks -> (List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Expr -> UType -> Store -> (CoreTerm, Store)) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> Span -> Span -> String -> Expr -> Expr -> UType -> Store -> (CoreTerm, Store)
 check-using-bind hooks check-do classes kinds families env locals sp location binder rhs rest expected st =
   case rhs of
@@ -72,11 +81,10 @@ check-using-bind hooks check-do classes kinds families env locals sp location bi
                 (close-term, after-close) ->
                   let (domain, row, result, opened) = arrow-parts location (core-type close-term) after-close
                       matched = unify location result (primitive-type "Unit") (unify location domain res-ty opened)
-                      after-close-domain = case normalize matched row of
-                        UMeta _ KRow -> matched
-                        effects -> case check-row-property-tree (env-givens env) "Direct" effects of
-                          None -> matched
-                          Some message -> add-error location (string-concat "using cleanup must be Direct: " message) matched
+                      closed = close-cleanup-row location (normalize matched row) matched
+                      after-close-domain = case check-row-property-tree (env-givens env) "Direct" (normalize closed row) of
+                        None -> closed
+                        Some message -> add-error location (string-concat "using cleanup must be Direct: " message) closed
                   in case fresh-id after-close-domain of
                     (close-id, after-close-id) ->
                       let close-ty = normalize after-close-id (core-type close-term)
