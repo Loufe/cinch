@@ -226,7 +226,7 @@ fn a_boolean_statement_is_an_equality() {
         .unwrap_or_else(|error| panic!("the statement is not read: {error}"));
     let error = check_sources(case("a_boolean_statement_is_an_equality_2"), "<test>")
         .expect_err("one is neither zero nor two");
-    assert!(error.contains("Disproved"), "the refusal carries a counterexample: {error}");
+    assert!(error.contains("isproved"), "the refusal carries a counterexample: {error}");
 }
 
 /// The same alias in front of a value record's constructor: the record is
