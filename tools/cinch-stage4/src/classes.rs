@@ -8,6 +8,7 @@
 
 mod family;
 mod specialize;
+mod signatures;
 use crate::projections;
 use family::{Patterns, family_equation};
 use crate::ast_slab::*;
@@ -503,9 +504,8 @@ pub struct ClassSlab {
     pub represent_coercions: Vec<RepresentCoercion>,
     /// Nominal identities are erased by machine representations (Int and U8
     /// both lower to CT_I64). Keep the original argument names for dispatch.
-    parameter_types: HashMap<u32, Vec<u64>>,
-    return_types: HashMap<u32, (usize, u64)>,
-    methods_by_def: HashMap<u32, usize>,
+    signatures: signatures::Signatures,
+    methods_by_def: Vec<u32>,
     argument_slots: Vec<MethodArgument>,
     applications: HashMap<u64, (u64, usize)>,
     field_types: HashMap<(u64, u32), u64>,
@@ -1394,10 +1394,9 @@ pub fn build_and_check_classes(
     let mut type_family_eqs: Vec<TypeFamilyEq> = Vec::with_capacity(128);
     let mut represent_coercions = Vec::with_capacity(128);
 
-    let mut parameter_types = HashMap::new();
-    let mut methods_by_def = HashMap::new();
+    let mut signatures = signatures::Signatures::new(hdr.defs.len());
+    let mut methods_by_def = vec![u32::MAX; hdr.defs.len()];
     let mut argument_slots = Vec::new();
-    let mut return_types = HashMap::new();
     let mut private_bodies = HashMap::new();
     for def in &hdr.defs {
         if def.decl_tag == AST_DECL_INSTANCE {
@@ -1409,7 +1408,7 @@ pub fn build_and_check_classes(
             // Do not collapse distinct instantiations of a polymorphic constructor.
             if tokens.kind.get(after_name) != Some(&TOK_VAR)
                 && tokens.flags.get(after_name).is_some_and(|f| f & FLAG_OPEN_DELIM == 0) {
-                return_types.insert(def.def_id, (def.arity as usize, hdr.scopes[def.mod_id as usize].key(parent.name_hash)));
+                signatures.allocate(def.def_id, def.arity as usize, hdr.scopes[def.mod_id as usize].key(parent.name_hash));
             }
         }
     }
@@ -1437,7 +1436,7 @@ pub fn build_and_check_classes(
                     if def.decl_tag == AST_DECL_SIGNATURE && ast.tag.get(node) == Some(&AST_DECL_VAL_SIG)
                         && ast.decl_metas[def.decl_idx as usize].name_hash == cinfo.name_hash {
                         method_arguments(ast, tokens, ast.data_b[node] as usize, params, &mut argument_slots);
-                        methods_by_def.insert(id, mid as usize);
+                        methods_by_def[id as usize] = mid;
                     }
                 }
                 methods.push(MethodInfo {
@@ -1482,7 +1481,7 @@ pub fn build_and_check_classes(
                     let start = class.method_start as usize;
                     let group = &methods[start..start + class.method_len as usize];
                     if let Some(method) = group.iter().find(|m| m.name_hash == mh) {
-                        let mut params = vec![0; hdr.defs[id as usize].arity as usize];
+                        let params = signatures.allocate(id, hdr.defs[id as usize].arity as usize, 0);
                         for &MethodArgument { slot, parameter: i, applied } in method.slots(&argument_slots) {
                             if applied != 0 { continue; }
                             if inst.var_mask & (1 << i) == 0 {
@@ -1491,7 +1490,6 @@ pub fn build_and_check_classes(
                                 }
                             }
                         }
-                        parameter_types.insert(id, params);
                     }
                 }
                 inst_impls.push(InstanceMethodImpl {
@@ -1640,8 +1638,7 @@ pub fn build_and_check_classes(
         .filter_map(|&(class, head)| Some((class_by_hash.get(class)?, head))).collect();
     let mut slab = ClassSlab {
         specialized_heads,
-        parameter_types,
-        return_types,
+        signatures,
         methods_by_def,
         argument_slots,
         applications: HashMap::new(),
@@ -1691,6 +1688,7 @@ pub fn build_and_check_classes(
             }
         }
     }
+    let mut records = signatures::Facts::default();
     for record in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_RECORD) {
         let scope = &hdr.scopes[record.mod_id as usize];
         let key = scope.key(record.name_hash);
@@ -1699,25 +1697,14 @@ pub fn build_and_check_classes(
         for slot in 0..ast.data_b[root] {
             let field = ast.extra[start + slot as usize] as usize;
             if ast.tag.get(field) != Some(&AST_FIELD_DECL) { continue; }
-            if let Some(ty) = slab.signature_type(scope, ast, tokens, ast.data_b[field] as usize) {
+            if let Some(ty) = slab.signature_type(scope, ast, tokens, ast.data_b[field] as usize, &mut records) {
                 slab.field_types.insert((key, slot), ty);
             }
         }
     }
-    for sig in ast.decl_metas.iter().filter(|d| d.decl_tag == AST_DECL_VAL_SIG) {
-        let Some(id) = hdr.mod_tables[sig.mod_id as usize].get(sig.name_hash) else { continue };
-        let mut args = Vec::new();
-        let scope = &hdr.scopes[sig.mod_id as usize];
-        let mut node = ast.value_type(sig.sig_node as usize);
-        while ast.tag.get(node) == Some(&AST_TY_ARROW) {
-            args.push(slab.signature_type(scope, ast, tokens, ast.data_a[node] as usize).unwrap_or(0));
-            node = ast.data_b[node] as usize;
-        }
-        if let Some(result) = slab.signature_type(scope, ast, tokens, node) {
-            slab.return_types.insert(id, (args.len(), result));
-        }
-        if !args.is_empty() { slab.parameter_types.insert(id, args); }
-    }
+    slab.applications.extend(records.applications);
+    slab.field_types.extend(records.fields);
+    signatures::collect(&mut slab, hdr, ast, tokens);
     slab.build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     slab
 }
@@ -1779,7 +1766,12 @@ impl CallIndex {
 }
 
 impl ClassSlab {
-    fn signature_type(&mut self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab, mut node: usize) -> Option<u64> {
+    fn method(&self, def: u32) -> Option<&MethodInfo> {
+        self.methods.get(*self.methods_by_def.get(def as usize)? as usize)
+    }
+
+    fn signature_type(&self, scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSlab,
+                      mut node: usize, facts: &mut signatures::Facts) -> Option<u64> {
         if let Some(name) = self.nominal_type(ast, tokens, node) {
             return Some(scope.key(name));
         }
@@ -1794,7 +1786,7 @@ impl ClassSlab {
         let head = scope.key(name);
         if args.iter().all(|&a| ast.tag.get(a) == Some(&AST_TY_VAR)) {
             let key = generic_head(head, args.len());
-            self.applications.insert(key, (head, args.len()));
+            facts.applications.insert(key, (head, args.len()));
             return Some(key);
         }
         let mut shape = shape_step(14695981039346656037, head);
@@ -1827,7 +1819,7 @@ impl ClassSlab {
             }
         }
         let exact = mix2(head, shape);
-        if self.applications.insert(exact, (head, args.len())).is_none() {
+        if facts.applications.insert(exact, (head, args.len())).is_none() {
             if let Some(fields) = self.constructor_fields.get(&head) {
                 for (slot, &field) in fields.iter().enumerate() {
                     let ty = match field {
@@ -1840,7 +1832,7 @@ impl ClassSlab {
                         projections::Field::Named(id) => id.class_key(),
                         projections::Field::Unknown => continue,
                     };
-                    self.field_types.insert((exact, slot as u32), ty);
+                    facts.fields.insert((exact, slot as u32), ty);
                 }
             }
         }
@@ -1887,9 +1879,7 @@ impl ClassSlab {
                 CORE_APP if a < arg => { applied += 1; arg = a; continue; }
                 CORE_GLOBAL | CORE_CTOR => {
                     let id = if core.tag[arg] == CORE_CTOR { core.data_b[arg] } else { a as u32 };
-                    let &(arity, result) = self.return_types.get(&id)?;
-                    if applied != arity { return None; }
-                    result
+                    self.signatures.result(id, applied)?
                 }
                 _ if applied != 0 => return None,
                 CORE_LET if (core.data_b[arg] as usize) < arg => { arg = core.data_b[arg] as usize; continue; }
@@ -1932,7 +1922,7 @@ impl ClassSlab {
     fn concrete_query(&self, core: &CoreSlab, f: &CoreFnMeta, method: MethodInfo, args: &[usize], index: &mut CallIndex) -> Option<DictGoalQuery> {
         let class = self.classes[method.class_id as usize];
         if class.arity > 4 { return None; }
-        let params = self.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
+        let params = self.signatures.parameters(f.def_id);
         let mut query = DictGoalQuery { class_id: method.class_id, arity: class.arity as u8, ..Default::default() };
         for &MethodArgument { slot, parameter: i, applied } in method.slots(&self.argument_slots) {
             let Some(&arg) = args.get(slot) else { continue };
@@ -2028,11 +2018,10 @@ pub fn elaborate_classes_parallel(cslab: &mut ClassSlab, hdr: &HeaderIndex, core
             if core.tag[n] != CORE_GLOBAL { continue; }
             let id = core.data_a[n];
             let Some(def) = hdr.defs.get(id as usize) else { continue };
-            if let Some(&mid) = cslab.methods_by_def.get(&id) {
+            if let Some(&method) = cslab.method(id) {
                 // Most functions have no methods. Build their reverse application
                 // index only when needed. A shared callee has no unique spine.
                 let calls = calls.get_or_insert_with(|| CallIndex::new(core, f));
-                let method = cslab.methods[mid];
                 let args = calls.arguments(core, n);
                 let query = cslab.concrete_query(core, f, method, &args, calls);
                 sites.push(Site { node: n, method, query });

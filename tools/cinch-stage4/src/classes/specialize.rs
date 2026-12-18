@@ -22,7 +22,7 @@ impl CallIndex {
 fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Template> {
     let start = f.node_start as usize;
     let end = start + f.node_count as usize;
-    let params = classes.parameter_types.get(&f.def_id);
+    let params = classes.signatures.parameters(f.def_id);
     let mut receivers = Vec::new();
     let mut calls = None;
     for n in start..end {
@@ -30,14 +30,14 @@ fn template(classes: &ClassSlab, core: &CoreSlab, f: CoreFnMeta) -> Option<Templ
         // nodes may be embedded in the enclosing function's range.
         if core.tag[n] == CORE_CLOSURE { return None; }
         if core.tag[n] != CORE_GLOBAL { continue; }
-        let Some(&mid) = classes.methods_by_def.get(&core.data_a[n]) else { continue };
+        let Some(&method) = classes.method(core.data_a[n]) else { continue };
         let index = calls.get_or_insert_with(|| CallIndex::new(core, &f));
         let args = index.arguments(core, n);
-        for binding in classes.methods[mid].slots(&classes.argument_slots) {
+        for binding in method.slots(&classes.argument_slots) {
             let Some(&arg) = args.get(binding.slot) else { continue };
             if core.tag[arg] != CORE_LOCAL { continue; }
             let slot = core.data_a[arg] as usize;
-            if slot < f.arity as usize && params.and_then(|p| p.get(slot)).copied().unwrap_or(0) == 0 {
+            if slot < f.arity as usize && params.get(slot).copied().unwrap_or(0) == 0 {
                 receivers.push(slot);
             }
         }
@@ -105,7 +105,7 @@ fn requests(classes: &ClassSlab, core: &CoreSlab, f: &CoreFnMeta,
         let index = calls.get_or_insert_with(|| CallIndex::new(core, f));
         let args = index.arguments(core, n);
         if args.len() != t.function.arity as usize { continue; }
-        let params = classes.parameter_types.get(&f.def_id).map_or(&[][..], Vec::as_slice);
+        let params = classes.signatures.parameters(f.def_id);
         let Some(keys) = t.receivers.iter().map(|&s| classes.argument_hash(core, params, index, args[s]))
             .collect::<Option<Vec<_>>>() else { continue };
         result.push(Request { node: n, template: id as usize, keys });
@@ -139,10 +139,8 @@ pub(super) fn specialize(classes: &mut ClassSlab, hdr: &mut HeaderIndex, core: &
             let entry = instances.entry((target, request.keys));
             let id = *entry.or_insert_with_key(|(_, keys)| {
                 let id = hdr.defs.len() as u32;
-                let mut types = classes.parameter_types.get(&target).cloned().unwrap_or_default();
-                types.resize(t.function.arity as usize, 0);
+                let types = classes.signatures.specialize(target, id, t.function.arity as usize);
                 for (&slot, &key) in t.receivers.iter().zip(keys) { types[slot] = key; }
-                classes.parameter_types.insert(id, types);
                 let mut def = hdr.defs[target as usize];
                 def.def_id = id;
                 def.name_hash = 0;
